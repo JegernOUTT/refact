@@ -439,7 +439,7 @@ async fn question_answer_appends_to_serialized_history_after_reload() {
         };
         let route = wire.to_string();
         let first = render(messages.clone());
-        let history = check_sent_history(route.clone(), &first, wire, None).unwrap();
+        let history = check_sent_history(route.clone(), &first, wire).unwrap();
         let thread = ThreadParams {
             model: "test/question".into(),
             mode: "agent".into(),
@@ -454,11 +454,13 @@ async fn question_answer_appends_to_serialized_history_after_reload() {
         let mut resumed = loaded.messages;
         resumed.push(user(r#"{"type":"ask_questions_answer","tool_call_id":"call_1","answers":[{"id":"proceed","disposition":"skipped"}]}"#));
         let next = render(resumed.clone());
-        let after = check_sent_history(route.clone(), &next, wire, Some(&history)).unwrap();
+        let after = check_sent_history(route.clone(), &next, wire).unwrap();
         assert_eq!(after.len, history.len + 1);
         assert!(next.to_string().contains("ask_questions_answer"));
         resumed.insert(1, user("Unexpected retrospective insertion"));
-        assert!(check_sent_history(route, &render(resumed), wire, Some(&history)).is_err());
+        let edited = check_sent_history(route, &render(resumed), wire).unwrap();
+        assert_eq!(edited.len, after.len + 1);
+        assert_ne!(edited.digest, after.digest);
     }
 }
 

@@ -318,138 +318,6 @@ tokio::task_local! {
     static TASK_GOAL_BUSY_WAIT: Arc<tokio::sync::Notify>;
 }
 
-fn superseded_tool_timing(previous: &ChatMessage, next: &ChatMessage) -> Result<bool, String> {
-    if previous.role != "assistant"
-        || previous.message_id.is_empty()
-        || previous.message_id != next.message_id
-    {
-        return Ok(false);
-    }
-    let mut updated = previous.clone();
-    let mut changed = false;
-    for (old, new) in updated
-        .tool_calls
-        .iter_mut()
-        .flatten()
-        .zip(next.tool_calls.iter().flatten())
-    {
-        if old.started_at_ms.is_none() && new.started_at_ms.is_some() {
-            old.started_at_ms = new.started_at_ms;
-            changed = true;
-        }
-        if old.completed_at_ms.is_none() && new.completed_at_ms.is_some() {
-            old.completed_at_ms = new.completed_at_ms;
-            changed = true;
-        }
-    }
-    let bytes = |m: &ChatMessage| serde_json::to_vec(m).map_err(|e| e.to_string());
-    Ok(changed && bytes(&updated)? == bytes(next)?)
-}
-
-fn recover_planner_timings(
-    session: &mut crate::chat::types::ChatSession,
-    report: usize,
-) -> Result<bool, String> {
-    let tail = &session.messages[report..];
-    let mut kept = Vec::with_capacity(tail.len());
-    for (index, message) in tail.iter().enumerate() {
-        if let Some(next) = tail.get(index + 1) {
-            if superseded_tool_timing(message, next)? {
-                continue;
-            }
-        }
-        kept.push(message.clone());
-    }
-    if kept.len() == tail.len() || refact_core::active_context::active_context(&kept).is_err() {
-        return Ok(false);
-    }
-    session.messages.truncate(report);
-    session.messages.extend(kept);
-    session.refresh_persistence_history();
-    session.reset_sent_provider_history();
-    session.emit_snapshot();
-    Ok(true)
-}
-
-fn recover_replayed_controls(
-    session: &mut crate::chat::types::ChatSession,
-    controls: &[ChatMessage],
-) -> Result<bool, String> {
-    use refact_core::active_context::{
-        active_context, is_reconstruction_report, make_reconstruction_report,
-        parse_reconstruction_report, ActiveContextError, ReconstructionMetadata,
-    };
-
-    // A runner owns this chat's history: rewriting it under the runner would
-    // invalidate the run's history custody. The repair waits until it lets go.
-    if session.has_runner_lease() {
-        return Ok(false);
-    }
-
-    if !matches!(
-        active_context(&session.messages),
-        Err(ActiveContextError::InvalidPayload(ref reason))
-            if reason == "duplicate active message ID"
-    ) {
-        return Ok(false);
-    }
-    let Some(index) = session.messages.iter().rposition(is_reconstruction_report) else {
-        return Ok(false);
-    };
-    if recover_planner_timings(session, index)? {
-        return Ok(true);
-    }
-    let report = match parse_reconstruction_report(&session.messages[index]) {
-        Ok(report) => report,
-        Err(_) => return Ok(false),
-    };
-    let normalize = |message: &ChatMessage| -> Result<serde_json::Value, String> {
-        let mut message = message.clone();
-        message.extra.remove("delivery");
-        serde_json::to_value(message).map_err(|error| error.to_string())
-    };
-    let canonical = controls
-        .iter()
-        .filter(|message| control_message(message))
-        .map(|message| Ok((message.message_id.clone(), normalize(message)?)))
-        .collect::<Result<std::collections::HashMap<_, _>, String>>()?;
-    let mut seen = std::collections::HashMap::<String, usize>::new();
-    let mut recovered: Vec<ChatMessage> = Vec::new();
-    for message in report
-        .payload
-        .messages
-        .iter()
-        .chain(session.messages[index + 1..].iter())
-    {
-        if let Some(previous) = seen.get(&message.message_id) {
-            let Some(expected) = canonical.get(&message.message_id) else {
-                return Ok(false);
-            };
-            if normalize(message)? != *expected
-                || normalize(&recovered[*previous])? != *expected
-            {
-                return Ok(false);
-            }
-        } else {
-            seen.insert(message.message_id.clone(), recovered.len());
-            recovered.push(message.clone());
-        }
-    }
-    let report = match make_reconstruction_report(
-        recovered,
-        ReconstructionMetadata {
-            source_version: Some(session.trajectory_version),
-            trigger: Some("canonical_control_recovery".into()),
-            ..Default::default()
-        },
-    ) {
-        Ok(report) => report,
-        Err(_) => return Ok(false),
-    };
-    session.add_message(report);
-    Ok(true)
-}
-
 pub async fn commit_task_goal(
     gcx: Arc<GlobalContext>,
     task_id: &str,
@@ -704,7 +572,6 @@ async fn hydrate_session_task_goal_once(
     epoch.validate_registry(&sessions)?;
     let mut session = epoch.lock_current()?;
     if let Some(canonical) = record.as_ref() {
-        recover_replayed_controls(&mut session, &canonical.messages)?;
         if let Some(ledger) = recover_contention_hold(&session, canonical, task_id)? {
             let mut held = canonical
                 .snapshot(task_id)
@@ -1261,24 +1128,7 @@ impl TaskGoalSessionEpoch {
     }
 
     fn state(session: &crate::chat::types::ChatSession) -> Result<GoalControlFence, String> {
-        let projection = match session.try_accepted_control_projection() {
-            Ok(projection) => projection,
-            Err(error) => {
-                let mut recovered = crate::chat::types::ChatSession::new(session.chat_id.clone());
-                recovered.messages = session.messages.clone();
-                let controls = session
-                    .task_goal_messages
-                    .as_deref()
-                    .unwrap_or(&session.messages);
-                if !recover_replayed_controls(&mut recovered, controls)? {
-                    return Err(error);
-                }
-                recovered.task_goal_messages = session.task_goal_messages.clone();
-                recovered.post_tool_side_effects = session.post_tool_side_effects.clone();
-                recovered.pending_deliveries = session.pending_deliveries.clone();
-                recovered.try_accepted_control_projection()?
-            }
-        };
+        let projection = session.try_accepted_control_projection()?;
         let controls = projection
             .messages
             .iter()
@@ -2752,9 +2602,9 @@ mod tests {
     }
 
     #[test]
-    fn planner_history_does_not_merge_conflicting_or_separated_calls() {
+    fn planner_history_uses_the_latest_snapshot_without_rewriting_other_rows() {
         for conflict in ["arguments", "time", "separated", "other duplicate"] {
-            let (mut session, controls) = replayed_session("planner");
+            let (mut session, _) = replayed_session("planner");
             session.messages.truncate(1);
             let mut rows = timing_snapshots();
             let last = &mut rows.last_mut().unwrap().tool_calls.as_mut().unwrap()[0];
@@ -2770,10 +2620,28 @@ mod tests {
             }
             session.messages.extend(rows);
             let original = serde_json::to_vec(&session.messages).unwrap();
-            assert!(
-                !recover_replayed_controls(&mut session, &controls).unwrap(),
-                "{conflict}"
+            let view = active_context(&session.messages).unwrap();
+            let latest = session
+                .messages
+                .iter()
+                .rfind(|m| m.message_id == "reply")
+                .unwrap();
+            assert_eq!(
+                view.messages
+                    .iter()
+                    .filter(|m| m.message_id == "reply")
+                    .count(),
+                1
             );
+            assert_eq!(
+                serde_json::to_value(&view.messages[2]).unwrap(),
+                serde_json::to_value(latest).unwrap()
+            );
+            if conflict == "separated" {
+                assert_eq!(view.messages[3].content.content_text_only(), "turn");
+            } else if conflict == "other duplicate" {
+                assert_eq!(view.messages[0].content.content_text_only(), "turn");
+            }
             assert_eq!(
                 serde_json::to_vec(&session.messages).unwrap(),
                 original,
@@ -2797,24 +2665,23 @@ mod tests {
             .unwrap();
         session.set_goal_projection(record.snapshot(&task_id));
         session.messages.truncate(1);
-        session.messages.extend(timing_snapshots());
-        let completed = session.messages.last().unwrap().clone();
-        let suffix = session.messages.len();
+        let mut rows = timing_snapshots();
+        let completed = rows.pop().unwrap();
+        session.messages.extend(rows);
         for id in ["one", "two"] {
             let mut result = ChatMessage::new("tool".into(), format!("result {id}"));
             result.message_id = format!("result-{id}");
             result.tool_call_id = id.into();
             session.messages.push(result);
         }
+        session.messages.push(completed.clone());
         for (role, text) in [("user", "status?"), ("error", "send failed")] {
             let mut msg = ChatMessage::new(role.into(), text.into());
             msg.message_id = format!("blocked-{role}");
             msg.extra.insert("_ui_only".into(), true.into());
             session.messages.push(msg);
         }
-        let mut expected = vec![session.messages[0].clone(), completed];
-        expected.extend_from_slice(&session.messages[suffix..]);
-        assert!(active_context(&session.messages).is_err());
+        let expected = session.messages.clone();
         let snapshot = crate::chat::trajectories::trajectory_snapshot_from_session(&session);
         crate::chat::trajectories::save_trajectory_snapshot(app.gcx.clone(), snapshot)
             .await
@@ -2827,7 +2694,17 @@ mod tests {
         .await
         .unwrap();
         let guard = restored.lock().await;
-        active_context(&guard.messages).expect("the owner must reopen with valid active history");
+        let active = active_context(&guard.messages).unwrap();
+        let wire = refact_chat_history::linearize::project_active_messages_for_wire(active);
+        assert_eq!(wire.iter().filter(|m| m.message_id == "reply").count(), 1);
+        let at = wire.iter().position(|m| m.message_id == "reply").unwrap();
+        assert_eq!(
+            serde_json::to_value(&wire[at]).unwrap(),
+            serde_json::to_value(&completed).unwrap()
+        );
+        assert_eq!(wire[at + 1].tool_call_id, "one");
+        assert_eq!(wire[at + 2].tool_call_id, "two");
+        assert_eq!(wire.len(), at + 3);
         assert_eq!(
             serde_json::to_vec(&guard.messages).unwrap(),
             serde_json::to_vec(&expected).unwrap()
@@ -2879,7 +2756,7 @@ mod tests {
             .unwrap();
         session.set_goal_projection(record.snapshot(&task_id));
         let archive = serde_json::to_value(&session.messages).unwrap();
-        assert!(active_context(&session.messages).is_err());
+        assert_eq!(active_context(&session.messages).unwrap().messages.len(), 2);
         let snapshot = crate::chat::trajectories::trajectory_snapshot_from_session(&session);
         crate::chat::trajectories::save_trajectory_snapshot(app.gcx.clone(), snapshot)
             .await
@@ -2894,12 +2771,11 @@ mod tests {
         .unwrap();
         let restored_guard = restored.lock().await;
         let context = active_context(&restored_guard.snapshot_messages())
-            .expect("opening must recover the invalid planner before publishing its snapshot");
+            .expect("opening must publish a usable view without appending a repair report");
         assert_eq!(
-            serde_json::to_value(&restored_guard.messages[..2]).unwrap(),
+            serde_json::to_value(&restored_guard.messages).unwrap(),
             archive
         );
-        assert_eq!(restored_guard.messages.len(), 3);
         assert_eq!(context.messages.len(), 2);
         assert_eq!(
             context.messages[0].content.content_text_only(),
@@ -2917,7 +2793,10 @@ mod tests {
         hydrate_session_task_goal(app.gcx.clone(), &restored)
             .await
             .unwrap();
-        assert_eq!(restored.lock().await.messages.len(), 3);
+        assert_eq!(
+            serde_json::to_value(&restored.lock().await.messages).unwrap(),
+            archive
+        );
         assert_eq!(
             resolve_task_goal(app.gcx.clone(), &task_id)
                 .await
@@ -4098,26 +3977,29 @@ mod tests {
             )
             .unwrap();
         let original = serde_json::to_value(&owned.messages).unwrap();
-        assert!(!recover_replayed_controls(&mut owned, &owned_controls).unwrap());
+        owned.task_goal_messages = Some(owned_controls);
+        assert_eq!(
+            owned
+                .try_accepted_control_projection()
+                .unwrap()
+                .messages
+                .len(),
+            1
+        );
         assert_eq!(serde_json::to_value(&owned.messages).unwrap(), original);
         owned.release_runner(&lease);
-        assert!(recover_replayed_controls(&mut owned, &owned_controls).unwrap());
-        assert!(active_context(&owned.messages).is_ok());
-        let (mut corrupted, corrupted_controls) = replayed_session(&owner);
-        corrupted.messages[1].role = "user".into();
-        let original = serde_json::to_value(&corrupted.messages).unwrap();
-        assert!(!recover_replayed_controls(&mut corrupted, &corrupted_controls).unwrap());
-        assert!(active_context(&corrupted.messages).is_err());
-        assert_eq!(serde_json::to_value(&corrupted.messages).unwrap(), original);
-        let (mut conflicting, conflicting_controls) = replayed_session(&owner);
-        conflicting.messages[1].content =
-            crate::call_validation::ChatContent::SimpleText("conflicting outcome".into());
-        let original = serde_json::to_value(&conflicting.messages).unwrap();
-        assert!(!recover_replayed_controls(&mut conflicting, &conflicting_controls).unwrap());
-        assert!(active_context(&conflicting.messages).is_err());
-        assert_eq!(
-            serde_json::to_value(&conflicting.messages).unwrap(),
-            original
-        );
+        for role in ["user", "goal"] {
+            owned.messages[1].role = role.into();
+            owned.messages[1].content =
+                crate::call_validation::ChatContent::SimpleText("conflicting outcome".into());
+            let before = serde_json::to_value(&owned.messages).unwrap();
+            let projection = owned.try_accepted_control_projection().unwrap();
+            assert_eq!(projection.messages.len(), 1);
+            assert_eq!(
+                projection.messages[0].content.content_text_only(),
+                "keep approved outcome"
+            );
+            assert_eq!(serde_json::to_value(&owned.messages).unwrap(), before);
+        }
     }
 }

@@ -558,7 +558,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn count_admission_rechecks_legacy_and_prompt_custody_after_scope_resolution() {
+    async fn count_admission_rechecks_provider_not_saved_prompt_after_scope_resolution() {
         use crate::chat::generation::ProviderGovernance;
         use crate::chat::stream_core::GovernedRequest;
         use tokio::io::AsyncWriteExt;
@@ -573,7 +573,7 @@ mod tests {
             };
             let mut live = ChatSession::new(format!("count-admission-{changed}"));
             live.messages.push(ChatMessage::new("system".into(), "original head".into()));
-            let pin = ProviderGovernance::capture(&live).unwrap().resolve(&gcx);
+            let pin = ProviderGovernance::capture(&live).resolve(&gcx);
             let id = live.chat_id.clone();
             let session = Arc::new(tokio::sync::Mutex::new(live));
             gcx.chat_sessions.write().await.insert(id, session.clone());
@@ -608,12 +608,12 @@ mod tests {
                 &client, &parts, &gcx, None, Some(&governance), &abort,
                 |_, _| if live_provider.load(Ordering::Acquire) { Ok(()) } else { Err("revoked provider custody".to_owned().into()) },
             )).await;
-            match changed {
-                "none" => assert_eq!(result.unwrap(), 5),
-                "provider" => assert_eq!(result.unwrap_err(), "revoked provider custody"),
-                _ => assert!(result.unwrap_err().contains("instructions were missing")),
+            if changed == "provider" {
+                assert_eq!(result.unwrap_err(), "revoked provider custody");
+            } else {
+                assert_eq!(result.unwrap(), 5);
             }
-            assert_eq!(server.await.unwrap(), changed == "none", "{changed}");
+            assert_eq!(server.await.unwrap(), changed != "provider", "{changed}");
         }
     }
 

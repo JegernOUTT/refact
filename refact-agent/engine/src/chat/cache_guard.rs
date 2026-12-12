@@ -10,12 +10,11 @@ use similar::{Algorithm, TextDiff};
 use tokio::sync::{Mutex as AMutex};
 
 use crate::app_state::AppState;
-use crate::caps::ChatModelRecord;
-use crate::chat::types::{ChatSession, TaskMeta, ThreadParams};
+use crate::chat::types::{ChatSession, SessionState, ThreadParams};
+use std::sync::atomic::{AtomicBool, Ordering};
 use crate::tokens::{cached_tokenizer, count_text_tokens_with_fallback};
 
 const CACHE_GUARD_TOOL_NAME: &str = "cache_guard";
-const CACHE_GUARD_TOOL_CALL_ID: &str = "cacheguard_force";
 const CACHE_GUARD_RULE: &str = "Prompt cache prefix violation";
 const CACHE_GUARD_PREVIEW_STRING_MAX_CHARS: usize = 240;
 const CACHE_GUARD_PREVIEW_ARRAY_MAX_ITEMS: usize = 24;
@@ -72,7 +71,6 @@ static CACHE_GUARD_REDACTION_PATTERNS: LazyLock<Vec<(Regex, &'static str)>> = La
 pub enum CacheGuardOutcome {
     Pass(Option<CacheGuardSnapshot>),
     Paused { reason: String },
-    Error(String),
 }
 
 #[derive(Clone)]
@@ -161,81 +159,6 @@ fn schedule_prefix_estimate(
     })
 }
 
-const SENT_HISTORY_PAUSE_PREFIX: &str = "cacheguard_history_";
-
-pub(super) struct SentHistoryConfirmation {
-    pub(super) id: String,
-    pub(super) previous: refact_chat_api::SentProviderHistory,
-    pub(super) candidate: refact_chat_api::SentProviderHistory,
-    pub(super) request_digest: [u8; 32],
-    pub(super) dispatch: DispatchStamp,
-    pub(super) oauth_epoch: Option<u64>,
-    pub(super) approved: bool,
-    pub(super) draft_id: Option<String>,
-}
-
-/// The provider authority a sent-history approval is bound to: the selected model's own
-/// authority when the request has one, otherwise the provider's structural revision.
-/// Edits elsewhere on the provider keep a pinned approval valid.
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
-pub(super) enum DispatchStamp {
-    Model(refact_providers::ModelAuthority),
-    Revision(Option<u64>),
-}
-
-pub(super) fn is_sent_history_pause_id(id: &str) -> bool {
-    id.starts_with(SENT_HISTORY_PAUSE_PREFIX)
-}
-
-pub(super) fn can_confirm_sent_history(session: &ChatSession) -> bool {
-    !session.closed
-        && session.runtime.interruption.is_none()
-        && !session.planner_paused()
-        && session.runner_lease.is_none()
-        && !is_non_interactive_thread(&session.thread)
-}
-
-pub(super) fn pause_for_sent_history(
-    session: &mut ChatSession,
-    previous: refact_chat_api::SentProviderHistory,
-    candidate: refact_chat_api::SentProviderHistory,
-    request_digest: [u8; 32],
-    dispatch: DispatchStamp,
-    oauth_epoch: Option<u64>,
-) {
-    let id = format!("{SENT_HISTORY_PAUSE_PREFIX}{}", uuid::Uuid::new_v4());
-    let command = format!(
-        "The next reply would send a different version of previously sent history to the same provider. No reply has been sent. The provider may not reuse its prompt cache, which can increase input cost.\n\nPreviously sent history items: {}. Prepared history items: {}.\n\nForce and Continue approves this prepared request once. Stop keeps the previous checkpoint. Neither option changes saved messages.",
-        previous.len, candidate.len,
-    );
-    session.sent_history_confirmation = Some(SentHistoryConfirmation {
-        id: id.clone(),
-        previous,
-        candidate,
-        request_digest,
-        dispatch,
-        oauth_epoch,
-        approved: false,
-        draft_id: None,
-    });
-    session.discard_draft_for_pause();
-    session
-        .abort_flag
-        .store(true, std::sync::atomic::Ordering::SeqCst);
-    session.set_paused_with_reasons_and_auto_approved(
-        vec![crate::chat::types::PauseReason {
-            reason_type: "confirmation".into(),
-            tool_name: CACHE_GUARD_TOOL_NAME.into(),
-            command,
-            rule: "Previously sent provider history changed".into(),
-            tool_call_id: id,
-            integr_config_path: None,
-        }],
-        Vec::new(),
-        None,
-    );
-}
-
 pub fn is_cache_guard_pause_id(tool_call_id: &str) -> bool {
     tool_call_id.starts_with("cacheguard_")
 }
@@ -251,18 +174,6 @@ pub fn cache_guard_event_message(payload: Value, summary: impl Into<String>) -> 
         payload,
         summary,
     )
-}
-
-async fn is_guard_enabled_for_task_meta(
-    app: AppState,
-    model_id: &str,
-    task_meta: Option<&TaskMeta>,
-) -> bool {
-    if task_meta.is_some_and(|meta| is_task_management_role(&meta.role)) {
-        return false;
-    }
-
-    model_supports_cache_guard(app, model_id).await
 }
 
 fn is_task_management_role(role: &str) -> bool {
@@ -295,16 +206,46 @@ fn is_subagentic_link_type(link_type: &str) -> bool {
     !matches!(link_type, "handoff" | "mode_transition" | "branch")
 }
 
-async fn model_supports_cache_guard(app: AppState, model_id: &str) -> bool {
-    crate::global_context::try_load_caps_quickly_if_not_present(app.gcx.clone(), 0)
-        .await
-        .ok()
-        .and_then(|caps| crate::caps::resolve_chat_model(caps, model_id).ok())
-        .is_some_and(|record| chat_model_supports_cache_guard(&record))
+pub(super) struct CacheGuardTurn {
+    draft: String,
+    execution: Arc<AtomicBool>,
 }
 
-fn chat_model_supports_cache_guard(record: &ChatModelRecord) -> bool {
-    record.base.supports_cache_control
+impl CacheGuardTurn {
+    fn interactive(session: &ChatSession) -> bool {
+        !is_non_interactive_thread(&session.thread)
+            && session.thread.mode != "task_planner"
+            && !session.has_runner_lease()
+            && !session.goal_wake_turn
+            && !session
+                .turn_origin
+                .as_ref()
+                .is_some_and(|origin| origin.automation.is_some())
+    }
+
+    pub(super) fn capture(session: &ChatSession) -> Option<Self> {
+        if !Self::interactive(session) {
+            return None;
+        }
+        Some(Self {
+            draft: session.draft_message.as_ref()?.message_id.clone(),
+            execution: session.execution_abort.clone(),
+        })
+    }
+
+    fn current(&self, session: &ChatSession) -> bool {
+        !session.closed
+            && session.runtime.state == SessionState::Generating
+            && session
+                .draft_message
+                .as_ref()
+                .is_some_and(|draft| draft.message_id == self.draft)
+            && Arc::ptr_eq(&self.execution, &session.execution_abort)
+            && !self.execution.load(Ordering::Acquire)
+            && !session.abort_flag.load(Ordering::Acquire)
+            && !session.user_interrupt_flag.load(Ordering::Acquire)
+            && !session.execution_cancellation.is_cancelled()
+    }
 }
 
 pub fn sanitize_body_for_cache_guard(value: &Value) -> Value {
@@ -313,14 +254,7 @@ pub fn sanitize_body_for_cache_guard(value: &Value) -> Value {
 
 #[cfg(test)]
 fn body_for_cache_guard(value: &Value) -> Value {
-    body_for_cache_guard_with_boundary(value, anthropic_cache_prefix_boundary(value))
-}
-
-fn body_for_cache_guard_with_boundary(
-    value: &Value,
-    boundary: Option<AnthropicCachePrefixBoundary>,
-) -> Value {
-    match boundary {
+    match anthropic_cache_prefix_boundary(value) {
         Some(boundary) => sanitize_anthropic_cache_prefix(value, boundary),
         None => sanitize_body_for_cache_guard(value),
     }
@@ -330,32 +264,6 @@ pub fn is_append_only_prefix(prev: &Value, next: &Value) -> bool {
     is_append_only_prefix_inner(prev, next, None, true)
 }
 
-fn has_anthropic_explicit_cache_markers(value: &Value) -> bool {
-    count_anthropic_cache_control_markers(value) > 0
-}
-
-fn count_anthropic_cache_control_markers(value: &Value) -> usize {
-    count_cache_control_markers(value.get("system"))
-        + count_cache_control_markers(value.get("messages"))
-        + count_cache_control_markers(value.get("tools"))
-}
-
-fn count_cache_control_markers(value: Option<&Value>) -> usize {
-    let Some(value) = value else {
-        return 0;
-    };
-    match value {
-        Value::Array(values) => values
-            .iter()
-            .map(|item| {
-                item.get("cache_control").map_or(0, |_| 1)
-                    + count_cache_control_markers(item.get("content"))
-            })
-            .sum(),
-        _ => 0,
-    }
-}
-
 #[derive(Clone, Copy)]
 enum AnthropicCachePrefixBoundary {
     Messages {
@@ -363,7 +271,6 @@ enum AnthropicCachePrefixBoundary {
         content_index: usize,
     },
     System(usize),
-    Tools(usize),
 }
 
 fn anthropic_cache_prefix_boundary(value: &Value) -> Option<AnthropicCachePrefixBoundary> {
@@ -378,19 +285,11 @@ fn anthropic_cache_prefix_boundary(value: &Value) -> Option<AnthropicCachePrefix
         });
     }
 
-    if let Some(index) = value
+    value
         .get("system")
         .and_then(Value::as_array)
         .and_then(|values| last_direct_cache_marker_index(values))
-    {
-        return Some(AnthropicCachePrefixBoundary::System(index));
-    }
-
-    value
-        .get("tools")
-        .and_then(Value::as_array)
-        .and_then(|values| last_direct_cache_marker_index(values))
-        .map(AnthropicCachePrefixBoundary::Tools)
+        .map(AnthropicCachePrefixBoundary::System)
 }
 
 fn sanitize_anthropic_cache_prefix(value: &Value, boundary: AnthropicCachePrefixBoundary) -> Value {
@@ -400,7 +299,7 @@ fn sanitize_anthropic_cache_prefix(value: &Value, boundary: AnthropicCachePrefix
 
     let mut out = Map::new();
     for (key, value) in object {
-        if is_ignored_key(key, true, None) {
+        if !matches!(key.as_str(), "system" | "messages") {
             continue;
         }
         let sanitized = match boundary {
@@ -418,19 +317,23 @@ fn sanitize_anthropic_cache_prefix(value: &Value, boundary: AnthropicCachePrefix
                     Some(sanitize_value_with_parent(value, false, Some(key)))
                 }
             }
-            AnthropicCachePrefixBoundary::System(index) => match key.as_str() {
-                "messages" => None,
-                "system" => Some(sanitize_array_through_cache_marker(value, index, "system")),
-                _ => Some(sanitize_value_with_parent(value, false, Some(key))),
-            },
-            AnthropicCachePrefixBoundary::Tools(index) => match key.as_str() {
-                "messages" | "system" => None,
-                "tools" => Some(sanitize_array_through_cache_marker(value, index, "tools")),
-                _ => Some(sanitize_value_with_parent(value, false, Some(key))),
-            },
+            AnthropicCachePrefixBoundary::System(index) => (key == "system")
+                .then(|| sanitize_array_through_cache_marker(value, index, "system")),
         };
         if let Some(sanitized) = sanitized {
             out.insert(key.clone(), sanitized);
+        }
+    }
+    if let Some(messages) = out.get_mut("messages").and_then(Value::as_array_mut) {
+        for message in messages {
+            if let Some(blocks) = message.get_mut("content").and_then(Value::as_array_mut) {
+                for block in blocks.iter_mut().filter_map(Value::as_object_mut) {
+                    if block.get("type").and_then(Value::as_str) == Some("tool_use") {
+                        block.remove("input");
+                        block.remove("name");
+                    }
+                }
+            }
         }
     }
     Value::Object(out)
@@ -841,58 +744,40 @@ pub async fn check_or_pause_cache_guard(
     model_id: &str,
     request_body: &Value,
 ) -> Result<CacheGuardOutcome, String> {
-    check_or_pause_cache_guard_with_history(app, session_arc, model_id, request_body, false, None)
+    let (id, turn) = {
+        let mut session = session_arc.lock().await;
+        if session.draft_message.is_none() {
+            session.start_stream().unwrap();
+        }
+        (session.chat_id.clone(), CacheGuardTurn::capture(&session))
+    };
+    let Some(turn) = turn else {
+        return Ok(CacheGuardOutcome::Pass(None));
+    };
+    app.chat
+        .sessions
+        .write()
         .await
+        .insert(id, session_arc.clone());
+    check_or_pause_cache_guard_for_run(&app, &session_arc, model_id, request_body, &turn).await
 }
 
-pub(super) async fn check_or_pause_cache_guard_with_history(
-    app: AppState,
-    session_arc: Arc<AMutex<ChatSession>>,
+pub(super) async fn check_or_pause_cache_guard_for_run(
+    app: &AppState,
+    session_arc: &GuardSession,
     model_id: &str,
     request_body: &Value,
-    confirmed_history_change: bool,
-    goal_run: Option<&super::generation::GoalStreamExecution>,
+    turn: &CacheGuardTurn,
 ) -> Result<CacheGuardOutcome, String> {
-    let (task_meta, non_interactive) = {
-        let session = session_arc.lock().await;
-        (
-            session.thread.task_meta.clone(),
-            is_non_interactive_thread(&session.thread),
-        )
+    use super::stream_core::ABORT_ERROR_MESSAGE;
+    let Some(boundary) = anthropic_cache_prefix_boundary(request_body) else {
+        return Ok(CacheGuardOutcome::Pass(None));
     };
-    let has_explicit_markers = has_anthropic_explicit_cache_markers(request_body);
-    if !has_explicit_markers {
-        return Ok(CacheGuardOutcome::Pass(None));
-    }
-
-    if non_interactive {
-        return Ok(CacheGuardOutcome::Pass(None));
-    }
-
-    if !is_guard_enabled_for_task_meta(app.clone(), model_id, task_meta.as_ref()).await {
-        return Ok(CacheGuardOutcome::Pass(None));
-    }
-
-    // OpenAI Responses API stateful mode: when previous_response_id is present,
-    // the server handles caching via response chaining. The request body intentionally
-    // sends only tail items (not the full conversation), so the append-only prefix
-    // check does not apply.
-    if request_body
-        .get("previous_response_id")
-        .is_some_and(|v| !v.is_null())
-    {
-        return Ok(CacheGuardOutcome::Pass(None));
-    }
-
-    let sanitized = Arc::new(body_for_cache_guard_with_boundary(
-        request_body,
-        anthropic_cache_prefix_boundary(request_body),
-    ));
-
+    let sanitized = Arc::new(sanitize_anthropic_cache_prefix(request_body, boundary));
     let (request_generation, reset_generation, maybe_violation_prev) = {
         let mut session = session_arc.lock().await;
-        if goal_run.is_some_and(|pin| !pin.matches(&session)) {
-            return Err(super::stream_core::GOAL_RUN_SEND_REFUSED.into());
+        if !turn.current(&session) {
+            return Err(ABORT_ERROR_MESSAGE.into());
         }
         session.cache_guard_request_generation = session
             .cache_guard_request_generation
@@ -900,21 +785,15 @@ pub(super) async fn check_or_pause_cache_guard_with_history(
             .expect("cache guard request generation overflow");
         let request_generation = session.cache_guard_request_generation;
         let reset_generation = session.cache_guard_reset_generation;
-        if session.cache_guard_force_next || confirmed_history_change {
-            (request_generation, reset_generation, None)
-        } else if let Some(prev) = session.cache_guard_snapshot.as_ref() {
-            if cache_prefix_compatible(prev, &sanitized, has_explicit_markers) {
-                (request_generation, reset_generation, None)
-            } else {
-                (
-                    request_generation,
-                    reset_generation,
-                    Some((prev.clone(), session.cache_guard_snapshot_generation)),
-                )
-            }
-        } else {
-            (request_generation, reset_generation, None)
-        }
+        let changed = session
+            .cache_guard_snapshot
+            .as_ref()
+            .filter(|prev| {
+                !session.cache_guard_force_next
+                    && !is_anthropic_cache_prefix_compatible(prev, &sanitized)
+            })
+            .map(|prev| (prev.clone(), session.cache_guard_snapshot_generation));
+        (request_generation, reset_generation, changed)
     };
 
     let Some((previous, previous_generation)) = maybe_violation_prev else {
@@ -932,8 +811,8 @@ pub(super) async fn check_or_pause_cache_guard_with_history(
     diff.push_str(CACHE_GUARD_DIFF_PREVIEW_NOTICE);
     let diff = cap_cache_guard_diff(&diff);
     let estimated_extra_usd = cached_prefix_estimate(
-        &app,
-        &session_arc,
+        app,
+        session_arc,
         previous_generation,
         reset_generation,
         model_id,
@@ -941,30 +820,35 @@ pub(super) async fn check_or_pause_cache_guard_with_history(
 
     let reason = {
         let mut session = session_arc.lock().await;
-        if goal_run.is_some_and(|pin| !pin.matches(&session)) {
-            return Err(super::stream_core::GOAL_RUN_SEND_REFUSED.into());
+        if !CacheGuardTurn::interactive(&session) {
+            return Ok(CacheGuardOutcome::Pass(None));
         }
-        if session.cache_guard_force_next {
+        if session.cache_guard_force_next
+            || session.cache_guard_snapshot.as_ref().is_none_or(|current| {
+                current != &previous && is_anthropic_cache_prefix_compatible(current, &sanitized)
+            })
+        {
             return Ok(CacheGuardOutcome::Pass(Some(CacheGuardSnapshot {
                 body: sanitized,
                 request_generation,
                 reset_generation,
             })));
         }
-        if let Some(outcome) = cache_guard_outcome_if_snapshot_changed(
-            session.cache_guard_snapshot.as_ref(),
-            &previous,
-            &sanitized,
-            has_explicit_markers,
-            request_generation,
-            reset_generation,
-        ) {
-            return Ok(outcome);
+        let _owner = app
+            .chat
+            .sessions
+            .owner_guard(&session.chat_id)
+            .filter(|registered| registered.is_owner(session_arc))
+            .ok_or(ABORT_ERROR_MESSAGE)?;
+        if !turn.current(&session)
+            || app.gcx.shutdown.is_cancelled()
+            || session.draft_usage.is_some()
+            || session.visible_history_draft().is_some()
+        {
+            return Err(ABORT_ERROR_MESSAGE.into());
         }
         session.discard_draft_for_pause();
-        session
-            .abort_flag
-            .store(true, std::sync::atomic::Ordering::SeqCst);
+        session.abort_flag.store(true, Ordering::SeqCst);
 
         let mut summary =
             format!("Prompt cache append-only prefix check failed for model `{model_id}`.\n\n");
@@ -983,7 +867,7 @@ pub(super) async fn check_or_pause_cache_guard_with_history(
             tool_name: CACHE_GUARD_TOOL_NAME.to_string(),
             command: summary.clone(),
             rule: CACHE_GUARD_RULE.to_string(),
-            tool_call_id: CACHE_GUARD_TOOL_CALL_ID.to_string(),
+            tool_call_id: format!("cacheguard_force_{}", uuid::Uuid::new_v4()),
             integr_config_path: None,
         }];
         session.set_paused_with_reasons_and_auto_approved(reasons, Vec::new(), None);
@@ -993,40 +877,6 @@ pub(super) async fn check_or_pause_cache_guard_with_history(
     Ok(CacheGuardOutcome::Paused {
         reason,
     })
-}
-
-fn cache_guard_outcome_if_snapshot_changed(
-    current: Option<&Value>,
-    captured_previous: &Value,
-    sanitized: &Arc<Value>,
-    has_explicit_markers: bool,
-    request_generation: u64,
-    reset_generation: u64,
-) -> Option<CacheGuardOutcome> {
-    if current == Some(captured_previous) {
-        return None;
-    }
-    let Some(current) = current else {
-        return Some(CacheGuardOutcome::Pass(Some(CacheGuardSnapshot {
-            body: sanitized.clone(),
-            request_generation,
-            reset_generation,
-        })));
-    };
-    if cache_prefix_compatible(current, sanitized, has_explicit_markers) {
-        Some(CacheGuardOutcome::Pass(Some(CacheGuardSnapshot {
-            body: sanitized.clone(),
-            request_generation,
-            reset_generation,
-        })))
-    } else {
-        None
-    }
-}
-
-fn cache_prefix_compatible(prev: &Value, next: &Value, has_explicit_markers: bool) -> bool {
-    is_append_only_prefix(prev, next)
-        || has_explicit_markers && is_anthropic_cache_prefix_compatible(prev, next)
 }
 
 // `cache_guard_snapshot` is an in-memory-only canonical provider request body for
@@ -1133,6 +983,8 @@ pub(super) fn canonicalize_content_shape(value: Value, parent_key: Option<&str>)
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::caps::ChatModelRecord;
+    use crate::chat::types::TaskMeta;
     use serde_json::json;
 
     #[test]
@@ -1350,7 +1202,7 @@ mod tests {
             }]
         });
         let outcome = check_or_pause_cache_guard(
-            app,
+            app.clone(),
             session_arc.clone(),
             "test/model-with-cache",
             &next_body,
@@ -1361,6 +1213,39 @@ mod tests {
         assert!(matches!(outcome, CacheGuardOutcome::Paused { .. }));
         let session = session_arc.lock().await;
         assert_eq!(session.runtime.pause_reasons.len(), 1);
+        let current = session.runtime.pause_reasons[0].tool_call_id.clone();
+        assert!(is_cache_guard_pause_id(&current));
+        drop(session);
+        for stale in ["cacheguard_history_old", "cacheguard_force_previous"] {
+            crate::chat::queue::handle_tool_decisions_guarded(
+                app.clone(),
+                session_arc.clone(),
+                &[refact_chat_api::ToolDecisionItem {
+                    tool_call_id: stale.into(),
+                    accepted: true,
+                }],
+                None,
+                "stale-cache-approval",
+            )
+            .await;
+            let session = session_arc.lock().await;
+            assert_eq!(session.runtime.pause_reasons[0].tool_call_id, current);
+            assert!(session.cache_guard_snapshot.is_some());
+        }
+        crate::chat::queue::handle_tool_decisions_guarded(
+            app,
+            session_arc.clone(),
+            &[refact_chat_api::ToolDecisionItem {
+                tool_call_id: current,
+                accepted: false,
+            }],
+            None,
+            "reject-current-cache-approval",
+        )
+        .await;
+        let session = session_arc.lock().await;
+        assert!(session.runtime.pause_reasons.is_empty());
+        assert!(session.cache_guard_snapshot.is_some());
     }
 
     fn screenshot_message(text: &str) -> Value {
@@ -1568,11 +1453,16 @@ mod tests {
                 ]
             }),
         );
+        let (mut before, mut after) = tool_input_messages_grow;
+        before["tools"] = json!([{"name":"delegate","input_schema":{"type":"object"}}]);
+        after["tools"] = json!([{"name":"other"}]);
+        after["tool_choice"] = json!({"type":"auto"});
+        after["metadata"] = json!({"user_id":"changed"});
+        assert!(!guard_pauses(before, after).await);
         for (name, (prev_body, next_body)) in [
             ("system", system_grows),
             ("earlier message", earlier_message_grows),
             ("nested tool result", nested_result_grows),
-            ("messages inside tool input", tool_input_messages_grow),
         ] {
             assert!(guard_pauses(prev_body, next_body).await, "{name}");
         }
@@ -1710,43 +1600,42 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn cache_guard_never_pauses_subagent_child_on_prefix_break() {
+    async fn cache_guard_skips_noninteractive_chats_even_on_prefix_change() {
         let app = app_with_cache_priced_model("test/model-with-cache").await;
-        let mut session = session_with_link_type("subagent");
-        let prev_body = json!({
-            "messages": [{
-                "role": "user",
-                "content": [{"type": "text", "text": "seed", "cache_control": {"type": "ephemeral"}}]
-            }],
-            "model": "test"
+        let marked = |text| {
+            json!({"messages": [{"role": "user", "content": [
+                {"type": "text", "text": text, "cache_control": {"type": "ephemeral"}}
+            ]}]})
+        };
+        let mut automated = session_with_task_role(None);
+        automated.turn_origin = Some(refact_chat_history::history_gates::TurnOrigin {
+            automation: Some("scheduled delivery".into()),
+            at_ms: 1,
         });
-        session.cache_guard_snapshot = Some(body_for_cache_guard(&prev_body));
-        let session_arc = Arc::new(tokio::sync::Mutex::new(session));
-
-        let next_body = json!({
-            "messages": [{
-                "role": "assistant",
-                "content": [{"type": "text", "text": "rewritten prefix", "cache_control": {"type": "ephemeral"}}]
-            }],
-            "model": "test"
-        });
-
-        let outcome = check_or_pause_cache_guard(
-            app,
-            session_arc.clone(),
-            "test/model-with-cache",
-            &next_body,
-        )
-        .await
-        .unwrap();
-
-        assert!(
-            matches!(outcome, CacheGuardOutcome::Pass(None)),
-            "a subagent child has no user to force-continue, so it must never pause"
-        );
-        let session = session_arc.lock().await;
-        assert!(session.runtime.pause_reasons.is_empty());
-        assert!(!session.abort_flag.load(std::sync::atomic::Ordering::SeqCst));
+        let mut planner = session_with_task_role(None);
+        planner.thread.mode = "task_planner".into();
+        for mut session in [
+            automated,
+            planner,
+            session_with_link_type("subagent"),
+            session_with_task_role(Some("planner")),
+            session_with_task_role(Some("agents")),
+        ] {
+            session.cache_guard_snapshot = Some(body_for_cache_guard(&marked("before")));
+            let session = Arc::new(AMutex::new(session));
+            let outcome = check_or_pause_cache_guard(
+                app.clone(),
+                session.clone(),
+                "test/model-with-cache",
+                &marked("after"),
+            )
+            .await
+            .unwrap();
+            assert!(matches!(outcome, CacheGuardOutcome::Pass(None)));
+            let live = session.lock().await;
+            assert!(live.runtime.pause_reasons.is_empty());
+            assert!(!live.abort_flag.load(std::sync::atomic::Ordering::SeqCst));
+        }
     }
 
     #[tokio::test]
@@ -1768,7 +1657,7 @@ mod tests {
 
         {
             let mut s = session_arc.lock().await;
-            s.cache_guard_snapshot = Some(sanitize_body_for_cache_guard(&prev_body));
+            s.cache_guard_snapshot = Some(body_for_cache_guard(&prev_body));
         }
 
         let next_body = json!({
@@ -1831,7 +1720,7 @@ mod tests {
 
         {
             let mut s = session_arc.lock().await;
-            s.cache_guard_snapshot = Some(sanitize_body_for_cache_guard(&prev_body));
+            s.cache_guard_snapshot = Some(body_for_cache_guard(&prev_body));
         }
 
         let outcome = check_or_pause_cache_guard(

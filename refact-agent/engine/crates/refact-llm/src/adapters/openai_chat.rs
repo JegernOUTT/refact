@@ -548,14 +548,6 @@ impl ToolResultOrder {
             messages[wire] = message;
         }
     }
-
-    pub fn legacy_prefix(&self, len: usize) -> Option<&[usize]> {
-        let indices = self.original_to_wire.get(..len)?;
-        // Never migrate a checkpoint that cuts through a reordered batch.
-        (indices.iter().all(|&index| index < len)
-            && indices.iter().enumerate().any(|(i, &index)| i != index))
-        .then_some(indices)
-    }
 }
 
 fn convert_messages_to_openai(

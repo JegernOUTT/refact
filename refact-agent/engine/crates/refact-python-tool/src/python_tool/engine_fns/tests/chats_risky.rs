@@ -456,6 +456,127 @@ pub(super) fn guarded_policy(app: &AppState) -> refact_privacy::PrivacyPolicy {
 }
 
 #[tokio::test]
+async fn snapshot_command_preview_uses_visible_user_text_and_the_original_cut() {
+    let (_dir, app, _) = fixture().await;
+    install(&app).await;
+    let target = other(&app, "zone-shot", |s| {
+        s.messages
+            .push(message("zone-shot-m2", "user", "zone latest question"));
+        hold_queue(s);
+    })
+    .await;
+    let card = deny(&app,
+        "await engine('chats.edit_message', chat_id='zone-shot', message_id='zone-shot-m2', text='zone edit', regenerate=True)",
+    ).await;
+    assert_eq!(card.items[0].old, Some(json!("zone latest question")));
+    assert!(card
+        .items
+        .iter()
+        .any(|i| i.label == "messages removed" && i.old == Some(json!(3))));
+    assert!(target.lock().await.command_queue.is_empty());
+}
+
+#[tokio::test]
+async fn snapshot_command_regenerate_preserves_both_delivery_ids_on_reload() {
+    use crate::chat::{queue, trajectories};
+    use refact_chat_api::{DeliveryOutcome, PendingDelivery, PushMode};
+
+    let (_dir, app, _) = fixture().await;
+    install(&app).await;
+    let delivery = |id: &str| {
+        PendingDelivery::with_id(
+            id,
+            vec![message("zone-regen-m2", "user", id)],
+            PushMode::WhenIdle,
+            "test",
+            false,
+        )
+    };
+    let first = delivery("original");
+    let latest = delivery("latest");
+    let target = other(&app, "zone-regen", |s| {
+        s.messages[2] = first.stamp_messages().pop().unwrap();
+        s.messages.extend(latest.stamp_messages());
+        s.refresh_persistence_history();
+        hold_queue(s);
+    })
+    .await;
+    let (_, result) = approve(
+        &app,
+        "(await engine('chats.edit_message', chat_id='zone-regen', message_id='zone-regen-m2', text='zone edit', regenerate=True))['data']",
+    )
+    .await;
+    assert_eq!(result["messages_removed"], 3);
+    {
+        let live = target.lock().await;
+        assert!(live.dropped_deliveries.iter().any(|d| d.id == first.id));
+        assert!(!live.dropped_deliveries.iter().any(|d| d.id == latest.id));
+    }
+    let command = queue::select_next_command(&target)
+        .await
+        .unwrap()
+        .command
+        .unwrap();
+    target
+        .lock()
+        .await
+        .user_interrupt_flag
+        .store(true, std::sync::atomic::Ordering::SeqCst);
+    tokio::time::timeout(
+        Duration::from_secs(20),
+        queue::command_handlers::handle_queue_command(app.clone(), target.clone(), command),
+    )
+    .await
+    .unwrap();
+    trajectories::wait_live_writer_for_test(&app, &target).await;
+    let saved = trajectories::load_trajectory_for_chat(app.gcx.clone(), "zone-regen")
+        .await
+        .unwrap();
+    assert_eq!(saved.messages.len(), 3);
+    assert_eq!(saved.messages[2].content.content_text_only(), "zone edit");
+    assert_eq!(saved.messages[2].extra["delivery"]["id"], "latest");
+    let mut restored = ChatSession::new_with_trajectory(
+        "zone-regen".into(),
+        saved.messages,
+        saved.thread,
+        saved.created_at,
+        None,
+        vec![],
+        None,
+    );
+    restored.restore_pending_deliveries(saved.pending_deliveries);
+    restored.merge_dropped_deliveries(saved.dropped_deliveries);
+    for item in [first, latest] {
+        assert_eq!(
+            restored.enqueue_delivery(item).unwrap(),
+            DeliveryOutcome::Duplicate
+        );
+    }
+    assert_eq!(restored.messages.len(), 3);
+}
+
+#[tokio::test]
+async fn snapshot_command_rejects_a_role_change_or_ambiguous_removal_before_approval() {
+    let (_dir, app, _) = fixture().await;
+    install(&app).await;
+    let target = other(&app, "zone-mixed", |s| {
+        s.messages
+            .push(message("zone-mixed-m2", "assistant", "zone answer"));
+        s.messages
+            .push(message("zone-mixed-m4", "user", "zone latest"));
+        hold_queue(s);
+    })
+    .await;
+    for code in [
+        "await engine('chats.edit_message', chat_id='zone-mixed', message_id='zone-mixed-m2', text='zone edit')",
+        "await engine('chats.remove_message', chat_id='zone-mixed', message_id='zone-mixed-m4')",
+    ] {
+        assert_eq!(refused(&app, code).await, "PermissionError");
+    }
+    assert!(target.lock().await.command_queue.is_empty());
+}
+
+#[tokio::test]
 async fn edit_message_refuses_non_user_and_unknown_messages() {
     let (dir, app, _) = fixture().await;
     install(&app).await;

@@ -272,10 +272,7 @@ pub fn latest_tool_call_window(
     mutable_start: usize,
     tool_call_id: Option<&str>,
 ) -> Option<(usize, Vec<String>)> {
-    messages
-        .iter()
-        .enumerate()
-        .skip(mutable_start)
+    refact_core::active_context::mutable_snapshots(messages, mutable_start)
         .rev()
         .find_map(|(index, message)| {
             if message.role != "assistant" {
@@ -291,11 +288,23 @@ pub fn latest_tool_call_window(
         })
 }
 
+pub fn snapshot_tail(
+    messages: &[ChatMessage],
+    assistant_index: usize,
+) -> impl Iterator<Item = &ChatMessage> {
+    let start = messages[..assistant_index]
+        .iter()
+        .rposition(refact_core::active_context::is_boundary_candidate)
+        .map_or(0, |index| index + 1);
+    refact_core::active_context::mutable_snapshots(messages, start)
+        .filter_map(move |(index, message)| (index > assistant_index).then_some(message))
+}
+
 /// Call ids answered by `tool` and `diff` results after `assistant_index`, up to the next
 /// assistant, user, event, plan or goal message.
 pub fn tool_results_after(messages: &[ChatMessage], assistant_index: usize) -> HashSet<String> {
     let mut ids = HashSet::new();
-    for message in messages.iter().skip(assistant_index + 1) {
+    for message in snapshot_tail(messages, assistant_index) {
         match message.role.as_str() {
             "tool" | "diff" if !message.tool_call_id.is_empty() => {
                 ids.insert(message.tool_call_id.clone());
@@ -335,7 +344,7 @@ pub fn plan_history_patch(
     let start = base.report_index.map_or(0, |index| index + 1);
     let base_view = view_of(&base, Origin::Base);
     let base_analysis = analyse(&base_view);
-    let resolved = resolve(stored, start, &base_view, &base_analysis, ops, env)?;
+    let resolved = resolve(stored, &base, &base_view, &base_analysis, ops, env)?;
     if resolved.is_nothing() {
         return Ok(PatchOutcome::NothingToChange);
     }
@@ -1038,32 +1047,38 @@ fn affected_refusal(affected: usize) -> PatchRefusal {
 
 fn resolve(
     stored: &[ChatMessage],
-    start: usize,
+    base: &ActiveContext,
     base_view: &[(Origin, &ChatMessage)],
     base_analysis: &Analysis,
     ops: &[PatchOp],
     env: &PatchEnv,
 ) -> Result<Resolved, PatchRefusal> {
-    let mut by_id: HashMap<&str, usize> = HashMap::new();
-    for (index, message) in stored.iter().enumerate().skip(start) {
-        if !message.message_id.is_empty() {
-            by_id.insert(message.message_id.as_str(), index);
-        }
-    }
-    let compressed: HashSet<&str> = stored[..start]
+    let start = base.report_index.map_or(0, |index| index + 1);
+    let mut by_id = HashMap::new();
+    let mut compressed: HashSet<&str> = stored[..start]
         .iter()
         .map(|message| message.message_id.as_str())
-        .chain(
-            base_view
-                .iter()
-                .filter(|(origin, _)| matches!(origin, Origin::Payload(_)))
-                .map(|(_, message)| message.message_id.as_str()),
-        )
-        .filter(|id| !id.is_empty())
         .collect();
-    let locate = |op: usize, id: &str| -> Result<usize, PatchRefusal> {
-        if let Some(index) = by_id.get(id) {
-            return Ok(*index);
+    for ((origin, message), position) in base_view.iter().zip(&base.positions) {
+        let id = message.message_id.as_str();
+        if id.is_empty() {
+            continue;
+        }
+        if let (
+            MessageOrigin::Stored {
+                message_index,
+            },
+            Origin::Base(last),
+        ) = (position, origin)
+        {
+            by_id.insert(id, (*message_index, *last));
+        } else {
+            compressed.insert(id);
+        }
+    }
+    let locate = |op: usize, id: &str| -> Result<(usize, usize), PatchRefusal> {
+        if let Some(indices) = by_id.get(id) {
+            return Ok(*indices);
         }
         if compressed.contains(id) {
             return Err(PatchRefusal::Refused(format!(
@@ -1111,7 +1126,7 @@ fn resolve(
                 find,
                 replace,
             } => {
-                let index = locate(op, message_id)?;
+                let (_, index) = locate(op, message_id)?;
                 claim(&mut claimed, index, op)?;
                 let message = &stored[index];
                 if let Some(why) = edit_refusal(message, find.is_some()) {
@@ -1214,9 +1229,9 @@ fn resolve(
                 through,
                 with_results,
             } => {
-                let first = locate(op, message_id)?;
+                let (first, _) = locate(op, message_id)?;
                 let last = match through {
-                    Some(through) => locate(op, through)?,
+                    Some(through) => locate(op, through)?.0,
                     None => first,
                 };
                 if last < first {
@@ -1273,7 +1288,7 @@ fn resolve(
                     ),
                     "end" => (stored.len(), None),
                     id => {
-                        let anchor = locate(op, id)?;
+                        let (anchor, _) = locate(op, id)?;
                         (anchor + 1, Some(anchor))
                     }
                 };
@@ -1326,6 +1341,14 @@ fn resolve(
             if resolved.removals.len() > MAX_AFFECTED_MESSAGES {
                 return Err(affected_refusal(resolved.removals.len()));
             }
+        }
+    }
+    for &index in resolved.removals.keys() {
+        let id = stored[index].message_id.as_str();
+        if !id.is_empty() && by_id.get(id) != Some(&(index, index)) {
+            return Err(PatchRefusal::Refused(format!(
+                "removing a snapshot of message #{index} could restore an earlier version or remove unrelated messages"
+            )));
         }
     }
     for insert in &resolved.inserts {
@@ -3958,6 +3981,84 @@ mod tests {
         later.push(msg("u2", "user", "U2"));
         assert!(run(&later, &["shell", "cat"]).is_empty());
         assert!(run(&[], &["shell"]).is_empty());
+    }
+
+    fn interleaved_snapshots() -> Vec<ChatMessage> {
+        vec![
+            msg("u1", "user", "one"),
+            msg("a1", "assistant", "draft"),
+            msg("u2", "user", "two"),
+            msg("a2", "assistant", "answer"),
+            msg("a1", "assistant", "finished"),
+            msg("u3", "user", "three"),
+        ]
+    }
+
+    #[test]
+    fn snapshot_anchor_inserts_after_the_logical_message() {
+        let patch = planned(plan(
+            &interleaved_snapshots(),
+            json!([{"op":"insert", "after":"a1", "role":"user", "text":"inserted"}]),
+        ));
+        assert_eq!(
+            texts(&active_context(&patch.messages).unwrap().messages),
+            ["one", "finished", "inserted", "two", "answer", "three"]
+        );
+        assert_eq!(labels(&patch), ["after #1: insert user"]);
+    }
+
+    #[test]
+    fn snapshot_range_never_removes_intervening_turns() {
+        let stored = interleaved_snapshots();
+        let error = refused(plan(
+            &stored,
+            json!([{"op":"remove", "message_id":"u1", "through":"a1"}]),
+        ));
+        assert!(error.contains("snapshot"), "{error}");
+        let crossing = refused(plan(
+            &stored,
+            json!([{"op":"remove", "message_id":"u2", "through":"u3"}]),
+        ));
+        assert!(crossing.contains("snapshot"), "{crossing}");
+        let patch = planned(plan(
+            &stored,
+            json!([{"op":"remove", "message_id":"u2", "through":"a2"}]),
+        ));
+        assert_eq!(patch.summary.removed, [2, 3]);
+        assert_eq!(
+            texts(&patch.messages),
+            ["one", "draft", "finished", "three"]
+        );
+    }
+
+    #[test]
+    fn removing_a_snapshot_does_not_silently_restore_old_content() {
+        let stored = [
+            msg("u", "user", "question"),
+            msg("a", "assistant", "old"),
+            msg("a", "assistant", "new"),
+        ];
+        let error = refused(plan(&stored, json!([{"op":"remove", "message_id":"a"}])));
+        assert!(error.contains("restore an earlier version"), "{error}");
+    }
+
+    #[test]
+    fn repeated_snapshots_do_not_reopen_answered_calls_or_hide_a_new_batch() {
+        let head = assistant("a", "", &["c1", "c2"]);
+        let one = result("t1", "tool", "c1", "done");
+        let two = result("t2", "tool", "c2", "done");
+        let mut messages = vec![head.clone(), one, head.clone(), two, head.clone()];
+        assert!(!pending_tool_result_window(&messages, 0));
+        let active = apply_summarization_linearize(messages.clone()).unwrap();
+        assert_eq!(active.len(), 3);
+        assert!(tool_prerun_calls(&active, |_| true).is_empty());
+        messages.push(assistant("b", "", &["c1"]));
+        messages.push(head);
+        assert_eq!(
+            latest_tool_call_window(&messages, 0, None),
+            Some((5, vec!["c1".into()]))
+        );
+        assert!(pending_tool_result_window(&messages, 0));
     }
 
     #[test]

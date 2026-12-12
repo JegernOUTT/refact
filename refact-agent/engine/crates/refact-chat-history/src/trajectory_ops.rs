@@ -757,9 +757,7 @@ pub fn compress_in_place(
 ) -> Result<TransformStats, String> {
     let active =
         refact_core::active_context::active_context(messages).map_err(|error| error.to_string())?;
-    // Without a boundary the entire vector is active, including legacy ID-less
-    // records. No origin remapping is needed (and no IDs need to be rewritten).
-    if active.report_index.is_none() {
+    if active.report_index.is_none() && active.messages.len() == messages.len() {
         return compress_active_messages_in_place(messages, opts);
     }
     let mut transformed = active.messages.clone();

@@ -73,26 +73,6 @@ pub(super) fn ultra_effort(model: &ChatModelRecord) -> Result<ReasoningEffort, S
         .ok_or_else(|| "Codex Ultra has no supported fixed reasoning effort".into())
 }
 
-pub(super) fn approved_replay(
-    mode: CodexMode,
-    active: &[ChatMessage],
-    now: DateTime<Utc>,
-) -> Result<Option<ChatMessage>, String> {
-    if mode != CodexMode::Standard {
-        let notice = active
-            .iter()
-            .rev()
-            .find_map(TurnNotice::read)
-            .filter(|notice| notice.mode == mode)
-            .ok_or("Codex mode changed while the request was awaiting approval")?;
-        if notice.deadline.is_some_and(|deadline| deadline <= now) {
-            return Err("Persistent mode deadline expired. Send a new message to continue.".into());
-        }
-    }
-    // The approval is bound to the exact request, including the previously admitted clock.
-    Ok(None)
-}
-
 pub(super) fn next_notice(
     mode: CodexMode,
     history: &[ChatMessage],
@@ -328,7 +308,7 @@ mod tests {
     }
 
     #[test]
-    fn approval_replay_is_exact_and_tool_resume_keeps_the_original_clock() {
+    fn tool_resume_keeps_the_original_clock() {
         let mode = CodexMode::Persistent;
         let start = DateTime::from_timestamp(1_800_000_000, 0).unwrap();
         let later = start + TimeDelta::minutes(45);
@@ -336,9 +316,6 @@ mod tests {
             .unwrap()
             .unwrap();
         let mut history = vec![first];
-        assert!(approved_replay(mode, &history, later).unwrap().is_none());
-        assert!(approved_replay(mode, &history, start + TimeDelta::days(1)).is_err());
-        assert!(approved_replay(CodexMode::Ultra, &history, later).is_err());
         let mut call = ChatMessage::new("assistant".into(), String::new());
         call.tool_calls = Some(
             serde_json::from_value(json!([{
@@ -378,7 +355,6 @@ mod tests {
         use crate::app_state::AppState;
         use crate::at_commands::at_commands::AtCommandsContext;
         use crate::call_validation::ChatMeta;
-        use crate::chat::cache_diagnostics::prepare_sent_history;
         use crate::chat::prepare::{
             prepare_chat_passthrough_with_model, ChatPrepareOptions, PrepareOutcome,
         };
@@ -413,7 +389,7 @@ mod tests {
         };
         let now = DateTime::from_timestamp(1_800_000_000, 0).unwrap();
         let mut messages = vec![ChatMessage::new("user".into(), "check progress".into())];
-        let mut checkpoint = None;
+        let mut previous_input = Vec::new();
         for (idx, (level, wire_effort, run)) in [
             ("max", "max", 1),
             ("persistent", "disabled", 2),
@@ -533,12 +509,11 @@ mod tests {
                     _ => unreachable!(),
                 }
             }
-            let sent =
-                prepare_sent_history(id.clone(), &body, wire, false, checkpoint.as_ref(), || {
-                    Ok(())
-                })
-                .unwrap();
-            checkpoint = Some(sent.checkpoint(checkpoint.as_ref()).unwrap().clone());
+            assert!(
+                input.starts_with(&previous_input),
+                "prefix changed at {level}"
+            );
+            previous_input.clone_from(input);
         }
     }
 

@@ -12,8 +12,8 @@ use crate::ext::hooks::HookEvent;
 use crate::ext::hooks_runner::{ControlVerdict, HookPayload, get_project_dir_string};
 use crate::chat::types::{ChatSession, ThreadParams, SessionState, CompressionPhase, CompressionReason};
 use refact_core::active_context::{
-    active_context, legacy_rebuild_input, make_reconstruction_report, requires_explicit_rebuild,
-    ReconstructionMetadata,
+    active_context, make_reconstruction_report, rebuild_context, requires_explicit_rebuild,
+    ActiveContext, MessageOrigin, ReconstructionMetadata,
 };
 use refact_chat_api::role_projection::{fold_role_messages, ProjectedRole, ProjectionLimits};
 use refact_core::provider_types::ImageTokenMode;
@@ -243,19 +243,15 @@ fn protected_call_ids(
 }
 
 fn question_batch_completed(messages: &[ChatMessage], id: &str) -> bool {
-    for (index, message) in messages.iter().enumerate().rev() {
-        if refact_core::active_context::is_boundary_candidate(message) {
-            break;
-        }
-        let Some(calls) = &message.tool_calls else {
-            continue;
-        };
-        if calls.iter().any(|call| call.id == id) {
+    let start = messages
+        .iter()
+        .rposition(refact_core::active_context::is_boundary_candidate)
+        .map_or(0, |index| index + 1);
+    refact_chat_history::history_patch::latest_tool_call_window(messages, start, Some(id))
+        .is_some_and(|(index, ids)| {
             let (answered, _) = super::delivery::tool_window_tail(messages, index);
-            return calls.iter().all(|call| answered.contains(call.id.as_str()));
-        }
-    }
-    false
+            ids.iter().all(|id| answered.contains(id.as_str()))
+        })
 }
 
 pub fn explicit_context_ready(session: &ChatSession) -> bool {
@@ -287,11 +283,11 @@ fn rebuild_context_ready(
     }
 }
 
-pub fn split_live_suffix(
+fn live_suffix_start(
     messages: &[ChatMessage],
     live_ids: &std::collections::HashSet<String>,
-) -> (Vec<ChatMessage>, Vec<ChatMessage>) {
-    let at = messages
+) -> usize {
+    messages
         .iter()
         .position(|m| {
             m.tool_calls
@@ -299,8 +295,41 @@ pub fn split_live_suffix(
                 .flatten()
                 .any(|c| live_ids.contains(&c.id))
         })
-        .unwrap_or(messages.len());
+        .unwrap_or(messages.len())
+}
+
+pub fn split_live_suffix(
+    messages: &[ChatMessage],
+    live_ids: &std::collections::HashSet<String>,
+) -> (Vec<ChatMessage>, Vec<ChatMessage>) {
+    let at = live_suffix_start(messages, live_ids);
     (messages[..at].to_vec(), messages[at..].to_vec())
+}
+
+fn report_boundary(
+    active: &ActiveContext,
+    live_ids: &std::collections::HashSet<String>,
+    stored_len: usize,
+) -> Result<(usize, usize), String> {
+    let start = live_suffix_start(&active.messages, live_ids);
+    let at = active.positions[start..]
+        .iter()
+        .find_map(|origin| match origin {
+            MessageOrigin::Stored {
+                message_index,
+            } => Some(*message_index),
+            MessageOrigin::ReportPayload {
+                ..
+            } => None,
+        })
+        .unwrap_or(stored_len);
+    // A late prefix snapshot would become a new turn after the report.
+    if active.origins[..start].iter().any(
+        |origin| matches!(origin, MessageOrigin::Stored { message_index } if *message_index >= at),
+    ) {
+        return Err(SKIP_PENDING_TOOLS.into());
+    }
+    Ok((start, at))
 }
 
 pub fn place_report_before_live_suffix(
@@ -311,65 +340,14 @@ pub fn place_report_before_live_suffix(
     if live_ids.is_empty() {
         return Ok(messages.len());
     }
-    let active = match active_context(messages) {
-        Ok(active) => active,
-        Err(refact_core::active_context::ActiveContextError::NeedsExplicitRebuild) => {
-            let start = messages
-                .iter()
-                .rposition(|m| refact_core::active_context::is_reconstruction_report(m))
-                .map_or(0, |index| index + 1);
-            if start > 0 {
-                let previous = active_context(&messages[..start]).map_err(|e| e.to_string())?;
-                if previous.messages.iter().any(|m| {
-                    m.tool_calls
-                        .iter()
-                        .flatten()
-                        .any(|c| live_ids.contains(&c.id))
-                }) {
-                    return place_report_before_live_suffix(&messages[..start], live_ids, report);
-                }
-            }
-            return Ok(messages[start..]
-                .iter()
-                .position(|m| {
-                    m.tool_calls
-                        .iter()
-                        .flatten()
-                        .any(|c| live_ids.contains(&c.id))
-                })
-                .map(|index| index + start)
-                .unwrap_or(messages.len()));
-        }
-        Err(error) => return Err(error.to_string()),
-    };
-    let start = active
-        .messages
+    let active = rebuild_context(messages).map_err(|e| e.to_string())?;
+    let (start, at) = report_boundary(&active, live_ids, messages.len())?;
+    let mut embedded: Vec<_> = active.messages[start..]
         .iter()
-        .position(|m| {
-            m.tool_calls
-                .iter()
-                .flatten()
-                .any(|c| live_ids.contains(&c.id))
-        })
-        .unwrap_or(active.messages.len());
-    let mut at = messages.len();
-    let mut embedded = Vec::new();
-    for (message, origin) in active.messages[start..]
-        .iter()
-        .zip(&active.origins[start..])
-    {
-        match origin {
-            refact_core::active_context::MessageOrigin::Stored {
-                message_index,
-            } => {
-                at = *message_index;
-                break;
-            }
-            refact_core::active_context::MessageOrigin::ReportPayload {
-                ..
-            } => embedded.push(message.clone()),
-        }
-    }
+        .zip(&active.positions[start..])
+        .take_while(|(_, origin)| matches!(origin, MessageOrigin::ReportPayload { .. }))
+        .map(|(message, _)| message.clone())
+        .collect();
     if !embedded.is_empty() {
         let payload = report
             .extra
@@ -642,18 +620,26 @@ fn notes_tokens(notes: &[ChatMessage], tokenizer: Option<Arc<tokenizers::Tokeniz
         .fold(0usize, usize::saturating_add)
 }
 
-fn raw_rebuild_input(messages: &[ChatMessage], explicit: bool) -> Result<Vec<ChatMessage>, String> {
-    if explicit && requires_explicit_rebuild(messages) {
-        legacy_rebuild_input(messages)
+fn raw_rebuild_input(
+    messages: &[ChatMessage],
+    explicit: bool,
+    live_ids: &std::collections::HashSet<String>,
+) -> Result<Vec<ChatMessage>, String> {
+    let active = if explicit {
+        rebuild_context(messages)
     } else {
-        active_context(messages).map(|v| v.messages)
+        active_context(messages)
     }
-    .map_err(|e| e.to_string())
+    .map_err(|e| e.to_string())?;
+    if !live_ids.is_empty() {
+        report_boundary(&active, live_ids, messages.len())?;
+    }
+    Ok(active.messages)
 }
 
 fn rebuild_prefix(session: &ChatSession, explicit: bool) -> Result<Vec<ChatMessage>, String> {
-    let messages = raw_rebuild_input(&session.messages, explicit)?;
     let live_ids = rebuild_live_tool_call_ids(session);
+    let messages = raw_rebuild_input(&session.messages, explicit, &live_ids)?;
     let (messages, abandoned) = normalize_rebuild_input(&messages, &live_ids);
     let (mut messages, live_tail) = split_live_suffix(&messages, &live_ids);
     messages.extend(abandoned_calls_note(&abandoned));
@@ -674,32 +660,14 @@ fn rebuild_prefix(session: &ChatSession, explicit: bool) -> Result<Vec<ChatMessa
             .filter(|message| !message.message_id.is_empty())
             .map(|message| (message.message_id.as_str(), message))
             .collect();
-        let mut defer_for_live_base = false;
         for control in session.try_accepted_control_projection()?.messages {
             if let Some(stored) = tail_by_id.get(control.message_id.as_str()) {
-                // Accepted base metadata can change in place, and assembly needs the base.
                 if stored.role == control.role && matches!(control.role.as_str(), "goal" | "plan") {
-                    defer_for_live_base = true;
-                    continue;
-                }
-                // The report and the retained tail form one active history. Keep the tail copy.
-                let without_delivery = |message: &ChatMessage| {
-                    let mut message = message.clone();
-                    message.extra.remove("delivery");
-                    serde_json::to_value(message).map_err(|error| error.to_string())
-                };
-                if without_delivery(stored)? != without_delivery(&control)? {
-                    return Err(refact_core::active_context::ActiveContextError::InvalidPayload(
-                        "duplicate active message ID".into(),
-                    )
-                    .to_string());
+                    return Err(SKIP_LIVE_CONTROL_BASE.into());
                 }
             } else {
                 messages.push(control);
             }
-        }
-        if defer_for_live_base {
-            return Err(SKIP_LIVE_CONTROL_BASE.into());
         }
     }
     Ok(messages)
@@ -1393,7 +1361,7 @@ pub async fn preview_manual_context_rebuild(
     thread: &ThreadParams,
     requested_model: Option<&str>,
 ) -> ManualCompressionPreview {
-    let input = raw_rebuild_input(messages, true);
+    let input = raw_rebuild_input(messages, true, live_ids);
     let mut preview = ManualCompressionPreview {
         eligible: false,
         trajectory_version: None,
@@ -1943,8 +1911,9 @@ async fn rebuild_session_reserved(
     let notes = rebuild_notes(&rebuild_input, &abandoned);
     let live_tail = {
         let session = session_arc.lock().await;
-        let active = raw_rebuild_input(&session.messages, explicit)?;
-        split_live_suffix(&active, &rebuild_live_tool_call_ids(&session)).1
+        let live_ids = rebuild_live_tool_call_ids(&session);
+        let active = raw_rebuild_input(&session.messages, explicit, &live_ids)?;
+        split_live_suffix(&active, &live_ids).1
     };
     let tail_tokens = if live_tail.is_empty() {
         0
@@ -2518,6 +2487,42 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn snapshot_across_a_live_batch_cannot_reopen_an_archived_call() {
+        let (mut session, _, _, report) = fixture();
+        let batch = |id: &str| -> ChatMessage {
+            serde_json::from_value(serde_json::json!({
+                "message_id": id, "role":"assistant", "content":"", "tool_calls":[{
+                    "id":id, "type":"function", "function":{"name":"get_goal", "arguments":"{}"}
+                }]
+            }))
+            .unwrap()
+        };
+        let mut completed = batch("completed");
+        let mut result = ChatMessage::new("tool".into(), "done".into());
+        result.tool_call_id = "completed".into();
+        session
+            .messages
+            .extend([completed.clone(), result, batch("live")]);
+        completed.tool_calls.as_mut().unwrap()[0].completed_at_ms = Some(42);
+        session.messages.push(completed);
+        session.runtime.state = SessionState::Paused;
+        session.runtime.paused_message_index = Some(3);
+        session.refresh_persistence_history();
+        let source = RebuildSource::capture(&session).unwrap();
+        let before = serde_json::to_vec(&session.messages).unwrap();
+        assert_eq!(rebuild_live_tool_call_ids(&session), ["live".into()].into());
+        assert_eq!(
+            rebuild_prefix(&session, true).unwrap_err(),
+            SKIP_PENDING_TOOLS
+        );
+        let outcome = commit_report(&mut session, report, &source, 1, &AtomicBool::new(false));
+        assert_eq!(outcome, Err(SKIP_PENDING_TOOLS.into()));
+        assert_eq!(serde_json::to_vec(&session.messages).unwrap(), before);
+        assert_eq!(session.runtime.paused_message_index, Some(3));
+        assert_eq!(rebuild_live_tool_call_ids(&session), ["live".into()].into());
+    }
+
+    #[tokio::test]
     async fn filtered_snapshot_commit_precedes_live_tool_suffix() {
         let (mut session, _, _, report) = fixture();
         let mut empty = ChatMessage::new("assistant".into(), "".into());
@@ -2758,9 +2763,8 @@ mod tests {
         let canonical = std::mem::replace(last, conflict);
         assert_eq!(
             rebuild_prefix(&session, true).unwrap_err(),
-            "Invalid reconstructed history: duplicate active message ID"
+            SKIP_LIVE_CONTROL_BASE
         );
-        *session.task_goal_messages.as_mut().unwrap().last_mut().unwrap() = canonical;
 
         session.task_goal_messages.as_mut().unwrap()[0].extra.get_mut("goal").unwrap()["budget"] =
             serde_json::json!({"max_turns": 10});
@@ -2773,6 +2777,15 @@ mod tests {
         session.task_goal_messages.as_mut().unwrap()[0] = goal.clone();
 
         let prefix = rebuild_prefix(&session, true).unwrap();
+        assert!(!prefix
+            .iter()
+            .any(|m| m.message_id == stored_tail.message_id));
+        *session
+            .task_goal_messages
+            .as_mut()
+            .unwrap()
+            .last_mut()
+            .unwrap() = canonical;
         let prefix = fold_controls_for_rebuild(prefix, ProjectionLimits::default());
         let mut output = assemble_reconstruction_with_mandatory(
             &prefix,

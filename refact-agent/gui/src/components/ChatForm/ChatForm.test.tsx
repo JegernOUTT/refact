@@ -154,10 +154,7 @@ function rebuiltReport(payloadMessages: ChatMessages): ChatMessage {
 
 const blockedContextMessages: ChatMessages = [
   { role: "user", content: "original", message_id: "orig-1" },
-  rebuiltReport([
-    { role: "user", content: "one", message_id: "dup" },
-    { role: "assistant", content: "two", message_id: "dup" },
-  ]),
+  rebuiltReport([{ role: "user", content: "missing id", message_id: "" }]),
 ];
 
 const validRebuiltMessages: ChatMessages = [
@@ -2278,6 +2275,26 @@ describe("ChatForm", () => {
       expect(textarea.closest("form")?.className).toContain("chatFormExpanded"),
     );
     expect(textarea).toHaveValue(draft);
+  });
+
+  test("repeated snapshots do not block sending or require a rebuild", async () => {
+    const onSubmit = vi.fn();
+    const chat = chatStateWithThread({
+      model: "openai/gpt-4o",
+      messages: [
+        rebuiltReport([{ role: "user", content: "one", message_id: "dup" }]),
+        { role: "user", content: "updated", message_id: "dup" },
+      ],
+    });
+    const { user } = render(<App onSubmit={onSubmit} />, {
+      preloadedState: { chat, ...engineConfigState },
+    });
+    expect(
+      screen.queryByRole("button", { name: "Rebuild context" }),
+    ).not.toBeInTheDocument();
+    await user.type(screen.getByTestId("chat-form-textarea"), "continue");
+    await user.click(screen.getByLabelText("Send message"));
+    expect(onSubmit).toHaveBeenCalledWith("continue\n", "after_flow");
   });
 
   test("context rebuild warning explains the issue and wires the rebuild action without disabling Send", async () => {

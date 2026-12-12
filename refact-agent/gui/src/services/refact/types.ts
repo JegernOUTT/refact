@@ -1083,7 +1083,6 @@ export function parseReconstructedHistoryMetadata(
   ) {
     return { ok: false, reason: "malformed_payload" };
   }
-  const ids = new Set<string>();
   for (const message of payload.messages as unknown[]) {
     if (
       !isRecord(message) ||
@@ -1091,7 +1090,6 @@ export function parseReconstructedHistoryMetadata(
       !message.role.trim() ||
       typeof message.message_id !== "string" ||
       !message.message_id ||
-      ids.has(message.message_id) ||
       !(
         typeof message.content === "string" || Array.isArray(message.content)
       ) ||
@@ -1100,7 +1098,6 @@ export function parseReconstructedHistoryMetadata(
     ) {
       return { ok: false, reason: "malformed_payload" };
     }
-    ids.add(message.message_id);
   }
   return {
     ok: true,

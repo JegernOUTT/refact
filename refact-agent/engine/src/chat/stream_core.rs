@@ -196,9 +196,6 @@ impl LlmStreamError {
                 MODEL_GONE | "Provider registry closed" => (
                     RecoveryCode::ProviderUnavailable, "The selected provider or model is unavailable.",
                 ),
-                super::generation::SENT_HEAD_CHANGED => (
-                    RecoveryCode::ContextRebuildRequired, "The governing instructions differ from those already sent.",
-                ),
                 super::generation::UNGOVERNED_DISPATCH => (
                     RecoveryCode::PreambleUnavailable, "The reply did not include its governing instructions.",
                 ),
@@ -227,7 +224,6 @@ impl LlmStreamError {
             && !matches!(
                 self.message.as_str(),
                 DELIVERY_UNKNOWN | GOAL_RUN_SEND_REFUSED | GOAL_RUN_PRIVACY_REFUSED
-                    | super::generation::SENT_HEAD_CHANGED
             )
             && !filename_filter::is_refusal(&self.message)
             && !self.retry_decision().is_user_cancelled()
@@ -2970,9 +2966,6 @@ async fn run_codex_websocket_job<C: StreamCollector>(
                 history_session: None,
                 runner_history: None,
                 sent_history: None,
-                confirmed_history: None,
-                approval_request_digest: None,
-                codex_developer_instructions: None,
                 goal_run: None,
                 governance: None,
             }
@@ -3862,16 +3855,18 @@ pub(crate) fn reconstruction_dispatch() -> Option<ReconstructionDispatch> {
 }
 
 pub(crate) fn terminal_reconstruction_refusal(message: &str) -> bool {
-    reconstruction_dispatch().is_some() && matches!(message,
-        PROVIDER_CHANGED | MODEL_GONE | super::generation::SENT_HEAD_CHANGED
-            | super::handlers::instant_settings::SETTINGS_DISPATCH_REFUSED
-            | "Provider registry closed"
-    )
+    reconstruction_dispatch().is_some()
+        && matches!(
+            message,
+            PROVIDER_CHANGED
+                | MODEL_GONE
+                | super::handlers::instant_settings::SETTINGS_DISPATCH_REFUSED
+                | "Provider registry closed"
+        )
 }
 
-/// The selected model's pin decides provider authority; `provider_revision` is the
-/// structural revision recorded with sent-history confirmations. Same-identity OAuth
-/// rotations and other models' selection changes do not refuse a prepared request.
+/// The selected model's pin decides provider authority. Without a model pin,
+/// `provider_revision` fences structural edits to the provider.
 #[derive(Clone)]
 struct RequestFence {
     app: AppState,
@@ -3887,9 +3882,6 @@ struct RequestFence {
     history_session: Option<Weak<tokio::sync::Mutex<ChatSession>>>,
     runner_history: Option<RunnerHistory>,
     sent_history: Option<Arc<super::cache_diagnostics::PreparedSentHistory>>,
-    confirmed_history: Option<ConfirmedHistoryDispatch>,
-    approval_request_digest: Option<[u8; 32]>,
-    codex_developer_instructions: Option<bool>,
     goal_run: Option<Arc<super::generation::GoalStreamExecution>>,
     governance: Option<GovernedRequest>,
 }
@@ -4005,22 +3997,6 @@ impl RequestFence {
             }
         }
         self.verify_auth_epoch(providers.auth_epoch(&self.provider_instance))
-    }
-
-    /// Whether an approved sent-history confirmation still binds this request: the selected
-    /// model's own authority, or the provider revision without a pin, and the OAuth account
-    /// are those it was approved under. Edits elsewhere on the provider keep it.
-    fn binds_confirmation(&self, confirmation: &super::cache_guard::SentHistoryConfirmation) -> bool {
-        self.dispatch_stamp() == confirmation.dispatch && self.oauth_epoch == confirmation.oauth_epoch
-    }
-
-    /// What a sent-history approval for this request is bound to.
-    fn dispatch_stamp(&self) -> super::cache_guard::DispatchStamp {
-        use super::cache_guard::DispatchStamp;
-        match self.published_provider.as_ref().and_then(PublishedProvider::model_authority) {
-            Some(authority) => DispatchStamp::Model(authority),
-            None => DispatchStamp::Revision(self.provider_revision),
-        }
     }
 
     fn verify_revision(&self, revision: Option<u64>) -> Result<(), String> {
@@ -4148,138 +4124,6 @@ impl RequestFence {
         }
         filename_filter::check_paths(&self.app.gcx, &destination, prompt_paths)
             .map_err(|error| error.to_string())
-    }
-}
-
-#[derive(Clone)]
-struct ConfirmedHistoryDispatch {
-    id: String,
-    draft_id: String,
-    cancellation: tokio_util::sync::CancellationToken,
-    consumed: Arc<AtomicBool>,
-}
-
-impl ConfirmedHistoryDispatch {
-    fn matches_live(
-        &self,
-        live: &ChatSession,
-        fence: &RequestFence,
-        history: &super::cache_diagnostics::PreparedSentHistory,
-    ) -> bool {
-        live.runtime.state == super::types::SessionState::Generating
-            && live
-                .draft_message
-                .as_ref()
-                .is_some_and(|draft| draft.message_id == self.draft_id)
-            && !live.user_interrupt_flag.load(Ordering::Acquire)
-            && super::cache_guard::can_confirm_sent_history(live)
-            && (if self.consumed.load(Ordering::Acquire) {
-                live.thread.sent_provider_history.as_ref() == Some(history.candidate())
-            } else {
-                live.sent_history_confirmation
-                    .as_ref()
-                    .is_some_and(|confirmation| {
-                    confirmation.id == self.id
-                        && confirmation.approved
-                        && confirmation.draft_id.as_deref() == Some(self.draft_id.as_str())
-                            && live.thread.sent_provider_history.as_ref()
-                                == Some(&confirmation.previous)
-                        && history.candidate() == &confirmation.candidate
-                        && fence.approval_request_digest == Some(confirmation.request_digest)
-                        && fence.binds_confirmation(confirmation)
-                })
-            })
-    }
-}
-
-async fn preflight_sent_history(
-    fence: &mut RequestFence,
-    params: &StreamRunParams,
-    secondary: bool,
-) -> Result<bool, LlmStreamError> {
-    use super::cache_diagnostics::CHANGED_HISTORY;
-    use super::cache_guard::{can_confirm_sent_history, pause_for_sent_history};
-
-    let Some(history) = &fence.sent_history else {
-        return Ok(false);
-    };
-    let request_digest = fence.approval_request_digest.expect("sent history request digest");
-    let owner = fence.history_session.as_ref().and_then(Weak::upgrade)
-        .ok_or_else(|| ABORT_ERROR_MESSAGE.to_owned())?;
-    let scope = capture_provider_scope();
-    loop {
-        let mut live = if let Some(scope) = scope.as_ref().filter(|scope| Arc::ptr_eq(&scope.session, &owner)) {
-            scope.lock_for_boundary(false, true).await?
-        } else {
-            tokio::select! {
-                biased;
-                _ = wait_for_abort_signal(params.abort_token.clone()) => return Err(ABORT_ERROR_MESSAGE.to_owned().into()),
-                live = owner.lock() => live,
-            }
-        };
-        if abort_requested(params.abort_flag.as_ref()) {
-            return Err(ABORT_ERROR_MESSAGE.to_owned().into());
-        }
-        if fence
-            .goal_run
-            .as_ref()
-            .is_some_and(|pin| !pin.matches(&live))
-        {
-            return Err(GOAL_RUN_SEND_REFUSED.to_owned().into());
-        }
-        let previous = live.thread.sent_provider_history.as_ref();
-        if !history.changed_from(previous)? {
-            if live.sent_history_confirmation.as_ref().is_some_and(|confirmation| {
-                confirmation.approved && live.draft_message.as_ref().is_some_and(|draft| {
-                    confirmation.draft_id.as_deref() == Some(draft.message_id.as_str())
-                })
-            }) {
-                return Err(CHANGED_HISTORY.to_owned().into());
-            }
-            return Ok(false);
-        }
-        let owned = !secondary && params.chat_id.as_deref() == Some(live.chat_id.as_str())
-            && can_confirm_sent_history(&live)
-            && live.runtime.state == super::types::SessionState::Generating
-            && !live.user_interrupt_flag.load(Ordering::Acquire)
-            && scope.as_ref().is_none_or(|scope| scope.main_request && Arc::ptr_eq(&scope.session, &owner))
-            && params.abort_flag.as_ref().is_some_and(|flag| Arc::ptr_eq(flag, &live.abort_flag));
-        let (true, Some(draft), Some(cancellation), Some(previous)) = (
-            owned, live.draft_message.as_ref(), params.abort_token.as_ref(), previous,
-        ) else {
-            return Err(CHANGED_HISTORY.to_owned().into());
-        };
-        let _owner = fence.app.chat.sessions.owner_guard(&live.chat_id)
-            .filter(|registered| registered.is_owner(&owner))
-            .ok_or_else(|| super::handlers::instant_settings::SETTINGS_DISPATCH_REFUSED.to_owned())?;
-        let previous = previous.clone();
-        let draft_id = draft.message_id.clone();
-        fence.verify_filename()?;
-        if fence.codex_developer_instructions.is_some_and(|prepared| prepared != live.thread.codex_developer_instructions) {
-            return Err("Reply not sent: Codex instruction layout changed while preparing the request.".to_owned().into());
-        }
-
-        if cancellation.is_cancelled() || abort_requested(params.abort_flag.as_ref()) {
-            return Err(ABORT_ERROR_MESSAGE.to_owned().into());
-        }
-        let authority = fence.authority.snapshot();
-        fence.verify_snapshot(&authority)?;
-        if let Some(confirmation) = live.sent_history_confirmation.as_ref().filter(|confirmation| {
-            confirmation.approved
-                && confirmation.draft_id.as_deref() == Some(draft_id.as_str())
-                && confirmation.previous == previous
-                && &confirmation.candidate == history.candidate()
-                && confirmation.request_digest == request_digest
-                && fence.binds_confirmation(confirmation)
-        }) {
-            fence.confirmed_history = Some(ConfirmedHistoryDispatch {
-                id: confirmation.id.clone(), draft_id, cancellation: cancellation.clone(),
-                consumed: Arc::new(AtomicBool::new(false)),
-            });
-            return Ok(false);
-        }
-        pause_for_sent_history(&mut live, previous, history.candidate().clone(), request_digest, fence.dispatch_stamp(), fence.oauth_epoch);
-        return Ok(true);
     }
 }
 
@@ -4483,64 +4327,15 @@ async fn admit_model_send_bound(
             fence.verify_snapshot(authority)?;
             rotated = fence.rotated_bearer(authority, fixed_bearer, sent_bearer)?;
         }
-        if let Some((fence, history)) = fence.as_ref().and_then(|fence| {
-            fence.sent_history.as_ref().map(|history| (fence, history))
-        }) {
+        if let Some(history) = fence.as_ref().and_then(|fence| fence.sent_history.as_ref()) {
             let live = unscoped_history.as_deref_mut().or(session.as_deref_mut())
                 .ok_or(ABORT_ERROR_MESSAGE)?;
-            if fence.codex_developer_instructions.is_some_and(|prepared| {
-                prepared != live.thread.codex_developer_instructions
-            }) {
-                return Err("Reply not sent: Codex instruction layout changed while preparing the request.".into());
-            }
-            let mut registered_owner = None;
-            let checkpoint = if let Some(confirmed) = &fence.confirmed_history {
-                let owner = fence.history_session.as_ref();
-                if scope.as_ref().is_some_and(|scope| {
-                    !scope.main_request || !owner.is_some_and(|owner| Weak::ptr_eq(owner, &Arc::downgrade(&scope.session)))
-                }) {
-                    return Err(super::handlers::instant_settings::SETTINGS_DISPATCH_REFUSED.into());
-                }
-                if scope.is_none() && runner_owner.is_none() {
-                    registered_owner = Some(fence.app.chat.sessions.owner_guard(&live.chat_id)
-                        .filter(|registered| owner.is_some_and(|owner| registered.is_weak_owner(owner)))
-                        .ok_or(super::handlers::instant_settings::SETTINGS_DISPATCH_REFUSED)?);
-                }
-                if !confirmed.matches_live(live, fence, history) {
-                    return Err(super::cache_diagnostics::CHANGED_HISTORY.into());
-                }
-                if abort_requested(abort_flag) || confirmed.cancellation.is_cancelled() {
-                    return Err(ABORT_ERROR_MESSAGE.into());
-                }
-                history.candidate()
-            } else if let Some(runner) = runner {
-                history.checkpoint_for_phase(
-                    live.thread.sent_provider_history.as_ref(), runner.terminal_without_tools, true,
-                )?
-            } else {
-                history.checkpoint(live.thread.sent_provider_history.as_ref())?
-            };
-            let mut checkpoint = checkpoint.clone();
-            checkpoint.terminal_without_tools = history.omits_tool_declarations()
-                && runner.is_some_and(|runner| runner.terminal_without_tools);
-            if let Some(confirmed) = &fence.confirmed_history {
-                if !confirmed.consumed.swap(true, Ordering::AcqRel) {
-                    live.sent_history_confirmation = None;
-                }
-            }
+            let checkpoint = history
+                .checkpoint_for_phase(runner.is_some_and(|runner| runner.terminal_without_tools))?;
             if live.thread.sent_provider_history.as_ref() != Some(&checkpoint) {
-                let first_checkpoint = live.thread.sent_provider_history.is_none();
                 live.thread.sent_provider_history = Some(checkpoint);
                 live.mark_persisted_runtime_changed();
-                if first_checkpoint && fence.goal_run.is_none() && !fence.isolated_secondary {
-                    if let Some(request) = governance.filter(|request| {
-                        fence.history_session.as_ref().is_some_and(|owner| Weak::ptr_eq(owner, &request.owner))
-                    }) {
-                        request.pin.pin_committed_sent_head(live);
-                    }
-                }
             }
-            drop(registered_owner);
         }
         if let (Some(scope), Some(session)) = (&scope, session.as_deref_mut()) {
             if let (Some(handoff), Some(fence)) = (&handoff, &fence) {
@@ -4796,6 +4591,7 @@ async fn prepare_owned_llm_stream_request(
     let gcx = app.gcx.clone();
     let model = params.model_rec.clone();
     let append_only = request.append_only_history;
+    let mut cache_turn = None;
     let previous_history = if append_only {
         match history_session.as_ref().and_then(Weak::upgrade) {
             Some(session) => tokio::select! {
@@ -4803,7 +4599,17 @@ async fn prepare_owned_llm_stream_request(
                 _ = wait_for_abort_signal(params.abort_token.clone()) => {
                     return Err(ABORT_ERROR_MESSAGE.to_owned().into());
                 }
-                live = session.lock() => live.thread.sent_provider_history.clone(),
+                live = session.lock() => {
+                    if wire_format == WireFormat::AnthropicMessages
+                        && model.supports_cache_control
+                        && !audit_secondary_request
+                        && params.goal_run.is_none()
+                        && params.chat_id.as_ref() == Some(&live.chat_id)
+                    {
+                        cache_turn = super::cache_guard::CacheGuardTurn::capture(&live);
+                    }
+                    live.thread.sent_provider_history.clone()
+                },
             },
             None => None,
         }
@@ -4864,9 +4670,6 @@ async fn prepare_owned_llm_stream_request(
         history_session,
         runner_history,
         sent_history: None,
-        confirmed_history: None,
-        approval_request_digest: None,
-        codex_developer_instructions,
         goal_run: params.goal_run.clone(),
         governance,
     };
@@ -4916,7 +4719,7 @@ async fn prepare_owned_llm_stream_request(
     };
     let record_history = append_only && fence.history_session.is_some();
     let logging_id = model_id.clone();
-    let (mut http_parts, http_body, estimated_wire_size, sent_history, request_digest) = tokio::select! {
+    let (mut http_parts, http_body, estimated_wire_size, sent_history) = tokio::select! {
         biased;
         _ = wait_for_abort_signal(params.abort_token.clone()) => {
             return Err(LlmStreamError::new(ABORT_ERROR_MESSAGE, false));
@@ -4926,8 +4729,8 @@ async fn prepare_owned_llm_stream_request(
                 order.apply(&mut http_parts);
             }
             let sent_history = if record_history {
-                let prepared = super::cache_diagnostics::prepare_sent_history_with_tool_order(
-                    route, &http_parts.body, wire_format, litellm, previous_history.as_ref(), tool_order.as_ref(),
+                let prepared = super::cache_diagnostics::prepare_sent_history(
+                    route, &http_parts.body, wire_format, litellm,
                     || check_wire_cancellation(cancellation).map_err(String::from),
                 )?;
                 Some(Arc::new(prepared.with_image_projection_start(image_start.or(mutated.then_some(start)))))
@@ -4942,63 +4745,66 @@ async fn prepare_owned_llm_stream_request(
             check_wire_cancellation(cancellation)?;
             let http_body = serde_json::to_vec(&http_parts.body)
                 .map_err(|error| LlmStreamError::new(format!("Failed to serialize LLM request: {error}"), false))?;
-            let request_digest = sent_history.as_ref().map(|_| {
-                use sha2::Digest;
-                sha2::Sha256::digest(&http_body).into()
-            });
-            Ok((http_parts, hyper::body::Bytes::from(http_body), estimated_size, sent_history, request_digest))
+            Ok((http_parts, hyper::body::Bytes::from(http_body), estimated_size, sent_history))
         }) => prepared?,
     };
     fence.sent_history = sent_history;
-    fence.approval_request_digest = request_digest;
-    // Runner dispatch validates its exact phase against the live checkpoint at
-    // admission. It cannot request an interactive confirmation.
-    if fence.runner_history.is_none()
-        && preflight_sent_history(&mut fence, params, audit_secondary_request).await?
-    {
-        return Ok(None);
+    if fence.sent_history.is_some() && fence.runner_history.is_none() {
+        let owner = fence
+            .history_session
+            .as_ref()
+            .and_then(Weak::upgrade)
+            .ok_or_else(|| ABORT_ERROR_MESSAGE.to_owned())?;
+        let scope = capture_provider_scope();
+        let live = if let Some(scope) = scope
+            .as_ref()
+            .filter(|scope| Arc::ptr_eq(&scope.session, &owner))
+        {
+            scope.lock_for_boundary(false, true).await?
+        } else {
+            tokio::select! {
+                biased;
+                _ = wait_for_abort_signal(params.abort_token.clone()) => return Err(ABORT_ERROR_MESSAGE.to_owned().into()),
+                live = owner.lock() => live,
+            }
+        };
+        if abort_requested(params.abort_flag.as_ref()) {
+            return Err(ABORT_ERROR_MESSAGE.to_owned().into());
+        }
+        if fence
+            .goal_run
+            .as_ref()
+            .is_some_and(|pin| !pin.matches(&live))
+        {
+            return Err(GOAL_RUN_SEND_REFUSED.to_owned().into());
+        }
     }
     let mut snapshot_for_commit = None;
 
-    let cache_guard_owner = if let Some(pin) = &fence.goal_run {
-        Some(
-            pin.execution
-                .owner
-                .upgrade()
-                .ok_or(GOAL_RUN_SEND_REFUSED.to_owned())?,
-        )
-    } else if let Some(runner) = &fence.runner_history {
-        runner.lease.as_ref().and_then(|_| runner.session.upgrade())
-    } else if !audit_secondary_request {
-        match &params.chat_id {
-            Some(id) => app.chat.sessions.committed_session(id),
-            None => None,
-        }
-    } else {
-        None
-    };
-    if let Some(session_arc) = cache_guard_owner {
+    if let Some(turn) = cache_turn {
+        let session_arc = fence
+            .history_session
+            .as_ref()
+            .and_then(Weak::upgrade)
+            .ok_or_else(|| ABORT_ERROR_MESSAGE.to_owned())?;
         let outcome = tokio::select! {
-            res = crate::chat::cache_guard::check_or_pause_cache_guard_with_history(
-                app.clone(), session_arc.clone(), &model_id, &http_parts.body, fence.confirmed_history.is_some(),
-                fence.goal_run.as_deref(),
-            ) => res.map_err(|e| LlmStreamError::new(e, partial_output_emitted))?,
+            biased;
             _ = wait_for_abort_signal(params.abort_token.clone()) => {
                 return Err(LlmStreamError::new(ABORT_ERROR_MESSAGE, partial_output_emitted));
             }
+            res = super::cache_guard::check_or_pause_cache_guard_for_run(
+                app, &session_arc, &model_id, &http_parts.body, &turn,
+            ) => res.map_err(|e| LlmStreamError::new(e, partial_output_emitted))?,
         };
         match outcome {
             crate::chat::cache_guard::CacheGuardOutcome::Pass(snapshot) => {
                 snapshot_for_commit = snapshot.map(|snapshot| (session_arc, snapshot));
             }
             crate::chat::cache_guard::CacheGuardOutcome::Paused {
-                reason,
+                ..
             } => {
-                tracing::info!(%reason, "Generation paused by cache guard");
+                tracing::info!("Generation paused by cache guard");
                 return Ok(None);
-            }
-            crate::chat::cache_guard::CacheGuardOutcome::Error(error) => {
-                return Err(LlmStreamError::new(error, partial_output_emitted));
             }
         }
     }
@@ -6402,7 +6208,6 @@ mod tests {
                     route,
                     &json!({"messages": [{"role": "user", "content": "sent previously"}]}),
                     model.wire_format,
-                    None,
                 )
                 .unwrap(),
             );
@@ -6434,7 +6239,6 @@ mod tests {
                 "stale history preparation discarded the replacement draft"
             );
             assert!(live.runtime.pause_reasons.is_empty());
-            assert!(live.sent_history_confirmation.is_none());
             assert_eq!(prepared.err().unwrap().message, GOAL_RUN_SEND_REFUSED);
             live.thread.sent_provider_history = None;
             let execution = Arc::new(
@@ -6769,10 +6573,15 @@ mod tests {
             let delta = prepare_openai_codex_websocket_body(second, &connection);
             assert_eq!(delta["previous_response_id"], "resp_1");
             assert_eq!(delta["input"], json!([new_input.last().unwrap()]));
+            live.lock().await.thread.codex_developer_instructions = legacy;
             REQUEST_FENCE
                 .scope(next.fence, admit_model_send(None, None))
                 .await
                 .unwrap();
+            assert_eq!(
+                live.lock().await.thread.codex_developer_instructions,
+                legacy
+            );
             if legacy {
                 live.lock().await.replace_messages(initial.clone());
                 let reset = prepare(live.clone(), initial.clone())
@@ -6940,8 +6749,169 @@ mod tests {
         }
     }
 
+    async fn cache_guard_wire_fixture(
+        wire: WireFormat,
+    ) -> (
+        AppState,
+        StreamRunParams,
+        Arc<tokio::sync::Mutex<ChatSession>>,
+    ) {
+        let app = app_with_privacy_policy(privacy_policy("cache-guard")).await;
+        let mut model = model_record("cache-guard");
+        model.wire_format = wire;
+        model.supports_cache_control = true;
+        let mut caps = crate::caps::CodeAssistantCaps::default();
+        caps.chat_models.insert(
+            model.id.clone(),
+            Arc::new(crate::caps::ChatModelRecord {
+                base: model.clone(),
+                ..Default::default()
+            }),
+        );
+        crate::global_context::tests::install_stamped_caps(
+            &app.gcx,
+            Arc::new(caps),
+            std::time::UNIX_EPOCH.elapsed().unwrap().as_secs(),
+        )
+        .await;
+        let mut live = ChatSession::new("guard-wire".into());
+        let (_, flag) = live.start_stream().unwrap();
+        let mut params = controlled_params(
+            &model,
+            None,
+            Some((flag, live.execution_cancellation.clone())),
+        );
+        params.chat_id = Some(live.chat_id.clone());
+        params.llm_request.append_only_history = true;
+        params.llm_request.cache_control = crate::llm::CacheControl::Ephemeral;
+        live.cache_guard_snapshot =
+            Some(json!({"messages":[{"role":"user","content":"previous"}]}));
+        let session = Arc::new(tokio::sync::Mutex::new(live));
+        app.chat
+            .sessions
+            .write()
+            .await
+            .insert("guard-wire".into(), session.clone());
+        (app, params, session)
+    }
+
     #[tokio::test]
-    async fn sent_history_admission_checks_the_live_reloaded_prefix() {
+    async fn cache_guard_only_pauses_the_marked_anthropic_wire() {
+        for wire in [
+            WireFormat::AnthropicMessages,
+            WireFormat::OpenaiChatCompletions,
+        ] {
+            let (app, params, owner) = cache_guard_wire_fixture(wire).await;
+            let prepared = prepare_owned_llm_stream_request(
+                &app,
+                &params,
+                params.llm_request.clone(),
+                false,
+                None,
+                Some(Arc::downgrade(&owner)),
+                None,
+                None,
+            )
+            .await
+            .unwrap();
+            let live = owner.lock().await;
+            if wire == WireFormat::AnthropicMessages {
+                assert!(prepared.is_none());
+                assert_eq!(live.runtime.pause_reasons.len(), 1);
+                assert!(live.draft_message.is_none());
+            } else {
+                let prepared = prepared.expect("OpenAI markers must not cause a cache pause");
+                assert_eq!(
+                    prepared.http_parts.body["messages"][0]["content"][0]["cache_control"]["type"],
+                    "ephemeral"
+                );
+                assert!(prepared.snapshot_for_commit.is_none());
+                assert!(live.runtime.pause_reasons.is_empty());
+                assert!(live.draft_message.is_some());
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn cache_guard_cannot_pause_a_replaced_owner_or_draft() {
+        for change in ["owner", "draft", "execution", "cancelled"] {
+            let (app, params, owner) =
+                cache_guard_wire_fixture(WireFormat::AnthropicMessages).await;
+            let (entered, mut entry) = tokio::sync::mpsc::unbounded_channel();
+            let release = tokio_util::sync::CancellationToken::new();
+            let _release_on_failure = release.clone().drop_guard();
+            let prepare = WIRE_PREPARATION_GATE.scope(
+                (entered, release.clone()),
+                prepare_owned_llm_stream_request(
+                    &app,
+                    &params,
+                    params.llm_request.clone(),
+                    false,
+                    None,
+                    Some(Arc::downgrade(&owner)),
+                    None,
+                    None,
+                ),
+            );
+            tokio::pin!(prepare);
+            tokio::select! {
+                _ = &mut prepare => panic!("request did not wait at wire preparation"),
+                hit = tokio::time::timeout(Duration::from_secs(10), entry.recv()) => assert_eq!(hit.unwrap(), Some(())),
+            }
+            let current = if change == "owner" {
+                let mut replacement = ChatSession::new("guard-wire".into());
+                replacement.start_stream().unwrap();
+                replacement.cache_guard_snapshot = owner.lock().await.cache_guard_snapshot.clone();
+                let current = Arc::new(tokio::sync::Mutex::new(replacement));
+                app.chat
+                    .sessions
+                    .write()
+                    .await
+                    .insert("guard-wire".into(), current.clone());
+                current
+            } else {
+                let mut live = owner.lock().await;
+                if change == "draft" {
+                    live.discard_draft_for_pause();
+                    live.start_stream().unwrap();
+                } else if change == "cancelled" {
+                    live.cancel_execution();
+                } else {
+                    live.begin_execution_origin();
+                }
+                owner.clone()
+            };
+            let draft = current
+                .lock()
+                .await
+                .draft_message
+                .as_ref()
+                .unwrap()
+                .message_id
+                .clone();
+            release.cancel();
+            let outcome = tokio::time::timeout(Duration::from_secs(10), &mut prepare)
+                .await
+                .unwrap();
+            let live = current.lock().await;
+            assert!(
+                live.runtime.pause_reasons.is_empty(),
+                "paused replacement {change}"
+            );
+            assert!(!live.abort_flag.load(Ordering::Acquire));
+            assert_eq!(live.draft_message.as_ref().unwrap().message_id, draft);
+            assert_eq!(
+                outcome
+                    .err()
+                    .expect("stale request must not dispatch")
+                    .message,
+                ABORT_ERROR_MESSAGE
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn sent_history_admission_records_each_wire_request_despite_changed_live_checkpoint() {
         let app = app_with_privacy_policy(privacy_policy("history-fixture")).await;
         let model = model_record("history-fixture");
         let params = controlled_params(&model, None, None);
@@ -6998,31 +6968,42 @@ mod tests {
             .unwrap();
         assert_eq!(admitted.len, 2);
 
-        for stale in [initial, mutated] {
-            let error = REQUEST_FENCE
-                .scope(stale.fence, admit_model_send(None, None))
+        // A legacy or damaged digest is not authorization to refuse a new request.
+        let mut legacy = admitted.clone();
+        legacy.digest = "unknown digest format".into();
+        legacy.image_projection_start = Some(legacy.len + 1);
+        session.lock().await.thread.sent_provider_history = Some(legacy);
+        let next = prepare(&["fresh"]).await.unwrap().unwrap();
+        for prepared in [next, initial, mutated] {
+            let expected = prepared
+                .fence
+                .as_ref()
+                .unwrap()
+                .sent_history
+                .as_ref()
+                .unwrap()
+                .candidate()
+                .clone();
+            assert_eq!(expected.image_projection_start, None);
+            REQUEST_FENCE
+                .scope(prepared.fence, admit_model_send(None, None))
                 .await
-                .unwrap_err();
-            assert!(
-                error.contains("changed already-sent provider history"),
-                "{error}"
-            );
+                .unwrap();
             assert_eq!(
                 session.lock().await.thread.sent_provider_history.as_ref(),
-                Some(&admitted),
+                Some(&expected)
             );
         }
     }
 
     #[tokio::test]
-    async fn reloaded_history_requires_exact_live_confirmation_before_loopback_dispatch() {
-        use crate::chat::queue::{apply_sent_history_decision, handle_tool_decisions_guarded};
+    async fn reloaded_history_dispatches_changed_tools_and_planner_arguments_once_to_provider() {
         use crate::chat::trajectories::{load_trajectory_for_chat, save_trajectory_snapshot};
-        use refact_chat_api::{SessionState, ToolDecisionItem};
+        use refact_chat_api::SessionState;
         use refact_chat_history::trajectory_snapshot::TrajectorySnapshot;
         use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
-        let id = "history-confirmation-fixture";
+        let id = "history-dispatch-fixture";
         let app = app_with_privacy_policy(privacy_policy(id)).await;
         let workspace = tempfile::tempdir().unwrap();
         *app.gcx.documents_state.workspace_folders.lock().unwrap() =
@@ -7033,14 +7014,13 @@ mod tests {
             "http://{}/v1/chat/completions",
             listener.local_addr().unwrap()
         );
-        let requests = Arc::new(std::sync::atomic::AtomicUsize::new(0));
-        let count = requests.clone();
+        let (sender, mut requests) = tokio::sync::mpsc::unbounded_channel();
         let _server = tokio_util::task::AbortOnDropHandle::new(tokio::spawn(async move {
-            loop {
+            for request_count in 1.. {
                 let (mut socket, _) = listener.accept().await.unwrap();
                 let mut request = Vec::new();
                 let mut chunk = [0; 4096];
-                loop {
+                let payload = loop {
                     let n = socket.read(&mut chunk).await.unwrap();
                     assert_ne!(n, 0);
                     request.extend_from_slice(&chunk[..n]);
@@ -7049,24 +7029,39 @@ mod tests {
                         let length = headers
                             .lines()
                             .find_map(|line| {
-                            let (key, value) = line.split_once(':')?;
+                                let (key, value) = line.split_once(':')?;
                                 key.eq_ignore_ascii_case("content-length")
                                     .then(|| value.trim().parse::<usize>().unwrap())
                             })
                             .unwrap();
                         if request.len() >= end + 4 + length {
-                            break;
+                            let body = serde_json::from_slice::<Value>(
+                                &request[end + 4..end + 4 + length],
+                            )
+                            .unwrap();
+                            break body;
                         }
                     }
-                }
-                count.fetch_add(1, Ordering::SeqCst);
-                let body = "data: {\"choices\":[{\"delta\":{\"content\":\"ok\"},\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n\n";
-                let response = format!("HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len());
+                };
+                let (status, mime, body) = if request_count == 1 {
+                    ("200 OK", "text/event-stream", "data: {\"choices\":[{\"delta\":{\"content\":\"ok\"},\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n\n")
+                } else {
+                    (
+                        "400 Bad Request",
+                        "application/json",
+                        r#"{"error":{"message":"provider rejected revised arguments"}}"#,
+                    )
+                };
+                sender.send(payload).unwrap();
+                let response = format!("HTTP/1.1 {status}\r\nContent-Type: {mime}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len());
                 socket.write_all(response.as_bytes()).await.unwrap();
             }
         }));
-        let first = ChatMessage::new("user".into(), "original user message".into());
-        let saved_messages = vec![first];
+        let saved_messages: Vec<ChatMessage> = serde_json::from_value(json!([
+            {"role":"user", "content":"original user message"},
+            {"role":"assistant", "content":"", "tool_calls":[{"id":"call_1", "type":"function", "function":{"name":"lookup", "arguments":"{}"}}]},
+            {"role":"tool", "tool_call_id":"call_1", "content":"found"}
+        ])).unwrap();
         let mut saved = ChatSession::new(id.into());
         let route = super::super::cache_diagnostics::sent_history_route(
             &model.id,
@@ -7079,7 +7074,6 @@ mod tests {
             &json!({"messages": [{"role": "user", "content": "original user message"}],
                 "tools": [{"type": "function", "function": {"name": "retired_tool"}}]}),
             model.wire_format,
-            None,
         )
         .unwrap();
         saved.thread.sent_provider_history = Some(old.clone());
@@ -7115,13 +7109,10 @@ mod tests {
             .write()
             .await
             .insert(id.into(), session.clone());
-        let reply = |head: Option<&'static str>, route_changed, max_tokens| {
-            let (app, mut model, session) = (app.clone(), model.clone(), session.clone());
-            if route_changed {
-                model.endpoint.push_str("?different-route");
-            }
+        let reply = |arguments: &'static str| {
+            let (app, model, session) = (app.clone(), model.clone(), session.clone());
             async move {
-                let (flag, messages) = {
+                let (flag, mut messages) = {
                     let mut live = session.lock().await;
                     let (_, flag) = live.start_stream().unwrap();
                     (flag, live.messages.clone())
@@ -7129,13 +7120,15 @@ mod tests {
                 let token = tokio_util::sync::CancellationToken::new();
                 let mut params = controlled_params(&model, None, Some((flag, token)));
                 params.chat_id = Some(id.into());
-                params.llm_request.messages = head
-                    .into_iter()
-                    .map(|head| ChatMessage::new("system".into(), head.into()))
-                    .chain(messages)
-                    .collect();
+                params.supports_tools = true;
+                messages[1].tool_calls.as_mut().unwrap()[0]
+                    .function
+                    .arguments = arguments.into();
+                params.llm_request = LlmRequest::new(model.id.clone(), messages).with_tools(
+                    vec![json!({"type":"function", "function":{"name":"lookup", "parameters":{"type":"object"}}})],
+                    None,
+                );
                 params.llm_request.append_only_history = true;
-                params.llm_request.params.max_tokens = max_tokens;
                 let audit = Arc::downgrade(&session);
                 tokio::time::timeout(
                     Duration::from_secs(5),
@@ -7152,176 +7145,59 @@ mod tests {
                 .unwrap()
             }
         };
-        let pause_id = || async {
-            session.lock().await.runtime.pause_reasons[0]
-                .tool_call_id
-                .clone()
-        };
-        let decision = |tool_call_id: String, accepted| ToolDecisionItem {
-            tool_call_id,
-            accepted,
-        };
         let before = serde_json::to_value(&session.lock().await.messages).unwrap();
-        assert!(matches!(
-            reply(None, false, 100).await.unwrap(),
-            LlmStreamOutcome::PausedForCacheGuard
-        ));
-        let stopped = pause_id().await;
-        let command = session.lock().await.runtime.pause_reasons[0]
-            .command
-            .clone();
-        for private in [
-            "original user message",
-            "retired_tool",
-            &old.digest,
-            &model.endpoint,
-        ] {
-            assert!(!command.contains(private));
-        }
-        handle_tool_decisions_guarded(
-            app.clone(),
-            session.clone(),
-            &[decision(stopped.clone(), false)],
-            None,
-            "stop-history",
-        )
-        .await;
-        assert_eq!(requests.load(Ordering::SeqCst), 0);
-        assert_eq!(session.lock().await.runtime.state, SessionState::Idle);
-        assert_eq!(
-            session.lock().await.thread.sent_provider_history.as_ref(),
-            Some(&old)
-        );
-        assert_eq!(
-            serde_json::to_value(&session.lock().await.messages).unwrap(),
-            before
-        );
-
-        assert!(matches!(
-            reply(None, false, 100).await.unwrap(),
-            LlmStreamOutcome::PausedForCacheGuard
-        ));
-        let old_route = pause_id().await;
-        assert_ne!(old_route, stopped);
-        handle_tool_decisions_guarded(
-            app.clone(),
-            session.clone(),
-            &[decision(stopped, true)],
-            None,
-            "stale-history",
-        )
-        .await;
-        assert_eq!(pause_id().await, old_route);
-        assert_eq!(
-            apply_sent_history_decision(
-                &mut *session.lock().await,
-                &[decision(old_route, true)],
-                None,
-                "approve-old-route",
-                None
-            ),
-            Some(true)
-        );
-        let Err(error) = reply(None, true, 100).await else {
-            panic!("stale route was dispatched")
+        let LlmStreamOutcome::Choices(choices) = reply("{}").await.unwrap() else {
+            panic!("a tool schema change must reach the provider");
         };
-        assert!(error
-            .message
-            .contains("changed already-sent provider history"));
-        assert_eq!(requests.load(Ordering::SeqCst), 0);
-        {
-            let mut live = session.lock().await;
-            assert_eq!(live.thread.sent_provider_history.as_ref(), Some(&old));
-            live.discard_draft_for_pause();
-            live.set_runtime_state(SessionState::Idle, None);
-        }
-        assert!(matches!(
-            reply(None, false, 100).await.unwrap(),
-            LlmStreamOutcome::PausedForCacheGuard
-        ));
-        let approved = pause_id().await;
+        assert_eq!(choices[0].content, "ok");
+        let first = requests.try_recv().unwrap();
+        assert_eq!(first["tools"][0]["function"]["name"], "lookup");
         assert_eq!(
-            apply_sent_history_decision(
-                &mut *session.lock().await,
-                &[decision(approved.clone(), true)],
-                None,
-                "approve-history",
-                None
-            ),
-            Some(true)
+            first["messages"][1]["tool_calls"][0]["function"]["arguments"],
+            "{}"
         );
-        assert!(matches!(
-            reply(Some("different new head"), false, 200).await.unwrap(),
-            LlmStreamOutcome::PausedForCacheGuard
-        ));
-        let changed_history = pause_id().await;
-        assert_ne!(changed_history, approved);
-        assert_eq!(
-            apply_sent_history_decision(
-                &mut *session.lock().await,
-                &[decision(changed_history.clone(), true)],
-                None,
-                "approve-changed-history",
-                None
-            ),
-            Some(true)
-        );
-        assert!(matches!(
-            reply(Some("different new head"), false, 300).await.unwrap(),
-            LlmStreamOutcome::PausedForCacheGuard
-        ));
-        let exact = pause_id().await;
-        assert_ne!(exact, changed_history);
-        assert_eq!(requests.load(Ordering::SeqCst), 0);
-        assert_eq!(
-            session.lock().await.thread.sent_provider_history.as_ref(),
-            Some(&old)
-        );
-        assert_eq!(
-            apply_sent_history_decision(
-                &mut *session.lock().await,
-                &[decision(exact, true)],
-                None,
-                "approve-exact-history",
-                None
-            ),
-            Some(true)
-        );
-        assert_eq!(
-            session.lock().await.thread.sent_provider_history.as_ref(),
-            Some(&old)
-        );
-        assert!(matches!(
-            reply(Some("different new head"), false, 300).await.unwrap(),
-            LlmStreamOutcome::Choices(_)
-        ));
-        assert_eq!(requests.load(Ordering::SeqCst), 1);
+        assert!(requests.is_empty());
         let sent = {
             let mut live = session.lock().await;
-            assert!(live.sent_history_confirmation.is_none());
+            assert!(live.runtime.pause_reasons.is_empty());
             assert_eq!(serde_json::to_value(&live.messages).unwrap(), before);
             let sent = live.thread.sent_provider_history.clone().unwrap();
-            assert_ne!(sent, old);
+            assert_eq!(sent.route, old.route);
+            assert_ne!(sent.digest, old.digest);
             live.discard_draft_for_pause();
             live.set_runtime_state(SessionState::Idle, None);
-            live.add_message(ChatMessage::new("user".into(), "one stable append".into()));
+            live.thread.task_meta = Some(crate::chat::types::TaskMeta {
+                task_id: "history-task".into(),
+                role: "planner".into(),
+                agent_id: None,
+                card_id: None,
+                planner_chat_id: None,
+            });
             sent
         };
-        assert!(matches!(
-            reply(Some("different new head"), false, 300).await.unwrap(),
-            LlmStreamOutcome::Choices(_)
-        ));
-        assert_eq!(requests.load(Ordering::SeqCst), 2);
+        let revised = r#"{"query":"changed"}"#;
+        let error = reply(revised).await.err().expect("provider rejection");
+        assert!(error.message.contains("400"), "{error}");
+        assert!(
+            error
+                .message
+                .contains("provider rejected revised arguments"),
+            "{error}"
+        );
+        assert!(!error.should_retry(0, &AtomicBool::new(false)));
+        let second = requests.try_recv().unwrap();
+        assert_eq!(second["tools"], first["tools"]);
         assert_eq!(
-            session
-                .lock()
-                .await
-                .thread
-                .sent_provider_history
-                .as_ref()
-                .unwrap()
-                .len,
-            sent.len + 1
+            second["messages"][1]["tool_calls"][0]["function"]["arguments"],
+            revised
+        );
+        assert!(requests.is_empty(), "a provider rejection was retried");
+        let live = session.lock().await;
+        assert!(live.runtime.pause_reasons.is_empty());
+        assert_eq!(serde_json::to_value(&live.messages).unwrap(), before);
+        assert_ne!(
+            live.thread.sent_provider_history.as_ref().unwrap().digest,
+            sent.digest
         );
     }
 
@@ -7640,63 +7516,9 @@ mod tests {
             history_session: None,
             runner_history: None,
             sent_history: None,
-            confirmed_history: None,
-            approval_request_digest: None,
-            codex_developer_instructions: None,
             goal_run: None,
             governance: None,
         }
-    }
-
-    #[tokio::test]
-    async fn a_sent_history_approval_survives_other_models_edits_but_not_its_own() {
-        use super::super::cache_guard::{DispatchStamp, SentHistoryConfirmation};
-        let models = [("model", 8192), ("other", 8192)];
-        let app = custom_provider_app(&custom_provider_yaml("model, other", &models)).await;
-        let published = app.gcx.published_chat_caps.load_full().unwrap();
-        let pin = || Some(PublishedProvider::published("custom/model", &published));
-        let history = refact_chat_api::SentProviderHistory {
-            route: "custom/model".into(),
-            len: 1,
-            digest: "history".into(),
-            conversation_digest: None,
-            terminal_without_tools: false,
-            image_projection_start: None,
-        };
-        // The approval records the authority of the request it approved.
-        let approving = committed_fence(&app, "custom/model", pin());
-        let confirmation = SentHistoryConfirmation {
-            id: "approval".into(),
-            previous: history.clone(),
-            candidate: history,
-            request_digest: [0; 32],
-            dispatch: approving.dispatch_stamp(),
-            oauth_epoch: approving.oauth_epoch,
-            approved: true,
-            draft_id: None,
-        };
-        assert!(matches!(confirmation.dispatch, DispatchStamp::Model(_)));
-        assert!(approving.binds_confirmation(&confirmation));
-
-        // A provider-wide bump that leaves the model's own authority unchanged keeps it.
-        app.gcx.providers.write().await
-            .get_mut("custom").unwrap()
-            .add_custom_model("unrelated".into(), Default::default());
-        let resent = committed_fence(&app, "custom/model", pin());
-        assert_ne!(resent.provider_revision, approving.provider_revision, "a structural edit");
-        assert!(resent.binds_confirmation(&confirmation), "an edit to another model voided it");
-
-        // A change to the model's own authority voids it.
-        let reconfigured = refact_core::provider_types::CustomModelConfig {
-            n_ctx: Some(1024),
-            ..Default::default()
-        };
-        app.gcx.providers.write().await
-            .get_mut("custom").unwrap()
-            .add_custom_model("model".into(), reconfigured);
-        let current = PublishedProvider::current(&app.gcx.provider_dispatch_authority.snapshot(), &model_record("custom"));
-        let changed = committed_fence(&app, "custom/model", Some(current));
-        assert!(!changed.binds_confirmation(&confirmation), "a changed model authority kept it");
     }
 
     #[tokio::test]

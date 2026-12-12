@@ -780,11 +780,11 @@ async fn a_subagent_tool_step_never_waits_for_a_registry_reload() {
 // ---- Item 2: dispatch verifies the request carries exactly the decided governance ----
 
 #[tokio::test]
-async fn a_governing_message_changed_after_the_decision_is_never_sent() {
+async fn late_head_edit_cannot_replace_the_decided_prompt_or_block_the_request() {
     let (_temp, app, workspace) = fixture().await;
     write_mode(&workspace, GOVERNED_MODE, GOVERNING_PROMPT, &[]);
     publish(&app).await;
-    let provider = provider(&app, "r4-tampered").await;
+    let mut provider = provider(&app, "r4-tampered").await;
     let session = chat(
         &app,
         "r4-tampered",
@@ -810,11 +810,13 @@ async fn a_governing_message_changed_after_the_decision_is_never_sent() {
     let _hook = hook_installation(&session, Point::BeforeDispatch, hook).await;
     let turn = spawn_turn(&app, &session).await;
     finish(turn).await;
-    assert_eq!(
-        provider.connections.load(Ordering::SeqCst),
-        0,
-        "a request left with a governing message other than the one decided"
-    );
+    let request = provider
+        .requests
+        .try_recv()
+        .expect("the prepared request must dispatch");
+    assert_base_system_prompt(&request);
+    assert!(!request.to_string().contains("TAMPERED-HEAD-71c0"));
+    assert_eq!(provider.connections.load(Ordering::SeqCst), 1);
 }
 
 // ==== Round 5 ====
@@ -1462,40 +1464,13 @@ async fn publication_preserves_sent_mode_context_while_rebuild_refreshes_it() {
 }
 
 #[tokio::test]
-async fn final_render_refuses_a_changed_sent_literal_until_explicit_rebuild() {
+async fn final_render_uses_the_base_instead_of_a_changed_frozen_literal() {
     mismatched_sent_literal("tampered-at-render", false).await;
 }
 
 #[tokio::test]
-async fn final_render_refuses_a_sent_literal_swapped_after_the_decision() {
+async fn final_render_ignores_a_frozen_literal_swapped_after_the_decision() {
     mismatched_sent_literal("tampered-at-dispatch", true).await;
-}
-
-#[tokio::test]
-async fn final_render_refusal_never_clears_a_newer_or_nonempty_draft() {
-    let mut live = ChatSession::new("draft-ownership".into());
-    let (old, _) = live.start_stream().unwrap();
-    live.discard_draft_for_pause();
-    let (new, _) = live.start_stream().unwrap();
-    let timestamp = Some(std::time::Instant::now());
-    live.stream_started_at = timestamp;
-    refuse_unsent_draft(&mut live, &old);
-    assert_eq!(live.draft_message.as_ref().unwrap().message_id, new);
-    assert_eq!(live.runtime.state, SessionState::Generating);
-    assert_eq!(live.stream_started_at, timestamp);
-
-    live.draft_message.as_mut().unwrap().reasoning_content = Some("accepted output".into());
-    refuse_unsent_draft(&mut live, &new);
-    assert_eq!(
-        live.draft_message
-            .as_ref()
-            .unwrap()
-            .reasoning_content
-            .as_deref(),
-        Some("accepted output")
-    );
-    assert_eq!(live.stream_started_at, timestamp);
-    assert_eq!(live.runtime.state, SessionState::Generating);
 }
 
 async fn mismatched_sent_literal(id: &str, after_decision: bool) {
@@ -1541,54 +1516,22 @@ async fn mismatched_sent_literal(id: &str, after_decision: bool) {
     };
     finish(spawn_turn(&app, &session).await).await;
     drop(hook);
-    assert_eq!(
-        provider.connections.load(Ordering::SeqCst),
-        1,
-        "a second request reached the provider despite the changed literal"
-    );
-    assert!(provider.requests.try_recv().is_err());
-    {
-        let live = session.lock().await;
-        let recovery = live.recovery_status(&app.gcx);
-        assert_eq!(recovery.code, Some(RecoveryCode::ContextRebuildRequired));
-        assert_eq!(recovery.delivery_state, DeliveryState::KnownUnsent);
-        assert!(!recovery.safe_retry, "changing a frozen head requires explicit rebuild");
-        assert!(
-            live.runtime.pause_reasons.is_empty(),
-            "this is not a Force/Continue decision"
-        );
-        assert_eq!(
-            live.thread.sent_provider_history.as_ref(),
-            Some(&checkpoint)
-        );
-        assert_eq!(live.thread.frozen_request_prefix.as_ref(), Some(&tampered));
-        assert_eq!(live.messages[0].content, installed);
-        assert!(live.draft_message.is_none() && live.draft_usage.is_none());
-        assert!(live.stream_started_at.is_none());
-        assert!(live.command_queue.is_empty() && live.pending_deliveries_for_snapshot().is_empty());
-        assert!(
-            live.runtime.recovery.is_none(),
-            "governance refusal entered provider recovery"
-        );
-        assert!(
-            live.review_readiness_pending.is_none() && live.verifier_readiness_pending.is_none()
-        );
-    }
-
-    // A committed context rebuild discards the conflicting checkpoint, not the installed rules.
-    rebuild(&app, &session).await;
-    session
-        .lock()
-        .await
-        .add_message(ChatMessage::new("user".into(), "after rebuilding".into()));
-    finish(spawn_turn(&app, &session).await).await;
-    let rebuilt = provider
+    let next = provider
         .requests
         .try_recv()
-        .expect("rebuilt Send did not reach the provider");
-    assert_runtime_instruction(&rebuilt, LITERAL);
-    assert_eq!(governing_system_prompt(&rebuilt), sent);
+        .expect("cache metadata must not block dispatch");
+    assert_eq!(governing_system_prompt(&next), sent);
+    assert_runtime_instruction(&next, LITERAL);
+    assert!(!next.to_string().contains("Foreign literal."));
     assert_eq!(provider.connections.load(Ordering::SeqCst), 2);
+    let live = session.lock().await;
+    assert_ne!(
+        live.thread.sent_provider_history.as_ref(),
+        Some(&checkpoint)
+    );
+    assert_eq!(live.messages[0].content, installed);
+    assert!(live.runtime.pause_reasons.is_empty());
+    assert!(live.draft_message.is_none());
 }
 
 #[tokio::test]
@@ -1614,9 +1557,9 @@ async fn final_authority_rejects_model_change_before_recapture() {
 }
 
 #[tokio::test]
-async fn final_authority_rejects_scope_or_head_change_after_prepare() {
+async fn after_prepare_only_a_scope_change_blocks_dispatch() {
     let (_temp, app, a, b) = two_projects().await;
-    let provider = provider(&app, "p5-final-scope").await;
+    let mut provider = provider(&app, "p5-final-scope").await;
     for (id, move_scope) in [("p5-final-scope", true), ("p5-final-head", false)] {
         let session = chat(&app, id, GOVERNED_MODE, &provider.model_id, false, Some(&a)).await;
         let changed = Arc::new(AtomicUsize::new(0));
@@ -1640,7 +1583,13 @@ async fn final_authority_rejects_scope_or_head_change_after_prepare() {
         let before = provider.connections.load(Ordering::SeqCst);
         finish(spawn_turn(&app, &session).await).await;
         assert_eq!(changed.load(Ordering::SeqCst), 1);
-        assert_eq!(provider.connections.load(Ordering::SeqCst), before, "stale request: {id}");
+        assert_eq!(
+            provider.connections.load(Ordering::SeqCst),
+            before + usize::from(!move_scope)
+        );
+        if !move_scope {
+            assert_base_system_prompt(&provider.requests.try_recv().unwrap());
+        }
     }
 }
 
@@ -1706,12 +1655,13 @@ async fn final_authority_mixers_replace_fresh_and_restored_empty_heads() {
 }
 
 #[tokio::test]
-async fn provider_admission_refuses_changed_scope_head_model_and_mode() {
+async fn provider_admission_rechecks_scope_model_and_mode_but_keeps_the_prepared_prompt() {
     let (_temp, app, a, b) = two_projects().await;
-    let provider = provider(&app, "p5-provider-authority").await;
+    let mut provider = provider(&app, "p5-provider-authority").await;
     for changed in ["scope", "head", "model", "mode"] {
         let id = format!("p5-provider-authority-{changed}");
         let session = chat(&app, &id, GOVERNED_MODE, &provider.model_id, false, Some(&a)).await;
+        let before = provider.connections.load(Ordering::SeqCst);
         let entries = Arc::new(AtomicUsize::new(0));
         let hook: Hook = {
             let (session, b, entries) = (session.clone(), b.clone(), entries.clone());
@@ -1737,12 +1687,19 @@ async fn provider_admission_refuses_changed_scope_head_model_and_mode() {
         let _hook = hook_installation(&session, Point::BeforeProviderAdmission, hook).await;
         finish(spawn_turn(&app, &session).await).await;
         assert_eq!(entries.load(Ordering::SeqCst), 1, "hook did not run for {changed}");
-        assert_eq!(provider.connections.load(Ordering::SeqCst), 0, "{changed} sent");
+        let dispatched = changed == "head";
+        assert_eq!(
+            provider.connections.load(Ordering::SeqCst),
+            before + usize::from(dispatched)
+        );
+        if dispatched {
+            assert_base_system_prompt(&provider.requests.try_recv().unwrap());
+        }
     }
 }
 
 #[tokio::test]
-async fn provider_admission_refuses_changed_or_missing_sent_head_without_connecting() {
+async fn provider_admission_ignores_late_changes_to_the_cached_prompt() {
     for remove in [false, true] {
         let (_temp, app, root) = fixture().await;
         write_mode(&root, GOVERNED_MODE, GOVERNING_PROMPT, &[]);
@@ -1770,14 +1727,21 @@ async fn provider_admission_refuses_changed_or_missing_sent_head_without_connect
         let _hook = hook_installation(&session, Point::BeforeProviderAdmission, hook).await;
         finish(spawn_turn(&app, &session).await).await;
         assert_eq!(entries.load(Ordering::SeqCst), 1, "physical admission seam was not reached");
-        assert_eq!(provider.connections.load(Ordering::SeqCst), 1, "stale second request connected (remove={remove})");
-        assert!(provider.requests.try_recv().is_err());
+        assert_eq!(provider.connections.load(Ordering::SeqCst), 2);
+        let second = provider.requests.try_recv().unwrap();
+        assert_base_system_prompt(&second);
+        assert_eq!(
+            wire_context(&second, "user")
+                .matches("second message")
+                .count(),
+            1
+        );
     }
 }
 
 #[tokio::test]
 async fn provider_admission_auxiliary_check_never_initializes_or_replaces_sent_head() {
-    use crate::chat::generation::{ProviderGovernance, SENT_HEAD_CHANGED};
+    use crate::chat::generation::ProviderGovernance;
 
     let (_temp, app, root) = fixture().await;
     write_mode(&root, GOVERNED_MODE, GOVERNING_PROMPT, &[]);
@@ -1788,9 +1752,9 @@ async fn provider_admission_auxiliary_check_never_initializes_or_replaces_sent_h
     let owner = Arc::downgrade(&session);
     let (present, absent, checkpoint, system_prompt) = {
         let mut live = session.lock().await;
-        let present = ProviderGovernance::capture(&live).unwrap().resolve(&app.gcx);
+        let present = ProviderGovernance::capture(&live).resolve(&app.gcx);
         let checkpoint = live.thread.sent_provider_history.take().unwrap();
-        let absent = ProviderGovernance::capture(&live).unwrap().resolve(&app.gcx);
+        let absent = ProviderGovernance::capture(&live).resolve(&app.gcx);
         let prompt = live.thread.frozen_request_prefix.as_ref().unwrap().system_prompt.clone().unwrap();
         (present, absent, checkpoint, prompt)
     };
@@ -1803,7 +1767,16 @@ async fn provider_admission_auxiliary_check_never_initializes_or_replaces_sent_h
     present.verify_unsent(&app.gcx, &owner).await.unwrap();
     session.lock().await.thread.frozen_request_prefix.as_mut().unwrap().system_prompt = None;
     absent.verify_unsent(&app.gcx, &owner).await.unwrap();
-    assert_eq!(present.verify_unsent(&app.gcx, &owner).await.unwrap_err(), SENT_HEAD_CHANGED);
+    present.verify_unsent(&app.gcx, &owner).await.unwrap();
+    assert!(session
+        .lock()
+        .await
+        .thread
+        .frozen_request_prefix
+        .as_ref()
+        .unwrap()
+        .system_prompt
+        .is_none());
     session.lock().await.thread.frozen_request_prefix.as_mut().unwrap().system_prompt = Some(system_prompt);
     present.verify_unsent(&app.gcx, &owner).await.unwrap();
 }
@@ -1840,7 +1813,7 @@ async fn provider_admission_allows_an_equivalent_scope_binding() {
 }
 
 #[tokio::test]
-async fn provider_admission_rechecks_governance_on_the_temperature_retry() {
+async fn temperature_retry_keeps_the_prepared_prompt_but_rechecks_ownership() {
     let (_temp, app, root) = fixture().await;
     write_mode(&root, GOVERNED_MODE, GOVERNING_PROMPT, &[]);
     publish(&app).await;
@@ -1896,13 +1869,17 @@ async fn provider_admission_rechecks_governance_on_the_temperature_retry() {
         let turn = spawn_turn(&app, &session).await;
         let first = next_request_without_stopping(&session, &mut provider, "first attempt").await;
         assert_governed_prompt_only(&first, GOVERNING_PROMPT);
-        if changed == "none" {
+        if changed != "owner" {
             let retry = next_request_without_stopping(&session, &mut provider, "temperature retry").await;
             assert_governed_prompt_only(&retry, GOVERNING_PROMPT);
             assert_eq!(retry["temperature"].as_f64(), Some(0.0));
         }
         finish(turn).await;
         assert_eq!(entries.load(Ordering::SeqCst), 2, "retry must reach admission");
-        assert_eq!(provider.connections.load(Ordering::SeqCst), if changed == "none" { 2 } else { 1 }, "{changed}");
+        assert_eq!(
+            provider.connections.load(Ordering::SeqCst),
+            if changed == "owner" { 1 } else { 2 },
+            "{changed}"
+        );
     }
 }

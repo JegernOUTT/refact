@@ -138,7 +138,10 @@ const ReconstructedHistoryReport: React.FC<{
       output={
         <TranscriptClamp>
           {metadata.payload.messages.map((item, index) => (
-            <section className={styles.rebuilt} key={item.message_id ?? index}>
+            <section
+              className={styles.rebuilt}
+              key={`${index}:${item.message_id ?? ""}`}
+            >
               <strong>{item.role}</strong>
               <ToolMarkdown>
                 {typeof item.content === "string"

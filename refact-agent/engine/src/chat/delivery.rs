@@ -32,7 +32,7 @@ pub(crate) fn tool_window_tail(
     assistant_index: usize,
 ) -> (std::collections::HashSet<&str>, bool) {
     let mut answered = std::collections::HashSet::new();
-    for message in &messages[assistant_index + 1..] {
+    for message in refact_chat_history::history_patch::snapshot_tail(messages, assistant_index) {
         match message.role.as_str() {
             "tool" | "diff" => {
                 answered.insert(message.tool_call_id.as_str());

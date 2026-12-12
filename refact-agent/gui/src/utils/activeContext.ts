@@ -81,6 +81,17 @@ function findAnchor(messages: ChatMessages): {
   return null;
 }
 
+function latestSnapshots(messages: ChatMessages): ChatMessages {
+  const snapshots = new Map<string | number, ChatMessage>();
+  messages.forEach((message, index) => {
+    const id = message.message_id;
+    snapshots.set(id === "" ? index : id ?? index, message);
+  });
+  return snapshots.size === messages.length
+    ? messages
+    : [...snapshots.values()];
+}
+
 export function computeActiveContext(
   messages: ChatMessages | undefined,
 ): ActiveContext {
@@ -95,7 +106,7 @@ export function computeActiveContext(
       // handing it back as "active" would silently double-count them. Callers
       // that want the transcript must read `transcript`, never `active`.
       status: legacy ? "legacy_rebuild_required" : "none",
-      active: legacy ? EMPTY_MESSAGES : source,
+      active: legacy ? EMPTY_MESSAGES : latestSnapshots(source),
       transcript: source,
       anchorIndex: null,
       metadata: null,
@@ -118,21 +129,16 @@ export function computeActiveContext(
 
   const suffix = source.slice(anchor.index + 1);
   const legacy = hasLegacySummaryArtifacts(suffix);
-  const active = [...anchor.parse.metadata.payload.messages, ...suffix];
-  const ids = active.map((message) => message.message_id).filter(Boolean);
-  const duplicates = new Set(ids).size !== ids.length;
   return {
-    status: legacy
-      ? "legacy_rebuild_required"
-      : duplicates
-        ? "blocked"
-        : "reconstructed",
-    active: legacy || duplicates ? EMPTY_MESSAGES : active,
+    status: legacy ? "legacy_rebuild_required" : "reconstructed",
+    active: legacy
+      ? EMPTY_MESSAGES
+      : latestSnapshots([...anchor.parse.metadata.payload.messages, ...suffix]),
     transcript: source,
     anchorIndex: anchor.index,
     metadata: anchor.parse.metadata,
     suffixCount: suffix.length,
-    reason: duplicates ? "malformed_payload" : null,
+    reason: null,
   };
 }
 

@@ -80,7 +80,6 @@ fn first_system_message(messages: Option<&Value>) -> Option<&Value> {
 const SENT_HISTORY_SCHEMA: &str = "sent-provider-history-v2";
 const LITELLM_CHAT_HISTORY_SCHEMA: &str = "sent-provider-history-v2/litellm-chat";
 const MALFORMED_HISTORY: &str = "Reply not sent: preparation produced invalid provider history.";
-pub(super) const CHANGED_HISTORY: &str = "Reply not sent: preparation changed already-sent provider history. Compress the chat or start a new chat before continuing.";
 
 pub(super) fn sent_history_route(
     model_id: &str,
@@ -99,108 +98,42 @@ pub(super) fn sent_history_route(
 
 pub(super) struct PreparedSentHistory {
     checkpoint: SentProviderHistory,
-    prefix_digests: Vec<[u8; 32]>,
-    conversation_digests: Vec<[u8; 32]>,
     omits_tool_declarations: bool,
     disables_tool_choice: bool,
-    verified_legacy_checkpoint: Option<SentProviderHistory>,
 }
 
 impl PreparedSentHistory {
     pub(super) fn with_image_projection_start(mut self, start: Option<usize>) -> Self {
-        self.checkpoint.image_projection_start = start;
+        self.checkpoint.image_projection_start =
+            start.filter(|&index| index <= self.checkpoint.len);
         self
     }
 
+    #[cfg(test)]
     pub(super) fn candidate(&self) -> &SentProviderHistory {
         &self.checkpoint
     }
 
-    pub(super) fn changed_from(
-        &self,
-        previous: Option<&SentProviderHistory>,
-    ) -> Result<bool, String> {
-        let Some(previous) = previous.filter(|old| old.route == self.checkpoint.route) else {
-            return Ok(false);
-        };
-        if hex::decode_to_slice(&previous.digest, &mut [0; 32]).is_err()
-            || previous.image_projection_start.is_some_and(|start| start > previous.len)
-        {
-            return Err(MALFORMED_HISTORY.into());
-        }
-        Ok(!matches_checkpoint(&self.prefix_digests, previous)
-            && self.verified_legacy_checkpoint.as_ref() != Some(previous))
-    }
-
-    pub(super) fn checkpoint(
-        &self,
-        previous: Option<&SentProviderHistory>,
-    ) -> Result<&SentProviderHistory, String> {
-        self.checkpoint_for_phase(previous, false, false)
-    }
-
-    pub(super) fn omits_tool_declarations(&self) -> bool {
-        self.omits_tool_declarations
-    }
-
     pub(super) fn checkpoint_for_phase(
         &self,
-        previous: Option<&SentProviderHistory>,
         terminal: bool,
-        runner: bool,
-    ) -> Result<&SentProviderHistory, String> {
+    ) -> Result<SentProviderHistory, String> {
         if terminal && !(self.omits_tool_declarations || self.disables_tool_choice) {
             return Err("A terminal runner turn still permits provider tool calls.".into());
         }
-        if self.changed_from(previous)? {
-            let same_conversation = previous.is_some_and(|previous| {
-                (terminal && self.omits_tool_declarations || (runner && previous.terminal_without_tools))
-                    && previous.conversation_digest.as_ref().is_some_and(|digest| {
-                        self.conversation_digests.get(previous.len)
-                            .is_some_and(|actual| hex::encode(actual) == *digest)
-                    })
-            });
-            if !same_conversation {
-                return Err(CHANGED_HISTORY.into());
-            }
-        }
-        Ok(&self.checkpoint)
+        let mut checkpoint = self.checkpoint.clone();
+        checkpoint.terminal_without_tools = terminal && self.omits_tool_declarations;
+        Ok(checkpoint)
     }
 }
 
-fn matches_checkpoint(digests: &[[u8; 32]], previous: &SentProviderHistory) -> bool {
-    let mut digest = [0; 32];
-    hex::decode_to_slice(&previous.digest, &mut digest).is_ok()
-        && digests.get(previous.len) == Some(&digest)
-}
-
-#[cfg(test)]
+/// Record the current wire history for cache and image tracking. A previous
+/// checkpoint is not an admission condition for a new provider request.
 pub(super) fn prepare_sent_history(
     route: String,
     body: &Value,
     wire: WireFormat,
     litellm: bool,
-    previous: Option<&SentProviderHistory>,
-    check_cancelled: impl Fn() -> Result<(), String>,
-) -> Result<PreparedSentHistory, String> {
-    prepare_sent_history_with_tool_order(
-        route,
-        body,
-        wire,
-        litellm,
-        previous,
-        None,
-        check_cancelled,
-    )
-}
-
-pub(super) fn prepare_sent_history_with_tool_order(
-    route: String,
-    body: &Value,
-    wire: WireFormat,
-    litellm: bool,
-    previous: Option<&SentProviderHistory>,
-    tool_order: Option<&crate::llm::adapters::openai_chat::ToolResultOrder>,
     check_cancelled: impl Fn() -> Result<(), String>,
 ) -> Result<PreparedSentHistory, String> {
     let body = body.as_object().ok_or(MALFORMED_HISTORY)?;
@@ -239,11 +172,7 @@ pub(super) fn prepare_sent_history_with_tool_order(
     let mut encoded = Vec::new();
     let mut conversation = rolling.clone();
     extend_history_digest(&mut conversation, &mut encoded, &&head[..3])?;
-    let mut conversation_digests = Vec::with_capacity(items.len() + 1);
-    conversation_digests.push(conversation.clone().finalize().into());
     extend_history_digest(&mut rolling, &mut encoded, &head)?;
-    let mut prefix_digests: Vec<[u8; 32]> = Vec::with_capacity(items.len() + 1);
-    prefix_digests.push(rolling.clone().finalize().into());
     for item in items {
         check_cancelled()?;
         if !item.is_object() {
@@ -258,50 +187,20 @@ pub(super) fn prepare_sent_history_with_tool_order(
             }
         }
         extend_history_digest(&mut rolling, &mut encoded, &item)?;
-        prefix_digests.push(rolling.clone().finalize().into());
         // Reuse the same encoded item frame for both digest chains.
         conversation.update((encoded.len() as u64).to_be_bytes());
         conversation.update(&encoded);
-        conversation_digests.push(conversation.clone().finalize().into());
-    }
-    let mut verified_legacy_checkpoint = None;
-    if let Some(previous) = previous.filter(|previous| {
-        litellm_chat
-            && previous.route == route
-            && previous.len <= items.len()
-            && !matches_checkpoint(&prefix_digests, previous)
-    }) {
-        let prefix = &items[..previous.len];
-        let indices = tool_order.and_then(|order| order.legacy_prefix(previous.len));
-        let verified_order = if let Some(indices) = indices {
-            verify_legacy_litellm_checkpoint(
-                indices.iter().map(|&index| &prefix[index]),
-                &head,
-                previous,
-                true,
-                &check_cancelled,
-            )?
-        } else {
-            false
-        };
-        if verified_order
-            || verify_legacy_litellm_checkpoint(prefix.iter(), &head, previous, false, &check_cancelled)?
-        {
-            verified_legacy_checkpoint = Some(previous.clone());
-        }
     }
     let checkpoint = SentProviderHistory {
         route,
         len: items.len(),
-        digest: hex::encode(prefix_digests[items.len()]),
-        conversation_digest: Some(hex::encode(conversation_digests[items.len()])),
+        digest: hex::encode(rolling.finalize()),
+        conversation_digest: Some(hex::encode(conversation.finalize())),
         terminal_without_tools: false,
         image_projection_start: None,
     };
     Ok(PreparedSentHistory {
         checkpoint,
-        prefix_digests,
-        conversation_digests,
         omits_tool_declarations: head[3].is_null() || head[3].as_array().is_some_and(Vec::is_empty),
         disables_tool_choice: match wire {
             WireFormat::OpenaiChatCompletions | WireFormat::OpenaiResponses =>
@@ -310,7 +209,6 @@ pub(super) fn prepare_sent_history_with_tool_order(
                 request.get("tool_choice").and_then(|choice| choice.get("type")).and_then(Value::as_str) == Some("none"),
             WireFormat::GoogleCloudCode | WireFormat::OllamaNative => false,
         },
-        verified_legacy_checkpoint,
     })
 }
 
@@ -318,43 +216,6 @@ fn normalize_litellm_cache_content(content: &mut Value) {
     remove_cache_markers(content);
     *content =
         super::cache_guard::canonicalize_content_shape(std::mem::take(content), Some("content"));
-}
-
-fn verify_legacy_litellm_checkpoint<'a>(
-    items: impl ExactSizeIterator<Item = &'a Value>,
-    head: &[Value; 4],
-    previous: &SentProviderHistory,
-    reordered: bool,
-    check_cancelled: &impl Fn() -> Result<(), String>,
-) -> Result<bool, String> {
-    let mut previous_items = Vec::with_capacity(items.len());
-    for item in items {
-        check_cancelled()?;
-        let mut item = item.clone();
-        if let Some(content) = item.get_mut("content") {
-            normalize_litellm_cache_content(content);
-        }
-        previous_items.push(item);
-    }
-    let matches = |items: &[Value], schema: &str| -> Result<bool, String> {
-        let mut digest = Sha256::new();
-        digest.update(schema);
-        let mut encoded = Vec::new();
-        extend_history_digest(&mut digest, &mut encoded, head)?;
-        for item in items {
-            check_cancelled()?;
-            extend_history_digest(&mut digest, &mut encoded, &canonicalize_json(item))?;
-        }
-        Ok(hex::encode(digest.finalize()) == previous.digest)
-    };
-    if (reordered && matches(&previous_items, LITELLM_CHAT_HISTORY_SCHEMA)?)
-        || matches(&previous_items, SENT_HISTORY_SCHEMA)?
-    {
-        return Ok(true);
-    }
-    check_cancelled()?;
-    crate::llm::adapters::openai_chat::inject_litellm_cache_control(&mut previous_items);
-    matches(&previous_items, SENT_HISTORY_SCHEMA)
 }
 
 fn extend_history_digest(
@@ -374,11 +235,8 @@ pub(super) fn check_sent_history(
     route: String,
     body: &Value,
     wire: WireFormat,
-    previous: Option<&SentProviderHistory>,
 ) -> Result<SentProviderHistory, String> {
-    prepare_sent_history(route, body, wire, false, previous, || Ok(()))?
-        .checkpoint(previous)
-        .cloned()
+    Ok(prepare_sent_history(route, body, wire, false, || Ok(()))?.checkpoint)
 }
 
 fn remove_cache_markers(blocks: &mut Value) {
@@ -415,14 +273,27 @@ mod tests {
                 ChatMessage::new("user".into(), "first request".into()),
             ]);
             request.append_only_history = true;
-            let mut previous = None;
+            let mut previous: Option<SentProviderHistory> = None;
             for index in [Some("skill one"), Some("skill two"), None, None] {
                 if let Some(update) = crate::ext::skill_activation::next_skill_update(&request.messages, &[], index) {
                     request.messages.push(update);
                 }
                 let body = get_adapter(wire).build_http(&request, &settings).unwrap().body;
-                let checkpoint = prepare_sent_history("route".into(), &body, wire, false, previous.as_ref(), || Ok(())).unwrap();
-                previous = Some(checkpoint.checkpoint(previous.as_ref()).unwrap().clone());
+                let checkpoint = check_sent_history("route".into(), &body, wire).unwrap();
+                if let Some(previous) = previous {
+                    let mut prefix = body.clone();
+                    let key = if wire == WireFormat::OpenaiResponses {
+                        "input"
+                    } else {
+                        "messages"
+                    };
+                    prefix[key].as_array_mut().unwrap().truncate(previous.len);
+                    assert_eq!(
+                        check_sent_history("route".into(), &prefix, wire).unwrap(),
+                        previous
+                    );
+                }
+                previous = Some(checkpoint);
                 request.messages.push(ChatMessage::new("assistant".into(), "reply".into()));
                 request.messages.push(ChatMessage::new("user".into(), "continue".into()));
             }
@@ -430,51 +301,38 @@ mod tests {
     }
 
     #[test]
-    fn terminal_choice_preserves_declarations_and_rejects_schema_or_history_drift() {
-        let prepare = |body| {
-            prepare_sent_history("route".into(), &body, WireFormat::OpenaiChatCompletions, false, None, || Ok(())).unwrap()
-        };
-        let first = prepare(json!({
-            "messages": [{"role":"user", "content":"first"}],
-            "tools": [{"name":"python"}],
-        }));
-        let previous = first.checkpoint(None).unwrap();
-        let mut terminal = json!({
-            "messages": [{"role":"user", "content":"first"}, {"role":"user", "content":"finish"}],
-            "tools": [{"name":"python"}],
-            "tool_choice": "none",
-        });
-        let checked = prepare(terminal.clone());
-        assert!(!checked.omits_tool_declarations());
-        assert!(checked.checkpoint_for_phase(Some(previous), true, true).is_ok());
-        terminal["tool_choice"] = json!("auto");
-        assert!(prepare(terminal.clone()).checkpoint_for_phase(Some(previous), true, true).is_err());
-        terminal["tool_choice"] = json!("none");
-        terminal["tools"][0]["name"] = json!("other");
-        assert!(prepare(terminal.clone()).checkpoint_for_phase(Some(previous), true, true).is_err());
-        terminal["tools"][0]["name"] = json!("python");
-        terminal["messages"][0]["content"] = json!("edited");
-        assert!(prepare(terminal).checkpoint_for_phase(Some(previous), true, true).is_err());
-    }
-
-    #[test]
-    fn terminal_tool_removal_checks_the_same_conversation_prefix() {
-        let prepare = |body: Value| {
-            prepare_sent_history("route".into(), &body, WireFormat::OpenaiResponses, false, None, || Ok(())).unwrap()
-        };
-        let first = prepare(json!({"instructions":"stable", "input":[{"content":"first"}], "tools":[{"name":"cat"}]}));
-        let previous = first.checkpoint(None).unwrap();
-        let terminal = prepare(json!({"instructions":"stable", "input":[{"content":"first"},{"content":"finish"}]}));
-        assert!(terminal.checkpoint(Some(previous)).is_err());
-        let mut checkpoint = terminal.checkpoint_for_phase(Some(previous), true, true).unwrap().clone();
-        checkpoint.terminal_without_tools = true;
-        let resumed = prepare(json!({"instructions":"stable", "input":[{"content":"first"},{"content":"finish"},{"content":"next"}], "tools":[{"name":"cat"}]}));
-        assert!(resumed.checkpoint_for_phase(Some(&checkpoint), false, true).is_ok());
-        assert!(resumed.checkpoint_for_phase(Some(&checkpoint), true, true).is_err());
-        let edited = prepare(json!({"instructions":"changed", "input":[{"content":"first"}]}));
-        assert!(edited.checkpoint_for_phase(Some(previous), true, true).is_err());
-        let edited = prepare(json!({"instructions":"stable", "input":[{"content":"changed"}]}));
-        assert!(edited.checkpoint_for_phase(Some(previous), true, true).is_err());
+    fn terminal_turn_requires_disabled_tool_choice_or_no_declarations() {
+        for wire in [
+            WireFormat::OpenaiChatCompletions,
+            WireFormat::OpenaiResponses,
+            WireFormat::AnthropicMessages,
+        ] {
+            let prepare = |body: &Value| {
+                prepare_sent_history("route".into(), body, wire, false, || Ok(())).unwrap()
+            };
+            let mut body = json!({"messages": [], "input": [], "tools": [{"name": "python"}]});
+            assert!(prepare(&body).checkpoint_for_phase(false).is_ok());
+            assert!(prepare(&body).checkpoint_for_phase(true).is_err());
+            body["tool_choice"] = if wire == WireFormat::AnthropicMessages {
+                json!({"type": "none"})
+            } else {
+                json!("none")
+            };
+            assert!(
+                !prepare(&body)
+                    .checkpoint_for_phase(true)
+                    .unwrap()
+                    .terminal_without_tools
+            );
+            body.as_object_mut().unwrap().remove("tool_choice");
+            body.as_object_mut().unwrap().remove("tools");
+            assert!(
+                prepare(&body)
+                    .checkpoint_for_phase(true)
+                    .unwrap()
+                    .terminal_without_tools
+            );
+        }
     }
 
     #[test]
@@ -493,7 +351,7 @@ mod tests {
             (GoogleCloudCode, json!({"request": {"contents": {}}})),
         ] {
             assert_eq!(
-                check_sent_history("new-route".into(), &body, wire, None).unwrap_err(),
+                check_sent_history("new-route".into(), &body, wire).unwrap_err(),
                 MALFORMED_HISTORY,
                 "{wire}: {body}",
             );
@@ -501,31 +359,27 @@ mod tests {
     }
 
     #[test]
-    fn sent_history_treats_intentional_responses_omission_as_empty_but_checks_head() {
+    fn sent_history_treats_intentional_responses_omission_as_empty_but_records_head() {
         let wire = WireFormat::OpenaiResponses;
         let omitted = json!({"instructions": "first"});
-        let previous = check_sent_history("route".into(), &omitted, wire, None).unwrap();
+        let previous = check_sent_history("route".into(), &omitted, wire).unwrap();
         assert_eq!(previous.len, 0);
         let explicit = json!({"instructions": "first", "input": []});
         assert_eq!(
-            check_sent_history("route".into(), &explicit, wire, Some(&previous)).unwrap(),
+            check_sent_history("route".into(), &explicit, wire).unwrap(),
             previous,
         );
-        let changed = json!({"instructions": "second", "input": [{"role": "user"}]});
-        assert_eq!(
-            check_sent_history("route".into(), &changed, wire, Some(&previous)).unwrap_err(),
-            CHANGED_HISTORY,
-        );
-        assert_eq!(
-            check_sent_history("other-route".into(), &changed, wire, Some(&previous))
+        let changed = json!({"instructions": "second", "input": []});
+        assert_ne!(
+            check_sent_history("route".into(), &changed, wire)
                 .unwrap()
-                .len,
-            1,
+                .digest,
+            previous.digest
         );
     }
 
     #[test]
-    fn repaired_litellm_tool_order_accepts_only_the_exact_saved_history() {
+    fn repaired_litellm_tool_order_records_current_wire_order() {
         use crate::llm::adapters::openai_chat::OpenAiChatAdapter;
         use crate::llm::{CacheControl, LlmRequest};
 
@@ -549,25 +403,6 @@ mod tests {
         let (rejected, _) = render(messages.clone());
         assert_eq!(rejected.body["messages"][3]["role"], "user");
         assert_eq!(rejected.body["messages"][4]["role"], "tool");
-        let saved =
-            prepare_sent_history("sonnet".into(), &rejected.body, wire, true, None, || Ok(()))
-                .unwrap()
-                .candidate()
-                .clone();
-        let saved: SentProviderHistory =
-            serde_json::from_value(serde_json::to_value(saved).unwrap()).unwrap();
-        let truncated = prepare_sent_history(
-            "sonnet".into(),
-            &json!({"messages": &rejected.body["messages"].as_array().unwrap()[..4]}),
-            wire,
-            true,
-            None,
-            || Ok(()),
-        )
-        .unwrap()
-        .candidate()
-        .clone();
-
         messages.push(refact_core::chat_types::ChatMessage::new(
             "user".into(),
             "Continue".into(),
@@ -576,50 +411,12 @@ mod tests {
         order.apply(&mut corrected);
         assert_eq!(corrected.body["messages"][3]["tool_call_id"], "call_review");
         assert_eq!(corrected.body["messages"][4]["role"], "user");
-        let checkpoint = |body: &Value, previous: &SentProviderHistory| {
-            prepare_sent_history_with_tool_order(
-                "sonnet".into(),
-                body,
-                wire,
-                true,
-                Some(previous),
-                Some(&order),
-                || Ok(()),
-            )?
-            .checkpoint(Some(previous))
-            .cloned()
-        };
-        assert!(prepare_sent_history(
-            "sonnet".into(),
-            &corrected.body,
-            wire,
-            true,
-            Some(&saved),
-            || Ok(())
-        )
-        .unwrap()
-        .checkpoint(Some(&saved))
-        .is_err());
-        let repaired = checkpoint(&corrected.body, &saved).unwrap();
-        let older_saved = check_sent_history("sonnet".into(), &rejected.body, wire, None).unwrap();
-        assert_ne!(older_saved.digest, saved.digest);
-        assert_eq!(checkpoint(&corrected.body, &older_saved).unwrap(), repaired);
-        assert_ne!(repaired.digest, saved.digest);
-        assert_eq!(repaired.len, 6);
-        assert_eq!(checkpoint(&corrected.body, &repaired).unwrap(), repaired);
-        assert_eq!(
-            checkpoint(&corrected.body, &truncated).unwrap_err(),
-            CHANGED_HISTORY
-        );
-        for (index, changed) in [
-            (1, "Changed user prompt"),
-            (3, "Changed tool result"),
-            (4, "Changed notice"),
-        ] {
-            let mut body = corrected.body.clone();
-            body["messages"][index]["content"] = json!(changed);
-            assert_eq!(checkpoint(&body, &saved).unwrap_err(), CHANGED_HISTORY);
-        }
+        let prepared =
+            prepare_sent_history("sonnet".into(), &corrected.body, wire, true, || Ok(())).unwrap();
+        assert_eq!(prepared.candidate().len, 6);
+        let old =
+            prepare_sent_history("sonnet".into(), &rejected.body, wire, true, || Ok(())).unwrap();
+        assert_ne!(prepared.candidate().digest, old.candidate().digest);
     }
 
     fn litellm_test_settings() -> crate::llm::adapter::AdapterSettings {
@@ -645,7 +442,7 @@ mod tests {
     }
 
     #[test]
-    fn litellm_tool_continuation_preserves_legacy_and_current_history() {
+    fn litellm_tool_continuation_normalizes_markers_and_records_current_content() {
         use crate::llm::adapter::LlmWireAdapter;
         use crate::llm::adapters::openai_chat::OpenAiChatAdapter;
         use crate::llm::{CacheControl, LlmRequest};
@@ -682,22 +479,18 @@ mod tests {
         assert!(next["messages"][7]["content"][0]
             .get("cache_control")
             .is_some());
-        let legacy = check_sent_history("sonnet".into(), &first, wire, None).unwrap();
-        assert_eq!(
-            check_sent_history("sonnet".into(), &next, wire, Some(&legacy)).unwrap_err(),
-            CHANGED_HISTORY
-        );
-        let prepare = |body: &Value, previous: Option<&SentProviderHistory>| {
-            prepare_sent_history("sonnet".into(), body, wire, true, previous, || Ok(()))
-                .and_then(|prepared| prepared.checkpoint(previous).cloned())
+        let prepare = |body: &Value| {
+            prepare_sent_history("sonnet".into(), body, wire, true, || Ok(()))
+                .unwrap()
+                .checkpoint
         };
-        let current = prepare(&first, None).unwrap();
-        let upgraded = prepare(&next, Some(&legacy)).unwrap();
-        assert_eq!(upgraded, prepare(&next, Some(&current)).unwrap());
-        assert_eq!(upgraded.len, 8);
-        assert_ne!(legacy.digest, current.digest);
+        let mut prefix = next.clone();
+        prefix["messages"].as_array_mut().unwrap().truncate(6);
+        assert_eq!(prepare(&first), prepare(&prefix));
+        let current = prepare(&next);
+        assert_eq!(current.len, 8);
         messages.push(ChatMessage::new("assistant".into(), "done".into()));
-        assert_eq!(prepare(&render(messages), Some(&upgraded)).unwrap().len, 9);
+        assert_eq!(prepare(&render(messages)).len, 9);
         for (path, value) in [
             ("/messages/0/content/0/text", json!("changed instructions")),
             ("/messages/5/content", json!("changed request")),
@@ -706,26 +499,12 @@ mod tests {
                 json!("data:image/png;base64,Yg=="),
             ),
             ("/tools/0/function/parameters/type", json!("string")),
+            ("/messages/7/content/0/text", json!("rewritten output")),
         ] {
             let mut changed = next.clone();
             *changed.pointer_mut(path).unwrap() = value;
-            assert_eq!(
-                prepare(&changed, Some(&legacy)).unwrap_err(),
-                CHANGED_HISTORY,
-                "{path}"
-            );
-            assert_eq!(
-                prepare(&changed, Some(&current)).unwrap_err(),
-                CHANGED_HISTORY,
-                "{path}"
-            );
+            assert_ne!(prepare(&changed).digest, current.digest, "{path}");
         }
-        let mut changed_tool_result = next;
-        changed_tool_result["messages"][7]["content"][0]["text"] = json!("rewritten output");
-        assert_eq!(
-            prepare(&changed_tool_result, Some(&upgraded)).unwrap_err(),
-            CHANGED_HISTORY
-        );
     }
 
     #[test]
@@ -736,25 +515,24 @@ mod tests {
             "messages": [{"role": "user", "content": [{"text": "sent", "type": "text"}]}],
         });
         let wire = WireFormat::AnthropicMessages;
-        let previous = check_sent_history("claude".into(), &first, wire, None).unwrap();
+        let previous = check_sent_history("claude".into(), &first, wire).unwrap();
         let mut next = json!({
             "system": [{"type": "text", "text": "head"}],
             "tools": [{"input_schema": {"type": "object"}, "name": "first", "cache_control": {"type": "ephemeral"}}],
             "messages": [
                 {"content": [{"cache_control": {"type": "ephemeral"}, "type": "text", "text": "sent"}], "role": "user"},
-                {"role": "assistant", "content": "appended"},
             ],
         });
         assert_eq!(
-            check_sent_history("claude".into(), &next, wire, Some(&previous))
-                .unwrap()
-                .len,
-            2,
+            check_sent_history("claude".into(), &next, wire).unwrap(),
+            previous,
         );
         next["messages"][0]["content"][0]["text"] = json!("changed");
-        assert_eq!(
-            check_sent_history("claude".into(), &next, wire, Some(&previous)).unwrap_err(),
-            CHANGED_HISTORY,
+        assert_ne!(
+            check_sent_history("claude".into(), &next, wire)
+                .unwrap()
+                .digest,
+            previous.digest,
         );
     }
 }

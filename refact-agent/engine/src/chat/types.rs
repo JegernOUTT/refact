@@ -341,6 +341,8 @@ pub struct ChatSession {
     pub commands_taken: usize,
     // A selected goal wake yields to a queued command until it enters preparation.
     pub(super) goal_wake_awaiting_preparation: bool,
+    /// Live only: a restored chat may try preparing its preamble again.
+    pub(super) unsent_preamble_notice_id: Option<String>,
     /// Who started the current turn, latched when it started; `None` until a turn starts.
     pub turn_origin: Option<refact_chat_history::history_gates::TurnOrigin>,
     pub goal_wake_turn: bool,
@@ -475,7 +477,6 @@ pub struct ChatSession {
     pub cache_guard_snapshot_generation: u64,
     pub cache_guard_reset_generation: u64,
     pub cache_guard_force_next: bool,
-    pub(super) sent_history_confirmation: Option<super::cache_guard::SentHistoryConfirmation>,
     pub provider_usage_stale: bool,
     /// Usage restored from disk may describe history edited before the restart.
     pub provider_context_tokens: Option<usize>,

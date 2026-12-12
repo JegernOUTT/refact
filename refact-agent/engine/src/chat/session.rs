@@ -1198,6 +1198,7 @@ impl ChatSession {
 impl ChatSession {
     /// Rotate at a whole-turn boundary; never clear a flag retained by an old job.
     pub fn begin_execution_origin(&mut self) {
+        self.unsent_preamble_notice_id = None;
         let aborted = self.abort_flag.load(Ordering::SeqCst);
         self.execution_abort = Arc::new(AtomicBool::new(aborted));
         self.execution_cancellation = tokio_util::sync::CancellationToken::new();
@@ -1246,6 +1247,7 @@ impl ChatSession {
             native_commands_in_flight: Default::default(),
             commands_taken: 0,
             goal_wake_awaiting_preparation: false,
+            unsent_preamble_notice_id: None,
             turn_origin: None,
             goal_wake_turn: false,
             recovery_budget: None,
@@ -1364,7 +1366,6 @@ impl ChatSession {
             cache_guard_snapshot_generation: 0,
             cache_guard_reset_generation: 0,
             cache_guard_force_next: false,
-            sent_history_confirmation: None,
             provider_usage_stale: false,
             provider_context_tokens: None,
             task_agent_error: None,
@@ -1463,6 +1464,7 @@ impl ChatSession {
             native_commands_in_flight: Default::default(),
             commands_taken: 0,
             goal_wake_awaiting_preparation: false,
+            unsent_preamble_notice_id: None,
             turn_origin: None,
             goal_wake_turn: false,
             recovery_budget: None,
@@ -1578,7 +1580,6 @@ impl ChatSession {
             cache_guard_snapshot_generation: 0,
             cache_guard_reset_generation: 0,
             cache_guard_force_next: false,
-            sent_history_confirmation: None,
             provider_usage_stale: false,
             provider_context_tokens: None,
             task_agent_error: None,
@@ -3886,14 +3887,9 @@ impl ChatSession {
             let settings = self.settings.lock().unwrap();
             settings.awaiting_dispatch.is_some() && !settings.dispatched
         };
-        let approved_history_retry = self
-            .sent_history_confirmation
-            .as_ref()
-            .is_some_and(|confirmation| confirmation.approved && confirmation.draft_id.is_none());
         if self.command_queue.is_empty()
             || !(self.wait_delivery_boundary
                 || (!current_send_unsent
-                    && !approved_history_retry
                     && self.command_queue.iter().any(|request| {
                         !request.priority
                             && matches!(request.command, ChatCommand::UserMessage { .. })
@@ -4037,18 +4033,6 @@ impl ChatSession {
         if self.runtime.interruption.is_some()
             || self.planner_paused()
             || self.planner_pause_pending_tools
-            || (delivery.push != PushMode::Preempt
-                && self
-                    .sent_history_confirmation
-                    .as_ref()
-                    .is_some_and(|confirmation| {
-                        confirmation.approved
-                            || self
-                                .runtime
-                                .pause_reasons
-                                .iter()
-                                .any(|reason| reason.tool_call_id == confirmation.id)
-                    }))
         {
             return false;
         }
@@ -4922,30 +4906,26 @@ impl ChatSession {
         self.insert_active(active_index, message)
     }
 
-    /// Starts provider history afresh after governing instructions were repaired, as a context
-    /// rebuild does: the history as sent lacked them, so its checkpoints no longer describe what
-    /// the next request sends and it neither pauses nor fails on the changed head.
+    /// A repaired head starts a new provider history, just like a context rebuild.
     pub(super) fn reset_provider_history_for_repair(&mut self) {
         self.thread.claude_code_identity = None;
         self.reset_sent_provider_history();
         self.provider_usage_stale = true;
     }
 
-    /// Repair the missing or blank active head and install its mode context without changing the
-    /// order or identity of the existing conversation. Call only after the repair is authorized.
+    /// Apply an authorized repair to the active head without replacing the archived conversation.
     pub(super) fn install_governing_system(
         &mut self,
-        content: String,
         context: impl IntoIterator<Item = ChatMessage>,
     ) -> Result<(), String> {
-        self.repair_governing_system_message(content)?;
+        self.repair_governing_system_message()?;
         for (index, message) in context.into_iter().enumerate() {
             self.insert_active(index + 1, message)?;
         }
         Ok(())
     }
 
-    fn repair_governing_system_message(&mut self, content: String) -> Result<(), String> {
+    fn repair_governing_system_message(&mut self) -> Result<(), String> {
         use refact_core::active_context::MessageOrigin;
         let active = refact_core::active_context::active_context(&self.messages)
             .map_err(|error| error.to_string())?;
@@ -4954,18 +4934,12 @@ impl ChatSession {
             .first()
             .filter(|message| message.role == "system")
         else {
-            let message = ChatMessage {
-                role: "system".to_string(),
-                content: ChatContent::SimpleText(content),
-                ..Default::default()
-            };
-            return self.insert_active(0, message).map(|_| ());
+            return self
+                .insert_active(0, super::prompts::base_system_message())
+                .map(|_| ());
         };
-        if !head.content.content_text_only().trim().is_empty() {
-            return Ok(());
-        }
         let mut message = head.clone();
-        message.content = ChatContent::SimpleText(content);
+        message.content = ChatContent::SimpleText(super::prompts::BASE_SYSTEM_PROMPT.into());
         let (messages, origin) =
             refact_core::active_context::replace_active_message(&self.messages, 0, message)
                 .map_err(|error| error.to_string())?;
@@ -5008,19 +4982,16 @@ impl ChatSession {
     fn insert_active(
         &mut self,
         active_index: usize,
-        mut message: ChatMessage,
+        message: ChatMessage,
     ) -> Result<refact_core::active_context::MessageOrigin, String> {
         use refact_core::active_context::MessageOrigin;
-        if message.message_id.is_empty() {
-            message.message_id = Uuid::new_v4().to_string();
-        }
+        let affects_goal = message_affects_goal_projection(&message);
         let (messages, origin) = refact_core::active_context::insert_active_message(
             &self.messages,
             active_index,
-            message.clone(),
+            message,
         )
         .map_err(|error| error.to_string())?;
-        let affects_goal = message_affects_goal_projection(&message);
         self.persistence_history = super::persistence::history::History::from_slice(&messages);
         self.messages = messages;
         if affects_goal {
@@ -5031,7 +5002,7 @@ impl ChatSession {
                 message_index,
             } => {
                 let event = ChatEvent::MessageAdded {
-                    message,
+                    message: self.messages[message_index].clone(),
                     index: message_index,
                 };
                 if message_index + 1 < self.messages.len() {
@@ -5063,61 +5034,74 @@ impl ChatSession {
     }
 
     pub fn update_message(&mut self, message_id: &str, message: ChatMessage) -> Option<usize> {
+        self.update_message_with(message_id, false, |_| message)
+    }
+
+    pub(super) fn update_message_with(
+        &mut self,
+        message_id: &str,
+        regenerate: bool,
+        edit: impl FnOnce(&ChatMessage) -> ChatMessage,
+    ) -> Option<usize> {
         let start = self.mutable_message_start()?;
-        if message.role == "compression_report"
+        let (first, last) = refact_core::active_context::mutable_message_indices(
+            &self.messages,
+            start,
+            message_id,
+        )?;
+        let message = edit(&self.messages[last]);
+        if message.message_id != message_id
+            || message.role != self.messages[last].role
+            || message.role == "compression_report"
             || message.extra.contains_key("compression_report")
             || refact_core::active_context::is_legacy_summary(&message)
         {
             return None;
         }
-        if let Some(idx) = self
-            .messages
-            .iter()
-            .position(|m| m.message_id == message_id)
-        {
-            if idx < start {
-                return None;
-            }
-            if super::generation::is_prompt_turn_message(&self.messages[idx])
-                || super::generation::is_prompt_turn_message(&message)
+        let idx = if regenerate { first } else { last };
+        if regenerate && first != last {
+            if let Some(id) = delivery_id_of_message(&self.messages[first])
+                .filter(|id| Some(*id) != delivery_id_of_message(&message))
             {
-                self.invalidate_instant_enrichment();
+                self.record_dropped_delivery(id.to_owned(), DeliveryStatus::Delivered);
             }
-            let affects_goal = message_affects_goal_projection(&self.messages[idx])
-                || message_affects_goal_projection(&message);
-            self.persistence_history.replace(idx, &message);
-            self.messages[idx] = message.clone();
-            if affects_goal {
-                self.rebuild_goal_projection_from_messages();
-            }
-            self.thread.previous_response_id = None;
-            self.thread.sent_provider_history = None;
-            self.thread.codex_developer_instructions = true;
-            self.reset_cache_guard_snapshot();
-            self.provider_usage_stale = true;
-            self.emit_history_change(
-                ChatEvent::MessageUpdated {
-                    message_id: message_id.to_string(),
-                    message,
-                },
-                Some(idx),
-            );
-            self.goal_reset_no_progress();
-            self.increment_version();
-            self.touch();
-            return Some(idx);
         }
-        None
+        if super::generation::is_prompt_turn_message(&self.messages[idx])
+            || super::generation::is_prompt_turn_message(&message)
+        {
+            self.invalidate_instant_enrichment();
+        }
+        let affects_goal = message_affects_goal_projection(&self.messages[idx])
+            || message_affects_goal_projection(&message);
+        self.persistence_history.replace(idx, &message);
+        self.messages[idx] = message.clone();
+        if affects_goal {
+            self.rebuild_goal_projection_from_messages();
+        }
+        self.thread.previous_response_id = None;
+        self.thread.sent_provider_history = None;
+        self.thread.codex_developer_instructions = true;
+        self.reset_cache_guard_snapshot();
+        self.provider_usage_stale = true;
+        self.emit_history_change(
+            ChatEvent::MessageUpdated {
+                message_id: message_id.to_string(),
+                message,
+            },
+            Some(idx),
+        );
+        self.goal_reset_no_progress();
+        self.increment_version();
+        self.touch();
+        Some(idx)
     }
 
     pub fn remove_message(&mut self, message_id: &str) -> Option<usize> {
         let start = self.mutable_message_start()?;
-        if let Some(idx) = self
-            .messages
-            .iter()
-            .position(|m| m.message_id == message_id)
+        if let Some((idx, last)) =
+            refact_core::active_context::mutable_message_indices(&self.messages, start, message_id)
         {
-            if idx < start {
+            if idx != last {
                 return None;
             }
             if super::generation::is_prompt_turn_message(&self.messages[idx]) {
@@ -5694,13 +5678,6 @@ impl ChatSession {
         self.abort_flag.store(false, Ordering::SeqCst);
         self.user_interrupt_flag.store(false, Ordering::SeqCst);
         let message_id = Uuid::new_v4().to_string();
-        if let Some(confirmation) = self.sent_history_confirmation.as_mut() {
-            if confirmation.approved && confirmation.draft_id.is_none() {
-                confirmation.draft_id = Some(message_id.clone());
-            } else {
-                self.sent_history_confirmation = None;
-            }
-        }
         self.draft_message = Some(ChatMessage {
             message_id: message_id.clone(),
             role: "assistant".to_string(),
@@ -6084,6 +6061,15 @@ impl ChatSession {
             code, delivery, message, message_id.as_deref(), request_id.as_deref(),
         );
         let id = notice.message_id.clone();
+        // Arm before add_message publishes the next goal deadline, even on Idle -> Idle.
+        self.unsent_preamble_notice_id = matches!(
+            (code, delivery),
+            (
+                super::notifications::RecoveryCode::PreambleUnavailable,
+                super::notifications::DeliveryState::KnownUnsent
+            )
+        )
+        .then(|| id.clone());
         self.add_message(notice);
         id
     }
@@ -6419,7 +6405,6 @@ impl ChatSession {
         }
         self.pending_skill_invocation = None;
         self.skill_invocation = None;
-        self.sent_history_confirmation = None;
         self.settings.get_mut().unwrap().cancel_preparing_hook();
         self.drop_turn_settings();
         if let Some(token) = &self.compression_abort_token {
@@ -12943,6 +12928,26 @@ mod archival_mutation_tests {
             active_context(&session.messages).unwrap().messages[0].message_id,
             "payload"
         );
+    }
+
+    #[test]
+    fn snapshot_edits_address_the_visible_copy_without_exposing_an_old_row() {
+        let mut session = session();
+        session.messages.push(message("suffix", "user", "snapshot"));
+        session.refresh_persistence_history();
+        assert_eq!(
+            session.update_message("suffix", message("suffix", "user", "edited")),
+            Some(3)
+        );
+        assert_eq!(session.messages[2].content.content_text_only(), "latest");
+        assert_eq!(
+            active_context(&session.messages).unwrap().messages[1]
+                .content
+                .content_text_only(),
+            "edited"
+        );
+        assert!(session.remove_message("suffix").is_none());
+        assert_eq!(session.messages[3].content.content_text_only(), "edited");
     }
 
     #[test]

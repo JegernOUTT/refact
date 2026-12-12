@@ -1167,8 +1167,6 @@ pub struct SubchatResult {
 }
 
 pub(crate) fn prepare_subchat_messages(messages: Vec<ChatMessage>) -> Result<Vec<ChatMessage>, String> {
-    let messages = refact_core::active_context::repair_identical_message_duplicates(&messages)
-        .map_err(|e| e.to_string())?;
     refact_core::active_context::active_context(&messages)
         .map(|context| context.messages)
         .map_err(|e| e.to_string())
@@ -5732,7 +5730,7 @@ async fn capture_subchat_governance(
         if thread.is_some_and(|thread| !crate::tools::tools_list::same_provider_thread(&live.thread, thread)) {
             return Err("Subchat settings changed before request preparation".into());
         }
-        crate::chat::ProviderGovernance::capture(&live)?
+        crate::chat::ProviderGovernance::capture(&live)
     };
     Ok(Some(GovernedRequest { pin: snapshot.resolve(&app.gcx), owner: Arc::downgrade(&owner) }))
 }
@@ -6876,12 +6874,15 @@ mod subchat_tests {
             assert_eq!(owner.lock().await.thread.sent_provider_history, checkpoint);
 
             messages[1].content = ChatContent::SimpleText("edited accepted input".into());
-            let error = super::runner_model_turn(ccx.clone(), &config, &mut messages, Some(vec![]), false)
-                .await.unwrap_err();
-            assert_eq!(error, "Reply not sent: preparation changed already-sent provider history. Compress the chat or start a new chat before continuing.");
-            assert!(!super::should_compact_context_limit_error(&error, 0, &None), "{error}");
-            assert!(rx.try_recv().is_err());
-            assert_eq!(owner.lock().await.thread.sent_provider_history, checkpoint);
+            super::runner_model_turn(ccx.clone(), &config, &mut messages, Some(vec![]), false)
+                .await
+                .unwrap();
+            let edited = rx.try_recv().expect("changed input reached the provider");
+            assert_eq!(edited["instructions"], first["instructions"]);
+            assert!(edited["input"]
+                .to_string()
+                .contains("edited accepted input"));
+            assert_ne!(owner.lock().await.thread.sent_provider_history, checkpoint);
             // Reset deliberately starts a new wire prefix using the modern developer head.
             owner.lock().await.reset_sent_provider_history();
             super::runner_model_turn(ccx, &config, &mut messages, Some(vec![]), false).await.unwrap();

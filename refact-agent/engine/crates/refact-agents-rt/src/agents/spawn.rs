@@ -3170,11 +3170,7 @@ async fn resume_agent_for_parent_run_body(
     let trajectory_revision = resume_trajectory_revision(&trajectory)?;
     // Refuse up front what the run could not start from; the run itself starts
     // from the owned chat's history as it is then (see `start_owned_session`).
-    reconcile_resume_tool_pairs(
-        &mut refact_core::active_context::repair_identical_message_duplicates(&trajectory.messages)
-            .map_err(|error| error.to_string())?,
-        reconcile_incomplete,
-    )?;
+    missing_resume_results(&trajectory.messages, reconcile_incomplete)?;
     let remaining = remaining_goal_steps(
         &trajectory,
         used_steps,
@@ -4032,8 +4028,7 @@ fn continuation_messages(
     continuation: &Continuation,
     followups: &[PendingDelivery],
 ) -> Result<Vec<ChatMessage>, String> {
-    let mut messages = refact_core::active_context::repair_identical_message_duplicates(history)
-        .map_err(|error| error.to_string())?;
+    let mut messages = history.to_vec();
     reconcile_resume_tool_pairs(&mut messages, continuation.reconcile_incomplete)?;
     let continuation_start = messages.len();
     messages.push(event(
@@ -4375,13 +4370,15 @@ async fn start_owned_session(
     Ok((messages, remaining))
 }
 
-fn reconcile_resume_tool_pairs(
-    messages: &mut Vec<ChatMessage>,
+fn missing_resume_results(
+    messages: &[ChatMessage],
     reconcile: bool,
-) -> Result<(), String> {
+) -> Result<std::collections::BTreeSet<String>, String> {
+    let active =
+        refact_core::active_context::active_context(messages).map_err(|e| e.to_string())?;
     let mut pending = std::collections::BTreeSet::new();
     let mut seen = std::collections::HashSet::new();
-    for message in messages.iter() {
+    for message in &active.messages {
         if !pending.is_empty() && matches!(message.role.as_str(), "assistant" | "user") {
             return Err("saved child has an interrupted tool batch before later messages; inspect the trajectory before resuming".into());
         }
@@ -4407,7 +4404,14 @@ fn reconcile_resume_tool_pairs(
     if !pending.is_empty() && !reconcile {
         return Err("saved child has incomplete tool results; inspect side effects and explicitly set reconcile_incomplete to mark their outcomes unknown without replay".into());
     }
-    for id in pending {
+    Ok(pending)
+}
+
+fn reconcile_resume_tool_pairs(
+    messages: &mut Vec<ChatMessage>,
+    reconcile: bool,
+) -> Result<(), String> {
+    for id in missing_resume_results(messages, reconcile)? {
         let mut result = ChatMessage::new(
             "tool".into(),
             "The previous attempt stopped without a recorded result for this tool call. Its outcome is UNKNOWN, not success or failure. The tool was NOT replayed. Inspect filesystem/process/provider state before deciding whether a new operation is safe.".into(),
@@ -5936,6 +5940,18 @@ mod resume_validation_tests {
             restored[0].content = ChatContent::SimpleText("changed".into());
             assert_ne!(recovery_messages_revision(&restored).unwrap(), expected);
         }
+    }
+
+    #[test]
+    fn resume_pairs_the_latest_snapshot_without_rewriting_or_replaying_the_batch() {
+        let mut first = call();
+        first.message_id = "reply".into();
+        let mut latest = first.clone();
+        latest.tool_calls.as_mut().unwrap()[0].function.arguments = r#"{"path":"new"}"#.into();
+        let mut messages = vec![first, result(), latest];
+        let before = serde_json::to_vec(&messages).unwrap();
+        reconcile_resume_tool_pairs(&mut messages, false).unwrap();
+        assert_eq!(serde_json::to_vec(&messages).unwrap(), before);
     }
 
     #[test]

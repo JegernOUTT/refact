@@ -2989,16 +2989,17 @@ fn set_auto_approve<'a>(
 
 enum MessageRef<'a> {
     Index(usize),
-    Id(&'a str),
+    Edit(&'a str),
+    Remove(&'a str),
 }
 
-/// Finds a user message of another chat that the short history forms can change.
+/// The approved cut uses the original position, the preview uses the visible snapshot.
 fn find_user_message(
     chat_id: &str,
     messages: &[crate::call_validation::ChatMessage],
     at: &MessageRef,
-) -> Result<usize, EngineError> {
-    let index = match at {
+) -> Result<(usize, usize), EngineError> {
+    let (index, latest) = match at {
         MessageRef::Index(index) => {
             if *index >= messages.len() {
                 return Err(EngineError::Type(format!(
@@ -3006,16 +3007,28 @@ fn find_user_message(
                     messages.len()
                 )));
             }
-            *index
+            (*index, *index)
         }
-        MessageRef::Id(id) => messages
-            .iter()
-            .position(|m| m.message_id == *id)
-            .ok_or_else(|| {
-                EngineError::Type(format!(
-                    "message {id} is not in chat {chat_id}; see chats.read"
-                ))
-            })?,
+        MessageRef::Edit(id) | MessageRef::Remove(id) => {
+            use refact_core::active_context::{active_context_mutable_start, mutable_message_indices};
+            let start = active_context_mutable_start(messages).map_err(|e| {
+                EngineError::Failed(format!("the chat's history cannot be edited now: {e:?}"))
+            })?;
+            let Some((first, last)) = mutable_message_indices(messages, start, id) else {
+                if !messages.iter().any(|m| m.message_id == *id) {
+                    return Err(EngineError::Type(format!(
+                        "message {id} is not in chat {chat_id}; see chats.read"
+                    )));
+                }
+                return Err(EngineError::Permission(format!("message {id} of chat {chat_id} is inside compressed history or has conflicting roles")));
+            };
+            if matches!(at, MessageRef::Remove(_)) && first != last {
+                return Err(EngineError::Permission(format!(
+                    "removing a snapshot of message {id} could restore an earlier version"
+                )));
+            }
+            (first, last)
+        }
     };
     let role = &messages[index].role;
     if role != "user" {
@@ -3023,18 +3036,7 @@ fn find_user_message(
             "message {index} of chat {chat_id} is a {role} message; only user messages can be changed"
         )));
     }
-    if let MessageRef::Id(_) = at {
-        let start =
-            refact_core::active_context::active_context_mutable_start(messages).map_err(|e| {
-                EngineError::Failed(format!("the chat's history cannot be edited now: {e:?}"))
-            })?;
-        if index < start {
-            return Err(EngineError::Permission(format!(
-                "message {index} of chat {chat_id} is inside compressed history and cannot be changed"
-            )));
-        }
-    }
-    Ok(index)
+    Ok((index, latest))
 }
 
 /// The detached view of another idle chat and the user message a short history form changes; a
@@ -3043,7 +3045,7 @@ async fn message_view(
     ctx: &EngineCtx,
     args: &Value,
     at: &MessageRef<'_>,
-) -> Result<(TargetView, usize), EngineError> {
+) -> Result<(TargetView, (usize, usize)), EngineError> {
     let id = chat_id_arg(args);
     let view = target_view(ctx, &id).await?;
     require_idle(&id, &view.idle)?;
@@ -3069,7 +3071,7 @@ struct HistoryPlan {
 #[derive(Clone, Copy)]
 enum Cut {
     FromIt,
-    AfterIt,
+    KeepLatest(usize),
     It,
     Nothing,
 }
@@ -3077,7 +3079,7 @@ enum Cut {
 fn cut_positions(cut: Cut, index: usize, len: usize) -> Vec<usize> {
     match cut {
         Cut::FromIt => (index..len).collect(),
-        Cut::AfterIt => (index + 1..len).collect(),
+        Cut::KeepLatest(latest) => (index..len).filter(|&i| i != latest).collect(),
         Cut::It => vec![index],
         Cut::Nothing => Vec::new(),
     }
@@ -3126,10 +3128,12 @@ async fn apply_history_plan(
     let command = plan.command.clone();
     let request_id = queue_built(ctx, &session, move |s| {
         live_recheck(ctx, &view, s, opened, 1, &approved)?;
-        let index = find_user_message(&view.id, &s.messages, &at)?;
+        let (index, _) = find_user_message(&view.id, &s.messages, &at)?;
         let positions = cut_positions(plan.cut, index, s.messages.len());
-        for id in refact_chat_history::history_patch::removed_delivery_ids(&s.messages, &positions)
-        {
+        let dropped =
+            refact_chat_history::history_patch::removed_delivery_ids(&s.messages, &positions);
+        delivery_count_refusal(dropped.len())?;
+        for id in dropped {
             s.record_dropped_delivery(id, refact_core::chat_types::DeliveryStatus::Delivered);
         }
         Ok(command)
@@ -3193,7 +3197,7 @@ fn retry_from_preview<'a>(
     Box::pin(async move {
         let text = validate_text(args)?;
         let index = args["index"].as_u64().unwrap_or_default() as usize;
-        let (view, index) = message_view(ctx, args, &MessageRef::Index(index)).await?;
+        let (view, (index, _)) = message_view(ctx, args, &MessageRef::Index(index)).await?;
         let removed = view.messages.len() - index;
         let chars = view.messages[index]
             .content
@@ -3257,9 +3261,10 @@ fn edit_message_preview<'a>(
     Box::pin(async move {
         let text = validate_text(args)?;
         let message_id = args["message_id"].as_str().unwrap_or_default();
-        let (view, index) = message_view(ctx, args, &MessageRef::Id(message_id)).await?;
+        let (view, (index, latest)) =
+            message_view(ctx, args, &MessageRef::Edit(message_id)).await?;
         let regenerate = regenerate_arg(args) && index + 1 < view.messages.len();
-        let old = view.messages[index].content.content_text_only();
+        let old = view.messages[latest].content.content_text_only();
         if old == text && !regenerate {
             return Ok(Preview {
                 title: "edit a message in another chat".into(),
@@ -3283,7 +3288,7 @@ fn edit_message_preview<'a>(
         let mut warning =
             "The original text will be overwritten; the current history is kept as a revision (chats.revisions) when that chat has been saved.".to_string();
         let cut = if regenerate {
-            Cut::AfterIt
+            Cut::KeepLatest(latest)
         } else {
             Cut::Nothing
         };
@@ -3327,7 +3332,13 @@ fn edit_message<'a>(
 ) -> BoxFuture<'a, Result<EngineOutput, EngineError>> {
     Box::pin(async move {
         let message_id = args["message_id"].as_str().unwrap_or_default();
-        apply_history_plan(ctx, "chats.edit_message", args, MessageRef::Id(message_id)).await
+        apply_history_plan(
+            ctx,
+            "chats.edit_message",
+            args,
+            MessageRef::Edit(message_id),
+        )
+        .await
     })
 }
 
@@ -3338,7 +3349,7 @@ fn remove_message_preview<'a>(
     Box::pin(async move {
         let message_id = args["message_id"].as_str().unwrap_or_default();
         let regenerate = regenerate_arg(args);
-        let (view, index) = message_view(ctx, args, &MessageRef::Id(message_id)).await?;
+        let (view, (index, _)) = message_view(ctx, args, &MessageRef::Remove(message_id)).await?;
         let removed = if regenerate {
             view.messages.len() - index
         } else {
@@ -3394,7 +3405,7 @@ fn remove_message<'a>(
             ctx,
             "chats.remove_message",
             args,
-            MessageRef::Id(message_id),
+            MessageRef::Remove(message_id),
         )
         .await
     })

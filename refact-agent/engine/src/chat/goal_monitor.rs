@@ -636,7 +636,35 @@ fn expire_goal_wait(session: &mut ChatSession, now_ms: u64) -> GoalNudgeOutcome 
     }
 }
 
+// A failed preflight leaves an idle session, not a paused goal. Only hold automatic
+// nudges for this live notice until the conversation moves on; passive events and
+// persistence updates are not new input. A notice can still be waiting to land.
+fn unsent_preamble_unchanged(session: &ChatSession) -> bool {
+    let Some(id) = session.unsent_preamble_notice_id.as_deref() else {
+        return false;
+    };
+    session
+        .messages
+        .iter()
+        .rev()
+        .take_while(|message| {
+            !matches!(
+                message.role.as_str(),
+                "user" | "assistant" | "tool" | internal_roles::GOAL_ROLE
+            )
+        })
+        .any(|message| message.message_id == id)
+        || session
+            .pending_deliveries
+            .iter()
+            .flat_map(|delivery| &delivery.messages)
+            .any(|message| message.message_id == id)
+}
+
 fn waiting_for_user_or_ide(session: &ChatSession) -> bool {
+    if unsent_preamble_unchanged(session) {
+        return true;
+    }
     if session
         .runtime
         .recovery
@@ -1026,6 +1054,7 @@ mod tests {
     use super::*;
     use crate::agents::execution::ExecutionState;
     use crate::call_validation::{ChatContent, ChatMessage};
+    use crate::chat::notifications::{DeliveryState, RecoveryCode};
 
     fn config() -> GoalNudgeConfig {
         GoalNudgeConfig {
@@ -1471,6 +1500,134 @@ mod tests {
         assert!(session.goal_status_changed_since(epoch));
         let replayed = refact_chat_api::reduce_goal_ledger(&session.goal_ledger).unwrap();
         assert_eq!(replayed.status, GoalStatus::NoProgress);
+    }
+
+    fn fail_preamble(session: &mut ChatSession) {
+        session
+            .finish_recoverable_reply(
+                RecoveryCode::PreambleUnavailable,
+                DeliveryState::KnownUnsent,
+                "Instructions unavailable.",
+            )
+            .unwrap();
+    }
+
+    #[test]
+    fn unsent_preamble_stops_automatic_nudges_until_fresh_input_or_restart() {
+        let mut session = unlimited_no_progress_session();
+        fail_preamble(&mut session);
+        session.add_message(internal_roles::event(
+            EventSubkind::SystemNotice,
+            "test",
+            json!({}),
+            "A passive notice",
+        ));
+        let ledger = session.goal_ledger.clone();
+        let now = session.last_activity + GOAL_MONITOR_STALL_GRACE;
+        assert_eq!(goal_monitor_deadline(&session, 60_000, now), None);
+        for trigger in [GoalNudgeTrigger::Monitor, GoalNudgeTrigger::InlineTurnEnd] {
+            assert_eq!(
+                try_apply_goal_nudge(&mut session, trigger, 60_000, now, config(), None),
+                GoalNudgeOutcome::Skipped(GoalNudgeSkip::WaitingForInput)
+            );
+        }
+        assert_eq!(session.goal_ledger, ledger);
+        assert_eq!(session.goal_status, Some(GoalStatus::Active));
+        assert_eq!(session.runtime.state, SessionState::Idle);
+        assert!(session.runtime.pause_reasons.is_empty());
+        assert!(session.delivery_wake_sources.is_empty());
+        assert_eq!(goal_pursuit_event_count(&session, "nudge"), 0);
+
+        let mut restored = ChatSession::new_with_trajectory(
+            session.chat_id.clone(),
+            session.messages.clone(),
+            session.thread.clone(),
+            session.created_at.clone(),
+            None,
+            Vec::new(),
+            session.goal.clone(),
+        );
+        session.add_message(ChatMessage::new("user".into(), "Try again".into()));
+        for live in [&mut session, &mut restored] {
+            let due = live.last_activity + GOAL_MONITOR_STALL_GRACE;
+            assert_eq!(goal_monitor_deadline(live, 90_000, due), Some(due));
+            assert_eq!(
+                apply_monitor(live, 90_000, due),
+                GoalNudgeOutcome::Nudged(GoalNudgeReason::Idle)
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn unsent_preamble_allows_explicit_retry_and_normal_progress() {
+        let gcx = crate::global_context::tests::make_test_gcx().await;
+        let mut session = active_goal_session();
+        session.add_message(ChatMessage::new("user".into(), "Proceed".into()));
+        fail_preamble(&mut session);
+        let status = session.recovery_status(&gcx);
+        session.retry_recoverable_reply(&gcx, &status).unwrap();
+        assert!(matches!(
+            session.command_queue.pop_front().unwrap().command,
+            ChatCommand::Regenerate {}
+        ));
+        session.begin_execution_origin();
+        session.add_message(ChatMessage::new("assistant".into(), "Progress".into()));
+        let due = session.last_activity + GOAL_MONITOR_STALL_GRACE;
+        assert_eq!(
+            apply_monitor(&mut session, 90_000, due),
+            GoalNudgeOutcome::Nudged(GoalNudgeReason::Idle)
+        );
+    }
+
+    #[test]
+    fn unsent_preamble_preserves_wait_and_budget_deadlines() {
+        let mut session = active_goal_session();
+        fail_preamble(&mut session);
+        let now = session.last_activity;
+        session.goal.as_mut().unwrap().progress.started_at_ms = 1_000;
+        assert_eq!(
+            goal_monitor_deadline(&session, 1_000, now),
+            Some(now + Duration::from_secs(3_600))
+        );
+        assert!(session.goal_begin_wait(wait_on("proc", Some(11_000)), 1_000));
+        assert_eq!(
+            goal_monitor_deadline(&session, 1_000, now),
+            Some(now + Duration::from_secs(10))
+        );
+        assert_eq!(
+            apply_monitor(&mut session, 11_000, now),
+            GoalNudgeOutcome::WaitExpired
+        );
+        assert_eq!(
+            apply_monitor(&mut session, 3_601_000, now),
+            GoalNudgeOutcome::BudgetExhausted(GoalStatus::BudgetExhausted)
+        );
+    }
+
+    #[test]
+    fn unsent_preamble_guard_does_not_cover_other_recoveries() {
+        for (code, delivery) in [
+            (
+                RecoveryCode::ProviderUnavailable,
+                DeliveryState::KnownUnsent,
+            ),
+            (
+                RecoveryCode::PreambleUnavailable,
+                DeliveryState::PossiblyDelivered,
+            ),
+        ] {
+            let mut session = active_goal_session();
+            fail_preamble(&mut session);
+            session
+                .finish_recoverable_reply(code, delivery, "Other recovery")
+                .unwrap();
+            let due = session.last_activity + GOAL_MONITOR_STALL_GRACE;
+            assert_eq!(goal_monitor_deadline(&session, 60_000, due), Some(due));
+            assert_eq!(
+                apply_monitor(&mut session, 60_000, due),
+                GoalNudgeOutcome::Nudged(GoalNudgeReason::Idle)
+            );
+        }
     }
 
     #[test]

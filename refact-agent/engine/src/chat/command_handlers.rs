@@ -1632,16 +1632,9 @@ async fn handle_update_message(
     let app = context.app.clone();
     let session_arc = context.session_arc.clone();
     let mut session = session_arc.lock().await;
-    if session.runtime.state == SessionState::Generating {
-        session.abort_stream();
-    }
     let parsed_content = parse_content_with_attachments(&content, &attachments);
-    if let Some(idx) = session
-        .messages
-        .iter()
-        .position(|m| m.message_id == message_id)
-    {
-        let mut updated_msg = session.messages[idx].clone();
+    let Some(idx) = session.update_message_with(&message_id, regenerate, |latest| {
+        let mut updated_msg = latest.clone();
         updated_msg.content = parsed_content;
         if context
             .request_id
@@ -1658,20 +1651,31 @@ async fn handle_update_message(
             );
             updated_msg = delivery.stamp_messages().pop().unwrap_or(updated_msg);
         }
-        session.update_message(&message_id, updated_msg);
-        if regenerate && idx + 1 < session.messages.len() {
-            session.truncate_messages(idx + 1);
-            session.set_runtime_state(SessionState::Idle, None);
-            session.reactivate_goal_stopped_by_manual_abort();
-            drop(session);
-            maybe_save_trajectory_background(app.clone(), session_arc.clone());
-            context.release_board_operation().await;
-            let enrichment = prepare_session_preamble_and_knowledge(app.clone(), session_arc.clone()).await;
-            if aborted_before_start_generation(&session_arc).await {
-                return QueueCommandOutcome::Continue;
-            }
-            start_generation_with_enrichment(app.clone(), session_arc.clone(), enrichment).await;
+        updated_msg
+    }) else {
+        reject_guard(
+            &mut session,
+            &context.request_id,
+            "This message cannot be edited in the current history.".into(),
+        );
+        return QueueCommandOutcome::Continue;
+    };
+    if session.runtime.state == SessionState::Generating {
+        session.abort_stream();
+    }
+    if regenerate && idx + 1 < session.messages.len() {
+        session.truncate_messages(idx + 1);
+        session.set_runtime_state(SessionState::Idle, None);
+        session.reactivate_goal_stopped_by_manual_abort();
+        drop(session);
+        maybe_save_trajectory_background(app.clone(), session_arc.clone());
+        context.release_board_operation().await;
+        let enrichment =
+            prepare_session_preamble_and_knowledge(app.clone(), session_arc.clone()).await;
+        if aborted_before_start_generation(&session_arc).await {
+            return QueueCommandOutcome::Continue;
         }
+        start_generation_with_enrichment(app.clone(), session_arc.clone(), enrichment).await;
     }
     QueueCommandOutcome::Finished
 }
@@ -1684,23 +1688,30 @@ async fn handle_remove_message(
     let app = context.app.clone();
     let session_arc = context.session_arc.clone();
     let mut session = session_arc.lock().await;
+    let Some(idx) = session.remove_message(&message_id) else {
+        reject_guard(
+            &mut session,
+            &context.request_id,
+            "This message cannot be removed from the current history.".into(),
+        );
+        return QueueCommandOutcome::Continue;
+    };
     if session.runtime.state == SessionState::Generating {
         session.abort_stream();
     }
-    if let Some(idx) = session.remove_message(&message_id) {
-        if regenerate && idx < session.messages.len() {
-            session.truncate_messages(idx);
-            session.set_runtime_state(SessionState::Idle, None);
-            session.reactivate_goal_stopped_by_manual_abort();
-            drop(session);
-            maybe_save_trajectory_background(app.clone(), session_arc.clone());
-            context.release_board_operation().await;
-            let enrichment = prepare_session_preamble_and_knowledge(app.clone(), session_arc.clone()).await;
-            if aborted_before_start_generation(&session_arc).await {
-                return QueueCommandOutcome::Continue;
-            }
-            start_generation_with_enrichment(app.clone(), session_arc.clone(), enrichment).await;
+    if regenerate && idx < session.messages.len() {
+        session.truncate_messages(idx);
+        session.set_runtime_state(SessionState::Idle, None);
+        session.reactivate_goal_stopped_by_manual_abort();
+        drop(session);
+        maybe_save_trajectory_background(app.clone(), session_arc.clone());
+        context.release_board_operation().await;
+        let enrichment =
+            prepare_session_preamble_and_knowledge(app.clone(), session_arc.clone()).await;
+        if aborted_before_start_generation(&session_arc).await {
+            return QueueCommandOutcome::Continue;
         }
+        start_generation_with_enrichment(app.clone(), session_arc.clone(), enrichment).await;
     }
     QueueCommandOutcome::Finished
 }
@@ -4518,6 +4529,124 @@ mod recovery_acceptance_regressions {
             browser_chat_id: "test".into(),
             browser_ctx_result: None,
         }
+    }
+
+    async fn edit_snapshot(regenerate: bool) {
+        let mut context = context("snapshot-edit").await;
+        context.request_id = "engine-snapshot-edit".into();
+        let id = {
+            let mut session = context.session_arc.lock().await;
+            session.messages[1]
+                .extra
+                .insert("delivery".into(), serde_json::json!({"id":"first"}));
+            session.refresh_persistence_history();
+            let mut latest = session.messages[1].clone();
+            latest
+                .extra
+                .insert("delivery".into(), serde_json::json!({"id":"latest"}));
+            session.add_message(ChatMessage::new("assistant".into(), "answer".into()));
+            session.add_message(latest.clone());
+            latest.message_id
+        };
+        handle_update_message(
+            &context,
+            id.clone(),
+            serde_json::json!("edited"),
+            vec![],
+            regenerate,
+        )
+        .await;
+        let session = context.session_arc.lock().await;
+        assert_eq!(
+            session.dropped_deliveries.iter().any(|d| d.id == "first"),
+            regenerate
+        );
+        let updated = if regenerate {
+            assert_eq!(session.messages.len(), 2);
+            &session.messages[1]
+        } else {
+            assert_eq!(session.messages.len(), 5);
+            assert_eq!(session.messages[1].content.content_text_only(), "first");
+            assert_eq!(session.messages[3].content.content_text_only(), "answer");
+            &session.messages[4]
+        };
+        assert_eq!(updated.message_id, id);
+        assert_eq!(updated.content.content_text_only(), "edited");
+        assert_eq!(updated.extra["delivery"]["id"], "latest");
+        assert_eq!(
+            updated.extra["delivery"]["source"],
+            "engine.chats.edit_message"
+        );
+        assert_eq!(
+            serde_json::to_value(session.persistence_history.iter().collect::<Vec<_>>()).unwrap(),
+            serde_json::to_value(&session.messages).unwrap()
+        );
+    }
+
+    #[tokio::test]
+    async fn snapshot_command_edit_keeps_latest_delivery() {
+        edit_snapshot(false).await;
+    }
+
+    #[tokio::test]
+    async fn snapshot_command_regenerate_keeps_the_edit_at_the_approved_cut() {
+        edit_snapshot(true).await;
+    }
+
+    #[tokio::test]
+    async fn snapshot_command_cannot_edit_or_truncate_an_embedded_message() {
+        let context = context("snapshot-embedded").await;
+        let (id, before) = {
+            let mut session = context.session_arc.lock().await;
+            let user = session.messages[1].clone();
+            let report = refact_core::active_context::make_reconstruction_report(
+                vec![user.clone()],
+                Default::default(),
+            )
+            .unwrap();
+            session.add_message(report);
+            session.add_message(user.clone());
+            session.add_message(ChatMessage::new("assistant".into(), "keep".into()));
+            (
+                user.message_id,
+                serde_json::to_value(&session.messages).unwrap(),
+            )
+        };
+        handle_update_message(
+            &context,
+            id,
+            serde_json::json!("not authorized"),
+            vec![],
+            true,
+        )
+        .await;
+        let session = context.session_arc.lock().await;
+        assert_eq!(session.messages.len(), 6);
+        assert_eq!(serde_json::to_value(&session.messages).unwrap(), before);
+        assert!(session.user_interrupt_flag.load(Ordering::SeqCst));
+    }
+
+    #[tokio::test]
+    async fn snapshot_command_refused_removal_preserves_the_current_draft() {
+        let context = context("snapshot-remove").await;
+        let (id, draft, before) = {
+            let mut session = context.session_arc.lock().await;
+            let user = session.messages[1].clone();
+            session.add_message(user.clone());
+            let (draft, _) = session.start_stream().unwrap();
+            (
+                user.message_id,
+                draft,
+                serde_json::to_value(&session.messages).unwrap(),
+            )
+        };
+        let result = handle_remove_message(&context, id, true).await;
+        let session = context.session_arc.lock().await;
+        assert!(matches!(result, QueueCommandOutcome::Continue));
+        assert_eq!(session.draft_message.as_ref().unwrap().message_id, draft);
+        assert_eq!(session.runtime.state, SessionState::Generating);
+        assert!(!session.abort_flag.load(Ordering::SeqCst));
+        assert_eq!(serde_json::to_value(&session.messages).unwrap(), before);
     }
 
     #[tokio::test]

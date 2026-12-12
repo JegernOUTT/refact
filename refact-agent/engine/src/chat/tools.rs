@@ -2463,6 +2463,36 @@ pub(super) mod tests {
         app.runtime.tool_jobs.shutdown().await;
     }
 
+    #[tokio::test]
+    async fn a_late_assistant_snapshot_does_not_dispatch_completed_tools_again() {
+        let app = warm_global_tool_policy().await;
+        let mut session = ChatSession::new("closed-batch".into());
+        let mut call = ChatMessage::new("assistant".into(), String::new());
+        call.message_id = "batch".into();
+        call.tool_calls = Some(vec![deterministic_tool_call("done", "get_goal")]);
+        let mut result = ChatMessage::new("tool".into(), "already ran".into());
+        result.tool_call_id = "done".into();
+        session.add_message(call.clone());
+        session.add_message(result);
+        call.tool_calls.as_mut().unwrap()[0].completed_at_ms = Some(42);
+        session.add_message(call);
+        let before = serde_json::to_vec(&session.messages).unwrap();
+        assert!(!session.has_pending_tool_result_window());
+        assert_eq!(session.close_tool_calls_cut_off_by_restart(), 0);
+        let session = Arc::new(AMutex::new(session));
+        app.chat
+            .sessions
+            .write()
+            .await
+            .insert("closed-batch".into(), session.clone());
+        let outcome = process_tool_calls_once(app, session.clone(), "agent", None).await;
+        assert!(matches!(outcome, ToolStepOutcome::NoToolCalls));
+        assert_eq!(
+            serde_json::to_vec(&session.lock().await.messages).unwrap(),
+            before
+        );
+    }
+
     async fn process_deterministic_tool_turn(
         registry: DeterministicToolRegistry,
         tool_calls: Vec<ChatToolCall>,
@@ -5172,6 +5202,17 @@ pub(super) async fn process_tool_calls_once_with_goal_execution(
         let last_msg = session.messages.last();
         match last_msg {
             Some(m) if m.role == "assistant" && m.tool_calls.is_some() => {
+                let start = session
+                    .messages
+                    .iter()
+                    .rposition(refact_core::active_context::is_boundary_candidate)
+                    .map_or(0, |i| i + 1);
+                if !refact_core::active_context::mutable_snapshots(&session.messages, start)
+                    .next_back()
+                    .is_some_and(|(first, _)| first + 1 == session.messages.len())
+                {
+                    return ToolStepOutcome::NoToolCalls;
+                }
                 let all_calls = m.tool_calls.clone().unwrap();
                 let (server_calls, client_calls): (Vec<_>, Vec<_>) = all_calls
                     .into_iter()

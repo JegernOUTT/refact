@@ -1192,6 +1192,73 @@ async fn empty_system_message_is_repaired_in_place_before_the_next_request() {
     assert_eq!(systems[0].content.content_text_only(), crate::chat::prompts::BASE_SYSTEM_PROMPT);
 }
 
+const PREVIOUS_BASE: &str = "a different build’s system instructions";
+
+#[tokio::test]
+async fn restored_base_upgrade_uses_current_instructions_without_rewriting_the_archive() {
+    use refact_core::active_context::{active_context, make_reconstruction_report};
+
+    let (_temp, app, workspace) = fixture().await;
+    write_mode(&workspace, GOVERNED_MODE, GOVERNING_PROMPT, &[]);
+    publish(&app).await;
+    let mut provider = provider(&app, "base-upgrade").await;
+    let mut live = new_session(
+        "base-upgrade",
+        GOVERNED_MODE,
+        &provider.model_id,
+        false,
+        Some(&workspace),
+    );
+    live.add_message(ChatMessage::new("system".into(), PREVIOUS_BASE.into()));
+    let mut head = live.messages[0].clone();
+    head.message_id = "active-head".into();
+    let mut mode = ChatMessage::new("cd_instruction".into(), "retained mode context".into());
+    mode.message_id = "mode-context".into();
+    mode.tool_call_id = "refact_runtime_context".into();
+    let report = make_reconstruction_report(vec![head.clone(), mode], Default::default()).unwrap();
+    let report_id = report.message_id.clone();
+    live.add_message(report);
+    answered_history(&mut live, None);
+    live.reset_sent_provider_history();
+    live.add_message(ChatMessage::new("user".into(), "hello".into()));
+    let session = register(&app, live).await;
+    let turn = AbortOnDropHandle::new(tokio::spawn(start_generation(app.clone(), session.clone())));
+    finish(turn).await;
+    let live = session.lock().await;
+    let status = live.recovery_status(&app.gcx);
+    assert_eq!(status.code, None, "{:?}", status.delivery_state);
+    let request = provider
+        .requests
+        .try_recv()
+        .expect("the restored turn must dispatch");
+    assert_governed_history(&request, "retained mode context");
+    assert_eq!(provider.connections.load(Ordering::SeqCst), 1);
+    assert!(live.thread.sent_provider_history.is_some());
+    let snapshot = crate::chat::trajectories::trajectory_snapshot_from_session(&live);
+    assert_eq!(
+        snapshot.messages[0].content.content_text_only(),
+        PREVIOUS_BASE
+    );
+    assert_eq!(snapshot.messages[1].message_id, report_id);
+    let active = active_context(&snapshot.messages).unwrap().messages;
+    assert_eq!(active[0].message_id, head.message_id);
+    assert_eq!(active[0].content.content_text_only(), PREVIOUS_BASE);
+    assert_eq!(active[1].message_id, "mode-context");
+    drop(live);
+    session
+        .lock()
+        .await
+        .add_message(ChatMessage::new("user".into(), "next turn".into()));
+    finish(spawn_turn(&app, &session).await).await;
+    let next = provider
+        .requests
+        .try_recv()
+        .expect("the next turn must dispatch");
+    assert_base_system_prompt(&next);
+    assert_eq!(provider.connections.load(Ordering::SeqCst), 2);
+    assert_eq!(wire_context(&next, "user").matches("next turn").count(), 1);
+}
+
 #[tokio::test]
 async fn tool_result_continuation_installs_the_missing_governing_prompt() {
     let (_temp, app, workspace) = fixture().await;

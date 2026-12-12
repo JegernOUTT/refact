@@ -734,7 +734,7 @@ pub fn ensure_session_preamble(
         if let Some(((identity, thread), head)) = governed {
             let scope = identity.scope.resolve(&app.gcx);
             let decided = decision_catalog(&app, &session_arc, &thread, &scope).await;
-            return decide(&app, &thread, identity, scope, head, decided).await;
+            return Ok(decide(&app, &thread, identity, scope, head, decided).await);
         }
         ensure_session_preamble_inner(app, session_arc, true).await
     })
@@ -748,12 +748,7 @@ pub struct Governance {
     identity: PreambleIdentity,
     /// The mode scope `identity` resolved to when the decision was made.
     scope: crate::yaml_configs::mode_scope::ModeScope,
-    /// The digest of the active governing message the decision was made on. If missing, final
-    /// request validation refuses dispatch rather than assuming an ungoverned run is allowed.
-    head: Option<[u8; 32]>,
-    /// The already-sent wire head (as distinct from `head`, the installed template). Carry
-    /// this pin into transport admission along with `head` to verify both on each attempt.
-    pub(crate) sent_head: Option<SentHeadPin>,
+    system_prompt: String,
     catalog: Option<Arc<refact_runtime_api::ToolCatalogSnapshot>>,
     request: Option<DecidedRequest>,
 }
@@ -779,14 +774,11 @@ impl Governance {
             model: self.identity.model.clone(),
             binding: self.identity.scope.clone(),
             scope: self.scope.clone(),
-            head: self.head,
-            sent_head: Arc::new(self.sent_head.map_or_else(std::sync::OnceLock::new, std::sync::OnceLock::from)),
         }
     }
 }
 
-/// The authority of the already prepared prompt, not of current publications. Only the
-/// selection and the live governing head cross the transport boundary, not the catalog.
+/// Only the selected model and its scope cross the transport boundary.
 #[derive(Clone)]
 pub struct ProviderGovernance {
     pub(super) chat_id: String,
@@ -794,22 +786,14 @@ pub struct ProviderGovernance {
     model: String,
     binding: crate::yaml_configs::mode_scope::ScopeBinding,
     scope: crate::yaml_configs::mode_scope::ModeScope,
-    head: Option<[u8; 32]>,
-    // Clones for transport retries and ancillary sends share the primary dispatch checkpoint.
-    sent_head: Arc<std::sync::OnceLock<SentHeadPin>>,
 }
 
 impl ProviderGovernance {
-    pub(crate) fn capture(session: &ChatSession) -> Result<ProviderGovernanceSnapshot, String> {
-        let (identity, _) = PreambleIdentity::of(session);
-        let active = refact_core::active_context::active_context(&session.messages)
-            .map_err(|error| error.to_string())?;
-        Ok(ProviderGovernanceSnapshot {
+    pub(crate) fn capture(session: &ChatSession) -> ProviderGovernanceSnapshot {
+        ProviderGovernanceSnapshot {
             chat_id: session.chat_id.clone(),
-            identity,
-            head: head_digest(&active.messages),
-            sent_head: SentHeadPin::capture(&session.thread),
-        })
+            identity: PreambleIdentity::of(session).0,
+        }
     }
 
     pub(crate) fn scope(&self) -> &crate::yaml_configs::mode_scope::ModeScope {
@@ -854,22 +838,7 @@ impl ProviderGovernance {
         {
             return Err(PREAMBLE_SCOPE_CHANGED.to_owned());
         }
-        let active = refact_core::active_context::active_context(&session.messages)
-            .map_err(|error| error.to_string())?;
-        if head_digest(&active.messages) != self.head {
-            return Err(UNGOVERNED_DISPATCH.to_owned());
-        }
-        if let Some(pin) = self.sent_head.get() {
-            pin.verify_locked(session)?;
-        }
         Ok(live.scope)
-    }
-
-    /// Only call while committing the first checkpoint under this pin's exact owner lock.
-    pub(super) fn pin_committed_sent_head(&self, session: &ChatSession) {
-        if let Some(head) = SentHeadPin::capture(&session.thread) {
-            self.sent_head.get_or_init(|| head);
-        }
     }
 
     /// Resolve the project's current mapping outside the session lock and then recheck the
@@ -889,8 +858,6 @@ impl ProviderGovernance {
 pub(crate) struct ProviderGovernanceSnapshot {
     chat_id: String,
     identity: PreambleIdentity,
-    head: Option<[u8; 32]>,
-    sent_head: Option<SentHeadPin>,
 }
 
 impl ProviderGovernanceSnapshot {
@@ -902,8 +869,6 @@ impl ProviderGovernanceSnapshot {
             model: self.identity.model,
             binding: self.identity.scope,
             scope,
-            head: self.head,
-            sent_head: Arc::new(self.sent_head.map_or_else(std::sync::OnceLock::new, std::sync::OnceLock::from)),
         }
     }
 }
@@ -1060,34 +1025,6 @@ pub async fn request_tool_availability_notice(
         .await.availability.next_notice(messages)
 }
 
-pub(crate) const SENT_HEAD_CHANGED: &str = "This chat's governing instructions differ from the previously sent head. \
-    No request was sent. Rebuild the context or start a new chat.";
-
-/// Present only for a frozen system message backed by a sent-provider checkpoint. Ordinary
-/// publications do not reset that checkpoint; a committed rebuild/repair does.
-#[derive(Clone, Copy, PartialEq, Eq)]
-pub(crate) struct SentHeadPin([u8; 32]);
-
-impl SentHeadPin {
-    fn text(thread: &ThreadParams) -> Option<&str> {
-        thread.sent_provider_history.as_ref()?;
-        thread.frozen_request_prefix.as_ref()?.system_prompt.as_deref()
-    }
-
-    fn capture(thread: &ThreadParams) -> Option<Self> {
-        use sha2::Digest;
-        Some(Self(sha2::Sha256::digest(Self::text(thread)?.as_bytes()).into()))
-    }
-
-    pub(crate) fn verify_locked(self, session: &ChatSession) -> Result<(), &'static str> {
-        if Self::capture(&session.thread) == Some(self) {
-            Ok(())
-        } else {
-            Err(SENT_HEAD_CHANGED)
-        }
-    }
-}
-
 /// A frozen prefix is not a source of literal governing instructions. The head as sent can
 /// differ from the installed message only where the renderer substituted its generated section.
 fn sent_generated_head(installed: &str, sent: &str) -> bool {
@@ -1116,72 +1053,61 @@ fn sent_generated_head(installed: &str, sent: &str) -> bool {
         || super::prompt_snippets::python_instructions_range(section) == Some(0..section.len())
 }
 
-/// Preserve a legitimate frozen wire head without changing either its governing content or
-/// the installed template. Any new provider history must use the shipped base verbatim.
-fn validate_request_head(messages: &mut [ChatMessage], thread: &ThreadParams) -> Result<(), &'static str> {
-    let sent = SentHeadPin::text(thread);
-    let installed = messages.first_mut().filter(|message| message.role == "system")
-        .and_then(|message| match &mut message.content {
-            ChatContent::SimpleText(text) => Some(text),
-            _ => None,
-        })
-        .ok_or(if sent.is_some() { SENT_HEAD_CHANGED } else { UNGOVERNED_DISPATCH })?;
-    if let Some(sent) = sent {
-        if !sent_generated_head(installed, sent) {
-            return Err(SENT_HEAD_CHANGED);
+fn request_system_prompt(thread: &ThreadParams, head: Option<&ChatMessage>) -> String {
+    if thread.sent_provider_history.is_some() {
+        if let (Some(sent), Some(installed)) = (
+            thread
+                .frozen_request_prefix
+                .as_ref()
+                .and_then(|p| p.system_prompt.as_deref()),
+            head.filter(|m| m.role == "system"),
+        ) {
+            if sent_generated_head(&installed.content.content_text_only(), sent) {
+                return sent.to_owned();
+            }
         }
-        if installed != sent {
-            *installed = sent.to_owned();
-        }
-    } else if installed != super::prompts::BASE_SYSTEM_PROMPT {
-        return Err(UNGOVERNED_DISPATCH);
     }
-    Ok(())
+    super::prompts::BASE_SYSTEM_PROMPT.to_owned()
 }
 
-/// The decision for a turn whose active governing message is `head`: the request its catalog
-/// gives the turn's model, with that message as the request sends it.
 async fn decide(
     app: &AppState,
     thread: &ThreadParams,
     identity: PreambleIdentity,
     scope: crate::yaml_configs::mode_scope::ModeScope,
     head: Option<ChatMessage>,
-    decided: Option<(Arc<refact_runtime_api::ToolCatalogSnapshot>, bool, Vec<String>)>,
-) -> Result<Governance, String> {
-    let digest = head_digest(head.as_slice());
-    let sent_head = SentHeadPin::capture(thread);
-    let Some((catalog, supports_tools, allowed_tools)) = decided else {
-        return Ok(Governance {
-            identity,
-            scope,
-            head: digest,
-            sent_head,
-            catalog: None,
-            request: None,
-        });
-    };
-    let view = request_view(
-        app,
-        thread,
-        &thread.id,
-        supports_tools,
-        &catalog,
-        allowed_tools,
-        &scope,
-    )
-    .await;
-    if sent_head.is_some() || head.is_some() {
-        validate_request_head(&mut head.into_iter().collect::<Vec<_>>(), thread)?;
-    }
-    Ok(Governance {
+    decided: Option<(
+        Arc<refact_runtime_api::ToolCatalogSnapshot>,
+        bool,
+        Vec<String>,
+    )>,
+) -> Governance {
+    let system_prompt = request_system_prompt(thread, head.as_ref());
+    let mut decision = Governance {
         identity,
         scope,
-        head: digest,
-        sent_head,
-        catalog: Some(catalog),
-        request: Some(DecidedRequest { supports_tools, view }),
-    })
+        system_prompt,
+        catalog: None,
+        request: None,
+    };
+    if let Some((catalog, supports_tools, allowed_tools)) = decided {
+        let view = request_view(
+            app,
+            thread,
+            &thread.id,
+            supports_tools,
+            &catalog,
+            allowed_tools,
+            &decision.scope,
+        )
+        .await;
+        decision.catalog = Some(catalog);
+        decision.request = Some(DecidedRequest {
+            supports_tools,
+            view,
+        });
+    }
+    decision
 }
 
 /// Pin the current scoped catalog for this turn. The registry cache serves repeated lookups;
@@ -1223,19 +1149,7 @@ async fn decision_catalog(
     Some((catalog, model.supports_tools, allowed_tools))
 }
 
-const SKILL_HISTORY_CHANGED: &str =
-    "Chat history changed while preparing skill context. Please retry.";
-
-fn skill_history_digest(messages: &[ChatMessage]) -> Result<[u8; 32], String> {
-    use sha2::Digest;
-    let visible: Vec<_> = messages.iter()
-        .filter(|message| !refact_core::chat_types::is_never_model_visible(message))
-        .collect();
-    let bytes = serde_json::to_vec(&visible).map_err(|error| error.to_string())?;
-    Ok(sha2::Sha256::digest(bytes).into())
-}
-
-fn projected_history(session: &ChatSession) -> Result<(Vec<ChatMessage>, usize), String> {
+fn generation_history(session: &mut ChatSession) -> Result<Vec<ChatMessage>, String> {
     let mut messages = refact_core::active_context::active_context(&session.messages)
         .map_err(|error| error.to_string())?
         .messages;
@@ -1244,11 +1158,6 @@ fn projected_history(session: &ChatSession) -> Result<(Vec<ChatMessage>, usize),
         let controls = session.try_accepted_control_projection()?.messages;
         super::linearize::append_task_goal_context(&mut messages, controls);
     }
-    Ok((messages, before))
-}
-
-fn generation_history(session: &mut ChatSession) -> Result<Vec<ChatMessage>, String> {
-    let (messages, before) = projected_history(session)?;
     for control in &messages[before..] {
         let mut queued = session
             .post_tool_side_effects
@@ -1261,65 +1170,11 @@ fn generation_history(session: &mut ChatSession) -> Result<Vec<ChatMessage>, Str
     Ok(messages)
 }
 
-fn verify_skill_history(
-    session: &ChatSession,
-    version: u64,
-    settings: refact_chat_api::versioned_settings::SettingsRevision,
-    expected: Option<[u8; 32]>,
-) -> Result<(), String> {
-    let Some(expected) = expected.filter(|_| session.trajectory_version != version) else {
-        return Ok(());
-    };
-    if session.settings_revision() != settings || session.has_pending_tool_result_window() {
-        return Err(SKILL_HISTORY_CHANGED.into());
-    }
-    // The persistence version also changes for metadata such as the generated title.
-    if skill_history_digest(&projected_history(session)?.0)? != expected {
-        return Err(SKILL_HISTORY_CHANGED.into());
-    }
-    Ok(())
-}
-
-/// The digest of the governing system message at the head of `messages`, if one leads them.
-fn head_digest(messages: &[ChatMessage]) -> Option<[u8; 32]> {
-    use sha2::Digest;
-    let head = messages.first().filter(|message| message.role == "system")?;
-    let content = head.content.content_text_only();
-    (!content.trim().is_empty()).then(|| sha2::Sha256::digest(content.as_bytes()).into())
-}
-
-/// Only for a refusal proven to precede handoff. `start_stream` installed an empty assistant
-/// draft with this attempt's unique ID. Never clear a replacement draft or accepted output.
-fn refuse_unsent_draft(session: &mut ChatSession, draft_id: &str) {
-    if session.runtime.state != SessionState::Generating
-        || session.draft_usage.is_some()
-        || !session.draft_message.as_ref().is_some_and(|draft| {
-            draft.message_id == draft_id
-                && draft.role == "assistant"
-                && matches!(&draft.content, ChatContent::SimpleText(text) if text.is_empty())
-                && draft.finish_reason.is_none()
-                && draft.reasoning_content.is_none()
-                && draft.thinking_blocks.is_none()
-                && draft.tool_calls.is_none()
-                && draft.server_content_blocks.is_empty()
-                && draft.citations.is_empty()
-                && draft.usage.is_none()
-                && draft.extra.is_empty()
-        })
-    {
-        return;
-    }
-    // Removes the draft and resets its usage/timestamp; does not pause, enqueue, or retry.
-    session.discard_draft_for_pause();
-    finish_preamble_recovery(session, SENT_HEAD_CHANGED.to_owned());
-}
-
 use super::notifications::{DeliveryState, RecoveryCode};
 
 fn preamble_recovery_details(reason: &str) -> (RecoveryCode, &'static str) {
-    if reason == SENT_HEAD_CHANGED {
-        (RecoveryCode::ContextRebuildRequired, "The governing instructions differ from those already sent.")
-    } else if reason == PREAMBLE_SCOPE_CHANGED || reason == SETTINGS_DISPATCH_REFUSED
+    if reason == PREAMBLE_SCOPE_CHANGED
+        || reason == SETTINGS_DISPATCH_REFUSED
         || reason.starts_with("the confirmed draft")
     {
         (RecoveryCode::AuthorityChanged, "Reply did not start because its configuration or authority changed.")
@@ -1501,15 +1356,13 @@ enum Governing {
 }
 
 fn governing(active: &[ChatMessage]) -> Governing {
-    match active.first() {
-        Some(message) if message.role == "system" => {
-            if message.content.content_text_only().trim().is_empty() {
-                Governing::Empty
-            } else {
-                Governing::Present
-            }
-        }
-        _ => Governing::Missing,
+    let Some(head) = active.first().filter(|message| message.role == "system") else {
+        return Governing::Missing;
+    };
+    if head.content.content_text_only().trim().is_empty() {
+        Governing::Empty
+    } else {
+        Governing::Present
     }
 }
 
@@ -1597,8 +1450,7 @@ async fn ensure_session_preamble_inner(
             return Ok(Governance {
                 identity,
                 scope,
-                head: None,
-                sent_head: None,
+                system_prompt: super::prompts::BASE_SYSTEM_PROMPT.into(),
                 catalog: None,
                 request: None,
             });
@@ -1641,20 +1493,16 @@ async fn ensure_session_preamble_inner(
             return Err(format!("{PREAMBLE_MODE_UNAVAILABLE} {reason}"));
         }
     };
-    let sent_head = SentHeadPin::capture(&thread);
     let initial = !history && (governed == Governing::Missing
         || (!has_project_context && thread.include_project_info));
-    // A provider checkpoint alone may describe legacy history with no system head. A
-    // checkpoint with a frozen head instead proves that the missing/blank head is a mismatch.
-    let repair = governed != Governing::Present && !(!history && governed == Governing::Missing)
-        && sent_head.is_none();
+    let repair = governed == Governing::Empty || (history && governed == Governing::Missing);
     if !initial && !repair {
         let decided = match dispatching {
             true => decision_catalog(&app, &session_arc, &thread, &scope).await,
             false => None,
         };
         let head = messages.into_iter().next();
-        return decide(&app, &thread, identity, scope, head, decided).await;
+        return Ok(decide(&app, &thread, identity, scope, head, decided).await);
     }
     let unavailable =
         |reason: String| format!("This chat's instructions could not be prepared: {reason}");
@@ -1836,8 +1684,7 @@ async fn ensure_session_preamble_inner(
                 return Ok(Governance {
                     identity,
                     scope,
-                    head: None,
-                    sent_head: None,
+                    system_prompt: super::prompts::BASE_SYSTEM_PROMPT.into(),
                     catalog: None,
                     request: None,
                 });
@@ -1881,11 +1728,11 @@ async fn ensure_session_preamble_inner(
                 prepared.skills
             });
             if repair {
-                let context = repaired_context.into_iter().filter(|message| {
-                    !preamble_already_present(&active_snapshot, message)
-                });
+                let context = repaired_context
+                    .into_iter()
+                    .filter(|message| !preamble_already_present(&active_snapshot, message));
                 session
-                    .install_governing_system(super::prompts::BASE_SYSTEM_PROMPT.to_owned(), context)
+                    .install_governing_system(context)
                     .map_err(unavailable)?;
                 if history {
                     session.reset_provider_history_for_repair();
@@ -1930,7 +1777,7 @@ async fn ensure_session_preamble_inner(
         thread.sent_provider_history = None;
         thread.frozen_request_prefix = None;
     }
-    decide(&app, &thread, identity, scope, head, decided).await
+    Ok(decide(&app, &thread, identity, scope, head, decided).await)
 }
 
 /// A first preamble that skipped project memories while the index was busy gets them at a later
@@ -3731,10 +3578,6 @@ async fn start_generation_iteration(
         Some(governance),
     )
     .await;
-    if let Ok(GenerationResult::RefusedSentHead) = &generation_result {
-        refuse_unsent_draft(&mut *session_arc.lock().await, &message_id);
-        return GenerationAttemptStart::Stop;
-    }
     return GenerationAttemptStart::Generated {
         context: GenerationAttemptContext {
             thread,
@@ -4589,7 +4432,7 @@ fn start_generation_inner(
                         handle_goal_turn_end(app.clone(), session_arc.clone()).await;
                     }
                     Ok(GenerationResult::PausedForUserDecision | GenerationResult::PendingReadiness) => {}
-                    Ok(GenerationResult::RefusedSentHead) | Err(_) => {
+                    Err(_) => {
                         let mut session = session_arc.lock().await;
                         if context.owns_generation_draft(&session) && !preamble_cancelled(&app, &session)
                             && app.chat.sessions.is_committed_owner(&session.chat_id, &session_arc)
@@ -5299,7 +5142,6 @@ async fn run_llm_generation_with_progress(
         identity_now,
         skill_binding,
         skill_update,
-        skill_history,
         optional_skill_catalog,
         tool_guide,
         availability_notice,
@@ -5316,32 +5158,23 @@ async fn run_llm_generation_with_progress(
                 .to_owned().into());
         }
         let mut update = None;
-        let mut skill_history = None;
         let mut optional = None;
         let mut tool_guide = None;
         let mut availability_notice = None;
         let mode_notice = if let Some(mode) = codex_mode {
             let now = chrono::Utc::now();
-            if session
-                .sent_history_confirmation
-                .as_ref()
-                .is_some_and(|confirmation| confirmation.approved)
-            {
-                super::codex_modes::approved_replay(mode, &messages, now)?
-            } else {
-                super::codex_modes::next_notice(
-                    mode,
-                    &session.messages,
-                    &messages,
-                    session.run_serial,
-                    now,
-                    model_rec
-                        .live_fields
-                        .codex_reasoning
-                        .as_ref()
-                        .and_then(|caps| caps.persistent_turn_budget.as_ref()),
-                )?
-            }
+            super::codex_modes::next_notice(
+                mode,
+                &session.messages,
+                &messages,
+                session.run_serial,
+                now,
+                model_rec
+                    .live_fields
+                    .codex_reasoning
+                    .as_ref()
+                    .and_then(|caps| caps.persistent_turn_budget.as_ref()),
+            )?
         } else {
             None
         };
@@ -5355,21 +5188,9 @@ async fn run_llm_generation_with_progress(
                 &messages, &session.active_skill_instances, index, &session.mcp_skill_index_servers, facts.clone(),
             );
             availability_notice = view.availability.next_notice(&messages);
-            if index.is_some()
-                && !session
-                    .sent_history_confirmation
-                    .as_ref()
-                    .is_some_and(|c| c.approved)
-            {
+            if index.is_some() {
                 tool_guide =
                     super::tool_guides::for_results(&messages, &session, &view.availability.names);
-            }
-            if update.is_some()
-                || tool_guide.is_some()
-                || availability_notice.is_some()
-                || mode_notice.is_some()
-            {
-                skill_history = Some(skill_history_digest(&messages)?);
             }
             if let Some(message) = &update {
                 if index.is_some() {
@@ -5395,33 +5216,27 @@ async fn run_llm_generation_with_progress(
             PreambleIdentity::of(&session).0,
             Binding::of(&session.effective_thread()),
             update,
-            skill_history,
             optional,
             tool_guide,
             availability_notice,
             mode_notice,
         )
     };
-    // The prepared and installed authority must agree at dispatch. The frozen wire head
-    // may only differ from the installed message in its legacy generated section.
-    let head = head_digest(&messages);
-    match governance.as_ref() {
-        Some(decision) if !decision.governs(&gcx, &identity_now) => {
-            return Err(PREAMBLE_SCOPE_CHANGED.to_owned().into());
-        }
-        Some(decision) if decision.head != head => {
-            return Err(UNGOVERNED_DISPATCH.to_owned().into());
-        }
-        _ => {}
+    if governance
+        .as_ref()
+        .is_some_and(|decision| !decision.governs(&gcx, &identity_now))
+    {
+        return Err(PREAMBLE_SCOPE_CHANGED.to_owned().into());
     }
-    let sent_head = governance.as_ref().map_or_else(|| SentHeadPin::capture(&thread), |decision| decision.sent_head);
-    if let Err(reason) = validate_request_head(&mut messages, &thread) {
-        return if reason == SENT_HEAD_CHANGED {
-            Ok(GenerationResult::RefusedSentHead)
-        } else {
-            Err(reason.to_owned().into())
-        };
-    }
+    let prompt = governance.as_ref().map_or_else(
+        || request_system_prompt(&thread, messages.first()),
+        |decision| decision.system_prompt.clone(),
+    );
+    let head = messages
+        .first_mut()
+        .filter(|message| message.role == "system")
+        .ok_or_else(|| UNGOVERNED_DISPATCH.to_owned())?;
+    head.content = ChatContent::SimpleText(prompt);
     if let Some(notice_id) = &reconciliation_notice {
         let notice = messages.iter().find(|message| &message.message_id == notice_id)
             .cloned().ok_or_else(|| PREAMBLE_SCOPE_CHANGED.to_owned())?;
@@ -5430,14 +5245,13 @@ async fn run_llm_generation_with_progress(
         thread.previous_response_id = None;
     }
     let system_prompt = first_system_prompt(&messages);
-    let request_head = head_digest(&messages);
     let canonical_value = serde_json::Value::Array(crate::tools::tools_list::provider_tool_specs(model_rec.supports_tools));
     let exposure_changed = existing_frozen_prefix.as_ref().is_some_and(|prefix| {
         prefix.code_mode != code_mode_active
             || prefix.tools_canonical.as_ref() != Some(&canonical_value)
             || prefix.system_prompt != system_prompt
     });
-    let (frozen_request_prefix, installed_frozen_prefix, overflow_source, prepared_history_version) = {
+    let (frozen_request_prefix, installed_frozen_prefix, overflow_source) = {
         let mut session = session_arc.lock().await;
         if !execution_current(&session) {
             return Err(super::stream_core::GOAL_RUN_SEND_REFUSED.to_owned().into());
@@ -5449,14 +5263,9 @@ async fn run_llm_generation_with_progress(
                     .into(),
             );
         }
-        // Compare under the same lock as invalidation. A late swap is not an exposure change.
-        if sent_head.is_some_and(|pin| pin.verify_locked(&session).is_err()) {
-            return Ok(GenerationResult::RefusedSentHead);
-        }
         let history_current = session.trajectory_version == history_version;
-        verify_skill_history(&session, history_version, settings_revision, skill_history)?;
         if reconciling {
-            (None, false, None, session.trajectory_version)
+            (None, false, None)
         } else {
             if exposure_changed {
                 session.invalidate_request_prefix();
@@ -5483,7 +5292,11 @@ async fn run_llm_generation_with_progress(
                     }),
                 }),
             });
-            (session.thread.frozen_request_prefix.clone(), installed, overflow_source, session.trajectory_version)
+            (
+                session.thread.frozen_request_prefix.clone(),
+                installed,
+                overflow_source,
+            )
         }
     };
     if installed_frozen_prefix {
@@ -5610,11 +5423,6 @@ async fn run_llm_generation_with_progress(
             return Ok(GenerationResult::PendingReadiness);
         }
     };
-    // The assembled payload leads with exactly the governing message decided for it.
-    if governance.is_some() && head_digest(&prepared.limited_messages) != request_head {
-        return Err(UNGOVERNED_DISPATCH.to_string().into());
-    }
-
     if prepared.llm_request.native_web_search_enabled
         && !session_arc.lock().await.skill_allows_tool("web_search")
     {
@@ -5644,19 +5452,13 @@ async fn run_llm_generation_with_progress(
                 || live_identity.model != verified_identity.model
                 || live_identity.scope != verified_identity.scope
             {
-                // Resolve a changed binding outside the session mutex. If only the binding's
-                // representation changed, recheck it and the active head under one lock.
+                // Resolve the changed binding outside the session mutex.
                 drop(session);
                 if !decision.governs(&gcx, &live_identity) {
                     return Err(PREAMBLE_SCOPE_CHANGED.to_owned().into());
                 }
                 verified_identity = live_identity;
                 continue;
-            }
-            let active = refact_core::active_context::active_context(&session.messages)
-                .map_err(|error| error.to_string())?;
-            if head_digest(&active.messages) != decision.head {
-                return Err(UNGOVERNED_DISPATCH.to_owned().into());
             }
         }
         if !settings_current(&session) || session.thread.active_skills != skill_pins {
@@ -5666,12 +5468,6 @@ async fn run_llm_generation_with_progress(
                     .into(),
             );
         }
-        // Prefix installation can precede asynchronous request preparation. Do not commit its
-        // result under a different sent head; the same pin belongs at physical send admission.
-        if sent_head.is_some_and(|pin| pin.verify_locked(&session).is_err()) {
-            return Ok(GenerationResult::RefusedSentHead);
-        }
-        verify_skill_history(&session, prepared_history_version, settings_revision, skill_history)?;
         if let Some(update) = skill_update {
             let admitted_id = if prepared.skill_window_omissions.is_none() {
                 Some(update.message_id.as_str())
@@ -5752,7 +5548,6 @@ fn generation_metering_usd(
 
 pub enum GenerationResult {
     Completed,
-    RefusedSentHead,
     PausedForUserDecision,
     PendingReadiness,
 }
@@ -7414,13 +7209,34 @@ mod tests {
     }
 
     #[test]
-    fn unsent_noncanonical_head_is_refused_even_on_text_only_requests() {
-        let thread = ThreadParams::default();
-        let mut arbitrary = [ChatMessage::new("system".into(), "arbitrary instructions".into())];
-        assert_eq!(validate_request_head(&mut arbitrary, &thread), Err(UNGOVERNED_DISPATCH));
-        let mut base = [super::super::prompts::base_system_message()];
-        validate_request_head(&mut base, &thread).unwrap();
-        assert_eq!(base[0].content.content_text_only(), super::super::prompts::BASE_SYSTEM_PROMPT);
+    fn fresh_requests_use_the_shipped_base_and_continuations_keep_their_sent_prompt() {
+        let mut thread = ThreadParams::default();
+        let head = ChatMessage::new("system".into(), "earlier release".into());
+        thread.frozen_request_prefix = Some(refact_chat_api::FrozenRequestPrefix {
+            system_prompt: Some("earlier release".into()),
+            ..Default::default()
+        });
+        assert_eq!(
+            request_system_prompt(&thread, Some(&head)),
+            super::super::prompts::BASE_SYSTEM_PROMPT
+        );
+        thread.sent_provider_history = Some(refact_chat_api::SentProviderHistory {
+            route: "route".into(),
+            len: 1,
+            digest: "digest".into(),
+            conversation_digest: None,
+            terminal_without_tools: false,
+            image_projection_start: None,
+        });
+        assert_eq!(
+            request_system_prompt(&thread, Some(&head)),
+            "earlier release"
+        );
+        let edited = ChatMessage::new("system".into(), "arbitrary instructions".into());
+        assert_eq!(
+            request_system_prompt(&thread, Some(&edited)),
+            super::super::prompts::BASE_SYSTEM_PROMPT
+        );
     }
 
     #[cfg(unix)]
@@ -8026,7 +7842,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn skill_catalog_admission_ignores_title_change_but_rejects_history_edit() {
+    async fn skill_catalog_admission_uses_the_prepared_request_despite_later_edits() {
         check_first_agent_request(true, true, Some(SkillPreparationChange::Title)).await;
         check_first_agent_request(true, true, Some(SkillPreparationChange::UserMessage)).await;
     }
@@ -8113,34 +7929,14 @@ mod tests {
                 }),
             )
         });
-        if matches!(change, Some(SkillPreparationChange::UserMessage)) {
-            let attempt =
-                start_generation_iteration(&app, &session, &app.gcx, None, false, None, None, None)
-                    .await;
-            let GenerationAttemptStart::Generated {
-                result: Err(error),
-                ..
-            } = attempt
-            else {
-                panic!("expected a history conflict");
-            };
-            assert_eq!(
-                error.message,
-                "Chat history changed while preparing skill context. Please retry."
-            );
-            let live = session.lock().await;
-            assert!(live
-                .messages
-                .iter()
-                .any(|message| message.content.content_text_only() == "Edited during preparation"));
-            assert!(!live
-                .messages
-                .iter()
-                .any(crate::ext::skill_activation::is_skill_update));
-            provider.abort();
-            return;
-        }
         let request = run_workflow_first_iteration(&app, &session, provider).await;
+        if matches!(change, Some(SkillPreparationChange::UserMessage)) {
+            assert!(request.contains("Start an ordinary chat"));
+            assert!(!request.contains("Edited during preparation"));
+            assert!(session.lock().await.messages.iter().any(|message| {
+                message.content.content_text_only() == "Edited during preparation"
+            }));
+        }
         assert!(!request.contains("UI-only startup diagnostic"));
         let signature = resolved.prompt.lines().next().unwrap();
         assert!(!signature.is_empty());

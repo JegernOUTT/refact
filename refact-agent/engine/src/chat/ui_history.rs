@@ -1,5 +1,4 @@
 use std::borrow::Cow;
-use std::collections::HashSet;
 use std::io::{self, Write};
 use std::sync::Arc;
 
@@ -9,7 +8,7 @@ use axum::response::{IntoResponse, Response};
 use axum::Json;
 use refact_chat_api::{ChatEvent, ChatMessage};
 use crate::call_validation::{ChatUsage, MeteringUsd};
-use refact_core::active_context::{is_boundary_candidate, is_legacy_summary, parse_reconstruction_report, ActiveContextError};
+use refact_core::active_context::{active_context_mutable_start, ActiveContextError};
 use refact_runtime_api::event_bus::MAX_RECORD_BYTES;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, value::RawValue, Value};
@@ -445,23 +444,12 @@ pub(super) fn same_row(old: &ChatMessage, new: &ChatMessage) -> bool {
 }
 
 fn context_rebuild_reason(messages: &[ChatMessage]) -> Option<&'static str> {
-    let boundary = messages.iter().rposition(is_boundary_candidate);
-    let report = match boundary.map(|index| parse_reconstruction_report(&messages[index])) {
-        Some(Ok(report)) => Some(report),
-        Some(Err(ActiveContextError::UnsupportedVersion(_))) => return Some("unsupported_schema_version"),
-        Some(Err(_)) => return Some("malformed_payload"),
-        None => None,
-    };
-    // Match active_context's validation order, without cloning raw transcript bodies.
-    let suffix = &messages[boundary.map_or(0, |index| index + 1)..];
-    if suffix.iter().any(is_legacy_summary) {
-        return Some("legacy_rebuild_required");
+    match active_context_mutable_start(messages) {
+        Ok(_) => None,
+        Err(ActiveContextError::NeedsExplicitRebuild) => Some("legacy_rebuild_required"),
+        Err(ActiveContextError::UnsupportedVersion(_)) => Some("unsupported_schema_version"),
+        Err(_) => Some("malformed_payload"),
     }
-    let mut ids = HashSet::new();
-    report.iter().flat_map(|report| &report.payload.messages)
-        .chain(suffix)
-        .any(|message| !message.message_id.is_empty() && !ids.insert(&message.message_id))
-        .then_some("malformed_payload")
 }
 
 pub(super) fn event_payload(
@@ -1225,6 +1213,28 @@ mod tests {
         assert_eq!(checkpoint["messages"][0]["tool_call_id"], "python-call");
         assert!(wire_size(&checkpoint, LIVE_PAYLOAD_BYTES).is_some());
         assert!(wire_size(&chat.messages[0], LIVE_PAYLOAD_BYTES).is_none());
+    }
+
+    #[test]
+    fn checkpoints_allow_repeated_snapshots_but_still_reject_invalid_payloads() {
+        use refact_core::active_context::make_reconstruction_report;
+
+        let mut chat = ChatSession::new("chat".into());
+        let mut row = ChatMessage::new("user".into(), "snapshot".into());
+        row.message_id = "repeated".into();
+        let report = make_reconstruction_report(vec![row.clone()], Default::default()).unwrap();
+        chat.messages = vec![report, row.clone(), row];
+        let snapshot = chat.ui_checkpoint().unwrap();
+        assert_eq!(snapshot["context_rebuild_reason"], Value::Null);
+        assert_eq!(snapshot["messages"].as_array().unwrap().len(), 3);
+
+        let report = chat.messages[0]
+            .extra
+            .get_mut("compression_report")
+            .unwrap();
+        report["payload"]["messages"][0]["message_id"] = json!("");
+        let snapshot = chat.ui_checkpoint().unwrap();
+        assert_eq!(snapshot["context_rebuild_reason"], "malformed_payload");
     }
 
     #[test]

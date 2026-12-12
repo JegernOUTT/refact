@@ -305,11 +305,52 @@ describe("computeActiveContext", () => {
     ).toBe("none");
   });
 
-  it("blocks unknown report kinds, missing ids, duplicate ids and recursive payloads", () => {
+  it("keeps the last snapshot at the first position across payload and suffix", () => {
+    const payload = [
+      user("draft", "u"),
+      assistant("draft", "a"),
+      user("final", "u"),
+    ];
+    const messages = [
+      reconstructedReport(payload),
+      user("tail"),
+      assistant("partial", "a"),
+      assistant("final", "a"),
+    ];
+    const result = computeActiveContext(messages);
+
+    expect(result.status).toBe("reconstructed");
+    expect(result.reason).toBeNull();
+    expect(isGenerationGatedByContext(result)).toBe(false);
+    expect(result.active).toEqual([payload[2], messages[3], messages[1]]);
+    expect(result.suffixCount).toBe(3);
+    expect(result.transcript).toBe(messages);
+    expect(result.metadata?.payload.messages).toHaveLength(3);
+    expect(payload[0].content).toBe("draft");
+  });
+
+  it("keeps anonymous rows distinct when ordinary snapshots repeat", () => {
+    const messages = [
+      user("draft", "u"),
+      assistant("first", ""),
+      assistant("second", ""),
+      user("final", "u"),
+    ];
+    const result = computeActiveContext(messages);
+    expect(result.active).toEqual([messages[3], messages[1], messages[2]]);
+    expect(result.transcript).toBe(messages);
+    expect(messages[0].content).toBe("draft");
+  });
+
+  it("blocks unknown report kinds, missing ids and recursive payloads", () => {
     for (const report of [
       reconstructedReport([user("x")], { kind: "future_history" }),
       reconstructedReport([{ role: "user", content: "no id" }]),
-      reconstructedReport([user("one", "same"), user("two", "same")]),
+      reconstructedReport([user("empty id", "")]),
+      reconstructedReport([
+        { ...legacySummary(), message_id: "same" },
+        user("valid", "same"),
+      ]),
       reconstructedReport([reconstructedReport([user("nested")])]),
       reconstructedReport([]),
     ])

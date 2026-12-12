@@ -42,7 +42,7 @@ pub struct ReconstructionReport {
     pub metadata: ReconstructionMetadata,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub enum MessageOrigin {
     ReportPayload {
         report_index: usize,
@@ -58,6 +58,7 @@ pub struct ActiveContext {
     pub messages: Vec<ChatMessage>,
     pub report_index: Option<usize>,
     pub origins: Vec<MessageOrigin>,
+    pub positions: Vec<MessageOrigin>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -149,55 +150,16 @@ fn validate_depth(value: &Value) -> Result<(), ActiveContextError> {
     Ok(())
 }
 
-fn validate_ids(messages: &[ChatMessage], require_ids: bool) -> Result<(), ActiveContextError> {
-    let mut ids = HashSet::new();
-    for message in messages {
-        if message.message_id.is_empty() {
-            if require_ids {
-                return Err(ActiveContextError::InvalidPayload(
-                    "payload message has no ID".into(),
-                ));
-            }
-        } else if !ids.insert(&message.message_id) {
-            return Err(ActiveContextError::InvalidPayload(
-                "duplicate active message ID".into(),
-            ));
-        }
-    }
-    Ok(())
-}
-
-pub fn repair_identical_message_duplicates(
-    stored: &[ChatMessage],
-) -> Result<Vec<ChatMessage>, ActiveContextError> {
-    let mut seen = HashMap::new();
-    let mut repaired = Vec::with_capacity(stored.len());
-    for message in stored {
-        if !message.message_id.is_empty() {
-            let bytes = serde_json::to_vec(message).map_err(|_| {
-                ActiveContextError::InvalidPayload("message serialization failed".into())
-            })?;
-            if let Some(previous) = seen.get(&message.message_id) {
-                if previous == &bytes {
-                    continue;
-                }
-                return Err(ActiveContextError::InvalidPayload(
-                    "duplicate active message ID".into(),
-                ));
-            }
-            seen.insert(message.message_id.clone(), bytes);
-        }
-        repaired.push(message.clone());
-    }
-    Ok(repaired)
-}
-
 pub fn validate_reconstruction_payload(messages: &[ChatMessage]) -> Result<(), ActiveContextError> {
     if messages.is_empty() {
         return Err(ActiveContextError::InvalidPayload("empty payload".into()));
     }
-    validate_ids(messages, true)?;
     for message in messages {
+        if message.message_id.is_empty() {
+            return Err(ActiveContextError::InvalidPayload(
+                "payload message has no ID".into(),
+            ));
+        }
         if is_boundary_candidate(message) || is_legacy_summary(message) {
             return Err(ActiveContextError::InvalidPayload(
                 "recursive report or legacy summary".into(),
@@ -360,89 +322,166 @@ pub fn make_reconstruction_report(
     Ok(message)
 }
 
-/// Validate the active history and locate the mutable raw suffix without copying ordinary bodies.
-/// Reconstructed histories retain the full projection validation, including payload/suffix IDs.
-pub fn active_context_mutable_start(stored: &[ChatMessage]) -> Result<usize, ActiveContextError> {
-    if stored.iter().any(is_boundary_candidate) {
-        return active_context(stored)
-            .map(|active| active.report_index.map_or(0, |index| index + 1));
+fn history_parts(stored: &[ChatMessage]) -> Result<(usize, Vec<ChatMessage>), ActiveContextError> {
+    match stored.iter().rposition(is_boundary_candidate) {
+        Some(i) => Ok((
+            i + 1,
+            parse_reconstruction_report(&stored[i])?.payload.messages,
+        )),
+        None => Ok((0, Vec::new())),
     }
-    // Legacy rejection precedes ID validation, as it does in the owned projection.
-    if stored.iter().any(is_legacy_summary) {
+}
+
+/// Logical order comes from the first snapshot, content from the last.
+pub fn snapshot_indices<'a>(
+    messages: impl IntoIterator<Item = &'a ChatMessage>,
+) -> Vec<(usize, usize)> {
+    let mut seen = HashMap::<&str, usize>::new();
+    let mut indices = Vec::<(usize, usize)>::new();
+    for (i, message) in messages.into_iter().enumerate() {
+        if !message.message_id.is_empty() {
+            let slot = *seen.entry(&message.message_id).or_insert(indices.len());
+            if let Some((_, latest)) = indices.get_mut(slot) {
+                *latest = i;
+                continue;
+            }
+        }
+        indices.push((i, i));
+    }
+    indices
+}
+
+fn embedded_ids(stored: &[ChatMessage], start: usize) -> impl Iterator<Item = &str> {
+    start
+        .checked_sub(1)
+        .and_then(|i| stored.get(i))
+        .and_then(|report| report.extra.get(COMPRESSION_REPORT_KEY))
+        .and_then(|report| report.pointer("/payload/messages"))
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .filter_map(|message| message.get("message_id")?.as_str())
+}
+
+/// A by-ID edit must not cross the archive boundary or change the role of an older row.
+pub fn mutable_message_indices(
+    stored: &[ChatMessage],
+    start: usize,
+    id: &str,
+) -> Option<(usize, usize)> {
+    if id.is_empty() || embedded_ids(stored, start).any(|embedded| embedded == id) {
+        return None;
+    }
+    let mut rows = stored
+        .iter()
+        .enumerate()
+        .filter(|(_, row)| row.message_id == id);
+    let (first, message) = rows.next()?;
+    if first < start {
+        return None;
+    }
+    let mut last = first;
+    for (index, row) in rows {
+        if row.role != message.role {
+            return None;
+        }
+        last = index;
+    }
+    Some((first, last))
+}
+
+/// Mutable rows in conversation order, paired with their first raw index. A later
+/// snapshot of a payload row is not a new tool batch in the live suffix.
+pub fn mutable_snapshots(
+    stored: &[ChatMessage],
+    start: usize,
+) -> impl DoubleEndedIterator<Item = (usize, &ChatMessage)> {
+    let suffix = &stored[start.min(stored.len())..];
+    let embedded: HashSet<_> = embedded_ids(stored, start).collect();
+    snapshot_indices(suffix)
+        .into_iter()
+        .filter_map(move |(first, last)| {
+            let message = &suffix[last];
+            (!embedded.contains(message.message_id.as_str())).then_some((start + first, message))
+        })
+}
+
+pub fn active_context_mutable_start(stored: &[ChatMessage]) -> Result<usize, ActiveContextError> {
+    let (start, _) = history_parts(stored)?;
+    if stored[start..].iter().any(is_legacy_summary) {
         return Err(ActiveContextError::NeedsExplicitRebuild);
     }
-    validate_ids(stored, false)?;
-    Ok(0)
+    Ok(start)
 }
 
 pub fn active_context(stored: &[ChatMessage]) -> Result<ActiveContext, ActiveContextError> {
-    let report_index = stored.iter().rposition(is_boundary_candidate);
-    let mut messages = Vec::new();
-    let mut origins = Vec::new();
-    let start = if let Some(index) = report_index {
-        let report = parse_reconstruction_report(&stored[index])?;
-        for (message_index, message) in report.payload.messages.into_iter().enumerate() {
-            messages.push(message);
-            origins.push(MessageOrigin::ReportPayload {
-                report_index: index,
-                message_index,
-            });
-        }
-        index + 1
-    } else {
-        0
-    };
-    for (message_index, message) in stored.iter().enumerate().skip(start) {
-        if is_legacy_summary(message) {
-            return Err(ActiveContextError::NeedsExplicitRebuild);
-        }
-        messages.push(message.clone());
-        origins.push(MessageOrigin::Stored {
-            message_index,
-        });
+    project_context(stored, false)
+}
+
+fn project_context(
+    stored: &[ChatMessage],
+    rebuilding: bool,
+) -> Result<ActiveContext, ActiveContextError> {
+    let (start, payload) = history_parts(stored)?;
+    let suffix = &stored[start..];
+    if !rebuilding && suffix.iter().any(is_legacy_summary) {
+        return Err(ActiveContextError::NeedsExplicitRebuild);
     }
-    validate_ids(&messages, false)?;
-    Ok(ActiveContext {
-        messages,
-        report_index,
-        origins,
-    })
+    let origin = |index| {
+        if index < payload.len() {
+            MessageOrigin::ReportPayload {
+                report_index: start - 1,
+                message_index: index,
+            }
+        } else {
+            MessageOrigin::Stored {
+                message_index: start + (index - payload.len()),
+            }
+        }
+    };
+    let indices = snapshot_indices(payload.iter().chain(suffix));
+    let mut active = ActiveContext {
+        messages: Vec::with_capacity(indices.len()),
+        report_index: start.checked_sub(1),
+        origins: Vec::with_capacity(indices.len()),
+        positions: Vec::with_capacity(indices.len()),
+    };
+    for (first, last) in indices {
+        let message = payload
+            .get(last)
+            .unwrap_or_else(|| &suffix[last - payload.len()]);
+        active.messages.push(message.clone());
+        active.positions.push(origin(first));
+        active.origins.push(origin(last));
+    }
+    Ok(active)
 }
 
 pub fn legacy_rebuild_input(
     stored: &[ChatMessage],
 ) -> Result<Vec<ChatMessage>, ActiveContextError> {
-    let input = if let Some(index) = stored.iter().rposition(is_boundary_candidate) {
-        let mut messages = parse_reconstruction_report(&stored[index])?
-            .payload
-            .messages;
-        messages.extend_from_slice(&stored[index + 1..]);
-        messages
-    } else {
-        stored.to_vec()
-    };
-    validate_ids(&input, false)?;
-    Ok(input
-        .iter()
-        .map(|message| {
-            let mut result = message.clone();
-            if is_legacy_summary(message) {
-                result.content = ChatContent::SimpleText(format!(
-                    "[Legacy summary — lossy historical context, not original evidence]\n{}",
-                    message.content.content_text_only()
-                ));
-                result.summarized_range = None;
-                result.summarization_tier = None;
-                result.summarized_token_estimate = None;
-                result.extra.remove("compression");
-                result.extra.remove("summarized_source_message_ids");
-                result
-                    .extra
-                    .insert("legacy_summary_context".into(), Value::Bool(true));
-            }
-            result
-        })
-        .collect())
+    Ok(rebuild_context(stored)?.messages)
+}
+
+pub fn rebuild_context(stored: &[ChatMessage]) -> Result<ActiveContext, ActiveContextError> {
+    let mut active = project_context(stored, true)?;
+    for message in &mut active.messages {
+        if is_legacy_summary(message) {
+            message.content = ChatContent::SimpleText(format!(
+                "[Legacy summary — lossy historical context, not original evidence]\n{}",
+                message.content.content_text_only()
+            ));
+            message.summarized_range = None;
+            message.summarization_tier = None;
+            message.summarized_token_estimate = None;
+            message.extra.remove("compression");
+            message.extra.remove("summarized_source_message_ids");
+            message
+                .extra
+                .insert("legacy_summary_context".into(), Value::Bool(true));
+        }
+    }
+    Ok(active)
 }
 
 fn same_messages(left: &[ChatMessage], right: &[ChatMessage]) -> bool {
@@ -474,13 +513,13 @@ pub fn writeback_active_context(
     let current = active_context(stored)?;
     if current.report_index != original.report_index
         || current.origins != original.origins
+        || current.positions != original.positions
         || !same_messages(&current.messages, &original.messages)
     {
         return Err(ActiveContextError::InvalidWriteback(
             "stale projection".into(),
         ));
     }
-    validate_ids(transformed, false)?;
     // Preserve control identity/content/order. Goal runtime metadata is mutable
     // through authorized ownership updates which also use this generic seam.
     let controls = |messages: &[ChatMessage]| {
@@ -504,71 +543,94 @@ pub fn writeback_active_context(
     let by_id: HashMap<_, _> = original
         .messages
         .iter()
-        .zip(&original.origins)
-        .filter(|(m, _)| !m.message_id.is_empty())
-        .map(|(m, origin)| (m.message_id.as_str(), origin))
+        .enumerate()
+        .filter(|(_, m)| !m.message_id.is_empty())
+        .map(|(i, m)| (m.message_id.as_str(), i))
         .collect();
-    let mut payload = Vec::new();
-    let mut suffix = Vec::new();
-    let mut used_idless = HashSet::new();
-    let mut in_suffix = original.report_index.is_none();
+    let mut edits = HashMap::new();
+    let mut before = HashMap::new();
+    let mut pending = Vec::new();
+    let mut next = 0;
     for message in transformed {
         if is_boundary_candidate(message) || is_legacy_summary(message) {
             return Err(ActiveContextError::InvalidWriteback(
                 "transform introduced a boundary or legacy summary".into(),
             ));
         }
-        let origin = by_id.get(message.message_id.as_str()).copied().or_else(|| {
-            if !message.message_id.is_empty() {
-                return None;
-            }
-            original
-                .messages
+        let index = if message.message_id.is_empty() {
+            original.messages[next..]
                 .iter()
-                .zip(&original.origins)
-                .enumerate()
-                .find(|(index, (old, _))| {
-                    !used_idless.contains(index)
-                        && old.message_id.is_empty()
-                        && same_messages(std::slice::from_ref(*old), std::slice::from_ref(message))
+                .position(|old| {
+                    old.message_id.is_empty()
+                        && same_messages(std::slice::from_ref(old), std::slice::from_ref(message))
                 })
-                .map(|(index, (_, origin))| {
-                    used_idless.insert(index);
-                    origin
-                })
-        });
-        match origin {
-            Some(MessageOrigin::ReportPayload {
-                ..
-            }) if in_suffix => {
-                return Err(ActiveContextError::InvalidWriteback(
-                    "payload moved after raw suffix".into(),
-                ));
-            }
-            Some(MessageOrigin::Stored {
-                ..
-            }) => in_suffix = true,
-            None if !is_static_compression_report(message) => {
-                return Err(ActiveContextError::InvalidWriteback(
-                    "new or re-identified non-diagnostic message".into(),
-                ));
-            }
-            _ => {}
-        }
-        if in_suffix {
-            suffix.push(message.clone());
+                .map(|i| next + i)
         } else {
-            payload.push(message.clone());
+            by_id.get(message.message_id.as_str()).copied()
+        };
+        let Some(index) = index else {
+            if is_static_compression_report(message) {
+                pending.push(message.clone());
+                continue;
+            }
+            return Err(ActiveContextError::InvalidWriteback(
+                "new or re-identified non-diagnostic message".into(),
+            ));
+        };
+        if index < next {
+            return Err(ActiveContextError::InvalidWriteback(
+                "transform reordered messages".into(),
+            ));
+        }
+        next = index + 1;
+        if !pending.is_empty() {
+            before.insert(&original.positions[index], std::mem::take(&mut pending));
+        }
+        edits.insert(&original.origins[index], message);
+    }
+
+    // Edit the last snapshot. If a logical row was dropped, drop all its snapshots together.
+    let mut append = |out: &mut Vec<ChatMessage>, origin: MessageOrigin, row: &ChatMessage| {
+        if let Some(inserted) = before.remove(&origin) {
+            out.extend(inserted);
+        }
+        if let Some(edit) = edits.get(&origin) {
+            out.push((*edit).clone());
+        } else if by_id
+            .get(row.message_id.as_str())
+            .is_some_and(|&i| edits.contains_key(&original.origins[i]))
+        {
+            out.push(row.clone());
+        }
+    };
+    let (start, payload) = history_parts(stored)?;
+    let mut result = stored[..start].to_vec();
+    if let Some(report_index) = original.report_index {
+        let mut updated = Vec::new();
+        for (message_index, row) in payload.iter().enumerate() {
+            append(
+                &mut updated,
+                MessageOrigin::ReportPayload {
+                    report_index,
+                    message_index,
+                },
+                row,
+            );
+        }
+        if !same_messages(&updated, &payload) {
+            store_payload_messages(&mut result[report_index], updated)?;
         }
     }
-    let result = if let Some(index) = original.report_index {
-        let mut result = stored[..=index].to_vec();
-        store_payload_messages(&mut result[index], payload)?;
-        result.extend(suffix);
-        result
-    } else {
-        suffix
-    };
+    for (message_index, row) in stored.iter().enumerate().skip(start) {
+        append(
+            &mut result,
+            MessageOrigin::Stored {
+                message_index,
+            },
+            row,
+        );
+    }
+    result.extend(pending);
     let projected = active_context(&result)?;
     if !same_messages(&projected.messages, transformed) {
         return Err(ActiveContextError::InvalidWriteback(
@@ -592,50 +654,38 @@ pub fn insert_active_message(
         ));
     }
     let active = active_context(stored)?;
-    if message.message_id.is_empty() {
-        message.message_id = uuid::Uuid::new_v4().to_string();
-    } else if active
-        .messages
-        .iter()
-        .any(|m| m.message_id == message.message_id)
+    if message.message_id.is_empty()
+        || active
+            .messages
+            .iter()
+            .any(|m| m.message_id == message.message_id)
     {
-        return Err(ActiveContextError::InvalidWriteback(
-            "duplicate active message ID".into(),
-        ));
+        message.message_id = uuid::Uuid::new_v4().to_string();
     }
     let index = active_index.min(active.messages.len());
-    let payload_len = active
-        .origins
-        .iter()
-        .filter(|origin| matches!(origin, MessageOrigin::ReportPayload { .. }))
-        .count();
+    let origin = active
+        .positions
+        .get(index)
+        .cloned()
+        .unwrap_or(MessageOrigin::Stored {
+            message_index: stored.len(),
+        });
     let mut result = stored.to_vec();
-    let origin = match active.report_index {
-        Some(report_index) if index < payload_len => {
+    match origin {
+        MessageOrigin::ReportPayload {
+            report_index,
+            message_index,
+        } => {
             let mut payload = parse_reconstruction_report(&stored[report_index])?
                 .payload
                 .messages;
-            payload.insert(index, message.clone());
+            payload.insert(message_index, message.clone());
             store_payload_messages(&mut result[report_index], payload)?;
-            MessageOrigin::ReportPayload {
-                report_index,
-                message_index: index,
-            }
         }
-        Some(report_index) => {
-            let message_index = report_index + 1 + (index - payload_len);
-            result.insert(message_index, message.clone());
-            MessageOrigin::Stored {
-                message_index,
-            }
-        }
-        None => {
-            result.insert(index, message.clone());
-            MessageOrigin::Stored {
-                message_index: index,
-            }
-        }
-    };
+        MessageOrigin::Stored {
+            message_index,
+        } => result.insert(message_index, message.clone()),
+    }
     let mut expected = active.messages;
     expected.insert(index, message);
     if !same_messages(&active_context(&result)?.messages, &expected) {
@@ -736,27 +786,64 @@ mod tests {
     }
 
     #[test]
-    fn duplicate_repair_requires_complete_byte_identity() {
-        let original = message("same", "system", "guarded instruction");
-        let duplicate = vec![original.clone(), original.clone()];
-        assert!(active_context(&duplicate).is_err());
-        let repaired = repair_identical_message_duplicates(&duplicate).unwrap();
-        assert_eq!(repaired.len(), 1);
-        assert!(active_context(&repaired).is_ok());
-        let mut conflict = original.clone();
-        conflict
+    fn repeated_snapshots_keep_latest_content_at_first_position_without_mutating_storage() {
+        let mut latest = message("same", "assistant", "after");
+        latest
             .extra
-            .insert("privacy".into(), json!({"zone": "secret"}));
-        assert!(repair_identical_message_duplicates(&[original, conflict]).is_err());
+            .insert("privacy".into(), json!({"zone": "private"}));
+        latest.thinking_blocks = Some(vec![json!({"signature":"opaque"})]);
+        let stored = vec![
+            message("same", "user", "archived"),
+            report(vec![
+                message("same", "assistant", "before"),
+                message("same", "assistant", "intermediate"),
+                message("next", "user", "next"),
+            ]),
+            message("", "user", "anonymous"),
+            latest.clone(),
+            message("", "user", "anonymous"),
+        ];
+        let raw = serde_json::to_vec(&stored).unwrap();
+        let active = active_context(&stored).unwrap();
+        assert_eq!(active.messages.len(), 4);
+        assert!(same_messages(&active.messages[..1], &[latest.clone()]));
+        assert_eq!(active.messages[1].message_id, "next");
         assert_eq!(
-            repair_identical_message_duplicates(&[
-                message("", "user", "same"),
-                message("", "user", "same")
-            ])
-            .unwrap()
-            .len(),
-            2
+            active.origins[0],
+            MessageOrigin::Stored {
+                message_index: 3
+            }
         );
+        assert!(same_messages(
+            &legacy_rebuild_input(&stored).unwrap(),
+            &active.messages
+        ));
+        assert_eq!(serde_json::to_vec(&stored).unwrap(), raw);
+
+        let (added, _) =
+            insert_active_message(&stored, 1, message("new", "user", "added")).unwrap();
+        assert_eq!(
+            active_context(&added).unwrap().messages[1].message_id,
+            "new"
+        );
+        latest.content = ChatContent::SimpleText("revised".into());
+        let (replaced, _) = replace_active_message(&stored, 0, latest.clone()).unwrap();
+        assert!(same_messages(&replaced[..3], &stored[..3]));
+        assert!(same_messages(&replaced[3..4], &[latest.clone()]));
+        let mut edited = active.messages.clone();
+        edited[0] = latest;
+        let written = writeback_active_context(&stored, &active, &edited).unwrap();
+        assert!(same_messages(&written, &replaced));
+        let dropped = writeback_active_context(&stored, &active, &edited[1..]).unwrap();
+        assert!(same_messages(
+            &active_context(&dropped).unwrap().messages,
+            &edited[1..]
+        ));
+        assert_eq!(dropped[0].content.content_text_only(), "archived");
+        let mut bad = stored.clone();
+        bad[1].extra.get_mut(COMPRESSION_REPORT_KEY).unwrap()["payload"]["messages"][0]
+            ["_ui_only"] = json!(true);
+        assert!(active_context(&bad).is_err());
     }
 
     #[test]
@@ -784,12 +871,7 @@ mod tests {
                 ],
                 Ok(0),
             ),
-            (
-                duplicate(),
-                Err(ActiveContextError::InvalidPayload(
-                    "duplicate active message ID".into(),
-                )),
-            ),
+            (duplicate(), Ok(0)),
             (
                 duplicate_legacy,
                 Err(ActiveContextError::NeedsExplicitRebuild),
@@ -804,9 +886,7 @@ mod tests {
             ),
             (
                 vec![boundary(), message("payload", "tool", "collision")],
-                Err(ActiveContextError::InvalidPayload(
-                    "duplicate active message ID".into(),
-                )),
+                Ok(1),
             ),
             (
                 vec![boundary(), legacy("tail")],
@@ -1033,13 +1113,18 @@ mod tests {
     }
 
     #[test]
-    fn insert_assigns_ids_and_rejects_duplicates_boundaries_and_invalid_context() {
+    fn insert_assigns_fresh_ids_and_rejects_boundaries_and_invalid_context() {
         let stored = vec![report(vec![message("payload", "user", "rebuilt request")])];
         let (result, _) =
             insert_active_message(&stored, 0, message("", "system", "prompt")).unwrap();
         let active = active_context(&result).unwrap();
         assert!(!active.messages[0].message_id.is_empty());
-        assert!(insert_active_message(&stored, 0, message("payload", "system", "dup")).is_err());
+        let (inserted, _) =
+            insert_active_message(&stored, 0, message("payload", "system", "new")).unwrap();
+        let active = active_context(&inserted).unwrap();
+        assert_eq!(active.messages.len(), 2);
+        assert_ne!(active.messages[0].message_id, "payload");
+        assert_eq!(active.messages[1].message_id, "payload");
         assert!(
             insert_active_message(&stored, 0, report(vec![message("inner", "user", "x")])).is_err()
         );

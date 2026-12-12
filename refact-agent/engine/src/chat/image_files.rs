@@ -463,7 +463,9 @@ mod tests {
             if current.load(Ordering::Acquire) {
                 Ok(())
             } else {
-                Err(LlmStreamError::scoped_refusal(super::super::generation::SENT_HEAD_CHANGED.into()))
+                Err(LlmStreamError::scoped_refusal(
+                    super::super::generation::PREAMBLE_SCOPE_CHANGED.into(),
+                ))
             }
         };
         let error = send_gemini(
@@ -474,7 +476,10 @@ mod tests {
             },
             &authorize,
         ).await.unwrap_err();
-        assert_eq!(error.message, super::super::generation::SENT_HEAD_CHANGED);
+        assert_eq!(
+            error.message,
+            super::super::generation::PREAMBLE_SCOPE_CHANGED
+        );
         assert!(!error.permits_automatic_retry());
         assert_eq!(checks.load(Ordering::Relaxed), 2);
         server.await.unwrap();
