@@ -31,6 +31,7 @@ static TOKENIZER_BACKGROUND_PARSE: Semaphore = Semaphore::const_new(1);
 #[cfg(test)]
 tokio::task_local! {
     static PARSE_HOLD: Arc<dyn Fn() + Send + Sync>;
+    static TOKENIZER_BODY_STARTED: Arc<Notify>;
 }
 
 #[derive(Clone, PartialEq, Eq, Hash)]
@@ -256,6 +257,10 @@ async fn download_tokenizer_file(
             return Err("tokenizer exceeds size limit".to_string());
         }
         bytes.extend_from_slice(&chunk);
+        #[cfg(test)]
+        if !chunk.is_empty() {
+            let _ = TOKENIZER_BODY_STARTED.try_with(|started| started.notify_one());
+        }
     }
     Ok(bytes)
 }
@@ -1493,42 +1498,52 @@ mod tests {
         );
     }
 
-    #[tokio::test(start_paused = true)]
+    #[tokio::test]
     async fn tokenizer_request_timeout_covers_stalled_response_body() {
         use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::time::{timeout, timeout_at, Instant};
 
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let url = format!("http://{}/tokenizer.json", listener.local_addr().unwrap());
-        let (headers_tx, headers_rx) = tokio::sync::oneshot::channel();
-        let (release_tx, release_rx) = tokio::sync::oneshot::channel();
-        let server = tokio::spawn(async move {
+        let client = reqwest::Client::builder().no_proxy().build().unwrap();
+        let body_started = Arc::new(Notify::new());
+        let download = TOKENIZER_BODY_STARTED.scope(
+            body_started.clone(),
+            download_tokenizer_file(&client, &url, ""),
+        );
+        tokio::pin!(download);
+        let stall_body = async {
             let (mut stream, _) = listener.accept().await.unwrap();
-            let mut request = [0; 4096];
-            let _ = stream.read(&mut request).await.unwrap();
+            let mut headers = Vec::new();
+            while !headers.ends_with(b"\r\n\r\n") {
+                assert!(headers.len() < 16 * 1024);
+                headers.push(stream.read_u8().await.unwrap());
+            }
+            assert!(headers.starts_with(b"GET /tokenizer.json HTTP/1.1\r\n"));
             stream
                 .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 100\r\nConnection: close\r\n\r\nx")
                 .await
                 .unwrap();
-            let _ = headers_tx.send(());
-            let _ = release_rx.await;
-        });
-        let client = tokio::spawn(async move {
-            download_tokenizer_file(&reqwest::Client::new(), &url, "").await
-        });
-        headers_rx
+            body_started.notified().await;
+            stream
+        };
+        let started = Instant::now();
+        assert!(futures::poll!(download.as_mut()).is_pending());
+        let latest_deadline = Instant::now() + TOKENIZER_REQUEST_TIMEOUT;
+        let _peer = tokio::select! {
+            result = &mut download => panic!("download ended before the body stalled: {result:?}"),
+            peer = timeout(Duration::from_secs(5), stall_body) => {
+                peer.expect("tokenizer client did not consume the partial response")
+            }
+        };
+
+        tokio::time::pause();
+        let error = timeout_at(latest_deadline + Duration::from_secs(1), download)
             .await
-            .expect("server did not send response headers");
-        tokio::time::advance(TOKENIZER_REQUEST_TIMEOUT + Duration::from_secs(1)).await;
-        tokio::task::yield_now().await;
-        let timed_out = client.is_finished();
-        let _ = release_tx.send(());
-        server.await.expect("server task failed");
-        let result = client.await.expect("client task failed");
-        assert!(timed_out, "client did not finish at the request timeout");
-        assert!(
-            result.is_err(),
-            "stalled response body unexpectedly succeeded"
-        );
+            .expect("stalled body outlived the request timeout")
+            .unwrap_err();
+        assert!(started.elapsed() >= TOKENIZER_REQUEST_TIMEOUT);
+        assert_eq!(error, "failed to read tokenizer response");
     }
 
     #[tokio::test]
