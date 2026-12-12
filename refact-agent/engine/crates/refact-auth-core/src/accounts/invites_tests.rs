@@ -501,6 +501,99 @@ fn concurrent_redeemers_never_exceed_the_allowed_uses() {
 }
 
 #[test]
+fn concurrent_redeemers_in_independent_stores_share_one_invite_use() {
+    let dir = written(&with_invite(1));
+    let names = ["Coral", "Dawn", "Ember", "Fern"];
+    let barrier = Barrier::new(names.len());
+    let scope_id = project(PROJECT);
+    let results = thread::scope(|scope| {
+        let handles = names.map(|name| {
+            let store = store_in(dir.path());
+            let (barrier, scope_id) = (&barrier, &scope_id);
+            scope.spawn(move || {
+                barrier.wait();
+                store.redeem_invite(KNOWN_CODE, scope_id, name, JOIN_PASSWORD, at(ISSUED))
+            })
+        });
+        handles.map(|handle| handle.join().unwrap())
+    });
+    let mut winner = None;
+    for (name, outcome) in names.into_iter().zip(results) {
+        match outcome {
+            Ok(redemption) => {
+                assert!(winner.is_none(), "single-use invite was redeemed twice");
+                winner = Some((name, redemption));
+            }
+            Err(error) => assert_eq!(error, InviteError::Unavailable, "{name}"),
+        }
+    }
+    let (name, redemption) = winner.expect("one redemption must succeed");
+    let account = redemption.session().account();
+    let token = redemption.session().token().as_str();
+    assert_eq!(account.username().as_str(), name);
+    assert_eq!(account.role(), AccountRole::User);
+    let grant = redemption.grant().unwrap();
+    assert_eq!(grant.account(), account.id());
+    assert_eq!(grant.project(), &scope_id);
+    assert_eq!(grant.access(), &InviteAccess::Everything {});
+
+    let reopened = store_in(dir.path());
+    let (state, session) = reopened.state_with_session(Some(token)).unwrap();
+    assert!(session.is_none());
+    let expected = [
+        (ALICE_ID, "Alice", AccountRole::Admin),
+        (BOB_ID, "Bob", AccountRole::User),
+        (account.id().as_str(), name, AccountRole::User),
+    ];
+    assert_eq!(state.accounts().len(), expected.len());
+    for (id, username, role) in expected {
+        let stored = state
+            .accounts()
+            .iter()
+            .find(|a| a.id().as_str() == id)
+            .unwrap();
+        assert_eq!(stored.username().as_str(), username);
+        assert_eq!(stored.role(), role);
+    }
+    assert_eq!(usable(&reopened, KNOWN_CODE, PROJECT, at(ISSUED)), None);
+    assert_eq!(
+        reopened
+            .redeem_invite(KNOWN_CODE, &scope_id, "Gale", JOIN_PASSWORD, at(ISSUED))
+            .unwrap_err(),
+        InviteError::Unavailable
+    );
+    assert_eq!(
+        reopened.pending_grant(account.id()).unwrap().as_ref(),
+        Some(grant)
+    );
+    assert_eq!(
+        reopened.sign_in(name, JOIN_PASSWORD).unwrap_err(),
+        SignInError::Denied
+    );
+    let stored = persisted(dir.path());
+    assert!(stored.get("invites").is_none());
+    assert_eq!(stored["pending_grants"].as_array().unwrap().len(), 1);
+    assert_eq!(
+        stored["browser_sessions"],
+        json!([{"account_id": account.id().as_str(), "token_sha256": digest(token)}])
+    );
+
+    assert!(reopened.complete_pending_grant(grant).unwrap());
+    let ready = store_in(dir.path());
+    assert_eq!(ready.pending_grant(account.id()).unwrap(), None);
+    assert!(!ready.complete_pending_grant(grant).unwrap());
+    let resolved = ready.session_account(token).unwrap().unwrap();
+    assert_eq!(resolved.id(), account.id());
+    assert_eq!(resolved.username().as_str(), name);
+    assert_eq!(resolved.role(), AccountRole::User);
+    let after = persisted(dir.path());
+    assert!(after.get("pending_grants").is_none());
+    assert_eq!(after["browser_sessions"], stored["browser_sessions"]);
+    let signed_in = ready.sign_in(name, JOIN_PASSWORD).unwrap();
+    assert_eq!(signed_in.account().id(), account.id());
+}
+
+#[test]
 fn concurrent_redeemers_of_one_username_have_one_winner() {
     let dir = written(&document("on"));
     let store = store_in(dir.path());
