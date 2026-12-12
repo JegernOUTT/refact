@@ -35,6 +35,7 @@ struct Shared {
     slot: Slot,
     active_ops: usize,
     pending_waits: usize,
+    draining_waits: usize,
     cancelled: bool,
 }
 
@@ -72,13 +73,18 @@ impl Drop for OperationGuard {
 
 pub struct WaitGuard {
     inner: Arc<Inner>,
+    draining: bool,
 }
 
 impl Drop for WaitGuard {
     fn drop(&mut self) {
         {
             let mut state = self.inner.lock();
-            state.pending_waits = state.pending_waits.saturating_sub(1);
+            if self.draining {
+                state.draining_waits -= 1;
+            } else {
+                state.pending_waits -= 1;
+            }
         }
         self.inner.wake();
     }
@@ -147,6 +153,7 @@ impl RunExecution {
                     slot: Slot::Running(permit),
                     active_ops: 0,
                     pending_waits: 0,
+                    draining_waits: 0,
                     cancelled: false,
                 }),
                 notify: Notify::new(),
@@ -165,7 +172,7 @@ impl RunExecution {
         if matches!(state.slot, Slot::Acquiring) {
             return ExecutionState::Acquiring;
         }
-        if state.pending_waits > 0 {
+        if state.pending_waits > 0 || state.draining_waits > 0 {
             ExecutionState::Suspending
         } else {
             ExecutionState::Running
@@ -267,6 +274,7 @@ impl RunExecution {
         self.inner.wake();
         WaitGuard {
             inner: self.inner.clone(),
+            draining: false,
         }
     }
 
@@ -342,6 +350,21 @@ impl RunExecution {
 
     pub async fn suspend_for_wait(&self) -> Result<ParkOutcome, AdmissionError> {
         let _request = self.begin_wait();
+        self.park_when_drained().await
+    }
+
+    /// Park a runner for a tool wait, without blocking nested admissions by
+    /// operations that are still running (possibly in detached tool jobs).
+    pub(crate) async fn suspend_when_idle(&self) -> Result<ParkOutcome, AdmissionError> {
+        self.inner.lock().draining_waits += 1;
+        let _drain = WaitGuard {
+            inner: self.inner.clone(),
+            draining: true,
+        };
+        self.park_when_drained().await
+    }
+
+    async fn park_when_drained(&self) -> Result<ParkOutcome, AdmissionError> {
         loop {
             let notified = self.inner.notify.notified();
             tokio::pin!(notified);
@@ -1130,6 +1153,34 @@ mod tests {
         drop(operation);
         assert_eq!(suspend.await.unwrap(), ParkOutcome::Parked);
         assert_eq!(execution.state(), ExecutionState::Parked);
+        assert_eq!(sched.snapshot().active, 0);
+    }
+
+    #[tokio::test]
+    async fn tool_suspension_allows_nested_admission_until_operations_drain() {
+        let sched = scheduler(2);
+        let execution = RunExecution::new(permit_for(&sched, "run").await);
+        let outer = execution.begin_operation().await.unwrap();
+        let mut cancelled = Box::pin(execution.suspend_when_idle());
+        assert!(futures::poll!(&mut cancelled).is_pending());
+        assert_eq!(execution.state(), ExecutionState::Suspending);
+        drop(cancelled);
+        assert_eq!(execution.state(), ExecutionState::Running);
+        let mut suspend = Box::pin(execution.suspend_when_idle());
+        assert!(futures::poll!(&mut suspend).is_pending());
+        assert_eq!(execution.state(), ExecutionState::Suspending);
+        assert!(execution.holds_permit());
+
+        let mut nested = Box::pin(execution.begin_operation());
+        let inner = match futures::poll!(&mut nested) {
+            std::task::Poll::Ready(Ok(guard)) => guard,
+            _ => panic!("an active tool must still be able to admit a nested operation"),
+        };
+        drop(outer);
+        assert!(futures::poll!(&mut suspend).is_pending());
+        drop(inner);
+        assert_eq!(suspend.await.unwrap(), ParkOutcome::Parked);
+        assert!(!execution.holds_permit());
         assert_eq!(sched.snapshot().active, 0);
     }
 

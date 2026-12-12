@@ -1281,6 +1281,7 @@ impl ChatSession {
             pending_context_rebuild: None,
             pending_mode_handoff: None,
             last_rebuild_attempt_version: None,
+            proactive_rebuild_at: None,
             compression_attempt_generation: 0,
             active_compression_attempt: None,
             compression_attempt_started_at_ms: None,
@@ -1491,6 +1492,7 @@ impl ChatSession {
             pending_context_rebuild: None,
             pending_mode_handoff: None,
             last_rebuild_attempt_version: None,
+            proactive_rebuild_at: None,
             compression_attempt_generation: 0,
             active_compression_attempt: None,
             compression_attempt_started_at_ms: None,
@@ -2544,6 +2546,7 @@ impl ChatSession {
     }
 
     pub fn reset_compaction_runtime_state(&mut self) {
+        self.proactive_rebuild_at = None;
         self.clear_stream_and_confirmation_timestamps();
         self.release_turn_only_state();
         self.pending_max_new_tokens_boost = None;

@@ -319,6 +319,9 @@ async fn board_execution_inner(
         ));
     }
     let execution = current_execution(app, &chat_id).map_err(|reason| {
+        if restored_pending_tools && reason == ExecutionUnavailable::Missing {
+            return ExecutionUnavailable::PendingToolReconciliation;
+        }
         if reason == ExecutionUnavailable::Cancelled
             && (abort.load(Ordering::SeqCst) || app.runtime.shutdown_flag.load(Ordering::Relaxed))
         {

@@ -5801,14 +5801,14 @@ mod tests {
             assert_eq!(session.runtime.state, SessionState::Interrupted);
             assert_eq!(
                 session.runtime.interruption.as_ref().unwrap().condition,
-                "needs_fresh_admission"
+                "needs_explicit_tool_reconciliation"
             );
             assert!(session
                 .runtime
                 .error
                 .as_deref()
                 .unwrap()
-                .starts_with("Interrupted: needs_fresh_admission."));
+                .starts_with("Interrupted: needs_explicit_tool_reconciliation."));
             assert!(session.board_restored_pending_tools);
             assert!(session.command_queue.is_empty());
             assert_eq!(serde_json::to_value(&session.messages).unwrap(), history);

@@ -617,6 +617,15 @@ async fn automatic_compression_uses_only_the_latest_fresh_provider_usage() {
     // compacts there but would not at 80% (51,200) or at the window itself.
     for (label, cap, reported, confirmed, stale, compacts) in [
         ("fresh", Some(30_000), 31_000, true, false, true),
+        ("ineffective", Some(30_000), 31_000, true, false, false),
+        (
+            "ineffective at window",
+            Some(30_000),
+            63_600,
+            true,
+            false,
+            false,
+        ),
         ("stale", Some(30_000), 31_000, true, true, false),
         ("restored", Some(30_000), 31_000, false, false, false),
         ("default cap", None, 42_000, true, false, true),
@@ -668,16 +677,17 @@ async fn automatic_compression_uses_only_the_latest_fresh_provider_usage() {
             system_prompt: Some("Be concise.".into()),
             tools_canonical: Some(serde_json::json!([])),
         });
-        for i in 0..20 {
+        let ineffective = label.starts_with("ineffective");
+        for i in 0..if ineffective { 1 } else { 20 } {
             s.add_message(msg(
                 &format!("u{i}"),
                 "user",
-                &"An older discussion. ".repeat(80),
+                &"An older discussion. ".repeat(if ineffective { 1 } else { 80 }),
             ));
             let mut reply = msg(
                 &format!("a{i}"),
                 "assistant",
-                &"An older answer. ".repeat(80),
+                &"An older answer. ".repeat(if ineffective { 1 } else { 80 }),
             );
             reply.usage = Some(crate::call_validation::ChatUsage {
                 prompt_tokens: 1_000,
@@ -695,7 +705,8 @@ async fn automatic_compression_uses_only_the_latest_fresh_provider_usage() {
             let last_reply = s.messages.last().unwrap().message_id.clone();
             s.confirm_provider_usage(&last_reply);
         }
-        s.add_message(msg("current", "user", "Continue the current task."));
+        let request = "Continue the current task.".repeat(if ineffective { 500 } else { 1 });
+        s.add_message(msg("current", "user", &request));
         s.provider_usage_stale = stale;
         let thread = s.thread.clone();
         let pending = s.messages.last().unwrap().clone();
@@ -704,10 +715,36 @@ async fn automatic_compression_uses_only_the_latest_fresh_provider_usage() {
         let (calls, server) =
             super::generation_retry_tests::serve_statuses(listener, vec![(200, None, answer)])
                 .await;
-        let outcome = maybe_auto_compact(gcx, &session, &thread).await;
+        let outcome = maybe_auto_compact(gcx.clone(), &session, &thread).await;
         server.abort();
         let _ = server.await;
 
+        if ineffective {
+            let mut current = session.lock().await;
+            assert_eq!(
+                current.runtime.state,
+                SessionState::Idle,
+                "{:?}",
+                current.runtime.error
+            );
+            assert_eq!(current.compression_phase, Some(CompressionPhase::Skipped));
+            assert_eq!(
+                current.compression_reason,
+                Some(CompressionReason::InsufficientSavings)
+            );
+            assert!(!compression_attempt_active(&current));
+            assert_eq!(current.messages.len(), 3);
+            assert_eq!(
+                current.messages.last().unwrap().content.content_text_only(),
+                request
+            );
+            current.add_message(msg("next", "user", "More context"));
+            drop(current);
+            assert_eq!(
+                maybe_auto_compact(gcx, &session, &thread).await,
+                CompactionOutcome::NothingToCompact
+            );
+        }
         let session = session.lock().await;
         let expected = if compacts {
             CompactionOutcome::Applied
@@ -717,7 +754,7 @@ async fn automatic_compression_uses_only_the_latest_fresh_provider_usage() {
         assert_eq!(outcome, expected, "{label} {:?}", session.runtime.error);
         assert_eq!(
             calls.load(std::sync::atomic::Ordering::SeqCst),
-            usize::from(compacts)
+            usize::from(compacts || ineffective)
         );
         assert_eq!(
             session

@@ -375,6 +375,7 @@ pub struct ChatSession {
     pub pending_context_rebuild: Option<super::context_rebuild::PendingContextRebuild>,
     pub pending_mode_handoff: Option<serde_json::Value>,
     pub last_rebuild_attempt_version: Option<u64>,
+    pub(super) proactive_rebuild_at: Option<usize>,
     pub is_compressing: bool,
     pub compression_phase: Option<CompressionPhase>,
     pub compression_reason: Option<CompressionReason>,

@@ -8790,7 +8790,7 @@
       "name": "restart_agent",
       "experimental": false,
       "allow_parallel": false,
-      "description": "Explicit owning-planner restart of a failed or interrupted task-card attempt through scheduler admission. mode=resume creates a NEW agent/chat on the SAME card and retained dirty worktree; it does not continue the old chat or replay its tools/approvals. mode=fresh (default) replaces the checkout after successful setup. Paused goals/cards, old approvals and unknown tool outcomes require authorized reconciliation first; force only permits stopping actually live owned work.",
+      "description": "Explicit owning-planner restart of a failed or interrupted task-card attempt through scheduler admission. mode=resume creates a NEW agent/chat on the SAME card and retained dirty worktree; it does not continue the old chat or replay its tools/approvals. mode=fresh (default) replaces the checkout after successful setup. Paused goals/cards and old approvals require their own authorized resolution. An owning planner may explicitly acknowledge unknown tool outcomes only for an idle predecessor with mode=resume and without force. Force only permits stopping actually live owned work.",
       "input_schema": {
         "type": "object",
         "properties": {
@@ -8809,6 +8809,35 @@
           "force": {
             "type": "boolean",
             "description": "If true, allow restarting an active agent (aborts it first) and allow a fresh restart when the previous worktree diff cannot be captured, recording the capture failure."
+          },
+          "expected_previous_chat_id": {
+            "type": "string",
+            "minLength": 1,
+            "description": "Only resume this specific interrupted Doing worker, without force or unconfirmed tools."
+          },
+          "acknowledge_unknown_tools": {
+            "type": "object",
+            "description": "Only for mode=resume without force. After inspecting the previous chat and retained checkout, acknowledge the exact pending call ID set reported by restart_agent. Outcomes remain unknown and old tools are never replayed.",
+            "properties": {
+              "previous_chat_id": {
+                "type": "string",
+                "minLength": 1
+              },
+              "pending_tool_call_ids": {
+                "type": "array",
+                "minItems": 1,
+                "uniqueItems": true,
+                "items": {
+                  "type": "string",
+                  "minLength": 1
+                }
+              }
+            },
+            "required": [
+              "previous_chat_id",
+              "pending_tool_call_ids"
+            ],
+            "additionalProperties": false
           },
           "suggested_steps": {
             "type": "integer",

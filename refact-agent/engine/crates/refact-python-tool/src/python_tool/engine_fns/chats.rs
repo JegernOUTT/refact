@@ -2687,7 +2687,7 @@ async fn compaction_preview(
                 || s.pending_mode_handoff.is_some()
                 || s.pending_context_rebuild.is_some(),
             s.messages.clone(),
-            crate::chat::context_rebuild::live_tool_call_ids(&s),
+            crate::chat::context_rebuild::rebuild_live_tool_call_ids(&s),
             s.thread.clone(),
             s.trajectory_version,
         )

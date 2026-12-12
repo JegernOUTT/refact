@@ -3745,6 +3745,187 @@ pub(super) mod tests {
         assert!(!recognized_runner_wait(&catalog, &call));
     }
 
+    struct RunnerBarrierFixture {
+        ordinary: tokio::sync::Barrier,
+        waits: tokio::sync::Barrier,
+        nested_completed: AtomicBool,
+        waits_completed: AtomicUsize,
+    }
+
+    struct RunnerBarrierTool(&'static str, Arc<RunnerBarrierFixture>);
+
+    #[async_trait::async_trait]
+    impl crate::tools::tools_description::Tool for RunnerBarrierTool {
+        fn tool_description(&self) -> refact_tool_api::ToolDesc {
+            deterministic_tool_desc(self.0)
+        }
+
+        async fn tool_execute(
+            &mut self,
+            context: Arc<AMutex<AtCommandsContext>>,
+            tool_call_id: &String,
+            _args: &std::collections::HashMap<String, serde_json::Value>,
+        ) -> Result<(bool, Vec<crate::call_validation::ContextEnum>), String> {
+            match self.0 {
+                "fixture_python" => {
+                    self.1.ordinary.wait().await;
+                    let invocation = crate::tools::tool_python::INVOCATION
+                        .try_with(Clone::clone)
+                        .unwrap();
+                    let (results, _, _) = execute_tools_inner(
+                        invocation.app,
+                        context,
+                        &[deterministic_tool_call("nested-process", "process_start")],
+                        &invocation.mode,
+                        invocation.model.as_deref(),
+                        ToolBudget {
+                            tokens_for_code: 1024,
+                            tokens_for_text: 1024,
+                        },
+                        ExecuteToolsOptions {
+                            wait_until_terminal: true,
+                            ..Default::default()
+                        },
+                        None,
+                        &[],
+                        invocation.catalog,
+                        invocation.pool,
+                        None,
+                    )
+                    .await;
+                    assert_eq!(results.len(), 1);
+                    assert_eq!(results[0].tool_failed, Some(false));
+                    self.1.nested_completed.store(true, AtomicOrdering::SeqCst);
+                }
+                "peer" => {
+                    self.1.ordinary.wait().await;
+                }
+                "wait" => {
+                    assert!(self.1.nested_completed.load(AtomicOrdering::SeqCst));
+                    let context = context.lock().await;
+                    let runner = context.app.agent_executions.get(&context.chat_id).unwrap();
+                    drop(context);
+                    assert!(!runner.holds_permit());
+                    self.1.waits.wait().await;
+                    self.1.waits_completed.fetch_add(1, AtomicOrdering::SeqCst);
+                }
+                "after_wait" => {
+                    assert_eq!(self.1.waits_completed.load(AtomicOrdering::SeqCst), 2);
+                }
+                "process_start" => {}
+                _ => unreachable!(),
+            }
+            let mut message = ChatMessage::new("tool".into(), self.0.into());
+            message.tool_call_id = tool_call_id.clone();
+            Ok((
+                false,
+                vec![crate::call_validation::ContextEnum::ChatMessage(message)],
+            ))
+        }
+    }
+
+    #[tokio::test]
+    async fn worker_wait_is_a_barrier_without_serializing_ordinary_or_wait_groups() {
+        let control = Arc::new(RunnerBarrierFixture {
+            ordinary: tokio::sync::Barrier::new(2),
+            waits: tokio::sync::Barrier::new(2),
+            nested_completed: AtomicBool::new(false),
+            waits_completed: AtomicUsize::new(0),
+        });
+        let factory_control = control.clone();
+        let gcx = crate::global_context::tests::make_test_gcx().await;
+        let base = AppState::from_gcx(gcx).await;
+        let app = AppState {
+            tool_registry: Arc::new(
+                crate::app_state::AppToolRegistry::with_fixture_tool_factory(
+                    base.gcx.clone(),
+                    Arc::new(move || {
+                        [
+                            "fixture_python",
+                            "peer",
+                            "wait",
+                            "after_wait",
+                            "process_start",
+                        ]
+                        .into_iter()
+                        .map(|name| {
+                            Box::new(RunnerBarrierTool(name, factory_control.clone()))
+                                as Box<dyn crate::tools::tools_description::Tool + Send>
+                        })
+                        .collect()
+                    }),
+                ),
+            ),
+            ..base
+        };
+        let thread = ThreadParams {
+            id: Uuid::new_v4().to_string(),
+            model: "model".into(),
+            ..Default::default()
+        };
+        let ccx = build_tool_execution_context(app.clone(), 4096, &[], &thread, None)
+            .await
+            .unwrap();
+        // The fixture carries the runner in its execution registry, with no
+        // persisted board or native job fence. Keep its tools in the foreground.
+        ccx.lock().await.tool_access_bypass = true;
+        let catalog = app
+            .tool_registry
+            .acquire_tool_catalog("agent", None, None)
+            .await;
+        let calls = [
+            // Catalog binding replaces an instance literally named `python`
+            // with the interpreter. Exercise the same re-entrant dispatcher
+            // without depending on Python or starting a real process.
+            deterministic_tool_call("python", "fixture_python"),
+            deterministic_tool_call("peer", "peer"),
+            deterministic_tool_call("wait-1", "wait"),
+            deterministic_tool_call("wait-2", "wait"),
+            deterministic_tool_call("after", "after_wait"),
+        ];
+        crate::tasks::admission::reserve(&app, &thread.id, "proj", "root", 0)
+            .await
+            .unwrap();
+        crate::tasks::admission::wait_for_permit(&thread.id)
+            .await
+            .unwrap();
+        let result = tokio::time::timeout(
+            std::time::Duration::from_secs(10),
+            execute_tools_inner(
+                app.clone(),
+                ccx,
+                &calls,
+                "agent",
+                None,
+                ToolBudget {
+                    tokens_for_code: 1024,
+                    tokens_for_text: 1024,
+                },
+                ExecuteToolsOptions::default(),
+                None,
+                &[],
+                catalog,
+                None,
+                None,
+            ),
+        )
+        .await;
+        crate::tasks::admission::end(&thread.id).await;
+        let (results, _, repause) = result.unwrap_or_else(|error| {
+            panic!(
+                "runner barrier timed out ({error}): nested_completed={}, waits_completed={}",
+                control.nested_completed.load(AtomicOrdering::SeqCst),
+                control.waits_completed.load(AtomicOrdering::SeqCst),
+            )
+        });
+        assert!(repause.is_none());
+        assert_eq!(results.len(), calls.len());
+        for (result, call) in results.iter().zip(calls.iter()) {
+            assert_eq!(result.tool_call_id, call.id);
+            assert_eq!(result.tool_failed, Some(false));
+        }
+    }
+
     #[test]
     fn runner_capacity_refusal_keeps_tool_call_pairing() {
         let call = deterministic_tool_call("paired", "wait");
@@ -7997,7 +8178,7 @@ async fn execute_single_tool_owned(
     drop(post_hook_permit);
     if let Some(runner) = post_hook_runner {
         if let Err(error) =
-            runner_capacity_wait(&app, &ccx, &runner, runner.suspend_for_wait()).await
+            runner_capacity_wait(&app, &ccx, &runner, runner.suspend_when_idle()).await
         {
             return runner_capacity_error(
                 idx,
@@ -8362,7 +8543,17 @@ async fn execute_tools_inner(
             .copied()
             .unwrap_or(false);
 
-        if allow_parallel {
+        // A worker wait must not ask to park while a sibling tool is still
+        // running: that tool can need another operation on the same worker
+        // (e.g. Python dispatching process_start). Keep adjacent ordinary
+        // tools, and adjacent waits, parallel under their existing policy.
+        let wait_barrier = allow_parallel
+            && current_parallel_batch.first().is_some_and(|(_, first)| {
+                recognized_runner_wait(&catalog, first)
+                    != recognized_runner_wait(&catalog, tool_call)
+            })
+            && !matches!(current_runner_execution(&app, &ccx).await, Ok(None));
+        if allow_parallel && !wait_barrier {
             current_parallel_batch.push((idx, tool_call.clone()));
         } else {
             if !current_parallel_batch.is_empty() {
@@ -8387,8 +8578,9 @@ async fn execute_tools_inner(
                 .await;
                 all_results.extend(batch_results);
                 current_parallel_batch.clear();
-                // A call of that batch changed the execution scope: this call is admitted again.
-                if context_execution_scope(&ccx).await != admitted_scope {
+                // Recheck abort and scope after a wait barrier, before collecting
+                // the next group. A changed scope also requires re-admission.
+                if wait_barrier || context_execution_scope(&ccx).await != admitted_scope {
                     pending.push_front((idx, tool_call.clone()));
                     continue;
                 }
@@ -8428,7 +8620,7 @@ async fn execute_tools_inner(
             if is_wait {
                 if let Some(execution) = execution.as_ref() {
                     if let Err(error) =
-                        runner_capacity_wait(&app, &ccx, execution, execution.suspend_for_wait())
+                        runner_capacity_wait(&app, &ccx, execution, execution.suspend_when_idle())
                             .await
                     {
                         all_results.push(runner_capacity_error(idx, tool_call, &error));
@@ -8775,7 +8967,7 @@ async fn execute_parallel_batch(
                             &gcx,
                             &ccx,
                             execution,
-                            execution.suspend_for_wait(),
+                            execution.suspend_when_idle(),
                         )
                         .await
                         {

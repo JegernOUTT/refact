@@ -348,7 +348,7 @@ pub async fn handle_llm_compress_preview(
                 || session.pending_mode_handoff.is_some()
                 || session.pending_context_rebuild.is_some(),
             session.messages.clone(),
-            live_tool_call_ids(&session),
+            crate::chat::context_rebuild::rebuild_live_tool_call_ids(&session),
             session.thread.clone(),
             session.trajectory_version,
         )

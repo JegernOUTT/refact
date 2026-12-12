@@ -945,12 +945,30 @@ async fn handle_goal_control(context: &QueueCommandContext, action: String) -> Q
         }
     };
     match result {
-        Ok(_) => {
+        Ok(control) => {
             if let Err(error) =
                 crate::tasks::goal::commit_session_task_goal(app.gcx.clone(), &session_arc).await
             {
                 emit_goal_command_error(&mut *session_arc.lock().await, error);
                 return QueueCommandOutcome::Finished;
+            }
+            if control["action"] == "resume"
+                && supervision_guard.is_none()
+                && !request_id
+                    .starts_with(refact_chat_history::history_gates::ENGINE_REQUEST_PREFIX)
+            {
+                if let Err(error) = Box::pin(crate::chat::task_worker_recovery::on_planner_resume(
+                    &app,
+                    &session_arc,
+                ))
+                .await
+                {
+                    warn!(%error, "Worker recovery after planner resume unavailable");
+                    session_arc.lock().await.add_message(internal_roles::event(
+                        EventSubkind::SystemNotice, "chat.task_worker_recovery", serde_json::json!({}),
+                        "Could not check interrupted workers after resume. Inspect the current board with check_agents.",
+                    ));
+                }
             }
             maybe_save_trajectory_background(app.clone(), session_arc.clone())
         }

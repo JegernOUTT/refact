@@ -202,7 +202,10 @@ fn render_agent_health(statuses: &[AgentStatus], now: DateTime<Utc>) -> String {
 
     for status in statuses {
         match classify_agent_status(status, now) {
-            AgentStateKind::Running | AgentStateKind::Queued | AgentStateKind::Parked => {
+            AgentStateKind::Running
+            | AgentStateKind::Queued
+            | AgentStateKind::Suspending
+            | AgentStateKind::Parked => {
                 running += 1;
                 if running_labels.len() < 4 {
                     let age = status

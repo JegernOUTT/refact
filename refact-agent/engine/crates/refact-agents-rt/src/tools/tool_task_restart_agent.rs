@@ -1,4 +1,4 @@
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use async_trait::async_trait;
@@ -28,6 +28,15 @@ use crate::worktrees::types::WorktreeMeta;
 use refact_chat_api::ChatCommand;
 use refact_runtime_api::CreateSessionRequest;
 
+#[derive(Clone, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct UnknownToolAcknowledgement {
+    previous_chat_id: String,
+    pending_tool_call_ids: Vec<String>,
+}
+
+const UNKNOWN_TOOL_WARNING: &str = "Inspect the previous attempt's tool effects and the retained checkout before continuing. Do not assume these tools failed or had no effects, and do not blindly rerun them.";
+
 struct RestartRecovery {
     old_chat: Option<String>,
     session: Option<Arc<AMutex<crate::chat::types::ChatSession>>>,
@@ -40,6 +49,7 @@ struct RestartRecovery {
     stopped_state: Option<Value>,
     persisted: Option<(PathBuf, String)>,
     pre_session: Option<(crate::tasks::types::PreSessionFailure, PathBuf)>,
+    unknown_tools: Option<UnknownToolAcknowledgement>,
 }
 
 async fn require_absent_worker_file(path: &Path) -> Result<(), String> {
@@ -73,6 +83,7 @@ impl RestartRecovery {
         planner: &str,
         card: &BoardCard,
         force: bool,
+        acknowledgement: Option<&UnknownToolAcknowledgement>,
     ) -> Result<Self, String> {
         let old_chat = card.agent_chat_id.clone();
         let session = match old_chat.as_deref() {
@@ -109,13 +120,23 @@ impl RestartRecovery {
         let mut persisted = None;
         let mut pre_session = None;
         let mut accepted_state = None;
-        let (thread, messages, goal, revision, held, busy) = if let Some(session) = &session {
+        let (thread, messages, goal, revision, held, restored_pending, busy) = if let Some(
+            session,
+        ) = &session
+        {
             let session = session.lock().await;
             if session.thread.task_meta.is_none() {
                 return Err("Previous worker ID is occupied by an unbound live chat. Restart cannot stop or replace it, even with force; no changes were made.".into());
             }
             accepted_state = Some(Self::session_state(&session)?);
             let messages = session.try_active_history_with_accepted_controls()?;
+            let interruption = session
+                .runtime
+                .interruption
+                .as_ref()
+                .map(|interruption| interruption.condition.as_str());
+            let needs_tool_reconciliation =
+                interruption == Some("needs_explicit_tool_reconciliation");
             (
                 Some(session.thread.clone()),
                 messages,
@@ -123,7 +144,6 @@ impl RestartRecovery {
                 Some(session.trajectory_version),
                 session.planner_paused()
                     || session.planner_pause_pending_tools
-                    || session.board_restored_pending_tools
                     || !session.runtime.pause_reasons.is_empty()
                     || session.confirmation_paused_at.is_some()
                     || !session.pending_questions.is_empty()
@@ -138,14 +158,15 @@ impl RestartRecovery {
                         refact_runtime_api::SessionState::Paused
                             | refact_runtime_api::SessionState::WaitingUserInput
                             | refact_runtime_api::SessionState::Interrupted
-                    ) && !session
-                        .runtime
-                        .interruption
-                        .as_ref()
-                        .is_some_and(|interruption| {
-                            interruption.condition == "needs_fresh_admission"
-                        })),
-                Self::session_busy(&session),
+                    ) && interruption != Some("needs_fresh_admission")
+                        && !needs_tool_reconciliation)
+                    || (acknowledgement.is_some() && Self::reconciliation_held(&session)),
+                session.board_restored_pending_tools || needs_tool_reconciliation,
+                Self::session_busy(&session)
+                    || (acknowledgement.is_some()
+                        && (session.draft_message.is_some()
+                            || session.is_compressing
+                            || !session.runtime.python_runs.is_empty())),
             )
         } else if let Some(chat) = old_chat.as_deref() {
             crate::chat::trajectories::validate_trajectory_id(chat)
@@ -201,7 +222,7 @@ impl RestartRecovery {
                 }
                 require_absent_worker_file(&path).await?;
                 pre_session = Some((failure.clone(), path));
-                (None, Vec::new(), None, None, false, false)
+                (None, Vec::new(), None, None, false, false, false)
             } else {
                 for parent in path.ancestors().skip(1).take(3) {
                     let meta = tokio::fs::symlink_metadata(parent)
@@ -250,8 +271,9 @@ impl RestartRecovery {
                     .is_some_and(|value| !value.is_null())
                     || value.get("pending_questions").is_some_and(|value| {
                         !value.as_array().is_some_and(|items| items.is_empty())
-                    });
-                (Some(thread), messages, goal, None, held, false)
+                    })
+                    || (acknowledgement.is_some() && Self::saved_reconciliation_held(&value));
+                (Some(thread), messages, goal, None, held, false, false)
             }
         } else {
             return Err(
@@ -292,13 +314,13 @@ impl RestartRecovery {
         }
         let active = refact_core::active_context::active_context(&messages)
             .map_err(|error| error.to_string())?;
-        let mut pending = std::collections::HashSet::new();
+        let mut pending = BTreeSet::new();
         let mut denied = false;
         for message in &active.messages {
             for call in message.tool_calls.iter().flatten() {
                 pending.insert(call.id.as_str());
             }
-            if matches!(message.role.as_str(), "tool" | "diff" | "context_file") {
+            if matches!(message.role.as_str(), "tool" | "diff") {
                 pending.remove(message.tool_call_id.as_str());
             }
             denied |= message.extra.get("event").is_some_and(|event| {
@@ -315,9 +337,51 @@ impl RestartRecovery {
                 .iter()
                 .any(|approval| approval.child_work_id == format!("board:{chat}"))
         });
-        if held || !pending.is_empty() || denied || old_approvals {
-            return Err("Previous attempt has a pause, approval or unknown tool outcome; authorized reconciliation is required before restart. No old request will be replayed or rebound".into());
+        let details = if pending.is_empty() {
+            String::new()
+        } else {
+            format!(
+                " Previous chat has unknown tool outcomes: {}.",
+                json!({
+                    "previous_chat_id": old_chat,
+                    "pending_tool_call_ids": pending,
+                })
+            )
+        };
+        if held || denied || old_approvals {
+            return Err(format!("Previous attempt has an independent pause, denial or approval; authorized reconciliation is required before restart. Acknowledging unknown tool outcomes does not clear those holds (pause={held}, denial={denied}, approval={old_approvals}).{details}"));
         }
+        if acknowledgement.is_some() && (force || busy || attempt.is_some()) {
+            return Err(format!("Cannot acknowledge unknown tool outcomes while previous work is live or the session is busy; no work will be stopped by acknowledgement.{details}"));
+        }
+        let unknown_tools = if pending.is_empty() {
+            if acknowledgement.is_some() {
+                return Err("No pending tool-call IDs to acknowledge for the previous attempt; inspect its current history before retrying".into());
+            }
+            if restored_pending {
+                return Err("Previous worker has a restored pending-tool latch but no verifiable pending IDs; inspect before restarting".into());
+            }
+            None
+        } else {
+            let matches_pending = acknowledgement.is_some_and(|ack| {
+                Some(ack.previous_chat_id.as_str()) == old_chat.as_deref()
+                    && ack.pending_tool_call_ids.len() == pending.len()
+                    && ack
+                        .pending_tool_call_ids
+                        .iter()
+                        .map(String::as_str)
+                        .collect::<BTreeSet<_>>()
+                        == pending
+                    && !pending.contains("")
+            });
+            if !matches_pending {
+                return Err(format!("Cannot restart with an unknown tool outcome.{details} Inspect that chat and the retained checkout, then, if appropriate, use mode=resume without force and pass the exact JSON object above as acknowledge_unknown_tools. No old request will be replayed or rebound."));
+            }
+            Some(UnknownToolAcknowledgement {
+                previous_chat_id: old_chat.clone().ok_or("Previous worker chat missing")?,
+                pending_tool_call_ids: pending.into_iter().map(str::to_owned).collect(),
+            })
+        };
         if goal.is_none() && active.messages.iter().any(|message| message.role == "goal") {
             return Err("Previous goal has no authoritative usage snapshot; restart cannot reset its budget".into());
         }
@@ -387,6 +451,7 @@ impl RestartRecovery {
             stopped_state: None,
             persisted,
             pre_session,
+            unknown_tools,
         })
     }
 
@@ -437,8 +502,17 @@ impl RestartRecovery {
                 {
                     return Err("Previous trajectory changed before stop; inspect again".into());
                 }
-                session.abort_stream();
-                session.close_event_channel();
+                if self.unknown_tools.is_some() {
+                    // No turn is live. Seal the retired session without aborting
+                    // a turn or synthesizing tool results in the predecessor.
+                    let interruption = session.runtime.interruption.clone();
+                    session.close_event_channel();
+                    session.runtime.interruption = interruption;
+                    self.stopped_state = Some(Self::session_state(&session)?);
+                } else {
+                    session.abort_stream();
+                    session.close_event_channel();
+                }
                 session.queue_notify.notify_waiters();
             }
             (None, None) => {}
@@ -494,8 +568,16 @@ impl RestartRecovery {
             &crate::tasks::admission::board_scope(source.project(), planner),
         )?;
         if let Some(expected) = &self.session {
-            let final_recovery =
-                Self::capture(app, source, task_id, planner, original, true).await?;
+            let final_recovery = Self::capture(
+                app,
+                source,
+                task_id,
+                planner,
+                original,
+                self.unknown_tools.is_none(),
+                self.unknown_tools.as_ref(),
+            )
+            .await?;
             if final_recovery.attempt.is_some()
                 || !final_recovery
                     .session
@@ -504,16 +586,75 @@ impl RestartRecovery {
             {
                 return Err("Previous session replaced during stop; checkout retained".into());
             }
+            if self.unknown_tools.is_some() && final_recovery.accepted_state != self.stopped_state {
+                return Err(
+                    "Previous attempt changed during reconciliation; inspect before retrying"
+                        .into(),
+                );
+            }
             self.goal = final_recovery.goal;
             self.controls = final_recovery.controls;
-            let session = self
-                .session
-                .as_ref()
-                .ok_or("Previous session unavailable")?;
-            let session = session.lock().await;
-            self.stopped_state = Some(Self::session_state(&session)?);
+            self.stopped_state = final_recovery.accepted_state;
         }
         Ok(())
+    }
+
+    fn saved_reconciliation_held(trajectory: &Value) -> bool {
+        ["waiting_for_card_ids", "pending_deliveries"]
+            .iter()
+            .any(|key| {
+                trajectory
+                    .get(*key)
+                    .is_some_and(|value| !value.as_array().is_some_and(|items| items.is_empty()))
+            })
+            || trajectory
+                .get("wake_up_at")
+                .is_some_and(|value| !value.is_null())
+            || trajectory
+                .get("goal_verification_blocked_until_ms")
+                .is_some_and(|value| {
+                    !value.is_null()
+                        && value
+                            .as_u64()
+                            .is_none_or(|until| until > crate::agents::approval::now_ms())
+                })
+            || trajectory.get("recovery").is_some_and(|value| {
+                !value.is_null()
+                    && !matches!(value["state"].as_str(), Some("succeeded" | "cancelled"))
+            })
+    }
+
+    fn reconciliation_held(session: &crate::chat::types::ChatSession) -> bool {
+        use refact_core::recovery::RecoveryState;
+        session.runtime.paused
+            || session.wake_up_at.is_some()
+            || !session.waiting_for_card_ids.is_empty()
+            || !session.pending_deliveries.is_empty()
+            || !session.runtime.python_approvals.is_empty()
+            || !session.runtime.accepted_tool_ids.is_empty()
+            || !session.runtime.auto_approved_tool_ids.is_empty()
+            || session.paused_tool_binding.is_some()
+            || session
+                .goal_verification_blocked_until_ms
+                .is_some_and(|until| until > crate::agents::approval::now_ms())
+            || session.runtime.recovery.as_ref().is_some_and(|recovery| {
+                !matches!(
+                    recovery.state,
+                    RecoveryState::Succeeded | RecoveryState::Cancelled
+                )
+            })
+    }
+
+    fn unknown_tool_handoff(&self) -> Option<Value> {
+        self.unknown_tools.as_ref().map(|ack| {
+            json!({
+                "previous_chat_id": ack.previous_chat_id,
+                "pending_tool_call_ids": ack.pending_tool_call_ids,
+                "outcome": "unknown",
+                "replayed": false,
+                "warning": UNKNOWN_TOOL_WARNING,
+            })
+        })
     }
 
     // The queue processor also waits on an empty queue between turns. Its
@@ -546,6 +687,14 @@ impl RestartRecovery {
             &session.approval_wrapper_calls,
             session.pending_browser_message.is_some(),
             Self::session_busy(session),
+            (
+                &session.runtime.interruption,
+                session.planner_pause_pending_tools,
+                session.planner_paused(),
+                Self::reconciliation_held(session),
+                session.is_compressing,
+                &session.runtime.python_runs,
+            ),
         ))
         .map_err(|error| error.to_string())
     }
@@ -1064,7 +1213,7 @@ impl Tool for ToolTaskRestartAgent {
             },
             experimental: false,
             allow_parallel: false,
-            description: "Explicit owning-planner restart of a failed or interrupted task-card attempt through scheduler admission. mode=resume creates a NEW agent/chat on the SAME card and retained dirty worktree; it does not continue the old chat or replay its tools/approvals. mode=fresh (default) replaces the checkout after successful setup. Paused goals/cards, old approvals and unknown tool outcomes require authorized reconciliation first; force only permits stopping actually live owned work.".to_string(),
+            description: "Explicit owning-planner restart of a failed or interrupted task-card attempt through scheduler admission. mode=resume creates a NEW agent/chat on the SAME card and retained dirty worktree; it does not continue the old chat or replay its tools/approvals. mode=fresh (default) replaces the checkout after successful setup. Paused goals/cards and old approvals require their own authorized resolution. An owning planner may explicitly acknowledge unknown tool outcomes only for an idle predecessor with mode=resume and without force. Force only permits stopping actually live owned work.".to_string(),
             input_schema: serde_json::json!({
                 "type": "object",
                 "properties": {
@@ -1080,6 +1229,23 @@ impl Tool for ToolTaskRestartAgent {
                     "force": {
                         "type": "boolean",
                         "description": "If true, allow restarting an active agent (aborts it first) and allow a fresh restart when the previous worktree diff cannot be captured, recording the capture failure."
+                    },
+                    "expected_previous_chat_id": {
+                        "type": "string", "minLength": 1,
+                        "description": "Only resume this specific interrupted Doing worker, without force or unconfirmed tools."
+                    },
+                    "acknowledge_unknown_tools": {
+                        "type": "object",
+                        "description": "Only for mode=resume without force. After inspecting the previous chat and retained checkout, acknowledge the exact pending call ID set reported by restart_agent. Outcomes remain unknown and old tools are never replayed.",
+                        "properties": {
+                            "previous_chat_id": { "type": "string", "minLength": 1 },
+                            "pending_tool_call_ids": {
+                                "type": "array", "minItems": 1, "uniqueItems": true,
+                                "items": { "type": "string", "minLength": 1 }
+                            }
+                        },
+                        "required": ["previous_chat_id", "pending_tool_call_ids"],
+                        "additionalProperties": false
                     },
                     "suggested_steps": {
                         "type": "integer",
@@ -1150,6 +1316,16 @@ impl Tool for ToolTaskRestartAgent {
             .get("force")
             .and_then(refact_tool_api::coerce_bool)
             .unwrap_or(false);
+        let acknowledgement: Option<UnknownToolAcknowledgement> = args
+            .get("acknowledge_unknown_tools")
+            .map(|value| {
+                serde_json::from_value(value.clone())
+                    .map_err(|error| format!("Invalid acknowledge_unknown_tools: {error}"))
+            })
+            .transpose()?;
+        if acknowledgement.is_some() && (mode != "resume" || force) {
+            return Err("acknowledge_unknown_tools requires mode=resume and no force; it cannot stop live work or replace the retained checkout".into());
+        }
         let suggested_steps: usize = match args
             .get("suggested_steps")
             .or_else(|| args.get("max_steps"))
@@ -1191,6 +1367,15 @@ impl Tool for ToolTaskRestartAgent {
                 let card = board
                     .get_card(card_id)
                     .ok_or_else(|| format!("Card {} not found", card_id))?;
+                if let Some(expected) = args.get("expected_previous_chat_id") {
+                    if mode != "resume" || force || acknowledgement.is_some()
+                        || expected.as_str().is_none_or(|id| id.is_empty() || card.agent_chat_id.as_deref() != Some(id))
+                        || card.column != "doing" || card.started_at.is_none() || card.completed_at.is_some()
+                        || card.ab_variants.is_some() || !card.team_members.is_empty()
+                    {
+                        return Err("Interrupted worker changed; inspect the current card before resuming".into());
+                    }
+                }
                 if board.card_claim(card_id).is_some() {
                     return Err("Card has an existing claimant; its owning claimant must explicitly release it before restart".into());
                 }
@@ -1241,8 +1426,24 @@ impl Tool for ToolTaskRestartAgent {
                     &planner_chat_id,
                     card,
                     force,
+                    acknowledgement.as_ref(),
                 )
                 .await?;
+                if args.contains_key("expected_previous_chat_id") {
+                    let previous = recovery.session.as_ref().ok_or("Interrupted worker is not loaded")?;
+                    let worker = previous.lock().await;
+                    if worker.runtime.state != refact_runtime_api::SessionState::Interrupted
+                        || !worker.runtime.interruption.as_ref().is_some_and(|interruption| {
+                            interruption.condition == "needs_fresh_admission"
+                                && interruption.owner_chat_id.as_deref() == Some(&planner_chat_id)
+                        })
+                        || worker.closed || worker.draft_message.is_some() || worker.is_compressing
+                        || !worker.runtime.python_runs.is_empty() || RestartRecovery::reconciliation_held(&worker)
+                        || Some(RestartRecovery::session_state(&worker)?) != recovery.accepted_state
+                    {
+                        return Err("Interrupted worker is not ready for automatic recovery".into());
+                    }
+                }
                 let retained = if mode == "resume" {
                     Some(get_worktree_meta_for_resume(gcx.clone(), &source, &task_id, card).await?)
                 } else {
@@ -1296,7 +1497,7 @@ impl Tool for ToolTaskRestartAgent {
                     }
                 }
                 let setup_attempt = attempt.clone();
-                let result_message = json!({
+                let mut result_message = json!({
                     "summary": format!("Agent restart queued: {card_title}"),
                     "card_id": card_id, "agent_id": agent_id, "agent_chat_id": agent_chat_id,
                     "mode": mode, "execution_state": "queued", "model": model,
@@ -1307,8 +1508,11 @@ impl Tool for ToolTaskRestartAgent {
                         "recovery_command": "recover_worker_custody",
                         "note": "The previous attempt has no task or checkout authority while the replacement owns the card. Open its history or detach for ordinary conversation."
                     })),
-                })
-                .to_string();
+                });
+                if let Some(handoff) = recovery.unknown_tool_handoff() {
+                    result_message["unknown_tool_outcomes"] = handoff;
+                }
+                let result_message = result_message.to_string();
                 let card_id = card_id.to_string();
                 let mode = mode.to_string();
                 let tracked_chat_id = agent_chat_id.clone();
@@ -1342,6 +1546,7 @@ impl Tool for ToolTaskRestartAgent {
                                         &planner_chat_id,
                                         &original,
                                         force,
+                                        acknowledgement.as_ref(),
                                     )
                                     .await?;
                                     if current_recovery.accepted_state != recovery.accepted_state
@@ -1355,6 +1560,11 @@ impl Tool for ToolTaskRestartAgent {
                                             _ => true,
                                         }
                                         || current_recovery.revision != recovery.revision
+                                        || match (&current_recovery.session, &recovery.session) {
+                                            (Some(current), Some(expected)) => !Arc::ptr_eq(current, expected),
+                                            (None, None) => false,
+                                            _ => true,
+                                        }
                                         || serde_json::to_value(&current_recovery.goal)
                                             .map_err(|error| error.to_string())?
                                             != serde_json::to_value(&recovery.goal)
@@ -1898,25 +2108,31 @@ impl ToolTaskRestartAgent {
             .with_scope(scope);
         source.validate_task(gcx.clone(), task_id).await?;
         assignment::record_assignment(gcx.clone(), task_id, &assignment).await;
-        let user_prompt = assignment.render_prompt();
-
+        let mut user_prompt = assignment.render_prompt();
+        let mut payload = json!({
+            "task_id": task_id,
+            "planner_chat_id": planner_chat_id,
+            "card_id": card_id,
+            "card_title": card_title,
+            "agent_id": agent_id,
+            "agent_chat_id": agent_chat_id,
+            "model": model,
+            "suggested_steps": suggested_steps,
+            "files_to_open": &files_to_open,
+            "worktree": worktree_meta.root.to_string_lossy().to_string(),
+            "worktree_name": &worktree_meta.id,
+            "branch": worktree_meta.branch.as_deref(),
+        });
+        if let Some(handoff) = recovery.unknown_tool_handoff() {
+            user_prompt.push_str(&format!(
+                "\n\n## Previous attempt has unknown tool outcomes\nThe owning planner acknowledged missing results from the predecessor. These tools were not replayed. {UNKNOWN_TOOL_WARNING}\nRecorded handoff: {handoff}",
+            ));
+            payload["unknown_tool_outcomes"] = handoff;
+        }
         let user_msg = event(
             EventSubkind::SystemNotice,
             "tool.task_restart_agent",
-            json!({
-                "task_id": task_id,
-                "planner_chat_id": planner_chat_id,
-                "card_id": card_id,
-                "card_title": card_title,
-                "agent_id": agent_id,
-                "agent_chat_id": agent_chat_id,
-                "model": model,
-                "suggested_steps": suggested_steps,
-                "files_to_open": &files_to_open,
-                "worktree": worktree_meta.root.to_string_lossy().to_string(),
-                "worktree_name": &worktree_meta.id,
-                "branch": worktree_meta.branch.as_deref(),
-            }),
+            payload,
             user_prompt,
         );
         let mut messages = recovery.seed_controls(agent_chat_id)?;
@@ -2168,17 +2384,32 @@ mod tests {
     }
 
     async fn restart_response_with_force(ccx: Arc<AMutex<AtCommandsContext>>, force: bool) -> Value {
+        restart_response_with_args(ccx, restart_args("resume", force, None)).await
+    }
+
+    fn restart_args(
+        mode: &str,
+        force: bool,
+        acknowledgement: Option<Value>,
+    ) -> HashMap<String, Value> {
+        let mut args = HashMap::from([
+            ("card_id".into(), json!("T-1")),
+            ("mode".into(), json!(mode)),
+            ("force".into(), json!(force)),
+        ]);
+        if let Some(acknowledgement) = acknowledgement {
+            args.insert("acknowledge_unknown_tools".into(), acknowledgement);
+        }
+        args
+    }
+
+    async fn restart_response_with_args(
+        ccx: Arc<AMutex<AtCommandsContext>>,
+        args: HashMap<String, Value>,
+    ) -> Value {
         let (_, result) = tokio::time::timeout(
             std::time::Duration::from_secs(5),
-            ToolTaskRestartAgent::new().tool_execute(
-                ccx,
-                &"restart-call".into(),
-                &HashMap::from([
-                    ("card_id".into(), json!("T-1")),
-                    ("mode".into(), json!("resume")),
-                    ("force".into(), json!(force)),
-                ]),
-            ),
+            ToolTaskRestartAgent::new().tool_execute(ccx, &"restart-call".into(), &args),
         )
         .await
         .expect("restart returns without waiting for capacity")
@@ -2190,20 +2421,20 @@ mod tests {
     }
 
     async fn restart_refused(ccx: Arc<AMutex<AtCommandsContext>>, reason: &str) {
+        restart_refused_with_args(ccx, restart_args("resume", true, None), reason).await;
+    }
+
+    async fn restart_refused_with_args(
+        ccx: Arc<AMutex<AtCommandsContext>>,
+        args: HashMap<String, Value>,
+        reason: &str,
+    ) -> String {
         let result = ToolTaskRestartAgent::new()
-            .tool_execute(
-                ccx,
-                &"refused-restart".into(),
-                &HashMap::from([
-                    ("card_id".into(), json!("T-1")),
-                    ("mode".into(), json!("resume")),
-                    ("force".into(), json!(true)),
-                ]),
-            )
+            .tool_execute(ccx, &"refused-restart".into(), &args)
             .await;
-        assert!(result.is_err());
-        let error = result.err().unwrap();
-        assert!(error.contains(reason), "{error}");
+        let error = result.err().expect("restart must refuse");
+        assert!(error.contains(reason), "expected {reason:?}, got {error}");
+        error
     }
 
     async fn assert_worker_history_open(response: axum::http::Response<axum::body::Body>) {
@@ -2214,35 +2445,107 @@ mod tests {
         assert_eq!(body["worker_custody"]["execution_allowed"], false);
     }
 
+    async fn resume_owner_with_cold_worker(
+        app: &crate::app_state::AppState,
+        planner: &Arc<AMutex<crate::chat::types::ChatSession>>,
+        old_chat: &str,
+    ) -> String {
+        use crate::chat::queue::command_handlers::{handle_queue_command, QueueCommandOutcome};
+        {
+            let mut session = planner.lock().await;
+            session.thread.mode = "task_planner".into();
+            session.install_goal("task_planner", "Finish the board", true, Default::default());
+            session.goal_set_status_reason(refact_chat_api::GoalStatus::Paused, "goal_control");
+            session.set_runtime_state(
+                refact_runtime_api::SessionState::Error,
+                Some("Context rebuild failed".into()),
+            );
+        }
+        crate::tasks::goal::commit_session_task_goal(app.gcx.clone(), planner)
+            .await
+            .unwrap();
+        assert!(app.chat.sessions.committed_session(old_chat).is_none());
+        let request = crate::chat::test_command_request(
+            "resume-board",
+            json!({"type": "goal_control", "action": "resume"}),
+        );
+        let outcome = tokio::time::timeout(
+            std::time::Duration::from_secs(10),
+            handle_queue_command(app.clone(), planner.clone(), request),
+        )
+        .await
+        .expect("Resume must not wait for a worker permit");
+        assert!(matches!(outcome, QueueCommandOutcome::Finished));
+        let board = storage::load_board(app.gcx.clone(), "task-1")
+            .await
+            .unwrap();
+        let card = board.get_card("T-1").unwrap();
+        let replacement = card.agent_chat_id.clone().unwrap();
+        let session = planner.lock().await;
+        let notice = session.messages.last().unwrap().content.content_text_only();
+        assert_ne!(replacement, old_chat, "{notice}");
+        assert!(notice.contains("replacement worker queued"), "{notice}");
+        assert!(card.started_at.is_none());
+        replacement
+    }
+
+    enum RestartCase {
+        Direct,
+        ForceParked,
+        GoalWake(bool),
+        UnknownTools,
+        OwnerResume,
+    }
+
+    #[tokio::test]
+    async fn owner_resume_queues_a_cold_worker_at_capacity_without_losing_retained_edits() {
+        exercise_retained_restart(RestartCase::OwnerResume).await;
+    }
+
     #[tokio::test]
     async fn restart_tool_queues_at_capacity_then_admits_without_losing_retained_edits() {
-        exercise_retained_restart(false, None).await;
+        exercise_retained_restart(RestartCase::Direct).await;
     }
 
     #[tokio::test]
     async fn force_restart_of_parked_worker_retires_its_old_ticket_and_preserves_checkout() {
-        exercise_retained_restart(true, None).await;
+        exercise_retained_restart(RestartCase::ForceParked).await;
     }
 
     #[tokio::test]
     async fn restart_queue_owned_goal_wake_refuses_stale_settings_without_dispatching() {
-        exercise_retained_restart(false, Some(true)).await;
+        exercise_retained_restart(RestartCase::GoalWake(true)).await;
     }
 
     #[tokio::test]
     async fn restart_queue_owned_goal_wake_dispatches_with_unchanged_settings() {
-        exercise_retained_restart(false, Some(false)).await;
+        exercise_retained_restart(RestartCase::GoalWake(false)).await;
     }
 
-    async fn exercise_retained_restart(force_parked: bool, goal_wake_change_mode: Option<bool>) {
+    #[tokio::test]
+    async fn restart_only_acknowledges_exact_unknown_calls_from_a_cold_restored_worker() {
+        exercise_retained_restart(RestartCase::UnknownTools).await;
+    }
+
+    async fn exercise_retained_restart(case: RestartCase) {
+        let force_parked = matches!(case, RestartCase::ForceParked);
+        let reconcile_unknown = matches!(case, RestartCase::UnknownTools);
+        let goal_wake_change_mode = match case {
+            RestartCase::GoalWake(change_mode) => Some(change_mode),
+            _ => None,
+        };
         use crate::tools::tool_spawn_ab::tests::{setup_repo_task, RecordingFacade, await_started};
         use crate::app_state::AppState;
         use std::sync::atomic::{AtomicUsize, Ordering};
         let (gcx, _temp, source) = setup_repo_task().await;
         crate::yaml_configs::customization_registry::tests::commit_project_registry(&gcx, &source)
             .await;
-        let old_chat = if force_parked {
+        let old_chat = if matches!(case, RestartCase::OwnerResume) {
+            "old-owner-resume-chat"
+        } else if force_parked {
             "old-parked-chat"
+        } else if reconcile_unknown {
+            "old-reconciliation-chat"
         } else {
             "old-chat"
         };
@@ -2345,14 +2648,14 @@ mod tests {
         .await
         .unwrap();
         let mut app = AppState::from_gcx(gcx.clone()).await;
-        app.work_scheduler = Arc::new(refact_work_core::AdmissionScheduler::new(
-            refact_work_core::CoordinationSettings {
+        app.work_scheduler
+            .configure(refact_work_core::CoordinationSettings {
                 max_active_engine: 1,
                 max_active_project: 1,
                 max_active_root: 1,
                 ..Default::default()
-            },
-        ));
+            })
+            .unwrap();
         let facade = Arc::new(RecordingFacade::default());
         let recorder = Arc::new(RecoveryFacade {
             app: app.clone(),
@@ -2395,6 +2698,27 @@ mod tests {
             json!({"kind": "verification_gaps", "at_ms": 1, "gaps": ["missing test"]}),
             "Goal verification found gaps:\nmissing test",
         ));
+        if matches!(case, RestartCase::OwnerResume | RestartCase::Direct) {
+            let wait = serde_json::from_value(json!({
+                "id": "old-wait", "type": "function",
+                "function": {"name": "wait", "arguments": json!({
+                    "target": {"kind": "process", "process_id": "exec_previous"}
+                }).to_string()}
+            }))
+            .unwrap();
+            previous.add_message(ChatMessage {
+                role: "assistant".into(),
+                tool_calls: Some(vec![wait]),
+                ..Default::default()
+            });
+            previous.add_message(ChatMessage {
+                role: "tool".into(),
+                tool_call_id: "old-wait".into(),
+                tool_failed: Some(true),
+                content: ChatContent::SimpleText("Wait interrupted".into()),
+                ..Default::default()
+            });
+        }
         previous.runtime.interruption = Some(refact_chat_api::BoardInterruption {
             condition: "needs_fresh_admission".into(),
             expected: None,
@@ -2408,7 +2732,7 @@ mod tests {
         );
         let finite_goal = previous.goal.clone().unwrap();
         assert_eq!(finite_goal.progress.turns_used, 1);
-        let previous = Arc::new(AMutex::new(previous));
+        let mut previous = Arc::new(AMutex::new(previous));
         app.chat
             .sessions
             .write()
@@ -2452,6 +2776,54 @@ mod tests {
             .acquire()
             .await
             .unwrap();
+        if matches!(case, RestartCase::OwnerResume) {
+            let snapshot = crate::chat::trajectories::trajectory_snapshot_from_session(
+                &*previous.lock().await,
+            );
+            crate::chat::trajectories::save_trajectory_snapshot(gcx.clone(), snapshot)
+                .await
+                .unwrap();
+            let path = crate::chat::trajectories::find_trajectory_path(gcx.clone(), old_chat)
+                .await
+                .unwrap();
+            let bytes = std::fs::read(&path).unwrap();
+            let saved: Value = serde_json::from_slice(&bytes).unwrap();
+            let last = saved["messages"].as_array().unwrap().last().unwrap();
+            assert_eq!(last["tool_call_id"], "old-wait");
+            assert_eq!(last["tool_failed"], true);
+            assert!(app
+                .chat
+                .sessions
+                .write()
+                .await
+                .remove_if_owner(old_chat, &previous)
+                .is_some());
+            let replacement = resume_owner_with_cold_worker(&app, &parent, old_chat).await;
+            let attempt = crate::tasks::admission::current_attempt(&replacement).unwrap();
+            assert_eq!(app.work_scheduler.snapshot().outstanding, 2);
+            assert_eq!(app.work_scheduler.snapshot().active, 1);
+            assert!(app.chat.sessions.committed_session(&replacement).is_none());
+            assert_eq!(hits.load(Ordering::SeqCst), 0);
+            attempt
+                .cancel_setup_and_wait(std::time::Duration::from_secs(5))
+                .await
+                .unwrap();
+            attempt.end();
+            holder.release();
+            assert_eq!(std::fs::read(&path).unwrap(), bytes);
+            let restored = storage::load_board(gcx.clone(), "task-1").await.unwrap();
+            let card = restored.get_card("T-1").unwrap();
+            assert_eq!(card.agent_chat_id, original.agent_chat_id);
+            assert_eq!(card.agent_worktree, original.agent_worktree);
+            assert_eq!(
+                std::fs::read_to_string(old_root.join("retained.txt")).unwrap(),
+                "preserve me"
+            );
+            app.chat.sessions.write().await.clear();
+            old.cleanup_unlinked(gcx).await;
+            assert_eq!(app.work_scheduler.snapshot().outstanding, 0);
+            return;
+        }
         let ccx = Arc::new(AMutex::new(
             AtCommandsContext::new_from_app(
                 app.clone(),
@@ -2558,7 +2930,206 @@ mod tests {
         assert_eq!(app.work_scheduler.snapshot().outstanding, 1);
         assert!(facade.created.lock().unwrap().is_empty());
         assert!(!before.is_empty());
-        let (response, holder) = if force_parked {
+        let mut old_backing = None;
+        let mut expected_handoff = None;
+        let (response, holder) = if reconcile_unknown {
+            let calls = [
+                ("wait-missing", "wait"),
+                ("python-missing", "python"),
+                ("finished-call", "python"),
+            ]
+            .into_iter()
+            .map(|(id, name)| crate::call_validation::ChatToolCall {
+                id: id.into(),
+                index: None,
+                function: crate::call_validation::ChatToolFunction {
+                    name: name.into(),
+                    arguments: "{}".into(),
+                },
+                tool_type: "function".into(),
+                extra_content: None,
+                started_at_ms: None,
+                completed_at_ms: None,
+            })
+            .collect();
+            previous.lock().await.add_message(ChatMessage {
+                role: "assistant".into(),
+                tool_calls: Some(calls),
+                ..Default::default()
+            });
+            previous.lock().await.add_message(ChatMessage {
+                role: "tool".into(),
+                tool_call_id: "finished-call".into(),
+                content: ChatContent::SimpleText("Completed".into()),
+                ..Default::default()
+            });
+            let ack = |chat: &str, ids: &[&str]| {
+                json!({
+                    "previous_chat_id": chat, "pending_tool_call_ids": ids,
+                })
+            };
+            let exact = || {
+                restart_args(
+                    "resume",
+                    false,
+                    Some(ack(old_chat, &["wait-missing", "python-missing"])),
+                )
+            };
+            let denial = event(
+                EventSubkind::ToolDecision,
+                "test",
+                json!({"decision": "reject", "tool_call_ids": ["python-missing"]}),
+                "Rejected",
+            );
+            let clean_history = previous.lock().await.messages.clone();
+            {
+                let mut worker = previous.lock().await;
+                let mut denied_history = worker.messages.clone();
+                denied_history.push(denial);
+                // An ordinary add_message(event) queues delivery behind the open
+                // tool window. Inject an already-recorded decision instead.
+                worker.replace_messages(denied_history);
+            }
+            restart_refused_with_args(ccx.clone(), exact(), "denial=true").await;
+            previous.lock().await.replace_messages(clean_history);
+            previous
+                .lock()
+                .await
+                .set_goal_projection(Some(finite_goal.clone()));
+            let snapshot = crate::chat::trajectories::trajectory_snapshot_from_session(
+                &*previous.lock().await,
+            );
+            crate::chat::trajectories::save_trajectory_snapshot(gcx.clone(), snapshot)
+                .await
+                .unwrap();
+            let path = crate::chat::trajectories::find_trajectory_path(gcx.clone(), old_chat)
+                .await
+                .unwrap();
+            let bytes = std::fs::read(&path).unwrap();
+            assert!(app
+                .chat
+                .sessions
+                .write()
+                .await
+                .remove_if_owner(old_chat, &previous)
+                .is_some());
+
+            let explanation = restart_refused_with_args(
+                ccx.clone(),
+                restart_args("resume", false, None),
+                "as acknowledge_unknown_tools",
+            )
+            .await;
+            assert!(explanation
+                .contains(&ack(old_chat, &["python-missing", "wait-missing"]).to_string()));
+            assert!(!explanation.contains("finished-call"));
+            let accepted_source = AcceptedAgentSource::capture(gcx.clone(), &source, None)
+                .await
+                .unwrap()
+                .bind_task(gcx.clone(), "task-1")
+                .await
+                .unwrap();
+            let recovery = accepted_source
+                .task_binding("task-1")
+                .unwrap()
+                .scope(async {
+                    let acknowledgement =
+                        serde_json::from_value(exact()["acknowledge_unknown_tools"].clone())
+                            .unwrap();
+                    RestartRecovery::capture(
+                        &app,
+                        &accepted_source,
+                        "task-1",
+                        "planner",
+                        &original,
+                        false,
+                        Some(&acknowledgement),
+                    )
+                    .await
+                })
+                .await
+                .unwrap();
+            assert!(recovery.session.is_none());
+            assert!(recovery.persisted.is_some());
+            expected_handoff = recovery.unknown_tool_handoff();
+            assert_eq!(expected_handoff.as_ref().unwrap()["outcome"], "unknown");
+            assert_eq!(expected_handoff.as_ref().unwrap()["replayed"], false);
+
+            previous = crate::chat::session_runtime::get_or_create_session_with_trajectory(
+                app.clone(),
+                &app.chat.sessions,
+                old_chat,
+            )
+            .await
+            .unwrap();
+            assert!(previous.lock().await.board_restored_pending_tools);
+            assert_eq!(
+                previous.lock().await.runtime.state,
+                refact_runtime_api::SessionState::Interrupted
+            );
+            assert_eq!(
+                previous
+                    .lock()
+                    .await
+                    .runtime
+                    .interruption
+                    .as_ref()
+                    .unwrap()
+                    .condition,
+                "needs_explicit_tool_reconciliation"
+            );
+            let before_refusals = std::fs::read(&board_path).unwrap();
+            for wrong in [
+                ack("different-chat", &["wait-missing", "python-missing"]),
+                ack(old_chat, &["wait-missing"]),
+                ack(old_chat, &["wait-missing", "wait-missing"]),
+                ack(
+                    old_chat,
+                    &["wait-missing", "python-missing", "finished-call"],
+                ),
+                ack(old_chat, &[]),
+            ] {
+                restart_refused_with_args(
+                    ccx.clone(),
+                    restart_args("resume", false, Some(wrong)),
+                    "as acknowledge_unknown_tools",
+                )
+                .await;
+            }
+            for (mode, force) in [("fresh", false), ("resume", true)] {
+                restart_refused_with_args(
+                    ccx.clone(),
+                    restart_args(
+                        mode,
+                        force,
+                        Some(ack(old_chat, &["wait-missing", "python-missing"])),
+                    ),
+                    "requires mode=resume and no force",
+                )
+                .await;
+            }
+            previous.lock().await.planner_pause_pending_tools = true;
+            restart_refused_with_args(ccx.clone(), exact(), "independent pause").await;
+            previous.lock().await.planner_pause_pending_tools = false;
+            previous.lock().await.commands_taken = 1;
+            restart_refused_with_args(ccx.clone(), exact(), "session is busy").await;
+            previous.lock().await.commands_taken = 0;
+            crate::tasks::admission::reserve(&app, old_chat, &project, "planner", 0)
+                .await
+                .unwrap();
+            restart_refused_with_args(ccx.clone(), exact(), "previous work is live").await;
+            crate::tasks::admission::current_attempt(old_chat)
+                .unwrap()
+                .end();
+            assert_eq!(std::fs::read(&board_path).unwrap(), before_refusals);
+            assert_eq!(std::fs::read(&path).unwrap(), bytes);
+            assert!(facade.created.lock().unwrap().is_empty());
+            old_backing = Some((path, bytes));
+            (
+                restart_response_with_args(ccx.clone(), exact()).await,
+                holder,
+            )
+        } else if force_parked {
             holder.release();
             crate::tasks::admission::reserve(&app, old_chat, &project, "planner", 0)
                 .await
@@ -2580,9 +3151,18 @@ mod tests {
             let response = restart_response_with_force(ccx.clone(), true).await;
             (response, holder)
         } else {
-            (restart_response(ccx.clone()).await, holder)
+            let mut args = restart_args("resume", false, None);
+            args.insert("expected_previous_chat_id".into(), json!("stale-worker"));
+            restart_refused_with_args(ccx.clone(), args.clone(), "Interrupted worker changed")
+                .await;
+            args.insert("expected_previous_chat_id".into(), json!(old_chat));
+            (restart_response_with_args(ccx.clone(), args).await, holder)
         };
         assert_eq!(response["execution_state"], "queued");
+        assert_eq!(
+            response.get("unknown_tool_outcomes"),
+            expected_handoff.as_ref()
+        );
         assert!(response["worktree"].is_null());
         assert!(facade.created.lock().unwrap().is_empty());
         assert_eq!(
@@ -2591,8 +3171,7 @@ mod tests {
         );
         let queued = storage::load_board(gcx.clone(), "task-1").await.unwrap();
         assert!(queued.get_card("T-1").unwrap().started_at.is_none());
-        let mut old_backing = None;
-        let response = if force_parked {
+        let response = if force_parked || reconcile_unknown {
             response
         } else {
             let cancelled_chat = response["agent_chat_id"].as_str().unwrap().to_string();
@@ -2634,6 +3213,26 @@ mod tests {
         tokio::time::timeout(std::time::Duration::from_secs(10), recorder.saved.notified())
             .await
             .expect("replacement saved its trajectory before dispatch");
+        if let Some(expected) = &expected_handoff {
+            let new_chat = response["agent_chat_id"].as_str().unwrap();
+            let path = crate::chat::trajectories::find_trajectory_path(gcx.clone(), new_chat)
+                .await
+                .unwrap();
+            let saved: Value = serde_json::from_slice(&std::fs::read(path).unwrap()).unwrap();
+            let messages = saved["messages"].as_array().unwrap();
+            let notice = messages
+                .iter()
+                .find(|message| message["event"]["source"] == "tool.task_restart_agent")
+                .unwrap();
+            assert_eq!(
+                &notice["event"]["payload"]["unknown_tool_outcomes"],
+                expected
+            );
+            assert!(notice.to_string().contains(UNKNOWN_TOOL_WARNING));
+            assert!(messages
+                .iter()
+                .all(|message| message["tool_calls"].is_null() && message["role"] != "tool"));
+        }
         let custody_probe = if let Some((previous_path, previous_bytes)) = old_backing {
             let queued_bytes = std::fs::read(&board_path).unwrap();
             assert!(facade.started.lock().unwrap().is_empty());
@@ -3052,7 +3651,8 @@ mod tests {
                     &expected, "old-chat", "replacement-worker", "replacement-chat",
                 ).await.unwrap();
             }
-            let result = RestartRecovery::capture(&app, &source, task, "planner", &queued, true).await;
+            let result =
+                RestartRecovery::capture(&app, &source, task, "planner", &queued, true, None).await;
             assert!(result.err().unwrap().contains("Previous trajectory unavailable"));
             assert!(!trajectory_dir.join("replacement-chat.json").exists());
             assert_eq!(tokio::fs::read(&board_path).await.unwrap(), claimed_bytes);

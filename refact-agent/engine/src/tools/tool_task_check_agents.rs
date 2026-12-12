@@ -77,6 +77,7 @@ pub(crate) enum AgentReportFormat {
 pub enum AgentStateKind {
     Running,
     Queued,
+    Suspending,
     Parked,
     Stuck,
     Interrupted,
@@ -126,6 +127,7 @@ impl AgentStatusQuery {
             Some(HashSet::from([
                 AgentStateKind::Running,
                 AgentStateKind::Queued,
+                AgentStateKind::Suspending,
                 AgentStateKind::Parked,
                 AgentStateKind::Stuck,
                 AgentStateKind::Interrupted,
@@ -164,8 +166,8 @@ pub(crate) fn agent_status_input_schema() -> Value {
             },
             "status_filter": {
                 "type": "array",
-                "items": {"type": "string", "enum": ["running", "queued", "parked", "stuck", "failed", "done", "paused", "all"]},
-                "description": "Statuses to include. Default: running, queued, parked, stuck, failed, paused"
+                "items": {"type": "string", "enum": ["running", "queued", "suspending", "parked", "stuck", "failed", "done", "paused", "all"]},
+                "description": "Statuses to include. Default: running, queued, suspending, parked, stuck, failed, paused"
             },
             "card_ids": {
                 "type": "array",
@@ -323,6 +325,9 @@ fn parse_status_filter(values: &[String]) -> Result<Option<HashSet<AgentStateKin
             }
             "queued" => {
                 result.insert(AgentStateKind::Queued);
+            }
+            "suspending" => {
+                result.insert(AgentStateKind::Suspending);
             }
             "parked" => {
                 result.insert(AgentStateKind::Parked);
@@ -656,10 +661,12 @@ pub fn classify_agent_status(status: &AgentStatus, now: DateTime<Utc>) -> AgentS
                 Some(crate::agents::execution::ExecutionState::Acquiring) => {
                     return AgentStateKind::Queued;
                 }
-                Some(
-                    crate::agents::execution::ExecutionState::Parked
-                    | crate::agents::execution::ExecutionState::Suspending,
-                ) => return AgentStateKind::Parked,
+                Some(crate::agents::execution::ExecutionState::Suspending) => {
+                    return AgentStateKind::Suspending;
+                }
+                Some(crate::agents::execution::ExecutionState::Parked) => {
+                    return AgentStateKind::Parked;
+                }
                 _ => {}
             }
             if matches!(
@@ -708,7 +715,7 @@ fn waitable_agent_status_at(status: &AgentStatus, now: DateTime<Utc>) -> bool {
         return false;
     }
     match classify_agent_status(status, now) {
-        AgentStateKind::Queued | AgentStateKind::Parked => true,
+        AgentStateKind::Queued | AgentStateKind::Suspending | AgentStateKind::Parked => true,
         AgentStateKind::Running | AgentStateKind::Paused => status.session_state.is_some(),
         _ => false,
     }
@@ -743,6 +750,7 @@ fn format_agent_status_detail_at(status: &AgentStatus, now: DateTime<Utc>) -> St
         AgentStateKind::Paused if status.paused_at.is_some() => ("⏸️", "Paused by planner"),
         AgentStateKind::Paused => ("⏸️", "Paused / awaiting approval"),
         AgentStateKind::Queued => ("⏳", "Queued for execution capacity"),
+        AgentStateKind::Suspending => ("⏳", "Suspending / still holding execution capacity"),
         AgentStateKind::Parked => ("⏸️", "Parked / waiting without execution capacity"),
         AgentStateKind::Running => match &status.session_state {
             Some(SessionState::Generating) => ("🔄", "Generating response"),
@@ -973,7 +981,8 @@ fn status_rank(kind: AgentStateKind) -> u8 {
         AgentStateKind::Running => 3,
         AgentStateKind::Done => 4,
         AgentStateKind::Queued => 5,
-        AgentStateKind::Parked => 6,
+        AgentStateKind::Suspending => 6,
+        AgentStateKind::Parked => 7,
     }
 }
 
@@ -1052,6 +1061,7 @@ fn format_summary(statuses: &[&AgentStatus], now: DateTime<Utc>) -> String {
     let mut interrupted = 0;
     let mut paused = 0;
     let mut queued = 0;
+    let mut suspending = 0;
     let mut parked = 0;
     let mut priorities: HashMap<String, usize> = HashMap::new();
 
@@ -1064,6 +1074,7 @@ fn format_summary(statuses: &[&AgentStatus], now: DateTime<Utc>) -> String {
             AgentStateKind::Done => done += 1,
             AgentStateKind::Paused => paused += 1,
             AgentStateKind::Queued => queued += 1,
+            AgentStateKind::Suspending => suspending += 1,
             AgentStateKind::Parked => parked += 1,
         }
         *priorities
@@ -1080,7 +1091,7 @@ fn format_summary(statuses: &[&AgentStatus], now: DateTime<Utc>) -> String {
         .join(", ");
 
     let mut result = format!(
-        "Total: {} | Running: {} | Stuck: {} | Failed: {} | Done: {} | Paused: {} | Queued: {} | Parked: {} | Interrupted: {}\nBy priority: {}\n",
+        "Total: {} | Running: {} | Stuck: {} | Failed: {} | Done: {} | Paused: {} | Queued: {} | Suspending: {} | Parked: {} | Interrupted: {}\nBy priority: {}\n",
         statuses.len(),
         running,
         stuck,
@@ -1088,6 +1099,7 @@ fn format_summary(statuses: &[&AgentStatus], now: DateTime<Utc>) -> String {
         done,
         paused,
         queued,
+        suspending,
         parked,
         interrupted,
         priority_text
@@ -1186,6 +1198,12 @@ fn format_compact_line(status: &AgentStatus, now: DateTime<Utc>) -> String {
         ),
         AgentStateKind::Queued => format!(
             "{:<2} ⏳  {:<5} {:<22} | queued | waiting for capacity",
+            priority,
+            status.status_id(),
+            title
+        ),
+        AgentStateKind::Suspending => format!(
+            "{:<2} ⏳  {:<5} {:<22} | suspending | capacity still held",
             priority,
             status.status_id(),
             title
@@ -1584,7 +1602,7 @@ mod tests {
     use crate::tools::tools_description::Tool;
 
     #[tokio::test]
-    async fn queued_and_parked_admissions_are_waitable_without_false_stuck_alerts() {
+    async fn queued_suspending_and_parked_admissions_are_waitable_without_false_stuck_alerts() {
         let gcx = crate::global_context::tests::make_test_gcx().await;
         let app = AppState::from_gcx(gcx).await;
         let id = uuid::Uuid::new_v4().to_string();
@@ -1614,13 +1632,44 @@ mod tests {
             .await
             .unwrap();
         let execution = app.agent_executions.get(&status.agent_chat_id).unwrap();
-        execution.park().await.unwrap();
+        let operation = execution.begin_operation().await.unwrap();
+        let mut suspend = Box::pin(execution.suspend_when_idle());
+        assert!(futures::poll!(&mut suspend).is_pending());
+        assert!(execution.holds_permit());
+        assert_eq!(
+            classify_agent_status(&status, now()),
+            AgentStateKind::Suspending
+        );
+        assert!(waitable_agent_status_at(&status, now()));
+        let compact = format_compact_line(&status, now());
+        assert!(compact.contains("suspending | capacity still held"));
+        assert!(!compact.contains("capacity released"));
+        assert!(format_agent_status_detail_at(&status, now())
+            .contains("Suspending / still holding execution capacity"));
+        assert!(format_summary(&[&status], now()).contains("Suspending: 1 | Parked: 0"));
+        assert_eq!(
+            AgentAlerts::from_statuses(&[status.clone()], now()).stuck,
+            0
+        );
+        let query = AgentStatusQuery {
+            status_filter: parse_status_filter(&["suspending".into()]).unwrap(),
+            status_filter_explicit: true,
+            ..AgentStatusQuery::default_for_format(AgentReportFormat::Compact)
+        };
+        let statuses = [status.clone()];
+        assert_eq!(waitable_agent_statuses(&statuses, &query, true).len(), 1);
+        drop(operation);
+        suspend.as_mut().await.unwrap();
+        drop(suspend);
+        assert!(!execution.holds_permit());
         assert_eq!(
             classify_agent_status(&status, now()),
             AgentStateKind::Parked
         );
         assert!(waitable_agent_status_at(&status, now()));
-        assert!(format_compact_line(&status, now()).contains("parked"));
+        assert!(format_compact_line(&status, now()).contains("parked | capacity released"));
+        assert!(format_summary(&[&status], now()).contains("Suspending: 0 | Parked: 1"));
+        assert!(waitable_agent_statuses(&statuses, &query, true).is_empty());
         drop(execution);
         crate::tasks::admission::end(&status.agent_chat_id).await;
         assert_eq!(classify_agent_status(&status, now()), AgentStateKind::Stuck);

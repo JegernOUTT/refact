@@ -66,6 +66,7 @@ fn migrate_model_contract<'a>(
             Some(ContractMigration { runner_lease }),
         )
         .await
+        .map(|_| ())
     })
 }
 
@@ -179,6 +180,17 @@ pub(crate) struct AbandonedCall {
 }
 
 pub fn live_tool_call_ids(session: &ChatSession) -> std::collections::HashSet<String> {
+    protected_call_ids(session, false)
+}
+
+pub fn rebuild_live_tool_call_ids(session: &ChatSession) -> std::collections::HashSet<String> {
+    protected_call_ids(session, true)
+}
+
+fn protected_call_ids(
+    session: &ChatSession,
+    rebuilding: bool,
+) -> std::collections::HashSet<String> {
     let mut ids: std::collections::HashSet<String> = session
         .runtime
         .pause_reasons
@@ -188,13 +200,16 @@ pub fn live_tool_call_ids(session: &ChatSession) -> std::collections::HashSet<St
     if let Some((_, paused)) = &session.confirmation_paused_at {
         ids.extend(paused.iter().cloned());
     }
-    ids.extend(
-        session
-            .pending_questions
-            .iter()
-            .filter(|set| set.status == refact_chat_api::PendingQuestionStatus::Pending)
-            .map(|set| set.tool_call_id.clone()),
-    );
+    for set in &session.pending_questions {
+        if set.status != refact_chat_api::PendingQuestionStatus::Pending {
+            continue;
+        }
+        // The form lives in pending_questions. Only an unfinished tool batch needs a live suffix.
+        if rebuilding && question_batch_completed(&session.messages, &set.tool_call_id) {
+            continue;
+        }
+        ids.insert(set.tool_call_id.clone());
+    }
     if matches!(
         session.runtime.state,
         SessionState::ExecutingTools
@@ -225,6 +240,22 @@ pub fn live_tool_call_ids(session: &ChatSession) -> std::collections::HashSet<St
         }
     }
     ids
+}
+
+fn question_batch_completed(messages: &[ChatMessage], id: &str) -> bool {
+    for (index, message) in messages.iter().enumerate().rev() {
+        if refact_core::active_context::is_boundary_candidate(message) {
+            break;
+        }
+        let Some(calls) = &message.tool_calls else {
+            continue;
+        };
+        if calls.iter().any(|call| call.id == id) {
+            let (answered, _) = super::delivery::tool_window_tail(messages, index);
+            return calls.iter().all(|call| answered.contains(call.id.as_str()));
+        }
+    }
+    false
 }
 
 pub fn explicit_context_ready(session: &ChatSession) -> bool {
@@ -622,7 +653,7 @@ fn raw_rebuild_input(messages: &[ChatMessage], explicit: bool) -> Result<Vec<Cha
 
 fn rebuild_prefix(session: &ChatSession, explicit: bool) -> Result<Vec<ChatMessage>, String> {
     let messages = raw_rebuild_input(&session.messages, explicit)?;
-    let live_ids = live_tool_call_ids(session);
+    let live_ids = rebuild_live_tool_call_ids(session);
     let (messages, abandoned) = normalize_rebuild_input(&messages, &live_ids);
     let (mut messages, live_tail) = split_live_suffix(&messages, &live_ids);
     messages.extend(abandoned_calls_note(&abandoned));
@@ -1090,21 +1121,20 @@ fn payload_request_cap(
         .ok_or_else(|| "Mandatory system/tools and output reserve exceed request cap".into())
 }
 
+#[cfg(test)]
 fn validate_output(
     source: &[ChatMessage],
     output: &[ChatMessage],
     cap: usize,
     tokenizer: Option<Arc<tokenizers::Tokenizer>>,
-) -> Result<ReconstructionMetrics, String> {
-    validate_rebuild_output(source, output, cap, tokenizer, true)
+) -> Result<(), String> {
+    measure_rebuild(source, output, tokenizer)?.require_fit(cap, true)
 }
 
-fn validate_rebuild_output(
+fn measure_rebuild(
     source: &[ChatMessage],
     output: &[ChatMessage],
-    cap: usize,
     tokenizer: Option<Arc<tokenizers::Tokenizer>>,
-    require_reduction: bool,
 ) -> Result<ReconstructionMetrics, String> {
     if !output
         .iter()
@@ -1115,11 +1145,8 @@ fn validate_rebuild_output(
     }
     let before = estimated_tokens(source, tokenizer.clone());
     let after = estimated_tokens(output, tokenizer);
-    if before == usize::MAX || after == usize::MAX || after > cap || (require_reduction && after >= before) {
-        let requirement = if require_reduction { "be smaller and fit" } else { "fit" };
-        return Err(format!(
-            "Reconstruction must {requirement} request cap (before={before}, after={after}, cap={cap})"
-        ));
+    if before == usize::MAX || after == usize::MAX {
+        return Err("Cannot estimate reconstruction token usage".into());
     }
     Ok(ReconstructionMetrics {
         messages_before: source.len(),
@@ -1138,6 +1165,21 @@ struct ReconstructionMetrics {
 }
 
 impl ReconstructionMetrics {
+    fn require_fit(self, cap: usize, require_reduction: bool) -> Result<(), String> {
+        let (before, after) = (self.tokens_before, self.tokens_after);
+        if after > cap || (require_reduction && after >= before) {
+            let requirement = if require_reduction {
+                "be smaller and fit"
+            } else {
+                "fit"
+            };
+            return Err(format!(
+                "Reconstruction must {requirement} request cap (before={before}, after={after}, cap={cap})"
+            ));
+        }
+        Ok(())
+    }
+
     fn to_json(self) -> serde_json::Value {
         let saved = self.tokens_before.saturating_sub(self.tokens_after);
         let reduction_percent = if self.tokens_before == 0 {
@@ -1172,7 +1214,7 @@ fn commit_report(
     }
     let version = session.trajectory_version.saturating_add(1);
     let mut snapshot = crate::chat::trajectories::trajectory_snapshot_from_session(session);
-    let live_ids = live_tool_call_ids(session);
+    let live_ids = rebuild_live_tool_call_ids(session);
     let at = place_report_before_live_suffix(&session.messages, &live_ids, &mut report)?;
     let snapshot_at = session.messages[..at]
         .iter()
@@ -1201,6 +1243,7 @@ fn commit_report(
     session.provider_usage_stale = true;
     session.increment_version();
     session.last_rebuild_attempt_version = Some(version);
+    session.proactive_rebuild_at = None;
     let event = session.snapshot();
     session.emit(event);
     Ok(())
@@ -1406,7 +1449,17 @@ pub async fn rebuild_session(
     expected_version: Option<u64>,
     explicit: bool,
 ) -> Result<(), String> {
-    rebuild_session_checked(gcx, session_arc, request, expected_version, explicit, None, None).await
+    rebuild_session_checked(
+        gcx,
+        session_arc,
+        request,
+        expected_version,
+        explicit,
+        None,
+        None,
+    )
+    .await
+    .map(|_| ())
 }
 
 enum AutoBudgetFence {
@@ -1446,7 +1499,7 @@ async fn rebuild_session_checked(
     explicit: bool,
     budget_fence: Option<AutoBudgetFence>,
     contract_migration: Option<ContractMigration<'_>>,
-) -> Result<(), String> {
+) -> Result<CompactionOutcome, String> {
     let mut guard = None;
     let result = rebuild_session_reserved(
         gcx.clone(),
@@ -1462,12 +1515,18 @@ async fn rebuild_session_checked(
     if let Some(mut guard) = guard.take() {
         let batch = {
             let mut session = session_arc.lock().await;
-            terminal_attempt(
-                &mut session,
-                guard.attempt,
-                CompressionPhase::Failed,
-                Some(CompressionReason::TransientFailure),
-            )
+            let (phase, reason) = if result == Ok(CompactionOutcome::NothingToCompact) {
+                (
+                    CompressionPhase::Skipped,
+                    CompressionReason::InsufficientSavings,
+                )
+            } else {
+                (
+                    CompressionPhase::Failed,
+                    CompressionReason::TransientFailure,
+                )
+            };
+            terminal_attempt(&mut session, guard.attempt, phase, Some(reason))
         };
         finish_held_deliveries(gcx, session_arc.clone(), batch).await;
         guard.gcx = None;
@@ -1586,7 +1645,7 @@ async fn rebuild_session_reserved(
     budget_fence: Option<&AutoBudgetFence>,
     contract_migration: Option<ContractMigration<'_>>,
     guard: &mut Option<AttemptGuard>,
-) -> Result<(), String> {
+) -> Result<CompactionOutcome, String> {
     crate::tasks::goal::hydrate_session_task_goal(gcx.clone(), session_arc).await?;
     let migrate_model_contract = contract_migration.is_some();
     let runner_lease = contract_migration.and_then(|migration| migration.runner_lease);
@@ -1613,7 +1672,8 @@ async fn rebuild_session_reserved(
             return Err("Legacy context requires an explicit rebuild".into());
         }
         let messages = rebuild_prefix(&session, explicit)?;
-        let (normalized, _) = normalize_rebuild_input(&messages, &live_tool_call_ids(&session));
+        let (normalized, _) =
+            normalize_rebuild_input(&messages, &rebuild_live_tool_call_ids(&session));
         if messages.is_empty() || pending_tools(&normalized) {
             return Err(SKIP_PENDING_TOOLS.into());
         }
@@ -1708,7 +1768,8 @@ async fn rebuild_session_reserved(
             return Err(SKIP_OTHER_PENDING.into());
         }
         let raw = hook_messages;
-        let (normalized, abandoned) = normalize_rebuild_input(&raw, &live_tool_call_ids(&session));
+        let (normalized, abandoned) =
+            normalize_rebuild_input(&raw, &rebuild_live_tool_call_ids(&session));
         if normalized.is_empty() || pending_tools(&normalized) {
             return Err(SKIP_PENDING_TOOLS.into());
         }
@@ -1902,7 +1963,7 @@ async fn rebuild_session_reserved(
     let live_tail = {
         let session = session_arc.lock().await;
         let active = raw_rebuild_input(&session.messages, explicit)?;
-        split_live_suffix(&active, &live_tool_call_ids(&session)).1
+        split_live_suffix(&active, &rebuild_live_tool_call_ids(&session)).1
     };
     let tail_tokens = if live_tail.is_empty() {
         0
@@ -1968,13 +2029,10 @@ async fn rebuild_session_reserved(
         });
     }
     output.extend(verbatim_continuation);
-    let metrics = if migrate_model_contract {
-        let metrics = validate_rebuild_output(&messages, &output, request_cap, tokenizer, false)?;
+    let metrics = measure_rebuild(&messages, &output, tokenizer)?;
+    if migrate_model_contract {
         output.splice(0..0, migrated_preamble);
-        metrics
-    } else {
-        validate_output(&messages, &output, request_cap, tokenizer)?
-    };
+    }
     let report = make_reconstruction_report(
         output,
         ReconstructionMetadata {
@@ -1997,6 +2055,28 @@ async fn rebuild_session_reserved(
     })
     .map_err(|e| e.to_string());
     let report = report?;
+    if let Err(error) = metrics.require_fit(request_cap, !migrate_model_contract) {
+        let Some(AutoBudgetFence::ProviderUsage {
+            provider_context_tokens,
+            ..
+        }) = budget_fence
+        else {
+            return Err(error);
+        };
+        let mut session = session_arc.lock().await;
+        if session.active_compression_attempt != Some(attempt)
+            || abort.load(Ordering::SeqCst)
+            || !source.matches(&session)
+        {
+            return Err(SKIP_SESSION_CHANGED.into());
+        }
+        tracing::info!(chat = %thread.id, "Skipping ineffective proactive rebuild: {error}");
+        session.proactive_rebuild_at = Some(proactive_retry_threshold(
+            *provider_context_tokens,
+            request_window,
+        ));
+        return Ok(CompactionOutcome::NothingToCompact);
+    }
     commit_report_then_observe(
         gcx,
         session_arc,
@@ -2008,7 +2088,8 @@ async fn rebuild_session_reserved(
         &request.trigger,
         messages_before,
     )
-    .await
+    .await?;
+    Ok(CompactionOutcome::Applied)
 }
 
 pub async fn apply_manual_context_rebuild(
@@ -2021,7 +2102,7 @@ pub async fn apply_manual_context_rebuild(
         let s = session_arc.lock().await;
         (
             s.messages.clone(),
-            live_tool_call_ids(&s),
+            rebuild_live_tool_call_ids(&s),
             s.thread.clone(),
             s.runtime.state,
             compression_attempt_active(&s),
@@ -2080,6 +2161,12 @@ pub enum CompactionOutcome {
     NothingToCompact,
     LlmUnavailable,
 }
+
+// Wait for 1% of the window in new tokens. Hard pre-send overflow is checked independently.
+fn proactive_retry_threshold(tokens: usize, window: usize) -> usize {
+    tokens.saturating_add((window / 100).max(1))
+}
+
 pub async fn maybe_auto_compact(
     gcx: Arc<GlobalContext>,
     session: &Arc<Mutex<ChatSession>>,
@@ -2115,6 +2202,7 @@ pub async fn maybe_auto_compact(
             provider_context_tokens: tokens,
         };
         if tokens <= cap
+            || s.proactive_rebuild_at.is_some_and(|next| tokens < next)
             || !idle(&s)
             || s.last_rebuild_attempt_version == Some(s.trajectory_version)
             || !fence.matches(&s)
@@ -2137,7 +2225,7 @@ pub async fn maybe_auto_compact(
     )
     .await
     {
-        Ok(()) => CompactionOutcome::Applied,
+        Ok(outcome) => outcome,
         Err(e) => record_rebuild_failure(&mut *session.lock().await, &e),
     }
 }
@@ -2161,7 +2249,7 @@ pub(super) async fn compact_after_pre_send_overflow(
     )
     .await
     {
-        Ok(()) => CompactionOutcome::Applied,
+        Ok(outcome) => outcome,
         Err(error) => record_rebuild_failure(&mut *session.lock().await, &error),
     }
 }
@@ -2572,6 +2660,69 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn registered_question_does_not_pin_later_history_and_accepts_a_late_answer() {
+        use refact_chat_api::{
+            PendingQuestionStatus, QuestionResponse, QuestionResponseItem, QuestionResponseValue,
+        };
+
+        let (mut session, _, _, report) = fixture();
+        let mut call = ChatMessage::new("assistant".into(), String::new());
+        call.message_id = "question-call".into();
+        call.tool_calls = Some(vec![serde_json::from_value(serde_json::json!({
+            "id": "pending", "type": "function",
+            "function": {"name": "ask_questions", "arguments": "{}"}
+        }))
+        .unwrap()]);
+        session.add_message(call);
+        let question = serde_json::from_value(serde_json::json!({
+            "tool_call_id": "pending", "asked_at_ms": 42, "status": "pending",
+            "questions": [{"id": "reviewer", "type": "free_text", "text": "Who reviews?"}]
+        }))
+        .unwrap();
+        session.register_pending_questions(question).unwrap();
+        assert_eq!(rebuild_prefix(&session, false).unwrap().len(), 1);
+        let mut result = ChatMessage::new("tool".into(), "Question registered".into());
+        result.tool_call_id = "pending".into();
+        session.add_message(result);
+        session.add_message(ChatMessage::new(
+            "assistant".into(),
+            "later work".repeat(500),
+        ));
+        session.add_message(ChatMessage::new("user".into(), "continue".into()));
+        let archive = serde_json::to_value(&session.messages).unwrap();
+        assert!(live_tool_call_ids(&session).contains("pending"));
+        assert_eq!(rebuild_prefix(&session, false).unwrap().len(), 5);
+        let source = RebuildSource::capture(&session).unwrap();
+        commit_report(&mut session, report, &source, 1, &AtomicBool::new(false)).unwrap();
+        assert_eq!(
+            serde_json::to_value(&session.messages[..5]).unwrap(),
+            archive
+        );
+        assert_eq!(active_context(&session.messages).unwrap().messages.len(), 1);
+        let snapshot = crate::chat::trajectories::trajectory_snapshot_from_session(&session);
+        assert_eq!(snapshot.pending_questions, session.pending_questions);
+        assert_eq!(
+            snapshot.pending_questions[0].status,
+            PendingQuestionStatus::Pending
+        );
+        let response = QuestionResponse {
+            answers: vec![QuestionResponseItem {
+                id: "reviewer".into(),
+                value: QuestionResponseValue::Skipped,
+                explanation: String::new(),
+            }],
+            ..Default::default()
+        };
+        assert!(session
+            .submit_question_response("pending", 42, response, "late".into())
+            .unwrap());
+        assert_eq!(
+            session.pending_questions[0].status,
+            PendingQuestionStatus::Answered
+        );
+    }
+
+    #[tokio::test]
     async fn planner_rebuild_keeps_live_tail_goal_controls_once() {
         use crate::chat::internal_roles::{event, goal, EventSubkind};
         use refact_agentic::mode_transition::{
@@ -2606,6 +2757,8 @@ mod tests {
             response_protocol_version: refact_chat_api::QUESTION_RESPONSE_PROTOCOL_VERSION,
             response: None,
         });
+        session.confirmation_paused_at =
+            Some((std::time::Instant::now(), ["pending".into()].into()));
         session.messages.extend([goal.clone(), call, result, stored_tail.clone()]);
         session.task_goal_messages = Some(vec![goal.clone(), canonical_only.clone(), canonical_tail]);
         let suffix = serde_json::to_value(&session.messages[2..]).unwrap();
