@@ -232,7 +232,7 @@ fn concurrent_disjoint_updates_from_separate_stores_all_survive() {
 
 #[test]
 fn corrupt_store_is_an_error_and_refuses_writes() {
-    let corrupt: [&[u8]; 16] = [
+    let corrupt: [&[u8]; 20] = [
         b"",
         b"{",
         b"null",
@@ -243,17 +243,22 @@ fn corrupt_store_is_an_error_and_refuses_writes() {
         br#"{"version":2,"grants":{}}"#,
         br#"{"version":"1","grants":{}}"#,
         br#"{"version":1,"version":1,"grants":{}}"#,
+        br#"{"version":1,"grants":{},"grants":{}}"#,
         br#"{"version":1,"grants":{},"owner":"acct-bob"}"#,
         br#"{"version":1,"grants":{"":{"mode":"everything"}}}"#,
         br#"{"version":1,"grants":{"acct-bob":{"mode":"everything"},"acct-bob":{"mode":"selected","keys":[]}}}"#,
         br#"{"version":1,"grants":{"acct-bob":{"mode":"all"}}}"#,
         br#"{"version":1,"grants":{"acct-bob":{"mode":"selected","keys":["file:x"]}}}"#,
         br#"{"version":1,"grants":{"acct-bob":{"mode":"selected"}}}"#,
+        br#"{"version":1,"grants":{"acct-bob":{"mode":"everything"},"acct-dan":{"mode":"selected","keys":["task:"]}}}"#,
+        br#"[1,{}]"#,
+        br#"[1,{"acct-bob":{"mode":"everything"}}]"#,
     ];
     let root = tempfile::tempdir().unwrap();
     let grants = store(root.path());
     fs::create_dir_all(root.path().join(".refact")).unwrap();
-    let valid = br#"{"version":1,"grants":{"acct-bob":{"mode":"selected","keys":[]}}}"#;
+    let valid = br#"
+        {"version":1,"grants":{"acct-bob":{"mode":"selected","keys":[]}}}"#;
     fs::write(access_file(root.path()), valid).unwrap();
     assert_eq!(grants.grant(&account(BOB)), Ok(Some(no_keys())));
 
@@ -270,6 +275,7 @@ fn corrupt_store_is_an_error_and_refuses_writes() {
             Err(GrantStoreError::Corrupt),
             "{case}"
         );
+        assert_eq!(fs::read(access_file(root.path())).unwrap(), bytes, "{case}");
         assert_eq!(
             grants.replace(&account(BOB), None),
             Err(GrantStoreError::Corrupt),

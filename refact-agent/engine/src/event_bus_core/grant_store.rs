@@ -95,6 +95,9 @@ impl GrantStore {
             }
             Err(error) => return Err(GrantStoreError::Unreadable(error.kind())),
         };
+        if !bytes.trim_ascii_start().starts_with(b"{") {
+            return Err(GrantStoreError::Corrupt);
+        }
         let document: Document =
             serde_json::from_slice(&bytes).map_err(|_| GrantStoreError::Corrupt)?;
         if document.version != VERSION {
