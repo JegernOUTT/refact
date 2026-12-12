@@ -104,7 +104,7 @@ fn budget<'a>(
                 "parallel_max": ctx.nested.parallel_limit,
                 "llm": llm,
                 "deadline_in_ms": deadline_in_ms,
-                "result_chars_max": ctx.settings.python_max_result_chars,
+                "result_chars_max": ctx.settings.python_inline_chars(),
             }),
             text,
         ))
@@ -116,8 +116,9 @@ fn limits<'a>(
     _args: &'a Value,
 ) -> BoxFuture<'a, Result<EngineOutput, EngineError>> {
     Box::pin(async move {
-        let rendered =
+        let mut rendered =
             serde_json::to_value(&ctx.settings).map_err(|e| EngineError::Failed(e.to_string()))?;
+        rendered["python_max_result_chars"] = json!(ctx.settings.python_inline_chars());
         let limits: serde_json::Map<String, Value> = rendered
             .as_object()
             .into_iter()

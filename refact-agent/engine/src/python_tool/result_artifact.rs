@@ -162,6 +162,62 @@ fn replace_content(message: &mut ChatMessage, text: String) {
     }
 }
 
+// Python renders the whole run into a single text part, optionally followed by
+// images. Decide once, after hooks and output filters, before the job can land.
+async fn deliver_python(
+    app: &AppState,
+    chat: &str,
+    model: &str,
+    message: &mut ChatMessage,
+) -> Result<(), String> {
+    let max = refact_work_core::CoordinationSettings::PYTHON_INLINE_CHARS;
+    let limit = message.extra["python"]["result_chars_max"]
+        .as_u64()
+        .map_or(max, |n| n.min(max as u64) as usize);
+    crate::privacy::filename_filter::check_messages(&app.gcx, std::slice::from_ref(message), model)
+        .map_err(String::from)?;
+    let text = match &mut message.content {
+        ChatContent::SimpleText(text) => text,
+        ChatContent::Multimodal(parts) => {
+            let Some(part) = parts.first_mut().filter(|part| part.is_text()) else {
+                return Ok(());
+            };
+            &mut part.m_content
+        }
+        ChatContent::ContextFiles(_) => return Ok(()),
+    };
+    if text.len() <= limit {
+        return Ok(());
+    }
+    let chars = text.chars().count();
+    if chars <= limit {
+        return Ok(());
+    }
+    let workspace = PythonWorkspace::for_chat(app, chat).await?;
+    let preview = refact_core::string_utils::redact_sensitive(text);
+    let manifest = store_bytes(
+        &workspace,
+        "python",
+        "txt",
+        std::mem::take(text).into_bytes(),
+        json!({"chars": chars}),
+    )
+    .await?;
+    let name = manifest["path"]
+        .as_str()
+        .ok_or("Missing Python artifact path")?;
+    let notice = format!(
+        "\n\n[Python output truncated ({chars} characters). Full output: {}\nRead in chunks with read(ARTIFACTS_DIR + '/{name}', byte_offset=0, byte_count=4096)]",
+        manifest["uri"].as_str().unwrap_or_default()
+    );
+    let preview_limit = limit.saturating_sub(notice.chars().count()).min(4096);
+    let mut receipt = super::render::cut(&preview, preview_limit);
+    receipt.push_str(&notice);
+    *text = receipt;
+    message.extra.insert("result_artifact".into(), manifest);
+    Ok(())
+}
+
 pub(crate) async fn deliver_tools(
     app: &AppState,
     chat: &str,
@@ -169,6 +225,15 @@ pub(crate) async fn deliver_tools(
     messages: &mut [ChatMessage],
     budget: usize,
 ) {
+    for message in messages
+        .iter_mut()
+        .filter(|m| output(m) && m.extra.contains_key("python"))
+    {
+        if let Err(error) = deliver_python(app, chat, model, message).await {
+            replace_content(message, format!("Python output unavailable: {error}. Execution may already have changed state; do not replay."));
+            message.tool_failed = Some(true);
+        }
+    }
     if let Err(error) = deliver(app, chat, model, messages, budget).await {
         for message in messages.iter_mut().filter(|m| output(m)) {
             replace_content(message, format!("Tool output unavailable: {error}. Execution may already have changed state; do not replay."));
@@ -244,6 +309,85 @@ mod tests {
 
     fn workspace(dir: &std::path::Path) -> PythonWorkspace {
         PythonWorkspace::from_trajectory(&dir.join("session.json"), "session", dir.join("key"))
+    }
+
+    #[tokio::test]
+    async fn python_limit_counts_characters_and_keeps_images_and_failure_status() {
+        let (_dir, app, _ccx) = crate::tools::tool_python::tests::fixture().await;
+        let chat = "python-test";
+        let at_limit = "🦀".repeat(64_000);
+        let mut message = ChatMessage::new("tool".into(), at_limit.clone());
+        message
+            .extra
+            .insert("python".into(), json!({"status":"failed"}));
+        message.tool_failed = Some(true);
+        let deliver = async |message: &mut ChatMessage| {
+            deliver_tools(&app, chat, "model", std::slice::from_mut(message), 131_072).await;
+        };
+        deliver(&mut message).await;
+        assert_eq!(message.content.content_text_only(), at_limit);
+        assert!(!message.extra.contains_key("result_artifact"));
+
+        let full = format!("{at_limit}!");
+        let image = crate::call_validation::MultimodalElement {
+            m_type: "image/png".into(),
+            m_content: "YWJj".into(),
+        };
+        message.content = ChatContent::Multimodal(vec![
+            crate::call_validation::MultimodalElement {
+                m_type: "text".into(),
+                m_content: full.clone(),
+            },
+            image.clone(),
+        ]);
+        deliver(&mut message).await;
+        let ChatContent::Multimodal(parts) = &message.content else {
+            panic!("lost Python image")
+        };
+        assert_eq!(parts.len(), 2);
+        assert_eq!(parts[1].m_content, image.m_content);
+        assert_eq!(message.tool_failed, Some(true));
+        let manifest = &message.extra["result_artifact"];
+        assert_eq!(manifest["structure"]["chars"], 64_001);
+        assert_eq!(manifest["bytes"], full.len());
+        assert_eq!(
+            manifest["sha256"],
+            hex::encode(Sha256::digest(full.as_bytes()))
+        );
+        assert!(parts[0]
+            .m_content
+            .contains(manifest["uri"].as_str().unwrap()));
+        assert!(parts[0].m_content.chars().count() < 64_000);
+        let saved = serde_json::to_value(&message).unwrap();
+        deliver(&mut message).await;
+        assert_eq!(serde_json::to_value(&message).unwrap(), saved);
+    }
+
+    #[tokio::test]
+    async fn failed_python_artifact_write_withholds_body_and_does_not_claim_success() {
+        let (_dir, app, _ccx) = crate::tools::tool_python::tests::fixture().await;
+        let workspace = PythonWorkspace::for_chat(&app, "python-test")
+            .await
+            .unwrap();
+        std::fs::create_dir_all(workspace.dir()).unwrap();
+        std::fs::write(workspace.artifacts_dir(), "occupied").unwrap();
+        let mut message = ChatMessage::new("tool".into(), "private body".repeat(6000));
+        message
+            .extra
+            .insert("python".into(), json!({"status":"completed"}));
+        deliver_tools(
+            &app,
+            "python-test",
+            "model",
+            std::slice::from_mut(&mut message),
+            131_072,
+        )
+        .await;
+        let text = message.content.content_text_only();
+        assert_eq!(message.tool_failed, Some(true));
+        assert!(text.starts_with("Python output unavailable"));
+        assert!(!text.contains("private body"));
+        assert!(!message.extra.contains_key("result_artifact"));
     }
 
     #[tokio::test]

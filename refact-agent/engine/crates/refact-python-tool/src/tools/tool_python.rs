@@ -1414,6 +1414,8 @@ impl ExecutePython for ToolPython {
         }
         let extra = json!({"schema":1,"run_id":run,"status":status,"background":background||detached,"started_at_ms":started,"finished_at_ms":crate::agents::approval::now_ms(),"workspace_dir":workspace.dir(),"run_dir":run_dir,"calls":calls,"calls_total":seq,"calls_truncated":seq>200,"stdout_preview":crate::python_tool::render::cut(&stdout,4096),"stdout_bytes":stdout.len(),"result_preview":crate::python_tool::render::cut(&result_text,4096),"result_bytes":result_text.len(),"error":error,"files_read":reads,"files_written":files,"artifacts":artifacts,"state":{"restored":start.restored,"reset_reason":start.reset_reason,"persisted":persisted.persisted,"pending":persisted.pending,"bytes":persisted.bytes}});
         let mut extra = extra;
+        // Keep the run's limit through post-tool hooks and deferred delivery.
+        extra["result_chars_max"] = json!(settings.python_inline_chars());
         let changed_files: Vec<_> = progress
             .changed_files
             .lock()

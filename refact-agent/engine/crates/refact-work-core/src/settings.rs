@@ -298,7 +298,7 @@ pub struct CoordinationSettings {
     pub python_disk_quota_bytes: u64,
     /// Maximum size of one persisted Python session snapshot.
     pub python_max_state_bytes: u64,
-    /// Maximum characters of Python result text returned to the model.
+    /// Maximum inline characters for one rendered Python run, subject to the hard ceiling.
     pub python_max_result_chars: usize,
     /// Maximum characters in the generated Python tool catalog.
     pub python_max_catalog_chars: usize,
@@ -486,7 +486,7 @@ impl Default for CoordinationSettings {
             python_max_live_sessions: 8,
             python_disk_quota_bytes: 5_368_709_120,
             python_max_state_bytes: 1_073_741_824,
-            python_max_result_chars: 20_000,
+            python_max_result_chars: Self::PYTHON_INLINE_CHARS,
             python_max_catalog_chars: 60_000,
             python_max_nested_result_bytes: 16_777_216,
             python_max_llm_calls: 200,
@@ -566,6 +566,12 @@ fn not_greater(
 }
 
 impl CoordinationSettings {
+    pub const PYTHON_INLINE_CHARS: usize = 64_000;
+
+    pub fn python_inline_chars(&self) -> usize {
+        self.python_max_result_chars.min(Self::PYTHON_INLINE_CHARS)
+    }
+
     pub fn validate(&self) -> Result<(), SettingsError> {
         let mut v = Vec::new();
         for (field, value, minimum, maximum) in [
@@ -1346,7 +1352,7 @@ mod tests {
         );
         assert_eq!(
             rendered["python_max_result_chars"],
-            serde_json::json!(20_000u64)
+            serde_json::json!(64_000u64)
         );
         assert_eq!(
             rendered["python_max_catalog_chars"],

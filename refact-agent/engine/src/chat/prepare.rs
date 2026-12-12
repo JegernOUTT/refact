@@ -579,36 +579,45 @@ pub(super) async fn prepare_chat_passthrough_with_model(
         let append_base = options.append_only_history.then(|| messages.clone());
         let review_context = narrow_at_command_scan(&mut messages, options.append_only_history);
         let first_at_result = has_rag_results.in_json.len();
-        let (mut messages, _, ran_at_commands) = run_at_commands_locally(
+        // Expand only the new user tail. Including earlier results in the attachment
+        // budget would change already-sent artifact references on every append.
+        let user_start = messages
+            .iter()
+            .rposition(|m| m.role != "user")
+            .map_or(0, |i| i + 1);
+        let (mut at_results, _, ran_at_commands) = run_at_commands_locally(
             ccx.clone(),
             t.tokenizer.clone(),
             sampling_parameters.max_new_tokens,
-            messages,
+            messages.split_off(user_start),
             &mut has_rag_results,
         )
         .await;
-        let at_results = has_rag_results.in_json[first_at_result..]
-            .iter()
-            .filter(|result| {
-                result.get("role").and_then(Value::as_str) == Some("context_file")
-            })
-            .cloned()
-            .map(serde_json::from_value::<ChatMessage>)
-            .collect::<Result<Vec<_>, _>>()
-            .map_err(|error| format!("Could not prepare @-command context: {error}"))?;
-        crate::privacy::filename_filter::check_messages(
-            &gcx, &at_results, &model_record.base.id,
-        ).map_err(String::from)?;
+        if append_base.is_some() {
+            at_results.retain(|m| matches!(m.role.as_str(), "context_file" | "plain_text"));
+        }
+        crate::privacy::filename_filter::check_messages(&gcx, &at_results, &model_record.base.id)
+            .map_err(String::from)?;
+        crate::python_tool::result_artifact::project_attachments(
+            &app,
+            &meta.chat_id,
+            &model_record.base.id,
+            &mut at_results,
+            effective_n_ctx,
+        )
+        .await?;
+        let results = &mut has_rag_results.in_json;
+        results.truncate(first_at_result);
+        results.extend(at_results.iter().map(|message| serde_json::json!(message)));
         if let Some(mut base) = append_base {
-            let results = &mut has_rag_results.in_json;
-            let mut tail = results.split_off(first_at_result);
-            tail.retain(|value| matches!(value["role"].as_str(), Some("context_file" | "plain_text")));
-            for value in &tail {
-                base.push(serde_json::from_value(value.clone()).map_err(|error| error.to_string())?);
+            // Match append_prepared_context exactly. ContextFile has transient
+            // ranking fields that are omitted from the persisted representation.
+            for value in &results[first_at_result..] {
+                base.push(serde_json::from_value(value.clone()).map_err(|e| e.to_string())?);
             }
-            results.extend(tail);
             (base, ran_at_commands)
         } else {
+            messages.extend(at_results);
             messages.extend(review_context);
             (messages, ran_at_commands)
         }
@@ -683,15 +692,7 @@ pub(super) async fn prepare_chat_passthrough_with_model(
     // operate on exactly what reaches the model. Running the limiter first
     // mutates/reorders messages, which previously made suppression unreliable
     // and silently re-sent every summarized source under context pressure.
-    let mut linearized_msgs = apply_summarization_linearize(messages)?;
-    crate::python_tool::result_artifact::project_attachments(
-        &app,
-        &meta.chat_id,
-        &model_record.base.id,
-        &mut linearized_msgs,
-        effective_n_ctx,
-    )
-    .await?;
+    let linearized_msgs = apply_summarization_linearize(messages)?;
 
     // 7.5. History validation and fixing
     let limited_msgs = if options.append_only_history {
@@ -1346,6 +1347,78 @@ mod tests {
                 expected,
                 "requested {requested}, model max {max_output:?}, model default {default:?}, window {window}"
             );
+        }
+    }
+
+    #[tokio::test]
+    async fn appending_tool_results_never_repackages_the_sent_prefix() {
+        let (_dir, app, ccx) = crate::tools::tool_python::tests::fixture().await;
+        let model = ChatModelRecord {
+            base: crate::caps::BaseModelRecord {
+                id: "model".into(),
+                n_ctx: 32_768,
+                ..Default::default()
+            },
+            supports_tools: true,
+            ..Default::default()
+        };
+        let meta = ChatMeta {
+            chat_id: "python-test".into(),
+            ..Default::default()
+        };
+        let options = ChatPrepareOptions {
+            prepend_system_prompt: false,
+            allow_at_commands: true,
+            allow_tool_prerun: false,
+            append_only_history: true,
+            ..Default::default()
+        };
+        // Each result fits on its own. Together they cross the former half-window
+        // byte estimate on turn two, and would change the artifact URI again on three.
+        let mut history = vec![ChatMessage::new("user".into(), "start".into())];
+        let mut sent = Vec::new();
+        for (id, size) in [("first", 33_000), ("second", 33_000), ("third", 100)] {
+            let call = crate::tools::tool_python::tests::call(id, "print(1)", false);
+            history.push(ChatMessage {
+                role: "assistant".into(),
+                tool_calls: Some(vec![call]),
+                ..Default::default()
+            });
+            let body = format!("{id} {}", "a".repeat(size));
+            history.push(ChatMessage {
+                role: "tool".into(),
+                tool_call_id: id.into(),
+                content: ChatContent::SimpleText(body.clone()),
+                ..Default::default()
+            });
+            let prepared = prepare_chat_passthrough_with_model(
+                app.gcx.clone(),
+                ccx.clone(),
+                &HasTokenizerAndEot::new(None),
+                history.clone(),
+                &ThreadParams::default(),
+                "model",
+                &model,
+                "agent",
+                vec![],
+                &meta,
+                &mut SamplingParameters::default(),
+                &options,
+            )
+            .await
+            .unwrap();
+            let PrepareOutcome::Ready(prepared) = prepared else {
+                panic!("unexpected pending request")
+            };
+            let messages = prepared.llm_request.messages;
+            assert_eq!(messages.len(), history.len());
+            assert!(
+                serde_json::to_vec(&messages[..sent.len()]).unwrap()
+                    == serde_json::to_vec(&sent).unwrap(),
+                "prefix changed on {id}"
+            );
+            assert!(messages.last().unwrap().content.content_text_only() == body);
+            sent = messages;
         }
     }
 

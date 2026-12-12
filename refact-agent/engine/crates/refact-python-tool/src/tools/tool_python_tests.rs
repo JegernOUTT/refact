@@ -685,6 +685,82 @@ async fn exception_marks_tool_failed_with_traceback() {
         .is_empty());
 }
 #[tokio::test]
+async fn combined_python_output_is_saved_once_per_call_after_rendering() {
+    let (_dir, app, ccx) = fixture().await;
+    let calls = [
+        call("large", "print('a' * 33000)\n'b' * 33000", false),
+        call("small", "42", false),
+    ];
+    let messages = execute(app, &calls).await;
+    let [large, small] = messages.as_slice() else {
+        panic!("expected one result per call")
+    };
+    assert_eq!(large.tool_call_id, "large");
+    assert_eq!(large.tool_failed, Some(false));
+    assert_eq!(small.tool_call_id, "small");
+    assert!(small.content.content_text_only().ends_with("Result:\n42"));
+    assert!(!small.extra.contains_key("result_artifact"));
+    let text = large.content.content_text_only();
+    assert!(text.chars().count() < 64_000);
+    let manifest = &large.extra["result_artifact"];
+    let name = manifest["path"].as_str().unwrap();
+    assert!(text.contains(name));
+    assert!(text.contains("ARTIFACTS_DIR"));
+    let next = run(
+        ccx,
+        &format!("read(ARTIFACTS_DIR + '/{name}', numbered=False)"),
+        false,
+    )
+    .await;
+    let contents = saved_result(&next.extra["python"]);
+    assert_eq!(
+        contents,
+        format!(
+            "State: save pending\n\nResult:\n\"{}\"\n\nPrinted output:\n{}\n",
+            "b".repeat(33_000),
+            "a".repeat(33_000)
+        )
+    );
+}
+
+#[tokio::test]
+async fn background_python_error_spills_after_the_configured_limit() {
+    let (dir, app, _) = fixture().await;
+    std::fs::write(
+        dir.path().join("project/.refact/coordination.yaml"),
+        "python_max_result_chars: 1000\n",
+    )
+    .unwrap();
+    let calls = [call(
+        "background",
+        "print('x' * 1200)\nraise ValueError('oops')",
+        true,
+    )];
+    let receipt = execute(app.clone(), &calls).await;
+    let id = receipt[0].extra["tool_job"]["job_id"].as_str().unwrap();
+    let terminal = tokio::time::timeout(
+        Duration::from_secs(20),
+        app.runtime.tool_jobs.wait_terminal("python-test", id),
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    let result = terminal.result.unwrap();
+    let message = &result.messages[0];
+    let text = message.content.content_text_only();
+    assert_eq!(message.tool_failed, Some(true));
+    assert!(text.starts_with("Error: ValueError: oops"));
+    assert!(text.chars().count() <= 1000);
+    let name = message.extra["result_artifact"]["path"].as_str().unwrap();
+    assert!(text.contains(name));
+    let workspace =
+        std::path::Path::new(message.extra["python"]["workspace_dir"].as_str().unwrap());
+    let full = std::fs::read_to_string(workspace.join("artifacts").join(name)).unwrap();
+    assert!(full.starts_with("Error: ValueError: oops"));
+    assert!(full.contains(&"x".repeat(1200)));
+}
+
+#[tokio::test]
 async fn large_print_only_run_keeps_stdout_in_model_text_and_run_log() {
     let (_dir, _app, ccx) = fixture().await;
     let m = run(ccx.clone(), "print('😀a' * 250000 + 'END')", false).await;
