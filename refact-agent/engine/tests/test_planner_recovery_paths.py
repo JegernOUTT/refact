@@ -112,17 +112,16 @@ class Scenario:
         except TimeoutError as error:
             stages, states, recoveries = [], [], []
             for event in target.events[start:]:
-                if event["type"] == "turn_progress_updated":
-                    stages.append(event["turn_progress"]["stage"])
-                elif event["type"] == "runtime_updated":
-                    states.append(event["state"])
-                elif event["type"] == "message_added":
-                    notice = event["message"].get("event") or {}
-                    if notice.get("source") == "chat.recovery":
-                        payload = notice.get("payload") or {}
-                        recoveries.append(
-                            (payload.get("code"), payload.get("delivery_state"))
-                        )
+                match event:
+                    case {"type": "turn_progress_updated", "turn_progress": {"stage": str(stage)}}:
+                        stages.append(stage)
+                    case {"type": "runtime_updated", "state": str(state)}:
+                        states.append(state)
+                    case {"type": "message_added", "message": {"event": {
+                        "source": "chat.recovery",
+                        "payload": {"code": str(code), "delivery_state": str(delivery)},
+                    }}}:
+                        recoveries.append((code, delivery))
             raise AssertionError(
                 f"{label} timed out; provider calls: {self.provider.calls[-6:]}; "
                 f"stages: {stages[-8:]}; states: {states[-6:]}; recovery: {recoveries[-3:]}"
