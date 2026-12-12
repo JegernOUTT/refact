@@ -155,22 +155,19 @@ function ResetLinkSession(props: ResetLinkDialogProps & { current: boolean }) {
   const [copy, setCopy] = useState<CopyAttempt | null>(null);
   const allowed = canReset(viewer);
   const shown = open && allowed && current ? shownLink(props) : null;
-  const phase =
-    shown !== null && copy !== null && copy.url === shown.url
-      ? copy.phase
-      : null;
+  if (copy !== null && copy.url !== shown?.url) {
+    setCopy(null);
+  }
+  const phase = copy?.phase;
 
   const copyLink = async (
     url: string,
     write: (text: string) => Promise<void>,
   ) => {
-    setCopy({ url, phase: "pending" });
-    const settle = (next: CopyAttempt["phase"]) =>
-      setCopy((current) =>
-        current !== null && current.url === url && current.phase === "pending"
-          ? { url, phase: next }
-          : current,
-      );
+    const attempt: CopyAttempt = { url, phase: "pending" };
+    setCopy(attempt);
+    const settle = (phase: "copied" | "failed") =>
+      setCopy((current) => (current === attempt ? { url, phase } : current));
     try {
       await write(url);
       settle("copied");

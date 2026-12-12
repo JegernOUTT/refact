@@ -1,7 +1,12 @@
-import { act } from "react-dom/test-utils";
+import type { act as DomAct } from "react-dom/test-utils";
 import { afterEach, describe, expect, it, vi } from "vitest";
 
-import { render, screen, within } from "../../../utils/test-utils";
+import {
+  act as rtlAct,
+  render,
+  screen,
+  within,
+} from "../../../utils/test-utils";
 import type { UsersViewer } from "../UsersPanel";
 import { ResetLinkDialog } from "./ResetLinkDialog";
 import type {
@@ -13,6 +18,7 @@ import type {
 
 type CopyCallback = (text: string) => Promise<void>;
 
+const act = rtlAct as typeof DomAct;
 const ORIGIN = window.location.origin;
 const CODE = "r7Kq2mXv9pLt-0_aB3cD4eF5";
 const OTHER_CODE = "Zk4-w0Lp_8rNe2Qy~v1.x";
@@ -438,13 +444,17 @@ describe("ResetLinkDialog", () => {
   it("reports a copy only after the adapter fulfils, without touching the clipboard itself", async () => {
     const writeText = vi.spyOn(navigator.clipboard, "writeText");
     const pending = deferred<undefined>();
-    const { user, copy } = setup();
+    const { user, copy, update } = setup();
     copy.mockImplementation(() => pending.promise);
 
     await user.click(copyButton());
 
     expect(copy).toHaveBeenCalledTimes(1);
     expect(copy).toHaveBeenCalledWith(URL_A);
+    expect(copyButton()).toBeDisabled();
+    expectNoNotices();
+
+    update({ link: ready({ ...LINK_A }) });
     expect(copyButton()).toBeDisabled();
     expectNoNotices();
 
@@ -659,7 +669,10 @@ describe("ResetLinkDialog", () => {
     expectNoNotices();
   });
 
-  it("forgets copy results when the viewer changes", async () => {
+  it.each([
+    ["the same", URL_A],
+    ["a different", FRESH_LINK.url],
+  ])("forgets copy results on viewer change: %s URL", async (_label, url) => {
     const pending = deferred<undefined>();
     const { user, copy, update } = setup();
 
@@ -673,9 +686,9 @@ describe("ResetLinkDialog", () => {
     expectRefused();
     update({
       openingSequence: 2,
-      link: ready({ ...FRESH_LINK, viewer: OTHER_ADMIN }),
+      link: ready({ ...FRESH_LINK, viewer: OTHER_ADMIN, url }),
     });
-    expect(linkBox()).toHaveValue(FRESH_LINK.url);
+    expect(linkBox()).toHaveValue(url);
     expect(copyButton()).toBeEnabled();
     expectNoNotices();
 
@@ -699,7 +712,7 @@ describe("ResetLinkDialog", () => {
     expectNoNotices();
   });
 
-  it("does not carry a copy result over to a replacement link", async () => {
+  it("does not restore a copy result when the original link returns", async () => {
     const { user, update } = setup();
 
     await user.click(copyButton());
@@ -713,7 +726,102 @@ describe("ResetLinkDialog", () => {
     expect(linkBox()).toHaveValue(nextUrl);
     expectNoNotices();
     expect(document.body.innerHTML).not.toContain(CODE);
+
+    update({ link: ready(LINK_A) });
+
+    expect(linkBox()).toHaveValue(URL_A);
+    expect(copyButton()).toBeEnabled();
+    expectNoNotices();
   });
+
+  it.each([
+    ["pending", { status: "pending" }],
+    ["failed", { status: "failed" }],
+    ["invalid", ready({ ...LINK_A, expiresAt: Number.NaN })],
+  ] as const)(
+    "clears copy errors when the link becomes %s",
+    async (_label, link) => {
+      const { user, copy, update } = setup();
+      copy.mockRejectedValueOnce(new Error("refused"));
+      await user.click(copyButton());
+      expect(await within(dialog()).findByRole("alert")).toHaveTextContent(
+        COPY_FAILED,
+      );
+
+      update({ link });
+      expectNoLink();
+      update({ link: ready(LINK_A) });
+
+      expect(linkBox()).toHaveValue(URL_A);
+      expect(copyButton()).toBeEnabled();
+      expectNoNotices();
+    },
+  );
+
+  it.each([
+    ["fulfills", "link replacement"],
+    ["rejects", "link replacement"],
+    ["fulfills", "viewer change"],
+    ["rejects", "viewer change"],
+  ] as const)(
+    "ignores an earlier copy that %s during a new copy of the same URL after a %s",
+    async (outcome, change) => {
+      const previous = deferred<undefined>();
+      const latest = deferred<undefined>();
+      const { user, copy, update } = setup();
+      copy
+        .mockReturnValueOnce(previous.promise)
+        .mockReturnValueOnce(latest.promise);
+
+      await user.click(copyButton());
+      expect(copyButton()).toBeDisabled();
+      if (change === "viewer change") {
+        update({ viewer: OTHER_ADMIN });
+        expectRefused();
+        update({
+          openingSequence: 2,
+          link: ready({ ...LINK_A, viewer: OTHER_ADMIN, openingSequence: 2 }),
+        });
+      } else {
+        update({ link: ready({ ...LINK_A, url: FRESH_LINK.url }) });
+        expect(linkBox()).toHaveValue(FRESH_LINK.url);
+        expect(copyButton()).toBeEnabled();
+        update({ link: ready(LINK_A) });
+      }
+      expect(linkBox()).toHaveValue(URL_A);
+      expect(copyButton()).toBeEnabled();
+      expectNoNotices();
+      await user.click(copyButton());
+      expect(copy).toHaveBeenNthCalledWith(1, URL_A);
+      expect(copy).toHaveBeenNthCalledWith(2, URL_A);
+      expect(copyButton()).toBeDisabled();
+
+      await finish(() => {
+        if (outcome === "fulfills") previous.resolve(undefined);
+        else previous.reject(new Error("stale failure"));
+      }, previous.promise);
+      expect(copyButton()).toBeDisabled();
+      expectNoNotices();
+
+      if (outcome === "fulfills") {
+        await finish(() => latest.reject(new Error("refused")), latest.promise);
+        expect(within(dialog()).getByRole("alert")).toHaveTextContent(
+          COPY_FAILED,
+        );
+        expect(within(dialog()).queryByRole("status")).toBeNull();
+        expect(copyButton()).toBeEnabled();
+        await user.click(copyButton());
+        expect(copy).toHaveBeenNthCalledWith(3, URL_A);
+      } else {
+        await finish(() => latest.resolve(undefined), latest.promise);
+      }
+      expect(await within(dialog()).findByRole("status")).toHaveTextContent(
+        COPIED,
+      );
+      expect(within(dialog()).queryByRole("alert")).toBeNull();
+      expect(copyButton()).toBeEnabled();
+    },
+  );
 
   it("ignores the previous link's copy finishing after the replacement's copy starts", async () => {
     const first = deferred<undefined>();
