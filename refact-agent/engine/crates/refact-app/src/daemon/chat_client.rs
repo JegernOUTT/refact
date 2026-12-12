@@ -622,32 +622,40 @@ async fn send_with_timeout(
 mod tests {
     use super::*;
 
-    #[tokio::test(start_paused = true)]
+    #[tokio::test]
     async fn send_command_times_out_on_unresponsive_endpoint() {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let port = listener.local_addr().unwrap().port();
-        let (accepted_tx, accepted_rx) = tokio::sync::oneshot::channel();
-        let server = tokio::spawn(async move {
-            let (socket, _) = listener.accept().await.unwrap();
-            let _ = accepted_tx.send(());
-            std::future::pending::<()>().await;
-            drop(socket);
-        });
         let client =
             ProxyChatClient::new(format!("http://127.0.0.1:{port}"), "p".to_string(), None)
                 .unwrap();
-        let request = tokio::spawn(async move {
-            client
-                .send_user_message("chat", "request".to_string(), "hello")
-                .await
-        });
-        accepted_rx.await.unwrap();
-        tokio::time::advance(CHAT_REQUEST_TIMEOUT + Duration::from_millis(1)).await;
-        let error = request.await.unwrap().unwrap_err();
-        let error = error.to_string();
-        assert!(error.contains("failed to send chat command"));
-        assert!(error.contains("timed out") || error.contains("connection closed"));
-        server.abort();
+        let request = client.send_user_message("chat", "request".to_string(), "hello");
+        tokio::pin!(request);
+        let receive = async {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            let body = refact_lsp::chat::preamble_install_fixture::request_body(&mut socket).await;
+            assert_eq!(body["client_request_id"], "request");
+            socket
+        };
+        let _peer = tokio::select! {
+            result = &mut request => panic!("chat command ended before receipt: {result:?}"),
+            peer = tokio::time::timeout(Duration::from_secs(5), receive) => {
+                peer.expect("silent peer did not receive the chat command")
+            }
+        };
+
+        tokio::time::pause();
+        tokio::time::advance(CHAT_CONNECT_TIMEOUT).await;
+        assert!(futures::poll!(request.as_mut()).is_pending());
+        tokio::time::advance(CHAT_REQUEST_TIMEOUT - CHAT_CONNECT_TIMEOUT).await;
+        let error = tokio::time::timeout(Duration::from_secs(1), request)
+            .await
+            .expect("chat command did not time out while the peer stayed connected")
+            .unwrap_err();
+        assert_eq!(
+            error.to_string(),
+            "failed to send chat command: request timed out after 30 seconds"
+        );
     }
 
     #[tokio::test]
