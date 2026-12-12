@@ -54,6 +54,29 @@
   background: var(--rf-surface-1);
 }
 
+.accountHeader {
+  display: flex;
+  align-items: center;
+  gap: var(--rf-space-2);
+}
+
+.accountDetails {
+  display: grid;
+  min-width: 0;
+  text-transform: none;
+  letter-spacing: normal;
+}
+
+.accountDetails bdi {
+  color: var(--rf-color-fg);
+  font-size: var(--rf-text-2);
+  line-height: var(--rf-line-2);
+}
+
+.signOut {
+  width: 100%;
+}
+
 .toolbarDivider {
   width: var(--rf-hairline);
   height: 16px;

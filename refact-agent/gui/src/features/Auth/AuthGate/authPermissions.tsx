@@ -45,7 +45,7 @@ const MEMBER_PERMISSIONS: SessionPermissions = Object.freeze({
   readCodeIntelligence: true,
 });
 
-const permissionsContext = createContext<SessionPermissions>(NO_PERMISSIONS);
+const sessionContext = createContext<WhoamiSession | null>(null);
 
 function permissionsFor(session: WhoamiSession): SessionPermissions {
   if (session.mode === "off") return OWNER_PERMISSIONS;
@@ -62,12 +62,17 @@ export function provideSessionPermissions(
   children: ReactNode,
 ): ReactElement {
   return (
-    <permissionsContext.Provider value={permissionsFor(session)}>
+    <sessionContext.Provider value={session}>
       {children}
-    </permissionsContext.Provider>
+    </sessionContext.Provider>
   );
 }
 
+export function useVerifiedSession(): WhoamiSession | null {
+  return useContext(sessionContext);
+}
+
 export function useSessionPermissions(): SessionPermissions {
-  return useContext(permissionsContext);
+  const session = useVerifiedSession();
+  return session ? permissionsFor(session) : NO_PERMISSIONS;
 }

@@ -5,6 +5,7 @@ import {
   Bug,
   FileText,
   Gauge,
+  LogOut,
   Menu as MenuIcon,
   Moon,
   Settings,
@@ -12,11 +13,12 @@ import {
   Sun,
 } from "lucide-react";
 
+import { useVerifiedSession } from "../../features/Auth/AuthGate/authPermissions";
 import { selectHost } from "../../features/Config/configSlice";
 import { useAppSelector } from "../../hooks/useAppSelector";
 import { useAppearance } from "../../hooks/useAppearance";
 import { useEventsBusForIDE } from "../../hooks/useEventBusForIDE";
-import { Icon, IconButton, Menu, Tooltip } from "../ui";
+import { Avatar, Icon, IconButton, Menu, Tooltip } from "../ui";
 import styles from "./Toolbar.module.css";
 
 export type DropdownNavigationOptions =
@@ -42,6 +44,13 @@ export const Dropdown: React.FC<DropdownProps> = ({
   const { openPrivacyFile } = useEventsBusForIDE();
   const { isDarkMode, toggle: toggleDarkMode } = useAppearance();
   const isWebHost = host === "web";
+  const session = useVerifiedSession();
+  const caller =
+    isWebHost &&
+    session?.mode === "on" &&
+    session.caller.kind !== "unauthenticated"
+      ? session.caller
+      : null;
 
   const refactProductType = useMemo(() => {
     if (host === "jetbrains") return "Plugin";
@@ -65,6 +74,28 @@ export const Dropdown: React.FC<DropdownProps> = ({
       </Tooltip>
 
       <Menu.Content>
+        {caller && (
+          <>
+            <Menu.Label className={styles.accountHeader}>
+              <Avatar
+                decorative
+                kind="person"
+                name={caller.account.username}
+                size="md"
+              />
+              <span className={styles.accountDetails}>
+                <bdi className="rf-truncate" title={caller.account.username}>
+                  {caller.account.username}
+                </bdi>
+                <span>
+                  {caller.account.role === "admin" ? "Admin" : "User"}
+                  {caller.kind === "owner" && " · Host owner"}
+                </span>
+              </span>
+            </Menu.Label>
+            <Menu.Separator />
+          </>
+        )}
         <Menu.Item onSelect={() => handleNavigation("general settings")}>
           <Icon icon={Settings} size="sm" /> Settings
         </Menu.Item>
@@ -100,6 +131,18 @@ export const Dropdown: React.FC<DropdownProps> = ({
         <Menu.Item onSelect={() => handleNavigation("performance")}>
           <Icon icon={Gauge} size="sm" /> Performance
         </Menu.Item>
+        {caller?.kind === "account" && (
+          <>
+            <Menu.Separator />
+            <form action="v1/auth/logout" method="post">
+              <Menu.Item asChild onSelect={(event) => event.preventDefault()}>
+                <button className={styles.signOut} type="submit">
+                  <Icon icon={LogOut} size="sm" /> Sign out
+                </button>
+              </Menu.Item>
+            </form>
+          </>
+        )}
       </Menu.Content>
     </Menu>
   );
