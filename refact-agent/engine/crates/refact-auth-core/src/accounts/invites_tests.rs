@@ -423,6 +423,10 @@ fn a_multi_use_invite_counts_down_and_disappears_when_used_up() {
     assert_eq!(persisted(dir.path())["invites"][0]["uses_left"], json!(1));
     redeem(&store, KNOWN_CODE, PROJECT, "frank", at(ISSUED));
     assert_eq!(usable(&store, KNOWN_CODE, PROJECT, at(ISSUED)), None);
+    assert!(store
+        .list_invites(&project(PROJECT), at(ISSUED))
+        .unwrap()
+        .is_empty());
     assert!(persisted(dir.path()).get("invites").is_none());
     let unchanged = bytes(dir.path());
     assert_eq!(
@@ -627,6 +631,70 @@ fn concurrent_redeemers_of_one_username_have_one_winner() {
 }
 
 #[test]
+fn listing_reads_current_project_invites_in_stored_order_without_publishing() {
+    let dir = written(&document("on"));
+    let store = store_in(dir.path());
+    let scope = project(PROJECT);
+    let user = store
+        .issue_invite(
+            &scope,
+            InviteRole::User(selected(&["chat:x"])),
+            10,
+            InviteExpiry::OneDay,
+            instant(ISSUED, 750_000_100),
+        )
+        .unwrap();
+    issue(&store, "Atlas", InviteRole::Admin, 1, InviteExpiry::Never);
+    let admin = issue(&store, PROJECT, InviteRole::Admin, 1, InviteExpiry::Never);
+    let reader = store_in(dir.path());
+    let issued = reader.list_invites(&scope, at(ISSUED + 1)).unwrap();
+    assert_eq!(issued.len(), 2);
+    assert_eq!(issued[0].id(), user.id());
+    assert_eq!(issued[0].uses_left(), 10);
+
+    redeem(
+        &store,
+        user.code().as_str(),
+        PROJECT,
+        "carol",
+        at(ISSUED + 2),
+    );
+    let unchanged = bytes(dir.path());
+    let deadline = instant(ISSUED + DAY, 750_000_100);
+    let rows = reader.list_invites(&scope, deadline - TICK).unwrap();
+    assert_eq!(rows.len(), 2);
+    assert_eq!(rows[0].id(), user.id());
+    assert_eq!(rows[0].project(), &scope);
+    assert_eq!(rows[0].role(), AccountRole::User);
+    assert_eq!(rows[0].uses_left(), 9);
+    assert_eq!(
+        rows[0].expires_at(),
+        Some(Duration::new(ISSUED + DAY, 750_000_100))
+    );
+    assert_eq!(rows[1].id(), admin.id());
+    assert_eq!(rows[1].role(), AccountRole::Admin);
+    assert_eq!(rows[1].uses_left(), 1);
+    assert_eq!(rows[1].expires_at(), None);
+
+    let active = reader.list_invites(&scope, deadline).unwrap();
+    assert_eq!(active.len(), 1);
+    assert_eq!(active[0].id(), admin.id());
+    assert_eq!(bytes(dir.path()), unchanged);
+    assert_eq!(published(&reader), 0);
+}
+
+#[test]
+fn listing_propagates_an_unreadable_store() {
+    let dir = TempDir::new().unwrap();
+    fs::create_dir(dir.path().join(FILE)).unwrap();
+    let store = store_in(dir.path());
+    assert!(matches!(
+        store.list_invites(&project(PROJECT), at(ISSUED)),
+        Err(AccountStoreError::Storage(_))
+    ));
+}
+
+#[test]
 fn a_wrong_project_can_neither_inspect_nor_redeem() {
     let dir = written(&document("on"));
     let store = store_in(dir.path());
@@ -794,6 +862,11 @@ fn a_revoked_invite_is_unavailable_and_revocation_is_idempotent() {
     );
     assert_eq!(bytes(dir.path()), unchanged);
     let reopened = store_in(dir.path());
+    let listed = reopened
+        .list_invites(&project(PROJECT), at(ISSUED))
+        .unwrap();
+    assert_eq!(listed.len(), 1);
+    assert_eq!(listed[0].id(), kept.id());
     let code = revoked.code().as_str();
     assert_eq!(usable(&reopened, code, PROJECT, at(ISSUED)), None);
     assert_eq!(
@@ -868,6 +941,10 @@ fn refused_redemptions_keep_the_stored_bytes_and_the_invite() {
 fn off_and_uninitialized_stores_refuse_invites_without_change() {
     let empty = TempDir::new().unwrap();
     let store = store_in(empty.path());
+    assert!(store
+        .list_invites(&project(PROJECT), at(ISSUED))
+        .unwrap()
+        .is_empty());
     assert_eq!(
         issue_refused(&store, PROJECT, InviteRole::Admin, 1, at(ISSUED)),
         InviteError::Disabled
@@ -893,6 +970,10 @@ fn off_and_uninitialized_stores_refuse_invites_without_change() {
     let dir = written(&off);
     let store = store_in(dir.path());
     let unchanged = bytes(dir.path());
+    assert!(store
+        .list_invites(&project(PROJECT), at(ISSUED))
+        .unwrap()
+        .is_empty());
     assert_eq!(
         issue_refused(&store, PROJECT, InviteRole::Admin, 1, at(ISSUED)),
         InviteError::Disabled
@@ -1180,6 +1261,11 @@ fn stored_invites_and_pending_grants_are_validated_and_refusals_keep_bytes() {
         let store = store_in(dir.path());
         let unchanged = bytes(dir.path());
         assert_eq!(store.state().err(), Some(expected), "{case}");
+        assert_eq!(
+            store.list_invites(&project(PROJECT), at(ISSUED)).err(),
+            Some(expected),
+            "{case}"
+        );
         assert_eq!(
             store
                 .inspect_invite(KNOWN_CODE, &project(PROJECT), at(ISSUED))

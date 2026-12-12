@@ -184,6 +184,24 @@ impl AccountStore {
         )
     }
 
+    pub fn list_invites(
+        &self,
+        project: &ProjectId,
+        now: SystemTime,
+    ) -> Result<Vec<InviteSummary>, AccountStoreError> {
+        let loaded = load(self.file.read()?)?;
+        if loaded.state.mode != MultiUserMode::On {
+            return Ok(Vec::new());
+        }
+        Ok(loaded
+            .document
+            .invites
+            .iter()
+            .filter(|invite| invite.is_available(project, now))
+            .map(StoredInvite::summary)
+            .collect())
+    }
+
     pub fn revoke_invite(&self, id: &str) -> Result<bool, AccountStoreError> {
         let removed = self.revoke(|document| {
             let before = document.invites.len();
@@ -304,19 +322,11 @@ impl Loaded {
             return None;
         }
         let digest = code_digest(code);
-        let invite = self
-            .document
+        self.document
             .invites
             .iter()
-            .find(|invite| invite.code_sha256 == digest)?;
-        if invite.project != project.0 || invite.uses_left == 0 {
-            return None;
-        }
-        let expired = invite.deadline().is_some_and(|deadline| {
-            now.duration_since(UNIX_EPOCH)
-                .is_ok_and(|elapsed| elapsed >= deadline)
-        });
-        (!expired).then_some(invite)
+            .find(|invite| invite.code_sha256 == digest)
+            .filter(|invite| invite.is_available(project, now))
     }
 
     pub(super) fn is_provisional(&self, account: &str) -> bool {
@@ -346,6 +356,16 @@ impl StoredDocument {
 }
 
 impl StoredInvite {
+    fn is_available(&self, project: &ProjectId, now: SystemTime) -> bool {
+        if self.project != project.0 || self.uses_left == 0 {
+            return false;
+        }
+        !self.deadline().is_some_and(|deadline| {
+            now.duration_since(UNIX_EPOCH)
+                .is_ok_and(|elapsed| elapsed >= deadline)
+        })
+    }
+
     fn deadline(&self) -> Option<Duration> {
         self.expires_at
             .map(|seconds| Duration::new(seconds, self.expires_at_nanos))
