@@ -12,6 +12,7 @@ pub enum WorkflowFailureCategory {
     ContextTooLarge,
     ToolUnavailable,
     ToolFailed,
+    WorkspaceRootUnavailable,
     InvalidRequest,
     ProviderTransient,
     ProviderRateLimit,
@@ -37,6 +38,13 @@ impl WorkflowFailureCategory {
         {
             return Self::Cancelled;
         }
+        // Local admission marks these as invalid requests to prevent retries. The
+        // provider has not received a request, even when a workflow wraps the error.
+        if lower.contains("background housekeeping budget refused: no trusted workspace root for automatic producer ")
+            || lower.contains("background housekeeping budget refused: workspace root is not canonical:")
+        {
+            return Self::WorkspaceRootUnavailable;
+        }
         if lower.contains("tool '") && lower.contains("not found")
             || lower.contains("unknown tool")
             || lower.contains("tool not found")
@@ -58,11 +66,19 @@ impl WorkflowFailureCategory {
             UserErrorCategory::ProviderTransient
             | UserErrorCategory::NetworkFailure
             | UserErrorCategory::StreamCorrupted => Self::ProviderTransient,
+            UserErrorCategory::ProviderRateLimit
+                if lower.contains("weekly/monthly limit exhausted") =>
+            {
+                Self::BillingQuota
+            }
             UserErrorCategory::ProviderRateLimit => Self::ProviderRateLimit,
             UserErrorCategory::AuthenticationFailed => Self::AuthenticationFailed,
             UserErrorCategory::BillingQuota => Self::BillingQuota,
             UserErrorCategory::ContentPolicy => Self::ContentPolicy,
             UserErrorCategory::Privacy => Self::Privacy,
+            UserErrorCategory::Unknown if lower.contains("invalid_request_error") => {
+                Self::InvalidRequest
+            }
             UserErrorCategory::Unknown => Self::Unknown,
         }
     }
@@ -73,6 +89,7 @@ impl WorkflowFailureCategory {
             Self::ContextTooLarge => "context_too_large",
             Self::ToolUnavailable => "tool_unavailable",
             Self::ToolFailed => "tool_failed",
+            Self::WorkspaceRootUnavailable => "workspace_root_unavailable",
             Self::InvalidRequest => "invalid_request",
             Self::ProviderTransient => "provider_transient",
             Self::ProviderRateLimit => "provider_rate_limit",
@@ -92,6 +109,7 @@ impl WorkflowFailureCategory {
             Self::ToolUnavailable => "Tool unavailable",
             Self::ToolFailed => "Tool failed",
             Self::InvalidRequest => "Invalid request",
+            Self::WorkspaceRootUnavailable => "Workspace root unavailable",
             Self::ProviderTransient => "Provider temporarily unavailable",
             Self::ProviderRateLimit => "Rate limit reached",
             Self::AuthenticationFailed => "Authentication failed",
@@ -111,6 +129,7 @@ impl WorkflowFailureCategory {
             | Self::ToolUnavailable
             | Self::ToolFailed
             | Self::Privacy
+            | Self::WorkspaceRootUnavailable
             | Self::InvalidRequest => "high",
             Self::ProviderTransient | Self::ProviderRateLimit => "normal",
             Self::Cancelled | Self::Unknown => "normal",
@@ -213,6 +232,14 @@ pub fn housekeeping_blocked_report(
 ) -> (String, String) {
     let label = workflow_label(workflow_id);
     let title = format!("Background {label} is blocked");
+    if category == Some(&WorkflowFailureCategory::WorkspaceRootUnavailable) {
+        return (
+            title,
+            format!(
+                "Background {label} stopped retrying because Buddy could not verify a local workspace root. Open the project folder or restore access to it."
+            ),
+        );
+    }
     let cause = match category {
         Some(WorkflowFailureCategory::ProviderRateLimit) => {
             "the configured provider refused the requests with a rate limit"
@@ -365,6 +392,10 @@ pub fn workflow_failure_summary(category: &WorkflowFailureCategory, error: &str)
             detail
         ),
         WorkflowFailureCategory::ToolFailed => format!("Tool failed during workflow. {}", detail),
+        WorkflowFailureCategory::WorkspaceRootUnavailable => {
+            "Buddy could not verify a local workspace root. Open the project folder or restore access to it."
+                .to_string()
+        }
         WorkflowFailureCategory::InvalidRequest => format!("Invalid provider request. {}", detail),
         WorkflowFailureCategory::ProviderTransient => {
             format!("Provider temporarily unavailable. {}", detail)
@@ -517,6 +548,33 @@ mod tests {
                 "{error}"
             );
         }
+    }
+
+    #[test]
+    fn housekeeping_root_refusals_are_local_but_invalid_provider_requests_are_not() {
+        for error in [
+            "background housekeeping budget refused: no trusted workspace root for automatic producer buddy_system (invalid request, not retried)",
+            "Workflow failed: background housekeeping budget refused: workspace root is not canonical: not found (invalid request, not retried)",
+        ] {
+            let report = workflow_failure_report("memo_extraction", error, None);
+            assert_eq!(report.category, WorkflowFailureCategory::WorkspaceRootUnavailable);
+            assert_eq!(report.category.as_str(), "workspace_root_unavailable");
+            assert!(report.summary.contains("local workspace root"));
+            let (_, body) = housekeeping_blocked_report("memo_extraction", Some(&report.category));
+            assert!(body.contains("Open the project folder"));
+            assert!(!body.contains("provider"));
+        }
+        let remote = workflow_failure_report(
+            "memo_extraction",
+            "OpenAI invalid_request_error: no trusted workspace root",
+            None,
+        );
+        assert_eq!(remote.category, WorkflowFailureCategory::InvalidRequest);
+        assert!(remote.summary.starts_with("Invalid provider request."));
+        assert_eq!(
+            WorkflowFailureCategory::classify("Anthropic invalid_request_error: prompt is too long: 201000 tokens > 200000 maximum context window"),
+            WorkflowFailureCategory::ContextTooLarge
+        );
     }
 
     #[test]

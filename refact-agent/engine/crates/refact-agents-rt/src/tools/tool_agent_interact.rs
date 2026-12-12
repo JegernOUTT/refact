@@ -522,7 +522,7 @@ impl Tool for ToolAgentMessage {
             self.config_path.clone(),
             "agent_message",
             "Agent Message",
-            "Send to a child/descendant using its full exact agent_id (not a shortened overview ID or chat ID). Children use to='parent' for notes, questions or sibling relay; discovery is not mail authority, and cross-root mail needs an explicit grant. For finished children inspect agent_result, then deliberately inspect agent_lifecycle and continue/recover where allowed; sending never restarts or retries a child.",
+            "Send to a child/descendant using its full exact agent_id (not a shortened overview ID or chat ID). Only background children use to='parent'. Task workers use agent_ask_planner or card_comment_add on their bound card; discovery is not mail authority, and cross-root mail needs an explicit grant. For finished children inspect agent_result, then deliberately inspect agent_lifecycle and continue/recover where allowed; sending never restarts or retries a child.",
             json!({
                 "type": "object",
                 "properties": {
@@ -572,9 +572,13 @@ impl Tool for ToolAgentMessage {
 
         if to == "parent" {
             let Some(agent_id) = caller_agent_id else {
-                return Err(
-                    "this chat has no parent agent; to=parent is only available to background subagents".to_string(),
-                );
+                let ccx = ccx.lock().await;
+                let role = ccx.task_meta.as_ref().map(|meta| meta.role.as_str());
+                return Err(match role {
+                    Some("agent" | "agents") => "Task workers have no background parent. Ask the planner with agent_ask_planner(question=..., urgency='info' or 'block'); for a note use card_comment_add(card_id=<bound card>, body=...).",
+                    Some("planner") => "Task planners have no background parent. Use card_comment_add(card_id=..., body=...) for board discussion or answer a pending card question.",
+                    _ => "This chat has no parent agent. Only background children use to='parent'; use agents_overview to find a child's full agent_id.",
+                }.to_string());
             };
             let caller = app.agents.get_any(&agent_id).await?;
             let parent_notice_chat_id = caller.parent_chat_id.clone();
@@ -1265,6 +1269,36 @@ mod tests {
             1
         );
         assert!(!app.agents.has_preempt(&child.agent_id).await);
+    }
+
+    #[tokio::test]
+    async fn parent_route_distinguishes_task_workers_from_roots() {
+        let (_, ccx) = test_context("worker", "worker", None).await;
+        let mut tool = ToolAgentMessage {
+            config_path: String::new(),
+        };
+        let request = args(&[("to", json!("parent")), ("text", json!("Help?"))]);
+        let root = tool
+            .tool_execute(ccx.clone(), &"root".into(), &request)
+            .await
+            .unwrap_err();
+        assert!(root.contains("agents_overview"));
+        assert!(!root.contains("agent_ask_planner"));
+        for role in ["agent", "agents", "planner"] {
+            ccx.lock().await.task_meta = Some(refact_chat_api::TaskMeta {
+                task_id: "T".into(),
+                card_id: Some("T-1".into()),
+                role: role.into(),
+                ..Default::default()
+            });
+            let error = tool
+                .tool_execute(ccx.clone(), &"task".into(), &request)
+                .await
+                .unwrap_err();
+            assert_eq!(error.contains("agent_ask_planner"), role != "planner");
+            assert!(error.contains("card_comment_add"));
+            assert!(!error.contains("agents_overview"));
+        }
     }
 
     #[tokio::test]

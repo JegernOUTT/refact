@@ -49,11 +49,11 @@ fn denied_tool_result(call_id: &str, tool_name: &str, code: &str, detail: &str) 
         ),
         "tool_does_not_exist" => (
             format!("Tool `{tool_name}` does not exist as a direct tool"),
-            "Use a declared native tool, or discover Python callables with tools().",
+            "Not run. Do not repeat this direct call. Check available_tools() in Python: use only listed native names directly and listed Python bindings inside Python.",
         ),
         "tool_unavailable" => (
             format!("Tool `{tool_name}` is unavailable: {detail}"),
-            "Choose an allowed action or yield.",
+            "Not run. Do not retry or reroute this call under the same grants. Follow the current availability notice or yield.",
         ),
         _ => (
             format!("Denied by policy: {detail}; tool was not run"),
@@ -6902,31 +6902,38 @@ async fn wait_for_tool_abort(session_arc: Arc<AMutex<ChatSession>>, abort_flag: 
 }
 
 /// Owns the runtime wait marker even if execution errors, panics or is cancelled.
-struct InterruptibleWaitGuard(Option<Arc<AMutex<ChatSession>>>);
+struct InterruptibleWaitGuard {
+    session: Option<Arc<AMutex<ChatSession>>>,
+    quiet: bool,
+}
 
 impl InterruptibleWaitGuard {
-    async fn begin(session: Arc<AMutex<ChatSession>>) -> Self {
-        session.lock().await.begin_interruptible_wait();
-        Self(Some(session))
+    async fn begin(session: Arc<AMutex<ChatSession>>, quiet: bool) -> Self {
+        session.lock().await.register_wait(quiet);
+        Self {
+            session: Some(session),
+            quiet,
+        }
     }
 
     async fn finish(&mut self) {
-        if let Some(session) = &self.0 {
-            session.lock().await.end_interruptible_wait();
+        if let Some(session) = &self.session {
+            session.lock().await.unregister_wait(self.quiet);
         }
-        self.0 = None;
+        self.session = None;
     }
 }
 
 impl Drop for InterruptibleWaitGuard {
     fn drop(&mut self) {
-        if let Some(session) = self.0.take() {
+        if let Some(session) = self.session.take() {
+            let quiet = self.quiet;
             if let Ok(mut locked) = session.try_lock() {
-                locked.end_interruptible_wait();
+                locked.unregister_wait(quiet);
                 return;
             }
             tokio::spawn(async move {
-                session.lock().await.end_interruptible_wait();
+                session.lock().await.unregister_wait(quiet);
             });
         }
     }
@@ -7949,7 +7956,11 @@ async fn execute_single_tool_owned(
             app.chat.sessions.read().await.get(&session_id).cloned()
         };
         match session {
-            Some(session) => Some(InterruptibleWaitGuard::begin(session).await),
+            Some(session) => {
+                let quiet = tool_call.function.name == "wait"
+                    && crate::tools::tool_wait::quiet_wait_requested(&args);
+                Some(InterruptibleWaitGuard::begin(session, quiet).await)
+            }
             None => None,
         }
     } else {
@@ -9303,26 +9314,26 @@ mod interruptible_wait_tests {
 
     #[tokio::test]
     async fn live_sleep_execution_yields_to_all_queued_events() {
+        use crate::agents::push::{build_agent_notice, NOTICE_PROGRESS};
         use crate::tools::tools_description::Tool;
         use refact_core::chat_types::{PendingDelivery, PushMode};
-        for (push, source, fenced, process) in [
-            (Some(PushMode::Append), "test", false, false),
-            (Some(PushMode::WhenIdle), "test", false, false),
-            (None, "test", false, false),
-            (Some(PushMode::Preempt), "test", false, false),
-            (
-                Some(PushMode::Append),
-                crate::agents::push::NOTICE_PROGRESS,
-                false,
-                false,
-            ),
+        for (push, source, fenced, process, quiet) in [
+            (Some(PushMode::Append), "test", false, false, false),
+            (Some(PushMode::WhenIdle), "test", false, false, false),
+            (None, "test", false, false, false),
+            (Some(PushMode::Preempt), "test", false, false, false),
+            (Some(PushMode::Append), NOTICE_PROGRESS, false, false, false),
             (
                 Some(PushMode::Append),
                 "exec.process_completed",
                 true,
                 false,
+                false,
             ),
-            (Some(PushMode::Append), "exec.subscribe", false, true),
+            (Some(PushMode::Append), "exec.subscribe", false, true, false),
+            (Some(PushMode::Append), NOTICE_PROGRESS, false, true, false),
+            (Some(PushMode::Append), NOTICE_PROGRESS, false, true, true),
+            (None, "test", false, true, true),
         ] {
             let gcx = crate::global_context::tests::make_test_gcx().await;
             let base_app = AppState::from_gcx(gcx).await;
@@ -9396,7 +9407,9 @@ mod interruptible_wait_tests {
                 tool_type: "function".into(),
                 function: crate::call_validation::ChatToolFunction {
                     name: "wait".into(),
-                    arguments: if process {
+                    arguments: if quiet {
+                        serde_json::json!({"target":{"kind":"process","process_id": process_id, "quiet":true}}).to_string()
+                    } else if process {
                         serde_json::json!({"target":{"kind":"process","process_id": process_id}})
                             .to_string()
                     } else {
@@ -9459,6 +9472,10 @@ mod interruptible_wait_tests {
                         source,
                         true,
                     );
+                    if process && source == NOTICE_PROGRESS {
+                        delivery = build_agent_notice("wake up".into(), push, true);
+                        delivery.id = "incoming".into();
+                    }
                     if fenced {
                         delivery.after_tool_call_id = Some("live-sleep".into());
                     }
@@ -9478,13 +9495,29 @@ mod interruptible_wait_tests {
                     );
                 }
             }
+            let completes = quiet && source == NOTICE_PROGRESS;
+            if completes {
+                {
+                    let mut locked = session.lock().await;
+                    assert!(!locked.wait_interrupt_token.is_cancelled());
+                    assert!(locked.drain_pending_deliveries().0.is_empty());
+                }
+                registry.mark_exited(&process_id, Some(0)).await.unwrap();
+            }
             let (_, corrected, messages, _) =
                 tokio::time::timeout(std::time::Duration::from_secs(10), run)
                     .await
                     .unwrap()
                     .unwrap();
             assert!(!corrected);
-            if process {
+            if completes {
+                let result: serde_json::Value =
+                    serde_json::from_str(&messages[0].content.content_text_only()).unwrap();
+                assert_eq!(result["outcome"], "completed");
+                assert_eq!(result["process_id"], process_id.as_str());
+                assert_eq!(messages[0].extra["exec"]["exit_code"], 0);
+                assert_eq!(messages[0].extra["exec"]["wait_timed_out"], false);
+            } else if process {
                 assert!(messages[0]
                     .content
                     .content_text_only()
@@ -9531,10 +9564,11 @@ mod interruptible_wait_tests {
     #[tokio::test]
     async fn guard_clears_runtime_on_finish_and_drop() {
         let session = Arc::new(AMutex::new(ChatSession::new("wait-guard".into())));
-        let mut first = InterruptibleWaitGuard::begin(session.clone()).await;
-        let second = InterruptibleWaitGuard::begin(session.clone()).await;
+        let mut first = InterruptibleWaitGuard::begin(session.clone(), true).await;
+        let second = InterruptibleWaitGuard::begin(session.clone(), false).await;
         assert!(session.lock().await.runtime.waiting_interruptible);
         first.finish().await;
+        assert_eq!(session.lock().await.quiet_waits, 0);
         assert!(session.lock().await.runtime.waiting_interruptible);
         drop(second);
         assert!(!session.lock().await.runtime.waiting_interruptible);
@@ -9546,11 +9580,12 @@ mod interruptible_wait_tests {
         let session = Arc::new(AMutex::new(ChatSession::new("wait-panic".into())));
         let copy = session.clone();
         assert!(tokio::spawn(async move {
-            let _guard = InterruptibleWaitGuard::begin(copy).await;
+            let _guard = InterruptibleWaitGuard::begin(copy, true).await;
             panic!("test panic");
         })
         .await
         .is_err());
+        assert_eq!(session.lock().await.quiet_waits, 0);
         assert!(!session.lock().await.runtime.waiting_interruptible);
     }
 }

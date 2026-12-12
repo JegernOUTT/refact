@@ -124,6 +124,19 @@ pub fn render(
     displays: &str,
     cap: usize,
 ) -> String {
+    render_with_saved_run(result, stdout, extra, notices, displays, cap, None)
+}
+
+/// `run` is supplied by the executor only after publishing this run's sidecars.
+pub(crate) fn render_with_saved_run(
+    result: &str,
+    stdout: &str,
+    extra: &Value,
+    notices: &str,
+    displays: &str,
+    cap: usize,
+    run: Option<&str>,
+) -> String {
     let mut error = None;
     let mut hint = None;
     let mut rest = String::new();
@@ -143,13 +156,25 @@ pub fn render(
     }
     if let Some(calls) = extra["calls"].as_array().filter(|a| !a.is_empty()) {
         rest.push_str("Nested tool calls:\n");
+        let mut previous_scope = None;
         for c in calls {
+            let summary = c["summary"].as_str().unwrap_or("");
+            let (detail, scope) = summary.rsplit_once('\n').unwrap_or(("", summary));
+            let summary = if is_scope_banner(scope) {
+                if previous_scope.replace(scope) == Some(scope) {
+                    detail
+                } else {
+                    summary
+                }
+            } else {
+                summary
+            };
             rest.push_str(&format!(
                 "- {}: {} ({} ms) {}\n",
                 c["tool"].as_str().unwrap_or(""),
                 c["status"].as_str().unwrap_or(""),
                 c["duration_ms"],
-                c["summary"].as_str().unwrap_or("").replace('\n', " ")
+                summary.replace('\n', " ")
             ));
         }
     }
@@ -210,6 +235,20 @@ pub fn render(
     } else if s["persisted"] != true && !limit {
         state.push("State: not persisted".to_string());
     }
+    let counts = &extra["call_counts"];
+    if ["failed", "denied", "cancelled", "incomplete"]
+        .iter()
+        .any(|key| counts[*key].as_u64().unwrap_or(0) > 0)
+    {
+        let mut line = format!(
+            "Nested tools: {} ok, {} failed, {} denied, {} cancelled",
+            counts["ok"], counts["failed"], counts["denied"], counts["cancelled"]
+        );
+        if counts["incomplete"].as_u64().unwrap_or(0) > 0 {
+            line.push_str(&format!(", {} incomplete", counts["incomplete"]));
+        }
+        state.push(line);
+    }
     if let Some(note) = s["note"].as_str() {
         state.push(format!("State: {note}"));
     }
@@ -260,17 +299,96 @@ pub fn render(
         [a.chars().count(), b.chars().count(), c.chars().count()],
         room.saturating_sub(lead.chars().count() + separators),
     );
-    let parts: Vec<_> = [lead, cut(&a, alloc[0]), cut(&b, alloc[1]), cut(c, alloc[2])]
-        .into_iter()
-        .filter(|s| !s.is_empty())
-        .collect();
+    let parts: Vec<_> = [
+        lead,
+        cut_saved(&a, alloc[0], run, "result.json", "Result:\n"),
+        cut_saved(&b, alloc[1], run, "stdout.txt", "Printed output:\n"),
+        cut(c, alloc[2]),
+    ]
+    .into_iter()
+    .filter(|s| !s.is_empty())
+    .collect();
     cut(&format!("{notices}{}", parts.join("\n\n")), cap)
+}
+
+pub(super) fn is_scope_banner(line: &str) -> bool {
+    ["shell", "process"].iter().any(|tool| {
+        line.starts_with(&format!(
+            "⚠️ Worktree scope: {tool} cwd/workdir is enforced as '"
+        ))
+    })
+}
+
+fn cut_saved(text: &str, cap: usize, run: Option<&str>, file: &str, heading: &str) -> String {
+    let Some(id) = run.filter(|id| id.len() == 8 && id.bytes().all(|b| b.is_ascii_hexdigit()))
+    else {
+        return cut(text, cap);
+    };
+    if text.chars().count() <= cap {
+        return text.into();
+    }
+    // The JSON sidecar may be a structured repr, not the displayed string. Start
+    // from the saved value in that case rather than claiming a source range.
+    let mut keep = cap;
+    loop {
+        let start = if file == "stdout.txt" {
+            keep.saturating_sub(heading.len())
+        } else {
+            0
+        };
+        let hint = format!(
+            "... more chars: open(RUNS_DIR+'/{id}/{file}').read()[{start}:{}]",
+            start + 1000
+        );
+        let next = cap.saturating_sub(hint.len());
+        if next <= heading.len() {
+            return cut(text, cap);
+        }
+        if next >= keep {
+            return format!("{}{hint}", text.chars().take(keep).collect::<String>());
+        }
+        keep = next;
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn saved_slices_are_bounded_and_only_use_published_ids() {
+        let body = "é".repeat(5000);
+        let extra = json!({"state":{"persisted":true},"run_dir":"/private", "run_id":"deadbeef"});
+        for id in [None, Some("../other"), Some("deadbeef")] {
+            for cap in [0, 1, 79, 180, 500, 1000] {
+                let text = render_with_saved_run(&body, &body, &extra, "", "", cap, id);
+                assert!(text.chars().count() <= cap);
+                assert!(!text.contains("/private") && !text.contains("../other"));
+                if id != Some("deadbeef") {
+                    assert!(!text.contains("RUNS_DIR"));
+                } else if cap >= 500 {
+                    assert!(text.contains("/deadbeef/result.json"));
+                    assert!(text.contains("/deadbeef/stdout.txt"));
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn repeated_scope_is_suppressed_without_hiding_diagnostics_or_a_change() {
+        let calls = ["a", "a", "b", "a"].map(|path| json!({
+            "tool":"shell", "status":"failed", "duration_ms":1,
+            "summary":format!("not found\n⚠️ Worktree scope: shell cwd/workdir is enforced as '{path}'"),
+            "args_preview":"private args"
+        }));
+        let extra = json!({"calls":calls, "state":{"persisted":true}});
+        let text = render("", "", &extra, "", "", 4096);
+        assert_eq!(text.matches("not found").count(), 4);
+        assert_eq!(text.matches("Worktree scope:").count(), 3);
+        assert!(text.contains("as 'b'"));
+        assert!(!text.contains("private args"));
+    }
 
     #[test]
     fn routine_cap_preserves_lower_settings_and_non_routine_budgets() {

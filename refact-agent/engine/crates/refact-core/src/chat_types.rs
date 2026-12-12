@@ -1370,6 +1370,10 @@ pub struct GoalWakeOrigin {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct PendingDelivery {
+    /// Only the live agent notice producer can mark progress deferrable. An
+    /// untrusted or restored envelope with the same source must still wake waits.
+    #[serde(skip)]
+    pub informational_progress: bool,
     // Restored or client-supplied delivery JSON does not confer wake authority.
     #[serde(skip)]
     pub goal_wake_origin: Option<GoalWakeOrigin>,
@@ -1423,7 +1427,8 @@ pub struct RunnerDeliveryRecipient {
 /// form, since `ChatMessage` intentionally does not implement `PartialEq`.
 impl PartialEq for PendingDelivery {
     fn eq(&self, other: &Self) -> bool {
-        self.runner_recipient == other.runner_recipient
+        self.informational_progress == other.informational_progress
+            && self.runner_recipient == other.runner_recipient
             && self.deferred_job == other.deferred_job
             && self.after_tool_call_id == other.after_tool_call_id
             && self.thread_patch == other.thread_patch
@@ -1495,6 +1500,7 @@ impl PendingDelivery {
             thread_patch: None,
             after_tool_call_id: None,
             deferred_job: None,
+            informational_progress: false,
             goal_wake_origin: None,
             runner_recipient: None,
         }

@@ -291,6 +291,18 @@ pub async fn push_notice_to_chat_with_receipt_kind(
     ttl_secs: Option<u64>,
     informational: bool,
 ) -> Result<crate::chat::delivery::DeliveryReceipt, String> {
+    let mut delivery = build_agent_notice(text, push, informational);
+    if let Some(ttl_secs) = ttl_secs {
+        delivery.set_ttl_secs(ttl_secs);
+    }
+    crate::chat::delivery::deliver_to_chat_with_receipt(app, chat_id, delivery).await
+}
+
+pub(crate) fn build_agent_notice(
+    text: String,
+    push: PushMode,
+    informational: bool,
+) -> PendingDelivery {
     let source = if informational {
         NOTICE_PROGRESS
     } else {
@@ -307,10 +319,8 @@ pub async fn push_notice_to_chat_with_receipt_kind(
         source.to_string(),
         true,
     );
-    if let Some(ttl_secs) = ttl_secs {
-        delivery.set_ttl_secs(ttl_secs);
-    }
-    crate::chat::delivery::deliver_to_chat_with_receipt(app, chat_id, delivery).await
+    delivery.informational_progress = informational;
+    delivery
 }
 
 pub async fn flush_pending_pushes_for_parent(

@@ -401,6 +401,8 @@ pub struct ChatSession {
     pub execution_abort: Arc<AtomicBool>,
     pub execution_cancellation: tokio_util::sync::CancellationToken,
     pub interruptible_waits: usize,
+    /// Active opt-ins only; the wait token is shared by the whole tool window.
+    pub(crate) quiet_waits: usize,
     pub wait_delivery_boundary: bool,
     pub(crate) wait_tool_window_active: bool,
     pub wait_interrupt_flag: Arc<AtomicBool>,

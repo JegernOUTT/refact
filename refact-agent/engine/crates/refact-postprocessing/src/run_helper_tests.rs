@@ -204,6 +204,36 @@ fn tail_keeps_the_last_lines_within_line_and_byte_bounds() {
 }
 
 #[test]
+fn missing_command_in_a_successful_pipeline_survives_tail_clipping() {
+    for diagnostic in [
+        "sh: 1: rg: not found",
+        "/bin/sh: rg: not found",
+        "bash: line 2: rg: command not found",
+        "zsh:1: command not found: rg",
+    ] {
+        let output = format!("{diagnostic}\n{diagnostic}\nlast stage finished\n");
+        let (value, summary) = result(
+            &RunEnd {
+                status: "exited",
+                exit_code: Some(0),
+                duration_ms: 0,
+                output: &output,
+                log: None,
+                truncated: false,
+                failure: None,
+            },
+            1,
+        );
+        assert_eq!(value["ok"], true);
+        assert_eq!(value["exit_code"], 0);
+        assert_eq!(value["tail"], "last stage finished");
+        assert_eq!(value["problems"], json!([diagnostic]));
+        assert_eq!(summary, "exit 0 · 0.0 s · 1 problem");
+    }
+    assert!(problems("file: not found\nexample: sh: 1: rg: not found\nnot found: rg").is_empty());
+}
+
+#[test]
 fn results_report_status_problems_and_log() {
     let end = RunEnd {
         status: "exited",

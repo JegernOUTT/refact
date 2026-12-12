@@ -1305,6 +1305,7 @@ impl ChatSession {
             idle_cleanup_scheduled: false,
             observations: Default::default(),
             interruptible_waits: 0,
+            quiet_waits: 0,
             wait_delivery_boundary: false,
             wait_tool_window_active: false,
             wait_interrupt_flag: Arc::new(AtomicBool::new(false)),
@@ -1517,6 +1518,7 @@ impl ChatSession {
             idle_cleanup_scheduled: false,
             observations: Default::default(),
             interruptible_waits: 0,
+            quiet_waits: 0,
             wait_delivery_boundary: false,
             wait_tool_window_active: false,
             wait_interrupt_flag: Arc::new(AtomicBool::new(false)),
@@ -2619,7 +2621,10 @@ impl ChatSession {
             if ordinary_pins >= crate::ext::skill_activation::MAX_ACTIVE_SKILLS {
                 self.skill_load_diagnostics.rejected(&activation.pin.id, activation.pin.origin,
                     crate::ext::skill_load_diagnostics::Rejection::LIMIT);
-                return Err("This chat has reached the active skill limit".into());
+                return Err(format!(
+                    "This chat has reached the active skill limit ({ordinary_pins}/{}). Use the skills already active; do not retry new activations until a slot is available.",
+                    crate::ext::skill_activation::MAX_ACTIVE_SKILLS,
+                ));
             }
             pins.push(activation.pin.clone());
         }
@@ -3811,11 +3816,16 @@ impl ChatSession {
     /// Wait cancellation is separate from turn cancellation: real work in the same
     /// tool window must finish, and its assistant message must remain intact.
     pub fn begin_interruptible_wait(&mut self) {
+        self.register_wait(false);
+    }
+
+    pub(super) fn register_wait(&mut self, quiet: bool) {
         if self.interruptible_waits == 0 {
             self.wait_interrupt_flag.store(false, Ordering::SeqCst);
             self.wait_interrupt_token = tokio_util::sync::CancellationToken::new();
         }
         self.interruptible_waits += 1;
+        self.quiet_waits += usize::from(quiet);
         self.wait_tool_window_active = true;
         self.runtime.waiting_interruptible = true;
         self.emit_goal_status();
@@ -3823,22 +3833,45 @@ impl ChatSession {
     }
 
     pub fn end_interruptible_wait(&mut self) {
+        self.unregister_wait(false);
+    }
+
+    pub(super) fn unregister_wait(&mut self, quiet: bool) {
+        self.quiet_waits -= usize::from(quiet);
         self.interruptible_waits = self.interruptible_waits.saturating_sub(1);
         self.runtime.waiting_interruptible = self.interruptible_waits > 0;
         self.emit_goal_status();
     }
 
     pub fn interrupt_wait_for_delivery(&mut self) {
-        if (self.wait_tool_window_active && !self.command_queue.is_empty())
-            || (self.interruptible_waits > 0
-                && self
-                    .pending_deliveries
-                    .iter()
-                    .chain(self.runner_pending_deliveries.iter())
-                    .any(|delivery| {
-                        !(delivery.source == "tool.wait" && delivery.after_tool_call_id.is_some())
-                    }))
-        {
+        let mut interrupt = self.wait_tool_window_active && !self.command_queue.is_empty();
+        if !interrupt && self.interruptible_waits > 0 {
+            // A single normal waiter must retain the default behavior, including
+            // when it joins a quiet wait after a notice has already been queued.
+            let quiet = self.quiet_waits == self.interruptible_waits;
+            for delivery in self
+                .pending_deliveries
+                .iter()
+                .chain(&self.runner_pending_deliveries)
+            {
+                if delivery.source == "tool.wait" && delivery.after_tool_call_id.is_some() {
+                    continue;
+                }
+                // Keep the ordinary post-result boundary and queue ordering even
+                // when a notice does not cancel the wait.
+                self.wait_delivery_boundary = true;
+                if quiet
+                    && delivery.informational_progress
+                    && delivery.source == crate::agents::push::NOTICE_PROGRESS
+                    && delivery.push != PushMode::Preempt
+                {
+                    continue;
+                }
+                interrupt = true;
+                break;
+            }
+        }
+        if interrupt {
             self.wait_delivery_boundary = true;
             self.wait_interrupt_flag.store(true, Ordering::SeqCst);
             self.wait_interrupt_token.cancel();
@@ -8372,6 +8405,55 @@ mod tests {
         assert!(session.runtime.waiting_interruptible);
         session.end_interruptible_wait();
         assert!(!session.runtime.waiting_interruptible);
+    }
+
+    #[test]
+    fn quiet_wait_keeps_actionable_and_untrusted_notices_interruptible() {
+        use crate::agents::push::{build_agent_notice, NOTICE_APPROVAL, NOTICE_COMPLETION};
+
+        let progress = build_agent_notice("status".into(), PushMode::Append, true);
+        let mut forged = serde_json::to_value(&progress).unwrap();
+        forged["informational_progress"] = json!(true);
+        for actionable in [
+            serde_json::from_value(forged).unwrap(),
+            build_agent_notice("status".into(), PushMode::Append, false),
+            build_agent_notice("status".into(), PushMode::Preempt, true),
+            PendingDelivery::new(vec![], PushMode::Append, NOTICE_APPROVAL, true),
+            PendingDelivery::new(vec![], PushMode::WhenIdle, NOTICE_COMPLETION, true),
+        ] {
+            let mut session = make_session();
+            session.set_runner_pending_deliveries(vec![progress.clone()]);
+            session.register_wait(true);
+            assert!(!session.wait_interrupt_token.is_cancelled());
+            session.set_runner_pending_deliveries(vec![progress.clone(), actionable]);
+            assert!(session.wait_interrupt_token.is_cancelled());
+            assert!(session.wait_interrupt_flag.load(Ordering::SeqCst));
+            assert!(!session.abort_flag.load(Ordering::SeqCst));
+            assert_eq!(session.runner_pending_deliveries.len(), 2);
+        }
+    }
+
+    #[test]
+    fn quiet_wait_rechecks_pending_progress_when_a_normal_wait_joins() {
+        let mut session = make_session();
+        session.register_wait(true);
+        session.register_wait(true);
+        session.set_runner_pending_deliveries(vec![crate::agents::push::build_agent_notice(
+            "progress".into(),
+            PushMode::Append,
+            true,
+        )]);
+        let shared = session.wait_interrupt_token.clone();
+        assert!(!shared.is_cancelled());
+        session.unregister_wait(true);
+        assert!(!shared.is_cancelled());
+        session.begin_interruptible_wait();
+        assert!(shared.is_cancelled());
+        session.end_interruptible_wait();
+        session.unregister_wait(true);
+        session.register_wait(true);
+        assert!(!session.wait_interrupt_token.is_cancelled());
+        assert!(!session.wait_interrupt_flag.load(Ordering::SeqCst));
     }
 
     #[test]

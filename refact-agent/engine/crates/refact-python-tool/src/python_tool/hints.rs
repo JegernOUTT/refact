@@ -1,5 +1,4 @@
-//! One-line hints with a working alternative for errors this interpreter raises where
-//! CPython would not.
+//! One-line hints for common tool binding mistakes and interpreter limitations.
 
 /// (exception type, any of these message fragments, hint). Matched in order.
 const ROWS: &[(&str, &[&str], &str)] = &[
@@ -270,6 +269,7 @@ pub fn hint(exc_type: &str, message: &str) -> Option<String> {
         return Some((*hint).into());
     }
     match exc_type {
+        "TypeError" => binding_hint(message),
         "ModuleNotFoundError" => module_hint(quoted(message, "No module named ")?),
         "AttributeError" => method_hint(message),
         "NameError" => {
@@ -280,6 +280,27 @@ pub fn hint(exc_type: &str, message: &str) -> Option<String> {
         }
         _ => None,
     }
+}
+
+fn binding_hint(message: &str) -> Option<String> {
+    if message == "'coroutine' object is not subscriptable" {
+        return Some(
+            "Await before indexing: r = await git('status'); r['data'] if r['ok'] else r['text']. Do not await read() or grep().".into(),
+        );
+    }
+    if (message.starts_with("help() argument 1 must be ")
+        || message.starts_with("help() argument name must be "))
+        && message.ends_with(", not function.")
+    {
+        return Some("Quote the name: help('git'), not help(git).".into());
+    }
+    // The dispatcher joins validation errors without the tool name.
+    message.split("; ").any(|error| {
+        matches!(
+            error,
+            "'after_seq' is not an allowed property" | "'from_seq' is not an allowed property"
+        )
+    }).then(|| "For process_read, use since_seq from the previous next_seq and output_limit instead of limit.".into())
 }
 
 fn quoted<'a>(message: &'a str, prefix: &str) -> Option<&'a str> {

@@ -116,6 +116,8 @@ static PROBLEM: LazyLock<RegexSet> = LazyLock::new(|| {
         r"^--- FAIL:",
         r"^\s*(FAIL|✕|×) \S",
         r"^npm ERR!",
+        r"^(?:\S*/)?(?:sh|bash|dash): (?:((?:line )?\d+): )?\S+: (?:command )?not found$",
+        r"^(?:\S*/)?zsh:(?:\d+:)? command not found: \S+$",
         r"(?i)^\s*fatal:",
     ])
     .unwrap()

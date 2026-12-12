@@ -65,9 +65,14 @@ async fn durable_python_progress_never_reaches_a_stopped_or_replacement_session(
     };
     let (updates, _) = tokio::sync::mpsc::unbounded_channel();
     let progress = Progress {
-        app: app.clone(), chat: "python-test".into(), call: "call".into(), run: "run".into(),
-        goal_execution: Some(pin.clone()), calls: Mutex::new(vec![]),
-        changed_files: Mutex::new(indexmap::IndexSet::new()), updates,
+        app: app.clone(),
+        chat: "python-test".into(),
+        call: "call".into(),
+        run: "run".into(),
+        goal_execution: Some(pin.clone()),
+        calls: Mutex::default(),
+        changed_files: Mutex::new(indexmap::IndexSet::new()),
+        updates,
     };
     progress.update(PythonRunUpdate::Stdout { text: "before".into() }).await;
     assert_eq!(session.lock().await.runtime.python_runs[0].stdout_tail, "before");
@@ -683,15 +688,16 @@ async fn exception_marks_tool_failed_with_traceback() {
 #[tokio::test]
 async fn routine_print_only_run_gets_the_unused_result_budget() {
     let (_dir, _app, ccx) = fixture().await;
-    let m = run(ccx, "print('x' * 50000)", false).await;
+    let m = run(ccx.clone(), "print('x' * 50000)", false).await;
     let text = m.content.content_text_only();
     assert!(text.chars().count() <= 4_096, "{}", text.chars().count());
-    assert!(
-        text.matches('x').count() >= 4_000,
-        "{}",
-        text.matches('x').count()
-    );
-    assert!(text.contains("more chars"));
+    let (shown, hint) = text.split_once("... more chars: ").unwrap();
+    let count = shown.matches('x').count();
+    // The bounded continuation consumes the same budget as the preview.
+    assert!(count + hint.len() >= 4_000 && hint.len() < 80, "{text}");
+    assert!(hint.ends_with(&format!("[{count}:{}]", count + 1000)));
+    let next = run(ccx, hint, false).await;
+    assert_eq!(saved_result(&next.extra["python"]), json!("x".repeat(1000)));
 }
 #[tokio::test]
 async fn routine_read_caps_model_text_not_saved_outputs() {
@@ -711,6 +717,14 @@ async fn routine_read_caps_model_text_not_saved_outputs() {
     assert!(text.chars().count() <= 4_096);
     assert!(text.contains("Result:\n") && text.contains("Printed output:\n"));
     assert!(text.contains("more chars") && !text.contains("tail marker"));
+    let id = python["run_id"].as_str().unwrap();
+    for file in ["result.json", "stdout.txt"] {
+        assert!(
+            text.contains(&format!("open(RUNS_DIR+'/{id}/{file}')")),
+            "{text}"
+        );
+    }
+    assert!(!text.contains(python["run_dir"].as_str().unwrap()));
     assert_eq!(python["stdout_bytes"], body.len());
     let run_dir = std::path::Path::new(python["run_dir"].as_str().unwrap());
     assert_eq!(
@@ -917,6 +931,12 @@ impl Tool for FixtureTool {
             content: ChatContent::SimpleText("fixture output".into()),
             ..Default::default()
         };
+        if args.get("fail") == Some(&Value::Bool(true)) {
+            m.tool_failed = Some(true);
+            m.content = ChatContent::SimpleText(
+                "⚠️ Worktree scope: shell cwd/workdir is enforced as 'test'\nSTDOUT\n```\nhello\n```\nSTDERR\n```\nmissing file\n```".into(),
+            );
+        }
         m.extra.insert("tool_output".into(), json!({"answer":42}));
         if args.get("images") == Some(&Value::Bool(true)) {
             m.content = ChatContent::Multimodal(vec![crate::call_validation::MultimodalElement {
@@ -942,7 +962,7 @@ impl Tool for FixtureTool {
         }
         .into();
         d.allow_parallel = !self.serial;
-        d.input_schema = json!({"type":"object","properties":{"ms":{"type":"integer"},"images":{"type":"boolean"},"privacy":{"type":"object"},"observation":{"type":"object"},"started":{"type":"string"},"finished":{"type":"string"}}});
+        d.input_schema = json!({"type":"object","properties":{"ms":{"type":"integer"},"fail":{"type":"boolean"},"images":{"type":"boolean"},"privacy":{"type":"object"},"observation":{"type":"object"},"started":{"type":"string"},"finished":{"type":"string"}}});
         d
     }
 }
@@ -2406,7 +2426,7 @@ async fn help_without_name_lists_functions_and_help_with_name_prints_typed_stub(
     let (_dir, _app, ccx) = fixture().await;
     let m = run(
         ccx,
-        "index = help()\nassert index == help(name=None)\nassert index.startswith('help(\"name\") prints one function')\nassert '\\ncat: ' in index and '\\nshow: ' in index\nassert 'async def cat(*, paths: str' in help('cat')\n'checked'",
+        "index = help()\nassert index == help(name=None)\nassert index.startswith(\"help('git?') returns a signature\")\nassert help('git?').startswith('async def git(') and 'Output schema:' not in help('git?')\nassert 'Output schema:' in help('git')\nassert help('read?').startswith('def read(')\nassert '\\ncat: ' in index and '\\nshow: ' in index\nassert 'async def cat(*, paths: str' in help('cat')\n'checked'",
         false,
     )
     .await;
@@ -2668,6 +2688,74 @@ async fn python_is_admitted_as_owned_job() {
     assert_eq!(messages[0].extra["tool_job_postprocessed"], true);
     assert_eq!(messages[0].extra["python"]["status"], "completed");
 }
+#[test]
+fn shutdown_snapshot_does_not_count_a_late_completion_twice() {
+    let mut record: PythonCallRecord = serde_json::from_value(json!({
+        "seq": 1, "call_id": "pending", "tool": "fixture", "args_preview": "",
+        "status": "running", "summary": "", "started_at_ms": 1,
+        "approval": "not_needed", "diffs": []
+    }))
+    .unwrap();
+    let mut log = CallLog::default();
+    log.preview.push(record.clone());
+    let snapshot = log.take_final();
+    record.status = refact_chat_api::PythonCallStatus::Ok;
+    record.duration_ms = Some(1);
+    log.finish(&record);
+    assert_eq!(
+        snapshot.preview[0].status,
+        refact_chat_api::PythonCallStatus::Cancelled
+    );
+    assert_eq!(
+        snapshot.counts.totals(1, false),
+        json!({"ok":0, "failed":0, "denied":0, "cancelled":1, "incomplete":0})
+    );
+}
+
+#[test]
+fn incomplete_calls_are_not_inferred_cancellations() {
+    use refact_chat_api::PythonCallStatus::*;
+    let mut counts = CallCounts::default();
+    for status in [Failed, Denied, Cancelled, Running] {
+        counts.finish(status, "fixture");
+    }
+    counts.finish(Ok, "engine.system.shutdown");
+    assert_eq!(
+        counts.totals(6, false),
+        json!({
+            "ok":1, "failed":1, "denied":1, "cancelled":1, "incomplete":2
+        })
+    );
+    assert_eq!(counts.totals(6, true)["cancelled"], 2);
+}
+
+#[tokio::test]
+async fn completed_run_counts_evicted_failures_and_shows_stderr_first() {
+    let (_dir, app, _) = fixture().await;
+    let messages = execute(
+        with_tools(app),
+        &[call("mixed", "await fixture(ms=0, fail=True)\nfor i in range(200):\n    await fixture(ms=0)\nawait fixture(ms=0, fail=True)\n42", false)],
+    ).await;
+    let m = &messages[0];
+    assert_eq!(m.tool_failed, Some(false), "{m:?}");
+    let extra = &m.extra["python"];
+    assert_eq!(
+        extra["call_counts"],
+        json!({
+            "ok":200, "failed":2, "denied":0, "cancelled":0, "incomplete":0
+        })
+    );
+    assert_eq!(extra["calls"].as_array().unwrap().len(), 200);
+    assert!(extra["calls"][199]["summary"]
+        .as_str()
+        .unwrap()
+        .starts_with("missing file\n⚠️ Worktree scope:"));
+    assert!(m
+        .content
+        .content_text_only()
+        .contains("Nested tools: 200 ok, 2 failed"));
+}
+
 #[tokio::test]
 async fn outer_call_cap_and_limit_status() {
     let (_dir, app, _) = fixture().await;

@@ -2954,6 +2954,32 @@ fn grep_uses_rust_regex_and_checks_its_arguments() {
 }
 
 #[test]
+fn grep_missing_path_explains_literal_paths_without_guessing_or_listing_files() {
+    let root = Temp::new();
+    std::fs::create_dir(root.0.join("src")).unwrap();
+    std::fs::write(root.0.join("src/other.rs"), "do not disclose").unwrap();
+    let mut fs = root.fs();
+    for (path, advice) in [
+        ("src/[ab].rs", "glob="),
+        ("src/absent.rs", "check the path"),
+        (r"src\absent.rs", "check the path"),
+    ] {
+        let (kind, message) = helper(&mut fs, "grep", json!(["pattern", path]), json!({}))
+            .expect_err("a missing literal path is not a no-match result");
+        assert_eq!(kind, "FileNotFoundError");
+        assert!(
+            message.contains(path) && message.contains(advice),
+            "{message}"
+        );
+        assert!(!message.contains("other.rs"));
+    }
+    let (_, message) =
+        helper(&mut fs, "grep", json!(["pattern", "^alpha"]), json!({})).unwrap_err();
+    assert_eq!(message, "grep(): no such file or directory: ^alpha");
+    assert!(fs_events(&mut fs).is_empty());
+}
+
+#[test]
 fn grep_directory_asks_once_and_guards_every_listed_file() {
     let t = Temp::new();
     for dir in ["src/deep", "src/private", "config", "other"] {

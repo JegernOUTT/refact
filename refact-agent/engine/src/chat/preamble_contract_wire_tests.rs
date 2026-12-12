@@ -63,6 +63,8 @@ async fn root_and_restricted_child_share_the_provider_prefix_but_not_authority()
     let native = |name: &str| tools.iter().find(|tool| tool["function"]["name"] == name);
     let python = native("python").expect("python must be declared");
     assert_eq!(python["function"]["parameters"]["properties"]["code"]["type"], "string");
+    let guidance = python["function"]["description"].as_str().unwrap();
+    assert!(guidance.contains("help('git?')") && guidance.contains("await git('status')"));
     let goal = native("set_goal").expect("the native goal tool must be declared");
     assert_eq!(goal["function"]["parameters"]["properties"]["content"]["type"], "string");
     for forbidden in ["cat", "tree", "mcp_tool_search", "mcp_call"] {
@@ -101,9 +103,29 @@ async fn root_and_restricted_child_share_the_provider_prefix_but_not_authority()
         "{denied}"
     );
     let undeclared = text(&result_for("undeclared-cat")["content"]);
-    assert!(undeclared.contains("Tool `cat` does not exist as a direct tool"), "{undeclared}");
-    respond.send(response(json!({"content":"done"}), "stop")).unwrap();
-    let child = tokio::time::timeout(TIMEOUT, child).await.expect("child did not finish").unwrap().unwrap();
+    assert!(
+        undeclared.contains("Tool `cat` does not exist as a direct tool"),
+        "{undeclared}"
+    );
+    let recovery = |text: &str| {
+        let (_, notice) = text.split_once('\n').unwrap();
+        serde_json::from_str::<Value>(notice).unwrap()["recovery"]
+            .as_str()
+            .unwrap()
+            .to_owned()
+    };
+    assert!(recovery(&denied).contains("Do not retry or reroute"));
+    assert!(!recovery(&denied).contains("available_tools()"));
+    assert!(recovery(&undeclared).contains("available_tools()"));
+    assert!(recovery(&undeclared).contains("Do not repeat this direct call"));
+    respond
+        .send(response(json!({"content":"done"}), "stop"))
+        .unwrap();
+    let child = tokio::time::timeout(TIMEOUT, child)
+        .await
+        .expect("child did not finish")
+        .unwrap()
+        .unwrap();
     assert!(!child.aborted);
     for id in ["denied-native-goal", "undeclared-cat"] {
         let result = child.messages.iter().find(|m| m.role == "tool" && m.tool_call_id == id).unwrap();

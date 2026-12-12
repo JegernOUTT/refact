@@ -1267,6 +1267,51 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn full_skill_slots_explain_recovery_without_disclosing_or_replacing_pins() {
+        let app = AppState::from_gcx(crate::global_context::tests::make_test_gcx().await).await;
+        let root = tempfile::tempdir().unwrap();
+        write_pack(
+            root.path(),
+            "slot-test",
+            "",
+            "PRIVATE-INSTRUCTIONS $ARGUMENTS",
+        );
+        let scope = ExecutionScope::from_worktree(&worktree(root.path()));
+        let roots = get_skill_roots(app, Some(&scope)).await;
+        let mut chat = ChatSession::new("slots".into());
+        let activation = activate(
+            &roots,
+            "slot-test",
+            Origin::Model,
+            "PRIVATE-ARGUMENT",
+            "slots",
+            Some(root.path()),
+        )
+        .await
+        .unwrap();
+        let mut startup = activation.clone();
+        startup.pin.id = "startup".into();
+        startup.pin.origin = Origin::BuiltinStartup;
+        assert!(chat.apply_skill_activation(startup).unwrap());
+        for index in 0..MAX_ACTIVE_SKILLS {
+            let mut skill = activation.clone();
+            skill.pin.id = format!("slot-{index}");
+            assert!(chat.apply_skill_activation(skill.clone()).unwrap());
+            assert!(!chat.apply_skill_activation(skill).unwrap());
+        }
+        let before = chat.thread.active_skills.clone();
+        let error = chat.apply_skill_activation(activation).unwrap_err();
+        assert!(
+            error.contains(&format!("{MAX_ACTIVE_SKILLS}/{MAX_ACTIVE_SKILLS}")),
+            "{error}"
+        );
+        assert!(error.contains("already active"), "{error}");
+        assert!(!error.contains("PRIVATE-"));
+        assert_eq!(chat.thread.active_skills, before);
+        assert_eq!(chat.active_skill_instances.len(), MAX_ACTIVE_SKILLS + 1);
+    }
+
+    #[tokio::test]
     async fn inline_activation_receipts_are_metadata_only_and_idempotent() {
         let app = AppState::from_gcx(crate::global_context::tests::make_test_gcx().await).await;
         let root = tempfile::tempdir().unwrap();

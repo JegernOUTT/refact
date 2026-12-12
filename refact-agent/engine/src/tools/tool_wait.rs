@@ -61,18 +61,19 @@ impl Tool for ToolWait {
             .cloned()
             .unwrap_or_default();
         task_properties.insert("kind".into(), json!({"const":"task_agents"}));
+        let quiet = json!({"type":"boolean", "default":false});
         let mut push_schema = refact_core::chat_types::PushMode::schema();
-        push_schema["description"] = json!("Duration targets only. When tick notices should land: preempt (interrupt the current answer), append (default, at the next safe message boundary), when_idle (after the whole turn finishes).");
+        push_schema["description"] = json!("Duration ticks only: preempt now, append at next boundary (default), when_idle after turn.");
         ToolDesc {
             name:"wait".into(), display_name:"Wait".into(),
             source:ToolSource {source_type:ToolSourceType::Builtin,config_path:self.config_path.clone()},
             experimental:false, allow_parallel:true,
-            description:"For task-board cards spawned with spawn_agent, use target.kind=task_agents with optional card_ids (e.g. [\"T-1\"]). For ordinary subagent children, use target.kind=agents with their exact agent_ids, not chat or card IDs. Also supports duration and process targets. Duration targets require a nonblank target.description (at most 80 trimmed characters); the legacy top-level description remains accepted for duration only. Omit description and push for non-duration targets. push belongs at the top level, never inside target. Interruption never cancels the target. Duration ticks are enqueued after the wait tool result. Task agent timeouts are optional, at least 30 seconds, in whole-second milliseconds.".into(),
+            description:"Interruption never cancels the target. Use task_agents with card_ids for board cards, agents with exact agent_ids for children (not chat IDs). For agents/process, target.quiet=true defers only routine progress when all waits opt in. Duration alone uses target.description and top-level push; ticks follow the wait result.".into(),
             input_schema:json!({"type":"object","additionalProperties":false,"properties":{
                 "target":{"oneOf":[
                     {"type":"object","additionalProperties":false,"properties":{"kind":{"const":"duration"},"duration_ms":{"type":"integer","minimum":100},"tick_interval_ms":{"type":"integer","minimum":5000},"description":{"type":"string","minLength":1,"maxLength":80,"pattern":"\\S","description":"Required nonblank reason for this duration wait, at most 80 trimmed characters."}},"required":["kind","duration_ms","description"]},
-                    {"type":"object","additionalProperties":false,"properties":{"kind":{"const":"process"},"process_id":{"type":"string","minLength":1}},"required":["kind","process_id"]},
-                    {"type":"object","additionalProperties":false,"properties":{"kind":{"const":"agents"},"agent_ids":{"type":"array","minItems":1,"items":{"type":"string","minLength":1}}},"required":["kind","agent_ids"]},
+                    {"type":"object","additionalProperties":false,"properties":{"kind":{"const":"process"},"process_id":{"type":"string","minLength":1},"quiet":quiet},"required":["kind","process_id"]},
+                    {"type":"object","additionalProperties":false,"properties":{"kind":{"const":"agents"},"agent_ids":{"type":"array","minItems":1,"items":{"type":"string","minLength":1}},"quiet":quiet},"required":["kind","agent_ids"]},
                     {"type":"object","additionalProperties":false,"properties":task_properties,"required":["kind"]}
                 ]},
                 "timeout_ms":{"type":"integer","minimum":0,"description":"Optional timeout for non-duration targets only. Task agents require at least 30000 ms in whole seconds."},
@@ -121,6 +122,13 @@ impl Tool for ToolWait {
     }
 }
 
+/// Registration precedes tool dispatch. Invalid requests must not opt other
+/// concurrent waits into suppressing interrupts; dispatch reports the error.
+pub(crate) fn quiet_wait_requested(args: &HashMap<String, Value>) -> bool {
+    args.get("target").and_then(|target| target.get("quiet")) == Some(&Value::Bool(true))
+        && parse_wait_request(args).is_ok()
+}
+
 fn parse_wait_request(
     args: &HashMap<String, Value>,
 ) -> Result<(&str, HashMap<String, Value>), String> {
@@ -142,8 +150,8 @@ fn parse_wait_request(
         .ok_or("target.kind is required")?;
     let fields: &[&str] = match kind {
         "duration" => &["kind", "duration_ms", "tick_interval_ms", "description"],
-        "process" => &["kind", "process_id"],
-        "agents" => &["kind", "agent_ids"],
+        "process" => &["kind", "process_id", "quiet"],
+        "agents" => &["kind", "agent_ids", "quiet"],
         "task_agents" => &[
             "kind",
             "task_id",
@@ -183,6 +191,9 @@ fn parse_wait_request(
             return Err(format!("'{key}' is not applicable to {kind}"));
         }
     }
+    if target.get("quiet").is_some_and(|value| !value.is_boolean()) {
+        return Err("target.quiet must be a boolean".into());
+    }
     if kind == "duration" && args.contains_key("timeout_ms") {
         return Err("timeout_ms is not applicable to duration".into());
     }
@@ -194,7 +205,7 @@ fn parse_wait_request(
     }
     let mut operation: HashMap<String, Value> = target
         .iter()
-        .filter(|(k, _)| k.as_str() != "kind")
+        .filter(|(k, _)| !matches!(k.as_str(), "kind" | "quiet"))
         .map(|(k, v)| (k.clone(), v.clone()))
         .collect();
     if kind == "duration" {
@@ -256,6 +267,52 @@ mod tests {
             .expect("actionable JSON example");
         let args: HashMap<String, Value> = serde_json::from_str(example).unwrap();
         parse_wait_request(&args).unwrap();
+    }
+
+    #[test]
+    fn quiet_wait_is_an_opt_in_for_process_and_agents_only() {
+        let schema = ToolWait {
+            config_path: String::new(),
+        }
+        .tool_description()
+        .input_schema;
+        for variant in schema["properties"]["target"]["oneOf"].as_array().unwrap() {
+            let properties = &variant["properties"];
+            let kind = properties["kind"]["const"].as_str().unwrap();
+            let supported = matches!(kind, "process" | "agents");
+            assert_eq!(properties.get("quiet").is_some(), supported);
+            if supported {
+                assert_eq!(properties["quiet"]["type"], "boolean");
+                assert_eq!(properties["quiet"]["default"], false);
+            }
+            let mut args: HashMap<String, Value> =
+                serde_json::from_value(minimal_wait_example(kind)).unwrap();
+            assert!(!quiet_wait_requested(&args));
+            args.insert("quiet".into(), json!(true));
+            assert!(parse_wait_request(&args).is_err());
+            args.remove("quiet");
+            if supported {
+                args.insert("timeout_ms".into(), json!(1234));
+            }
+            for value in [
+                json!(true),
+                json!(false),
+                json!("true"),
+                json!(1),
+                Value::Null,
+            ] {
+                args.get_mut("target").unwrap()["quiet"] = value.clone();
+                assert_eq!(quiet_wait_requested(&args), supported && value == true);
+                let result = parse_wait_request(&args);
+                if supported && value.is_boolean() {
+                    let (_, operation) = result.unwrap();
+                    assert!(!operation.contains_key("quiet"));
+                    assert_eq!(operation["timeout_ms"], 1234);
+                } else {
+                    assert!(result.unwrap_err().contains("quiet"));
+                }
+            }
+        }
     }
 
     #[test]

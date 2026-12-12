@@ -2364,7 +2364,16 @@ fn helper_error(function: &str, shown: &str, e: io::Error) -> (String, String) {
     let (kind, text) = error(e);
     let message = match kind.as_str() {
         "FileNotFoundError" if function == "grep" => {
-            format!("grep(): no such file or directory: {shown}")
+            let advice = if shown.contains(['*', '?'])
+                || (shown.contains('[') && shown.contains(']'))
+            {
+                "; path is literal; for file patterns use grep(pattern, directory, glob=filename_pattern)"
+            } else if shown.contains(['/', '\\']) {
+                "; check the path in the active checkout before retrying the search"
+            } else {
+                ""
+            };
+            format!("grep(): no such file or directory: {shown}{advice}")
         }
         "FileNotFoundError" => format!("{function}(): no such file: {shown}"),
         "IsADirectoryError" => format!("{function}(): {shown} is a directory"),

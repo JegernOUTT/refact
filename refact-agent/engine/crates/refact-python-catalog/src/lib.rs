@@ -180,8 +180,38 @@ impl PythonCatalog {
             .find(|f| f.py_name == py_name)
     }
 
-    /// Tier 2: the typed stub, full description and input schema of one function.
+    fn signature(&self, name: &str) -> Option<String> {
+        let f = self.resolve(name)?;
+        // Use the actual positional signatures of bound helpers, not their JSON schemas.
+        let prefix = format!("def {name}(");
+        for stubs in [
+            HELPERS_TEXT,
+            GIT_STUB,
+            RUN_STUB,
+            LLM_STUB,
+            SHOW_STUB,
+            ENGINE_STUB,
+            MCP_STUB,
+        ] {
+            if let Some(line) = stubs.lines().find(|line| {
+                line.strip_prefix("async ")
+                    .unwrap_or(line)
+                    .starts_with(&prefix)
+            }) {
+                return Some(line.split_once(": ...")?.0.to_owned());
+            }
+        }
+        let mut used = reserved_names();
+        used.extend(self.functions.iter().map(|f| f.py_name.clone()));
+        let block = render_function(f, &camel(name), &mut used);
+        Some(block.signature.trim_end_matches(":\n").to_owned())
+    }
+
+    /// Tier 2: full documentation by default; a trailing `?` requests only the signature.
     pub fn help_text(&self, py_name: &str) -> Option<String> {
+        if let Some(name) = py_name.strip_suffix('?') {
+            return self.signature(name);
+        }
         if !self.engine.is_empty() {
             if let Some(text) = engine_help(&self.engine, py_name) {
                 return Some(text);
@@ -214,7 +244,7 @@ impl PythonCatalog {
 
     /// `help()` without a name: every function with its one-sentence summary, at most `max_chars`.
     pub fn help_index(&self, max_chars: usize) -> String {
-        let head = "help(\"name\") prints one function's full typed signature, parameter docs and data types.\n";
+        let head = "help('git?') returns a signature; help('git') returns full docs and schemas.\n";
         let entries: Vec<_> = self
             .helpers
             .iter()
@@ -241,6 +271,48 @@ impl PythonCatalog {
             s.push_str(entry);
         }
         s
+    }
+}
+
+#[cfg(test)]
+mod discovery_tests {
+    use super::*;
+
+    #[test]
+    fn compact_help_uses_bound_signatures_without_replacing_full_help() {
+        let tool = serde_json::from_value(json!({
+            "name":"lookup", "display_name":"lookup", "description":"Find a value.",
+            "source":{"source_type":"builtin", "config_path":""},
+            "input_schema":{"type":"object", "properties":{"key":{"type":"string"}}, "required":["key"]}
+        })).unwrap();
+        let c = build_catalog(
+            &[tool],
+            &CatalogOptions {
+                mcp_lazy: false,
+                max_chars: usize::MAX,
+                llm: false,
+                engine: Vec::new(),
+            },
+        );
+        assert_eq!(
+            c.help_text("lookup?").as_deref(),
+            Some("async def lookup(*, key: str) -> ToolResult[None]")
+        );
+        assert_eq!(
+            c.help_text("git?").as_deref(),
+            Some(
+                r#"async def git(subcommand: Literal["status", "diff", "log", "show", "branches"], *args, **kwargs) -> ToolResult[dict]"#
+            )
+        );
+        assert_eq!(
+            c.help_text("read?").as_deref(),
+            Some("def read(path: str, start: int = 1, end: int | None = None, *, numbered: bool = True) -> str")
+        );
+        assert_eq!(c.help_text("run?"), None);
+        assert_eq!(c.help_text("unknown?"), None);
+        assert!(c.help_text("lookup").unwrap().contains("Input schema: {"));
+        assert!(c.help_text("git").unwrap().contains("Output schema:"));
+        assert!(c.help_index(400).contains("help('git?')"));
     }
 }
 
@@ -963,7 +1035,7 @@ fn helper_functions(lazy: bool, llm: bool, run: bool) -> Vec<CatalogFunction> {
     let mut entries = vec![
         (
             "help",
-            "Return the full description and schemas for a function.",
+            "Use help('git?') for a signature, help('git') for docs and schemas, help() for the index.",
             json!({"type":"object","properties":{"name":{"type":"string"}},"required":["name"]}),
             false,
         ),
@@ -1313,7 +1385,7 @@ fn function_help(f: &CatalogFunction, used: &BTreeSet<String>) -> String {
     s
 }
 
-const CONVENTIONS: &str = "# Await every tool call; arguments are keyword-only and omitted optional arguments default to None. Nested object arguments are plain dicts.\n";
+const CONVENTIONS: &str = "# Await async functions only. Generated tool bindings take keyword arguments; helpers follow their signatures. Nested objects are plain dicts.\n";
 const ENVELOPE: &str = "# ToolResult = {ok: bool, data: the tool's structured result or None, text: str, files: list[{path: str, line1: int, line2: int, content: str}], diffs: list[dict], images: list[{image: str, index: int}], images_dropped: int, error: str | None, truncated: bool}. Check ok and truncated.\n";
 const CONSTANTS_TEXT: &str = "# Constants: PROJECT_ROOT, CHAT_ID, WORKSPACE_DIR, ARTIFACTS_DIR, RUNS_DIR, RUN_ID, RUN_DIR: str; PARENT_ARTIFACTS_DIR: str | None (None without a parent or when the parent has no Python workspace yet).\n";
 const HELPERS_TEXT: &str = "def help(name: str | None = None) -> str: ...  # one function's full typed signature, parameter docs and data types; no name: the function index\ndef tools() -> list[str]: ...\ndef available_tools() -> dict[str, list[str]]: ...  # native and Python names, under keys native and python\ndef host_path(p: str) -> str: ...\ndef virtual_path(p: str) -> str: ...\ndef read(path: str, start: int = 1, end: int | None = None, *, numbered: bool = True) -> str: ...  # lines start..end of a text file (1-based, inclusive; start=-N: last N lines) as \"  12 | text\"; numbered=False: the exact text\ndef grep(pattern: str, path: str = \".\", *, context: int = 0, glob: str | None = None, ignore_case: bool = False, limit: int = 200, data: bool = False) -> str | dict: ...  # regex search in a file or directory (search_pattern syntax and ignore rules): \"path:line: text\" lines\ndef replace(path: str, old: str, new: str, *, count: int = 1) -> str: ...  # exact-text edit; ValueError unless exactly count matches (0: all, at least one); returns a unified diff\n";
@@ -1345,6 +1417,7 @@ fn render(
 ) -> String {
     let mut s = String::new();
     s.push_str(CONVENTIONS);
+    s.push_str("# r = await git('status'); print(r['data'] if r['ok'] else r['text'])\n# Sync (no await): read('README.md', 1, 5), grep('TODO'), help('git?') for a signature or help('git') for full docs.\n");
     s.push_str(ENVELOPE);
     s.push_str(CONSTANTS_TEXT);
     s.push_str(HELPERS_TEXT);

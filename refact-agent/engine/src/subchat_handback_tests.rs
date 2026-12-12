@@ -152,6 +152,45 @@ async fn edit_reached_the_move<T>(
     .await;
 }
 
+#[test]
+fn restored_runner_does_not_repeat_deliveries_or_drop_distinct_same_text_notices() {
+    use crate::chat::internal_roles::{event, EventSubkind};
+
+    let notice = |source: &str| {
+        PendingDelivery::new(
+            vec![event(
+                EventSubkind::SystemNotice,
+                source,
+                serde_json::json!({}),
+                "ready",
+            )],
+            PushMode::Append,
+            source,
+            true,
+        )
+    };
+    let spawn = notice(crate::agents::push::NOTICE_SPAWN);
+    let sibling = notice(crate::agents::push::NOTICE_SIBLING);
+    let mut history = Vec::new();
+    assert!(super::append_runner_deliveries(
+        &mut history,
+        vec![spawn.clone(), sibling.clone()],
+    ));
+    let saved = serde_json::to_value(&history).unwrap();
+    let mut restored = serde_json::from_value(saved.clone()).unwrap();
+    assert!(!super::append_runner_deliveries(
+        &mut restored,
+        vec![spawn, sibling],
+    ));
+    assert_eq!(serde_json::to_value(&restored).unwrap(), saved);
+    let later = notice(crate::agents::push::NOTICE_SIBLING);
+    let id = later.id.clone();
+    assert!(super::append_runner_deliveries(&mut restored, vec![later]));
+    let active = refact_core::active_context::active_context(&restored).unwrap();
+    assert_eq!(active.messages.len(), 3);
+    assert_eq!(active.messages[2].extra["delivery"]["id"], id);
+}
+
 #[tokio::test]
 async fn a_sealed_agents_chat_hands_its_local_queue_back_as_follow_up_input() {
     let chat = "sealed-hand-back";

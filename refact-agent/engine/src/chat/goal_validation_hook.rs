@@ -15,6 +15,7 @@ pub(crate) fn goal_validation_extra(
     let (outcome, gaps, wait, criteria, judge_tokens, error) = match result {
         Ok(reply) => {
             let (outcome, gaps, wait) = match &reply.verdict {
+                GoalVerdict::Inconclusive => ("error", Vec::new(), serde_json::Value::Null),
                 GoalVerdict::Met => ("met", Vec::new(), serde_json::Value::Null),
                 GoalVerdict::Unmet(gaps) => (
                     "unmet",
@@ -48,7 +49,11 @@ pub(crate) fn goal_validation_extra(
                 wait,
                 criteria,
                 reply.tokens,
-                serde_json::Value::Null,
+                if reply.verdict == GoalVerdict::Inconclusive {
+                    serde_json::json!(crate::chat::goal_verifier::INCONCLUSIVE)
+                } else {
+                    serde_json::Value::Null
+                },
             )
         }
         Err(error) => (

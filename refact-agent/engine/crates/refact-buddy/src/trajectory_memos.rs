@@ -159,6 +159,7 @@ fn is_environment_failure_category(
         ModelUnavailable
             | ToolUnavailable
             | ToolFailed
+            | WorkspaceRootUnavailable
             | InvalidRequest
             | ProviderTransient
             | ProviderRateLimit
@@ -2185,6 +2186,33 @@ mod tests {
     }
 
     #[test]
+    fn local_root_and_hard_quota_stop_the_sweep_without_charging_the_input() {
+        use crate::buddy::workflows::WorkflowFailureCategory as Category;
+
+        for (error, expected) in [
+            (
+                "background housekeeping budget refused: workspace root is not canonical: missing (invalid request, not retried)",
+                Category::WorkspaceRootUnavailable,
+            ),
+            ("LLM error (429 Too Many Requests): Weekly/Monthly Limit Exhausted", Category::BillingQuota),
+        ] {
+            let category = Category::classify(error);
+            assert_eq!(category, expected);
+            assert!(is_environment_failure_class(category.as_str()));
+            let mut breaker = MemoBreaker::default();
+            let now = Instant::now();
+            let cooldown = breaker.record_failure(&category, now).unwrap();
+            assert!(breaker.is_open(now));
+            assert!(breaker.close_if_expired(now + cooldown));
+            assert!(!breaker.is_open(now + cooldown));
+        }
+        assert_eq!(
+            Category::classify("LLM error (429 Too Many Requests): please slow down"),
+            Category::ProviderRateLimit
+        );
+    }
+
+    #[test]
     fn failure_categories_are_classified_explicitly() {
         use crate::buddy::workflows::WorkflowFailureCategory::*;
 
@@ -2192,6 +2220,7 @@ mod tests {
             ModelUnavailable,
             ToolUnavailable,
             ToolFailed,
+            WorkspaceRootUnavailable,
             InvalidRequest,
             ProviderTransient,
             ProviderRateLimit,

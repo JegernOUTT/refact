@@ -76,13 +76,82 @@ async fn recover_python(
     Ok(())
 }
 
+// Count completions independently of preview eviction. A missing finish notification
+// is not evidence that the call was cancelled.
+#[derive(Default)]
+struct CallCounts {
+    ok: u32,
+    failed: u32,
+    denied: u32,
+    cancelled: u32,
+    shutdown_ok: u32,
+}
+
+impl CallCounts {
+    fn finish(&mut self, status: refact_chat_api::PythonCallStatus, tool: &str) {
+        use refact_chat_api::PythonCallStatus::*;
+        match status {
+            Ok => {
+                self.ok += 1;
+                self.shutdown_ok += u32::from(tool == "engine.system.shutdown");
+            }
+            Failed => self.failed += 1,
+            Denied => self.denied += 1,
+            Cancelled => self.cancelled += 1,
+            Running => {}
+        }
+    }
+
+    fn totals(&self, total: u32, shutdown_dropped: bool) -> Value {
+        let dropped = if shutdown_dropped {
+            self.shutdown_ok
+        } else {
+            0
+        };
+        json!({
+            "ok": self.ok - dropped, "failed": self.failed, "denied": self.denied,
+            "cancelled": self.cancelled + dropped,
+            "incomplete": total.saturating_sub(self.ok + self.failed + self.denied + self.cancelled),
+        })
+    }
+}
+
+#[derive(Default)]
+struct CallLog {
+    preview: Vec<PythonCallRecord>,
+    counts: CallCounts,
+}
+
+impl CallLog {
+    fn finish(&mut self, record: &PythonCallRecord) {
+        self.counts.finish(record.status, &record.tool);
+        if let Some(old) = self.preview.iter_mut().find(|call| call.seq == record.seq) {
+            *old = record.clone();
+        }
+    }
+
+    fn take_final(&mut self) -> Self {
+        let mut snapshot = std::mem::take(self);
+        for call in &mut snapshot.preview {
+            if call.duration_ms.is_none() {
+                call.status = refact_chat_api::PythonCallStatus::Cancelled;
+                snapshot.counts.finish(call.status, &call.tool);
+                call.summary = "Python run ended before the nested call completed".into();
+                call.duration_ms =
+                    Some(crate::agents::approval::now_ms().saturating_sub(call.started_at_ms));
+            }
+        }
+        snapshot
+    }
+}
+
 struct Progress {
     app: AppState,
     chat: String,
     call: String,
     run: String,
     goal_execution: Option<Arc<crate::chat::goal_execution::GoalExecution>>,
-    calls: Mutex<Vec<PythonCallRecord>>,
+    calls: Mutex<CallLog>,
     changed_files: Mutex<indexmap::IndexSet<refact_chat_api::PythonChangedFile>>,
     updates: tokio::sync::mpsc::UnboundedSender<PythonRunUpdate>,
 }
@@ -140,9 +209,9 @@ impl Progress {
 impl CallSink for Progress {
     fn call_started(&self, record: &PythonCallRecord) {
         let mut calls = self.calls.lock().unwrap();
-        calls.push(record.clone());
-        if calls.len() > 200 {
-            calls.remove(0);
+        calls.preview.push(record.clone());
+        if calls.preview.len() > 200 {
+            calls.preview.remove(0);
         }
         drop(calls);
         self.send(PythonRunUpdate::CallStarted {
@@ -162,11 +231,7 @@ impl CallSink for Progress {
         }
     }
     fn call_finished(&self, record: &PythonCallRecord) {
-        let mut calls = self.calls.lock().unwrap();
-        if let Some(old) = calls.iter_mut().find(|call| call.seq == record.seq) {
-            *old = record.clone();
-        }
-        drop(calls);
+        self.calls.lock().unwrap().finish(record);
         self.send(PythonRunUpdate::CallFinished {
             record: record.clone(),
         });
@@ -586,7 +651,7 @@ impl ExecutePython for ToolPython {
             call: id.clone(),
             run: run.clone(),
             goal_execution: goal_execution.clone(),
-            calls: Mutex::new(vec![]),
+            calls: Mutex::default(),
             changed_files: Mutex::new(indexmap::IndexSet::new()),
             updates,
         });
@@ -1266,15 +1331,10 @@ impl ExecutePython for ToolPython {
                 }
             }
         }
-        {
-            let mut calls = progress.calls.lock().unwrap();
-            for call in calls.iter_mut().filter(|call| call.duration_ms.is_none()) {
-                call.status = refact_chat_api::PythonCallStatus::Cancelled;
-                call.summary = "Python run ended before the nested call completed".into();
-                call.duration_ms =
-                    Some(crate::agents::approval::now_ms().saturating_sub(call.started_at_ms));
-            }
-        }
+        let CallLog {
+            preview: mut calls,
+            counts,
+        } = progress.calls.lock().unwrap().take_final();
         let status = run_outcome?;
         if let Some(reason) = limit_reason {
             start.reset_reason = Some(reason);
@@ -1307,7 +1367,6 @@ impl ExecutePython for ToolPython {
         while let Ok(update) = updates_rx.try_recv() {
             progress.update(update).await;
         }
-        let mut calls = progress.calls.lock().unwrap().clone();
         calls.sort_by_key(|call| call.seq);
         let (files, spilled_diffs) = crate::python_tool::run_output::collect_written_files(
             &writes,
@@ -1369,6 +1428,7 @@ impl ExecutePython for ToolPython {
             && engine_state
                 .as_ref()
                 .is_some_and(|engine| engine.drop_requested_shutdown());
+        extra["call_counts"] = counts.totals(seq, shutdown_dropped);
         if shutdown_dropped {
             for call in extra["calls"].as_array_mut().into_iter().flatten() {
                 if call["tool"] == "engine.system.shutdown" && call["status"] == "ok" {
@@ -1498,7 +1558,7 @@ impl ExecutePython for ToolPython {
             ));
         }
         let display_text = displays.model_text();
-        let text = crate::python_tool::render::render(
+        let text = crate::python_tool::render::render_with_saved_run(
             &result_text,
             &stdout,
             &extra,
@@ -1509,6 +1569,7 @@ impl ExecutePython for ToolPython {
                 !display_text.is_empty() || !images.is_empty(),
                 settings.python_max_result_chars,
             ),
+            publish.is_ok().then_some(run.as_str()),
         );
         let mut message = ChatMessage {
             role: "tool".into(),
@@ -1544,6 +1605,7 @@ async fn announce_stopping(progress: &Progress) {
     let running: Vec<PythonCallRecord> = {
         let mut calls = progress.calls.lock().unwrap();
         calls
+            .preview
             .iter_mut()
             .filter(|call| call.duration_ms.is_none())
             .map(|call| {

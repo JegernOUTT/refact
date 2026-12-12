@@ -381,6 +381,25 @@ impl NestedDispatcher {
                     && !record.summary.is_empty()
                 {
                     record.summary.clone()
+                } else if record.status == PythonCallStatus::Failed
+                    && super::render::is_scope_banner(&built.summary)
+                {
+                    let text = built.envelope["text"].as_str().unwrap_or("");
+                    let detail = text
+                        .split_once("\nSTDERR\n")
+                        .map_or(text, |(_, err)| err)
+                        .lines()
+                        .map(str::trim)
+                        .find(|line| {
+                            !line.is_empty()
+                                && !line.starts_with("```")
+                                && !matches!(*line, "STDERR" | "STDOUT")
+                                && !super::render::is_scope_banner(line)
+                        });
+                    match detail {
+                        Some(line) => format!("{}\n{}", preview(line), built.summary),
+                        None => built.summary,
+                    }
                 } else {
                     built.summary
                 };

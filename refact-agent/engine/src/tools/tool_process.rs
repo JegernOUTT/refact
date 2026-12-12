@@ -123,6 +123,7 @@ pub(crate) struct ProcessReadOutput {
     pub status: String,
     pub exit_code: Option<i32>,
     pub chunks: Vec<ProcessChunkOutput>,
+    pub since_seq: u64,
     pub next_seq: u64,
     pub latest_seq: Option<u64>,
 }
@@ -659,10 +660,14 @@ impl Tool for ToolProcessRead {
             &process_id,
         )
         .await?;
+        validate_process_read_args(args)?;
         let since_seq = parse_optional_u64(args, "since_seq")?.unwrap_or(0);
         let stream = parse_stream_selection(args)?;
         let from_disk = parse_optional_bool(args, "from_disk")?.unwrap_or(false);
         let output_filter = parse_output_filter_args(args, &OutputFilter::default());
+        if from_disk && since_seq != 0 {
+            return Err("from_disk reads a tail snapshot; omit since_seq or use the in-memory cursor without from_disk".into());
+        }
         if from_disk
             && matches!(
                 stream,
@@ -716,6 +721,7 @@ impl Tool for ToolProcessRead {
                 status: status_label(&snapshot.status).into(),
                 exit_code: exit_code(&snapshot.status),
                 chunks: selected_chunks,
+                since_seq: read.since_seq,
                 next_seq: read.next_seq,
                 latest_seq: Some(read.latest_seq),
             },
@@ -731,17 +737,7 @@ impl Tool for ToolProcessRead {
             experimental: false,
             allow_parallel: true,
             description: "Read buffered output from a runtime-owned process using a sequence cursor and optional stream/output filters. from_disk=true accepts only combined or all (default combined); omit from_disk for separate stdout/stderr.".to_string(),
-            input_schema: json_schema_from_params(
-                &[
-                    ("process_id", "string", "Runtime-owned process ID returned by process_start."),
-                    ("since_seq", "integer", "Optional output sequence cursor. Default: 0."),
-                    ("stream", "string", "Optional stream: stdout, stderr, combined, or all. Default: combined."),
-                    ("from_disk", "boolean", "Optional. If true and persisted output exists, read the bounded on-disk tail instead of the in-memory ring. Only stream=combined or all is supported."),
-                    ("output_filter", "string", "Optional regex filter for output lines."),
-                    ("output_limit", "string", "Optional max lines to show, or all/full for unlimited output."),
-                ],
-                &["process_id"],
-            ),
+            input_schema: process_read_input_schema(),
             output_schema: Some(refact_tool_api::tool_output::output_schema_for::<ProcessReadOutput>()),
             annotations: None,
         }
@@ -1169,6 +1165,78 @@ async fn service_process_id(
         .filter(|snapshot| !snapshot.status.is_terminal())
         .map(|snapshot| snapshot.meta.process_id)
         .ok_or_else(|| format!("Service '{service_name}' is not running"))
+}
+
+fn process_read_input_schema() -> Value {
+    let mut schema = json_schema_from_params(
+        &[
+            (
+                "process_id",
+                "string",
+                "Runtime-owned process ID returned by process_start.",
+            ),
+            (
+                "since_seq",
+                "integer",
+                "Pass the previous next_seq to read only new output. Default: 0.",
+            ),
+            (
+                "stream",
+                "string",
+                "Optional: stdout, stderr, combined, or all. Default: combined.",
+            ),
+            (
+                "from_disk",
+                "boolean",
+                "Read the persisted tail if available. Use combined or all and omit since_seq.",
+            ),
+            (
+                "output_filter",
+                "string",
+                "Optional regex prioritizing matching output lines.",
+            ),
+        ],
+        &["process_id"],
+    );
+    schema["additionalProperties"] = json!(false);
+    schema["properties"]["since_seq"]["minimum"] = json!(0);
+    schema["properties"]["output_limit"] = json!({
+        "type": ["integer", "string"],
+        "minimum": 0,
+        "pattern": "^([0-9]+|[aA][lL][lL]|[fF][uU][lL][lL])$",
+        "description": "Maximum lines (integer or decimal string), or all/full for unlimited output.",
+    });
+    schema
+}
+
+fn validate_process_read_args(args: &HashMap<String, Value>) -> Result<(), String> {
+    if let Err(errors) =
+        refact_tool_api::schema_validate::validate(&process_read_input_schema(), &json!(args))
+    {
+        let details = errors
+            .into_iter()
+            .map(|err| err.message)
+            .collect::<Vec<_>>()
+            .join("; ");
+        return Err(format!("Invalid process_read arguments: {details}. Use since_seq for the cursor and output_limit for lines."));
+    }
+    if let Some(limit) = args.get("output_limit") {
+        let valid = match limit {
+            Value::String(s) => {
+                s.eq_ignore_ascii_case("all")
+                    || s.eq_ignore_ascii_case("full")
+                    || s.parse::<usize>().is_ok()
+            }
+            _ => limit.as_u64().is_some_and(|n| usize::try_from(n).is_ok()),
+        };
+        if !valid {
+            return Err("output_limit must be a non-negative line count or all/full".into());
+        }
+    }
+    if let Some(pattern) = args.get("output_filter").and_then(Value::as_str) {
+        regex::Regex::new(pattern).map_err(|err| format!("Invalid output_filter: {err}"))?;
+    }
+    Ok(())
 }
 
 fn process_start_input_schema() -> Value {
@@ -3937,6 +4005,106 @@ mod tests {
         assert_eq!(exec(&message)["status"], "failed");
         assert!(text(&message).starts_with("Process kill acknowledged; process already terminal\n"));
         assert!(text(&message).contains("failure_reason: workload failed"));
+    }
+
+    #[tokio::test]
+    async fn process_read_rejects_unknown_options_in_schema_and_execution() {
+        let (gcx, ccx) = test_ccx().await;
+        let id = register_test_process(&gcx, "exec_options", "chat", None).await;
+        let mut read = ToolProcessRead {
+            config_path: String::new(),
+        };
+        let schema = read.tool_description().input_schema;
+        for name in [
+            "after_seq",
+            "from_seq",
+            "limit",
+            "max_chunks",
+            "max_bytes",
+            "typo",
+        ] {
+            let args = make_args_map(vec![("process_id", json!(id.as_str())), (name, json!(1))]);
+            let errors = refact_tool_api::schema_validate::validate(&schema, &json!(args))
+                .expect_err("the Python binding must reject undeclared options");
+            assert_eq!(errors[0].path, name);
+            let error = run_tool(&mut read, ccx.clone(), args).await.unwrap_err();
+            assert!(error.contains(name), "{error}");
+        }
+        let conflict = make_args_map(vec![
+            ("process_id", json!(id.as_str())),
+            ("since_seq", json!(1)),
+            ("after_seq", json!(2)),
+        ]);
+        let error = run_tool(&mut read, ccx, conflict).await.unwrap_err();
+        assert!(
+            error.contains("after_seq") && error.contains("since_seq"),
+            "{error}"
+        );
+    }
+
+    #[tokio::test]
+    async fn process_read_honors_cursor_and_numeric_or_string_line_limits() {
+        let (gcx, ccx) = test_ccx().await;
+        let id = register_test_process(&gcx, "exec_cursor", "chat", None).await;
+        gcx.exec_registry.mark_started(&id).await.unwrap();
+        for lines in ["already-read\n", "second-line\nthird-line\n"] {
+            gcx.exec_registry
+                .append_output(&id, ExecOutputStream::Combined, lines.into())
+                .await
+                .unwrap();
+        }
+        let mut read = ToolProcessRead {
+            config_path: String::new(),
+        };
+        let schema = read.tool_description().input_schema;
+        let args = |limit: Value| {
+            make_args_map(vec![
+                ("process_id", json!(id.as_str())),
+                ("since_seq", json!(1)),
+                ("output_limit", limit),
+            ])
+        };
+        for limit in [json!(1), json!("1"), json!("all"), json!("full")] {
+            let unlimited = limit == "all" || limit == "full";
+            let request = args(limit);
+            refact_tool_api::schema_validate::validate(&schema, &json!(request)).unwrap();
+            let message = run_tool(&mut read, ccx.clone(), request).await.unwrap();
+            let body = text(&message);
+            assert!(!body.contains("already-read"));
+            assert_eq!(
+                body.contains("second-line") && body.contains("third-line"),
+                unlimited
+            );
+            assert!(body.contains("second-line") || body.contains("third-line"));
+            let output = &message.extra[refact_tool_api::tool_output::TOOL_OUTPUT_EXTRA_KEY];
+            assert_eq!(output["since_seq"], 1);
+            assert_eq!(output["next_seq"], 2);
+            assert_eq!(exec(&message)["transcript"]["since_seq"], 1);
+            assert_eq!(exec(&message)["transcript"]["next_seq"], 2);
+        }
+        for limit in [
+            json!(-1),
+            json!(1.5),
+            json!(true),
+            json!("oops"),
+            json!("-1"),
+        ] {
+            let request = args(limit);
+            assert!(refact_tool_api::schema_validate::validate(&schema, &json!(request)).is_err());
+            let error = run_tool(&mut read, ccx.clone(), request).await.unwrap_err();
+            assert!(error.contains("output_limit"), "{error}");
+        }
+        let mut invalid = args(json!(1));
+        invalid.insert("output_filter".into(), json!("["));
+        let error = run_tool(&mut read, ccx.clone(), invalid).await.unwrap_err();
+        assert!(error.contains("output_filter"), "{error}");
+        let mut disk = args(json!("full"));
+        disk.insert("from_disk".into(), json!(true));
+        let error = run_tool(&mut read, ccx, disk).await.unwrap_err();
+        assert!(
+            error.contains("since_seq") && error.contains("from_disk"),
+            "{error}"
+        );
     }
 
     #[tokio::test]

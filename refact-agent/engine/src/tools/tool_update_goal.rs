@@ -113,7 +113,7 @@ impl Tool for ToolUpdateGoal {
             },
             experimental: false,
             allow_parallel: false,
-            description: "Update the goal outcome, plan, tasks, or visible progress. Publishing progress does not request verification. Submit completion to request verification. Record a fact to keep four outcomes separate: handed_off (stop with deliverables and open gaps; pursuit pauses and no verifier forces another turn), accepted (with its basis: evidence, judgment or an authorized exception), landed (a candidate applied to a target) and verified_on_target. Facts you record are kept as self-reported; landings and checks the engine performs are recorded as observed. After resuming interrupted work, record reconciled with the attempt number once you have checked the state of its external effects.".to_string(),
+            description: "Update goal, tasks or progress. plan.content installs; plan.note appends. Only completion on an active goal requests verification. Facts are self-reported, not engine observations: handed_off pauses pursuit with deliverables and open gaps; accepted needs a basis; landed means applied; verified_on_target means checked there. After interruption check external effects before recording reconciled with attempt number.".to_string(),
             input_schema: json!({"type":"object", "properties": {
                 "note":{"type":"string"}, "push":PushMode::schema(),
                 "tasks": goal_tasks_schema(),
@@ -209,7 +209,11 @@ impl Tool for ToolUpdateGoal {
             }
             let completion = completion.map(|report| {
                 if !crate::chat::goal_verifier::should_verify_goal_on_done(&session) {
-                    return Err("completion requires an active goal");
+                    let status = session.goal.as_ref().map(|goal| json!(goal.status));
+                    return Err(format!(
+                        "completion requires an active goal (status: {}); check get_goal before retrying. For a paused goal, wait for the owner to resume pursuit.",
+                        status.as_ref().and_then(Value::as_str).unwrap_or("missing")
+                    ));
                 }
                 let mut proposed = projection.messages.clone();
                 proposed.extend(messages.iter().cloned());
@@ -628,6 +632,24 @@ mod tests {
             session.lock().await.goal.as_ref().unwrap().status,
             refact_chat_api::GoalStatus::Paused,
             "a handoff stops pursuit without verification"
+        );
+        let completion = HashMap::from([(
+            "completion".into(),
+            json!({
+                "summary": "Done", "report": "Patch ready"
+            }),
+        )]);
+        let error = tool
+            .tool_execute(ccx.clone(), &"fact-call".into(), &completion)
+            .await
+            .unwrap_err();
+        assert!(
+            error.contains("status: paused") && error.contains("get_goal"),
+            "{error}"
+        );
+        assert_eq!(
+            session.lock().await.goal.as_ref().unwrap().status,
+            refact_chat_api::GoalStatus::Paused
         );
         let landed = HashMap::from([("fact".into(), json!({"kind": "landed", "candidate": "a18c", "target": "main"}))]);
         let (_, results) = tool.tool_execute(ccx.clone(), &"fact-call".into(), &landed).await.unwrap();

@@ -30,7 +30,11 @@ async fn raised(code: &str, globals: &[&str]) -> (String, String) {
                     .iter()
                     .map(|name| GlobalBinding {
                         name: (*name).into(),
-                        kind: GlobalKind::AsyncFn,
+                        kind: if *name == "help" {
+                            GlobalKind::SyncFn
+                        } else {
+                            GlobalKind::AsyncFn
+                        },
                     })
                     .collect(),
                 limits: RunLimits::default(),
@@ -78,6 +82,12 @@ async fn every_hint_matches_an_error_this_interpreter_raises() {
     for (code, globals, start) in [
         ("x = 1\ndel x", &[][..], "del is not supported"),
         ("next(f for f in ['a'])", &[], "Generator expressions"),
+        (
+            "async def fetch(): return {}\nfetch()['text']",
+            &[],
+            "Await before indexing: r = await git('status')",
+        ),
+        ("help(git)", &["help", "git"], "Quote the name: help('git')"),
         ("re.subn('a', 'b', 'aaa')", &[], "Use new = re.sub"),
         ("re.compile('a').subn('b', 'aaa')", &[], "Use new = re.sub"),
         (
@@ -269,8 +279,26 @@ async fn dot_access_on_tool_result_keys_suggests_brackets() {
 }
 
 #[test]
+fn process_cursor_hint_handles_combined_schema_errors() {
+    for message in [
+        "'after_seq' is not an allowed property",
+        "'limit' is not an allowed property; 'from_seq' is not an allowed property",
+    ] {
+        let advice = hint("TypeError", message).unwrap();
+        assert!(advice.contains("For process_read, use since_seq from the previous next_seq"));
+        assert!(advice.contains("output_limit instead of limit"));
+    }
+}
+
+#[test]
 fn unrelated_errors_get_no_hint() {
     for (exc_type, message) in [
+        ("TypeError", "'limit' is not an allowed property"),
+        ("TypeError", "'page.after_seq' is not an allowed property"),
+        ("ValueError", "'after_seq' is not an allowed property"),
+        ("TypeError", "'function' object is not subscriptable"),
+        ("TypeError", "other() argument 1 must be str, not function."),
+        ("TypeError", "help() argument 1 must be str, not tuple."),
         ("ValueError", "invalid literal for int() with base 10: 'x'"),
         ("AttributeError", "'dict' object has no attribute 'foo'"),
         ("AttributeError", "'dict' object has no attribute 'home'"),

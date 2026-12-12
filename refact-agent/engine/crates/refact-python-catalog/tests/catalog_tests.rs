@@ -315,7 +315,7 @@ fn block_order_and_helper_signatures() {
     let d = &c.description;
     let pos = |needle: &str| d.find(needle).unwrap_or_else(|| panic!("{needle}\n{d}"));
     let order = [
-        pos("# Await every tool call"),
+        pos("# Await async functions only."),
         pos("# ToolResult = "),
         pos("# Constants: "),
         pos("def help(name: str | None = None) -> str: ..."),

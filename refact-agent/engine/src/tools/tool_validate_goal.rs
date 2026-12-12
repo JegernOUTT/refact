@@ -98,6 +98,13 @@ impl Tool for ToolValidateGoal {
         };
         match begin {
             GoalVerificationBegin::Started => {}
+            GoalVerificationBegin::Blocked => {
+                return tool_message_with_extra(
+                    tool_call_id,
+                    "Goal validation is on cooldown after a verifier failure. The goal remains unverified; retry validation after the 5-minute cooldown.".to_string(),
+                    verdict_extra(EvidenceVerdict::Unavailable, None),
+                );
+            }
             GoalVerificationBegin::NoActiveGoal => {
                 return tool_message_with_extra(
                     tool_call_id,
@@ -191,6 +198,7 @@ fn validation_content(
     verifier_reply: &str,
 ) -> String {
     match outcome {
+        GoalVerificationApplyOutcome::Unavailable => crate::chat::goal_verifier::INCONCLUSIVE.into(),
         GoalVerificationApplyOutcome::Finalized => {
             format!("GOAL MET — goal marked complete; pursuit disabled.\n\n{verifier_reply}")
         }
@@ -212,7 +220,7 @@ fn validation_content(
         | GoalVerificationApplyOutcome::Stalled => {
             let gaps = match verdict {
                 GoalVerdict::Unmet(gaps) => gaps.as_slice(),
-                GoalVerdict::Met | GoalVerdict::Wait(_) => &[],
+                GoalVerdict::Met | GoalVerdict::Wait(_) | GoalVerdict::Inconclusive => &[],
             };
             format!(
                 "GOAL NOT YET MET — remaining gaps:\n{}\n\n{}",
@@ -234,6 +242,7 @@ fn validation_evidence_verdict(
 ) -> EvidenceVerdict {
     match (outcome, verdict) {
         (GoalVerificationApplyOutcome::Finalized, GoalVerdict::Met) => EvidenceVerdict::Passed,
+        (GoalVerificationApplyOutcome::Unavailable, _) => EvidenceVerdict::Unavailable,
         (GoalVerificationApplyOutcome::Superseded, _) => EvidenceVerdict::Superseded,
         (
             GoalVerificationApplyOutcome::Rearmed
@@ -274,7 +283,7 @@ fn validation_extra(
 
 fn format_gaps(gaps: &[String]) -> String {
     if gaps.is_empty() {
-        return "- verification inconclusive; continue".to_string();
+        return "- No specific gaps reported; the goal remains unverified.".to_string();
     }
     gaps.iter()
         .map(|gap| format!("- {gap}"))
@@ -501,11 +510,46 @@ mod tests {
     }
 
     #[test]
+    fn repeated_validation_during_backoff_does_not_restart_verification() {
+        let mut session = session_with_goal();
+        assert_eq!(
+            begin_validate_goal(&mut session),
+            GoalVerificationBegin::Started
+        );
+        crate::chat::goal_verifier::handle_verifier_failure(
+            &mut session,
+            "validate_goal",
+            "invalid verdict",
+        );
+        let until = session.goal_verification_blocked_until_ms.unwrap();
+        let messages = session.messages.len();
+        for _ in 0..2 {
+            assert_eq!(
+                begin_validate_goal(&mut session),
+                GoalVerificationBegin::Blocked
+            );
+        }
+        assert_eq!(session.goal_verification_blocked_until_ms, Some(until));
+        assert_eq!(session.goal_status, Some(GoalStatus::Active));
+        assert_eq!(session.messages.len(), messages);
+        assert!(session.command_queue.is_empty());
+        assert!(session.goal.as_ref().unwrap().attempts.is_empty());
+        session.goal_verification_blocked_until_ms = Some(0);
+        assert_eq!(
+            begin_validate_goal(&mut session),
+            GoalVerificationBegin::Started
+        );
+    }
+
+    #[test]
     fn every_receipt_path_carries_one_of_the_six_engine_verdicts() {
         let paths = [
             verdict_extra(EvidenceVerdict::NotRun, None),
             verdict_extra(EvidenceVerdict::Blocked, None),
-            verdict_extra(EvidenceVerdict::Unavailable, None),
+            validation_extra(
+                GoalVerificationApplyOutcome::Unavailable,
+                &GoalVerdict::Inconclusive,
+            ),
             validation_extra(GoalVerificationApplyOutcome::Finalized, &GoalVerdict::Met),
             validation_extra(GoalVerificationApplyOutcome::Superseded, &GoalVerdict::Met),
             validation_extra(

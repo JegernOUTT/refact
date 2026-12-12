@@ -419,7 +419,9 @@ pub(crate) fn provider_tool_descriptions(supports_tools: bool) -> &'static [Tool
                     .unwrap_or_else(|| panic!("Missing builtin descriptor for native tool {name}"))
                     .clone();
                 if name == refact_python_catalog::PYTHON_TOOL_NAME {
-                    desc.description.push_str("Discover available Python callables with tools() and inspect their arguments with help(name).");
+                    desc.description.push_str(
+                        "tools() lists names; help(name) for docs, help('git?') for a signature. r = await git('status'); print(r['data'] if r['ok'] else r['text'])",
+                    );
                 }
                 desc
             })

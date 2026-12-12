@@ -156,7 +156,7 @@ pub fn prepare_goal_update(
         let message = match plan {
             GoalPlanMutation::Install(plan) => {
                 if existing.is_some() {
-                    return Err("goal plan already exists; append a plan note instead".into());
+                    return Err("goal plan already exists; append with update_goal(plan={note: ...}) instead of replacing plan.content".into());
                 }
                 let meta = goal_plan_metadata(&plan.content, &session.thread.mode)?;
                 crate::chat::internal_roles::goal_delta(
@@ -167,7 +167,7 @@ pub fn prepare_goal_update(
             }
             GoalPlanMutation::Append(plan) => {
                 if existing.is_none() {
-                    return Err("no goal plan to update; install plan content first".into());
+                    return Err("no goal plan to update; install with update_goal(plan={content: ...}) before appending plan.note".into());
                 }
                 if plan.note.trim().is_empty() {
                     return Err("argument `plan.note` must be non-empty".into());
@@ -231,6 +231,35 @@ mod tests {
     use super::*;
     use crate::chat::types::ChatSession;
     use refact_core::active_context::{make_reconstruction_report, ReconstructionMetadata};
+
+    #[test]
+    fn plan_refusals_point_to_the_mutation_valid_for_the_current_goal() {
+        use refact_chat_api::{GoalPlanInstall, GoalPlanMutation, GoalPlanNote};
+
+        let mut session = ChatSession::new("plan-updates".into());
+        session.install_goal("agent", "Ship safely", true, Default::default());
+        let install = GoalPlanMutation::Install(GoalPlanInstall {
+            content: "Test first".into(),
+        });
+        let append = GoalPlanMutation::Append(GoalPlanNote {
+            note: "Run checks".into(),
+        });
+        let prepare = |session: &ChatSession, plan: &GoalPlanMutation| {
+            prepare_goal_update(session, None, Some(plan), "tool.update_goal")
+        };
+        assert!(prepare(&session, &append)
+            .unwrap_err()
+            .contains("update_goal(plan={content:"));
+        for message in prepare(&session, &install).unwrap() {
+            session.add_message(message);
+        }
+        assert!(prepare(&session, &install)
+            .unwrap_err()
+            .contains("update_goal(plan={note:"));
+        let notes = prepare(&session, &append).unwrap();
+        assert_eq!(notes.len(), 1);
+        assert_eq!(notes[0].content.content_text_only(), "Run checks");
+    }
 
     #[test]
     fn goal_task_updates_replace_and_clear_without_changing_notes() {

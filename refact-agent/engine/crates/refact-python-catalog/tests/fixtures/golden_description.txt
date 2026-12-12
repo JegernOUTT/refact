@@ -1,4 +1,6 @@
-# Await every tool call; arguments are keyword-only and omitted optional arguments default to None. Nested object arguments are plain dicts.
+# Await async functions only. Generated tool bindings take keyword arguments; helpers follow their signatures. Nested objects are plain dicts.
+# r = await git('status'); print(r['data'] if r['ok'] else r['text'])
+# Sync (no await): read('README.md', 1, 5), grep('TODO'), help('git?') for a signature or help('git') for full docs.
 # ToolResult = {ok: bool, data: the tool's structured result or None, text: str, files: list[{path: str, line1: int, line2: int, content: str}], diffs: list[dict], images: list[{image: str, index: int}], images_dropped: int, error: str | None, truncated: bool}. Check ok and truncated.
 # Constants: PROJECT_ROOT, CHAT_ID, WORKSPACE_DIR, ARTIFACTS_DIR, RUNS_DIR, RUN_ID, RUN_DIR: str; PARENT_ARTIFACTS_DIR: str | None (None without a parent or when the parent has no Python workspace yet).
 def help(name: str | None = None) -> str: ...  # one function's full typed signature, parameter docs and data types; no name: the function index

@@ -47,13 +47,14 @@ use refact_tool_api::ToolDesc;
 
 const GOAL_VERIFIER_SOURCE: &str = "chat.goal_verifier";
 const CARD_FINISH_SOURCE: &str = "chat.card_finish";
-const INCONCLUSIVE_GAP: &str = "verification inconclusive; continue";
+pub(crate) const INCONCLUSIVE: &str = "Verifier returned no usable verdict. The goal is unverified; retry validation after the 5-minute cooldown, not by resubmitting completion.";
 const GOAL_VERIFIER_MAX_TOKENS: usize = 1024;
 const GOAL_VERIFIER_TOOL_ROUND_TOKENS: usize = GOAL_VERIFIER_MAX_TOKENS / 2;
 const GOAL_VERIFIER_BLOCKED_BACKOFF_MS: u64 = 300_000;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum GoalVerdict {
+    Inconclusive,
     Met,
     Unmet(Vec<String>),
     /// Blocked on a named subject rather than on work. Carries what settles it,
@@ -113,12 +114,14 @@ pub struct GoalEvidence {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum GoalVerificationBegin {
     Started,
+    Blocked,
     NoActiveGoal,
     BudgetExhausted,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum GoalVerificationApplyOutcome {
+    Unavailable,
     Finalized,
     Rearmed,
     Continued,
@@ -177,6 +180,12 @@ pub fn begin_goal_verification_if_needed(session: &mut ChatSession) -> GoalVerif
     if goal.goal_budget_exhausted() {
         return GoalVerificationBegin::BudgetExhausted;
     }
+    if session
+        .goal_verification_blocked_until_ms
+        .is_some_and(|until| epoch_ms_now() < until)
+    {
+        return GoalVerificationBegin::Blocked;
+    }
     session.goal_set_status(GoalStatus::Verifying);
     GoalVerificationBegin::Started
 }
@@ -225,20 +234,15 @@ pub(crate) async fn verify_goal_before_completion_with_request(
         {
             return GoalCompletionGateOutcome::Passthrough;
         }
-        let now_ms = epoch_ms_now();
-        if session
-            .goal_verification_blocked_until_ms
-            .is_some_and(|until| now_ms < until)
-            && should_verify_goal_on_done(&session)
-        {
-            return GoalCompletionGateOutcome::VerificationUnavailable;
-        }
         let begin = begin_goal_verification_if_needed(&mut session);
         let fork = GoalVerificationFork::capture(&session);
         (begin, fork)
     };
     match begin {
         GoalVerificationBegin::Started => {}
+        GoalVerificationBegin::Blocked => {
+            return GoalCompletionGateOutcome::VerificationUnavailable
+        }
         GoalVerificationBegin::BudgetExhausted => {
             let mut session = session_arc.lock().await;
             let status = apply_goal_budget_exhausted_terminal(&mut session, trigger)
@@ -298,6 +302,9 @@ pub(crate) async fn verify_goal_before_completion_with_request(
         crate::chat::goal_wait::begin_goal_wait_park(app, session_arc).await;
     }
     match outcome {
+        GoalVerificationApplyOutcome::Unavailable => {
+            GoalCompletionGateOutcome::VerificationUnavailable
+        }
         GoalVerificationApplyOutcome::Finalized => GoalCompletionGateOutcome::Finalized,
         GoalVerificationApplyOutcome::Rearmed => GoalCompletionGateOutcome::Rearmed,
         GoalVerificationApplyOutcome::Continued => GoalCompletionGateOutcome::Rearmed,
@@ -445,14 +452,14 @@ pub fn goal_verification_message(goal_text: &str, criteria: &[GoalCriterion]) ->
 
 pub fn parse_goal_verdict(answer: &str, tool_called: bool) -> GoalVerdict {
     if tool_called {
-        return inconclusive_verdict();
+        return GoalVerdict::Inconclusive;
     }
     let mut lines = answer
         .lines()
         .map(str::trim)
         .filter(|line| !line.is_empty());
     let Some(first) = lines.next() else {
-        return inconclusive_verdict();
+        return GoalVerdict::Inconclusive;
     };
     if first.eq_ignore_ascii_case("GOAL: MET") {
         return GoalVerdict::Met;
@@ -483,18 +490,14 @@ pub fn parse_goal_verdict(answer: &str, tool_called: bool) -> GoalVerdict {
                 })
                 .collect::<Vec<_>>();
             if criterion_gaps.is_empty() {
-                inconclusive_verdict()
+                GoalVerdict::Inconclusive
             } else {
                 GoalVerdict::Unmet(criterion_gaps)
             }
         }
     } else {
-        inconclusive_verdict()
+        GoalVerdict::Inconclusive
     }
-}
-
-fn inconclusive_verdict() -> GoalVerdict {
-    GoalVerdict::Unmet(vec![INCONCLUSIVE_GAP.to_string()])
 }
 
 fn strip_prefix_ignore_case<'a>(line: &'a str, prefix: &str) -> Option<&'a str> {
@@ -970,6 +973,7 @@ pub(crate) async fn resume_ready_verifier(
                 !matches!(
                     outcome,
                     GoalVerificationApplyOutcome::Superseded
+                        | GoalVerificationApplyOutcome::Unavailable
                         | GoalVerificationApplyOutcome::Sealed
                         | GoalVerificationApplyOutcome::NoGoal
                         | GoalVerificationApplyOutcome::Waiting
@@ -1975,6 +1979,16 @@ fn apply_goal_verdict_with_delivery(
     session.goal_record_verifier_attempt(reply.tokens);
     let rearm_candidate = held_status.is_none() && trigger != "validate_goal";
     let (verdict_text, gaps, event_kind, event_text) = match &reply.verdict {
+        GoalVerdict::Inconclusive => {
+            handle_verifier_failure_with_delivery(
+                session,
+                trigger,
+                INCONCLUSIVE,
+                push,
+                tool_call_id,
+            );
+            return GoalVerificationApplyOutcome::Unavailable;
+        }
         GoalVerdict::Met => (
             "met".to_string(),
             Vec::new(),
@@ -2017,6 +2031,7 @@ fn apply_goal_verdict_with_delivery(
     );
     let mut card_notice = None;
     let outcome = match reply.verdict {
+        GoalVerdict::Inconclusive => unreachable!("returned before recording a verdict"),
         GoalVerdict::Wait(wait) => {
             if let Some(status) = held_status {
                 session.goal_set_status(status);
@@ -2600,18 +2615,23 @@ mod tests {
     }
 
     #[test]
-    fn parse_goal_verdict_tool_call_or_empty_is_unmet() {
+    fn malformed_verdict_is_unavailable_but_real_gaps_are_unmet() {
+        assert_eq!(
+            parse_goal_verdict("GOAL: UNMET", false),
+            GoalVerdict::Inconclusive
+        );
+        assert_eq!(
+            parse_goal_verdict("GOAL: UNMET\n- missing test", false),
+            GoalVerdict::Unmet(vec!["missing test".into()])
+        );
         assert_eq!(
             parse_goal_verdict("GOAL: MET", true),
-            GoalVerdict::Unmet(vec![INCONCLUSIVE_GAP.to_string()])
+            GoalVerdict::Inconclusive
         );
-        assert_eq!(
-            parse_goal_verdict("", false),
-            GoalVerdict::Unmet(vec![INCONCLUSIVE_GAP.to_string()])
-        );
+        assert_eq!(parse_goal_verdict("", false), GoalVerdict::Inconclusive);
         assert_eq!(
             parse_goal_verdict("maybe", false),
-            GoalVerdict::Unmet(vec![INCONCLUSIVE_GAP.to_string()])
+            GoalVerdict::Inconclusive
         );
     }
 
@@ -2667,14 +2687,14 @@ mod tests {
         ] {
             assert_eq!(
                 parse_goal_verdict(untyped, false),
-                GoalVerdict::Unmet(vec![INCONCLUSIVE_GAP.to_string()]),
+                GoalVerdict::Inconclusive,
                 "{untyped} must not become a wait"
             );
         }
 
         assert_eq!(
             parse_goal_verdict("GOAL: WAIT process:proc-7", true),
-            GoalVerdict::Unmet(vec![INCONCLUSIVE_GAP.to_string()]),
+            GoalVerdict::Inconclusive,
             "a verifier that called a tool is inconclusive, never waiting"
         );
     }
@@ -2908,6 +2928,53 @@ mod tests {
 
 
     #[test]
+    fn unusable_reply_charges_only_the_current_fork_and_never_creates_a_gap() {
+        for stale in [false, true] {
+            let mut session = session_with_goal();
+            assert_eq!(
+                begin_goal_verification_if_needed(&mut session),
+                GoalVerificationBegin::Started
+            );
+            let fork = GoalVerificationFork::capture(&session);
+            if stale {
+                session.goal_set_status(GoalStatus::Paused);
+            }
+            let reply = goal_verifier_reply_from_choice(ChoiceFinal {
+                content: "GOAL: UNMET".into(),
+                usage: Some(ChatUsage {
+                    total_tokens: 17,
+                    ..Default::default()
+                }),
+                ..Default::default()
+            });
+            let hook = crate::chat::goal_validation_hook::goal_validation_extra(&Ok(reply.clone()));
+            assert_eq!(hook["outcome"], "error");
+            assert_eq!(hook["judge_tokens"], 17);
+            assert_eq!(hook["gaps"], json!([]));
+            let outcome = apply_goal_verdict_guarded(&mut session, "finish", reply, fork);
+            let goal = session.goal.as_ref().unwrap();
+            assert!(goal.attempts.is_empty());
+            assert_eq!(goal.progress.no_progress_turns, 0);
+            assert!(session.command_queue.is_empty());
+            if stale {
+                assert_eq!(outcome, GoalVerificationApplyOutcome::Superseded);
+                assert_eq!(goal.status, GoalStatus::Paused);
+                assert_eq!(goal.progress.tokens_used, 0);
+                assert!(session.goal_verification_blocked_until_ms.is_none());
+            } else {
+                assert_eq!(outcome, GoalVerificationApplyOutcome::Unavailable);
+                assert_eq!(goal.status, GoalStatus::Active);
+                assert_eq!(goal.progress.tokens_used, 17);
+                assert_eq!(goal.progress.turns_used, 1);
+                assert_eq!(
+                    begin_goal_verification_if_needed(&mut session),
+                    GoalVerificationBegin::Blocked
+                );
+            }
+        }
+    }
+
+    #[test]
     fn verifier_tool_call_never_counts_as_a_final_verdict() {
         let choice = ChoiceFinal {
             content: "GOAL: MET".into(),
@@ -2917,7 +2984,7 @@ mod tests {
         assert!(verifier_tool_calls(&choice).is_none());
         assert_eq!(
             goal_verifier_reply_from_choice(choice).verdict,
-            inconclusive_verdict()
+            GoalVerdict::Inconclusive
         );
         let choice = ChoiceFinal {
             content: "GOAL: MET".into(),
