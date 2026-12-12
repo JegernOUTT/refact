@@ -2,6 +2,8 @@ pub mod browser_form;
 
 use axum::http::{header, HeaderMap};
 
+pub mod browser_origin;
+
 pub fn origin_is_trusted_ide_webview(origin: &str) -> bool {
     let origin = origin.trim();
     if origin.eq_ignore_ascii_case("http://refactai")
