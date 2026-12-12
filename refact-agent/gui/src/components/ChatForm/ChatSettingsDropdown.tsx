@@ -22,7 +22,9 @@ import {
   selectIsStreamingById,
   selectIsWaitingById,
   selectThreadBoostReasoningById,
+  selectIsOrdinaryRootById,
   selectReasoningEffortById,
+  isChatOnlyEffort,
   selectThinkingBudgetById,
   selectMaxTokensById,
   selectGenerationBaselineById,
@@ -72,6 +74,13 @@ import {
 const MIN_OUTPUT_TOKENS = 1024;
 const MIN_COMPRESSION_TOKENS = 1024;
 const MIN_REQUEST_CONTEXT_TOKENS = 1024;
+
+const modeDescriptions = {
+  persistent:
+    "Persistent can work for hours and use more tokens. Its 24h window can refresh after 12h of active work.",
+  ultra:
+    "Ultra can automatically delegate independent work to subagents when allowed, which may use more tokens.",
+};
 
 function formatTokens(tokens: number): string {
   if (tokens >= 1000000) {
@@ -192,8 +201,11 @@ export const ChatSettingsDropdown: React.FC<ChatSettingsDropdownProps> = ({
   const isStartedChat = useAppSelector((state) =>
     selectHasMessagesById(state, chatId),
   );
-  const isBoostReasoningEnabled = useAppSelector((state) =>
+  const boostReasoning = useAppSelector((state) =>
     selectThreadBoostReasoningById(state, chatId),
+  );
+  const isOrdinaryRoot = useAppSelector((state) =>
+    selectIsOrdinaryRootById(state, chatId),
   );
   const threadMaxTokens = useAppSelector((state) =>
     selectMaxTokensById(state, chatId),
@@ -306,7 +318,9 @@ export const ChatSettingsDropdown: React.FC<ChatSettingsDropdownProps> = ({
       nCtx: modelData.n_ctx,
       defaultMaxTokens: modelData.default_max_tokens,
       maxOutputTokens: modelData.max_output_tokens,
-      reasoningEffortOptions: modelData.reasoning_effort_options,
+      reasoningEffortOptions: modelData.reasoning_effort_options?.filter(
+        (level) => isOrdinaryRoot || !isChatOnlyEffort(level),
+      ),
       supportsThinkingBudget: modelData.supports_thinking_budget,
       supportsAdaptiveThinkingBudget:
         modelData.supports_adaptive_thinking_budget,
@@ -314,7 +328,18 @@ export const ChatSettingsDropdown: React.FC<ChatSettingsDropdownProps> = ({
         ? formatPricingDetailed(modelData.pricing)
         : null,
     };
-  }, [caps.currentModel, capsQuery.data]);
+  }, [caps.currentModel, capsQuery.data, isOrdinaryRoot]);
+
+  const effortOptions = selectedModelDetail?.reasoningEffortOptions ?? [];
+  const activeMode =
+    isChatOnlyEffort(threadReasoningEffort) &&
+    effortOptions.includes(threadReasoningEffort)
+      ? threadReasoningEffort
+      : undefined;
+  const isBoostReasoningEnabled =
+    boostReasoning === true ||
+    activeMode != null ||
+    (threadReasoningEffort === "max" && effortOptions.includes("max"));
 
   const maxTokens = useMemo(() => {
     const chatModels = capsQuery.data?.chat_models;
@@ -416,6 +441,13 @@ export const ChatSettingsDropdown: React.FC<ChatSettingsDropdownProps> = ({
   const noop = useCallback(() => {
     /* intentionally empty */
   }, []);
+  const handleEffortSelect = (level: string) => {
+    if (isChatOnlyEffort(level) && caps.draft && !caps.draft.seed.model) {
+      // Bind consent to the displayed model even if the default later changes.
+      caps.setCapModel(caps.currentModel);
+    }
+    dispatch(setReasoningEffort({ chatId, value: level as ReasoningEffort }));
+  };
   const handleThinkingToggle = useCallback(
     (checked: boolean) => {
       handleReasoningChange(
@@ -535,7 +567,7 @@ export const ChatSettingsDropdown: React.FC<ChatSettingsDropdownProps> = ({
                   <KitToggleRow
                     icon={<ReasoningIcon />}
                     label="Reasoning"
-                    checked={isBoostReasoningEnabled === true}
+                    checked={isBoostReasoningEnabled}
                     onCheckedChange={handleThinkingToggle}
                     disabled={
                       thinkingDisabled ||
@@ -551,46 +583,45 @@ export const ChatSettingsDropdown: React.FC<ChatSettingsDropdownProps> = ({
                   )}
                   {isBoostReasoningEnabled && selectedModelDetail && (
                     <>
-                      {selectedModelDetail.reasoningEffortOptions &&
-                        selectedModelDetail.reasoningEffortOptions.length >
-                          0 && (
-                          <div className={styles.effortRow}>
-                            <span className={styles.effortLabel}>Effort</span>
-                            <div
-                              className={kit.segmented}
-                              role="group"
-                              aria-label="Reasoning effort"
-                            >
-                              {selectedModelDetail.reasoningEffortOptions.map(
-                                (level) => (
-                                  <button
-                                    key={level}
-                                    type="button"
-                                    className={kit.segment}
-                                    aria-pressed={
-                                      (threadReasoningEffort ?? "medium") ===
-                                      level
-                                    }
-                                    onClick={() =>
-                                      dispatch(
-                                        setReasoningEffort({
-                                          chatId,
-                                          value: level as ReasoningEffort,
-                                        }),
-                                      )
-                                    }
-                                    disabled={
-                                      isInteractionDisabled ||
-                                      isDraftSettingsPending
-                                    }
-                                  >
-                                    {level}
-                                  </button>
-                                ),
-                              )}
-                            </div>
+                      {effortOptions.length > 0 && (
+                        <div className={styles.effortRow}>
+                          <span className={styles.effortLabel}>Effort</span>
+                          <div
+                            className={kit.segmented}
+                            role="group"
+                            aria-label="Reasoning effort"
+                          >
+                            {effortOptions.map((level) => (
+                              <button
+                                key={level}
+                                type="button"
+                                className={kit.segment}
+                                aria-pressed={
+                                  (threadReasoningEffort ?? "medium") === level
+                                }
+                                title={
+                                  isChatOnlyEffort(level)
+                                    ? modeDescriptions[level]
+                                    : undefined
+                                }
+                                onClick={() => handleEffortSelect(level)}
+                                disabled={
+                                  isInteractionDisabled ||
+                                  isDraftSettingsPending
+                                }
+                              >
+                                {isChatOnlyEffort(level)
+                                  ? level.charAt(0).toUpperCase() +
+                                    level.slice(1)
+                                  : level}
+                              </button>
+                            ))}
                           </div>
-                        )}
+                        </div>
+                      )}
+                      {activeMode && (
+                        <KitNote>{modeDescriptions[activeMode]}</KitNote>
+                      )}
                       {selectedModelDetail.supportsThinkingBudget && (
                         <div className={styles.budgetSection}>
                           <KitKeyValue

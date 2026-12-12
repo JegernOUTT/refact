@@ -5729,6 +5729,7 @@ dependencies = [
 name = "refact-llm"
 version = "0.1.0"
 dependencies = [
+ "chrono",
  "lazy_static",
  "rand 0.8.5",
  "refact-chat-api",

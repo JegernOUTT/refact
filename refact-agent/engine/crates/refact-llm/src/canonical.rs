@@ -5,6 +5,8 @@ pub use refact_chat_api::ClaudeCodeIdentity;
 use refact_core::chat_types::{ChatMessage, ChatUsage};
 use crate::params::{CacheControl, CommonParams, ReasoningIntent};
 
+pub use crate::codex::CodexMode;
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct LlmRequest {
     pub model_id: String,
@@ -14,6 +16,8 @@ pub struct LlmRequest {
     pub append_only_history: bool,
     #[serde(skip)]
     pub codex_developer_instructions: bool,
+    #[serde(skip)]
+    pub codex_mode: Option<CodexMode>,
     pub messages: Vec<ChatMessage>,
     pub params: CommonParams,
     #[serde(skip)]
@@ -62,6 +66,7 @@ impl LlmRequest {
             native_web_search_enabled: false,
             append_only_history: false,
             codex_developer_instructions: false,
+            codex_mode: None,
             messages,
             params: CommonParams::default(),
             output_token_room: None,

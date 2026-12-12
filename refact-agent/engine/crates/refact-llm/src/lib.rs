@@ -1,6 +1,7 @@
 pub mod adapter;
 pub mod adapters;
 pub mod canonical;
+pub mod codex;
 pub mod logging;
 pub mod params;
 pub mod provider_quirks;

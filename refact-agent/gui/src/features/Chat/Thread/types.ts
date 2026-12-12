@@ -93,16 +93,7 @@ export type IntegrationMeta = {
   shouldIntermediatePageShowUp?: boolean;
 };
 
-export type ReasoningEffort =
-  | "none"
-  | "minimal"
-  | "low"
-  | "medium"
-  | "high"
-  | "xhigh"
-  | "max";
-
-const REASONING_EFFORTS: ReasoningEffort[] = [
+const REASONING_EFFORTS = [
   "none",
   "minimal",
   "low",
@@ -110,10 +101,30 @@ const REASONING_EFFORTS: ReasoningEffort[] = [
   "high",
   "xhigh",
   "max",
-];
+  "persistent",
+  "ultra",
+] as const;
+
+export type ReasoningEffort = (typeof REASONING_EFFORTS)[number];
 
 export function isReasoningEffort(v: unknown): v is ReasoningEffort {
-  return typeof v === "string" && (REASONING_EFFORTS as string[]).includes(v);
+  return REASONING_EFFORTS.some((level) => level === v);
+}
+
+// These are explicit, per-chat choices, not levels to inherit or rank above max.
+export function isChatOnlyEffort(v: unknown): v is "persistent" | "ultra" {
+  return v === "persistent" || v === "ultra";
+}
+
+// Use the same atomic patch for the optimistic thread, draft and live request.
+export function chatModelPatch(
+  previous: Pick<ChatThread, "model" | "reasoning_effort"> | null,
+  model: string,
+) {
+  return previous?.model !== model &&
+    isChatOnlyEffort(previous?.reasoning_effort)
+    ? { model, reasoning_effort: null }
+    : { model };
 }
 
 export type ChatThread = {
@@ -131,7 +142,7 @@ export type ChatThread = {
   tool_use?: ToolUse;
   isTitleGenerated?: boolean;
   boost_reasoning?: boolean;
-  /** Reasoning effort level: "low", "medium", "high", "xhigh", or "max". null = use backend default */
+  /** Explicit reasoning effort or chat-only mode. null = use backend default. */
   reasoning_effort?: ReasoningEffort | null;
   /** Thinking budget in tokens (for Anthropic, Qwen, Gemini 2.5). null = use backend default */
   thinking_budget?: number | null;

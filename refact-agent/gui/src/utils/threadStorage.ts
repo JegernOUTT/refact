@@ -1,4 +1,8 @@
-import { LspChatMode, ReasoningEffort } from "../features/Chat/Thread/types";
+import {
+  isChatOnlyEffort,
+  type LspChatMode,
+  type ReasoningEffort,
+} from "../features/Chat/Thread/types";
 import { SystemPrompts } from "../services/refact/prompts";
 
 const MODE_PARAMS_KEY_PREFIX = "refact_mode_params_";
@@ -46,6 +50,9 @@ export function saveModeParams(
     if (typeof localStorage === "undefined") return;
     const existing = getModeParams(mode);
     const merged = { ...existing, ...params };
+    if (isChatOnlyEffort(merged.reasoning_effort)) {
+      merged.reasoning_effort = existing.reasoning_effort;
+    }
     localStorage.setItem(getModeKey(mode), JSON.stringify(merged));
   } catch {
     // Silent fail
@@ -60,6 +67,8 @@ export function getModeParams(mode: LspChatMode): Partial<PersistedModeParams> {
     const { checkpoints_enabled: _removed, ...params } = JSON.parse(
       stored,
     ) as Partial<PersistedModeParams> & { checkpoints_enabled?: unknown };
+    if (isChatOnlyEffort(params.reasoning_effort))
+      delete params.reasoning_effort;
     return params;
   } catch {
     return {};

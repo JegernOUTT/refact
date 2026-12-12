@@ -284,6 +284,8 @@ pub struct ChatPrepareOptions {
     pub code_mode_engine_restricted: bool,
     pub code_mode_execution_tools: Option<Vec<ToolDesc>>,
     pub optional_skill_catalog: Option<OptionalSkillCatalog>,
+    pub codex_mode: Option<refact_llm::codex::CodexMode>,
+    pub codex_notice: Option<ChatMessage>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -316,6 +318,8 @@ impl Default for ChatPrepareOptions {
             code_mode_engine_restricted: false,
             code_mode_execution_tools: None,
             optional_skill_catalog: None,
+            codex_mode: None,
+            codex_notice: None,
         }
     }
 }
@@ -419,6 +423,8 @@ pub(super) async fn prepare_chat_passthrough_with_model(
             code_mode_engine_restricted: false,
             code_mode_execution_tools: None,
             optional_skill_catalog: None,
+            codex_mode: None,
+            codex_notice: None,
         };
         &companion_options
     } else {
@@ -472,6 +478,22 @@ pub(super) async fn prepare_chat_passthrough_with_model(
     let pinned = super::draft_settings::ordinary_thread(thread)
         && thread.generation_baseline.as_ref().is_some_and(|b| b.model == model_record.base.id);
     normalize_sampling(sampling_parameters, model_record, effective_n_ctx, pinned);
+    if let Some(mode) = options.codex_mode {
+        use refact_llm::codex::CodexMode;
+        super::codex_modes::validate(thread, model_record)?;
+        match mode {
+            CodexMode::Persistent | CodexMode::Ultra => {
+                sampling_parameters.thinking_budget = None;
+                sampling_parameters.boost_reasoning = false;
+                sampling_parameters.reasoning_effort = if mode == CodexMode::Ultra {
+                    Some(super::codex_modes::ultra_effort(model_record)?)
+                } else {
+                    None
+                };
+            }
+            CodexMode::Standard => {}
+        }
+    }
 
     // 3. System prompt injection (decoupled from allow_at_commands)
     let prompt_tool_names = if options.allow_at_commands {
@@ -626,6 +648,9 @@ pub(super) async fn prepare_chat_passthrough_with_model(
         }
     }
 
+    if let Some(notice) = &options.codex_notice {
+        messages.push(notice.clone());
+    }
     let canonical_tools = select_canonical_openai_tools(supports_tools, execution_tools);
     let matching_frozen_prefix = options.frozen_request_prefix.as_ref().filter(|prefix| {
         prefix.tools_canonical.as_ref().and_then(Value::as_array) == Some(&canonical_tools.tools)
@@ -695,6 +720,13 @@ pub(super) async fn prepare_chat_passthrough_with_model(
         refact_core::image_policy::OUTBOUND_IMAGE_BASE64_BUDGET,
     )?;
 
+    if options.codex_mode.is_some() {
+        for message in &mut limited_adapted_msgs {
+            if let Some(notice) = refact_llm::codex::TurnNotice::read(message) {
+                message.content = ChatContent::SimpleText(notice.render());
+            }
+        }
+    }
     let (input_tokens, skill_window_omissions) = fit_optional_skill_catalog(
         &mut limited_adapted_msgs, full_history.as_deref(), options.optional_skill_catalog.as_ref(),
         effective_n_ctx, |messages| super::context_rebuild::estimate_request_input_tokens(
@@ -750,6 +782,7 @@ pub(super) async fn prepare_chat_passthrough_with_model(
 
     llm_request.native_web_search_enabled = native_web_search_enabled;
     llm_request.append_only_history = options.append_only_history;
+    llm_request.codex_mode = options.codex_mode;
     llm_request.output_token_room = Some(
         remaining.min(
             model_record

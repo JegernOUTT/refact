@@ -806,6 +806,18 @@ fn default_true() -> bool {
     true
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+pub struct CodexReasoning {
+    pub multi_agent_reasoning_effort: Option<String>,
+    pub persistent_turn_budget: Option<CodexTurnBudget>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct CodexTurnBudget {
+    pub budget_seconds: u32,
+    pub refresh_interval_seconds: Option<u32>,
+}
+
 /// Values learned from a provider's live model-discovery endpoint.
 ///
 /// `None` means that the endpoint did not report the field. In particular,
@@ -813,6 +825,8 @@ fn default_true() -> bool {
 /// be confused with an absent field when catalog capabilities are applied.
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
 pub struct LiveModelFields {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub codex_reasoning: Option<CodexReasoning>,
     pub display_name: Option<String>,
     pub n_ctx: Option<usize>,
     pub max_output_tokens: Option<usize>,
@@ -847,7 +861,8 @@ pub struct LiveModelFields {
 
 impl LiveModelFields {
     pub fn is_empty(&self) -> bool {
-        self.display_name.is_none()
+        self.codex_reasoning.is_none()
+            && self.display_name.is_none()
             && self.n_ctx.is_none()
             && self.max_output_tokens.is_none()
             && self.supports_tools.is_none()

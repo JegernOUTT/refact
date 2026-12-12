@@ -41,6 +41,7 @@ import {
   type ProviderDefaults,
 } from "../../services/refact/providers";
 import { useGetCapsQuery } from "../../services/refact/caps";
+import { isChatOnlyEffort } from "../Chat/Thread/types";
 import { useGetDraftQuery } from "../../services/refact/buddy";
 import {
   UNKNOWN_MODEL_MAX_OUTPUT_TOKENS,
@@ -174,7 +175,9 @@ const ModelTypeSection: React.FC<{
   const maxOutputTokens =
     modelDetail?.max_output_tokens ??
     Math.max(UNKNOWN_MODEL_MAX_OUTPUT_TOKENS, defaultMaxTokens);
-  const reasoningEffortOptions = modelDetail?.reasoning_effort_options;
+  const reasoningEffortOptions = modelDetail?.reasoning_effort_options?.filter(
+    (level) => !isChatOnlyEffort(level),
+  );
   const supportsThinkingBudget = modelDetail?.supports_thinking_budget ?? false;
   const supportsReasoning =
     (reasoningEffortOptions != null && reasoningEffortOptions.length > 0) ||

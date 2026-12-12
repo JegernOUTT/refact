@@ -1332,6 +1332,35 @@ async fn unavailable_default_and_cross_chat_token_do_not_create_sessions() {
 }
 
 #[tokio::test]
+async fn codex_modes_reject_unsupported_drafts_and_live_changes_without_mutation() {
+    let (_workspace, app) = fixture().await;
+    install_caps(&app, "test/first", 2048, 0.25, 0.75).await;
+    for effort in ["persistent", "ultra"] {
+        let id = Uuid::new_v4().to_string();
+        let patch = json!({"reasoning_effort": effort});
+        let (status, body) = preview(&app, &id, json!({"patch": patch})).await;
+        assert_eq!(status, StatusCode::CONFLICT, "{body}");
+        assert_eq!(body["code"], "reasoning_mode_unavailable");
+        assert!(!app.chat.sessions.read().await.contains_key(&id));
+        let opened = x1d_open_for_model_switch(&app, &id).await;
+        let (status, body) = command(
+            &app,
+            &id,
+            json!({
+                "type":"set_params_versioned", "client_request_id":"effort",
+                "mutation":{"expected_revision":opened["settings_revision"],
+                            "mutation_id":Uuid::new_v4(), "patch":patch},
+            }),
+        )
+        .await;
+        assert_eq!(status, StatusCode::CONFLICT, "{body}");
+        assert_eq!(body["reason"], "reasoning_mode_unavailable");
+        let session = app.chat.sessions.committed_session(&id).unwrap();
+        assert_eq!(session.lock().await.thread.reasoning_effort, None);
+    }
+}
+
+#[tokio::test]
 async fn draft_model_switch_resets_generation_only_and_null_max_restores_baseline() {
     let (_workspace, app) = fixture().await;
     install_caps(&app, "test/first", 2048, 0.25, 0.75).await;

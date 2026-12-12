@@ -187,6 +187,28 @@ describe("DefaultModels — embedded", () => {
     );
   });
 
+  it("allows fixed max, but not chat-only modes, as a global default", () => {
+    setupMocks({
+      defaults: {
+        ...baseDefaults,
+        chat: { model: "custom/model", boost_reasoning: true },
+      },
+    });
+    (useGetCapsQuery as ReturnType<typeof vi.fn>).mockReturnValue({
+      data: {
+        ...baseCaps,
+        chat_models: {
+          "custom/model": {
+            reasoning_effort_options: ["medium", "max", "persistent", "ultra"],
+          },
+        },
+      },
+    });
+    render(<DefaultModels {...defaultProps} embedded />);
+    expect(screen.getByText("max")).toBeInTheDocument();
+    expect(screen.queryAllByText(/^(persistent|ultra)$/i)).toHaveLength(0);
+  });
+
   it("switches active tab when a different role tab is clicked", () => {
     setupMocks();
     render(<DefaultModels {...defaultProps} embedded />);

@@ -128,6 +128,14 @@ impl OrdinaryPatch {
         self.0.get("model").and_then(Value::as_str)
     }
 
+    pub(crate) fn selects_codex_mode(&self) -> bool {
+        self.0
+            .get("reasoning_effort")
+            .and_then(Value::as_str)
+            .and_then(refact_llm::codex::CodexMode::selection)
+            .is_some()
+    }
+
     pub(crate) fn mode(&self) -> Option<&str> {
         self.0.get("mode").and_then(Value::as_str)
     }
@@ -135,8 +143,6 @@ impl OrdinaryPatch {
     pub(crate) fn include_project_info(&self) -> Option<bool> {
         self.0.get("include_project_info").and_then(Value::as_bool)
     }
-
-
 }
 
 pub(crate) fn ordinary_fields_in(patch: &Value) -> Vec<String> {

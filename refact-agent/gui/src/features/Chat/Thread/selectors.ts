@@ -30,6 +30,7 @@ import {
   ToolMessage,
 } from "../../../services/refact/types";
 import {
+  isChatOnlyEffort,
   isReasoningEffort,
   ChatThreadRuntime,
   QueuedItem,
@@ -900,6 +901,21 @@ export const selectContextTokensCapById = (state: RootState, chatId: string) =>
 export const selectContextTokensCap = (state: RootState) =>
   selectContextTokensCapById(state, state.chat.current_thread_id);
 
+export const selectIsOrdinaryRootById = (state: RootState, chatId: string) => {
+  const thread = selectThreadById(state, chatId);
+  return (
+    thread != null &&
+    !thread.is_task_chat &&
+    thread.mode !== "task_agent" &&
+    thread.mode !== "task_planner" &&
+    thread.task_meta == null &&
+    thread.buddy_meta == null &&
+    thread.parent_id == null &&
+    thread.link_type == null &&
+    (thread.root_chat_id == null || thread.root_chat_id === thread.id)
+  );
+};
+
 export const selectReasoningEffortById = (state: RootState, chatId: string) => {
   const thread = state.chat.threads[chatId]?.thread;
   const baseline =
@@ -908,7 +924,9 @@ export const selectReasoningEffortById = (state: RootState, chatId: string) => {
       : selectGenerationBaselineById(state, chatId)?.reasoning_effort;
   return (
     thread?.reasoning_effort ??
-    (isReasoningEffort(baseline) ? baseline : undefined)
+    (isReasoningEffort(baseline) && !isChatOnlyEffort(baseline)
+      ? baseline
+      : undefined)
   );
 };
 

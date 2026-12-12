@@ -1286,6 +1286,12 @@ pub(crate) async fn stage_settings(
             crate::caps::resolve_chat_model(caps.clone(), &proposed_model)
                 .map_err(|_| StageError::Conflict("model_unavailable"))?
         };
+        if let Some(patch) = patch.filter(|patch| patch.selects_codex_mode()) {
+            let mut proposed = thread.clone();
+            apply_ordinary_patch(&mut proposed, patch);
+            crate::chat::codex_modes::validate(&proposed, &resolved)
+                .map_err(|_| StageError::Conflict("reasoning_mode_unavailable"))?;
+        }
         let baseline = if require_model && model != proposed_model && crate::chat::draft_settings::ordinary_thread(&thread) {
             let mut proposed = thread;
             crate::chat::draft_settings::clear_generation_overrides(&mut proposed);

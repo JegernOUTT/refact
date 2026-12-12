@@ -7,6 +7,7 @@ import { composerRenderer } from "./composerBusFixture";
 import { createDefaultChatState } from "../../utils/test-utils";
 import { ChatSettingsDropdown } from "./ChatSettingsDropdown";
 import { ChatThreadProvider } from "../../features/Chat/Thread";
+import { getModeParams } from "../../utils/threadStorage";
 import { STUB_CAPS_RESPONSE } from "../../__fixtures__/caps";
 
 function chatStateWithReasoning(enabled: boolean) {
@@ -47,6 +48,20 @@ const modes = [
 let caps = STUB_CAPS_RESPONSE;
 const render = composerRenderer({ modes }, () => caps);
 
+function advertiseEfforts(...options: string[]) {
+  caps = {
+    ...STUB_CAPS_RESPONSE,
+    chat_default_model: "openai/o1",
+    chat_models: {
+      ...STUB_CAPS_RESPONSE.chat_models,
+      "openai/o1": {
+        ...STUB_CAPS_RESPONSE.chat_models["openai/o1"],
+        reasoning_effort_options: ["medium", "high", "max", ...options],
+      },
+    },
+  };
+}
+
 const queuedChatCommand = http.post("*/v1/chats/:id/commands", () =>
   HttpResponse.json({ status: "queued" }),
 );
@@ -56,6 +71,164 @@ describe("ChatSettingsDropdown", () => {
     caps = STUB_CAPS_RESPONSE;
     server.use(queuedChatCommand);
   });
+
+  test("an ordinary draft can opt into advertised modes and return to max", async () => {
+    advertiseEfforts("persistent", "ultra");
+    const chat = chatStateWithReasoning(true);
+    const id = chat.current_thread_id;
+    const rt = chat.threads[id];
+    rt.locally_created = true;
+    rt.thread.model = "";
+    rt.thread.reasoning_effort = undefined;
+    rt.draft_settings = { seed: { boost_reasoning: true } };
+    const { user, store } = render(<ChatSettingsDropdown />, {
+      preloadedState: { chat, config },
+    });
+    await user.click(await screen.findByRole("button", { name: /openai\/o1/ }));
+    const runtime = () => store.getState().chat.threads[id];
+    const persistent = screen.getByRole("button", { name: /^persistent$/i });
+    const ultra = screen.getByRole("button", { name: /^ultra$/i });
+    expect(persistent).toHaveAttribute("aria-pressed", "false");
+    expect(ultra).toHaveAttribute("aria-pressed", "false");
+    await user.click(persistent);
+    expect(persistent).toHaveAttribute("aria-pressed", "true");
+    expect(screen.getByText(/24h.*refresh/i)).toBeInTheDocument();
+    expect(runtime()?.draft_settings?.seed).toMatchObject({
+      model: "openai/o1",
+      reasoning_effort: "persistent",
+      temperature: null,
+    });
+    await user.click(ultra);
+    expect(ultra).toHaveAttribute("aria-pressed", "true");
+    expect(screen.getByText(/delegate.*subagents/i)).toBeInTheDocument();
+    expect(runtime()?.draft_settings?.seed.reasoning_effort).toBe("ultra");
+    await user.click(screen.getByRole("button", { name: /^max$/i }));
+    expect(runtime()?.thread.reasoning_effort).toBe("max");
+    expect(runtime()?.draft_settings?.seed.reasoning_effort).toBe("max");
+    await user.click(persistent);
+    await user.click(
+      await screen.findByRole("option", { name: /openai\/o1-mini/ }),
+    );
+    expect(runtime()?.draft_settings?.seed).toMatchObject({
+      model: "openai/o1-mini",
+      reasoning_effort: null,
+    });
+    expect(runtime()?.thread.reasoning_effort).toBeUndefined();
+  });
+
+  test.each(["persistent", "ultra"] as const)(
+    "%s is per-chat, never inherited from a baseline or carried to a different model",
+    async (effort) => {
+      advertiseEfforts(effort);
+      const chat = chatStateWithReasoning(true);
+      const id = chat.current_thread_id;
+      const { thread } = chat.threads[id];
+      thread.root_chat_id = id;
+      thread.reasoning_effort = undefined;
+      thread.generation_baseline = {
+        model: thread.model,
+        boost_reasoning: true,
+        reasoning_effort: effort,
+        thinking_budget: null,
+        max_tokens: 4096,
+        temperature: null,
+        top_p: null,
+        frequency_penalty: null,
+      };
+      const { user, store } = render(<ChatSettingsDropdown />, {
+        preloadedState: { chat, config },
+      });
+      const runtime = () => store.getState().chat.threads[id];
+      await user.click(
+        await screen.findByRole("button", { name: /openai\/o1/ }),
+      );
+      expect(
+        screen.queryByRole("button", {
+          name: effort === "persistent" ? /^ultra$/i : /^persistent$/i,
+        }),
+      ).not.toBeInTheDocument();
+      const button = screen.getByRole("button", {
+        name: new RegExp(`^${effort}$`, "i"),
+      });
+      expect(button).toHaveAttribute("aria-pressed", "false");
+      await user.click(button);
+      expect(runtime()?.settings_intent?.ordinary?.reasoning_effort).toBe(
+        effort,
+      );
+      expect(getModeParams("agent").reasoning_effort).not.toBe(effort);
+      await user.click(
+        await screen.findByRole("option", { name: /openai\/o1-mini/ }),
+      );
+      expect(runtime()?.thread.reasoning_effort).toBeNull();
+      expect(runtime()?.settings_intent?.ordinary).toMatchObject({
+        model: "openai/o1-mini",
+        reasoning_effort: null,
+      });
+    },
+  );
+
+  test.each(["persistent", "ultra", "max"] as const)(
+    "can turn off restored %s even with no boost flag",
+    async (effort) => {
+      advertiseEfforts("persistent", "ultra");
+      const chat = chatStateWithReasoning(false);
+      const id = chat.current_thread_id;
+      const { thread } = chat.threads[id];
+      thread.boost_reasoning = undefined;
+      thread.reasoning_effort = effort;
+      const { user, store } = render(<ChatSettingsDropdown />, {
+        preloadedState: { chat, config },
+      });
+      await user.click(
+        await screen.findByRole("button", { name: /openai\/o1/ }),
+      );
+      expect(
+        screen.getByRole("button", { name: new RegExp(`^${effort}$`, "i") }),
+      ).toHaveAttribute("aria-pressed", "true");
+      const toggle = screen.getByRole("switch");
+      expect(toggle).toBeChecked();
+      await user.click(toggle);
+      expect(toggle).not.toBeChecked();
+      expect(
+        store.getState().chat.threads[id]?.settings_intent?.ordinary,
+      ).toMatchObject({
+        boost_reasoning: false,
+        reasoning_effort: null,
+      });
+    },
+  );
+
+  test.each([
+    { parent_id: "parent" },
+    { link_type: "fork" },
+    { root_chat_id: "other" },
+    { mode: "task_agent" },
+    { mode: "task_planner" },
+    { task_meta: { task_id: "task", role: "planner" } },
+    { is_task_chat: true },
+    {
+      buddy_meta: {
+        is_buddy_chat: true,
+        buddy_chat_kind: "buddy",
+        workflow_id: null,
+      },
+    },
+  ])(
+    "only fixed efforts appear for non-root or special chat %j",
+    async (metadata) => {
+      advertiseEfforts("persistent", "ultra");
+      const chat = chatStateWithReasoning(true);
+      Object.assign(chat.threads[chat.current_thread_id].thread, metadata);
+      const { user } = render(<ChatSettingsDropdown />, {
+        preloadedState: { chat, config },
+      });
+      await user.click(
+        await screen.findByRole("button", { name: /openai\/o1/ }),
+      );
+      expect(screen.getByRole("button", { name: /^max$/i })).toBeEnabled();
+      expect(screen.queryAllByText(/persistent|ultra/i)).toHaveLength(0);
+    },
+  );
 
   test("turning reasoning on clears temperature", async () => {
     const { user, store } = render(<ChatSettingsDropdown />, {

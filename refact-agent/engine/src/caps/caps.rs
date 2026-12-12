@@ -1308,7 +1308,24 @@ fn apply_model_caps_to_all_chat_models(caps: &mut CodeAssistantCaps) {
             if let Some(record) = caps.chat_models.get(&model_id) {
                 let mut updated = (**record).clone();
                 apply_registry_caps_to_chat_model(&mut updated, &resolved.caps);
-                caps.chat_models.insert(model_id, Arc::new(updated));
+                caps.chat_models.insert(model_id.clone(), Arc::new(updated));
+            }
+        }
+        if let Some(record) = caps.chat_models.get_mut(&model_id) {
+            if !crate::chat::codex_modes::supported(record)
+                && record
+                    .reasoning_effort_options
+                    .as_ref()
+                    .is_some_and(|options| {
+                        options
+                            .iter()
+                            .any(|level| refact_llm::codex::CodexMode::selection(level).is_some())
+                    })
+            {
+                if let Some(options) = &mut Arc::make_mut(record).reasoning_effort_options {
+                    options
+                        .retain(|level| refact_llm::codex::CodexMode::selection(level).is_none());
+                }
             }
         }
     }

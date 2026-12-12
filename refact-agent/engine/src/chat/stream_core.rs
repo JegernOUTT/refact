@@ -744,7 +744,7 @@ async fn capture_xai_oauth_rate_limit_headers(
     }
 }
 
-fn is_openai_codex_chatgpt_backend(model_rec: &BaseModelRecord) -> bool {
+pub(super) fn is_openai_codex_chatgpt_backend(model_rec: &BaseModelRecord) -> bool {
     openai_codex_instance_id(model_rec).is_some()
 }
 

@@ -3,6 +3,7 @@ import { RotateCcw } from "lucide-react";
 
 import { IconButton, FieldSlider, FieldSwitch, SegmentedControl } from "../ui";
 import { useGetCapsQuery } from "../../services/refact/caps";
+import { isChatOnlyEffort } from "../../features/Chat/Thread/types";
 import { ReasoningIcon } from "../../features/Providers/ProviderForm/ProviderModelsList/components/CapabilityIcons";
 import {
   UNKNOWN_MODEL_MAX_OUTPUT_TOKENS,
@@ -67,7 +68,9 @@ export const ModelSamplingParams: React.FC<ModelSamplingParamsProps> = ({
   const maxOutputTokens =
     modelDetail?.max_output_tokens ??
     Math.max(UNKNOWN_MODEL_MAX_OUTPUT_TOKENS, defaultMaxTokens);
-  const reasoningEffortOptions = modelDetail?.reasoning_effort_options;
+  const reasoningEffortOptions = modelDetail?.reasoning_effort_options?.filter(
+    (level) => !isChatOnlyEffort(level),
+  );
   const supportsThinkingBudget = modelDetail?.supports_thinking_budget ?? false;
   const supportsReasoning =
     (reasoningEffortOptions != null && reasoningEffortOptions.length > 0) ||

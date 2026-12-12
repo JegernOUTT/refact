@@ -4,6 +4,7 @@ import { v4 as uuidv4 } from "uuid";
 import {
   type PayloadWithIdAndTitle,
   type ChatThread,
+  type ReasoningEffort,
   type PayloadWithId,
   type ToolUse,
   type ImageFile,
@@ -1098,15 +1099,7 @@ export const setIncludeProjectInfo = createAction<PayloadWithChatAndBoolean>(
 
 export const setReasoningEffort = createAction<{
   chatId: string;
-  value:
-    | "none"
-    | "minimal"
-    | "low"
-    | "medium"
-    | "high"
-    | "xhigh"
-    | "max"
-    | null;
+  value: ReasoningEffort | null;
 }>("chatThread/setReasoningEffort");
 
 export const setThinkingBudget = createAction<{

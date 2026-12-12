@@ -53,6 +53,18 @@ describe("threadStorage", () => {
       });
     });
 
+    it.each(["persistent", "ultra"] as const)(
+      "never reuses %s across chats or replaces a saved fixed effort with it",
+      (reasoning_effort) => {
+        const key = "refact_mode_params_agent";
+        localStorage.setItem(key, JSON.stringify({ reasoning_effort }));
+        expect(getLastThreadParams("agent").reasoning_effort).toBeUndefined();
+        saveModeParams("agent", { reasoning_effort: "max" });
+        saveModeParams("agent", { reasoning_effort });
+        expect(getLastThreadParams("agent").reasoning_effort).toBe("max");
+      },
+    );
+
     it("drops a retired checkpoint preference without losing other saved defaults", () => {
       const key = "refact_mode_params_agent";
       localStorage.setItem(

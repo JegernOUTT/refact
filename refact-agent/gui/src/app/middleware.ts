@@ -30,6 +30,8 @@ import {
   setChatMode,
   setThreadMode,
   setChatModel,
+  chatModelPatch,
+  selectThreadById,
   setAutoApproveEditingTools,
   setAutoApproveDangerousCommands,
   setIncreaseMaxTokens,
@@ -1789,9 +1791,12 @@ startListening({
     )
       return;
     if (setChatModel.match(action)) {
-      stageOrdinarySettings(listenerApi, chatId, {
-        model: action.payload.model,
-      });
+      const previous = selectThreadById(listenerApi.getOriginalState(), chatId);
+      stageOrdinarySettings(
+        listenerApi,
+        chatId,
+        chatModelPatch(previous, action.payload.model),
+      );
       return;
     }
     if (setToolUse.match(action)) {

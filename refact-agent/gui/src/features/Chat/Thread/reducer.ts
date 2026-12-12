@@ -27,6 +27,7 @@ import {
   isToolUse,
   normalizeLegacyMode,
   isReasoningEffort,
+  chatModelPatch,
 } from "./types";
 import { v4 as uuidv4 } from "uuid";
 import { getLastThreadParams } from "../../../utils/threadStorage";
@@ -1089,7 +1090,7 @@ export const chatReducer = createReducer(initialState, (builder) => {
   builder.addCase(setChatModel, (state, action) => {
     const rt = getRuntimeForOptionalPayloadChat(state, action.payload);
     if (!rt || rt.draft_settings) return;
-    rt.thread.model = action.payload.model;
+    Object.assign(rt.thread, chatModelPatch(rt.thread, action.payload.model));
     if (action.payload.modelMaxContextTokens !== undefined) {
       syncThreadContextLimitToModelMax(
         rt.thread,
@@ -2655,7 +2656,7 @@ export const chatReducer = createReducer(initialState, (builder) => {
             params.recovery_policy as ChatThread["recovery_policy"];
         }
         if ("model" in params && typeof params.model === "string")
-          rt.thread.model = params.model;
+          Object.assign(rt.thread, chatModelPatch(rt.thread, params.model));
         if ("mode" in params && typeof params.mode === "string") {
           rt.thread.mode = normalizeLegacyMode(params.mode);
         }

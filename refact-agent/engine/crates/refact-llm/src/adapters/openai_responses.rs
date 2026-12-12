@@ -6,7 +6,10 @@ use crate::adapter::{
     AdapterSettings, HttpParts, LlmWireAdapter, StreamParseError, extract_extra_fields,
     insert_extra_headers,
 };
-use crate::canonical::{CanonicalToolChoice, LlmRequest, LlmStreamDelta, ResponseFormat};
+use crate::canonical::{CanonicalToolChoice, CodexMode, LlmRequest, LlmStreamDelta, ResponseFormat};
+use crate::params::ReasoningIntent;
+
+pub const CODEX_ENDPOINT: &str = "https://chatgpt.com/backend-api/codex/responses";
 
 /// Fields that cannot be overridden via extra_body for security
 const PROTECTED_FIELDS: &[&str] = &[
@@ -69,8 +72,22 @@ impl LlmWireAdapter for OpenAiResponsesAdapter {
         insert_extra_headers(&mut headers, &settings.extra_headers);
         crate::provider_quirks::apply_github_copilot_request_headers(&mut headers, req, settings);
 
-        let (mut input, mut instructions) =
-            convert_to_responses_format(&req.messages, req.append_only_history);
+        let codex = settings.endpoint == CODEX_ENDPOINT;
+        if req.codex_mode.is_some() && (!codex || !req.append_only_history) {
+            return Err("Codex turn modes require the ChatGPT Codex chat route".into());
+        }
+        let special = matches!(
+            req.codex_mode,
+            Some(CodexMode::Persistent | CodexMode::Ultra)
+        );
+        if special && (!settings.supports_reasoning || !settings.supports_tools) {
+            return Err("This Codex model does not support agent reasoning".into());
+        }
+        let (mut input, mut instructions) = convert_to_responses_format(
+            &req.messages,
+            req.append_only_history,
+            req.codex_mode.is_some(),
+        );
         let mut body = json!({
             "model": settings.model_name,
             "stream": req.stream,
@@ -181,7 +198,14 @@ impl LlmWireAdapter for OpenAiResponsesAdapter {
         }
 
         if settings.supports_reasoning {
-            if let Some(effort) = req.reasoning.to_openai_effort() {
+            let effort = match (&req.reasoning, req.codex_mode) {
+                (_, Some(CodexMode::Persistent)) => Some("disabled"),
+                (ReasoningIntent::Max, _) if codex || supports_openai_include_extensions => {
+                    Some("max")
+                }
+                (effort, _) => effort.to_openai_effort(),
+            };
+            if let Some(effort) = effort {
                 body["reasoning"] = json!({"effort": effort, "summary": "auto"});
                 if is_chatgpt_backend && req.stream {
                     body["stream_options"] = json!({
@@ -222,6 +246,9 @@ impl LlmWireAdapter for OpenAiResponsesAdapter {
             ];
             if let Some(obj) = body.as_object_mut() {
                 for (k, v) in extra {
+                    if special && matches!(k.as_str(), "reasoning" | "reasoning_effort") {
+                        return Err("Cannot override reasoning in a Codex turn mode".into());
+                    }
                     if PROTECTED_FIELDS.contains(&k.as_str())
                         || (is_chatgpt_backend && k == "stream_options")
                     {
@@ -760,6 +787,7 @@ impl OpenAiResponsesAdapter {
 fn convert_to_responses_format(
     messages: &[refact_core::chat_types::ChatMessage],
     append_only: bool,
+    codex_turn: bool,
 ) -> (Value, Option<String>) {
     use super::render_extra::{
         is_context_role, is_event_role, is_goal_role, is_plan_role, render_context_message,
@@ -776,6 +804,15 @@ fn convert_to_responses_format(
 
     for msg in messages {
         if refact_core::chat_types::is_never_model_visible(msg) {
+            continue;
+        }
+        if crate::codex::TurnNotice::is_marker(msg) {
+            if let Some(notice) = crate::codex::TurnNotice::read(msg).filter(|_| codex_turn) {
+                input_messages.push(json!({
+                    "type": "message", "role": "developer",
+                    "content": [{"type": "input_text", "text": notice.render()}],
+                }));
+            }
             continue;
         }
         let projected = refact_core::edit_results::project_edit_result(msg);
@@ -1459,7 +1496,7 @@ mod tests {
             plan_message("agent", 1, "Do the thing"),
         ];
 
-        let (input, instructions) = convert_to_responses_format(&messages, false);
+        let (input, instructions) = convert_to_responses_format(&messages, false, false);
         let serialized = json!({"input": input, "instructions": instructions}).to_string();
 
         assert!(instructions.is_none());
@@ -1479,7 +1516,7 @@ mod tests {
             ChatMessage::new("user".to_string(), "third user".to_string()),
         ];
 
-        let (input, instructions) = convert_to_responses_format(&messages, false);
+        let (input, instructions) = convert_to_responses_format(&messages, false, false);
         let input = input.as_array().unwrap();
         let serialized = json!({"input": input, "instructions": instructions}).to_string();
 
@@ -1501,6 +1538,25 @@ mod tests {
         assert_eq!(input[4]["content"][0]["text"], "third user");
         assert_eq!(serialized.matches("<plan mode=").count(), 2);
         assert!(!serialized.contains("<plan-history>"));
+    }
+
+    #[test]
+    fn max_effort_is_distinct_from_xhigh_on_first_party_responses() {
+        use crate::params::ReasoningIntent;
+
+        let mut req = LlmRequest::new("gpt-6.3-astra".into(), vec![]);
+        for (settings, expected) in [
+            (chatgpt_backend_settings(), "max"),
+            (default_settings(), "max"),
+            (xai_responses_settings(), "xhigh"),
+        ] {
+            req.reasoning = ReasoningIntent::Max;
+            let http = OpenAiResponsesAdapter.build_http(&req, &settings).unwrap();
+            assert_eq!(http.body["reasoning"]["effort"], expected);
+            req.reasoning = ReasoningIntent::XHigh;
+            let http = OpenAiResponsesAdapter.build_http(&req, &settings).unwrap();
+            assert_eq!(http.body["reasoning"]["effort"], "xhigh");
+        }
     }
 
     #[test]
@@ -1834,7 +1890,7 @@ mod tests {
             },
         ];
 
-        let (input, _) = convert_to_responses_format(&messages, false);
+        let (input, _) = convert_to_responses_format(&messages, false, false);
         let input_arr = input.as_array().unwrap();
 
         assert_eq!(input_arr.len(), 3);
@@ -2016,7 +2072,7 @@ mod tests {
             },
         ];
 
-        let (input, _) = convert_to_responses_format(&messages, false);
+        let (input, _) = convert_to_responses_format(&messages, false, false);
         let items = input.as_array().unwrap();
 
         // Should be: user message, reasoning item, function_call, function_call_output
@@ -2058,7 +2114,7 @@ mod tests {
             },
         ];
 
-        let (input, _) = convert_to_responses_format(&messages, false);
+        let (input, _) = convert_to_responses_format(&messages, false, false);
         let items = input.as_array().unwrap();
 
         // Should only have user message + assistant message, no thinking blocks
@@ -2307,7 +2363,7 @@ mod edit_projection_wire_tests {
             };
             let before = serde_json::to_vec(&diff).unwrap();
             let messages = vec![call.clone(), diff];
-            let wire = serde_json::to_value(convert_to_responses_format(&messages, false))
+            let wire = serde_json::to_value(convert_to_responses_format(&messages, false, false))
                 .unwrap()
                 .to_string();
             assert!(wire.contains(expected), "{wire}");

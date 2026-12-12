@@ -640,6 +640,9 @@ pub fn apply_setparams_patch(
     if let Some(model) = patch.get("model").and_then(|v| v.as_str()) {
         if thread.model != model {
             thread.model = model.to_string();
+            if super::codex_modes::selected(thread).is_some() {
+                thread.reasoning_effort = None;
+            }
             thread.sent_provider_history = None;
             thread.codex_developer_instructions = true;
             // Clear provider-specific state that's invalid across models.

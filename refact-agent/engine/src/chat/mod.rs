@@ -12,6 +12,7 @@ pub mod cache_guard;
 #[cfg(any(test, feature = "test-support"))]
 pub mod cache_stability_tests;
 pub mod cloud_token_count;
+pub(crate) mod codex_modes;
 pub mod companion;
 #[cfg(test)]
 mod compaction_hook_tests;

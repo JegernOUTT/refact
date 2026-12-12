@@ -5029,7 +5029,27 @@ async fn run_llm_generation_with_progress(
     if let Some(hook) = preamble_hooks::at(&chat_id, preamble_hooks::Point::BeforeDispatch) {
         hook().await;
     }
-    let (mut messages, existing_frozen_prefix, history_version, settings_revision, identity_now, skill_binding, skill_update, skill_history, optional_skill_catalog, availability_notice) = {
+    let codex_mode = if reconciling || !super::draft_settings::ordinary_thread(&thread) {
+        None
+    } else {
+        super::codex_modes::validate(&thread, &model_rec)?;
+        super::codex_modes::supported(&model_rec).then(|| {
+            super::codex_modes::selected(&thread).unwrap_or(refact_llm::codex::CodexMode::Standard)
+        })
+    };
+    let (
+        mut messages,
+        existing_frozen_prefix,
+        history_version,
+        settings_revision,
+        identity_now,
+        skill_binding,
+        skill_update,
+        skill_history,
+        optional_skill_catalog,
+        availability_notice,
+        mode_notice,
+    ) = {
         let mut session = session_arc.lock().await;
         if !execution_current(&session) {
             return Err(super::stream_core::GOAL_RUN_SEND_REFUSED.to_owned().into());
@@ -5056,6 +5076,31 @@ async fn run_llm_generation_with_progress(
         let mut skill_history = None;
         let mut optional = None;
         let mut availability_notice = None;
+        let mode_notice = if let Some(mode) = codex_mode {
+            let now = chrono::Utc::now();
+            if session
+                .sent_history_confirmation
+                .as_ref()
+                .is_some_and(|confirmation| confirmation.approved)
+            {
+                super::codex_modes::approved_replay(mode, &messages, now)?
+            } else {
+                super::codex_modes::next_notice(
+                    mode,
+                    &session.messages,
+                    &messages,
+                    session.run_serial,
+                    now,
+                    model_rec
+                        .live_fields
+                        .codex_reasoning
+                        .as_ref()
+                        .and_then(|caps| caps.persistent_turn_budget.as_ref()),
+                )?
+            }
+        } else {
+            None
+        };
         if !reconciling && !session.has_pending_tool_result_window() {
             let index = (model_rec.supports_tools
                 && view.availability.names.contains("activate_skill"))
@@ -5066,7 +5111,7 @@ async fn run_llm_generation_with_progress(
                 &messages, &session.active_skill_instances, index, &session.mcp_skill_index_servers, facts.clone(),
             );
             availability_notice = view.availability.next_notice(&messages);
-            if update.is_some() || availability_notice.is_some() {
+            if update.is_some() || availability_notice.is_some() || mode_notice.is_some() {
                 skill_history = Some(skill_history_digest(&messages)?);
             }
             if let Some(message) = &update {
@@ -5085,8 +5130,19 @@ async fn run_llm_generation_with_progress(
                 messages.push(notice.clone());
             }
         }
-        (messages, session.thread.frozen_request_prefix.clone(), session.trajectory_version,
-            session.settings_revision(), PreambleIdentity::of(&session).0, Binding::of(&session.effective_thread()), update, skill_history, optional, availability_notice)
+        (
+            messages,
+            session.thread.frozen_request_prefix.clone(),
+            session.trajectory_version,
+            session.settings_revision(),
+            PreambleIdentity::of(&session).0,
+            Binding::of(&session.effective_thread()),
+            update,
+            skill_history,
+            optional,
+            availability_notice,
+            mode_notice,
+        )
     };
     // The prepared and installed authority must agree at dispatch. The frozen wire head
     // may only differ from the installed message in its legacy generated section.
@@ -5244,6 +5300,8 @@ async fn run_llm_generation_with_progress(
         code_mode_mcp_lazy: !reconciling && mcp_lazy_active,
         code_mode_execution_tools: (!reconciling && code_mode_active).then(|| catalog.index.tools.clone()),
         optional_skill_catalog,
+        codex_mode,
+        codex_notice: mode_notice,
         ..Default::default()
     };
 
@@ -5371,6 +5429,9 @@ async fn run_llm_generation_with_progress(
         session.last_prompt_messages = prepared.limited_messages.clone();
         session.tool_catalog = Some(catalog);
         append_prepared_context(&mut session, &prepared.rag_results);
+        if let Some(notice) = options.codex_notice {
+            session.append_admitted_input(notice);
+        }
         break;
     }
 

@@ -77,7 +77,12 @@
 .effortRow > [role="group"] {
   min-width: 0;
   flex: 1;
+  flex-wrap: wrap;
   margin: 0;
+}
+
+.effortRow > [role="group"] > button {
+  flex-basis: auto;
 }
 
 .effortLabel,

@@ -782,7 +782,10 @@ fn inherited_thread(
     thread.frequency_penalty = parent.frequency_penalty.clone();
     thread.max_tokens = parent.max_tokens.clone();
     thread.boost_reasoning = parent.boost_reasoning.clone();
-    thread.reasoning_effort = parent.reasoning_effort.clone();
+    thread.reasoning_effort = parent
+        .reasoning_effort
+        .clone()
+        .filter(|level| crate::llm::CodexMode::selection(level).is_none());
     thread.thinking_budget = parent.thinking_budget.clone();
     thread.parallel_tool_calls = parent.parallel_tool_calls.clone();
     thread.context_tokens_cap = parent.context_tokens_cap.clone();
@@ -1973,6 +1976,19 @@ mod tests {
                 error.contains("auto_compression_cap_percent"),
                 "{rejected}: {error}"
             );
+        }
+    }
+
+    #[test]
+    fn codex_modes_are_not_inherited_by_subagents() {
+        let parsed = parse_subagent_args(&args()).unwrap();
+        for (effort, expected) in [("ultra", None), ("persistent", None), ("max", Some("max"))] {
+            let parent = crate::chat::types::ThreadParams {
+                reasoning_effort: Some(effort.into()),
+                ..Default::default()
+            };
+            let child = inherited_thread(&parent, &parsed, None).unwrap();
+            assert_eq!(child.reasoning_effort.as_deref(), expected);
         }
     }
 

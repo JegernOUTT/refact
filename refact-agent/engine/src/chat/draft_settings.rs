@@ -126,6 +126,7 @@ pub(super) enum DraftError {
     Unavailable(String),
     Mode,
     ModesUnreadable(String),
+    ReasoningMode(String),
     Limits,
     Patch(PatchError),
 }
@@ -142,6 +143,7 @@ impl DraftError {
                 "chat_modes_unreadable",
                 format!("Chat policy configuration could not be loaded ({reason}). Fix the configuration, then try again."),
             ),
+            Self::ReasoningMode(reason) => (StatusCode::CONFLICT, "reasoning_mode_unavailable", reason),
             Self::Limits => (StatusCode::CONFLICT, "draft_settings_limits", "The draft settings exceed the selected model's limits. Adjust the chat settings before sending.".into()),
             Self::Patch(PatchError::DisallowedField) => (StatusCode::FORBIDDEN, "settings_field_not_allowed", "This setting is not allowed in an ordinary draft.".into()),
             Self::Patch(_) => (StatusCode::BAD_REQUEST, "invalid_settings_patch", "Invalid draft settings patch.".into()),
@@ -199,6 +201,7 @@ pub(super) fn capabilities(model: &ChatModelRecord) -> Value {
         "budget": model.supports_thinking_budget,
         "adaptive": model.supports_adaptive_thinking_budget,
         "effort": model.reasoning_effort_options,
+        "codex_reasoning": model.live_fields.codex_reasoning,
         "temperature": model.supports_temperature,
         "tools": model.supports_tools,
         "parallel": model.supports_parallel_tools,
@@ -217,7 +220,12 @@ pub(super) fn resolve_model(caps: &Arc<CodeAssistantCaps>, id: &str) -> Option<A
     crate::caps::resolve_chat_model(caps.clone(), id).ok().filter(|model| model.base.enabled && model.base.id == id)
 }
 
-pub(super) fn effective_sampling(caps: &CodeAssistantCaps, thread: &ThreadParams, model: &ChatModelRecord) -> Result<SamplingParameters, DraftError> {
+pub(super) fn effective_sampling(
+    caps: &CodeAssistantCaps,
+    thread: &ThreadParams,
+    model: &ChatModelRecord,
+) -> Result<SamplingParameters, DraftError> {
+    super::codex_modes::validate(thread, model).map_err(DraftError::ReasoningMode)?;
     let context = effective_context_window(model.base.n_ctx, thread.context_tokens_cap);
     let full_context = effective_context_window(model.base.n_ctx, None);
     let output_limit = model.max_output_tokens.filter(|&n| n > 0).unwrap_or(context).min(context);
@@ -287,7 +295,11 @@ fn normalize_patch(request: &ResolveDraftSettingsRequest) -> Result<Option<Ordin
     if fields.is_empty() { Ok(None) } else { OrdinaryPatch::normalize(&Value::Object(fields)).map(Some).map_err(DraftError::Patch) }
 }
 
-pub(super) async fn resolve(app: &AppState, chat_id: &str, request: ResolveDraftSettingsRequest) -> Result<Value, DraftError> {
+pub(super) async fn resolve(
+    app: &AppState,
+    chat_id: &str,
+    request: ResolveDraftSettingsRequest,
+) -> Result<Value, DraftError> {
     let patch = normalize_patch(&request)?;
     let epoch = app.gcx.draft_settings.begin_resolution(chat_id);
     if app.chat.sessions.read().await.contains_key(chat_id)
@@ -420,7 +432,11 @@ pub(super) async fn resolve(app: &AppState, chat_id: &str, request: ResolveDraft
             "model": thread.model,
             "mode": thread.mode,
             "boost_reasoning": sampling.boost_reasoning,
-            "reasoning_effort": sampling.reasoning_effort.as_ref().map(ReasoningEffort::to_string),
+            "reasoning_effort": if super::codex_modes::selected(thread).is_some() {
+                thread.reasoning_effort.clone()
+            } else {
+                sampling.reasoning_effort.as_ref().map(ReasoningEffort::to_string)
+            },
             "thinking_budget": sampling.thinking_budget,
             "max_tokens": sampling.max_new_tokens,
             "temperature": sampling.temperature,

@@ -7,7 +7,9 @@ use serde::{Deserialize, Serialize};
 use serde_json::{json, Map, Value};
 use tokio::sync::{Mutex as AMutex, MutexGuard};
 
-use refact_core::provider_types::{available_model_from_catalog_and_live, LiveModelFields};
+use refact_core::provider_types::{
+    available_model_from_catalog_and_live, CodexReasoning, CodexTurnBudget, LiveModelFields,
+};
 use refact_core::model_caps::ModelCapabilities;
 use refact_core::llm_types::WireFormat;
 use crate::llm_http_retry::{
@@ -1214,7 +1216,35 @@ impl OpenAICodexProvider {
     /// Any field the API does not report stays `None` so that models.dev
     /// enrichment (pricing, tokenizer, ...) can still fill it in.
     fn live_model_fields(&self, model: &Value, id: &str) -> LiveModelFields {
+        let levels = Self::live_model_reasoning_levels(model);
+        let codex_reasoning = levels
+            .as_ref()
+            .filter(|levels| {
+                levels
+                    .iter()
+                    .any(|level| matches!(level.as_str(), "ultra" | "persistent"))
+            })
+            .map(|_| CodexReasoning {
+                multi_agent_reasoning_effort: model
+                    .get("multi_agent_reasoning_effort")
+                    .and_then(Value::as_str)
+                    .map(str::to_owned),
+                persistent_turn_budget: model
+                    .pointer("/model_messages/persistent_turn_budget")
+                    .and_then(|budget| {
+                        let seconds =
+                            u32::try_from(budget.get("budget_seconds")?.as_u64()?).ok()?;
+                        Some(CodexTurnBudget {
+                            budget_seconds: seconds,
+                            refresh_interval_seconds: budget
+                                .get("refresh_interval_seconds")
+                                .and_then(Value::as_u64)
+                                .and_then(|v| u32::try_from(v).ok()),
+                        })
+                    }),
+            });
         LiveModelFields {
+            codex_reasoning,
             display_name: Self::live_model_display_name(model),
             n_ctx: Self::live_model_context_window(model),
             max_output_tokens: Self::live_model_max_output_tokens(model),
@@ -1222,7 +1252,7 @@ impl OpenAICodexProvider {
             supports_parallel_tools: Self::live_model_supports_parallel_tools(model),
             supports_multimodality: Self::live_model_supports_multimodality(model),
             supports_web_search: Self::live_model_supports_web_search(model),
-            reasoning_effort_options: Self::live_model_reasoning_levels(model),
+            reasoning_effort_options: levels,
             pricing: self.custom_model_pricing(id),
             ..Default::default()
         }
@@ -1635,6 +1665,39 @@ mod tests {
             "upgrade": null,
             "auto_compact_token_limit": 320_000
         })
+    }
+
+    #[test]
+    fn codex_modes_keep_the_live_effort_and_turn_budget_without_catalog_prompts() {
+        let provider = OpenAICodexProvider::default();
+        let mut model = live_record("gpt-6.3-astra", "list", true, 872_000);
+        model["supported_reasoning_levels"] =
+            json!(["xhigh", "max", {"effort":"ultra"}, "persistent"]);
+        model["multi_agent_reasoning_effort"] = json!("xhigh");
+        model["model_messages"] = json!({"persistent_turn_budget": {
+            "budget_seconds": 86400, "refresh_interval_seconds": 43200,
+            "instructions": "not a local permission"
+        }});
+        let models = provider.available_models_from_live_chatgpt_models(&[model], &HashMap::new());
+        let astra = models
+            .iter()
+            .find(|model| model.id == "gpt-6.3-astra")
+            .unwrap();
+        let caps = astra.live_fields.codex_reasoning.as_ref().unwrap();
+        assert_eq!(caps.multi_agent_reasoning_effort.as_deref(), Some("xhigh"));
+        let budget = caps.persistent_turn_budget.as_ref().unwrap();
+        assert_eq!(
+            (budget.budget_seconds, budget.refresh_interval_seconds),
+            (86400, Some(43200))
+        );
+        assert!(!serde_json::to_string(caps)
+            .unwrap()
+            .contains("not a local permission"));
+        let ordinary = live_record("other", "list", true, 400_000);
+        assert!(provider
+            .live_model_fields(&ordinary, "other")
+            .codex_reasoning
+            .is_none());
     }
 
     /// The nine slugs the live endpoint returned, with their real gating fields.

@@ -385,7 +385,7 @@ describe("Chat Thread Reducer - Event-based (Stateless Trajectory UI)", () => {
       reasoning: Partial<
         Pick<
           Extract<ChatEventEnvelope, { type: "snapshot" }>["thread"],
-          "boost_reasoning"
+          "boost_reasoning" | "reasoning_effort"
         >
       > = {},
     ): Extract<ChatEventEnvelope, { type: "snapshot" }> {
@@ -453,6 +453,26 @@ describe("Chat Thread Reducer - Event-based (Stateless Trajectory UI)", () => {
           const runtime = state.threads[chatId];
           expect(runtime?.thread.boost_reasoning).toBe(expected);
           expect(runtime?.settings_intent).toBeUndefined();
+        }
+      },
+    );
+
+    test.each(["persistent", "ultra", "max"])(
+      "restores explicit %s from the settings header and snapshot",
+      (reasoning_effort) => {
+        const event = snapshot({ reasoning_effort });
+        const header = observeChatSettingsHeader({
+          chatId,
+          supported: true,
+          revision: "r0",
+          thread: event.thread,
+        });
+        for (const action of [header, applyChatEvent(event)]) {
+          const state = chatReducer(initialState, action);
+          expect(state.threads[chatId]?.settings_revision).toBe("r0");
+          expect(state.threads[chatId]?.thread.reasoning_effort).toBe(
+            reasoning_effort,
+          );
         }
       },
     );

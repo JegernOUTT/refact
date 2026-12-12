@@ -2727,7 +2727,8 @@ async fn handle_versioned_settings_command(
     let mut attempt = 0;
     loop {
         attempt += 1;
-        let require_pin = mutation.patch().model().is_some();
+        let require_pin =
+            mutation.patch().model().is_some() || mutation.patch().selects_codex_mode();
         let staged = instant_settings::stage_settings(
             &app,
             &session_arc,
