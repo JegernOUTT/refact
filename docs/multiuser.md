@@ -188,10 +188,11 @@ traffic, not the host: [agents still run with the host account's rights](#limits
 **Planned.** With the mode off, every admitted request is treated as the owner. A
 standalone engine performs no access check, even on a network address.
 
-**Before turning the mode off, even for lockout recovery, isolate every network-bound
-standalone engine that shares the account file.** Stop it or restrict it to loopback
-and block access through any proxy or tunnel. Verify that remote clients cannot reach
-it. Keep it isolated while the mode is off, including after a restart.
+**Before turning the mode off, even for lockout recovery, isolate every standalone
+engine that shares the account file.** Include engines bound only to loopback if a
+proxy or tunnel makes them reachable remotely. Stop each engine or restrict it to
+loopback and block access through all proxies and tunnels. Verify that remote clients
+cannot reach it. Keep it isolated while the mode is off, including after a restart.
 
 The daemon refuses to turn the mode off while it listens on a network address and has
 no other credential (daemon token or shared password). This guard does not protect a
