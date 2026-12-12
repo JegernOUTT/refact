@@ -638,6 +638,8 @@ mod tests {
             socket
         };
         let started = tokio::time::Instant::now();
+        assert!(futures::poll!(request.as_mut()).is_pending());
+        let latest_deadline = tokio::time::Instant::now() + CHAT_REQUEST_TIMEOUT;
         let _peer = tokio::select! {
             result = &mut request => panic!("chat command ended before receipt: {result:?}"),
             peer = tokio::time::timeout(Duration::from_secs(5), receive) => {
@@ -649,7 +651,7 @@ mod tests {
         let just_before = CHAT_REQUEST_TIMEOUT - Duration::from_millis(10);
         tokio::time::advance(just_before.saturating_sub(started.elapsed())).await;
         assert!(futures::poll!(request.as_mut()).is_pending());
-        let error = tokio::time::timeout(Duration::from_secs(1), request)
+        let error = tokio::time::timeout_at(latest_deadline + Duration::from_millis(10), request)
             .await
             .expect("chat command did not time out while the peer stayed connected")
             .unwrap_err();
