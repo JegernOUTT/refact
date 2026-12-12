@@ -1772,6 +1772,8 @@ async fn ensure_session_preamble_inner(
         preamble_install_tests::confirmed::before_install(&prepared.messages).await;
     }
     let install_workspace = discovery_revision.as_ref().map(|_| super::preamble_cache::Revision::read(&gcx));
+    let task_planner = thread.mode == "task_planner"
+        && thread.task_meta.as_ref().is_some_and(|meta| meta.role == "planner");
     let startup_wait_until = tokio::time::Instant::now() + std::time::Duration::from_secs(2);
     let (active_skill, skills_info, head) = 'install: loop {
         let cancelled = 'commit: {
@@ -1831,6 +1833,9 @@ async fn ensure_session_preamble_inner(
                 return Err(PREAMBLE_SCOPE_CHANGED.to_string());
             }
             let providers = gcx.provider_dispatch_authority.snapshot();
+            let wait_for_startup = initial
+                && attempt.turn_id == Some(1)
+                && (session.fresh_client_chat || task_planner);
             let _caps_pin = match &draft_provider {
                 Some(provider) if !gcx.provider_dispatch_authority.is_closed() && provider.matches(&providers) => None,
                 Some(_) => return Err(PREAMBLE_SCOPE_CHANGED.to_owned()),
@@ -1839,7 +1844,7 @@ async fn ensure_session_preamble_inner(
                 }) {
                     Ok(Some(pin)) => Some(pin),
                     Ok(None) => return Err(PREAMBLE_SCOPE_CHANGED.to_owned()),
-                    Err(()) if initial && session.fresh_client_chat && attempt.turn_id == Some(1) => {
+                    Err(()) if wait_for_startup => {
                         if tokio::time::Instant::now() >= startup_wait_until {
                             return Err(PREAMBLE_STARTUP_MODEL_TIMEOUT.to_owned());
                         }

@@ -238,6 +238,173 @@ async fn reconciliation_preflight_refusal_keeps_original_delivery_unknown() {
     assert!(!status.safe_retry);
 }
 
+async fn hold_first_send_at_publication<'a>(
+    app: &'a AppState,
+    session: &Arc<AMutex<ChatSession>>,
+    provider: &Provider,
+) -> parking_lot::RwLockWriteGuard<'a, ()> {
+    let mut events = session.lock().await.subscribe();
+    let entered = Arc::new(tokio::sync::Notify::new());
+    let release = Arc::new(tokio::sync::Notify::new());
+    let (hook, _) = at_installation({
+        let (entered, release) = (entered.clone(), release.clone());
+        move |call| {
+            let (entered, release) = (entered.clone(), release.clone());
+            async move {
+                if call == 1 {
+                    entered.notify_one();
+                    release.notified().await;
+                }
+            }
+            .boxed()
+        }
+    });
+    let _hook = hook_installation(session, Point::BeforeInstall, hook).await;
+    queued_send(app, session, "startup-send").await;
+    tokio::time::timeout(TIMEOUT, entered.notified())
+        .await
+        .unwrap();
+    let publication = app.gcx.hold_chat_caps_publication();
+    release.notify_one();
+    tokio::time::timeout(TIMEOUT, async {
+        loop {
+            let event: Value = serde_json::from_str(&events.recv().await.unwrap()).unwrap();
+            assert_ne!(
+                event["message"]["event"]["source"], "chat.recovery",
+                "first send was refused: {}",
+                event["message"]["event"]["payload"]
+            );
+            if event["type"] == "turn_progress_updated"
+                && event["turn_progress"]["stage"] == "waiting_for_startup_model"
+            {
+                assert_eq!(event["turn_progress"]["turn_id"], 1);
+                break;
+            }
+        }
+    })
+    .await
+    .expect("the first reply must surface its wait");
+    assert_eq!(provider.connections.load(Ordering::SeqCst), 0);
+    publication
+}
+
+async fn persisted_planner(app: &AppState, provider: &Provider) -> Arc<AMutex<ChatSession>> {
+    let task = crate::tasks::storage::create_task(app.gcx.clone(), "First send")
+        .await
+        .unwrap();
+    let (chat_id, _) =
+        crate::tasks::storage::create_task_chat(app.gcx.clone(), &task.id, "task_planner")
+            .await
+            .unwrap();
+    let session = crate::chat::get_or_create_session_with_trajectory(
+        app.clone(),
+        &app.chat.sessions,
+        &chat_id,
+    )
+    .await
+    .unwrap();
+    {
+        let live = session.lock().await;
+        assert!(!live.fresh_client_chat);
+        assert_eq!(
+            live.messages[0].extra["event"]["source"],
+            "task.planner_welcome"
+        );
+        assert_eq!(live.thread.task_meta.as_ref().unwrap().role, "planner");
+    }
+    edit(
+        app,
+        &session,
+        "planner-model",
+        json!({"model": provider.model_id}),
+    )
+    .await;
+    session
+}
+
+#[tokio::test]
+async fn persisted_planner_waits_for_model_publication_on_first_send() {
+    let (_temp, app, _workspace) = fixture().await;
+    publish(&app).await;
+    let mut provider = provider_with(&app, "planner-publication", true).await;
+    let session = persisted_planner(&app, &provider).await;
+    let publication = hold_first_send_at_publication(&app, &session, &provider).await;
+    drop(publication);
+
+    let request = provider.next_request("first planner turn").await;
+    assert_base_system_prompt(&request);
+    let messages = transcript(&request);
+    let prompts = messages
+        .iter()
+        .filter(|(_, text)| text == "hello")
+        .collect::<Vec<_>>();
+    assert_eq!(prompts.len(), 1);
+    assert_eq!(prompts[0].0, "user");
+    assert_eq!(
+        request
+            .to_string()
+            .matches("Always begin with `board_get()`.")
+            .count(),
+        1
+    );
+    wait_for_turn_end(&session).await;
+    assert_eq!(provider.connections.load(Ordering::SeqCst), 1);
+}
+
+#[tokio::test]
+async fn persisted_planner_refuses_a_withdrawn_publication_after_waiting() {
+    let (_temp, app, _workspace) = fixture().await;
+    publish(&app).await;
+    let provider = provider_with(&app, "planner-removed", true).await;
+    let session = persisted_planner(&app, &provider).await;
+    let publication = hold_first_send_at_publication(&app, &session, &provider).await;
+    app.gcx.published_chat_caps.store(None);
+    drop(publication);
+    wait_for_recovery(&session, "authority_changed").await;
+    assert_eq!(provider.connections.load(Ordering::SeqCst), 0);
+}
+
+#[tokio::test]
+async fn persisted_planner_stops_waiting_if_publication_stalls() {
+    let (_temp, app, _workspace) = fixture().await;
+    publish(&app).await;
+    let provider = provider_with(&app, "planner-stalled", true).await;
+    let session = persisted_planner(&app, &provider).await;
+    let _publication = hold_first_send_at_publication(&app, &session, &provider).await;
+    tokio::time::pause();
+    tokio::time::advance(std::time::Duration::from_secs(2)).await;
+    tokio::time::timeout(
+        std::time::Duration::from_millis(100),
+        wait_for_recovery(&session, "provider_unavailable"),
+    )
+    .await
+    .expect("the original two-second startup deadline must still apply");
+    assert_eq!(provider.connections.load(Ordering::SeqCst), 0);
+}
+
+#[tokio::test]
+async fn persisted_planner_can_cancel_while_waiting_for_publication() {
+    let (_temp, app, _workspace) = fixture().await;
+    publish(&app).await;
+    let provider = provider_with(&app, "planner-cancel", true).await;
+    let session = persisted_planner(&app, &provider).await;
+    let _publication = hold_first_send_at_publication(&app, &session, &provider).await;
+    let mut events = session.lock().await.subscribe();
+    session.lock().await.cancel_execution();
+    tokio::time::timeout(TIMEOUT, async {
+        loop {
+            let event: Value = serde_json::from_str(&events.recv().await.unwrap()).unwrap();
+            if event["type"] == "turn_progress_updated" {
+                assert_eq!(event["turn_progress"]["stage"], "cancelled");
+                break;
+            }
+        }
+    })
+    .await
+    .expect("cancellation must end the pending preamble");
+    assert_eq!(provider.connections.load(Ordering::SeqCst), 0);
+}
+
 #[tokio::test]
 async fn fresh_first_reply_waits_for_model_publication_and_preserves_history() {
     for edit_while_waiting in [false, true] {
@@ -250,38 +417,7 @@ async fn fresh_first_reply_waits_for_model_publication_and_preserves_history() {
         );
         candidate.fresh_client_chat = true;
         let session = register(&app, candidate).await;
-        let mut events = session.lock().await.subscribe();
-        let entered = Arc::new(tokio::sync::Notify::new());
-        let release = Arc::new(tokio::sync::Notify::new());
-        let (hook, _) = at_installation({
-            let (entered, release) = (entered.clone(), release.clone());
-            move |call| {
-                let (entered, release) = (entered.clone(), release.clone());
-                async move {
-                    if call == 1 {
-                        entered.notify_one();
-                        release.notified().await;
-                    }
-                }.boxed()
-            }
-        });
-        let _hook = hook_installation(&session, Point::BeforeInstall, hook).await;
-        queued_send(&app, &session, "startup-send").await;
-        tokio::time::timeout(TIMEOUT, entered.notified()).await.unwrap();
-        let publication = app.gcx.hold_chat_caps_publication();
-        release.notify_one();
-        tokio::time::timeout(TIMEOUT, async {
-            loop {
-                let event: Value = serde_json::from_str(&events.recv().await.unwrap()).unwrap();
-                if event["type"] == "turn_progress_updated"
-                    && event["turn_progress"]["stage"] == "waiting_for_startup_model"
-                {
-                    assert_eq!(event["turn_progress"]["turn_id"], 1);
-                    break;
-                }
-            }
-        }).await.expect("the first reply must surface its wait");
-        assert_eq!(provider.connections.load(Ordering::SeqCst), 0);
+        let publication = hold_first_send_at_publication(&app, &session, &provider).await;
         let user_id = {
             let mut live = session.lock().await;
             let mut messages = live.messages.clone();
@@ -295,20 +431,7 @@ async fn fresh_first_reply_waits_for_model_publication_and_preserves_history() {
         };
         drop(publication);
         if edit_while_waiting {
-            tokio::time::timeout(TIMEOUT, async {
-                loop {
-                    if session.lock().await.messages.iter().any(|message| {
-                        message.extra.get("event").is_some_and(|event| {
-                            event["source"] == "chat.recovery"
-                                && event["payload"]["code"] == "authority_changed"
-                                && event["payload"]["delivery_state"] == "known_unsent"
-                        })
-                    }) {
-                        break;
-                    }
-                    tokio::time::sleep(std::time::Duration::from_millis(10)).await;
-                }
-            }).await.expect("a real edit must refuse the original reply");
+            wait_for_recovery(&session, "authority_changed").await;
             assert_eq!(provider.connections.load(Ordering::SeqCst), 0);
         } else {
             let request = provider.next_request("original first reply after model setup").await;
