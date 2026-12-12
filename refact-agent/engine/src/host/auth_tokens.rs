@@ -1,3 +1,5 @@
+pub mod browser_form;
+
 use axum::http::{header, HeaderMap};
 
 pub fn origin_is_trusted_ide_webview(origin: &str) -> bool {
