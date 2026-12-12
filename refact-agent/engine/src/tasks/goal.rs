@@ -318,6 +318,59 @@ tokio::task_local! {
     static TASK_GOAL_BUSY_WAIT: Arc<tokio::sync::Notify>;
 }
 
+fn superseded_tool_timing(previous: &ChatMessage, next: &ChatMessage) -> Result<bool, String> {
+    if previous.role != "assistant"
+        || previous.message_id.is_empty()
+        || previous.message_id != next.message_id
+    {
+        return Ok(false);
+    }
+    let mut updated = previous.clone();
+    let mut changed = false;
+    for (old, new) in updated
+        .tool_calls
+        .iter_mut()
+        .flatten()
+        .zip(next.tool_calls.iter().flatten())
+    {
+        if old.started_at_ms.is_none() && new.started_at_ms.is_some() {
+            old.started_at_ms = new.started_at_ms;
+            changed = true;
+        }
+        if old.completed_at_ms.is_none() && new.completed_at_ms.is_some() {
+            old.completed_at_ms = new.completed_at_ms;
+            changed = true;
+        }
+    }
+    let bytes = |m: &ChatMessage| serde_json::to_vec(m).map_err(|e| e.to_string());
+    Ok(changed && bytes(&updated)? == bytes(next)?)
+}
+
+fn recover_planner_timings(
+    session: &mut crate::chat::types::ChatSession,
+    report: usize,
+) -> Result<bool, String> {
+    let tail = &session.messages[report..];
+    let mut kept = Vec::with_capacity(tail.len());
+    for (index, message) in tail.iter().enumerate() {
+        if let Some(next) = tail.get(index + 1) {
+            if superseded_tool_timing(message, next)? {
+                continue;
+            }
+        }
+        kept.push(message.clone());
+    }
+    if kept.len() == tail.len() || refact_core::active_context::active_context(&kept).is_err() {
+        return Ok(false);
+    }
+    session.messages.truncate(report);
+    session.messages.extend(kept);
+    session.refresh_persistence_history();
+    session.reset_sent_provider_history();
+    session.emit_snapshot();
+    Ok(true)
+}
+
 fn recover_replayed_controls(
     session: &mut crate::chat::types::ChatSession,
     controls: &[ChatMessage],
@@ -343,6 +396,9 @@ fn recover_replayed_controls(
     let Some(index) = session.messages.iter().rposition(is_reconstruction_report) else {
         return Ok(false);
     };
+    if recover_planner_timings(session, index)? {
+        return Ok(true);
+    }
     let report = match parse_reconstruction_report(&session.messages[index]) {
         Ok(report) => report,
         Err(_) => return Ok(false),
@@ -369,9 +425,7 @@ fn recover_replayed_controls(
             let Some(expected) = canonical.get(&message.message_id) else {
                 return Ok(false);
             };
-            if !control_message(message)
-                || !control_message(&recovered[*previous])
-                || normalize(message)? != *expected
+            if normalize(message)? != *expected
                 || normalize(&recovered[*previous])? != *expected
             {
                 return Ok(false);
@@ -650,6 +704,7 @@ async fn hydrate_session_task_goal_once(
     epoch.validate_registry(&sessions)?;
     let mut session = epoch.lock_current()?;
     if let Some(canonical) = record.as_ref() {
+        recover_replayed_controls(&mut session, &canonical.messages)?;
         if let Some(ledger) = recover_contention_hold(&session, canonical, task_id)? {
             let mut held = canonical
                 .snapshot(task_id)
@@ -799,7 +854,6 @@ async fn hydrate_session_task_goal_once(
             }
             return Ok(Hydration::Persist);
         }
-        recover_replayed_controls(&mut session, &record.messages)?;
         if session.task_goal_messages.is_some()
             && session.goal.as_ref().is_some_and(|goal| {
                 goal.revision == record.revision
@@ -2676,6 +2730,123 @@ mod tests {
         assert!(resumed.active);
         assert_eq!(resumed.status, GoalStatus::Active);
         }).await.expect("task goal recovery regression timed out");
+    }
+
+    fn timing_snapshots() -> Vec<ChatMessage> {
+        let mut message: ChatMessage = serde_json::from_value(serde_json::json!({
+            "role": "assistant", "message_id": "reply", "content": "checking",
+            "tool_calls": ([(0, "one"), (1, "two")].map(|(index, id)| serde_json::json!({
+                "index": index, "id": id, "type": "function",
+                "function": {"name": "get_goal", "arguments": "{}"}
+            })))
+        }))
+        .unwrap();
+        let mut snapshots = vec![message.clone()];
+        for index in 0..2 {
+            message.tool_calls.as_mut().unwrap()[index].started_at_ms = Some(10);
+            snapshots.push(message.clone());
+            message.tool_calls.as_mut().unwrap()[index].completed_at_ms = Some(20);
+            snapshots.push(message.clone());
+        }
+        snapshots
+    }
+
+    #[test]
+    fn planner_history_does_not_merge_conflicting_or_separated_calls() {
+        for conflict in ["arguments", "time", "separated", "other duplicate"] {
+            let (mut session, controls) = replayed_session("planner");
+            session.messages.truncate(1);
+            let mut rows = timing_snapshots();
+            let last = &mut rows.last_mut().unwrap().tool_calls.as_mut().unwrap()[0];
+            match conflict {
+                "arguments" => last.function.arguments = r#"{"changed":true}"#.into(),
+                "time" => last.started_at_ms = Some(99),
+                "separated" => rows.insert(1, ChatMessage::new("user".into(), "turn".into())),
+                _ => {
+                    let mut user = ChatMessage::new("user".into(), "turn".into());
+                    user.message_id = "conversation-user".into();
+                    rows.push(user);
+                }
+            }
+            session.messages.extend(rows);
+            let original = serde_json::to_vec(&session.messages).unwrap();
+            assert!(
+                !recover_replayed_controls(&mut session, &controls).unwrap(),
+                "{conflict}"
+            );
+            assert_eq!(
+                serde_json::to_vec(&session.messages).unwrap(),
+                original,
+                "{conflict}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn planner_history_reopens_timing_snapshots_without_replaying_tools_or_failed_input() {
+        let (_temp, app, task_id, chat_id) = task_fixture().await;
+        let (mut session, controls) = replayed_session(&chat_id);
+        session.thread.task_meta = Some(TaskMeta {
+            task_id: task_id.clone(),
+            role: "planner".into(),
+            planner_chat_id: Some(chat_id.clone()),
+            ..Default::default()
+        });
+        let record = commit_task_goal(app.gcx.clone(), &task_id, &chat_id, 0, controls, vec![])
+            .await
+            .unwrap();
+        session.set_goal_projection(record.snapshot(&task_id));
+        session.messages.truncate(1);
+        session.messages.extend(timing_snapshots());
+        let completed = session.messages.last().unwrap().clone();
+        let suffix = session.messages.len();
+        for id in ["one", "two"] {
+            let mut result = ChatMessage::new("tool".into(), format!("result {id}"));
+            result.message_id = format!("result-{id}");
+            result.tool_call_id = id.into();
+            session.messages.push(result);
+        }
+        for (role, text) in [("user", "status?"), ("error", "send failed")] {
+            let mut msg = ChatMessage::new(role.into(), text.into());
+            msg.message_id = format!("blocked-{role}");
+            msg.extra.insert("_ui_only".into(), true.into());
+            session.messages.push(msg);
+        }
+        let mut expected = vec![session.messages[0].clone(), completed];
+        expected.extend_from_slice(&session.messages[suffix..]);
+        assert!(active_context(&session.messages).is_err());
+        let snapshot = crate::chat::trajectories::trajectory_snapshot_from_session(&session);
+        crate::chat::trajectories::save_trajectory_snapshot(app.gcx.clone(), snapshot)
+            .await
+            .unwrap();
+        let restored = crate::chat::get_or_create_session_with_trajectory(
+            app.clone(),
+            &app.chat.sessions,
+            &chat_id,
+        )
+        .await
+        .unwrap();
+        let guard = restored.lock().await;
+        active_context(&guard.messages).expect("the owner must reopen with valid active history");
+        assert_eq!(
+            serde_json::to_vec(&guard.messages).unwrap(),
+            serde_json::to_vec(&expected).unwrap()
+        );
+        assert_eq!(guard.goal.as_ref().unwrap().status, GoalStatus::Paused);
+        assert!(!guard.has_pending_tool_result_window());
+        drop(guard);
+        hydrate_session_task_goal(app.gcx.clone(), &restored)
+            .await
+            .unwrap();
+        assert_eq!(restored.lock().await.messages.len(), expected.len());
+        crate::chat::trajectories::wait_live_writer_for_test(&app, &restored).await;
+        let saved = crate::chat::trajectories::load_trajectory_for_chat(app.gcx.clone(), &chat_id)
+            .await
+            .unwrap();
+        assert_eq!(
+            serde_json::to_vec(&saved.messages).unwrap(),
+            serde_json::to_vec(&expected).unwrap()
+        );
     }
 
     #[tokio::test]

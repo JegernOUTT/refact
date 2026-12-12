@@ -1236,6 +1236,32 @@ fn skill_history_digest(messages: &[ChatMessage]) -> Result<[u8; 32], String> {
     Ok(sha2::Sha256::digest(bytes).into())
 }
 
+fn projected_history(session: &ChatSession) -> Result<(Vec<ChatMessage>, usize), String> {
+    let mut messages = refact_core::active_context::active_context(&session.messages)
+        .map_err(|error| error.to_string())?
+        .messages;
+    let before = messages.len();
+    if session.task_goal_messages.is_some() {
+        let controls = session.try_accepted_control_projection()?.messages;
+        super::linearize::append_task_goal_context(&mut messages, controls);
+    }
+    Ok((messages, before))
+}
+
+fn generation_history(session: &mut ChatSession) -> Result<Vec<ChatMessage>, String> {
+    let (messages, before) = projected_history(session)?;
+    for control in &messages[before..] {
+        let mut queued = session
+            .post_tool_side_effects
+            .iter()
+            .chain(session.pending_deliveries.iter().flat_map(|d| &d.messages));
+        if !queued.any(|m| m.message_id == control.message_id) {
+            session.append_admitted_input(control.clone());
+        }
+    }
+    Ok(messages)
+}
+
 fn verify_skill_history(
     session: &ChatSession,
     version: u64,
@@ -1249,14 +1275,7 @@ fn verify_skill_history(
         return Err(SKILL_HISTORY_CHANGED.into());
     }
     // The persistence version also changes for metadata such as the generated title.
-    let mut messages = refact_core::active_context::active_context(&session.messages)
-        .map_err(|error| error.to_string())?
-        .messages;
-    if session.task_goal_messages.is_some() {
-        let controls = session.try_accepted_control_projection()?.messages;
-        super::linearize::append_task_goal_context(&mut messages, controls);
-    }
-    if skill_history_digest(&messages)? != expected {
+    if skill_history_digest(&projected_history(session)?.0)? != expected {
         return Err(SKILL_HISTORY_CHANGED.into());
     }
     Ok(())
@@ -5055,19 +5074,7 @@ async fn run_llm_generation_with_progress(
         if !execution_current(&session) {
             return Err(super::stream_core::GOAL_RUN_SEND_REFUSED.to_owned().into());
         }
-        let mut messages = refact_core::active_context::active_context(&session.messages)
-            .map_err(|error| error.to_string())?
-            .messages;
-        if session.task_goal_messages.is_some() {
-            let controls = session.try_accepted_control_projection()?.messages;
-            let before = messages.len();
-            super::linearize::append_task_goal_context(&mut messages, controls);
-            for control in messages[before..].iter().cloned() {
-                session.messages.push(control);
-                session.increment_version();
-                session.touch();
-            }
-        }
+        let mut messages = generation_history(&mut session)?;
         let startup = crate::ext::skill_activation::StartupWorkflow::from_preamble(&thread.mode, &messages);
         if !crate::ext::skill_activation::startup_matches(startup, &session.active_skill_instances) {
             return Err("Startup skill changed while preparing the request. Retry the reply."
@@ -9364,6 +9371,112 @@ mod tests {
             content: ChatContent::SimpleText(content.to_string()),
             ..Default::default()
         }
+    }
+
+    #[test]
+    fn planner_history_keeps_folded_updates_out_of_later_requests() {
+        use refact_chat_api::role_projection::{fold_role_messages, ProjectedRole, ProjectionLimits};
+        use refact_core::active_context::make_reconstruction_report;
+
+        let mut session = ChatSession::new("planner".into());
+        let mut goal = crate::chat::internal_roles::goal(
+            "task_planner",
+            1,
+            "approved",
+            None,
+            true,
+            Default::default(),
+        );
+        goal.message_id = "base".into();
+        let mut controls = vec![goal];
+        for seq in 1..=3 {
+            let mut delta = crate::chat::internal_roles::goal_delta(
+                "tool.update_goal",
+                serde_json::json!({"seq": seq}),
+                format!("update {seq}"),
+            );
+            delta.message_id = format!("delta-{seq}");
+            controls.push(delta);
+        }
+        let folded = fold_role_messages(
+            ProjectedRole::Goal,
+            &controls,
+            ProjectionLimits {
+                checkpoint_after_deltas: 1,
+                max_chars: 4096,
+            },
+        );
+        assert_eq!(folded.len(), 3);
+        session
+            .add_message(make_reconstruction_report(folded.clone(), Default::default()).unwrap());
+        session.task_goal_messages = Some(controls);
+        let request = generation_history(&mut session).unwrap();
+        assert_eq!(
+            serde_json::to_value(&request).unwrap(),
+            serde_json::to_value(&folded).unwrap()
+        );
+        assert_eq!(session.messages.len(), 1);
+
+        let mut queued = crate::chat::internal_roles::goal_delta(
+            "tool.update_goal",
+            serde_json::json!({"seq": 4}),
+            "after rebuild",
+        );
+        queued.message_id = "delta-4".into();
+        session.queue_post_tool_side_effect(queued);
+        let projected = generation_history(&mut session).unwrap();
+        assert_eq!(projected.last().unwrap().message_id, "delta-4");
+        assert_eq!(session.messages.len(), 1);
+        session.drain_post_tool_side_effects();
+        let delivered = generation_history(&mut session).unwrap();
+        assert_eq!(delivered.len(), folded.len() + 1);
+        assert_eq!(delivered.last().unwrap().message_id, "delta-4");
+    }
+
+    #[test]
+    fn planner_history_keeps_timing_updates_on_one_saved_assistant() {
+        use refact_core::active_context::{active_context, make_reconstruction_report};
+
+        let mut session = ChatSession::new("planner".into());
+        let mut user = make_user_msg("continue");
+        user.message_id = "question".into();
+        session.add_message(make_reconstruction_report(vec![user], Default::default()).unwrap());
+        let mut goal = crate::chat::internal_roles::goal(
+            "task_planner",
+            1,
+            "approved",
+            None,
+            true,
+            Default::default(),
+        );
+        goal.message_id = "approved-goal".into();
+        session.task_goal_messages = Some(vec![goal]);
+        let request = generation_history(&mut session).unwrap();
+        assert_eq!(request.last().unwrap().message_id, "approved-goal");
+        session.add_message(make_assistant_with_tool_call("lookup", "get_goal"));
+        assert!(session.stamp_tool_call_timing("lookup", Some(10), None));
+        assert!(session.stamp_tool_call_timing("lookup", None, Some(20)));
+        session.add_message(make_tool_msg("lookup", "result"));
+
+        let saved: Vec<_> = session.persistence_history.iter().cloned().collect();
+        let restored = active_context(&saved).unwrap();
+        assert_eq!(
+            serde_json::to_vec(&saved).unwrap(),
+            serde_json::to_vec(&session.messages).unwrap()
+        );
+        let assistant = &restored.messages[restored.messages.len() - 2];
+        let call = &assistant.tool_calls.as_ref().unwrap()[0];
+        assert_eq!(
+            (call.started_at_ms, call.completed_at_ms),
+            (Some(10), Some(20))
+        );
+        assert_eq!(restored.messages.last().unwrap().tool_call_id, call.id);
+        let next = generation_history(&mut session).unwrap();
+        assert_eq!(
+            serde_json::to_value(&next[..request.len()]).unwrap(),
+            serde_json::to_value(&request).unwrap()
+        );
+        assert_eq!(next.len(), request.len() + 2);
     }
 
     fn context_limit_error(message: &str, partial_output_emitted: bool) -> LlmStreamError {

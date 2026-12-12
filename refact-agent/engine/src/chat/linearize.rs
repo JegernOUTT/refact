@@ -22,6 +22,40 @@ pub(crate) fn append_task_goal_context(
         .filter(|message| !message.message_id.is_empty())
         .map(|message| message.message_id.clone())
         .collect();
+    for message in messages.iter() {
+        let Some(checkpoint) = refact_chat_api::role_projection::checkpoint_provenance(message)
+        else {
+            continue;
+        };
+        let event = &message.extra["event"];
+        let payload = &event["payload"];
+        let Some(base) = controls
+            .iter()
+            .position(|m| m.message_id == checkpoint.approved_message_id)
+        else {
+            continue;
+        };
+        let folded: Vec<_> = controls[base + 1..]
+            .iter()
+            .filter(|m| {
+                m.role == "event"
+                    && m.extra
+                        .get("event")
+                        .is_some_and(|e| e["subkind"] == event["subkind"])
+                    && !(event["subkind"] == "goal_delta"
+                        && (crate::chat::goal_role::is_plan_delta(m)
+                            || crate::chat::goal_role::is_task_delta(m)))
+            })
+            .take(checkpoint.folded_deltas)
+            .map(|m| m.message_id.as_str())
+            .collect();
+        if folded.len() == checkpoint.folded_deltas
+            && folded.first().copied() == payload["first_folded_message_id"].as_str()
+            && folded.last().copied() == payload["last_folded_message_id"].as_str()
+        {
+            seen.extend(folded.into_iter().map(str::to_owned));
+        }
+    }
     messages.extend(controls.into_iter().filter(|control| {
         !control.message_id.is_empty() && seen.insert(control.message_id.clone())
     }));
