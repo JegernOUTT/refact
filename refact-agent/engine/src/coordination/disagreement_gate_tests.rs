@@ -7,7 +7,7 @@ use refact_work_core::store::records::{
     now_ms, DisagreementPosition, DisagreementRecord, DisagreementStatus, EvidenceKind, EvidenceRef,
 };
 use refact_work_core::{DisagreementFiling, ProjectKey, WorkKey};
-use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::io::AsyncWriteExt;
 
 use super::disagreement::{completion_gate_blocks, ledger_for};
 use crate::app_state::AppState;
@@ -188,16 +188,9 @@ async fn start_review_server() -> (String, Arc<AtomicUsize>, tokio::task::JoinHa
     let server_hits = hits.clone();
     let server = tokio::spawn(async move {
         let (mut socket, _) = listener.accept().await.unwrap();
-        let mut request = Vec::new();
-        let mut chunk = [0; 4096];
-        loop {
-            let read = socket.read(&mut chunk).await.unwrap();
-            assert_ne!(read, 0, "request closed before headers arrived");
-            request.extend_from_slice(&chunk[..read]);
-            if request.windows(4).any(|window| window == b"\r\n\r\n") {
-                break;
-            }
-        }
+        // Consume the whole request: closing with request bytes unread aborts the connection
+        // with a reset (XNU tcp_disconnect drops it), which can fail the client's request.
+        crate::chat::generation_retry_fixture::read_provider_request(&mut socket).await;
         server_hits.fetch_add(1, Ordering::SeqCst);
         let response_body = b"data: {\"choices\":[{\"delta\":{\"content\":\"PASS\"},\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n\n";
         let headers = format!(

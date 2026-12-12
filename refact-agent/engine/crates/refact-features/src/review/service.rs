@@ -539,8 +539,10 @@ pub async fn resolve_review(
     }
     let mut found = None;
     for root in roots {
+        // Spelled as the owner's root below is (`dunce`): on Windows a plain canonical path keeps
+        // the verbatim `\\?\` prefix and would never equal it.
         let root = match tokio::fs::canonicalize(root).await {
-            Ok(r) => r,
+            Ok(r) => dunce::simplified(&r).to_path_buf(),
             Err(_) => continue,
         };
         if !root.join(".refact/reviews/reviews.sqlite").exists() {

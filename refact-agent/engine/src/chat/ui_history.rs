@@ -793,8 +793,8 @@ mod tests {
         let router = Router::new()
             .route("/chats/:chat_id/history", axum::routing::get(get_history))
             .with_state(app);
-        let root = tempfile::tempdir().unwrap();
-        let root_path = root.path().canonicalize().unwrap();
+        let root = crate::test_paths::tempdir();
+        let root_path = root.path().to_path_buf();
         *gcx.documents_state.workspace_folders.lock().unwrap() = vec![root_path.clone()];
         let mut chat = ChatSession::new("chat".into());
         chat.work_project_root = Some(root_path);
@@ -887,9 +887,9 @@ mod tests {
             .route("/chats/:chat_id/history", axum::routing::get(get_history))
             .route("/chats/:chat_id/messages/:message_id", axum::routing::get(get_message))
             .with_state(app);
-        let root = tempfile::tempdir().unwrap();
-        let root_path = root.path().canonicalize().unwrap();
-        let outside = tempfile::tempdir().unwrap();
+        let root = crate::test_paths::tempdir();
+        let root_path = root.path().to_path_buf();
+        let outside = crate::test_paths::tempdir();
         *gcx.documents_state.workspace_folders.lock().unwrap() = vec![root_path.clone()];
         let mut chat = ChatSession::new("chat".into());
         chat.work_project_root = Some(root_path.clone());
@@ -915,7 +915,7 @@ mod tests {
         assert_eq!(before, WINDOW_ROWS + 5);
         let visible = Arc::new(Mutex::new(chat));
         let mut hidden = ChatSession::new("hidden".into());
-        hidden.work_project_root = Some(outside.path().canonicalize().unwrap());
+        hidden.work_project_root = Some(outside.path().to_path_buf());
         let hidden_revision = hidden.ui_history_revision.clone();
         hidden.add_message(ChatMessage { message_id: "row-1".into(), role: "tool".into(), ..Default::default() });
         {
@@ -1000,8 +1000,8 @@ mod tests {
             .route("/v1/chats/:chat_id/history", axum::routing::get(get_history))
             .route("/v1/chats/:chat_id/history/message", axum::routing::get(get_history_message))
             .with_state(app);
-        let root = tempfile::tempdir().unwrap();
-        let root_path = root.path().canonicalize().unwrap();
+        let root = crate::test_paths::tempdir();
+        let root_path = root.path().to_path_buf();
         *gcx.documents_state.workspace_folders.lock().unwrap() = vec![root_path.clone()];
         let mut chat = ChatSession::new("chat".into());
         chat.work_project_root = Some(root_path);

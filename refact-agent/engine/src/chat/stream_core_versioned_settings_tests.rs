@@ -597,7 +597,7 @@ fn command_credential(dir: &tempfile::TempDir) -> refact_core::provider_types::C
     #[cfg(not(windows))]
     let (command, args) = ("sh", ["-c", "echo hit >> calls; echo fixture-command-key"]);
     #[cfg(windows)]
-    let (command, args) = ("cmd", ["/C", "echo hit>>calls && echo fixture-command-key"]);
+    let (command, args) = ("cmd", ["/C", ">>calls echo hit&&echo fixture-command-key"]);
     serde_json::from_value(
         json!({"type":"command", "command":command, "args":args, "cwd":dir.path()}),
     )
@@ -1295,41 +1295,67 @@ async fn definitive_401_refreshes_once_unless_stopped() {
         let (app, mut params, scope, _) = http_fixture(&listener, provider, false).await;
         let dir = tempfile::tempdir().unwrap();
         let calls = dir.path().join("calls");
+        // Block the refresh until the test has canceled the stream. A fixed
+        // sleep races with the test, and cmd's timeout cannot use null stdin.
+        if stop {
+            std::fs::write(dir.path().join("hold-refresh"), "").unwrap();
+        }
         #[cfg(not(windows))]
-        let (program, script) = (
+        let (program, args) = (
             "sh",
-            if stop {
-                "echo hit >> calls; if test -f first; then sleep 3; fi; touch first; echo fixture-command-key"
-            } else {
-                "echo hit >> calls; if test -f first; then echo refreshed-key; else touch first; echo fixture-command-key; fi"
-            },
+            vec!["-c", "echo hit >> calls; if test -f first; then while test -f hold-refresh; do sleep 0.05; done; echo refreshed-key; else touch first; echo fixture-command-key; fi"],
         );
         #[cfg(windows)]
-        let (program, script) = (
-            "cmd",
-            if stop {
-                "echo hit>>calls & if exist first (timeout /t 3) & type nul >first & echo fixture-command-key"
-            } else {
-                "echo hit>>calls & if exist first (echo refreshed-key) else (type nul >first & echo fixture-command-key)"
-            },
-        );
-        let flag = if cfg!(windows) { "/C" } else { "-c" };
+        let (program, args) = {
+            std::fs::write(
+                dir.path().join("credential-fixture.cmd"),
+                concat!(
+                    "@echo off\r\n",
+                    ">>calls echo hit\r\n",
+                    "if exist first goto refresh\r\n",
+                    "type nul >first\r\n",
+                    "echo fixture-command-key\r\n",
+                    "exit /b 0\r\n",
+                    ":refresh\r\n",
+                    "if not exist hold-refresh goto ready\r\n",
+                    "ping.exe -n 2 127.0.0.1 >nul\r\n",
+                    "goto refresh\r\n",
+                    ":ready\r\n",
+                    "echo refreshed-key\r\n",
+                ),
+            )
+            .unwrap();
+            ("cmd", vec!["/D", "/C", "credential-fixture.cmd"])
+        };
         params.model_rec.api_key.clear();
-        params.model_rec.credential = Some(serde_json::from_value(json!({"type":"command", "command":program, "args":[flag,script], "cwd":dir.path()})).unwrap());
+        params.model_rec.credential = Some(serde_json::from_value(json!({"type":"command", "command":program, "args":args, "cwd":dir.path()})).unwrap());
         install_endpoint(&app, &params.model_rec, params.model_rec.endpoint.clone()).await;
-        let peer = async {
-            let (mut socket, first) = read_request(&listener).await;
+        let outcome = tokio::time::timeout(DEADLINE, async {
+            let stream = run(app, params, scope.clone());
+            tokio::pin!(stream);
+            let (mut socket, first) = tokio::select! {
+                request = read_request(&listener) => request,
+                _ = &mut stream => panic!("stream finished before the initial credential reached the wire"),
+            };
             assert!(first
                 .to_ascii_lowercase()
                 .contains("authorization: bearer fixture-command-key"));
             reply(&mut socket, "401 Unauthorized", "", "denied").await;
             if stop {
-                while std::fs::read_to_string(&calls).unwrap().lines().count() < 2 {
-                    tokio::time::sleep(Duration::from_millis(10)).await;
+                tokio::select! {
+                    _ = async {
+                        while std::fs::read_to_string(&calls).unwrap().lines().count() < 2 {
+                            tokio::time::sleep(Duration::from_millis(10)).await;
+                        }
+                    } => {}
+                    _ = &mut stream => panic!("stream finished before credential refresh was canceled"),
                 }
                 scope.session.lock().await.abort_stream();
             } else {
-                let (mut socket, second) = read_request(&listener).await;
+                let (mut socket, second) = tokio::select! {
+                    request = read_request(&listener) => request,
+                    _ = &mut stream => panic!("stream finished before the refreshed credential reached the wire"),
+                };
                 assert!(second.starts_with("POST /v1/responses HTTP/1.1"));
                 assert!(second
                     .to_ascii_lowercase()
@@ -1340,9 +1366,7 @@ async fn definitive_401_refreshes_once_unless_stopped() {
                 assert_eq!(second_body, first_body, "refresh must not change wire bytes");
                 reply(&mut socket, "200 OK", SSE, COMPLETED).await;
             }
-        };
-        let (outcome, ()) = tokio::time::timeout(DEADLINE, async {
-            tokio::join!(run(app, params, scope.clone()), peer)
+            stream.await
         })
         .await
         .unwrap();

@@ -411,7 +411,17 @@ fn send_sigkill(process_id: i32) -> Result<(), std::io::Error> {
 
 #[cfg(unix)]
 fn send_sigkill_to_group(process_id: u32) -> Result<(), String> {
-    send_sigkill(-(process_id as i32)).map_err(|error| error.to_string())
+    match send_sigkill(-(process_id as i32)) {
+        Ok(()) => Ok(()),
+        Err(error)
+            if crate::process_group::eperm_left_no_live_member(error.raw_os_error(), || {
+                crate::process_group::list_members(process_id as libc::pid_t)
+            }) =>
+        {
+            Ok(())
+        }
+        Err(error) => Err(error.to_string()),
+    }
 }
 
 #[cfg(all(test, unix))]
@@ -2264,6 +2274,15 @@ mod tests {
     use super::*;
     use crate::spill::SpillTarget;
     use crate::transcript::DEFAULT_MAX_BYTES;
+
+    /// macOS refuses this signal with EPERM; the listing shows only the exited leader.
+    #[cfg(unix)]
+    #[test]
+    fn group_sigkill_to_an_exited_unreaped_leader_succeeds() {
+        let mut leader = crate::spawn::tests::exited_unreaped_group_leader();
+        assert_eq!(send_sigkill_to_group(leader.id()), Ok(()));
+        leader.wait().unwrap();
+    }
     use crate::types::{ExecMode, ExecOwnerMeta};
 
     struct DropSignal(Arc<AtomicBool>);

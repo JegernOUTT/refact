@@ -148,7 +148,7 @@ pub async fn provider_fixture(
 }
 
 pub fn project(temp: &tempfile::TempDir, name: &str) -> PathBuf {
-    let root = temp.path().canonicalize().unwrap().join(name);
+    let root = dunce::canonicalize(temp.path()).unwrap().join(name);
     std::fs::create_dir_all(&root).unwrap();
     root
 }

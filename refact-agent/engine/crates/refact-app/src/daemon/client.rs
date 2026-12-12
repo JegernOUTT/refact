@@ -698,6 +698,8 @@ fn spawn_detached_daemon(nonce: Option<&str>) -> Result<Option<tokio::process::C
     let mut command = Command::new(exe);
     command.arg("daemon").stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null());
     if let Some(nonce) = nonce { command.env("REFACT_DAEMON_LAUNCH_NONCE", nonce); }
+    #[cfg(windows)]
+    isolate_launcher_pipes().map_err(|error| format!("cannot isolate launcher pipes: {error}"))?;
     configure_detached(&mut command);
     tokio::process::Command::from(command).spawn().map(Some).map_err(|error| format!("failed to spawn daemon: {error}"))
 }
@@ -713,6 +715,30 @@ fn configure_detached(command: &mut Command) {
             Ok(())
         });
     }
+}
+
+#[cfg(windows)]
+fn isolate_launcher_pipes() -> std::io::Result<()> {
+    use std::os::windows::io::AsRawHandle;
+    use windows_sys::Win32::Foundation::{SetHandleInformation, HANDLE_FLAG_INHERIT};
+    use windows_sys::Win32::Storage::FileSystem::{GetFileType, FILE_TYPE_PIPE};
+
+    // NUL stdio on the detached daemon does not exclude other inheritable handles.
+    // Clear inheritance without closing the CLI streams or toggling flags back
+    // while another spawn could be in progress.
+    for handle in [
+        std::io::stdin().as_raw_handle(),
+        std::io::stdout().as_raw_handle(),
+        std::io::stderr().as_raw_handle(),
+    ] {
+        if !handle.is_null()
+            && unsafe { GetFileType(handle) } == FILE_TYPE_PIPE
+            && unsafe { SetHandleInformation(handle, HANDLE_FLAG_INHERIT, 0) } == 0
+        {
+            return Err(std::io::Error::last_os_error());
+        }
+    }
+    Ok(())
 }
 
 #[cfg(windows)]

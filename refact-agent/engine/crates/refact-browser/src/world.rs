@@ -1415,8 +1415,10 @@ impl WorldManager {
             self.mark_initialized(tab.get_target_id(), context_id);
             return Ok(());
         }
+        // The installed instance holds the window. Do not ask CDP to serialize it.
+        let bootstrap = format!("void ({})", wrapped_bootstrap());
         let result = tab
-            .call_method(runtime_evaluate(wrapped_bootstrap(), context_id))
+            .call_method(runtime_evaluate(bootstrap, context_id))
             .map_err(|error| format!("Failed to bootstrap browser utility world: {error}"))?;
         if let Some(exception) = result.exception_details {
             return Err(format!(
@@ -2790,6 +2792,63 @@ mod tests {
         manager.contexts_cleared(TAB);
         assert_eq!(manager.context_for_frame(TAB, &FRAME.to_string()), None);
         assert_eq!(manager.context_for_frame(TAB, &"child".to_string()), None);
+    }
+
+    #[test]
+    #[ignore = "launches an isolated owned Chrome; enable with REFACT_DISCOVERY_CHROME=1"]
+    fn owned_chrome_bootstraps_a_cold_utility_world_by_value() {
+        assert_eq!(std::env::var("REFACT_DISCOVERY_CHROME").as_deref(), Ok("1"));
+        let profile = tempfile::tempdir().unwrap();
+        let runtime = crate::BrowserRuntime::launch(
+            profile.path().to_owned(),
+            crate::BrowserLaunchOptions {
+                headless: true,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let tab = runtime.browser.new_tab().unwrap();
+        let tree = tab
+            .call_method(Page::GetFrameTree(None))
+            .unwrap()
+            .frame_tree;
+        let context = tab
+            .call_method(Page::CreateIsolatedWorld {
+                frame_id: tree.frame.id,
+                world_name: Some(UTILITY_WORLD_NAME.to_owned()),
+                grant_univeral_access: None,
+            })
+            .unwrap()
+            .execution_context_id;
+        let evaluate = |expression: &str| {
+            let result = tab
+                .call_method(runtime_evaluate(expression.to_owned(), context))
+                .unwrap();
+            assert!(result.exception_details.is_none());
+            result.result.value.unwrap()
+        };
+        assert_eq!(
+            evaluate("typeof globalThis.__refact_injected__"),
+            "undefined"
+        );
+        let world = &runtime.world_manager;
+        evaluate(
+            "Object.defineProperty(globalThis, '__refact_injected__', { configurable: true, \
+             set() { throw new Error('installation refused'); } }); true",
+        );
+        let error = world.ensure_bootstrap(&tab, context).unwrap_err();
+        assert!(error.contains("installation refused"), "{error}");
+        assert!(!world.is_initialized(tab.get_target_id(), context));
+        assert_eq!(evaluate("delete globalThis.__refact_injected__"), true);
+
+        world.ensure_bootstrap(&tab, context).unwrap();
+        assert_eq!(
+            evaluate(
+                "const button = document.body.appendChild(document.createElement('button')); \
+                 globalThis.__refact_injected__.getImplicitRole(button)",
+            ),
+            "button"
+        );
     }
 
     #[test]

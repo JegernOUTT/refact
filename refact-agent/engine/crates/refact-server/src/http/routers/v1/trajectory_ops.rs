@@ -1479,7 +1479,7 @@ mod tests {
         AppState,
         Arc<tokio::sync::Mutex<ChatSession>>,
     ) {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = crate::test_paths::tempdir();
         let gcx = crate::global_context::tests::make_test_gcx_with_dirs(
             dir.path().join("cache"), dir.path().join("config"),
         ).await;

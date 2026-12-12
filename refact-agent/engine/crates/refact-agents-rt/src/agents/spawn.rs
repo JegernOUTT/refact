@@ -1945,12 +1945,12 @@ mod bound_child_scope_tests {
     async fn stateless_child_prompt_uses_parent_project_when_active_workspace_is_elsewhere() {
         let (_gcx, app, _, project_a) = super::super::tests::app_with_parent_session("bound-child-parent").await;
         let project_b = tempfile::tempdir().unwrap();
-        let b_root = project_b.path().canonicalize().unwrap();
+        let b_root = dunce::canonicalize(project_b.path()).unwrap();
         *app.gcx.documents_state.workspace_folders.lock().unwrap() = vec![project_b.path().to_path_buf()];
         let request = super::super::tests::subagent_spawn_request("bound-child-parent", "src/a.rs");
         let scope = parent_mode_scope(&app, "bound-child-parent").await.unwrap();
         let config = prepare_launch(&app, &request, "bound-child-stateless", project_a.path().canonicalize().unwrap()).await.unwrap().0.config;
-        assert_eq!(config.bound_scope, Some(crate::yaml_configs::mode_scope::ModeScope::Project(project_a.path().canonicalize().unwrap())));
+        assert_eq!(config.bound_scope, Some(crate::yaml_configs::mode_scope::ModeScope::Project(dunce::canonicalize(project_a.path()).unwrap())));
         assert_ne!(config.bound_scope.as_ref().and_then(crate::yaml_configs::mode_scope::ModeScope::root), Some(b_root.as_path()));
         assert_eq!(scope, config.bound_scope.clone().unwrap());
     }

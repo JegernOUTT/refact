@@ -1183,7 +1183,8 @@ mod tests {
         model.tokenizer_api_key = "private".into();
         let (_, authenticated, _) = resolve_source(&gcx, &model, "").await.unwrap();
         assert_ne!(first, authenticated);
-        assert!(!authenticated.to_string_lossy().contains("private"));
+        let cache_key_path = authenticated.strip_prefix(&gcx.cache_dir).unwrap();
+        assert!(!cache_key_path.to_string_lossy().contains(&model.tokenizer_api_key));
         model.tokenizer_api_key.clear();
         model.tokenizer = "https://example.invalid/a_b".into();
         let (_, second, _) = resolve_source(&gcx, &model, "").await.unwrap();

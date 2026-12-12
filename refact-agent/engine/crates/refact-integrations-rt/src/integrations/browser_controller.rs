@@ -2911,7 +2911,7 @@ fn execute_reset_step(runtime: &mut BrowserRuntime, idx: usize, tabs: &[Arc<Tab>
     })();
     match result {
         Ok(counts) => {
-            runtime.tab_devices.clear();
+            runtime.forget_tab_devices();
             runtime.cpu_throttled_tabs.clear();
             StepResult::success(idx, counts.summary()).with_data(counts.data())
         }
@@ -3410,7 +3410,7 @@ fn execute_chat_reset_step(
             }
             if runtime.tab_devices.contains_key(&id) {
                 restore_tab_to_context(runtime, tab)?;
-                runtime.tab_devices.remove(&id);
+                runtime.forget_tab_device(&id);
                 counts.devices += 1;
             }
         }
@@ -3641,12 +3641,9 @@ fn execute_cdp_send_step(
         Err(error) => return StepResult::failure(idx, "cdp_send artifact store", error),
     };
     fence_raw_emulation(runtime, method, target_id.as_deref());
-    let session = match runtime.cdp_session() {
-        Ok(session) => session,
-        Err(error) => return StepResult::failure(idx, "cdp_send", error),
-    };
     runtime.touch();
-    match session.send(method, params, target_id.as_deref()) {
+    // Unless read-only, this poisons chrome-tool device reattachment for the process.
+    match runtime.send_raw_cdp(method, params, target_id.as_deref()) {
         Ok(mut result) => {
             hide_user_only_targets(&mut result, &runtime.tab_meta);
             cdp_send_result(method, target, warnings, result, idx, &store)

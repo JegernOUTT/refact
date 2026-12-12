@@ -899,7 +899,7 @@ mod tests {
         let gcx = crate::global_context::tests::make_test_gcx().await;
         let app = AppState::from_gcx(gcx.clone()).await;
         let workspace = tempfile::tempdir().unwrap();
-        let root = workspace.path().canonicalize().unwrap();
+        let root = dunce::canonicalize(workspace.path()).unwrap();
         *app.workspace.documents_state.workspace_folders.lock().unwrap() = vec![root.clone()];
         let id = uuid::Uuid::new_v4().to_string();
         let mut live = ChatSession::new(id.clone());
@@ -1008,7 +1008,7 @@ mod tests {
         let gcx = crate::global_context::tests::make_test_gcx().await;
         let app = AppState::from_gcx(gcx.clone()).await;
         let workspace = tempfile::tempdir().unwrap();
-        let root = workspace.path().canonicalize().unwrap();
+        let root = dunce::canonicalize(workspace.path()).unwrap();
         *app.workspace.documents_state.workspace_folders.lock().unwrap() = vec![root.clone()];
         let id = uuid::Uuid::new_v4().to_string();
         let key = chat_key(&gcx, Topic::ChatSkills, &id);
@@ -1248,7 +1248,7 @@ mod tests {
         let gcx = crate::global_context::tests::make_test_gcx().await;
         let app = AppState::from_gcx(gcx.clone()).await;
         let workspace = tempfile::tempdir().unwrap();
-        let root = workspace.path().canonicalize().unwrap();
+        let root = dunce::canonicalize(workspace.path()).unwrap();
         *app.workspace
             .documents_state
             .workspace_folders

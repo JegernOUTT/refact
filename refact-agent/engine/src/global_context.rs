@@ -2114,7 +2114,8 @@ pub mod tests {
     #[tokio::test]
     #[serial_test::serial(runtime_settings)]
     async fn cli_workspace_returns_with_its_privacy_already_published() {
-        let temp = tempfile::tempdir().unwrap();
+        // --workspace-folder is stored canonical.
+        let temp = crate::test_paths::tempdir();
         let cache = temp.path().join("cache");
         let config = temp.path().join("config");
         let root = temp.path().join("workspace");

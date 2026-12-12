@@ -221,8 +221,8 @@ mod tests {
         let new_root = dir.path().join("new");
         std::fs::create_dir(&old_root).unwrap();
         std::fs::create_dir(&new_root).unwrap();
-        let old_root = old_root.canonicalize().unwrap();
-        let new_root = new_root.canonicalize().unwrap();
+        let old_root = dunce::canonicalize(&old_root).unwrap();
+        let new_root = dunce::canonicalize(&new_root).unwrap();
         *gcx.documents_state.workspace_folders.lock().unwrap() = vec![old_root.clone()];
         for (id, root) in [("old-chat", old_root), ("new-chat", new_root.clone())] {
             let mut session = ChatSession::new(id.into());

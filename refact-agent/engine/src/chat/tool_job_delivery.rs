@@ -511,7 +511,7 @@ pub(crate) mod tests {
         Arc<tokio::sync::Mutex<super::super::types::ChatSession>>,
         JobReceipt,
     ) {
-        let temp = tempfile::tempdir().unwrap();
+        let temp = crate::test_paths::tempdir();
         let app = app_in(&temp).await;
         let root = temp.path().join("workspace");
         let context_files = if include_path {
@@ -1340,7 +1340,7 @@ pub(crate) mod tests {
     #[tokio::test(flavor = "current_thread")]
     async fn deferred_freshness_inspection_uses_default_model_mcp_policy() {
         let chat = "default-model-mcp";
-        let temp = tempfile::tempdir().unwrap();
+        let temp = crate::test_paths::tempdir();
         let app = app_in(&temp).await;
         crate::tools::tools_list::tests::install_job_mcp_fixture(&app.gcx).await;
         let mut caps = (*app.gcx.published_chat_caps.load_full().unwrap().caps).clone();
@@ -1662,7 +1662,7 @@ pub(crate) mod tests {
     async fn deferred_round3_catalog_reconnect_wakes_withheld_result() {
         use crate::tools::tools_list::tests::set_job_mcp_fixture;
         let chat = "deferred-tool-reconnect";
-        let temp = tempfile::tempdir().unwrap();
+        let temp = crate::test_paths::tempdir();
         let app = app_in(&temp).await;
         set_job_mcp_fixture(&app.gcx, false).await;
         let mut live = super::super::types::ChatSession::new(chat.into());

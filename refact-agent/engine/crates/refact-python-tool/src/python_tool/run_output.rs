@@ -5,6 +5,41 @@ use serde_json::{json, Value};
 use refact_python_kernel::protocol::WriteOriginal;
 use crate::call_validation::DiffChunk;
 
+/// Use a single display spelling for a read already authorized by the kernel. Do not
+/// canonicalize here: the file or an ancestor could have changed since it was read.
+pub(crate) fn reported_read_path(path: String) -> String {
+    #[cfg(windows)]
+    {
+        // Fs events already carry a lossy string. Do not infer a new alias when a
+        // replacement character may stand for a non-Unicode path component.
+        if path.contains('\u{fffd}') {
+            return path;
+        }
+        let original = Path::new(&path);
+        let plain = dunce::simplified(original);
+        if plain != original && plain.is_absolute() {
+            // Also keep DOS device spellings not covered by dunce's reserved-name list.
+            let has_device_name = plain.components().any(|part| {
+                let std::path::Component::Normal(name) = part else {
+                    return false;
+                };
+                let stem = name
+                    .to_str()
+                    .and_then(|name| name.split('.').next())
+                    .unwrap_or_default();
+                let stem = stem.trim_end_matches(' ');
+                ["CONIN$", "CONOUT$", "COM¹", "COM²", "COM³", "LPT¹", "LPT²", "LPT³"]
+                    .iter()
+                    .any(|device| stem.eq_ignore_ascii_case(device))
+            });
+            if !has_device_name {
+                return plain.to_string_lossy().into_owned();
+            }
+        }
+    }
+    path
+}
+
 #[cfg(test)]
 async fn bounded_files(root: &Path) -> Result<Vec<PathBuf>, String> {
     bounded_files_if_complete(root)
@@ -226,6 +261,36 @@ async fn captured_diff(path: &str, original: Option<&WriteOriginal>) -> Vec<Diff
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn read_report_normalization_only_merges_safe_windows_aliases() {
+        let plain = r"C:\project\notes.txt";
+        let verbatim = r"\\?\C:\project\notes.txt";
+        let report = |path: &str| reported_read_path(path.into());
+        assert_eq!(report(plain), plain);
+        assert_eq!(
+            report(verbatim),
+            if cfg!(windows) { plain } else { verbatim }
+        );
+        for distinct in [r"\\?\C:\project\Notes.txt", r"\\?\C:\other\notes.txt"] {
+            assert_ne!(report(distinct), report(plain), "{distinct}");
+        }
+
+        let long = format!(r"\\?\C:\{}\{}\notes.txt", "a".repeat(125), "b".repeat(125));
+        for verbatim_only in [
+            r"\\?\C:notes.txt",
+            r"\\?\C:\project\notes.txt.",
+            r"\\?\C:\project\notes.txt ",
+            r"\\?\C:\project\..\notes.txt",
+            r"\\?\C:\project\CON.txt",
+            r"\\?\C:\project\COM².txt",
+            "\\\\?\\C:\\project\\notes\u{fffd}.txt",
+            r"\\?\UNC\server\share\notes.txt",
+            &long,
+        ] {
+            assert_eq!(report(verbatim_only), verbatim_only, "{verbatim_only}");
+        }
+    }
 
     #[cfg(any(unix, windows))]
     #[tokio::test]

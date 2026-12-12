@@ -2219,7 +2219,7 @@ mod tests {
 
     #[tokio::test]
     async fn fresh_worker_session_binds_task_storage_and_rejects_id_reuse() {
-        let temp = tempfile::tempdir().unwrap();
+        let temp = crate::test_paths::tempdir();
         let gcx = crate::global_context::tests::make_test_gcx_with_dirs(
             temp.path().join("cache"),
             temp.path().join("config"),

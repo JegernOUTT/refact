@@ -55,6 +55,7 @@ walkdir.workspace = true
 [dev-dependencies]
 refact-lsp = { path = "../..", default-features = false, features = ["test-support"] }
 refact-agents-rt = { path = "../refact-agents-rt", default-features = false, features = ["test-support"] }
+refact-browser = { path = "../refact-browser", features = ["test-support"] }
 refact-llm = { path = "../refact-llm" }
 # Same pinned rev as refact-lsp's dependency.
 rmcp = { git = "https://github.com/modelcontextprotocol/rust-sdk", rev = "e81f92432dd8411ee5f021707e998c4a08e68b12", features = ["client", "transport-child-process", "transport-streamable-http-client-reqwest", "auth"] }

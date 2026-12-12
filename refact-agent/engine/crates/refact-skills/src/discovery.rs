@@ -433,9 +433,15 @@ pub async fn load_skill_full(ext_dirs: &ExtDirs, name: &str) -> Option<SkillFull
 mod tests {
     use super::*;
 
+    /// `load_candidate` takes the canonical directory discovery resolves, so tests that call it
+    /// directly need a canonical temp dir (macOS spells it through /var -> /private/var).
+    fn canonical_tempdir() -> tempfile::TempDir {
+        tempfile::tempdir_in(dunce::canonicalize(std::env::temp_dir()).unwrap()).unwrap()
+    }
+
     #[tokio::test]
     async fn test_load_skill_valid() {
-        let tmp = tempfile::tempdir().unwrap();
+        let tmp = canonical_tempdir();
         let skill_dir = tmp.path().join("skills").join("my_skill");
         tokio::fs::create_dir_all(&skill_dir).await.unwrap();
 
@@ -462,7 +468,7 @@ mod tests {
 
     #[tokio::test]
     async fn test_load_skill_defaults() {
-        let tmp = tempfile::tempdir().unwrap();
+        let tmp = canonical_tempdir();
         let skill_dir = tmp.path().join("skills").join("minimal");
         tokio::fs::create_dir_all(&skill_dir).await.unwrap();
 
@@ -541,7 +547,7 @@ mod tests {
 
     #[tokio::test]
     async fn test_skill_body_under_limit() {
-        let tmp = tempfile::tempdir().unwrap();
+        let tmp = canonical_tempdir();
         let skill_dir = tmp.path().join("skills").join("large_skill");
         tokio::fs::create_dir_all(&skill_dir).await.unwrap();
 

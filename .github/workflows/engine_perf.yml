@@ -60,7 +60,10 @@ jobs:
     if: inputs.source_sha != '' || github.event_name == 'workflow_dispatch' || github.event_name == 'schedule' || contains(github.event.pull_request.labels.*.name, 'engine-perf')
     name: Engine performance benchmarks (Linux x86_64)
     runs-on: ubuntu-latest
-    timeout-minutes: 90
+    # The core unit harness and app integration harnesses build different feature graphs.
+    # Recent runs reached the 90-minute job limit compiling the app, before tool_pool ran.
+    # Leave headroom for cold builds without changing any benchmark invocation or limit.
+    timeout-minutes: 150
     env:
       CARGO_BUILD_JOBS: "2"
     steps:

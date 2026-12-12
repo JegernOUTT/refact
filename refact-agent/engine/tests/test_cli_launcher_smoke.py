@@ -26,6 +26,24 @@ def request(url, route, method="GET", body=None, headers=None):
         connection.close()
 
 
+def captured_cli(command, *, env, cwd, timeout=150):
+    process = subprocess.Popen(command, env=env, cwd=cwd, stdout=subprocess.PIPE,
+                               stderr=subprocess.PIPE, text=True, encoding="utf-8", errors="replace")
+    try:
+        stdout, stderr = process.communicate(timeout=timeout)
+    except subprocess.TimeoutExpired as error:
+        # On Windows subprocess.run drains the pipes again without a timeout, even
+        # if the launcher exited and a detached descendant holds a writer.
+        status = process.poll()
+        reason = "still running" if status is None else f"exited {status} but captured pipes stayed open"
+        raise AssertionError(f"{command[1:]}: launcher {reason} after {timeout}s") from error
+    finally:
+        if process.poll() is None:
+            process.kill()
+            process.wait(timeout=10)
+    return subprocess.CompletedProcess(command, process.returncode, stdout, stderr)
+
+
 def smoke(binary, root, require_gui):
     paths = {name: root / name for name in ("home", "daemon", "foreground", "one", "two")}
     for path in paths.values():
@@ -39,9 +57,7 @@ def smoke(binary, root, require_gui):
     discovery = paths["daemon"] / "daemon.json"
 
     def cli(*args, cwd=None, code=0):
-        result = subprocess.run([binary, *args], env=env, cwd=cwd or paths["one"],
-                                capture_output=True, text=True, encoding="utf-8", errors="replace",
-                                timeout=150, check=False)
+        result = captured_cli([binary, *args], env=env, cwd=cwd or paths["one"])
         assert result.returncode == code, (args, result.returncode, result.stderr[-2000:])
         return result
 
@@ -88,10 +104,13 @@ def smoke(binary, root, require_gui):
     try:
         first = json.loads(cli("--background", "--json", cwd=paths["one"]).stdout)
         assert first["background"] is True and first["project_id"] in first["url"]
+        daemon_pid = json.loads(discovery.read_text(encoding="utf-8"))["pid"]
+        print("Background: captured both streams through EOF", flush=True)
         assert json.loads(cli("--background", "--json", cwd=paths["one"]).stdout)["project_id"] == first["project_id"]
         second = json.loads(cli("--background", "--json", cwd=paths["two"]).stdout)
         assert second["project_id"] != first["project_id"]
         before = json.loads(cli("--status", "--json").stdout)
+        assert before["status"]["pid"] == daemon_pid
         original_pids = {row["project_id"]: row["pid"] for row in before["workers"]}
         assert set(original_pids) == {first["project_id"], second["project_id"]} and all(original_pids.values())
         assert before["bind"] == "127.0.0.1" and before["mdns"] is None

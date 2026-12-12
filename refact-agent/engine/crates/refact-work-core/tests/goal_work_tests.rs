@@ -12,6 +12,15 @@ async fn open(path: &std::path::Path) -> CoordinationStore {
     .unwrap()
 }
 
+/// The read-only goal path opens with SQLITE_OPEN_NOFOLLOW, which refuses a symlink anywhere in
+/// the path; macOS spells its temp dir through /var -> /private/var.
+fn canonical_tempdir() -> tempfile::TempDir {
+    let base = std::env::temp_dir();
+    #[cfg(unix)]
+    let base = std::fs::canonicalize(base).unwrap();
+    tempfile::tempdir_in(base).unwrap()
+}
+
 #[tokio::test]
 async fn goal_survives_reopen_and_only_one_contender_can_adopt() {
     let dir = tempfile::tempdir().unwrap();
@@ -945,7 +954,7 @@ async fn acknowledge_goal_attempt(
 
 #[tokio::test]
 async fn read_only_controller_recovery_is_project_scoped_and_follows_custody() {
-    let dir = tempfile::tempdir().unwrap();
+    let dir = canonical_tempdir();
     let path = dir.path().join("work.sqlite");
     let project = ProjectKey::new("workspace");
     let other = ProjectKey::new("other-workspace");
@@ -1214,7 +1223,7 @@ async fn returning_to_the_same_controller_still_fences_its_old_writes() {
 
 #[tokio::test]
 async fn existing_v10_goal_recovers_before_and_after_attempt_schema_migration() {
-    let dir = tempfile::tempdir().unwrap();
+    let dir = canonical_tempdir();
     let path = dir.path().join("work.sqlite");
     let project = ProjectKey::new("workspace");
     let key = WorkKey::goal("v10-goal");
@@ -1275,7 +1284,7 @@ async fn existing_v10_goal_recovers_before_and_after_attempt_schema_migration() 
 
 #[tokio::test]
 async fn v9_database_accepts_goal_work_after_upgrade() {
-    let dir = tempfile::tempdir().unwrap();
+    let dir = canonical_tempdir();
     let path = dir.path().join("work.sqlite");
     {
         let conn = rusqlite::Connection::open(&path).unwrap();

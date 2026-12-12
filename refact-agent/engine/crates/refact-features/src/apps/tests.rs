@@ -47,6 +47,8 @@ pub(crate) async fn subscribe(app: &crate::app_state::AppState, keys: Vec<TopicK
     conn
 }
 
+// Its users drive a running app runtime, which only Unix starts.
+#[cfg_attr(not(unix), allow(dead_code))]
 pub(crate) async fn subscribe_view(
     app: &crate::app_state::AppState,
     chat_id: Option<&str>,
@@ -73,6 +75,34 @@ async fn runtime_refuses_process_sources_without_private_automation_permissions(
     };
     assert_eq!(error, "private automation runtime permissions unsupported");
     assert!(runtimes.projects.lock().await.is_empty());
+}
+
+/// Where the app runtime cannot start, the catalog producer publishes no snapshot
+/// (`event_bus::apps_topics`, `Projection::Unavailable` on a runtime error): the Apps catalog
+/// topic reads as unavailable instead of listing apps.
+#[cfg(not(unix))]
+#[tokio::test]
+async fn apps_bus_catalog_is_unavailable_without_private_automation_permissions() {
+    use refact_runtime_api::event_bus::Topic;
+
+    let dir = tempfile::tempdir().unwrap();
+    let gcx = crate::global_context::tests::make_test_gcx().await;
+    *gcx.documents_state.workspace_folders.lock().unwrap() = vec![dir.path().into()];
+    let app = crate::app_state::AppState::from_gcx(gcx).await;
+    assert_eq!(
+        runtime(&app, &Caller::Host).await.err().as_deref(),
+        Some("private automation runtime permissions unsupported")
+    );
+    event_bus::apps_topics::start(&app.gcx);
+    let catalog = crate::event_bus_core::project_key(&app.gcx, Topic::AppsCatalog);
+    let mut catalog_stream = subscribe(&app, vec![catalog]).await;
+    next_apps_snapshot(
+        "unavailable catalog",
+        &mut catalog_stream,
+        Topic::AppsCatalog,
+        |p| p == &json!({"code": "unavailable"}),
+    )
+    .await;
 }
 
 #[cfg(unix)]
@@ -407,6 +437,61 @@ async fn registered_worktree_uses_project_catalog_and_binding() {
             .unwrap()["app_id"],
         json!(id)
     );
+    // Check process custody before AppsViews starts reading the owner session.
+    // The adapter intentionally refuses to authorize while that session is busy.
+    let process = app
+        .gcx
+        .exec_registry
+        .register(
+            crate::exec::ExecProcessMeta::new(crate::exec::ExecMode::Background, "test".into())
+                .with_chat_id("worktree-chat")
+                .with_workspace(checkout.clone()),
+            1024,
+        )
+        .await;
+    let process_def = refact_apps_core::SourceDefinition {
+        source_id: "process".into(),
+        channel: "logs".into(),
+        driver: refact_apps_core::SourceDriver::Process {
+            process_id: process.meta.process_id.to_string(),
+            chat_id: Some("worktree-chat".into()),
+        },
+        permissions: vec![refact_apps_core::Permission::Process],
+    };
+    let app_id = id.to_string();
+    host.automation
+        .configure(
+            &app_id,
+            "process-revision".into(),
+            vec![process_def.clone()],
+        )
+        .await
+        .unwrap();
+    let sync_process = || {
+        host.process_sources.sync(
+            &app_id,
+            "process-revision",
+            std::slice::from_ref(&process_def),
+            "worktree-chat",
+        )
+    };
+    {
+        let _owner = session.lock().await;
+        assert_eq!(
+            sync_process().await.unwrap_err(),
+            "process owner session busy"
+        );
+    }
+    sync_process().await.unwrap();
+    let registered = session.lock().await.thread.worktree.take().unwrap();
+    // An already-bound process must still reject the same chat in another checkout.
+    assert_eq!(
+        sync_process().await.unwrap_err(),
+        "process source owner or checkout mismatch"
+    );
+    session.lock().await.thread.worktree = Some(registered);
+    sync_process().await.unwrap();
+
     event_bus::apps_topics::start(&app.gcx);
     let (mut stream, view_id, _) =
         subscribe_view(&app, Some("worktree-chat"), id, Some(binding)).await;
@@ -485,60 +570,6 @@ async fn registered_worktree_uses_project_catalog_and_binding() {
         .unwrap()
         .iter()
         .any(|v| v["manifest"]["app_id"] == json!(id)));
-
-    // The process adapter pins the registered worktree, not the project root.
-    let process = app
-        .gcx
-        .exec_registry
-        .register(
-            crate::exec::ExecProcessMeta::new(crate::exec::ExecMode::Background, "test".into())
-                .with_chat_id("worktree-chat")
-                .with_workspace(checkout.clone()),
-            1024,
-        )
-        .await;
-    let process_def = refact_apps_core::SourceDefinition {
-        source_id: "process".into(),
-        channel: "logs".into(),
-        driver: refact_apps_core::SourceDriver::Process {
-            process_id: process.meta.process_id.to_string(),
-            chat_id: Some("worktree-chat".into()),
-        },
-        permissions: vec![refact_apps_core::Permission::Process],
-    };
-    host.automation
-        .configure(
-            &id.to_string(),
-            "process-revision".into(),
-            vec![process_def.clone()],
-        )
-        .await
-        .unwrap();
-    host.process_sources
-        .sync(
-            &id.to_string(),
-            "process-revision",
-            &[process_def.clone()],
-            "worktree-chat",
-        )
-        .await
-        .unwrap();
-    {
-        let mut owner = session.lock().await;
-        owner.thread.worktree = None;
-    }
-    // Same project but different checkout: old process cannot be reauthorized.
-    assert!(host
-        .process_sources
-        .sync(
-            &id.to_string(),
-            "process-revision",
-            &[process_def],
-            "worktree-chat"
-        )
-        .await
-        .is_err());
-    session.lock().await.thread.worktree = Some(registry.records[0].meta.clone());
 
     // A host-approved source and feed survive lookup through another checkout.
     let def = refact_apps_core::SourceDefinition {
@@ -710,6 +741,12 @@ async fn next_apps_snapshot(
     })
 }
 
+// Apps run on the private automation runtime, which only Unix provides: elsewhere
+// `refact_scheduler_core::automation::journal::private_runtime_directory` refuses with "private
+// automation runtime permissions unsupported" (its `#[cfg(not(unix))]` branch), so the app
+// runtime never starts. `runtime_refuses_process_sources_without_private_automation_permissions`
+// and `apps_bus_catalog_is_unavailable_without_private_automation_permissions` pin that.
+#[cfg(unix)]
 #[tokio::test]
 async fn apps_bus_projects_catalog_store_mutation_and_stream_renewal_is_not_required() {
     use refact_runtime_api::event_bus::Topic;
@@ -857,6 +894,8 @@ async fn apps_bus_projects_catalog_store_mutation_and_stream_renewal_is_not_requ
     crate::apps::runtimes(&app.gcx).shutdown().await;
 }
 
+// Needs the app runtime, which only Unix can start (see the catalog test above).
+#[cfg(unix)]
 #[tokio::test]
 async fn apps_bus_retained_sources_follow_current_authorization() {
     use refact_runtime_api::event_bus::Topic;

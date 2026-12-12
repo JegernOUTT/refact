@@ -19,7 +19,9 @@ pub fn process_root() -> &'static Path {
             ));
             sweep_dead_roots_except(Some(&root));
             std::fs::create_dir_all(&root).expect("create test process temp root");
-            root
+            // Production stores canonical paths; a symlinked temp dir (macOS /var -> /private/var)
+            // would otherwise give fixtures a spelling production never returns.
+            dunce::canonicalize(&root).expect("resolve test process temp root")
         })
         .as_path()
 }
@@ -60,7 +62,10 @@ fn sweep_dead_roots_except(current_root: Option<&Path>) {
         let Some(name) = name.to_str() else {
             continue;
         };
-        if !name.starts_with(ROOT_PREFIX) || current_root.is_some_and(|path| path == entry.path()) {
+        // By name: the current root is stored resolved, while entries are spelled under temp_dir.
+        if !name.starts_with(ROOT_PREFIX)
+            || current_root.is_some_and(|path| path.file_name() == Some(entry.file_name().as_os_str()))
+        {
             continue;
         }
         let file_type = match entry.file_type() {

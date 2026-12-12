@@ -11,6 +11,12 @@ fn root(dir: &tempfile::TempDir) -> PathBuf {
     dunce::canonicalize(dir.path()).unwrap()
 }
 
+fn wire_root(dir: &tempfile::TempDir) -> String {
+    root(dir)
+        .to_string_lossy()
+        .replace(std::path::MAIN_SEPARATOR, "/")
+}
+
 fn call(
     dir: &tempfile::TempDir,
     folders: &[PathBuf],
@@ -262,7 +268,7 @@ fn status_lists_changes_and_withholds_blocked_files_without_names() {
     assert_eq!(data["untracked"], json!(["notes/todo.txt"]));
     assert_eq!(data["withheld_count"], 2);
     assert_eq!(data["unborn"], false);
-    assert_eq!(data["root"], json!(root(&dir).to_string_lossy()));
+    assert_eq!(data["root"], json!(wire_root(&dir)));
     assert!(!output.data.to_string().contains("secret"));
     assert!(!output.data.to_string().contains("hidden"));
     assert!(output.paths.is_empty(), "names alone carry no records");
@@ -774,7 +780,7 @@ fn the_repository_holding_project_root_is_read_within_the_workspace_folders() {
         cancel: &cancel,
     };
     let output = run(&diff_request(None, false), &context).unwrap();
-    assert_eq!(output.data["root"], json!(root(&dir).to_string_lossy()));
+    assert_eq!(output.data["root"], json!(wire_root(&dir)));
     assert_eq!(
         files(&output),
         vec![("project/src/a.txt".into(), "MODIFIED".into())]

@@ -91,6 +91,12 @@ async fn foreground_child_script_with_nested_approval_completes() {
         ..Default::default()
     });
     fixture.ccx.lock().await.app = fixture.app.clone();
+    #[cfg(windows)]
+    refact_lsp::tools::tool_shell::configure_ci_powershell_cache(
+        &fixture.app.paths.cache_dir,
+        &fixture.app.paths.config_dir,
+    )
+    .await;
     let diagnostic_app = fixture.app.clone();
     let code="await shell(command='echo approved', description='Nested child approval', needs_confirmation=True)";
     let mut future = Box::pin(async {
@@ -198,6 +204,12 @@ async fn python_fixture() -> crate::agents::approval::tests::Fixture {
 #[tokio::test]
 async fn running_child_python_call_proceeds_after_parent_approval() {
     let fixture = python_fixture().await;
+    #[cfg(windows)]
+    refact_lsp::tools::tool_shell::configure_ci_powershell_cache(
+        &fixture.app.paths.cache_dir,
+        &fixture.app.paths.config_dir,
+    )
+    .await;
     let (task, operation, pending) = child_python_waiting_for_parent(&fixture).await;
     fixture
         .app

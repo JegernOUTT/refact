@@ -51,7 +51,7 @@ async fn skill_invocation_child_wire_receives_rendered_skill_base_arguments_and_
     let addr = listener.local_addr().unwrap();
     let (app, session) =
         super::super::generation_retry_tests::generation_fixture_with_tools(addr, true).await;
-    let root = tempfile::tempdir().unwrap();
+    let root = crate::test_paths::tempdir();
     let project = dunce::canonicalize(root.path()).unwrap();
     *app.gcx.documents_state.workspace_folders.lock().unwrap() = vec![project.clone()];
     crate::yaml_configs::customization_registry::tests::commit_project_registry(&app.gcx, &project)
@@ -100,10 +100,13 @@ async fn skill_invocation_child_wire_receives_rendered_skill_base_arguments_and_
         .await
         .unwrap()
         .unwrap();
-    let messages = body["messages"].to_string();
-    assert!(messages.contains("RENDERED: two words"), "{messages}");
-    assert!(messages.contains("Raw invocation arguments (data): 'two words'"));
-    assert!(messages.contains(&root.path().display().to_string()));
+    let instructions = body["messages"].as_array().unwrap().iter()
+        .filter_map(|message| message["content"].as_str())
+        .find(|text| text.contains("RENDERED: two words"))
+        .expect("the child request must contain the rendered skill");
+    assert!(instructions.contains("Raw invocation arguments (data): 'two words'"));
+    let expected_base = format!("Project base directory: {}", project.display());
+    assert!(instructions.lines().any(|line| line == expected_base), "{instructions}");
     assert_eq!(
         body["tools"],
         json!(crate::tools::tools_list::provider_tool_specs(true))

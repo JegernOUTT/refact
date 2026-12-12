@@ -935,9 +935,11 @@ async fn buddy_persona_block(
     let Some(snapshot) = app.buddy_event_sink.snapshot_nowait() else {
         return last.unwrap_or_else(|| Arc::from(""));
     };
+    // Spelled as scope roots are (`dunce`): on Windows a plain canonical path keeps the verbatim
+    // `\\?\` prefix and would never equal the chat's own project.
     let snapshot_project = snapshot.storage.as_ref().map(|storage| {
         let root = std::path::Path::new(&storage.project_root);
-        std::fs::canonicalize(root).unwrap_or_else(|_| root.to_path_buf())
+        dunce::canonicalize(root).unwrap_or_else(|_| root.to_path_buf())
     });
     let foreign = snapshot_project != project;
     if foreign {
@@ -1026,12 +1028,12 @@ pub mod persona_buddy_fixture {
             state.personality.vibe = "Playful, quirky, helpful".to_string();
             state.personality.summary = "An energetic helper.".to_string();
             state.personality.prompt = "Use warm humor.".to_string();
-            buddy.install(&app, root.canonicalize().unwrap(), Some(state)).await;
+            buddy.install(&app, dunce::canonicalize(&root).unwrap(), Some(state)).await;
         };
         install_buddy(app_a.clone(), project_a.clone(), "Project A Persona").await;
         install_buddy(app_b.clone(), project_b.clone(), "Project B Persona").await;
-        let scope_a = ModeScope::Project(project_a.canonicalize().unwrap());
-        let scope_b = ModeScope::Project(project_b.canonicalize().unwrap());
+        let scope_a = ModeScope::Project(dunce::canonicalize(&project_a).unwrap());
+        let scope_b = ModeScope::Project(dunce::canonicalize(&project_b).unwrap());
         let a = buddy_persona_block(app_a, "agent", Some(&scope_a)).await;
         let b = buddy_persona_block(app_b, "agent", Some(&scope_b)).await;
         assert!(a.contains("Project A Persona"), "{a}");

@@ -733,7 +733,7 @@ mod tests {
     use std::time::Duration;
 
     async fn test_app() -> (tempfile::TempDir, AppState) {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = crate::test_paths::tempdir();
         let gcx = crate::global_context::tests::make_test_gcx_with_dirs(
             dir.path().join("cache"),
             dir.path().join("config"),
@@ -1049,7 +1049,7 @@ mod tests {
     #[tokio::test]
     async fn exec_topics_active_file_change_switches_workspace_roster() {
         let (dir, app) = test_app().await;
-        let other = tempfile::tempdir().unwrap();
+        let other = crate::test_paths::tempdir();
         *app.gcx.documents_state.workspace_folders.lock().unwrap() =
             vec![dir.path().to_path_buf(), other.path().to_path_buf()];
         crate::files_in_workspace::set_active_file_path(&app.gcx, dir.path().join("one.txt")).await;

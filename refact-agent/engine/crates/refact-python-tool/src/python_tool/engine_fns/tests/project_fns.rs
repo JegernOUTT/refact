@@ -177,7 +177,12 @@ async fn knowledge_relink_previews_adds_links_and_refuses_moved_state() {
 }
 
 fn write_integration(dir: &tempfile::TempDir, name: &str, body: &str) -> String {
-    let path = project(dir).join(".refact/integrations.d").join(name);
+    // MCP discovery uses native path strings under the canonical project root as session keys.
+    let path = dunce::canonicalize(project(dir))
+        .unwrap()
+        .join(".refact")
+        .join("integrations.d")
+        .join(name);
     std::fs::create_dir_all(path.parent().unwrap()).unwrap();
     std::fs::write(&path, body).unwrap();
     path.to_string_lossy().into_owned()

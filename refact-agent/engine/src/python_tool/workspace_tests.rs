@@ -2,13 +2,115 @@ use super::workspace::*;
 use sha2::{Digest, Sha256};
 use tokio::fs;
 
+#[tokio::test]
+async fn terminal_run_metadata_replaces_while_a_reader_shares_delete() {
+    use std::io::Read;
+
+    let temp = crate::test_paths::tempdir();
+    let path = temp.path().join("run.json");
+    let old = br#"{"status":"running"}"#;
+    let new = br#"{"status":"completed"}"#;
+    atomic_write(&path, old).await.unwrap();
+    // std files share READ | WRITE | DELETE on Windows, as do the quota readers.
+    let mut reader = std::fs::File::open(&path).unwrap();
+
+    write_terminal_run_json(temp.path(), new).await.unwrap();
+
+    let mut still_old = Vec::new();
+    reader.read_to_end(&mut still_old).unwrap();
+    assert_eq!(still_old, old);
+    assert_eq!(std::fs::read(&path).unwrap(), new);
+    assert_no_run_staging_files(temp.path());
+}
+
+#[cfg(windows)]
+#[tokio::test]
+async fn terminal_run_metadata_respects_a_reader_that_denies_delete() {
+    use std::{io::Read, os::windows::fs::OpenOptionsExt};
+    use windows_sys::Win32::Storage::FileSystem::{FILE_SHARE_READ, FILE_SHARE_WRITE};
+
+    let temp = crate::test_paths::tempdir();
+    let path = temp.path().join("run.json");
+    let old = br#"{"status":"running"}"#;
+    let new = br#"{"status":"completed"}"#;
+    atomic_write(&path, old).await.unwrap();
+    let mut reader = std::fs::OpenOptions::new()
+        .read(true)
+        .share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE)
+        .open(&path)
+        .unwrap();
+
+    let error = write_terminal_run_json(temp.path(), new).await.unwrap_err();
+    assert!(error.starts_with("publishing the staging file:"), "{error}");
+    let mut still_old = Vec::new();
+    reader.read_to_end(&mut still_old).unwrap();
+    assert_eq!(still_old, old);
+    assert_eq!(std::fs::read(&path).unwrap(), old);
+    assert_no_run_staging_files(temp.path());
+}
+
+#[cfg(windows)]
+#[tokio::test]
+async fn terminal_run_metadata_refuses_a_nonregular_destination() {
+    let temp = crate::test_paths::tempdir();
+    let path = temp.path().join("run.json");
+    let retained = path.join("retained.txt");
+    std::fs::create_dir(&path).unwrap();
+    std::fs::write(&retained, "keep me").unwrap();
+
+    let error = write_terminal_run_json(temp.path(), b"{}").await.unwrap_err();
+    assert!(error.starts_with("Destination is not a regular file:"), "{error}");
+    assert_eq!(std::fs::read_to_string(retained).unwrap(), "keep me");
+    assert_no_run_staging_files(temp.path());
+}
+
+#[cfg(windows)]
+#[tokio::test]
+async fn terminal_run_metadata_cancellation_after_staging_does_not_publish() {
+    let temp = crate::test_paths::tempdir();
+    let workspace = workspace(temp.path(), "cancelled");
+    let run = workspace.run_dir("cancelled");
+    std::fs::create_dir_all(&run).unwrap();
+    let path = run.join("run.json");
+    write_running_run_json(&run, "cancelled", 42, false, &serde_json::Value::Null)
+        .await.unwrap();
+    let staged = arm_pause(&run, "terminal_run_staged");
+    let worker = tokio::spawn(async move {
+        let mut abandoned = FailedRunGuard::new(run.clone(), "cancelled".into(), 42, false);
+        write_terminal_run_json(&run, br#"{"status":"completed"}"#).await.unwrap();
+        abandoned.disarm();
+    });
+    staged.reached().await;
+    let dir = path.parent().unwrap();
+    assert!(std::fs::read_dir(dir).unwrap().any(|entry| {
+        entry.unwrap().file_name().to_string_lossy().starts_with("run.tmp.")
+    }));
+    worker.abort();
+    assert!(worker.await.unwrap_err().is_cancelled());
+    staged.release();
+
+    let saved: serde_json::Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+    assert_eq!(saved["status"], "failed");
+    assert_eq!(saved["error"]["type"], "RunAbandoned");
+    assert_no_run_staging_files(dir);
+}
+
+fn assert_no_run_staging_files(dir: &std::path::Path) {
+    let mut files: Vec<_> = std::fs::read_dir(dir)
+        .unwrap()
+        .map(|entry| entry.unwrap().file_name())
+        .collect();
+    files.sort();
+    assert_eq!(files, ["run.json", "run.trajectory.lock"]);
+}
+
 fn age_run_dir(path: &std::path::Path) {
     filetime::set_file_mtime(path, filetime::FileTime::from_unix_time(1, 0)).unwrap();
 }
 
 #[tokio::test]
 async fn quota_prunes_orphans_but_not_active_or_recent_directories() {
-    let temp = tempfile::tempdir().unwrap();
+    let temp = crate::test_paths::tempdir();
     let ws = workspace(temp.path(), "chat");
     ws.ensure_dirs().await.unwrap();
     for id in ["missing", "invalid", "active", "recent"] {
@@ -37,7 +139,7 @@ async fn quota_prunes_orphans_but_not_active_or_recent_directories() {
 
 #[tokio::test]
 async fn failed_run_guard_records_abandoned_run_and_preserves_terminal_metadata() {
-    let temp = tempfile::tempdir().unwrap();
+    let temp = crate::test_paths::tempdir();
     let ws = workspace(temp.path(), "chat");
     ws.ensure_dirs().await.unwrap();
     fs::create_dir_all(ws.run_dir("abandoned")).await.unwrap();
@@ -111,7 +213,7 @@ async fn record(
 }
 #[test]
 fn workspace_dir_is_inside_chat_trajectory_folder() {
-    let temp = tempfile::tempdir().unwrap();
+    let temp = crate::test_paths::tempdir();
     assert_eq!(
         workspace(temp.path(), "child").dir(),
         temp.path().join("trajectories/root/python/child")
@@ -119,7 +221,7 @@ fn workspace_dir_is_inside_chat_trajectory_folder() {
 }
 #[tokio::test]
 async fn state_meta_round_trip_with_valid_hmac() {
-    let temp = tempfile::tempdir().unwrap();
+    let temp = crate::test_paths::tempdir();
     let ws = workspace(temp.path(), "chat");
     snapshot(&ws).await;
     assert_eq!(ws.read_state_meta().await.unwrap().schema, 1);
@@ -140,7 +242,7 @@ async fn state_meta_round_trip_with_valid_hmac() {
 }
 #[tokio::test]
 async fn tampered_state_is_rejected_with_reset_reason() {
-    let temp = tempfile::tempdir().unwrap();
+    let temp = crate::test_paths::tempdir();
     let ws = workspace(temp.path(), "chat");
     let generation = snapshot(&ws).await;
     fs::write(generation, b"malicious bytes").await.unwrap();
@@ -153,7 +255,7 @@ async fn tampered_state_is_rejected_with_reset_reason() {
 }
 #[tokio::test]
 async fn state_for_other_chat_id_is_rejected() {
-    let temp = tempfile::tempdir().unwrap();
+    let temp = crate::test_paths::tempdir();
     let ws = workspace(temp.path(), "chat");
     let generation = snapshot(&ws).await;
     let other = workspace(temp.path(), "other");
@@ -176,7 +278,7 @@ async fn state_for_other_chat_id_is_rejected() {
 }
 #[tokio::test]
 async fn oversized_state_is_not_persisted() {
-    let temp = tempfile::tempdir().unwrap();
+    let temp = crate::test_paths::tempdir();
     let ws = workspace(temp.path(), "chat");
     let saved = snapshot(&ws).await;
     let generation = ws.new_generation_path();
@@ -208,7 +310,7 @@ async fn oversized_state_is_not_persisted() {
 }
 #[tokio::test]
 async fn clear_state_keeps_artifacts_and_runs() {
-    let temp = tempfile::tempdir().unwrap();
+    let temp = crate::test_paths::tempdir();
     let ws = workspace(temp.path(), "chat");
     snapshot(&ws).await;
     fs::write(ws.artifacts_dir().join("output"), b"data")
@@ -221,7 +323,7 @@ async fn clear_state_keeps_artifacts_and_runs() {
 }
 #[tokio::test]
 async fn fork_copies_state_and_artifacts_and_resigns_hmac() {
-    let temp = tempfile::tempdir().unwrap();
+    let temp = crate::test_paths::tempdir();
     let src = workspace(temp.path(), "src");
     snapshot(&src).await;
     fs::write(src.artifacts_dir().join("a"), b"artifact")
@@ -243,7 +345,7 @@ async fn fork_copies_state_and_artifacts_and_resigns_hmac() {
 
 #[tokio::test]
 async fn fork_copies_workspace_state_and_artifacts() {
-    let temp = tempfile::tempdir().unwrap();
+    let temp = crate::test_paths::tempdir();
     let src = workspace(temp.path(), "src");
     snapshot(&src).await;
     fs::write(src.artifacts_dir().join("a"), b"artifact")
@@ -263,7 +365,7 @@ async fn fork_copies_workspace_state_and_artifacts() {
 
 #[tokio::test]
 async fn delete_for_chat_removes_workspace() {
-    let temp = tempfile::tempdir().unwrap();
+    let temp = crate::test_paths::tempdir();
     let ws = workspace(temp.path(), "chat");
     snapshot(&ws).await;
     delete_for_trajectory(&temp.path().join("trajectories/root/chat.json"))
@@ -273,7 +375,7 @@ async fn delete_for_chat_removes_workspace() {
 }
 #[tokio::test]
 async fn quota_prunes_oldest_runs_but_keeps_state_and_artifacts() {
-    let temp = tempfile::tempdir().unwrap();
+    let temp = crate::test_paths::tempdir();
     let ws = workspace(temp.path(), "chat");
     let generation = snapshot(&ws).await;
     fs::write(ws.artifacts_dir().join("a"), b"artifact")
@@ -326,7 +428,7 @@ fn python_workspace_paths_are_excluded_from_indexing() {
 
 #[tokio::test]
 async fn internal_trace_prune_removes_python_workspace() {
-    let temp = tempfile::tempdir().unwrap();
+    let temp = crate::test_paths::tempdir();
     let ws = workspace(temp.path(), "trace");
     snapshot(&ws).await;
     let folder = temp.path().join("trajectories/root");
@@ -346,7 +448,7 @@ async fn internal_trace_prune_removes_python_workspace() {
 }
 #[tokio::test]
 async fn trajectory_index_rebuild_ignores_python_workspace_files() {
-    let temp = tempfile::tempdir().unwrap();
+    let temp = crate::test_paths::tempdir();
     let ws = workspace(temp.path(), "chat");
     ws.ensure_dirs().await.unwrap();
     fs::write(ws.dir().join("fake.json"), br#"{"id":"fake","title":"not a trajectory","messages":[],"created_at":"2025-01-01T00:00:00Z","updated_at":"2025-01-01T00:00:00Z","model":"","mode":"AGENT"}"#).await.unwrap();
@@ -362,7 +464,7 @@ async fn trajectory_index_rebuild_ignores_python_workspace_files() {
 #[cfg(unix)]
 #[tokio::test]
 async fn fork_refuses_symlinked_artifacts_root() {
-    let temp = tempfile::tempdir().unwrap();
+    let temp = crate::test_paths::tempdir();
     let src = workspace(temp.path(), "src");
     src.ensure_dirs().await.unwrap();
     fs::remove_dir(src.artifacts_dir()).await.unwrap();
@@ -374,7 +476,7 @@ async fn fork_refuses_symlinked_artifacts_root() {
 #[tokio::test]
 async fn loading_key_tightens_loose_permissions() {
     use std::os::unix::fs::PermissionsExt;
-    let temp = tempfile::tempdir().unwrap();
+    let temp = crate::test_paths::tempdir();
     let ws = workspace(temp.path(), "chat");
     snapshot(&ws).await;
     let key = temp.path().join("config/python_state.key");
@@ -390,7 +492,7 @@ async fn loading_key_tightens_loose_permissions() {
 
 #[tokio::test]
 async fn quota_never_deletes_active_or_recent_runs() {
-    let temp = tempfile::tempdir().unwrap();
+    let temp = crate::test_paths::tempdir();
     let ws = workspace(temp.path(), "chat");
     snapshot(&ws).await;
     for run in ["active", "recent"] {
@@ -426,7 +528,7 @@ async fn quota_never_deletes_active_or_recent_runs() {
 
 #[tokio::test]
 async fn quota_discovers_only_owned_storage_roots() {
-    let temp = tempfile::tempdir().unwrap();
+    let temp = crate::test_paths::tempdir();
     let owned = [
         ".refact/trajectories",
         ".refact/trajectories/root",
@@ -482,7 +584,7 @@ async fn quota_discovers_only_owned_storage_roots() {
 
 #[tokio::test]
 async fn variable_truncation_metadata_survives_persistence() {
-    let temp = tempfile::tempdir().unwrap();
+    let temp = crate::test_paths::tempdir();
     let ws = workspace(temp.path(), "chat");
     record(&ws, true).await;
     assert!(ws.read_state_meta().await.unwrap().variables_truncated);
@@ -515,7 +617,7 @@ fn now_ms() -> u64 {
 
 #[tokio::test]
 async fn quota_keeps_running_runs_of_other_engines_until_they_are_stale() {
-    let temp = tempfile::tempdir().unwrap();
+    let temp = crate::test_paths::tempdir();
     let ws = workspace(temp.path(), "chat");
     ws.ensure_dirs().await.unwrap();
     let max_run_ms = refact_work_core::coordination_settings().python_max_run_ms;
@@ -546,7 +648,7 @@ async fn quota_keeps_running_runs_of_other_engines_until_they_are_stale() {
 
 #[tokio::test]
 async fn running_metadata_is_written_atomically_and_guard_replaces_it() {
-    let temp = tempfile::tempdir().unwrap();
+    let temp = crate::test_paths::tempdir();
     let ws = workspace(temp.path(), "chat");
     ws.ensure_dirs().await.unwrap();
     fs::create_dir_all(ws.run_dir("run")).await.unwrap();
@@ -574,7 +676,7 @@ async fn running_metadata_is_written_atomically_and_guard_replaces_it() {
 #[cfg(unix)]
 #[tokio::test]
 async fn quota_and_failed_guard_work_under_a_symlinked_ancestor() {
-    let temp = tempfile::tempdir().unwrap();
+    let temp = crate::test_paths::tempdir();
     let real = temp.path().join("real");
     std::fs::create_dir_all(&real).unwrap();
     let link = temp.path().join("link");
@@ -626,7 +728,7 @@ async fn quota_and_failed_guard_work_under_a_symlinked_ancestor() {
 #[cfg(unix)]
 #[tokio::test]
 async fn a_fork_of_a_busy_source_leaves_out_artifacts_the_run_may_be_writing() {
-    let temp = tempfile::tempdir().unwrap();
+    let temp = crate::test_paths::tempdir();
     let real = temp.path().join("real");
     std::fs::create_dir_all(&real).unwrap();
     std::os::unix::fs::symlink(&real, temp.path().join("alias")).unwrap();

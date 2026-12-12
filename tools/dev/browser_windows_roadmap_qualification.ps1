@@ -266,9 +266,7 @@ try {
     }
     if ($roadmap.ExitCode -ne 0) { throw "Roadmap exited $($roadmap.ExitCode)" }
     if (@($observed.Values | Where-Object { $_.name -ieq 'chrome.exe' }).Count -eq 0) { throw 'No owned Chrome process was observed during roadmap' }
-    $summary = Get-Content -Raw (Join-Path $evidence 'roadmap/summary.json') | ConvertFrom-Json
-    if (-not $summary.passed -or @($summary.cases.PSObject.Properties).Count -ne 6 -or @($summary.cases.PSObject.Properties | Where-Object { -not $_.Value.passed }).Count -ne 0) { throw 'Roadmap did not produce six passing cases' }
-    if (@($summary.not_covered).Count -ne 0) { throw 'Roadmap reports uncovered scenarios' }
+    Run-Logged 'verify-roadmap-summary' $python @('tests/test_native_browser_roadmap.py','--verify-summary',(Join-Path $receiptDir 'summary.json'))
 } catch { Fail $_.ToString() }
 finally {
     if ($roadmap -and -not $roadmap.HasExited) {

@@ -591,7 +591,7 @@ async fn compression_fixture() -> (
     use crate::yaml_configs::mode_scope::{committed_subagent_config, ModeScope};
 
     let dir = tempfile::tempdir().unwrap();
-    let root = dir.path().canonicalize().unwrap();
+    let root = dunce::canonicalize(dir.path()).unwrap();
     let gcx = crate::global_context::tests::make_test_gcx().await;
     *gcx.documents_state.workspace_folders.lock().unwrap() = vec![root.clone()];
     commit_project_registry(&gcx, &root).await;

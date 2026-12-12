@@ -1,6 +1,6 @@
 use super::*;
 use refact_chat_api::{ChatEvent, EventEnvelope};
-use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::io::AsyncWriteExt;
 use tokio::sync::broadcast::Receiver;
 use tokio_util::task::AbortOnDropHandle;
 
@@ -133,13 +133,7 @@ async fn real_generation_reports_provider_before_visible_output() {
     let (reply_tx, reply_rx) = tokio::sync::oneshot::channel();
     let provider = AbortOnDropHandle::new(tokio::spawn(async move {
         let (mut socket, _) = listener.accept().await.unwrap();
-        let mut bytes = Vec::new();
-        while !bytes.windows(4).any(|window| window == b"\r\n\r\n") {
-            let mut chunk = [0; 4096];
-            let count = socket.read(&mut chunk).await.unwrap();
-            assert_ne!(count, 0);
-            bytes.extend_from_slice(&chunk[..count]);
-        }
+        crate::chat::generation_retry_fixture::read_provider_request(&mut socket).await;
         seen_tx.send(()).unwrap();
         reply_rx.await.unwrap();
         let body = concat!(

@@ -543,6 +543,8 @@ fn write_bus_fixture(
 async fn bus_view_never_falls_back_to_same_id_in_shared_or_sibling_storage() {
     let (_temp, app, project, sibling) = bus_fixture().await;
     let id = "same-id";
+    let project_trajectories = project.join(".refact").join("trajectories");
+    let own_parent = project_trajectories.join("root-chat");
     let mut chat = ChatSession::new(id.into());
     chat.work_project_root = Some(project.clone());
     chat.thread.root_chat_id = Some("root-chat".into());
@@ -560,7 +562,7 @@ async fn bus_view_never_falls_back_to_same_id_in_shared_or_sibling_storage() {
         (
             "sibling-marker",
             write_bus_fixture(
-                &sibling.join(".refact/trajectories"),
+                &sibling.join(".refact").join("trajectories"),
                 id,
                 "sibling-marker",
                 None,
@@ -569,7 +571,7 @@ async fn bus_view_never_falls_back_to_same_id_in_shared_or_sibling_storage() {
         (
             "other-group-marker",
             write_bus_fixture(
-                &project.join(".refact/trajectories").join(id),
+                &project_trajectories.join(id),
                 id,
                 "other-group-marker",
                 None,
@@ -578,20 +580,14 @@ async fn bus_view_never_falls_back_to_same_id_in_shared_or_sibling_storage() {
     ];
     let view = bus_view(&app, id, &binding).await.unwrap();
     assert!(!view.exists);
-    // Compared as paths: Windows joins with `\`, the expectation spells `/`.
     assert_eq!(
         Path::new(&view.workspace_dir),
-        project.join(".refact/trajectories/root-chat/python/same-id")
+        own_parent.join("python").join(id)
     );
     assert!(!Path::new(&view.workspace_dir).exists());
-    let own = write_bus_fixture(
-        &project.join(".refact/trajectories/root-chat"),
-        id,
-        "own-marker",
-        None,
-    );
+    let own = write_bus_fixture(&own_parent, id, "own-marker", None);
     let view = bus_view(&app, id, &binding).await.unwrap();
-    assert_eq!(view.workspace_dir, own.dir().to_string_lossy());
+    assert_eq!(Path::new(&view.workspace_dir), own.dir());
     assert_eq!(view.artifacts[0].rel_path, "own-marker");
     assert_eq!(view.runs[0].run_id, "own-marker");
     assert_eq!(view.session.variables[0].name, "own-marker");
@@ -626,8 +622,13 @@ async fn bus_view_projects_only_the_bound_task_and_agent_slot() {
     chat.work_project_root = Some(project.clone());
     chat.thread.task_meta = Some(meta.clone());
     let binding = publish_bus_chat(&app, chat).await;
+    let agent_slots = Path::new(".refact")
+        .join("tasks")
+        .join("same-task")
+        .join("trajectories")
+        .join("agents");
     let sibling = write_bus_fixture(
-        &sibling.join(".refact/tasks/same-task/trajectories/agents/own-agent"),
+        &sibling.join(&agent_slots).join("own-agent"),
         id,
         "sibling-task-marker",
         Some(meta.clone()),
@@ -635,16 +636,16 @@ async fn bus_view_projects_only_the_bound_task_and_agent_slot() {
     let mut other = meta.clone();
     other.agent_id = Some("other-agent".into());
     let wrong_agent = write_bus_fixture(
-        &project.join(".refact/tasks/same-task/trajectories/agents/other-agent"),
+        &project.join(&agent_slots).join("other-agent"),
         id,
         "other-agent-marker",
         Some(other),
     );
-    let owned = project.join(".refact/tasks/same-task/trajectories/agents/own-agent");
+    let owned = project.join(&agent_slots).join("own-agent");
     assert!(!bus_view(&app, id, &binding).await.unwrap().exists);
     let own = write_bus_fixture(&owned, id, "own-task-marker", Some(meta));
     let view = bus_view(&app, id, &binding).await.unwrap();
-    assert_eq!(view.workspace_dir, own.dir().to_string_lossy());
+    assert_eq!(Path::new(&view.workspace_dir), own.dir());
     assert_eq!(view.artifacts[0].rel_path, "own-task-marker");
     let snapshot = serde_json::to_string(&view).unwrap();
     for (marker, ws) in [

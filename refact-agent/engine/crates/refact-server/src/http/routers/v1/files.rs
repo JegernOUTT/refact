@@ -1080,10 +1080,10 @@ mod tests {
         source: &Path,
         worktree_id: &str,
     ) -> (PathBuf, SharedGlobalContext, Router) {
-        let cache_dir =
-            std::env::temp_dir().join(format!("refact-files-wt-{}", uuid::Uuid::new_v4()));
-        let config_dir =
-            std::env::temp_dir().join(format!("refact-files-cfg-{}", uuid::Uuid::new_v4()));
+        // Canonical, like the worktree roots the registry and workspace hold (macOS: /var).
+        let temp = dunce::canonicalize(std::env::temp_dir()).unwrap();
+        let cache_dir = temp.join(format!("refact-files-wt-{}", uuid::Uuid::new_v4()));
+        let config_dir = temp.join(format!("refact-files-cfg-{}", uuid::Uuid::new_v4()));
         let hash = refact_worktrees::service::project_hash_for_path(source);
         let registry_dir = cache_dir.join("worktrees").join(&hash);
         let worktree_root = registry_dir.join(worktree_id);

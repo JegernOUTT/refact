@@ -486,8 +486,57 @@ class Qualification:
             self.case(name, fn)
 
 
+REQUIRED_CASES = {
+    'session_isolation_ownership_and_stale_uuid': 'session_case',
+    'search_frames_shadow_and_stale_ref': 'search_case',
+    'network_identity_redaction_redirect': 'network_case',
+    'armed_waits_and_no_replay': 'waits_case',
+    'reload_cookie_artifact_and_blank_popup_regressions': 'browser_regressions_case',
+    'help_preflight_touch_clock': 'preflight_touch_case',
+    'structured_report_limits': 'report_case',
+}
+
+
+def cases_passed(cases):
+    return (isinstance(cases, dict) and cases.keys() == REQUIRED_CASES.keys()
+            and all(result == {'passed': True} and result['passed'] is True for result in cases.values()))
+
+
+def verify_summary(summary):
+    require(summary.get('passed') is True and cases_passed(summary.get('cases')),
+            'Roadmap is missing a required passing case or reports a failure')
+    require(summary.get('not_covered') == [], 'Roadmap reports uncovered scenarios')
+    require('error' in summary and summary['error'] is None and summary.get('cleanup_errors') == [],
+            'Roadmap reports an execution or cleanup error')
+
+
 def self_check():
     class HarnessTests(unittest.TestCase):
+        def test_runner_executes_the_expected_handlers_under_their_receipt_names(self):
+            with tempfile.TemporaryDirectory() as directory:
+                runner = Qualification(argparse.Namespace(output_dir=directory))
+                invoked = []
+                runner.readiness = lambda: None
+                runner.case = lambda name, fn: invoked.append((name, fn.__name__))
+                runner.run('unused')
+                self.assertCountEqual(invoked, REQUIRED_CASES.items())
+
+        def test_retained_summary_requires_every_case_and_clean_completion(self):
+            cases = {name: {'passed': True} for name in REQUIRED_CASES}
+            summary = {'passed': True, 'cases': cases, 'not_covered': [], 'cleanup_errors': [], 'error': None}
+            verify_summary(summary)
+            with self.assertRaises(AssertionError):
+                verify_summary({k: v for k, v in summary.items() if k != 'error'})
+            missing = cases.copy()
+            del missing['reload_cookie_artifact_and_blank_popup_regressions']
+            for changes in ({'cases': missing}, {'cases': {**missing, 'unknown': {'passed': True}}},
+                            {'cases': {**cases, 'structured_report_limits': {'passed': False}}},
+                            {'cases': {**cases, 'structured_report_limits': {'passed': True, 'error': 'failed'}}},
+                            {'passed': False}, {'not_covered': ['eviction']}, {'error': 'failed'},
+                            {'cleanup_errors': ['incomplete']}):
+                with self.subTest(changes=changes), self.assertRaises(AssertionError):
+                    verify_summary({**summary, **changes})
+
         def test_fixture_routes_and_shutdown(self):
             server = ThreadingHTTPServer(('127.0.0.1', 0), Fixture)
             thread = threading.Thread(target=server.serve_forever, daemon=True)
@@ -568,7 +617,11 @@ def main():
     parser.add_argument('--output-dir')
     parser.add_argument('--eviction', action='store_true', help='also execute bounded 1001-request eviction stress')
     parser.add_argument('--self-check', action='store_true', help='fixture/parser tests only; does not qualify an engine')
+    parser.add_argument('--verify-summary', type=Path, help='validate an existing full qualification receipt')
     args = parser.parse_args()
+    if args.verify_summary is not None:
+        verify_summary(json.loads(args.verify_summary.read_text(encoding='utf-8')))
+        return 0
     if args.self_check:
         return self_check()
     require(args.output_dir, '--output-dir required for retained receipts')
@@ -604,8 +657,7 @@ def main():
         thread.join(timeout=2)
         if thread.is_alive():
             cleanup.append('fixture thread did not stop')
-        passed = error is None and not cleanup and len(runner.results) == 7 and all(
-            result['passed'] for result in runner.results.values())
+        passed = error is None and not cleanup and cases_passed(runner.results)
         summary = {'passed': passed, 'chat_id': runner.chat, 'cases': runner.results,
                    'not_covered': runner.not_covered,
                    'error': error, 'cleanup_errors': cleanup}

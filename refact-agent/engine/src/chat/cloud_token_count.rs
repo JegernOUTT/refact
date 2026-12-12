@@ -594,12 +594,8 @@ mod tests {
             };
             let server = tokio::spawn(async move {
                 if let Ok(Ok((mut socket, _))) = tokio::time::timeout(Duration::from_millis(250), listener.accept()).await {
-                    use tokio::io::AsyncReadExt;
-                    let mut end = Vec::new();
-                    while !end.ends_with(b"\r\n\r\n") {
-                        end.push(socket.read_u8().await.unwrap());
-                    }
-                    assert!(end.starts_with(b"POST /count_tokens HTTP/1.1\r\n"));
+                    let (head, _) = crate::chat::generation_retry_fixture::read_provider_request_parts(&mut socket).await;
+                    assert!(head.starts_with(b"POST /count_tokens HTTP/1.1\r\n"));
                     socket.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 18\r\nConnection: close\r\n\r\n{\"input_tokens\":5}").await.unwrap();
                     true
                 } else {

@@ -39,6 +39,7 @@ ENGINE_WORKFLOWS = ['agent_engine_check.yml', 'agent_browser_e2e.yml', 'engine_p
 OWNED_SUBJECT = re.compile(r'target/(?:\$\{\{ matrix\.target \}\}/|[a-z0-9_]+-[a-z0-9_-]+/)?(?:debug|ci-test)/([\w-]+)')
 # Env that only changes how tests run or how output looks; no build script or env!() in the engine graph tracks it.
 RUNTIME_ONLY_ENV = {'RUST_MIN_STACK', 'REFACT_DAEMON_E2E', 'PYTHON3', 'REFACT_BROWSER_E2E',
+                    'REFACT_TEST_WINDOWS_POWERSHELL_CACHE',
                     'CARGO_TERM_COLOR', 'CARGO_TERM_VERBOSE', 'RUST_BACKTRACE', 'NO_COLOR'}
 TARGET_DIR_ENV = ('CARGO_TARGET_DIR', 'CARGO_BUILD_TARGET_DIR')
 CARGO_VALUE_FLAGS = {'--profile', '--target', '--target-dir', '--features', '-F', '-p', '--package', '--exclude',
@@ -726,6 +727,22 @@ class InventoryTests(unittest.TestCase):
         for step in [build, run]:
             self.assertNotIn('if', step)
             self.assertNotIn('continue-on-error', step)
+
+    def test_workspace_doctests_serialize_live_chrome_without_filtering(self):
+        import yaml
+        entry = next(e for e in ci.load_inventory()['entries'] if e['id'] == 'engine-reusable')
+        workflow = yaml.safe_load((ci.ROOT / entry['source']).read_text())
+        step = next(s for s in workflow['jobs']['check']['steps']
+                    if s.get('name') == 'Run workspace documentation tests')
+        command = ['cargo', 'test', '--workspace', '--profile', 'ci-test', '--doc', '--', '--test-threads=1']
+        self.assertNotIn('if', step)
+        self.assertNotIn('continue-on-error', step)
+        self.assertEqual(step['run'].splitlines()[-3:], [
+            'set -o pipefail',
+            ' '.join(command) + ' 2>&1 | tee doc-output.txt',
+            'python ../../tools/dev/ci_tests.py verify-output doc-output.txt',
+        ])
+        self.assertEqual([cmd for cmd in entry['commands'] if '--doc' in cmd], [command])
 
     def test_inventory_job_entry_collision_rejected(self):
         with tempfile.TemporaryDirectory() as temporary:
@@ -1666,8 +1683,16 @@ class InventoryTests(unittest.TestCase):
         # Two jobs: see the step's comment (codegen of the plain refact-lsp library in time).
         self.assertEqual(compile_step['run'], prefix + command + ' --jobs 2 --no-run\n')
         self.assertEqual(run_step['run'], prefix + 'set -o pipefail\n' + command
-                         + ' -- --nocapture --test-threads=1 2>&1 | tee test-output.txt\n'
+                         + ' --no-fail-fast -- --nocapture --test-threads=1 2>&1 | tee test-output.txt\n'
                          + 'python ../../tools/dev/ci_tests.py verify-output test-output.txt\n')
+
+    def test_platform_test_runs_report_every_failing_crate(self):
+        import yaml
+        steps = yaml.safe_load((ci.ROOT / '.github/workflows/agent_engine_check.yml').read_text())['jobs']['platform-tests']['steps']
+        runs = [step for step in steps if 'cargo test' in step.get('run', '') and '--no-run' not in step['run']]
+        self.assertEqual(len(runs), 6)
+        for step in runs:
+            self.assertIn('--no-fail-fast', step['run'], step['name'])
 
     def test_windows_native_compilation_precedes_isolated_test_profiles(self):
         import yaml

@@ -10,9 +10,39 @@
 // Named like core's module, so the perf lane's `chat::perf_harness` filter selects it here too.
 mod chat {
     mod perf_harness {
-        use refact_lsp::chat::perf_harness::{assert_full_soak_invariants, run_full_soak_ci_fixture};
+        use refact_lsp::chat::perf_harness::{
+            assert_full_soak_invariants, full_soak_process_samplers_running,
+            run_full_soak_ci_fixture, run_full_soak_ci_fixture_refusing_saves,
+        };
+
+        /// A sample that fails before its measurement ends (here: a chat's trajectory save is
+        /// refused) fails with its variant, its sample and the reason, and stops its process
+        /// sampler: the sampler's thread would otherwise keep sampling the process every 5 ms.
+        /// Serial with the other full soak test, whose sampler runs while its sample does.
+        #[test]
+        #[serial_test::serial(full_soak)]
+        fn full_soak_sample_failing_before_its_measurement_ends_stops_its_sampler() {
+            refact_app::install_runtimes();
+
+            let error = run_full_soak_ci_fixture_refusing_saves("save refused by the test")
+                .expect_err("a refused save fails the sample");
+
+            assert!(
+                error.starts_with("legacy sample 0: full soak trajectory for ")
+                    && error.ends_with(
+                        "was not saved at its current version: save refused by the test"
+                    ),
+                "{error}"
+            );
+            assert_eq!(
+                full_soak_process_samplers_running(),
+                0,
+                "the failed sample left its process sampler running"
+            );
+        }
 
         #[test]
+        #[serial_test::serial(full_soak)]
         fn full_soak_ci_fixture_starts_required_subsystems() {
             // Every runtime the binary (src/main.rs) installs before the engine starts.
             refact_app::install_runtimes();
