@@ -91,7 +91,12 @@ async fn wait_for_request<F: Future<Output = Result<bool, String>>>(
     fixture: &Fixture,
     future: Pin<&mut F>,
 ) -> refact_work_core::PendingApproval {
-    fixture.waiting(future).await
+    tokio::time::timeout(
+        std::time::Duration::from_secs(10),
+        fixture.waiting_for_decision(future),
+    )
+    .await
+    .expect("approval request did not reach its decision wait")
 }
 
 #[cfg(unix)]
