@@ -10,8 +10,8 @@ use crate::store_file::StoreFileError;
 use crate::{
     AccountId, AccountRole, AccountStore, AccountStoreError,
     AdministrationActor::{VerifiedAccount, VerifiedHostOwner},
-    AdministrationError, InviteAccess, InviteExpiry, InviteRedemption, InviteRole, MultiUserMode,
-    NewSession, ProjectId, ResetLink, SignInError, StorageError,
+    AdministrationError, Invite, InviteAccess, InviteExpiry, InviteRedemption, InviteRole,
+    IssuedInvite, MultiUserMode, NewSession, ProjectId, ResetLink, SignInError, StorageError,
 };
 
 const FILE: &str = "multiuser.json";
@@ -42,6 +42,42 @@ fn join(store: &AccountStore, name: &str, role: InviteRole) -> InviteRedemption 
 
 fn provisional(store: &AccountStore, name: &str) -> InviteRedemption {
     join(store, name, InviteRole::User(InviteAccess::Everything {}))
+}
+
+fn issue_unrelated_invite(store: &AccountStore) -> (ProjectId, IssuedInvite) {
+    let project = ProjectId::parse("orion").unwrap();
+    let access = InviteAccess::Selected {
+        keys: ["chat:plans".to_owned()].into(),
+    };
+    let invite = store
+        .issue_invite(
+            &project,
+            InviteRole::User(access),
+            10,
+            InviteExpiry::Never,
+            UNIX_EPOCH,
+        )
+        .unwrap();
+    (project, invite)
+}
+
+fn assert_unrelated_invite(store: &AccountStore, project: &ProjectId, invite: &IssuedInvite) {
+    let code = invite.code().as_str();
+    let Invite::Usable(summary) = store.inspect_invite(code, project, UNIX_EPOCH).unwrap() else {
+        panic!("account removal invalidated an unrelated invite");
+    };
+    assert_eq!(summary.id(), invite.id());
+    assert_eq!(summary.project(), project);
+    assert_eq!(summary.role(), AccountRole::User);
+    assert_eq!(summary.uses_left(), 10);
+    assert_eq!(summary.expires_at(), None);
+    let wrong_project = ProjectId::parse("atlas").unwrap();
+    assert!(matches!(
+        store
+            .inspect_invite(code, &wrong_project, UNIX_EPOCH)
+            .unwrap(),
+        Invite::Unavailable
+    ));
 }
 
 fn document(dir: &TempDir) -> Value {
@@ -185,6 +221,7 @@ fn provisional_removal_publishes_once_and_reopens_without_stale_intent() {
     store
         .issue_reset_link(other_grant.account(), UNIX_EPOCH)
         .unwrap();
+    let (project, invite) = issue_unrelated_invite(&store);
     let kept = document(&dir);
     let bob = provisional(&store, "Bob");
     let grant = bob.grant().unwrap();
@@ -204,6 +241,7 @@ fn provisional_removal_publishes_once_and_reopens_without_stale_intent() {
     );
     let reopened = open(&dir);
     assert_eq!(document(&dir), kept);
+    assert_unrelated_invite(&reopened, &project, &invite);
     assert_eq!(reopened.pending_grant(id).unwrap(), None);
     assert!(!reopened.complete_pending_grant(grant).unwrap());
     assert!(reopened
@@ -236,6 +274,7 @@ fn admin_removal_revokes_all_and_only_the_target_credentials() {
     let preserved = store
         .issue_reset_link(alice.account().id(), UNIX_EPOCH)
         .unwrap();
+    let (project, invite) = issue_unrelated_invite(&store);
     let kept = document(&dir);
     let bob = join(&store, "Bob", InviteRole::Admin);
     let second = store.sign_in("Bob", PASSWORD).unwrap();
@@ -253,6 +292,7 @@ fn admin_removal_revokes_all_and_only_the_target_credentials() {
     store.remove_account(actor, id).unwrap();
     let reopened = open(&dir);
     assert_eq!(document(&dir), kept);
+    assert_unrelated_invite(&reopened, &project, &invite);
     for session in [bob.session(), &second] {
         assert!(reopened
             .session_account(session.token().as_str())
