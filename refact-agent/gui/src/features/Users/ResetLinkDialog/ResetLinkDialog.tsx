@@ -12,8 +12,13 @@ export interface ResetLinkAccount {
   username: string;
 }
 
-export interface ConfirmedResetLink {
-  projectId: string;
+export interface ResetLinkOpening {
+  readonly openingSequence: number;
+  readonly viewer: UsersViewer;
+  readonly projectId: string;
+}
+
+export interface ConfirmedResetLink extends ResetLinkOpening {
   accountId: string;
   url: string;
   expiresAt?: number;
@@ -24,10 +29,8 @@ export type ResetLinkState =
   | { status: "failed" }
   | { status: "ready"; link: ConfirmedResetLink };
 
-export interface ResetLinkDialogProps {
+export interface ResetLinkDialogProps extends ResetLinkOpening {
   open: boolean;
-  viewer: UsersViewer;
-  projectId: string;
   account: ResetLinkAccount;
   link: ResetLinkState;
   copyText: ((text: string) => Promise<void>) | null;
@@ -51,19 +54,12 @@ function canReset(viewer: UsersViewer): boolean {
   );
 }
 
-function sessionKey({
-  open,
-  viewer,
-  projectId,
-  account,
-}: ResetLinkDialogProps): string {
-  if (!open) return "closed";
+function viewerKey(viewer: UsersViewer | null | undefined): string | null {
+  if (!viewer) return null;
   return JSON.stringify([
     viewer.kind,
     viewer.kind === "unauthenticated" ? null : viewer.accountId,
     viewer.kind === "account" ? viewer.role : null,
-    projectId,
-    account.id,
   ]);
 }
 
@@ -80,17 +76,21 @@ function parsedUrl(url: string): URL | null {
   }
 }
 
-function shownLink(
-  state: ResetLinkState,
-  projectId: string,
-  accountId: string,
-): ShownLink | null {
+function shownLink({
+  link: state,
+  openingSequence,
+  viewer,
+  projectId,
+  account,
+}: ResetLinkDialogProps): ShownLink | null {
   if (state.status !== "ready") return null;
   const { link } = state;
   if (
+    link.openingSequence !== openingSequence ||
+    viewerKey(link.viewer) !== viewerKey(viewer) ||
     projectId === "" ||
     link.projectId !== projectId ||
-    link.accountId !== accountId
+    link.accountId !== account.id
   ) {
     return null;
   }
@@ -123,21 +123,38 @@ function expiryLabel(expiresAt: number): string {
 }
 
 export function ResetLinkDialog(props: ResetLinkDialogProps) {
-  return <ResetLinkSession key={sessionKey(props)} {...props} />;
+  const { open, viewer, projectId, account, openingSequence } = props;
+  const key = open
+    ? JSON.stringify([viewerKey(viewer), projectId, account.id])
+    : "closed";
+  const [latest, setLatest] = useState<{
+    sequence: number;
+    key: string | null;
+  }>({ sequence: 0, key: null });
+  const fresh =
+    Number.isSafeInteger(openingSequence) && openingSequence > latest.sequence;
+  const current =
+    fresh || (openingSequence === latest.sequence && key === latest.key);
+  if (fresh) {
+    setLatest({ sequence: openingSequence, key });
+  } else if (!current && latest.key !== null) {
+    setLatest({ ...latest, key: null });
+  }
+
+  return (
+    <ResetLinkSession
+      key={current ? `${key}:${openingSequence}` : key}
+      {...props}
+      current={current}
+    />
+  );
 }
 
-function ResetLinkSession({
-  open,
-  viewer,
-  projectId,
-  account,
-  link,
-  copyText,
-  onClose,
-}: ResetLinkDialogProps) {
+function ResetLinkSession(props: ResetLinkDialogProps & { current: boolean }) {
+  const { open, viewer, account, link, copyText, onClose, current } = props;
   const [copy, setCopy] = useState<CopyAttempt | null>(null);
   const allowed = canReset(viewer);
-  const shown = allowed ? shownLink(link, projectId, account.id) : null;
+  const shown = open && allowed && current ? shownLink(props) : null;
   const phase =
     shown !== null && copy !== null && copy.url === shown.url
       ? copy.phase

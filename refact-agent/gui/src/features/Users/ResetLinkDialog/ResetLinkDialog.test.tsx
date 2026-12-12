@@ -7,6 +7,7 @@ import { ResetLinkDialog } from "./ResetLinkDialog";
 import type {
   ConfirmedResetLink,
   ResetLinkAccount,
+  ResetLinkDialogProps,
   ResetLinkState,
 } from "./ResetLinkDialog";
 
@@ -40,9 +41,17 @@ const MEMBER: UsersViewer = {
 };
 
 const LINK_A: ConfirmedResetLink = {
+  openingSequence: 1,
+  viewer: ADMIN,
   projectId: "atlas",
   accountId: ALICE.id,
   url: URL_A,
+};
+
+const FRESH_LINK: ConfirmedResetLink = {
+  ...LINK_A,
+  openingSequence: 2,
+  url: `${ORIGIN}/p/atlas/#/reset/${OTHER_CODE}`,
 };
 
 const ready = (link: ConfirmedResetLink): ResetLinkState => ({
@@ -77,19 +86,13 @@ function deferred<T>(): Deferred<T> {
   return { promise, resolve, reject };
 }
 
-interface Inputs {
-  open: boolean;
-  viewer: UsersViewer;
-  projectId: string;
-  account: ResetLinkAccount;
-  link: ResetLinkState;
-  copyText: CopyCallback | null;
-}
+type Inputs = Omit<ResetLinkDialogProps, "onClose">;
 
 function setup(overrides: Partial<Inputs> = {}) {
   const copy = vi.fn<CopyCallback>(() => Promise.resolve());
   let inputs: Inputs = {
     open: true,
+    openingSequence: 1,
     viewer: ADMIN,
     projectId: "atlas",
     account: ALICE,
@@ -98,17 +101,7 @@ function setup(overrides: Partial<Inputs> = {}) {
     ...overrides,
   };
   const onClose = vi.fn<() => void>();
-  const dialog = () => (
-    <ResetLinkDialog
-      account={inputs.account}
-      copyText={inputs.copyText}
-      link={inputs.link}
-      onClose={onClose}
-      open={inputs.open}
-      projectId={inputs.projectId}
-      viewer={inputs.viewer}
-    />
-  );
+  const dialog = () => <ResetLinkDialog {...inputs} onClose={onClose} />;
   const view = render(dialog());
   const update = (next: Partial<Inputs>) => {
     inputs = { ...inputs, ...next };
@@ -172,7 +165,7 @@ describe("ResetLinkDialog", () => {
     "shows the %s the server-confirmed link for the selected account in a read-only field",
     (_label, viewer) => {
       const fetchSpy = vi.spyOn(globalThis, "fetch");
-      const { copy } = setup({ viewer });
+      const { copy } = setup({ viewer, link: ready({ ...LINK_A, viewer }) });
 
       const shown = screen.getByRole("dialog", {
         name: "Password reset link for alice",
@@ -322,6 +315,76 @@ describe("ResetLinkDialog", () => {
     expectRefused();
   });
 
+  it.each([
+    ["another admin", OTHER_ADMIN],
+    ["another role", { ...ADMIN, role: "user" }],
+    ["another viewer kind", { kind: "owner", accountId: ADMIN.accountId }],
+    ["a missing viewer", undefined as unknown as UsersViewer],
+  ] as const)("refuses a confirmation issued to %s", (_label, viewer) => {
+    setup({ link: ready({ ...LINK_A, viewer }) });
+
+    expectRefused();
+  });
+
+  it.each([0, -1, 1.5, Number.MAX_SAFE_INTEGER + 1])(
+    "refuses an invalid opening sequence %s even when confirmed",
+    (openingSequence) => {
+      setup({ openingSequence, link: ready({ ...LINK_A, openingSequence }) });
+
+      expectRefused();
+    },
+  );
+
+  it("preserves the link and copy result across equivalent rerenders", async () => {
+    const { user, update } = setup();
+    await user.click(copyButton());
+    expect(await within(dialog()).findByRole("status")).toHaveTextContent(
+      COPIED,
+    );
+
+    update({
+      account: { ...ALICE },
+      viewer: { ...ADMIN },
+      link: ready({ ...LINK_A, viewer: { ...ADMIN } }),
+    });
+
+    expect(linkBox()).toHaveValue(URL_A);
+    expect(copyButton()).toBeEnabled();
+    expect(within(dialog()).getByRole("status")).toHaveTextContent(COPIED);
+  });
+
+  it("refuses late confirmations and cannot roll back to a retired opening", () => {
+    const { update } = setup({ link: { status: "pending" } });
+
+    update({ open: false });
+    update({ open: true, openingSequence: 2 });
+    update({ link: ready(LINK_A) });
+    expectRefused();
+
+    update({ link: ready(FRESH_LINK) });
+    expect(linkBox()).toHaveValue(FRESH_LINK.url);
+    expect(copyButton()).toBeEnabled();
+
+    update({ openingSequence: 1, link: ready({ ...LINK_A }) });
+    expectRefused(OTHER_CODE);
+  });
+
+  it("clears copy feedback when the same URL is confirmed for a new opening", async () => {
+    const { user, update } = setup();
+    await user.click(copyButton());
+    expect(await within(dialog()).findByRole("status")).toHaveTextContent(
+      COPIED,
+    );
+
+    update({ openingSequence: 2 });
+    expectRefused();
+    update({ link: ready({ ...LINK_A, openingSequence: 2 }) });
+
+    expect(linkBox()).toHaveValue(URL_A);
+    expect(copyButton()).toBeEnabled();
+    expectNoNotices();
+  });
+
   it("shows progress while the link is being created and a generic failure", () => {
     const { update } = setup({ link: { status: "pending" } });
 
@@ -362,7 +425,7 @@ describe("ResetLinkDialog", () => {
       { kind: "Owner", accountId: null } as unknown as UsersViewer,
     ],
   ])("never shows a supplied link to %s", (_label, viewer) => {
-    const { copy } = setup({ viewer });
+    const { copy } = setup({ viewer, link: ready({ ...LINK_A, viewer }) });
 
     const denied = screen.getByRole("dialog", { name: "Password reset link" });
     expect(denied).toHaveAccessibleDescription(DENIED);
@@ -486,7 +549,8 @@ describe("ResetLinkDialog", () => {
 
     const bobUrl = `${ORIGIN}/p/atlas/#/reset/${BOB_CODE}`;
     update({
-      link: ready({ projectId: "atlas", accountId: BOB.id, url: bobUrl }),
+      openingSequence: 2,
+      link: ready({ ...FRESH_LINK, accountId: BOB.id, url: bobUrl }),
     });
 
     expect(linkBox()).toHaveValue(bobUrl);
@@ -502,10 +566,16 @@ describe("ResetLinkDialog", () => {
   it.each([
     ["account", { account: BOB }, { account: ALICE }],
     ["project", { projectId: "borealis" }, { projectId: "atlas" }],
+    ["admin", { viewer: OTHER_ADMIN }, { viewer: ADMIN }],
+    [
+      "viewer kind",
+      { viewer: { kind: "owner", accountId: ADMIN.accountId } },
+      { viewer: ADMIN },
+    ],
   ] as const)(
-    "does not restore a copy result after switching %s and back",
+    "does not restore a link or copy result after switching %s and back",
     async (_label, away, back) => {
-      const { user, update } = setup();
+      const { user, copy, update } = setup();
 
       await user.click(copyButton());
       expect(await within(dialog()).findByRole("status")).toHaveTextContent(
@@ -515,10 +585,26 @@ describe("ResetLinkDialog", () => {
       update(away);
       expectRefused();
       update(back);
+      expectRefused();
 
+      update({ link: { status: "pending" } });
+      expectNoLink();
+      update({ link: ready({ ...LINK_A }) });
+      expectRefused();
+      update({ openingSequence: 2 });
+      expectRefused();
+      update({ link: ready({ ...LINK_A, openingSequence: 2 }) });
       expect(linkBox()).toHaveValue(URL_A);
       expect(copyButton()).toBeEnabled();
       expectNoNotices();
+
+      update({ link: ready(FRESH_LINK) });
+
+      expect(linkBox()).toHaveValue(FRESH_LINK.url);
+      expect(copyButton()).toBeEnabled();
+      expectNoNotices();
+      await user.click(copyButton());
+      expect(copy).toHaveBeenNthCalledWith(2, FRESH_LINK.url);
     },
   );
 
@@ -542,7 +628,9 @@ describe("ResetLinkDialog", () => {
 
     const northUrl = `${ORIGIN}/p/borealis/#/reset/${NORTH_CODE}`;
     update({
+      openingSequence: 2,
       link: ready({
+        ...FRESH_LINK,
         projectId: "borealis",
         accountId: ALICE.id,
         url: northUrl,
@@ -550,6 +638,23 @@ describe("ResetLinkDialog", () => {
     });
 
     expect(linkBox()).toHaveValue(northUrl);
+    expect(copyButton()).toBeEnabled();
+    expectNoNotices();
+  });
+
+  it("does not restore a link when the same viewer regains permission", () => {
+    const { update } = setup();
+    expect(linkBox()).toHaveValue(URL_A);
+
+    update({ viewer: { ...ADMIN, role: "user" } });
+    expectNoLink();
+    expect(dialog()).toHaveAccessibleDescription(DENIED);
+
+    update({ viewer: ADMIN });
+    expectRefused();
+
+    update({ openingSequence: 2, link: ready(FRESH_LINK) });
+    expect(linkBox()).toHaveValue(FRESH_LINK.url);
     expect(copyButton()).toBeEnabled();
     expectNoNotices();
   });
@@ -565,19 +670,30 @@ describe("ResetLinkDialog", () => {
 
     update({ viewer: OTHER_ADMIN });
 
-    expect(linkBox()).toHaveValue(URL_A);
+    expectRefused();
+    update({
+      openingSequence: 2,
+      link: ready({ ...FRESH_LINK, viewer: OTHER_ADMIN }),
+    });
+    expect(linkBox()).toHaveValue(FRESH_LINK.url);
+    expect(copyButton()).toBeEnabled();
     expectNoNotices();
 
     copy.mockImplementationOnce(() => pending.promise);
     await user.click(copyButton());
     update({ viewer: MEMBER });
 
-    expectNoLink();
+    expectNoLink(OTHER_CODE);
     expect(dialog()).toHaveAccessibleDescription(DENIED);
 
     await finish(() => pending.resolve(undefined), pending.promise);
     update({ viewer: OWNER });
 
+    expectRefused(OTHER_CODE);
+    update({
+      openingSequence: 3,
+      link: ready({ ...LINK_A, openingSequence: 3, viewer: OWNER }),
+    });
     expect(linkBox()).toHaveValue(URL_A);
     expect(copyButton()).toBeEnabled();
     expectNoNotices();
@@ -628,7 +744,7 @@ describe("ResetLinkDialog", () => {
   });
 
   it.each(["Done", "Escape"] as const)(
-    "closes with %s and forgets the copy result",
+    "closes with %s and refuses the previous opening’s link and copy result",
     async (how) => {
       const late = deferred<undefined>();
       const { user, copy, onClose, update } = setup();
@@ -655,9 +771,16 @@ describe("ResetLinkDialog", () => {
       await finish(() => late.resolve(undefined), late.promise);
       update({ open: true });
 
+      expectRefused();
+      update({
+        openingSequence: 2,
+        link: ready({ ...LINK_A, openingSequence: 2 }),
+      });
       expect(linkBox()).toHaveValue(URL_A);
       expect(copyButton()).toBeEnabled();
       expectNoNotices();
+      await user.click(copyButton());
+      expect(copy).toHaveBeenNthCalledWith(3, URL_A);
     },
   );
 
