@@ -55,7 +55,7 @@
   "subagents/kg_deprecate.yaml": [[2, "7d43e1e72667c53c9116eff4912bfe83"]],
   "subagents/kg_enrich.yaml": [[2, "5ac0afb15047b2e40da8dfe5358662c2"], [3, "a9bb180c09dda688c1d45699c44781d1"]],
   "subagents/mcp_sampling.yaml": [[2, "9a595fded26d4ed98233edf6d9c7ac2a"]],
-  "subagents/memo_extraction.yaml": [[2, "10d497cdd00e74ffecd50ef4a04d7318"], [3, "2cc0dbc99b671bbd9674187a6a1d08c6"]],
+  "subagents/memo_extraction.yaml": [[2, "10d497cdd00e74ffecd50ef4a04d7318"], [3, "2cc0dbc99b671bbd9674187a6a1d08c6"], [4, "f0695d1d261e5313f1d75aa680206721"]],
   "subagents/memory_enrichment_rewrite.yaml": [[2, "926568ed622974c4ae20ec728d057cc2"]],
   "subagents/mode_transition.yaml": [[5, "64b228e52c55785e657b9cee8d3e00c0"], [6, "ac6935891092cf4909b7825ae23e2d5c"], [7, "893bc9af2db259191a897e172206177e"]],
   "subagents/refact_compile_sniffer.yaml": [[2, "aa12555699b3b50f9abdc4f39d7c904e"], [3, "a536535568309c46e364190e61f6d66d"], [4, "9a7b33e345d3dabb6c2513dc4820e7f0"]],

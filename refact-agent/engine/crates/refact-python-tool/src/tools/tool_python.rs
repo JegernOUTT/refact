@@ -692,7 +692,7 @@ impl ExecutePython for ToolPython {
             deny_read: deny_read.clone(),
             filename_filter: filename_filter.clone(),
             settings_notice_owner: notice_owner,
-        }));
+        }).with_workspace(workspace.clone()));
         let mut globals: Vec<GlobalBinding> = catalog
             .functions
             .iter()
@@ -811,7 +811,6 @@ impl ExecutePython for ToolPython {
             max_result_bytes: settings.python_max_nested_result_bytes as u64,
             ..Default::default()
         };
-        let value_limits = (limits.max_value_nodes, limits.max_value_bytes);
         #[cfg(test)]
         crate::python_tool::workspace::pause_point(&root, "before_feed").await;
         let feed_attempted = configure.is_ok() && !cancel.is_cancelled();
@@ -838,12 +837,10 @@ impl ExecutePython for ToolPython {
             HashMap::new();
         let mut seq = 0u32;
         let mut stdout = String::new();
-        let mut stdout_bytes = 0usize;
         let mut stdout_update = String::new();
         let mut last_stdout = tokio::time::Instant::now();
-        let mut result = Value::Null;
+        let mut result_json = Some(String::from("null"));
         let mut result_text = String::new();
-        let mut result_truncated = false;
         let mut error = Value::Null;
         let mut images = std::collections::BTreeMap::new();
         let mut captures = std::collections::BTreeMap::new();
@@ -949,6 +946,7 @@ impl ExecutePython for ToolPython {
                 {
                     let mut answers = vec![];
                     let mut stop = false;
+                    let mut reads = Vec::new();
                     for id in suspended.take().unwrap() {
                         ready.remove(&id);
                         let Some(handle) = pending.remove(&id) else {
@@ -959,13 +957,10 @@ impl ExecutePython for ToolPython {
                             Ok(o) => {
                                 stop |= o.stop_run;
                                 if let HostResult::Ok(envelope) = &o.result {
-                                    if let Some(refs) = envelope["images"].as_array() {
-                                        for (reference, image) in refs.iter().zip(o.images) {
-                                            if let Some(index) = reference["index"].as_u64() {
-                                                images.insert(index, image);
-                                            }
-                                        }
-                                    }
+                                    images.extend(image_indexes(envelope).zip(o.images));
+                                }
+                                if !o.pending_reads.is_empty() {
+                                    reads.push((answers.len(), o.pending_reads));
                                 }
                                 answers.push((id, o.result));
                             }
@@ -983,6 +978,23 @@ impl ExecutePython for ToolPython {
                         suspended = Some(vec![]);
                         continue;
                     }
+                    while let Some((_, i)) = refact_python_kernel::client::over_frame_result(&answers)
+                        .map_err(|e| e.to_string())?
+                    {
+                        let result = &mut answers[i].1;
+                        if let HostResult::Ok(value) = result {
+                            *result = match dispatcher.artifact_result(value.take()).await {
+                                Ok(handle) => HostResult::Ok(handle),
+                                Err(message) => HostResult::Err {
+                                    exc_type: "RuntimeError".into(),
+                                    message,
+                                },
+                            };
+                        }
+                    }
+                    reads.retain(|(index, _)| {
+                        matches!(&answers[*index].1, HostResult::Ok(value) if value.get("artifact").is_none())
+                    });
                     lease
                         .client()
                         .send(KernelCommand::Results {
@@ -991,6 +1003,11 @@ impl ExecutePython for ToolPython {
                         })
                         .await
                         .map_err(|e| e.to_string())?;
+                    for (_, observations) in reads {
+                        for read in observations {
+                            crate::file_activity::publish_read(&read);
+                        }
+                    }
                 }
             }
             let event = tokio::select! {
@@ -1146,7 +1163,7 @@ impl ExecutePython for ToolPython {
                             }
                         }
                     } else {
-                        sync_helper(&discovery_catalog, &inventory, &function, &args, too_large.as_deref(), settings.python_max_result_chars)
+                        sync_helper(&discovery_catalog, &inventory, &function, &args, too_large.as_deref())
                     };
                     if stop() {
                         suspended = Some(vec![]);
@@ -1189,13 +1206,7 @@ impl ExecutePython for ToolPython {
                 ClientEvent::Kernel(KernelEvent::Stdout {
                     text, ..
                 }) => {
-                    if stdout.len() < MAX_STDOUT_BYTES {
-                        stdout.push_str(&crate::python_tool::render::cut(
-                            &text,
-                            MAX_STDOUT_BYTES - stdout.len(),
-                        ));
-                    }
-                    stdout_bytes = stdout.len();
+                    stdout.push_str(&text);
                     stdout_update.push_str(&text);
                     if last_stdout.elapsed() >= Duration::from_millis(250) {
                         progress
@@ -1232,19 +1243,29 @@ impl ExecutePython for ToolPython {
                         reads.insert(crate::python_tool::run_output::reported_read_path(path));
                     }
                 }
+                ClientEvent::Kernel(KernelEvent::CompletedJson { json, .. }) => {
+                    result_text = json;
+                    result_json = None;
+                    break "completed";
+                }
                 ClientEvent::Kernel(KernelEvent::Completed {
                     value,
                     repr,
                     truncated,
                     ..
                 }) => {
-                    result_text = if value.get("__repr__").is_some() {
-                        repr
+                    if truncated {
+                        error = json!({"type":"OutputError","message":"Worker returned an incomplete result","traceback":""});
+                        break "failed";
+                    }
+                    let json = serde_json::to_string_pretty(&value).map_err(|e| e.to_string())?;
+                    if value.get("__repr__").is_some() && !repr.is_empty() {
+                        result_json = Some(json);
+                        result_text = repr;
                     } else {
-                        serde_json::to_string_pretty(&value).unwrap_or(repr)
-                    };
-                    result_truncated = truncated;
-                    result = value;
+                        result_json = None;
+                        result_text = json;
+                    }
                     break "completed";
                 }
                 ClientEvent::Kernel(KernelEvent::Raised {
@@ -1391,7 +1412,7 @@ impl ExecutePython for ToolPython {
                 }
             }
         }
-        let extra = json!({"schema":1,"run_id":run,"status":status,"background":background||detached,"started_at_ms":started,"finished_at_ms":crate::agents::approval::now_ms(),"workspace_dir":workspace.dir(),"run_dir":run_dir,"calls":calls,"calls_total":seq,"calls_truncated":seq>200,"stdout_preview":crate::python_tool::render::cut(&stdout,4096),"stdout_bytes":stdout_bytes,"result_preview":crate::python_tool::render::cut(&result_text,4096),"result_bytes":result_text.len(),"error":error,"files_read":reads,"files_written":files,"artifacts":artifacts,"state":{"restored":start.restored,"reset_reason":start.reset_reason,"persisted":persisted.persisted,"pending":persisted.pending,"bytes":persisted.bytes}});
+        let extra = json!({"schema":1,"run_id":run,"status":status,"background":background||detached,"started_at_ms":started,"finished_at_ms":crate::agents::approval::now_ms(),"workspace_dir":workspace.dir(),"run_dir":run_dir,"calls":calls,"calls_total":seq,"calls_truncated":seq>200,"stdout_preview":crate::python_tool::render::cut(&stdout,4096),"stdout_bytes":stdout.len(),"result_preview":crate::python_tool::render::cut(&result_text,4096),"result_bytes":result_text.len(),"error":error,"files_read":reads,"files_written":files,"artifacts":artifacts,"state":{"restored":start.restored,"reset_reason":start.reset_reason,"persisted":persisted.persisted,"pending":persisted.pending,"bytes":persisted.bytes}});
         let mut extra = extra;
         let changed_files: Vec<_> = progress
             .changed_files
@@ -1402,9 +1423,6 @@ impl ExecutePython for ToolPython {
             .collect();
         if !changed_files.is_empty() {
             extra["changed_files"] = json!(changed_files);
-        }
-        if result_truncated {
-            extra["result_truncated"] = json!(true);
         }
         if let Some(not_saved) = not_saved {
             extra["state"]["not_saved"] = json!(not_saved);
@@ -1490,14 +1508,19 @@ impl ExecutePython for ToolPython {
                 crate::python_tool::workspace::atomic_write(&run_dir.join(name), bytes)
                     .await.map_err(|error| format!("diff sidecar: {error}"))?;
             }
-            let data = serde_json::to_vec_pretty(&result).map_err(|error| error.to_string())?;
+            let data = result_json.as_deref().unwrap_or(&result_text).as_bytes();
             crate::python_tool::workspace::atomic_write(&run_dir.join("stdout.txt"), stdout.as_bytes())
-                .await.map_err(|error| format!("stdout.txt: {error}"))?;
-            crate::python_tool::workspace::atomic_write(&run_dir.join("result.json"), &data)
-                .await.map_err(|error| format!("result.json: {error}"))?;
+                .await
+                .map_err(|error| format!("stdout.txt: {error}"))?;
+            crate::python_tool::workspace::atomic_write(&run_dir.join("result.json"), data)
+                .await
+                .map_err(|error| format!("result.json: {error}"))?;
             crate::python_tool::workspace::write_terminal_run_json(
-                &run_dir, &serde_json::to_vec_pretty(&run_meta).map_err(|error| error.to_string())?,
-            ).await.map_err(|error| format!("run.json: {error}"))?;
+                &run_dir,
+                &serde_json::to_vec_pretty(&run_meta).map_err(|error| error.to_string())?,
+            )
+            .await
+            .map_err(|error| format!("run.json: {error}"))?;
             failed_run.disarm();
             let summary = serde_json::to_vec(&crate::python_tool::workspace::run_summary(&run_meta));
             let written = match summary {
@@ -1551,25 +1574,13 @@ impl ExecutePython for ToolPython {
         if requested_background && foreground_only {
             notices.push_str("Background runs are not available in this chat.\n");
         }
-        if result_truncated {
-            notices.push_str(&format!(
-                "[the value is over the result limit ({} values, {} bytes); parts of it are shown as their repr. Return a smaller summary or write the data to a file]\n",
-                value_limits.0, value_limits.1
-            ));
-        }
         let display_text = displays.model_text();
-        let text = crate::python_tool::render::render_with_saved_run(
+        let text = crate::python_tool::render::render(
             &result_text,
             &stdout,
             &extra,
             &notices,
             &display_text,
-            crate::python_tool::render::model_text_cap(
-                &extra,
-                !display_text.is_empty() || !images.is_empty(),
-                settings.python_max_result_chars,
-            ),
-            publish.is_ok().then_some(run.as_str()),
         );
         let mut message = ChatMessage {
             role: "tool".into(),
@@ -1642,7 +1653,8 @@ async fn limit_rollback_reason(workspace: &PythonWorkspace) -> String {
 
 fn event_run_id(event: &KernelEvent) -> Option<&str> {
     match event {
-        KernelEvent::Completed {
+        KernelEvent::CompletedJson { run_id, .. }
+        | KernelEvent::Completed {
             run_id, ..
         }
         | KernelEvent::Raised {
@@ -1678,6 +1690,15 @@ fn event_run_id(event: &KernelEvent) -> Option<&str> {
         _ => None,
     }
 }
+// Rejected images have null indexes in the envelope and no corresponding attachment.
+fn image_indexes(envelope: &Value) -> impl Iterator<Item = u64> + '_ {
+    envelope["images"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|reference| reference["index"].as_u64())
+}
+
 fn unknown_call_result(id: u32) -> HostResult {
     HostResult::Err {
         exc_type: "RuntimeError".into(),
@@ -1707,7 +1728,6 @@ fn sync_helper(
     function: &str,
     args: &Value,
     too_large: Option<&str>,
-    max_result_chars: usize,
 ) -> HostResult {
     if let Some(size) = too_large {
         return HostResult::Err {
@@ -1725,7 +1745,7 @@ fn sync_helper(
             Some(json!(inventory))
         }
         "help" if a.is_some_and(|a| a.is_empty() || (a.len() == 1 && a[0].is_null())) => {
-            Some(Value::String(catalog.help_index(max_result_chars / 2)))
+            Some(Value::String(catalog.help_index(usize::MAX)))
         }
         "help" => arg
             .and_then(|name| catalog.help_text(name))

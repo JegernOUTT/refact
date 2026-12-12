@@ -1,14 +1,42 @@
 import { createApi, fetchBaseQuery } from "@reduxjs/toolkit/query/react";
+import { z } from "zod";
 import { RootState } from "../../app/store";
 import { buildApiUrlFromState } from "./apiUrl";
 import { useBusProjection } from "./eventBus/store";
 import { encodeVariant } from "./eventBus/variant";
-import { isRecord } from "../../utils/isRecord";
+import { isSuccess } from "./types";
 import type {
+  KnowledgeGraphNode,
   KnowledgeGraphResponse,
   RelinkMemoriesResponse,
   SuccessResponse,
 } from "./types";
+
+export type MemoryNode = KnowledgeGraphNode & { has_source?: boolean };
+export type MemoryGraph = Omit<KnowledgeGraphResponse, "nodes"> & {
+  nodes: MemoryNode[];
+  superseded?: MemoryNode[];
+};
+
+const memoryDetails = z.object({
+  content: z.string(),
+  source_trajectory_id: z.string().nullish(),
+  source_chat_id: z.string().nullish(),
+  source_message_range: z.string().nullish(),
+  superseded_by: z.string().nullish(),
+  supersession_reason: z.string().nullish(),
+  can_restore: z.boolean().optional(),
+  can_undo_creation: z.boolean().optional(),
+});
+
+export type MemoryDetails = z.infer<typeof memoryDetails>;
+
+function memoryMutationResult(data: unknown) {
+  if (isSuccess(data)) return { data };
+  return {
+    error: { status: "CUSTOM_ERROR" as const, error: "Memory change failed" },
+  };
+}
 
 export const knowledgeGraphApi = createApi({
   reducerPath: "knowledgeGraphApi",
@@ -22,7 +50,7 @@ export const knowledgeGraphApi = createApi({
     },
   }),
   endpoints: (builder) => ({
-    readMemory: builder.mutation<{ content: string }, { file_path: string }>({
+    readMemory: builder.mutation<MemoryDetails, { file_path: string }>({
       async queryFn(arg, api, _extraOptions, baseQuery) {
         const state = api.getState() as RootState;
         const result = await baseQuery({
@@ -31,24 +59,26 @@ export const knowledgeGraphApi = createApi({
           body: arg,
         });
         if (result.error) return { error: result.error };
-        if (!isRecord(result.data) || typeof result.data.content !== "string") {
+        const parsed = memoryDetails.safeParse(result.data);
+        if (!parsed.success) {
           return {
             error: { status: "CUSTOM_ERROR", error: "Invalid memory response" },
           };
         }
-        return { data: { content: result.data.content } };
+        return { data: parsed.data };
       },
     }),
     updateMemory: builder.mutation<
       SuccessResponse,
-      {
-        file_path: string;
-        title?: string;
-        content: string;
-        tags: string[];
-        kind: string;
-        filenames: string[];
-      }
+      | { file_path: string; status: "active"; auto_link: false }
+      | {
+          file_path: string;
+          title?: string;
+          content: string;
+          tags: string[];
+          kind: string;
+          filenames: string[];
+        }
     >({
       async queryFn(arg, api, _extraOptions, baseQuery) {
         const state = api.getState() as RootState;
@@ -64,7 +94,7 @@ export const knowledgeGraphApi = createApi({
           return { error: response.error };
         }
 
-        return { data: response.data as SuccessResponse };
+        return memoryMutationResult(response.data);
       },
     }),
 
@@ -89,7 +119,7 @@ export const knowledgeGraphApi = createApi({
           return { error: response.error };
         }
 
-        return { data: response.data as SuccessResponse };
+        return memoryMutationResult(response.data);
       },
     }),
 
@@ -121,7 +151,7 @@ export const {
 
 export function useGetKnowledgeGraphQuery() {
   const variant = encodeVariant("knowledge-graph", {});
-  return useBusProjection<KnowledgeGraphResponse>(
+  return useBusProjection<MemoryGraph>(
     variant ? { topic: "codeintel.status", variant } : undefined,
   );
 }

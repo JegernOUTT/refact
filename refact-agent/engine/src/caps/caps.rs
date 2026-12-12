@@ -1057,6 +1057,14 @@ fn apply_model_defaults(caps: &mut CodeAssistantCaps, user_defaults: ProviderDef
         "buddy",
         &caps.chat_models,
     );
+    caps.defaults.chat_memory_model = user_defaults
+        .chat_memory
+        .model
+        .as_deref()
+        .map(str::trim)
+        .filter(|model| caps.chat_models.contains_key(*model))
+        .unwrap_or_default()
+        .to_owned();
     apply_user_default_chat_model(
         &mut caps.defaults.chat_thinking_model,
         &user_defaults.chat_thinking,
@@ -1886,6 +1894,41 @@ mod tests {
         caps.defaults.chat_default_model = "test-provider/test-model".to_string();
 
         caps
+    }
+
+    #[test]
+    fn memory_model_requires_an_explicit_available_model() {
+        let mut caps = create_test_caps();
+        caps.defaults.chat_buddy_model = caps.defaults.chat_default_model.clone();
+        let mut user = ProviderDefaults::default();
+        apply_model_defaults(&mut caps, user.clone());
+        assert!(caps.defaults.chat_memory_model.is_empty());
+
+        user.chat_memory.model = Some("test-provider/test-model".into());
+        apply_model_defaults(&mut caps, user.clone());
+        assert_eq!(caps.defaults.chat_memory_model, "test-provider/test-model");
+
+        for model in ["", "test-model", "missing/test-model"] {
+            user.chat_memory.model = Some(model.into());
+            apply_model_defaults(&mut caps, user.clone());
+            assert!(caps.defaults.chat_memory_model.is_empty(), "{model}");
+        }
+        assert_eq!(caps.defaults.chat_default_model, "test-provider/test-model");
+    }
+
+    #[test]
+    fn project_memory_override_can_disable_then_restore_user_selection() {
+        let mut caps = create_test_caps();
+        let user = serde_yaml::from_str("chat_memory: {model: test-provider/test-model}").unwrap();
+        let defaults = RootNeutralDefaults::new(&caps, user, false);
+        let disabled = serde_yaml::from_str("chat_memory: {model: ''}").unwrap();
+
+        defaults.apply(&mut caps, &ProjectModelDefaults::default());
+        assert_eq!(caps.defaults.chat_memory_model, "test-provider/test-model");
+        defaults.apply(&mut caps, &disabled);
+        assert!(caps.defaults.chat_memory_model.is_empty());
+        defaults.apply(&mut caps, &ProjectModelDefaults::default());
+        assert_eq!(caps.defaults.chat_memory_model, "test-provider/test-model");
     }
 
     #[test]

@@ -129,7 +129,6 @@ pub(crate) async fn collect_written_files(
 ) -> Result<(Vec<Value>, Vec<(String, Vec<u8>)>), String> {
     let mut files = Vec::new();
     let mut spilled = Vec::new();
-    let mut spill_budget: usize = 8 * 1024 * 1024;
 
     for (path, bytes) in writes {
         if renames.values().any(|dst| dst == path) {
@@ -164,14 +163,10 @@ pub(crate) async fn collect_written_files(
         } else if inline && encoded.len() <= budget {
             budget -= encoded.len();
             json!(chunks)
-        } else if encoded.len() <= spill_budget {
-            spill_budget -= encoded.len();
+        } else {
             let name = format!("diff-{}.json", files.len());
             note = json!(format!("Diff is in the run directory: {name}"));
             spilled.push((name, encoded));
-            json!([])
-        } else {
-            note = json!("Diff exceeds the run's file storage budget");
             json!([])
         };
         files.push(json!({"path":path,"bytes":bytes,"diffs":diffs,"note":note}));
@@ -185,11 +180,11 @@ async fn entry_only(path: &Path) -> bool {
         .await
         .is_ok_and(|meta| !meta.is_file())
 }
-/// The text of a regular file of at most 2 MiB; a link is never followed.
+/// The complete text of a regular file; a link is never followed.
 async fn text(path: &Path) -> Option<String> {
     use tokio::io::AsyncReadExt;
     let meta = tokio::fs::symlink_metadata(path).await.ok()?;
-    if !meta.is_file() || meta.len() > 2 * 1024 * 1024 {
+    if !meta.is_file() {
         return None;
     }
     let mut options = tokio::fs::OpenOptions::new();
@@ -201,11 +196,10 @@ async fn text(path: &Path) -> Option<String> {
         .open(path)
         .await
         .ok()?
-        .take(2 * 1024 * 1024 + 1)
         .read_to_end(&mut bytes)
         .await
         .ok()?;
-    if bytes.len() > 2 * 1024 * 1024 || bytes.contains(&0) {
+    if bytes.contains(&0) {
         return None;
     }
     String::from_utf8(bytes).ok()
@@ -323,6 +317,29 @@ mod tests {
             result.unwrap_err(),
             format!("Linked Python data path refused: {}", capture.display())
         );
+    }
+
+    #[tokio::test]
+    async fn large_written_diff_spills_without_losing_content() {
+        let temp = tempfile::tempdir().unwrap();
+        let path = temp.path().join("large").to_string_lossy().into_owned();
+        let text = format!("{}end\n", "x".repeat(8 * 1024 * 1024));
+        tokio::fs::write(&path, &text).await.unwrap();
+        let writes = BTreeMap::from([(path.clone(), text.len() as u64)]);
+        let captures = BTreeMap::from([(path, WriteOriginal::Missing)]);
+        let files = written_files(&writes, &captures, &BTreeMap::new(), temp.path())
+            .await
+            .unwrap();
+        assert_eq!(files[0]["diffs"], json!([]));
+        assert_eq!(
+            files[0]["note"],
+            "Diff is in the run directory: diff-0.json"
+        );
+        let bytes = tokio::fs::read(temp.path().join("diff-0.json"))
+            .await
+            .unwrap();
+        let diff: Value = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(diff[0]["lines_add"], text);
     }
 
     #[tokio::test]

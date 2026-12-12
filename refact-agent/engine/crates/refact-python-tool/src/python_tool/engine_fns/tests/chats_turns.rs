@@ -257,7 +257,7 @@ async fn queue_lists_commands_as_metadata_and_deliveries() {
     let delivery = refact_chat_api::PendingDelivery::new(
         vec![ChatMessage::new(
             "user".into(),
-            "zone delivered text".into(),
+            format!("{} zone delivered text", "α".repeat(250)),
         )],
         refact_chat_api::PushMode::WhenIdle,
         "scheduler.cron",
@@ -283,10 +283,9 @@ async fn queue_lists_commands_as_metadata_and_deliveries() {
     assert!(command.get("preview").is_none(), "{command}");
     assert_eq!(command["chars"], 24);
     let delivered = rows.iter().find(|r| r["kind"] == "delivery").unwrap();
-    assert!(delivered["preview"]
-        .as_str()
-        .unwrap()
-        .contains("zone delivered text"));
+    let expected = format!("{} zone delivered text", "α".repeat(250));
+    assert_eq!(delivered["preview"], expected);
+    assert_eq!(delivered["chars"], expected.chars().count());
     assert!(!serde_json::to_string(&m)
         .unwrap()
         .contains("zone queued secret words"));

@@ -24,9 +24,7 @@ export function useTrajectoryOps(targetChatId?: string) {
     selectIsStreamingById(state, chatId),
   );
   const [transformOptions, setTransformOptions] = useState<TransformOptions>({
-    dedup_and_compress_context: true,
     drop_all_context: false,
-    compress_non_agentic_tools: true,
     drop_all_memories: false,
     drop_project_information: false,
     strip_metering: false,

@@ -552,8 +552,6 @@ fn describe_transform_actions(opts: &CompressOptions) -> Vec<String> {
     let mut actions = Vec::new();
     if opts.drop_all_context {
         actions.push("Drop all context_file messages".to_string());
-    } else if opts.dedup_and_compress_context {
-        actions.push("Deduplicate and compress context files".to_string());
     }
     if opts.drop_all_memories {
         actions.push("Drop all memory/knowledge context".to_string());
@@ -561,13 +559,9 @@ fn describe_transform_actions(opts: &CompressOptions) -> Vec<String> {
     if opts.drop_project_information {
         actions.push("Drop project information from system messages".to_string());
     }
-    if opts.compress_non_agentic_tools {
-        actions.push("Compress tool results (preserving subagent)".to_string());
-    }
     if opts.strip_metering {
         actions.push("Strip metering information".to_string());
     }
-    actions.push("Remove invalid tool calls and orphan results".to_string());
     actions
 }
 

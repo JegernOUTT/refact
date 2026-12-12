@@ -11,7 +11,7 @@ use crate::ext::hooks_runner::ControlVerdict;
 use crate::files_correction::RegisteredWorktreePathMapping;
 
 use super::dispatcher::{NestedDispatcher, NestedOutcome};
-use super::engine_fns::{failed_envelope, fit_for_script};
+use super::engine_fns::failed_envelope;
 
 type Raise = (&'static str, String, bool);
 
@@ -265,12 +265,7 @@ impl NestedDispatcher {
             }
             Ok(Ok(output)) => output,
         };
-        let value = fit_for_script(
-            "git()",
-            json!({"ok":true,"data":output.data,"text":output.summary,"files":[],"diffs":[],"images":[],"images_dropped":0,"error":null,"truncated":output.truncated}),
-            c.max_nested_result_bytes,
-            false,
-        );
+        let value = json!({"ok":true,"data":output.data,"text":output.summary,"files":[],"diffs":[],"images":[],"images_dropped":0,"error":null,"truncated":output.truncated});
         snapshot.finish(gcx).map_err(privacy_error)?;
         Ok(value)
     }

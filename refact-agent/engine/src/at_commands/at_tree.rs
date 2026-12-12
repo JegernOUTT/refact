@@ -426,17 +426,31 @@ pub async fn tree_for_tools_ex(
     is_root_query: bool,
     build_truncated: bool,
 ) -> Result<String, String> {
-    let max_files = sanitize_max_files(max_files);
-    let (tokens_for_rag, gcx, abort_flag) = {
+    render_tree(
+        ccx,
+        tree,
+        use_ast,
+        max_files.max(1),
+        is_root_query,
+        build_truncated,
+        None,
+    )
+    .await
+}
+
+async fn render_tree(
+    ccx: Arc<AMutex<AtCommandsContext>>,
+    tree: &TreeNode,
+    use_ast: bool,
+    max_files: usize,
+    is_root_query: bool,
+    build_truncated: bool,
+    char_limit: Option<usize>,
+) -> Result<String, String> {
+    let (gcx, abort_flag) = {
         let cgcx = ccx.lock().await;
-        (
-            cgcx.tokens_for_rag,
-            cgcx.app.gcx.clone(),
-            cgcx.abort_flag.clone(),
-        )
+        (cgcx.app.gcx.clone(), cgcx.abort_flag.clone())
     };
-    const CHARS_PER_TOKEN: f32 = 3.5;
-    let char_limit = ((tokens_for_rag as f32) * CHARS_PER_TOKEN) as usize;
 
     let ast_db: Option<Arc<TreeSymbols>> = if !use_ast {
         None
@@ -464,8 +478,10 @@ pub async fn tree_for_tools_ex(
         }
     };
 
-    let mut output =
-        print_files_tree_with_budget(tree, char_limit, ast_db, max_files, is_root_query);
+    let mut output = match char_limit {
+        Some(limit) => print_files_tree_with_budget(tree, limit, ast_db, max_files, is_root_query),
+        None => print_files_tree(tree, ast_db, usize::MAX, max_files, is_root_query),
+    };
     if build_truncated {
         output.push_str(&format!(
             "\n⚠️ tree(): listing truncated at {} entries; some files/directories are not shown. 💡 Narrow the path to see a complete subtree.\n",
@@ -641,13 +657,15 @@ impl AtCommand for AtTree {
         };
 
         let use_ast = args.iter().any(|x| x.text == "--ast");
-        let tree = tree_for_tools_ex(
+        let char_limit = (ccx.lock().await.tokens_for_rag as f32 * 3.5) as usize;
+        let tree = render_tree(
             ccx.clone(),
             &tree,
             use_ast,
-            10,
+            sanitize_max_files(10),
             is_root_query,
             build_budget.truncated,
+            Some(char_limit),
         )
         .await
         .map_err(|err| {

@@ -15,15 +15,18 @@ import {
 } from "../../components/ui";
 import type { KnowledgeMemoRecord } from "../../services/refact/types";
 import {
+  type MemoryDetails,
   useDeleteMemoryMutation,
   useUpdateMemoryMutation,
 } from "../../services/refact/knowledgeGraphApi";
 import styles from "./MemoryDetailsEditor.module.css";
 
 interface MemoryDetailsEditorProps {
-  memory: KnowledgeMemoRecord | null;
+  memory: (KnowledgeMemoRecord & MemoryDetails) | null;
+  replacementTitle?: string;
   onMemoryUpdated?: () => void;
   onMemoryDeleted?: () => void;
+  onMemoryRestored?: () => void;
 }
 
 interface DraftMemory {
@@ -35,8 +38,10 @@ interface DraftMemory {
 
 export function MemoryDetailsEditor({
   memory,
+  replacementTitle,
   onMemoryUpdated,
   onMemoryDeleted,
+  onMemoryRestored,
 }: MemoryDetailsEditorProps) {
   const [draft, setDraft] = useState<DraftMemory>({
     title: "",
@@ -129,6 +134,21 @@ export function MemoryDetailsEditor({
       });
   };
 
+  const handleRestore = () => {
+    if (!memory?.file_path || !memory.can_restore || isSaving || isDeleting)
+      return;
+
+    setErrorMessage(null);
+    void updateMemory({
+      file_path: memory.file_path,
+      status: "active",
+      auto_link: false,
+    })
+      .unwrap()
+      .then(() => onMemoryRestored?.())
+      .catch(() => setErrorMessage("Failed to restore memory"));
+  };
+
   const handleDelete = (archive: boolean) => {
     if (!memory?.file_path || isDeleting || isSaving) return;
 
@@ -143,7 +163,9 @@ export function MemoryDetailsEditor({
         onMemoryDeleted?.();
       })
       .catch(() => {
-        setErrorMessage("Failed to delete memory");
+        setErrorMessage(
+          archive ? "Failed to archive memory" : "Failed to delete memory",
+        );
       });
   };
 
@@ -159,10 +181,54 @@ export function MemoryDetailsEditor({
     memory.file_path && isDirty && draft.title && draft.content,
   );
   const canDelete = Boolean(memory.file_path);
+  const superseded = Boolean(memory.superseded_by);
+  const evidence = [
+    ["Source trajectory", memory.source_trajectory_id],
+    [
+      "Source chat",
+      memory.source_chat_id !== memory.source_trajectory_id &&
+        memory.source_chat_id,
+    ],
+    ["Messages (zero-based)", memory.source_message_range],
+    [
+      "Superseded by",
+      replacementTitle
+        ? `${replacementTitle} (${memory.superseded_by})`
+        : memory.superseded_by,
+    ],
+    ["Reason", memory.supersession_reason],
+  ] as const;
 
   return (
     <Surface className={styles.container} radius="none" animated>
       <div className={styles.scrollArea}>
+        {evidence.map(([label, value]) =>
+          value ? (
+            <FieldStack key={label} label={label}>
+              <Surface
+                className={styles.readOnlyValue}
+                radius="control"
+                variant="glass"
+              >
+                {value}
+              </Surface>
+            </FieldStack>
+          ) : null,
+        )}
+        {!superseded && memory.can_undo_creation && (
+          <FieldStack
+            label="Undo creation"
+            helper="Archive this memory to remove it from search without deleting the file."
+          >
+            <Button
+              variant="soft"
+              onClick={() => handleDelete(true)}
+              disabled={!canDelete || isDirty || isSaving || isDeleting}
+            >
+              Undo creation (archive)
+            </Button>
+          </FieldStack>
+        )}
         <FieldStack
           label={
             <>
@@ -175,6 +241,7 @@ export function MemoryDetailsEditor({
         >
           <FieldText
             value={draft.title}
+            readOnly={superseded}
             onChange={(value) => handleFieldChange("title", value)}
             placeholder="Untitled"
             className={styles.input}
@@ -207,25 +274,29 @@ export function MemoryDetailsEditor({
               {draft.tags.map((tag) => (
                 <Badge key={tag} tone="accent" className={styles.tag}>
                   {tag}
-                  <IconButton
-                    className={styles.tagRemove}
-                    icon={X}
-                    size="sm"
-                    variant="plain"
-                    onClick={() => handleRemoveTag(tag)}
-                    aria-label={`Remove ${tag}`}
-                  />
+                  {!superseded && (
+                    <IconButton
+                      className={styles.tagRemove}
+                      icon={X}
+                      size="sm"
+                      variant="plain"
+                      onClick={() => handleRemoveTag(tag)}
+                      aria-label={`Remove ${tag}`}
+                    />
+                  )}
                 </Badge>
               ))}
             </div>
           ) : null}
-          <FieldText
-            value={tagsInput}
-            onChange={setTagsInput}
-            onBlur={handleTagsBlur}
-            placeholder="comma, separated, tags"
-            className={styles.input}
-          />
+          {!superseded && (
+            <FieldText
+              value={tagsInput}
+              onChange={setTagsInput}
+              onBlur={handleTagsBlur}
+              placeholder="comma, separated, tags"
+              className={styles.input}
+            />
+          )}
         </FieldStack>
 
         <FieldStack label="FILE PATH">
@@ -246,6 +317,7 @@ export function MemoryDetailsEditor({
         <FieldStack label="CONTENT">
           <FieldTextarea
             value={draft.content}
+            readOnly={superseded}
             onChange={(value) => handleFieldChange("content", value)}
             className={styles.textarea}
             placeholder="Memory content..."
@@ -260,24 +332,40 @@ export function MemoryDetailsEditor({
       ) : null}
 
       <div className={styles.actions}>
-        <Button
-          className={styles.actionButton}
-          onClick={handleSave}
-          disabled={!canSave || isSaving || isDeleting}
-          loading={isSaving}
-          variant="primary"
-        >
-          Save
-        </Button>
-        <Button
-          className={styles.actionButton}
-          variant="danger"
-          onClick={() => setIsDeleteOpen(true)}
-          disabled={!canDelete || isSaving || isDeleting}
-          loading={isDeleting}
-        >
-          Delete
-        </Button>
+        {superseded ? (
+          <Button
+            className={styles.actionButton}
+            onClick={handleRestore}
+            disabled={
+              !memory.file_path || !memory.can_restore || isSaving || isDeleting
+            }
+            loading={isSaving}
+            variant="primary"
+          >
+            Restore memory
+          </Button>
+        ) : (
+          <>
+            <Button
+              className={styles.actionButton}
+              onClick={handleSave}
+              disabled={!canSave || isSaving || isDeleting}
+              loading={isSaving}
+              variant="primary"
+            >
+              Save
+            </Button>
+            <Button
+              className={styles.actionButton}
+              variant="danger"
+              onClick={() => setIsDeleteOpen(true)}
+              disabled={!canDelete || isSaving || isDeleting}
+              loading={isDeleting}
+            >
+              Delete
+            </Button>
+          </>
+        )}
       </div>
 
       {isDeleteOpen ? (

@@ -44,7 +44,7 @@ pub async fn build_knowledge_graph(
             .filter_map(|e| e.ok())
         {
             let path = entry.path();
-            if !path.is_file() {
+            if !entry.file_type().is_file() {
                 continue;
             }
 
@@ -65,6 +65,14 @@ pub async fn build_knowledge_graph(
 
             let (frontmatter, content_start) = KnowledgeFrontmatter::parse(&text);
             if frontmatter.is_archived() || frontmatter.is_deprecated() {
+                if frontmatter.is_deprecated()
+                    && frontmatter
+                        .superseded_by
+                        .as_ref()
+                        .is_some_and(|id| !id.is_empty())
+                {
+                    graph.superseded.push((path_buf, frontmatter));
+                }
                 continue;
             }
             let content = text[content_start..].to_string();

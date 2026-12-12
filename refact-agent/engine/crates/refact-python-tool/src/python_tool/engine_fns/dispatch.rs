@@ -232,37 +232,6 @@ pub(crate) fn failed_envelope(message: &str) -> Value {
     json!({"ok":false,"data":null,"text":"","files":[],"diffs":[],"images":[],"images_dropped":0,"error":message,"truncated":false})
 }
 
-/// An envelope the script can receive whole. Over the cap a read returns ok:false saying why;
-/// an applied change keeps ok:true with `data` null and `truncated` true.
-pub(crate) fn fit_for_script(
-    name: &str,
-    envelope: Value,
-    max_bytes: usize,
-    applied: bool,
-) -> Value {
-    use refact_python_kernel::convert::{fits_result, json_size, result_nodes_for, too_large_message};
-    let size = json_size(&envelope);
-    let max_bytes = max_bytes as u64;
-    let max_nodes = result_nodes_for(max_bytes);
-    if fits_result(&size, max_nodes, max_bytes) {
-        return envelope;
-    }
-    let message = format!(
-        "{}; the limit is set by python_max_nested_result_bytes",
-        too_large_message(
-            &format!("{name} returned a result"),
-            &size,
-            max_nodes,
-            max_bytes,
-        )
-    );
-    if applied {
-        let text = summary_preview(&format!("the change was applied; {message}"));
-        return json!({"ok":true,"data":null,"text":text,"files":[],"diffs":[],"images":[],"images_dropped":0,"error":null,"truncated":true});
-    }
-    failed_envelope(&message)
-}
-
 fn validate(schema: &Value, args: &Value) -> Result<(), Raise> {
     refact_tool_api::schema_validate::validate(schema, args).map_err(|errors| {
         (
@@ -569,6 +538,18 @@ impl NestedDispatcher {
         {
             record.approval = PythonCallApproval::Cancelled;
         }
+        let outcome = match outcome {
+            Ok(envelope) => self.script_result(envelope).await.map_err(|error| {
+                (
+                    "RuntimeError",
+                    format!(
+                        "the engine call finished but its result could not be delivered: {error}"
+                    ),
+                    false,
+                )
+            }),
+            error => error,
+        };
         let (result, stop_run) = match outcome {
             Ok(envelope) => {
                 record.status = if envelope["ok"] == true {
@@ -624,6 +605,7 @@ impl NestedDispatcher {
         }
         c.sink.call_finished(&record);
         NestedOutcome {
+            pending_reads: Vec::new(),
             result,
             record,
             images: Vec::new(),
@@ -731,7 +713,7 @@ impl NestedDispatcher {
                 .await
                 .ok_or_else(|| ("RuntimeError", "python run cancelled".to_string(), true))?;
             let result = self.engine_execute(function, &ctx, &args).await?;
-            return self.finish_read(name, result, record);
+            return self.finish_engine_result(result, record);
         }
         let _exclusive = tokio::select! {
             biased;
@@ -878,44 +860,18 @@ impl NestedDispatcher {
             record.summary = summary_preview(&super::mask::scrub_text(&message));
             return Ok(failed_envelope(&message));
         }
-        let output = match result {
-            Ok(output) => output,
-            Err(error) => return raise(error),
-        };
-        let envelope = self.finish_output(output, record);
-        let ok = envelope["ok"] == true;
-        Ok(fit_for_script(
-            name,
-            envelope,
-            c.max_nested_result_bytes,
-            ok,
-        ))
+        self.finish_engine_result(result, record)
     }
 
-    fn finish_read(
+    fn finish_engine_result(
         &self,
-        name: &str,
         result: Result<super::EngineOutput, EngineError>,
         record: &mut PythonCallRecord,
     ) -> Result<Value, Raise> {
-        let output = match result {
+        let mut output = match result {
             Ok(output) => output,
             Err(error) => return raise(error),
         };
-        let envelope = self.finish_output(output, record);
-        Ok(fit_for_script(
-            name,
-            envelope,
-            self.config.max_nested_result_bytes,
-            false,
-        ))
-    }
-
-    fn finish_output(
-        &self,
-        mut output: super::EngineOutput,
-        record: &mut PythonCallRecord,
-    ) -> Value {
         super::mask::scrub(&mut output.data);
         let text = super::mask::scrub_text(&output.text);
         let error = output
@@ -925,7 +881,9 @@ impl NestedDispatcher {
         if record.summary.is_empty() {
             record.summary = summary_preview(error.as_deref().unwrap_or(&text));
         }
-        json!({"ok":error.is_none(),"data":output.data,"text":text,"files":[],"diffs":[],"images":[],"images_dropped":0,"error":error,"truncated":false})
+        Ok(
+            json!({"ok":error.is_none(),"data":output.data,"text":text,"files":[],"diffs":[],"images":[],"images_dropped":0,"error":error,"truncated":false}),
+        )
     }
 
     fn record_change(
@@ -1340,10 +1298,6 @@ mod tests {
         assert_eq!(tokio::time::Instant::now(), started);
     }
 
-    fn envelope(data: Value) -> Value {
-        json!({"ok":true,"data":data,"text":"t","files":[],"diffs":[],"images":[],"images_dropped":0,"error":null,"truncated":false})
-    }
-
     #[test]
     fn stored_engine_changes_are_bounded_and_keep_the_newest_and_the_true_total() {
         let state = EngineRunState::new();
@@ -1392,47 +1346,5 @@ mod tests {
         }
         assert_eq!(items[5]["new"], 2);
         assert!(items[5].get("truncated").is_none());
-    }
-
-    #[test]
-    fn engine_result_of_20000_nodes_reaches_the_script() {
-        let items: Vec<Value> = (0..10_000).map(|i| json!({"i": i})).collect();
-        let fitted = fit_for_script(
-            "testing.many",
-            envelope(json!({"items": items})),
-            16 * 1024 * 1024,
-            false,
-        );
-        assert_eq!(fitted["ok"], true, "{}", fitted["error"]);
-        assert_eq!(fitted["data"]["items"].as_array().unwrap().len(), 10_000);
-    }
-
-    #[test]
-    fn engine_result_over_the_cap_is_a_clear_failure() {
-        let fitted = fit_for_script(
-            "testing.big",
-            envelope(json!("x".repeat(70_000))),
-            65_536,
-            false,
-        );
-        assert_eq!(fitted["ok"], false);
-        assert_eq!(fitted["data"], Value::Null);
-        let error = fitted["error"].as_str().unwrap();
-        assert!(
-            error.contains("testing.big") && error.contains("65536"),
-            "{error}"
-        );
-        assert!(error.contains("narrow"), "{error}");
-        assert!(error.contains("python_max_nested_result_bytes"), "{error}");
-        let mut deep = json!(0);
-        for _ in 0..40 {
-            deep = json!([deep]);
-        }
-        let fitted = fit_for_script("testing.deep", envelope(deep), 65_536, false);
-        assert_eq!(fitted["ok"], false);
-        assert!(
-            fitted["error"].as_str().unwrap().contains("levels deep"),
-            "{fitted}"
-        );
     }
 }

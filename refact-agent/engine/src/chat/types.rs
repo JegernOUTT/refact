@@ -331,6 +331,7 @@ pub struct ChatSession {
     pub verifier_readiness_resume_nonce: Option<String>,
     pub(crate) delivery_save_id: uuid::Uuid,
     pub(crate) instant_enrichment_epoch: u64,
+    pub(super) knowledge_followups: super::generation::KnowledgeFollowups,
     pub(crate) instant_enrichment_results: VecDeque<(
         super::instant_enrichment::InstantEnrichmentTicket,
         super::instant_enrichment::InstantEnrichmentResult,

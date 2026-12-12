@@ -32,8 +32,11 @@ use crate::file_filter::KNOWLEDGE_FOLDER_NAME;
 use crate::files_correction::get_project_dirs;
 use crate::global_context::GlobalContext;
 use crate::memories::extract_file_paths;
-use crate::subchat::{run_subchat_once, TraceParent};
-use crate::yaml_configs::customization_registry::get_subagent_config;
+use crate::subchat::TraceParent;
+use crate::yaml_configs::customization_registry::{
+    get_project_registry_for_root, resolve_subagent_for_model,
+};
+use refact_lsp::knowledge::enrichment::{project_memory_model, run_memory_extraction};
 
 const ABANDONED_THRESHOLD_HOURS: i64 = 2;
 const CHECK_INTERVAL_SECS: u64 = 300;
@@ -181,6 +184,7 @@ fn is_environment_failure_class(class: &str) -> bool {
 
 struct MemoExtractionRequest {
     gcx: Arc<GlobalContext>,
+    source: PathBuf,
     messages: Vec<ChatMessage>,
     current_title: String,
     is_title_generated: bool,
@@ -231,38 +235,31 @@ async fn trajectory_memos_background_task_inner(
         if breaker.close_if_expired(now) {
             info!("trajectory_memos: rate-limit breaker closed");
         }
-        if breaker.is_open(now) {
+        if breaker.is_open(now) || !trajectory_memos_enabled() {
             continue;
         }
 
+        let mut projects = Vec::new();
+        for project in get_project_dirs(gcx.clone()).await {
+            if project_memory_model(&gcx, Some(&project)).await.is_some() {
+                projects.push(project);
+            }
+        }
         if let Err(e) =
-            process_abandoned_trajectories(gcx.clone(), &mut breaker, extractor.as_ref()).await
+            process_trajectory_projects(gcx.clone(), &mut breaker, extractor.as_ref(), projects)
+                .await
         {
             warn!("trajectory_memos: error processing trajectories: {}", e);
         }
     }
 }
 
-async fn process_abandoned_trajectories(
+async fn process_trajectory_projects(
     gcx: Arc<GlobalContext>,
     breaker: &mut MemoBreaker,
     extractor: &MemoExtractor,
+    project_dirs: Vec<PathBuf>,
 ) -> Result<(), String> {
-    process_abandoned_trajectories_with_enabled(gcx, breaker, extractor, trajectory_memos_enabled())
-        .await
-}
-
-async fn process_abandoned_trajectories_with_enabled(
-    gcx: Arc<GlobalContext>,
-    breaker: &mut MemoBreaker,
-    extractor: &MemoExtractor,
-    enabled: bool,
-) -> Result<(), String> {
-    if !enabled {
-        return Ok(());
-    }
-
-    let project_dirs = get_project_dirs(gcx.clone()).await;
     if project_dirs.is_empty() {
         return Ok(());
     }
@@ -746,7 +743,7 @@ fn extraction_input_identity(trajectory: &Value) -> Option<String> {
                 ChatContent::SimpleText(text) => text,
                 _ => String::new(),
             };
-            json!([message.role, content])
+            json!([message.role, message.message_id, message.extra, content])
         })
         .collect();
     let buddy_meta = trajectory.get("buddy_meta");
@@ -754,6 +751,8 @@ fn extraction_input_identity(trajectory: &Value) -> Option<String> {
         "id": trajectory.get("id"),
         "root_chat_id": trajectory.get("root_chat_id"),
         "parent_id": trajectory.get("parent_id"),
+        "task_meta": trajectory.get("task_meta"),
+        "mode": trajectory.get("mode"),
         "link_type": trajectory.get("link_type"),
         "is_buddy_chat": buddy_meta.and_then(|meta| meta.get("is_buddy_chat")),
         "buddy_chat_kind": buddy_meta.and_then(|meta| meta.get("buddy_chat_kind")),
@@ -981,14 +980,16 @@ async fn process_single_trajectory_inner(
 
     let trajectory_id = trajectory
         .get("id")
-        .and_then(|v| v.as_str())
-        .unwrap_or("unknown")
+        .and_then(Value::as_str)
+        .filter(|id| !id.trim().is_empty())
+        .ok_or("Missing trajectory id")?
         .to_string();
     let root_chat_id = trajectory
         .get("root_chat_id")
-        .and_then(|v| v.as_str())
-        .map(|s| s.to_string())
-        .unwrap_or_else(|| trajectory_id.clone());
+        .and_then(Value::as_str)
+        .filter(|id| !id.trim().is_empty())
+        .unwrap_or(&trajectory_id)
+        .to_string();
     let current_title = trajectory
         .get("title")
         .and_then(|v| v.as_str())
@@ -996,7 +997,24 @@ async fn process_single_trajectory_inner(
         .to_string();
     let is_title_generated = trajectory_title_is_generated(&trajectory);
 
-    let chat_messages = build_chat_messages(messages);
+    let mut chat_messages = build_chat_messages(messages);
+    if root_chat_id != trajectory_id
+        || trajectory
+            .get("parent_id")
+            .and_then(Value::as_str)
+            .is_some_and(|id| !id.is_empty())
+        || trajectory
+            .get("task_meta")
+            .is_some_and(|meta| !meta.is_null())
+        || matches!(
+            trajectory.get("mode").and_then(Value::as_str),
+            Some("task_agent" | "task_planner" | "buddy")
+        )
+    {
+        for message in &mut chat_messages {
+            message.extra.remove("human");
+        }
+    }
     if chat_messages.is_empty() {
         mark_trajectory_skipped(&path, &identity, "skipped: invalid chat history").await?;
         return Ok(false);
@@ -1006,6 +1024,7 @@ async fn process_single_trajectory_inner(
 
     let extraction = extractor(MemoExtractionRequest {
         gcx,
+        source: path.clone(),
         messages: chat_messages,
         current_title: current_title.clone(),
         is_title_generated,
@@ -1029,35 +1048,13 @@ async fn process_single_trajectory_inner(
 
 fn extract_memos_for_trajectory(request: MemoExtractionRequest) -> MemoExtractionFuture {
     Box::pin(async move {
-        let MemoExtractionRequest {
-            gcx,
-            messages,
-            current_title,
-            is_title_generated,
-            trajectory_id,
-            root_chat_id,
-        } = request;
-        let gcx2 = gcx.clone();
-        let title2 = current_title.clone();
-        let trajectory_id2 = trajectory_id.clone();
-        let root_chat_id2 = root_chat_id.clone();
         crate::buddy::workflows::buddy_wrap_workflow(
-            crate::app_state::AppState::from_gcx(gcx).await,
+            crate::app_state::AppState::from_gcx(request.gcx.clone()).await,
             "memo_extraction",
             "🧠",
             8,
             |r: &ExtractionResult| format!("Memory extracted: {} memos", r.memos.len()),
-            move || async move {
-                extract_memos_and_meta(
-                    gcx2,
-                    messages,
-                    &title2,
-                    is_title_generated,
-                    Some(trajectory_id2.as_str()),
-                    Some(root_chat_id2.as_str()),
-                )
-                .await
-            },
+            move || extract_memos_and_meta(request),
         )
         .await
     })
@@ -1073,16 +1070,9 @@ async fn persist_extraction_result(
     is_title_generated: bool,
     now: DateTime<Utc>,
 ) -> Result<bool, String> {
-    let memo_title = extraction
-        .meta
-        .as_ref()
-        .filter(|_| is_title_generated)
-        .map(|m| m.title.clone())
-        .unwrap_or_else(|| current_title.to_string());
-    let mut candidates =
-        memory_candidates_from_extraction(extraction, trajectory_id, root_chat_id, &memo_title);
+    let mut candidates = memory_candidates_from_extraction(extraction, trajectory_id, root_chat_id);
     let existing_docs = load_existing_memo_docs(path).await;
-    candidates = dedupe_memo_candidates(candidates, &existing_docs, root_chat_id);
+    candidates = dedupe_memo_candidates(candidates, &existing_docs);
     let ops = memory_ops_from_candidates(&candidates, now);
     let project_root = if ops.is_empty() {
         None
@@ -1227,7 +1217,8 @@ fn trajectory_title_is_generated(trajectory: &Value) -> bool {
 fn build_chat_messages(messages: &[Value]) -> Vec<ChatMessage> {
     let msgs: Vec<ChatMessage> = messages
         .iter()
-        .filter_map(|msg| {
+        .enumerate()
+        .filter_map(|(index, msg)| {
             let role = msg.get("role").and_then(|v| v.as_str())?;
             if msg.as_object().is_some_and(|extra| {
                 refact_core::chat_types::is_never_model_visible_parts(role, extra)
@@ -1246,8 +1237,22 @@ fn build_chat_messages(messages: &[Value]) -> Vec<ChatMessage> {
                 return None;
             }
 
+            let mut extra = serde_json::Map::new();
+            extra.insert("number".into(), json!(index));
+            if role == "user"
+                && msg.get("event").is_none()
+                && !content.trim_start().starts_with("<event")
+            {
+                extra.insert("human".into(), json!(true));
+            }
             Some(ChatMessage {
                 role: role.to_string(),
+                message_id: msg
+                    .get("message_id")
+                    .and_then(Value::as_str)
+                    .unwrap_or_default()
+                    .to_string(),
+                extra,
                 content: ChatContent::SimpleText(content.chars().take(3000).collect()),
                 ..Default::default()
             })
@@ -1268,11 +1273,60 @@ fn build_chat_messages(messages: &[Value]) -> Vec<ChatMessage> {
     }
 }
 
+#[derive(Deserialize)]
 struct ExtractedMemo {
+    #[serde(rename = "type")]
     memo_type: String,
+    title: String,
+    scope: String,
     content: String,
+    messages: Vec<usize>,
+    anchors: Vec<String>,
+    inferred: bool,
+    #[serde(skip)]
+    references: Vec<String>,
 }
 
+struct MemoEvidence {
+    reference: String,
+    human: bool,
+    text: String,
+}
+
+fn number_messages(messages: &mut [ChatMessage]) -> HashMap<usize, MemoEvidence> {
+    let mut evidence = HashMap::new();
+    for message in messages {
+        let Some(number) = message.extra.remove("number").and_then(|v| v.as_u64()) else {
+            continue;
+        };
+        let human = message.extra.remove("human") == Some(Value::Bool(true));
+        let reference = if message.message_id.is_empty() {
+            number.to_string()
+        } else {
+            format!("{}({})", number, message.message_id)
+        };
+        let text = message.content.content_text_only();
+        let origin = if human {
+            "human"
+        } else if message.role == "user" {
+            "agent task or notice"
+        } else {
+            "assistant"
+        };
+        message.content = ChatContent::SimpleText(format!("[message {number}: {origin}]\n{text}"));
+        evidence.insert(
+            number as usize,
+            MemoEvidence {
+                reference,
+                human,
+                text,
+            },
+        );
+    }
+    evidence
+}
+
+#[derive(Deserialize)]
 struct TrajectoryMeta {
     overview: String,
     title: String,
@@ -1284,15 +1338,20 @@ struct ExtractionResult {
 }
 
 async fn extract_memos_and_meta(
-    gcx: Arc<GlobalContext>,
-    mut messages: Vec<ChatMessage>,
-    current_title: &str,
-    is_title_generated: bool,
-    parent_chat_id: Option<&str>,
-    parent_root_chat_id: Option<&str>,
+    request: MemoExtractionRequest,
 ) -> Result<ExtractionResult, String> {
-    let subagent_config = get_subagent_config(gcx.clone(), SUBAGENT_ID, None)
-        .await
+    let MemoExtractionRequest {
+        gcx,
+        source,
+        mut messages,
+        current_title,
+        is_title_generated,
+        trajectory_id,
+        root_chat_id,
+    } = request;
+    let project = trajectory_project_root(&source).ok_or("Trajectory has no project root")?;
+    let registry = get_project_registry_for_root(gcx.clone(), Some(project.clone()), false).await?;
+    let subagent_config = resolve_subagent_for_model(&registry, SUBAGENT_ID, None)
         .ok_or_else(|| format!("subagent config '{}' not found", SUBAGENT_ID))?;
 
     let extraction_prompt = subagent_config
@@ -1312,20 +1371,21 @@ async fn extract_memos_and_meta(
         String::new()
     };
 
+    let evidence = number_messages(&mut messages);
     messages.push(ChatMessage {
         role: "user".to_string(),
         content: ChatContent::SimpleText(format!("{}{}", extraction_prompt, title_hint)),
         ..Default::default()
     });
 
-    let result = run_subchat_once(
+    let result = run_memory_extraction(
         gcx,
-        SUBAGENT_ID,
+        project,
+        source,
         messages,
-        TraceParent::from_parts(parent_chat_id, parent_root_chat_id),
+        TraceParent::from_parts(Some(&trajectory_id), Some(&root_chat_id)),
     )
-    .await
-    .map_err(|e| e.to_string())?;
+    .await?;
 
     let response_text = result
         .messages
@@ -1336,46 +1396,55 @@ async fn extract_memos_and_meta(
         })
         .unwrap_or_default();
 
-    let mut meta: Option<TrajectoryMeta> = None;
-    let mut memos: Vec<ExtractedMemo> = Vec::new();
+    parse_extraction(&response_text, &evidence)
+}
 
-    for line in response_text.lines() {
-        let line = line.trim();
-        if !line.starts_with('{') {
+fn parse_extraction(
+    response: &str,
+    evidence: &HashMap<usize, MemoEvidence>,
+) -> Result<ExtractionResult, String> {
+    let mut lines = response
+        .lines()
+        .map(str::trim)
+        .filter(|line| !line.is_empty());
+    let meta = serde_json::from_str(lines.next().ok_or("Missing memo overview")?)
+        .map_err(|e| format!("Invalid memo overview: {e}"))?;
+    let mut memos = Vec::new();
+    for line in lines.take(10) {
+        let mut memo: ExtractedMemo =
+            serde_json::from_str(line).map_err(|e| format!("Invalid memo claim: {e}"))?;
+        memo.messages.sort_unstable();
+        memo.messages.dedup();
+        let Some(cited) = memo
+            .messages
+            .iter()
+            .map(|n| evidence.get(n))
+            .collect::<Option<Vec<_>>>()
+        else {
             continue;
-        }
-
-        let parsed: Value = match serde_json::from_str(line) {
-            Ok(v) => v,
-            Err(_) => continue,
         };
-
-        if let (Some(overview), Some(title)) = (
-            parsed.get("overview").and_then(|v| v.as_str()),
-            parsed.get("title").and_then(|v| v.as_str()),
-        ) {
-            meta = Some(TrajectoryMeta {
-                overview: overview.to_string(),
-                title: title.to_string(),
-            });
+        if cited.is_empty()
+            || memo.title.trim().is_empty()
+            || memo.content.trim().is_empty()
+            || memo.scope.trim().is_empty()
+            || !matches!(
+                memo.memo_type.as_str(),
+                "decision" | "fact" | "lesson" | "pattern" | "bug" | "preference"
+            )
+            || (memo.memo_type == "preference"
+                && (cited.iter().any(|item| !item.human) || (memo.inferred && cited.len() < 2)))
+        {
             continue;
         }
-
-        if let (Some(memo_type), Some(content)) = (
-            parsed.get("type").and_then(|v| v.as_str()),
-            parsed.get("content").and_then(|v| v.as_str()),
-        ) {
-            if memos.len() < 10 {
-                memos.push(ExtractedMemo {
-                    memo_type: memo_type.to_string(),
-                    content: content.to_string(),
-                });
-            }
-        }
+        memo.anchors.retain(|anchor| {
+            !anchor.trim().is_empty()
+                && cited.iter().any(|item| item.text.contains(anchor.as_str()))
+        });
+        memo.references = cited.iter().map(|item| item.reference.clone()).collect();
+        memos.push(memo);
     }
-
     Ok(ExtractionResult {
-        meta,
+        meta: Some(meta),
         memos,
     })
 }
@@ -1384,34 +1453,31 @@ fn memory_candidates_from_extraction(
     extraction: &ExtractionResult,
     trajectory_id: &str,
     root_chat_id: &str,
-    memo_title: &str,
 ) -> Vec<MemoryCandidate> {
     let mut candidates = Vec::new();
-    for (idx, memo) in extraction.memos.iter().enumerate() {
-        let content = sanitize_candidate_text(
-            &format!(
-                "{}\n\n---\nSource: trajectory `{}`",
-                memo.content, trajectory_id
-            ),
-            MAX_MEMO_CONTENT_CHARS,
-        );
-        if content.is_empty() {
+    for memo in &extraction.memos {
+        let title = sanitize_candidate_text(&memo.title, 160);
+        let scope = sanitize_candidate_text(&memo.scope, 200);
+        let claim = sanitize_candidate_text(&memo.content, MAX_MEMO_CONTENT_CHARS);
+        if title.is_empty() || scope.is_empty() || claim.is_empty() || memo.references.is_empty() {
             continue;
         }
         let memo_type = normalize_memo_type(&memo.memo_type);
-        let mut tags = vec![
-            memo_type.clone(),
-            "trajectory".to_string(),
-            "memory".to_string(),
-        ];
-        if memo_type == "preference" {
-            tags.push("preference".to_string());
+        let mut tags = vec![memo_type.clone(), "trajectory".to_string(), scope.clone()];
+        let mut content = format!("{claim}\n\nScope: {scope}");
+        if memo.inferred {
+            tags.push("inferred".into());
+            content.push_str("\nBasis: inferred from the cited messages.");
+        }
+        if !memo.anchors.is_empty() {
+            let anchors = sanitize_candidate_text(&memo.anchors.join(", "), 512);
+            content.push_str(&format!("\nCode: {anchors}"));
         }
         let related_files = extract_file_paths(&content);
         let content_hash = compute_content_hash(&content);
-        let source_message_range = trajectory_message_range(idx, extraction.memos.len());
+        let source_message_range = memo.references.join(",");
         let source_id = format!(
-            "{}:{}:{}:{}",
+            "{}:memo:{}:{}:{}",
             trajectory_id,
             source_message_range,
             root_chat_id,
@@ -1419,17 +1485,23 @@ fn memory_candidates_from_extraction(
         );
         candidates.push(
             MemoryCandidate {
-                candidate_id: deterministic_candidate_id(trajectory_id, idx, &content_hash),
+                candidate_id: format!("memcand_traj_{}", candidate_hash(&[&source_id])),
                 source: MemorySource::Trajectory,
-                title: format!("[{}] {}", memo_type, memo_title),
+                title,
                 content,
                 tags,
                 kind: memo_kind(&memo_type).to_string(),
                 related_files,
                 source_id: Some(source_id),
+                source_chat_id: Some(root_chat_id.to_string()),
+                source_trajectory_id: Some(trajectory_id.to_string()),
                 source_message_range: Some(source_message_range),
-                confidence: memo_confidence(&memo_type),
-                status: candidate_status(MemorySource::Trajectory, memo_confidence(&memo_type)),
+                confidence: if memo.inferred {
+                    0.62
+                } else {
+                    memo_confidence(&memo_type)
+                },
+                status: MemoryCandidateStatus::Promoted,
                 content_hash,
                 review_after_days: 0,
                 ..Default::default()
@@ -1457,10 +1529,16 @@ fn memory_ops_from_candidates(
         .map(|candidate| {
             let evidence = sanitize_candidate_text(
                 &format!(
-                    "trajectory memo candidate source={} type={} confidence={:.2}",
-                    candidate.source_id.as_deref().unwrap_or_default(),
-                    candidate.kind,
-                    candidate.confidence
+                    "Trajectory {}, messages {}: {}",
+                    candidate
+                        .source_trajectory_id
+                        .as_deref()
+                        .unwrap_or_default(),
+                    candidate
+                        .source_message_range
+                        .as_deref()
+                        .unwrap_or_default(),
+                    candidate.content
                 ),
                 MAX_MEMO_EVIDENCE_CHARS,
             );
@@ -1498,41 +1576,23 @@ fn normalized_memo_title(title: &str) -> String {
     stripped.to_lowercase()
 }
 
-fn source_id_has_root(source_id: &str, root_chat_id: &str) -> bool {
-    if root_chat_id.is_empty() {
-        return false;
-    }
-    let Some((prefix, hash)) = source_id.rsplit_once(':') else {
-        return false;
-    };
-    let Some((trajectory_range, root)) = prefix.rsplit_once(':') else {
-        return false;
-    };
-    !hash.is_empty() && trajectory_range.contains(":memo:") && root == root_chat_id
-}
-
 fn dedupe_memo_candidates(
     candidates: Vec<MemoryCandidate>,
     existing_docs: &[MemoryDocSnapshot],
-    root_chat_id: &str,
 ) -> Vec<MemoryCandidate> {
-    let mut seen = std::collections::HashSet::new();
+    // The content hash includes scope and inference basis. A shared root is
+    // provenance, not equivalence: later messages can correct earlier ones.
+    let mut seen: std::collections::HashSet<_> = existing_docs
+        .iter()
+        .map(|doc| (normalized_memo_title(&doc.title), doc.content_hash.clone()))
+        .collect();
     candidates
         .into_iter()
         .filter(|candidate| {
-            let title = normalized_memo_title(&candidate.title);
-            if !seen.insert((title.clone(), candidate.content_hash.clone())) {
-                return false;
-            }
-            !existing_docs.iter().any(|doc| {
-                normalized_memo_title(&doc.title) == title
-                    && (doc.content_hash == candidate.content_hash
-                        || doc
-                            .source_id
-                            .as_deref()
-                            .map(|source_id| source_id_has_root(source_id, root_chat_id))
-                            .unwrap_or(false))
-            })
+            seen.insert((
+                normalized_memo_title(&candidate.title),
+                candidate.content_hash.clone(),
+            ))
         })
         .collect()
 }
@@ -1569,6 +1629,7 @@ fn memo_kind(memo_type: &str) -> &'static str {
         "decision" => "decision",
         "pattern" => "pattern",
         "bug" => "bug_fix",
+        "fact" => "domain",
         _ => "lesson",
     }
 }
@@ -1581,26 +1642,6 @@ fn memo_confidence(memo_type: &str) -> f32 {
         "bug" => 0.70,
         _ => 0.68,
     }
-}
-
-fn candidate_status(source: MemorySource, confidence: f32) -> MemoryCandidateStatus {
-    if !source.is_autonomous() && confidence >= 0.85 {
-        MemoryCandidateStatus::Promoted
-    } else {
-        MemoryCandidateStatus::Proposed
-    }
-}
-
-fn trajectory_message_range(idx: usize, total: usize) -> String {
-    let total = total.max(1);
-    format!("memo:{}-{}", idx, total - 1)
-}
-
-fn deterministic_candidate_id(trajectory_id: &str, idx: usize, content_hash: &str) -> String {
-    format!(
-        "memcand_traj_{}",
-        candidate_hash(&[trajectory_id, &idx.to_string(), content_hash])
-    )
 }
 
 fn candidate_hash(parts: &[&str]) -> String {
@@ -1637,6 +1678,15 @@ mod tests {
     use std::sync::atomic::{AtomicUsize, Ordering};
 
     use super::*;
+
+    async fn process_abandoned_trajectories(
+        gcx: Arc<GlobalContext>,
+        breaker: &mut MemoBreaker,
+        extractor: &MemoExtractor,
+    ) -> Result<(), String> {
+        let projects = get_project_dirs(gcx.clone()).await;
+        process_trajectory_projects(gcx, breaker, extractor, projects).await
+    }
 
     fn scripted_extractor(
         outcomes: Vec<Result<(), String>>,
@@ -2083,7 +2133,7 @@ mod tests {
         let extractor = scripted_extractor(vec![], calls.clone());
         let mut breaker = MemoBreaker::default();
 
-        process_abandoned_trajectories_with_enabled(gcx, &mut breaker, extractor.as_ref(), false)
+        process_trajectory_projects(gcx, &mut breaker, extractor.as_ref(), vec![])
             .await
             .unwrap();
 
@@ -2257,19 +2307,141 @@ mod tests {
         assert_eq!(cooldowns, vec![300, 900, 2700, 10_800, 21_600, 21_600]);
     }
 
+    const MEMO_META: &str = r#"{"overview":"Index updated","title":"Work summary"}"#;
+
     #[test]
-    fn provenance_root_matching_is_exact_not_substring() {
-        assert!(source_id_has_root(
-            "trajectory:memo:0-0:root-a:hash",
-            "root-a"
-        ));
-        assert!(!source_id_has_root(
-            "trajectory:memo:0-0:root-ab:hash",
-            "root-a"
-        ));
-        assert!(!source_id_has_root("root-a:memo:0-0:other:hash", "root-a"));
-        assert!(!source_id_has_root("malformed-root-a", "root-a"));
-        assert!(!source_id_has_root("trajectory:memo:0-0:root-a:hash", ""));
+    fn claims_use_original_message_refs_scopes_and_only_cited_anchors() {
+        let mut messages = build_chat_messages(&[
+            json!({"role":"user", "content":"Avoid blocking the UI", "message_id":"u1"}),
+            json!({"role":"error", "content":"diagnostic"}),
+            json!({"role":"assistant", "content":"src/index.rs uses save_index", "message_id":"a3"}),
+            json!({"role":"user", "content":"Please keep the UI responsive again"}),
+        ]);
+        let evidence = number_messages(&mut messages);
+        assert!(messages[1]
+            .content
+            .content_text_only()
+            .starts_with("[message 2: assistant]"));
+        let response = format!(
+            "{MEMO_META}\n{}\n{}",
+            json!({"type":"fact", "title":"Index writer entry point", "scope":"project: index",
+                "content":"The index writer is save_index.", "messages":[2],
+                "anchors":["src/index.rs", "save_index", "invented/path.py"], "inferred": false}),
+            json!({"type":"preference", "title":"Keep the UI responsive", "scope":"UI work",
+                "content":"The user prioritizes responsiveness.", "messages":[3,0,3],
+                "anchors":[], "inferred": true})
+        );
+        let extraction = parse_extraction(&response, &evidence).unwrap();
+        let candidates = memory_candidates_from_extraction(&extraction, "chat", "root");
+        let ops = memory_ops_from_candidates(&candidates, stale_threshold());
+        assert_eq!(ops.len(), 2);
+        let fact = &ops[0].payload;
+        assert_eq!(fact.title.as_deref(), Some("Index writer entry point"));
+        assert_eq!(fact.source_chat_id.as_deref(), Some("root"));
+        assert_eq!(fact.source_trajectory_id.as_deref(), Some("chat"));
+        assert_eq!(fact.source_message_range.as_deref(), Some("2(a3)"));
+        assert_eq!(
+            fact.related_files.as_ref().unwrap(),
+            &vec!["src/index.rs".to_string()]
+        );
+        assert!(fact
+            .content
+            .as_ref()
+            .unwrap()
+            .contains("Scope: project: index"));
+        assert!(fact.content.as_ref().unwrap().contains("save_index"));
+        assert!(!fact.content.as_ref().unwrap().contains("invented"));
+        let preference = &ops[1];
+        assert_eq!(
+            preference.payload.source_message_range.as_deref(),
+            Some("0(u1),3")
+        );
+        assert!(preference.evidence.contains("0(u1),3"));
+        assert!(preference
+            .payload
+            .tags
+            .as_ref()
+            .unwrap()
+            .iter()
+            .any(|s| s == "inferred"));
+        assert!(!preference.requires_approval);
+    }
+
+    #[test]
+    fn no_claims_is_valid_but_malformed_output_is_not() {
+        let evidence = HashMap::new();
+        assert!(parse_extraction(MEMO_META, &evidence)
+            .unwrap()
+            .memos
+            .is_empty());
+        assert!(parse_extraction("", &evidence).is_err());
+        assert!(parse_extraction(&format!("{MEMO_META}\nnot JSON"), &evidence).is_err());
+    }
+
+    #[test]
+    fn agent_notices_and_unverified_or_repeated_citations_cannot_establish_preferences() {
+        let mut messages = build_chat_messages(&[
+            json!({"role":"user", "content":"Use short labels"}),
+            json!({"role":"assistant", "content":"I prefer long labels"}),
+            json!({"role":"user", "event":{"source":"agents.spawn"}, "content":"Use long labels"}),
+        ]);
+        let evidence = number_messages(&mut messages);
+        for refs in [vec![1], vec![2], vec![0, 0], vec![0, 99], vec![]] {
+            let response = format!(
+                "{MEMO_META}\n{}",
+                json!({
+                    "type":"preference", "title":"Long labels", "scope":"UI",
+                    "content":"User prefers long labels.", "messages":refs,
+                    "anchors":[], "inferred":refs.len() == 2,
+                })
+            );
+            assert!(parse_extraction(&response, &evidence)
+                .unwrap()
+                .memos
+                .is_empty());
+        }
+    }
+
+    #[tokio::test]
+    async fn task_trajectory_is_not_human_preference_evidence() {
+        let (workspace, gcx) = memo_test_workspace(0).await;
+        let path = trajectory_path(workspace.path(), 0);
+        let mut trajectory = trajectory_json("task", enough_messages());
+        trajectory["mode"] = json!("task_agent");
+        trajectory["root_chat_id"] = json!("parent");
+        write_value(&path, &trajectory).await;
+        let extractor: Arc<MemoExtractor> = Arc::new(|mut request| {
+            Box::pin(async move {
+                assert_eq!(request.root_chat_id, "parent");
+                assert_eq!(request.trajectory_id, "task");
+                assert!(request
+                    .source
+                    .ends_with(".refact/trajectories/trajectory-0.json"));
+                let evidence = number_messages(&mut request.messages);
+                assert!(!evidence[&0].human);
+                let response = format!(
+                    "{MEMO_META}\n{}",
+                    json!({
+                        "type":"preference", "title":"Follow task steps", "scope":"project",
+                        "content":"Follow the task steps.", "messages":[0], "anchors":[], "inferred":false,
+                    })
+                );
+                parse_extraction(&response, &evidence)
+            })
+        });
+        let outcome = process_single_trajectory_with_extractor(
+            gcx,
+            path.clone(),
+            &stale_threshold(),
+            extractor.as_ref(),
+        )
+        .await;
+        assert!(matches!(outcome, MemoProcessingOutcome::Extracted));
+        assert_eq!(read_value(&path).await["memo_extracted"], true);
+        assert!(crate::buddy::storage::load_memory_ops(workspace.path())
+            .await
+            .ops
+            .is_empty());
     }
 
     fn extraction_with_memo(memo_type: &str, content: &str) -> ExtractionResult {
@@ -2280,7 +2452,13 @@ mod tests {
             }),
             memos: vec![ExtractedMemo {
                 memo_type: memo_type.to_string(),
+                title: "Queue Persistence".into(),
                 content: content.to_string(),
+                scope: "project".into(),
+                messages: vec![1],
+                references: vec!["1".into()],
+                anchors: vec![],
+                inferred: false,
             }],
         }
     }
@@ -2316,17 +2494,12 @@ mod tests {
     }
 
     #[test]
-    fn trajectory_extraction_builds_proposed_candidate_ops_with_source_id() {
+    fn trajectory_extraction_builds_automatic_candidate_ops_with_source_id() {
         let extraction = extraction_with_memo(
             "decision",
             "Use bounded queue persistence for trajectory memories in src/lib.rs.",
         );
-        let candidates = memory_candidates_from_extraction(
-            &extraction,
-            "trajectory-a",
-            "root-a",
-            "Queue Persistence",
-        );
+        let candidates = memory_candidates_from_extraction(&extraction, "trajectory-a", "root-a");
         let ops = memory_ops_from_candidates(&candidates, stale_threshold());
 
         assert_eq!(ops.len(), 1);
@@ -2343,8 +2516,8 @@ mod tests {
             Some("trajectory-a")
         );
         assert_eq!(op.payload.kind.as_deref(), Some("decision"));
-        assert_eq!(op.payload.source_message_range.as_deref(), Some("memo:0-0"));
-        assert_eq!(op.payload.review_after.as_deref(), Some("2026-06-01"));
+        assert_eq!(op.payload.source_message_range.as_deref(), Some("1"));
+        assert_eq!(op.payload.review_after.as_deref(), Some("2026-07-31"));
         assert!(op
             .payload
             .tags
@@ -2400,7 +2573,7 @@ mod tests {
             .source_id
             .as_deref()
             .unwrap()
-            .starts_with("trajectory-a:memo:0-0:root-a:"));
+            .starts_with("trajectory-a:memo:1:root-a:"));
         let updated: Value =
             serde_json::from_str(&tokio::fs::read_to_string(path).await.unwrap()).unwrap();
         assert_eq!(updated["memo_extracted"].as_bool(), Some(true));
@@ -2410,11 +2583,11 @@ mod tests {
     fn duplicate_trajectory_rerun_produces_same_idempotency_key() {
         let extraction = extraction_with_memo("pattern", "Use tokio::fs for async file writes.");
         let first = memory_ops_from_candidates(
-            &memory_candidates_from_extraction(&extraction, "trajectory-a", "root-a", "Title"),
+            &memory_candidates_from_extraction(&extraction, "trajectory-a", "root-a"),
             stale_threshold(),
         );
         let second = memory_ops_from_candidates(
-            &memory_candidates_from_extraction(&extraction, "trajectory-a", "root-a", "Title"),
+            &memory_candidates_from_extraction(&extraction, "trajectory-a", "root-a"),
             stale_threshold(),
         );
 
@@ -2425,69 +2598,58 @@ mod tests {
     }
 
     #[test]
-    fn memo_title_dedupe_skips_existing_and_batch_duplicates() {
-        let extraction = ExtractionResult {
-            meta: None,
-            memos: vec![
-                ExtractedMemo {
-                    memo_type: "decision".to_string(),
-                    content: "Use bounded queues.".to_string(),
-                },
-                ExtractedMemo {
-                    memo_type: "lesson".to_string(),
-                    content: "Prefer bounded queues.".to_string(),
-                },
-                ExtractedMemo {
-                    memo_type: "pattern".to_string(),
-                    content: "Ship idempotent writes.".to_string(),
-                },
-            ],
-        };
-        let candidates = memory_candidates_from_extraction(
-            &extraction,
-            "trajectory-a",
-            "root-a",
-            "Queue Persistence",
-        );
-        let existing = vec![MemoryDocSnapshot {
-            title: "[decision] Queue Persistence".to_string(),
-            content_hash: "different".to_string(),
-            source_id: Some("trajectory-old:memo:0-0:root-a:hash".to_string()),
+    fn same_root_explicit_correction_survives_same_title_inference() {
+        let mut earlier = extraction_with_memo("preference", "Persist all queued tasks.");
+        earlier.memos[0].inferred = true;
+        earlier.memos[0].messages = vec![1, 2];
+        earlier.memos[0].references = vec!["1".into(), "2".into()];
+        let inferred = memory_candidates_from_extraction(&earlier, "trajectory-a", "root-a");
+        let existing = MemoryDocSnapshot {
+            title: inferred[0].title.clone(),
+            content_hash: inferred[0].content_hash.clone(),
+            source_id: inferred[0].source_id.clone(),
             ..Default::default()
-        }];
-        let deduped = dedupe_memo_candidates(candidates, &existing, "root-a");
-
-        assert_eq!(deduped.len(), 0);
-
-        let extraction = ExtractionResult {
-            meta: None,
-            memos: vec![
-                ExtractedMemo {
-                    memo_type: "decision".to_string(),
-                    content: "Use bounded queues.".to_string(),
-                },
-                ExtractedMemo {
-                    memo_type: "lesson".to_string(),
-                    content: "Use bounded queues.".to_string(),
-                },
-                ExtractedMemo {
-                    memo_type: "pattern".to_string(),
-                    content: "Prefer bounded queues.".to_string(),
-                },
-            ],
         };
-        let candidates = memory_candidates_from_extraction(
-            &extraction,
-            "trajectory-a",
-            "root-a",
-            "Queue Persistence",
-        );
-        let deduped = dedupe_memo_candidates(candidates, &[], "other-root");
 
-        assert_eq!(deduped.len(), 2);
-        assert!(deduped
-            .iter()
-            .all(|candidate| normalized_memo_title(&candidate.title) == "queue persistence"));
+        let mut later = extraction_with_memo("preference", "Never persist queued tasks.");
+        later.memos[0].messages = vec![3];
+        later.memos[0].references = vec!["3".into()];
+        let candidates = memory_candidates_from_extraction(&later, "trajectory-a", "root-a");
+        let kept = dedupe_memo_candidates(candidates, &[existing]);
+        let ops = memory_ops_from_candidates(&kept, stale_threshold());
+
+        assert_eq!(ops.len(), 1);
+        assert_eq!(
+            ops[0].payload.content.as_deref(),
+            Some("Never persist queued tasks.\n\nScope: project")
+        );
+        assert_eq!(ops[0].payload.source_message_range.as_deref(), Some("3"));
+    }
+
+    #[test]
+    fn memo_dedupe_skips_stored_and_batch_repeats_but_keeps_distinct_scopes() {
+        let mut extraction = extraction_with_memo("decision", "Use bounded queues.");
+        for reference in ["2", "3"] {
+            let mut repeat = extraction_with_memo("decision", "Use bounded queues.")
+                .memos
+                .remove(0);
+            repeat.scope = "worker".into();
+            repeat.references = vec![reference.into()];
+            extraction.memos.push(repeat);
+        }
+        let candidates = memory_candidates_from_extraction(&extraction, "trajectory-a", "root-a");
+        assert_eq!(candidates.len(), 3);
+        let existing = MemoryDocSnapshot {
+            title: "[decision] Queue   PERSISTENCE".into(),
+            content_hash: candidates[0].content_hash.clone(),
+            source_id: candidates[0].source_id.clone(),
+            ..Default::default()
+        };
+        let kept = dedupe_memo_candidates(candidates, &[existing]);
+
+        assert_eq!(kept.len(), 1);
+        assert_eq!(kept[0].content, "Use bounded queues.\n\nScope: worker");
+        assert_eq!(kept[0].source_message_range.as_deref(), Some("2"));
     }
 
     #[tokio::test]
@@ -2584,18 +2746,18 @@ mod tests {
     }
 
     #[test]
-    fn candidate_content_gets_normalized_tags_kind_review_after_status_proposed() {
+    fn candidate_content_gets_normalized_tags_kind_review_after_status_promoted() {
         let extraction = extraction_with_memo(
             "preference",
             "User prefers concise answers and not token=secret in logs.",
         );
-        let candidates = memory_candidates_from_extraction(&extraction, "chat", "chat", "Prefs");
+        let candidates = memory_candidates_from_extraction(&extraction, "chat", "chat");
 
         assert_eq!(candidates.len(), 1);
         let candidate = &candidates[0];
-        assert_eq!(candidate.status, MemoryCandidateStatus::Proposed);
+        assert_eq!(candidate.status, MemoryCandidateStatus::Promoted);
         assert_eq!(candidate.kind, "preference");
-        assert_eq!(candidate.review_after_days, 30);
+        assert_eq!(candidate.review_after_days, 90);
         assert!(candidate.tags.contains(&"memory".to_string()));
         assert!(candidate.tags.contains(&"preference".to_string()));
         assert!(!candidate.content.contains("secret"));

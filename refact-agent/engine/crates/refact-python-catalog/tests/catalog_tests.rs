@@ -292,7 +292,7 @@ fn lazy_mcp_adds_mcp_search_and_mcp_call_helpers() {
 #[test]
 fn envelope_matches_result_envelope_contract() {
     let description = catalog(&[]).description;
-    assert!(description.contains("# ToolResult = {ok: bool, data: the tool's structured result or None, text: str, files: list[{path: str, line1: int, line2: int, content: str}], diffs: list[dict], images: list[{image: str, index: int}], images_dropped: int, error: str | None, truncated: bool}."));
+    assert!(description.contains("# ToolResult = {ok: bool, data: the tool's structured result or None, text: str, files: list[{path: str, line1: int, line2: int, content: str}], diffs: list[dict], images: list[{image: str, index: int | None, m_content: str}], images_dropped: int, error: str | None, truncated: bool}."));
 }
 
 #[test]
@@ -728,7 +728,7 @@ fn file_helpers_are_bound_described_and_reserved() {
         &["read", "grep", "replace"]
     );
     for stub in [
-        "def read(path: str, start: int = 1, end: int | None = None, *, numbered: bool = True) -> str: ...  # lines start..end of a text file (1-based, inclusive; start=-N: last N lines) as \"  12 | text\"; numbered=False: the exact text\n",
+        "def read(path: str, start: int = 1, end: int | None = None, *, numbered: bool = True) -> str: ...  # lines start..end of a text file (1-based, inclusive; start=-N: last N lines) as \"  12 | text\"; numbered=False: the exact text; read(path, byte_offset=0, byte_count=N) -> bytes\n",
         "def grep(pattern: str, path: str = \".\", *, context: int = 0, glob: str | None = None, ignore_case: bool = False, limit: int = 200, data: bool = False) -> str | dict: ...  # regex search in a file or directory (search_pattern syntax and ignore rules): \"path:line: text\" lines\n",
         "def replace(path: str, old: str, new: str, *, count: int = 1) -> str: ...  # exact-text edit; ValueError unless exactly count matches (0: all, at least one); returns a unified diff\n",
     ] {
@@ -740,6 +740,8 @@ fn file_helpers_are_bound_described_and_reserved() {
             &[
                 "  12 | text",
                 "read(p, -40)",
+                "byte_count",
+                "byte_offset",
                 "ValueError",
                 "UnicodeDecodeError",
                 "os.chdir()",
@@ -750,6 +752,7 @@ fn file_helpers_are_bound_described_and_reserved() {
             "grep",
             &[
                 "Rust regex",
+                "returned in full",
                 "privacy",
                 "files_skipped",
                 "truncated",
@@ -781,7 +784,7 @@ fn file_helpers_are_bound_described_and_reserved() {
     }
     let index = c.help_index(usize::MAX);
     for line in [
-        "read: Read lines of a text file with line numbers.\n",
+        "read: Read lines of text or a byte range from a file.\n",
         "grep: Search files for a regex.\n",
         "replace: Replace exact text in a file and return the diff.\n",
     ] {

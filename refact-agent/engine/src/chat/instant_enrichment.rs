@@ -5,7 +5,7 @@ use std::sync::atomic::Ordering;
 use std::time::Duration;
 
 use futures::FutureExt;
-use tokio::sync::{Mutex, OwnedSemaphorePermit, Semaphore};
+use tokio::sync::{Mutex, Semaphore};
 use tokio::task::JoinHandle;
 use tokio::time::Instant;
 
@@ -24,21 +24,18 @@ tokio::task_local! {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum InstantEnrichmentResult {
-    Knowledge,
     ProjectWork,
 }
 
 impl InstantEnrichmentResult {
     pub(crate) fn kind(self) -> &'static str {
         match self {
-            Self::Knowledge => "knowledge",
             Self::ProjectWork => "project_work",
         }
     }
 
     pub(crate) fn ui_summary(self) -> &'static str {
         match self {
-            Self::Knowledge => "Related knowledge was found after the preparation deadline and was not sent to the model.",
             Self::ProjectWork => "Project work context was found after the preparation deadline and was not sent to the model.",
         }
     }
@@ -150,6 +147,10 @@ impl InstantEnrichmentTicket {
         self
     }
 
+    pub(super) fn insight_target(&self) -> Option<(PathBuf, String)> {
+        Some((self.source_root.clone()?, self.dispatch_model.clone()))
+    }
+
     pub(crate) fn operation_id(&self) -> uuid::Uuid {
         self.operation_id
     }
@@ -224,7 +225,6 @@ pub(super) fn current_prompt_id(session: &ChatSession) -> Option<&str> {
 
 pub(super) struct Lookup<T> {
     task: Option<JoinHandle<Option<T>>>,
-    _permit: Arc<OwnedSemaphorePermit>,
 }
 
 impl<T> Lookup<T> {
@@ -254,15 +254,13 @@ pub(super) fn spawn_lookup<T: Send + 'static>(
     expires: Instant,
     compute: impl Future<Output = Option<T>> + Send + 'static,
 ) -> Option<Lookup<T>> {
-    let permit = Arc::new(lookups.clone().try_acquire_owned().ok()?);
-    let task_permit = permit.clone();
+    let permit = lookups.clone().try_acquire_owned().ok()?;
     Some(Lookup {
         task: Some(tokio::spawn(async move {
-            let _permit = task_permit;
+            let _permit = permit;
             let output = tokio::time::timeout_at(expires, compute).await.ok().flatten();
             output.filter(|_| Instant::now() < expires)
         })),
-        _permit: permit,
     })
 }
 
@@ -302,7 +300,6 @@ pub(super) fn deliver_late<T: Send + 'static>(
                     .ok()
                     .flatten()
             };
-            // The finished lookup's permit is released here, before delivery waits.
             if let Some(result) = output.and_then(summarize) {
                 let Some(session) = session.upgrade() else {
                     return;
@@ -403,7 +400,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn late_result_is_ui_only_and_stale_results_never_append_or_wake() {
+    async fn late_work_is_ui_only_and_stale_results_never_append_or_wake() {
         let gcx = crate::global_context::tests::make_test_gcx().await;
         let app = AppState::from_gcx(gcx).await;
         let mut live = ChatSession::new("instant-enrichment-passive-test".into());
@@ -433,7 +430,7 @@ mod tests {
             ticket.clone(),
             lookup,
             expires,
-            |_| Some(InstantEnrichmentResult::Knowledge),
+            |_| Some(InstantEnrichmentResult::ProjectWork),
         );
         delivered.await.unwrap();
         let mut live = session.lock().await;
@@ -451,7 +448,7 @@ mod tests {
             .contains("private text"));
         assert_eq!(
             summary.content.content_text_only(),
-            InstantEnrichmentResult::Knowledge.ui_summary()
+            InstantEnrichmentResult::ProjectWork.ui_summary()
         );
         assert!(live.command_queue.is_empty());
         assert!(live.delivery_wake_sources.is_empty());
@@ -464,7 +461,7 @@ mod tests {
             &app,
             &ticket,
             open,
-            InstantEnrichmentResult::Knowledge
+            InstantEnrichmentResult::ProjectWork
         ));
         let open_window = InstantEnrichmentTicket::capture(&app, &live).unwrap();
         live.draft_message = Some(ChatMessage::new("assistant".into(), "streaming".into()));
@@ -859,7 +856,7 @@ mod tests {
                     &app,
                     &ticket,
                     deadline,
-                    InstantEnrichmentResult::Knowledge,
+                    InstantEnrichmentResult::ProjectWork,
                 )
             })
             .await;
@@ -867,14 +864,14 @@ mod tests {
         assert!(live.instant_enrichment_results.is_empty());
         assert_ne!(
             live.messages.last().unwrap().content.content_text_only(),
-            InstantEnrichmentResult::Knowledge.ui_summary()
+            InstantEnrichmentResult::ProjectWork.ui_summary()
         );
         let deadline = Instant::now() + LOOKUP_LIFETIME;
         assert!(live.accept_instant_enrichment(
             &app,
             &ticket,
             deadline,
-            InstantEnrichmentResult::Knowledge
+            InstantEnrichmentResult::ProjectWork
         ));
     }
 
@@ -892,7 +889,7 @@ mod tests {
         let free = lookups.available_permits();
         let busy = session.lock().await;
         let delivered = deliver_late(app.clone(), &session, ticket, lookup, expires, |_| {
-            Some(InstantEnrichmentResult::Knowledge)
+            Some(InstantEnrichmentResult::ProjectWork)
         });
         finish.send("found").unwrap();
         tokio::time::timeout(Duration::from_secs(1), async {
@@ -911,7 +908,7 @@ mod tests {
         let live = session.lock().await;
         assert_eq!(
             live.messages.last().unwrap().content.content_text_only(),
-            InstantEnrichmentResult::Knowledge.ui_summary()
+            InstantEnrichmentResult::ProjectWork.ui_summary()
         );
     }
 }

@@ -134,6 +134,8 @@ pub struct Budget {
     max_nodes: usize,
     max_bytes: usize,
     mode: Mode,
+    completion: bool,
+    deep: bool,
     /// A limit cut the value; `exceeded` names the first one.
     pub truncated: bool,
     pub exceeded: Option<Exceeded>,
@@ -177,9 +179,47 @@ impl Budget {
             max_nodes: max_nodes as usize,
             max_bytes: max_bytes.min(MAX_VALUE_BYTES) as usize,
             mode,
+            completion: false,
+            deep: false,
             truncated: false,
             exceeded: None,
         }
+    }
+    /// Final values are not call arguments. Bound graph expansion by worker memory,
+    /// and fail explicitly rather than substituting a partial value for a result.
+    pub(crate) fn completion(
+        v: ObjectRef<'_>,
+        memory: u64,
+    ) -> Result<(Value, String, bool), String> {
+        let mut budget = Self::new(0, 0);
+        budget.completion = true;
+        budget.max_bytes = usize::try_from(memory).unwrap_or(usize::MAX);
+        budget.max_nodes = budget.max_bytes / std::mem::size_of::<Value>();
+        let value = budget.inner(v, 0);
+        if let Some(limit) = budget.exceeded {
+            return Err(format!(
+                "Cannot materialize the Python result: {}",
+                limit.describe()
+            ));
+        }
+        let value = value.map_err(|_| "Cannot represent the Python result".to_string())?;
+        let repr = if value.get("__repr__").is_some() {
+            let literal_dict = matches!(unstable::node(v), MontyNode::Dict(pairs)
+                if pairs.iter().all(|(k, _)| unstable::child(v, *k).as_str().is_some()));
+            if literal_dict {
+                String::new()
+            } else {
+                value["__repr__"].as_str().unwrap().to_owned()
+            }
+        } else {
+            let (text, cut) = bounded_repr(v, MAX_REPR_BYTES);
+            if cut {
+                String::new()
+            } else {
+                text
+            }
+        };
+        Ok((value, repr, budget.deep))
     }
     fn exceed(&mut self, dimension: Dimension, at_least: usize, limit: usize) {
         self.truncated = true;
@@ -233,16 +273,17 @@ impl Budget {
         }
     }
     fn fallback(&mut self, v: ObjectRef<'_>) -> Value {
-        let room = MAX_REPR_BYTES.min(self.max_bytes.saturating_sub(self.bytes) / 6);
-        let (repr, cut) = bounded_repr(v, room);
+        let remaining = self.max_bytes.saturating_sub(self.bytes);
+        let (repr, cut) = if self.completion {
+            render_repr(v, remaining, self.max_nodes)
+        } else {
+            bounded_repr(v, MAX_REPR_BYTES.min(remaining / 6))
+        };
         if cut {
             let shown = repr.chars().count();
             self.exceed(Dimension::Text, shown + 1, shown);
         }
-        self.nodes += 1;
-        self.bytes = self
-            .bytes
-            .saturating_add(REPR_WRAPPER_BYTES + json_string_bytes(&repr));
+        self.charge(1, REPR_WRAPPER_BYTES + json_string_bytes(&repr));
         json!({"__repr__":repr})
     }
     fn other(&mut self, v: ObjectRef<'_>) -> Result<Value, Stop> {
@@ -292,9 +333,11 @@ impl Budget {
         }
     }
     fn inner(&mut self, v: ObjectRef<'_>, depth: usize) -> Result<Value, Stop> {
-        if depth > MAX_DEPTH {
+        let max_depth = if self.completion { 512 } else { MAX_DEPTH };
+        self.deep |= depth > 96;
+        if depth > max_depth {
             self.nodes += 1;
-            self.exceed(Dimension::Depth, depth, MAX_DEPTH);
+            self.exceed(Dimension::Depth, depth, max_depth);
             return Err(Stop::Limit);
         }
         Ok(match v.type_name() {
@@ -453,6 +496,7 @@ fn short(s: &str, max: usize) -> &str {
 struct Limited {
     text: String,
     max: usize,
+    max_nodes: usize,
     truncated: bool,
 }
 impl Write for Limited {
@@ -468,9 +512,12 @@ impl Write for Limited {
     }
 }
 pub fn bounded_repr(v: ObjectRef<'_>, max: usize) -> (String, bool) {
+    render_repr(v, max, MAX_NODES)
+}
+fn render_repr(v: ObjectRef<'_>, max: usize, max_nodes: usize) -> (String, bool) {
     fn render(v: ObjectRef<'_>, out: &mut Limited, depth: usize, nodes: &mut usize) -> fmt::Result {
         *nodes += 1;
-        if depth > MAX_DEPTH || *nodes > MAX_NODES {
+        if depth > MAX_DEPTH || *nodes > out.max_nodes {
             out.truncated = true;
             return Err(fmt::Error);
         }
@@ -533,6 +580,7 @@ pub fn bounded_repr(v: ObjectRef<'_>, max: usize) -> (String, bool) {
     let mut out = Limited {
         text: String::new(),
         max,
+        max_nodes,
         truncated: false,
     };
     let _ = render(v, &mut out, 0, &mut 0);

@@ -4,7 +4,6 @@ use uuid::Uuid;
 
 use refact_core::chat_types::{ChatContent, ChatMessage, ContextFile};
 use refact_core::provider_types::ImageTokenMode;
-use refact_core::string_utils::redact_sensitive;
 
 use refact_chat_api::diagnostics::is_never_model_visible;
 use refact_chat_api::internal_roles::ERROR_ROLE;
@@ -88,6 +87,7 @@ pub fn sanitize_message_for_new_thread(m: &ChatMessage) -> ChatMessage {
         summarized_token_estimate: m.summarized_token_estimate,
         extra,
         output_filter: None,
+        pending_reads: Vec::new(),
     };
     transform_report_payload(&mut sanitized, |nested| {
         *nested = sanitize_messages_for_new_thread(nested);
@@ -265,13 +265,10 @@ fn sanitize_model_switch_with_ids(
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
+#[serde(deny_unknown_fields)]
 pub struct CompressOptions {
     #[serde(default)]
-    pub dedup_and_compress_context: bool,
-    #[serde(default)]
     pub drop_all_context: bool,
-    #[serde(default)]
-    pub compress_non_agentic_tools: bool,
     #[serde(default)]
     pub drop_all_memories: bool,
     #[serde(default)]
@@ -555,90 +552,6 @@ fn note_affected_boundary(boundary: &mut Option<usize>, candidate: usize) {
     *boundary = Some(boundary.map_or(candidate, |current| current.min(candidate)));
 }
 
-fn first_changed_boundary(before: &[ChatMessage], after: &[ChatMessage]) -> Option<usize> {
-    let common_len = before.len().min(after.len());
-    for idx in 0..common_len {
-        if serde_json::to_value(&before[idx]).ok() != serde_json::to_value(&after[idx]).ok() {
-            return Some(idx);
-        }
-    }
-    (before.len() != after.len()).then_some(common_len)
-}
-
-pub const TOOLS_TO_PRESERVE: &[&str] = &[
-    "subagent",
-    "delegate",
-    "delegate_with_editing",
-    "code_review",
-    "code_review_gather_files",
-    "review",
-];
-const TOOL_PREVIEW_CHARS: usize = 200;
-const TOOL_PREVIEW_REDACTION_EXTRA_CHARS: usize = 256;
-
-fn compressed_tool_preview(content_text: &str) -> String {
-    let scan_cap = TOOL_PREVIEW_CHARS + TOOL_PREVIEW_REDACTION_EXTRA_CHARS;
-    // Back the scan window off to a token boundary so a secret spanning the window
-    // edge is excluded whole instead of being split past the redactor's reach.
-    let (scan_window, _truncated) =
-        refact_core::string_utils::bounded_redaction_window(content_text, scan_cap);
-    if scan_window.is_empty() {
-        // The content starts with one unbroken token longer than the scan window; a
-        // partial slice of it could be an unrecognizable secret, so omit it whole.
-        return format!(
-            "[long unbroken token omitted: {} chars]",
-            content_text.chars().count()
-        );
-    }
-    let redacted = redact_sensitive(scan_window);
-    refact_core::string_utils::safe_truncate(&redacted, TOOL_PREVIEW_CHARS).to_string()
-}
-
-fn to_snake_tool_name(name: &str) -> String {
-    let mut normalized = String::new();
-    let mut prev_is_word = false;
-    for ch in name.trim().chars() {
-        if ch.is_ascii_alphanumeric() {
-            if ch.is_ascii_uppercase() && prev_is_word && !normalized.ends_with('_') {
-                normalized.push('_');
-            }
-            normalized.push(ch.to_ascii_lowercase());
-            prev_is_word = true;
-        } else if !normalized.ends_with('_') && !normalized.is_empty() {
-            normalized.push('_');
-            prev_is_word = false;
-        } else {
-            prev_is_word = false;
-        }
-    }
-    normalized.trim_matches('_').to_string()
-}
-
-pub fn canonical_tool_name_for_preservation(name: &str) -> String {
-    let normalized = to_snake_tool_name(name);
-    let base = normalized.strip_prefix("t_").unwrap_or(&normalized);
-    match base {
-        "task" => "subagent".to_string(),
-        "code_review" => "review".to_string(),
-        _ => base.to_string(),
-    }
-}
-
-pub fn should_preserve_tool(name: &str) -> bool {
-    let normalized = to_snake_tool_name(name);
-    TOOLS_TO_PRESERVE.iter().any(|tool| *tool == normalized)
-        || TOOLS_TO_PRESERVE
-            .iter()
-            .any(|tool| *tool == canonical_tool_name_for_preservation(name))
-}
-
-fn should_preserve_message(msg: &ChatMessage, tool_call_names: &HashMap<String, String>) -> bool {
-    msg.preserve == Some(true)
-        || tool_call_names
-            .get(&msg.tool_call_id)
-            .map_or(false, |name| should_preserve_tool(name))
-}
-
 fn normalize_path_text(path: &str) -> String {
     let mut normalized = path.replace('\\', "/");
     while normalized.contains("//") {
@@ -866,9 +779,14 @@ fn compress_active_messages_in_place(
     let before_tokens = approx_token_count(messages);
     let mut context_modified = 0;
     let mut context_messages_dropped = 0;
-    let mut tool_modified = 0;
     let mut affected_boundary = None;
     let mut affected_ids: Vec<String> = Vec::new();
+
+    let tool_call_ids: HashSet<String> = messages
+        .iter()
+        .flat_map(|m| m.tool_calls.iter().flatten())
+        .map(|call| call.id.clone())
+        .collect();
 
     if opts.drop_all_context {
         let mut kept_before = 0usize;
@@ -878,7 +796,7 @@ fn compress_active_messages_in_place(
                 let msg = &messages[idx];
                 (
                     msg.role == "context_file" && exemption_for(msg) != CompressionExemption::Never,
-                    !msg.tool_call_id.is_empty(),
+                    tool_call_ids.contains(&msg.tool_call_id),
                     context_file_count(&msg.content),
                 )
             };
@@ -910,22 +828,6 @@ fn compress_active_messages_in_place(
             idx += 1;
             !drop
         });
-    } else if opts.dedup_and_compress_context {
-        let before_dedup = messages.clone();
-        let result = crate::history_limit::compress_duplicate_context_files(messages);
-        if let Ok((count, _)) = result {
-            context_modified = count;
-            if count > 0 {
-                if let Some(boundary) = first_changed_boundary(&before_dedup, messages) {
-                    note_affected_boundary(&mut affected_boundary, boundary);
-                }
-                for (before, after) in before_dedup.iter().zip(messages.iter()) {
-                    if serde_json::to_value(before).ok() != serde_json::to_value(after).ok() {
-                        affected_ids.push(before.message_id.clone());
-                    }
-                }
-            }
-        }
     }
 
     if opts.drop_all_memories {
@@ -965,7 +867,7 @@ fn compress_active_messages_in_place(
         // keep their slot as a stub instead of being dropped.
         for (idx, msg) in messages.iter_mut().enumerate() {
             if msg.role != "context_file"
-                || msg.tool_call_id.is_empty()
+                || !tool_call_ids.contains(&msg.tool_call_id)
                 || exemption_for(msg) == CompressionExemption::Never
             {
                 continue;
@@ -998,7 +900,7 @@ fn compress_active_messages_in_place(
         let mut kept_before = 0usize;
         messages.retain(|m| {
             if m.role != "context_file"
-                || !m.tool_call_id.is_empty()
+                || tool_call_ids.contains(&m.tool_call_id)
                 || exemption_for(m) == CompressionExemption::Never
             {
                 kept_before += 1;
@@ -1073,34 +975,6 @@ fn compress_active_messages_in_place(
         });
     }
 
-    if opts.compress_non_agentic_tools {
-        let tool_call_names: std::collections::HashMap<String, String> = messages
-            .iter()
-            .filter_map(|m| m.tool_calls.as_ref())
-            .flatten()
-            .map(|tc| (tc.id.clone(), tc.function.name.clone()))
-            .collect();
-
-        for (idx, msg) in messages.iter_mut().enumerate() {
-            if msg.role == "tool" && !msg.tool_call_id.is_empty() {
-                if should_preserve_message(msg, &tool_call_names) {
-                    continue;
-                }
-                let content_text = msg.content.content_text_only();
-                if content_text.len() > 500 {
-                    let preview = compressed_tool_preview(&content_text);
-                    msg.content =
-                        ChatContent::SimpleText(format!("Tool result compressed: {}...", preview));
-                    tool_modified += 1;
-                    note_affected_boundary(&mut affected_boundary, idx);
-                    affected_ids.push(msg.message_id.clone());
-                }
-            }
-        }
-    }
-
-    crate::history_limit::remove_invalid_tool_calls_and_tool_calls_results(messages);
-
     if opts.strip_metering {
         messages.retain(|msg| msg.role == ERROR_ROLE || !is_ui_only_message(msg));
         for msg in messages.iter_mut() {
@@ -1130,7 +1004,7 @@ fn compress_active_messages_in_place(
         let report = build_compression_report_message_with_fingerprint(
             context_modified,
             context_messages_dropped,
-            tool_modified,
+            0,
             before_tokens,
             after_tokens_pre,
             &op_fingerprint,
@@ -1145,7 +1019,7 @@ fn compress_active_messages_in_place(
         before_approx_tokens: before_tokens,
         after_approx_tokens: after_tokens,
         context_messages_modified: context_modified,
-        tool_messages_modified: tool_modified,
+        tool_messages_modified: 0,
     })
 }
 
@@ -1566,11 +1440,54 @@ mod tests {
     }
 
     #[test]
+    fn retired_transforms_are_rejected_instead_of_silently_applied() {
+        for options in [
+            serde_json::json!({ "dedup_and_compress_context": true }),
+            serde_json::json!({ "compress_non_agentic_tools": true, "drop_all_context": true }),
+        ] {
+            assert!(serde_json::from_value::<CompressOptions>(options).is_err());
+        }
+    }
+
+    #[test]
+    fn stripping_metering_keeps_marked_context_revisions_and_full_tool_results() {
+        let mut earlier = make_context_file_msg("src/a.rs", "old contents");
+        earlier.tool_call_id = "project_context".into();
+        let mut later = make_context_file_msg("src/a.rs", "new contents");
+        later.tool_call_id = "manual_memory_enrichment".into();
+        let mut user = make_user_msg("compare");
+        user.usage = Some(ChatUsage::default());
+        let mut messages = vec![
+            user,
+            earlier,
+            later,
+            make_assistant_with_tool_call("call", "cat"),
+            make_tool_msg("call", &"full result\n".repeat(1000)),
+        ];
+        let expected = serde_json::to_value(&messages[1..]).unwrap();
+        let stats = compress_in_place(
+            &mut messages,
+            &CompressOptions {
+                strip_metering: true,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert!(messages[0].usage.is_none());
+        assert_eq!(serde_json::to_value(&messages[1..]).unwrap(), expected);
+        assert_eq!(stats.tool_messages_modified, 0);
+        assert_eq!(stats.context_messages_modified, 0);
+    }
+
+    #[test]
     fn drop_all_context_keeps_tool_answering_stub() {
         let mut answering = make_context_file_msg("src/a.rs", "context content a");
         answering.tool_call_id = "tc-1".to_string();
+        let mut manual = make_context_file_msg("src/c.rs", "manual attachment");
+        manual.tool_call_id = "manual_memory_enrichment".into();
         let mut messages = vec![
             make_user_msg("q"),
+            manual,
             assistant_declaring_call("tc-1"),
             answering,
             make_context_file_msg("src/b.rs", "context content b"),
@@ -1598,7 +1515,7 @@ mod tests {
             .contains("dropped by chat compression"));
         assert!(!messages
             .iter()
-            .any(|message| message.role == "context_file" && message.tool_call_id.is_empty()));
+            .any(|message| message.role == "context_file" && message.tool_call_id != "tc-1"));
     }
 
     fn make_context_file_simple_text_msg(files: Vec<ContextFile>) -> ChatMessage {
@@ -2095,143 +2012,6 @@ mod tests {
     }
 
     #[test]
-    fn test_compress_non_agentic_tool_preview_redacts_boundary_crossing_bearer_token() {
-        let secret = "boundary-bearer-token-that-crosses-the-preview-cutoff";
-        let long_content = format!("{}Bearer {} {}", "x".repeat(170), secret, "y".repeat(1000));
-        let mut messages = vec![
-            make_user_msg("hello"),
-            make_assistant_with_tool_call("tc1", "cat"),
-            make_tool_msg("tc1", &long_content),
-        ];
-        let opts = CompressOptions {
-            compress_non_agentic_tools: true,
-            ..Default::default()
-        };
-
-        compress_in_place(&mut messages, &opts).unwrap();
-
-        let tool_msg = messages.iter().find(|m| m.role == "tool").unwrap();
-        let text = tool_msg.content.content_text_only();
-        assert!(text.contains("Bearer [REDACTED]"));
-        assert!(!text.contains(secret));
-        assert!(!text.contains("boundary-bearer-token"));
-    }
-
-    #[test]
-    fn test_compress_non_agentic_tool_preview_redacts_boundary_crossing_api_key() {
-        let secret = "sk-boundaryapikeycrossingthepreviewcutoff123456789";
-        let long_content = format!("{}api_key={} {}", "x".repeat(170), secret, "y".repeat(1000));
-        let mut messages = vec![
-            make_user_msg("hello"),
-            make_assistant_with_tool_call("tc1", "cat"),
-            make_tool_msg("tc1", &long_content),
-        ];
-        let opts = CompressOptions {
-            compress_non_agentic_tools: true,
-            ..Default::default()
-        };
-
-        compress_in_place(&mut messages, &opts).unwrap();
-
-        let tool_msg = messages.iter().find(|m| m.role == "tool").unwrap();
-        let text = tool_msg.content.content_text_only();
-        assert!(text.contains("api_key=[REDACTED"));
-        assert!(!text.contains(secret));
-        assert!(!text.contains("sk-"));
-    }
-
-    #[test]
-    fn test_compress_non_agentic_tool_preview_remains_bounded() {
-        let long_content = "tool output word ".repeat(60);
-        let mut messages = vec![
-            make_user_msg("hello"),
-            make_assistant_with_tool_call("tc1", "cat"),
-            make_tool_msg("tc1", &long_content),
-        ];
-        let opts = CompressOptions {
-            compress_non_agentic_tools: true,
-            ..Default::default()
-        };
-
-        compress_in_place(&mut messages, &opts).unwrap();
-
-        let tool_msg = messages.iter().find(|m| m.role == "tool").unwrap();
-        let text = tool_msg.content.content_text_only();
-        let preview = text
-            .strip_prefix("Tool result compressed: ")
-            .and_then(|text| text.strip_suffix("..."))
-            .unwrap();
-        assert!(!preview.is_empty());
-        assert!(preview.len() <= TOOL_PREVIEW_CHARS);
-        assert!(preview.starts_with("tool output word"));
-    }
-
-    #[test]
-    fn test_compress_non_agentic_tool_omits_unbroken_long_token() {
-        let long_content = "x".repeat(1000);
-        let mut messages = vec![
-            make_user_msg("hello"),
-            make_assistant_with_tool_call("tc1", "cat"),
-            make_tool_msg("tc1", &long_content),
-        ];
-        let opts = CompressOptions {
-            compress_non_agentic_tools: true,
-            ..Default::default()
-        };
-
-        compress_in_place(&mut messages, &opts).unwrap();
-
-        let tool_msg = messages.iter().find(|m| m.role == "tool").unwrap();
-        let text = tool_msg.content.content_text_only();
-        assert!(text.contains("[long unbroken token omitted: 1000 chars]"));
-        assert!(!text.contains("xxxxxxxxxx"));
-    }
-
-    #[test]
-    fn test_compress_preserves_agentic_tools() {
-        let long_content = "x".repeat(1000);
-        for tool_name in TOOLS_TO_PRESERVE {
-            let mut messages = vec![
-                make_user_msg("hello"),
-                make_assistant_with_tool_call("tc1", tool_name),
-                make_tool_msg("tc1", &long_content),
-            ];
-            let opts = CompressOptions {
-                compress_non_agentic_tools: true,
-                ..Default::default()
-            };
-            let stats = compress_in_place(&mut messages, &opts).unwrap();
-            assert_eq!(
-                stats.tool_messages_modified, 0,
-                "Tool {} should be preserved",
-                tool_name
-            );
-            let tool_msg = messages.iter().find(|m| m.role == "tool").unwrap();
-            assert!(!tool_msg.content.content_text_only().contains("compressed"));
-        }
-    }
-
-    #[test]
-    fn test_compress_preserves_flagged_tool() {
-        let long_content = "x".repeat(1000);
-        let mut preserved = make_tool_msg("tc1", &long_content);
-        preserved.preserve = Some(true);
-        let mut messages = vec![
-            make_user_msg("hello"),
-            make_assistant_with_tool_call("tc1", "cat"),
-            preserved,
-        ];
-        let opts = CompressOptions {
-            compress_non_agentic_tools: true,
-            ..Default::default()
-        };
-        let stats = compress_in_place(&mut messages, &opts).unwrap();
-        assert_eq!(stats.tool_messages_modified, 0);
-        let tool_msg = messages.iter().find(|m| m.role == "tool").unwrap();
-        assert_eq!(tool_msg.content.content_text_only(), long_content);
-    }
-
-    #[test]
     fn image_token_count_uses_anthropic_detail_math() {
         let messages = vec![image_message(1568, 1568)];
         let image_tokens = (u64::from(1568u32) * u64::from(1568u32)).div_ceil(750);
@@ -2267,7 +2047,6 @@ mod tests {
         ];
         let opts = CompressOptions {
             drop_all_context: true,
-            compress_non_agentic_tools: true,
             ..Default::default()
         };
 
@@ -2279,7 +2058,7 @@ mod tests {
         assert_eq!(metadata["kind"], serde_json::json!(COMPRESSION_REPORT_KIND));
         assert_eq!(metadata["context_files_removed"], serde_json::json!(1));
         assert_eq!(metadata["context_messages_dropped"], serde_json::json!(1));
-        assert_eq!(metadata["tool_results_truncated"], serde_json::json!(1));
+        assert_eq!(metadata["tool_results_truncated"], serde_json::json!(0));
         assert!(report
             .content
             .content_text_only()

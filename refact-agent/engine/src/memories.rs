@@ -684,8 +684,17 @@ pub async fn memories_add(
     frontmatter: &KnowledgeFrontmatter,
     content: &str,
 ) -> Result<PathBuf, String> {
+    let dir = get_first_knowledge_dir(gcx.clone()).await?;
+    add_in(gcx, frontmatter, content, &dir).await
+}
+
+async fn add_in(
+    gcx: Arc<GlobalContext>,
+    frontmatter: &KnowledgeFrontmatter,
+    content: &str,
+    knowledge_dir: &Path,
+) -> Result<PathBuf, String> {
     with_memory_mutation_lock(async {
-        let knowledge_dir = get_first_knowledge_dir(gcx.clone()).await?;
         fs::create_dir_all(&knowledge_dir)
             .await
             .map_err(|e| format!("Failed to create knowledge dir: {}", e))?;
@@ -777,18 +786,18 @@ async fn find_duplicate_memory(
     gcx: Arc<GlobalContext>,
     frontmatter: &KnowledgeFrontmatter,
     content: &str,
+    root: &Path,
 ) -> Option<PathBuf> {
     loop {
         let candidate = {
             let idx = gcx.knowledge_index.lock().await;
-            find_duplicate_in_index(&idx, frontmatter, content)
+            find_duplicate_in_index(&idx, frontmatter, content, root)
         };
         let path = candidate?;
         // A local create must never touch a matching global/other-project memory.
-        let root = get_first_knowledge_dir(gcx.clone()).await.ok()?;
-        let canonical_root = tokio::fs::canonicalize(&root).await.ok()?;
+        let canonical_root = tokio::fs::canonicalize(root).await.ok()?;
         let canonical_root = dunce::simplified(&canonical_root);
-        if !path.starts_with(&root) {
+        if !path.starts_with(root) {
             return None;
         }
         if tokio::fs::try_exists(&path).await.unwrap_or(false) {
@@ -807,9 +816,22 @@ fn find_duplicate_in_index(
     idx: &KnowledgeIndex,
     frontmatter: &KnowledgeFrontmatter,
     content: &str,
+    root: &Path,
 ) -> Option<PathBuf> {
     let signature = refact_buddy_core::memory_dedup::content_signature(content);
-    if let Some(path) = idx.first_path_for_signature(&signature) {
+    let mut matches = idx
+        .paths_for_signature(&signature)
+        .iter()
+        .filter(|p| p.starts_with(root));
+    if frontmatter.source_trajectory_id.is_some() {
+        return matches
+            .find(|path| {
+                idx.content_for_path(path)
+                    .is_some_and(|body| body.trim() == content.trim())
+            })
+            .cloned();
+    }
+    if let Some(path) = matches.next() {
         return Some(path.clone());
     }
 
@@ -817,6 +839,9 @@ fn find_duplicate_in_index(
     let mut checked = 0usize;
     for tag in &frontmatter.tags {
         for card in idx.related_for_tags(std::slice::from_ref(tag), NEAR_DUPLICATE_CANDIDATE_CAP) {
+            if !card.file_path.starts_with(root) {
+                continue;
+            }
             if checked >= NEAR_DUPLICATE_CANDIDATE_CAP {
                 return None;
             }
@@ -840,8 +865,18 @@ pub async fn memories_add_dedup(
     frontmatter: &KnowledgeFrontmatter,
     content: &str,
 ) -> Result<MemoryWriteOutcome, String> {
+    let dir = get_first_knowledge_dir(gcx.clone()).await?;
+    add_dedup_in(gcx, frontmatter, content, &dir).await
+}
+
+async fn add_dedup_in(
+    gcx: Arc<GlobalContext>,
+    frontmatter: &KnowledgeFrontmatter,
+    content: &str,
+    dir: &Path,
+) -> Result<MemoryWriteOutcome, String> {
     with_memory_mutation_lock(async {
-        if let Some(existing) = find_duplicate_memory(gcx.clone(), frontmatter, content).await {
+        if let Some(existing) = find_duplicate_memory(gcx.clone(), frontmatter, content, dir).await {
             info!(
                 "memories: duplicate content detected, touching {} instead of creating a new file",
                 existing.display()
@@ -858,7 +893,7 @@ pub async fn memories_add_dedup(
                 }
             }
         }
-        memories_add(gcx, frontmatter, content)
+        add_in(gcx, frontmatter, content, dir)
             .await
             .map(MemoryWriteOutcome::Created)
     })
@@ -1084,16 +1119,29 @@ pub async fn load_context_memories_by_tags_from_index(
     memo_records(matched)
 }
 
-/// The non-waiting counterpart of [`load_context_memories_by_tags_from_index`].
-pub fn try_load_context_memories_by_tags_from_index(
+pub async fn load_standing_memories_from_index(
+    gcx: Arc<GlobalContext>,
+    project_dirs: &[PathBuf],
+    max_items: usize,
+) -> Vec<MemoRecord> {
+    let roots = context_memory_roots(&gcx, project_dirs);
+    let matched = gcx
+        .knowledge_index
+        .lock()
+        .await
+        .standing_memories(&roots, max_items);
+    memo_records(matched)
+}
+
+/// Select standing project context without blocking a turn on an index writer.
+pub fn try_load_standing_memories_from_index(
     gcx: &GlobalContext,
-    allowed_tags: &[&str],
     roots: &[PathBuf],
     max_items: usize,
 ) -> Option<(u64, Vec<MemoRecord>)> {
     let index = gcx.knowledge_index.try_lock().ok()?;
     let generation = gcx.knowledge_generation.load(std::sync::atomic::Ordering::Acquire);
-    let matched = index.memos_by_tag_or_kind_substring_in_roots(allowed_tags, roots, max_items);
+    let matched = index.standing_memories(roots, max_items);
     drop(index);
     Some((generation, memo_records(matched)))
 }
@@ -1317,7 +1365,13 @@ async fn memories_search_inner(
     diagnostic_chat_id: Option<&str>,
 ) -> Result<Vec<MemoRecord>, String> {
     let root_discovery_started = perf_diagnostics::is_enabled().then(Instant::now);
-    let knowledge_dirs = get_all_knowledge_dirs(gcx.clone()).await;
+    let knowledge_dirs = if let Some(chat) = diagnostic_chat_id {
+        let scope = crate::yaml_configs::mode_scope::mode_scope_of_chats(&gcx, [chat], None)
+            .ok_or(crate::yaml_configs::mode_scope::CHAT_SCOPE_UNAVAILABLE)?;
+        context_memory_roots(&gcx, scope.root().map(Path::to_path_buf).as_slice())
+    } else {
+        get_all_knowledge_dirs(gcx.clone()).await
+    };
     record_enrichment_metric(
         diagnostic_chat_id,
         PerfComponent::EnrichmentRootDiscovery,
@@ -1355,6 +1409,16 @@ async fn memories_search_inner(
         diagnostic_chat_id,
     )
     .await
+}
+
+pub async fn search_project_memories(
+    gcx: Arc<GlobalContext>,
+    project: Option<&Path>,
+    query: &str,
+    top_n: usize,
+) -> Result<Vec<MemoRecord>, String> {
+    let roots = context_memory_roots(&gcx, project.map(Path::to_path_buf).as_slice());
+    memories_search_lexical(gcx, query, top_n, &roots, None, None).await
 }
 
 async fn memories_search_lexical(
@@ -1398,31 +1462,29 @@ async fn memories_search_lexical(
         let index_available = index.is_ready();
         let records = if index_available {
             index
-                .search_bounded(
+                .search_bounded_matching_path(
                     query,
                     &KnowledgeSearchFilters::default(),
+                    top_n,
                     candidate_cap,
-                    candidate_cap,
+                    |path| {
+                        knowledge_dirs.iter().any(|dir| path.starts_with(dir))
+                            && diagnostic_chat_id.is_none_or(|_| index.card_for_path(path).is_some_and(|card| {
+                                crate::tools::tool_task_memory::memory_tags_visible_to_reader(
+                                    &card.tags, &Default::default(),
+                                )
+                            }))
+                            && exclude_root.is_none_or(|root| {
+                                index.source_chat_id_for_path(path) != Some(root)
+                            })
+                    },
                 )
                 .into_iter()
-                .filter(|hit| {
-                    knowledge_dirs
-                        .iter()
-                        .any(|dir| hit.card.file_path.starts_with(dir))
-                })
-                .filter(|hit| {
-                    exclude_root.is_none_or(|root| {
-                        index.source_chat_id_for_path(&hit.card.file_path) != Some(root)
-                    })
-                })
-                .take(top_n)
                 .map(|hit| {
                     let content = index
                         .content_for_path(&hit.card.file_path)
                         .unwrap_or_default()
-                        .chars()
-                        .take(500)
-                        .collect();
+                        .to_owned();
                     MemoRecord {
                         memid: hit.card.id,
                         tags: hit.card.tags,
@@ -1491,7 +1553,22 @@ pub async fn deprecate_document(
     doc_path: &PathBuf,
     superseded_by: Option<&str>,
 ) -> Result<(), String> {
+    deprecate_with_reason(gcx, doc_path, superseded_by, None).await
+}
+
+async fn deprecate_with_reason(
+    gcx: Arc<GlobalContext>,
+    doc_path: &Path,
+    superseded_by: Option<&str>,
+    reason: Option<&str>,
+) -> Result<(), String> {
     update_memory_document_frontmatter(gcx, doc_path, |frontmatter| {
+        if let Some(reason) = reason {
+            if frontmatter.is_pinned() || !frontmatter.is_active() {
+                return Ok(false);
+            }
+            frontmatter.extra.insert("supersession_reason".into(), reason.into());
+        }
         frontmatter.status = Some("deprecated".to_string());
         frontmatter.deprecated_at = Some(Local::now().format("%Y-%m-%d").to_string());
         frontmatter.updated = Some(Local::now().format("%Y-%m-%d").to_string());
@@ -1749,134 +1826,81 @@ pub async fn memories_add_enriched(
     content: &str,
     params: EnrichmentParams,
 ) -> Result<PathBuf, String> {
-    let exact_duplicate = {
-        let signature = refact_buddy_core::memory_dedup::content_signature(content);
-        let idx = gcx.knowledge_index.lock().await;
-        idx.first_path_for_signature(&signature).cloned()
-    };
-    if let Some(existing) = exact_duplicate {
-        info!(
-            "memories: enriched save is an exact duplicate of {}, touching instead",
-            existing.display()
-        );
-        match touch_memory_observation(gcx.clone(), &existing).await {
-            Ok(()) => return Ok(existing),
-            Err(err) => {
-                warn!(
-                    "memories: failed to touch enriched duplicate {}: {}, saving normally",
-                    existing.display(),
-                    err
-                );
-                evict_stale_index_path(gcx.clone(), &existing).await;
-            }
-        }
-    }
+    let scope = crate::yaml_configs::mode_scope::mode_scope_of_chats(
+        &gcx,
+        params.source_chat_id.as_deref(),
+        None,
+    )
+    .ok_or(crate::yaml_configs::mode_scope::CHAT_SCOPE_UNAVAILABLE)?;
+    let project = scope.root().ok_or("No workspace folder found")?;
+    let dir = project.join(KNOWLEDGE_FOLDER_NAME);
 
     let entities = extract_entities(content);
     let detected_paths = extract_file_paths(content);
 
-    let kg = build_knowledge_graph(gcx.clone()).await;
-
-    let candidate_files: Vec<String> = {
-        let mut files = params.base_filenames.clone();
-        files.extend(detected_paths.clone());
-        files.into_iter().take(30).collect()
-    };
-
-    let candidate_docs: Vec<(String, String)> = kg
-        .active_docs()
-        .take(20)
-        .map(|d| {
-            let id = d
-                .frontmatter
-                .id
-                .clone()
-                .unwrap_or_else(|| d.path.to_string_lossy().to_string());
-            let title = d
-                .frontmatter
-                .title
-                .clone()
-                .unwrap_or_else(|| "Untitled".to_string());
-            (id, title)
-        })
-        .collect();
-
-    let enrichment = enrich_knowledge_metadata(
-        gcx.clone(),
-        content,
-        &entities,
-        &candidate_files,
-        &candidate_docs,
-        params.source_chat_id.as_deref(),
-    )
-    .await;
-
-    let (final_title, final_tags, final_filenames, final_kind, final_links, review_days) =
-        match enrichment {
-            Ok(e) => {
-                let mut tags = params.base_tags.clone();
-                tags.extend(e.tags);
-                tags.extend(extract_fallback_tags(content, &detected_paths, &entities));
-                let tags = normalize_memory_tags(&tags, 16);
-
-                let mut files = params.base_filenames.clone();
-                files.extend(e.filenames);
-                files.sort();
-                files.dedup();
-
-                let kind = e.kind.unwrap_or_else(|| params.base_kind.clone());
-
-                (
-                    e.title.or(params.base_title.clone()).or_else(|| {
-                        content
-                            .lines()
-                            .next()
-                            .map(|l| l.trim_start_matches('#').trim().to_string())
-                    }),
-                    if tags.is_empty() {
-                        let mut fallback = vec![params.base_kind.clone()];
-                        fallback.extend(extract_fallback_tags(content, &detected_paths, &entities));
-                        normalize_memory_tags(&fallback, 16)
-                    } else {
-                        tags
-                    },
-                    files,
-                    kind,
-                    e.links,
-                    e.review_after_days.unwrap_or(90),
-                )
-            }
-            Err(e) => {
-                warn!(
-                    "Enrichment failed, using defaults with fallback tags: {}",
-                    e
-                );
-                let mut tags = params.base_tags.clone();
-
-                let fallback_tags = extract_fallback_tags(content, &detected_paths, &entities);
-                tags.extend(fallback_tags);
-
-                if tags.is_empty() {
-                    tags.push(params.base_kind.clone());
+    let mut files = params.base_filenames;
+    files.extend(detected_paths.iter().cloned());
+    let mut tags = params.base_tags;
+    tags.extend(extract_fallback_tags(content, &detected_paths, &entities));
+    let mut title = params.base_title;
+    let mut kind = params.base_kind;
+    let mut final_links = Vec::new();
+    let mut review_days = 90;
+    let analyst = crate::knowledge::enrichment::project_memory_model(&gcx, Some(project)).await;
+    let graph = if let Some(model) = analyst.as_deref() {
+        let kg = build_knowledge_graph(gcx.clone()).await;
+        let candidates: Vec<_> = kg
+            .find_similar_docs(&tags, &files, &entities)
+            .into_iter()
+            .filter_map(|(id, _)| {
+                let doc = kg.get_doc_by_id(&id)?;
+                if !doc.path.starts_with(&dir) {
+                    return None;
                 }
-
-                let tags = normalize_memory_tags(&tags, 16);
-
-                (
-                    params.base_title.or_else(|| {
-                        content
-                            .lines()
-                            .next()
-                            .map(|l| l.trim_start_matches('#').trim().to_string())
-                    }),
-                    tags,
-                    params.base_filenames,
-                    params.base_kind,
-                    vec![],
-                    90,
-                )
+                crate::privacy::filename_filter::check_path(&gcx, model, &doc.path).ok()?;
+                Some((id, doc.frontmatter.title.clone()?))
+            })
+            .take(10)
+            .collect();
+        match enrich_knowledge_metadata(
+            gcx.clone(),
+            scope.clone(),
+            model.to_owned(),
+            content,
+            &entities,
+            &files,
+            &candidates,
+            params.source_chat_id.as_deref(),
+        )
+        .await
+        {
+            Ok(extra) => {
+                title = extra.title.or(title);
+                tags.extend(extra.tags);
+                files.extend(extra.filenames);
+                kind = extra.kind.unwrap_or(kind);
+                final_links = extra
+                    .links
+                    .into_iter()
+                    .filter(|link| candidates.iter().any(|(id, _)| id == link))
+                    .collect();
+                review_days = extra.review_after_days.unwrap_or(90);
             }
-        };
+            Err(error) => warn!(%error, "Optional memory metadata enrichment failed"),
+        }
+        Some(kg)
+    } else {
+        None
+    };
+    files.sort();
+    files.dedup();
+    let final_filenames = files;
+    if tags.is_empty() {
+        tags.push(kind.clone());
+    }
+    let final_tags = normalize_memory_tags(&tags, 16);
+    let final_title = title.or_else(|| first_nonempty_line(content));
+    let final_kind = kind;
 
     let now = Local::now();
     let content_hash = compute_content_hash_hex(content);
@@ -1956,7 +1980,7 @@ pub async fn memories_add_enriched(
         extra: Default::default(),
     };
 
-    let outcome = memories_add_dedup(gcx.clone(), &frontmatter, content).await?;
+    let outcome = add_dedup_in(gcx.clone(), &frontmatter, content, &dir).await?;
     if !outcome.created() {
         return Ok(outcome.path().clone());
     }
@@ -1991,18 +2015,26 @@ pub async fn memories_add_enriched(
         }
     }
 
-    let deprecation_candidates =
-        kg.get_deprecation_candidates(&final_tags, &final_filenames, &entities, Some(&new_doc_id));
+    let (Some(kg), Some(model)) = (graph, analyst) else {
+        return Ok(file_path);
+    };
+    let deprecation_candidates: Vec<_> = kg
+        .get_deprecation_candidates(&final_tags, &final_filenames, &entities, Some(&new_doc_id))
+        .into_iter()
+        .filter(|doc| {
+            doc.path.starts_with(&dir)
+                && !doc.frontmatter.is_pinned()
+                && crate::privacy::filename_filter::check_path(&gcx, &model, &doc.path).is_ok()
+        })
+        .collect();
 
     if !deprecation_candidates.is_empty() {
-        let snippet: String = content.chars().take(500).collect();
-
         match check_deprecation(
-            gcx.clone(),
+            gcx.clone(), scope, model,
             final_title.as_deref().unwrap_or("Untitled"),
             &final_tags,
             &final_filenames,
-            &snippet,
+            content,
             &deprecation_candidates,
             params.source_chat_id.as_deref(),
         )
@@ -2010,18 +2042,14 @@ pub async fn memories_add_enriched(
         {
             Ok(result) => {
                 for decision in result.deprecate {
+                    let Some(doc) = deprecation_candidates.iter().find(|doc| {
+                        doc.frontmatter.id.as_deref() == Some(decision.target_id.as_str())
+                    }) else { continue };
                     if decision.confidence >= 0.75 {
-                        if let Some(doc) = kg.get_doc_by_id(&decision.target_id) {
-                            if let Err(e) =
-                                deprecate_document(gcx.clone(), &doc.path, Some(&new_doc_id)).await
-                            {
-                                warn!("Failed to deprecate {}: {}", decision.target_id, e);
-                            } else {
-                                info!(
-                                    "Deprecated {} (confidence: {:.2}): {}",
-                                    decision.target_id, decision.confidence, decision.reason
-                                );
-                            }
+                        if let Err(error) = deprecate_with_reason(
+                            gcx.clone(), &doc.path, Some(&new_doc_id), Some(&decision.reason),
+                        ).await {
+                            warn!(%error, "Failed to supersede {}", decision.target_id);
                         }
                     }
                 }
@@ -2223,6 +2251,28 @@ mod tests {
         let tags = vec!["buddy".to_string(), "diagnostics".to_string()];
         let empty = Vec::<String>::new();
         create_frontmatter(Some(title), &tags, &empty, &empty, "insight")
+    }
+
+    #[tokio::test]
+    async fn distinct_numeric_trajectory_corrections_survive_storage_deduplication() {
+        let dir = tempfile::tempdir().unwrap();
+        let gcx = crate::global_context::tests::make_test_gcx().await;
+        *gcx.documents_state.workspace_folders.lock().unwrap() = vec![dir.path().to_path_buf()];
+        let mut fm = dedup_test_frontmatter("Build concurrency");
+        fm.source_trajectory_id = Some("history".into());
+        let old = "Build this project using exactly 4 concurrent jobs.";
+        let corrected = "Build this project using exactly 8 concurrent jobs.";
+        assert!(memories_add_dedup(gcx.clone(), &fm, old)
+            .await
+            .unwrap()
+            .created());
+        let second = memories_add_dedup(gcx.clone(), &fm, corrected)
+            .await
+            .unwrap();
+        assert!(second.created());
+        let repeat = memories_add_dedup(gcx, &fm, corrected).await.unwrap();
+        assert!(!repeat.created());
+        assert_eq!(repeat.path(), second.path());
     }
 
     #[tokio::test(flavor = "multi_thread")]
@@ -2603,7 +2653,7 @@ mod firewall_tests {
                 Some("how does this work? an ox is up"),
             );
             index.mark_ready();
-            assert!(!index
+            assert!(index
                 .search_bounded(
                     "how does this work?",
                     &KnowledgeSearchFilters::default(),
@@ -2640,6 +2690,42 @@ mod firewall_tests {
             assert_eq!(event.size_bytes, Some(0));
             assert_eq!(event.item_count, Some(0));
         }
+    }
+
+    #[tokio::test]
+    async fn metadata_only_agent_namespace_is_filtered_before_standing_and_linked_ranking() {
+        let dir = tempfile::tempdir().unwrap();
+        let gcx = crate::global_context::tests::make_test_gcx().await;
+        let roots = vec![dir.path().to_path_buf()];
+        {
+            let mut index = gcx.knowledge_index.lock().await;
+            for name in ["alpha", "beta", "private"] {
+                let mut fm = create_frontmatter(Some(name), &[], &[], &[], "domain");
+                fm.created_at = None;
+                fm.created = None;
+                fm.id = Some(name.into());
+                fm.status = Some("pinned".into());
+                if name == "private" {
+                    fm.extra.insert("namespace".into(), "agent:A".into());
+                    fm.links.push("beta".into());
+                }
+                crate::knowledge_index::add_knowledge_frontmatter_to_index(
+                    &mut index,
+                    dir.path().join(name),
+                    &fm,
+                    Some("relay_cursor"),
+                );
+            }
+            index.mark_ready();
+            let standing = index.standing_memories(&roots, 3);
+            assert_eq!(standing.len(), 2);
+            assert!(standing.iter().all(|(card, _)| card.id != "private"));
+        }
+        let hits = memories_search_lexical(gcx, "relay_cursor", 1, &roots, None, Some("chat"))
+            .await
+            .unwrap();
+        assert_eq!(hits.len(), 1);
+        assert_eq!(hits[0].memid, "alpha");
     }
 
     #[tokio::test]

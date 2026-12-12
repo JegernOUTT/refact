@@ -48,7 +48,7 @@ str([
     r["truncated"] is False,
     t["status"] == "timed_out" and t["ok"] is False,
     big["ok"] is True and big["exit_code"] == 0,
-    big["tail"].endswith("done"),
+    big["tail"] == big_log and big["tail"].endswith("done\n"),
     big["truncated"] is False and len(big_log) == 3000006 and big_log.startswith("xxx"),
     "run" in tools(),
 ])"#;
@@ -101,12 +101,12 @@ async fn run_waits_for_the_real_shell_and_returns_exit_tail_problems_and_log() {
             .unwrap();
     assert_eq!(artifact["run_kwargs"]["tail"], 5);
     assert_eq!(artifact["kwargs"]["timeout"], Value::Null);
-    assert!(
-        std::fs::metadata(run_dir.join("calls/3_shell.json"))
-            .unwrap()
-            .len()
-            < 64 * 1024
-    );
+    let saved: Value =
+        serde_json::from_slice(&std::fs::read(run_dir.join("calls/3_shell.json")).unwrap())
+            .unwrap();
+    let log = std::fs::read_to_string(saved["envelope"]["log"].as_str().unwrap()).unwrap();
+    assert_eq!(log, format!("{}\ndone\n", "x".repeat(3_000_000)));
+    assert_eq!(saved["envelope"]["tail"].as_str(), Some(log.as_str()));
 }
 
 #[tokio::test]

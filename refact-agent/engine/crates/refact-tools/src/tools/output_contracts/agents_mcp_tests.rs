@@ -200,16 +200,13 @@ fn mcp_structured_content_becomes_tool_output() {
 }
 
 #[test]
-fn mcp_structured_content_obeys_output_size_cap() {
+fn mcp_structured_content_preserves_large_values() {
     use crate::integrations::mcp::tool_mcp::attach_structured_content;
-    for (size, attached) in [(32, true), (200 * 1024, false)] {
+    for size in [32, 200 * 1024] {
         let content = json!({"value":"x".repeat(size)});
         let mut message = ChatMessage::new("tool".into(), "unchanged text".into());
         attach_structured_content(&mut message, Some(content.clone()));
         assert_eq!(message.content.content_text_only(), "unchanged text");
-        assert_eq!(message.extra.contains_key(TOOL_OUTPUT_EXTRA_KEY), attached);
-        if attached {
-            assert_eq!(message.extra[TOOL_OUTPUT_EXTRA_KEY], content);
-        }
+        assert_eq!(message.extra[TOOL_OUTPUT_EXTRA_KEY], content);
     }
 }

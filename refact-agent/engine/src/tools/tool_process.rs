@@ -42,7 +42,6 @@ use crate::worktrees::scope::ExecutionScope;
 use refact_core::chat_types::PushMode;
 
 const PROCESS_TRANSCRIPT_MAX_BYTES: usize = 2 * 1024 * 1024;
-const DISK_READ_MAX_BYTES: usize = 1024 * 1024;
 const TOOL_PTY_ROWS: u16 = 32;
 const TOOL_PTY_COLS: u16 = 120;
 const TTY_DESCRIPTION: &str = "If true, run the command attached to a pseudo-terminal (PTY). Enables interactive stdin via process_write_stdin and merges stdout+stderr into a single combined stream. Defeats some pipe-only output buffering. Defaults to true, except on Windows, where a pty cannot currently deliver output and pipes are used instead.";
@@ -60,31 +59,6 @@ fn checkout_before_spawn() {
             change();
         }
     });
-}
-
-async fn read_disk_log_tail(path: &std::path::Path) -> Result<(String, bool), String> {
-    use tokio::io::{AsyncReadExt, AsyncSeekExt};
-    let mut file = tokio::fs::File::open(path)
-        .await
-        .map_err(|e| format!("failed to open process output from disk: {e}"))?;
-    let metadata = file
-        .metadata()
-        .await
-        .map_err(|e| format!("failed to read disk log metadata: {e}"))?;
-    let file_size = metadata.len() as usize;
-    let truncated = file_size > DISK_READ_MAX_BYTES;
-    if truncated {
-        let seek_pos = (file_size - DISK_READ_MAX_BYTES) as u64;
-        file.seek(std::io::SeekFrom::Start(seek_pos))
-            .await
-            .map_err(|e| format!("failed to seek disk log: {e}"))?;
-    }
-    let capacity = DISK_READ_MAX_BYTES.min(file_size);
-    let mut buf = Vec::with_capacity(capacity);
-    file.read_to_end(&mut buf)
-        .await
-        .map_err(|e| format!("failed to read process output from disk: {e}"))?;
-    Ok((String::from_utf8_lossy(&buf).into_owned(), truncated))
 }
 
 #[derive(serde::Serialize, schemars::JsonSchema)]
@@ -666,7 +640,7 @@ impl Tool for ToolProcessRead {
         let from_disk = parse_optional_bool(args, "from_disk")?.unwrap_or(false);
         let output_filter = parse_output_filter_args(args, &OutputFilter::default());
         if from_disk && since_seq != 0 {
-            return Err("from_disk reads a tail snapshot; omit since_seq or use the in-memory cursor without from_disk".into());
+            return Err("from_disk reads the complete persisted snapshot; omit since_seq or use the cursor without from_disk".into());
         }
         if from_disk
             && matches!(
@@ -680,7 +654,13 @@ impl Tool for ToolProcessRead {
                 json!({"process_id": process_id.as_str(), "from_disk": true, "stream": "combined"})
             ));
         }
-        let read = exec_registry.read(&process_id, since_seq, None).await;
+        let read = if from_disk {
+            exec_registry.read_for_disk(&process_id, since_seq).await?
+        } else {
+            exec_registry
+                .read_complete(&process_id, since_seq, None)
+                .await?
+        };
         let mut selected_chunks = selected_read_output(&read, stream, &output_filter);
         let mut content = format_process_snapshot("Process output", &snapshot);
         content.push_str(&format!(
@@ -689,7 +669,7 @@ impl Tool for ToolProcessRead {
         ));
         if from_disk {
             if let Some(path) = read.disk_log_path.as_ref() {
-                let (text, truncated) = read_disk_log_tail(path).await?;
+                let text = collect_combined(&read.chunks);
                 selected_chunks = vec![ProcessChunkOutput {
                     stream: "combined".into(),
                     text: output_mini_postprocessing(&output_filter, &text),
@@ -699,12 +679,6 @@ impl Tool for ToolProcessRead {
                     "from_disk: true\npersisted_output_path: {}\n",
                     path.display()
                 ));
-                if truncated {
-                    content.push_str(&format!(
-                        "disk_read_truncated: true (showing last {} bytes)\n",
-                        DISK_READ_MAX_BYTES
-                    ));
-                }
                 content.push_str(&format_disk_read_sections(&text, &output_filter));
             } else {
                 content.push_str(&format_read_sections(&read, stream, &output_filter));
@@ -894,7 +868,7 @@ pub(crate) async fn execute_process_wait(
         }
         result = wait => { let (snapshot, timed_out) = result?; (snapshot, timed_out, false) },
     };
-    let read = exec_registry.read(&process_id, 0, None).await;
+    let read = exec_registry.read_complete(&process_id, 0, None).await?;
     let (title, timed_out) = process_wait_outcome(&snapshot.status, timed_out);
     let outcome = if interrupted {
         "interrupted"
@@ -911,10 +885,7 @@ pub(crate) async fn execute_process_wait(
         "\nnext_seq: {}\nlatest_seq: {}\n",
         read.next_seq, read.latest_seq
     ));
-    let output_filter = OutputFilter {
-        valuable_top_or_bottom: "bottom".into(),
-        ..Default::default()
-    };
+    let output_filter = OutputFilter::no_limits();
     content.push_str(&format_read_sections(
         &read,
         ProcessStreamSelection::All,
@@ -1188,7 +1159,7 @@ fn process_read_input_schema() -> Value {
             (
                 "from_disk",
                 "boolean",
-                "Read the persisted tail if available. Use combined or all and omit since_seq.",
+                "Read persisted output in sequence order if available. Use combined or all and omit since_seq.",
             ),
             (
                 "output_filter",
@@ -4242,7 +4213,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn process_wait_bounds_noisy_output_and_points_to_the_existing_spill_file() {
+    async fn process_wait_keeps_noisy_output_and_points_to_the_existing_spill_file() {
         let (gcx, ccx) = test_ccx().await;
         let registry = &gcx.exec_registry;
         let runtime = registry
@@ -4289,8 +4260,7 @@ mod tests {
             assert_eq!(result["process_id"], id.as_str());
             assert_eq!(exec(&message)["status"], status);
             let evidence = result["evidence"].as_str().unwrap();
-            assert!(evidence.len() < 10_000, "{} bytes", evidence.len());
-            assert!(!evidence.contains("old log header"));
+            assert!(evidence.contains(&stdout));
             assert!(evidence.contains("latest test progress"));
             assert!(evidence.contains(stderr));
             assert!(evidence.contains(&format!(
@@ -5131,7 +5101,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn process_read_from_disk_combined_still_returns_tail() {
+    async fn process_read_from_disk_combined_includes_output_before_former_tail() {
         let (gcx, ccx) = test_ccx().await;
         let snapshot = gcx
             .exec_registry
@@ -5234,9 +5204,9 @@ mod tests {
         assert_eq!(exec(&filtered)["transcript"]["next_seq"], 4);
         assert_eq!(exec(&filtered)["stream"], "all");
 
-        let marker = "DISK_TAIL_MARKER";
+        let marker = "DISK_START_MARKER";
         let mut data = String::from(marker);
-        data.push_str(&"x".repeat(256 * 1024 + 1));
+        data.push_str(&"x".repeat(PROCESS_TRANSCRIPT_MAX_BYTES + 1));
         gcx.exec_registry
             .append_output(&process_id, ExecOutputStream::Stdout, data)
             .await
@@ -5264,5 +5234,6 @@ mod tests {
             "output should be labeled combined"
         );
         assert!(body.contains(marker), "output should contain appended data");
+        assert!(body.contains(&"x".repeat(PROCESS_TRANSCRIPT_MAX_BYTES + 1)));
     }
 }

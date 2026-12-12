@@ -28,12 +28,14 @@ pub struct KnowledgeIndex {
     by_entity: HashMap<String, Vec<KnowledgeCard>>,
     by_related_filename: HashMap<String, Vec<KnowledgeCard>>,
     by_related_entity: HashMap<String, Vec<KnowledgeCard>>,
-    by_content: HashMap<String, Vec<KnowledgeCard>>,
+    by_content: HashMap<String, Vec<(PathBuf, f32)>>,
+    standing_by_path: HashMap<PathBuf, bool>,
     by_path: HashMap<PathBuf, KnowledgeCard>,
     content_by_path: HashMap<PathBuf, String>,
     by_signature: HashMap<String, Vec<PathBuf>>,
     by_signal_key: HashMap<String, Vec<PathBuf>>,
     source_chat_by_path: HashMap<PathBuf, String>,
+    links_by_path: HashMap<PathBuf, Vec<String>>,
     ready: bool,
 }
 
@@ -69,13 +71,151 @@ fn push_unique(values: &mut Vec<String>, value: impl Into<String>) {
     }
 }
 
-fn text_tokens(text: &str) -> Vec<String> {
-    let mut seen = HashSet::new();
-    text.split(|ch: char| !ch.is_alphanumeric() && ch != '_' && ch != '-' && ch != ':')
-        .map(|token| token.trim().to_lowercase())
-        .filter(|token| token.len() >= 2)
-        .filter(|token| seen.insert(token.clone()))
-        .collect()
+fn stop_word(term: &str) -> bool {
+    const STOP_WORDS: &[&str] = &[
+        "a", "about", "an", "and", "are", "as", "at", "be", "by", "can", "could", "did", "do",
+        "does", "doesn", "find", "for", "from", "has", "have", "how", "if", "in", "into", "is",
+        "it", "look", "me", "my", "need", "of", "on", "or", "our", "please", "should", "so",
+        "that", "the", "their", "there", "these", "they", "this", "to", "up", "us", "want", "was",
+        "we", "what", "when", "where", "which", "who", "why", "will", "with", "work", "would",
+        "you", "your",
+    ];
+    STOP_WORDS.contains(&term)
+}
+
+pub fn meaningful_knowledge_tag(tag: &str) -> bool {
+    const STRUCTURAL: &[&str] = &[
+        "",
+        "trajectory",
+        "trajectories",
+        "memory",
+        "knowledge",
+        "lesson",
+        "preference",
+        "decision",
+        "pattern",
+        "insight",
+        "git",
+        "scope",
+        "namespace",
+        "kind",
+        "status",
+        "source",
+        "origin",
+        "task",
+        "chat",
+        "subchat",
+        "auto",
+        "auto-generated",
+        "generated",
+        "project",
+        "global",
+        "refact",
+        "proposal",
+        "pinned",
+    ];
+    let tag = normalize_key(tag);
+    let (prefix, value) = tag.split_once(':').unwrap_or((&tag, &tag));
+    !STRUCTURAL.contains(&prefix) && !value.is_empty() && !stop_word(value)
+}
+
+fn words(text: &str) -> impl Iterator<Item = &str> {
+    text.split(|c: char| !c.is_alphanumeric() && !matches!(c, '_' | '-' | ':' | '.'))
+        .map(|word| word.trim_matches(['-', ':', '.']))
+        .filter(|word| word.len() >= 2 && word.chars().any(char::is_alphanumeric))
+}
+
+fn claim_body(body: &str) -> &str {
+    body.rsplit_once("\n---\nSource: trajectory `")
+        .map_or(body, |(claim, _)| claim.trim_end())
+}
+
+fn lexical_terms(card: &KnowledgeCard, body: &str) -> HashMap<String, f32> {
+    let mut terms = HashMap::<String, f32>::new();
+    let mut record = |token: &str, weight: f32| {
+        let key = token.to_lowercase();
+        if !stop_word(&key) {
+            let entry = terms.entry(key).or_default();
+            *entry = entry.max(weight);
+        }
+    };
+    let mut field = |text: &str, weight: f32| {
+        for token in words(text) {
+            let identifier = token.contains(['_', '.', ':', '-'])
+                || token.chars().skip(1).any(char::is_uppercase);
+            record(token, if identifier { 2.0 } else { weight });
+            if identifier {
+                for part in token.split(['_', '.', ':', '-']) {
+                    if part.len() >= 3 && part != token && meaningful_knowledge_tag(part) {
+                        record(part, 0.8);
+                    }
+                }
+            }
+        }
+    };
+    let note_name = card.file_path.file_name().and_then(|s| s.to_str());
+    let note_stem = card.file_path.file_stem().and_then(|s| s.to_str());
+    field(claim_body(body), 1.0);
+    if note_stem != Some(card.title.as_str()) {
+        field(&card.title, 1.3);
+    }
+    for text in card.summary.iter().chain(&card.description) {
+        field(text, 1.2);
+    }
+    for tag in &card.tags {
+        if meaningful_knowledge_tag(tag) {
+            field(
+                tag.split_once(':').map_or(tag.as_str(), |(_, value)| value),
+                1.4,
+            );
+        }
+    }
+    let referenced_files = card
+        .filenames
+        .iter()
+        .filter(|file| Some(file.as_str()) != note_name && Some(file.as_str()) != note_stem);
+    for text in card
+        .entities
+        .iter()
+        .chain(&card.related_entities)
+        .chain(referenced_files)
+        .chain(&card.related_files)
+    {
+        field(text.rsplit(['/', '\\']).next().unwrap_or(text), 2.0);
+    }
+    terms
+}
+
+fn is_standing(fm: &KnowledgeFrontmatter) -> bool {
+    if fm.review_needed == Some(true)
+        || fm.superseded_by.is_some()
+        || fm.extra.contains_key("task_id")
+        || matches!(
+            fm.kind.as_deref(),
+            Some("proposal" | "subchat" | "trajectory" | "task-report")
+        )
+        || fm.tags.iter().any(|tag| {
+            let tag = normalize_key(tag);
+            tag.starts_with("namespace:agent:")
+                || matches!(tag.as_str(), "proposal" | "subchat" | "scope:task")
+        })
+    {
+        return false;
+    }
+    fm.is_pinned()
+        || (fm.kind.as_deref() == Some("preference")
+            && matches!(fm.status.as_deref(), None | Some("active"))
+            && matches!(fm.source_tool.as_deref(), None | Some("manual" | "user"))
+            && !fm.tags.iter().any(|tag| {
+                matches!(
+                    normalize_key(tag).as_str(),
+                    "trajectory" | "git" | "auto-generated"
+                )
+            })
+            && fm.source_commit.is_none()
+            && fm.source_chat_id.is_none()
+            && fm.source_trajectory_id.is_none()
+            && fm.source_id.is_none())
 }
 
 fn kind_priority(kind: Option<&str>) -> i32 {
@@ -180,13 +320,20 @@ fn card_matches_filters(card: &KnowledgeCard, filters: &KnowledgeSearchFilters) 
 }
 
 fn query_terms(query: &str) -> Vec<String> {
-    let mut terms = text_tokens(query);
-    if terms.is_empty() {
-        let trimmed = query.trim().to_ascii_lowercase();
-        if !trimmed.is_empty() {
-            terms.push(trimmed);
-        }
-    }
+    let mut terms: Vec<_> = words(query)
+        .filter_map(|word| {
+            let term = match word.split_once(':') {
+                Some((_, value)) if !value.starts_with(':') => {
+                    meaningful_knowledge_tag(word).then_some(value)?
+                }
+                _ => word,
+            }
+            .to_lowercase();
+            (!stop_word(&term)).then_some(term)
+        })
+        .collect();
+    terms.sort_unstable();
+    terms.dedup();
     terms
 }
 
@@ -201,7 +348,7 @@ fn content_snippet(content: &str, terms: &[String]) -> String {
         .filter_map(|term| lower.find(term))
         .min()
         .unwrap_or(0);
-    let prefix_chars = trimmed[..start].chars().count().saturating_sub(80);
+    let prefix_chars = lower[..start].chars().count().saturating_sub(80);
     let snippet: String = trimmed.chars().skip(prefix_chars).take(240).collect();
     snippet.replace('\n', " ")
 }
@@ -217,10 +364,15 @@ impl KnowledgeIndex {
         retain_cards_not_at_path(&mut self.by_entity, file_path);
         retain_cards_not_at_path(&mut self.by_related_filename, file_path);
         retain_cards_not_at_path(&mut self.by_related_entity, file_path);
-        retain_cards_not_at_path(&mut self.by_content, file_path);
+        self.by_content.retain(|_, postings| {
+            postings.retain(|(path, _)| path != file_path);
+            !postings.is_empty()
+        });
+        self.standing_by_path.remove(file_path);
         self.by_path.remove(file_path);
         self.content_by_path.remove(file_path);
         self.source_chat_by_path.remove(file_path);
+        self.links_by_path.remove(file_path);
         self.by_signature.retain(|_, paths| {
             paths.retain(|path| path != file_path);
             !paths.is_empty()
@@ -254,10 +406,8 @@ impl KnowledgeIndex {
         }
     }
 
-    pub fn first_path_for_signature(&self, signature: &str) -> Option<&PathBuf> {
-        self.by_signature
-            .get(signature)
-            .and_then(|paths| paths.first())
+    pub fn paths_for_signature(&self, signature: &str) -> &[PathBuf] {
+        self.by_signature.get(signature).map_or(&[], Vec::as_slice)
     }
 
     pub fn add_signal_key(&mut self, signal_key: impl Into<String>, file_path: PathBuf) {
@@ -310,23 +460,9 @@ impl KnowledgeIndex {
     }
 
     pub fn all_cards(&self) -> Vec<KnowledgeCard> {
-        let mut seen = HashSet::new();
-        let mut out = Vec::new();
-        for cards in [
-            &self.by_filename,
-            &self.by_tag,
-            &self.by_entity,
-            &self.by_related_filename,
-            &self.by_related_entity,
-            &self.by_content,
-        ] {
-            for card in cards.values().flatten() {
-                if seen.insert(card.file_path.clone()) {
-                    out.push(card.clone());
-                }
-            }
-        }
-        out
+        let mut cards: Vec<_> = self.by_path.values().cloned().collect();
+        cards.sort_by(rank_cards_order);
+        cards
     }
 
     pub fn add_card_with_content(&mut self, card: KnowledgeCard, content: Option<&str>) {
@@ -370,28 +506,14 @@ impl KnowledgeIndex {
                 .push(card.clone());
         }
 
-        let content_text = content.unwrap_or("").to_string();
-        self.content_by_path
-            .insert(card.file_path.clone(), content_text.clone());
-        let mut searchable = String::new();
-        searchable.push_str(&card.title);
-        searchable.push('\n');
-        if let Some(summary) = &card.summary {
-            searchable.push_str(summary);
-            searchable.push('\n');
+        let body = content.unwrap_or_default();
+        for (term, weight) in lexical_terms(&card, body) {
+            self.by_content
+                .entry(term)
+                .or_default()
+                .push((card.file_path.clone(), weight));
         }
-        if let Some(description) = &card.description {
-            searchable.push_str(description);
-            searchable.push('\n');
-        }
-        searchable.push_str(&card.tags.join("\n"));
-        searchable.push('\n');
-        searchable.push_str(&card.filenames.join("\n"));
-        searchable.push('\n');
-        searchable.push_str(&content_text);
-        for token in text_tokens(&searchable) {
-            self.by_content.entry(token).or_default().push(card.clone());
-        }
+        self.content_by_path.insert(card.file_path, body.to_owned());
     }
 
     pub fn add_from_frontmatter(
@@ -400,6 +522,9 @@ impl KnowledgeIndex {
         fm: &KnowledgeFrontmatter,
         content: Option<&str>,
     ) {
+        if self.by_path.contains_key(&file_path) {
+            self.remove_path(&file_path);
+        }
         if fm.is_archived() || fm.is_deprecated() {
             return;
         }
@@ -428,6 +553,14 @@ impl KnowledgeIndex {
             push_unique(&mut filenames, stem.to_string());
         }
 
+        if !fm.links.is_empty() {
+            self.links_by_path
+                .insert(file_path.clone(), fm.links.clone());
+        }
+        if is_standing(fm) {
+            self.standing_by_path
+                .insert(file_path.clone(), fm.is_pinned());
+        }
         if let Some(signal_key) = fm.signal_key.as_deref() {
             self.add_signal_key(signal_key, file_path.clone());
         }
@@ -620,6 +753,32 @@ impl KnowledgeIndex {
     /// Context memories are scoped to the selected project roots and the explicitly supplied
     /// global root. Apply that authority filter before ranking/truncation so a newer memory from
     /// another open project cannot crowd an eligible result out of the context budget.
+    pub fn standing_memories(
+        &self,
+        roots: &[PathBuf],
+        max_items: usize,
+    ) -> Vec<(KnowledgeCard, String)> {
+        let mut cards: Vec<_> = self
+            .standing_by_path
+            .iter()
+            .filter_map(|(path, pinned)| {
+                let card = self.by_path.get(path)?;
+                (!card_is_task_scoped(card) && roots.iter().any(|root| path.starts_with(root)))
+                    .then_some((card, *pinned))
+            })
+            .collect();
+        cards.sort_by(|(a, ap), (b, bp)| {
+            bp.cmp(ap)
+                .then_with(|| card_recency(b).cmp(card_recency(a)))
+                .then_with(|| a.file_path.cmp(&b.file_path))
+        });
+        cards
+            .into_iter()
+            .take(max_items)
+            .map(|(card, _)| (card.clone(), self.content_by_path[&card.file_path].clone()))
+            .collect()
+    }
+
     pub fn memos_by_tag_or_kind_substring_in_roots(
         &self,
         allowed_tags: &[&str],
@@ -694,7 +853,7 @@ impl KnowledgeIndex {
         filters: &KnowledgeSearchFilters,
         max_items: usize,
     ) -> Vec<KnowledgeSearchHit> {
-        self.search_with_candidate_cap(query, filters, max_items, usize::MAX)
+        self.search_bounded(query, filters, max_items, usize::MAX)
     }
 
     pub fn search_bounded(
@@ -704,91 +863,100 @@ impl KnowledgeIndex {
         max_items: usize,
         max_candidates_per_term: usize,
     ) -> Vec<KnowledgeSearchHit> {
-        self.search_with_candidate_cap(query, filters, max_items, max_candidates_per_term.max(1))
+        self.search_bounded_matching_path(
+            query,
+            filters,
+            max_items,
+            max_candidates_per_term,
+            |_| true,
+        )
     }
 
-    fn search_with_candidate_cap(
+    pub fn search_bounded_matching_path(
         &self,
         query: &str,
         filters: &KnowledgeSearchFilters,
         max_items: usize,
         max_candidates_per_term: usize,
+        allows_path: impl Fn(&Path) -> bool,
     ) -> Vec<KnowledgeSearchHit> {
+        let limit = max_items.min(max_candidates_per_term.max(1));
+        if limit == 0 {
+            return Vec::new();
+        }
         let terms = query_terms(query);
-        let mut scores: HashMap<PathBuf, (KnowledgeCard, f32)> = HashMap::new();
-        let mut add_score = |card: &KnowledgeCard, score: f32| {
-            if !card_matches_filters(card, filters) {
-                return;
-            }
-            scores
-                .entry(card.file_path.clone())
-                .and_modify(|(_, current)| *current += score)
-                .or_insert_with(|| (card.clone(), score));
-        };
-
-        if terms.is_empty() {
-            for card in self.all_cards().into_iter().take(max_candidates_per_term) {
-                add_score(&card, 1.0);
-            }
+        let mut scores = HashMap::<&PathBuf, f32>::new();
+        if query.trim().is_empty() {
+            scores.extend(self.by_path.keys().map(|path| (path, 1.0)));
         }
-
+        // Apply the budget to ranked claims, not insertion-ordered posting prefixes.
+        let n = self.by_path.len() as f32 + 1.0;
         for term in &terms {
-            if let Some(cards) = self.by_tag.get(term) {
-                for card in cards.iter().take(max_candidates_per_term) {
-                    add_score(card, 4.0);
-                }
-            }
-            if let Some(cards) = self.by_filename.get(term) {
-                for card in cards.iter().take(max_candidates_per_term) {
-                    add_score(card, 3.0);
-                }
-            }
-            if let Some(cards) = self.by_content.get(term) {
-                for card in cards.iter().take(max_candidates_per_term) {
-                    add_score(card, 1.0);
+            if let Some(postings) = self.by_content.get(term) {
+                let rarity = (n / postings.len() as f32).ln() / n.ln();
+                for (path, weight) in postings {
+                    *scores.entry(path).or_default() += weight * rarity;
                 }
             }
         }
-
-        let mut hits: Vec<_> = scores
-            .into_values()
-            .map(|(card, score)| {
-                let snippet = self.content_by_path.get(&card.file_path).map_or_else(
-                    || content_snippet(card.summary.as_deref().unwrap_or_default(), &terms),
-                    |content| content_snippet(content, &terms),
-                );
-                KnowledgeSearchHit {
-                    card,
-                    snippet,
-                    score,
-                }
+        let mut ranked: Vec<_> = scores
+            .into_iter()
+            .filter_map(|(path, score)| {
+                let card = self.by_path.get(path)?;
+                (allows_path(path) && card_matches_filters(card, filters)).then_some((card, score))
             })
             .collect();
-        if hits.len() > max_candidates_per_term {
-            hits.sort_by(|a, b| {
-                b.score
-                    .partial_cmp(&a.score)
-                    .unwrap_or(std::cmp::Ordering::Equal)
-                    .then_with(|| rank_cards_order(&a.card, &b.card))
-            });
-            hits.truncate(max_candidates_per_term);
+        if !terms.is_empty() && !self.links_by_path.is_empty() {
+            let ids: HashSet<_> = ranked.iter().map(|(card, _)| card.id.as_str()).collect();
+            let mut linked = HashSet::new();
+            for (card, _) in &ranked {
+                if let Some(targets) = self.links_by_path.get(&card.file_path) {
+                    for target in targets {
+                        if target != &card.id && ids.contains(target.as_str()) {
+                            linked.insert(card.id.as_str());
+                            linked.insert(target.as_str());
+                        }
+                    }
+                }
+            }
+            for (card, score) in &mut ranked {
+                if linked.contains(card.id.as_str()) {
+                    *score *= 1.25;
+                }
+            }
         }
-        hits.sort_by(|a, b| {
-            b.score
-                .partial_cmp(&a.score)
-                .unwrap_or(std::cmp::Ordering::Equal)
-                .then_with(|| {
-                    kind_priority(b.card.kind.as_deref())
-                        .cmp(&kind_priority(a.card.kind.as_deref()))
-                })
-                .then_with(|| {
-                    recency_key(b.card.created_at.as_deref(), b.card.created.as_deref()).cmp(
-                        &recency_key(a.card.created_at.as_deref(), a.card.created.as_deref()),
-                    )
-                })
-                .then_with(|| a.card.title.cmp(&b.card.title))
+        ranked.sort_unstable_by(|(a, sa), (b, sb)| {
+            sb.total_cmp(sa).then_with(|| rank_cards_order(a, b))
         });
-        hits.truncate(max_items);
+        let mut hits = Vec::new();
+        let mut claims: Vec<HashSet<String>> = Vec::new();
+        for (card, score) in ranked {
+            let body = claim_body(&self.content_by_path[&card.file_path]).trim();
+            let text = if body.is_empty() {
+                card.summary.as_deref().unwrap_or_default()
+            } else {
+                body
+            };
+            if !terms.is_empty() && !card_is_task_scoped(card) {
+                let claim: HashSet<_> = words(text).take(96).map(str::to_lowercase).collect();
+                if claim.len() >= 3 {
+                    if claims.iter().any(|other| {
+                        claim.intersection(other).count() * 10 >= 9 * claim.len().max(other.len())
+                    }) {
+                        continue;
+                    }
+                    claims.push(claim);
+                }
+            }
+            hits.push(KnowledgeSearchHit {
+                card: card.clone(),
+                snippet: content_snippet(text, &terms),
+                score,
+            });
+            if hits.len() == limit {
+                break;
+            }
+        }
         hits
     }
 }
@@ -812,6 +980,224 @@ mod tests {
             status: status.map(|s| s.to_string()),
             ..Default::default()
         }
+    }
+
+    #[test]
+    fn rewritten_note_slug_is_not_lexical_evidence_but_referenced_files_are() {
+        let mut index = KnowledgeIndex::empty();
+        let path = PathBuf::from("/k/2026_originalneedle.md");
+        let fm = KnowledgeFrontmatter {
+            filenames: vec!["src/module.rs".into()],
+            ..Default::default()
+        };
+        index.add_from_frontmatter(path.clone(), &fm, Some("originalneedle"));
+        let filters = KnowledgeSearchFilters::default();
+        assert_eq!(index.search("originalneedle", &filters, 1).len(), 1);
+        index.remove_path(&path);
+        index.add_from_frontmatter(path, &fm, Some("replacementneedle"));
+        assert!(index.search("originalneedle", &filters, 1).is_empty());
+        assert_eq!(index.search("replacementneedle", &filters, 1).len(), 1);
+        assert_eq!(index.search("src/module.rs", &filters, 1).len(), 1);
+    }
+
+    #[test]
+    fn bounded_search_ranks_before_capping_and_is_stable_across_insert_orders() {
+        let filters = KnowledgeSearchFilters::default();
+        for reversed in [false, true] {
+            let mut index = KnowledgeIndex::empty();
+            for pos in 0..=100 {
+                let id = if reversed { 100 - pos } else { pos };
+                let mut fm = lesson_frontmatter(
+                    "Routing",
+                    &[
+                        "trajectory",
+                        "memory",
+                        "pattern",
+                        "insight",
+                        "git",
+                        "scope:task:board",
+                    ],
+                    None,
+                    "2026-01-01",
+                    None,
+                );
+                let body = if id == 100 {
+                    fm.related_files.push("src/dispatch_map.rs".into());
+                    fm.tags.push("component:dispatcher".into());
+                    "Routing uses RelayCursor::flush_pending, memory::lookup and RareLatch"
+                } else {
+                    "Routing uses the default fallback"
+                };
+                index.add_from_frontmatter(format!("/k/{id}.md").into(), &fm, Some(body));
+            }
+            for query in [
+                "trajectory routing RareLatch",
+                "RelayCursor::flush_pending",
+                "memory::lookup",
+                "src/dispatch_map.rs",
+                "component:dispatcher",
+            ] {
+                let hits = index.search_bounded(query, &filters, 1, 1);
+                assert_eq!(hits.len(), 1, "{query}");
+                assert_eq!(hits[0].card.file_path, Path::new("/k/100.md"), "{query}");
+            }
+            assert!(index.search("RareLatch", &filters, 1)[0].score >= 1.5);
+            assert!(index.search("routing", &filters, 1)[0].score < 1.0);
+            assert!(index
+                .search(
+                    "how does this work? trajectory memory pattern insight git scope:task:board",
+                    &filters,
+                    5
+                )
+                .is_empty());
+            assert_eq!(
+                index.search_bounded("routing", &filters, 1, 1)[0]
+                    .card
+                    .file_path,
+                Path::new("/k/0.md")
+            );
+        }
+    }
+
+    #[test]
+    fn bounded_search_applies_path_scope_and_diversifies_claims_without_source_footer() {
+        let mut index = KnowledgeIndex::empty();
+        let claim = "Restart RelayTable after updating the cluster lease token";
+        for (path, body) in [
+            ("/foreign/a.md", claim),
+            ("/k/a.md", claim),
+            ("/k/b.md", claim),
+            ("/k/c.md", "RelayTable must store the primary key on disk"),
+        ] {
+            let fm = lesson_frontmatter("Same", &[], None, "2026-01-01", None);
+            index.add_from_frontmatter(
+                path.into(),
+                &fm,
+                Some(&format!(
+                    "{body}\n\n---\nSource: trajectory `origin_{path}`"
+                )),
+            );
+        }
+        let filters = KnowledgeSearchFilters::default();
+        let hits = index
+            .search_bounded_matching_path("RelayTable", &filters, 2, 2, |p| p.starts_with("/k"));
+        assert_eq!(
+            hits.iter()
+                .map(|h| h.card.file_path.as_path())
+                .collect::<Vec<_>>(),
+            [Path::new("/k/a.md"), Path::new("/k/c.md")]
+        );
+        assert!(index.search("trajectory", &filters, 4).is_empty());
+        assert!(index
+            .content_for_path(Path::new("/k/a.md"))
+            .unwrap()
+            .contains("Source: trajectory"));
+    }
+
+    #[test]
+    fn explicit_links_rank_matching_claims_only_inside_the_eligible_set() {
+        let mut index = KnowledgeIndex::empty();
+        for (name, text) in [
+            ("alpha", "relay_cursor transport"),
+            ("beta", "relay_cursor scheduling"),
+            ("seed", "relay_cursor journal"),
+            ("unrelated", "sleep cadence"),
+        ] {
+            let mut fm = lesson_frontmatter(name, &[], None, "2026-01-01", None);
+            fm.id = Some(name.into());
+            if name == "seed" {
+                fm.links = vec!["beta".into(), "unrelated".into()];
+            }
+            index.add_from_frontmatter(format!("/k/{name}").into(), &fm, Some(text));
+        }
+        let ranked = index.search("relay_cursor", &Default::default(), 10);
+        assert_eq!(ranked.len(), 3);
+        assert_eq!(ranked.last().unwrap().card.id, "alpha");
+        let local =
+            index.search_bounded_matching_path("relay_cursor", &Default::default(), 2, 2, |path| {
+                path != Path::new("/k/seed")
+            });
+        assert_eq!(local[0].card.id, "alpha");
+        assert_eq!(local[0].score, local[1].score);
+        index.remove_path(Path::new("/k/seed"));
+        assert_eq!(
+            index.search("relay_cursor", &Default::default(), 1)[0]
+                .card
+                .id,
+            "alpha"
+        );
+    }
+
+    #[test]
+    fn standing_memories_prefer_pins_and_exclude_proposals_tasks_and_generated_preferences() {
+        let mut index = KnowledgeIndex::empty();
+        let manual = lesson_frontmatter("Manual", &[], Some("preference"), "2026-02-02", None);
+        let pin = lesson_frontmatter("Pin", &[], Some("lesson"), "2026-01-01", Some("pinned"));
+        for (path, fm) in [
+            ("/k/pin", pin.clone()),
+            ("/foreign/pin", pin.clone()),
+            (
+                "/k/private",
+                KnowledgeFrontmatter {
+                    tags: vec!["namespace:agent:private".into()],
+                    ..pin.clone()
+                },
+            ),
+            ("/k/manual", manual.clone()),
+            (
+                "/k/proposal",
+                KnowledgeFrontmatter {
+                    status: Some("proposed".into()),
+                    ..manual.clone()
+                },
+            ),
+            (
+                "/k/auto",
+                KnowledgeFrontmatter {
+                    source_tool: Some("buddy_memory_lifecycle:trajectory".into()),
+                    ..manual.clone()
+                },
+            ),
+            (
+                "/k/review",
+                KnowledgeFrontmatter {
+                    review_needed: Some(true),
+                    ..manual
+                },
+            ),
+            (
+                "/k/task",
+                KnowledgeFrontmatter {
+                    tags: vec!["scope:task:42".into()],
+                    ..pin.clone()
+                },
+            ),
+            (
+                "/k/subchat",
+                KnowledgeFrontmatter {
+                    kind: Some("subchat".into()),
+                    ..pin
+                },
+            ),
+        ] {
+            index.add_from_frontmatter(path.into(), &fm, Some(path));
+        }
+        let roots = [PathBuf::from("/k")];
+        let notes = index.standing_memories(&roots, 10);
+        assert_eq!(
+            notes.into_iter().map(|(_, body)| body).collect::<Vec<_>>(),
+            ["/k/pin", "/k/manual"]
+        );
+        let generated = lesson_frontmatter(
+            "Auto",
+            &["trajectory"],
+            Some("preference"),
+            "2026-03-01",
+            None,
+        );
+        index.add_from_frontmatter("/k/pin".into(), &generated, Some("no longer pinned"));
+        assert_eq!(index.standing_memories(&roots, 1)[0].1, "/k/manual");
+        assert!(index.standing_memories(&[], 10).is_empty());
     }
 
     #[test]
@@ -892,7 +1278,10 @@ mod tests {
         }
         let got = index.memos_by_tag_or_kind_substring_in_roots(
             &["lesson"],
-            &[PathBuf::from("/a/knowledge"), PathBuf::from("/global/knowledge")],
+            &[
+                PathBuf::from("/a/knowledge"),
+                PathBuf::from("/global/knowledge"),
+            ],
             1,
         );
         assert_eq!(got.len(), 1);
@@ -902,7 +1291,12 @@ mod tests {
             &[PathBuf::from("/global/knowledge")],
             5,
         );
-        assert_eq!(got.iter().map(|(card, _)| card.title.as_str()).collect::<Vec<_>>(), vec!["Global"]);
+        assert_eq!(
+            got.iter()
+                .map(|(card, _)| card.title.as_str())
+                .collect::<Vec<_>>(),
+            vec!["Global"]
+        );
     }
 
     #[test]

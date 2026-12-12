@@ -7,10 +7,8 @@ use regex::{Regex, RegexSet};
 use serde_json::{json, Value};
 
 pub const MAX_TIMEOUT_SECS: u64 = 3600;
-pub const DEFAULT_TAIL_LINES: usize = 60;
+pub const DEFAULT_TAIL_LINES: usize = usize::MAX;
 pub const MAX_TAIL_LINES: usize = 2000;
-pub const TAIL_LINE_CHARS: usize = 1000;
-pub const TAIL_MAX_BYTES: usize = 64 * 1024;
 pub const MAX_PROBLEMS: usize = 20;
 pub const PROBLEM_CHARS: usize = 300;
 const DESCRIPTION_CHARS: usize = 80;
@@ -164,23 +162,12 @@ pub fn problems(output: &str) -> Vec<String> {
     found
 }
 
-/// The last `lines` lines of the output, each cut to `TAIL_LINE_CHARS`, dropping the oldest of
-/// them until the text fits `TAIL_MAX_BYTES`.
+/// No tail requested: return the original output, including its final newline.
 pub fn tail(output: &str, lines: usize) -> String {
-    if lines == 0 {
-        return String::new();
+    if lines == DEFAULT_TAIL_LINES {
+        return output.to_owned();
     }
-    let mut kept: Vec<String> = Vec::new();
-    let mut bytes = 0usize;
-    for line in output.lines().rev().take(lines.min(MAX_TAIL_LINES)) {
-        let line = cut_chars(&visible_line(line), TAIL_LINE_CHARS);
-        let cost = line.len() + usize::from(!kept.is_empty());
-        if bytes + cost > TAIL_MAX_BYTES {
-            break;
-        }
-        bytes += cost;
-        kept.push(line);
-    }
+    let mut kept: Vec<_> = output.lines().rev().take(lines).collect();
     kept.reverse();
     kept.join("\n")
 }
@@ -253,59 +240,9 @@ pub fn result(end: &RunEnd, tail_lines: usize) -> (Value, String) {
     (value, summary)
 }
 
-/// The largest `count` or less that `fits` accepts, assuming that fewer always fit when more do.
-fn largest_fitting(count: usize, mut fits: impl FnMut(usize) -> bool) -> Option<usize> {
-    if !fits(0) {
-        return None;
-    }
-    let (mut low, mut high) = (0, count);
-    while low < high {
-        let middle = low + (high - low).div_ceil(2);
-        if fits(middle) {
-            low = middle;
-        } else {
-            high = middle - 1;
-        }
-    }
-    Some(low)
-}
-
-/// Fits a `run()` value to what `fits` accepts: the oldest `tail` lines go first, then the last
-/// `problems`; status, exit code, log and the other fields always stay. False when the value
-/// does not fit even without tail and problems.
+/// Oversized values must use the caller's artifact/error path, not a shortened success.
 pub fn fit_result(value: &mut Value, fits: impl Fn(&Value) -> bool) -> bool {
-    if fits(value) {
-        return true;
-    }
-    let tail = value["tail"].as_str().unwrap_or_default().to_string();
-    let lines: Vec<&str> = if tail.is_empty() {
-        Vec::new()
-    } else {
-        tail.split('\n').collect()
-    };
-    let last = |kept: usize| json!(lines[lines.len() - kept..].join("\n"));
-    if let Some(kept) = largest_fitting(lines.len(), |kept| {
-        value["tail"] = last(kept);
-        fits(value)
-    }) {
-        value["tail"] = last(kept);
-        return true;
-    }
-    value["tail"] = json!("");
-    let problems = value["problems"].as_array().cloned().unwrap_or_default();
-    match largest_fitting(problems.len(), |kept| {
-        value["problems"] = Value::Array(problems[..kept].to_vec());
-        fits(value)
-    }) {
-        Some(kept) => {
-            value["problems"] = Value::Array(problems[..kept].to_vec());
-            true
-        }
-        None => {
-            value["problems"] = json!([]);
-            false
-        }
-    }
+    fits(value)
 }
 
 /// The value `run()` returns when the shell output may not reach the script.

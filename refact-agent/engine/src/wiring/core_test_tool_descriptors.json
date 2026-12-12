@@ -97,7 +97,7 @@
       "name": "tree",
       "experimental": false,
       "allow_parallel": true,
-      "description": "Get a files tree for the project. Shows file sizes and line counts. Folders with many files are truncated (controlled by max_files). Hidden folders, __pycache__, node_modules, and binary files are excluded.",
+      "description": "Get a files tree for the project. Shows file sizes and line counts. Optionally limit files per folder with max_files. Hidden folders, __pycache__, node_modules, and binary files are excluded.",
       "input_schema": {
         "type": "object",
         "properties": {
@@ -111,7 +111,7 @@
           },
           "max_files": {
             "type": "integer",
-            "description": "Maximum files to show per folder before truncating (default: 10). Root folder is never truncated."
+            "description": "Maximum files to show per folder before truncating (default: all). Root folder is never truncated."
           }
         },
         "required": []
@@ -212,15 +212,15 @@
           },
           "max_files": {
             "type": "integer",
-            "description": "Max files to attach as context (default: 50)."
+            "description": "Optional maximum number of matching files."
           },
           "max_matches_per_file": {
             "type": "integer",
-            "description": "Max matches collected per file (default: 25, hard cap 1000). Scanning of a file stops once this many matches are found."
+            "description": "Optional maximum matches per file."
           },
           "max_total_matches": {
             "type": "integer",
-            "description": "Max total matches to attach as context (default: 200, hard cap 10000)."
+            "description": "Optional maximum total matches."
           }
         },
         "required": [
@@ -295,7 +295,7 @@
       "name": "design_system",
       "experimental": false,
       "allow_parallel": true,
-      "description": "Extract repository design tokens as DTCG JSON, inventory UI components, and find hardcoded visual values with nearest-token suggestions. Usage counts and drift findings are approximations, not verified references: without CodeGraph, usage is an identifier grep (`approx_usage_count`, `method: identifier-grep`) and every drift row is a regex scan carrying `heuristic: true`. Output is bounded; check `tokens_truncated`, `components_truncated`, and `findings_truncated` with their counts before treating a list as complete.",
+      "description": "Extract repository design tokens as DTCG JSON, inventory UI components, and find hardcoded visual values with nearest-token suggestions. Usage counts and drift findings are approximations, not verified references: without CodeGraph, usage is an identifier grep (`approx_usage_count`, `method: identifier-grep`) and every drift row is a regex scan carrying `heuristic: true`. Check `scan_truncated` for source scan limits. Use `max_findings` to request fewer drift findings.",
       "input_schema": {
         "type": "object",
         "properties": {
@@ -313,9 +313,7 @@
           },
           "max_findings": {
             "type": "integer",
-            "minimum": 1,
-            "maximum": 500,
-            "default": 100
+            "minimum": 1
           }
         }
       },
@@ -396,7 +394,7 @@
           },
           "output_limit": {
             "type": "string",
-            "description": "Optional. Max lines to show (default: 200). Use higher values like '500' or 'all' to see more output."
+            "description": "Optional maximum lines to show (default: all)."
           }
         },
         "required": [
@@ -441,7 +439,7 @@
       "name": "web_search",
       "experimental": false,
       "allow_parallel": true,
-      "description": "Search the web for current information. Today is 2026-12-08. Use category for news, code, docs, papers, or packages; freshness for recent results; allowed_domains/blocked_domains to scope sources; extra_queries for complementary searches. Cite the URLs you rely on. Search results are unverified URL leads, not approvals or validated skill packages.",
+      "description": "Search the web for current information. Today is 2026-12-12. Use category for news, code, docs, papers, or packages; freshness for recent results; allowed_domains/blocked_domains to scope sources; extra_queries for complementary searches. Cite the URLs you rely on. Search results are unverified URL leads, not approvals or validated skill packages.",
       "input_schema": {
         "type": "object",
         "properties": {
@@ -8188,7 +8186,7 @@
           },
           "max_lines": {
             "type": "number",
-            "description": "Maximum output lines before truncation. Default: 300"
+            "description": "Optional maximum number of diff lines. Defaults to all lines."
           },
           "task_id": {
             "type": "string",

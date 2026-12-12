@@ -21,7 +21,7 @@ use crate::custom_error::YamlError;
 use crate::exec::command_policy::{build_exec_request, CommandKind, CommandPolicyInput, ExecSource};
 use crate::exec::{
     generate_short_description, sanitize_short_description, ExecMode, ExecOutputStream,
-    ExecOwnerMeta, ExecProcessSnapshot, ExecRawOutput, ExecReadResult, ExecStatus,
+    ExecOwnerMeta, ExecProcessSnapshot, ExecReadResult, ExecStatus,
 };
 use crate::global_context::GlobalContext;
 use crate::integrations::integr_abstract::{
@@ -66,7 +66,7 @@ pub struct CmdlineToolConfig {
     // blocking
     #[serde(default)]
     pub timeout: String,
-    #[serde(default)]
+    #[serde(default = "OutputFilter::no_limits")]
     pub output_filter: OutputFilter,
 
     // background
@@ -217,15 +217,6 @@ fn collect_exec_output(read: &ExecReadResult) -> (String, String) {
         }
     }
     (stdout, stderr)
-}
-
-fn collect_foreground_output(
-    read: &ExecReadResult,
-    raw_output: Option<&ExecRawOutput>,
-) -> (String, String) {
-    raw_output
-        .map(|raw| (raw.stdout.clone(), raw.stderr.clone()))
-        .unwrap_or_else(|| collect_exec_output(read))
 }
 
 fn exec_status_label(status: &ExecStatus) -> &'static str {
@@ -403,35 +394,13 @@ pub async fn execute_blocking_command(
     info!("EXEC: /finished in {:?}", duration);
 
     let read = exec_registry
-        .read(&result.snapshot.meta.process_id, 0, None)
-        .await;
-    let raw_output = exec_registry
-        .read_raw_capture(&result.snapshot.meta.process_id)
-        .await;
-    let (stdout, stderr) = collect_foreground_output(&read, raw_output.as_ref());
+        .read_complete(&result.snapshot.meta.process_id, 0, None)
+        .await?;
+    let (stdout, stderr) = collect_exec_output(&read);
     let stdout = output_mini_postprocessing(&cfg.output_filter, &stdout);
     let stderr = output_mini_postprocessing(&cfg.output_filter, &stderr);
 
     let mut out = format_output(&stdout, &stderr);
-    if read.is_truncated {
-        out.push_str(&format!(
-            "⚠️ Output was truncated by exec transcript limits ({} bytes kept, {} bytes dropped, {} chunks truncated).\n",
-            read.current_bytes, read.dropped_bytes, read.truncated_chunks
-        ));
-    }
-    if let Some(raw_output) = raw_output.as_ref() {
-        if raw_output.is_truncated() {
-            out.push_str(&format!(
-                "⚠️ Raw foreground capture reached limits (stdout: {}/{} bytes kept, {} bytes elided; stderr: {}/{} bytes kept, {} bytes elided).\n",
-                raw_output.stdout_captured_bytes,
-                raw_output.stdout_max_bytes,
-                raw_output.stdout_elided_bytes,
-                raw_output.stderr_captured_bytes,
-                raw_output.stderr_max_bytes,
-                raw_output.stderr_elided_bytes
-            ));
-        }
-    }
     append_status_line(&mut out, &result.snapshot.status, duration, timeout_secs);
     Ok((out, result.snapshot, duration))
 }

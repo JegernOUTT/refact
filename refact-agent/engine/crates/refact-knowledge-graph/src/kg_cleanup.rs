@@ -55,10 +55,9 @@ pub async fn knowledge_cleanup_background_task(
 
             match run_cleanup(&build_graph, &delete_file).await {
                 Ok(report) => {
-                    info!("knowledge_cleanup: completed - deleted {} trajectories, {} inactive docs, {} stale docs, {} orphan warnings",
-                        report.deleted_trajectories,
+                    info!("knowledge_cleanup: completed - deleted {} inactive docs, {} due for review, {} orphan warnings",
                         report.deleted_inactive,
-                        report.deleted_stale,
+                        report.review_due,
                         report.orphan_warnings,
                     );
                 }
@@ -89,9 +88,8 @@ pub async fn knowledge_cleanup_background_task(
 
 #[derive(Debug, Default)]
 struct CleanupReport {
-    deleted_trajectories: usize,
     deleted_inactive: usize,
-    deleted_stale: usize,
+    review_due: usize,
     orphan_warnings: usize,
 }
 
@@ -103,17 +101,6 @@ async fn run_cleanup(
     let staleness = kg.check_staleness(STALE_DOC_AGE_DAYS, TRAJECTORY_MAX_AGE_DAYS);
     let mut report = CleanupReport::default();
 
-    for path in staleness.stale_trajectories {
-        match delete_file(path.clone()).await {
-            Ok(_) => report.deleted_trajectories += 1,
-            Err(e) => warn!(
-                "Failed to delete stale trajectory {}: {}",
-                path.display(),
-                e
-            ),
-        }
-    }
-
     for path in staleness.inactive_docs {
         match delete_file(path.clone()).await {
             Ok(_) => report.deleted_inactive += 1,
@@ -121,29 +108,16 @@ async fn run_cleanup(
         }
     }
 
-    let mut stale_docs = Vec::new();
-    let mut seen_stale_docs = HashSet::new();
-    for (path, age_days) in staleness.stale_by_age {
-        if seen_stale_docs.insert(path.clone()) {
-            stale_docs.push((path, format!("{} days old", age_days)));
-        }
-    }
-    for path in staleness.past_review {
-        if seen_stale_docs.insert(path.clone()) {
-            stale_docs.push((path, "past review date".to_string()));
-        }
-    }
-
-    for (path, reason) in stale_docs {
-        match delete_file(path.clone()).await {
-            Ok(_) => report.deleted_stale += 1,
-            Err(e) => warn!(
-                "Failed to delete stale doc {} ({}): {}",
-                path.display(),
-                reason,
-                e
-            ),
-        }
+    let review_due: HashSet<_> = staleness
+        .stale_by_age
+        .into_iter()
+        .map(|(path, _)| path)
+        .chain(staleness.stale_trajectories)
+        .chain(staleness.past_review)
+        .collect();
+    report.review_due = review_due.len();
+    for path in review_due {
+        info!("knowledge_cleanup: review due for {}", path.display());
     }
 
     report.orphan_warnings = staleness.orphan_file_refs.len();
@@ -157,9 +131,7 @@ async fn run_cleanup(
 
     Ok(report)
 }
-/// One-shot removal of every memory whose status is not active (i.e. archived or
-/// deprecated). Unlike [`run_cleanup`], this does not touch stale-by-age docs,
-/// trajectories, or past-review docs — it only purges non-active memories.
+/// Startup purge of explicitly inactive documents only.
 ///
 /// Intended to run on engine startup so deprecated/archived memories don't linger
 /// until the next weekly cleanup pass. Returns the number of memories removed.
@@ -197,6 +169,38 @@ mod tests {
             content: String::new(),
             entities: Vec::new(),
         }
+    }
+
+    #[tokio::test]
+    async fn old_and_overdue_documents_are_flagged_not_deleted() {
+        let build_graph: KgGraphBuilder = Arc::new(|| {
+            Box::pin(async {
+                let mut graph = KnowledgeGraph::new();
+                let mut old = doc("old.md", "active");
+                old.frontmatter.created = Some("2000-01-01".into());
+                let mut trajectory = doc("chat.md", "active");
+                trajectory.frontmatter.created = old.frontmatter.created.clone();
+                trajectory.frontmatter.kind = Some("trajectory".into());
+                let mut due = doc("due.md", "active");
+                due.frontmatter.review_after = old.frontmatter.created.clone();
+                let mut replaced = doc("replaced.md", "deprecated");
+                replaced.frontmatter.superseded_by = Some("old.md".into());
+                graph.add_doc(replaced);
+                graph.add_doc(old);
+                graph.add_doc(trajectory);
+                graph.add_doc(due);
+                graph
+            })
+        });
+        let delete_file: KgFileDeleter = Arc::new(|path| panic!("unexpected deletion: {path:?}"));
+        let report = run_cleanup(&build_graph, &delete_file).await.unwrap();
+        assert_eq!(report.review_due, 3);
+        assert_eq!(
+            remove_inactive_memories(&build_graph, &delete_file)
+                .await
+                .unwrap(),
+            0
+        );
     }
 
     #[tokio::test]

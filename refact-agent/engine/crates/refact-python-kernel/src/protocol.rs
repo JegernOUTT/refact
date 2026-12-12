@@ -60,10 +60,12 @@ pub struct RefusedRoots {
     pub exceptions: Vec<std::path::PathBuf>,
 }
 
-pub const MAX_STDOUT_BYTES: usize = 1024 * 1024;
+pub const STDOUT_CHUNK_BYTES: usize = 1024 * 1024;
 pub const SNAPSHOT_CHUNK_BYTES: usize = 256 * 1024;
 pub const MAX_CAPTURE_BYTES: u64 = 128 * 1024 * 1024;
 pub const MAX_FRAME_BYTES: usize = 64 * 1024 * 1024;
+/// Only worker events can span frames; commands always fit a single frame.
+pub(crate) const MORE_EVENT_BYTES: u32 = 1 << 31;
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub enum KernelCommand {
     Configure {
@@ -362,6 +364,11 @@ pub enum KernelEvent {
         run_id: String,
         path: String,
         original: WriteOriginal,
+    },
+    /// Deep JSON stays encoded so the transport decoder never exceeds its nesting limit.
+    CompletedJson {
+        run_id: String,
+        json: String,
     },
     Completed {
         truncated: bool,

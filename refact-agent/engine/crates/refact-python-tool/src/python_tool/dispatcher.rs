@@ -28,6 +28,7 @@ use crate::ext::hooks_runner::{
     HookPayload,
 };
 use super::approvals::{ApprovalAsk, ApprovalOutcome};
+use super::workspace::PythonWorkspace;
 use super::envelope::{
     build_envelope, can_capture_gui_native_result, gui_native_result, preview, retain_changed_files,
 };
@@ -80,6 +81,7 @@ pub struct NestedDispatchConfig {
 
 pub struct NestedDispatcher {
     pub(crate) config: NestedDispatchConfig,
+    workspace: Option<PythonWorkspace>,
     charged: AtomicUsize,
     images: AtomicUsize,
     diff_bytes: AtomicUsize,
@@ -94,6 +96,7 @@ pub struct NestedDispatcher {
 }
 
 pub struct NestedOutcome {
+    pub(crate) pending_reads: Vec<crate::file_activity::ReadObservation>,
     pub result: HostResult,
     pub record: PythonCallRecord,
     pub images: Vec<MultimodalElement>,
@@ -105,6 +108,7 @@ impl NestedDispatcher {
         Self {
             parallel: Arc::new(Semaphore::new(config.max_parallel_calls.max(1))),
             config,
+            workspace: None,
             charged: AtomicUsize::new(0),
             images: AtomicUsize::new(0),
             diff_bytes: AtomicUsize::new(0),
@@ -114,6 +118,11 @@ impl NestedDispatcher {
             changed_files: AtomicUsize::new(0),
             gate: Arc::new(tokio::sync::RwLock::new(())),
         }
+    }
+
+    pub fn with_workspace(mut self, workspace: PythonWorkspace) -> Self {
+        self.workspace = Some(workspace);
+        self
     }
 
     /// Waits while an engine change of this run is pending; `None` when the run was cancelled first.
@@ -175,7 +184,7 @@ impl NestedDispatcher {
     }
 
     /// `run()`: one nested `shell` call under the shell's whole policy, projected into a
-    /// `RunResult` from the output the shell kept, with that output as a log under RUN_DIR/logs.
+    /// `RunResult` with the full ordered output as a log under RUN_DIR/logs.
     pub async fn dispatch_run(
         &self,
         seq: u32,
@@ -351,6 +360,7 @@ impl NestedDispatcher {
             }
             Err(error) => Err(error),
         };
+        let mut pending_reads = Vec::new();
         let outcome = match (outcome, projection) {
             (Ok((messages, false)), Some(projection)) => {
                 match self
@@ -369,9 +379,11 @@ impl NestedDispatcher {
                     Err(error) => Err(error),
                 }
             }
-            (Ok((messages, stopped)), _) => {
-                let built =
-                    build_envelope(&messages, self.config.max_nested_result_bytes, &self.images);
+            (Ok((mut messages, stopped)), _) => {
+                let built = build_envelope(&messages, &self.images);
+                for message in &mut messages {
+                    pending_reads.append(&mut message.pending_reads);
+                }
                 record.status = if built.envelope["ok"] == true {
                     PythonCallStatus::Ok
                 } else {
@@ -416,7 +428,7 @@ impl NestedDispatcher {
                 {
                     record.diffs = built.diffs;
                 } else {
-                    record.summary.push_str(" [diffs dropped: message budget]");
+                    record.summary.push_str(" [diffs in tool result]");
                 }
                 Ok((
                     HostResult::Ok(built.envelope),
@@ -447,7 +459,7 @@ impl NestedDispatcher {
                 )
             }
         };
-        self.finish_call(
+        let mut outcome = self.finish_call(
             seq,
             record,
             start,
@@ -457,7 +469,55 @@ impl NestedDispatcher {
             images,
             stop_run,
         )
-        .await
+        .await;
+        outcome.pending_reads = pending_reads;
+        outcome
+    }
+
+    fn fits_worker(&self, value: &Value) -> bool {
+        use refact_python_kernel::convert::{fits_result, json_size, result_nodes_for};
+        let max = self.config.max_nested_result_bytes as u64;
+        fits_result(&json_size(value), result_nodes_for(max), max)
+    }
+
+    pub(super) async fn script_result(&self, value: Value) -> Result<Value, String> {
+        if self.fits_worker(&value) {
+            return Ok(value);
+        }
+        self.artifact_result(value).await
+    }
+
+    pub(crate) async fn artifact_result(&self, mut value: Value) -> Result<Value, String> {
+        let resolved;
+        let workspace = match &self.workspace {
+            Some(workspace) => workspace,
+            None => {
+                resolved =
+                    PythonWorkspace::for_chat(&self.config.app, &self.config.chat_id).await?;
+                &resolved
+            }
+        };
+        let artifact = super::result_artifact::store_json(workspace, "nested", &value).await?;
+        // Bound duplicate error text even if it would fit one worker result on its own.
+        const INLINE_ERROR_BYTES: usize = 4096;
+        let mut handle =
+            json!({"ok":value["ok"], "artifact":artifact, "error":null, "truncated":false});
+        if let Some(error) = value.get_mut("error") {
+            handle["error"] = error.take();
+        }
+        if !handle["error"].is_null()
+            && (refact_python_kernel::convert::json_size(&handle["error"]).bytes
+                > INLINE_ERROR_BYTES
+                || !self.fits_worker(&handle))
+        {
+            handle["error"] = json!("The tool failed; see the artifact for the complete error.");
+        }
+        if !self.fits_worker(&handle) {
+            return Err(
+                "the nested tool result artifact handle exceeds the worker transport limit".into(),
+            );
+        }
+        Ok(handle)
     }
 
     /// Writes `calls/<seq>_<tool>.json` and reports it finished.
@@ -473,6 +533,23 @@ impl NestedDispatcher {
         images: Vec<MultimodalElement>,
         stop_run: bool,
     ) -> NestedOutcome {
+        let result = match result {
+            HostResult::Ok(value) => {
+                match self.script_result(value).await {
+                    Ok(value) => HostResult::Ok(value),
+                    Err(error) => {
+                        let message = format!("the nested call finished but its result could not be delivered: {error}");
+                        record.status = PythonCallStatus::Failed;
+                        record.summary = preview(&message);
+                        HostResult::Err {
+                            exc_type: "RuntimeError".into(),
+                            message,
+                        }
+                    }
+                }
+            }
+            error => error,
+        };
         record.duration_ms = Some(start.elapsed().as_millis().min(u64::MAX as u128) as u64);
         let envelope = match &result {
             HostResult::Ok(value) => value.clone(),
@@ -515,6 +592,7 @@ impl NestedDispatcher {
         }
         self.config.sink.call_finished(&record);
         NestedOutcome {
+            pending_reads: Vec::new(),
             result,
             record,
             images,
@@ -611,18 +689,32 @@ impl NestedDispatcher {
                 ("failed", None, None)
             }
         };
-        let kept = tokio::select! {
+        let read = tokio::select! {
             biased;
             _ = c.cancel.cancelled() => return Err(cancelled()),
-            kept = retained_output(registry, &process_id) => kept,
-        };
-        let Some((output, appended)) = kept else {
+            read = registry.read_complete(&process_id, 0, None) => read,
+        }
+        .map_err(|error| {
+            (
+                "RuntimeError",
+                format!(
+                    "run(): the command ended ({status}) but its output could not be read: {error}"
+                ),
+                false,
+            )
+        })?;
+        if !read.found {
             return Ok(withheld(
                 exit_code,
                 duration_ms,
                 "output withheld: the exec layer holds no output of this call",
             ));
-        };
+        }
+        let output: String = read
+            .chunks
+            .iter()
+            .map(|chunk| chunk.text.as_str())
+            .collect();
         let path = run_log_path(&c.run_dir, seq);
         let log = refact_python_kernel::hostfs::virtual_path(
             &path,
@@ -632,23 +724,18 @@ impl NestedDispatcher {
                 refact_python_kernel::hostfs::Platform::Unix
             },
         );
-        let mut projected = result(
+        let projected = result(
             &RunEnd {
                 status,
                 exit_code,
                 duration_ms,
                 output: &output,
                 log: Some(log),
-                truncated: output.len() < appended,
+                truncated: false,
                 failure: failure.as_deref(),
             },
             tail,
         );
-        let max = c.max_nested_result_bytes as u64;
-        refact_postprocessing::run_helper::fit_result(&mut projected.0, |value| {
-            use refact_python_kernel::convert::{fits_result, json_size, result_nodes_for};
-            fits_result(&json_size(value), result_nodes_for(max), max)
-        });
         let staged = self.stage_run_log(&path, &output).await;
         let published = match staged {
             Ok(staging) if !c.cancel.is_cancelled() => {
@@ -1049,32 +1136,6 @@ pub(crate) struct RunProjection {
 
 fn run_log_path(run_dir: &std::path::Path, seq: u32) -> PathBuf {
     run_dir.join("logs").join(format!("{seq}_run.log"))
-}
-
-/// What the exec layer kept of a process's output in arrival order (its spill file when there
-/// is one, else its in-memory transcript) and how many bytes the process printed.
-async fn retained_output(
-    registry: &crate::exec::ExecRegistry,
-    process_id: &crate::exec::ExecProcessId,
-) -> Option<(String, usize)> {
-    let read = registry.read(process_id, 0, None).await;
-    if !read.found {
-        return None;
-    }
-    let spilled = match &read.disk_log_path {
-        Some(path) => tokio::fs::read(path).await.ok(),
-        None => None,
-    };
-    let output = match spilled {
-        Some(bytes) => String::from_utf8(bytes)
-            .unwrap_or_else(|error| String::from_utf8_lossy(error.as_bytes()).into_owned()),
-        None => read
-            .chunks
-            .iter()
-            .map(|chunk| chunk.text.as_str())
-            .collect(),
-    };
-    Some((output, read.total_bytes_appended))
 }
 
 pub(crate) use crate::agents::tool_authority::authorize_tool;

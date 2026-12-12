@@ -683,7 +683,15 @@ pub(super) async fn prepare_chat_passthrough_with_model(
     // operate on exactly what reaches the model. Running the limiter first
     // mutates/reorders messages, which previously made suppression unreliable
     // and silently re-sent every summarized source under context pressure.
-    let linearized_msgs = apply_summarization_linearize(messages)?;
+    let mut linearized_msgs = apply_summarization_linearize(messages)?;
+    crate::python_tool::result_artifact::project_attachments(
+        &app,
+        &meta.chat_id,
+        &model_record.base.id,
+        &mut linearized_msgs,
+        effective_n_ctx,
+    )
+    .await?;
 
     // 7.5. History validation and fixing
     let limited_msgs = if options.append_only_history {

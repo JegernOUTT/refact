@@ -175,12 +175,12 @@ describe("Compression action selector", () => {
     server.use(
       http.post(
         `*/v1/chats/${chatId}/trajectory/transform/preview`,
-        async () => {
-          trimPreview();
+        async ({ request }) => {
+          trimPreview(await request.json());
           await pendingPreview;
           return HttpResponse.json({
             stats: { before_approx_tokens: 100, after_approx_tokens: 50 },
-            actions: ["Truncated tool results"],
+            actions: ["Drop all context_file messages"],
           });
         },
       ),
@@ -194,12 +194,20 @@ describe("Compression action selector", () => {
     ).toEqual(["Trim context", "LLM summary", "Continue in a new chat"]);
     expect(selector).toHaveValue("compress");
     expect(
+      panel.queryByText("Deduplicate context files"),
+    ).not.toBeInTheDocument();
+    expect(panel.queryByText("Truncate tool results")).not.toBeInTheDocument();
+    const preview = panel.getByRole("button", { name: "Preview" });
+    expect(preview).toBeDisabled();
+    await user.click(
       panel.getByRole("checkbox", { name: "Drop all context files" }),
-    ).toBeVisible();
-    await user.click(panel.getByRole("button", { name: "Preview" }));
+    );
+    await user.click(preview);
     expect(selector).toBeDisabled();
     finishPreview();
-    expect(await panel.findByText("Truncated tool results")).toBeVisible();
+    expect(
+      await panel.findByText("Drop all context_file messages"),
+    ).toBeVisible();
     await user.selectOptions(selector, "new-chat");
     expect(
       panel.queryByRole("button", { name: "Preview" }),
@@ -219,6 +227,14 @@ describe("Compression action selector", () => {
     await user.selectOptions(selector, "compress");
     expect(panel.getByRole("button", { name: "Apply" })).toBeDisabled();
     expect(trimPreview).toHaveBeenCalledTimes(1);
+    expect(trimPreview).toHaveBeenCalledWith({
+      options: {
+        drop_all_context: true,
+        drop_all_memories: false,
+        drop_project_information: false,
+        strip_metering: false,
+      },
+    });
   });
 
   const managedThreads: [string, Partial<ChatThread>][] = [

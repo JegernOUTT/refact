@@ -230,7 +230,15 @@ fn defaults<'a>(
         effective.apply_project_overrides(&project);
         let caps = caps(ctx).await?;
         let d = &caps.defaults;
-        let resolved = json!({"chat":d.chat_default_model,"chat_model_2":d.chat_model_2,"task_planner_agent_model":d.task_planner_agent_model,"chat_light":d.chat_light_model,"chat_thinking":d.chat_thinking_model,"chat_buddy":d.chat_buddy_model});
+        let resolved = json!({
+            "chat": d.chat_default_model,
+            "chat_model_2": d.chat_model_2,
+            "task_planner_agent_model": d.task_planner_agent_model,
+            "chat_light": d.chat_light_model,
+            "chat_thinking": d.chat_thinking_model,
+            "chat_buddy": d.chat_buddy_model,
+            "chat_memory": d.chat_memory_model,
+        });
         let marks = |slot: &str, model: &str| {
             let overridden = to_value(&project).ok().is_some_and(|p| !p[slot].is_null());
             format!(
@@ -292,6 +300,11 @@ pub(super) fn change_functions() -> Vec<EngineFn> {
                 for name in SLOTS {
                     slots.insert(name.to_string(), slot.clone());
                 }
+                slots.insert("chat_memory".into(), json!({
+                    "type":["object","null"],"additionalProperties":false,"required":["model"],
+                    "properties":{"model":{"type":"string"}},
+                    "description":"Exact catalog model ID for optional memory analysis. Empty string: local search only. null: reset this scope."
+                }));
                 slots.insert("completion_model".into(), json!({"type":["string","null"],"description":"Legacy ignored input; has no effect."}));
                 slots.insert("embedding_model".into(), json!({"type":["string","null"],"description":"Legacy ignored input; has no effect."}));
                 json!({"type":"object","additionalProperties":false,"required":["scope","slots"],"properties":{
@@ -334,6 +347,7 @@ fn slot_of<'a>(
         "chat_light" => &mut defaults.chat_light,
         "chat_thinking" => &mut defaults.chat_thinking,
         "chat_buddy" => &mut defaults.chat_buddy,
+        "chat_memory" => &mut defaults.chat_memory,
         _ => return None,
     })
 }
@@ -349,6 +363,7 @@ fn project_slot<'a>(
         "chat_light" => &mut defaults.chat_light,
         "chat_thinking" => &mut defaults.chat_thinking,
         "chat_buddy" => &mut defaults.chat_buddy,
+        "chat_memory" => &mut defaults.chat_memory,
         _ => return None,
     })
 }
@@ -391,6 +406,11 @@ fn validate_slot(
     let Some(model) = value.model.as_deref().filter(|m| !m.is_empty()) else {
         return Ok(());
     };
+    if slot == "chat_memory" && !caps.chat_models.contains_key(model) {
+        return Err(EngineError::Type(
+            "chat_memory.model: an exact catalog model ID is required".into(),
+        ));
+    }
     let record = crate::caps::resolve_chat_model(caps.clone(), model)
         .map_err(|e| EngineError::Type(format!("{slot}.model: {e}")))?;
     if let Some(effort) = &value.reasoning_effort {
@@ -541,6 +561,15 @@ fn set_defaults_preview<'a>(
                         (!n.is_null()).then(|| n.clone()),
                     ));
                 }
+            }
+            if name == "chat_memory" {
+                // Empty disables analysis; removing the override can re-enable the global model.
+                let inherited = effective_slot_model(ctx, &caps, &target, name).await?;
+                provider_moves |= moves_provider(
+                    old_json["model"].as_str().or(inherited.as_deref()),
+                    new_json["model"].as_str().or(inherited.as_deref()),
+                );
+                continue;
             }
             let before = match old_json["model"].as_str().filter(|m| !m.is_empty()) {
                 Some(model) => Some(model.to_string()),

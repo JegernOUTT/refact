@@ -27,7 +27,9 @@ impl KnowledgeGraph {
             let kind = doc.frontmatter.kind_or_default();
 
             if !doc.frontmatter.is_active() {
-                report.inactive_docs.push(doc.path.clone());
+                if doc.frontmatter.superseded_by.is_none() {
+                    report.inactive_docs.push(doc.path.clone());
+                }
                 continue;
             }
 

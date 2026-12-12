@@ -31,7 +31,6 @@ const ARCHIVED_MEMORIES_DIR: &str = "archived";
 const MEMORY_INBOX_CURSOR_FILE: &str = ".mem_inbox_cursor";
 const DEFAULT_INBOX_LIMIT: usize = 20;
 const STALE_PROGRESS_DAYS: i64 = 7;
-const MAX_MEMORIES_CHARS: usize = 120_000;
 const MAX_DUPLICATE_MEMORIES: usize = 500;
 const MAX_DUPLICATE_COMPARISONS: usize = 10_000;
 const MEMORY_ACCESS_AUDIT_FILE: &str = ".mem_access_audit.jsonl";
@@ -2740,7 +2739,6 @@ impl Tool for ToolTaskMemoriesGet {
                     memories.len(),
                     MEMORY_TRUST_NOTE
                 );
-                let mut total_chars = output.len();
 
                 for (path, frontmatter, content) in &memories {
                     let filename = path.file_name().unwrap_or_default().to_string_lossy();
@@ -2751,20 +2749,7 @@ impl Tool for ToolTaskMemoriesGet {
                         content
                     );
 
-                    if total_chars + entry.len() > MAX_MEMORIES_CHARS {
-                        output.push_str(&format!(
-                            "\n[TRUNCATED: {} more memories not shown. Use format='paths' to see all.]\n",
-                            memories.len()
-                                - memories
-                                    .iter()
-                                    .position(|(p, _, _)| p == path)
-                                    .unwrap_or(0)
-                        ));
-                        break;
-                    }
-
                     output.push_str(&entry);
-                    total_chars += entry.len();
                 }
 
                 output
@@ -3395,6 +3380,32 @@ mod tests {
                 MemoryAccessDecision::Allowed
             );
         }
+    }
+
+    #[tokio::test]
+    async fn task_mem_get_keeps_long_visible_bodies_and_excludes_private_notes() {
+        let (_temp, gcx, task_dir) = make_scoped_task_workspace().await;
+        let body = format!(
+            "first{}middle{}last",
+            "a".repeat(64_000),
+            "λ".repeat(64_000)
+        );
+        write_memory_with_body(
+            &task_dir.join(MEMORIES_DIR),
+            "long.md",
+            TaskMemoryFrontmatter {
+                task_id: Some("task-1".into()),
+                namespace: MemoryNamespace::Task,
+                ..Default::default()
+            },
+            &body,
+        )
+        .await;
+        let ccx = make_ccx_as(gcx, "agents", Some("A-2")).await;
+        let output = run_tool_text(&mut ToolTaskMemoriesGet::new(), ccx, &args(&[])).await;
+        assert!(output.contains(&body));
+        assert!(output.contains("shared needle body"));
+        assert!(!output.contains("private needle body"));
     }
 
     #[tokio::test]

@@ -1,5 +1,4 @@
 use std::sync::Arc;
-use std::collections::HashSet;
 use tracing::{info, warn};
 use tokenizers::Tokenizer;
 use indexmap::IndexMap;
@@ -7,14 +6,12 @@ use refact_core::ast_types::SymbolType;
 
 use refact_core::chat_types::{ContextFile, PostprocessSettings};
 use refact_core::ast_types::AstDefinition;
-use refact_core::custom_error::{first_n_chars, last_n_chars};
-use refact_core::chunk_utils::count_text_tokens_with_fallback;
-use crate::line_truncation::truncate_context_line;
+use refact_core::custom_error::last_n_chars;
+use refact_core::chunk_utils::official_text_hashing_function;
 use crate::pp_context_provider::PPContextTrait;
 use crate::pp_utils::{
     color_with_gradient_type, colorize_comments_up, colorize_if_more_useful, colorize_minus_one,
-    colorize_parentof, downgrade_lines_if_subsymbol, pp_ast_markup_files,
-    pp_load_files_without_ast,
+    colorize_parentof, downgrade_lines_if_subsymbol,
 };
 
 pub const RESERVE_FOR_QUESTION_AND_FOLLOWUP: usize = 1024;
@@ -51,7 +48,7 @@ fn collect_lines_from_files(
             let a = FileLine {
                 file_ref: file_ref.clone(),
                 line_n,
-                line_content: truncate_context_line(line),
+                line_content: line.to_owned(),
                 useful: 0.0,
                 color: "".to_string(),
                 take: false,
@@ -321,217 +318,66 @@ pub async fn pp_color_lines(
     lines_in_files
 }
 
-async fn pp_limit_and_merge(
-    lines_in_files: &mut IndexMap<String, Vec<FileLine>>,
-    tokenizer: Option<Arc<Tokenizer>>,
-    tokens_limit: usize,
-    single_file_mode: bool,
-    settings: &PostprocessSettings,
-) -> (Vec<ContextFile>, Vec<String>) {
-    let mut lines_by_useful = lines_in_files.values_mut().flatten().collect::<Vec<_>>();
-
-    lines_by_useful.sort_by(|a, b| {
-        let av = a.useful + a.file_ref.cpath_symmetry_breaker;
-        let bv = b.useful + b.file_ref.cpath_symmetry_breaker;
-        bv.partial_cmp(&av).unwrap_or(std::cmp::Ordering::Equal)
-    });
-
-    let total_lines_considered = lines_by_useful.len();
-    let mut tokens_count = 0;
-    let mut lines_take_cnt = 0;
-    let mut lines_skipped_by_budget = 0;
-    let mut files_skipped_by_limit = 0;
-    let mut _budget_exceeded = false;
-    let mut files_mentioned_set = HashSet::new();
-    let mut files_mentioned_sequence = vec![];
-    for line_ref in lines_by_useful.iter_mut() {
-        if !line_ref.take_ignoring_floor && line_ref.useful <= settings.take_floor {
-            continue;
-        }
-        let mut ntokens =
-            count_text_tokens_with_fallback(tokenizer.clone(), &line_ref.line_content);
-
-        if !files_mentioned_set.contains(&line_ref.file_ref.cpath) {
-            if files_mentioned_set.len() >= settings.max_files_n {
-                files_skipped_by_limit += 1;
-                continue;
-            }
-            files_mentioned_set.insert(line_ref.file_ref.cpath.clone());
-            files_mentioned_sequence.push(line_ref.file_ref.cpath.clone());
-            if !single_file_mode {
-                ntokens += count_text_tokens_with_fallback(
-                    tokenizer.clone(),
-                    &line_ref.file_ref.cpath.as_str(),
-                );
-                ntokens += 5;
-            }
-        }
-        if tokens_count + ntokens > tokens_limit {
-            _budget_exceeded = true;
-            lines_skipped_by_budget += 1;
-            continue;
-        }
-        tokens_count += ntokens;
-        line_ref.take = true;
-        lines_take_cnt += 1;
-    }
-    if DEBUG >= 1 {
-        info!(
-            "{} lines in {} files  =>  tokens {} < {} tokens limit  =>  {} lines in {} files",
-            lines_by_useful.len(),
-            lines_in_files.len(),
-            tokens_count,
-            tokens_limit,
-            lines_take_cnt,
-            files_mentioned_sequence.len()
-        );
-    }
-    if DEBUG >= 2 {
-        for lines in lines_in_files.values() {
-            let mut t = String::new();
-            for line_ref in lines.iter() {
-                t.push_str(
-                    format!(
-                        "{} {}:{:04} {:>7.3} {:43} {:43}\n",
-                        if line_ref.take { "take" } else { "dont" },
-                        last_n_chars(&line_ref.file_ref.cpath, 30),
-                        line_ref.line_n,
-                        line_ref.useful,
-                        first_n_chars(&line_ref.line_content, 40),
-                        first_n_chars(&line_ref.color, 40),
-                    )
-                    .as_str(),
-                );
-            }
-            info!("\n{}", t);
-        }
-    }
-
-    let mut context_files_merged = vec![];
-    for cpath in files_mentioned_sequence.iter() {
-        let lines = lines_in_files.get_mut(cpath).unwrap();
-        if lines.is_empty() {
-            continue;
-        }
-        let file_ref = lines.first().unwrap().file_ref.clone();
-        let cpath = file_ref.cpath.clone();
-        let (mut out, mut first_line, mut last_taken_line, mut prev_line, mut anything) =
-            (String::new(), 0, 0, 0, false);
-        let total_line_count = lines.len();
-        for (i, line_ref) in lines.iter_mut().enumerate() {
-            if !line_ref.take {
-                continue;
-            }
-            if !anything {
-                first_line = i;
-            }
-            anything = true;
-            last_taken_line = i;
-            if i > prev_line + 1 {
-                out.push_str(&format!(
-                    "... ({} lines omitted of {} total; raise pp_max_tool_budget_tokens in settings)\n",
-                    i - prev_line - 1,
-                    total_line_count
-                ));
-            }
-            out.push_str(&format!(
-                "{:4} | {}\n",
-                line_ref.line_n + 1,
-                line_ref.line_content
-            ));
-            prev_line = i;
-        }
-        if total_line_count > prev_line + 1 {
-            out.push_str(&format!(
-                "... ({} trailing lines omitted of {} total; raise pp_max_tool_budget_tokens in settings)\n",
-                total_line_count - prev_line - 1,
-                total_line_count
-            ));
-        }
-        if DEBUG >= 2 {
-            info!("file {:?}:\n{}", cpath, out);
-        } else if DEBUG == 1 {
-            info!(
-                "file {:?}:{}-{}",
-                cpath,
-                first_line + 1,
-                last_taken_line + 1
-            );
-        }
-        if !anything {
-            continue;
-        }
-        let total_lines = lines.len();
-        let out_line1 = first_line + 1;
-        let out_line2 = last_taken_line + 1;
-        if out_line1 > total_lines || out_line2 > total_lines {
-            warn!(
-                "Output line numbers ({}, {}) exceed file length {} for {:?}, clamping",
-                out_line1, out_line2, total_lines, file_ref.cpath
-            );
-        }
-        context_files_merged.push(ContextFile {
-            file_name: file_ref.shorter_path.clone(),
-            file_content: out.clone(),
-            line1: out_line1.min(total_lines).max(1),
-            line2: out_line2.min(total_lines).max(1),
-            file_rev: file_ref.file_rev.clone(),
-            symbols: vec![],
-            gradient_type: -1,
-            usefulness: 0.0,
-            skip_pp: false,
-        });
-    }
-
-    let mut notes = Vec::new();
-    if lines_skipped_by_budget > 0 {
-        notes.push(format!(
-            "⚠️ token budget: showing {} of {} lines, {} skipped ({} of ~{} tokens); raise pp_max_tool_budget_tokens in settings",
-            lines_take_cnt,
-            total_lines_considered,
-            lines_skipped_by_budget,
-            tokens_count,
-            tokens_limit
-        ));
-    }
-    if files_skipped_by_limit > 0 {
-        notes.push(format!(
-            "⚠️ {} files skipped due to max files limit",
-            files_skipped_by_limit
-        ));
-    }
-
-    (context_files_merged, notes)
-}
-
 pub async fn postprocess_context_files(
     ctx: Arc<dyn PPContextTrait>,
     context_file_vec: &mut Vec<ContextFile>,
-    tokenizer: Option<Arc<Tokenizer>>,
-    tokens_limit: usize,
-    single_file_mode: bool,
-    settings: &PostprocessSettings,
+    _tokenizer: Option<Arc<Tokenizer>>,
+    _tokens_limit: usize,
+    _single_file_mode: bool,
+    _settings: &PostprocessSettings,
 ) -> (Vec<ContextFile>, Vec<String>) {
-    let mut pp_settings = settings.clone();
-    if pp_settings.max_files_n == 0 {
-        warn!("postprocess_context_files called with max_files_n=0, clamping to 1");
-        pp_settings.max_files_n = 1;
+    let mut files = Vec::new();
+    let mut notes = Vec::new();
+    for mut file in context_file_vec.iter().cloned() {
+        if file.skip_pp && (!file.file_content.is_empty() || file.file_name.contains("://")) {
+            file.file_rev
+                .get_or_insert_with(|| official_text_hashing_function(&file.file_content));
+            files.push(file);
+            continue;
+        }
+        let text = if !file.file_content.is_empty() {
+            std::mem::take(&mut file.file_content)
+        } else {
+            match ctx
+                .read_file(&std::path::PathBuf::from(&file.file_name))
+                .await
+            {
+                Ok(text) => text,
+                Err(e) => {
+                    warn!("Failed to load file {}: {}", file.file_name, e);
+                    notes.push(format!("⚠️ Failed to load `{}`: {}", file.file_name, e));
+                    continue;
+                }
+            }
+        };
+        file.file_rev = Some(official_text_hashing_function(&text));
+        let start = file.line1.max(1);
+        let end = if file.line2 == 0 {
+            usize::MAX
+        } else {
+            file.line2
+        };
+        let mut last = 0;
+        for (i, line) in text
+            .split_inclusive('\n')
+            .enumerate()
+            .take(end)
+            .skip(start - 1)
+        {
+            last = i + 1;
+            file.file_content
+                .push_str(&format!("{:4} | {}", last, line));
+        }
+        if last == 0 && !text.is_empty() {
+            notes.push(format!(
+                "⚠️ Requested range {}-{} outside `{}`",
+                file.line1, file.line2, file.file_name
+            ));
+            continue;
+        }
+        file.line1 = if last == 0 { 0 } else { start };
+        file.line2 = last;
+        files.push(file);
     }
-
-    let files_marked_up = if pp_settings.use_ast_based_pp {
-        pp_ast_markup_files(ctx.clone(), context_file_vec).await
-    } else {
-        pp_load_files_without_ast(ctx.clone(), context_file_vec).await
-    };
-
-    let mut lines_in_files = pp_color_lines(context_file_vec, files_marked_up, &pp_settings).await;
-
-    pp_limit_and_merge(
-        &mut lines_in_files,
-        tokenizer,
-        tokens_limit,
-        single_file_mode,
-        &pp_settings,
-    )
-    .await
+    (files, notes)
 }

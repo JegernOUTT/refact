@@ -13,13 +13,12 @@ import {
 } from "../../components/ui";
 import {
   knowledgeGraphApi,
+  type MemoryDetails,
+  type MemoryNode,
   useGetKnowledgeGraphQuery,
   useRelinkMemoriesMutation,
 } from "../../services/refact/knowledgeGraphApi";
-import type {
-  KnowledgeGraphNode,
-  KnowledgeMemoRecord,
-} from "../../services/refact/types";
+import type { KnowledgeMemoRecord } from "../../services/refact/types";
 import { useAppDispatch } from "../../hooks/useAppDispatch";
 import { KnowledgeGraphView } from "./KnowledgeGraphView";
 import { isActiveKnowledgeDocNode } from "./knowledgeGraphFilters";
@@ -28,7 +27,7 @@ import { MemoryListView } from "./MemoryListView";
 import { MemoryTagFilter } from "./MemoryTagFilter";
 import styles from "./KnowledgeWorkspace.module.css";
 
-type KnowledgeTab = "memories" | "graph";
+type KnowledgeTab = "memories" | "graph" | "superseded";
 type MemorySortKey = "date" | "kind" | "title" | "tagCount";
 
 const sortLabels: Record<MemorySortKey, string> = {
@@ -39,13 +38,14 @@ const sortLabels: Record<MemorySortKey, string> = {
 };
 
 function nodeToRecord(
-  node: KnowledgeGraphNode,
-  content = "",
-): KnowledgeMemoRecord {
+  node: MemoryNode,
+  details: MemoryDetails = { content: "" },
+) {
   return {
+    ...details,
     memid: node.id,
     tags: node.tags ?? [],
-    content,
+    has_source: node.has_source,
     title: node.title ?? node.label,
     kind: node.kind ?? node.node_type.replace("doc_", ""),
     file_path: node.file_path,
@@ -100,7 +100,7 @@ export function KnowledgeWorkspace() {
   const [selectedId, setSelectedId] = useState<string | null>(null);
   const [details, setDetails] = useState<{
     id: string;
-    memory: KnowledgeMemoRecord | null;
+    memory: (KnowledgeMemoRecord & MemoryDetails) | null;
     error?: true;
   } | null>(null);
   const detailRequest = useRef<{ abort: () => void } | null>(null);
@@ -168,14 +168,28 @@ export function KnowledgeWorkspace() {
     [filteredDocNodes, linkedIds],
   );
 
-  const activeTabIndex = activeTab === "memories" ? 0 : 1;
+  const superseded = useMemo(
+    () =>
+      sortMemories(
+        (graph?.superseded ?? []).map((node) => nodeToRecord(node)),
+        "date",
+      ),
+    [graph],
+  );
+  const activeTabIndex = { memories: 0, graph: 1, superseded: 2 }[activeTab];
+  const visibleNodes =
+    activeTab === "superseded" ? graph?.superseded ?? [] : allDocNodes;
 
   const detailNode = details
-    ? allDocNodes.find((node) => node.id === details.id)
+    ? visibleNodes.find((node) => node.id === details.id)
+    : undefined;
+  const replacementId = details?.memory?.superseded_by;
+  const replacement = replacementId
+    ? allDocNodes.find((node) => node.id === replacementId)
     : undefined;
 
   const handleOpenMemory = (id: string) => {
-    const node = allDocNodes.find((candidate) => candidate.id === id);
+    const node = visibleNodes.find((candidate) => candidate.id === id);
     if (!node) return;
     setSelectedId(id);
     detailRequest.current?.abort();
@@ -194,9 +208,16 @@ export function KnowledgeWorkspace() {
     detailRequest.current = request;
     void request
       .unwrap()
-      .then(({ content }) => {
-        if (detailRequest.current === request)
-          setDetails({ id, memory: nodeToRecord(node, content) });
+      .then((result) => {
+        if (detailRequest.current !== request) return;
+        if (
+          (node.node_type === "doc_deprecated") !==
+          Boolean(result.superseded_by)
+        ) {
+          setDetails({ id, memory: null, error: true });
+          return;
+        }
+        setDetails({ id, memory: nodeToRecord(node, result) });
       })
       .catch(() => {
         if (detailRequest.current === request)
@@ -214,7 +235,7 @@ export function KnowledgeWorkspace() {
     setDetails(null);
   };
 
-  const handleMemoryDeleted = () => {
+  const handleMemoryRemoved = () => {
     handleCloseDetails();
     setSelectedId(null);
   };
@@ -269,10 +290,11 @@ export function KnowledgeWorkspace() {
         <Tabs.List
           activeIndex={activeTabIndex}
           className={styles.tabList}
-          itemCount={2}
+          itemCount={3}
         >
           <Tabs.Trigger value="memories">Memories</Tabs.Trigger>
           <Tabs.Trigger value="graph">Graph</Tabs.Trigger>
+          <Tabs.Trigger value="superseded">Superseded</Tabs.Trigger>
         </Tabs.List>
 
         <Tabs.Content className={styles.tabContent} value="memories">
@@ -351,6 +373,20 @@ export function KnowledgeWorkspace() {
             </div>
           </Surface>
         </Tabs.Content>
+        <Tabs.Content className={styles.tabContent} value="superseded">
+          <Surface className={styles.listSection} variant="plain">
+            <div className={styles.controls}>
+              Superseded memories are excluded from search. Open one to see why
+              or restore it.
+            </div>
+            <MemoryListView
+              memories={superseded}
+              selectedId={selectedId}
+              onSelectId={handleOpenMemory}
+              linkedIds={new Set()}
+            />
+          </Surface>
+        </Tabs.Content>
       </Tabs>
 
       <Sheet
@@ -396,7 +432,9 @@ export function KnowledgeWorkspace() {
               details.memory.file_path === detailNode?.file_path ? (
               <MemoryDetailsEditor
                 memory={details.memory}
-                onMemoryDeleted={handleMemoryDeleted}
+                replacementTitle={replacement?.title ?? replacement?.label}
+                onMemoryDeleted={handleMemoryRemoved}
+                onMemoryRestored={handleMemoryRemoved}
               />
             ) : (
               <LoadingState label="Loading memory content..." />

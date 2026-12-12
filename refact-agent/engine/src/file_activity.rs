@@ -39,21 +39,7 @@ pub enum WriteKind {
     Renamed,
 }
 
-#[derive(Clone, Debug, Serialize)]
-pub struct ReadObservation {
-    pub actor: String,
-    pub key: String,
-    pub path: String,
-    pub alias: Option<String>,
-    pub line1: usize,
-    pub line2: usize,
-    pub total_lines: usize,
-    pub whole: bool,
-    pub partial_reason: Option<String>,
-    pub bytes: u64,
-    pub digest: String,
-    pub at_ms: u64,
-}
+pub use refact_core::chat_types::ReadObservation;
 
 #[derive(Clone, Debug, Serialize)]
 pub struct WriteObservation {
@@ -938,7 +924,7 @@ fn validate_write(
     Ok(guard)
 }
 
-pub fn record_visible_read(
+pub(crate) fn visible_read(
     actor: &str,
     file: &refact_core::chat_types::ContextFile,
     text: &str,
@@ -960,7 +946,7 @@ pub fn record_visible_read(
             .iter()
             .enumerate()
             .all(|(index, (line, content))| *line == index + 1 && *content == expected[index]);
-    record_read(
+    make_read(
         Some(actor),
         Path::new(&file.file_name),
         text,
@@ -982,38 +968,83 @@ pub fn record_read(
     total_lines: usize,
     partial_reason: Option<String>,
 ) -> ReadObservation {
+    let observation = make_read(
+        actor,
+        path,
+        content,
+        line1,
+        line2,
+        total_lines,
+        partial_reason,
+    );
+    publish_read(&observation);
+    observation
+}
+
+fn make_read(
+    actor: Option<&str>,
+    path: &Path,
+    content: &str,
+    line1: usize,
+    line2: usize,
+    total_lines: usize,
+    partial_reason: Option<String>,
+) -> ReadObservation {
     let (key, alias) = resolve_key(path);
     let digest = digest_of(content);
     let at_ms = now_ms();
     let whole = partial_reason.is_none() && line1 <= 1 && line2 >= total_lines;
-    let observation = ReadObservation {
+    ReadObservation {
         actor: actor.unwrap_or_default().to_string(),
-        key: key.clone(),
+        key,
         path: path.to_string_lossy().to_string(),
         alias,
         line1,
         line2,
         total_lines,
         whole,
-        partial_reason: partial_reason.clone(),
+        partial_reason,
         bytes: content.len() as u64,
-        digest: digest.clone(),
+        digest,
         at_ms,
-    };
+    }
+}
+
+pub fn publish_visible_reads(messages: &mut [refact_core::chat_types::ChatMessage]) {
+    for message in messages {
+        let reads = std::mem::take(&mut message.pending_reads);
+        if reads.is_empty()
+            || !matches!(
+                message.content,
+                refact_core::chat_types::ChatContent::ContextFiles(_)
+            )
+        {
+            continue;
+        }
+        for read in &reads {
+            publish_read(read);
+        }
+        message
+            .extra
+            .insert("read_stamps".into(), serde_json::json!(reads));
+    }
+}
+
+pub fn publish_read(observation: &ReadObservation) {
     let max_reads = settings().max_read_stamps.max(1);
     let stored = observation.clone();
-    let actor_owned = actor.map(|a| a.to_string());
+
     crate::coordination::file_provenance::observe(
         crate::coordination::file_provenance::ObservedActivity {
-            file_key: key.clone(),
+            file_key: observation.key.clone(),
             file_alias: observation.alias.clone(),
             path: observation.path.clone(),
-            actor: actor_owned.clone(),
+            actor: (!observation.actor.is_empty()).then(|| observation.actor.clone()),
             tool: "read".to_string(),
             access: refact_work_core::AccessKind::Read,
             digest_before: None,
-            digest_after: Some(digest.clone()),
-            at_ms: at_ms as i64,
+            digest_after: Some(observation.digest.clone()),
+            at_ms: observation.at_ms as i64,
         },
     );
     write_registry(move |reg| {
@@ -1025,7 +1056,6 @@ pub fn record_read(
         OBSERVATIONS_REVISION.fetch_add(1, Ordering::Release);
         crate::event_bus_core::signals::work::WORK_CHANGED.bump();
     });
-    observation
 }
 
 /// Query surface for the work catalogue. `project` filters by path prefix.

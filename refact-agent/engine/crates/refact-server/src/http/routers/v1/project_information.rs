@@ -12,7 +12,7 @@ use crate::chat::system_context::{
     SystemInfo, find_instruction_files, find_project_configs, gather_git_info, detect_environments,
     generate_compact_project_tree, generate_git_info_prompt, generate_environment_instructions,
 };
-use crate::memories::load_memories_by_tags_from_index;
+use crate::memories::load_standing_memories_from_index;
 
 pub use crate::yaml_configs::project_information::{
     ProjectInformationConfig, load_project_information_config, override_key,
@@ -291,20 +291,12 @@ pub async fn project_information_preview(
 
     if config.sections.instruction_files.enabled {
         let instruction_files = find_instruction_files(&project_dirs).await;
-        let default_max_chars = config
-            .sections
-            .instruction_files
-            .max_chars_per_item
-            .unwrap_or(8000);
         let overrides = &config.sections.instruction_files.overrides;
 
         for (idx, file) in instruction_files.iter().enumerate() {
             let key = override_key(&file.file_path, &project_dirs);
             let file_override = overrides.get(&key);
             let file_enabled = file_override.and_then(|o| o.enabled).unwrap_or(true);
-            let max_chars_per_item = file_override
-                .and_then(|o| o.max_chars)
-                .unwrap_or(default_max_chars);
 
             let raw_content = if let Some(ref processed) = file.processed_content {
                 format!("# Filtered content\n\n{}", processed)
@@ -314,20 +306,19 @@ pub async fn project_information_preview(
                     Err(_) => "[Could not read file]".to_string(),
                 }
             };
-            let tr = truncate_to_chars(&raw_content, max_chars_per_item);
             blocks.push(ProjectInfoBlock {
                 id: format!("instruction_file_{}", idx),
                 section: "instruction_files".into(),
                 title: file.file_name.clone(),
                 path: Some(key),
-                char_count: if file_enabled { tr.char_count } else { 0 },
-                original_char_count: if tr.truncated {
-                    Some(tr.original_char_count)
+                char_count: if file_enabled {
+                    count_chars(&raw_content)
                 } else {
-                    None
+                    0
                 },
-                content: tr.content,
-                truncated: tr.truncated,
+                original_char_count: None,
+                content: raw_content,
+                truncated: false,
                 enabled: file_enabled,
             });
         }
@@ -377,10 +368,9 @@ pub async fn project_information_preview(
     }
 
     if config.sections.memories.enabled {
-        let memory_tags = &["preference", "lesson", "insight", "pattern"];
         let max_items = config.sections.memories.max_items.unwrap_or(30);
-        let memories = load_memories_by_tags_from_index(gcx.clone(), memory_tags, max_items).await;
-        let default_max_chars = config.sections.memories.max_chars_per_item.unwrap_or(2000);
+        let memories =
+            load_standing_memories_from_index(gcx.clone(), &project_dirs, max_items).await;
         let overrides = &config.sections.memories.overrides;
 
         for (idx, memo) in memories.iter().enumerate() {
@@ -390,11 +380,7 @@ pub async fn project_information_preview(
                 .map(|p| override_key(p, &project_dirs));
             let file_override = key.as_ref().and_then(|k| overrides.get(k));
             let file_enabled = file_override.and_then(|o| o.enabled).unwrap_or(true);
-            let max_chars_per_item = file_override
-                .and_then(|o| o.max_chars)
-                .unwrap_or(default_max_chars);
 
-            let tr = truncate_to_chars(&memo.content, max_chars_per_item);
             let title = memo
                 .file_path
                 .as_ref()
@@ -406,20 +392,20 @@ pub async fn project_information_preview(
                 section: "memories".into(),
                 title,
                 path: key.or(abs_path_str),
-                char_count: if file_enabled { tr.char_count } else { 0 },
-                original_char_count: if tr.truncated {
-                    Some(tr.original_char_count)
+                char_count: if file_enabled {
+                    count_chars(&memo.content)
                 } else {
-                    None
+                    0
                 },
-                content: tr.content,
-                truncated: tr.truncated,
+                original_char_count: None,
+                content: memo.content.clone(),
+                truncated: false,
                 enabled: file_enabled,
             });
         }
 
         if memories.is_empty() {
-            let content = "No memories found".to_string();
+            let content = "No standing memories found".to_string();
             blocks.push(ProjectInfoBlock {
                 id: "memories_empty".into(),
                 section: "memories".into(),

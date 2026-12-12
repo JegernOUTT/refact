@@ -281,9 +281,25 @@ async fn knowledge_graph_hides_referenced_files_of_blocked_zones() {
 }
 
 #[tokio::test]
-async fn enrichment_preview_needs_the_llm_budget() {
+async fn static_preview_does_not_require_an_llm_budget() {
     let (dir, app, _) = fixture().await;
     coordination(&dir, "python_max_llm_calls: 0\n");
+    let m = run(
+        &app,
+        "(await engine('knowledge.enrichment_preview', text='hello'))['data']",
+    )
+    .await;
+    assert_eq!(result(&m)["rewritten_text"], "hello");
+    assert_eq!(result(&m)["items"], serde_json::json!([]));
+}
+
+#[tokio::test]
+async fn configured_enrichment_preview_needs_the_llm_budget() {
+    let (dir, app, _) = fixture().await;
+    coordination(&dir, "python_max_llm_calls: 0\n");
+    let mut caps = crate::caps::CodeAssistantCaps::default();
+    caps.defaults.chat_memory_model = "test/memory".into();
+    crate::global_context::tests::install_stamped_caps(&app.gcx, Arc::new(caps), 1).await;
     let m = run(&app, "try:\n    await engine('knowledge.enrichment_preview', text='hello')\n    r = 'ran'\nexcept PermissionError as e:\n    r = str(e)\nr").await;
     assert!(
         result(&m)

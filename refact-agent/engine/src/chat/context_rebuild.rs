@@ -1535,87 +1535,20 @@ async fn rebuild_session_checked(
     result
 }
 
-const REBUILD_OMITTED_OUTPUT: &str = "[Tool output omitted to fit reconstruction context.]";
-
-fn drop_largest_rebuild_artifact(messages: &mut Vec<ChatMessage>) -> bool {
-    use refact_core::chat_types::ChatContent;
-
-    let mut largest = None;
-    for (index, message) in messages.iter().enumerate() {
-        if !matches!(message.role.as_str(), "tool" | "diff" | "context_file")
-            || message.preserve == Some(true)
-            || message
-                .tool_calls
-                .as_ref()
-                .is_some_and(|calls| !calls.is_empty())
-            || message.extra.contains_key(ABANDONED_RESULT_EXTRA)
-            || refact_chat_api::diagnostics::is_never_model_visible(message)
-        {
-            continue;
-        }
-        let mut consider = |file_index, bytes, whole_message| {
-            let min_bytes = if whole_message && !message.tool_call_id.is_empty() {
-                REBUILD_OMITTED_OUTPUT.len()
-            } else if whole_message && messages.len() == 1 {
-                return;
-            } else {
-                0
-            };
-            if bytes > min_bytes && largest.is_none_or(|(_, _, best)| bytes > best) {
-                largest = Some((index, file_index, bytes));
-            }
-        };
-        let visible = refact_core::edit_results::project_edit_result(message);
-        match &visible.content {
-            ChatContent::SimpleText(text) => consider(None, text.len(), true),
-            ChatContent::Multimodal(elements) => consider(
-                None,
-                elements.iter().map(|element| element.m_content.len()).sum(),
-                true,
-            ),
-            ChatContent::ContextFiles(files) => {
-                for (file_index, file) in files.iter().enumerate() {
-                    consider(
-                        Some(file_index),
-                        file.file_name.len() + file.file_content.len(),
-                        files.len() == 1,
-                    );
-                }
-            }
-        }
-    }
-    let Some((index, file_index, _)) = largest else {
-        return false;
-    };
-    let message = &mut messages[index];
-    if let (Some(file_index), ChatContent::ContextFiles(files)) = (file_index, &mut message.content)
-    {
-        if files.len() > 1 {
-            files.remove(file_index);
-            return true;
-        }
-    }
-    if message.tool_call_id.is_empty() {
-        messages.remove(index);
-    } else {
-        message.role = "tool".into();
-        message.content = ChatContent::SimpleText(REBUILD_OMITTED_OUTPUT.into());
-        message.extra.remove("edit_result");
-    }
-    true
-}
-
-async fn retry_reconstruction_input<T, F>(
+async fn retry_reconstruction_input<T, F, S>(
     messages: Vec<ChatMessage>,
     abort: &AtomicBool,
     abort_token: &tokio_util::sync::CancellationToken,
+    spill: impl FnOnce(Vec<ChatMessage>) -> S,
     mut reconstruct: impl FnMut(Arc<Vec<ChatMessage>>) -> F,
-) -> Result<T, String>
+) -> Result<(T, Vec<ChatMessage>), String>
 where
     F: std::future::Future<Output = Result<T, ReconstructionFailure>> + Send,
+    S: std::future::Future<Output = Result<Vec<ChatMessage>, String>> + Send,
 {
     let cancelled = || abort.load(Ordering::SeqCst) || abort_token.is_cancelled();
     let mut messages = Arc::new(messages);
+    let mut spill = Some(spill);
     loop {
         if cancelled() {
             return Err(SKIP_CANCELLED.into());
@@ -1624,16 +1557,64 @@ where
         if cancelled() {
             return Err(SKIP_CANCELLED.into());
         }
-        if outcome
-            .as_ref()
-            .is_err_and(|err| err.context_rejected
-                && !crate::subchat::terminal_provider_delivery_failure(&err.message))
-            && drop_largest_rebuild_artifact(Arc::make_mut(&mut messages))
-        {
-            continue;
+        match outcome {
+            Ok(output) => return Ok((output, result_references(&messages))),
+            Err(err)
+                if err.context_rejected
+                    && !crate::subchat::terminal_provider_delivery_failure(&err.message) =>
+            {
+                let Some(spill) = spill.take() else {
+                    return Err(err.message);
+                };
+                if !crate::python_tool::result_artifact::over_budget(&messages, 0) {
+                    return Err(err.message);
+                }
+                messages = Arc::new(spill(Arc::unwrap_or_clone(messages)).await?);
+            }
+            Err(err) => return Err(err.message),
         }
-        return outcome.map_err(|err| err.message);
     }
+}
+
+pub(crate) fn result_references(messages: &[ChatMessage]) -> Vec<ChatMessage> {
+    use std::collections::{BTreeMap, BTreeSet};
+    let mut links = BTreeMap::<&str, BTreeSet<&std::path::Path>>::new();
+    for message in messages {
+        let current = message
+            .extra
+            .get("result_artifact")
+            .and_then(|a| a["uri"].as_str());
+        let previous = message
+            .extra
+            .get("result_references")
+            .and_then(|a| a.as_array())
+            .into_iter()
+            .flatten()
+            .filter_map(|v| v.as_str());
+        for uri in current.into_iter().chain(previous) {
+            links
+                .entry(uri)
+                .or_default()
+                .extend(crate::privacy::filename_filter::artifact_sources(message));
+        }
+    }
+    links
+        .into_iter()
+        .map(|(uri, sources)| {
+            let mut note = ChatMessage::new(
+                "plain_text".into(),
+                format!("Original tool and context evidence (read via Python):\n{uri}",),
+            );
+            note.message_id = uuid::Uuid::new_v4().to_string();
+            note.extra
+                .insert("result_references".into(), serde_json::json!([uri]));
+            if !sources.is_empty() {
+                note.extra
+                    .insert("result_sources".into(), serde_json::json!(sources));
+            }
+            note
+        })
+        .collect()
 }
 
 async fn rebuild_session_reserved(
@@ -1983,8 +1964,23 @@ async fn rebuild_session_reserved(
     } else {
         estimated_tokens(&verbatim_continuation, tokenizer.clone())
     });
-    let outcome =
-        retry_reconstruction_input(rebuild_input, &abort, &abort_token, |rebuild_input| {
+    let (outcome, references) = retry_reconstruction_input(
+        rebuild_input,
+        &abort,
+        &abort_token,
+        |mut input| async {
+            let app = crate::app_state::AppState::from_gcx(gcx.clone()).await;
+            crate::python_tool::result_artifact::deliver(
+                &app,
+                &thread.id,
+                &target_model,
+                &mut input,
+                0,
+            )
+            .await?;
+            Ok(input)
+        },
+        |rebuild_input| {
             let target_budget_symbols =
                 token_cap_to_symbol_budget(&rebuild_input, builder_cap, tokenizer.clone());
             let gcx = gcx.clone();
@@ -2018,8 +2014,11 @@ async fn rebuild_session_reserved(
                 )
                 .await
             }
-        })
-        .await?;
+        },
+    )
+    .await?;
+    let mut notes = notes;
+    notes.extend(references);
     let mut output = with_abandoned_notes(outcome.messages, notes);
     if migrate_model_contract {
         output.retain(|message| {
@@ -2328,7 +2327,8 @@ mod tests {
     use refact_core::chat_types::{DeliveryOutcome, PendingDelivery, PushMode};
 
     #[tokio::test]
-    async fn reconstruction_retry_drops_largest_artifacts_without_touching_archive_or_live_tail() {
+    async fn reconstruction_overflow_references_full_evidence_without_modifying_archive_or_live_tail(
+    ) {
         use refact_core::chat_types::ChatContent;
 
         let assistant = |id: &str| {
@@ -2370,87 +2370,65 @@ mod tests {
             &std::collections::HashSet::from(["live-call".to_owned()]),
         );
         let mut attempts = 0;
-        retry_reconstruction_input(
+        let dir = tempfile::tempdir().unwrap();
+        let workspace = crate::python_tool::workspace::PythonWorkspace::from_trajectory(
+            &dir.path().join("thread.json"),
+            "thread",
+            dir.path().join("key"),
+        );
+        let (_, notes) = retry_reconstruction_input(
             input,
             &AtomicBool::new(false),
             &tokio_util::sync::CancellationToken::new(),
+            |mut messages| async {
+                crate::python_tool::result_artifact::publish(&workspace, &mut messages).await?;
+                Ok(messages)
+            },
             |messages| {
                 attempts += 1;
+                assert_eq!(messages.len(), 5);
                 assert_eq!(messages[0].content, user.content);
-                assert_eq!(messages.last().unwrap().content, protected.content);
+                assert_eq!(messages[4].content, protected.content);
                 assert!(!pending_tools(&messages));
                 assert_eq!(messages[2].message_id, "old-result");
                 assert_eq!(messages[2].tool_call_id, "old-call");
                 assert_eq!(messages[2].tool_failed, Some(false));
-                std::future::ready(match attempts {
-                    1 => {
-                        assert_eq!(messages.len(), 5);
-                        assert_eq!(messages[2].content.content_text_only().len(), 1024);
-                        Err(ReconstructionFailure {
-                            message: "HTTP 413 Payload Too Large".into(),
-                            context_rejected: true,
-                        })
-                    }
-                    2 => {
-                        assert_eq!(messages.len(), 4);
-                        assert_eq!(messages[2].content.content_text_only().len(), 1024);
-                        Err(ReconstructionFailure {
-                            message: "Fallback model is not available".into(),
-                            context_rejected: true,
-                        })
-                    }
-                    3 => {
-                        assert_eq!(messages.len(), 4);
-                        assert_eq!(messages[2].content.content_text_only(), REBUILD_OMITTED_OUTPUT);
-                        Ok(())
-                    }
-                    _ => panic!("unexpected reconstruction attempt"),
+                std::future::ready(if attempts == 1 {
+                    assert_eq!(messages[2].content.content_text_only().len(), 1024);
+                    Err(ReconstructionFailure {
+                        message: "HTTP 413 Payload Too Large".into(),
+                        context_rejected: true,
+                    })
+                } else {
+                    let path = messages[2].extra["result_artifact"]["path"]
+                        .as_str()
+                        .unwrap();
+                    let data: serde_json::Value = serde_json::from_slice(
+                        &std::fs::read(workspace.artifacts_dir().join(path)).unwrap(),
+                    )
+                    .unwrap();
+                    assert_eq!(data[0]["content"], "z".repeat(1024));
+                    assert_eq!(data[1]["content"][0]["file_content"], "f".repeat(2048));
+                    Ok(())
                 })
             },
         )
         .await
         .unwrap();
-        assert_eq!(attempts, 3);
+        assert_eq!(attempts, 2);
+        assert_eq!(notes.len(), 1);
+        let next = result_references(&notes);
+        assert_eq!(next.len(), 1);
+        assert_eq!(notes[0].content, next[0].content);
+        assert!(next[0]
+            .content
+            .content_text_only()
+            .contains("refact://artifact/thread/"));
         assert_eq!(serde_json::to_value(&archive).unwrap(), archive_before);
         assert_eq!(
             serde_json::to_value(&live_tail).unwrap(),
-            serde_json::to_value(&archive[5..]).unwrap(),
+            serde_json::to_value(&archive[5..]).unwrap()
         );
-    }
-
-    #[test]
-    fn reconstruction_retry_prunes_individual_files_in_a_linked_group() {
-        use refact_core::chat_types::{ChatContent, ContextFile};
-
-        let file = |name: &str, bytes: usize| -> ContextFile {
-            serde_json::from_value(serde_json::json!({
-                "file_name": name, "file_content": "x".repeat(bytes), "line1": 1, "line2": 1,
-            }))
-            .unwrap()
-        };
-        let mut linked = ChatMessage::new("context_file".into(), String::new());
-        linked.tool_call_id = "read-files".into();
-        linked.content = ChatContent::ContextFiles(vec![file("small", 512), file("large", 2048)]);
-        let other = ChatMessage::new("tool".into(), "y".repeat(1024));
-        let mut messages = vec![linked, other];
-
-        assert!(drop_largest_rebuild_artifact(&mut messages));
-        assert_eq!(messages.len(), 2);
-        assert_eq!(
-            messages[0].content,
-            ChatContent::ContextFiles(vec![file("small", 512)])
-        );
-        assert_eq!(messages[0].tool_call_id, "read-files");
-        assert!(drop_largest_rebuild_artifact(&mut messages));
-        assert_eq!(messages.len(), 1);
-        assert!(drop_largest_rebuild_artifact(&mut messages));
-        assert_eq!(messages[0].role, "tool");
-        assert_eq!(messages[0].tool_call_id, "read-files");
-        assert_eq!(
-            messages[0].content.content_text_only(),
-            REBUILD_OMITTED_OUTPUT
-        );
-        assert!(!drop_largest_rebuild_artifact(&mut messages));
     }
 
     #[tokio::test]
@@ -2470,8 +2448,12 @@ mod tests {
                 ],
                 &AtomicBool::new(false),
                 &tokio_util::sync::CancellationToken::new(),
+                |mut messages| async move {
+                    messages[1].content = refact_core::chat_types::ChatContent::SimpleText("artifact receipt".into());
+                    Ok(messages)
+                },
                 |messages| {
-                    assert_eq!(messages.len(), 2 - attempts);
+                    assert_eq!(messages.len(), 2);
                     attempts += 1;
                     std::future::ready(Err::<(), _>(ReconstructionFailure {
                         message: error.to_owned(),
@@ -2498,6 +2480,7 @@ mod tests {
                 ],
                 &abort,
                 &abort_token,
+                |_| async { panic!("must not publish after cancellation") },
                 |_| {
                     attempts += 1;
                     if use_token {

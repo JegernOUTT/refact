@@ -1,24 +1,10 @@
 use crate::call_validation::{ChatMessage, ContextEnum, DiffChunk};
-use refact_postprocessing::line_truncation::truncate_tool_line;
 use serde_json::json;
-
-pub fn bound_model_content(text: &str) -> String {
-    let limit = refact_chat_history::config::limits().max_file_size;
-    let marker = "\n[edit excerpt truncated; remaining content omitted; raise max_file_size]";
-    if text.len() <= limit {
-        return text.to_owned();
-    }
-    let mut end = limit.saturating_sub(marker.len());
-    while !text.is_char_boundary(end) {
-        end -= 1;
-    }
-    format!("{}{}", &text[..end], marker)
-}
 
 pub fn attach_edit_result(message: &mut ChatMessage, content: &str) {
     message.extra.insert(
         "edit_result".into(),
-        json!({"version": 1, "model_content": bound_model_content(content)}),
+        json!({"version": 1, "model_content": content}),
     );
 }
 
@@ -84,17 +70,17 @@ pub fn edit_model_content(
         after.is_none() && (action.starts_with("delete") || action.starts_with("moved to "));
     if after.is_none() && !deleted {
         output.push_str("Final text snapshot unavailable; destination exists but may be a directory or binary file.\n");
-        return bound_model_content(&output);
+        return output;
     }
     let Some(snapshot) = after.or(before) else {
         output.push_str(
             "Text snapshot unavailable (directory, binary, or unreadable file); no excerpt.\n",
         );
-        return bound_model_content(&output);
+        return output;
     };
     if snapshot.contains('\0') {
         output.push_str("Binary snapshot; text excerpt omitted.\n");
-        return bound_model_content(&output);
+        return output;
     }
     let lines: Vec<_> = snapshot.lines().collect();
     if lines.is_empty() {
@@ -103,7 +89,7 @@ pub fn edit_model_content(
         } else {
             "Final file is empty.\n"
         });
-        return bound_model_content(&output);
+        return output;
     }
     let mut ranges: Vec<(usize, usize)> = Vec::new();
     let mut offset: isize = 0;
@@ -150,7 +136,6 @@ pub fn edit_model_content(
             output.push_str("No changed text lines.\n");
         }
     }
-    let limit = refact_chat_history::config::limits().max_file_size;
     for (start, end) in ranges {
         output.push_str(&format!(
             "{} lines {}..{}\n",
@@ -159,14 +144,11 @@ pub fn edit_model_content(
             end
         ));
         for (index, line) in lines.iter().enumerate().take(end).skip(start) {
-            output.push_str(&truncate_tool_line(&format!("{} | {}", index + 1, line)));
+            output.push_str(&format!("{} | {}", index + 1, line));
             output.push('\n');
-            if output.len() > limit {
-                return bound_model_content(&output);
-            }
         }
     }
-    bound_model_content(&output)
+    output
 }
 
 #[cfg(test)]
@@ -218,19 +200,13 @@ mod tests {
     }
 
     #[test]
-    fn excerpt_respects_unicode_line_and_total_limits() {
-        let line_limit = refact_postprocessing::config::limits().tool_max_line_chars;
-        let total_limit = refact_chat_history::config::limits().max_file_size;
-        let snapshot = format!("{}\n", "🦀".repeat(line_limit + 100));
-        let output = edit_model_content("unicode", "add", None, Some(&snapshot), &[]);
-        assert!(output.contains("line truncated:"));
-        assert!(output
-            .lines()
-            .all(|line| line.chars().count() <= line_limit));
-        let bounded = bound_model_content(&"🦀".repeat(total_limit));
-        assert!(bounded.len() <= total_limit);
-        assert!(bounded
-            .ends_with("[edit excerpt truncated; remaining content omitted; raise max_file_size]"));
+    fn unicode_edit_keeps_the_end_of_large_lines_and_the_last_changed_line() {
+        let text = format!("{}END\nlast changed line\n", "🦀".repeat(150_000));
+        let output = edit_model_content("unicode", "add", None, Some(&text), &[]);
+        assert!(output.ends_with("END\n2 | last changed line\n"));
+        let mut message = ChatMessage::default();
+        attach_edit_result(&mut message, &output);
+        assert_eq!(message.extra["edit_result"]["model_content"], output);
     }
 
     #[test]

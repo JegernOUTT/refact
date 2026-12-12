@@ -6018,7 +6018,6 @@ mod resume_validation_tests {
                 source_tool: "project_context".into(),
                 processed_content: None,
                 importance: 1,
-                max_chars: None,
             },
         ])
         .await

@@ -8,7 +8,7 @@ use tokio::sync::{broadcast, mpsc, oneshot, watch, Mutex, Notify};
 use tokio::task::JoinSet;
 
 use crate::transcript::{
-    ExecRawCapture, ExecRawOutput, ExecRawRead, ExecTranscript, DEFAULT_SPILL_THRESHOLD_BYTES,
+    ExecRawOutput, ExecRawRead, ExecReplay, ExecTranscript, DEFAULT_SPILL_THRESHOLD_BYTES,
 };
 use crate::spill::SpillTarget;
 use crate::types::{
@@ -223,7 +223,9 @@ impl Clone for ExecProcessRuntime {
 struct ExecProcessRecord {
     snapshot: ExecProcessSnapshot,
     transcript: ExecTranscript,
-    raw_capture: Option<ExecRawCapture>,
+    capture_raw: bool,
+    raw_tty: Option<Arc<Mutex<ExecReplay>>>,
+    replay: Arc<Mutex<ExecReplay>>,
     child: Option<tokio::process::Child>,
     runtime: Option<ExecProcessRuntime>,
     process_group_isolated: bool,
@@ -232,6 +234,42 @@ struct ExecProcessRecord {
     completion_notified: bool,
     execution_guards: Vec<Arc<dyn crate::types::ExecLifecycleGuard>>,
     monitor_quiesced: bool,
+}
+
+struct DiskSnapshot {
+    file: tokio::fs::File,
+    len: u64,
+}
+
+impl DiskSnapshot {
+    async fn open(path: &std::path::Path) -> Result<Self, String> {
+        let file = tokio::fs::File::open(path)
+            .await
+            .map_err(|e| format!("failed to open process log: {e}"))?;
+        let len = file
+            .metadata()
+            .await
+            .map_err(|e| format!("failed to size process log: {e}"))?
+            .len();
+        Ok(Self {
+            file,
+            len,
+        })
+    }
+
+    async fn read(self) -> Result<String, String> {
+        use tokio::io::AsyncReadExt;
+        let mut text = String::new();
+        self.file
+            .take(self.len)
+            .read_to_string(&mut text)
+            .await
+            .map_err(|e| format!("failed to read process output from disk: {e}"))?;
+        if text.len() as u64 != self.len {
+            return Err("process log shortened during read".into());
+        }
+        Ok(text)
+    }
 }
 
 async fn remove_spill_file(path: Option<std::path::PathBuf>) {
@@ -255,15 +293,16 @@ impl ExecProcessRecord {
     ) -> Self {
         let process_id = meta.process_id.clone();
         let chat_id = meta.owner.chat_id.clone();
-        let raw_capture = (capture_raw || meta.tty).then(|| {
-            let capture = ExecRawCapture::foreground(process_id.clone());
-            if meta.tty {
-                capture.with_combined_capture()
-            } else {
-                capture
-            }
-        });
+        let replay = || {
+            Arc::new(Mutex::new(ExecReplay::new(
+                chat_id.as_deref().unwrap_or("unowned"),
+                spill_root,
+            )))
+        };
         Self {
+            capture_raw: capture_raw || meta.tty,
+            raw_tty: meta.tty.then(replay),
+            replay: replay(),
             snapshot: ExecProcessSnapshot::new(meta),
             transcript: ExecTranscript::new_with_spill_root(
                 process_id,
@@ -272,7 +311,6 @@ impl ExecProcessRecord {
                 DEFAULT_SPILL_THRESHOLD_BYTES,
                 spill_root,
             ),
-            raw_capture,
             child: None,
             runtime: None,
             process_group_isolated: false,
@@ -1067,22 +1105,43 @@ impl ExecRegistry {
         text: String,
         raw_text: Option<&str>,
     ) -> Result<ExecOutputChunk, String> {
-        let (chunk, spill_append) = {
+        let replay_handle = self.replay(process_id).await?;
+        let mut replay = replay_handle.lock().await;
+        let ((chunk, spill_append), raw_tty) = {
             let mut records = self.records.lock().await;
             let record = records
                 .get_mut(process_id)
                 .ok_or_else(|| format!("process not found: {process_id}"))?;
-            if let Some(raw_capture) = record.raw_capture.as_mut() {
-                raw_capture.append(&stream, &text);
-                raw_capture.append_combined_raw(raw_text.unwrap_or(text.as_str()));
+            if !Arc::ptr_eq(&record.replay, &replay_handle) {
+                return Err(format!("process replaced: {process_id}"));
             }
-            record.transcript.append_chunk(stream, text)
+            (
+                record.transcript.append_chunk(stream, text.clone()),
+                record.raw_tty.clone(),
+            )
         };
+        if let Some(raw) = raw_tty {
+            raw.lock()
+                .await
+                .append_text(raw_text.unwrap_or(&text))
+                .await;
+        }
+        if !text.is_empty() {
+            replay
+                .append(&ExecOutputChunk {
+                    text,
+                    ..chunk.clone()
+                })
+                .await;
+        }
         let _ = self.output_tx.send(chunk.clone());
         let spill_result = if let Some(spill_append) = spill_append {
             let result = spill_append.write().await;
             let mut records = self.records.lock().await;
-            if let Some(record) = records.get_mut(process_id) {
+            if let Some(record) = records
+                .get_mut(process_id)
+                .filter(|r| Arc::ptr_eq(&r.replay, &replay_handle))
+            {
                 record.transcript.record_spill_result(&result);
                 record.snapshot.disk_log_path = record.transcript.disk_log_path().cloned();
             }
@@ -1096,12 +1155,129 @@ impl ExecRegistry {
         Ok(chunk)
     }
 
-    pub async fn read_raw_capture(&self, process_id: &ExecProcessId) -> Option<ExecRawOutput> {
-        let records = self.records.lock().await;
-        records
+    async fn replay(&self, process_id: &ExecProcessId) -> Result<Arc<Mutex<ExecReplay>>, String> {
+        self.records
+            .lock()
+            .await
             .get(process_id)
-            .and_then(|record| record.raw_capture.as_ref())
-            .map(ExecRawCapture::read)
+            .map(|record| record.replay.clone())
+            .ok_or_else(|| format!("process not found: {process_id}"))
+    }
+
+    pub(crate) async fn capture_failed(&self, process_id: &ExecProcessId, error: String) {
+        if let Ok(handle) = self.replay(process_id).await {
+            handle.lock().await.fail(error);
+        }
+    }
+
+    /// Read the requested range including chunks evicted from the live UI transcript.
+    pub async fn read_complete(
+        &self,
+        process_id: &ExecProcessId,
+        since_seq: u64,
+        limit: Option<usize>,
+    ) -> Result<ExecReadResult, String> {
+        self.read_complete_inner(process_id, since_seq, limit, false)
+            .await
+    }
+
+    /// A prior successful spill can leave a readable but incomplete file after an error.
+    pub async fn read_for_disk(
+        &self,
+        process_id: &ExecProcessId,
+        since_seq: u64,
+    ) -> Result<ExecReadResult, String> {
+        self.read_complete_inner(process_id, since_seq, None, true)
+            .await
+    }
+
+    async fn read_complete_inner(
+        &self,
+        process_id: &ExecProcessId,
+        since_seq: u64,
+        limit: Option<usize>,
+        from_disk: bool,
+    ) -> Result<ExecReadResult, String> {
+        let handle = self.replay(process_id).await?;
+        let replay = handle.lock().await;
+        let (mut result, last_truncated_seq) = {
+            let records = self.records.lock().await;
+            let record = records
+                .get(process_id)
+                .filter(|record| Arc::ptr_eq(&record.replay, &handle))
+                .ok_or_else(|| format!("process replaced: {process_id}"))?;
+            if from_disk {
+                if let Some(error) = record.transcript.last_spill_error() {
+                    return Err(format!("failed to persist process output to disk: {error}"));
+                }
+            }
+            (
+                record.transcript.read(since_seq, limit),
+                record.transcript.last_truncated_seq(),
+            )
+        };
+        let range = replay.snapshot_range(&mut result, limit, last_truncated_seq)?;
+        if from_disk && since_seq == 0 {
+            if let Some(path) = &result.disk_log_path {
+                let snapshot = DiskSnapshot::open(path).await?;
+                drop(replay);
+                let text = snapshot.read().await?;
+                result.next_seq = result.latest_seq;
+                result.current_bytes = text.len();
+                result.chunk_count = 1;
+                result.is_truncated = false;
+                result.dropped_bytes = 0;
+                result.dropped_chunks = 0;
+                result.truncated_chunks = 0;
+                result.chunks = vec![ExecOutputChunk {
+                    process_id: process_id.clone(),
+                    seq: result.next_seq.saturating_sub(1),
+                    stream: ExecOutputStream::Combined,
+                    text,
+                    timestamp_ms: current_timestamp_ms(),
+                }];
+                return Ok(result);
+            }
+        }
+        drop(replay);
+        if let Some(range) = range {
+            range.read(&mut result).await?;
+        }
+        Ok(result)
+    }
+
+    pub async fn read_raw_capture(&self, process_id: &ExecProcessId) -> Option<ExecRawOutput> {
+        if !self.records.lock().await.get(process_id)?.capture_raw {
+            return None;
+        }
+        let read = self
+            .read_complete(process_id, 0, None)
+            .await
+            .map_err(|error| {
+                tracing::error!("cannot read command capture {process_id}: {error}");
+            })
+            .ok()?;
+        let mut stdout = String::new();
+        let mut stderr = String::new();
+        for chunk in read.chunks {
+            match chunk.stream {
+                ExecOutputStream::Stdout | ExecOutputStream::Combined => {
+                    stdout.push_str(&chunk.text)
+                }
+                ExecOutputStream::Stderr => stderr.push_str(&chunk.text),
+            }
+        }
+        Some(ExecRawOutput {
+            process_id: process_id.clone(),
+            stdout_captured_bytes: stdout.len(),
+            stderr_captured_bytes: stderr.len(),
+            stdout,
+            stderr,
+            stdout_elided_bytes: 0,
+            stderr_elided_bytes: 0,
+            stdout_max_bytes: usize::MAX,
+            stderr_max_bytes: usize::MAX,
+        })
     }
 
     pub async fn read_raw_since(
@@ -1110,11 +1286,15 @@ impl ExecRegistry {
         offset: u64,
         max_bytes: Option<usize>,
     ) -> Option<ExecRawRead> {
-        let records = self.records.lock().await;
-        records
-            .get(process_id)
-            .and_then(|record| record.raw_capture.as_ref())
-            .and_then(|capture| capture.read_combined_since(offset, max_bytes))
+        let raw = self.records.lock().await.get(process_id)?.raw_tty.clone()?;
+        let capture = raw.lock().await;
+        capture
+            .read_combined_since(process_id, offset, max_bytes)
+            .await
+            .map_err(|error| {
+                tracing::error!("cannot read PTY capture {process_id}: {error}");
+            })
+            .ok()
     }
 
     pub async fn read(
@@ -1152,20 +1332,6 @@ impl ExecRegistry {
         Ok(())
     }
 
-    #[cfg(test)]
-    pub async fn set_spill_max_bytes_for_test(
-        &self,
-        process_id: &ExecProcessId,
-        max_bytes: usize,
-    ) -> Result<(), String> {
-        let mut records = self.records.lock().await;
-        let record = records
-            .get_mut(process_id)
-            .ok_or_else(|| format!("process not found: {process_id}"))?;
-        record.transcript.set_spill_max_bytes_for_test(max_bytes);
-        Ok(())
-    }
-
     pub async fn write_stdin(
         &self,
         process_id: &ExecProcessId,
@@ -1196,7 +1362,7 @@ impl ExecRegistry {
             &mut output_rx,
         )
         .await;
-        let read = self.read(process_id, since_seq, None).await;
+        let read = self.read_complete(process_id, since_seq, None).await?;
         Ok(ExecWriteStdinResult {
             process_id: process_id.clone(),
             bytes_written,
@@ -2350,6 +2516,86 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn disk_snapshot_and_next_cursor_do_not_duplicate_concurrent_appends() {
+        let root = tempfile::tempdir().unwrap();
+        let registry = ExecRegistry::with_spill_root(root.path().to_owned());
+        let id = registry
+            .register(
+                meta("cursor", ExecMode::Background, "test").with_chat_id("chat"),
+                16,
+            )
+            .await
+            .meta
+            .process_id;
+        let first = "x".repeat(DEFAULT_SPILL_THRESHOLD_BYTES + 1);
+        registry
+            .append_output(&id, ExecOutputStream::Stdout, first.clone())
+            .await
+            .unwrap();
+        let read = registry.read_for_disk(&id, 0).await.unwrap();
+        let path = read.disk_log_path.unwrap();
+        let snapshot = DiskSnapshot::open(&path).await.unwrap();
+        registry
+            .append_output(&id, ExecOutputStream::Stdout, "later".into())
+            .await
+            .unwrap();
+        assert_eq!(snapshot.read().await.unwrap(), first);
+        let next = registry.read_for_disk(&id, read.next_seq).await.unwrap();
+        assert_eq!(next.chunks.len(), 1);
+        assert_eq!(next.chunks[0].text, "later");
+        let snapshot = DiskSnapshot::open(&path).await.unwrap();
+        tokio::fs::write(path, "short").await.unwrap();
+        assert!(snapshot.read().await.unwrap_err().contains("shortened"));
+    }
+
+    #[tokio::test]
+    async fn explicit_disk_read_rejects_stale_path_after_later_spill_failure() {
+        let root = tempfile::tempdir().unwrap();
+        let registry = ExecRegistry::with_spill_root(root.path().to_owned());
+        let id = registry
+            .register(
+                meta("stale", ExecMode::Background, "test").with_chat_id("chat"),
+                16,
+            )
+            .await
+            .meta
+            .process_id;
+        let original = "x".repeat(DEFAULT_SPILL_THRESHOLD_BYTES + 1);
+        registry
+            .append_output(&id, ExecOutputStream::Stdout, original.clone())
+            .await
+            .unwrap();
+        let path = registry
+            .read_for_disk(&id, 0)
+            .await
+            .unwrap()
+            .disk_log_path
+            .unwrap();
+        // A regular file cannot be a spill directory. The old path remains readable.
+        registry
+            .set_spill_target_for_test(&id, SpillTarget::with_root(path.clone(), "chat", &id))
+            .await
+            .unwrap();
+        registry
+            .append_output(&id, ExecOutputStream::Stdout, "new".into())
+            .await
+            .unwrap();
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), original);
+        assert_eq!(registry.disk_log_path(&id).await, Some(path));
+        for since in [0, 1] {
+            let error = registry.read_for_disk(&id, since).await.unwrap_err();
+            assert!(
+                error.contains("failed to persist process output to disk"),
+                "{error}"
+            );
+        }
+        assert_eq!(
+            registry.read_complete(&id, 1, None).await.unwrap().chunks[0].text,
+            "new"
+        );
+    }
+
+    #[tokio::test]
     async fn spill_logs_go_under_the_registry_spill_root() {
         let temp = tempfile::tempdir().unwrap();
         let root = temp.path().join("exec");
@@ -2474,6 +2720,66 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn complete_read_replays_evicted_streams_and_respects_requested_range() {
+        let root = tempfile::tempdir().unwrap();
+        let registry = ExecRegistry::with_spill_root(root.path().to_owned());
+        let id = registry
+            .register(meta("replay", ExecMode::Background, "test"), 8)
+            .await
+            .meta
+            .process_id;
+        let wide = format!(
+            "prefix{}suffix\r\n",
+            "λ".repeat(DEFAULT_SPILL_THRESHOLD_BYTES)
+        );
+        for (stream, text) in [
+            (ExecOutputStream::Stdout, "first"),
+            (ExecOutputStream::Stderr, wide.as_str()),
+            (ExecOutputStream::Stdout, "last"),
+        ] {
+            registry
+                .append_output(&id, stream, text.into())
+                .await
+                .unwrap();
+        }
+        assert!(registry.read(&id, 0, None).await.is_truncated);
+        let full = registry.read_complete(&id, 0, None).await.unwrap();
+        assert!(!full.is_truncated);
+        assert_eq!(full.chunks.len(), 3);
+        assert_eq!(full.chunks[0].text, "first");
+        assert_eq!(full.chunks[1].stream, ExecOutputStream::Stderr);
+        assert_eq!(full.chunks[1].text, wide);
+        assert_eq!(full.chunks[2].text, "last");
+        let page = registry.read_complete(&id, 1, Some(1)).await.unwrap();
+        assert_eq!(page.chunks, full.chunks[1..2]);
+        assert_eq!(page.next_seq, 2);
+    }
+
+    #[tokio::test]
+    async fn complete_read_reports_capture_failure_instead_of_returning_the_ring() {
+        let root = tempfile::NamedTempFile::new().unwrap();
+        let registry = ExecRegistry::with_spill_root(root.path().to_owned());
+        let id = registry
+            .register(meta("failed", ExecMode::Background, "test"), 8)
+            .await
+            .meta
+            .process_id;
+        registry
+            .append_output(
+                &id,
+                ExecOutputStream::Stdout,
+                "x".repeat(DEFAULT_SPILL_THRESHOLD_BYTES),
+            )
+            .await
+            .unwrap();
+        let error = registry.read_complete(&id, 0, None).await.unwrap_err();
+        assert!(
+            error.contains("failed to capture process output"),
+            "{error}"
+        );
+    }
+
+    #[tokio::test]
     async fn append_with_raw_keeps_exact_bytes_for_tty_and_cursor_advances() {
         let registry = ExecRegistry::new();
         let snapshot = registry
@@ -2522,6 +2828,9 @@ mod tests {
             .map(|chunk| chunk.text.as_str())
             .collect::<String>();
         assert_eq!(transcript_text, "a\nred\nb\n");
+        let output = registry.read_raw_capture(&process_id).await.unwrap();
+        assert_eq!(output.stdout, transcript_text);
+        assert!(output.stderr.is_empty());
     }
 
     #[tokio::test]

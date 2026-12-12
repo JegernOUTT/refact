@@ -91,9 +91,9 @@ async fn chat_queue_lists_commands_and_deliveries_with_scrubbed_previews() {
         let mut s = session.lock().await;
         s.command_queue.push_back(crate::chat::queued_user_message(
             "queued-1",
-            json!({"content":"use api_key=sk-abcdefghijklmnopqrstuvwx please"}),
+            json!({"content":format!("{} use api_key=sk-abcdefghijklmnopqrstuvwx please", "界".repeat(8200))}),
         ));
-        let delivered = message("user", "agent result");
+        let delivered = message("user", &format!("{} agent result", "界".repeat(8200)));
         s.pending_deliveries
             .push_back(refact_chat_api::PendingDelivery::new(
                 vec![delivered],
@@ -112,6 +112,14 @@ async fn chat_queue_lists_commands_and_deliveries_with_scrubbed_previews() {
         .map(|i| i["kind"].clone())
         .collect();
     assert_eq!(kinds, [json!("command"), json!("delivery")]);
+    assert!(out["items"][0]["preview"]
+        .as_str()
+        .unwrap()
+        .starts_with(&"界".repeat(8200)));
+    assert_eq!(
+        out["items"][1]["preview"],
+        format!("{} agent result", "界".repeat(8200))
+    );
     assert!(
         !out.to_string().contains("abcdefghijklmnopqrstuvwx"),
         "{out}"

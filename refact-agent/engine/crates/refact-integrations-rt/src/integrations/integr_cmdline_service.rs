@@ -146,7 +146,9 @@ impl Tool for ToolService {
                     find_service(&exec_registry, &self.name, &chat_id, workspace.as_ref())
                         .await
                         .ok_or_else(|| format!("Service '{}' is not running", self.name))?;
-                let read = exec_registry.read(&snapshot.meta.process_id, 0, None).await;
+                let read = exec_registry
+                    .read_complete(&snapshot.meta.process_id, 0, None)
+                    .await?;
                 let mut output = format_service_snapshot("Service status", &snapshot);
                 output.push_str(&format_service_logs(&read, &self.cfg.output_filter));
                 output
@@ -316,8 +318,8 @@ async fn start_service(
     }
     let result = exec_registry.spawn(request).await?;
     let read = exec_registry
-        .read(&result.snapshot.meta.process_id, 0, None)
-        .await;
+        .read_complete(&result.snapshot.meta.process_id, 0, None)
+        .await?;
     let mut output = format_service_snapshot("Service started", &result.snapshot);
     output.push_str(&format_service_logs(&read, &cfg.output_filter));
     Ok(output)
@@ -456,7 +458,11 @@ fn format_service_logs(read: &ExecReadResult, output_filter: &OutputFilter) -> S
 fn collect_stream(chunks: &[ExecOutputChunk], stream: ExecOutputStream) -> String {
     chunks
         .iter()
-        .filter(|chunk| chunk.stream == stream)
+        .filter(|chunk| {
+            chunk.stream == stream
+                || (stream == ExecOutputStream::Stdout
+                    && chunk.stream == ExecOutputStream::Combined)
+        })
         .map(|chunk| chunk.text.as_str())
         .collect::<String>()
 }

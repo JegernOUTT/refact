@@ -496,6 +496,37 @@ fn check_builtin_path(gcx: &GlobalContext, path: &Path) -> Result<(), PathCheckE
     super::check_builtin_read_privacy(gcx, path).map_err(PathCheckError::Denied)
 }
 
+pub(crate) fn diff_paths<'a>(messages: impl IntoIterator<Item = &'a ChatMessage>) -> Vec<PathBuf> {
+    messages
+        .into_iter()
+        .filter(|message| message.role == "diff")
+        .filter_map(|message| match &message.content {
+            ChatContent::SimpleText(text) => {
+                serde_json::from_str::<Vec<crate::call_validation::DiffChunk>>(text).ok()
+            }
+            _ => None,
+        })
+        .flatten()
+        .flat_map(|diff| {
+            std::iter::once(PathBuf::from(diff.file_name)).chain(
+                diff.file_name_rename
+                    .filter(|path| !path.is_empty())
+                    .map(PathBuf::from),
+            )
+        })
+        .collect()
+}
+
+pub(crate) fn artifact_sources(message: &ChatMessage) -> impl Iterator<Item = &Path> {
+    message
+        .extra
+        .get("result_sources")
+        .and_then(|v| v.as_array())
+        .into_iter()
+        .flatten()
+        .filter_map(|path| path.as_str().map(Path::new))
+}
+
 pub(crate) fn context_file_paths(messages: &[ChatMessage]) -> impl Iterator<Item = &Path> {
     messages
         .iter()
@@ -505,6 +536,7 @@ pub(crate) fn context_file_paths(messages: &[ChatMessage]) -> impl Iterator<Item
         })
         .flatten()
         .map(|file| Path::new(&file.file_name))
+        .chain(messages.iter().flat_map(artifact_sources))
 }
 
 pub fn check_path(
@@ -652,6 +684,27 @@ pub(crate) fn redact_chat_context(
     }
     let destination = super::records::provider_destination(model);
     let mut compiled = None;
+    for message in messages.iter_mut() {
+        let mut denied = false;
+        for path in artifact_sources(message) {
+            match snapshot.audit_path(gcx, &destination, path, &mut compiled) {
+                Ok(()) => (),
+                Err(PathCheckError::Denied(_) | PathCheckError::Refused(_)) => {
+                    denied = true;
+                    break;
+                }
+                Err(error) => return Err(error),
+            }
+        }
+        if denied {
+            message.content =
+                ChatContent::SimpleText("Privacy rules withheld this result artifact.".into());
+            message.extra.remove("result_artifact");
+            message.extra.remove("result_references");
+            message.extra.remove("result_sources");
+            message.extra.remove("edit_result");
+        }
+    }
     let mut redactions = Vec::new();
     for (index, message) in messages.iter().enumerate() {
         let ChatContent::ContextFiles(files) = &message.content else {

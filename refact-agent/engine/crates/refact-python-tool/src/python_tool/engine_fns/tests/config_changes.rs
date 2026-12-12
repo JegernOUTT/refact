@@ -115,6 +115,33 @@ async fn models_set_defaults_merges_one_slot_and_invalidates_caps() {
 }
 
 #[tokio::test]
+async fn models_set_memory_requires_opt_in_and_preserves_project_disable() {
+    let (dir, app, _) = fixture().await;
+    install(&app).await;
+    let root = project(&dir);
+    let select = "await engine('models.set_defaults', scope='project', slots={'chat_memory': {'model': 'zone/model-b'}})";
+    let (request, _) = approve(&app, select).await;
+    assert_eq!(
+        request.engine.unwrap().class,
+        refact_chat_api::PythonEngineClass::Risky
+    );
+    let saved = refact_core::provider_types::ProjectModelDefaults::load(&root)
+        .await
+        .unwrap();
+    assert_eq!(
+        saved.chat_memory.unwrap().model.as_deref(),
+        Some("zone/model-b")
+    );
+
+    install(&app).await;
+    approve(&app, "await engine('models.set_defaults', scope='project', slots={'chat_memory': {'model': ''}})").await;
+    let saved = refact_core::provider_types::ProjectModelDefaults::load(&root)
+        .await
+        .unwrap();
+    assert_eq!(saved.chat_memory.unwrap().model.as_deref(), Some(""));
+}
+
+#[tokio::test]
 async fn models_reload_rebuilds_the_list() {
     let (_dir, app, _) = fixture().await;
     install(&app).await;

@@ -62,7 +62,7 @@ async fn shell_output_contract_exit_zero() {
     let output = &messages[0].extra[TOOL_OUTPUT_EXTRA_KEY];
     assert_eq!(output["status"], "exited");
     assert_eq!(output["exit_code"], 0);
-    assert_eq!(output["stdout"], "hello\n");
+    assert_eq!(output["stdout"], "hello");
     assert_eq!(output["stderr"], "");
 }
 
@@ -74,7 +74,7 @@ async fn shell_output_contract_nonzero_exit() {
     assert_eq!(messages[0].extra[TOOL_OUTPUT_EXTRA_KEY]["exit_code"], 7);
     assert_eq!(
         messages[0].extra[TOOL_OUTPUT_EXTRA_KEY]["stderr"],
-        "problem\n"
+        "problem"
     );
 }
 

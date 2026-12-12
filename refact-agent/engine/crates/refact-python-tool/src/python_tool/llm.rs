@@ -480,6 +480,7 @@ impl super::dispatcher::NestedDispatcher {
         }
         c.sink.call_finished(&record);
         super::dispatcher::NestedOutcome {
+            pending_reads: Vec::new(),
             result,
             record,
             images: Vec::new(),

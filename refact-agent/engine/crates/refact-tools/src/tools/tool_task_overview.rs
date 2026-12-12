@@ -22,10 +22,6 @@ use crate::tools::tool_task_check_agents::{
 use crate::tools::tools_description::{Tool, ToolDesc, ToolSource, ToolSourceType};
 use refact_runtime_api::ChatSessionFacade;
 
-const MAX_REPORT_CHARS: usize = 4096;
-const MAX_DOCUMENTS: usize = 6;
-const MAX_ACTIVITY: usize = 10;
-
 pub struct ToolTaskOverview;
 
 impl ToolTaskOverview {
@@ -444,7 +440,7 @@ async fn load_memory_pulse(
             if let Some(timestamp) = timestamp {
                 pulse.activities.push(ActivityEntry {
                     timestamp,
-                    text: format!("memory created: {}", truncate_chars(&title, 80)),
+                    text: format!("memory created: {title}"),
                 });
             }
         }
@@ -480,7 +476,7 @@ async fn load_documents(
         if let Some(timestamp) = updated_at {
             activities.push(ActivityEntry {
                 timestamp,
-                text: format!("document updated: {}", truncate_chars(&slug, 80)),
+                text: format!("document updated: {slug}"),
             });
         }
         documents.push(document);
@@ -539,7 +535,7 @@ fn render_documents(documents: &[DocumentInfo], now: DateTime<Utc>) -> String {
         output.push_str("- No task documents found.\n");
         return output;
     }
-    for document in documents.iter().take(MAX_DOCUMENTS) {
+    for document in documents {
         let updated = document
             .updated_at
             .map(|timestamp| format_age_ago(now, timestamp))
@@ -552,17 +548,7 @@ fn render_documents(documents: &[DocumentInfo], now: DateTime<Utc>) -> String {
         };
         output.push_str(&format!(
             "- {} ({}, {}, updated {}{})\n",
-            truncate_chars(&document.name, 60),
-            document.kind,
-            version,
-            updated,
-            pinned
-        ));
-    }
-    if documents.len() > MAX_DOCUMENTS {
-        output.push_str(&format!(
-            "- … {} more documents\n",
-            documents.len() - MAX_DOCUMENTS
+            document.name, document.kind, version, updated, pinned
         ));
     }
     output
@@ -584,16 +570,7 @@ fn card_activity_entries(board: &TaskBoard) -> Vec<ActivityEntry> {
 }
 
 fn format_card_update(card: &BoardCard, message: &str) -> String {
-    let message = message.trim();
-    let lower = message.to_ascii_lowercase();
-    let text = if lower.contains("auto-committed") {
-        "merged/committed work".to_string()
-    } else if lower.contains("merged") || lower.contains("merge") {
-        format!("merge: {}", message)
-    } else {
-        message.to_string()
-    };
-    format!("{} {}", card.id, truncate_chars(&text, 100))
+    format!("{} {}", card.id, message.trim())
 }
 
 fn render_recent_activity(activities: &[ActivityEntry], now: DateTime<Utc>) -> String {
@@ -608,7 +585,7 @@ fn render_recent_activity(activities: &[ActivityEntry], now: DateTime<Utc>) -> S
         output.push_str("- No activity in the last hour.\n");
         return output;
     }
-    for entry in recent.into_iter().take(MAX_ACTIVITY) {
+    for entry in recent {
         output.push_str(&format!(
             "- {} ({})\n",
             entry.text,
@@ -663,29 +640,7 @@ fn render_task_overview(
     output.push_str(&render_recent_activity(activities, now));
     output.push('\n');
     output.push_str(&render_context_pressure(budget));
-    truncate_report(output)
-}
-
-fn truncate_report(output: String) -> String {
-    if output.chars().count() <= MAX_REPORT_CHARS {
-        return output;
-    }
-    let note = "\n\n_Overview truncated to fit 4KB._";
-    let keep = MAX_REPORT_CHARS.saturating_sub(note.chars().count());
-    let mut truncated = output.chars().take(keep).collect::<String>();
-    if let Some(index) = truncated.rfind('\n') {
-        truncated.truncate(index);
-    }
-    truncated.push_str(note);
-    truncated
-}
-
-fn truncate_chars(text: &str, limit: usize) -> String {
-    if text.chars().count() <= limit {
-        return text.to_string();
-    }
-    let take = limit.saturating_sub(1);
-    format!("{}…", text.chars().take(take).collect::<String>())
+    output
 }
 
 fn format_age_ago(now: DateTime<Utc>, timestamp: DateTime<Utc>) -> String {
@@ -845,6 +800,40 @@ mod tests {
             attention: None,
             change_seq: ts.timestamp() as u64,
         }
+    }
+
+    #[test]
+    fn task_overview_keeps_long_documents_recent_activity_and_context_pressure() {
+        let now = fixed_now();
+        let documents: Vec<_> = (0..8)
+            .map(|i| DocumentInfo {
+                slug: format!("document-{i}"),
+                name: format!("{}-{i}", "notes".repeat(120)),
+                kind: "report".into(),
+                version: 1,
+                pinned: false,
+                updated_at: Some(now),
+            })
+            .collect();
+        let activities: Vec<_> = (0..12)
+            .map(|i| ActivityEntry {
+                timestamp: now - Duration::minutes(i),
+                text: format!("activity-{i}"),
+            })
+            .collect();
+        let output = render_task_overview(
+            "task",
+            &TaskBoard::default(),
+            &[],
+            &MemoryPulse::default(),
+            &documents,
+            &activities,
+            &compute_context_budget(&[], 200_000),
+            now,
+        );
+        assert!(output.contains(&documents[7].name));
+        assert!(output.contains("activity-11"));
+        assert!(output.contains("## Context Pressure"));
     }
 
     #[test]

@@ -100,6 +100,7 @@ export type CapsModelSnapshot = {
   chat_thinking_model: string;
   chat_light_model: string;
   chat_buddy_model: string;
+  chat_memory_model?: string;
   metadata: CapsMetadata | null;
 };
 
@@ -240,6 +241,8 @@ export function readCapsSnapshot(
     typeof value.chat_thinking_model !== "string" ||
     typeof value.chat_light_model !== "string" ||
     typeof value.chat_buddy_model !== "string" ||
+    (value.chat_memory_model !== undefined &&
+      typeof value.chat_memory_model !== "string") ||
     !isRecord(value.metadata) ||
     !isStringArray(value.metadata.features) ||
     !isRecord(value.chat_models)
@@ -265,6 +268,7 @@ export function readCapsSnapshot(
     chat_thinking_model: value.chat_thinking_model,
     chat_light_model: value.chat_light_model,
     chat_buddy_model: value.chat_buddy_model,
+    chat_memory_model: value.chat_memory_model ?? "",
     metadata: {
       features: value.metadata.features,
       ...(pendingModelDiscovery.length > 0

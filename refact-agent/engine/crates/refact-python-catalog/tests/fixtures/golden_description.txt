@@ -1,14 +1,14 @@
 # Await async functions only. Generated tool bindings take keyword arguments; helpers follow their signatures. Nested objects are plain dicts.
 # r = await git('status'); print(r['data'] if r['ok'] else r['text'])
 # Sync (no await): read('README.md', 1, 5), grep('TODO'), help('git?') for a signature or help('git') for full docs.
-# ToolResult = {ok: bool, data: the tool's structured result or None, text: str, files: list[{path: str, line1: int, line2: int, content: str}], diffs: list[dict], images: list[{image: str, index: int}], images_dropped: int, error: str | None, truncated: bool}. Check ok and truncated.
+# ToolResult = {ok: bool, data: the tool's structured result or None, text: str, files: list[{path: str, line1: int, line2: int, content: str}], diffs: list[dict], images: list[{image: str, index: int | None, m_content: str}], images_dropped: int, error: str | None, truncated: bool}. Check ok and truncated. An unforwarded image has index None. Oversized results return {ok, error, truncated: False, artifact: {uri, path, bytes, sha256, format, structure}}. Read the complete JSON with read(ARTIFACTS_DIR + '/' + artifact['path'], byte_offset=0, byte_count=N) in chunks.
 # Constants: PROJECT_ROOT, CHAT_ID, WORKSPACE_DIR, ARTIFACTS_DIR, RUNS_DIR, RUN_ID, RUN_DIR: str; PARENT_ARTIFACTS_DIR: str | None (None without a parent or when the parent has no Python workspace yet).
 def help(name: str | None = None) -> str: ...  # one function's full typed signature, parameter docs and data types; no name: the function index
 def tools() -> list[str]: ...
 def available_tools() -> dict[str, list[str]]: ...  # native and Python names, under keys native and python
 def host_path(p: str) -> str: ...
 def virtual_path(p: str) -> str: ...
-def read(path: str, start: int = 1, end: int | None = None, *, numbered: bool = True) -> str: ...  # lines start..end of a text file (1-based, inclusive; start=-N: last N lines) as "  12 | text"; numbered=False: the exact text
+def read(path: str, start: int = 1, end: int | None = None, *, numbered: bool = True) -> str: ...  # lines start..end of a text file (1-based, inclusive; start=-N: last N lines) as "  12 | text"; numbered=False: the exact text; read(path, byte_offset=0, byte_count=N) -> bytes
 def grep(pattern: str, path: str = ".", *, context: int = 0, glob: str | None = None, ignore_case: bool = False, limit: int = 200, data: bool = False) -> str | dict: ...  # regex search in a file or directory (search_pattern syntax and ignore rules): "path:line: text" lines
 def replace(path: str, old: str, new: str, *, count: int = 1) -> str: ...  # exact-text edit; ValueError unless exactly count matches (0: all, at least one); returns a unified diff
 async def git(subcommand: Literal["status", "diff", "log", "show", "branches"], *args, **kwargs) -> ToolResult[dict]: ...  # read-only git data, no shell needed: git("status"), git("diff", rev=None, path=None, staged=False), git("log", n=20, rev=None, path=None), git("show", rev, path=None), git("branches")

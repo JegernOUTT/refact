@@ -68,6 +68,8 @@ pub struct CapsMetadata {
     pub chat_thinking_model: String,
     pub chat_light_model: String,
     pub chat_buddy_model: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub chat_memory_model: String,
     pub metadata: Features,
 }
 

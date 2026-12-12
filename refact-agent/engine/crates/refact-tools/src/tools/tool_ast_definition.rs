@@ -42,8 +42,6 @@ use crate::worktrees::scope::ExecutionScope;
 use regex::Regex;
 
 const MAX_SYMBOLS: usize = 16;
-const DEFS_LIMIT: usize = 20;
-const HIERARCHY_LIMIT: usize = 8;
 const RELATED_MEMORIES_LIMIT: usize = 8;
 
 static IDENTIFIER_RE: LazyLock<Regex> =
@@ -70,14 +68,6 @@ fn definition_lookup_error(cause: String) -> String {
         .filter(|c| !c.is_control() || c.is_whitespace())
         .collect();
     let cause = sanitized.split_whitespace().collect::<Vec<_>>().join(" ");
-    let cause = if cause.chars().count() > 512 {
-        format!(
-            "{}… [cause truncated]",
-            cause.chars().take(512).collect::<String>()
-        )
-    } else {
-        cause
-    };
     if unhealthy {
         format!("CodeGraph index/database is unhealthy; definition lookup failed: {cause}. Do not blindly retry this lookup. Use search_pattern with a scoped path and/or glob to locate candidate files, then inspect them; text/path search is not semantic definition resolution. Ask the local operator to investigate the index; no repair was attempted")
     } else {
@@ -98,9 +88,6 @@ async fn type_hierarchy_sections(
     let mut sections = Vec::new();
     for def in defs {
         if abort_flag.load(Ordering::SeqCst) {
-            break;
-        }
-        if sections.len() >= HIERARCHY_LIMIT {
             break;
         }
         if !is_type_definition(def) {
@@ -353,7 +340,6 @@ async fn symbol_def_via_codegraph(
 
         let mut context_files = Vec::new();
         let mut visible_defs = Vec::new();
-        let mut truncated = false;
         for res in defs.iter() {
             if crate::privacy::filename_filter::check_path(&gcx, model, Path::new(&res.cpath)).is_err() {
                 continue;
@@ -380,10 +366,6 @@ async fn symbol_def_via_codegraph(
                 let path = PathBuf::from(&context_file.file_name);
                 if crate::privacy::filename_filter::check_path(&gcx, model, &path).is_err() {
                     continue;
-                }
-                if context_files.len() >= DEFS_LIMIT {
-                    truncated = true;
-                    break;
                 }
                 visible_defs.push(res.clone());
                 output.definitions.push(SymbolDefinition {
@@ -447,13 +429,6 @@ async fn symbol_def_via_codegraph(
             tool_message.push_str("Inheritance:\n");
             tool_message.push_str(&hierarchy_sections.join("\n\n"));
             tool_message.push('\n');
-        }
-        if truncated {
-            references.mark_truncated();
-            tool_message.push_str(&format!(
-                "⚠️ Additional definitions not shown (limit: {}). 💡 Use more specific symbol name\n",
-                DEFS_LIMIT
-            ));
         }
         all_messages.push(tool_message);
         all_context_files.extend(context_files.into_iter().map(ContextEnum::ContextFile));
@@ -682,15 +657,14 @@ mod tests {
     }
 
     #[test]
-    fn lookup_error_sanitizes_before_bounding_cause() {
+    fn lookup_error_keeps_the_complete_sanitized_cause() {
+        let tail = "λ".repeat(2000);
         let message = definition_lookup_error(format!(
-            "database disk image is malformed\n\x1b{}",
-            "x".repeat(2000)
+            "database disk image is malformed\n\x1b{tail}"
         ));
-        assert!(message.contains("[cause truncated]"));
+        assert!(message.contains(&tail));
         assert!(!message.contains('\x1b'));
         assert!(!message.contains('\n'));
-        assert!(message.len() < 1100);
     }
 
     fn no_abort() -> Arc<AtomicBool> {
@@ -792,6 +766,49 @@ mod tests {
             .index_file(&path.to_string_lossy(), text, "rust")
             .await
             .unwrap();
+    }
+
+    #[tokio::test]
+    async fn every_visible_exact_definition_reaches_context_and_structured_output() {
+        let dir = tempfile::tempdir().unwrap();
+        let service = Arc::new(refact_codegraph::CodeGraphService::open_in_memory().unwrap());
+        for i in 0..24 {
+            let path = dir.path().join(format!("source_{i}.rs"));
+            let body = "pub fn shared() {}\n";
+            fs::write(&path, body).unwrap();
+            index_absolute(&service, &path, body).await;
+        }
+        service.connect_usages().await.unwrap();
+        let gcx = scope_gcx(vec![]).await;
+        *gcx.documents_state.workspace_folders.lock().unwrap() = vec![dir.path().into()];
+        let (_, results) = symbol_def_via_codegraph(
+            gcx,
+            "test-model",
+            service,
+            &["shared".to_string()],
+            "shared",
+            &"call".to_string(),
+            None,
+            no_abort(),
+            Default::default(),
+        )
+        .await
+        .unwrap();
+        let paths = context_file_names(&results);
+        let ContextEnum::ChatMessage(message) = results.last().unwrap() else {
+            panic!("expected symbol result");
+        };
+        let output = &message.extra[refact_tool_api::tool_output::TOOL_OUTPUT_EXTRA_KEY];
+        let definitions = output["definitions"].as_array().unwrap();
+        assert_eq!(paths.len(), 24);
+        assert_eq!(definitions.len(), 24);
+        for i in 0..24 {
+            let name = format!("source_{i}.rs");
+            assert!(paths.iter().any(|path| path.ends_with(&name)));
+            assert!(definitions
+                .iter()
+                .any(|d| d["path"].as_str().unwrap().ends_with(&name)));
+        }
     }
 
     #[tokio::test]

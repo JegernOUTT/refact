@@ -210,6 +210,7 @@ mod tests {
                 m
             },
             output_filter: None,
+            pending_reads: Vec::new(),
             summarized_range: None,
             summarization_tier: None,
             summarized_token_estimate: None,

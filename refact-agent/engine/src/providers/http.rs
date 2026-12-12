@@ -1257,6 +1257,7 @@ fn validate_defaults_draft_shape(content: &str) -> Result<(), ScratchError> {
                 | "chat_light"
                 | "chat_thinking"
                 | "chat_buddy"
+                | "chat_memory"
                 | "completion_model"
                 | "embedding_model"
         ) {

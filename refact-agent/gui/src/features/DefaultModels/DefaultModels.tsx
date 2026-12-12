@@ -2,6 +2,7 @@ import React, { useState, useCallback, useEffect, useMemo } from "react";
 import {
   AlertTriangle,
   ArrowLeft,
+  BookOpen,
   Bot,
   Brain,
   Info,
@@ -108,11 +109,19 @@ const MODEL_TYPE_LABELS: Record<
       "Model used by your companion for background tasks and suggestions.",
     icon: Rabbit,
   },
+  chat_memory: {
+    title: "Memory Model",
+    shortLabel: "Memory",
+    description:
+      "Optionally use a model to find relevant memories during a chat.",
+    icon: BookOpen,
+  },
 };
 
 const MODEL_TYPE_KEYS = Object.keys(MODEL_TYPE_LABELS) as ModelTypeKey[];
 
 const SERVER_DEFAULT_LABEL = "Server default";
+const LOCAL_MEMORY_LABEL = "Local search only";
 
 function formatTokens(tokens: number): string {
   if (tokens >= 1000000) {
@@ -191,9 +200,11 @@ const ModelTypeSection: React.FC<{
           className="rf-enter"
           title="Model"
           description={
-            allowUnset
-              ? "Choose the model override for this slot, or leave it empty to use the server default."
-              : "Choose the model used for this slot in the current project."
+            typeKey === "chat_memory"
+              ? "Leave this unset to search memories locally without a model."
+              : allowUnset
+                ? "Choose the model override for this slot, or leave it empty to use the server default."
+                : "Choose the model used for this slot in the current project."
           }
           control={
             <div className={styles.selectorWrap} title={effectiveModel}>
@@ -204,13 +215,15 @@ const ModelTypeSection: React.FC<{
                 showLabel={false}
                 compact={false}
                 allowUnset={allowUnset}
-                unsetLabel="None"
+                unsetLabel={
+                  typeKey === "chat_memory" ? LOCAL_MEMORY_LABEL : "None"
+                }
               />
             </div>
           }
         />
 
-        {effectiveModel ? (
+        {typeKey === "chat_memory" ? null : effectiveModel ? (
           <>
             {supportsReasoning ? (
               <SettingItem
@@ -395,6 +408,7 @@ export const DefaultModels: React.FC<DefaultModelsProps> = ({
       chat_light: capsData?.chat_light_model ?? "",
       chat_thinking: capsData?.chat_thinking_model ?? "",
       chat_buddy: capsData?.chat_buddy_model ?? "",
+      chat_memory: "",
     }),
     [capsData],
   );
@@ -407,6 +421,7 @@ export const DefaultModels: React.FC<DefaultModelsProps> = ({
     chat_light: {},
     chat_thinking: {},
     chat_buddy: {},
+    chat_memory: {},
   });
 
   const [hasChanges, setHasChanges] = useState(false);
@@ -447,6 +462,7 @@ export const DefaultModels: React.FC<DefaultModelsProps> = ({
         chat_light: defaults.chat_light,
         chat_thinking: defaults.chat_thinking,
         chat_buddy: defaults.chat_buddy ?? {},
+        chat_memory: defaults.chat_memory ?? {},
       };
       let appliedDraft = false;
       if (draft && draft.kind === "defaults_model") {
@@ -460,6 +476,7 @@ export const DefaultModels: React.FC<DefaultModelsProps> = ({
             "chat_light",
             "chat_thinking",
             "chat_buddy",
+            "chat_memory",
           ] as ModelTypeKey[]) {
             if (patch[key]) {
               merged[key] = { ...(base[key] ?? {}), ...patch[key] };
@@ -519,7 +536,9 @@ export const DefaultModels: React.FC<DefaultModelsProps> = ({
           ...prev,
           [key]: {
             ...globalSlot,
-            model: globalSlot.model ?? (capsDefaults[key] || undefined),
+            model:
+              globalSlot.model ??
+              (key === "chat_memory" ? "" : capsDefaults[key] || undefined),
           },
         };
       });
@@ -541,7 +560,10 @@ export const DefaultModels: React.FC<DefaultModelsProps> = ({
         const payload: ProjectModelDefaults = {};
         for (const key of MODEL_TYPE_KEYS) {
           const slot = localProjectDefaults[key];
-          if (slot?.model) {
+          if (
+            slot?.model != null &&
+            (slot.model !== "" || key === "chat_memory")
+          ) {
             payload[key] = slot;
           }
         }
@@ -701,7 +723,13 @@ export const DefaultModels: React.FC<DefaultModelsProps> = ({
             <SettingItem
               className="rf-enter"
               title="Inherited from global"
-              description={describeInheritedSlot(globalSlot, capsDefaults[key])}
+              description={
+                key === "chat_memory"
+                  ? globalSlot.model
+                    ? globalSlot.model
+                    : LOCAL_MEMORY_LABEL
+                  : describeInheritedSlot(globalSlot, capsDefaults[key])
+              }
               control={<Badge tone="muted">Global</Badge>}
             />
           </SettingsGroup>
@@ -716,10 +744,10 @@ export const DefaultModels: React.FC<DefaultModelsProps> = ({
           config={projectSlot}
           capsDefault={capsDefaults[key]}
           onChange={handleProjectTypeChange}
-          allowUnset={false}
+          allowUnset={key === "chat_memory"}
           leading={overrideSwitch}
         />
-        {projectSlot.model ? null : (
+        {key === "chat_memory" || Boolean(projectSlot.model) ? null : (
           <div className={`${styles.notice} ${styles.noticeWarning} rf-enter`}>
             <Icon icon={AlertTriangle} size="sm" tone="warning" />
             <span>Pick a model to activate this override.</span>
@@ -730,7 +758,11 @@ export const DefaultModels: React.FC<DefaultModelsProps> = ({
   };
 
   const renderGlobalSlot = (key: ModelTypeKey) => {
-    const projectModel = localProjectDefaults[key]?.model;
+    const projectSlot = localProjectDefaults[key];
+    const projectModel =
+      key === "chat_memory" && projectSlot?.model === ""
+        ? LOCAL_MEMORY_LABEL
+        : projectSlot?.model;
 
     return (
       <>

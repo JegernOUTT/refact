@@ -4,8 +4,8 @@ use tokenizers::Tokenizer;
 pub use refact_postprocessing::pp_tool_results::ToolBudget;
 use refact_core::chat_types::{ChatContent, ChatMessage, ContextFile, PostprocessSettings};
 use refact_chat_api::{
-    attach_tool_enrichment, ToolEnrichment, ToolEnrichmentKind,
-    ToolEnrichmentProvenance, ToolEnrichmentReference, ToolEnrichmentReferenceDetails,
+    attach_tool_enrichment, ToolEnrichment, ToolEnrichmentKind, ToolEnrichmentProvenance,
+    ToolEnrichmentReference, ToolEnrichmentReferenceDetails,
 };
 
 use crate::call_validation::DiffChunk;
@@ -25,7 +25,6 @@ pub async fn postprocess_tool_results(
     budget: ToolBudget,
     pp_settings: PostprocessSettings,
     existing_messages: &[ChatMessage],
-    truncation_exempt_tool_call_ids: &std::collections::HashSet<String>,
 ) -> Vec<ChatMessage> {
     let item_count = postprocess_item_count(&tool_messages, &context_files);
     let span = perf_diagnostics::span(PerfComponent::ToolResultPostprocess, None, None);
@@ -41,7 +40,6 @@ pub async fn postprocess_tool_results(
                 budget,
                 pp_settings,
                 existing_messages,
-                truncation_exempt_tool_call_ids,
             ),
         )
         .await;
@@ -50,19 +48,13 @@ pub async fn postprocess_tool_results(
         let snapshots = snapshots.lock().unwrap_or_else(|e| e.into_inner());
         for message in &mut messages {
             if let ChatContent::ContextFiles(files) = &message.content {
-                let mut stamps = Vec::new();
                 for file in files {
-                    let path = std::path::PathBuf::from(&file.file_name);
-                    let Some(text) = snapshots.get(&path) else {
-                        continue;
-                    };
-                    let stamp = crate::file_activity::record_visible_read(&actor, file, text);
-                    stamps.push(stamp);
-                }
-                if !stamps.is_empty() {
-                    message
-                        .extra
-                        .insert("read_stamps".into(), serde_json::json!(stamps));
+                    let path = std::path::Path::new(&file.file_name);
+                    if let Some(text) = snapshots.get(path) {
+                        message
+                            .pending_reads
+                            .push(crate::file_activity::visible_read(&actor, file, text));
+                    }
                 }
             }
         }

@@ -213,7 +213,7 @@ async fn nested_native_result_is_gui_only_and_keeps_dispatched_args_and_ids() {
         .unwrap()
         .remove("changed_files");
     let make_message = |extra| {
-        let text = crate::python_tool::render::render("script value", "", &extra, "", "", 4096);
+        let text = crate::python_tool::render::render("script value", "", &extra, "", "");
         let mut message = ChatMessage {
             role: "tool".into(),
             tool_call_id: "outer".into(),
@@ -310,7 +310,7 @@ fn nested_native_result_honors_both_serialized_byte_caps() {
 }
 
 #[tokio::test]
-async fn nested_native_result_respects_withheld_text_and_does_not_touch_script_copy() {
+async fn nested_native_and_script_results_respect_withheld_text() {
     let (mut d, _dir) = fixture().await;
     Arc::get_mut(&mut d.config.catalog).unwrap().functions[0].tool_name = "web".into();
     register_named_fixture(&mut d, "web", false);
@@ -322,12 +322,12 @@ async fn nested_native_result_respects_withheld_text_and_does_not_touch_script_c
     let HostResult::Ok(script) = outcome.result else {
         panic!("nested call failed")
     };
-    assert_eq!(script["text"], "show this\nhide this");
-
+    assert_eq!(script["text"], native["content"]);
+    assert_eq!(script["data"], json!({"answer":42}));
 }
 
 #[tokio::test]
-async fn nested_native_doc_receipt_uses_the_same_budget_as_direct_calls_without_filters() {
+async fn nested_native_doc_and_script_keep_complete_content_when_direct_call_spills() {
     let (mut d, _dir) = fixture().await;
     d.config.thread.context_tokens_cap = Some(8192);
     d.config.max_nested_result_bytes = 64 * 1024;
@@ -353,20 +353,20 @@ async fn nested_native_doc_receipt_uses_the_same_budget_as_direct_calls_without_
     )
     .await
     .0;
-    let text = direct
-        .iter()
-        .find(|m| m.role == "tool")
-        .unwrap()
-        .content
-        .content_text_only();
-    assert!(
-        text.contains("Truncated: too many tokens"),
-        "{} bytes",
-        text.len()
-    );
+    let message = direct.iter().find(|m| m.role == "tool").unwrap();
+    let manifest = &message.extra["result_artifact"];
+    let workspace = PythonWorkspace::for_chat(&d.config.app, &d.config.chat_id)
+        .await
+        .unwrap();
+    let path = workspace
+        .artifacts_dir()
+        .join(manifest["path"].as_str().unwrap());
+    let records: Value = serde_json::from_slice(&std::fs::read(path).unwrap()).unwrap();
+    assert_eq!(records[0]["call_id"], "direct-doc");
+    assert_eq!(records[0]["content"], fixture_document());
     let outcome = d.dispatch(1, "fixture", json!({"n":1}), None).await;
     let native = outcome.record.native.unwrap();
-    assert_eq!(native["content"], text);
+    assert_eq!(native["content"], records[0]["content"]);
     let HostResult::Ok(script) = outcome.result else {
         panic!("nested call failed")
     };
@@ -374,7 +374,7 @@ async fn nested_native_doc_receipt_uses_the_same_budget_as_direct_calls_without_
 }
 
 #[tokio::test]
-async fn nested_native_web_search_receipt_deduplicates_like_the_direct_result() {
+async fn nested_native_web_search_retains_distinct_urls_like_the_direct_result() {
     let (mut d, _dir) = fixture().await;
     let catalog = Arc::get_mut(&mut d.config.catalog).unwrap();
     catalog.functions[0].tool_name = "web_search".into();
@@ -407,7 +407,9 @@ async fn nested_native_web_search_receipt_deduplicates_like_the_direct_result() 
     .0;
     let direct = direct.iter().find(|m| m.role == "tool").unwrap();
     let expected = &direct.extra["search_results"];
-    assert_eq!(expected.as_array().unwrap().len(), 1);
+    assert_eq!(expected.as_array().unwrap().len(), 2);
+    assert_eq!(expected[0]["url"], "https://first.example/article");
+    assert_eq!(expected[1]["url"], "https://second.example/article");
     let outcome = d.dispatch(1, "fixture", args, None).await;
     let native = outcome.record.native.unwrap();
     assert_eq!(&native["extra"]["search_results"], expected);
@@ -843,7 +845,24 @@ async fn fixture() -> (NestedDispatcher, tempfile::TempDir) {
         filename_filter: None,
         settings_notice_owner: None,
     });
-    (dispatcher, dir)
+    let workspace = PythonWorkspace::from_trajectory(
+        &dir.path().join("nested-test.json"),
+        &dispatcher.config.chat_id,
+        dir.path().join("python_state.key"),
+    );
+    (dispatcher.with_workspace(workspace), dir)
+}
+
+fn stored_result(d: &NestedDispatcher, handle: &Value) -> Value {
+    let artifact = &handle["artifact"];
+    let path = artifact["path"].as_str().expect("missing result artifact");
+    assert_eq!(
+        artifact["uri"],
+        format!("refact://artifact/{}/{path}", d.config.chat_id)
+    );
+    let bytes = std::fs::read(d.workspace.as_ref().unwrap().artifacts_dir().join(path)).unwrap();
+    assert_eq!(artifact["bytes"], bytes.len());
+    serde_json::from_slice(&bytes).unwrap()
 }
 fn exception(outcome: NestedOutcome, expected: &str) -> String {
     match outcome.result {
@@ -886,6 +905,81 @@ async fn nested_call_returns_envelope_with_structured_data() {
         other => panic!("{other:?}"),
     }
 }
+#[tokio::test]
+async fn worker_delivery_preserves_depth_and_payloads_across_the_transport_boundary() {
+    let (mut d, _dir) = fixture().await;
+    d.config.max_nested_result_bytes = 16 * 1024 * 1024;
+    let items: Vec<Value> = (0..10_000).map(|i| json!({"i": i})).collect();
+    let inline = json!({"ok":true,"data":{"items":items},"error":null});
+    assert_eq!(d.script_result(inline.clone()).await.unwrap(), inline);
+    let mut deep = json!("leaf");
+    for _ in 0..40 {
+        deep = json!([deep]);
+    }
+    let value = json!({"ok":true,"data":deep,"error":null});
+    let handle = d.script_result(value.clone()).await.unwrap();
+    assert_eq!(handle["ok"], true);
+    assert_eq!(handle["truncated"], false);
+    assert_eq!(stored_result(&d, &handle), value);
+    assert_eq!(
+        stored_result(&d, &d.artifact_result(inline.clone()).await.unwrap()),
+        inline
+    );
+}
+
+#[tokio::test]
+async fn spilled_failures_keep_only_small_errors_inline_even_if_a_large_error_alone_fits() {
+    let (mut d, _dir) = fixture().await;
+    d.config.max_nested_result_bytes = 16 * 1024;
+    let error = "x".repeat(11 * 1024);
+    let failed = json!({"ok":false,"error":error,"text":error,"truncated":false});
+    let handle = d.script_result(failed.clone()).await.unwrap();
+    assert_eq!(handle["ok"], false);
+    assert!(handle["error"].as_str().unwrap().contains("artifact"));
+    assert!(serde_json::to_vec(&handle).unwrap().len() < 4096);
+    assert_eq!(stored_result(&d, &handle), failed);
+
+    let failed = json!({"ok":false,"error":"bad input","text":"x".repeat(20 * 1024)});
+    let handle = d.script_result(failed.clone()).await.unwrap();
+    assert_eq!(handle["ok"], false);
+    assert_eq!(handle["error"], "bad input");
+    assert_eq!(stored_result(&d, &handle), failed);
+}
+
+#[tokio::test]
+async fn oversized_failure_preserves_all_fields_without_a_partial_script_copy() {
+    let (d, _dir) = fixture().await;
+    let error = "full failure 👋".repeat(1000);
+    let envelope = json!({
+        "ok":false,"error":error,"text":error,"truncated":false,
+        "data":{"items": (0..20_000).collect::<Vec<_>>()},
+        "images":[{"image":"image/png","m_content":"a".repeat(8192),"index":null}],
+        "files":[{"path":"a","content":"line\n".repeat(2000)}],
+        "diffs":[{"lines_add":"x".repeat(20_000)}]
+    });
+    let handle = d.script_result(envelope.clone()).await.unwrap();
+    assert!(d.fits_worker(&handle));
+    assert_eq!(handle.as_object().unwrap().len(), 4);
+    assert_eq!(handle["ok"], false);
+    assert_eq!(handle["truncated"], false);
+    assert!(handle["error"].as_str().unwrap().contains("artifact"));
+    assert_eq!(stored_result(&d, &handle), envelope);
+}
+
+#[tokio::test]
+async fn artifact_write_failure_is_reported_without_replaying_the_command() {
+    let (mut d, dir) = fixture().await;
+    let calls = register_shell_fixture(&mut d, ShellEnd::Long);
+    let workspace = d.workspace.as_ref().unwrap();
+    std::fs::create_dir_all(workspace.dir()).unwrap();
+    std::fs::write(workspace.artifacts_dir(), "not a directory").unwrap();
+    let outcome = dispatch_run(&d, 1, json!({"cmd":"make test"})).await;
+    assert_eq!(outcome.record.status, PythonCallStatus::Failed);
+    assert!(exception(outcome, "RuntimeError").contains("could not be delivered"));
+    assert_eq!(calls.load(Ordering::SeqCst), 1);
+    assert!(dir.path().join("logs/1_run.log").is_file());
+}
+
 #[tokio::test]
 async fn failed_tool_returns_ok_false_not_exception() {
     let (mut d, _dir) = fixture().await;
@@ -1142,7 +1236,7 @@ async fn shell_result(
         crate::exec::ExecProcessMeta::new(crate::exec::ExecMode::Foreground, command.to_string())
             .with_chat_id(chat_id)
             .with_tool_call_id(owner);
-    let process_id = registry.register(meta, 1 << 20).await.meta.process_id;
+    let process_id = registry.register(meta, 1024).await.meta.process_id;
     let long = (0..2000)
         .map(|i| format!("line {i:04}\n"))
         .collect::<String>();
@@ -1371,33 +1465,34 @@ async fn run_without_a_result_of_its_own_ended_process_is_withheld_without_a_log
 
 
 #[tokio::test]
-async fn a_run_result_is_fitted_to_the_nested_result_budget_before_its_log_is_published() {
+async fn oversized_run_returns_a_handle_to_the_whole_ordered_output() {
     use refact_python_kernel::convert::{fits_result, json_size, result_nodes_for};
     let (mut d, dir) = fixture().await;
-    register_shell_fixture(&mut d, ShellEnd::Long);
+    let calls = register_shell_fixture(&mut d, ShellEnd::Long);
     d.config.max_nested_result_bytes = 2048;
-    let value = run_value(&dispatch_run(&d, 1, json!({"cmd":"make test","tail":2000})).await);
-    let size = json_size(&value);
-    assert!(
-        fits_result(&size, result_nodes_for(2048), 2048),
-        "{} bytes, {} values",
-        size.bytes,
-        size.nodes
-    );
+    let outcome = dispatch_run(&d, 1, json!({"cmd":"make test"})).await;
+    let handle = run_value(&outcome);
+    assert!(fits_result(
+        &json_size(&handle),
+        result_nodes_for(2048),
+        2048
+    ));
+    assert_eq!(calls.load(Ordering::SeqCst), 1);
+    assert_eq!(outcome.record.status, PythonCallStatus::Failed);
+    assert_eq!(handle["ok"], false);
+    assert_eq!(handle["error"], "the command exited with code 3");
+    assert_eq!(handle["truncated"], false);
+    assert!(handle.get("tail").is_none());
+    let value = stored_result(&d, &handle);
     assert_eq!(value["status"], "exited");
     assert_eq!(value["exit_code"], 3);
     assert!(value["log"].as_str().unwrap().ends_with("1_run.log"));
     assert_eq!(value["problems"], json!(["error: boom"]));
-    let tail = value["tail"].as_str().unwrap();
-    assert!(tail.ends_with("line 1999\nerror: boom"), "{tail}");
-    assert!(tail.lines().count() > 20 && tail.lines().count() < 2000);
-    assert_eq!(
-        std::fs::read_to_string(dir.path().join("logs/1_run.log"))
-            .unwrap()
-            .lines()
-            .count(),
-        2002
-    );
+    let log = std::fs::read_to_string(dir.path().join("logs/1_run.log")).unwrap();
+    assert_eq!(log.lines().count(), 2002);
+    assert!(log.starts_with("a\nline 0000\n"));
+    assert!(log.ends_with("line 1999\nerror: boom\n"));
+    assert_eq!(value["tail"], log);
 }
 
 #[tokio::test]

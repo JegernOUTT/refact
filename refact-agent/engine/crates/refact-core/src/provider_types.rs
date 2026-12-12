@@ -330,6 +330,8 @@ pub struct ProviderDefaults {
     pub chat_thinking: ModelTypeDefaults,
     #[serde(default)]
     pub chat_buddy: ModelTypeDefaults,
+    #[serde(default)]
+    pub chat_memory: ModelTypeDefaults,
 }
 
 impl ProviderDefaults {
@@ -349,6 +351,7 @@ impl ProviderDefaults {
         changed |= clear_invalid_generic_gpt56_model_field(&mut self.chat_light.model);
         changed |= clear_invalid_generic_gpt56_model_field(&mut self.chat_thinking.model);
         changed |= clear_invalid_generic_gpt56_model_field(&mut self.chat_buddy.model);
+        changed |= clear_invalid_generic_gpt56_model_field(&mut self.chat_memory.model);
         changed
     }
 
@@ -364,6 +367,7 @@ impl ProviderDefaults {
         changed |= clear_legacy_refact_model_field(&mut self.chat_light.model);
         changed |= clear_legacy_refact_model_field(&mut self.chat_thinking.model);
         changed |= clear_legacy_refact_model_field(&mut self.chat_buddy.model);
+        changed |= clear_legacy_refact_model_field(&mut self.chat_memory.model);
         changed
     }
 
@@ -502,6 +506,8 @@ pub struct ProjectModelDefaults {
     pub chat_thinking: Option<ModelTypeDefaults>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub chat_buddy: Option<ModelTypeDefaults>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub chat_memory: Option<ModelTypeDefaults>,
 }
 
 fn normalize_project_slot(slot: &mut Option<ModelTypeDefaults>) {
@@ -538,11 +544,20 @@ impl ProjectModelDefaults {
             && self.chat_light.is_none()
             && self.chat_thinking.is_none()
             && self.chat_buddy.is_none()
+            && self.chat_memory.is_none()
     }
 
     pub fn normalize(&mut self) {
         for slot in self.slots_mut() {
             normalize_project_slot(slot);
+        }
+        // An explicit empty memory model disables analysis even if the user enabled it.
+        if let Some(slot) = &mut self.chat_memory {
+            clear_legacy_refact_model_field(&mut slot.model);
+            clear_invalid_generic_gpt56_model_field(&mut slot.model);
+            if slot.model.is_none() {
+                self.chat_memory = None;
+            }
         }
     }
 
@@ -612,7 +627,7 @@ impl ProviderDefaults {
     pub fn apply_project_overrides(&mut self, project: &ProjectModelDefaults) {
         let mut project = project.clone();
         project.normalize();
-        let targets: [(&mut ModelTypeDefaults, Option<ModelTypeDefaults>); 6] = [
+        let targets: [(&mut ModelTypeDefaults, Option<ModelTypeDefaults>); 7] = [
             (&mut self.chat, project.chat),
             (&mut self.chat_model_2, project.chat_model_2),
             (
@@ -622,6 +637,7 @@ impl ProviderDefaults {
             (&mut self.chat_light, project.chat_light),
             (&mut self.chat_thinking, project.chat_thinking),
             (&mut self.chat_buddy, project.chat_buddy),
+            (&mut self.chat_memory, project.chat_memory),
         ];
         for (target, override_slot) in targets {
             if let Some(slot) = override_slot {

@@ -5,9 +5,6 @@ use async_trait::async_trait;
 use refact_tool_api::coerce_args_to_schema;
 use sha2::{Digest, Sha256};
 
-/// Maximum bytes of text content returned from a single MCP tool call.
-/// Prevents runaway context window growth from excessively large tool responses.
-const MAX_TOOL_OUTPUT_BYTES: usize = 200 * 1024; // 200 KB
 use rmcp::model::{ContentBlock, CallToolRequestParams, Tool as McpTool};
 use tokio::sync::Mutex as AMutex;
 use tokio::time::timeout;
@@ -32,11 +29,6 @@ pub fn attach_structured_content(
     content: Option<serde_json::Value>,
 ) {
     if let Some(content) = content {
-        let size = serde_json::to_vec(&content).map(|bytes| bytes.len());
-        if !matches!(size, Ok(size) if size <= MAX_TOOL_OUTPUT_BYTES) {
-            tracing::debug!(?size, "Omitting oversized MCP structuredContent");
-            return;
-        }
         message.extra.insert(
             refact_tool_api::tool_output::TOOL_OUTPUT_EXTRA_KEY.into(),
             content,
@@ -94,33 +86,6 @@ fn explicit_argument_paths<'a>(
             }
         }
         _ => {}
-    }
-}
-
-/// Truncates `text` so that the running `total_bytes` counter does not exceed `limit`.
-/// Appends a truncation notice when cutting. Returns the (possibly truncated) text.
-fn truncate_to_byte_limit(text: String, limit: usize, total_bytes: &mut usize) -> String {
-    if *total_bytes >= limit {
-        return String::new();
-    }
-    let remaining = limit - *total_bytes;
-    if text.len() <= remaining {
-        *total_bytes += text.len();
-        text
-    } else {
-        *total_bytes = limit;
-        // Truncate on a UTF-8 char boundary
-        let boundary = text
-            .char_indices()
-            .take_while(|(i, _)| *i < remaining.saturating_sub(64))
-            .last()
-            .map(|(i, c)| i + c.len_utf8())
-            .unwrap_or(0);
-        format!(
-            "{}\n...(truncated, {} bytes omitted)",
-            &text[..boundary],
-            text.len() - boundary
-        )
     }
 }
 
@@ -443,20 +408,14 @@ impl Tool for ToolMCP {
                     return Err(error_msg);
                 }
 
-                let structured_content = result.structured_content.clone();
+                let structured_content = result.structured_content;
                 let mut elements = Vec::new();
-                let mut total_text_bytes: usize = 0;
                 for content in result.content {
                     match content {
                         ContentBlock::Text(text_content) => {
-                            let text = truncate_to_byte_limit(
-                                text_content.text,
-                                MAX_TOOL_OUTPUT_BYTES,
-                                &mut total_text_bytes,
-                            );
                             elements.push(MultimodalElement {
                                 m_type: "text".to_string(),
-                                m_content: text,
+                                m_content: text_content.text,
                             });
                         }
                         ContentBlock::Image(image_content) => {
@@ -516,14 +475,9 @@ impl Tool for ToolMCP {
                                 }
                                 _ => "[unsupported resource]".to_owned(),
                             };
-                            let text = truncate_to_byte_limit(
-                                raw_text,
-                                MAX_TOOL_OUTPUT_BYTES,
-                                &mut total_text_bytes,
-                            );
                             elements.push(MultimodalElement {
                                 m_type: "text".to_string(),
-                                m_content: text,
+                                m_content: raw_text,
                             });
                         }
                         ContentBlock::ResourceLink(resource) => {

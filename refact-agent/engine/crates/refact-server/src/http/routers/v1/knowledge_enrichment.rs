@@ -23,7 +23,7 @@ pub struct MemoryEnrichmentPreviewResponse {
 
 /// POST /v1/chats/:chat_id/memory-enrichment/preview
 pub async fn handle_v1_memory_enrichment_preview(
-    Path(_chat_id): Path<String>,
+    Path(chat_id): Path<String>,
     State(app): State<AppState>,
     Json(payload): Json<MemoryEnrichmentPreviewRequest>,
 ) -> impl IntoResponse {
@@ -43,7 +43,18 @@ pub async fn handle_v1_memory_enrichment_preview(
         text.clone()
     };
 
-    match model_gather_and_rewrite(gcx.clone(), &query).await {
+    let preview = if crate::knowledge::enrichment::chat_memory_model(&gcx, &chat_id)
+        .await
+        .is_some()
+    {
+        match crate::knowledge::enrichment::enrichment_config(gcx.clone(), &chat_id).await {
+            Ok(config) => model_gather_and_rewrite(gcx, &query, config).await,
+            Err(error) => Err(error),
+        }
+    } else {
+        crate::knowledge::enrichment::static_preview(gcx, &query, Some(&chat_id)).await
+    };
+    match preview {
         Ok((rewritten_text, items)) => {
             let resp = MemoryEnrichmentPreviewResponse {
                 query_used: query,

@@ -5465,6 +5465,81 @@ pub(crate) mod tests {
         }
     }
 
+    #[tokio::test]
+    async fn aggregate_across_turns_rechecks_sources_after_deferred_delivery_and_compaction() {
+        let temp = tempfile::tempdir().unwrap();
+        let app = app_in(&temp).await;
+        let chat = "aggregate-evidence";
+        app.chat.sessions.write().await.insert(
+            chat.into(),
+            Arc::new(tokio::sync::Mutex::new(
+                crate::chat::types::ChatSession::new(chat.into()),
+            )),
+        );
+        let path = temp.path().join("workspace/secret-source.txt");
+        std::fs::write(&path, "source").unwrap();
+        let mut messages = vec![
+            ChatMessage::new("tool".into(), "a".repeat(1400)),
+            ChatMessage::new("assistant".into(), "next call".into()),
+            ChatMessage {
+                role: "context_file".into(),
+                content: ChatContent::ContextFiles(vec![crate::call_validation::ContextFile {
+                    file_name: path.to_string_lossy().into_owned(),
+                    file_content: "b".repeat(1400),
+                    ..Default::default()
+                }]),
+                ..Default::default()
+            },
+        ];
+        crate::privacy::publish_test_filename_inputs(&app.gcx);
+        crate::python_tool::result_artifact::project_attachments(
+            &app,
+            chat,
+            "model",
+            &mut messages,
+            1024,
+        )
+        .await
+        .unwrap();
+        let uri = messages[0].extra["result_artifact"]["uri"]
+            .as_str()
+            .unwrap()
+            .to_string();
+        assert_eq!(messages[2].extra["result_artifact"]["uri"], uri);
+        assert_eq!(messages[1].content.content_text_only(), "next call");
+        let model = crate::caps::BaseModelRecord {
+            id: "model".into(),
+            ..Default::default()
+        };
+        let result = crate::tool_jobs::JobResult {
+            had_corrections: false,
+            messages: messages.clone(),
+            context_files: Vec::new(),
+        };
+        audit_native_result(&app.gcx, &result, &model).unwrap();
+        app.gcx.privacy_policy_load.write().unwrap().policy =
+            Arc::new(refact_privacy::PrivacyPolicy {
+                enabled: Some(true),
+                blocked: vec!["**/secret-source.txt".into()],
+                ..Default::default()
+            });
+        crate::privacy::publish_test_filename_inputs(&app.gcx);
+        assert!(matches!(
+            audit_native_result(&app.gcx, &result, &model),
+            Err(PathCheckError::Denied(_))
+        ));
+        let notes = crate::chat::context_rebuild::result_references(&messages);
+        assert_eq!(notes.len(), 1);
+        messages.extend(crate::chat::context_rebuild::result_references(&notes));
+        crate::privacy::filename_filter::redact_chat_context(&app.gcx, &mut messages, "model")
+            .unwrap();
+        let wire = serde_json::to_string(&messages).unwrap();
+        assert!(!wire.contains(&uri));
+        assert!(!wire.contains("secret-source"));
+        assert!(wire.contains("next call"));
+        app.runtime.tool_jobs.shutdown().await;
+    }
+
     #[tokio::test(flavor = "current_thread")]
     async fn policy_replaced_before_final_guard_retains_source_free_reference() {
         let (_temp, app, session, receipt) = policy_race_fixture("policy-before-guard").await;
@@ -6187,25 +6262,7 @@ fn audit_native_result(
 ) -> Result<(), PathCheckError> {
     use std::path::{Path, PathBuf};
 
-    let diff_paths: Vec<_> = result
-        .messages
-        .iter()
-        .filter(|message| message.role == "diff")
-        .filter_map(|message| match &message.content {
-            ChatContent::SimpleText(text) => {
-                serde_json::from_str::<Vec<crate::call_validation::DiffChunk>>(text).ok()
-            }
-            _ => None,
-        })
-        .flatten()
-        .flat_map(|diff| {
-            std::iter::once(PathBuf::from(diff.file_name)).chain(
-                diff.file_name_rename
-                    .filter(|path| !path.is_empty())
-                    .map(PathBuf::from),
-            )
-        })
-        .collect();
+    let diff_paths = crate::privacy::filename_filter::diff_paths(&result.messages);
     check_paths(
         gcx,
         &crate::privacy::records::provider_destination(&model.id),
@@ -7716,6 +7773,7 @@ async fn land_deferred_job_into(
         if stranded && settled_job_ids(&session, false).contains(&reference.job_id) {
             landed.messages.clear();
         }
+        crate::file_activity::publish_visible_reads(&mut landed.messages);
         if released {
             landed.wake = false;
         }

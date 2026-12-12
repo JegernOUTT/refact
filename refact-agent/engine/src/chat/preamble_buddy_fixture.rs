@@ -4,7 +4,6 @@
 //! [`PreambleBuddy`]; core's own preamble tests (`preamble_install_tests.rs`) share the helpers.
 
 use super::*;
-use crate::knowledge_index::KnowledgeCard;
 use crate::yaml_configs::customization_registry::invalidate_customization_caches;
 use serde_json::Value;
 use std::collections::HashSet;
@@ -55,22 +54,13 @@ pub(super) async fn seed_project_memory(app: &AppState, workspace: &Path) {
     let path = workspace.join(".refact/knowledge/fixture-lesson.md");
     std::fs::create_dir_all(path.parent().unwrap()).unwrap();
     std::fs::write(&path, PROJECT_MEMORY).unwrap();
-    app.gcx.knowledge_index.lock().await.add_card_with_content(
-        KnowledgeCard {
-            id: "fixture-lesson".into(),
-            title: "Fixture lesson".into(),
-            summary: None,
-            description: None,
+    app.gcx.knowledge_index.lock().await.add_from_frontmatter(
+        path,
+        &crate::knowledge_graph::kg_structs::KnowledgeFrontmatter {
+            title: Some("Fixture lesson".into()),
             tags: vec!["lesson".into()],
-            filenames: Vec::new(),
-            entities: Vec::new(),
-            related_files: Vec::new(),
-            related_entities: Vec::new(),
-            kind: None,
-            created: Some("2026-01-01".into()),
-            created_at: None,
-            updated: None,
-            file_path: path,
+            status: Some("pinned".into()),
+            ..Default::default()
         },
         Some(PROJECT_MEMORY),
     );
@@ -487,7 +477,9 @@ pub async fn a_buddy_of_another_project_never_lends_its_persona(buddy: &dyn Prea
     );
 }
 
-pub async fn stateless_child_provider_uses_its_parent_scope_not_the_active_project(buddy: &dyn PreambleBuddy) {
+pub async fn stateless_child_provider_uses_its_parent_scope_not_the_active_project(
+    buddy: &dyn PreambleBuddy,
+) {
     const MODE: &str = "scoped_wire_child_mode";
     const SUBAGENT: &str = "scoped_wire_child_tool";
     const B_MEMORY: &str = "WIRE-B-MEMORY-1028";
@@ -517,14 +509,15 @@ pub async fn stateless_child_provider_uses_its_parent_scope_not_the_active_proje
     let b_card = b.join(".refact/knowledge/wire-b.md");
     std::fs::create_dir_all(b_card.parent().unwrap()).unwrap();
     std::fs::write(&b_card, B_MEMORY).unwrap();
-    app.gcx.knowledge_index.lock().await.add_card_with_content(
-        KnowledgeCard {
-            id: "wire-b-memory".into(), title: "B memory".into(), summary: None,
-            description: None, tags: vec!["lesson".into()], filenames: Vec::new(),
-            entities: Vec::new(), related_files: Vec::new(), related_entities: Vec::new(),
-            kind: None, created: Some("2026-01-01".into()), created_at: None, updated: None,
-            file_path: b_card,
-        }, Some(B_MEMORY),
+    app.gcx.knowledge_index.lock().await.add_from_frontmatter(
+        b_card,
+        &crate::knowledge_graph::kg_structs::KnowledgeFrontmatter {
+            title: Some("B memory".into()),
+            tags: vec!["lesson".into()],
+            status: Some("pinned".into()),
+            ..Default::default()
+        },
+        Some(B_MEMORY),
     );
 
     // There is one live Buddy service; publish B's persona, then switch the service to A.

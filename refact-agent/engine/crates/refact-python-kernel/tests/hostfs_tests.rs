@@ -2365,7 +2365,7 @@ async fn read_only_scripts_follow_chdir_and_refuse_writes_of_imported_code() {
     client.send(KernelCommand::Shutdown).await.unwrap();
 }
 
-use refact_python_kernel::kernel::{HelperCall, HelperError};
+use refact_python_kernel::kernel::{HelperCall, HelperError, HelperResult};
 use serde_json::{json, Value};
 
 fn call_helper(
@@ -2385,7 +2385,8 @@ fn call_helper(
         revalidate: &mut |_: &[std::path::PathBuf]| Ok(Vec::new()),
     });
     match result {
-        Ok(value) => Ok(value),
+        Ok(HelperResult::Json(value)) => Ok(value),
+        Ok(HelperResult::Bytes(_)) => panic!("expected a JSON result"),
         Err(HelperError::Raise(kind, message)) => Err((kind, message)),
         Err(_) => panic!("{name}() was interrupted"),
     }
@@ -2643,6 +2644,13 @@ fn read_refuses_directories_missing_files_non_utf8_text_and_denied_paths() {
         ));
     }
     for (path, expected) in cases {
+        if path != "bin.dat" {
+            assert_eq!(
+                helper(&mut f, "read", json!([path]), json!({"byte_count": 1})).unwrap_err(),
+                expected,
+                "{path}"
+            );
+        }
         assert_eq!(
             helper(&mut f, "read", json!([path]), json!({})).unwrap_err(),
             expected,
@@ -2652,6 +2660,78 @@ fn read_refuses_directories_missing_files_non_utf8_text_and_denied_paths() {
     assert!(fs_events(&mut f)
         .iter()
         .all(|(_, p, _)| p == &t.0.join("bin.dat")));
+}
+
+#[tokio::test]
+async fn read_byte_ranges_return_raw_bytes_and_audit_only_the_bytes_read() {
+    use refact_python_kernel::client::ClientEvent;
+    let t = Temp::new();
+    let path = t.0.join("data.bin");
+    std::fs::write(&path, b"\x00\xff\xc3\xa9\x80").unwrap();
+    let mut client = helper_client(Box::new(t.fs())).await;
+    feed_helpers(
+        &client,
+        "chunks",
+        r#"from pathlib import Path
+p = Path('data.bin')
+a = read(p, byte_count=3)
+b = read(p, byte_offset=3, byte_count=64)
+c = read(p, byte_offset=100, byte_count=1)
+d = read(p, byte_count=0)
+[a == b'\x00\xff\xc3', b == b'\xa9\x80', c == b'', d == b'']"#,
+    )
+    .await;
+    let mut reads = vec![];
+    loop {
+        match next_event(&mut client).await {
+            ClientEvent::Kernel(KernelEvent::Fs {
+                op,
+                bytes,
+                path: p,
+                ..
+            }) => {
+                assert_eq!(op, "read");
+                assert_eq!(PathBuf::from(p), path);
+                reads.push(bytes);
+            }
+            ClientEvent::Kernel(KernelEvent::Completed {
+                value, ..
+            }) => {
+                assert_eq!(value, json!([true, true, true, true]));
+                break;
+            }
+            other => panic!("unexpected {other:?}"),
+        }
+    }
+    assert_eq!(reads, [3, 2, 0, 0]);
+    client.send(KernelCommand::Shutdown).await.unwrap();
+}
+
+#[test]
+fn read_byte_ranges_reject_invalid_arguments_before_access() {
+    let t = Temp::new();
+    let mut f = t.fs();
+    for (kwargs, kind) in [
+        (json!({"byte_offset": 1}), "TypeError"),
+        (json!({"byte_offset": -1, "byte_count": 2}), "ValueError"),
+        (json!({"byte_count": -1}), "ValueError"),
+        (json!({"byte_count": true}), "TypeError"),
+        (json!({"byte_count": 1, "numbered": false}), "TypeError"),
+        (json!({"byte_count": 1, "end": null}), "TypeError"),
+        (json!({"byte_count": 16_777_217}), "RuntimeError"),
+    ] {
+        let err = helper(&mut f, "read", json!(["missing"]), kwargs.clone()).unwrap_err();
+        assert_eq!(err.0, kind, "{kwargs}");
+    }
+    let err = helper(
+        &mut f,
+        "read",
+        json!(["missing", 1]),
+        json!({"byte_count": 1}),
+    )
+    .unwrap_err();
+    assert_eq!(err.0, "TypeError");
+    assert!(fs_events(&mut f).is_empty());
 }
 
 #[test]
@@ -3195,7 +3275,7 @@ impl OsBackend for ListsAPathThatIsNotUtf8 {
         Err(("OSError".into(), "this backend has no filesystem".into()))
     }
 
-    fn helper(&mut self, call: HelperCall<'_>) -> Result<Value, HelperError> {
+    fn helper(&mut self, call: HelperCall<'_>) -> Result<HelperResult, HelperError> {
         #[cfg(unix)]
         let path = {
             use std::os::unix::ffi::OsStringExt;
@@ -3420,34 +3500,19 @@ fn grep_matches_lines_without_their_endings_and_after_a_bom() {
 }
 
 #[test]
-fn grep_cuts_long_lines_and_long_output() {
+fn grep_preserves_long_matches_and_context_in_requested_results() {
     let t = Temp::new();
-    std::fs::write(t.0.join("long.txt"), format!("{}needle\n", "x".repeat(500))).unwrap();
-    let many: String = (0..600)
-        .map(|i| format!("needle {i:03} {}\n", "y".repeat(380)))
-        .collect();
-    std::fs::write(t.0.join("many.txt"), many).unwrap();
+    let line = format!("{}needle", "x".repeat(200_001));
+    let context = "é".repeat(500);
+    std::fs::write(t.0.join("long.txt"), format!("{context}\n{line}\n")).unwrap();
     let mut f = t.fs();
     assert_eq!(
-        grep(&mut f, json!(["needle", "long.txt"]), json!({})).unwrap(),
-        json!(format!("long.txt:1: {}…", "x".repeat(400)))
+        grep(&mut f, json!(["needle", "long.txt"]), json!({"context": 1})).unwrap(),
+        json!(format!("long.txt-1- {context}\nlong.txt:2: {line}"))
     );
-    let text = grep(
-        &mut f,
-        json!(["needle", "many.txt"]),
-        json!({"limit": 10000}),
-    )
-    .unwrap()
-    .as_str()
-    .unwrap()
-    .to_string();
-    let (body, notice) = text.rsplit_once('\n').unwrap();
-    assert_eq!(
-        notice,
-        "… output cut at 200,000 characters; narrow the search"
-    );
-    assert!(body.chars().count() <= 200_000);
-    assert!(body.lines().all(|l| l.starts_with("many.txt:")));
+    let data = grep(&mut f, json!(["needle", "long.txt"]), json!({"data": true})).unwrap();
+    assert_eq!(data["matches"][0]["text"], line);
+    assert_eq!(data["truncated"], false);
 }
 
 #[test]

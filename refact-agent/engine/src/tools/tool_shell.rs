@@ -20,7 +20,7 @@ use crate::exec::command_policy::{
 };
 use crate::exec::{
     sanitize_short_description, ExecOutputChunk, ExecOutputStream, ExecOwnerMeta,
-    ExecProcessSnapshot, ExecRawOutput, ExecReadResult, ExecStatus,
+    ExecProcessSnapshot, ExecReadResult, ExecStatus,
 };
 use crate::files_correction::canonical_path;
 use crate::files_correction::canonicalize_normalized_path;
@@ -190,9 +190,7 @@ pub(crate) async fn approval_request_without_cache(
             context.execution_scope.clone(),
         )
     };
-    let policy = shell_gate::load_policy(gcx.clone()).await;
-    let mut filter = OutputFilter::default();
-    filter.limit_lines = policy.execution.output_limit_lines;
+    let filter = OutputFilter::no_limits();
     let checkout = command_checkout::resolve(ccx, args).await?;
     let parsed = parse_args_with_filter(
         gcx.clone(),
@@ -274,13 +272,7 @@ impl Tool for ToolShell {
                 ccx_lock.chat_id.clone(),
             )
         };
-        let shell_policy = shell_gate::load_policy(gcx.clone()).await;
-        let mut default_filter = self.cfg.output_filter.clone();
-        default_filter.limit_lines = shell_policy.execution.output_limit_lines;
-        default_filter.limit_chars = shell_policy
-            .execution
-            .output_limit_lines
-            .saturating_mul(200);
+        let default_filter = OutputFilter::no_limits();
         if let Some(meta) = execution_scope
             .as_ref()
             .filter(|scope| scope.is_enforced() && scope.worktree().kind == "task_agent")
@@ -602,10 +594,10 @@ impl Tool for ToolShell {
         progress_span.finish_tool(PerfOutcome::Success, 1, 1, None);
         let duration = started.elapsed();
         let postprocess_span = perf_diagnostics::span(PerfComponent::ShellPostprocess, None, None);
-        let read = exec_registry
-            .read(&result.snapshot.meta.process_id, 0, None)
-            .await;
         if parsed.run_in_background {
+            let read = exec_registry
+                .read(&result.snapshot.meta.process_id, 0, None)
+                .await;
             let mut out = background_started_output(&result.snapshot);
             if !parsed.scope_warnings.is_empty() {
                 out = format!("{}\n{}", parsed.scope_warnings.join("\n"), out);
@@ -627,10 +619,10 @@ impl Tool for ToolShell {
             postprocess_span.finish_tool(PerfOutcome::Success, 1, 1, None);
             return Ok((false, vec![ContextEnum::ChatMessage(message)]));
         }
-        let raw_output = exec_registry
-            .read_raw_capture(&result.snapshot.meta.process_id)
-            .await;
-        let (stdout, stderr) = collect_foreground_output(&read, raw_output.as_ref());
+        let read = exec_registry
+            .read_complete(&result.snapshot.meta.process_id, 0, None)
+            .await?;
+        let (stdout, stderr) = collect_exec_output(&read);
         let filtered_stdout = output_mini_postprocessing(&output_filter, &stdout);
         let filtered_stderr = output_mini_postprocessing(&output_filter, &stderr);
 
@@ -638,25 +630,6 @@ impl Tool for ToolShell {
             crate::wiring::integrations::config::format_cmdline_output(&filtered_stdout, &filtered_stderr);
         if !parsed.scope_warnings.is_empty() {
             out = format!("{}\n{}", parsed.scope_warnings.join("\n"), out);
-        }
-        if read.is_truncated {
-            out.push_str(&format!(
-                "⚠️ Output was truncated by exec transcript limits ({} bytes kept, {} bytes dropped, {} chunks truncated).\n",
-                read.current_bytes, read.dropped_bytes, read.truncated_chunks
-            ));
-        }
-        if let Some(raw_output) = raw_output.as_ref() {
-            if raw_output.is_truncated() {
-                out.push_str(&format!(
-                    "⚠️ Raw foreground capture reached limits (stdout: {}/{} bytes kept, {} bytes elided; stderr: {}/{} bytes kept, {} bytes elided).\n",
-                    raw_output.stdout_captured_bytes,
-                    raw_output.stdout_max_bytes,
-                    raw_output.stdout_elided_bytes,
-                    raw_output.stderr_captured_bytes,
-                    raw_output.stderr_max_bytes,
-                    raw_output.stderr_elided_bytes
-                ));
-            }
         }
         append_status_line(
             &mut out,
@@ -703,7 +676,7 @@ impl Tool for ToolShell {
             },
             experimental: false,
             allow_parallel: false,
-            description: "Execute a single command, using the \"sh\" on unix-like systems and \"powershell.exe\" on windows. Use it for one-time tasks like dependencies installation. Don't call this unless you have to. Not suitable for regular work because it requires a confirmation at each step. Output is compressed by default - use output_filter and output_limit parameters to see specific parts if needed. Set run_in_background=true for long-running commands you will inspect later with process_read or wait with a process target. Foreground commands default to pipe streams, while background commands default to a pseudo-terminal (PTY) with interactive stdin and a combined stdout/stderr stream, except on Windows, which uses pipes for both; explicit tty overrides either default. The timeout parameter only applies to foreground commands (run_in_background=false); supplying timeout with run_in_background=true is an error — use wait with a process target or process_kill instead. In worktree-scoped chats, the default cwd and explicit workdir are enforced to the active worktree or privacy-permitted outside paths. Note: sudo commands cannot be run - if you need elevated privileges, ask the user to run them directly.".to_string(),
+            description: "Execute a single command, using the \"sh\" on unix-like systems and \"powershell.exe\" on windows. Use it for one-time tasks like dependencies installation. Don't call this unless you have to. Not suitable for regular work because it requires a confirmation at each step. Use output_filter or output_limit to select part of the output. Set run_in_background=true for long-running commands you will inspect later with process_read or wait with a process target. Foreground commands default to pipe streams, while background commands default to a pseudo-terminal (PTY) with interactive stdin and a combined stdout/stderr stream, except on Windows, which uses pipes for both; explicit tty overrides either default. The timeout parameter only applies to foreground commands (run_in_background=false); supplying timeout with run_in_background=true is an error — use wait with a process target or process_kill instead. In worktree-scoped chats, the default cwd and explicit workdir are enforced to the active worktree or privacy-permitted outside paths. Note: sudo commands cannot be run - if you need elevated privileges, ask the user to run them directly.".to_string(),
             input_schema: shell_input_schema(),
             output_schema: Some(refact_tool_api::tool_output::output_schema_for::<ShellOutput>()),
             annotations: None,
@@ -788,7 +761,7 @@ fn shell_input_schema() -> Value {
             ("description", "string", "Required. A single concise active-voice sentence describing what the command does. Short for simple commands: 'List files in current directory'. More descriptive for piped/obscure commands: 'Find and delete all .tmp files recursively'. Never use words like 'complex' or 'risk'."),
             ("workdir", "string", "workdir for the command"),
             ("output_filter", "string", "Optional regex pattern to filter output lines. Only lines matching this pattern (and context) will be shown. Use to find specific errors or content in large outputs."),
-            ("output_limit", "string", "Optional. Max lines to show (default: 40). Use higher values like '200' or 'all' to see more output."),
+            ("output_limit", "string", "Optional max lines to show; defaults to all."),
         ],
         &["command", "description"],
     );
@@ -913,15 +886,6 @@ fn collect_exec_output(read: &ExecReadResult) -> (String, String) {
         }
     }
     (stdout, stderr)
-}
-
-fn collect_foreground_output(
-    read: &ExecReadResult,
-    raw_output: Option<&ExecRawOutput>,
-) -> (String, String) {
-    raw_output
-        .map(|raw| (raw.stdout.clone(), raw.stderr.clone()))
-        .unwrap_or_else(|| collect_exec_output(read))
 }
 
 pub(crate) fn exec_status_label(status: &ExecStatus) -> &'static str {
@@ -1969,17 +1933,13 @@ mod tests {
                     .await
                     .unwrap()
                     .unwrap();
-            let read = gcx.exec_registry.read(&id, 0, None).await;
-            let raw = gcx.exec_registry.read_raw_capture(&id).await;
-            let (stdout, stderr) = collect_foreground_output(&read, raw.as_ref());
+            let read = gcx.exec_registry.read_complete(&id, 0, None).await.unwrap();
+            let (stdout, stderr) = collect_exec_output(&read);
             let filter = parse_output_filter_args(&args, &OutputFilter::default());
             let mut out = crate::wiring::integrations::config::format_cmdline_output(
                 &output_mini_postprocessing(&filter, &stdout),
                 &output_mini_postprocessing(&filter, &stderr),
             );
-            if raw.as_ref().is_some_and(|raw| raw.is_truncated()) {
-                out.push_str("Raw foreground capture reached limits\n");
-            }
             let timeout = args
                 .get("timeout")
                 .map(|value| match value {
@@ -2610,7 +2570,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn foreground_output_filter_bounded() {
+    async fn foreground_output_includes_the_end_beyond_the_old_capture_limit() {
         let message = run_shell(args(vec![
             ("command", json!(above_raw_capture_limit_command())),
             (
@@ -2618,15 +2578,13 @@ mod tests {
                 json!("Generate output above raw capture limit"),
             ),
             ("timeout", json!(20)),
-            ("output_filter", json!("small|bytes elided")),
-            ("output_limit", json!("20")),
         ]))
         .await;
         let body = text(&message);
 
-        assert!(body.contains("bytes elided]"));
-        assert!(body.contains("Raw foreground capture reached limits"));
-        assert!(body.len() < 100_000);
+        assert!(body.contains("small4"));
+        assert_eq!(body.matches(&"y".repeat(1024)).count(), 1024);
+        assert!(!body.contains("bytes elided]"));
         assert_eq!(exec(&message)["status"], "exited");
     }
 

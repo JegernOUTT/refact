@@ -3,8 +3,8 @@ use serde::{Deserialize, Serialize};
 
 use crate::call_validation::ChatMessage;
 use crate::global_context::GlobalContext;
-use crate::subchat::{run_subchat_once, TraceParent};
-use crate::yaml_configs::customization_registry::get_subagent_config;
+use crate::subchat::{resolve_subchat_config_with_parent_in_scope, run_subchat, TraceParent};
+use crate::yaml_configs::mode_scope::{committed_subagent_config, ModeScope};
 
 use refact_knowledge_graph::kg_structs::KnowledgeDoc;
 
@@ -45,8 +45,48 @@ pub struct DeprecationResult {
     pub keep: Vec<String>,
 }
 
+async fn run_scoped(
+    gcx: Arc<GlobalContext>,
+    scope: &ModeScope,
+    model: &str,
+    name: &str,
+    messages: Vec<ChatMessage>,
+    trace: TraceParent,
+) -> Result<crate::subchat::SubchatResult, String> {
+    let mut config = resolve_subchat_config_with_parent_in_scope(
+        gcx.clone(),
+        scope,
+        name,
+        false,
+        None,
+        None,
+        None,
+        None,
+        None,
+        Some(Vec::new()),
+        1,
+        false,
+        None,
+        "agent".into(),
+        None,
+        None,
+        None,
+        None,
+        None,
+        0,
+    )
+    .await?;
+    if config.model != model {
+        return Err("Memory model changed during enrichment".into());
+    }
+    config.trace_parent = trace;
+    run_subchat(gcx, messages, config).await
+}
+
 pub async fn enrich_knowledge_metadata(
     gcx: Arc<GlobalContext>,
+    scope: ModeScope,
+    model: String,
     content: &str,
     entities: &[String],
     candidate_files: &[String],
@@ -66,9 +106,12 @@ pub async fn enrich_knowledge_metadata(
         12,
         |_: &EnrichmentResult| "Knowledge updated".to_string(),
         move || async move {
-            let subagent_config = get_subagent_config(gcx2.clone(), KG_ENRICH_SUBAGENT_ID, None)
-                .await
-                .ok_or_else(|| format!("subagent config '{}' not found", KG_ENRICH_SUBAGENT_ID))?;
+            let subagent_config =
+                committed_subagent_config(&gcx2, &scope, KG_ENRICH_SUBAGENT_ID, Some(&model))
+                    .await
+                    .ok_or_else(|| {
+                        format!("subagent config '{}' not found", KG_ENRICH_SUBAGENT_ID)
+                    })?;
 
             let enrichment_template =
                 subagent_config
@@ -97,15 +140,17 @@ pub async fn enrich_knowledge_metadata(
                 .join("\n");
 
             let prompt = enrichment_template
-                .replace("{content}", &content.chars().take(2000).collect::<String>())
+                .replace("{content}", &content)
                 .replace("{entities}", &entities_str)
                 .replace("{candidate_files}", &files_str)
                 .replace("{candidate_docs}", &docs_str);
 
             let messages = vec![ChatMessage::new("user".to_string(), prompt)];
 
-            let result = run_subchat_once(
+            let result = run_scoped(
                 gcx2,
+                &scope,
+                &model,
                 KG_ENRICH_SUBAGENT_ID,
                 messages,
                 TraceParent::from_parts(parent_chat_id.as_deref(), None),
@@ -131,6 +176,8 @@ pub async fn enrich_knowledge_metadata(
 
 pub async fn check_deprecation(
     gcx: Arc<GlobalContext>,
+    scope: ModeScope,
+    model: String,
     new_doc_title: &str,
     new_doc_tags: &[String],
     new_doc_files: &[String],
@@ -158,11 +205,12 @@ pub async fn check_deprecation(
         5,
         |_: &DeprecationResult| "Knowledge entry deprecated".to_string(),
         move || async move {
-            let subagent_config = get_subagent_config(gcx2.clone(), KG_DEPRECATE_SUBAGENT_ID, None)
-                .await
-                .ok_or_else(|| {
-                    format!("subagent config '{}' not found", KG_DEPRECATE_SUBAGENT_ID)
-                })?;
+            let subagent_config =
+                committed_subagent_config(&gcx2, &scope, KG_DEPRECATE_SUBAGENT_ID, Some(&model))
+                    .await
+                    .ok_or_else(|| {
+                        format!("subagent config '{}' not found", KG_DEPRECATE_SUBAGENT_ID)
+                    })?;
 
             let deprecation_template =
                 subagent_config
@@ -187,7 +235,7 @@ pub async fn check_deprecation(
                     let doc_title = doc.frontmatter.title.clone().unwrap_or_default();
                     let doc_tags = doc.frontmatter.tags.join(", ");
                     let doc_files = doc.frontmatter.filenames.join(", ");
-                    let snippet: String = doc.content.chars().take(300).collect();
+                    let snippet = &doc.content;
                     format!(
                         "ID: {}\nTitle: {}\nTags: {}\nFiles: {}\nSnippet: {}\n---",
                         id, doc_title, doc_tags, doc_files, snippet
@@ -200,16 +248,15 @@ pub async fn check_deprecation(
                 .replace("{new_title}", &title)
                 .replace("{new_tags}", &tags.join(", "))
                 .replace("{new_files}", &files.join(", "))
-                .replace(
-                    "{new_snippet}",
-                    &snippet.chars().take(500).collect::<String>(),
-                )
+                .replace("{new_snippet}", &snippet)
                 .replace("{candidates}", &candidates_str);
 
             let messages = vec![ChatMessage::new("user".to_string(), prompt)];
 
-            let result = run_subchat_once(
+            let result = run_scoped(
                 gcx2,
+                &scope,
+                &model,
                 KG_DEPRECATE_SUBAGENT_ID,
                 messages,
                 TraceParent::from_parts(parent_chat_id.as_deref(), None),

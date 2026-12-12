@@ -38,6 +38,7 @@ pub struct KnowledgeGraph {
     pub file_index: HashMap<String, NodeIndex>,
     pub entity_index: HashMap<String, NodeIndex>,
     pub docs: HashMap<String, KnowledgeDoc>,
+    pub superseded: Vec<(PathBuf, KnowledgeFrontmatter)>,
 }
 
 impl Default for KnowledgeGraph {
@@ -56,6 +57,7 @@ impl KnowledgeGraph {
             file_index: HashMap::new(),
             entity_index: HashMap::new(),
             docs: HashMap::new(),
+            superseded: Vec::new(),
         }
     }
 

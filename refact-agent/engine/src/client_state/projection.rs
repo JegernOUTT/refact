@@ -30,6 +30,7 @@ pub struct CapsMetadata {
     chat_thinking_model: String,
     chat_light_model: String,
     chat_buddy_model: String,
+    chat_memory_model: String,
     metadata: Features,
 }
 
@@ -57,6 +58,7 @@ impl CapsMetadata {
             chat_thinking_model: model_id(&defaults.chat_thinking_model),
             chat_light_model: model_id(&defaults.chat_light_model),
             chat_buddy_model: model_id(&defaults.chat_buddy_model),
+            chat_memory_model: model_id(&defaults.chat_memory_model),
             metadata: Features {
                 features: labels(&caps.metadata.features, 64),
                 pending_model_discovery: Vec::new(),

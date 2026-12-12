@@ -199,11 +199,7 @@ pub fn preview(text: &str) -> String {
     text.chars().take(200).collect()
 }
 
-pub fn build_envelope(
-    messages: &[ChatMessage],
-    max_bytes: usize,
-    image_index: &AtomicUsize,
-) -> BuiltEnvelope {
+pub fn build_envelope(messages: &[ChatMessage], image_index: &AtomicUsize) -> BuiltEnvelope {
     let mut text = Vec::new();
     let mut files = Vec::new();
     let mut diffs = Vec::new();
@@ -214,157 +210,89 @@ pub fn build_envelope(
     let mut ok = true;
     let mut have_data = false;
     for message in messages {
+        if message.extra.get("_ui_only") == Some(&Value::Bool(true)) {
+            continue;
+        }
         if !have_data {
             if let Some(output) = message.extra.get("tool_output") {
                 data = output.clone();
                 have_data = true;
             }
         }
-        if message.role == "tool" {
+        if matches!(
+            message.role.as_str(),
+            "tool" | "diff" | "plain_text" | "context_file"
+        ) {
             ok &= message.tool_failed != Some(true);
+        }
+        if let Some(edit) = message
+            .extra
+            .get("edit_result")
+            .and_then(|v| v["model_content"].as_str())
+        {
+            text.push(edit.to_owned());
+        } else if matches!(message.role.as_str(), "tool" | "plain_text")
+            || (message.role == "context_file"
+                && !matches!(message.content, ChatContent::ContextFiles(_)))
+        {
             let content = message.content.content_text_only();
             if !content.is_empty() {
                 text.push(content);
             }
         }
         if message.role == "diff" {
-            if let Ok(value) = serde_json::from_str::<Value>(&message.content.content_text_only()) {
-                match value {
-                    Value::Array(chunks) => diffs.extend(chunks),
-                    value => diffs.push(value),
-                }
+            let content = message.content.content_text_only();
+            match serde_json::from_str::<Value>(&content) {
+                Ok(Value::Array(chunks)) => diffs.extend(chunks),
+                Ok(value) => diffs.push(value),
+                Err(_) => text.push(content),
             }
         }
         match &message.content {
-            ChatContent::ContextFiles(chunks) => files.extend(chunks.iter().map(|f| json!({"path":f.file_name,"line1":f.line1,"line2":f.line2,"content":f.file_content}))),
-            ChatContent::Multimodal(parts) => for part in parts.iter().filter(|p| p.is_image()) {
-                let encoded = part.m_content.split_once(",").map_or(part.m_content.as_str(), |(_, data)| data);
-                if images.len() >= 8 || encoded.len().saturating_mul(3) / 4 > 5 * 1024 * 1024 {
-                    images_dropped += 1;
-                    continue;
-                }
-                match image_index.try_update(Ordering::Relaxed, Ordering::Relaxed, |n| (n < 16).then_some(n + 1)) {
-                    Ok(index) => {
-                        refs.push(json!({"image":part.m_type,"index":index}));
+            ChatContent::ContextFiles(chunks) => files.extend(chunks.iter().map(|f| {
+                json!({"path":f.file_name,"line1":f.line1,"line2":f.line2,"content":f.file_content})
+            })),
+            ChatContent::Multimodal(parts) => {
+                for part in parts.iter().filter(|p| p.is_image()) {
+                    let encoded = part
+                        .m_content
+                        .split_once(',')
+                        .map_or(part.m_content.as_str(), |(_, data)| data);
+                    let index = if images.len() < 8
+                        && encoded.len().saturating_mul(3) / 4 <= 5 * 1024 * 1024
+                    {
+                        image_index
+                            .try_update(Ordering::Relaxed, Ordering::Relaxed, |n| (n < 16).then_some(n + 1))
+                            .ok()
+                    } else {
+                        None
+                    };
+                    if index.is_some() {
                         images.push(part.clone());
+                    } else {
+                        images_dropped += 1;
                     }
-                    Err(_) => images_dropped += 1,
+                    refs.push(json!({"image":part.m_type,"index":index,"m_content":part.m_content}));
                 }
-            },
+            }
             _ => {}
         }
     }
     let changed_files = changed_file_headers(&diffs);
-    let cut_upstream = files
-        .iter()
-        .any(|f| f["content"].as_str().is_some_and(has_cut_marker))
-        || text.iter().any(|t| has_skip_note(t))
-        || (!files.is_empty() && text.iter().any(|t| has_cut_marker(t)));
     let text = text.join("\n\n");
     let summary = preview(text.lines().next().unwrap_or_default());
-    let mut envelope = json!({"ok":ok,"data":data,"text":text,"files":files,"diffs":diffs,"images":refs,"images_dropped":images_dropped,"error":if ok {Value::Null} else {json!(text)},"truncated":cut_upstream});
-    let size = encoded_size(&envelope);
-    if size > max_bytes {
-        let text = format!(
-            "[result cut: it is {size} bytes, over python_max_nested_result_bytes ({max_bytes} bytes); narrow the call to get it whole]\n{text}"
-        );
-        envelope["truncated"] = json!(true);
-        fit_text(&mut envelope, &text, max_bytes, max_bytes / 4);
-        for key in ["data", "files", "diffs", "images"] {
-            if encoded_size(&envelope) <= max_bytes {
-                break;
-            }
-            if key == "images" {
-                images_dropped += images.len();
-                images.clear();
-                envelope["images_dropped"] = json!(images_dropped);
-            }
-            envelope[key] = if key == "data" {
-                Value::Null
-            } else {
-                json!([])
-            };
-        }
-        fit_text(&mut envelope, &text, max_bytes, 0);
-    }
-    let retained_diffs = envelope["diffs"].as_array().cloned().unwrap_or_default();
-    let summary = if retained_diffs.len() != diffs.len() {
-        format!("{summary} [diffs dropped]")
-    } else {
-        summary
-    };
+    let envelope = json!({
+        "ok":ok, "data":data, "text":text, "files":files, "diffs":diffs,
+        "images":refs, "images_dropped":images_dropped,
+        "error": if ok { Value::Null } else { json!(text) }, "truncated":false,
+    });
     BuiltEnvelope {
         envelope,
         images,
         summary,
-        diffs: retained_diffs,
+        diffs,
         changed_files,
     }
-}
-
-/// Markers that tool-result post-processing leaves where it cut context files.
-const CUT_MARKERS: [&str; 3] = [
-    "; raise pp_max_",
-    "; raise tool_max_line_chars] ...",
-    " files skipped",
-];
-/// Notes it appends to the tool text when it left a file out as already in the chat.
-const SKIP_NOTES: [&str; 2] = [
-    "`). Skipping to save tokens.",
-    "`: already retrieved in message #",
-];
-
-fn has_cut_marker(text: &str) -> bool {
-    CUT_MARKERS.iter().any(|marker| text.contains(marker))
-}
-
-fn has_skip_note(text: &str) -> bool {
-    text.contains("📎 ") && SKIP_NOTES.iter().any(|note| text.contains(note))
-}
-
-fn encoded_size(value: &Value) -> usize {
-    serde_json::to_vec(value).map_or(usize::MAX, |v| v.len())
-}
-
-/// Sets the longest prefix of `text` that fits (at least `floor` encoded bytes) as `text`,
-/// and as `error` of a failed call, which keeps a non-empty `error` even when no text fits.
-fn fit_text(envelope: &mut Value, text: &str, max_bytes: usize, floor: usize) {
-    let failed = envelope["ok"] == false;
-    envelope["text"] = json!("");
-    if failed {
-        envelope["error"] = json!(DROPPED_ERROR);
-    }
-    let rest = encoded_size(envelope);
-    let room = if failed {
-        (max_bytes + DROPPED_ERROR.len() + 4).saturating_sub(rest) / 2
-    } else {
-        (max_bytes + 2).saturating_sub(rest)
-    };
-    let kept = prefix_within(text, room.max(floor));
-    envelope["text"] = json!(kept);
-    if failed && !kept.is_empty() {
-        envelope["error"] = json!(kept);
-    }
-}
-
-const DROPPED_ERROR: &str =
-    "the tool failed; its output was over the result size limit and was dropped";
-
-/// The longest prefix of `s` whose JSON string encoding takes at most `max` bytes.
-fn prefix_within(s: &str, max: usize) -> &str {
-    let mut used = 2;
-    for (i, c) in s.char_indices() {
-        let cost = match c {
-            '"' | '\\' | '\n' | '\r' | '\t' | '\u{8}' | '\u{c}' => 2,
-            c if (c as u32) < 0x20 => 6,
-            c => c.len_utf8(),
-        };
-        if used + cost > max {
-            return &s[..i];
-        }
-        used += cost;
-    }
-    s
 }
 
 #[cfg(test)]
@@ -396,7 +324,7 @@ mod cap_tests {
     }
 
     #[test]
-    fn nested_changed_files_are_deduped_before_diff_truncation_and_capped() {
+    fn nested_changed_files_are_deduped_and_capped_without_losing_diffs() {
         let chunk = |i| json!({"file_name":format!("a/{i}"), "file_action":"edit", "file_name_rename":null, "lines_add":"x".repeat(1000)});
         let mut diffs = vec![
             chunk(0),
@@ -410,11 +338,10 @@ mod cap_tests {
                 content: ChatContent::SimpleText(json!(diffs).to_string()),
                 ..Default::default()
             }],
-            4096,
             &AtomicUsize::new(0),
         );
-        assert!(built.diffs.is_empty());
-        assert_eq!(built.envelope["diffs"], json!([]));
+        assert_eq!(built.diffs, diffs);
+        assert_eq!(built.envelope["diffs"], json!(diffs));
         assert!(built.envelope.get("changed_files").is_none());
         assert_eq!(built.changed_files.len(), 256);
         assert_eq!(built.changed_files[0].file_name, "a/0");
@@ -440,12 +367,8 @@ mod cap_tests {
         assert_eq!(used.load(Ordering::Relaxed), 4096);
     }
 
-    fn fits(envelope: &Value, max: usize) -> bool {
-        serde_json::to_vec(envelope).unwrap().len() <= max
-    }
-
     #[test]
-    fn files_cut_by_postprocessing_mark_the_envelope_truncated() {
+    fn literal_old_cut_markers_are_content_not_truncation_signals() {
         let file = |content: &str| ChatMessage {
             role: "context_file".into(),
             content: ChatContent::ContextFiles(vec![crate::call_validation::ContextFile {
@@ -464,15 +387,10 @@ mod cap_tests {
         };
         let cut = "fn a() {}\n\n... (truncated: showing 1 of 9 lines, 10 of 90 tokens to fit the token budget; raise pp_max_per_file_budget_tokens in settings)";
         let skipped = "done\n\n📎 `b.rs` already in context (message #3, via `cat`). Skipping to save tokens.";
-        for (messages, expected) in [
-            (vec![tool("done"), file("fn a() {}\n")], false),
-            (vec![tool("done"), file(cut)], true),
-            (vec![tool(skipped)], true),
-            (vec![tool("1 files skipped")], false),
-        ] {
-            let built = build_envelope(&messages, 1 << 20, &AtomicUsize::new(0));
-            assert_eq!(built.envelope["truncated"], expected, "{messages:?}");
-        }
+        let built = build_envelope(&[tool(skipped), file(cut)], &AtomicUsize::new(0));
+        assert_eq!(built.envelope["truncated"], false);
+        assert_eq!(built.envelope["text"], skipped);
+        assert_eq!(built.envelope["files"][0]["content"], cut);
     }
 
     #[test]
@@ -486,129 +404,12 @@ mod cap_tests {
         message
             .extra
             .insert("tool_output".into(), json!({"items": items}));
-        let built = build_envelope(&[message], 16 * 1024 * 1024, &AtomicUsize::new(0));
+        let built = build_envelope(&[message], &AtomicUsize::new(0));
         assert_eq!(built.envelope["truncated"], false);
         assert_eq!(
             built.envelope["data"]["items"].as_array().unwrap().len(),
             50_000
         );
         assert_eq!(built.envelope["text"].as_str().unwrap().len(), 1024 * 1024);
-    }
-
-    #[test]
-    fn over_cap_envelope_cuts_text_then_drops_data_and_lists_and_keeps_ok_and_error() {
-        let max = 64 * 1024;
-        let context = |n: usize| ChatMessage {
-            role: "context_file".into(),
-            content: ChatContent::ContextFiles(
-                (0..n)
-                    .map(|i| crate::call_validation::ContextFile {
-                        file_name: format!("f{i}.rs"),
-                        line1: 1,
-                        line2: 2,
-                        file_content: "c".repeat(100),
-                        ..Default::default()
-                    })
-                    .collect(),
-            ),
-            ..Default::default()
-        };
-        for failed in [false, true] {
-            let mut message = ChatMessage {
-                role: "tool".into(),
-                content: ChatContent::SimpleText(format!("first line\n{}", "t".repeat(200_000))),
-                tool_failed: Some(failed),
-                ..Default::default()
-            };
-            message.extra.insert(
-                "tool_output".into(),
-                json!({"items": (0..20_000).collect::<Vec<_>>()}),
-            );
-            let built = build_envelope(&[message, context(2000)], max, &AtomicUsize::new(0));
-            let e = &built.envelope;
-            assert!(
-                fits(e, max),
-                "{} > {max}",
-                serde_json::to_vec(e).unwrap().len()
-            );
-            assert_eq!(e["truncated"], true);
-            assert_eq!(e["ok"], !failed);
-            assert_eq!(e["data"], Value::Null);
-            assert_eq!(e["files"], json!([]));
-            let text = e["text"].as_str().unwrap();
-            let (note, rest) = text.split_once('\n').unwrap();
-            assert!(
-                note.contains("python_max_nested_result_bytes")
-                    && note.contains(&format!("({max} bytes)"))
-                    && note.contains("narrow the call"),
-                "{note}"
-            );
-            assert!(rest.starts_with("first line"), "{text:.200}");
-            if failed {
-                assert!(
-                    e["error"].as_str().is_some_and(|s| !s.is_empty()),
-                    "{}",
-                    e["error"]
-                );
-            } else {
-                assert_eq!(e["error"], Value::Null);
-            }
-            for key in [
-                "ok",
-                "data",
-                "text",
-                "files",
-                "diffs",
-                "images",
-                "images_dropped",
-                "error",
-                "truncated",
-            ] {
-                assert!(e.get(key).is_some(), "{key}");
-            }
-        }
-    }
-
-    #[test]
-    fn over_cap_data_alone_is_dropped_and_text_stays_whole() {
-        let mut message = ChatMessage {
-            role: "tool".into(),
-            content: ChatContent::SimpleText("short text".into()),
-            ..Default::default()
-        };
-        message.extra.insert(
-            "tool_output".into(),
-            json!({"items": (0..50_000).collect::<Vec<_>>()}),
-        );
-        let built = build_envelope(&[message], 64 * 1024, &AtomicUsize::new(0));
-        let e = &built.envelope;
-        assert!(fits(e, 64 * 1024));
-        assert_eq!(
-            (e["truncated"].clone(), e["data"].clone()),
-            (json!(true), Value::Null)
-        );
-        let text = e["text"].as_str().unwrap();
-        assert!(
-            text.starts_with("[result cut: it is ") && text.ends_with("]\nshort text"),
-            "{text}"
-        );
-        assert_eq!(e["ok"], true);
-    }
-
-    #[test]
-    fn every_over_cap_envelope_fits_even_with_a_huge_error() {
-        let max = 65_536;
-        let message = ChatMessage {
-            role: "tool".into(),
-            content: ChatContent::SimpleText("e".repeat(1_000_000)),
-            tool_failed: Some(true),
-            ..Default::default()
-        };
-        let built = build_envelope(&[message], max, &AtomicUsize::new(0));
-        assert!(fits(&built.envelope, max));
-        assert_eq!(built.envelope["ok"], false);
-        assert!(built.envelope["error"]
-            .as_str()
-            .is_some_and(|s| s.contains("python_max_nested_result_bytes")));
     }
 }

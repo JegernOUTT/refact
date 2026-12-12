@@ -24,6 +24,9 @@ vi.mock("../../components/Chat/ModelSelector", () => ({
   ModelSelector: ({
     onValueChange,
     value,
+    allowUnset,
+    unsetLabel,
+    defaultValue,
   }: {
     onValueChange: (v: string) => void;
     value?: string;
@@ -33,13 +36,18 @@ vi.mock("../../components/Chat/ModelSelector", () => ({
     compact?: boolean;
     defaultValue?: string;
   }) => (
-    <button
-      data-testid="model-selector"
-      data-value={value ?? ""}
-      onClick={() => onValueChange("changed-model")}
-    >
-      {value ?? "None"}
-    </button>
+    <>
+      <button
+        data-testid="model-selector"
+        data-value={value ?? ""}
+        onClick={() => onValueChange("changed-model")}
+      >
+        {value ?? defaultValue ? value ?? defaultValue : unsetLabel ?? "None"}
+      </button>
+      {allowUnset && value ? (
+        <button onClick={() => onValueChange("")}>Clear model</button>
+      ) : null}
+    </>
   ),
 }));
 
@@ -246,6 +254,20 @@ describe("DefaultModels — embedded", () => {
     await waitFor(() => expect(updateDefaults).toHaveBeenCalledOnce());
   });
 
+  it("starts with local memory and saves a dedicated model without changing chat", async () => {
+    const { updateDefaults } = setupMocks();
+    render(<DefaultModels {...defaultProps} embedded />);
+    fireEvent.mouseDown(screen.getByRole("tab", { name: "Memory" }));
+    fireEvent.click(screen.getByRole("button", { name: "Local search only" }));
+    fireEvent.click(screen.getByRole("button", { name: "Save Changes" }));
+    await waitFor(() =>
+      expect(updateDefaults).toHaveBeenCalledWith({
+        ...baseDefaults,
+        chat_memory: { model: "changed-model" },
+      }),
+    );
+  });
+
   it("does not send legacy completion or embedding defaults on save", async () => {
     const legacyDefaults = {
       ...baseDefaults,
@@ -370,6 +392,28 @@ describe("DefaultModels — configuration scope", () => {
     await waitFor(() =>
       expect(updateProjectDefaults).toHaveBeenCalledWith({
         chat: { model: "global-chat-model" },
+      }),
+    );
+    expect(updateDefaults).not.toHaveBeenCalled();
+  });
+
+  it("can disable the global memory model for just this project", async () => {
+    const { updateDefaults, updateProjectDefaults } = setupMocks({
+      projectAvailable: true,
+      defaults: { ...baseDefaults, chat_memory: { model: "user/memory" } },
+    });
+    render(<DefaultModels {...defaultProps} embedded />);
+    fireEvent.mouseDown(screen.getByRole("tab", { name: "Memory" }));
+    fireEvent.click(screen.getByRole("radio", { name: "This project" }));
+    fireEvent.click(
+      screen.getByRole("switch", { name: "Override for this project" }),
+    );
+    expect(screen.getByRole("button", { name: "user/memory" })).toBeVisible();
+    fireEvent.click(screen.getByRole("button", { name: "Clear model" }));
+    fireEvent.click(screen.getByRole("button", { name: "Save Changes" }));
+    await waitFor(() =>
+      expect(updateProjectDefaults).toHaveBeenCalledWith({
+        chat_memory: { model: "" },
       }),
     );
     expect(updateDefaults).not.toHaveBeenCalled();

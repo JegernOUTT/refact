@@ -1,6 +1,6 @@
 use std::collections::{HashMap, HashSet};
 use serde_json::Value;
-use refact_core::chat_types::{ChatContent, ChatMessage, ContextFile, SamplingParameters};
+use refact_core::chat_types::{ChatContent, ChatMessage, SamplingParameters};
 use refact_core::custom_error::first_n_chars;
 use refact_core::provider_types::ImageTokenMode;
 
@@ -197,242 +197,6 @@ pub fn relocate_tool_results_after_their_calls(messages: &mut Vec<ChatMessage>) 
     }
 }
 
-pub fn is_content_duplicate(
-    current_content: &str,
-    current_line1: usize,
-    current_line2: usize,
-    first_content: &str,
-    first_line1: usize,
-    first_line2: usize,
-) -> bool {
-    let lines_overlap = first_line1 <= current_line2 && first_line2 >= current_line1;
-    if !lines_overlap {
-        return false;
-    }
-    if current_content.is_empty() || first_content.is_empty() {
-        return false;
-    }
-    if first_content.contains(current_content) || current_content.contains(first_content) {
-        return true;
-    }
-    let first_lines: HashSet<&str> = first_content
-        .lines()
-        .filter(|x| !x.starts_with("..."))
-        .collect();
-    let current_lines: HashSet<&str> = current_content
-        .lines()
-        .filter(|x| !x.starts_with("..."))
-        .collect();
-    let intersect_count = first_lines.intersection(&current_lines).count();
-
-    let current_in_first = !current_lines.is_empty() && intersect_count >= current_lines.len();
-    let first_in_current = !first_lines.is_empty() && intersect_count >= first_lines.len();
-
-    current_in_first || first_in_current
-}
-
-pub fn compress_duplicate_context_files(
-    messages: &mut Vec<ChatMessage>,
-) -> Result<(usize, Vec<bool>), String> {
-    #[derive(Debug, Clone)]
-    struct ContextFileInfo {
-        msg_idx: usize,
-        cf_idx: usize,
-        file_name: String,
-        content: String,
-        line1: usize,
-        line2: usize,
-        content_len: usize,
-        is_compressed: bool,
-    }
-
-    let mut preserve_messages = vec![false; messages.len()];
-    let mut all_files: Vec<ContextFileInfo> = Vec::new();
-    for (msg_idx, msg) in messages.iter().enumerate() {
-        if msg.role != "context_file" {
-            continue;
-        }
-        let context_files: Vec<ContextFile> = match &msg.content {
-            ChatContent::ContextFiles(files) => files.clone(),
-            ChatContent::SimpleText(text) => match serde_json::from_str(text) {
-                Ok(v) => v,
-                Err(e) => {
-                    tracing::warn!(
-                        "Stage 0: Failed to parse ContextFile JSON at index {}: {}. Skipping.",
-                        msg_idx,
-                        e
-                    );
-                    continue;
-                }
-            },
-            _ => {
-                tracing::warn!(
-                    "Stage 0: Unexpected content type for context_file at index {}. Skipping.",
-                    msg_idx
-                );
-                continue;
-            }
-        };
-        for (cf_idx, cf) in context_files.iter().enumerate() {
-            all_files.push(ContextFileInfo {
-                msg_idx,
-                cf_idx,
-                file_name: cf.file_name.clone(),
-                content: cf.file_content.clone(),
-                line1: cf.line1,
-                line2: cf.line2,
-                content_len: cf.file_content.len(),
-                is_compressed: false,
-            });
-        }
-    }
-
-    let mut files_by_name: HashMap<String, Vec<usize>> = HashMap::new();
-    for (i, file) in all_files.iter().enumerate() {
-        files_by_name
-            .entry(file.file_name.clone())
-            .or_insert_with(Vec::new)
-            .push(i);
-    }
-
-    for (filename, indices) in &files_by_name {
-        if indices.len() <= 1 {
-            continue;
-        }
-
-        // A newer re-attachment of the same path with the same line range supersedes
-        // older copies: the file may have changed, so the freshest view is the truth.
-        let mut newest_by_range: HashMap<(usize, usize), usize> = HashMap::new();
-        for &i in indices {
-            let range_key = (all_files[i].line1, all_files[i].line2);
-            let entry = newest_by_range.entry(range_key).or_insert(i);
-            if all_files[i].msg_idx > all_files[*entry].msg_idx {
-                *entry = i;
-            }
-        }
-        for &i in indices {
-            let range_key = (all_files[i].line1, all_files[i].line2);
-            if newest_by_range.get(&range_key) != Some(&i) {
-                all_files[i].is_compressed = true;
-                tracing::info!(
-                    "Stage 0: Marking for compression - superseded by newer attachment of {} at message index {}",
-                    filename,
-                    all_files[i].msg_idx
-                );
-            }
-        }
-
-        let Some(best_idx) = indices
-            .iter()
-            .copied()
-            .filter(|&i| !all_files[i].is_compressed)
-            .max_by(|&a, &b| {
-                let size_cmp = all_files[a].content_len.cmp(&all_files[b].content_len);
-                if size_cmp == std::cmp::Ordering::Equal {
-                    all_files[a].msg_idx.cmp(&all_files[b].msg_idx)
-                } else {
-                    size_cmp
-                }
-            })
-        else {
-            continue;
-        };
-        let best_msg_idx = all_files[best_idx].msg_idx;
-        preserve_messages[best_msg_idx] = true;
-
-        tracing::info!(
-            "Stage 0: File {} - preserving best occurrence at message index {} ({} bytes)",
-            filename,
-            best_msg_idx,
-            all_files[best_idx].content_len
-        );
-
-        for &curr_idx in indices {
-            if curr_idx == best_idx || all_files[curr_idx].is_compressed {
-                continue;
-            }
-            let current_msg_idx = all_files[curr_idx].msg_idx;
-            let content_is_duplicate = is_content_duplicate(
-                &all_files[curr_idx].content,
-                all_files[curr_idx].line1,
-                all_files[curr_idx].line2,
-                &all_files[best_idx].content,
-                all_files[best_idx].line1,
-                all_files[best_idx].line2,
-            );
-            if content_is_duplicate {
-                all_files[curr_idx].is_compressed = true;
-                tracing::info!("Stage 0: Marking for compression - duplicate/subset of file {} at message index {} ({} bytes)",
-                    filename, current_msg_idx, all_files[curr_idx].content_len);
-            } else {
-                tracing::info!("Stage 0: Not compressing - unique content of file {} at message index {} (non-overlapping)",
-                    filename, current_msg_idx);
-            }
-        }
-    }
-
-    let mut compressed_count = 0;
-    let mut modified_messages: HashSet<usize> = HashSet::new();
-    for file in &all_files {
-        if file.is_compressed && !modified_messages.contains(&file.msg_idx) {
-            let context_files: Vec<ContextFile> = match &messages[file.msg_idx].content {
-                ChatContent::ContextFiles(files) => files.clone(),
-                ChatContent::SimpleText(text) => serde_json::from_str(text).unwrap_or_default(),
-                _ => vec![],
-            };
-
-            let mut remaining_files = Vec::new();
-            let mut compressed_files = Vec::new();
-
-            for (cf_idx, cf) in context_files.iter().enumerate() {
-                if all_files
-                    .iter()
-                    .any(|f| f.msg_idx == file.msg_idx && f.cf_idx == cf_idx && f.is_compressed)
-                {
-                    compressed_files.push(format!("{}", cf.file_name));
-                } else {
-                    remaining_files.push(cf.clone());
-                }
-            }
-
-            if !compressed_files.is_empty() {
-                let compressed_files_str = compressed_files.join(", ");
-                if remaining_files.is_empty() {
-                    let summary = format!(" Duplicate files compressed: '{}' files were shown earlier in the conversation history. Do not ask for these files again.", compressed_files_str);
-                    messages[file.msg_idx].content = ChatContent::SimpleText(summary);
-                    if messages[file.msg_idx].tool_call_id.is_empty() {
-                        messages[file.msg_idx].role = "cd_instruction".to_string();
-                    }
-                    tracing::info!(
-                        "Stage 0: Fully compressed ContextFile at index {}: all {} files removed",
-                        file.msg_idx,
-                        compressed_files.len()
-                    );
-                } else {
-                    let new_content = serde_json::to_string(&remaining_files)
-                        .expect("serialization of filtered ContextFiles failed");
-                    messages[file.msg_idx].content = ChatContent::SimpleText(new_content);
-                    tracing::info!("Stage 0: Partially compressed ContextFile at index {}: {} files removed, {} files kept",
-                                  file.msg_idx, compressed_files.len(), remaining_files.len());
-                }
-
-                compressed_count += compressed_files.len();
-                modified_messages.insert(file.msg_idx);
-            }
-        }
-    }
-
-    if messages.first().is_some_and(|message| message.role == "cd_instruction") {
-        let instruction = messages.remove(0);
-        let anchor = messages
-            .iter()
-            .position(|message| matches!(message.role.as_str(), "system" | "user" | "event" | "plan" | "goal"))
-            .map_or(0, |index| index + 1);
-        messages.insert(anchor, instruction);
-    }
-    Ok((compressed_count, preserve_messages))
-}
-
 fn replace_broken_tool_call_messages(
     messages: &mut Vec<ChatMessage>,
     sampling_parameters: &mut SamplingParameters,
@@ -596,7 +360,7 @@ pub fn fix_and_limit_messages_history(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use refact_core::chat_types::{ChatToolCall, ChatToolFunction, MultimodalElement};
+    use refact_core::chat_types::{ChatToolCall, ChatToolFunction, ContextFile, MultimodalElement};
 
     fn make_context_file_msg(filename: &str, content: &str) -> ChatMessage {
         ChatMessage {
@@ -770,23 +534,16 @@ mod tests {
     }
 
     #[test]
-    fn newer_same_range_attachment_supersedes_older_copy() {
-        let older = make_context_file_msg("src/main.rs", "fn main() {}\nfn helper() {}\n");
-        let newer = make_context_file_msg("src/main.rs", "fn main() {}\n");
-        let mut messages = vec![older, plain_user_msg("edited the file"), newer];
-
-        let (compressed_count, _) =
-            compress_duplicate_context_files(&mut messages).expect("dedup must succeed");
-
-        assert_eq!(compressed_count, 1);
-        assert!(!messages[0]
-            .content
-            .content_text_only()
-            .contains("fn helper()"));
-        assert!(messages[2]
-            .content
-            .content_text_only()
-            .contains("fn main()"));
+    fn wire_history_keeps_both_versions_of_same_range_attachment() {
+        let messages = vec![
+            plain_user_msg("compare revisions"),
+            make_context_file_msg("src/main.rs", "fn main() {}\nfn helper() {}\n"),
+            make_context_file_msg("src/main.rs", "fn main() {}\n"),
+        ];
+        let original = serde_json::to_value(&messages).unwrap();
+        let fixed =
+            fix_and_limit_messages_history(&messages, &mut SamplingParameters::default()).unwrap();
+        assert_eq!(serde_json::to_value(fixed).unwrap(), original);
     }
 
     fn make_user_msg_basic(content: &str) -> ChatMessage {
@@ -861,20 +618,6 @@ mod tests {
         let report = compute_context_budget(&messages, 0);
         assert_eq!(report.pressure, ContextPressure::Low);
         assert_eq!(report.effective_n_ctx, 0);
-    }
-
-    #[test]
-    fn test_is_content_duplicate_empty_content() {
-        assert!(!is_content_duplicate("", 1, 10, "content", 1, 10));
-        assert!(!is_content_duplicate("content", 1, 10, "", 1, 10));
-    }
-
-    #[test]
-    fn test_is_content_duplicate_substring_containment() {
-        let small = "line2\nline3";
-        let large = "line1\nline2\nline3\nline4";
-        assert!(is_content_duplicate(small, 2, 3, large, 1, 4));
-        assert!(is_content_duplicate(large, 1, 4, small, 2, 3));
     }
 
     #[test]
@@ -1009,37 +752,6 @@ mod tests {
 
         assert_eq!(messages[0].role, "cd_instruction");
         assert!(messages[0].tool_calls.is_none());
-    }
-
-    #[test]
-    fn test_dedup_keeps_context_file_role_for_tool_call_responses() {
-        let mut answered = make_context_file_msg("src/dup.rs", "line1\nline2\nline3");
-        answered.tool_call_id = "call_read".to_string();
-        let standalone = make_context_file_msg("src/dup.rs", "line1\nline2\nline3\nline4");
-        let mut messages = vec![answered, standalone];
-
-        let (count, _) = compress_duplicate_context_files(&mut messages).unwrap();
-
-        assert_eq!(count, 1);
-        assert_eq!(messages[0].role, "context_file");
-        assert_eq!(messages[0].tool_call_id, "call_read");
-        assert!(messages[0]
-            .content
-            .content_text_only()
-            .contains("Duplicate files compressed"));
-        assert_eq!(messages[1].role, "context_file");
-    }
-
-    #[test]
-    fn test_dedup_swaps_role_for_unanswered_duplicates() {
-        let small = make_context_file_msg("src/dup.rs", "line1\nline2\nline3");
-        let large = make_context_file_msg("src/dup.rs", "line1\nline2\nline3\nline4");
-        let mut messages = vec![small, large];
-
-        let (count, _) = compress_duplicate_context_files(&mut messages).unwrap();
-
-        assert_eq!(count, 1);
-        assert_eq!(messages[0].role, "cd_instruction");
     }
 
     #[test]

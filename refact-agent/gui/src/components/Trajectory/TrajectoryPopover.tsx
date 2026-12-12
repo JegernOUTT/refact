@@ -140,6 +140,7 @@ export const TrajectoryPopoverContent: React.FC<
         )
       : 0;
 
+  const hasTrimSelection = Object.values(transformOptions).some(Boolean);
   const trimContext = (
     <>
       <KitNote>
@@ -148,27 +149,8 @@ export const TrajectoryPopoverContent: React.FC<
       <KitCheckRow
         label="Drop all context files"
         checked={transformOptions.drop_all_context === true}
-        onCheckedChange={(enabled) => {
-          updateTransformOption("drop_all_context", enabled);
-          if (enabled) {
-            updateTransformOption("dedup_and_compress_context", false);
-          }
-        }}
-      />
-      <KitCheckRow
-        label="Deduplicate context files"
-        hint="Keeps the latest copy of each file"
-        checked={transformOptions.dedup_and_compress_context === true}
-        disabled={transformOptions.drop_all_context}
         onCheckedChange={(enabled) =>
-          updateTransformOption("dedup_and_compress_context", enabled)
-        }
-      />
-      <KitCheckRow
-        label="Truncate tool results"
-        checked={transformOptions.compress_non_agentic_tools === true}
-        onCheckedChange={(enabled) =>
-          updateTransformOption("compress_non_agentic_tools", enabled)
+          updateTransformOption("drop_all_context", enabled)
         }
       />
       <KitCheckRow
@@ -204,7 +186,7 @@ export const TrajectoryPopoverContent: React.FC<
       <KitDivider />
       <KitFooter>
         <KitButton
-          disabled={isStreaming || isPreviewingTransform}
+          disabled={!hasTrimSelection || isStreaming || isPreviewingTransform}
           onClick={() => {
             void handlePreviewTransform();
           }}

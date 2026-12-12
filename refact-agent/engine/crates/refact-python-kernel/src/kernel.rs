@@ -36,7 +36,7 @@ pub trait OsBackend: Send {
     fn take_events(&mut self) -> Vec<KernelEvent> {
         vec![]
     }
-    fn helper(&mut self, call: HelperCall<'_>) -> Result<serde_json::Value, HelperError> {
+    fn helper(&mut self, call: HelperCall<'_>) -> Result<HelperResult, HelperError> {
         Err(HelperError::Raise(
             "NameError".into(),
             format!("name '{}' is not available in this session", call.name),
@@ -72,6 +72,11 @@ fn mark(value: ObjectRef<'_>) -> Option<Mark> {
         "int" if value.as_int().is_none() => Some(Mark::BigInt),
         _ => None,
     }
+}
+#[derive(Debug)]
+pub enum HelperResult {
+    Json(serde_json::Value),
+    Bytes(Vec<u8>),
 }
 pub enum HelperError {
     Raise(String, String),
@@ -441,16 +446,11 @@ impl Kernel {
         let mut output = Output::new(if self.strict_completion {
             0
         } else {
-            MAX_STDOUT_BYTES
+            usize::try_from(limits.max_memory_bytes).unwrap_or(usize::MAX)
         });
         let mut progress = repl.feed_start(code, values, PrintWriter::Callback(&mut output));
         loop {
-            if !output.text.is_empty() {
-                io.emit(KernelEvent::Stdout {
-                    run_id: run_id.into(),
-                    text: std::mem::take(&mut output.text),
-                })?;
-            }
+            output.flush(run_id, io)?;
             let p = match progress {
                 Ok(p) => p,
                 Err(e) => {
@@ -510,26 +510,26 @@ impl Kernel {
                     value,
                 } => {
                     self.repl = Some(repl);
-                    if self.strict_completion && output.exceeded {
+                    if output.exceeded {
                         self.os.run_finished();
                         return io.emit(KernelEvent::LimitExceeded {
                             run_id: run_id.into(),
                             kind: LimitKind::Output,
-                            message: "stdout is disabled for skill tools".into(),
+                            message: if self.strict_completion {
+                                "stdout is disabled for skill tools".into()
+                            } else {
+                                "Python output exceeded the worker memory limit".into()
+                            },
                         });
                     }
-                    let mut budget = Budget::with_mode(
-                        limits.max_value_nodes,
-                        limits.max_value_bytes,
-                        if self.strict_completion {
-                            Mode::Strict
-                        } else {
-                            Mode::Display
-                        },
-                    );
-                    let (value_json, repr) = if self.strict_completion {
+                    let (value_json, repr, truncated) = if self.strict_completion {
+                        let mut budget = Budget::with_mode(
+                            limits.max_value_nodes,
+                            limits.max_value_bytes,
+                            Mode::Strict,
+                        );
                         match budget.argument("result", value.as_ref()) {
-                            Ok(json) => (json, String::new()),
+                            Ok(json) => (json, String::new(), budget.truncated),
                             Err(_) => {
                                 self.os.run_finished();
                                 return io.emit(KernelEvent::Raised {
@@ -542,24 +542,41 @@ impl Kernel {
                             }
                         }
                     } else {
-                        let (repr, _) = bounded_repr(value.as_ref(), MAX_REPR_BYTES);
-                        (budget.convert(value.as_ref()), repr)
+                        match Budget::completion(value.as_ref(), limits.max_memory_bytes) {
+                            Ok((value, _, true)) => {
+                                self.os.run_finished();
+                                return io.emit(KernelEvent::CompletedJson {
+                                    run_id: run_id.into(),
+                                    json: serde_json::to_string(&value)?,
+                                });
+                            }
+                            Ok((json, repr, false)) => (json, repr, false),
+                            Err(message) => {
+                                self.os.run_finished();
+                                return io.emit(KernelEvent::LimitExceeded {
+                                    run_id: run_id.into(),
+                                    kind: LimitKind::Output,
+                                    message,
+                                });
+                            }
+                        }
                     };
                     self.os.run_finished();
                     io.emit(KernelEvent::Completed {
                         run_id: run_id.into(),
                         value: value_json,
                         repr,
-                        truncated: budget.truncated,
+                        truncated,
                     })?;
                     return Ok(());
                 }
                 ReplProgress::FunctionCall(call) => {
                     if !call.is_async && self.helpers.contains(&call.function_name) {
                         let result = match self.host_helper(run_id, &call, &limits, io) {
-                            Ok(value) => {
+                            Ok(HelperResult::Json(value)) => {
                                 host_result(&call.function_name, HostResult::Ok(value), &limits)
                             }
+                            Ok(HelperResult::Bytes(bytes)) => MontyObject::bytes(bytes).into(),
                             Err(HelperError::Raise(kind, message)) => {
                                 exception(&kind, message).into()
                             }
@@ -1186,6 +1203,22 @@ struct Output {
     exceeded: bool,
 }
 impl Output {
+    fn flush(&mut self, run_id: &str, io: &mut dyn KernelIo) -> io::Result<()> {
+        let text = std::mem::take(&mut self.text);
+        let mut rest = text.as_str();
+        while !rest.is_empty() {
+            let mut end = rest.len().min(STDOUT_CHUNK_BYTES);
+            while !rest.is_char_boundary(end) {
+                end -= 1;
+            }
+            io.emit(KernelEvent::Stdout {
+                run_id: run_id.into(),
+                text: rest[..end].to_owned(),
+            })?;
+            rest = &rest[end..];
+        }
+        Ok(())
+    }
     fn new(max_bytes: usize) -> Self {
         Self {
             max_bytes,
@@ -1199,14 +1232,11 @@ impl monty_types::PrintWriterCallback for Output {
     fn stdout_write(&mut self, text: std::borrow::Cow<'_, str>) -> Result<(), MontyException> {
         let remaining = self.max_bytes.saturating_sub(self.bytes);
         if text.len() > remaining {
-            let mut end = remaining;
-            while !text.is_char_boundary(end) {
-                end -= 1;
-            }
-            self.text.push_str(&text[..end]);
-            self.bytes += end;
             self.exceeded = true;
-            return Err(exception("MemoryError", "output limit exceeded".into()));
+            return Err(exception(
+                "MemoryError",
+                "Python output exceeded the worker memory limit".into(),
+            ));
         }
         self.bytes += text.len();
         self.text.push_str(&text);
@@ -1240,7 +1270,7 @@ impl Kernel {
         call: &monty::ReplFunctionCall,
         limits: &RunLimits,
         io: &mut dyn KernelIo,
-    ) -> Result<serde_json::Value, HelperError> {
+    ) -> Result<HelperResult, HelperError> {
         let name = call.function_name.as_str();
         let mut budget =
             Budget::with_mode(limits.max_value_nodes, limits.max_arg_bytes, Mode::Helper);

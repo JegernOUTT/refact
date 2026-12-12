@@ -9,8 +9,7 @@ use crate::call_validation::{ChatContent, ChatMessage};
 use crate::chat::internal_roles::{event, EventSubkind};
 use crate::exec::command_policy::{build_exec_request, CommandKind, CommandPolicyInput, ExecSource};
 use crate::exec::{
-    sanitize_short_description, ExecOutputStream, ExecOwnerMeta, ExecRawOutput, ExecReadResult,
-    ExecStatus,
+    sanitize_short_description, ExecOutputStream, ExecOwnerMeta, ExecReadResult, ExecStatus,
 };
 use crate::files_correction::get_active_project_path;
 use crate::scheduler::types::{CommandSpec, Job};
@@ -75,32 +74,12 @@ async fn run_command_inner(
     let result = app.runtime.exec_registry.spawn(request).await?;
     let process_id = result.snapshot.meta.process_id.clone();
     let completed = app.runtime.exec_registry.wait(&process_id).await?;
-    let read = app.runtime.exec_registry.read(&process_id, 0, None).await;
-    let raw_output = app
+    let read = app
         .runtime
         .exec_registry
-        .read_raw_capture(&process_id)
-        .await;
-    let (mut stdout, mut stderr) = collect_foreground_output(&read, raw_output.as_ref());
-    if read.is_truncated {
-        stderr.push_str(&format!(
-            "Output was truncated by exec transcript limits ({} bytes kept, {} bytes dropped, {} chunks truncated).\n",
-            read.current_bytes, read.dropped_bytes, read.truncated_chunks
-        ));
-    }
-    if let Some(raw_output) = raw_output.as_ref() {
-        if raw_output.is_truncated() {
-            stderr.push_str(&format!(
-                "Raw foreground capture reached limits (stdout: {}/{} bytes kept, {} bytes elided; stderr: {}/{} bytes kept, {} bytes elided).\n",
-                raw_output.stdout_captured_bytes,
-                raw_output.stdout_max_bytes,
-                raw_output.stdout_elided_bytes,
-                raw_output.stderr_captured_bytes,
-                raw_output.stderr_max_bytes,
-                raw_output.stderr_elided_bytes
-            ));
-        }
-    }
+        .read_complete(&process_id, 0, None)
+        .await?;
+    let (stdout, mut stderr) = collect_exec_output(&read);
     let exit_code = exec_exit_code(&completed.status);
     let status = if command_status_is_success(&completed.status) {
         "fired"
@@ -110,7 +89,7 @@ async fn run_command_inner(
     };
     Ok(CommandRunResult {
         status: status.to_string(),
-        stdout: std::mem::take(&mut stdout),
+        stdout,
         stderr,
         exit_code,
     })
@@ -242,15 +221,6 @@ fn collect_exec_output(read: &ExecReadResult) -> (String, String) {
         }
     }
     (stdout, stderr)
-}
-
-fn collect_foreground_output(
-    read: &ExecReadResult,
-    raw_output: Option<&ExecRawOutput>,
-) -> (String, String) {
-    raw_output
-        .map(|raw| (raw.stdout.clone(), raw.stderr.clone()))
-        .unwrap_or_else(|| collect_exec_output(read))
 }
 
 fn exec_exit_code(status: &ExecStatus) -> Option<i32> {

@@ -1,6 +1,6 @@
 use refact_python_kernel::{
     hostfs::*,
-    kernel::{HelperCall, HelperError, OsBackend},
+    kernel::{HelperCall, HelperError, HelperResult, OsBackend},
     protocol::*,
 };
 use serde_json::{json, Value};
@@ -98,7 +98,8 @@ fn call(
         list_files,
         revalidate: &mut |_: &[std::path::PathBuf]| Ok(Vec::new()),
     }) {
-        Ok(value) => Ok(value),
+        Ok(HelperResult::Json(value)) => Ok(value),
+        Ok(HelperResult::Bytes(_)) => panic!("expected a JSON result"),
         Err(HelperError::Raise(kind, message)) => Err((kind, message)),
         Err(_) => panic!("{name}() was interrupted"),
     }
@@ -145,7 +146,37 @@ fn read_holds_the_result_and_one_bounded_line_whatever_it_skips() {
 }
 
 #[test]
-fn grep_text_stops_building_rows_at_its_output_cut() {
+fn read_byte_range_in_a_huge_line_allocates_for_the_chunk_only() {
+    let t = Temp::new("chunk");
+    let text = format!("{}éx", "y".repeat(8 * MIB));
+    std::fs::write(t.0.join("line.txt"), text).unwrap();
+    let mut f = HostFs::new(HostFsConfig {
+        project_root: t.0.clone(),
+        ..Default::default()
+    });
+    let (result, peak, _) = measure(|| {
+        f.helper(HelperCall {
+            name: "read",
+            args: vec![json!("line.txt")],
+            kwargs: json!({"byte_offset": 8 * MIB + 1, "byte_count": 2})
+                .as_object()
+                .unwrap()
+                .clone(),
+            marks: vec![],
+            max_result_bytes: 2,
+            list_files: &mut no_listing,
+            revalidate: &mut |_| Ok(Vec::new()),
+        })
+    });
+    let Ok(HelperResult::Bytes(bytes)) = result else {
+        panic!("expected a raw byte range");
+    };
+    assert_eq!(bytes, b"\xa9x");
+    assert!(peak < MIB, "held {peak} bytes for a two-byte chunk");
+}
+
+#[test]
+fn grep_text_retains_only_the_requested_rows_and_context() {
     let t = Temp::new("grep");
     let text: String = (0..410_000)
         .map(|i| if i % 41 == 20 { "needle\n" } else { "hay\n" })
@@ -161,7 +192,6 @@ fn grep_text_stops_building_rows_at_its_output_cut() {
             ..Default::default()
         })
     };
-    let mut peaks = vec![];
     for limit in [1, 10_000] {
         let (text, peak, _) = measure(|| {
             call(
@@ -174,16 +204,20 @@ fn grep_text_stops_building_rows_at_its_output_cut() {
             )
             .unwrap()
         });
-        let text = text.as_str().unwrap().to_string();
-        assert!(text.chars().count() < 210_000, "{limit}");
-        peaks.push(peak);
+        let text = text.as_str().unwrap();
+        assert_eq!(text.matches(": needle").count(), limit);
+        if limit == 1 {
+            assert_eq!(text.lines().count(), 42);
+            assert!(text.contains("9,999 more matches not shown"));
+        } else {
+            assert_eq!(text.lines().count(), 410_000);
+            assert!(text.ends_with("a.txt-410000- hay"));
+        }
+        assert!(
+            peak < 2 * text.len() + 5 * MIB,
+            "limit {limit} held {peak} bytes"
+        );
     }
-    assert!(
-        peaks[1] < peaks[0] + 2 * MIB,
-        "a limit of 10,000 held {} bytes, a limit of 1 held {}",
-        peaks[1],
-        peaks[0]
-    );
 }
 
 #[test]

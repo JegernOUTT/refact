@@ -7,6 +7,7 @@ use std::sync::LazyLock;
 pub mod approvals;
 pub mod display;
 pub mod registry;
+pub mod result_artifact;
 mod runtime_admission;
 pub use runtime_admission::{
     python_execution_project, require_provider_runtime, require_provider_runtime_in_scope,

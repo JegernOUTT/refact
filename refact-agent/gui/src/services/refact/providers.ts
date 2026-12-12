@@ -816,6 +816,7 @@ export type ProviderDefaults = {
   chat_light: ModelTypeDefaults;
   chat_thinking: ModelTypeDefaults;
   chat_buddy?: ModelTypeDefaults;
+  chat_memory?: ModelTypeDefaults;
 };
 
 export type ProviderDefaultsUpdateRequest = ProviderDefaults & {
@@ -828,7 +829,8 @@ export type ProjectModelSlotKey =
   | "task_planner_agent_model"
   | "chat_light"
   | "chat_thinking"
-  | "chat_buddy";
+  | "chat_buddy"
+  | "chat_memory";
 
 export type ProjectModelDefaults = Partial<
   Record<ProjectModelSlotKey, ModelTypeDefaults>
@@ -2554,6 +2556,8 @@ function isProviderDefaults(data: unknown): data is ProviderDefaults {
   )
     return false;
   if (hasProperty(obj, "chat_buddy") && !isModelTypeDefaults(obj.chat_buddy))
+    return false;
+  if (hasProperty(obj, "chat_memory") && !isModelTypeDefaults(obj.chat_memory))
     return false;
   if (hasProperty(obj, "detail")) return false;
   return true;

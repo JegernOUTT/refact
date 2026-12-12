@@ -25,7 +25,7 @@ describe("TrajectoryButton", () => {
         calls.push("preview");
         return HttpResponse.json({
           stats: { before_approx_tokens: 100, after_approx_tokens: 50 },
-          actions: ["Truncated tool results"],
+          actions: ["Drop all context_file messages"],
         });
       }),
       http.post("*/v1/chats/:id/trajectory/transform/apply", () => {
@@ -48,6 +48,9 @@ describe("TrajectoryButton", () => {
     await user.click(screen.getByTestId("trajectory-button"));
     const popover = screen.getByRole("dialog");
     const preview = within(popover).getByRole("button", { name: "Preview" });
+    await user.click(
+      within(popover).getByRole("checkbox", { name: "Drop all context files" }),
+    );
     expect(preview).toBeEnabled();
     await user.click(preview);
     await waitFor(() =>

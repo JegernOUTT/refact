@@ -1,4 +1,4 @@
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::Arc;
 
@@ -62,6 +62,17 @@ impl Fixture {
         range: &str,
         revision: Option<String>,
     ) -> Vec<ChatMessage> {
+        let mut messages = self.pending_cat(history, range, revision).await;
+        file_activity::publish_visible_reads(&mut messages);
+        messages
+    }
+
+    async fn pending_cat(
+        &self,
+        history: &[ChatMessage],
+        range: &str,
+        revision: Option<String>,
+    ) -> Vec<ChatMessage> {
         let mut cat = ToolCat {
             config_path: String::new(),
         };
@@ -99,7 +110,6 @@ impl Fixture {
                     },
                     PostprocessSettings::default(),
                     history,
-                    &HashSet::new(),
                 ),
             )
             .await
@@ -163,13 +173,55 @@ fn was_deduplicated(messages: &[ChatMessage]) -> bool {
 }
 
 #[tokio::test]
-async fn restored_bytes_seen_earlier_are_readable_again_after_a_dedup_cat() {
+async fn mixed_ready_and_immediate_results_only_stamp_visible_files() {
+    use crate::python_tool::{result_artifact, workspace::PythonWorkspace};
+    let fixture = Fixture::new().await;
+    let mut pending = fixture.pending_cat(&[], "", None).await;
+    assert!(pending.iter().any(|m| !m.pending_reads.is_empty()));
+    let mut ready = ChatMessage::new("tool".into(), "x".repeat(4096));
+    ready
+        .extra
+        .insert("tool_job_postprocessed".into(), json!(true));
+    assert!(!result_artifact::over_budget(&pending, 1024));
+    assert!(!result_artifact::over_budget(
+        std::slice::from_ref(&ready),
+        1024
+    ));
+    let mut combined = pending.clone();
+    combined.push(ready);
+    assert!(result_artifact::over_budget(&combined, 1024));
+    let dir = fixture._dir.path();
+    let workspace = PythonWorkspace::from_trajectory(&dir.join("s.json"), "s", dir.join("key"));
+    result_artifact::publish(&workspace, &mut combined)
+        .await
+        .unwrap();
+    file_activity::publish_visible_reads(&mut combined);
+    assert!(combined
+        .iter()
+        .all(|m| !m.extra.contains_key("read_stamps")));
+    assert!(!file_activity::observations(None)
+        .reads
+        .iter()
+        .any(|r| r.actor == fixture.actor));
+    file_activity::publish_visible_reads(&mut pending);
+    assert_eq!(fixture.stamp().digest, file_activity::digest_of(A));
+    assert!(pending.iter().any(|m| m
+        .extra
+        .get("read_stamps")
+        .is_some_and(|s| s[0]["whole"] == true)));
+}
+
+#[tokio::test]
+async fn restored_bytes_are_returned_again_and_authorize_a_fresh_edit() {
     let fixture = Fixture::new().await;
     let history = fixture.modified_history().await;
     std::fs::write(&fixture.path, A).unwrap();
     let reread = fixture.cat(&history, "").await;
-    assert!(was_deduplicated(&reread));
-    assert!(files(&reread).is_empty());
+    assert!(!was_deduplicated(&reread));
+    assert_eq!(
+        files(&reread)[0].file_content,
+        "   1 | first\n   2 | original\n   3 | last\n"
+    );
     fixture.edit("original", "recovered").await.unwrap();
     assert_eq!(fixture.stamp().digest, file_activity::digest_of(A));
     assert!(fixture.stamp().whole);
@@ -231,13 +283,14 @@ async fn compressed_earlier_read_is_not_used_for_dedup() {
 }
 
 #[tokio::test]
-async fn partial_dedup_records_range_without_blocking_overwrite() {
+async fn repeated_partial_read_records_only_the_requested_range() {
     let fixture = Fixture::new().await;
     let history = fixture.modified_history().await;
     std::fs::write(&fixture.path, A).unwrap();
 
     let reread = fixture.cat(&history, ":2-2").await;
-    assert!(was_deduplicated(&reread));
+    assert!(!was_deduplicated(&reread));
+    assert_eq!(files(&reread)[0].file_content, "   2 | original\n");
     assert!(!fixture.stamp().whole);
     assert_eq!((fixture.stamp().line1, fixture.stamp().line2), (2, 2));
     let guard = file_activity::begin_write(
@@ -255,7 +308,7 @@ async fn partial_dedup_records_range_without_blocking_overwrite() {
 }
 
 #[tokio::test]
-async fn early_coverage_dedup_checks_current_bytes_before_stamping() {
+async fn previous_revision_never_replaces_a_current_read() {
     let fixture = Fixture::new().await;
     let history = fixture.modified_history().await;
     let revision = files(&history)[0].file_rev.clone();
@@ -268,7 +321,8 @@ async fn early_coverage_dedup_checks_current_bytes_before_stamping() {
 
     std::fs::write(&fixture.path, A).unwrap();
     let reread = fixture.cat_with_revision(&history, "", revision).await;
-    assert!(was_deduplicated(&reread));
+    assert!(!was_deduplicated(&reread));
+    assert!(files(&reread)[0].file_content.contains("original"));
     fixture.edit("original", "covered").await.unwrap();
 }
 
@@ -294,7 +348,7 @@ async fn rejected_prefilled_dedup_never_stamps_unseen_current_bytes() {
         ..Default::default()
     }];
     let gcx = fixture.ccx.lock().await.app.gcx.clone();
-    let reread = TOOL_ACTOR
+    let mut reread = TOOL_ACTOR
         .scope(
             fixture.actor.clone(),
             postprocess_tool_results(
@@ -311,10 +365,10 @@ async fn rejected_prefilled_dedup_never_stamps_unseen_current_bytes() {
                 },
                 PostprocessSettings::default(),
                 &history,
-                &HashSet::new(),
             ),
         )
         .await;
+    file_activity::publish_visible_reads(&mut reread);
     assert!(!was_deduplicated(&reread));
     assert_eq!(fixture.stamp().digest, file_activity::digest_of(B));
     let reread = fixture.cat(&history, "").await;

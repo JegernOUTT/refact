@@ -37,6 +37,8 @@ async fn insert(app: &AppState, session: ChatSession) {
 async fn chats_live_reports_busy_and_skips_closed_and_internal() {
     let (_dir, app, _) = fixture().await;
     let mut generating = ChatSession::new("zone-live-a".into());
+    generating.thread.title = format!("{} title tail", "α".repeat(600));
+    let title = generating.thread.title.clone();
     generating.runtime.state = refact_chat_api::SessionState::Generating;
     insert(&app, generating).await;
     let mut closed = ChatSession::new("zone-live-closed".into());
@@ -56,6 +58,7 @@ async fn chats_live_reports_busy_and_skips_closed_and_internal() {
     let rows = out["chats"].as_array().unwrap();
     let find = |id: &str| rows.iter().find(|r| r["id"] == id).cloned();
     assert_eq!(find("zone-live-a").unwrap()["state"], "generating", "{out}");
+    assert_eq!(find("zone-live-a").unwrap()["title"], title);
     assert_eq!(find("zone-live-busy").unwrap()["state"], "busy");
     assert!(find("zone-live-closed").is_none());
     assert_eq!(out["truncated"], false);
@@ -95,7 +98,11 @@ async fn chats_activity_returns_the_route_rows() {
 #[tokio::test]
 async fn chats_read_refuses_this_chat() {
     let (dir, app, _) = fixture().await;
-    persist(&app, &other_chat("zone-saved-read")).await;
+    let mut saved = other_chat("zone-saved-read");
+    saved.thread.title = format!("{} saved", "α".repeat(240));
+    let text = format!("{} zone text", "界".repeat(20_001));
+    saved.messages[1].content = crate::call_validation::ChatContent::SimpleText(text.clone());
+    persist(&app, &saved).await;
     let mut loaded = other_chat("zone-loaded-read");
     loaded.work_project_root = Some(dir.path().join("project"));
     insert(&app, loaded).await;
@@ -106,7 +113,9 @@ async fn chats_read_refuses_this_chat() {
     .await;
     let out = result(&m);
     assert_eq!(out[0]["loaded"], false, "{out}");
-    assert_eq!(out[0]["messages"][1]["content"], "zone text");
+    assert_eq!(out[0]["title"], saved.thread.title);
+    assert_eq!(out[0]["messages"][1]["content"], text);
+    assert_eq!(out[0]["messages"][1]["truncated"], false);
     assert_eq!(out[1]["loaded"], true);
     assert_eq!(out[2][0], "TypeError");
     let failed = run(

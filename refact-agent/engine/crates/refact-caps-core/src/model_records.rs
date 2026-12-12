@@ -169,6 +169,8 @@ pub struct DefaultModels {
     pub chat_light_model: String,
     #[serde(default)]
     pub chat_buddy_model: String,
+    #[serde(default)]
+    pub chat_memory_model: String,
 }
 
 impl DefaultModels {

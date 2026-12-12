@@ -619,7 +619,6 @@ fn enrichment_insertion_index(
         .rposition(|message| message.role == "user")?;
     let user_message = session.messages.get(user_index)?;
     (session.knowledge_enrichment_revision() == turn.revision
-        && user_index == session.messages.len().saturating_sub(1)
         && user_message.message_id == turn.latest_user_id
         && knowledge_query_fingerprint(&user_message.content) == turn.query_fingerprint
         && identity.is_some_and(|identity| !session.has_enrichment_identity(identity)))
@@ -1977,6 +1976,85 @@ async fn deliver_deferred_memories(app: &AppState, session_arc: &Arc<AMutex<Chat
 
 type KnowledgeLookup = (EnrichmentTurnIdentity, ChatMessage);
 
+#[derive(Default)]
+pub(super) struct KnowledgeFollowups {
+    pending: Vec<(InstantEnrichmentTicket, Lookup<KnowledgeLookup>)>,
+    user_id: String,
+    last_round: Option<String>,
+    last_signal: String,
+    last_discovery: Option<String>,
+    failures: u8,
+    rounds: u8,
+}
+
+fn start_knowledge_lookups(
+    app: &AppState,
+    ticket: &InstantEnrichmentTicket,
+    chat_id: &str,
+    turn: EnrichmentTurnIdentity,
+    input: KnowledgeEnrichmentInput,
+    expires: tokio::time::Instant,
+) -> (
+    Option<Lookup<KnowledgeLookup>>,
+    Option<Lookup<KnowledgeLookup>>,
+) {
+    let lookups = &app.gcx.enrichment_cache.lookups;
+    #[cfg(test)]
+    let _ = KNOWLEDGE_LOOKUP_STARTED.try_with(|started| started.fetch_add(1, Ordering::Relaxed));
+    #[cfg(test)]
+    if let Some(result) = KNOWLEDGE_LOOKUP_RESULT
+        .try_with(|result| result.borrow_mut().take())
+        .ok()
+        .flatten()
+    {
+        let job = instant_enrichment::spawn_lookup(lookups, expires, async move {
+            result.await.map(|message| (turn, message))
+        });
+        return (job, None);
+    }
+    let target = ticket.insight_target();
+    let input = match target.clone() {
+        Some((project, model)) => input.in_project(project, model),
+        None => input,
+    };
+    let knowledge = {
+        let app = app.clone();
+        let chat_id = chat_id.to_owned();
+        let input = input.clone();
+        let turn = turn.clone();
+        instant_enrichment::spawn_lookup(lookups, expires, async move {
+            let span = perf_diagnostics::span(PerfComponent::PreambleKnowledge, None, None);
+            let message = instant_enrichment::with_fresh_privacy(
+                &app,
+                lookup_knowledge_context(app.gcx.clone(), input, Some(&chat_id)),
+            )
+            .await;
+            span.finish(PerfOutcome::Success, None, None, None, None);
+            message.map(|message| (turn, message))
+        })
+    };
+    let insights = target.and_then(|(project, model)| {
+        let app = app.clone();
+        let chat_id = chat_id.to_owned();
+        let expires = tokio::time::Instant::now() + std::time::Duration::from_secs(30);
+        instant_enrichment::spawn_lookup(lookups, expires, async move {
+            let message = instant_enrichment::with_fresh_privacy(
+                &app,
+                crate::knowledge::enrichment::lookup_insights(
+                    app.gcx.clone(),
+                    input,
+                    &chat_id,
+                    project,
+                    model,
+                ),
+            )
+            .await?;
+            Some((turn, message))
+        })
+    });
+    (knowledge, insights)
+}
+
 #[cfg(any(test, feature = "test-support"))]
 tokio::task_local! {
     /// Parks a generation at its stream claim until the test that scoped it releases it; inert
@@ -2245,6 +2323,7 @@ pub(crate) struct AutomaticEnrichment {
     ticket: InstantEnrichmentTicket,
     expires: tokio::time::Instant,
     knowledge: Option<Lookup<KnowledgeLookup>>,
+    insights: Option<Lookup<KnowledgeLookup>>,
     work: Option<Lookup<WorkContextLookup>>,
 }
 
@@ -2272,6 +2351,14 @@ async fn prepare_automatic_enrichment(
                 return None;
             }
             let knowledge = (!suppressed).then(|| capture_knowledge_input(&session)).flatten();
+            if suppressed || session.turn_auto_enrichment_enabled() != Some(true) {
+                session.knowledge_followups = Default::default();
+            } else if let Some((turn, _)) = &knowledge {
+                session.knowledge_followups = KnowledgeFollowups {
+                    user_id: turn.latest_user_id.clone(),
+                    ..Default::default()
+                };
+            }
             let work = (settings.enabled && settings.auto_inject_enabled)
                 .then(|| WorkContextInput::capture(&mut session)).flatten();
             if knowledge.is_none() && work.is_none() {
@@ -2301,28 +2388,9 @@ async fn prepare_automatic_enrichment(
     let lifetime = instant_enrichment::LOOKUP_LIFETIME;
     let expires = tokio::time::Instant::now() + lifetime;
     let lookups = &app.gcx.enrichment_cache.lookups;
-    let knowledge = knowledge.and_then(|(turn, input)| {
-        #[cfg(test)]
-        let _ = KNOWLEDGE_LOOKUP_STARTED.try_with(|started| started.fetch_add(1, Ordering::Relaxed));
-        #[cfg(test)]
-        if let Some(result) = KNOWLEDGE_LOOKUP_RESULT.try_with(|result| result.borrow_mut().take()).ok().flatten() {
-            return instant_enrichment::spawn_lookup(lookups, expires, async move {
-                result.await.map(|message| (turn, message))
-            });
-        }
-        let app = app.clone();
-        let chat_id = chat_id.clone();
-        instant_enrichment::spawn_lookup(lookups, expires, async move {
-            let span = perf_diagnostics::span(PerfComponent::PreambleKnowledge, None, None);
-            let message = instant_enrichment::with_fresh_privacy(
-                &app,
-                lookup_knowledge_context(app.gcx.clone(), input, Some(&chat_id)),
-            )
-            .await;
-            span.finish(PerfOutcome::Success, None, None, None, None);
-            message.map(|message| (turn, message))
-        })
-    });
+    let (knowledge, insights) = knowledge
+        .map(|(turn, input)| start_knowledge_lookups(app, &ticket, &chat_id, turn, input, expires))
+        .unwrap_or_default();
     let work = work.and_then(|input| {
         let app = app.clone();
         instant_enrichment::spawn_lookup(lookups, expires, async move {
@@ -2333,10 +2401,11 @@ async fn prepare_automatic_enrichment(
             result
         })
     });
-    (knowledge.is_some() || work.is_some()).then_some(AutomaticEnrichment {
+    (knowledge.is_some() || insights.is_some() || work.is_some()).then_some(AutomaticEnrichment {
         ticket,
         expires,
         knowledge,
+        insights,
         work,
     })
 }
@@ -2348,27 +2417,34 @@ impl AutomaticEnrichment {
         session_arc: &Arc<AMutex<ChatSession>>,
         session: &mut ChatSession,
     ) {
-        let Self { ticket, expires, knowledge, work } = self;
-        if !ticket.is_current(app, session) || tokio::time::Instant::now() >= expires {
+        let Self {
+            ticket,
+            expires,
+            knowledge,
+            insights,
+            work,
+        } = self;
+        if !ticket.is_current(app, session) {
+            return;
+        }
+        if let Some(job) = insights {
+            session
+                .knowledge_followups
+                .pending
+                .push((ticket.clone(), job));
+        }
+        if tokio::time::Instant::now() >= expires {
             return;
         }
 
-        use refact_core::chat_types::{PendingDelivery, PushMode};
-        let append = PendingDelivery::new(Vec::new(), PushMode::Append, "chat.enrichment", false);
-        let can_append = session.delivery_envelope_boundary_open(&append)
-            && !(session.wait_delivery_boundary && !session.pending_deliveries.is_empty());
+        let can_append = enrichment_boundary_open(session);
         // Both lookups share the same frontier. Knowledge may change the trajectory
         // version as it appends; the work result still compares to the original one.
         let version = session.trajectory_version;
         match instant_enrichment::at_boundary(knowledge, can_append) {
             AtBoundary::Finished(Some(knowledge)) => insert_knowledge_context(session, knowledge),
             AtBoundary::Finished(None) => {}
-            AtBoundary::Pending(job) => {
-                drop(instant_enrichment::deliver_late(
-                    app.clone(), session_arc, ticket.clone(), job, expires,
-                    |_| Some(InstantEnrichmentResult::Knowledge),
-                ));
-            }
+            AtBoundary::Pending(job) => session.knowledge_followups.pending.push((ticket.clone(), job)),
         }
         match instant_enrichment::at_boundary(work, can_append) {
             AtBoundary::Finished(Some(work)) => {
@@ -2384,6 +2460,164 @@ impl AutomaticEnrichment {
                 ));
             }
         }
+    }
+}
+
+fn enrichment_boundary_open(session: &ChatSession) -> bool {
+    use refact_core::chat_types::{PendingDelivery, PushMode};
+    let append = PendingDelivery::new(Vec::new(), PushMode::Append, "chat.enrichment", false);
+    session.runner_lease.is_none()
+        && session.delivery_envelope_boundary_open(&append)
+        && !(session.wait_delivery_boundary && !session.pending_deliveries.is_empty())
+}
+
+fn capture_round_input(
+    session: &mut ChatSession,
+) -> Option<(EnrichmentTurnIdentity, KnowledgeEnrichmentInput)> {
+    let state = &session.knowledge_followups;
+    if state.user_id.is_empty() || state.rounds >= 3 {
+        return None;
+    }
+    let user_idx = session.messages.iter().rposition(|m| m.role == "user")?;
+    let user = &session.messages[user_idx];
+    if user.message_id != state.user_id {
+        return None;
+    }
+    let round = &session.messages[user_idx + 1..];
+    let discovery = round.iter().rev().find(|message| {
+        message.role == "event"
+            && message.extra.get("event").is_some_and(|event| {
+                let source = event["source"].as_str();
+                source == Some(crate::agents::push::NOTICE_SIBLING)
+                    || (source == Some(crate::agents::push::NOTICE_SPAWN)
+                        && event["payload"]["status"] == "completed")
+            })
+    });
+    if let Some(message) =
+        discovery.filter(|m| state.last_discovery.as_ref() != Some(&m.message_id))
+    {
+        let prompt = crate::knowledge::enrichment::bounded_query_text(&user.content);
+        let evidence = crate::knowledge::enrichment::bounded_query_text(&message.content);
+        let turn = EnrichmentTurnIdentity {
+            revision: session.knowledge_enrichment_revision(),
+            latest_user_id: user.message_id.clone(),
+            query_fingerprint: knowledge_query_fingerprint(&user.content),
+        };
+        session.knowledge_followups.last_discovery = Some(message.message_id.clone());
+        session.knowledge_followups.rounds += 1;
+        let input = KnowledgeEnrichmentInput::from_query(
+            format!("{prompt}\n{evidence}"),
+            &session.messages,
+        )
+        .local_only();
+        return Some((turn, input));
+    }
+    let assistant = round.iter().rposition(|m| m.role == "assistant")?;
+    let calls = round[assistant].tool_calls.as_ref()?;
+    if calls.is_empty() || state.last_round.as_ref() == Some(&round[assistant].message_id) {
+        return None;
+    }
+    // Only tool names and outcome classes enter a query, never code, arguments or output.
+    let mut names: Vec<_> = calls
+        .iter()
+        .take(8)
+        .map(|c| c.function.name.as_str())
+        .collect();
+    let mut failed = false;
+    for result in round[assistant + 1..]
+        .iter()
+        .filter(|m| m.role == "tool")
+        .take(8)
+    {
+        failed |= result.tool_failed == Some(true);
+        if let Some(calls) = result
+            .extra
+            .get("python")
+            .and_then(|v| v["calls"].as_array())
+        {
+            for call in calls.iter().rev().take(8) {
+                failed |= call["status"] == "failed";
+                if let Some(name) = call["tool"].as_str() {
+                    names.push(name);
+                }
+            }
+        }
+    }
+    names.retain(|name| {
+        name.len() <= 64
+            && name
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b"._-".contains(&b))
+    });
+    let failures = if failed {
+        (state.failures + 1).min(2)
+    } else {
+        0
+    };
+    names.sort_unstable();
+    names.dedup();
+    names.truncate(8);
+    let status = ["completed", "failed", "failed repeatedly"][failures as usize];
+    let signal = format!("Tools {} {status}", names.join(", "));
+    let revision = session.knowledge_enrichment_revision();
+    let state = &mut session.knowledge_followups;
+    state.last_round = Some(round[assistant].message_id.clone());
+    state.failures = failures;
+    if state.last_signal == signal {
+        return None;
+    }
+    state.last_signal = signal.clone();
+    state.rounds += 1;
+    let prompt = crate::knowledge::enrichment::bounded_query_text(&user.content);
+    let input =
+        KnowledgeEnrichmentInput::from_query(format!("{signal}\n{prompt}"), &session.messages);
+    let turn = EnrichmentTurnIdentity {
+        revision,
+        latest_user_id: user.message_id.clone(),
+        query_fingerprint: knowledge_query_fingerprint(&user.content),
+    };
+    Some((turn, input))
+}
+
+fn publish_knowledge_followups(app: &AppState, session: &mut ChatSession) {
+    if session.turn_auto_enrichment_enabled() != Some(true)
+        || !is_agentic_mode_id(&session.thread.mode)
+    {
+        session.knowledge_followups = Default::default();
+        return;
+    }
+    if session.knowledge_followups.user_id.is_empty() || !enrichment_boundary_open(session) {
+        return;
+    }
+    for (ticket, job) in std::mem::take(&mut session.knowledge_followups.pending) {
+        if !ticket.is_current(app, session) {
+            continue;
+        }
+        match instant_enrichment::at_boundary(Some(job), true) {
+            AtBoundary::Finished(Some((mut turn, message))) => {
+                // Ordinary assistant/tool progress advances the revision. The captured ticket,
+                // user id and query fingerprint must still match this request.
+                turn.revision = session.knowledge_enrichment_revision();
+                insert_knowledge_context(session, (turn, message));
+            }
+            AtBoundary::Finished(None) => {}
+            AtBoundary::Pending(job) => session.knowledge_followups.pending.push((ticket, job)),
+        }
+    }
+    let Some((turn, input)) = capture_round_input(session) else {
+        return;
+    };
+    let Some(ticket) = InstantEnrichmentTicket::capture(app, session) else {
+        return;
+    };
+    let expires = tokio::time::Instant::now() + instant_enrichment::LOOKUP_LIFETIME;
+    let (knowledge, insights) =
+        start_knowledge_lookups(app, &ticket, &session.chat_id, turn, input, expires);
+    for job in [knowledge, insights].into_iter().flatten() {
+        session
+            .knowledge_followups
+            .pending
+            .push((ticket.clone(), job));
     }
 }
 
@@ -2419,6 +2653,7 @@ async fn drain_generation_deliveries(
             // existing append drain, review context, and proactive compaction.
             enrichment.publish_at_boundary(app, session_arc, &mut session);
         }
+        publish_knowledge_followups(app, &mut session);
     }
     crate::chat::delivery::drain_deliveries_at_boundary(app.clone(), session_arc.clone()).await;
     true
@@ -9971,6 +10206,26 @@ mod tests {
         ).await.unwrap_or_else(|refusal| panic!("{}", refusal.reason))
     }
 
+    async fn wait_for_pending_knowledge(session: &Arc<AMutex<ChatSession>>) {
+        tokio::time::timeout(std::time::Duration::from_secs(1), async {
+            loop {
+                let live = session.lock().await;
+                if live
+                    .knowledge_followups
+                    .pending
+                    .iter()
+                    .any(|(_, job)| job.is_finished())
+                {
+                    return;
+                }
+                drop(live);
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("the knowledge result never became available");
+    }
+
     async fn assert_ready_automatic_enrichment(warm: bool) {
         let (app, session) = automatic_enrichment_fixture(warm).await;
         let (before, prompt_id) = {
@@ -10015,22 +10270,31 @@ mod tests {
     }
 
     #[tokio::test(flavor = "current_thread")]
-    async fn pending_automatic_enrichment_is_ui_only_and_suppression_is_one_shot() {
+    async fn pending_knowledge_waits_for_a_closed_tool_pair_and_suppression_is_one_shot() {
         let (app, session) = automatic_enrichment_fixture(true).await;
         session.lock().await.suppress_auto_enrichment_for_next_turn = true;
         let lookup_started = Arc::new(std::sync::atomic::AtomicUsize::new(0));
-        let suppressed = KNOWLEDGE_LOOKUP_STARTED.scope(lookup_started.clone(),
-            prepare_with_knowledge_result(&app, &session, async { Some(automatic_enrichment_card()) }),
-        ).await;
+        let suppressed = KNOWLEDGE_LOOKUP_STARTED
+            .scope(
+                lookup_started.clone(),
+                prepare_with_knowledge_result(&app, &session, async {
+                    Some(automatic_enrichment_card())
+                }),
+            )
+            .await;
         assert_eq!(lookup_started.load(Ordering::Relaxed), 0);
         assert!(!session.lock().await.suppress_auto_enrichment_for_next_turn);
         // The next prompt is eligible even if the suppressed turn never generates.
         drop(suppressed);
-        session.lock().await.add_message(make_user_msg("Next prompt can enrich"));
+        session
+            .lock()
+            .await
+            .add_message(make_user_msg("Next prompt can enrich"));
         let (finish, pending) = tokio::sync::oneshot::channel();
-        let enrichment = prepare_with_knowledge_result(&app, &session, async move {
-            pending.await.ok()
-        }).await.expect("one-shot suppression does not affect the next prompt");
+        let enrichment =
+            prepare_with_knowledge_result(&app, &session, async move { pending.await.ok() })
+                .await
+                .expect("one-shot suppression does not affect the next prompt");
         {
             let mut live = session.lock().await;
             live.turn_depth = 1;
@@ -10049,26 +10313,145 @@ mod tests {
             assert_eq!(live.messages.last().unwrap().role, "user");
             assert!(live.pending_deliveries.is_empty());
         }
+        session
+            .lock()
+            .await
+            .add_message(make_assistant_with_tool_call("read", "cat"));
         finish.send(automatic_enrichment_card()).unwrap();
-        tokio::time::timeout(std::time::Duration::from_secs(1), async {
-            loop {
+        wait_for_pending_knowledge(&session).await;
+        assert!(drain_generation_deliveries(&app, &session, None, None).await);
+        {
+            let mut live = session.lock().await;
+            assert_eq!(live.messages.last().unwrap().role, "assistant");
+            assert!(live.pending_deliveries.is_empty());
+            assert!(live.delivery_wake_sources.is_empty());
+            assert!(live.command_queue.is_empty());
+            live.add_message(make_tool_msg("read", "result"));
+        }
+        let drained = KNOWLEDGE_LOOKUP_RESULT
+            .scope(
+                std::cell::RefCell::new(Some(Box::pin(async { None }))),
+                drain_generation_deliveries(&app, &session, None, None),
+            )
+            .await;
+        assert!(drained);
+        let live = session.lock().await;
+        let active = refact_core::active_context::active_context(&live.messages)
+            .unwrap()
+            .messages;
+        let tail = &active[active.len() - 3..];
+        assert_eq!(tail[0].role, "assistant");
+        assert_eq!(tail[1].tool_call_id, "read");
+        assert_eq!(
+            enrichment_identity_from_context(&tail[2]).as_deref(),
+            Some("test-enrichment-card")
+        );
+        assert!(!refact_chat_api::diagnostics::is_never_model_visible(
+            &tail[2]
+        ));
+        assert!(live.delivery_wake_sources.is_empty());
+        assert!(live.command_queue.is_empty());
+    }
+
+    #[tokio::test]
+    async fn late_knowledge_is_discarded_after_a_toggle_new_prompt_or_policy_change() {
+        for change in ["disable", "user", "privacy", "project"] {
+            let (app, session) = automatic_enrichment_fixture(true).await;
+            let (finish, pending) = tokio::sync::oneshot::channel();
+            let enrichment =
+                prepare_with_knowledge_result(&app, &session, async move { pending.await.ok() })
+                    .await
+                    .unwrap();
+            assert!(drain_generation_deliveries(&app, &session, None, Some(enrichment)).await);
+            finish.send(automatic_enrichment_card()).unwrap();
+            wait_for_pending_knowledge(&session).await;
+            {
                 let mut live = session.lock().await;
-                live.turn_depth = 0;
-                live.drain_instant_enrichment(&app);
-                if live.messages.last().unwrap().content.content_text_only()
-                    == InstantEnrichmentResult::Knowledge.ui_summary()
-                {
-                    let summary = live.messages.last().unwrap();
-                    assert!(refact_chat_api::diagnostics::is_never_model_visible(summary));
-                    assert!(!live.has_enrichment_identity("test-enrichment-card"));
-                    assert!(live.pending_deliveries.is_empty());
-                    assert!(live.delivery_wake_sources.is_empty());
-                    break;
+                match change {
+                    "disable" => live.thread.auto_enrichment_enabled = Some(false),
+                    "user" => live.add_message(make_user_msg("unrelated new task")),
+                    "privacy" => {
+                        app.gcx.tool_catalog_generations.advance_privacy();
+                    }
+                    "project" => live.work_project_root = Some("another-project".into()),
+                    _ => unreachable!(),
                 }
-                drop(live);
-                tokio::task::yield_now().await;
             }
-        }).await.expect("the blocked lookup eventually publishes a passive summary");
+            assert!(drain_generation_deliveries(&app, &session, None, None).await);
+            let live = session.lock().await;
+            assert!(
+                !live.has_enrichment_identity("test-enrichment-card"),
+                "{change}"
+            );
+            assert!(!live
+                .messages
+                .iter()
+                .any(|m| enrichment_identity_from_context(m).is_some()));
+            assert!(live.knowledge_followups.pending.is_empty());
+            assert!(live.delivery_wake_sources.is_empty());
+            assert!(live.command_queue.is_empty());
+        }
+    }
+
+    #[tokio::test]
+    async fn sibling_discoveries_coalesce_without_waking_or_forwarding_the_notice() {
+        use crate::chat::internal_roles::{event, EventSubkind};
+        let (app, session) = automatic_enrichment_fixture(true).await;
+        let enrichment = prepare_with_knowledge_result(&app, &session, async { None }).await;
+        assert!(drain_generation_deliveries(&app, &session, None, enrichment).await);
+        let mut live = session.lock().await;
+        for text in ["first discovery", "relay_cursor found"] {
+            live.add_message(event(
+                EventSubkind::SystemNotice,
+                crate::agents::push::NOTICE_SIBLING,
+                json!({"from":"peer"}),
+                text,
+            ));
+        }
+        let (_, input) = capture_round_input(&mut live).unwrap();
+        assert!(input.local_search_only);
+        assert_eq!(live.knowledge_followups.rounds, 1);
+        assert!(capture_round_input(&mut live).is_none());
+    }
+
+    #[tokio::test]
+    async fn knowledge_rounds_coalesce_retries_detect_nested_failures_and_stop_at_cap() {
+        let (app, session) = automatic_enrichment_fixture(true).await;
+        let enrichment = prepare_with_knowledge_result(&app, &session, async { None }).await;
+        assert!(drain_generation_deliveries(&app, &session, None, enrichment).await);
+        let started = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        KNOWLEDGE_LOOKUP_STARTED
+            .scope(started.clone(), async {
+                for (id, tool, status, expected) in [
+                    ("1", "read", "ok", 1),
+                    ("2", "read", "ok", 1),
+                    ("3", "shell", "failed", 2),
+                    ("4", "shell", "failed", 3),
+                    ("5", "edit", "ok", 3),
+                ] {
+                    let mut result = make_tool_msg(id, "not part of the query");
+                    result.extra.insert(
+                        "python".into(),
+                        json!({"calls":[{"tool":tool,"status":status}]}),
+                    );
+                    {
+                        let mut live = session.lock().await;
+                        live.add_message(make_assistant_with_tool_call(id, "python"));
+                        live.add_message(result);
+                    }
+                    for _ in 0..2 {
+                        let drained = KNOWLEDGE_LOOKUP_RESULT
+                            .scope(
+                                std::cell::RefCell::new(Some(Box::pin(async { None }))),
+                                drain_generation_deliveries(&app, &session, None, None),
+                            )
+                            .await;
+                        assert!(drained);
+                        assert_eq!(started.load(Ordering::Relaxed), expected, "round {id}");
+                    }
+                }
+            })
+            .await;
     }
 
     async fn publish_unrelated_caps(app: &AppState) {
@@ -10103,7 +10486,7 @@ mod tests {
     }
 
     #[tokio::test(flavor = "current_thread")]
-    async fn late_enrichment_notice_survives_unrelated_caps_publication() {
+    async fn late_knowledge_survives_unrelated_caps_and_enters_only_the_next_request() {
         let (app, session) = automatic_enrichment_fixture(true).await;
         let (finish, pending) = tokio::sync::oneshot::channel();
         let enrichment =
@@ -10123,31 +10506,30 @@ mod tests {
         assert_eq!(session.lock().await.messages.last().unwrap().role, "user");
         publish_unrelated_caps(&app).await;
         finish.send(automatic_enrichment_card()).unwrap();
-        let summary = InstantEnrichmentResult::Knowledge.ui_summary();
-        let notices = |live: &ChatSession| {
+        wait_for_pending_knowledge(&session).await;
+        {
+            let mut live = session.lock().await;
+            live.turn_depth = 0;
+            live.drain_instant_enrichment(&app);
+            assert_eq!(live.messages.last().unwrap().role, "user");
+            assert!(live.delivery_wake_sources.is_empty());
+            assert!(live.command_queue.is_empty());
+        }
+        assert!(drain_generation_deliveries(&app, &session, None, None).await);
+        assert!(drain_generation_deliveries(&app, &session, None, None).await);
+        let live = session.lock().await;
+        assert_eq!(
             live.messages
                 .iter()
-                .filter(|m| m.content.content_text_only() == summary)
-                .count()
-        };
-        tokio::time::timeout(std::time::Duration::from_secs(1), async {
-            loop {
-                {
-                    let mut live = session.lock().await;
-                    live.turn_depth = 0;
-                    live.drain_instant_enrichment(&app);
-                    if notices(&live) > 0 {
-                        break;
-                    }
-                }
-                tokio::task::yield_now().await;
-            }
-        })
-        .await
-        .expect("an unrelated caps publication dropped the late notice");
-        let mut live = session.lock().await;
-        live.drain_instant_enrichment(&app);
-        assert_eq!(notices(&live), 1);
+                .filter_map(enrichment_identity_from_context)
+                .count(),
+            1
+        );
+        assert_eq!(
+            live.messages.last().unwrap().content.content_text_only(),
+            "Private fixture card"
+        );
+        assert!(live.delivery_wake_sources.is_empty());
     }
 
     /// Holds the workspace-roots mutex and a privacy reader with a writer queued behind it,
@@ -10414,7 +10796,7 @@ mod tests {
             let ticket = InstantEnrichmentTicket::capture(&app, &live).unwrap();
             live.add_message(ChatMessage::new("assistant".into(), "answered".into()));
             let deadline = tokio::time::Instant::now() + instant_enrichment::LOOKUP_LIFETIME;
-            let result = InstantEnrichmentResult::Knowledge;
+            let result = InstantEnrichmentResult::ProjectWork;
             assert!(
                 !live.accept_instant_enrichment(&app, &ticket, deadline, result),
                 "a running turn keeps the result queued"
@@ -10424,7 +10806,7 @@ mod tests {
         let live = session.lock().await;
         assert_eq!(
             live.messages.last().unwrap().content.content_text_only(),
-            InstantEnrichmentResult::Knowledge.ui_summary(),
+            InstantEnrichmentResult::ProjectWork.ui_summary(),
             "ending the turn's pin discarded its prompt's passive result"
         );
     }
@@ -10461,7 +10843,7 @@ mod tests {
                 ticket,
                 lookup,
                 expires,
-                |_: &str| Some(InstantEnrichmentResult::Knowledge),
+                |_: &str| Some(InstantEnrichmentResult::ProjectWork),
             );
             session
                 .lock()
@@ -10480,7 +10862,7 @@ mod tests {
             }
             finish.send("found").unwrap();
             delivered.await.unwrap();
-            let summary = InstantEnrichmentResult::Knowledge.ui_summary();
+            let summary = InstantEnrichmentResult::ProjectWork.ui_summary();
             let shown = session
                 .lock()
                 .await

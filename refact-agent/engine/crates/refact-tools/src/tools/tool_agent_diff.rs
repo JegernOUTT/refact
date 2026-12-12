@@ -1,7 +1,6 @@
 use std::collections::{HashMap, HashSet};
 use std::io::Read;
 use std::path::{Path, PathBuf};
-use std::process::Stdio;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -18,12 +17,8 @@ use crate::tools::task_tool_helpers::{required_string, require_bound_planner_tas
 use crate::tools::tools_description::{Tool, ToolDesc, ToolSource, ToolSourceType};
 use crate::worktrees::service::WorktreeService;
 use crate::worktrees::types::{WorktreeRecordView, WorktreeReference};
-use refact_postprocessing::line_truncation::truncate_tool_line;
 
-const DEFAULT_MAX_LINES: usize = 300;
 const GIT_DIFF_TIMEOUT: Duration = Duration::from_secs(10);
-const UNTRACKED_PER_FILE_CAP_BYTES: usize = 64 * 1024;
-const UNTRACKED_TOTAL_CAP_BYTES: usize = 256 * 1024;
 const UNTRACKED_BINARY_PROBE_BYTES: usize = 8 * 1024;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -106,10 +101,10 @@ fn card_with_variant_agent(
 
 fn parse_max_lines(args: &HashMap<String, Value>) -> Result<usize, String> {
     let Some(value) = args.get("max_lines") else {
-        return Ok(DEFAULT_MAX_LINES);
+        return Ok(usize::MAX);
     };
     if value.is_null() {
-        return Ok(DEFAULT_MAX_LINES);
+        return Ok(usize::MAX);
     }
     let Some(n) = value.as_u64() else {
         return Err("max_lines must be a non-negative number".to_string());
@@ -519,22 +514,18 @@ where
     tokio::time::timeout(timeout, fut).await.map_err(|_| ())
 }
 
-fn git_output_cap_notice(shown_bytes: usize, total_bytes: usize, limit: usize) -> String {
-    format!(
-        "\n... ⚠️ showing {} of {}+ git output bytes (limit: agent_diff_max_output_bytes = {}). 💡 Raise agent_diff_max_output_bytes in trajectory settings or narrow the diff with a path filter.\n",
-        shown_bytes, total_bytes, limit
-    )
-}
-
 async fn run_git(worktree: &Path, args: &[&str], timeout: Duration) -> Result<String, String> {
-    use tokio::io::AsyncReadExt;
-
-    let mut child = tokio::process::Command::new("git")
-        .args(args)
-        .current_dir(worktree)
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
+    let mut command = tokio::process::Command::new("git");
+    command.args(args).current_dir(worktree).kill_on_drop(true);
+    let output = run_with_timeout(command.output(), timeout)
+        .await
+        .map_err(|_| {
+            format!(
+                "git {:?} timed out after {} seconds",
+                args,
+                timeout.as_secs()
+            )
+        })?
         .map_err(|e| {
             format!(
                 "Failed to run git {:?} in '{}': {}",
@@ -543,70 +534,8 @@ async fn run_git(worktree: &Path, args: &[&str], timeout: Duration) -> Result<St
                 e
             )
         })?;
-
-    let mut stdout = child.stdout.take().unwrap();
-    let mut stderr = child.stderr.take().unwrap();
-    let max_output_bytes = crate::runtime_settings::current().agent_diff_max_output_bytes;
-    let mut buf = Vec::with_capacity(64 * 1024);
-    let mut chunk = [0u8; 8192];
-    let mut capped = false;
-    let mut seen_bytes: usize = 0;
-
-    let read_result = run_with_timeout(
-        async {
-            loop {
-                let n = stdout
-                    .read(&mut chunk)
-                    .await
-                    .map_err(|e| format!("git stdout read failed: {e}"))?;
-                if n == 0 {
-                    break;
-                }
-                seen_bytes = seen_bytes.saturating_add(n);
-                if buf.len() + n > max_output_bytes {
-                    let remaining = max_output_bytes.saturating_sub(buf.len());
-                    buf.extend_from_slice(&chunk[..remaining]);
-                    capped = true;
-                    break;
-                }
-                buf.extend_from_slice(&chunk[..n]);
-            }
-            Ok::<_, String>(())
-        },
-        timeout,
-    )
-    .await;
-
-    let _ = child.kill().await;
-    let status = child
-        .wait()
-        .await
-        .map_err(|e| format!("git wait failed: {e}"))?;
-
-    match read_result {
-        Err(()) => {
-            return Err(format!(
-                "git {:?} timed out after {} seconds",
-                args,
-                timeout.as_secs()
-            ));
-        }
-        Ok(Err(e)) => return Err(e),
-        Ok(Ok(())) => {}
-    }
-
-    if capped {
-        let shown = buf.len();
-        buf.extend_from_slice(
-            git_output_cap_notice(shown, seen_bytes.max(shown), max_output_bytes).as_bytes(),
-        );
-        return String::from_utf8(buf).map_err(|e| format!("git output not utf-8: {e}"));
-    }
-
-    if !status.success() {
-        let mut stderr_buf = Vec::new();
-        let _ = stderr.read_to_end(&mut stderr_buf).await;
-        let stderr_text = String::from_utf8_lossy(&stderr_buf).trim().to_string();
+    if !output.status.success() {
+        let stderr_text = String::from_utf8_lossy(&output.stderr).trim().to_string();
         let msg = if stderr_text.is_empty() {
             "unknown git error".to_string()
         } else {
@@ -620,7 +549,7 @@ async fn run_git(worktree: &Path, args: &[&str], timeout: Duration) -> Result<St
         ));
     }
 
-    String::from_utf8(buf).map_err(|e| format!("git output not utf-8: {e}"))
+    String::from_utf8(output.stdout).map_err(|e| format!("git output not utf-8: {e}"))
 }
 
 async fn list_untracked(worktree: &Path, timeout: Duration) -> Result<Vec<String>, String> {
@@ -647,8 +576,10 @@ fn append_section(output: &mut String, title: &str, body: &str) {
     if body.trim().is_empty() {
         output.push_str("(no changes)\n");
     } else {
-        output.push_str(body.trim_end());
-        output.push('\n');
+        output.push_str(body);
+        if !body.ends_with('\n') {
+            output.push('\n');
+        }
     }
 }
 
@@ -662,103 +593,48 @@ fn join_untracked(untracked: &[String]) -> String {
     }
 }
 
-fn usize_from_file_len(len: u64) -> usize {
-    usize::try_from(len).unwrap_or(usize::MAX)
-}
-
-fn read_file_prefix(path: &Path, limit: usize) -> Result<Vec<u8>, String> {
-    let file = std::fs::File::open(path)
-        .map_err(|e| format!("Failed to open '{}': {}", path.display(), e))?;
-    let mut bytes = Vec::new();
-    file.take(limit as u64)
-        .read_to_end(&mut bytes)
-        .map_err(|e| format!("Failed to read '{}': {}", path.display(), e))?;
-    Ok(bytes)
-}
-
-fn render_untracked_text_diff(relative_path: &str, bytes: &[u8], more_bytes: u64) -> String {
-    let mut lines = String::from_utf8_lossy(bytes)
-        .lines()
-        .map(str::to_string)
-        .collect::<Vec<_>>();
-    if more_bytes > 0 {
-        lines.push(format!("... (truncated, {} more bytes)", more_bytes));
-    }
-    let mut output = String::new();
-    output.push_str("--- /dev/null\n");
-    output.push_str(&format!("+++ b/{}\n", relative_path));
-    output.push_str(&format!("@@ -0,0 +1,{} @@\n", lines.len()));
-    for line in lines {
-        output.push('+');
-        output.push_str(&line);
-        output.push('\n');
-    }
-    output
-}
-
-fn render_untracked_unified_entry(
-    worktree: &Path,
-    relative_path: &str,
-    remaining_budget: usize,
-) -> (String, usize) {
+fn render_untracked_unified_entry(worktree: &Path, relative_path: &str) -> std::io::Result<String> {
     let path = worktree.join(relative_path);
-    let metadata = match std::fs::metadata(&path) {
-        Ok(metadata) => metadata,
-        Err(e) => return (format!("{} (failed to stat: {})\n", relative_path, e), 0),
-    };
+    let metadata = std::fs::symlink_metadata(&path)?;
     if !metadata.is_file() {
-        return (format!("{} (not a regular file)\n", relative_path), 0);
+        return Ok(format!("{} (not a regular file)\n", relative_path));
     }
-
-    let file_len = metadata.len();
-    let file_len_usize = usize_from_file_len(file_len);
-    let content_limit = remaining_budget.min(UNTRACKED_PER_FILE_CAP_BYTES);
-    let read_limit = file_len_usize
-        .min(UNTRACKED_PER_FILE_CAP_BYTES)
-        .min(content_limit.max(UNTRACKED_BINARY_PROBE_BYTES));
-    let bytes = match read_file_prefix(&path, read_limit) {
-        Ok(bytes) => bytes,
-        Err(e) => return (format!("{} ({})\n", relative_path, e), 0),
-    };
-    let probe_len = bytes.len().min(UNTRACKED_BINARY_PROBE_BYTES);
-    if bytes[..probe_len].contains(&0) {
-        return (
-            format!("{} (binary, {} bytes)\n", relative_path, file_len),
-            0,
-        );
+    let mut file = std::fs::File::open(path)?;
+    let mut bytes = Vec::new();
+    file.by_ref()
+        .take(UNTRACKED_BINARY_PROBE_BYTES as u64)
+        .read_to_end(&mut bytes)?;
+    if bytes.contains(&0) {
+        return Ok(format!(
+            "{} (binary, {} bytes)\n",
+            relative_path,
+            metadata.len()
+        ));
     }
-
-    let embedded_len = bytes.len().min(content_limit);
-    let more_bytes = file_len.saturating_sub(embedded_len as u64);
-    (
-        render_untracked_text_diff(relative_path, &bytes[..embedded_len], more_bytes),
-        embedded_len,
-    )
+    file.read_to_end(&mut bytes)?;
+    let text = String::from_utf8_lossy(&bytes);
+    let mut output = format!(
+        "--- /dev/null\n+++ b/{}\n@@ -0,0 +1,{} @@\n",
+        relative_path,
+        text.lines().count()
+    );
+    for line in text.split_inclusive('\n') {
+        output.push('+');
+        output.push_str(line);
+    }
+    if !text.is_empty() && !text.ends_with('\n') {
+        output.push_str("\n\\ No newline at end of file\n");
+    }
+    Ok(output)
 }
 
 fn render_untracked_unified(worktree: &Path, untracked: &[String]) -> String {
     let mut output = String::new();
-    let mut used_bytes = 0usize;
-    for (index, relative_path) in untracked.iter().enumerate() {
-        let remaining_budget = UNTRACKED_TOTAL_CAP_BYTES.saturating_sub(used_bytes);
-        if remaining_budget == 0 {
-            for omitted_path in &untracked[index..] {
-                output.push_str(omitted_path);
-                output.push('\n');
-            }
-            output.push_str(&format!(
-                "({} more untracked files omitted due to size cap)\n",
-                untracked.len().saturating_sub(index)
-            ));
-            break;
+    for path in untracked {
+        match render_untracked_unified_entry(worktree, path) {
+            Ok(entry) => output.push_str(&entry),
+            Err(e) => output.push_str(&format!("{} (failed to read: {})\n", path, e)),
         }
-        let (entry, consumed_bytes) =
-            render_untracked_unified_entry(worktree, relative_path, remaining_budget);
-        output.push_str(&entry);
-        if !entry.ends_with('\n') {
-            output.push('\n');
-        }
-        used_bytes = used_bytes.saturating_add(consumed_bytes);
     }
     output
 }
@@ -864,28 +740,18 @@ fn output_fence(mode: AgentDiffMode) -> &'static str {
 }
 
 fn truncate_lines(output: &str, max_lines: usize) -> String {
-    let lines = output.lines().collect::<Vec<_>>();
-    if lines.len() <= max_lines {
-        return lines
-            .iter()
-            .map(|line| truncate_tool_line(line))
-            .collect::<Vec<_>>()
-            .join("\n");
+    if max_lines == usize::MAX {
+        return output.to_owned();
     }
-    let omitted = lines.len().saturating_sub(max_lines);
-    let mut result = lines
-        .iter()
-        .take(max_lines)
-        .map(|line| truncate_tool_line(line))
-        .collect::<Vec<_>>()
-        .join("\n");
-    if !result.is_empty() {
-        result.push('\n');
+    let mut lines = output.split_inclusive('\n');
+    let mut result: String = lines.by_ref().take(max_lines).collect();
+    let omitted = lines.count();
+    if omitted > 0 {
+        result.push_str(&format!(
+            "... ({} more lines, use mode='name-only' to see all files)",
+            omitted
+        ));
     }
-    result.push_str(&format!(
-        "... ({} more lines, use mode='name-only' to see all files)",
-        omitted
-    ));
     result
 }
 
@@ -932,7 +798,7 @@ impl Tool for ToolAgentDiff {
                 "properties": {
                     "card_id": {"type": "string", "description": "Card ID whose agent worktree diff to inspect"},
                     "mode": {"type": "string", "enum": ["stat", "unified", "name-only"], "description": "Diff mode. Default: stat"},
-                    "max_lines": {"type": "number", "description": "Maximum output lines before truncation. Default: 300"},
+                    "max_lines": {"type": "number", "description": "Optional maximum number of diff lines. Defaults to all lines."},
                     "task_id": {"type": "string", "description": "Task ID (optional if chat is bound to a task)"}
                 },
                 "required": ["card_id"]
@@ -1619,7 +1485,7 @@ mod tests {
 
     #[tokio::test]
     #[serial(runtime_settings)]
-    async fn agent_diff_output_byte_cap_honours_installed_setting_and_is_loud() {
+    async fn agent_diff_keeps_complete_git_output_despite_legacy_byte_cap() {
         let _guard = SettingsGuard::install(|settings| {
             settings.agent_diff_max_output_bytes = 8_192;
         });
@@ -1635,17 +1501,31 @@ mod tests {
             .await
             .unwrap();
 
-        assert!(
-            output.len() <= 8_192 + 400,
-            "output {} bytes exceeds the installed cap plus notice overhead",
-            output.len()
+        assert_eq!(output, run_git(repo, &["diff", "HEAD", "--text"]));
+        assert!(output.contains(&format!("+{}", "b".repeat(200_000))));
+    }
+
+    #[test]
+    fn untracked_text_is_complete_across_files_and_only_explicit_lines_are_limited() {
+        let temp = tempfile::tempdir().unwrap();
+        let line = "λ".repeat(70_000);
+        let body = format!("{}{}\n", "head\n".repeat(350), line);
+        let paths = vec!["a.txt".to_string(), "b.txt".to_string()];
+        for path in &paths {
+            std::fs::write(temp.path().join(path), &body).unwrap();
+        }
+        let full = render_untracked_unified(temp.path(), &paths);
+        assert_eq!(full.matches(&format!("+{line}\n")).count(), 2);
+        assert_eq!(
+            truncate_lines(&full, parse_max_lines(&HashMap::new()).unwrap()),
+            full
         );
-        assert!(
-            output.contains("agent_diff_max_output_bytes = 8192")
-                && output.contains("git output bytes"),
-            "expected a quantified byte-cap notice naming the setting, got tail: {}",
-            &output[output.len().saturating_sub(400)..]
+        let args = HashMap::from([("max_lines".to_string(), json!(1))]);
+        assert_eq!(
+            truncate_lines(&format!("{line}\nsecond"), parse_max_lines(&args).unwrap()),
+            format!("{line}\n... (1 more lines, use mode='name-only' to see all files)")
         );
+        assert!(parse_max_lines(&HashMap::from([("max_lines".to_string(), json!(-1))])).is_err());
     }
 
     #[tokio::test]

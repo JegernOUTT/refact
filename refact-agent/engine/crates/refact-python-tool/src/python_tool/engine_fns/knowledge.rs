@@ -49,7 +49,7 @@ pub fn functions() -> Vec<EngineFn> {
         },
         EngineFn {
             name: "knowledge.enrichment_preview",
-            summary: "Preview of the wand rewrite: which memories auto-enrichment would attach to a text and how it would rewrite it. Costs one llm() call of this run's budget; the text goes to the enrichment model.",
+            summary: "Preview relevant memories locally. With a configured memory model the optional rewrite sends the query to that model and uses one llm() call.",
             class: EngineClass::Read,
             input: || json!({"type":"object","additionalProperties":false,"required":["text"],"properties":{"text":{"type":"string","minLength":1,"description":"Cut to 2000 characters."}}}),
             output: || Some(json!({"type":"object","required":["query_used","rewritten_text","items"],"properties":{"query_used":{"type":"string"},"rewritten_text":{"type":"string"},"items":{"type":"array","items":{"type":"object","properties":{"kind":{"type":"string"},"label":{"type":"string"},"file_path":{"type":"string"},"line1":{"type":"integer"},"line2":{"type":"integer"},"content":{"type":"string"}}}}}})),
@@ -100,59 +100,66 @@ fn enrichment_preview<'a>(
             .chars()
             .take(crate::knowledge::enrichment::MAX_QUERY_LENGTH)
             .collect();
-        let budget = ctx.llm.clone().ok_or_else(|| {
-            EngineError::Permission(
-                "knowledge.enrichment_preview needs llm() calls and python_max_llm_calls is 0"
-                    .into(),
-            )
-        })?;
-        let used = budget.input_tokens.load(Ordering::Acquire)
-            + budget.output_tokens.load(Ordering::Acquire);
-        if used >= budget.max_tokens {
-            return Err(EngineError::Permission(format!(
-                "llm token budget exhausted ({used} of {} tokens used in this run)",
-                budget.max_tokens
-            )));
-        }
-        let config = crate::knowledge::enrichment::enrichment_config(ctx.app.gcx.clone())
-            .await
-            .map_err(EngineError::Failed)?;
-        budget
-            .started
-            .try_update(Ordering::AcqRel, Ordering::Acquire, |n| {
-                (n < budget.max_calls).then_some(n + 1)
-            })
-            .map_err(|_| {
-                EngineError::Permission(format!(
-                    "llm call budget exhausted ({} calls per run)",
-                    budget.max_calls
-                ))
+        let (rewritten, items) = if crate::knowledge::enrichment::chat_memory_model(&ctx.app.gcx, &ctx.chat_id).await.is_none() {
+            crate::knowledge::enrichment::static_preview(ctx.app.gcx.clone(), &query, Some(&ctx.chat_id))
+                .await.map_err(EngineError::Failed)?
+        } else {
+            let budget = ctx.llm.clone().ok_or_else(|| {
+                EngineError::Permission(
+                    "knowledge.enrichment_preview needs llm() calls and python_max_llm_calls is 0"
+                        .into(),
+                )
             })?;
-        budget.calls.fetch_add(1, Ordering::AcqRel);
-        budget
-            .models
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .insert(config.model.clone());
-        let usage: crate::python_tool::llm::UsageSink = Default::default();
-        let result = crate::subchat::with_stream_usage(
-            usage.clone(),
-            crate::knowledge::enrichment::model_gather_and_rewrite(ctx.app.gcx.clone(), &query),
-        )
-        .await;
-        let reported = usage.lock().unwrap_or_else(|e| e.into_inner()).clone();
-        budget.input_tokens.fetch_add(
-            (reported.prompt_tokens
-                + reported.cache_read_tokens.unwrap_or(0)
-                + reported.cache_creation_tokens.unwrap_or(0)) as u64,
-            Ordering::AcqRel,
-        );
-        budget
-            .output_tokens
-            .fetch_add(reported.completion_tokens as u64, Ordering::AcqRel);
-        let (rewritten, items) = result.map_err(EngineError::Failed)?;
+            let used = budget.input_tokens.load(Ordering::Acquire)
+                + budget.output_tokens.load(Ordering::Acquire);
+            if used >= budget.max_tokens {
+                return Err(EngineError::Permission(format!(
+                    "llm token budget exhausted ({used} of {} tokens used in this run)",
+                    budget.max_tokens
+                )));
+            }
+            let config = crate::knowledge::enrichment::enrichment_config(ctx.app.gcx.clone(), &ctx.chat_id)
+                .await
+                .map_err(EngineError::Failed)?;
+            budget
+                .started
+                .try_update(Ordering::AcqRel, Ordering::Acquire, |n| {
+                    (n < budget.max_calls).then_some(n + 1)
+                })
+                .map_err(|_| {
+                    EngineError::Permission(format!(
+                        "llm call budget exhausted ({} calls per run)",
+                        budget.max_calls
+                    ))
+                })?;
+            budget.calls.fetch_add(1, Ordering::AcqRel);
+            budget
+                .models
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .insert(config.model.clone());
+            let usage: crate::python_tool::llm::UsageSink = Default::default();
+            let result = crate::subchat::with_stream_usage(
+                usage.clone(),
+                crate::knowledge::enrichment::model_gather_and_rewrite(ctx.app.gcx.clone(), &query, config),
+            )
+            .await;
+            let reported = usage.lock().unwrap_or_else(|e| e.into_inner()).clone();
+            budget.input_tokens.fetch_add(
+                (reported.prompt_tokens
+                    + reported.cache_read_tokens.unwrap_or(0)
+                    + reported.cache_creation_tokens.unwrap_or(0)) as u64,
+                Ordering::AcqRel,
+            );
+            budget
+                .output_tokens
+                .fetch_add(reported.completion_tokens as u64, Ordering::AcqRel);
+            result.map_err(EngineError::Failed)?
+        };
+        let filter = super::common::PathFilter::new(ctx).await?;
         let rows: Vec<Value> = items
             .iter()
+            .filter(|i| filter.allows(&i.context_file.file_name))
             .map(|i| {
                 json!({
                     "kind": i.kind,

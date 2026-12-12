@@ -28,20 +28,12 @@ use crate::tools::tools_description::{
 };
 
 const GIT_CACHE_TTL: Duration = Duration::from_secs(30);
-const PR_BLAST_REVIEWER_LIMIT: usize = 3;
 const PR_BLAST_BOT_AUTHOR_PATTERNS: [&str; 3] = ["[bot]", "agent@", "noreply"];
 const DEAD_CODE_HISTORY_COMMITS: usize = 1000;
-const DEAD_CODE_DEFAULT_LIMIT: usize = 50;
-const DEAD_CODE_MAX_LIMIT: usize = 500;
 const GIT_META_FUNCTION_FACT_TOP_K: usize = 10;
 const GIT_STABLE_AGE_DAYS: i64 = 180;
 const GIT_HISTORY_MAX_COMMITS: usize = 1000;
 const GIT_RISK_RECENT_COMMITS: usize = 50;
-const GIT_RISK_RECENT_COMMIT_LIMIT: usize = 10;
-const CODE_MAP_DEFAULT_BUDGET_TOKENS: usize = 12_000;
-const CODE_MAP_MAX_PAGES_WITHOUT_QUERY: usize = 60;
-const CODE_MAP_QUERY_LIMIT: usize = 12;
-const CODE_MAP_LINK_LIMIT: usize = 8;
 const CODE_MAP_MIN_MODULE_FILES: usize = 2;
 const CODE_MAP_MIN_MODULE_SIZE: u64 = 2;
 const CODE_MAP_LINK_EDGE_KINDS: [&str; 3] = ["calls", "inherits", "route_handler"];
@@ -911,7 +903,6 @@ pub fn pr_blast_suggested_reviewers(
             .total_cmp(&a.score)
             .then_with(|| a.author.cmp(&b.author))
     });
-    reviewers.truncate(PR_BLAST_REVIEWER_LIMIT);
     reviewers
 }
 
@@ -1163,7 +1154,7 @@ async fn dead_code_report_with_roots(
         .map_err(|e| format!("dead code git facts join: {e}"))?
     };
     let min_confidence = min_confidence.clamp(0.0, 1.0);
-    let limit = limit.clamp(1, DEAD_CODE_MAX_LIMIT);
+    let limit = limit.max(1);
     let mut entries = enrich_dead_symbols_with_facts(dead.symbols, &facts)
         .into_iter()
         .filter(|entry| entry.confidence >= min_confidence)
@@ -1726,7 +1717,6 @@ fn health_analysis_from_core(core: HealthFileCore, cache_hit: bool) -> HealthFil
             .then_with(|| a.biomarker.cmp(&b.biomarker))
             .then_with(|| a.line.cmp(&b.line))
     });
-    health_impact.truncate(5);
     let function_count = core.functions.len();
     let biomarker_count = core.findings.len();
     let refactoring_count = core.refactorings.len();
@@ -2450,21 +2440,13 @@ fn recent_commit_risk_summaries(
     intel
         .recent_commit_risks(GIT_RISK_RECENT_COMMITS)
         .into_iter()
-        .take(GIT_RISK_RECENT_COMMIT_LIMIT)
         .map(|risk| RecentCommitRiskSummary {
-            sha: truncate_chars(&risk.commit_id, 12),
-            summary: truncate_chars(&risk.summary, 80),
+            sha: risk.commit_id,
+            summary: risk.summary,
             risk: risk.risk,
             top_factor_names: commit_risk_factor_names(&risk.inputs),
         })
         .collect()
-}
-
-fn truncate_chars(value: &str, max_chars: usize) -> String {
-    if value.chars().count() <= max_chars {
-        return value.to_string();
-    }
-    value.chars().take(max_chars).collect()
 }
 
 fn commit_risk_factor_names(inputs: &refact_git_intel::change_risk::RiskInputs) -> Vec<String> {
@@ -2481,7 +2463,6 @@ fn commit_risk_factor_names(inputs: &refact_git_intel::change_risk::RiskInputs) 
     factors
         .into_iter()
         .filter(|(_, score)| *score > 0.0)
-        .take(3)
         .map(|(name, _)| name.to_string())
         .collect()
 }
@@ -2537,20 +2518,19 @@ pub(crate) fn git_risk_response(
     let co_change = intel
         .co_change_pairs(2)
         .into_iter()
-        .take(10)
         .map(|((a, b), count)| GitCoChangeResponse {
             path_a: a,
             path_b: b,
             count,
         })
         .collect();
-    let coupling = refact_git_intel::coupling::build_coupling_graph(intel, 8).edges;
+    let coupling = refact_git_intel::coupling::build_coupling_graph(intel, usize::MAX).edges;
     let hotspot_paths: Vec<String> = assembly
         .files
         .iter()
         .map(|file| file.meta.file_path.clone())
         .collect();
-    let reviewers = refact_git_intel::coupling::reviewer_suggestions(intel, &hotspot_paths, 5)
+    let reviewers = refact_git_intel::coupling::reviewer_suggestions(intel, &hotspot_paths, usize::MAX)
         .into_iter()
         .map(|(author, score)| GitReviewerResponse {
             author,
@@ -2571,7 +2551,6 @@ pub(crate) fn git_risk_response(
                 detail: finding.detail.clone(),
             })
         })
-        .take(20)
         .collect();
     GitRiskResponse {
         commits_analyzed: intel.commits_analyzed,
@@ -2653,22 +2632,21 @@ impl Tool for ToolCodegraphOverview {
         };
         let graph = view.data.clone();
         let analytics = &view.analytics;
-        let overview = analytics.overview.truncated(15);
+        let overview = analytics.overview.clone();
         let mut warning = pr_blast_partial_warning(&index_state);
         let mut communities = view.communities.clone();
         communities.sort_by(|a, b| b.members.len().cmp(&a.members.len()));
         let community_count = communities.len();
         let communities = communities
             .into_iter()
-            .take(8)
             .map(|community| OverviewCommunity {
                 label: community.label,
                 member_count: community.members.len(),
                 cohesion: community.cohesion,
             })
             .collect();
-        let flows =
-            refact_codegraph::communities::execution_flows_from_data(&graph, 5).unwrap_or_default();
+        let flows = refact_codegraph::communities::execution_flows_from_data(&graph, usize::MAX)
+            .unwrap_or_default();
         let execution_flow_truncation = execution_flow_truncation_notice(&flows);
         let execution_flows = flows
             .into_iter()
@@ -2686,7 +2664,6 @@ impl Tool for ToolCodegraphOverview {
         let dead_code_count = dead.len();
         let dead_code = dead
             .into_iter()
-            .take(15)
             .map(|symbol| OverviewDeadSymbol {
                 name: symbol.name,
                 path: symbol.path,
@@ -2705,7 +2682,7 @@ impl Tool for ToolCodegraphOverview {
                     && codegraph_result_allowed(&gcx, &model, roots.as_ref(), path)
             })
             .collect::<Vec<_>>();
-        let centrality = analytics.file_centrality.truncated(100);
+        let centrality = analytics.file_centrality.clone();
         let pr: HashMap<String, f64> = centrality.top_pagerank.iter().cloned().collect();
         let bt: HashMap<String, f64> = centrality.top_betweenness.iter().cloned().collect();
         let candidates: Vec<(String, f64, f64)> = all_files
@@ -2717,10 +2694,7 @@ impl Tool for ToolCodegraphOverview {
             })
             .collect();
         let stems = refact_codewiki::entry_points::default_conventional_stems();
-        let entry_points = refact_codewiki::entry_points::rank_entry_points(&candidates, &stems)
-            .into_iter()
-            .take(10)
-            .collect();
+        let entry_points = refact_codewiki::entry_points::rank_entry_points(&candidates, &stems);
         let mut api_files: Vec<String> = all_files
             .iter()
             .filter(|(p, t)| {
@@ -2735,7 +2709,6 @@ impl Tool for ToolCodegraphOverview {
             .map(|(p, _)| p.clone())
             .collect();
         api_files.sort();
-        api_files.truncate(15);
         for notice in [execution_flow_truncation.clone(), dead_code_truncation]
             .into_iter()
             .flatten()
@@ -3042,7 +3015,6 @@ fn health_call_graph(
     refact_codewiki::graph_intelligence::extract_call_graph(&stored_path, &graph)
         .into_iter()
         .filter(|call| allowed_path(&call.caller_file) && allowed_path(&call.callee_file))
-        .take(12)
         .map(|call| CallGraphEdge {
             caller: call.caller,
             callee: call.callee,
@@ -3263,8 +3235,7 @@ impl Tool for ToolDeadCode {
         tool_call_id: &String,
         args: &HashMap<String, Value>,
     ) -> Result<(bool, Vec<ContextEnum>), String> {
-        let limit = optional_usize_arg(args, "limit", DEAD_CODE_DEFAULT_LIMIT)?
-            .clamp(1, DEAD_CODE_MAX_LIMIT);
+        let limit = optional_usize_arg(args, "limit", usize::MAX)?.max(1);
         let min_confidence = optional_f64_arg(args, "min_confidence", 0.5)?.clamp(0.0, 1.0);
         let requested_path = optional_string_arg(args, "path")?;
         let path = match requested_path.as_ref() {
@@ -3318,7 +3289,7 @@ impl Tool for ToolDeadCode {
             description: "Dead-code candidates from cached CodeGraph reachability: excludes override methods, build scripts, and shell setup/install entry points; adds git recency/churn confidence, path/min-confidence filters, and readiness warnings while the index is partial.".to_string(),
             input_schema: json_schema_from_params(
                 &[
-                    ("limit", "integer", "Maximum number of candidates to return. Defaults to 50, max 500."),
+                    ("limit", "integer", "Optional maximum number of candidates to return (default: all matches)."),
                     (
                         "path",
                         "string",
@@ -3546,7 +3517,6 @@ impl Tool for ToolCodeHealth {
         let functions = analysis
             .functions
             .iter()
-            .take(30)
             .map(|function| HealthFunctionResponse {
                 name: function.name.clone(),
                 line1: function.line1,
@@ -3697,7 +3667,7 @@ impl Tool for ToolGitRisk {
             &roots.indexed_root,
             analytics_scope_root(Some(&roots)),
             service.as_ref(),
-            15,
+            usize::MAX,
             None,
         )
         .await;
@@ -3748,7 +3718,6 @@ pub struct ToolCodeWhy {
 const CODE_WHY_HISTORY_COMMITS: usize = 2000;
 const CODE_WHY_SIGNIFICANT_COMMITS: usize = 500;
 const CODE_WHY_SOURCE_LIMIT: usize = 800;
-const CODE_WHY_MATCH_LIMIT: usize = 20;
 const CODE_WHY_RELATED_PER_MATCH: usize = 4;
 
 #[cfg(test)]
@@ -3811,8 +3780,8 @@ fn code_why_priority(kind: &str) -> u8 {
     }
 }
 
-fn short_oid(oid: Option<&String>, fallback: usize) -> String {
-    oid.map(|oid| oid.chars().take(12).collect::<String>())
+fn commit_reference(oid: Option<&String>, fallback: usize) -> String {
+    oid.cloned()
         .filter(|oid| !oid.is_empty())
         .unwrap_or_else(|| format!("commit:{fallback}"))
 }
@@ -3852,7 +3821,7 @@ fn git_code_why_sources(intel: &refact_git_intel::GitIntel) -> Vec<CodeWhySource
             sources.push(CodeWhySource {
                 kind: "pr".to_string(),
                 text: commit.message.clone(),
-                reference: short_oid(commit.oid.as_ref(), idx),
+                reference: commit_reference(commit.oid.as_ref(), idx),
                 priority: code_why_priority("pr"),
                 order,
             });
@@ -3867,7 +3836,7 @@ fn git_code_why_sources(intel: &refact_git_intel::GitIntel) -> Vec<CodeWhySource
         sources.push(CodeWhySource {
             kind: "commit".to_string(),
             text: commit_prose_text(&commit.message),
-            reference: short_oid(commit.oid.as_ref(), idx),
+            reference: commit_reference(commit.oid.as_ref(), idx),
             priority: code_why_priority("commit"),
             order,
         });
@@ -4176,7 +4145,7 @@ fn related_decision_graph(
     all: &[CodeWhyDecision],
 ) -> Option<refact_codewiki::DecisionGraph> {
     let mut included = BTreeSet::new();
-    for matched_item in matched.iter().take(5) {
+    for matched_item in matched {
         let Some(self_idx) = all.iter().position(|candidate| {
             candidate.decision.statement == matched_item.item.decision.statement
                 && candidate.source_ref == matched_item.item.source_ref
@@ -4260,12 +4229,11 @@ fn code_why_response(
     let mut all_scored: Vec<ScoredCodeWhyDecision> =
         decisions.into_iter().map(score_code_why_decision).collect();
     sort_scored_code_why_decisions(&mut all_scored);
-    let mut matched: Vec<ScoredCodeWhyDecision> = all_scored
+    let matched: Vec<ScoredCodeWhyDecision> = all_scored
         .iter()
         .filter(|scored| code_why_statement_matches(&scored.item.decision.statement, &query_tokens))
         .cloned()
         .collect();
-    matched.truncate(CODE_WHY_MATCH_LIMIT);
     if matched.is_empty() {
         return None;
     }
@@ -4294,7 +4262,7 @@ fn code_why_response(
         .collect();
     let mut related = Vec::new();
     if let Some(graph) = related_decision_graph(&matched, &all_decisions) {
-        for (from, to, relation) in graph.edges.iter().take(12) {
+        for (from, to, relation) in &graph.edges {
             let Some(from_decision) = graph.decisions.get(*from) else {
                 continue;
             };
@@ -4543,12 +4511,9 @@ impl Tool for ToolCodeDuplication {
                 }
             }
         }
-        dry_lines.truncate(15);
-        smell_lines.truncate(15);
         let clones = analysis
             .clones
             .iter()
-            .take(15)
             .map(|clone| DuplicationCloneResponse {
                 path_a: clone.file_a.clone(),
                 path_b: clone.file_b.clone(),
@@ -4673,7 +4638,6 @@ impl Tool for ToolSecurityScan {
             *counts.entry(severity_label(finding.severity)).or_insert(0) += 1;
         }
         let finding_count = findings.len();
-        let omitted = finding_count.saturating_sub(50);
         let counts = counts
             .into_iter()
             .map(|(key, value)| (key.to_string(), value))
@@ -4683,8 +4647,8 @@ impl Tool for ToolSecurityScan {
             lang: lang.to_string(),
             finding_count,
             counts,
-            findings: findings.into_iter().take(50).collect(),
-            omitted,
+            findings,
+            omitted: 0,
         };
         let summary =
             format!("Security scan for `{requested_file_path}` found {finding_count} findings");
@@ -4793,8 +4757,8 @@ impl Tool for ToolPrBlast {
         let data = PrBlastToolResponse {
             response: PrBlastResponse {
                 changed_files: report.changed_files,
-                directly_impacted: report.directly_impacted.into_iter().take(30).collect(),
-                transitively_impacted: report.transitively_impacted.into_iter().take(30).collect(),
+                directly_impacted: report.directly_impacted,
+                transitively_impacted: report.transitively_impacted,
                 impacted_file_count: report.impacted_file_count,
                 risk_score: report.risk_score,
                 suggested_reviewers: reviewers,
@@ -4887,7 +4851,7 @@ struct CodeMapLink {
 
 #[derive(Debug, Clone, PartialEq)]
 struct CodeMapRenderedPage {
-    page: refact_codewiki::AllocatedPage,
+    page: refact_codewiki::PageCandidate,
     content: String,
 }
 
@@ -4932,14 +4896,18 @@ impl CodeMapFormat {
 struct CodeMapArgs {
     query: Option<String>,
     format: CodeMapFormat,
-    budget_tokens: usize,
+    budget_tokens: Option<usize>,
 }
 
 fn code_map_args(args: &HashMap<String, Value>) -> Result<CodeMapArgs, String> {
     Ok(CodeMapArgs {
         query: optional_string_arg(args, "query")?,
         format: CodeMapFormat::parse(args.get("format"))?,
-        budget_tokens: optional_usize_arg(args, "budget", CODE_MAP_DEFAULT_BUDGET_TOKENS)?.max(1),
+        budget_tokens: match args.get("budget") {
+            None | Some(Value::Null) => None,
+            Some(Value::String(s)) if s.trim().is_empty() => None,
+            _ => Some(optional_usize_arg(args, "budget", 0)?.max(1)),
+        },
     })
 }
 
@@ -5314,7 +5282,6 @@ fn code_map_links_for_page(
             .cmp(&left.count)
             .then_with(|| left.target_path.cmp(&right.target_path))
     });
-    out.truncate(CODE_MAP_LINK_LIMIT);
     out
 }
 
@@ -5405,12 +5372,12 @@ fn page_signal_labels(
 }
 
 fn render_code_map_page_markdown(
-    allocation: &refact_codewiki::AllocatedPage,
+    page: &refact_codewiki::PageCandidate,
+    token_allowance: usize,
     input: &refact_codewiki::SelectionInput,
     nodes: &[CodeMapNode],
     edges: &[refact_codegraph::analytics::GraphEdge],
 ) -> String {
-    let page = &allocation.page;
     let mut content = String::new();
     content.push_str(&format!(
         "### {} — {}\n",
@@ -5451,7 +5418,7 @@ fn render_code_map_page_markdown(
             ));
         }
     }
-    trim_to_token_allowance(content, allocation.token_allowance)
+    trim_to_token_allowance(content, token_allowance)
 }
 
 fn code_map_backlink_hubs(
@@ -5461,7 +5428,7 @@ fn code_map_backlink_hubs(
 ) -> Vec<(String, usize)> {
     let mut counts = BTreeMap::<String, usize>::new();
     for rendered in rendered_pages {
-        for link in code_map_links_for_page(&rendered.page.page, nodes, edges) {
+        for link in code_map_links_for_page(&rendered.page, nodes, edges) {
             *counts.entry(link.target_path).or_default() += link.count;
         }
     }
@@ -5503,13 +5470,11 @@ fn choose_code_map_pages(
                     .total_cmp(&left.score)
                     .then_with(|| left.id.cmp(&right.id))
             });
-            pages.truncate(CODE_MAP_QUERY_LIMIT);
             return pages;
         }
         return hits
             .drain(..)
             .into_iter()
-            .take(CODE_MAP_QUERY_LIMIT)
             .map(|hit| hit.page.clone())
             .collect();
     }
@@ -5519,7 +5484,6 @@ fn choose_code_map_pages(
             .total_cmp(&left.score)
             .then_with(|| left.id.cmp(&right.id))
     });
-    pages.truncate(CODE_MAP_MAX_PAGES_WITHOUT_QUERY);
     pages
 }
 
@@ -5529,7 +5493,7 @@ fn render_code_map_claude_md(
 ) -> String {
     let pages = rendered_pages
         .iter()
-        .map(|rendered| rendered.page.page.clone())
+        .map(|rendered| rendered.page.clone())
         .collect::<Vec<_>>();
     let mut out = String::new();
     if let Some(state) = index_state {
@@ -5575,40 +5539,43 @@ fn assemble_code_map_response(
     let input = code_map_selection_input(files, &nodes, &edges, &centrality);
     let selected_pages =
         choose_code_map_pages(refact_codewiki::select_pages(&input), args.query.as_deref());
-    let allocations = refact_codewiki::allocate(&selected_pages, args.budget_tokens);
+    let allocations: Vec<_> = match args.budget_tokens {
+        Some(budget) => refact_codewiki::allocate(&selected_pages, budget)
+            .into_iter()
+            .map(|allocation| (allocation.page, allocation.token_allowance))
+            .collect(),
+        None => selected_pages
+            .into_iter()
+            .map(|page| (page, usize::MAX))
+            .collect(),
+    };
     let rendered_pages = allocations
         .into_iter()
-        .map(|page| {
-            let content = render_code_map_page_markdown(&page, &input, &nodes, &edges);
-            CodeMapRenderedPage {
-                page,
-                content,
-            }
+        .map(|(page, allowance)| {
+            let content = render_code_map_page_markdown(&page, allowance, &input, &nodes, &edges);
+            CodeMapRenderedPage { page, content }
         })
         .collect::<Vec<_>>();
     let link_count = rendered_pages
         .iter()
-        .map(|page| code_map_links_for_page(&page.page.page, &nodes, &edges).len())
+        .map(|page| code_map_links_for_page(&page.page, &nodes, &edges).len())
         .sum();
     let top_files = rendered_pages
         .iter()
-        .filter(|rendered| rendered.page.page.kind == refact_codewiki::PageKind::File)
-        .take(12)
+        .filter(|rendered| rendered.page.kind == refact_codewiki::PageKind::File)
         .map(|rendered| CodeMapFileScore {
             path: rendered
-                .page
                 .page
                 .paths
                 .first()
                 .cloned()
-                .unwrap_or_else(|| rendered.page.page.id.clone()),
-            score: rendered.page.page.score,
+                .unwrap_or_else(|| rendered.page.id.clone()),
+            score: rendered.page.score,
         })
         .collect();
     let backlink_hubs = code_map_backlink_hubs(&rendered_pages, &nodes, &edges)
         .into_iter()
         .filter(|(_, count)| *count > 0)
-        .take(12)
         .map(|(path, count)| CodeMapBacklinkHub {
             path,
             count,
@@ -5617,7 +5584,7 @@ fn assemble_code_map_response(
     let pages = rendered_pages
         .iter()
         .map(|rendered| {
-            let page = &rendered.page.page;
+            let page = &rendered.page;
             CodeMapPage {
                 title: page_title(page),
                 kind: page_kind_label(page.kind).to_string(),
@@ -5641,7 +5608,7 @@ fn assemble_code_map_response(
     let markdown = matches!(args.format, CodeMapFormat::ClaudeMd).then(|| {
         trim_to_token_allowance(
             render_code_map_claude_md(&rendered_pages, index_state.as_ref()),
-            args.budget_tokens,
+            args.budget_tokens.unwrap_or(usize::MAX),
         )
     });
     let warning = index_state.as_ref().and_then(pr_blast_partial_warning);
@@ -5697,14 +5664,14 @@ impl Tool for ToolCodeMap {
                         files_text,
                         node_records,
                         scoped.data.edges.clone(),
-                        scoped.analytics.file_centrality.truncated(5000),
+                        scoped.analytics.file_centrality.clone(),
                     )
                 }
                 None => (
                     files_text,
                     node_records,
                     cached.data.edges.clone(),
-                    cached.analytics.file_centrality.truncated(5000),
+                    cached.analytics.file_centrality.clone(),
                 ),
             };
         files_text.retain(|(path, _)| codegraph_result_allowed(&gcx, &model, roots.as_ref(), path));
@@ -5767,7 +5734,7 @@ impl Tool for ToolCodeMap {
                     },
                     "budget": {
                         "type": "integer",
-                        "description": "Approximate token budget for selected page output. Defaults to 12000."
+                        "description": "Optional approximate token budget for selected page output (default: all)."
                     }
                 }
             }),
@@ -5786,6 +5753,28 @@ mod tests {
     use super::*;
     use crate::test_paths::{abs, abs_str};
     use git2::{Repository, Signature, Time};
+
+    #[test]
+    fn git_risk_preserves_full_commit_summaries_and_identifiers() {
+        let summary = format!("{} end", "λ".repeat(100));
+        let mut intel = refact_git_intel::GitIntel::default();
+        for i in 0..12 {
+            intel.commit_records.push(refact_git_intel::CommitRecord {
+                oid: Some(format!("{i:040x}")),
+                ts: i,
+                author: "dev".into(),
+                committer: "dev".into(),
+                message: summary.clone(),
+                files: vec![("src/main.rs".into(), 1, 0)],
+            });
+        }
+        let risks = recent_commit_risk_summaries(&intel);
+        assert_eq!(risks.len(), 12);
+        for risk in risks {
+            assert_eq!(risk.summary, summary);
+            assert_eq!(risk.sha.len(), 40);
+        }
+    }
 
     #[test]
     fn scoped_project_roots_use_worktree_for_git_and_source_for_graph_keys() {

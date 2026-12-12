@@ -569,6 +569,7 @@ impl<'de> Deserialize<'de> for ChatMessage {
             summarized_token_estimate,
             extra,
             output_filter: None,
+            pending_reads: Vec::new(),
         })
     }
 }
@@ -864,16 +865,16 @@ pub struct ChatUsage {
 }
 
 fn default_limit_lines() -> usize {
-    50
+    usize::MAX
 }
 fn default_limit_chars() -> usize {
-    8000
+    usize::MAX
 }
 fn default_valuable_top_or_bottom() -> String {
     "top".to_string()
 }
 fn default_grep() -> String {
-    "(?i)(error|failed|exception|warning|fatal|panic|traceback)".to_string()
+    String::new()
 }
 fn default_grep_context_lines() -> usize {
     3
@@ -882,7 +883,7 @@ fn default_remove_from_output() -> String {
     String::new()
 }
 fn default_limit_tokens() -> Option<usize> {
-    Some(8000)
+    None
 }
 
 #[derive(Debug, Deserialize, Serialize, Clone)]
@@ -970,6 +971,24 @@ pub struct ChatMessage {
     pub extra: serde_json::Map<String, serde_json::Value>,
     #[serde(skip)]
     pub output_filter: Option<OutputFilter>,
+    #[serde(skip)]
+    pub pending_reads: Vec<ReadObservation>,
+}
+
+#[derive(Clone, Debug, Serialize)]
+pub struct ReadObservation {
+    pub actor: String,
+    pub key: String,
+    pub path: String,
+    pub alias: Option<String>,
+    pub line1: usize,
+    pub line2: usize,
+    pub total_lines: usize,
+    pub whole: bool,
+    pub partial_reason: Option<String>,
+    pub bytes: u64,
+    pub digest: String,
+    pub at_ms: u64,
 }
 
 #[derive(Debug, Default, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]

@@ -48,6 +48,7 @@ fn apply_lifecycle_status(frontmatter: &mut KnowledgeFrontmatter, status: &str) 
     } else {
         frontmatter.deprecated_at = None;
         frontmatter.superseded_by = None;
+        frontmatter.extra.remove("supersession_reason");
     }
 }
 

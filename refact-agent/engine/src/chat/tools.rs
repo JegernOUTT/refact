@@ -177,8 +177,7 @@ pub struct ExecuteToolsOptions {
     pub native_pause: Option<Arc<refact_agents_core::registry::PauseGate>>,
     /// The runtime-owned abort flag paired with `native_pause`.
     pub native_abort: Option<Arc<AtomicBool>>,
-    /// Tool results go to a script, not to the model: skip the model-context truncation of
-    /// tool text. Set only by the python dispatcher, whose envelope cap bounds the size.
+    /// Python receives the complete result before model-facing aggregation.
     pub results_for_script: bool,
     pub direct_result: Option<Arc<GuiDirectResult>>,
     pub goal_pause_receipt: Option<crate::tools::tool_goal_pursuit_controls::GoalPauseReceipt>,
@@ -962,16 +961,6 @@ pub fn is_file_mutation_tool(tool_name: &str) -> bool {
     is_editing_tool(tool_name) || tool_name == "rm"
 }
 
-// Tools whose results are expensive, non-reproducible subagent outcomes bypass the shared per-round
-// ToolBudget so running many of them at once does not chop each report to a
-// fair-share fragment; overall context pressure is handled later by chat
-// compression instead.
-const TOOL_RESULT_TRUNCATION_EXEMPT_TOOLS: &[&str] =
-    &["subagent", "wait", "agent_result", "python"];
-
-fn is_tool_result_truncation_exempt(tool_name: &str) -> bool {
-    TOOL_RESULT_TRUNCATION_EXEMPT_TOOLS.contains(&tool_name)
-}
 
 pub fn should_auto_approve_confirmation(thread: &ThreadParams, tool_name: &str) -> bool {
     if tool_name == "manage_mcp" {
@@ -2329,7 +2318,7 @@ pub(super) mod tests {
     }
 
     #[test]
-    fn tool_results_are_truncated_for_the_model_by_default() {
+    fn tool_results_target_the_model_unless_requested_by_a_script() {
         assert!(!ExecuteToolsOptions::default().results_for_script);
     }
 
@@ -4135,16 +4124,6 @@ pub(super) mod tests {
         assert!(is_editing_tool("mv"));
     }
 
-    #[test]
-    fn test_tool_result_truncation_exempt_tools() {
-        assert!(is_tool_result_truncation_exempt("subagent"));
-        assert!(is_tool_result_truncation_exempt("wait"));
-        assert!(is_tool_result_truncation_exempt("agent_result"));
-        assert!(!is_tool_result_truncation_exempt("cat"));
-        assert!(!is_tool_result_truncation_exempt("shell"));
-        assert!(!is_tool_result_truncation_exempt("web_search"));
-        assert!(!is_tool_result_truncation_exempt(""));
-    }
 
     #[test]
     fn test_is_not_editing_tool() {
@@ -7178,7 +7157,6 @@ impl DirectResultCapture {
         files: &[ContextFile],
         settings: &PostprocessSettings,
         history: &[ChatMessage],
-        exempt: bool,
     ) {
         let matches = |m: &ChatMessage| m.role == "tool" && m.tool_call_id == call.id;
         if self.result.message.get().is_some() || !messages.iter().any(matches) {
@@ -7190,16 +7168,6 @@ impl DirectResultCapture {
         }
         let mut messages = messages.to_vec();
         strip_tool_output(&mut messages, false);
-        let search_history = (call.function.name == "web_search").then(|| {
-            let mut history = history.to_vec();
-            history.push(ChatMessage {
-                role: "assistant".into(),
-                tool_calls: Some(vec![call.clone()]),
-                ..Default::default()
-            });
-            history
-        });
-        let exempt_ids = exempt.then(|| call.id.clone()).into_iter().collect();
         let messages = postprocess_tool_results(
             app.gcx.clone(),
             None,
@@ -7210,8 +7178,7 @@ impl DirectResultCapture {
                 tokens_for_text: self.tokens_for_text,
             },
             settings.clone(),
-            search_history.as_deref().unwrap_or(history),
-            &exempt_ids,
+            history,
         )
         .await;
         if let Some(mut message) = messages.into_iter().find(matches) {
@@ -7663,19 +7630,14 @@ async fn execute_admitted_tool(
                     &files,
                     &pp,
                     &history,
-                    is_tool_result_truncation_exempt(&tool_call.function.name),
                 )
                 .await;
-        }
-        let mut exempt = std::collections::HashSet::new();
-        if results_for_script || is_tool_result_truncation_exempt(&tool_call.function.name) {
-            exempt.insert(tool_call.id.clone());
         }
         let mut messages = match ToolBudget::try_from_n_ctx(n_ctx) {
             Ok(budget) => {
                 crate::file_activity::TOOL_ACTOR
                     .scope(
-                        chat_id,
+                        chat_id.clone(),
                         postprocess_tool_results(
                             app.gcx.clone(),
                             None,
@@ -7684,13 +7646,22 @@ async fn execute_admitted_tool(
                             budget,
                             pp,
                             &history,
-                            &exempt,
                         ),
                     )
                     .await
             }
             Err(error) => runner_capacity_error(idx, &tool_call, &error).2,
         };
+        if !results_for_script {
+            crate::python_tool::result_artifact::deliver_tools(
+                &app,
+                &chat_id,
+                model_id.as_deref().unwrap_or_default(),
+                &mut messages,
+                (n_ctx / 2).min(crate::runtime_settings::current().pp_max_tool_budget_tokens),
+            )
+            .await;
+        }
         for message in &mut messages {
             message
                 .extra
@@ -8764,16 +8735,6 @@ async fn execute_tools_inner(
 
     let pp_settings = options.postprocess_settings.unwrap_or_default();
 
-    let direct_exempt_ids: std::collections::HashSet<String> = tool_calls
-        .iter()
-        .filter(|tc| {
-            let resolved =
-                crate::llm::adapters::claude_code_compat::cc_resolve_tool_name(&tc.function.name);
-            is_tool_result_truncation_exempt(&tc.function.name)
-                || is_tool_result_truncation_exempt(resolved.as_str())
-        })
-        .map(|tc| tc.id.clone())
-        .collect();
 
     let (ready_messages, tool_messages): (Vec<_>, Vec<_>) =
         tool_messages.into_iter().partition(|message| {
@@ -8793,18 +8754,13 @@ async fn execute_tools_inner(
                 &context_files,
                 &pp_settings,
                 messages,
-                direct_exempt_ids.contains(&call.id),
             )
             .await;
     }
-    let truncation_exempt_ids = if options.results_for_script {
-        tool_calls.iter().map(|tc| tc.id.clone()).collect()
-    } else {
-        direct_exempt_ids
-    };
+    let output_budget = budget.tokens_for_code;
     let mut results = crate::file_activity::TOOL_ACTOR
         .scope(
-            chat_id,
+            chat_id.clone(),
             postprocess_tool_results(
                 app.gcx.clone(),
                 None,
@@ -8813,7 +8769,6 @@ async fn execute_tools_inner(
                 budget,
                 pp_settings,
                 messages,
-                &truncation_exempt_ids,
             ),
         )
         .await;
@@ -8825,6 +8780,17 @@ async fn execute_tools_inner(
             .position(|call| call.id == message.tool_call_id)
             .unwrap_or(usize::MAX)
     });
+    if !options.results_for_script {
+        crate::python_tool::result_artifact::deliver_tools(
+            &app,
+            &chat_id,
+            model_id.as_deref().unwrap_or_default(),
+            &mut results,
+            output_budget,
+        )
+        .await;
+        crate::file_activity::publish_visible_reads(&mut results);
+    }
     (results, any_corrections, repause)
 }
 

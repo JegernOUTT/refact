@@ -47,7 +47,7 @@ pub use dispatch::EngineRunState;
 pub(crate) use chat::apply_queued_patch;
 #[cfg(test)]
 pub(crate) use crate::python_tool::ENGINE_CHANGE_LOCK;
-pub(crate) use dispatch::{failed_envelope, fit_for_script};
+pub(crate) use dispatch::failed_envelope;
 
 /// Key under which the kernel passes the positional function name of `engine("area.fn", ...)`;
 /// not a Python identifier, so it never collides with a keyword argument such as `name`.

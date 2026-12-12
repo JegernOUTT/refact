@@ -147,6 +147,27 @@ mod tests {
     }
 
     #[tokio::test(flavor = "multi_thread")]
+    async fn superseded_memory_is_recoverable_but_not_searchable() {
+        let (dir, gcx) = gcx_with_one_knowledge_doc().await;
+        let path = dir.path().join(KNOWLEDGE_FOLDER_NAME).join("cached.md");
+        crate::memories::deprecate_document(gcx.clone(), &path, Some("new-doc"))
+            .await
+            .unwrap();
+        let graph = build_knowledge_graph_uncached(gcx.clone()).await;
+        assert!(graph.docs.is_empty());
+        assert!(graph.tag_index.is_empty());
+        assert_eq!(graph.superseded.len(), 1);
+        assert_eq!(
+            graph.superseded[0].1.superseded_by.as_deref(),
+            Some("new-doc")
+        );
+        cleanup_inactive_memories_on_startup(gcx).await;
+        assert!(std::fs::read_to_string(path)
+            .unwrap()
+            .contains("Cached body"));
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
     async fn knowledge_graph_cache_rebuilds_after_memories_add() {
         let (dir, gcx) = gcx_with_one_knowledge_doc().await;
         let cache: KnowledgeGraphCache = AMutex::new(None);

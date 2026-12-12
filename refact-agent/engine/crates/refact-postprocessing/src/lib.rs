@@ -1,5 +1,4 @@
 pub mod config;
-pub mod line_truncation;
 pub mod pp_command_output;
 pub mod pp_context_files;
 pub mod pp_context_provider;

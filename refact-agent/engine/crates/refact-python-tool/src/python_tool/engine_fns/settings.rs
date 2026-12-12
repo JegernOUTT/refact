@@ -163,7 +163,10 @@ pub const ORDINARY: &[(&str, &str)] = &[
         "nodes of the execution flow report",
     ),
     ("cat_max_input_paths", "paths per cat call"),
-    ("cat_max_lines", "lines per cat call"),
+    (
+        "cat_max_lines",
+        "line admission bound for subagent file-range context",
+    ),
     ("cat_max_file_bytes", "bytes per file in cat"),
     ("cat_max_expanded_files", "files a cat glob expands to"),
     ("get_logs_max_tail_bytes", "log tail size"),

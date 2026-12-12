@@ -84,6 +84,7 @@ impl CapsProvider {
             chat_thinking_model: self.chat_thinking_model.clone(),
             chat_light_model: self.chat_light_model.clone(),
             chat_buddy_model: self.chat_buddy_model.clone(),
+            chat_memory_model: String::new(),
         }
     }
 

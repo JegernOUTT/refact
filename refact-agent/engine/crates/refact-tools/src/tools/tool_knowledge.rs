@@ -13,7 +13,6 @@ pub(crate) fn knowledge_output(memories: &[crate::memories::MemoRecord]) -> Know
     KnowledgeOutput {
         entries: memories
             .iter()
-            .take(8)
             .map(|m| KnowledgeEntry {
                 path: m
                     .file_path
@@ -40,14 +39,12 @@ use crate::tools::tools_description::{
     Tool, ToolDesc, ToolSource, ToolSourceType, json_schema_from_params,
 };
 use crate::call_validation::{ChatMessage, ChatContent, ContextEnum};
-use crate::memories::memories_search;
+use crate::memories::search_project_memories;
 use crate::memories::memo_record_visible_to_memory_reader;
 use crate::knowledge_graph::build_knowledge_graph;
-use crate::knowledge_index::format_related_memories_section;
 use crate::postprocessing::pp_command_output::OutputFilter;
 use crate::privacy::filename_filter::check_path;
 use crate::tools::native_enrichment::{workspace_roots, NativeReferences};
-use crate::tools::scope_utils::filter_filename_candidates;
 
 pub struct ToolGetKnowledge {
     pub config_path: String,
@@ -58,10 +55,7 @@ fn add_knowledge_references(
     memories: &[crate::memories::MemoRecord],
     roots: &[std::path::PathBuf],
 ) {
-    if memories.len() > 8 {
-        references.mark_truncated();
-    }
-    for memory in memories.iter().take(8) {
+    for memory in memories {
         references.add_artifact(
             &memory.memid,
             memory.title.clone(),
@@ -113,8 +107,19 @@ impl Tool for ToolGetKnowledge {
     ) -> Result<(bool, Vec<ContextEnum>), String> {
         info!("knowledge search {:?}", args);
 
-        let (gcx, execution_scope, model, memory_reader) = {
+        let (gcx, execution_scope, model, memory_reader, scope) = {
             let cgcx = ccx.lock().await;
+            let scope = cgcx
+                .subchat_scope
+                .clone()
+                .or_else(|| {
+                    crate::yaml_configs::mode_scope::mode_scope_of_chats(
+                        &cgcx.app.gcx,
+                        [cgcx.chat_id.as_str()],
+                        cgcx.execution_scope_worktree().as_ref(),
+                    )
+                })
+                .ok_or(crate::yaml_configs::mode_scope::CHAT_SCOPE_UNAVAILABLE)?;
             (
                 cgcx.app.gcx.clone(),
                 cgcx.execution_scope.clone(),
@@ -122,6 +127,7 @@ impl Tool for ToolGetKnowledge {
                 crate::tools::tool_task_memory::related_memory_access_context(
                     cgcx.task_meta.as_ref(),
                 ),
+                scope,
             )
         };
 
@@ -132,7 +138,11 @@ impl Tool for ToolGetKnowledge {
         };
 
         crate::privacy::load_privacy_if_needed(gcx.clone()).await;
-        let memories = memories_search(gcx.clone(), &search_key, 5, None).await?;
+        let memories = search_project_memories(gcx.clone(), scope.root(), &search_key, 5).await?;
+        let project_dir = scope
+            .root()
+            .map(|root| root.join(refact_lsp::file_filter::KNOWLEDGE_FOLDER_NAME));
+        let global = gcx.config_dir.join("knowledge");
 
         let mut seen_memids = HashSet::new();
         let mut unique_memories = Vec::new();
@@ -163,6 +173,8 @@ impl Tool for ToolGetKnowledge {
             for id in expanded_ids {
                 if let Some(doc) = kg.get_doc_by_id(&id) {
                     if doc.frontmatter.is_active()
+                        && (doc.path.starts_with(&global)
+                            || project_dir.as_ref().is_some_and(|dir| doc.path.starts_with(dir)))
                         && !seen_memids.contains(&id)
                         && check_path(&gcx, &model, &doc.path).is_ok()
                         && crate::tools::tool_task_memory::memory_tag_set_visible_to_reader(
@@ -175,7 +187,7 @@ impl Tool for ToolGetKnowledge {
                         )
                     {
                         seen_memids.insert(id.clone());
-                        let snippet: String = doc.content.chars().take(500).collect();
+                        let snippet = doc.content.clone();
                         unique_memories.push(crate::memories::MemoRecord {
                             memid: id,
                             tags: doc.frontmatter.tags.clone(),
@@ -192,11 +204,6 @@ impl Tool for ToolGetKnowledge {
             }
         }
 
-        unique_memories.sort_by(|a, b| {
-            let a_is_traj = a.kind.as_deref() == Some("trajectory");
-            let b_is_traj = b.kind.as_deref() == Some("trajectory");
-            a_is_traj.cmp(&b_is_traj)
-        });
 
         let roots = workspace_roots(&gcx, execution_scope.as_ref());
         let mut references = NativeReferences::new();
@@ -215,9 +222,8 @@ impl Tool for ToolGetKnowledge {
         let memories_str = if unique_memories.is_empty() {
             "No relevant knowledge found.".to_string()
         } else {
-            let mut body: String = unique_memories
+            unique_memories
                 .iter()
-                .take(8)
                 .map(|m| {
                     let mut result = String::new();
                     if let Some(path) = &m.file_path {
@@ -240,26 +246,7 @@ impl Tool for ToolGetKnowledge {
                     result.push_str("\n\n---\n");
                     result
                 })
-                .collect();
-
-            // Add a short-form related memories section (fast, in-memory).
-            let related = {
-                let gcx_read = gcx.clone();
-                let idx_guard = gcx_read.knowledge_index.lock().await;
-                let mut tags: Vec<String> = unique_memories
-                    .iter()
-                    .flat_map(|m| m.tags.iter().cloned())
-                    .collect();
-                tags.sort();
-                tags.dedup();
-                let mut cards = idx_guard.related_for_tags(&tags, 8);
-                filter_filename_candidates(&mut cards, &gcx, &model, |card| card.file_path.as_path());
-                format_related_memories_section(&cards, &memory_reader)
-            };
-
-            body.push_str(&related);
-            body.push_str("\n\nNote: the related memories section is heuristic; fetch full content if needed.");
-            body
+                .collect::<String>()
         };
 
         Ok((

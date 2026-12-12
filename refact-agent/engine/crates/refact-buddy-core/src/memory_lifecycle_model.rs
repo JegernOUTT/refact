@@ -172,6 +172,8 @@ pub struct MemoryLifecyclePayload {
     pub links: Option<Vec<String>>,
     pub review_after: Option<String>,
     pub source_id: Option<String>,
+    pub source_chat_id: Option<String>,
+    pub source_trajectory_id: Option<String>,
     pub source_message_range: Option<String>,
     pub source_content_hash: Option<String>,
     pub superseded_by: Option<String>,
@@ -213,6 +215,8 @@ impl MemoryLifecyclePayload {
         self.links = self.links.map(|links| normalize_strings(&links));
         self.review_after = normalize_review_after(self.review_after.as_deref());
         self.source_id = normalize_optional_string(self.source_id.as_deref());
+        self.source_chat_id = normalize_optional_string(self.source_chat_id.as_deref());
+        self.source_trajectory_id = normalize_optional_string(self.source_trajectory_id.as_deref());
         self.source_message_range = normalize_optional_string(self.source_message_range.as_deref());
         self.source_content_hash = normalize_optional_string(self.source_content_hash.as_deref());
         self.superseded_by = normalize_optional_string(self.superseded_by.as_deref());

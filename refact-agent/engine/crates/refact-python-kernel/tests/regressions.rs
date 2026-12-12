@@ -91,12 +91,12 @@ async fn call_kwargs_of_400_kib_are_not_truncated_with_default_limits() {
     assert_eq!(kwargs["body"].as_str().unwrap().len(), 409600);
 }
 #[tokio::test]
-async fn larger_configured_value_budget_is_applied() {
+async fn large_final_values_do_not_use_argument_or_preview_budgets() {
     let mut c = client().await;
     feed_limits(
         &c,
-        "'x' * 3000000",
-        json!({"max_memory_bytes": 134217728, "max_compute_ms": 1000, "max_value_bytes": 4000000}),
+        "['x' * 3000000, list(range(100)), b'z' * 5000]",
+        json!({"max_memory_bytes": 134217728, "max_compute_ms": 1000, "max_value_bytes": 128, "max_value_nodes": 10}),
     )
     .await;
     let ClientEvent::Kernel(KernelEvent::Completed {
@@ -108,15 +108,9 @@ async fn larger_configured_value_budget_is_applied() {
         panic!()
     };
     assert!(!truncated);
-    assert_eq!(value.as_str().unwrap().len(), 3000000);
-    feed(&c, "'x' * 3000000", vec![]).await;
-    assert!(matches!(
-        event(&mut c).await,
-        ClientEvent::Kernel(KernelEvent::Completed {
-            truncated: true,
-            ..
-        })
-    ));
+    assert_eq!(value[0], "x".repeat(3000000));
+    assert_eq!(value[1], json!((0..100).collect::<Vec<_>>()));
+    assert_eq!(value[2]["__repr__"], format!("b'{}'", "z".repeat(5000)));
     alive(&mut c).await;
 }
 #[tokio::test]
@@ -159,11 +153,9 @@ fn legacy_run_limits_have_conversion_defaults() {
     assert_eq!(limits.max_arg_bytes, 16 * 1024 * 1024);
 }
 #[tokio::test]
-async fn small_configured_budget_truncates() {
+async fn small_configured_budget_rejects_oversized_arguments() {
     let mut c = client().await;
     for (code, overrides) in [
-        ("'x' * 1000", json!({"max_value_bytes": 128})),
-        ("list(range(100))", json!({"max_value_nodes": 10})),
         ("await f(body='x' * 1000)", json!({"max_arg_bytes": 128})),
         ("g('x' * 1000)", json!({"max_arg_bytes": 128})),
     ] {
@@ -177,9 +169,6 @@ async fn small_configured_budget_truncates() {
             panic!()
         };
         assert!(match e {
-            KernelEvent::Completed {
-                truncated, ..
-            } => truncated,
             KernelEvent::CallStarted {
                 truncated, ..
             } => {
@@ -214,22 +203,14 @@ async fn small_configured_budget_truncates() {
 #[tokio::test]
 async fn budgets_are_clamped_below_frame_limit() {
     let mut c = client().await;
-    for code in [
-        "'x' * 35000000",
-        "await f(body='x' * 35000000)",
-        "g('x' * 35000000)",
-        "'\\x00' * 12000000",
-    ] {
+    for code in ["await f(body='x' * 35000000)", "g('x' * 35000000)"] {
         feed_limits(&c, code, json!({"max_memory_bytes": 134217728, "max_compute_ms": 1000, "max_value_bytes": u64::MAX, "max_arg_bytes": u64::MAX})).await;
         let ClientEvent::Kernel(e) = event(&mut c).await else {
             panic!()
         };
         assert!(matches!(
             e,
-            KernelEvent::Completed {
-                truncated: true,
-                ..
-            } | KernelEvent::CallStarted {
+            KernelEvent::CallStarted {
                 truncated: true,
                 ..
             } | KernelEvent::SyncCall {
@@ -263,16 +244,35 @@ async fn budgets_are_clamped_below_frame_limit() {
     }
 }
 #[tokio::test]
+async fn final_string_larger_than_a_frame_in_wire_encoding_is_complete() {
+    let mut c = client().await;
+    feed(&c, "'\\x00' * 12000000 + 'END'", vec![]).await;
+    let ClientEvent::Kernel(KernelEvent::Completed {
+        value,
+        truncated,
+        ..
+    }) = event(&mut c).await
+    else {
+        panic!("missing completion")
+    };
+    assert!(!truncated);
+    assert_eq!(value, format!("{}END", "\0".repeat(12000000)));
+    alive(&mut c).await;
+}
+#[tokio::test]
 async fn completed_dag_is_bounded() {
     let mut c = client().await;
     feed(&c, "a=[0]\nfor i in range(30): a=[a,a]\na", vec![]).await;
     let ClientEvent::Kernel(e) = event(&mut c).await else {
         panic!()
     };
-    assert_eq!(
-        serde_json::to_value(e).unwrap()["Completed"]["truncated"],
-        true
-    );
+    assert!(matches!(
+        e,
+        KernelEvent::LimitExceeded {
+            kind: LimitKind::Output,
+            ..
+        }
+    ));
     alive(&mut c).await;
 }
 #[tokio::test]
@@ -329,23 +329,29 @@ async fn inspect_dag_is_bounded() {
 async fn huge_completed_preserves_session() {
     let mut c = client().await;
     feed(&c, "'x'*40000000", vec![]).await;
-    let ClientEvent::Kernel(e) = event(&mut c).await else {
-        panic!()
+    let ClientEvent::Kernel(KernelEvent::Completed {
+        value,
+        truncated,
+        ..
+    }) = event(&mut c).await
+    else {
+        panic!("missing completion")
     };
-    assert_eq!(
-        serde_json::to_value(e).unwrap()["Completed"]["truncated"],
-        true
-    );
+    assert!(!truncated);
+    assert_eq!(value.as_str().unwrap().len(), 40000000);
     alive(&mut c).await;
 }
 #[tokio::test]
 async fn deep_completed_preserves_session() {
     let mut c = client().await;
     feed(&c, "a=0\nfor i in range(150): a=[a]\na", vec![]).await;
-    assert!(matches!(
-        event(&mut c).await,
-        ClientEvent::Kernel(KernelEvent::Completed { .. })
-    ));
+    let ClientEvent::Kernel(KernelEvent::CompletedJson {
+        json, ..
+    }) = event(&mut c).await
+    else {
+        panic!("missing deep completion")
+    };
+    assert_eq!(json, format!("{}0{}", "[".repeat(150), "]".repeat(150)));
     alive(&mut c).await;
 }
 #[tokio::test]
@@ -358,23 +364,26 @@ async fn user_exception_is_not_compute_limit() {
     ));
 }
 #[tokio::test]
-async fn output_has_distinct_limit() {
+async fn stdout_survives_multiple_chunks_without_splitting_utf8() {
     let mut c = client().await;
-    feed(&c, "print('x'*1100000)", vec![]).await;
-    let mut saved = 0usize;
+    feed(&c, "print('x' + '😀' * 300000 + 'end')", vec![]).await;
+    let mut saved = String::new();
     loop {
         match event(&mut c).await {
             ClientEvent::Kernel(KernelEvent::Stdout {
                 text, ..
-            }) => saved += text.len(),
-            ClientEvent::Kernel(KernelEvent::LimitExceeded {
-                kind: LimitKind::Output,
+            }) => {
+                assert!(text.len() <= STDOUT_CHUNK_BYTES);
+                saved.push_str(&text);
+            }
+            ClientEvent::Kernel(KernelEvent::Completed {
                 ..
             }) => break,
             event => panic!("unexpected event: {event:?}"),
         }
     }
-    assert_eq!(saved, MAX_STDOUT_BYTES);
+    assert_eq!(saved, format!("x{}end\n", "😀".repeat(300000)));
+    alive(&mut c).await;
 }
 #[tokio::test]
 async fn json_u64_is_python_int() {

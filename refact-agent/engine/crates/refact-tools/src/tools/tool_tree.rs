@@ -100,8 +100,8 @@ impl Tool for ToolTree {
             },
             experimental: false,
             allow_parallel: true,
-            description: "Get a files tree for the project. Shows file sizes and line counts. Folders with many files are truncated (controlled by max_files). Hidden folders, __pycache__, node_modules, and binary files are excluded.".to_string(),
-            input_schema: json_schema_from_params(&[("path", "string", "An absolute path to get files tree for. Do not pass it if you need a full project tree."), ("use_ast", "boolean", "If true, for each file an array of AST symbols will appear as well as its filename"), ("max_files", "integer", "Maximum files to show per folder before truncating (default: 10). Root folder is never truncated.")], &[]),
+            description: "Get a files tree for the project. Shows file sizes and line counts. Optionally limit files per folder with max_files. Hidden folders, __pycache__, node_modules, and binary files are excluded.".to_string(),
+            input_schema: json_schema_from_params(&[("path", "string", "An absolute path to get files tree for. Do not pass it if you need a full project tree."), ("use_ast", "boolean", "If true, for each file an array of AST symbols will appear as well as its filename"), ("max_files", "integer", "Maximum files to show per folder before truncating (default: all). Root folder is never truncated.")], &[]),
             output_schema: Some(refact_tool_api::tool_output::output_schema_for::<TreeOutput>()),
             annotations: None,
         }
@@ -150,9 +150,12 @@ impl Tool for ToolTree {
                 .ok_or_else(|| format!("argument `use_ast` is not a boolean: {:?}", value))?,
         };
         let max_files = match args.get("max_files") {
-            Some(Value::Number(n)) => n.as_u64().unwrap_or(10) as usize,
+            Some(Value::Number(n)) => n
+                .as_u64()
+                .and_then(|v| usize::try_from(v).ok())
+                .ok_or_else(|| "argument `max_files` must be a non-negative integer".to_string())?,
             Some(v) => return Err(format!("argument `max_files` is not an integer: {:?}", v)),
-            None => 10,
+            None => usize::MAX,
         };
 
         let mut scope_notices = vec![];
@@ -355,7 +358,9 @@ impl Tool for ToolTree {
                     serde_json::to_value(tree_output(
                         &tree,
                         path_mb.clone(),
-                        build_budget.truncated || content.contains("...") || content.contains("…"),
+                        build_budget.truncated
+                            || !scope_notices.is_empty()
+                            || content.lines().any(|line| line.trim_start().starts_with("...+")),
                     ))
                     .unwrap(),
                 );
@@ -484,6 +489,36 @@ mod privacy_and_bounds_tests {
                 _ => None,
             })
             .expect("tool enrichment")
+    }
+
+    #[tokio::test]
+    async fn tree_shows_all_nested_files_unless_a_folder_limit_is_requested() {
+        let fixture = make_fixture();
+        let nested = fixture.root.join("subdir/nested");
+        fs::create_dir(&nested).unwrap();
+        for n in 0..15 {
+            fs::write(nested.join(format!("item{n:02}.rs")), "fn item() {}\n").unwrap();
+        }
+        let gcx = make_gcx(&fixture, vec!["*.blocked".into()]).await;
+        let ccx = make_ccx(gcx, fixture.worktree.clone()).await;
+        let mut tool = ToolTree {
+            config_path: String::new(),
+        };
+        let mut args = HashMap::from([(
+            "path".into(),
+            Value::from(fixture.root.join("subdir").to_string_lossy().to_string()),
+        )]);
+        for count in [15, 2] {
+            let (_, results) = tool
+                .tool_execute(ccx.clone(), &"tree-call".into(), &args)
+                .await
+                .unwrap();
+            let text = tool_text(&results);
+            assert_eq!(text.matches("item").count(), count, "{text}");
+            assert_eq!(text.contains("item14.rs"), count == 15);
+            assert!(!text.contains("secret.blocked"));
+            args.insert("max_files".into(), Value::from(2));
+        }
     }
 
     #[tokio::test]

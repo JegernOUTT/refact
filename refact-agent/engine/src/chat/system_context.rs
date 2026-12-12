@@ -248,8 +248,6 @@ pub struct InstructionFile {
     pub processed_content: Option<String>,
     #[serde(skip)]
     pub importance: u8,
-    #[serde(skip)]
-    pub max_chars: Option<usize>,
 }
 
 const PARENT_DIR_SEARCH_MAX_DEPTH: usize = 10;
@@ -548,8 +546,6 @@ fn check_env_active(env_type: &str, marker_path: &Path) -> bool {
     }
 }
 
-const MAX_WORKSPACE_XML_CHARS: usize = 15_000;
-
 fn extract_workspace_xml_important_parts(content: &str) -> Option<String> {
     let mut configs = Vec::new();
 
@@ -584,14 +580,6 @@ fn extract_workspace_xml_important_parts(content: &str) -> Option<String> {
         let mut result = String::from("# IDE Run Configurations\nconfigurations:\n");
 
         for cfg in &configs {
-            if result.len() >= MAX_WORKSPACE_XML_CHARS {
-                result.push_str(&format!(
-                    "  # ... and {} more configurations\n",
-                    configs.len() - configs.iter().position(|c| c.name == cfg.name).unwrap_or(0)
-                ));
-                break;
-            }
-
             result.push_str(&format!("  - name: {}\n", cfg.name));
 
             let env_prefix: String = cfg
@@ -613,11 +601,6 @@ fn extract_workspace_xml_important_parts(content: &str) -> Option<String> {
             if !command.is_empty() {
                 result.push_str(&format!("    command: {}\n", command));
             }
-        }
-
-        if result.len() > MAX_WORKSPACE_XML_CHARS {
-            result.truncate(MAX_WORKSPACE_XML_CHARS);
-            result.push_str("\n# [truncated]\n");
         }
 
         return Some(result);
@@ -762,7 +745,6 @@ fn find_instruction_files_recursive(
                             source_tool: determine_tool_source(pattern),
                             processed_content: None,
                             importance: determine_importance(&entry_name),
-                            max_chars: None,
                         });
                     }
                     break;
@@ -829,7 +811,10 @@ async fn complete_instruction_files(project_dirs: &[PathBuf], discovered: &[Inst
         .await.unwrap_or_default()
 }
 
-fn complete_instruction_files_blocking(project_dirs: &[PathBuf], discovered: Vec<InstructionFile>) -> Vec<InstructionFile> {
+fn complete_instruction_files_blocking(
+    project_dirs: &[PathBuf],
+    discovered: Vec<InstructionFile>,
+) -> Vec<InstructionFile> {
     let mut files = Vec::new();
     let mut seen_paths = HashSet::new();
     let mut discovered = discovered.into_iter().peekable();
@@ -880,7 +865,6 @@ fn complete_instruction_files_blocking(project_dirs: &[PathBuf], discovered: Vec
                                         source_tool: determine_tool_source(dir_pattern),
                                         processed_content,
                                         importance: determine_importance(&entry_name),
-                                        max_chars: None,
                                     });
                                 }
                             }
@@ -906,7 +890,6 @@ fn complete_instruction_files_blocking(project_dirs: &[PathBuf], discovered: Vec
                                 source_tool: determine_tool_source(pattern),
                                 processed_content: None,
                                 importance: determine_importance(pattern),
-                                max_chars: None,
                             });
                         }
                     }
@@ -925,50 +908,7 @@ fn complete_instruction_files_blocking(project_dirs: &[PathBuf], discovered: Vec
         files.len()
     );
 
-    let original_count = files.len();
-    let deduplicated = deduplicate_instruction_files_by_content(files);
-    if deduplicated.len() < original_count {
-        tracing::info!(
-            "Deduplicated instruction files by content: {} -> {}",
-            original_count,
-            deduplicated.len()
-        );
-    }
-
-    deduplicated
-}
-
-fn instruction_file_content_key(file: &InstructionFile) -> Option<String> {
-    let content = if let Some(processed) = &file.processed_content {
-        processed.clone()
-    } else {
-        std::fs::read_to_string(&file.file_path).ok()?
-    };
-
-    Some(content.replace("\r\n", "\n"))
-}
-
-fn deduplicate_instruction_files_by_content(files: Vec<InstructionFile>) -> Vec<InstructionFile> {
-    let mut seen_content = HashSet::new();
-    let mut deduplicated = Vec::new();
-
-    for file in files {
-        let Some(content_key) = instruction_file_content_key(&file) else {
-            deduplicated.push(file);
-            continue;
-        };
-
-        if seen_content.insert(content_key) {
-            deduplicated.push(file);
-        } else {
-            tracing::info!(
-                "Skipping duplicate instruction file by content: {}",
-                file.file_path
-            );
-        }
-    }
-
-    deduplicated
+    files
 }
 
 fn determine_tool_source(pattern: &str) -> String {
@@ -1522,7 +1462,6 @@ fn print_compact_tree(
     result
 }
 
-const MEMORY_TAGS_FOR_CONTEXT: &[&str] = &["preference", "lesson", "insight", "pattern"];
 const MAX_MEMORIES_IN_CONTEXT: usize = 30;
 
 pub fn truncate_to_chars(s: &str, max_chars: usize) -> String {
@@ -1579,29 +1518,16 @@ async fn gather_context_instruction_files(
 ) -> Vec<InstructionFile> {
     if config.sections.instruction_files.enabled {
         let overrides = &config.sections.instruction_files.overrides;
-        let default_max_chars = config
-            .sections
-            .instruction_files
-            .max_chars_per_item
-            .unwrap_or(8000);
-
         let files = match discovery {
             Some(discovery) => complete_instruction_files(&project_dirs, &discovery.files).await,
             None => find_instruction_files(&project_dirs).await,
         };
         files.into_iter()
-            .filter_map(|mut f| {
-                let file_override = overrides.get(&override_key(&f.file_path, &project_dirs));
-                let enabled = file_override.and_then(|o| o.enabled).unwrap_or(true);
-                if !enabled {
-                    return None;
-                }
-                f.max_chars = Some(
-                    file_override
-                        .and_then(|o| o.max_chars)
-                        .unwrap_or(default_max_chars),
-                );
-                Some(f)
+            .filter(|f| {
+                overrides
+                    .get(&override_key(&f.file_path, project_dirs))
+                    .and_then(|o| o.enabled)
+                    .unwrap_or(true)
             })
             .collect()
     } else {
@@ -1622,9 +1548,8 @@ fn committed_context_memories(
     // A read carries the generation sampled under the index's guard, so it is never labelled
     // with a generation its records do not reflect.
     let scope_key = crate::memories::context_memory_roots(gcx, project_dirs);
-    let (generation, read) = match crate::memories::try_load_context_memories_by_tags_from_index(
+    let (generation, read) = match crate::memories::try_load_standing_memories_from_index(
         gcx,
-        MEMORY_TAGS_FOR_CONTEXT,
         &scope_key,
         max_items,
     ) {
@@ -1655,26 +1580,15 @@ fn context_memories(
     memories: Vec<MemoRecord>,
 ) -> Vec<MemoRecord> {
     let overrides = &config.sections.memories.overrides;
-    let default_max_chars = config.sections.memories.max_chars_per_item.unwrap_or(2000);
     memories
         .into_iter()
-        .filter_map(|mut m| {
-            let file_override = m
-                .file_path
+        .filter(|m| {
+            m.file_path
                 .as_ref()
                 .map(|p| override_key(&p.display().to_string(), project_dirs))
-                .and_then(|key| overrides.get(&key));
-            let enabled = file_override.and_then(|o| o.enabled).unwrap_or(true);
-            if !enabled {
-                return None;
-            }
-            let max_chars = file_override
-                .and_then(|o| o.max_chars)
-                .unwrap_or(default_max_chars);
-            if m.content.chars().count() > max_chars {
-                m.content = truncate_to_chars(&m.content, max_chars);
-            }
-            Some(m)
+                .and_then(|key| overrides.get(&key))
+                .and_then(|o| o.enabled)
+                .unwrap_or(true)
         })
         .collect()
 }
@@ -1761,12 +1675,6 @@ pub(crate) async fn create_instruction_files_message_with(
             content = format!("# Filtered content\n\n{}", content);
         }
 
-        if let Some(max_chars) = instr_file.max_chars {
-            if content.chars().count() > max_chars {
-                content = truncate_to_chars(&content, max_chars);
-            }
-        }
-
         let line_count = content.lines().count().max(1);
         context_files.push(ContextFile {
             file_name: instr_file.file_path.clone(),
@@ -1803,67 +1711,92 @@ mod tests {
     use super::*;
     use tempfile::TempDir;
 
+    #[tokio::test]
+    async fn instruction_selection_honors_each_path_even_when_contents_match() {
+        use crate::yaml_configs::project_information::{FileOverride, ProjectInformationConfig};
+
+        let temp = TempDir::new().unwrap();
+        let roots = vec![temp.path().to_path_buf()];
+        let mut config = ProjectInformationConfig::default();
+        let section = &mut config.sections.instruction_files;
+        section.max_chars_per_item = Some(2);
+        section.overrides.insert(
+            "disabled/AGENTS.md".into(),
+            FileOverride {
+                enabled: Some(false),
+                max_chars: None,
+            },
+        );
+        let content = "Rules for this directory\n";
+        for dir in ["disabled", "one", "two"] {
+            let path = temp.path().join(dir);
+            std::fs::create_dir(&path).unwrap();
+            std::fs::write(path.join("AGENTS.md"), content).unwrap();
+        }
+        let files = gather_context_instruction_files(&config, &roots, None).await;
+        let message = create_instruction_files_message(&files).await.unwrap();
+        let ChatContent::ContextFiles(files) = message.content else {
+            panic!("expected context files");
+        };
+        let mut selected: Vec<_> = files
+            .iter()
+            .filter(|file| Path::new(&file.file_name).starts_with(temp.path()))
+            .map(|file| {
+                assert_eq!(file.file_content, content);
+                override_key(&file.file_name, &roots)
+            })
+            .collect();
+        selected.sort();
+        assert_eq!(selected, ["one/AGENTS.md", "two/AGENTS.md"]);
+    }
+
     #[test]
-    fn test_deduplicate_instruction_files_by_content() {
-        let temp_dir = TempDir::new().unwrap();
-        let first_path = temp_dir.path().join("first").join("AGENTS.md");
-        let second_path = temp_dir.path().join("second").join("AGENTS.md");
-        let unique_path = temp_dir.path().join("third").join("AGENTS.md");
-        std::fs::create_dir_all(first_path.parent().unwrap()).unwrap();
-        std::fs::create_dir_all(second_path.parent().unwrap()).unwrap();
-        std::fs::create_dir_all(unique_path.parent().unwrap()).unwrap();
-        std::fs::write(&first_path, "# Rules\n\nUse cargo check.\n").unwrap();
-        std::fs::write(&second_path, "# Rules\r\n\r\nUse cargo check.\r\n").unwrap();
-        std::fs::write(&unique_path, "# Other Rules\n").unwrap();
+    fn standing_memories_respect_exclusions_without_clipping_content() {
+        use crate::yaml_configs::project_information::{FileOverride, ProjectInformationConfig};
 
-        let files = vec![
-            InstructionFile {
-                file_name: "AGENTS.md".to_string(),
-                file_path: first_path.to_string_lossy().to_string(),
-                source_tool: "universal".to_string(),
-                processed_content: None,
-                importance: 0,
+        let mut config = ProjectInformationConfig::default();
+        let section = &mut config.sections.memories;
+        section.max_chars_per_item = Some(8);
+        section.overrides.insert(
+            "hidden.md".into(),
+            FileOverride {
+                enabled: Some(false),
                 max_chars: None,
             },
-            InstructionFile {
-                file_name: "AGENTS.md".to_string(),
-                file_path: second_path.to_string_lossy().to_string(),
-                source_tool: "universal".to_string(),
-                processed_content: None,
-                importance: 0,
-                max_chars: None,
-            },
-            InstructionFile {
-                file_name: "AGENTS.md".to_string(),
-                file_path: unique_path.to_string_lossy().to_string(),
-                source_tool: "universal".to_string(),
-                processed_content: None,
-                importance: 0,
-                max_chars: None,
-            },
-        ];
-
-        let deduplicated = deduplicate_instruction_files_by_content(files);
-
-        assert_eq!(deduplicated.len(), 2);
-        assert_eq!(deduplicated[0].file_path, first_path.to_string_lossy());
-        assert_eq!(deduplicated[1].file_path, unique_path.to_string_lossy());
+        );
+        let content = format!("{}\nlast line", "界".repeat(2001));
+        let memories = ["hidden.md", "included.md"]
+            .into_iter()
+            .map(|name| MemoRecord {
+                file_path: Some(PathBuf::from(name)),
+                content: content.clone(),
+                ..Default::default()
+            })
+            .collect();
+        let selected = context_memories(&config, &[], memories);
+        let message = create_memories_message(&selected).unwrap();
+        let ChatContent::ContextFiles(files) = message.content else {
+            panic!("expected context files");
+        };
+        assert_eq!(files.len(), 1);
+        assert_eq!(files[0].file_name, "included.md");
+        assert_eq!(files[0].file_content, content);
+        assert_eq!(files[0].line2, 2);
     }
 
     #[tokio::test]
-    async fn test_create_instruction_files_message_truncates_and_keeps_all_files() {
+    async fn instruction_message_keeps_all_files_and_full_contents() {
         let temp_dir = TempDir::new().unwrap();
         let mut files = Vec::new();
         for idx in 0..20 {
             let path = temp_dir.path().join(format!("AGENTS_{}.md", idx));
-            std::fs::write(&path, "x".repeat(100)).unwrap();
+            std::fs::write(&path, format!("{}\nend {idx}", "界".repeat(9000))).unwrap();
             files.push(InstructionFile {
                 file_name: format!("AGENTS_{}.md", idx),
                 file_path: path.to_string_lossy().to_string(),
                 source_tool: "universal".to_string(),
                 processed_content: None,
                 importance: 0,
-                max_chars: Some(50),
             });
         }
 
@@ -1878,11 +1811,9 @@ mod tests {
             .iter()
             .all(|cf| cf.file_name != "(additional files - paths only)"));
 
-        for cf in &context_files {
-            assert_eq!(cf.file_content.chars().count(), 50);
-            assert!(cf.file_content.starts_with(&"x".repeat(38)));
-            assert!(cf.file_content.ends_with("[TRUNCATED]"));
-            assert!(!cf.file_content.contains(&"x".repeat(39)));
+        for (idx, cf) in context_files.iter().enumerate() {
+            assert_eq!(cf.file_content, format!("{}\nend {idx}", "界".repeat(9000)));
+            assert_eq!((cf.line1, cf.line2), (1, 2));
         }
     }
 }

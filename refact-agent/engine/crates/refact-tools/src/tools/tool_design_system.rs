@@ -12,16 +12,9 @@ use walkdir::{DirEntry, WalkDir};
 use crate::at_commands::at_commands::AtCommandsContext;
 use crate::call_validation::{ChatContent, ChatMessage, ContextEnum};
 use crate::codegraph::code_intel_api::ToolJson;
-use crate::postprocessing::pp_command_output::OutputFilter;
 use crate::tools::scope_utils::filter_filename_candidates;
 use crate::tools::tools_description::{Tool, ToolDesc, ToolSource, ToolSourceType};
 
-const DEFAULT_MAX_FINDINGS: usize = 100;
-const MAX_FINDINGS: usize = 500;
-const MAX_COMPONENTS: usize = 100;
-const MAX_TOKEN_OUTPUT: usize = 300;
-const MAX_OUTPUT_CHARS: usize = 60_000;
-const MAX_OUTPUT_TOKENS: usize = 16_000;
 const MAX_SCAN_FILES: usize = 20_000;
 const MAX_SCAN_BYTES: u64 = 64 * 1024 * 1024;
 const MAX_FILE_BYTES: u64 = 1024 * 1024;
@@ -33,16 +26,11 @@ struct DesignSystemArgs {
     include_components: bool,
     #[serde(default = "default_true")]
     include_drift: bool,
-    #[serde(default = "default_max_findings")]
-    max_findings: usize,
+    max_findings: Option<usize>,
 }
 
 fn default_true() -> bool {
     true
-}
-
-fn default_max_findings() -> usize {
-    DEFAULT_MAX_FINDINGS
 }
 
 #[derive(Clone, Debug)]
@@ -134,8 +122,8 @@ impl Tool for ToolDesignSystem {
         let args: DesignSystemArgs =
             serde_json::from_value(Value::Object(args.clone().into_iter().collect()))
                 .map_err(|error| format!("invalid arguments: {error}"))?;
-        if args.max_findings == 0 || args.max_findings > MAX_FINDINGS {
-            return Err(format!("max_findings must be between 1 and {MAX_FINDINGS}"));
+        if args.max_findings == Some(0) {
+            return Err("max_findings must be positive".into());
         }
         let (gcx, execution_scope, model) = {
             let guard = ccx.lock().await;
@@ -176,7 +164,7 @@ impl Tool for ToolDesignSystem {
             graph.as_ref(),
             args.include_components,
             args.include_drift,
-            args.max_findings,
+            args.max_findings.unwrap_or(usize::MAX),
             scanned_bytes,
             scan_truncated,
         );
@@ -197,7 +185,6 @@ impl Tool for ToolDesignSystem {
             content: ChatContent::SimpleText(text),
             tool_calls: None,
             tool_call_id: tool_call_id.clone(),
-            output_filter: Some(design_system_output_filter()),
             ..Default::default()
         })];
         Ok((false, messages))
@@ -213,14 +200,14 @@ impl Tool for ToolDesignSystem {
             },
             experimental: false,
             allow_parallel: true,
-            description: "Extract repository design tokens as DTCG JSON, inventory UI components, and find hardcoded visual values with nearest-token suggestions. Usage counts and drift findings are approximations, not verified references: without CodeGraph, usage is an identifier grep (`approx_usage_count`, `method: identifier-grep`) and every drift row is a regex scan carrying `heuristic: true`. Output is bounded; check `tokens_truncated`, `components_truncated`, and `findings_truncated` with their counts before treating a list as complete.".to_string(),
+            description: "Extract repository design tokens as DTCG JSON, inventory UI components, and find hardcoded visual values with nearest-token suggestions. Usage counts and drift findings are approximations, not verified references: without CodeGraph, usage is an identifier grep (`approx_usage_count`, `method: identifier-grep`) and every drift row is a regex scan carrying `heuristic: true`. Check `scan_truncated` for source scan limits. Use `max_findings` to request fewer drift findings.".to_string(),
             input_schema: json!({
                 "type": "object",
                 "properties": {
                     "scope": {"type": "string", "description": "Optional workspace-relative or absolute path. Defaults to the workspace."},
                     "include_components": {"type": "boolean", "default": true},
                     "include_drift": {"type": "boolean", "default": true},
-                    "max_findings": {"type": "integer", "minimum": 1, "maximum": MAX_FINDINGS, "default": DEFAULT_MAX_FINDINGS}
+                    "max_findings": {"type": "integer", "minimum": 1}
                 }
             }),
             output_schema: None,
@@ -429,12 +416,7 @@ fn analyze_design_system(
         *token_categories.entry(token.category.clone()).or_default() += 1;
     }
     let detected_prefixes = detect_prefixes(tokens.values());
-    let output_tokens = tokens
-        .iter()
-        .take(MAX_TOKEN_OUTPUT)
-        .map(|(name, token)| (name.clone(), token.clone()))
-        .collect::<BTreeMap<_, _>>();
-    let dtcg = build_dtcg(&output_tokens);
+    let dtcg = build_dtcg(&tokens);
     let (component_inventory_source, component_count, components_truncated, components) =
         if include_components {
             inventory_components(workspace_root, scope, files, graph)
@@ -461,8 +443,8 @@ fn analyze_design_system(
         token_sources,
         detected_prefixes,
         token_count: tokens.len(),
-        token_output_count: output_tokens.len(),
-        tokens_truncated: tokens.len() > output_tokens.len(),
+        token_output_count: tokens.len(),
+        tokens_truncated: false,
         token_categories,
         tokens: dtcg,
         component_inventory_source,
@@ -474,15 +456,6 @@ fn analyze_design_system(
         drift_output_count: drift.len(),
         findings_truncated,
         drift,
-    }
-}
-
-fn design_system_output_filter() -> OutputFilter {
-    OutputFilter {
-        limit_lines: usize::MAX,
-        limit_chars: MAX_OUTPUT_CHARS,
-        limit_tokens: Some(MAX_OUTPUT_TOKENS),
-        ..Default::default()
     }
 }
 
@@ -909,11 +882,7 @@ fn detect_prefixes<'a>(tokens: impl Iterator<Item = &'a TokenRecord>) -> Vec<Str
     }
     let mut prefixes = counts.into_iter().collect::<Vec<_>>();
     prefixes.sort_by(|left, right| right.1.cmp(&left.1).then_with(|| left.0.cmp(&right.0)));
-    prefixes
-        .into_iter()
-        .map(|(prefix, _)| prefix)
-        .take(5)
-        .collect()
+    prefixes.into_iter().map(|(prefix, _)| prefix).collect()
 }
 
 fn build_dtcg(tokens: &BTreeMap<String, TokenRecord>) -> Value {
@@ -1050,7 +1019,6 @@ fn inventory_components(
         }
     }
     let total = components.len();
-    let truncated = total > MAX_COMPONENTS;
     let mut components = components.into_values().collect::<Vec<_>>();
     components.sort_by(|left, right| {
         right
@@ -1059,7 +1027,6 @@ fn inventory_components(
             .then_with(|| left.name.cmp(&right.name))
             .then_with(|| left.path.cmp(&right.path))
     });
-    components.truncate(MAX_COMPONENTS);
     (
         if graph_used {
             "codegraph+filesystem".to_string()
@@ -1067,7 +1034,7 @@ fn inventory_components(
             "filesystem".to_string()
         },
         total,
-        truncated,
+        false,
         components,
     )
 }

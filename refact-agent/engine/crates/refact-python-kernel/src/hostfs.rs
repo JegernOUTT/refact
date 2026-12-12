@@ -1,5 +1,5 @@
 use crate::{
-    kernel::{exception, HelperCall, HelperError, Mark, OsBackend},
+    kernel::{exception, HelperCall, HelperError, HelperResult, Mark, OsBackend},
     protocol::{
         FileList, FileListRequest, FilenameFilterSnapshot, KernelEvent, PathDenyRules,
         ScriptWritePolicy, WriteOriginal,
@@ -14,7 +14,7 @@ use serde_json::{json, Value};
 use std::{
     collections::{BTreeMap, HashSet, VecDeque},
     fs,
-    io::{self, BufRead, Read, Write},
+    io::{self, BufRead, Read, Seek, SeekFrom, Write},
     path::{Path, PathBuf},
     time::{Instant, SystemTime, UNIX_EPOCH},
 };
@@ -1371,11 +1371,11 @@ impl OsBackend for HostFs {
     fn take_events(&mut self) -> Vec<KernelEvent> {
         std::mem::take(&mut self.events)
     }
-    fn helper(&mut self, call: HelperCall<'_>) -> Result<Value, HelperError> {
+    fn helper(&mut self, call: HelperCall<'_>) -> Result<HelperResult, HelperError> {
         match call.name {
             "read" => self.read_helper(call),
-            "grep" => self.grep_helper(call),
-            "replace" => self.replace_helper(call),
+            "grep" => self.grep_helper(call).map(HelperResult::Json),
+            "replace" => self.replace_helper(call).map(HelperResult::Json),
             name => Err(raise(
                 "NameError",
                 format!("name '{name}' is not available in this session"),
@@ -1385,8 +1385,6 @@ impl OsBackend for HostFs {
 }
 const GREP_MAX_FILE_BYTES: u64 = 4 * 1024 * 1024;
 const GREP_MAX_ENTRIES: u64 = 20_000;
-const GREP_MAX_LINE_CHARS: usize = 400;
-const GREP_MAX_TEXT_CHARS: usize = 200_000;
 const REPLACE_MAX_BYTES: u64 = 32 * 1024 * 1024;
 const DIFF_MAX_LINES: usize = 60;
 const DIFF_MAX_CHARS: usize = 4_000;
@@ -1410,15 +1408,49 @@ impl HostFs {
             None => virtual_path(p, platform()),
         }
     }
-    fn read_helper(&mut self, mut call: HelperCall<'_>) -> Result<Value, HelperError> {
-        let mut a = Bound::new(
-            "read",
-            &["path", "start", "end", "numbered"],
-            3,
-            1,
-            &mut call,
-        )?;
+    fn read_helper(&mut self, mut call: HelperCall<'_>) -> Result<HelperResult, HelperError> {
+        let byte_mode =
+            call.kwargs.contains_key("byte_offset") || call.kwargs.contains_key("byte_count");
+        let mut a = if byte_mode {
+            Bound::new(
+                "read",
+                &["path", "byte_count", "byte_offset"],
+                1,
+                2,
+                &mut call,
+            )?
+        } else {
+            Bound::new(
+                "read",
+                &["path", "start", "end", "numbered"],
+                3,
+                1,
+                &mut call,
+            )?
+        };
         let path = a.path("path", None)?;
+        let range = if byte_mode {
+            let offset = a.int("byte_offset", 0)?;
+            let count = a.int("byte_count", 0)?;
+            if offset < 0 || count < 0 {
+                return Err(raise(
+                    "ValueError",
+                    "read(): byte_offset and byte_count must be non-negative".into(),
+                ));
+            }
+            if count as u64 > call.max_result_bytes {
+                return Err(raise(
+                    "RuntimeError",
+                    format!(
+                        "read(): byte_count exceeds the {} byte result limit",
+                        call.max_result_bytes
+                    ),
+                ));
+            }
+            Some((offset as u64, count as u64))
+        } else {
+            None
+        };
         let start = a.int("start", 1)?;
         let end = a.optional_int("end")?;
         let numbered = a.flag("numbered", true)?;
@@ -1433,7 +1465,14 @@ impl HostFs {
             self.guard_filename(&raw).map_err(failed)?;
         }
         reject_dir(&p).map_err(failed)?;
-        let file = fs::File::open(&p).map_err(failed)?;
+        let mut file = fs::File::open(&p).map_err(failed)?;
+        if let Some((offset, count)) = range {
+            file.seek(SeekFrom::Start(offset)).map_err(failed)?;
+            let mut bytes = Vec::new();
+            file.take(count).read_to_end(&mut bytes).map_err(failed)?;
+            self.record("read", &p, bytes.len() as u64);
+            return Ok(HelperResult::Bytes(bytes));
+        }
         let refusal = match (start, end) {
             (0, _) => Some("start must be 1 or more, or negative to count from the end (-40 reads the last 40 lines)".to_string()),
             (start, Some(_)) if start < 0 => {
@@ -1544,9 +1583,11 @@ impl HostFs {
             .into_iter()
             .map(|(n, text)| (n, text.unwrap_or_default()));
         if !numbered {
-            return Ok(Value::String(picked.map(|(_, l)| l).collect()));
+            return Ok(HelperResult::Json(Value::String(
+                picked.map(|(_, l)| l).collect(),
+            )));
         }
-        Ok(Value::String(
+        Ok(HelperResult::Json(Value::String(
             picked
                 .map(|(n, line)| {
                     let line = line.strip_suffix('\n').unwrap_or(&line);
@@ -1554,7 +1595,7 @@ impl HostFs {
                     format!("{n:>width$} | {line}\n")
                 })
                 .collect(),
-        ))
+        )))
     }
     fn grep_helper(&mut self, mut call: HelperCall<'_>) -> Result<Value, HelperError> {
         let mut a = Bound::new(
@@ -1764,58 +1805,61 @@ impl HostFs {
             }
         }
         preview.matches.truncate(safe_end.hits as usize);
-        preview.text.lines.truncate(safe_end.rows);
+        preview.text.truncate(safe_end.text_bytes);
         let matches = preview.matches;
         let returned = safe_end.hits;
         let notice = "Privacy rules changed during grep; previews stop before the first withheld file.";
         let stopped = listing.truncated || over_budget;
         if data {
             let mut result = json!({
-                "matches": matches,
+                "matches": [],
                 "total": total,
                 "truncated": total > returned || stopped,
                 "files_searched": searched,
                 "files_skipped": skipped.total(),
             });
+            result["matches"] = Value::Array(matches);
             if first_denied.is_some() { result["notice"] = json!(notice); }
             return Ok(result);
         }
-        let mut text = preview.text.lines;
-        if first_denied.is_some() { text.push(notice.into()); }
-        if safe_end.cut {
-            text.push(format!(
-                "… output cut at {} characters; narrow the search",
-                thousands(GREP_MAX_TEXT_CHARS as u64)
-            ));
+        let mut text = preview.text;
+        let mut push = |line: String| {
+            if !text.is_empty() {
+                text.push('\n');
+            }
+            text.push_str(&line);
+        };
+        if first_denied.is_some() {
+            push(notice.into());
         }
         if total == 0 {
-            text.push(format!(
+            push(format!(
                 "no matches (searched {})",
                 counted(searched, "file")
             ));
         }
         if total > returned && first_denied.is_none() {
-            text.push(format!(
+            push(format!(
                 "… {} more matches not shown (limit {limit}); narrow the pattern or raise limit",
                 thousands(total - returned)
             ));
         }
         if listing.truncated {
-            text.push(format!(
+            push(format!(
                 "stopped early: the file listing of {shown} stopped at {} entries; counts cover only the files searched; narrow path or glob",
                 thousands(GREP_MAX_ENTRIES)
             ));
         }
         if over_budget {
-            text.push(format!(
+            push(format!(
                 "stopped early: the files to search hold more than {}; counts cover only the files searched; narrow path or glob",
                 size(self.config.max_scan_bytes)
             ));
         }
         if let Some(skipped) = skipped.describe() {
-            text.push(format!("skipped: {skipped}"));
+            push(format!("skipped: {skipped}"));
         }
-        Ok(Value::String(text.join("\n")))
+        Ok(Value::String(text))
     }
     fn replace_helper(&mut self, mut call: HelperCall<'_>) -> Result<Value, HelperError> {
         let mut a = Bound::new("replace", &["path", "old", "new", "count"], 3, 3, &mut call)?;
@@ -2659,35 +2703,38 @@ fn size(bytes: u64) -> String {
     }
 }
 
-fn cut_line(line: &str) -> String {
-    match line.char_indices().nth(GREP_MAX_LINE_CHARS) {
-        Some((end, _)) => format!("{}…", &line[..end]),
-        None => line.into(),
-    }
-}
-
-/// The only per-hit state retained after scanning a file is bounded display output.
+/// Only hits selected by the caller’s limit need to be retained.
 /// Per-file counts and prefix offsets let the final policy fence remove revoked input.
 #[derive(Default, Clone, Copy)]
 struct PreviewEnd {
     hits: u64,
-    rows: usize,
-    cut: bool,
+    text_bytes: usize,
 }
 
 #[derive(Default)]
 struct GrepPreview {
     matches: Vec<Value>,
-    text: Text,
+    text: String,
     hits: u64,
 }
 
 impl GrepPreview {
     fn end(&self) -> PreviewEnd {
-        PreviewEnd { hits: self.hits, rows: self.text.lines.len(), cut: self.text.cut }
+        PreviewEnd {
+            hits: self.hits,
+            text_bytes: self.text.len(),
+        }
     }
 
-    fn scan(&mut self, name: &str, text: &str, regex: &regex::Regex, limit: u64, context: usize, data: bool) -> u64 {
+    fn scan(
+        &mut self,
+        name: &str,
+        text: &str,
+        regex: &regex::Regex,
+        limit: u64,
+        context: usize,
+        data: bool,
+    ) -> u64 {
         let text = text.strip_prefix('\u{feff}').unwrap_or(text);
         let mut count = 0;
         let mut visible = Vec::new();
@@ -2697,8 +2744,9 @@ impl GrepPreview {
             if self.hits < limit {
                 self.hits += 1;
                 if data {
-                    self.matches.push(json!({"path": name, "line": i + 1, "text": cut_line(line)}));
-                } else if !self.text.cut {
+                    self.matches
+                        .push(json!({"path": name, "line": i + 1, "text": line}));
+                } else {
                     visible.push(i);
                 }
             }
@@ -2724,37 +2772,26 @@ fn grep_many_matching_files_retain_only_the_requested_preview() {
             std::fs::write(&path, "fixture data\n".repeat(4096)).unwrap();
             total += preview.scan(&name, &std::fs::read_to_string(path).unwrap(), &regex, 1, 0, data);
             assert_eq!(preview.hits, 1);
-            assert!(preview.matches.len() + preview.text.lines.len() <= 1);
-            assert!(preview.matches.iter().map(|row| row.to_string().len()).sum::<usize>()
-                + preview.text.lines.iter().map(String::len).sum::<usize>() < 128);
+            assert_eq!(preview.matches.len() + preview.text.lines().count(), 1);
+            assert!(
+                preview
+                    .matches
+                    .iter()
+                    .map(|row| row.to_string().len())
+                    .sum::<usize>()
+                    + preview.text.len()
+                    < 128
+            );
         }
         assert_eq!(total, 24 * 4096);
     }
 }
 
-/// Text output rows, kept until the next one would pass `GREP_MAX_TEXT_CHARS`.
-#[derive(Default)]
-struct Text {
-    lines: Vec<String>,
-    chars: usize,
-    cut: bool,
-}
-impl Text {
-    fn push(&mut self, line: String) {
-        let added = line.chars().count() + usize::from(!self.lines.is_empty());
-        if self.cut || self.chars + added > GREP_MAX_TEXT_CHARS {
-            self.cut = true;
-            return;
-        }
-        self.chars += added;
-        self.lines.push(line);
-    }
-}
-
-fn context_groups(out: &mut Text, name: &str, text: &str, hits: &[usize], context: usize) {
+fn context_groups(out: &mut String, name: &str, text: &str, hits: &[usize], context: usize) {
+    use std::fmt::Write as _;
     let mut lines = text.lines().enumerate().peekable();
     let mut i = 0;
-    while i < hits.len() && !out.cut {
+    while i < hits.len() {
         let start = hits[i].saturating_sub(context);
         let mut end = hits[i] + context;
         let mut j = i + 1;
@@ -2762,24 +2799,20 @@ fn context_groups(out: &mut Text, name: &str, text: &str, hits: &[usize], contex
             end = hits[j] + context;
             j += 1;
         }
-        if context > 0 && !out.lines.is_empty() {
-            out.push("--".into());
+        if context > 0 && !out.is_empty() {
+            out.push_str("\n--");
         }
         while let Some((k, line)) = lines.next_if(|(k, _)| *k <= end) {
             if k < start { continue; }
-            if out.cut {
-                return;
-            }
             let mark = if hits[i..j].binary_search(&k).is_ok() {
                 ':'
             } else {
                 '-'
             };
-            out.push(format!(
-                "{name}{mark}{}{mark} {}",
-                k + 1,
-                cut_line(line)
-            ));
+            if !out.is_empty() {
+                out.push('\n');
+            }
+            write!(out, "{name}{mark}{}{mark} {line}", k + 1).unwrap();
         }
         i = j;
     }

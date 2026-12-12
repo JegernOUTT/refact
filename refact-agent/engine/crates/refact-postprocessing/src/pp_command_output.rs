@@ -8,65 +8,32 @@ pub fn parse_output_filter_args(
     args: &HashMap<String, Value>,
     default: &OutputFilter,
 ) -> OutputFilter {
-    let output_filter_pattern = args
+    let grep = args
         .get("output_filter")
-        .and_then(|v| v.as_str())
-        .map(|s| s.to_string());
-
-    let output_limit = args.get("output_limit").and_then(|v| {
-        v.as_str()
-            .map(|s| s.to_string())
-            .or_else(|| v.as_u64().map(|n| n.to_string()))
+        .and_then(Value::as_str)
+        .unwrap_or_default();
+    let limit_lines = args.get("output_limit").and_then(|v| match v {
+        Value::String(s) => s.parse().ok(),
+        _ => v.as_u64().and_then(|n| usize::try_from(n).ok()),
     });
-
-    if output_filter_pattern.is_none() && output_limit.is_none() {
-        return default.clone();
-    }
-
-    let is_unlimited = output_limit
-        .as_deref()
-        .map(|s| s.eq_ignore_ascii_case("all") || s.eq_ignore_ascii_case("full"))
-        .unwrap_or(false);
-
-    let limit_lines = if is_unlimited {
-        usize::MAX
-    } else {
-        output_limit
-            .as_deref()
-            .and_then(|s| s.parse::<usize>().ok())
-            .unwrap_or(default.limit_lines)
-    };
-
-    let skip_filtering = is_unlimited && output_filter_pattern.is_none();
-
     OutputFilter {
-        limit_lines,
-        limit_chars: if is_unlimited {
-            usize::MAX
-        } else {
-            limit_lines.saturating_mul(200)
-        },
-        valuable_top_or_bottom: default.valuable_top_or_bottom.clone(),
-        grep: output_filter_pattern.unwrap_or_else(|| {
-            if is_unlimited {
-                String::new()
-            } else {
-                default.grep.clone()
-            }
-        }),
+        limit_lines: limit_lines.unwrap_or(usize::MAX),
+        grep: grep.to_owned(),
         grep_context_lines: default.grep_context_lines,
-        remove_from_output: default.remove_from_output.clone(),
-        limit_tokens: if is_unlimited {
-            None
-        } else {
-            Some(limit_lines.saturating_mul(50))
-        },
-        skip: skip_filtering,
+        valuable_top_or_bottom: default.valuable_top_or_bottom.clone(),
+        skip: grep.is_empty() && limit_lines.is_none(),
+        ..OutputFilter::no_limits()
     }
 }
 
 pub fn output_mini_postprocessing(filter: &OutputFilter, output: &str) -> String {
-    if filter.skip {
+    if filter.skip
+        || (filter.limit_lines == usize::MAX
+            && filter.limit_chars == usize::MAX
+            && filter.limit_tokens.is_none()
+            && filter.grep.is_empty()
+            && filter.remove_from_output.is_empty())
+    {
         return output.to_string();
     }
 
@@ -90,12 +57,13 @@ pub fn output_mini_postprocessing(filter: &OutputFilter, output: &str) -> String
 
     if !filter.grep.is_empty() {
         if let Ok(re) = Regex::new(&filter.grep) {
+            ratings.fill(0.0);
             for (i, line) in lines.iter().enumerate() {
                 if re.is_match(line) {
                     // A requested match must survive before its surrounding context
                     // consumes the output budget.
                     ratings[i] = 2.0;
-                    for j in 1..=filter.grep_context_lines {
+                    for j in 1..=filter.grep_context_lines.min(lines.len()) {
                         if i >= j {
                             ratings[i - j] = ratings[i - j].max(1.0);
                         }
@@ -243,16 +211,26 @@ mod tests {
     }
 
     #[test]
-    fn explicit_line_limit_retains_four_character_token_allowance() {
-        let filter = parse_output_filter_args(
-            &HashMap::from([("output_limit".into(), Value::from("40"))]),
-            &OutputFilter::default(),
+    fn explicit_line_or_regex_selection_has_no_hidden_character_budget() {
+        let long = "界".repeat(40_000);
+        let output = format!("{long}\n{}hit\n", "unrelated\n".repeat(100));
+        let default = OutputFilter::default();
+        let all = parse_output_filter_args(&HashMap::new(), &default);
+        assert_eq!(output_mini_postprocessing(&all, &output), output);
+        let first = parse_output_filter_args(
+            &HashMap::from([("output_limit".into(), Value::from("1"))]),
+            &default,
         );
-        let output = "x".repeat(6000);
-        assert_eq!(
-            output_mini_postprocessing(&filter, &output),
-            format!("{output}\n")
+        let selected = output_mini_postprocessing(&first, &output);
+        assert!(selected.starts_with(&long));
+        assert!(!selected.contains("hit"));
+        let grep = parse_output_filter_args(
+            &HashMap::from([("output_filter".into(), Value::from("hit"))]),
+            &default,
         );
+        let selected = output_mini_postprocessing(&grep, &output);
+        assert!(selected.contains("hit\n"));
+        assert!(!selected.contains(&long));
     }
 
     #[test]

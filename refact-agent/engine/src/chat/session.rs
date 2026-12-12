@@ -1238,6 +1238,7 @@ impl ChatSession {
             settings: Default::default(),
             chat_id: chat_id.clone(),
             instant_enrichment_epoch: 0,
+            knowledge_followups: Default::default(),
             instant_enrichment_results: VecDeque::new(),
             runner_lease: None,
             runner_custody: Default::default(),
@@ -1454,6 +1455,7 @@ impl ChatSession {
             settings: Default::default(),
             chat_id,
             instant_enrichment_epoch: 0,
+            knowledge_followups: Default::default(),
             instant_enrichment_results: VecDeque::new(),
             runner_lease: None,
             runner_custody: Default::default(),
@@ -3955,6 +3957,7 @@ impl ChatSession {
     pub(crate) fn invalidate_instant_enrichment(&mut self) {
         self.instant_enrichment_epoch = self.instant_enrichment_epoch.wrapping_add(1);
         self.instant_enrichment_results.clear();
+        self.knowledge_followups = Default::default();
     }
 
     /// Takes a late lookup result only before `deadline`, the lookup's own, checked after the

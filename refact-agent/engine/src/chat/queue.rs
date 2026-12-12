@@ -84,21 +84,10 @@ pub fn worktree_disabled_message(worktree: Option<&WorktreeMeta>) -> ChatMessage
 }
 
 fn manual_context_files_message(context_files: &[serde_json::Value]) -> Option<ChatMessage> {
-    const MAX_CTX_FILES: usize = 5;
-    const MAX_TOTAL_CHARS: usize = 50_000;
-    let mut validated: Vec<crate::call_validation::ContextFile> = Vec::new();
-    let mut total_chars = 0usize;
-    for v in context_files.iter().take(MAX_CTX_FILES) {
-        if let Ok(file) = serde_json::from_value::<crate::call_validation::ContextFile>(v.clone()) {
-            let chars = file.file_content.chars().count();
-            if total_chars + chars <= MAX_TOTAL_CHARS {
-                total_chars += chars;
-                validated.push(file);
-            } else {
-                continue;
-            }
-        }
-    }
+    let validated: Vec<crate::call_validation::ContextFile> = context_files
+        .iter()
+        .filter_map(|file| serde_json::from_value(file.clone()).ok())
+        .collect();
     (!validated.is_empty()).then(|| ChatMessage {
         message_id: Uuid::new_v4().to_string(),
         role: "context_file".to_string(),
@@ -3654,6 +3643,32 @@ mod tests {
     use std::collections::HashMap;
     use std::path::Path;
     use std::process::Command;
+
+    #[test]
+    fn manual_context_preserves_every_valid_attachment_in_order() {
+        let large = format!("{}\nend", "界".repeat(50_001));
+        let mut input = vec![json!({
+            "file_name": "large.md", "file_content": large, "line1": 1, "line2": 2
+        })];
+        input.push(serde_json::Value::Null);
+        for i in 1..=6 {
+            input.push(json!({
+                "file_name": format!("{i}.md"), "file_content": "ok", "line1": 1, "line2": 1
+            }));
+        }
+        let message = manual_context_files_message(&input).unwrap();
+        assert_eq!(message.tool_call_id, "manual_memory_enrichment");
+        let ChatContent::ContextFiles(files) = message.content else {
+            panic!("expected context files");
+        };
+        assert_eq!(files.len(), 7);
+        assert_eq!(files[0].file_content, large);
+        assert_eq!(files[0].line2, 2);
+        for (i, file) in files.iter().enumerate().skip(1) {
+            assert_eq!(file.file_name, format!("{i}.md"));
+        }
+        assert!(manual_context_files_message(&[serde_json::Value::Null]).is_none());
+    }
 
     #[tokio::test]
     async fn deferred_confirmation_resume_binds_the_paused_assistant() {

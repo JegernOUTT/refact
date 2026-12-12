@@ -104,7 +104,7 @@ pub fn functions() -> Vec<EngineFn> {
                 "start":{"type":"integer","minimum":0,"description":"First index; the last `limit` messages by default."},
                 "limit":{"type":"integer","minimum":1,"maximum":200,"description":"Messages to return; 50 by default."},
                 "roles":{"type":"array","minItems":1,"uniqueItems":true,"items":{"enum":ROLES}},
-                "max_chars":{"type":"integer","minimum":100,"maximum":20000,"description":"Characters of text per message; 4000 by default."}
+                "max_chars":{"type":"integer","minimum":100,"maximum":20000,"description":"Optional character limit per message; full text by default."}
             }}),
             output: || Some(messages_schema(true)),
             handler: read,
@@ -117,8 +117,6 @@ pub fn functions() -> Vec<EngineFn> {
     .chain(trajectory_functions())
     .collect()
 }
-
-const LIVE_MAX: usize = 500;
 
 async fn child_scope(ctx: &EngineCtx) -> (bool, String) {
     let context = ctx.ccx.lock().await;
@@ -170,17 +168,17 @@ fn live<'a>(
             let goal = session.goal.as_ref().map(|goal| {
                 json!({"status":goal.status,"active":goal.active,"progress":goal.work_progress,"changes":session.goal_ledger_last_seq()})
             });
-            drop(session);
             if (!include_internal && matches!(chat.kind.as_str(), "internal" | "buddy"))
                 || (child && !own_tree)
             {
                 continue;
             }
             generating += usize::from(chat.session_state == "generating");
-            let mut row = json!({"id":chat.id,"title":chat.title.chars().take(200).collect::<String>(),"mode":chat.mode,"state":chat.session_state,"paused":chat.paused,"kind":chat.kind,"idle_ms":now.saturating_sub(chat.updated_at_ms),"this_chat":chat.id == ctx.chat_id,"own_tree":own_tree});
-            if let Some(project_root) = chat.project_root {
-                row["project_root"] = json!(project_root);
+            let mut row = json!({"id":chat.id,"title":session.thread.title,"mode":session.thread.mode,"state":chat.session_state,"paused":chat.paused,"kind":chat.kind,"idle_ms":now.saturating_sub(chat.updated_at_ms),"this_chat":chat.id == ctx.chat_id,"own_tree":own_tree});
+            if let Some(project_root) = &session.work_project_root {
+                row["project_root"] = json!(project_root.to_string_lossy());
             }
+            drop(session);
             if let Some(run) = run {
                 row["run"] = json!(run);
             }
@@ -191,9 +189,8 @@ fn live<'a>(
         }
         rows.sort_by(|a, b| a["id"].as_str().cmp(&b["id"].as_str()));
         let total = rows.len();
-        rows.truncate(LIVE_MAX);
         let alias_error = with_aliases(&mut rows).await;
-        let mut data = json!({"chats":rows,"total":total,"truncated":total > LIVE_MAX});
+        let mut data = json!({"chats":rows,"total":total,"truncated":false});
         if let Some(error) = alias_error {
             data["alias_error"] = json!(error);
         }
@@ -232,7 +229,7 @@ fn list<'a>(
             .iter()
             .filter(|m| !child || m.root_chat_id.as_deref().unwrap_or(&m.id) == root || m.id == root)
             .map(|m| {
-                let mut row = json!({"id":m.id,"title":m.title.chars().take(200).collect::<String>(),"created_at":m.created_at,"updated_at":m.updated_at,"model":m.model,"mode":m.mode,"message_count":m.message_count,"total_tokens":m.total_tokens,"lines_added":m.total_lines_added,"lines_removed":m.total_lines_removed});
+                let mut row = json!({"id":m.id,"title":m.title,"created_at":m.created_at,"updated_at":m.updated_at,"model":m.model,"mode":m.mode,"message_count":m.message_count,"total_tokens":m.total_tokens,"lines_added":m.total_lines_added,"lines_removed":m.total_lines_removed});
                 for (key, value) in [
                     ("parent_id", &m.parent_id),
                     ("link_type", &m.link_type),
@@ -392,12 +389,10 @@ fn read<'a>(
         let (rows, _) = message_rows(slice, span.start, args, false);
         let mut output = EngineOutput::new(Value::Null, "");
         output.text = format!(
-            "messages {}..{} of {total} from {}",
-            span.start,
-            span.end,
-            title.chars().take(200).collect::<String>()
+            "messages {}..{} of {total} from {title}",
+            span.start, span.end
         );
-        output.data = json!({"chat_id":chat_id,"title":title.chars().take(200).collect::<String>(),"total":total,"start":span.start,"loaded":loaded,"digest":digest,"messages":rows});
+        output.data = json!({"chat_id":chat_id,"title":title,"total":total,"start":span.start,"loaded":loaded,"digest":digest,"messages":rows});
         Ok(output)
     })
 }
@@ -5192,11 +5187,10 @@ fn queue_rows(
         let delivery = item.command_type == refact_chat_api::DELIVERY_COMMAND_TYPE;
         let mut row = json!({"id":item.client_request_id,"kind":if delivery {"delivery"} else {"command"},"command_type":item.command_type,"priority":item.priority,"chars":item.preview.chars().count()});
         if delivery {
-            if deliveries.iter().any(|d| d.id == item.client_request_id) {
-                row["preview"] = json!(crate::integrations::mcp::redaction::scrub_text(
-                    &item.preview.chars().take(200).collect::<String>(),
-                    &[]
-                ));
+            if let Some(pending) = deliveries.iter().find(|d| d.id == item.client_request_id) {
+                let text = pending.preview_text();
+                row["chars"] = json!(text.chars().count());
+                row["preview"] = json!(crate::integrations::mcp::redaction::scrub_text(&text, &[]));
             }
         }
         if let Some(push) = item.push {

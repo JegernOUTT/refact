@@ -591,6 +591,7 @@ async fn rebuild_subchat_context(
         Ok(outcome) => match refact_core::active_context::make_reconstruction_report(
             prepend_compaction_preamble(&preamble, outcome.messages)
                 .into_iter()
+                .chain(crate::chat::context_rebuild::result_references(&input))
                 .chain(carried)
                 .collect(),
             refact_core::active_context::ReconstructionMetadata {
@@ -1303,6 +1304,15 @@ async fn resolve_subchat_params_in(
     scope: &crate::yaml_configs::mode_scope::ModeScope,
 ) -> Result<SubchatParameters, String> {
     let mut params = load_subchat_params_in(gcx.clone(), tool_name, scope).await?;
+    if matches!(
+        tool_name,
+        "memory_enrichment_rewrite" | "memo_extraction" | "kg_enrich" | "kg_deprecate"
+    ) {
+        params.subchat_model =
+            crate::knowledge::enrichment::project_memory_model(&gcx, scope.root())
+                .await
+                .ok_or_else(|| "No memory model configured; use local search".to_string())?;
+    }
     let model = resolve_subchat_model_for_tool(gcx.clone(), tool_name, &params).await?;
     let caps = try_load_caps_quickly_if_not_present(gcx.clone(), 0)
         .await
@@ -2158,9 +2168,9 @@ fn should_persist_subchat_trajectory(config: &SubchatConfig) -> bool {
     config.stateful || !matches!(config.tool_name.as_str(), "mode_transition" | "skill_fork")
 }
 
-fn is_tool_free_skill_fork(config: &SubchatConfig) -> bool {
+fn text_only_helper(config: &SubchatConfig) -> bool {
     !config.stateful
-        && config.tool_name == "skill_fork"
+        && matches!(config.tool_name.as_str(), "skill_fork" | "memory_analyst" | "memo_extraction" | "kg_enrich" | "kg_deprecate")
         && matches!(config.tools, ToolsPolicy::None)
 }
 
@@ -2995,6 +3005,7 @@ async fn run_subchat_with_lease_body(
                 .worktree
                 .as_ref()
                 .map(|worktree| worktree.source_workspace_root.clone())
+                .or_else(|| config.bound_scope.as_ref()?.root().map(std::path::Path::to_owned))
                 .or_else(|| {
                     gcx.documents_state
                         .workspace_folders
@@ -4212,7 +4223,7 @@ async fn runner_model_turn_with_phase(
                 live_thread.as_ref(),
                 history,
                 invocation_governance.clone(),
-                is_tool_free_skill_fork(config),
+                text_only_helper(config),
             );
             tokio::pin!(generation);
             if let Some(agent_id) = agent_id.as_deref() {
@@ -4605,8 +4616,8 @@ async fn run_subchat_loop(
         if has_final_answer(&messages) {
             break;
         }
-        if is_tool_free_skill_fork(config) {
-            return Err("Tool-free skill fork did not produce a final text answer".into());
+        if text_only_helper(config) {
+            return Err(format!("Tool-free {} did not produce a final text answer", config.tool_name));
         }
 
         // Tool boundary: the provider outcome above is retained; a pause

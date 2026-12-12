@@ -181,7 +181,7 @@ async fn search_respects_top_n_and_reflects_updates_and_deletions() {
 }
 
 #[test]
-fn format_marks_truncated_previews_and_coverage_gaps() {
+fn format_preserves_the_selected_hit_and_reports_coverage_gaps() {
     let hit = TrajectoryHit {
         trajectory_id: "t".into(),
         title: "Title".into(),
@@ -195,13 +195,11 @@ fn format_marks_truncated_previews_and_coverage_gaps() {
         pending: 4,
         over_cap: 7,
     };
-    let output = format_search_output(&[hit], &stats, 4);
-    assert!(output.contains(
-        "📁 t\n📌 Title\n⭐ Relevance: 100%\n📍 Messages: 2-5\n\nabcd\n⚠️ showing 4 of 10"
-    ));
+    let output = format_search_output(&[hit], &stats);
+    assert!(output.contains("📁 t\n📌 Title\n⭐ Relevance: 100%\n📍 Messages: 2-5\n\nabcdefghij\n"));
     assert!(output.contains("4 changed trajectories were not indexed yet"));
     assert!(output.contains("7 older trajectories are beyond the search cap"));
 
-    let empty = format_search_output(&[], &RefreshStats::default(), 4);
+    let empty = format_search_output(&[], &RefreshStats::default());
     assert_eq!(empty, NO_MATCHING_TRAJECTORIES);
 }

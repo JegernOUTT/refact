@@ -68,7 +68,6 @@ const CAT_EXPANSION_PROBE_FACTOR: usize = 4;
 
 struct CatLimits {
     max_input_paths: usize,
-    max_lines: usize,
     max_expanded_files: usize,
     max_file_bytes: usize,
 }
@@ -78,7 +77,6 @@ impl CatLimits {
         let settings = crate::runtime_settings::current();
         Self {
             max_input_paths: settings.cat_max_input_paths,
-            max_lines: settings.cat_max_lines,
             max_expanded_files: settings.cat_max_expanded_files,
             max_file_bytes: settings.cat_max_file_bytes,
         }
@@ -109,7 +107,7 @@ struct CatResolvedPath {
 fn parse_cat_args(
     args: &HashMap<String, Value>,
     max_input_paths: usize,
-) -> Result<(Vec<CatPathRequest>, Vec<String>, Vec<String>), String> {
+) -> Result<(Vec<CatPathRequest>, Vec<String>), String> {
     fn try_parse_line_range(s: &str) -> Result<Option<(usize, usize)>, String> {
         let s = s.trim();
 
@@ -167,15 +165,11 @@ fn parse_cat_args(
         });
     }
 
-    let mut notices = Vec::new();
     if paths.len() > max_input_paths {
-        notices.push(format!(
-            "⚠️ showing {} of {} requested paths (limit: cat_max_input_paths = {}). 💡 Raise cat_max_input_paths in trajectory settings or call cat() again for the rest.",
-            max_input_paths,
-            paths.len(),
-            max_input_paths
+        return Err(format!(
+            "Requested {} paths, exceeding cat_max_input_paths ({max_input_paths})",
+            paths.len()
         ));
-        paths.truncate(max_input_paths);
     }
 
     let symbols = match args.get("symbols") {
@@ -193,7 +187,7 @@ fn parse_cat_args(
         None => vec![],
     };
 
-    Ok((paths, symbols, notices))
+    Ok((paths, symbols))
 }
 
 #[async_trait]
@@ -223,7 +217,7 @@ impl Tool for ToolCat {
     ) -> Result<(bool, Vec<ContextEnum>), String> {
         let mut corrections = false;
         let limits = CatLimits::current();
-        let (paths, symbols, mut input_notices) = parse_cat_args(args, limits.max_input_paths)?;
+        let (paths, symbols) = parse_cat_args(args, limits.max_input_paths)?;
         let (gcx, execution_scope, current_model, memory_reader) = {
             let cgcx = ccx.lock().await;
             (
@@ -241,14 +235,12 @@ impl Tool for ToolCat {
         let (
             filenames_present,
             symbols_not_found,
-            mut not_found_messages,
+            not_found_messages,
             context_enums,
             multimodal,
             scope_notices,
             mut output,
-        ) = paths_and_symbols_to_cat_with_path_ranges(ccx.clone(), paths, symbols, &limits).await;
-        input_notices.append(&mut not_found_messages);
-        let not_found_messages = input_notices;
+        ) = paths_and_symbols_to_cat_with_path_ranges(ccx.clone(), paths, symbols, &limits).await?;
 
         let mut content = format_scope_notices(&scope_notices);
         if !filenames_present.is_empty() {
@@ -299,9 +291,6 @@ impl Tool for ToolCat {
             if let ContextEnum::ContextFile(file) = result {
                 references.add_context_file(file, &roots, "read", "cat");
             }
-        }
-        if expansion_capped_from_messages(&not_found_messages) {
-            references.mark_truncated();
         }
 
         // Append related memories (short form) based on involved file paths.
@@ -371,30 +360,6 @@ impl Tool for ToolCat {
 
         Ok((corrections, results))
     }
-}
-
-fn expansion_capped_from_messages(messages: &[String]) -> bool {
-    messages
-        .iter()
-        .any(|message| message.contains("directory expansion:"))
-}
-
-fn expansion_cap_notice(
-    shown: usize,
-    seen_total: usize,
-    total_is_lower_bound: bool,
-    limit: usize,
-) -> String {
-    let total = seen_total.max(shown);
-    let total_text = if total_is_lower_bound {
-        format!("{}+", total)
-    } else {
-        total.to_string()
-    };
-    format!(
-        "⚠️ directory expansion: showing {} of {} files (limit: cat_max_expanded_files = {}). 💡 Narrow the path, cat() specific files, or raise cat_max_expanded_files in trajectory settings.",
-        shown, total_text, limit
-    )
 }
 
 // todo: we can extract if from pipe, however PathBuf does not implement it
@@ -489,17 +454,6 @@ async fn load_image(
     let m_content = base64::Engine::encode(&base64::engine::general_purpose::STANDARD, &data);
 
     MultimodalElement::new(f_type.clone(), m_content)
-}
-
-fn clamp_cat_line_range(
-    line_range: Option<CatLineRange>,
-    max_range_span: usize,
-) -> Option<CatLineRange> {
-    line_range.map(|(start, end)| {
-        let start = start.max(1);
-        let max_end = start.saturating_add(max_range_span.saturating_sub(1));
-        (start, end.min(max_end))
-    })
 }
 
 fn cat_resolved_path_key(path: &str) -> String {
@@ -625,15 +579,18 @@ async fn paths_and_symbols_to_cat_with_path_ranges(
     paths: Vec<CatPathRequest>,
     arg_symbols: Vec<String>,
     limits: &CatLimits,
-) -> (
-    Vec<String>,
-    Vec<String>,
-    Vec<String>,
-    Vec<ContextEnum>,
-    Vec<MultimodalElement>,
-    Vec<String>,
-    CatOutput,
-) {
+) -> Result<
+    (
+        Vec<String>,
+        Vec<String>,
+        Vec<String>,
+        Vec<ContextEnum>,
+        Vec<MultimodalElement>,
+        Vec<String>,
+        CatOutput,
+    ),
+    String,
+> {
     let mut output = CatOutput::default();
     let (gcx, top_n, execution_scope, abort_flag, current_model) = {
         let cgcx = ccx.lock().await;
@@ -658,9 +615,15 @@ async fn paths_and_symbols_to_cat_with_path_ranges(
     let mut resolved_paths = vec![];
     let mut seen_by_path = HashMap::new();
     let mut expanded_files_count: usize = 0;
-    let mut expansion_capped = false;
-    let mut expansion_seen_files: usize = 0;
-    let mut expansion_total_is_lower_bound = false;
+    let admit_directory = |count: usize, truncated: bool| {
+        if truncated || count > limits.max_expanded_files {
+            return Err(format!(
+                "Directory expansion exceeds the scan or cat_max_expanded_files limit ({}); select fewer files",
+                limits.max_expanded_files
+            ));
+        }
+        Ok(())
+    };
     let expansion_probe_budget = limits
         .max_expanded_files
         .saturating_mul(CAT_EXPANSION_PROBE_FACTOR)
@@ -670,7 +633,7 @@ async fn paths_and_symbols_to_cat_with_path_ranges(
         if aborted() {
             break;
         }
-        let line_range = clamp_cat_line_range(request.line_range, limits.max_lines);
+        let line_range = request.line_range;
         let p = request.path;
         if execution_scope
             .as_ref()
@@ -708,15 +671,8 @@ async fn paths_and_symbols_to_cat_with_path_ranges(
                                 filter_filename_candidates(
                                     &mut listing.files, &gcx, &current_model, PathBuf::as_path,
                                 );
-                                expansion_capped |= listing.truncated;
-                                expansion_total_is_lower_bound |= listing.truncated;
-                                expansion_seen_files =
-                                    expansion_seen_files.saturating_add(listing.files.len());
+                                admit_directory(expanded_files_count + listing.files.len(), listing.truncated)?;
                                 for file in listing.files {
-                                    if expanded_files_count >= limits.max_expanded_files {
-                                        expansion_capped = true;
-                                        break;
-                                    }
                                     let file_str = file.to_string_lossy().to_string();
                                     push_cat_resolved_file(
                                         &mut resolved_paths,
@@ -812,17 +768,10 @@ async fn paths_and_symbols_to_cat_with_path_ranges(
                 false,
                 expansion_probe_budget,
                 Some(&abort_flag),
-            )
-            .unwrap_or_default();
+            )?;
             filter_filename_candidates(&mut listing.files, &gcx, &current_model, PathBuf::as_path);
-            expansion_capped |= listing.truncated;
-            expansion_total_is_lower_bound |= listing.truncated;
-            expansion_seen_files = expansion_seen_files.saturating_add(listing.files.len());
+            admit_directory(expanded_files_count + listing.files.len(), listing.truncated)?;
             for file in listing.files {
-                if expanded_files_count >= limits.max_expanded_files {
-                    expansion_capped = true;
-                    break;
-                }
                 let file_str = file.to_string_lossy().to_string();
                 push_cat_resolved_file(
                     &mut resolved_paths,
@@ -834,15 +783,6 @@ async fn paths_and_symbols_to_cat_with_path_ranges(
                 expanded_files_count += 1;
             }
         }
-    }
-
-    if expansion_capped {
-        not_found_messages.push(expansion_cap_notice(
-            expanded_files_count,
-            expansion_seen_files,
-            expansion_total_is_lower_bound,
-            limits.max_expanded_files,
-        ));
     }
 
     let read_context = prepare_model_file_read_context(gcx.clone(), current_model).await;
@@ -983,10 +923,7 @@ async fn paths_and_symbols_to_cat_with_path_ranges(
             filenames_present.push(p.clone());
             image_counter += 1;
             if image_counter > CAT_MAX_IMAGES_CNT {
-                if image_counter == CAT_MAX_IMAGES_CNT + 1 {
-                    not_found_messages.push(format!("⚠️ showing {} of {} images (limit: {}). 💡 Call cat() separately for remaining images", CAT_MAX_IMAGES_CNT, resolved_paths.iter().filter(|request| get_file_type(&PathBuf::from(&request.path)).starts_with("image/")).count(), CAT_MAX_IMAGES_CNT));
-                }
-                continue;
+                return Err(format!("Too many images for one cat call (limit: {CAT_MAX_IMAGES_CNT})"));
             }
             match load_image(
                 p,
@@ -1025,20 +962,11 @@ async fn paths_and_symbols_to_cat_with_path_ranges(
                                     "⚠️ line {} is beyond file end ({} lines). 💡 Use cat('{}:1-{}')",
                                     start, total_lines, p, total_lines
                                 ));
-                                (1, total_lines.min(limits.max_lines))
-                            } else {
-                                (start, end)
+                                continue;
                             }
+                            (start, end)
                         }
-                        None => {
-                            if total_lines > limits.max_lines {
-                                not_found_messages.push(format!(
-                                    "⚠️ {} has {} lines, showing first {} lines (limit: cat_max_lines = {}). 💡 Use cat('{}:START-END') to read specific line ranges or raise cat_max_lines in trajectory settings",
-                                    p, total_lines, limits.max_lines, limits.max_lines, p
-                                ));
-                            }
-                            (1, total_lines.min(limits.max_lines))
-                        }
+                        None => (1, total_lines),
                     };
 
                     output.files.push(CatFileOutput {
@@ -1067,11 +995,9 @@ async fn paths_and_symbols_to_cat_with_path_ranges(
                 }
                 Err(e) => {
                     if e.contains("byte search limit") {
-                        filenames_present
-                            .push(refact_core::chat_types::normalize_file_name(p.clone()));
-                        not_found_messages.push(format!(
-                            "⚠️ {} exceeds the {} byte read limit and was skipped (limit: cat_max_file_bytes = {}). 💡 Use cat('{}:START-END') to read a specific line range or raise cat_max_file_bytes in trajectory settings.",
-                            p, limits.max_file_bytes, limits.max_file_bytes, p
+                        return Err(format!(
+                            "{p} exceeds cat_max_file_bytes ({})",
+                            limits.max_file_bytes
                         ));
                     } else {
                         not_found_messages.push(format!("{}: {}", p, e));
@@ -1084,26 +1010,24 @@ async fn paths_and_symbols_to_cat_with_path_ranges(
         ContextEnum::ContextFile(cf) if !cf.symbols.is_empty() => Some(cf),
         _ => None,
     }) {
-        if let Ok(text) = get_file_text_from_memory_or_disk_for_model_context_with_context(
+        let text = get_file_text_from_memory_or_disk_for_model_context_with_context(
             gcx.clone(),
             &PathBuf::from(&cf.file_name),
             &read_context,
             Some(limits.max_file_bytes),
         )
-        .await
-        {
-            output.files.push(CatFileOutput {
-                path: cf.file_name.clone(),
-                line1: cf.line1,
-                line2: cf.line2,
-                content: text
-                    .split_inclusive('\n')
-                    .skip(cf.line1.saturating_sub(1))
-                    .take(cf.line2.saturating_sub(cf.line1).saturating_add(1))
-                    .collect(),
-                total_lines: Some(text.lines().count()),
-            });
-        }
+        .await?;
+        output.files.push(CatFileOutput {
+            path: cf.file_name.clone(),
+            line1: cf.line1,
+            line2: cf.line2,
+            content: text
+                .split_inclusive('\n')
+                .skip(cf.line1.saturating_sub(1))
+                .take(cf.line2.saturating_sub(cf.line1).saturating_add(1))
+                .collect(),
+            total_lines: Some(text.lines().count()),
+        });
     }
     for cf in context_enums.iter().filter_map(|x| {
         if let ContextEnum::ContextFile(cf) = x {
@@ -1114,7 +1038,7 @@ async fn paths_and_symbols_to_cat_with_path_ranges(
     }) {
         filenames_present.push(cf.file_name.clone());
     }
-    (
+    Ok((
         filenames_present,
         symbols_not_found,
         not_found_messages,
@@ -1122,7 +1046,7 @@ async fn paths_and_symbols_to_cat_with_path_ranges(
         multimodal,
         scope_notices,
         output,
-    )
+    ))
 }
 
 #[cfg(test)]
@@ -1256,6 +1180,61 @@ mod tests {
             .await
             .unwrap();
         results
+    }
+
+    #[tokio::test]
+    async fn cat_keeps_complete_long_files_and_explicit_spans() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("long.rs");
+        let middle = "body\r\n".repeat(5_001);
+        let full = format!("start\n{middle}end");
+        std::fs::write(&file, &full).unwrap();
+        let ccx = ccx_for_root(dir.path()).await;
+        for (suffix, start, end, expected) in [
+            ("", 1, 5_003, full.as_str()),
+            (":2-5002", 2, 5_002, middle.as_str()),
+        ] {
+            let results = run_cat(ccx.clone(), format!("{}{suffix}", file.display())).await;
+            assert_eq!(
+                context_file_ranges(&results),
+                [(normalized(&file), start, end)]
+            );
+            let ContextEnum::ChatMessage(message) = results.last().unwrap() else {
+                panic!("expected cat result");
+            };
+            let record = &message.extra[refact_tool_api::tool_output::TOOL_OUTPUT_EXTRA_KEY];
+            assert_eq!(record["files"][0]["content"].as_str(), Some(expected));
+        }
+        let results = run_cat(ccx, format!("{}:6000-7000", file.display())).await;
+        assert!(context_file_ranges(&results).is_empty());
+        assert!(tool_text(&results).contains("beyond file end"));
+    }
+
+    #[test]
+    fn cat_refuses_excess_requests_instead_of_returning_a_prefix() {
+        let error = parse_cat_args(&cat_args("a,b,c".into()), 2).unwrap_err();
+        assert!(error.contains("cat_max_input_paths"));
+    }
+
+    #[tokio::test]
+    async fn cat_rejects_excess_directory_expansion_instead_of_selecting_a_prefix() {
+        let dir = tempfile::tempdir().unwrap();
+        let src = dir.path().join("src");
+        write_lines(&src.join("first.rs"), 1);
+        write_lines(&src.join("second.rs"), 1);
+        let (paths, symbols) = parse_cat_args(&cat_args(src.display().to_string()), 1).unwrap();
+        let limits = CatLimits {
+            max_expanded_files: 1,
+            ..CatLimits::current()
+        };
+        let result = paths_and_symbols_to_cat_with_path_ranges(
+            ccx_for_root(dir.path()).await,
+            paths,
+            symbols,
+            &limits,
+        )
+        .await;
+        assert!(matches!(result, Err(error) if error.contains("cat_max_expanded_files")));
     }
 
     #[tokio::test]

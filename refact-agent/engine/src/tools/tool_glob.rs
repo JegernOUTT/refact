@@ -33,8 +33,7 @@ pub struct ToolGlob {
     pub config_path: String,
 }
 
-const DEFAULT_MAX_RESULTS: usize = 100;
-const CAP_MAX_RESULTS: usize = 1000;
+const DEFAULT_MAX_RESULTS: usize = usize::MAX;
 const MAX_GLOB_CANDIDATE_ENTRIES: usize = 20_000;
 
 const ABORTED_ERROR: &str = "⚠️ glob aborted before completion (cancelled by caller).";
@@ -135,7 +134,7 @@ fn parse_max_results(args: &HashMap<String, Value>) -> Result<usize, String> {
             .map_err(|_| "argument `max_results` must be a non-negative integer".to_string())?,
         Some(v) => return Err(format!("argument `max_results` is not an integer: {:?}", v)),
     };
-    Ok(value.clamp(1, CAP_MAX_RESULTS))
+    Ok(value.max(1))
 }
 
 #[async_trait]
@@ -155,7 +154,7 @@ impl Tool for ToolGlob {
                 &[
                     ("pattern", "string", "Glob pattern to match file paths, e.g. `**/*.rs`, `src/**/mod.rs`, `*.toml`. `*` matches within a path segment, `**` matches across directories."),
                     ("path", "string", "Optional scope: 'workspace' (default) for the whole workspace, 'dir/subdir/' (trailing slash) for a directory, or 'dir/file.ext' for a single file."),
-                    ("max_results", "integer", "Maximum number of paths to return (default 100, hard cap 1000)."),
+                    ("max_results", "integer", "Optional maximum number of paths to return (default: all matches)."),
                 ],
                 &["pattern"],
             ),
@@ -285,6 +284,27 @@ mod tests {
 
     fn pat(p: &str) -> Pattern {
         Pattern::new(p).unwrap()
+    }
+
+    #[test]
+    fn glob_returns_every_path_by_default_and_honors_requested_count() {
+        let files = (0..1002)
+            .map(|n| format!("/scope/{n:04}.rs"))
+            .collect::<Vec<_>>();
+        let mut args = HashMap::new();
+        for expected in [1002, 1001] {
+            let outcome = run_glob(
+                &pat("**/*.rs"),
+                &files,
+                parse_max_results(&args).unwrap(),
+                |_| true,
+                &AtomicBool::new(false),
+            )
+            .unwrap();
+            assert_eq!(outcome.matches, files[..expected]);
+            assert_eq!(outcome.truncated, expected < files.len());
+            args.insert("max_results".into(), Value::from(1001));
+        }
     }
 
     #[test]

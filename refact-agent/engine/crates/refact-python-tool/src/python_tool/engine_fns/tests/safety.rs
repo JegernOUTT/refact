@@ -192,20 +192,31 @@ async fn refusals_before_the_card_are_denied_and_reads_stay_not_needed() {
 }
 
 #[tokio::test]
-async fn a_too_large_result_after_an_applied_change_is_ok_and_truncated() {
+async fn an_oversized_applied_change_preserves_status_and_the_complete_output() {
     let (dir, app, _) = fixture().await;
     coordination(&dir, "python_max_nested_result_bytes: 65536\n");
     let path = path_of(&dir, "big");
     let task = spawn(
         &app,
-        &format!("r = await engine('testing.mark', path={path:?}, mode='big')\n[r['ok'], r['data'], r['truncated']]"),
+        &format!("r = await engine('testing.mark', path={path:?}, mode='big')\nr"),
     );
     let request = next_request(&app, &task).await;
     decide(&app, &request.request_id, Decision::AllowOnce)
         .await
         .unwrap();
     let m = finish(task).await;
-    assert_eq!(result(&m), json!([true, null, true]));
+    let handle = result(&m);
+    assert_eq!(handle["ok"], true);
+    assert_eq!(handle["error"], Value::Null);
+    assert_eq!(handle["truncated"], false);
+    assert!(handle.get("data").is_none());
+    let artifact = std::path::Path::new(m.extra["python"]["workspace_dir"].as_str().unwrap())
+        .join("artifacts")
+        .join(handle["artifact"]["path"].as_str().unwrap());
+    let stored: Value = serde_json::from_slice(&std::fs::read(artifact).unwrap()).unwrap();
+    assert_eq!(stored["data"], "x".repeat(200_000));
+    assert_eq!(stored["text"], "big");
+    assert_eq!(std::fs::read_to_string(path).unwrap(), "applied");
     assert_eq!(m.extra["python"]["calls"][0]["status"], "ok");
     assert_eq!(m.extra["python"]["engine_changes_total"], 1);
 }

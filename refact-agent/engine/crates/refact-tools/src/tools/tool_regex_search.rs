@@ -23,7 +23,6 @@ use itertools::Itertools;
 use regex::Regex;
 use serde_json::Value;
 use tokio::sync::Mutex as AMutex;
-use tracing::info;
 
 use crate::at_commands::at_commands::{vec_context_file_to_context_tools, AtCommandsContext};
 use crate::call_validation::{ChatMessage, ChatContent, ContextEnum, ContextFile};
@@ -45,21 +44,12 @@ use crate::tools::tools_description::{
 };
 use crate::knowledge_index::format_related_memories_section;
 use crate::tools::native_enrichment::{workspace_roots, NativeReferences};
-use refact_postprocessing::line_truncation::truncate_tool_line;
 
 pub struct ToolRegexSearch {
     pub config_path: String,
 }
 
 const DEFAULT_CONTEXT_LINES: usize = 5;
-const DEFAULT_MAX_FILES: usize = 50;
-const DEFAULT_MAX_MATCHES_PER_FILE: usize = 25;
-const DEFAULT_MAX_TOTAL_MATCHES: usize = 200;
-
-const CAP_CONTEXT_LINES: usize = 100;
-const CAP_MAX_FILES: usize = 1000;
-const CAP_MAX_MATCHES_PER_FILE: usize = 1000;
-const CAP_MAX_TOTAL_MATCHES: usize = 10000;
 const MAX_SEARCH_FILE_BYTES: u64 = 4 * 1024 * 1024;
 const MAX_SEARCH_CANDIDATE_ENTRIES: usize = 20_000;
 
@@ -94,15 +84,11 @@ fn format_preview(
         let lineno = idx + 1;
         let marker = if lineno == match_line { ">" } else { " " };
         if let Some(line) = lines.get(idx) {
-            out.push_str(&format!(
-                "{}{:>6} | {}\n",
-                marker,
-                lineno,
-                truncate_tool_line(line)
-            ));
+            out.push_str(&format!("{marker}{lineno:>6} | {line}\n"));
         }
     }
-    out.trim_end().to_string()
+    out.pop();
+    out
 }
 
 async fn search_single_file(
@@ -140,7 +126,7 @@ async fn search_single_file(
         if regex.is_match(line) {
             let match_line = line_idx + 1;
             let context_start_idx = line_idx.saturating_sub(context_lines);
-            let context_end_excl = (line_idx + context_lines + 1).min(lines.len());
+            let context_end_excl = (match_line.saturating_add(context_lines)).min(lines.len());
             let preview = format_preview(&lines, context_start_idx, context_end_excl, match_line);
             file_results.push(RegexMatch {
                 file_name: file_path.clone(),
@@ -150,7 +136,7 @@ async fn search_single_file(
                 preview,
                 text: (*line).to_string(),
             });
-            if file_results.len() >= max_matches_per_file {
+            if file_results.len() > max_matches_per_file {
                 break;
             }
         }
@@ -186,6 +172,7 @@ async fn search_files_with_regex(
     let mut matches = Vec::new();
     let mut files_scanned = 0;
     let mut files_matched = 0;
+    let mut stopped_early = false;
     'batches: for batch in ordered_files.chunks(MAX_CONCURRENT_FILE_READS) {
         if abort_flag.load(Ordering::Relaxed) {
             return Err(ABORTED_ERROR.to_string());
@@ -203,7 +190,7 @@ async fn search_files_with_regex(
                         file_path,
                         &regex_clone,
                         context_lines,
-                        max_matches_per_file,
+                        max_matches_per_file.min(max_total_matches),
                         &abort_clone,
                         &read_context,
                     )
@@ -217,19 +204,22 @@ async fn search_files_with_regex(
         if abort_flag.load(Ordering::Relaxed) {
             return Err(ABORTED_ERROR.to_string());
         }
-        files_scanned += batch_results.len();
-
         for mut file_matches in batch_results {
+            files_scanned += 1;
             if file_matches.is_empty() {
                 continue;
             }
-            files_matched += 1;
-            let remaining = max_total_matches.saturating_sub(matches.len());
-            file_matches.truncate(remaining);
-            matches.extend(file_matches);
-            if files_matched >= max_files || matches.len() >= max_total_matches {
+            if files_matched == max_files || matches.len() == max_total_matches {
+                stopped_early = true;
                 break 'batches;
             }
+            files_matched += 1;
+            let remaining = max_matches_per_file.min(max_total_matches - matches.len());
+            if file_matches.len() > remaining {
+                file_matches.truncate(remaining);
+                stopped_early = true;
+            }
+            matches.extend(file_matches);
         }
     }
 
@@ -242,113 +232,12 @@ async fn search_files_with_regex(
         matches,
         files_scanned,
         files_total,
-        stopped_early: files_scanned < files_total,
+        stopped_early,
     })
 }
 
 fn path_depth(path: &str) -> usize {
     path.chars().filter(|&c| c == '/' || c == '\\').count()
-}
-
-async fn smart_compress_results(
-    search_results: &[RegexMatch],
-    file_results: &HashMap<String, Vec<&RegexMatch>>,
-    gcx: Arc<GlobalContext>,
-    pattern: &str,
-    max_matches_per_file: usize,
-    max_output_bytes: usize,
-) -> String {
-    let total_matches = search_results.len();
-    let total_files = file_results.len();
-
-    let mut content = format!("Regex search results for pattern '{}':\n\n", pattern);
-    content.push_str(&format!(
-        "Found {} matches across {} files\n\n",
-        total_matches, total_files
-    ));
-
-    let mut file_paths: Vec<String> = file_results.keys().cloned().collect();
-
-    file_paths.sort_by(|a, b| {
-        let a_depth = path_depth(a);
-        let b_depth = path_depth(b);
-        if a_depth == b_depth {
-            a.cmp(b)
-        } else {
-            a_depth.cmp(&b_depth)
-        }
-    });
-
-    let mut used_files = HashSet::new();
-    let mut estimated_size = content.len();
-    let short_paths = shortify_paths(gcx.clone(), &file_paths).await;
-
-    for file_path in file_paths.iter() {
-        if used_files.contains(file_path) {
-            continue;
-        }
-        let idx = file_paths.iter().position(|p| p == file_path);
-        let short_path = idx.and_then(|i| short_paths.get(i)).unwrap_or(file_path);
-        let file_matches = file_results.get(file_path).unwrap();
-        let file_header = format!("{}: ({} matches)\n", short_path, file_matches.len());
-        estimated_size += file_header.len();
-        content.push_str(&file_header);
-        let matches_to_show = std::cmp::min(file_matches.len(), max_matches_per_file);
-        for file_match in file_matches
-            .iter()
-            .take(matches_to_show)
-            .sorted_by_key(|m| m.match_line)
-        {
-            let match_line = format!("    line {}\n", file_match.match_line);
-            estimated_size += match_line.len();
-            content.push_str(&match_line);
-
-            // Indent preview (already line-numbered).
-            let preview = file_match
-                .preview
-                .lines()
-                .map(|l| format!("        {}", l))
-                .join("\n");
-            estimated_size += preview.len() + 2;
-            content.push_str(&preview);
-            content.push_str("\n\n");
-
-            if estimated_size > max_output_bytes * 3 / 4 {
-                break;
-            }
-        }
-        if file_matches.len() > max_matches_per_file {
-            let summary = format!(
-                "    ... and {} more matches in this file\n",
-                file_matches.len() - max_matches_per_file
-            );
-            estimated_size += summary.len();
-            content.push_str(&summary);
-        }
-        content.push('\n');
-        estimated_size += 1;
-        used_files.insert(file_path.clone());
-        if estimated_size > max_output_bytes * 3 / 4 {
-            break;
-        }
-    }
-    if file_paths.len() > used_files.len() {
-        let remaining_files = file_paths.len() - used_files.len();
-        content.push_str(&format!(
-            "⚠️ {} more files not shown (4KB limit). 💡 Use narrower scope or more specific pattern\n",
-            remaining_files
-        ));
-    }
-    if estimated_size > max_output_bytes {
-        info!(
-            "Compressing `search_pattern` output: estimated {} bytes (exceeds 4KB limit)",
-            estimated_size
-        );
-        content.push_str(
-            "\n⚠️ Output compressed due to size. 💡 Use cat('file:line') to see specific matches\n",
-        );
-    }
-    content
 }
 
 fn parse_usize_arg(args: &HashMap<String, Value>, key: &str) -> Result<Option<usize>, String> {
@@ -383,7 +272,7 @@ impl Tool for ToolRegexSearch {
             experimental: false,
             allow_parallel: true,
             description: "Search for text matches inside files using a regular expression pattern.".to_string(),
-            input_schema: json_schema_from_params(&[("pattern", "string", "The regular expression used to search file contents. Use (?i) at the start for case-insensitive search."), ("scope", "string", "'workspace' to search all files in workspace, 'dir/subdir/' to search in files within a directory, 'dir/file.ext' to search in a single file."), ("context_lines", "integer", "Lines of context before/after each match (default: 5)."), ("max_files", "integer", "Max files to attach as context (default: 50)."), ("max_matches_per_file", "integer", "Max matches collected per file (default: 25, hard cap 1000). Scanning of a file stops once this many matches are found."), ("max_total_matches", "integer", "Max total matches to attach as context (default: 200, hard cap 10000).")], &["pattern", "scope"]),
+            input_schema: json_schema_from_params(&[("pattern", "string", "The regular expression used to search file contents. Use (?i) at the start for case-insensitive search."), ("scope", "string", "'workspace' to search all files in workspace, 'dir/subdir/' to search in files within a directory, 'dir/file.ext' to search in a single file."), ("context_lines", "integer", "Lines of context before/after each match (default: 5)."), ("max_files", "integer", "Optional maximum number of matching files."), ("max_matches_per_file", "integer", "Optional maximum matches per file."), ("max_total_matches", "integer", "Optional maximum total matches.")], &["pattern", "scope"]),
             output_schema: Some(refact_tool_api::tool_output::output_schema_for::<RegexSearchOutput>()),
             annotations: None,
         }
@@ -411,18 +300,17 @@ impl Tool for ToolRegexSearch {
             }
         };
 
-        let context_lines = parse_usize_arg(args, "context_lines")?
-            .unwrap_or(DEFAULT_CONTEXT_LINES)
-            .min(CAP_CONTEXT_LINES);
+        let context_lines =
+            parse_usize_arg(args, "context_lines")?.unwrap_or(DEFAULT_CONTEXT_LINES);
         let max_files = parse_usize_arg(args, "max_files")?
-            .unwrap_or(DEFAULT_MAX_FILES)
-            .clamp(1, CAP_MAX_FILES);
+            .unwrap_or(usize::MAX)
+            .max(1);
         let max_matches_per_file = parse_usize_arg(args, "max_matches_per_file")?
-            .unwrap_or(DEFAULT_MAX_MATCHES_PER_FILE)
-            .clamp(1, CAP_MAX_MATCHES_PER_FILE);
+            .unwrap_or(usize::MAX)
+            .max(1);
         let max_total_matches = parse_usize_arg(args, "max_total_matches")?
-            .unwrap_or(DEFAULT_MAX_TOTAL_MATCHES)
-            .clamp(1, CAP_MAX_TOTAL_MATCHES);
+            .unwrap_or(usize::MAX)
+            .max(1);
 
         let (gcx, execution_scope, abort_flag, current_model, memory_reader) = {
             let cgcx = ccx.lock().await;
@@ -523,35 +411,25 @@ impl Tool for ToolRegexSearch {
                     .or_insert(vec![])
                     .push(rec)
             });
-            let pattern_content = smart_compress_results(
-                &search_results,
-                &file_results,
-                gcx.clone(),
-                &pattern,
-                max_matches_per_file,
-                4 * 1024,
-            )
-            .await;
-            all_content.push_str(&pattern_content);
-
-            // Attach context: per-match windows (will be merged/deduped in postprocessing).
-            // Hard-capped to avoid tool runs that accidentally explode context.
-            let mut files_emitted = HashSet::<String>::new();
-            let mut total_emitted: usize = 0;
-            for (file, mut matches) in file_results
-                .iter()
-                .map(|(k, v)| (k.clone(), v.clone()))
-                .sorted_by(|a, b| a.0.cmp(&b.0))
-            {
-                if files_emitted.len() >= max_files || total_emitted >= max_total_matches {
-                    break;
-                }
-                matches.sort_by_key(|m| m.match_line);
-                let per_file = matches.len().min(max_matches_per_file);
-                for m in matches.into_iter().take(per_file) {
-                    if total_emitted >= max_total_matches {
-                        break;
+            all_content.push_str(&format!(
+                "Regex search results for pattern '{}':\n\nFound {} matches across {} files\n\n",
+                pattern, search_results.len(), file_results.len()
+            ));
+            let mut paths: Vec<_> = file_results.keys().cloned().collect();
+            paths.sort_by(|a, b| path_depth(a).cmp(&path_depth(b)).then(a.cmp(b)));
+            let short_paths = shortify_paths(gcx.clone(), &paths).await;
+            for (idx, file) in paths.iter().enumerate() {
+                let short_path = short_paths.get(idx).unwrap_or(file);
+                let matches = &file_results[file];
+                all_content.push_str(&format!("{short_path}: ({} matches)\n", matches.len()));
+                for m in matches {
+                    all_content.push_str(&format!("    line {}\n", m.match_line));
+                    for line in m.preview.lines() {
+                        all_content.push_str("        ");
+                        all_content.push_str(line);
+                        all_content.push('\n');
                     }
+                    all_content.push('\n');
                     all_search_results.push(ContextFile {
                         file_name: file.clone(),
                         file_content: String::new(),
@@ -564,7 +442,7 @@ impl Tool for ToolRegexSearch {
                         skip_pp: true,
                     });
                     references.add_path(
-                        PathBuf::from(&file).as_path(),
+                        std::path::Path::new(file),
                         &roots,
                         m.context_start,
                         m.context_end_inclusive,
@@ -572,25 +450,15 @@ impl Tool for ToolRegexSearch {
                         Some(1.0),
                         "search_pattern",
                     );
-                    total_emitted += 1;
-                    files_emitted.insert(file.clone());
                 }
-            }
-
-            if search_results.len() > total_emitted {
-                references.mark_truncated();
-                all_content.push_str(&format!(
-                    "\n⚠️ Attached {} match windows (of {}). Narrow scope/pattern or raise max_total_matches/max_files if needed.\n",
-                    total_emitted,
-                    search_results.len()
-                ));
+                all_content.push('\n');
             }
         }
 
         if stopped_early {
             references.mark_truncated();
             all_content.push_str(&format!(
-                "\n⚠️ Search stopped after scanning {} of {} files because the requested match limits were reached. Narrow the scope or raise max_files/max_total_matches for more results.\n",
+                "\n⚠️ Requested match limits omitted results ({} of {} files scanned). Raise or omit max_files, max_matches_per_file or max_total_matches for more results.\n",
                 files_scanned, files_total
             ));
         }
@@ -620,7 +488,7 @@ impl Tool for ToolRegexSearch {
             content: ChatContent::SimpleText(format!("{}{}", all_content, related_section)),
             tool_calls: None,
             tool_call_id: tool_call_id.clone(),
-            output_filter: Some(OutputFilter::no_limits()), // Already compressed internally
+            output_filter: Some(OutputFilter::no_limits()),
             ..Default::default()
         };
         tool_message.extra.insert(
@@ -640,14 +508,7 @@ impl Tool for ToolRegexSearch {
                     .collect::<HashSet<_>>()
                     .len(),
                 total_matches: search_results.len(),
-                truncated: stopped_early
-                    || search_results.len() >= max_total_matches
-                    || search_results
-                        .iter()
-                        .counts_by(|m| &m.file_name)
-                        .values()
-                        .any(|n| *n >= max_matches_per_file)
-                    || !scoped_files.notices.is_empty(),
+                truncated: stopped_early || !scoped_files.notices.is_empty(),
             })
             .unwrap(),
         );
@@ -696,6 +557,49 @@ mod tests {
             )
             .await,
         ))
+    }
+
+    #[tokio::test]
+    async fn search_keeps_long_lines_and_all_matches_unless_requested() {
+        let gcx = make_gcx().await;
+        let temp = tempfile::tempdir().unwrap();
+        let root = dunce::simplified(&fs::canonicalize(temp.path()).unwrap()).to_path_buf();
+        let file = root.join("search.rs");
+        let last = format!("needle {} end  ", "λ".repeat(5000));
+        fs::write(&file, format!("{}{last}\n", "needle\n".repeat(201))).unwrap();
+        *gcx.documents_state.workspace_folders.lock().unwrap() = vec![root];
+        *gcx.documents_state.workspace_files.lock().unwrap() = vec![file];
+        let ccx = make_ccx(gcx).await;
+        let mut tool = ToolRegexSearch {
+            config_path: String::new(),
+        };
+        let mut args = HashMap::from([
+            ("scope".to_string(), Value::from("workspace")),
+            ("pattern".to_string(), Value::from("needle")),
+            ("context_lines".to_string(), Value::from(0)),
+        ]);
+        for (limit, expected, truncated) in [(None, 202, false), (Some(2), 2, true)] {
+            if let Some(limit) = limit {
+                args.insert("max_matches_per_file".into(), Value::from(limit));
+            }
+            let (_, results) = tool
+                .tool_execute(ccx.clone(), &"search-call".into(), &args)
+                .await
+                .unwrap();
+            let Some(ContextEnum::ChatMessage(message)) = results.last() else {
+                panic!("missing search result");
+            };
+            let output = &message.extra[refact_tool_api::tool_output::TOOL_OUTPUT_EXTRA_KEY];
+            let text = message.content.content_text_only();
+            assert_eq!(output["matches"].as_array().unwrap().len(), expected);
+            assert_eq!(output["total_matches"], expected);
+            assert_eq!(output["truncated"], truncated);
+            assert_eq!(text.matches("    line ").count(), expected);
+            assert_eq!(text.contains(&last), !truncated);
+            if !truncated {
+                assert_eq!(output["matches"][201]["text"], last);
+            }
+        }
     }
 
     #[tokio::test]

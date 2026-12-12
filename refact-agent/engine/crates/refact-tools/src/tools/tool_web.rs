@@ -28,43 +28,15 @@ pub struct ToolWeb {
     pub config_path: String,
 }
 
-const DEFAULT_OUTPUT_LIMIT: usize = 200;
-
 fn parse_output_filter(args: &HashMap<String, Value>) -> OutputFilter {
-    let output_filter = args
-        .get("output_filter")
-        .and_then(|v| v.as_str())
-        .unwrap_or("");
-    let output_limit = args
-        .get("output_limit")
-        .and_then(|v| v.as_str())
-        .unwrap_or("");
-
-    let is_unlimited =
-        output_limit.eq_ignore_ascii_case("all") || output_limit.eq_ignore_ascii_case("full");
-
-    let limit_lines = if is_unlimited {
-        usize::MAX
-    } else {
-        output_limit
-            .parse::<usize>()
-            .unwrap_or(DEFAULT_OUTPUT_LIMIT)
-    };
-
-    OutputFilter {
-        limit_lines,
-        limit_chars: usize::MAX,
-        valuable_top_or_bottom: "top".to_string(),
-        grep: output_filter.to_string(),
-        grep_context_lines: 3,
-        remove_from_output: "".to_string(),
-        limit_tokens: if is_unlimited {
-            None
-        } else {
-            Some(limit_lines.saturating_mul(50))
+    crate::postprocessing::pp_command_output::parse_output_filter_args(
+        args,
+        &OutputFilter {
+            valuable_top_or_bottom: "top".into(),
+            grep_context_lines: 3,
+            ..OutputFilter::no_limits()
         },
-        skip: false,
-    }
+    )
 }
 
 #[async_trait]
@@ -139,7 +111,7 @@ impl Tool for ToolWeb {
                     },
                     "output_limit": {
                         "type": "string",
-                        "description": "Optional. Max lines to show (default: 200). Use higher values like '500' or 'all' to see more output."
+                        "description": "Optional maximum lines to show (default: all)."
                     }
                 },
                 "required": ["url"]
@@ -207,5 +179,26 @@ impl Tool for ToolWeb {
 
     fn tool_depends_on(&self) -> Vec<String> {
         vec![]
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::postprocessing::pp_command_output::output_mini_postprocessing;
+
+    #[test]
+    fn web_preserves_all_lines_by_default_and_limits_lines_not_bytes() {
+        let first = "λ".repeat(1000);
+        let text = format!("{first}\n{}tail\n", "body\n".repeat(201));
+        let mut args = HashMap::new();
+        let render = |args: &HashMap<String, Value>| {
+            output_mini_postprocessing(&parse_output_filter(args), &text)
+        };
+        assert_eq!(render(&args), text);
+        args.insert("output_limit".into(), Value::from("1"));
+        let limited = render(&args);
+        assert_eq!(limited.lines().next(), Some(first.as_str()));
+        assert!(!limited.contains("tail"));
     }
 }

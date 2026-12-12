@@ -19,13 +19,6 @@ pub struct ToolSearchTrajectories {
 
 pub const NO_MATCHING_TRAJECTORIES: &str = "No matching trajectories found.";
 
-fn hist_search_preview_notice(shown: usize, total: usize, limit: usize) -> String {
-    format!(
-        "\n⚠️ showing {} of {} preview characters (limit: hist_search_preview_chars = {}). 💡 Raise hist_search_preview_chars in trajectory settings or call get_trajectory_context() to expand.",
-        shown, total, limit
-    )
-}
-
 fn coverage_notes(stats: &RefreshStats) -> String {
     let mut notes = String::new();
     if stats.pending > 0 {
@@ -43,11 +36,7 @@ fn coverage_notes(stats: &RefreshStats) -> String {
     notes
 }
 
-pub fn format_search_output(
-    hits: &[TrajectoryHit],
-    stats: &RefreshStats,
-    preview_chars: usize,
-) -> String {
+pub fn format_search_output(hits: &[TrajectoryHit], stats: &RefreshStats) -> String {
     let Some(top_score) = hits.first().map(|hit| hit.score) else {
         return format!("{}{}", NO_MATCHING_TRAJECTORIES, coverage_notes(stats));
     };
@@ -65,16 +54,7 @@ pub fn format_search_output(
             hit.message_start, hit.message_end
         ));
         result.push('\n');
-        let total_chars = hit.snippet.chars().count();
-        let preview: String = hit.snippet.chars().take(preview_chars).collect();
-        result.push_str(&preview);
-        if total_chars > preview_chars {
-            result.push_str(&hist_search_preview_notice(
-                preview_chars,
-                total_chars,
-                preview_chars,
-            ));
-        }
+        result.push_str(&hit.snippet);
         result.push_str("\n\n");
     }
     result.push_str("───────────────────────────────────────\n");
@@ -126,14 +106,16 @@ impl Tool for ToolSearchTrajectories {
         };
 
         let terms = query_terms(&query);
-        let dirs = crate::chat::trajectories::get_all_trajectories_dirs(gcx).await;
-        let (hits, stats) =
-            search_saved_trajectories(dirs, terms, top_n, SearchLimits::default()).await?;
-        let output = format_search_output(
-            &hits,
-            &stats,
-            crate::runtime_settings::current().hist_search_preview_chars,
-        );
+        let dirs = crate::chat::trajectories::get_all_trajectories_dirs(gcx.clone()).await;
+        let (hits, stats) = search_saved_trajectories(
+            gcx.cache_dir.clone(),
+            dirs,
+            terms,
+            top_n,
+            SearchLimits::default(),
+        )
+        .await?;
+        let output = format_search_output(&hits, &stats);
 
         Ok((
             false,

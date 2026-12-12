@@ -12,7 +12,7 @@ use crate::files_in_workspace::check_file_privacy_for_send;
 
 use serde::Serialize;
 
-use crate::knowledge_graph::build_knowledge_graph;
+use crate::knowledge_graph::{build_knowledge_graph, KnowledgeFrontmatter};
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -69,8 +69,39 @@ pub async fn read_memory(
             "Memory is too large".into(),
         ));
     }
-    let (_, content_start) = crate::knowledge_graph::KnowledgeFrontmatter::parse(&text);
-    Ok(Json(serde_json::json!({"content": &text[content_start..]})))
+    // Update and archive accept only the primary workspace's knowledge root.
+    let writable = super::knowledge_ops::get_knowledge_root(&app.gcx)
+        .await
+        .is_ok_and(|workspace| workspace == *root);
+    Ok(Json(memory_details(&text, writable)))
+}
+
+fn has_source(fm: &KnowledgeFrontmatter) -> bool {
+    fm.source_trajectory_id.is_some()
+        || fm.source_chat_id.is_some()
+        || fm.source_message_range.is_some()
+}
+
+// Keep private references and free-form reasons behind the same guards as the body.
+fn memory_details(text: &str, writable: bool) -> serde_json::Value {
+    let (fm, content_start) = KnowledgeFrontmatter::parse(text);
+    let superseded_by = fm
+        .superseded_by
+        .as_deref()
+        .filter(|id| fm.is_deprecated() && !id.trim().is_empty());
+    let reason = superseded_by.and_then(|_| fm.extra.get("supersession_reason")?.as_str());
+    let curated = fm.source_trajectory_id.is_some()
+        || fm.source_tool.as_deref() == Some("memories_add_enriched");
+    serde_json::json!({
+        "content": &text[content_start..],
+        "source_trajectory_id": fm.source_trajectory_id,
+        "source_chat_id": fm.source_chat_id,
+        "source_message_range": fm.source_message_range,
+        "superseded_by": superseded_by,
+        "supersession_reason": reason,
+        "can_restore": writable && superseded_by.is_some(),
+        "can_undo_creation": writable && curated && matches!(fm.status.as_deref(), None | Some("active")),
+    })
 }
 
 fn normalize_tag(tag: &str) -> String {
@@ -94,6 +125,8 @@ pub(crate) struct KgNodeJson {
     file_path: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     kind: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    has_source: Option<bool>,
 }
 
 #[derive(Serialize)]
@@ -120,6 +153,9 @@ pub struct KnowledgeGraphJson {
     nodes: Vec<KgNodeJson>,
     edges: Vec<KgEdgeJson>,
     stats: KgStatsJson,
+    // Display only: never include these entries in the graph, search results, or stats.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    superseded: Vec<KgNodeJson>,
 }
 
 pub async fn knowledge_graph_json(
@@ -162,8 +198,33 @@ pub async fn knowledge_graph_json(
             created: doc.frontmatter.created.clone(),
             file_path: Some(doc.path.to_string_lossy().to_string()),
             kind: doc.frontmatter.kind.clone(),
+            has_source: has_source(&doc.frontmatter).then_some(true),
         });
     }
+
+    let superseded = kg
+        .superseded
+        .iter()
+        .filter(|(_, fm)| fm.kind.as_deref() != Some("trajectory"))
+        .map(|(path, fm)| KgNodeJson {
+            // Separate identities also handle old notes sharing an ID with their replacement.
+            id: format!("superseded:{}", path.display()),
+            node_type: "doc_deprecated".into(),
+            label: fm.title.clone().unwrap_or_else(|| {
+                path.file_stem()
+                    .unwrap_or_default()
+                    .to_string_lossy()
+                    .into_owned()
+            }),
+            title: None,
+            content: None,
+            tags: Some(fm.tags.clone()),
+            created: fm.created.clone(),
+            file_path: Some(path.to_string_lossy().into_owned()),
+            kind: Some(fm.kind_or_default().to_string()),
+            has_source: has_source(fm).then_some(true),
+        })
+        .collect();
 
     for (tag, _) in &kg.tag_index {
         let normalized = normalize_tag(tag);
@@ -171,6 +232,7 @@ pub async fn knowledge_graph_json(
             id: format!("tag:{}", normalized),
             node_type: "tag".to_string(),
             label: tag.clone(),
+            has_source: None,
             title: None,
             content: None,
             tags: None,
@@ -189,6 +251,7 @@ pub async fn knowledge_graph_json(
             id: format!("file:{}", file),
             node_type: "file".to_string(),
             label,
+            has_source: None,
             title: None,
             content: None,
             tags: None,
@@ -203,6 +266,7 @@ pub async fn knowledge_graph_json(
             id: format!("entity:{}", entity),
             node_type: "entity".to_string(),
             label: entity.clone(),
+            has_source: None,
             title: None,
             content: None,
             tags: None,
@@ -285,5 +349,72 @@ pub async fn knowledge_graph_json(
         nodes,
         edges,
         stats,
+        superseded,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn superseded_is_display_only_and_evidence_requires_a_detail_read() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join(crate::file_filter::KNOWLEDGE_FOLDER_NAME);
+        tokio::fs::create_dir_all(&root).await.unwrap();
+        let gcx = crate::global_context::tests::make_test_gcx().await;
+        *gcx.documents_state.workspace_folders.lock().unwrap() = vec![dir.path().to_path_buf()];
+        let old = root.join("old.md");
+        tokio::fs::write(&old, "---\nid: old\ntitle: Earlier\nstatus: deprecated\nsuperseded_by: new\nsupersession_reason: Changed policy\nsource_trajectory_id: chat-A\nsource_message_range: '0,3'\n---\nOld body").await.unwrap();
+        tokio::fs::write(
+            root.join("new.md"),
+            "---\nid: new\nsource_trajectory_id: chat-B\n---\nNew body",
+        )
+        .await
+        .unwrap();
+        let graph = serde_json::to_value(knowledge_graph_json(gcx.clone(), false).await).unwrap();
+        assert_eq!(graph["stats"]["doc_count"], 1);
+        assert_eq!(graph["nodes"].as_array().unwrap().len(), 1);
+        assert_eq!(graph["nodes"][0]["id"], "new");
+        assert_eq!(graph["nodes"][0]["has_source"], true);
+        let history = &graph["superseded"][0];
+        assert_eq!(history["label"], "Earlier");
+        assert_eq!(history["file_path"], old.to_string_lossy().as_ref());
+        for key in [
+            "content",
+            "supersession_reason",
+            "source_trajectory_id",
+            "source_message_range",
+        ] {
+            assert!(history.get(key).is_none());
+        }
+        let Json(details) = read_memory(
+            State(AppState::from_gcx(gcx).await),
+            HeaderMap::new(),
+            Json(ReadMemoryRequest {
+                file_path: old,
+            }),
+        )
+        .await
+        .unwrap();
+        assert_eq!(details["content"], "Old body");
+        assert_eq!(details["source_trajectory_id"], "chat-A");
+        assert_eq!(details["source_message_range"], "0,3");
+        assert_eq!(details["superseded_by"], "new");
+        assert_eq!(details["supersession_reason"], "Changed policy");
+        assert_eq!(details["can_restore"], true);
+        assert_eq!(details["can_undo_creation"], false);
+    }
+
+    #[test]
+    fn direct_undo_is_limited_to_active_curated_workspace_notes() {
+        let note = "---\nsource_trajectory_id: chat-A\nstatus: active\n---\nBody";
+        assert_eq!(memory_details(note, true)["can_undo_creation"], true);
+        assert_eq!(memory_details(note, false)["can_undo_creation"], false);
+        assert_eq!(
+            memory_details(&note.replace("active", "pinned"), true)["can_undo_creation"],
+            false
+        );
+        assert_eq!(memory_details("Manual", true)["can_undo_creation"], false);
     }
 }

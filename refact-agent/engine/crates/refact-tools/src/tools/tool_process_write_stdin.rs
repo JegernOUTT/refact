@@ -10,7 +10,7 @@ use crate::call_validation::{ChatContent, ChatMessage, ContextEnum};
 use crate::exec::types::normalize_workspace_path;
 use crate::exec::{ExecOutputChunk, ExecProcessId, ExecProcessSnapshot, ExecWriteStdinResult};
 use crate::files_correction::get_active_project_path;
-use crate::postprocessing::pp_command_output::{output_mini_postprocessing, OutputFilter};
+use crate::postprocessing::pp_command_output::OutputFilter;
 use crate::tools::file_edit::auxiliary::active_execution_scope;
 use crate::tools::tool_process::{process_value, read_value, status_label};
 use crate::tools::tools_description::{Tool, ToolDesc, ToolSource, ToolSourceType};
@@ -227,10 +227,7 @@ fn append_section(out: &mut String, title: &str, text: &str) {
     if text.is_empty() {
         out.push_str("<empty>\n");
     } else {
-        out.push_str(&output_mini_postprocessing(
-            &OutputFilter::no_limits(),
-            text,
-        ));
+        out.push_str(text);
         if !out.ends_with('\n') {
             out.push('\n');
         }

@@ -16,7 +16,7 @@ import type { KnowledgeMemoRecord } from "../../services/refact/types";
 import styles from "./MemoryListView.module.css";
 
 interface MemoryListViewProps {
-  memories: KnowledgeMemoRecord[];
+  memories: (KnowledgeMemoRecord & { has_source?: boolean })[];
   selectedId: string | null;
   onSelectId: (id: string) => void;
   linkedIds: Set<string>;
@@ -148,6 +148,7 @@ export function MemoryListView({
                   <div className={styles.metaRow}>
                     <span className={styles.metaLabel}>Kind:</span>
                     <span className={styles.metaValue}>{formatKind(kind)}</span>
+                    {memory.has_source && <Badge tone="accent">Evidence</Badge>}
                   </div>
                   {memory.tags.length > 0 ? (
                     <div className={styles.metaRow}>

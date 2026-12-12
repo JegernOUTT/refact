@@ -1,18 +1,18 @@
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
-use std::sync::{Mutex, OnceLock};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
 use std::time::SystemTime;
 
 use refact_chat_api::chat_local_types::{TrajectorySourceIdentity, SEGMENT_SUMMARY_KIND};
-use refact_chat_history::trajectory_ops::COMPRESSION_REPORT_ROLE;
+use rusqlite::{params, Connection, TransactionBehavior};
 use serde_json::Value;
+use sha2::{Digest, Sha256};
+
+use crate::global_context::GlobalContext;
 
 const MESSAGES_PER_WINDOW: usize = 4;
 const WINDOW_STEP: usize = 3;
-const BM25_K1: f64 = 1.2;
-const BM25_B: f64 = 0.75;
-const TITLE_BOOST: f64 = 1.5;
-const SNIPPET_CHARS: usize = 300;
 const STOP_WORDS: &[&str] = &[
     "the", "and", "for", "with", "that", "this", "from", "into", "about", "what", "where", "when",
     "why", "how", "can", "could", "should", "would", "please", "find", "search", "look", "need",
@@ -31,10 +31,10 @@ pub struct SearchLimits {
 impl Default for SearchLimits {
     fn default() -> Self {
         Self {
-            max_trajectories: 1_000,
-            max_chars_per_trajectory: 12_000,
-            max_file_bytes: 32 * 1024 * 1024,
-            max_reads_per_query: 256,
+            max_trajectories: usize::MAX,
+            max_chars_per_trajectory: usize::MAX,
+            max_file_bytes: u64::MAX,
+            max_reads_per_query: usize::MAX,
         }
     }
 }
@@ -54,37 +54,6 @@ struct IndexedMessage {
     index: usize,
     role: String,
     text: String,
-}
-
-#[derive(Debug, Clone)]
-struct Window {
-    start: usize,
-    end: usize,
-    messages: std::ops::Range<usize>,
-    term_freqs: HashMap<String, u32>,
-    len: u32,
-}
-
-#[derive(Debug, Clone)]
-struct IndexedDoc {
-    id: String,
-    title: String,
-    title_terms: HashSet<String>,
-    messages: Vec<IndexedMessage>,
-    windows: Vec<Window>,
-    indexed_chars: usize,
-}
-
-#[derive(Debug, Clone)]
-struct Entry {
-    modified: Option<SystemTime>,
-    size: u64,
-    doc: Option<IndexedDoc>,
-}
-
-#[derive(Debug, Default)]
-pub struct TrajectorySearchIndex {
-    entries: HashMap<PathBuf, Entry>,
 }
 
 fn tokens(text: &str) -> impl Iterator<Item = String> + '_ {
@@ -108,6 +77,15 @@ fn message_text(msg: &Value) -> String {
         return parts
             .iter()
             .filter_map(|item| {
+                if !matches!(
+                    item.get("type")
+                        .or_else(|| item.get("m_type"))
+                        .and_then(Value::as_str),
+                    None | Some("text" | "input_text" | "output_text")
+                ) || item.get("_ui_only").and_then(Value::as_bool) == Some(true)
+                {
+                    return None;
+                }
                 item.get("text")
                     .and_then(Value::as_str)
                     .or_else(|| item.get("m_content").and_then(Value::as_str))
@@ -143,20 +121,33 @@ fn is_segment_summary(msg: &Value) -> bool {
 }
 
 fn skip_message(msg: &Value, role: &str) -> bool {
-    msg.as_object()
-        .is_some_and(|extra| refact_core::chat_types::is_never_model_visible_parts(role, extra))
-        || matches!(
-            role,
-            "system" | "context_file" | "cd_instruction" | COMPRESSION_REPORT_ROLE
-        )
+    !matches!(role, "user" | "assistant" | "tool")
+        || [Some(msg), msg.get("extra")]
+            .into_iter()
+            .flatten()
+            .any(|value| {
+                value.as_object().is_some_and(|extra| {
+                    refact_core::chat_types::is_never_model_visible_parts(role, extra)
+                })
+            })
         || (role == "assistant" && is_segment_summary(msg))
 }
 
 fn truncate_chars(text: &str, max_chars: usize) -> &str {
+    if text.len() <= max_chars {
+        return text;
+    }
     match text.char_indices().nth(max_chars) {
         Some((idx, _)) => &text[..idx],
         None => text,
     }
+}
+
+struct IndexedDoc {
+    id: String,
+    root: String,
+    title: String,
+    messages: Vec<IndexedMessage>,
 }
 
 fn parse_doc(path: &Path, bytes: &[u8], limits: &SearchLimits) -> Option<IndexedDoc> {
@@ -166,9 +157,11 @@ fn parse_doc(path: &Path, bytes: &[u8], limits: &SearchLimits) -> Option<Indexed
     if json.get("id").and_then(Value::as_str) != Some(stem) {
         return None;
     }
-    match TrajectorySourceIdentity::from_json(&json) {
-        Ok(TrajectorySourceIdentity::Buddy) | Err(_) => return None,
-        Ok(_) => {}
+    if !matches!(
+        TrajectorySourceIdentity::from_json(&json),
+        Ok(TrajectorySourceIdentity::Normal)
+    ) {
+        return None;
     }
     if super::trajectories::is_internal_trace_link_type(
         json.get("link_type").and_then(Value::as_str),
@@ -200,8 +193,8 @@ fn parse_doc(path: &Path, bytes: &[u8], limits: &SearchLimits) -> Option<Indexed
             continue;
         }
         let text = message_text(msg);
-        let text = truncate_chars(text.trim(), remaining);
-        if text.is_empty() {
+        let text = truncate_chars(&text, remaining);
+        if text.trim().is_empty() {
             continue;
         }
         indexed_chars += text.chars().count();
@@ -211,37 +204,18 @@ fn parse_doc(path: &Path, bytes: &[u8], limits: &SearchLimits) -> Option<Indexed
             text: text.to_string(),
         });
     }
-    let mut windows = Vec::new();
-    let mut first = 0;
-    while first < messages.len() {
-        let last = (first + MESSAGES_PER_WINDOW).min(messages.len());
-        let mut term_freqs: HashMap<String, u32> = HashMap::new();
-        let mut len = 0u32;
-        for message in &messages[first..last] {
-            for token in tokens(&message.text) {
-                *term_freqs.entry(token).or_default() += 1;
-                len += 1;
-            }
-        }
-        windows.push(Window {
-            start: messages[first].index,
-            end: messages[last - 1].index,
-            messages: first..last,
-            term_freqs,
-            len,
-        });
-        if last == messages.len() {
-            break;
-        }
-        first += WINDOW_STEP;
-    }
+    let root = json
+        .get("root_chat_id")
+        .and_then(Value::as_str)
+        .filter(|id| !id.is_empty())
+        .or_else(|| json.get("parent_id").and_then(Value::as_str))
+        .unwrap_or(stem)
+        .to_string();
     Some(IndexedDoc {
         id: stem.to_string(),
-        title_terms: tokens(&title).collect(),
+        root,
         title,
         messages,
-        windows,
-        indexed_chars,
     })
 }
 
@@ -259,182 +233,333 @@ fn is_candidate_file(path: &Path) -> bool {
     !name.starts_with('.') && name != "index.json" && name.ends_with(".json")
 }
 
-fn list_candidates(dirs: &[PathBuf]) -> Vec<(PathBuf, Option<SystemTime>, u64)> {
+type SearchResult<T> = Result<T, Box<dyn std::error::Error + Send + Sync>>;
+
+fn real_dir(path: &Path) -> std::io::Result<bool> {
+    match std::fs::symlink_metadata(path) {
+        Ok(meta) => Ok(meta.is_dir()),
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(false),
+        Err(err) => Err(err),
+    }
+}
+
+fn list_candidates(dir: &Path) -> SearchResult<Vec<(String, SystemTime, u64)>> {
     let mut found = Vec::new();
-    let mut push_files = |dir: &Path, nested: &mut Vec<PathBuf>| {
-        let Ok(entries) = std::fs::read_dir(dir) else {
-            return;
-        };
-        for entry in entries.filter_map(Result::ok) {
-            let path = entry.path();
-            let Ok(meta) = std::fs::symlink_metadata(&path) else {
-                continue;
+    if !real_dir(dir)? {
+        return Ok(found);
+    }
+    let mut folders = vec![dir.to_path_buf()];
+    while let Some(folder) = folders.pop() {
+        for entry in std::fs::read_dir(&folder)? {
+            let path = entry?.path();
+            let meta = match std::fs::symlink_metadata(&path) {
+                Err(err) if err.kind() == std::io::ErrorKind::NotFound => continue,
+                result => result?,
             };
-            if meta.is_dir() {
-                nested.push(path);
+            if folder == dir && meta.is_dir() {
+                folders.push(path);
             } else if meta.is_file() && is_candidate_file(&path) {
-                found.push((path, meta.modified().ok(), meta.len()));
+                if let Some(name) = path.strip_prefix(dir)?.to_str() {
+                    let name = name.replace(std::path::MAIN_SEPARATOR, "/");
+                    if super::trajectory_index::index_entry_file_name_is_valid(&name) {
+                        found.push((name, meta.modified()?, meta.len()));
+                    }
+                }
             }
         }
-    };
-    for dir in dirs {
-        let mut nested = Vec::new();
-        push_files(dir, &mut nested);
-        for folder in nested {
-            push_files(&folder, &mut Vec::new());
-        }
     }
-    found
+    Ok(found)
+}
+
+fn read_doc(path: &Path, limits: &SearchLimits) -> SearchResult<Option<IndexedDoc>> {
+    let Some(parent) = path.parent() else {
+        return Ok(None);
+    };
+    if !real_dir(parent)? {
+        return Ok(None);
+    }
+    let meta = match std::fs::symlink_metadata(path) {
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        result => result?,
+    };
+    if !meta.is_file() || meta.len() > limits.max_file_bytes {
+        return Ok(None);
+    }
+    match std::fs::read(path) {
+        Ok(bytes) => Ok(parse_doc(path, &bytes, limits)),
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(err) => Err(err.into()),
+    }
+}
+
+#[derive(Clone, Copy)]
+enum SearchMode<'a> {
+    Manual,
+    Recall {
+        exclude_root: &'a str,
+        eligible: &'a dyn Fn(&Path) -> bool,
+    },
+}
+
+struct TrajectorySearchIndex {
+    db: Connection,
+    writer: std::fs::File,
+    dir: PathBuf,
+    limits: SearchLimits,
 }
 
 impl TrajectorySearchIndex {
-    pub fn refresh(&mut self, dirs: &[PathBuf], limits: &SearchLimits) -> RefreshStats {
-        let mut candidates = list_candidates(dirs);
-        candidates.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+    fn open(cache: &Path, dir: &Path, limits: SearchLimits) -> SearchResult<Self> {
+        let cache = cache.join("trajectory-search");
+        std::fs::create_dir_all(&cache)?;
+        let key = Sha256::digest(dir.as_os_str().as_encoded_bytes());
+        let writer = std::fs::File::options()
+            .create(true)
+            .truncate(false)
+            .write(true)
+            .open(cache.join(format!("{key:x}.lock")))?;
+        let db = Connection::open(cache.join(format!("{key:x}.sqlite")))?;
+        db.execute_batch(
+            "PRAGMA journal_mode=WAL;
+             CREATE TABLE IF NOT EXISTS files(path TEXT PRIMARY KEY, stamp TEXT NOT NULL);
+             CREATE TABLE IF NOT EXISTS windows(
+                id INTEGER PRIMARY KEY AUTOINCREMENT, path TEXT NOT NULL, first_msg INTEGER NOT NULL);
+             CREATE INDEX IF NOT EXISTS windows_path ON windows(path);
+             CREATE VIRTUAL TABLE IF NOT EXISTS history USING fts5(
+                title, body, content='', contentless_delete=1,
+                tokenize=\"unicode61 remove_diacritics 0 tokenchars '_'\");",
+        )?;
+        Ok(Self {
+            db,
+            writer,
+            dir: dir.to_path_buf(),
+            limits,
+        })
+    }
+
+    fn refresh(&mut self) -> SearchResult<RefreshStats> {
+        self.refresh_with(None, None)
+    }
+
+    fn refresh_with(
+        &mut self,
+        shutdown: Option<&AtomicBool>,
+        names: Option<&HashSet<String>>,
+    ) -> SearchResult<RefreshStats> {
+        self.writer.lock()?;
+        let result = self.update_files(shutdown, names);
+        self.writer.unlock()?;
+        result
+    }
+
+    fn update_files(
+        &mut self,
+        shutdown: Option<&AtomicBool>,
+        names: Option<&HashSet<String>>,
+    ) -> SearchResult<RefreshStats> {
+        let mut files = if let Some(names) = names {
+            let mut files = Vec::new();
+            for name in names {
+                if !super::trajectory_index::index_entry_file_name_is_valid(name) {
+                    continue;
+                }
+                let path = self.dir.join(name);
+                if !real_dir(path.parent().unwrap())? {
+                    continue;
+                }
+                match std::fs::symlink_metadata(&path) {
+                    Ok(meta) if meta.is_file() => {
+                        files.push((name.clone(), meta.modified()?, meta.len()))
+                    }
+                    Ok(_) => (),
+                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => (),
+                    Err(e) => return Err(e.into()),
+                }
+            }
+            files
+        } else {
+            list_candidates(&self.dir)?
+        };
         let mut stats = RefreshStats {
-            over_cap: candidates.len().saturating_sub(limits.max_trajectories),
+            over_cap: files.len().saturating_sub(self.limits.max_trajectories),
             ..Default::default()
         };
-        candidates.truncate(limits.max_trajectories);
-        let keep: HashSet<&PathBuf> = candidates.iter().map(|(path, _, _)| path).collect();
-        self.entries.retain(|path, _| keep.contains(path));
-        for (path, modified, size) in &candidates {
-            let fresh = self
-                .entries
-                .get(path)
-                .is_some_and(|entry| entry.modified == *modified && entry.size == *size);
-            if fresh {
-                continue;
+        if stats.over_cap > 0 {
+            files.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+            files.truncate(self.limits.max_trajectories);
+        }
+        let mut old = if let Some(names) = names {
+            let mut old = HashMap::new();
+            let mut lookup = self.db.prepare("SELECT stamp FROM files WHERE path=?1")?;
+            for name in names {
+                if let Some(row) = lookup.query([name])?.next()? {
+                    old.insert(name.clone(), row.get::<_, String>(0)?);
+                }
             }
-            if stats.read >= limits.max_reads_per_query {
-                stats.pending += 1;
-                continue;
-            }
-            stats.read += 1;
-            let doc = if *size > limits.max_file_bytes {
-                None
-            } else {
-                std::fs::read(path)
-                    .ok()
-                    .and_then(|bytes| parse_doc(path, &bytes, limits))
-            };
-            self.entries.insert(
-                path.clone(),
-                Entry {
-                    modified: *modified,
-                    size: *size,
-                    doc,
-                },
+            old
+        } else {
+            self.db
+                .prepare("SELECT path, stamp FROM files")?
+                .query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))?
+                .collect::<rusqlite::Result<HashMap<_, _>>>()?
+        };
+        let mut changed = Vec::new();
+        for (name, modified, size) in files {
+            let stamp = format!(
+                "{modified:?}:{size}:{}:{}",
+                self.limits.max_file_bytes, self.limits.max_chars_per_trajectory
             );
+            if old.get(&name) == Some(&stamp) {
+                old.remove(&name);
+            } else {
+                changed.push((name, stamp, size));
+            }
         }
-        stats
-    }
-
-    pub fn indexed_chars(&self) -> usize {
-        self.entries
-            .values()
-            .filter_map(|entry| entry.doc.as_ref())
-            .map(|doc| doc.indexed_chars)
-            .sum()
-    }
-
-    pub fn indexed_paths(&self) -> Vec<PathBuf> {
-        let mut paths: Vec<PathBuf> = self
-            .entries
-            .iter()
-            .filter(|(_, entry)| entry.doc.is_some())
-            .map(|(path, _)| path.clone())
-            .collect();
-        paths.sort();
-        paths
-    }
-
-    pub fn search(&self, terms: &[String], top_n: usize) -> Vec<TrajectoryHit> {
-        let docs: Vec<&IndexedDoc> = self
-            .entries
-            .values()
-            .filter_map(|entry| entry.doc.as_ref())
-            .collect();
-        let total_windows: usize = docs.iter().map(|doc| doc.windows.len()).sum();
-        if total_windows == 0 || terms.is_empty() || top_n == 0 {
-            return Vec::new();
+        let mut tx = self
+            .db
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        for name in old.keys() {
+            tx.execute(
+                "DELETE FROM history WHERE rowid IN (SELECT id FROM windows WHERE path=?1)",
+                [name],
+            )?;
+            tx.execute("DELETE FROM windows WHERE path=?1", [name])?;
+            tx.execute("DELETE FROM files WHERE path=?1", [name])?;
         }
-        let total_len: u64 = docs
-            .iter()
-            .flat_map(|doc| doc.windows.iter())
-            .map(|window| window.len as u64)
-            .sum();
-        let avg_len = (total_len as f64 / total_windows as f64).max(1.0);
-        let n = total_windows as f64;
-        let idf: Vec<f64> = terms
-            .iter()
-            .map(|term| {
-                let df = docs
+        stats.pending = changed.len();
+        let mut batch_bytes = 0;
+        for (name, stamp, size) in changed.into_iter().take(self.limits.max_reads_per_query) {
+            if shutdown.is_some_and(|flag| flag.load(Ordering::Relaxed)) {
+                return Err("history indexing interrupted by shutdown".into());
+            }
+            if batch_bytes >= 8 * 1024 * 1024 || stats.read > 0 && stats.read % 64 == 0 {
+                tx.commit()?;
+                tx = self
+                    .db
+                    .transaction_with_behavior(TransactionBehavior::Immediate)?;
+                batch_bytes = 0;
+            }
+            batch_bytes += size;
+            stats.read += 1;
+            stats.pending -= 1;
+            tx.execute("INSERT INTO files VALUES (?1, ?2)", params![name, stamp])?;
+            let Some(doc) = read_doc(&self.dir.join(&name), &self.limits)? else {
+                continue;
+            };
+            for first in (0..doc.messages.len()).step_by(WINDOW_STEP) {
+                let last = (first + MESSAGES_PER_WINDOW).min(doc.messages.len());
+                let body = doc.messages[first..last]
                     .iter()
-                    .flat_map(|doc| doc.windows.iter())
-                    .filter(|window| window.term_freqs.contains_key(term))
-                    .count() as f64;
-                (1.0 + (n - df + 0.5) / (df + 0.5)).ln()
-            })
-            .collect();
-        let mut best: HashMap<&str, TrajectoryHit> = HashMap::new();
-        for doc in docs {
-            let title_score: f64 = terms
+                    .map(|m| m.text.as_str())
+                    .collect::<Vec<_>>()
+                    .join("\n");
+                tx.prepare_cached("INSERT INTO windows(path, first_msg) VALUES (?1, ?2)")?
+                    .execute(params![name, first])?;
+                tx.prepare_cached("INSERT INTO history(rowid, title, body) VALUES (?1, ?2, ?3)")?
+                    .execute(params![tx.last_insert_rowid(), doc.title, body])?;
+                if last == doc.messages.len() {
+                    break;
+                }
+            }
+        }
+        tx.commit()?;
+        Ok(stats)
+    }
+
+    fn search(
+        &self,
+        terms: &[String],
+        top_n: usize,
+        mode: SearchMode<'_>,
+    ) -> SearchResult<Vec<(PathBuf, TrajectoryHit)>> {
+        if terms.is_empty() || top_n == 0 {
+            return Ok(Vec::new());
+        }
+        let exclude_root = match mode {
+            SearchMode::Manual => "",
+            SearchMode::Recall {
+                exclude_root, ..
+            } => exclude_root,
+        };
+        let query = terms
+            .iter()
+            .map(|term| format!("\"{}\"", term.replace('"', "\"\"")))
+            .collect::<Vec<_>>()
+            .join(" OR ");
+        let mut stmt = self.db.prepare(
+            "SELECT windows.path, windows.first_msg, history.rank
+             FROM history JOIN windows ON windows.id=history.rowid
+             WHERE history MATCH ?1 AND rank MATCH 'bm25(1.5,1.0)'
+             ORDER BY history.rank, windows.path, windows.first_msg",
+        )?;
+        let mut rows = stmt.query([query])?;
+        let mut hits = Vec::new();
+        let mut seen = HashSet::new();
+        while let Some(row) = rows.next()? {
+            let name: String = row.get(0)?;
+            if !seen.insert(name.clone())
+                || !super::trajectory_index::index_entry_file_name_is_valid(&name)
+            {
+                continue;
+            }
+            let path = self.dir.join(name);
+            if let SearchMode::Recall {
+                eligible, ..
+            } = mode
+            {
+                if !eligible(&path) {
+                    continue;
+                }
+            }
+            if !exclude_root.is_empty()
+                && (path.file_stem() == Some(exclude_root.as_ref())
+                    || path.parent() == Some(self.dir.join(exclude_root).as_path()))
+            {
+                continue;
+            }
+            let Some(doc) = read_doc(&path, &self.limits)? else {
+                continue;
+            };
+            if !exclude_root.is_empty() && doc.root == exclude_root {
+                continue;
+            }
+            let first: usize = row.get(1)?;
+            let Some(messages) = doc
+                .messages
+                .get(first..(first + MESSAGES_PER_WINDOW).min(doc.messages.len()))
+            else {
+                continue;
+            };
+            let (Some(start), Some(end)) = (messages.first(), messages.last()) else {
+                continue;
+            };
+            if !messages
                 .iter()
-                .zip(&idf)
-                .filter(|(term, _)| doc.title_terms.contains(*term))
-                .map(|(_, idf)| TITLE_BOOST * idf)
-                .sum();
-            let mut doc_best: Option<(f64, &Window)> = None;
-            for window in &doc.windows {
-                let norm = BM25_K1 * (1.0 - BM25_B + BM25_B * window.len as f64 / avg_len);
-                let body: f64 = terms
-                    .iter()
-                    .zip(&idf)
-                    .filter_map(|(term, idf)| {
-                        let tf = *window.term_freqs.get(term)? as f64;
-                        Some(idf * tf * (BM25_K1 + 1.0) / (tf + norm))
-                    })
-                    .sum();
-                if doc_best.is_none_or(|(score, _)| body > score) {
-                    doc_best = Some((body, window));
-                }
-            }
-            let Some((body, window)) = doc_best else {
-                continue;
-            };
-            let score = body + title_score;
-            if score <= 0.0 {
+                .any(|message| tokens(&message.text).any(|word| terms.contains(&word)))
+                && !tokens(&doc.title).any(|word| terms.contains(&word))
+            {
                 continue;
             }
-            let hit = TrajectoryHit {
-                trajectory_id: doc.id.clone(),
-                title: doc.title.clone(),
-                message_start: window.start,
-                message_end: window.end,
-                score,
-                snippet: snippet(doc, window, terms),
-            };
-            match best.get(doc.id.as_str()) {
-                Some(existing) if existing.score >= score => {}
-                _ => {
-                    best.insert(doc.id.as_str(), hit);
-                }
+            hits.push((
+                path,
+                TrajectoryHit {
+                    trajectory_id: doc.id,
+                    title: doc.title,
+                    message_start: start.index,
+                    message_end: end.index,
+                    score: -row.get::<_, f64>(2)?,
+                    snippet: snippet(messages, terms),
+                },
+            ));
+            if hits.len() >= top_n {
+                break;
             }
         }
-        let mut hits: Vec<TrajectoryHit> = best.into_values().collect();
-        hits.sort_by(|a, b| {
-            b.score
-                .total_cmp(&a.score)
-                .then_with(|| a.trajectory_id.cmp(&b.trajectory_id))
-        });
-        hits.truncate(top_n);
-        hits
+        Ok(hits)
     }
 }
 
-fn snippet(doc: &IndexedDoc, window: &Window, terms: &[String]) -> String {
-    let messages = &doc.messages[window.messages.clone()];
+fn snippet(messages: &[IndexedMessage], terms: &[String]) -> String {
     let matching: Vec<&IndexedMessage> = messages
         .iter()
         .filter(|message| tokens(&message.text).any(|token| terms.contains(&token)))
@@ -446,60 +571,124 @@ fn snippet(doc: &IndexedDoc, window: &Window, terms: &[String]) -> String {
     };
     shown
         .into_iter()
-        .map(|message| {
-            let lower = message.text.to_lowercase();
-            let first_hit = terms
-                .iter()
-                .filter_map(|term| lower.find(term.as_str()))
-                .min()
-                .unwrap_or(0);
-            let chars_before = lower[..first_hit].chars().count();
-            let skip = chars_before.saturating_sub(SNIPPET_CHARS / 4);
-            let body: String = message
-                .text
-                .chars()
-                .skip(skip)
-                .take(SNIPPET_CHARS)
-                .collect();
-            let prefix = if skip > 0 { "…" } else { "" };
-            let suffix = if message.text.chars().count() > skip + SNIPPET_CHARS {
-                "…"
-            } else {
-                ""
-            };
-            format!(
-                "[msg {}] {}: {}{}{}",
-                message.index,
-                message.role,
-                prefix,
-                body.replace('\n', " "),
-                suffix
-            )
-        })
+        .map(|message| format!("[msg {}] {}: {}", message.index, message.role, message.text))
         .collect::<Vec<_>>()
         .join("\n")
 }
 
-fn global_index() -> &'static Mutex<TrajectorySearchIndex> {
-    static INDEX: OnceLock<Mutex<TrajectorySearchIndex>> = OnceLock::new();
-    INDEX.get_or_init(|| Mutex::new(TrajectorySearchIndex::default()))
+async fn project_history(
+    gcx: Arc<GlobalContext>,
+    project: PathBuf,
+    terms: Vec<String>,
+    exclude_root: String,
+    limit: usize,
+    eligible: impl Fn(&Path) -> bool + Send + 'static,
+    changes: Option<HashSet<String>>,
+) -> Result<Vec<(PathBuf, TrajectoryHit)>, String> {
+    let roots = crate::files_correction::get_project_dirs(gcx.clone()).await;
+    if !roots.contains(&project) {
+        return Err("history search requires a registered project root".into());
+    }
+    tokio::task::spawn_blocking(move || -> SearchResult<_> {
+        let folder = project.join(".refact");
+        if !real_dir(&folder)? || folder == gcx.config_dir {
+            return Ok(Vec::new());
+        }
+        let dir = folder.join("trajectories");
+        if !real_dir(&dir)? {
+            return Ok(Vec::new());
+        }
+        let mut index = TrajectorySearchIndex::open(&gcx.cache_dir, &dir, SearchLimits::default())?;
+        if limit == 0 {
+            index.refresh_with(Some(&gcx.shutdown_flag), changes.as_ref())?;
+        }
+        index.search(
+            &terms,
+            limit,
+            SearchMode::Recall {
+                exclude_root: &exclude_root,
+                eligible: &eligible,
+            },
+        )
+    })
+    .await
+    .map_err(|error| format!("project history task failed: {error}"))?
+    .map_err(|error| format!("project history search failed: {error}"))
+}
+
+pub async fn index_project(gcx: Arc<GlobalContext>, project: PathBuf) -> Result<(), String> {
+    update_project(gcx, project, None).await
+}
+
+pub(crate) async fn update_project(
+    gcx: Arc<GlobalContext>,
+    project: PathBuf,
+    changes: Option<HashSet<String>>,
+) -> Result<(), String> {
+    project_history(
+        gcx,
+        project,
+        Vec::new(),
+        String::new(),
+        0,
+        |_| true,
+        changes,
+    )
+    .await
+    .map(|_| ())
+}
+
+pub async fn recall_project(
+    gcx: Arc<GlobalContext>,
+    project: PathBuf,
+    query: String,
+    exclude_root: String,
+    limit: usize,
+    eligible: impl Fn(&Path) -> bool + Send + 'static,
+) -> Result<Vec<(PathBuf, TrajectoryHit)>, String> {
+    let terms = query_terms(&query);
+    if limit == 0 || terms.is_empty() {
+        return Ok(Vec::new());
+    }
+    project_history(gcx, project, terms, exclude_root, limit, eligible, None).await
 }
 
 pub async fn search_saved_trajectories(
+    cache: PathBuf,
     dirs: Vec<PathBuf>,
     terms: Vec<String>,
     top_n: usize,
     limits: SearchLimits,
 ) -> Result<(Vec<TrajectoryHit>, RefreshStats), String> {
-    tokio::task::spawn_blocking(move || {
-        let mut index = global_index()
-            .lock()
-            .map_err(|_| "trajectory search index is poisoned".to_string())?;
-        let stats = index.refresh(&dirs, &limits);
-        Ok((index.search(&terms, top_n), stats))
+    tokio::task::spawn_blocking(move || -> SearchResult<_> {
+        let mut hits = Vec::new();
+        let mut stats = RefreshStats::default();
+        for dir in dirs {
+            let mut index = TrajectorySearchIndex::open(&cache, &dir, limits)?;
+            let refreshed = index.refresh()?;
+            stats.read += refreshed.read;
+            stats.pending += refreshed.pending;
+            stats.over_cap += refreshed.over_cap;
+            hits.extend(
+                index
+                    .search(&terms, top_n, SearchMode::Manual)?
+                    .into_iter()
+                    .map(|(_, hit)| hit),
+            );
+        }
+        hits.sort_by(|a, b| {
+            b.score
+                .total_cmp(&a.score)
+                .then_with(|| a.trajectory_id.cmp(&b.trajectory_id))
+        });
+        let mut seen = HashSet::new();
+        hits.retain(|hit| seen.insert(hit.trajectory_id.clone()));
+        hits.truncate(top_n);
+        Ok((hits, stats))
     })
     .await
     .map_err(|error| format!("trajectory search task failed: {error}"))?
+    .map_err(|error| format!("trajectory search failed: {error}"))
 }
 
 #[cfg(test)]

@@ -23,6 +23,7 @@ pub(crate) const BUDGET_ERROR_PREFIX: &str = "background housekeeping budget ref
 
 pub(crate) const PRODUCER_MEMO_EXTRACTION: &str = "memo_extraction";
 pub(crate) const PRODUCER_KG_ENRICH: &str = "kg_enrich";
+pub(crate) const PRODUCER_MEMORY_ANALYST: &str = "memory_analyst";
 pub(crate) const PRODUCER_KG_DEPRECATE: &str = "kg_deprecate";
 pub(crate) const PRODUCER_BUDDY_SYSTEM: &str = "buddy_system";
 
@@ -68,6 +69,7 @@ pub(crate) fn producer_for(
     match tool_name {
         PRODUCER_MEMO_EXTRACTION => return Some(PRODUCER_MEMO_EXTRACTION),
         PRODUCER_KG_ENRICH => return Some(PRODUCER_KG_ENRICH),
+        PRODUCER_MEMORY_ANALYST => return Some(PRODUCER_MEMORY_ANALYST),
         PRODUCER_KG_DEPRECATE => return Some(PRODUCER_KG_DEPRECATE),
         _ => {}
     }
@@ -675,6 +677,10 @@ mod tests {
             Some(PRODUCER_MEMO_EXTRACTION)
         );
         assert_eq!(producer_for("kg_enrich", None), Some(PRODUCER_KG_ENRICH));
+        assert_eq!(
+            producer_for("memory_analyst", None),
+            Some(PRODUCER_MEMORY_ANALYST)
+        );
         assert_eq!(
             producer_for("kg_deprecate", None),
             Some(PRODUCER_KG_DEPRECATE)

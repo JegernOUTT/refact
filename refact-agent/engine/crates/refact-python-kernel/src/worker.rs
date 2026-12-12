@@ -7,15 +7,17 @@ struct Framed<R, W> {
 }
 impl<R: Read, W: Write> KernelIo for Framed<R, W> {
     fn emit(&mut self, e: KernelEvent) -> io::Result<()> {
-        match write_frame(&mut self.writer, &e) {
-            Err(err) if err.kind() == io::ErrorKind::InvalidData => write_frame(
-                &mut self.writer,
-                &KernelEvent::ProtocolError {
-                    message: err.to_string(),
-                },
-            ),
-            result => result,
+        let bytes = serde_json::to_vec(&e)?;
+        let mut chunks = bytes.chunks(MAX_FRAME_BYTES).peekable();
+        while let Some(chunk) = chunks.next() {
+            let mut header = chunk.len() as u32;
+            if chunks.peek().is_some() {
+                header |= MORE_EVENT_BYTES;
+            }
+            self.writer.write_all(&header.to_le_bytes())?;
+            self.writer.write_all(chunk)?;
         }
+        self.writer.flush()
     }
     fn recv(&mut self) -> io::Result<KernelCommand> {
         loop {

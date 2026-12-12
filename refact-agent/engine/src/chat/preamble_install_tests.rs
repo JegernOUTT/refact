@@ -4,7 +4,6 @@
 //! committed definitions govern until a republish replaces them.
 use super::*;
 use crate::call_validation::{ChatContent, ChatToolCall, ChatToolFunction};
-use crate::knowledge_index::KnowledgeCard;
 use crate::yaml_configs::customization_registry::{
     invalidate_all_registry_caches, invalidate_customization_caches,
 };
@@ -1453,14 +1452,15 @@ async fn project_a_memories_are_excluded_from_project_b_initial_and_deferred_con
     let (_temp, app, project_a) = fixture().await;
     let project_b = tempfile::tempdir().unwrap();
     seed_project_memory(&app, &project_a).await;
-    app.gcx.knowledge_index.lock().await.add_card_with_content(
-        KnowledgeCard {
-            id: "project-b-memory".into(), title: "B memory".into(), summary: None,
-            description: None, tags: vec!["lesson".into()], filenames: Vec::new(),
-            entities: Vec::new(), related_files: Vec::new(), related_entities: Vec::new(),
-            kind: None, created: Some("2025-01-01".into()), created_at: None, updated: None,
-            file_path: project_b.path().join(".refact/knowledge/b.md"),
-        }, Some("PROJECT-B-MEMORY-209d B-only memory"),
+    app.gcx.knowledge_index.lock().await.add_from_frontmatter(
+        project_b.path().join(".refact/knowledge/b.md"),
+        &crate::knowledge_graph::kg_structs::KnowledgeFrontmatter {
+            title: Some("B memory".into()),
+            tags: vec!["lesson".into()],
+            status: Some("pinned".into()),
+            ..Default::default()
+        },
+        Some("PROJECT-B-MEMORY-209d B-only memory"),
     );
     let a = vec![project_a];
     let b = vec![project_b.path().to_path_buf()];
@@ -2667,7 +2667,7 @@ pub(super) mod confirmed {
             ] {
                 std::fs::create_dir_all(&directory).unwrap();
                 let path = directory.join("selection-note.md");
-                std::fs::write(&path, format!("---\ntitle: {tag} {date}\ntags: [{tag}]\ncreated_at: '{date}'\n---\n{marker}\n")).unwrap();
+                std::fs::write(&path, format!("---\ntitle: {tag} {date}\nstatus: pinned\ntags: [{tag}]\ncreated_at: '{date}'\n---\n{marker}\n")).unwrap();
                 assert!(
                     crate::knowledge_index::refresh_knowledge_index_path(app.gcx.clone(), &path, false)
                         .await
@@ -2815,7 +2815,7 @@ pub(super) mod confirmed {
                 let knowledge_dir = root_b.join(crate::file_filter::KNOWLEDGE_FOLDER_NAME);
                 std::fs::create_dir_all(&knowledge_dir).unwrap();
                 let memory = knowledge_dir.join("foreign-memory.md");
-                std::fs::write(&memory, format!("---\ntitle: Foreign fixture memory\ntags: [preference]\nkind: domain\n---\n{B_MEMORY}\n")).unwrap();
+                std::fs::write(&memory, format!("---\ntitle: Foreign fixture memory\ntags: [preference]\nkind: preference\n---\n{B_MEMORY}\n")).unwrap();
                 assert!(
                     crate::knowledge_index::refresh_knowledge_index_path(
                         app.gcx.clone(),

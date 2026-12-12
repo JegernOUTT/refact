@@ -331,6 +331,7 @@ pub async fn start_background_tasks(gcx: Arc<GlobalContext>) -> BackgroundTasksH
             tokio::spawn(crate::codegraph::cg_highlev::codegraph_background_task(
                 gcx.clone(),
             )),
+            tokio::spawn(crate::knowledge::enrichment::index_history(gcx.clone())),
             tokio::spawn(crate::knowledge_graph::knowledge_cleanup_background_task(
                 gcx.clone(),
             )),

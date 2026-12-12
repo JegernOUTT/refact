@@ -364,26 +364,37 @@ fn pump_output(
 ) -> AbortOnDropTask {
     AbortOnDropTask(tokio::spawn(async move {
         let mut buffer = [0; PIPE_READ_BYTES];
+        let mut decoder = Utf8ChunkDecoder::default();
         loop {
-            match pipe.read(&mut buffer).await {
-                Ok(0) => break,
-                Ok(bytes_read) => {
-                    let text = output_to_text(&buffer[..bytes_read]);
-                    if !text.is_empty() {
-                        if let Ok(chunk) = registry
-                            .append_output(&process_id, stream.clone(), text)
-                            .await
-                        {
-                            if let Some(progress_tx) = progress_tx.as_ref() {
-                                let _ = progress_tx.send(chunk);
-                            }
-                        }
-                    }
-                }
+            let (text, eof) = match pipe.read(&mut buffer).await {
+                Ok(0) => (decoder.finish().unwrap_or_default(), true),
+                Ok(bytes_read) => (decoder.decode(&buffer[..bytes_read]), false),
                 Err(error) => {
+                    registry
+                        .capture_failed(&process_id, error.to_string())
+                        .await;
                     tracing::warn!("exec output pump failed for {process_id}: {error}");
                     break;
                 }
+            };
+            if !text.is_empty() {
+                match registry
+                    .append_output(&process_id, stream.clone(), text)
+                    .await
+                {
+                    Ok(chunk) => {
+                        if let Some(progress_tx) = progress_tx.as_ref() {
+                            let _ = progress_tx.send(chunk);
+                        }
+                    }
+                    Err(error) => {
+                        registry.capture_failed(&process_id, error).await;
+                        break;
+                    }
+                }
+            }
+            if eof {
+                break;
             }
         }
     }))
@@ -427,6 +438,7 @@ fn drain_reader_into_registry(
         };
         if !append_failed {
             append_failed = true;
+            runtime.block_on(registry.capture_failed(&process_id, error.clone()));
             tracing::warn!(
                 "pty output append failed for {process_id}: {error}; discarding output and continuing to drain"
             );
@@ -444,6 +456,15 @@ fn drain_reader_into_registry(
                 append_raw(decoder.decode(&buffer[..bytes_read]));
             }
             Err(error) => {
+                #[cfg(unix)]
+                if error.raw_os_error() == Some(libc::EIO) {
+                    // Unix PTY masters can signal EOF with EIO after the last slave closes.
+                    if let Some(raw_text) = decoder.finish() {
+                        append_raw(raw_text);
+                    }
+                    break;
+                }
+                runtime.block_on(registry.capture_failed(&process_id, error.to_string()));
                 tracing::warn!("exec output pump failed for {process_id}: {error}");
                 break;
             }
@@ -465,6 +486,7 @@ fn pump_pty_output(
     let runtime = tokio::runtime::Handle::current();
     let (finished_tx, finished_rx) = tokio::sync::oneshot::channel::<()>();
     let pump_process_id = process_id.clone();
+    let pump_registry = registry.clone();
     let spawned = std::thread::Builder::new()
         .name("refact-pty-pump".to_string())
         .spawn(move || {
@@ -473,11 +495,19 @@ fn pump_pty_output(
         });
     match spawned {
         Ok(_) => AbortOnDropTask(tokio::spawn(async move {
-            let _ = finished_rx.await;
+            if finished_rx.await.is_err() {
+                pump_registry
+                    .capture_failed(&pump_process_id, "PTY output thread terminated".into())
+                    .await;
+            }
         })),
         Err(error) => {
             tracing::warn!("pty output pump thread failed for {pump_process_id}: {error}");
-            AbortOnDropTask(tokio::spawn(async {}))
+            AbortOnDropTask(tokio::spawn(async move {
+                pump_registry
+                    .capture_failed(&pump_process_id, error.to_string())
+                    .await;
+            }))
         }
     }
 }
@@ -907,7 +937,13 @@ async fn monitor_process(
         }
         ExecStatus::Starting | ExecStatus::Running => terminal_status,
     };
-    let settled = quiescent && stdout_task.0.is_finished() && stderr_task.0.is_finished();
+    let drained = stdout_task.0.is_finished() && stderr_task.0.is_finished();
+    if !drained {
+        registry
+            .capture_failed(&process_id, "output drain timed out".into())
+            .await;
+    }
+    let settled = quiescent && drained;
     let final_snapshot = match control_tx.upgrade() {
         Some(control_tx) => {
             // Registry waiters can see the terminal state before the command response.
@@ -2112,6 +2148,35 @@ pub(crate) mod tests {
             .iter()
             .map(|chunk| chunk.text.as_str())
             .collect::<String>()
+    }
+
+    #[tokio::test]
+    async fn pipe_capture_keeps_escape_sequences_and_split_utf8() {
+        let registry = ExecRegistry::new();
+        let id = registry
+            .register(
+                crate::types::ExecProcessMeta::new(ExecMode::Background, "output".into()),
+                8,
+            )
+            .await
+            .meta
+            .process_id;
+        let input = format!("{}λ\x1b[31mred\x1b[0m\r\n", "x".repeat(PIPE_READ_BYTES - 1));
+        let mut task = pump_output(
+            registry.clone(),
+            id.clone(),
+            ExecOutputStream::Stderr,
+            std::io::Cursor::new(input.clone().into_bytes()),
+            None,
+        );
+        (&mut task.0).await.unwrap();
+        let read = registry.read_complete(&id, 0, None).await.unwrap();
+        let output: String = read
+            .chunks
+            .iter()
+            .map(|chunk| chunk.text.as_str())
+            .collect();
+        assert_eq!(output, input);
     }
 
     #[test]

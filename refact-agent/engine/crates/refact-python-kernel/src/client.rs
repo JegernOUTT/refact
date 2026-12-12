@@ -195,6 +195,10 @@ impl KernelClient {
         let (kill, mut kill_rx) = mpsc::unbounded_channel();
         let output_events = events.clone();
         let output_kill = kill.clone();
+        let event_limit = usize::try_from(options.memory_limit_bytes)
+            .unwrap_or(usize::MAX)
+            .max(RunLimits::default().max_memory_bytes as usize)
+            .saturating_add(MAX_FRAME_BYTES);
         let mut output = tokio::spawn(async move {
             loop {
                 let read = async {
@@ -203,15 +207,28 @@ impl KernelClient {
                         return Ok(None);
                     }
                     stdout.read_exact(&mut header[1..]).await?;
-                    let len = u32::from_le_bytes(header) as usize;
-                    if len > MAX_FRAME_BYTES {
-                        return Err(io::Error::new(
-                            io::ErrorKind::InvalidData,
-                            "frame too large",
-                        ));
+                    let mut b = Vec::new();
+                    loop {
+                        let word = u32::from_le_bytes(header);
+                        let more = word & MORE_EVENT_BYTES != 0;
+                        let len = (word & !MORE_EVENT_BYTES) as usize;
+                        let offset = b.len();
+                        if len > MAX_FRAME_BYTES
+                            || (more && len != MAX_FRAME_BYTES)
+                            || offset.saturating_add(len) > event_limit
+                        {
+                            return Err(io::Error::new(
+                                io::ErrorKind::InvalidData,
+                                "invalid or oversized worker event frame",
+                            ));
+                        }
+                        b.resize(offset + len, 0);
+                        stdout.read_exact(&mut b[offset..]).await?;
+                        if !more {
+                            break;
+                        }
+                        stdout.read_exact(&mut header).await?;
                     }
-                    let mut b = vec![0; len];
-                    stdout.read_exact(&mut b).await?;
                     serde_json::from_slice::<KernelEvent>(&b)
                         .map(Some)
                         .map_err(io::Error::other)
@@ -416,7 +433,7 @@ impl KernelClient {
                 for (_, r) in results.iter_mut() {
                     refuse_unframeable(r);
                 }
-                refuse_over_frame(results);
+                refuse_over_frame(results)?;
             }
             KernelCommand::SyncResult {
                 result, ..
@@ -520,35 +537,73 @@ fn refuse_unframeable(r: &mut HostResult) {
         }
     }
 }
-/// Results answered together share one frame; the largest become errors until it fits.
-fn refuse_over_frame(results: &mut [(u32, HostResult)]) {
+/// Largest spillable result if the shared frame is too large. Every spill
+/// replaces one candidate with a terminal handle or exception, even if it grows.
+pub fn over_frame_result(results: &[(u32, HostResult)]) -> io::Result<Option<(usize, usize)>> {
+    frame_spill_candidate(results, MAX_FRAME_BYTES)
+}
+
+fn frame_spill_candidate(
+    results: &[(u32, HostResult)],
+    limit: usize,
+) -> io::Result<Option<(usize, usize)>> {
     use crate::convert::json_size;
-    const HEADROOM: usize = 64 * 1024;
-    let mut sizes: Vec<(usize, usize)> = results
-        .iter()
-        .enumerate()
-        .map(|(i, (_, r))| match r {
-            HostResult::Ok(v) => (json_size(v).bytes, i),
+    let mut total = 64 * 1024;
+    let mut largest = None;
+    for (i, (_, result)) in results.iter().enumerate() {
+        let bytes = match result {
+            HostResult::Ok(v) => {
+                let size = json_size(v).bytes;
+                if v.get("artifact").is_none() {
+                    largest = largest.max(Some((size, i)));
+                }
+                size
+            }
             HostResult::Err {
                 message, ..
-            } => (message.len() * 6 + 64, i),
-        })
-        .collect();
-    let mut total: usize = sizes.iter().map(|(b, _)| b + 16).sum();
-    sizes.sort_unstable_by(|a, b| b.cmp(a));
-    for (bytes, i) in sizes {
-        if total + HEADROOM <= MAX_FRAME_BYTES {
-            break;
-        }
-        if let HostResult::Ok(_) = results[i].1 {
-            let message = format!(
-                "a result of {bytes} bytes did not fit: results awaited together must stay under {MAX_FRAME_BYTES} bytes in total; narrow the call or await it alone"
-            );
-            total = total - bytes + message.len() + 64;
-            results[i].1 = HostResult::Err {
-                exc_type: "RuntimeError".into(),
-                message,
-            };
-        }
+            } => message.len() * 6 + 64,
+        };
+        total += bytes + 16;
     }
+    if total <= limit {
+        return Ok(None);
+    }
+    largest.map(Some).ok_or_else(|| {
+        io::Error::new(
+            io::ErrorKind::InvalidData,
+            "Nested artifact handles and exceptions exceed the worker frame limit",
+        )
+    })
+}
+
+/// Kernel-only clients do not have a workspace to spool results to.
+fn refuse_over_frame(results: &mut [(u32, HostResult)]) -> io::Result<()> {
+    while let Some((bytes, i)) = over_frame_result(results)? {
+        let message = format!(
+            "a result of {bytes} bytes did not fit: results awaited together must stay under {MAX_FRAME_BYTES} bytes in total; narrow the call or await it alone"
+        );
+        results[i].1 = HostResult::Err {
+            exc_type: "RuntimeError".into(),
+            message,
+        };
+    }
+    Ok(())
+}
+
+#[test]
+fn frame_spills_only_inline_values_and_reports_irreducible_overflow() {
+    use serde_json::json;
+    let handle = HostResult::Ok(json!({"artifact":{"path":"x".repeat(512)},"ok":false}));
+    let mut results = vec![(1, handle.clone()), (2, HostResult::Ok(json!("smaller")))];
+    let limit = 64 * 1024 + 512;
+    assert_eq!(
+        frame_spill_candidate(&results, limit).unwrap().unwrap().1,
+        1
+    );
+    results[1].1 = handle;
+    assert_eq!(
+        frame_spill_candidate(&results, limit).unwrap_err().kind(),
+        io::ErrorKind::InvalidData
+    );
+    assert_eq!(over_frame_result(&results).unwrap(), None);
 }

@@ -555,18 +555,17 @@ async fn a_cancelled_attempts_queued_settings_notice_is_dropped_at_settlement() 
 }
 
 #[test]
-fn render_respects_result_char_budget() {
+fn rendered_error_stdout_and_result_are_complete() {
     let extra = json!({"error":{"type":"Error","message":"x".repeat(5000),"traceback":"trace"},"state":{"persisted":true}});
-    let text = crate::python_tool::render::render(
-        &"é".repeat(10000),
-        &"out".repeat(10000),
-        &extra,
-        "",
-        "",
-        1000,
+    let result = "é".repeat(10000);
+    let stdout = "out".repeat(10000);
+    assert_eq!(
+        crate::python_tool::render::render(&result, &stdout, &extra, "", ""),
+        format!(
+            "Error: Error: {}\n\nResult:\n{result}\n\nPrinted output:\n{stdout}\n\ntrace",
+            "x".repeat(5000)
+        )
     );
-    assert!(text.chars().count() <= 1000);
-    assert!(text.contains("more chars"));
 }
 
 async fn writable_fixture() -> (tempfile::TempDir, AppState, Arc<AMutex<AtCommandsContext>>) {
@@ -686,21 +685,29 @@ async fn exception_marks_tool_failed_with_traceback() {
         .is_empty());
 }
 #[tokio::test]
-async fn routine_print_only_run_gets_the_unused_result_budget() {
+async fn large_print_only_run_keeps_stdout_in_model_text_and_run_log() {
     let (_dir, _app, ccx) = fixture().await;
-    let m = run(ccx.clone(), "print('x' * 50000)", false).await;
-    let text = m.content.content_text_only();
-    assert!(text.chars().count() <= 4_096, "{}", text.chars().count());
-    let (shown, hint) = text.split_once("... more chars: ").unwrap();
-    let count = shown.matches('x').count();
-    // The bounded continuation consumes the same budget as the preview.
-    assert!(count + hint.len() >= 4_000 && hint.len() < 80, "{text}");
-    assert!(hint.ends_with(&format!("[{count}:{}]", count + 1000)));
-    let next = run(ccx, hint, false).await;
-    assert_eq!(saved_result(&next.extra["python"]), json!("x".repeat(1000)));
+    let m = run(ccx.clone(), "print('😀a' * 250000 + 'END')", false).await;
+    let stdout = format!("{}END\n", "😀a".repeat(250000));
+    assert!(m.content.content_text_only().contains(&stdout));
+    let python = &m.extra["python"];
+    assert_eq!(python["stdout_bytes"], stdout.len());
+    let run_dir = std::path::Path::new(python["run_dir"].as_str().unwrap());
+    assert_eq!(
+        std::fs::read_to_string(run_dir.join("stdout.txt")).unwrap(),
+        stdout
+    );
+    let id = python["run_id"].as_str().unwrap();
+    let next = run(
+        ccx,
+        &format!("open(RUNS_DIR+'/{id}/stdout.txt').read()[-4:]"),
+        false,
+    )
+    .await;
+    assert_eq!(saved_result(&next.extra["python"]), json!("END\n"));
 }
 #[tokio::test]
-async fn routine_read_caps_model_text_not_saved_outputs() {
+async fn routine_read_keeps_model_text_and_saved_outputs() {
     let (dir, _app, ccx) = fixture().await;
     let line = format!("{}\n", "é".repeat(80));
     let body = format!("{}tail marker\n", line.repeat(160));
@@ -714,16 +721,8 @@ async fn routine_read_caps_model_text_not_saved_outputs() {
     let python = &m.extra["python"];
     assert_eq!(python["status"], "completed", "{python}");
     let text = m.content.content_text_only();
-    assert!(text.chars().count() <= 4_096);
-    assert!(text.contains("Result:\n") && text.contains("Printed output:\n"));
-    assert!(text.contains("more chars") && !text.contains("tail marker"));
-    let id = python["run_id"].as_str().unwrap();
-    for file in ["result.json", "stdout.txt"] {
-        assert!(
-            text.contains(&format!("open(RUNS_DIR+'/{id}/{file}')")),
-            "{text}"
-        );
-    }
+    assert!(text.contains(&format!("Result:\n{}", json!(body))));
+    assert!(text.contains(&format!("Printed output:\n{body}")));
     assert!(!text.contains(python["run_dir"].as_str().unwrap()));
     assert_eq!(python["stdout_bytes"], body.len());
     let run_dir = std::path::Path::new(python["run_dir"].as_str().unwrap());
@@ -750,7 +749,8 @@ async fn long_output_never_pushes_out_error_and_state_lines() {
     )
     .await;
     let text = m.content.content_text_only();
-    assert!(text.chars().count() <= 1000, "{}", text.chars().count());
+    assert_eq!(m.tool_failed, Some(true));
+    assert!(text.contains(&"y".repeat(50000)));
     assert!(
         text.starts_with(&format!(
             "Error: ValueError: {message}\nState: not saved (state is 2.0 MB, over the limit 1.0 MB); variables stay in memory\n\nPrinted output:\nyyy"
@@ -759,7 +759,7 @@ async fn long_output_never_pushes_out_error_and_state_lines() {
     );
 }
 #[tokio::test]
-async fn display_notes_count_in_the_result_budget() {
+async fn display_notes_do_not_displace_script_output() {
     let (dir, _app, ccx) = fixture().await;
     std::fs::write(
         dir.path().join("project/.refact/coordination.yaml"),
@@ -773,13 +773,19 @@ async fn display_notes_count_in_the_result_budget() {
     )
     .await;
     let text = m.content.content_text_only();
-    assert!(
-        text.chars().count() <= 1000,
-        "{}: {text}",
-        text.chars().count()
-    );
+    assert!(text.contains(&"r".repeat(50000)));
+    assert!(text.contains(&"y".repeat(50000)));
     assert!(text.contains("shown to the user: table"), "{text}");
     assert!(text.contains("Printed output:\nyyy"), "{text}");
+}
+#[tokio::test]
+async fn a_literal_repr_key_does_not_replace_the_returned_dictionary() {
+    let (_dir, _app, ccx) = fixture().await;
+    let m = run(ccx, "{'__repr__': 'label', 'other': 'x' * 5000}", false).await;
+    let result = saved_result(&m.extra["python"]);
+    assert_eq!(result["other"], "x".repeat(5000));
+    let text = serde_json::to_string_pretty(&result).unwrap();
+    assert!(m.content.content_text_only().contains(&text));
 }
 #[tokio::test]
 async fn results_show_non_json_values_readably_without_a_limit_note() {
@@ -1379,7 +1385,7 @@ async fn native_changed_files_survive_a_real_edit_over_budget_without_entering_a
     let python = &messages[0].extra["python"];
     let call = &python["calls"][0];
     assert_eq!(call["status"], "ok", "{call}");
-    assert_eq!(call["diffs"], json!([]));
+    assert!(!call["diffs"].as_array().unwrap().is_empty());
     let changed = &call["changed_files"];
     assert_eq!(changed.as_array().unwrap().len(), 1);
     assert!(changed[0]["file_name"]
@@ -1400,7 +1406,9 @@ async fn native_changed_files_survive_a_real_edit_over_budget_without_entering_a
             .join(format!("{}_create_textdoc.json", call["seq"])),
     );
     assert_eq!(artifact["record"]["call_id"], call["call_id"]);
-    assert_eq!(artifact["envelope"]["diffs"], json!([]));
+    let result = read_result_artifact(python, &artifact["envelope"]);
+    assert_eq!(result["diffs"], call["diffs"]);
+    assert!(result.get("changed_files").is_none());
     assert!(artifact["record"].get("changed_files").is_none());
     assert!(artifact["envelope"].get("changed_files").is_none());
 }
@@ -1579,7 +1587,7 @@ async fn detaches_after_inline_budget_and_result_is_delivered() {
         .set_test_inline_budget(Some(Duration::from_millis(50)));
     let m = execute(
         app.clone(),
-        &[call("detach", "await fixture(ms=300)", false)],
+        &[call("detach", "await fixture(ms=300)\nprint('a' * 5500)\n'b' * 5500", false)],
     )
     .await;
     let id = m[0].extra["tool_job"]["job_id"].as_str().unwrap();
@@ -1590,10 +1598,13 @@ async fn detaches_after_inline_budget_and_result_is_delivered() {
     .await
     .expect("job exceeded 20 seconds")
     .unwrap();
-    assert_eq!(
-        result.result.unwrap().messages[0].extra["python"]["background"],
-        true
-    );
+    let result = result.result.unwrap();
+    let message = &result.messages[0];
+    assert_eq!(message.extra["python"]["background"], true);
+    assert_eq!(saved_result(&message.extra["python"]), "b".repeat(5500));
+    let text = message.content.content_text_only();
+    assert!(text.contains(&"a".repeat(5500)));
+    assert!(text.contains(&"b".repeat(5500)));
 }
 #[tokio::test]
 async fn second_run_while_background_run_is_refused_with_job_id() {
@@ -2005,6 +2016,34 @@ async fn files_written_carry_diffs_within_budget() {
     assert!(serde_json::to_vec(diffs).unwrap().len() <= 256 * 1024);
 }
 
+#[test]
+fn dropped_first_image_does_not_shift_accepted_attachments() {
+    let image = |m_content: String| crate::call_validation::MultimodalElement {
+        m_type: "image/png".into(),
+        m_content,
+    };
+    let message = ChatMessage {
+        role: "tool".into(),
+        content: ChatContent::Multimodal(vec![
+            image("A".repeat(7 * 1024 * 1024)),
+            image("YWJj".into()),
+            image("ZGVm".into()),
+        ]),
+        ..Default::default()
+    };
+    let built = crate::python_tool::envelope::build_envelope(
+        &[message],
+        &std::sync::atomic::AtomicUsize::new(3),
+    );
+    assert_eq!(built.envelope["images_dropped"], 1);
+    assert!(built.envelope["images"][0]["index"].is_null());
+    let images: std::collections::BTreeMap<_, _> =
+        image_indexes(&built.envelope).zip(built.images).collect();
+    assert_eq!(images.len(), 2);
+    assert_eq!(images[&3].m_content, "YWJj");
+    assert_eq!(images[&4].m_content, "ZGVm");
+}
+
 #[tokio::test]
 async fn images_from_nested_calls_are_attached_in_order() {
     let (_dir, app, _) = fixture().await;
@@ -2151,18 +2190,16 @@ async fn secrets_are_not_in_python_environment() {
     assert!(!m.content.content_text_only().contains("hidden"));
 }
 #[tokio::test]
-async fn saved_stdout_matches_byte_count_and_output_limit() {
+async fn saved_stdout_matches_byte_count_across_worker_chunks() {
     let (_dir, _app, ccx) = fixture().await;
-    for (size, status) in [(900_000, "completed"), (1_100_000, "limit_exceeded")] {
+    for size in [900_000, 1_100_000] {
         let m = run(ccx.clone(), &format!("print('x' * {size})"), false).await;
-        assert_eq!(m.extra["python"]["status"], status);
+        assert_eq!(m.extra["python"]["status"], "completed");
         let path =
             std::path::Path::new(m.extra["python"]["run_dir"].as_str().unwrap()).join("stdout.txt");
         let bytes = std::fs::read(path).unwrap();
         assert_eq!(m.extra["python"]["stdout_bytes"], bytes.len());
-        if size == 900_000 {
-            assert_eq!(bytes.len(), size + 1);
-        }
+        assert_eq!(bytes, format!("{}\n", "x".repeat(size)).as_bytes());
     }
 }
 
@@ -2758,12 +2795,13 @@ async fn completed_run_counts_evicted_failures_and_shows_stderr_first() {
 
 #[tokio::test]
 async fn outer_call_cap_and_limit_status() {
-    let (_dir, app, _) = fixture().await;
+    let (dir, app, _) = fixture().await;
+    set_short_compute_limit(dir.path());
     let messages = execute(
         with_tools(app),
         &[call(
             "cap",
-            "for i in range(205):\n    await fixture(ms=0)\nprint('x' * 1100000)",
+            "for i in range(205):\n    await fixture(ms=0)\nwhile True: pass",
             false,
         )],
     )
@@ -2781,13 +2819,23 @@ async fn outer_call_cap_and_limit_status() {
     assert!(seqs.windows(2).all(|w| w[0] < w[1]));
 }
 
+fn set_short_compute_limit(dir: &std::path::Path) {
+    std::fs::write(
+        dir.join("project/.refact/coordination.yaml"),
+        "python_max_compute_ms: 500\n",
+    )
+    .unwrap();
+}
+
 #[tokio::test]
 async fn limit_failure_rolls_back_to_last_snapshot() {
     tokio::time::timeout(Duration::from_secs(30), async {
-        let (_dir, _app, ccx) = fixture().await;
+        let (dir, _app, ccx) = fixture().await;
+        set_short_compute_limit(dir.path());
         run(ccx.clone(), "x=42", false).await;
-        let failed = run(ccx.clone(), "x=0\nlost=1\nprint('x'*1100000)", false).await;
+        let failed = run(ccx.clone(), "x=0\nlost=1\nwhile True: pass", false).await;
         assert_eq!(failed.extra["python"]["status"], "limit_exceeded");
+        assert_eq!(failed.extra["python"]["error"]["type"], "ComputeLimit");
         let reason = failed.extra["python"]["state"]["reset_reason"]
             .as_str()
             .unwrap()
@@ -2817,9 +2865,11 @@ async fn limit_failure_rolls_back_to_last_snapshot() {
 #[tokio::test]
 async fn limit_failure_without_snapshot_says_session_reset() {
     tokio::time::timeout(Duration::from_secs(30), async {
-        let (_dir, _app, ccx) = fixture().await;
-        let failed = run(ccx.clone(), "x=0\nprint('x'*1100000)", false).await;
+        let (dir, _app, ccx) = fixture().await;
+        set_short_compute_limit(dir.path());
+        let failed = run(ccx.clone(), "x=0\nwhile True: pass", false).await;
         assert_eq!(failed.extra["python"]["status"], "limit_exceeded");
+        assert_eq!(failed.extra["python"]["error"]["type"], "ComputeLimit");
         let reason = failed.extra["python"]["state"]["reset_reason"]
             .as_str()
             .unwrap()
@@ -3885,6 +3935,21 @@ fn with_large_tool(mut app: AppState) -> AppState {
     );
     app
 }
+fn read_result_artifact(python: &Value, handle: &Value) -> Value {
+    use sha2::{Digest, Sha256};
+    let artifact = &handle["artifact"];
+    let path = artifact["path"].as_str().unwrap();
+    assert_eq!(
+        artifact["uri"],
+        format!("refact://artifact/python-test/{path}")
+    );
+    let root = std::path::Path::new(python["workspace_dir"].as_str().unwrap()).join("artifacts");
+    let bytes = std::fs::read(root.join(path)).unwrap();
+    assert_eq!(artifact["bytes"], bytes.len());
+    assert_eq!(artifact["sha256"], hex::encode(Sha256::digest(&bytes)));
+    serde_json::from_slice(&bytes).unwrap()
+}
+
 fn saved_result(python: &Value) -> Value {
     let dir = std::path::Path::new(python["run_dir"].as_str().unwrap());
     serde_json::from_slice(&std::fs::read(dir.join("result.json")).unwrap()).unwrap()
@@ -3911,7 +3976,7 @@ async fn nested_result_of_1_mib_text_and_50000_items_arrives_intact() {
 }
 
 #[tokio::test]
-async fn nested_result_over_the_cap_arrives_as_a_truncated_dict() {
+async fn nested_results_over_the_worker_limit_preserve_status_and_complete_artifacts() {
     let (dir, app, _) = fixture().await;
     std::fs::write(
         dir.path().join("project/.refact/coordination.yaml"),
@@ -3922,36 +3987,48 @@ async fn nested_result_over_the_cap_arrives_as_a_truncated_dict() {
         with_large_tool(app),
         &[call(
             "over-cap",
-            "out = []\nfor fail in [False, True]:\n    r = await large_fixture(text_bytes=300000, items=20000, fail=fail)\n    note, rest = r['text'].split('\\n', 1)\n    out.append([r['ok'], r['truncated'], r['data'], 'python_max_nested_result_bytes' in note, rest[:4], len(r['text']) > 1000, r['error'] is None])\nout",
+            "out = []\nfor fail in [False, True]:\n    out.append(await large_fixture(text_bytes=300000, items=20000, fail=fail))\nout",
             false,
         )],
     )
     .await;
     let python = &m[0].extra["python"];
     assert_eq!(python["status"], "completed", "{python}");
-    assert_eq!(
-        saved_result(python),
-        json!([
-            [true, true, null, true, "head", true, true],
-            [false, true, null, true, "head", true, false]
-        ])
-    );
+    let handles = saved_result(python);
+    for (i, ok) in [true, false].into_iter().enumerate() {
+        let handle = &handles[i];
+        assert_eq!(handle["ok"], ok);
+        assert_eq!(handle["truncated"], false);
+        assert_eq!(handle["error"].is_null(), ok);
+        assert!(handle.get("text").is_none() && handle.get("data").is_none());
+        let full = read_result_artifact(python, handle);
+        assert_eq!(full["ok"], ok);
+        assert_eq!(full["truncated"], false);
+        assert_eq!(full["text"], format!("head{}", "t".repeat(299996)));
+        assert_eq!(full["data"]["items"].as_array().unwrap().len(), 20000);
+        assert_eq!(full["data"]["items"][19999]["name"], "n19999");
+        if ok {
+            assert!(full["error"].is_null());
+        } else {
+            assert_eq!(full["error"], full["text"]);
+        }
+    }
 }
 
 #[tokio::test]
-async fn truncated_last_expression_is_flagged_to_the_model() {
+async fn large_last_expression_is_complete_in_model_text_and_saved_json() {
     let (_dir, _app, ccx) = fixture().await;
     let m = run(ccx, "[{'i': i} for i in range(300000)]", false).await;
-    assert_eq!(
-        m.extra["python"]["result_truncated"], true,
-        "{}",
-        m.extra["python"]
-    );
-    let text = m.content.content_text_only();
-    assert!(text.contains("over the result limit"), "{text:.2000}");
-    let (_dir, _app, ccx) = fixture().await;
-    let m = run(ccx, "[{'i': i} for i in range(1000)]", false).await;
-    assert!(m.extra["python"].get("result_truncated").is_none());
+    assert_eq!(m.tool_failed, Some(false));
+    let python = &m.extra["python"];
+    assert!(python.get("result_truncated").is_none());
+    let result = saved_result(python);
+    assert_eq!(result.as_array().unwrap().len(), 300000);
+    assert_eq!(result[299999]["i"], 299999);
+    assert!(m
+        .content
+        .content_text_only()
+        .contains(&serde_json::to_string_pretty(&result).unwrap()));
 }
 
 #[tokio::test]
@@ -4018,7 +4095,7 @@ async fn llm_answer_of_300_kb_returns_whole() {
 }
 
 #[tokio::test]
-async fn large_context_file_reaches_the_script_cut_only_with_the_flag() {
+async fn large_context_file_reaches_the_script_in_full() {
     let (_dir, app, _) = fixture().await;
     let m = execute(
         with_large_tool(app),
@@ -4033,9 +4110,7 @@ async fn large_context_file_reaches_the_script_cut_only_with_the_flag() {
     assert_eq!(python["status"], "completed", "{python}");
     let out = saved_result(python);
     assert_eq!(out[0], json!([1, 10, false]), "{out}");
-    let big = out[1].as_array().unwrap();
-    assert_eq!(big[2], true, "a cut file must set truncated: {out}");
-    assert!(big[1].as_u64().unwrap() < 200000, "{out}");
+    assert_eq!(out[1], json!([1, 200000, false]), "{out}");
 }
 
 #[tokio::test]
@@ -4819,7 +4894,7 @@ async fn audited_scenario_file_helper_ranges_context_and_replace_mismatch() {
 }
 
 #[tokio::test]
-async fn audited_scenario_capped_output_keeps_error_hint_and_state_notice() {
+async fn audited_scenario_large_output_keeps_error_hint_and_state_notice() {
     let (dir, _app, ccx) = fixture().await;
     std::fs::write(
         dir.path().join("project/.refact/coordination.yaml"),
@@ -4835,11 +4910,11 @@ async fn audited_scenario_capped_output_keeps_error_hint_and_state_notice() {
     let hint = "Translate with a dict: ''.join(table.get(c, c) for c in s).";
     assert_eq!(python["error"]["hint"], hint);
     let text = m.content.content_text_only();
-    assert!(text.chars().count() <= 1000, "{text}");
+    assert!(text.contains(&"y".repeat(50_000)));
     assert!(text.starts_with(&format!(
         "Error: AttributeError: type object 'str' has no attribute 'maketrans'\nHint: {hint}\nState: reset (requested restart)\nState: save pending\n\nPrinted output:\nyyy"
     )), "{text}");
-    assert!(text.contains("more chars"), "{text}");
+    assert!(!text.contains("more chars"));
 }
 
 #[tokio::test]

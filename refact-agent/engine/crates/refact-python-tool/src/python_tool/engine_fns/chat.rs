@@ -41,7 +41,7 @@ pub fn functions() -> Vec<EngineFn> {
                 "limit":{"type":"integer","minimum":1,"maximum":200,"description":"Messages to return; 50 by default."},
                 "roles":{"type":"array","minItems":1,"uniqueItems":true,"items":{"enum":ROLES},"description":"Keep only these roles."},
                 "content":{"type":"boolean","description":"Include message text; true by default, false gives metadata only."},
-                "max_chars":{"type":"integer","minimum":100,"maximum":20000,"description":"Characters of text per message; 4000 by default."}
+                "max_chars":{"type":"integer","minimum":100,"maximum":20000,"description":"Optional character limit per message; full text by default."}
             }}),
             output: || Some(messages_schema(false)),
             handler: messages,
@@ -447,7 +447,7 @@ pub(super) fn message_rows(
     let max_chars = args
         .get("max_chars")
         .and_then(Value::as_u64)
-        .unwrap_or(4000) as usize;
+        .map(|n| n as usize);
     let mut rows = Vec::new();
     let mut selected = Vec::new();
     for (offset, message) in messages.iter().enumerate() {
@@ -475,8 +475,12 @@ pub(super) fn message_rows(
             row["tool_call_id"] = json!(message.tool_call_id);
         }
         if content {
-            row["content"] = json!(text.chars().take(max_chars).collect::<String>());
-            row["truncated"] = json!(chars > max_chars);
+            if let Some(limit) = max_chars.filter(|&limit| chars > limit) {
+                row["content"] = Value::String(text.chars().take(limit).collect());
+                row["truncated"] = json!(true);
+            } else {
+                row["content"] = Value::String(text);
+            }
         }
         rows.push(row);
         selected.push(message.clone());
@@ -511,13 +515,59 @@ fn messages<'a>(
     })
 }
 
+// Select the same text as the UI queue preview without cutting it before redaction.
+fn queued_text(content: &Value) -> Option<&str> {
+    content.as_str().or_else(|| {
+        content.as_array()?.iter().find_map(|part| {
+            if part["type"] == "text" {
+                part["text"].as_str()
+            } else {
+                None
+            }
+        })
+    })
+}
+
 fn queue<'a>(
     ctx: &'a EngineCtx,
     _args: &'a Value,
 ) -> BoxFuture<'a, Result<EngineOutput, EngineError>> {
     Box::pin(async move {
         let session = this_session(ctx).await?;
-        let items = session.lock().await.build_queued_items();
+        let items = {
+            use refact_chat_api::ChatCommand;
+            let s = session.lock().await;
+            let mut items = s.build_queued_items();
+            // build_queued_items emits commands, pending deliveries, then runner deliveries.
+            let (commands, deliveries) = items.split_at_mut(s.command_queue.len());
+            for (row, request) in commands.iter_mut().zip(&s.command_queue) {
+                match &request.command {
+                    ChatCommand::UserMessage { content, context_files, .. } => {
+                        if let Some(text) = queued_text(content) {
+                            row.preview = if context_files.is_empty() {
+                                text.to_owned()
+                            } else {
+                                format!("[+{} ctx] {text}", context_files.len())
+                            };
+                        }
+                    }
+                    ChatCommand::RetryFromIndex { content, index, .. } => {
+                        if let Some(text) = queued_text(content) {
+                            row.preview = format!("@{index}: {text}");
+                        }
+                    }
+                    ChatCommand::DeliverMessages { delivery } => row.preview = delivery.preview_text(),
+                    _ => {}
+                }
+            }
+            for (row, delivery) in deliveries
+                .iter_mut()
+                .zip(s.pending_deliveries.iter().chain(&s.runner_pending_deliveries))
+            {
+                row.preview = delivery.preview_text();
+            }
+            items
+        };
         let delivery_count = items
             .iter()
             .filter(|i| i.command_type == refact_chat_api::DELIVERY_COMMAND_TYPE)
@@ -526,7 +576,7 @@ fn queue<'a>(
             .iter()
             .map(|item| {
                 let delivery = item.command_type == refact_chat_api::DELIVERY_COMMAND_TYPE;
-                let mut row = json!({"id":item.client_request_id,"kind":if delivery {"delivery"} else {"command"},"command_type":item.command_type,"priority":item.priority,"preview":scrub_text(&item.preview.chars().take(200).collect::<String>(), &[])});
+                let mut row = json!({"id":item.client_request_id,"kind":if delivery {"delivery"} else {"command"},"command_type":item.command_type,"priority":item.priority,"preview":scrub_text(&item.preview, &[])});
                 if let Some(push) = item.push {
                     row["push"] = json!(push);
                 }

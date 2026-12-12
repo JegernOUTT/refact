@@ -1,4 +1,5 @@
 use super::*;
+use refact_chat_history::trajectory_ops::COMPRESSION_REPORT_ROLE;
 use serde_json::json;
 
 fn msg(role: &str, content: &str) -> Value {
@@ -23,10 +24,82 @@ fn filler(n: usize) -> Vec<Value> {
         .collect()
 }
 
+fn open(dir: &Path, limits: SearchLimits) -> TrajectorySearchIndex {
+    TrajectorySearchIndex::open(&dir.join("cache"), dir, limits).unwrap()
+}
+
+fn lookup(index: &TrajectorySearchIndex, query: &str, limit: usize) -> Vec<TrajectoryHit> {
+    index
+        .search(
+            &query_terms(query),
+            limit,
+            SearchMode::Recall {
+                exclude_root: "",
+                eligible: &|_| true,
+            },
+        )
+        .unwrap()
+        .into_iter()
+        .map(|(_, hit)| hit)
+        .collect()
+}
+
 fn search(dir: &Path, query: &str, top_n: usize) -> (Vec<TrajectoryHit>, RefreshStats) {
-    let mut index = TrajectorySearchIndex::default();
-    let stats = index.refresh(&[dir.to_path_buf()], &SearchLimits::default());
-    (index.search(&query_terms(query), top_n), stats)
+    let mut index = open(dir, SearchLimits::default());
+    let stats = index.refresh().unwrap();
+    (lookup(&index, query, top_n), stats)
+}
+
+#[test]
+fn recall_limit_counts_only_eligible_sources() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut existing = HashSet::new();
+    for i in 0..8 {
+        let id = if i < 4 {
+            format!("existing-{i}")
+        } else {
+            format!("denied-{i}")
+        };
+        let path = write_traj(
+            dir.path(),
+            &id,
+            "relay_cursor",
+            vec![msg("user", "relay_cursor")],
+        );
+        if i < 4 {
+            existing.insert(path);
+        }
+    }
+    let expected = write_traj(
+        dir.path(),
+        "past",
+        "Other",
+        vec![msg("user", "relay_cursor")],
+    );
+    let mut index = open(dir.path(), SearchLimits::default());
+    index.refresh().unwrap();
+    let top = lookup(&index, "relay_cursor", 8);
+    assert_eq!(top.len(), 8);
+    assert!(top.iter().all(|hit| hit.trajectory_id != "past"));
+    let hits = index
+        .search(
+            &query_terms("relay_cursor"),
+            8,
+            SearchMode::Recall {
+                exclude_root: "",
+                eligible: &|path| {
+                    !existing.contains(path)
+                        && !path
+                            .file_name()
+                            .unwrap()
+                            .to_string_lossy()
+                            .starts_with("denied-")
+                },
+            },
+        )
+        .unwrap();
+    assert_eq!(hits.len(), 1);
+    assert_eq!(hits[0].0, expected);
 }
 
 #[test]
@@ -131,13 +204,14 @@ fn updated_file_is_reindexed_and_deleted_file_disappears() {
     let dir = tempfile::tempdir().unwrap();
     let path = write_traj(dir.path(), "live", "T", vec![msg("user", "otter")]);
     write_traj(dir.path(), "other", "T", vec![msg("user", "otter")]);
-    let dirs = [dir.path().to_path_buf()];
     let limits = SearchLimits::default();
-    let mut index = TrajectorySearchIndex::default();
+    let mut index = open(dir.path(), limits);
 
-    assert_eq!(index.refresh(&dirs, &limits).read, 2);
-    assert!(index.search(&query_terms("badger"), 5).is_empty());
-    assert_eq!(index.refresh(&dirs, &limits).read, 0);
+    assert_eq!(index.refresh().unwrap().read, 2);
+    assert!(lookup(&index, "badger", 5).is_empty());
+    drop(index);
+    let mut index = open(dir.path(), limits);
+    assert_eq!(index.refresh().unwrap().read, 0);
 
     write_traj(
         dir.path(),
@@ -148,22 +222,20 @@ fn updated_file_is_reindexed_and_deleted_file_disappears() {
             msg("assistant", "badger badger and more"),
         ],
     );
-    assert_eq!(index.refresh(&dirs, &limits).read, 1);
-    let hits = index.search(&query_terms("badger"), 5);
+    assert_eq!(index.refresh().unwrap().read, 1);
+    let hits = lookup(&index, "badger", 5);
     assert_eq!(hits.len(), 1);
     assert_eq!(hits[0].trajectory_id, "live");
     assert_eq!((hits[0].message_start, hits[0].message_end), (0, 1));
 
     std::fs::remove_file(&path).unwrap();
-    index.refresh(&dirs, &limits);
-    assert!(index.search(&query_terms("badger"), 5).is_empty());
-    let ids: Vec<_> = index
-        .search(&query_terms("otter"), 5)
+    index.refresh().unwrap();
+    assert!(lookup(&index, "badger", 5).is_empty());
+    let ids: Vec<_> = lookup(&index, "otter", 5)
         .into_iter()
         .map(|h| h.trajectory_id)
         .collect();
     assert_eq!(ids, vec!["other"]);
-    assert_eq!(index.indexed_paths(), vec![dir.path().join("other.json")]);
 }
 
 #[test]
@@ -196,6 +268,10 @@ fn hidden_buddy_internal_mismatched_and_invalid_files_are_skipped() {
     write(
         "buddy.json",
         json!({"id": "buddy", "buddy_meta": {"x": 1}, "messages": messages}),
+    );
+    write(
+        "task.json",
+        json!({"id": "task", "task_meta": {"task_id":"team", "role":"planner"}, "messages": messages}),
     );
     write(
         "trace.json",
@@ -274,12 +350,11 @@ fn per_trajectory_char_cap_limits_indexed_text() {
         max_chars_per_trajectory: 50,
         ..SearchLimits::default()
     };
-    let mut index = TrajectorySearchIndex::default();
-    index.refresh(&[dir.path().to_path_buf()], &limits);
+    let mut index = open(dir.path(), limits);
+    index.refresh().unwrap();
 
-    assert_eq!(index.indexed_chars(), 50);
-    assert!(index.search(&query_terms("tapir"), 5).is_empty());
-    assert!(index.search(&query_terms("condor"), 5).is_empty());
+    assert!(lookup(&index, "tapir", 5).is_empty());
+    assert!(lookup(&index, "condor", 5).is_empty());
 }
 
 #[test]
@@ -293,27 +368,26 @@ fn file_size_and_trajectory_count_caps_are_enforced() {
             vec![msg("user", "gecko")],
         );
     }
-    let dirs = [dir.path().to_path_buf()];
-    let mut index = TrajectorySearchIndex::default();
-    let stats = index.refresh(
-        &dirs,
-        &SearchLimits {
+    let mut index = open(
+        dir.path(),
+        SearchLimits {
             max_trajectories: 2,
             ..SearchLimits::default()
         },
     );
+    let stats = index.refresh().unwrap();
     assert_eq!(stats.over_cap, 2);
-    assert_eq!(index.search(&query_terms("gecko"), 10).len(), 2);
+    assert_eq!(lookup(&index, "gecko", 10).len(), 2);
 
-    let mut index = TrajectorySearchIndex::default();
-    index.refresh(
-        &dirs,
-        &SearchLimits {
+    let mut index = open(
+        dir.path(),
+        SearchLimits {
             max_file_bytes: 10,
             ..SearchLimits::default()
         },
     );
-    assert!(index.search(&query_terms("gecko"), 10).is_empty());
+    index.refresh().unwrap();
+    assert!(lookup(&index, "gecko", 10).is_empty());
 }
 
 #[test]
@@ -322,32 +396,307 @@ fn per_query_read_budget_defers_remaining_files_to_later_searches() {
     for i in 0..5 {
         write_traj(dir.path(), &format!("t{i}"), "T", vec![msg("user", "lynx")]);
     }
-    let dirs = [dir.path().to_path_buf()];
     let limits = SearchLimits {
         max_reads_per_query: 2,
         ..SearchLimits::default()
     };
-    let mut index = TrajectorySearchIndex::default();
+    let mut index = open(dir.path(), limits);
 
-    let first = index.refresh(&dirs, &limits);
+    let first = index.refresh().unwrap();
     assert_eq!((first.read, first.pending), (2, 3));
-    assert_eq!(index.search(&query_terms("lynx"), 10).len(), 2);
-    let second = index.refresh(&dirs, &limits);
+    assert_eq!(lookup(&index, "lynx", 10).len(), 2);
+    let second = index.refresh().unwrap();
     assert_eq!((second.read, second.pending), (2, 1));
-    let third = index.refresh(&dirs, &limits);
+    let third = index.refresh().unwrap();
     assert_eq!((third.read, third.pending), (1, 0));
-    assert_eq!(index.search(&query_terms("lynx"), 10).len(), 5);
+    assert_eq!(lookup(&index, "lynx", 10).len(), 5);
 }
 
 #[test]
-fn snippet_is_bounded_and_centered_on_the_match() {
+fn recall_keeps_the_complete_selected_message_including_newlines() {
     let dir = tempfile::tempdir().unwrap();
-    let text = format!("{} jaguar {}", "a".repeat(1000), "b".repeat(1000));
+    let text = format!("{}\njaguar\n{}", "a".repeat(1000), "b".repeat(1000));
     write_traj(dir.path(), "s", "T", vec![msg("user", &text)]);
     let (hits, _) = search(dir.path(), "jaguar", 5);
-    let snippet = &hits[0].snippet;
-    assert!(snippet.contains("jaguar"));
-    assert!(snippet.starts_with("[msg 0] user: …"));
-    assert!(snippet.ends_with('…'));
-    assert!(snippet.chars().count() < SNIPPET_CHARS + 30);
+    assert_eq!(hits[0].snippet, format!("[msg 0] user: {text}"));
+}
+
+#[test]
+fn full_history_survives_reopen_with_original_message_numbers() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut messages = filler(5);
+    messages.push(msg("system", "not searchable"));
+    let tail = format!("{} tail_marker after the old prefix", "large ".repeat(3000));
+    messages.push(msg("assistant", &tail));
+    let source = write_traj(dir.path(), "archive", "Older chat", messages);
+    for i in 0..1000 {
+        write_traj(dir.path(), &format!("recent-{i}"), "Recent", filler(1));
+    }
+    {
+        let mut index = open(dir.path(), SearchLimits::default());
+        let stats = index.refresh().unwrap();
+        assert_eq!((stats.read, stats.pending, stats.over_cap), (1001, 0, 0));
+    }
+    let mut index = open(dir.path(), SearchLimits::default());
+    assert_eq!(index.refresh().unwrap().read, 0);
+    let hits = index
+        .search(
+            &query_terms("tail_marker"),
+            1,
+            SearchMode::Recall {
+                exclude_root: "",
+                eligible: &|_| true,
+            },
+        )
+        .unwrap();
+    assert_eq!(hits.len(), 1);
+    assert_eq!(hits[0].0, source);
+    assert_eq!(hits[0].1.message_end, 6);
+    assert_eq!(hits[0].1.snippet, format!("[msg 6] assistant: {tail}"));
+}
+
+#[test]
+fn targeted_refresh_indexes_only_committed_changes_and_preserves_other_rows() {
+    let dir = tempfile::tempdir().unwrap();
+    write_traj(dir.path(), "stable", "Old", vec![msg("user", "kingfisher")]);
+    let mut index = open(dir.path(), SearchLimits::default());
+    index.refresh().unwrap();
+    let path = write_traj(dir.path(), "updated", "New", vec![msg("user", "oriole")]);
+    write_traj(
+        dir.path(),
+        "pending",
+        "Pending",
+        vec![msg("user", "unpublished")],
+    );
+    let names = HashSet::from(["updated.json".into()]);
+    let stats = index.refresh_with(None, Some(&names)).unwrap();
+    assert_eq!(stats.read, 1);
+    assert_eq!(lookup(&index, "kingfisher", 5).len(), 1);
+    assert_eq!(lookup(&index, "oriole", 5).len(), 1);
+    assert!(lookup(&index, "unpublished", 5).is_empty());
+    std::fs::remove_file(path).unwrap();
+    index.refresh_with(None, Some(&names)).unwrap();
+    assert_eq!(
+        index
+            .db
+            .query_row("SELECT count(*) FROM files", [], |r| r.get::<_, i64>(0))
+            .unwrap(),
+        1
+    );
+}
+
+#[test]
+fn recall_reads_committed_batches_and_rechecks_original_while_writer_busy() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = write_traj(dir.path(), "saved", "Old", vec![msg("user", "kingfisher")]);
+    let mut writer = open(dir.path(), SearchLimits::default());
+    writer.refresh().unwrap();
+    writer.writer.lock().unwrap();
+    let _transaction = writer
+        .db
+        .transaction_with_behavior(TransactionBehavior::Immediate)
+        .unwrap();
+    write_traj(
+        dir.path(),
+        "pending",
+        "New",
+        vec![msg("user", "kingfisher")],
+    );
+    let reader = open(dir.path(), SearchLimits::default());
+    let hits = lookup(&reader, "kingfisher", 5);
+    assert_eq!(hits.len(), 1);
+    assert_eq!(hits[0].trajectory_id, "saved");
+    std::fs::remove_file(&path).unwrap();
+    assert!(lookup(&reader, "kingfisher", 5).is_empty());
+}
+
+#[test]
+fn rejects_internal_parts_without_dropping_visible_neighbors() {
+    let dir = tempfile::tempdir().unwrap();
+    write_traj(
+        dir.path(),
+        "safe",
+        "Ordinary",
+        vec![
+            msg("event", "forbidden"),
+            json!({"role":"assistant", "content":"forbidden", "extra":{"_ui_only":true}}),
+            json!({"role":"user", "content":[
+                {"m_type":"image/png", "m_content":"forbidden"},
+                {"type":"reasoning", "text":"forbidden"},
+                {"type":"text", "text":"forbidden", "_ui_only": true},
+                {"m_type":"text", "m_content":"visible_neighbor"}
+            ]}),
+        ],
+    );
+    assert!(search(dir.path(), "forbidden", 1).0.is_empty());
+    let hits = search(dir.path(), "visible_neighbor", 1).0;
+    assert_eq!(hits[0].snippet, "[msg 2] user: visible_neighbor");
+}
+
+#[tokio::test]
+async fn automatic_recall_without_a_memory_model_reads_only_published_project_evidence() {
+    use crate::call_validation::{ChatContent, ChatMessage};
+    use crate::knowledge::enrichment::{
+        lookup_insights, project_memory_model, KnowledgeEnrichmentInput,
+    };
+    let tmp = tempfile::tempdir().unwrap();
+    let gcx = crate::global_context::tests::make_test_gcx_with_dirs(
+        tmp.path().join("cache"),
+        tmp.path().join("config"),
+    )
+    .await;
+    let project = tmp.path().join("project");
+    let dir = project.join(".refact/trajectories");
+    std::fs::create_dir_all(&dir).unwrap();
+    *gcx.documents_state.workspace_folders.lock().unwrap() = vec![project];
+    let project = crate::files_correction::get_project_dirs(gcx.clone()).await[0].clone();
+    crate::privacy::load_privacy_if_needed(gcx.clone()).await;
+    assert!(project_memory_model(&gcx, Some(&project)).await.is_none());
+    index_project(gcx.clone(), project.clone()).await.unwrap();
+    let text = format!(
+        "The relay_cursor fix\n{}\nverified by the replay test",
+        "λ".repeat(9000)
+    );
+    let source = write_traj(
+        &dir,
+        "past",
+        "Earlier decision",
+        vec![msg("assistant", &text)],
+    );
+    let prompt = ChatMessage::new("user".into(), "Explain the relay_cursor fix".into());
+    let input = KnowledgeEnrichmentInput::capture(&[prompt], 0, false, Some("active")).unwrap();
+    let lookup = || {
+        lookup_insights(
+            gcx.clone(),
+            input.clone(),
+            "active",
+            project.clone(),
+            "test-model".into(),
+        )
+    };
+    assert!(lookup().await.is_none());
+    update_project(
+        gcx.clone(),
+        project.clone(),
+        Some(HashSet::from(["past.json".into()])),
+    )
+    .await
+    .unwrap();
+    let context = lookup()
+        .await
+        .expect("local recall must not require a model");
+    assert_eq!(
+        context.extra["knowledge_enrichment"]["source"],
+        "project_history"
+    );
+    let ChatContent::ContextFiles(files) = context.content else {
+        panic!("expected cited evidence")
+    };
+    assert_eq!(files.len(), 1);
+    assert!(files[0].file_content.contains("messages 0–0"));
+    assert!(files[0].file_content.ends_with(&text));
+    std::fs::remove_file(source).unwrap();
+    assert!(lookup().await.is_none());
+}
+
+#[tokio::test]
+async fn project_recall_never_crosses_roots_or_returns_current_family() {
+    let tmp = tempfile::tempdir().unwrap();
+    let gcx = crate::global_context::tests::make_test_gcx_with_dirs(
+        tmp.path().join("cache"),
+        tmp.path().join("config"),
+    )
+    .await;
+    let project = tmp.path().join("project");
+    let other = tmp.path().join("other");
+    let this_dir = project.join(".refact/trajectories");
+    let other_dir = other.join(".refact/trajectories");
+    let global_dir = gcx.config_dir.join("trajectories");
+    for dir in [&this_dir, &other_dir, &global_dir] {
+        std::fs::create_dir_all(dir).unwrap();
+    }
+    *gcx.documents_state.workspace_folders.lock().unwrap() = vec![project.clone(), other.clone()];
+    let project = crate::files_correction::get_project_dirs(gcx.clone()).await[0].clone();
+    let expected = write_traj(
+        &this_dir,
+        "local",
+        "Local",
+        vec![msg("user", "common_token")],
+    );
+    for (dir, id) in [
+        (&other_dir, "another"),
+        (&global_dir, "global"),
+        (&this_dir, "active"),
+    ] {
+        write_traj(dir, id, "common_token", vec![msg("user", "common_token")]);
+    }
+    let family = this_dir.join("active");
+    std::fs::create_dir(&family).unwrap();
+    write_traj(
+        &family,
+        "child",
+        "common_token",
+        vec![msg("user", "common_token")],
+    );
+    std::fs::write(
+        this_dir.join("legacy.json"),
+        json!({
+            "id":"legacy", "root_chat_id":"active", "messages":[msg("user", "common_token")],
+        })
+        .to_string(),
+    )
+    .unwrap();
+    #[cfg(unix)]
+    std::os::unix::fs::symlink(&global_dir, this_dir.join("linked")).unwrap();
+    let (manual, _) = search_saved_trajectories(
+        gcx.cache_dir.clone(),
+        vec![other_dir, global_dir],
+        query_terms("common_token"),
+        10,
+        SearchLimits::default(),
+    )
+    .await
+    .unwrap();
+    assert_eq!(manual.len(), 2);
+    index_project(gcx.clone(), project.clone()).await.unwrap();
+    let hits = recall_project(
+        gcx.clone(),
+        project,
+        "common_token".into(),
+        "active".into(),
+        10,
+        |_| true,
+    )
+    .await
+    .unwrap();
+    assert_eq!(hits.len(), 1);
+    assert_eq!(
+        hits[0].0.canonicalize().unwrap(),
+        expected.canonicalize().unwrap()
+    );
+    assert_eq!(hits[0].1.trajectory_id, "local");
+    assert!(index_project(gcx.clone(), gcx.config_dir.clone())
+        .await
+        .is_err());
+}
+
+#[tokio::test]
+async fn manual_search_preserves_complete_matching_message_and_line_breaks() {
+    let tmp = tempfile::tempdir().unwrap();
+    let text = format!(
+        "  exact_match\r\n{}final line  \n",
+        "line one\n  line two\n".repeat(1000)
+    );
+    write_traj(tmp.path(), "long", "Chat", vec![msg("tool", &text)]);
+    let (hits, _) = search_saved_trajectories(
+        tmp.path().join("cache"),
+        vec![tmp.path().to_path_buf()],
+        query_terms("exact_match"),
+        1,
+        SearchLimits::default(),
+    )
+    .await
+    .unwrap();
+    assert_eq!(hits.len(), 1);
+    assert_eq!(hits[0].snippet, format!("[msg 0] tool: {text}"));
 }

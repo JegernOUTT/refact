@@ -177,30 +177,16 @@ fn problems_are_capped_cut_and_read_as_a_terminal_shows_them() {
 }
 
 #[test]
-fn tail_keeps_the_last_lines_within_line_and_byte_bounds() {
-    let output = (1..=100)
-        .map(|i| format!("line {i}"))
-        .collect::<Vec<_>>()
-        .join("\n")
-        + "\n";
+fn only_an_explicit_tail_selects_lines_without_hidden_size_limits() {
+    let wide = format!("{}\nlast", "界".repeat(70_000));
+    let output = format!("{}{}\n", "first\r\n".repeat(2500), wide);
+    let args = parse_args(&json!({"cmd": "build"})).unwrap();
+    assert_eq!(tail(&output, args.tail), output);
     assert_eq!(tail(&output, 0), "");
-    assert_eq!(tail(&output, 3), "line 98\nline 99\nline 100");
-    assert_eq!(tail(&output, 1000).lines().count(), 100);
-    assert_eq!(tail("", 5), "");
+    assert_eq!(tail(&output, 2), wide);
     assert_eq!(tail("one\r\ntwo\r\n", 5), "one\ntwo");
-    assert_eq!(tail("50%\r100%\ndone", 5), "100%\ndone");
-    let wide = format!("{}\nlast", "w".repeat(5000));
-    let cut = tail(&wide, 2);
-    assert_eq!(cut.lines().next().unwrap().chars().count(), TAIL_LINE_CHARS);
-    let big = (0..2000)
-        .map(|_| "z".repeat(900))
-        .collect::<Vec<_>>()
-        .join("\n");
-    let bounded = tail(&big, MAX_TAIL_LINES);
-    assert!(bounded.len() <= TAIL_MAX_BYTES, "{}", bounded.len());
-    assert!(bounded.len() > TAIL_MAX_BYTES - 1000);
-    let unterminated = "x".repeat(10 * 1024 * 1024);
-    assert_eq!(tail(&unterminated, 60).len(), TAIL_LINE_CHARS);
+    assert_eq!(tail("50%\r100%\ndone", 5), "50%\r100%\ndone");
+    assert_eq!(tail("", 1), "");
 }
 
 #[test]
@@ -304,73 +290,10 @@ fn results_report_status_problems_and_log() {
 }
 
 #[test]
-fn a_result_is_fitted_by_trimming_the_tail_first_then_the_problems() {
-    let output = (0..100)
-        .map(|i| format!("error: line {i:03}"))
-        .collect::<Vec<_>>()
-        .join("\n");
-    let (full, _) = result(
-        &RunEnd {
-            status: "exited",
-            exit_code: Some(1),
-            duration_ms: 1000,
-            output: &output,
-            log: Some("/run/logs/1_run.log".into()),
-            truncated: false,
-            failure: None,
-        },
-        100,
-    );
-    let size = |value: &Value| value.to_string().len();
-    let kept_fields = |value: &Value| {
-        for key in [
-            "ok",
-            "exit_code",
-            "status",
-            "duration_s",
-            "log",
-            "truncated",
-            "error",
-        ] {
-            assert_eq!(value[key], full[key], "{key}");
-        }
-    };
-
-    let mut same = full.clone();
-    assert!(fit_result(&mut same, |v| size(v) <= size(&full)));
-    assert_eq!(same, full);
-
-    let budget = size(&full) - 900;
-    let mut cut = full.clone();
-    assert!(fit_result(&mut cut, |v| size(v) <= budget));
-    assert!(size(&cut) <= budget);
-    let tail = cut["tail"].as_str().unwrap();
-    assert!(tail.ends_with("error: line 099"), "{tail}");
-    let first = tail.lines().next().unwrap();
-    let dropped = full["tail"].as_str().unwrap().lines().collect::<Vec<_>>();
-    let previous = dropped[dropped.iter().position(|l| *l == first).unwrap() - 1];
-    let mut one_more = cut.clone();
-    one_more["tail"] = json!(format!("{previous}\n{tail}"));
-    assert!(size(&one_more) > budget, "the longest fitting tail is kept");
-    assert_eq!(cut["problems"], full["problems"]);
-    kept_fields(&cut);
-
-    let mut without_tail = full.clone();
-    without_tail["tail"] = json!("");
-    let budget = size(&without_tail) - 100;
-    let mut cut = full.clone();
-    assert!(fit_result(&mut cut, |v| size(v) <= budget));
-    assert!(size(&cut) <= budget);
-    assert_eq!(cut["tail"], "");
-    let problems = cut["problems"].as_array().unwrap();
-    let all = full["problems"].as_array().unwrap();
-    assert!(!problems.is_empty() && problems.len() < all.len());
-    assert_eq!(problems[..], all[..problems.len()]);
-    kept_fields(&cut);
-
-    let mut nothing = full.clone();
-    assert!(!fit_result(&mut nothing, |_| false));
-    assert_eq!(nothing["tail"], "");
-    assert_eq!(nothing["problems"], json!([]));
-    kept_fields(&nothing);
+fn an_oversized_result_is_not_rewritten_to_fit() {
+    let full = json!({"tail": "a\nb", "problems": ["error: broken"]});
+    let mut value = full.clone();
+    assert!(!fit_result(&mut value, |v| v["tail"] == "b"));
+    assert_eq!(value, full);
+    assert!(fit_result(&mut value, |v| v == &full));
 }
