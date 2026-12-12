@@ -38,6 +38,13 @@ struct DiscoveryRevision {
     files: u64,
 }
 
+#[cfg(test)]
+thread_local! {
+    static PIN_WAITING_FOR_FOLDERS: std::cell::RefCell<Option<std::sync::mpsc::Sender<()>>> = const {
+        std::cell::RefCell::new(None)
+    };
+}
+
 impl Revision {
     pub(super) fn read(gcx: &GlobalContext) -> Self {
         let workspace = Self::workspace(gcx);
@@ -66,7 +73,22 @@ impl Revision {
         &'a self,
         gcx: &'a GlobalContext,
     ) -> Option<(std::sync::MutexGuard<'a, Vec<PathBuf>>, tokio::sync::RwLockReadGuard<'a, ()>)> {
-        let roots = gcx.documents_state.workspace_folders.try_lock().ok()?;
+        let folders = &gcx.documents_state.workspace_folders;
+        let roots = match folders.try_lock() {
+            Ok(roots) => roots,
+            Err(std::sync::TryLockError::Poisoned(_)) => return None,
+            Err(std::sync::TryLockError::WouldBlock) => {
+                // A short-lived folder reader is not a scope change. Recheck the
+                // exact roots once acquired; never wait on the registry latch.
+                #[cfg(test)]
+                PIN_WAITING_FOR_FOLDERS.with(|signal| {
+                    if let Some(signal) = signal.take() {
+                        let _ = signal.send(());
+                    }
+                });
+                folders.lock().ok()?
+            }
+        };
         if *roots != self.workspace {
             return None;
         }
@@ -435,6 +457,57 @@ impl PreambleCache {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn workspace_pin_accepts_unchanged_folders_under_contention() {
+        let gcx = crate::global_context::tests::make_test_gcx().await;
+        let revision = Revision::read(&gcx);
+        let held = gcx.documents_state.workspace_folders.lock().unwrap();
+        let (waiting_tx, waiting_rx) = std::sync::mpsc::channel();
+        let (pinned_tx, pinned_rx) = std::sync::mpsc::channel();
+        let worker = std::thread::spawn({
+            let gcx = gcx.clone();
+            move || {
+                PIN_WAITING_FOR_FOLDERS.with(|signal| signal.replace(Some(waiting_tx)));
+                pinned_tx.send(revision.try_pin_workspace(&gcx).is_some()).unwrap();
+            }
+        });
+
+        // The waiter signals only once it has observed WouldBlock. Release the
+        // holder before asserting, even if the waiter panics or never signals.
+        let waiting = waiting_rx.recv_timeout(Duration::from_secs(5));
+        drop(held);
+        assert_eq!(waiting, Ok(()), "pin never observed folder contention");
+        assert_eq!(pinned_rx.recv_timeout(Duration::from_secs(5)), Ok(true));
+        worker.join().unwrap();
+    }
+
+    #[tokio::test]
+    async fn workspace_pin_rejects_different_folders() {
+        let gcx = crate::global_context::tests::make_test_gcx().await;
+        let revision = Revision::read(&gcx);
+        let other = tempfile::tempdir().unwrap();
+        *gcx.documents_state.workspace_folders.lock().unwrap() = vec![other.path().to_owned()];
+
+        assert!(revision.try_pin_workspace(&gcx).is_none());
+    }
+
+    #[tokio::test]
+    async fn workspace_pin_rejects_busy_registry_without_waiting() {
+        let gcx = crate::global_context::tests::make_test_gcx().await;
+        let revision = Revision::read(&gcx);
+        let registry = revision.registry.clone();
+        let publishing = registry.hold_publication_for_test();
+        let (pinned_tx, pinned_rx) = std::sync::mpsc::channel();
+        let worker = std::thread::spawn(move || {
+            pinned_tx.send(revision.try_pin_workspace(&gcx).is_some()).unwrap();
+        });
+
+        let pinned = pinned_rx.recv_timeout(Duration::from_secs(5));
+        drop(publishing);
+        assert_eq!(pinned, Ok(false), "pin did not reject active registry publication");
+        worker.join().unwrap();
+    }
 
     #[tokio::test]
     async fn discovery_reuses_completed_result_per_scope_and_refreshes_files_in_background() {
