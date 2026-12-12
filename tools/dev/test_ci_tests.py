@@ -728,6 +728,22 @@ class InventoryTests(unittest.TestCase):
             self.assertNotIn('if', step)
             self.assertNotIn('continue-on-error', step)
 
+    def test_workspace_doctests_serialize_live_chrome_without_filtering(self):
+        import yaml
+        entry = next(e for e in ci.load_inventory()['entries'] if e['id'] == 'engine-reusable')
+        workflow = yaml.safe_load((ci.ROOT / entry['source']).read_text())
+        step = next(s for s in workflow['jobs']['check']['steps']
+                    if s.get('name') == 'Run workspace documentation tests')
+        command = ['cargo', 'test', '--workspace', '--profile', 'ci-test', '--doc', '--', '--test-threads=1']
+        self.assertNotIn('if', step)
+        self.assertNotIn('continue-on-error', step)
+        self.assertEqual(step['run'].splitlines()[-3:], [
+            'set -o pipefail',
+            ' '.join(command) + ' 2>&1 | tee doc-output.txt',
+            'python ../../tools/dev/ci_tests.py verify-output doc-output.txt',
+        ])
+        self.assertEqual([cmd for cmd in entry['commands'] if '--doc' in cmd], [command])
+
     def test_inventory_job_entry_collision_rejected(self):
         with tempfile.TemporaryDirectory() as temporary:
             path = Path(temporary) / 'inventory.json'

@@ -321,7 +321,9 @@
           "--workspace",
           "--profile",
           "ci-test",
-          "--doc"
+          "--doc",
+          "--",
+          "--test-threads=1"
         ]
       ],
       "platforms": [
