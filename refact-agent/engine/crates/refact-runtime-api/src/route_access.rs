@@ -1,9 +1,10 @@
-//! Access metadata for provider-management route templates relative to `/v1`, not an authorization layer.
-//! A missing classification is not permission to access a route. Other route families are not listed here.
-
 pub mod role_policy;
 
 use crate::event_bus::topic_access::AccessClass;
+use crate::event_bus::topic_access::AccessClass::{
+    AdminOnly, Chat, Host, Open, ReadOnly, Task, Workspace,
+};
+use RouteMethod::{Delete, Get, Patch, Post, Put};
 
 #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
 pub enum RouteMethod {
@@ -52,6 +53,537 @@ pub const PROVIDER_MANAGEMENT_ROUTES: [(RouteMethod, &str); 29] = [
     (RouteMethod::Post, "/project-defaults"),
 ];
 
+pub const ROUTE_CLASSES: [(RouteMethod, &str, AccessClass); 435] = [
+    (Get, "/apps/:app_id/document", AdminOnly),
+    (Post, "/apps/commands", AdminOnly),
+    (Get, "/artifacts/resolve", Chat),
+    (Post, "/ast-file-dump", ReadOnly),
+    (Post, "/ast-file-symbols", ReadOnly),
+    (Post, "/at-command-completion", Open),
+    (Post, "/at-command-execute", Chat),
+    (Post, "/at-command-preview", Open),
+    (Post, "/background-agents/:agent_id/cancel", Chat),
+    (Post, "/background-agents/:agent_id/message", Chat),
+    (Post, "/browser-settings", AdminOnly),
+    (Post, "/browser-settings/reveal-launch", Host),
+    (Post, "/browser/accessibility", Host),
+    (Post, "/browser/action", Host),
+    (Post, "/browser/annotate/clear", Host),
+    (Post, "/browser/annotate/start", Host),
+    (Post, "/browser/context", Host),
+    (Post, "/browser/context/commit", Host),
+    (Post, "/browser/curl", Host),
+    (Post, "/browser/dom-snapshot", Host),
+    (Post, "/browser/element-pick", Host),
+    (Post, "/browser/element-pick/cancel", Host),
+    (Post, "/browser/eval", Host),
+    (Post, "/browser/handoff", Host),
+    (Post, "/browser/inject-css", Host),
+    (Post, "/browser/project/auth/respond", Host),
+    (Post, "/browser/project/chooser/cancel", Host),
+    (Post, "/browser/project/clipboard/copy", Host),
+    (Post, "/browser/project/clipboard/copy_image", Host),
+    (Post, "/browser/project/clipboard/paste", Host),
+    (Post, "/browser/project/context_menu", Host),
+    (Post, "/browser/project/dialog/respond", Host),
+    (Post, "/browser/project/downloads/cancel", Host),
+    (Get, "/browser/project/downloads/content", Host),
+    (Post, "/browser/project/downloads/fetch", Host),
+    (Post, "/browser/project/downloads/list", Host),
+    (Post, "/browser/project/downloads/remove", Host),
+    (Post, "/browser/project/events/subscribe", Host),
+    (Get, "/browser/project/favicon", Host),
+    (Post, "/browser/project/find", Host),
+    (Post, "/browser/project/history/delete", Host),
+    (Post, "/browser/project/history/list", Host),
+    (Post, "/browser/project/history/suggest", Host),
+    (Post, "/browser/project/input", Host),
+    (Post, "/browser/project/navigate", Host),
+    (Post, "/browser/project/resize", Host),
+    (Post, "/browser/project/start", Host),
+    (Post, "/browser/project/tab", Host),
+    (Post, "/browser/project/uploads/abort", Host),
+    (Post, "/browser/project/uploads/begin", Host),
+    (Post, "/browser/project/uploads/chunk", Host),
+    (Post, "/browser/project/uploads/commit", Host),
+    (Post, "/browser/project/viewer/release", Host),
+    (Post, "/browser/record-animation", Host),
+    (Post, "/browser/remove-css", Host),
+    (Post, "/browser/screenshot", Host),
+    (Post, "/browser/start", Host),
+    (Post, "/browser/stop", Host),
+    (Post, "/buddy/actions/draft", AdminOnly),
+    (Post, "/buddy/actions/execute", AdminOnly),
+    (Post, "/buddy/actions/grant", AdminOnly),
+    (Post, "/buddy/actions/prepare", AdminOnly),
+    (Post, "/buddy/actions/preview", AdminOnly),
+    (Post, "/buddy/actions/rights", AdminOnly),
+    (Post, "/buddy/actions/undo", AdminOnly),
+    (Post, "/buddy/approvals/:chat_id/response", AdminOnly),
+    (Get, "/buddy/artifacts/:id", AdminOnly),
+    (Get, "/buddy/artifacts/:id/revisions", AdminOnly),
+    (Post, "/buddy/care", AdminOnly),
+    (Post, "/buddy/companion/:source_id", AdminOnly),
+    (Post, "/buddy/conversations", AdminOnly),
+    (Post, "/buddy/conversations/setup", AdminOnly),
+    (
+        Post,
+        "/buddy/decisions/questions/:chat_id/:tool_call_id",
+        AdminOnly,
+    ),
+    (Post, "/buddy/diagnostics/collect", AdminOnly),
+    (Delete, "/buddy/drafts/:id", AdminOnly),
+    (Get, "/buddy/drafts/:id", AdminOnly),
+    (Post, "/buddy/drafts/agents_md", AdminOnly),
+    (Post, "/buddy/drafts/command", AdminOnly),
+    (Post, "/buddy/drafts/defaults", AdminOnly),
+    (Post, "/buddy/drafts/hook", AdminOnly),
+    (Post, "/buddy/drafts/mode", AdminOnly),
+    (Post, "/buddy/drafts/pulse_report", AdminOnly),
+    (Post, "/buddy/drafts/skill", AdminOnly),
+    (Post, "/buddy/drafts/subagent", AdminOnly),
+    (Post, "/buddy/editorial/claim", AdminOnly),
+    (Post, "/buddy/editorial/feedback", AdminOnly),
+    (Get, "/buddy/executions/:id", AdminOnly),
+    (Post, "/buddy/executions/:id/recover", AdminOnly),
+    (Post, "/buddy/frontend-error", AdminOnly),
+    (Post, "/buddy/grants/:id/revoke", AdminOnly),
+    (Post, "/buddy/improvement/artifacts/inspect", AdminOnly),
+    (Get, "/buddy/improvement/attempts", AdminOnly),
+    (Get, "/buddy/improvement/candidates", AdminOnly),
+    (Post, "/buddy/improvement/candidates", AdminOnly),
+    (Get, "/buddy/improvement/candidates/:id", AdminOnly),
+    (
+        Post,
+        "/buddy/improvement/candidates/:id/activate",
+        AdminOnly,
+    ),
+    (
+        Post,
+        "/buddy/improvement/candidates/:id/activation-check",
+        AdminOnly,
+    ),
+    (
+        Post,
+        "/buddy/improvement/candidates/:id/evaluate",
+        AdminOnly,
+    ),
+    (Post, "/buddy/improvement/candidates/:id/proofs", AdminOnly),
+    (Post, "/buddy/improvement/candidates/:id/spawn", AdminOnly),
+    (Get, "/buddy/improvement/evaluations", AdminOnly),
+    (Get, "/buddy/improvement/evaluations/:id", AdminOnly),
+    (Post, "/buddy/improvement/evaluations/:id/cancel", AdminOnly),
+    (Post, "/buddy/improvement/inspect", AdminOnly),
+    (Post, "/buddy/improvement/specs", AdminOnly),
+    (Post, "/buddy/investigation-context", AdminOnly),
+    (Post, "/buddy/issues/create", AdminOnly),
+    (Get, "/buddy/operator/diagnostics", AdminOnly),
+    (Get, "/buddy/operator/legacy-drafts/:id/work", AdminOnly),
+    (Post, "/buddy/operator/pending-publications", AdminOnly),
+    (
+        Post,
+        "/buddy/operator/pending-publications/:id/retry",
+        AdminOnly,
+    ),
+    (Post, "/buddy/operator/policy/confirm", AdminOnly),
+    (Post, "/buddy/operator/policy/preview", AdminOnly),
+    (Post, "/buddy/operator/reopen", AdminOnly),
+    (Get, "/buddy/operator/retention/preview", AdminOnly),
+    (Post, "/buddy/opportunities/:id/accept", AdminOnly),
+    (Post, "/buddy/opportunities/:id/dismiss", AdminOnly),
+    (Get, "/buddy/outcomes/:id", AdminOnly),
+    (Post, "/buddy/personality/reroll", AdminOnly),
+    (Get, "/buddy/pulse_preview", AdminOnly),
+    (Post, "/buddy/quest/accept", AdminOnly),
+    (Post, "/buddy/quest/dismiss", AdminOnly),
+    (Post, "/buddy/rules/unmute", AdminOnly),
+    (Post, "/buddy/runtime/:id/dismiss", AdminOnly),
+    (Post, "/buddy/settings", AdminOnly),
+    (Post, "/buddy/suggestions/:id/dismiss", AdminOnly),
+    (Post, "/buddy/supervision/mandates", AdminOnly),
+    (
+        Post,
+        "/buddy/supervision/mandates/:id/assess-candidate",
+        AdminOnly,
+    ),
+    (Post, "/buddy/supervision/mandates/:id/cancel", AdminOnly),
+    (Post, "/buddy/supervision/mandates/:id/intake", AdminOnly),
+    (Post, "/buddy/supervision/mandates/:id/message", AdminOnly),
+    (Post, "/buddy/supervision/mandates/:id/pause", AdminOnly),
+    (Post, "/buddy/supervision/mandates/:id/reconcile", AdminOnly),
+    (Post, "/buddy/supervision/mandates/:id/resume", AdminOnly),
+    (Post, "/buddy/supervision/mandates/:id/revoke", AdminOnly),
+    (
+        Post,
+        "/buddy/supervision/mandates/:id/routine-question",
+        AdminOnly,
+    ),
+    (Post, "/buddy/supervision/mandates/:id/spawn", AdminOnly),
+    (Post, "/buddy/user_action", AdminOnly),
+    (Get, "/buddy/user_activity", AdminOnly),
+    (Get, "/buddy/work", AdminOnly),
+    (Get, "/buddy/work/:id", AdminOnly),
+    (Get, "/buddy/work/:id/actions", AdminOnly),
+    (
+        Post,
+        "/buddy/work/:id/actions/:action_id/execute",
+        AdminOnly,
+    ),
+    (Post, "/buddy/work/:id/actions/attach", AdminOnly),
+    (Get, "/buddy/work/:id/outcomes", AdminOnly),
+    (Get, "/buddy/work/:id/read", AdminOnly),
+    (Post, "/buddy/work/:id/read", AdminOnly),
+    (Get, "/buddy/work/:id/snooze", AdminOnly),
+    (Post, "/buddy/work/:id/snooze", AdminOnly),
+    (Get, "/buddy/work/actions", AdminOnly),
+    (Post, "/bug-report/bundle", AdminOnly),
+    (Get, "/bug-report/context", AdminOnly),
+    (Get, "/bug-report/errors", AdminOnly),
+    (Get, "/bug-report/logs", AdminOnly),
+    (Post, "/catalog/caps/refresh", AdminOnly),
+    (Post, "/chats", AdminOnly),
+    (Post, "/chats/:chat_id/app-workspace", Chat),
+    (Post, "/chats/:chat_id/commands", Chat),
+    (Get, "/chats/:chat_id/history", Chat),
+    (Get, "/chats/:chat_id/history/message", Chat),
+    (Post, "/chats/:chat_id/memory-enrichment/preview", Chat),
+    (Get, "/chats/:chat_id/messages/:message_id", Chat),
+    (Delete, "/chats/:chat_id/queue/:client_request_id", Chat),
+    (Patch, "/chats/:chat_id/queue/:client_request_id", Chat),
+    (Get, "/chats/:chat_id/skill-diagnostics", Chat),
+    (Post, "/chats/:chat_id/tool-jobs/:job_id/cancel", Chat),
+    (Get, "/chats/:chat_id/tool-jobs/:job_id/result", Chat),
+    (Post, "/chats/:chat_id/trajectory/continue", Chat),
+    (Post, "/chats/:chat_id/trajectory/llm-compress/apply", Chat),
+    (
+        Post,
+        "/chats/:chat_id/trajectory/llm-compress/preview",
+        Chat,
+    ),
+    (
+        Post,
+        "/chats/:chat_id/trajectory/mode-transition/apply",
+        Chat,
+    ),
+    (Post, "/chats/:chat_id/trajectory/transform/apply", Chat),
+    (Post, "/chats/:chat_id/trajectory/transform/preview", Chat),
+    (Post, "/code-completion", AdminOnly),
+    (Post, "/code-edit", Workspace),
+    (Get, "/code-intel/health", ReadOnly),
+    (Get, "/code-intel/overview", ReadOnly),
+    (Post, "/code-intel/pr-blast", ReadOnly),
+    (Post, "/code-intel/security-scan", ReadOnly),
+    (Post, "/code-lens", ReadOnly),
+    (Post, "/codegraph-search", ReadOnly),
+    (Get, "/commands/marketplace", AdminOnly),
+    (Post, "/commands/marketplace/install", AdminOnly),
+    (Get, "/commands_marketplace", AdminOnly),
+    (Post, "/commands_marketplace/install", AdminOnly),
+    (Get, "/commands_marketplace/sources", AdminOnly),
+    (Post, "/commands_marketplace/sources", AdminOnly),
+    (Delete, "/commands_marketplace/sources/:id", AdminOnly),
+    (
+        Post,
+        "/commands_marketplace/sources/:id/configure",
+        AdminOnly,
+    ),
+    (Post, "/commit-message-from-diff", AdminOnly),
+    (Get, "/config-path", AdminOnly),
+    (Post, "/coordination-settings", AdminOnly),
+    (Get, "/customization", AdminOnly),
+    (Post, "/customization/:kind", AdminOnly),
+    (Delete, "/customization/:kind/:id", AdminOnly),
+    (Get, "/customization/:kind/:id", AdminOnly),
+    (Put, "/customization/:kind/:id", AdminOnly),
+    (Get, "/event-bus", AdminOnly),
+    (Post, "/event-bus/ack", AdminOnly),
+    (Post, "/event-bus/control", AdminOnly),
+    (Post, "/exec/:process_id/kill", Host),
+    (Post, "/exec/:process_id/resize", Host),
+    (Post, "/exec/:process_id/stdin", Host),
+    (Post, "/exec/spawn", Host),
+    (Post, "/ext/commands", AdminOnly),
+    (Delete, "/ext/commands/:name", AdminOnly),
+    (Get, "/ext/commands/:name", AdminOnly),
+    (Put, "/ext/commands/:name", AdminOnly),
+    (Get, "/ext/competitor-import", AdminOnly),
+    (Post, "/ext/competitor-import", AdminOnly),
+    (Get, "/ext/hooks", AdminOnly),
+    (Put, "/ext/hooks", AdminOnly),
+    (Delete, "/ext/hooks/:index", AdminOnly),
+    (Get, "/ext/marketplace/sources", AdminOnly),
+    (Post, "/ext/marketplace/sources", AdminOnly),
+    (Delete, "/ext/marketplace/sources/:id", AdminOnly),
+    (Post, "/ext/marketplace/sources/:id/configure", AdminOnly),
+    (Post, "/ext/marketplace/sources/:id/refresh", AdminOnly),
+    (Get, "/ext/registry", AdminOnly),
+    (Post, "/ext/skills", AdminOnly),
+    (Delete, "/ext/skills/:name", AdminOnly),
+    (Get, "/ext/skills/:name", AdminOnly),
+    (Put, "/ext/skills/:name", AdminOnly),
+    (Post, "/ext/skills/:name/evaluate", AdminOnly),
+    (Post, "/file_edit_tool_dry_run", Workspace),
+    (Post, "/files/browse", Workspace),
+    (Post, "/files/open", Workspace),
+    (Get, "/files/read", Workspace),
+    (Post, "/files/write", Workspace),
+    (Post, "/fullpath", Workspace),
+    (Get, "/get-app-searchable-id", AdminOnly),
+    (Post, "/git-branch-changed", Host),
+    (Post, "/git-commit", AdminOnly),
+    (Post, "/git/branch/checkout", AdminOnly),
+    (Post, "/git/branch/create", AdminOnly),
+    (Post, "/git/branch/delete", AdminOnly),
+    (Post, "/git/branch/rename", AdminOnly),
+    (Get, "/git/branches", Workspace),
+    (Get, "/git/commit", Workspace),
+    (Post, "/git/commit", AdminOnly),
+    (Post, "/git/fetch", AdminOnly),
+    (Get, "/git/file", Workspace),
+    (Get, "/git/log", Workspace),
+    (Post, "/git/pull", AdminOnly),
+    (Post, "/git/push", AdminOnly),
+    (Post, "/git/rollback", AdminOnly),
+    (Post, "/git/stage", Workspace),
+    (Get, "/git/status", Workspace),
+    (Post, "/git/unstage", Workspace),
+    (Get, "/graceful-shutdown", Host),
+    (Post, "/graceful-shutdown", Host),
+    (Post, "/hooks/fire", Host),
+    (Post, "/indexing-settings", AdminOnly),
+    (Post, "/indexing/refresh", AdminOnly),
+    (Delete, "/integration-delete", AdminOnly),
+    (Post, "/integration-get", AdminOnly),
+    (Get, "/integration-icon/:icon_name", AdminOnly),
+    (Post, "/integration-save", AdminOnly),
+    (Post, "/integrations-mcp-logs", AdminOnly),
+    (Post, "/knowledge/delete-memory", AdminOnly),
+    (Post, "/knowledge/read-memory", ReadOnly),
+    (Post, "/knowledge/relink-memories", AdminOnly),
+    (Post, "/knowledge/update-memory", AdminOnly),
+    (Post, "/links", Chat),
+    (Post, "/lsp-add-folder", Host),
+    (Post, "/lsp-did-changed", Host),
+    (Post, "/lsp-initialize", Host),
+    (Post, "/lsp-remove-folder", Host),
+    (Post, "/lsp-set-active-document", Host),
+    (Post, "/mcp-server-reconnect", AdminOnly),
+    (Post, "/mcp/auto-name", AdminOnly),
+    (Post, "/mcp/export", AdminOnly),
+    (Post, "/mcp/import", AdminOnly),
+    (Post, "/mcp/interactions/detail", AdminOnly),
+    (Post, "/mcp/interactions/respond", AdminOnly),
+    (Get, "/mcp/marketplace", AdminOnly),
+    (Post, "/mcp/marketplace/install", AdminOnly),
+    (Get, "/mcp/marketplace/installed", AdminOnly),
+    (Get, "/mcp/marketplace/sources", AdminOnly),
+    (Post, "/mcp/marketplace/sources", AdminOnly),
+    (Delete, "/mcp/marketplace/sources/:id", AdminOnly),
+    (Post, "/mcp/marketplace/sources/:id/configure", AdminOnly),
+    (Post, "/mcp/marketplace/uninstall", AdminOnly),
+    (Post, "/mcp/marketplace/update", AdminOnly),
+    (Get, "/mcp/oauth/callback", AdminOnly),
+    (Post, "/mcp/oauth/cancel", AdminOnly),
+    (Post, "/mcp/oauth/exchange", AdminOnly),
+    (Post, "/mcp/oauth/logout", AdminOnly),
+    (Post, "/mcp/oauth/start", AdminOnly),
+    (Post, "/mcp/server/detail", AdminOnly),
+    (Post, "/mcp/wizard-probe", AdminOnly),
+    (Post, "/organization/apply", AdminOnly),
+    (Post, "/performance/telemetry", AdminOnly),
+    (Post, "/performance/telemetry/reset", AdminOnly),
+    (Post, "/plugins/install", AdminOnly),
+    (Get, "/plugins/installed", AdminOnly),
+    (Delete, "/plugins/installed/:name", AdminOnly),
+    (Get, "/plugins/marketplace/:name/plugins", AdminOnly),
+    (Get, "/plugins/marketplaces", AdminOnly),
+    (Post, "/plugins/marketplaces", AdminOnly),
+    (Delete, "/plugins/marketplaces/:name", AdminOnly),
+    (
+        Post,
+        "/prepend-system-prompt-and-maybe-more-initial-messages",
+        AdminOnly,
+    ),
+    (Post, "/privacy/policy", AdminOnly),
+    (Post, "/project-configs/bootstrap", AdminOnly),
+    (Post, "/project-configs/rescan", AdminOnly),
+    (Post, "/project-information", AdminOnly),
+    (Post, "/project-information/preview", AdminOnly),
+    (Get, "/providers/:name/litellm/mcp", AdminOnly),
+    (
+        Post,
+        "/providers/:name/litellm/mcp/:server_id/disable",
+        AdminOnly,
+    ),
+    (
+        Post,
+        "/providers/:name/litellm/mcp/:server_id/enable",
+        AdminOnly,
+    ),
+    (Post, "/providers/:name/litellm/mcp/rescan", AdminOnly),
+    (Post, "/providers/quotas/refresh", AdminOnly),
+    (Post, "/review-chats", AdminOnly),
+    (
+        Get,
+        "/review-stacks/by-chat/:chat/cumulative/:member",
+        AdminOnly,
+    ),
+    (
+        Get,
+        "/review-stacks/by-chat/:chat/cumulative/:member/files",
+        AdminOnly,
+    ),
+    (Get, "/review-stacks/by-chat/:chat/history", AdminOnly),
+    (Post, "/review-stacks/by-chat/:chat/import", AdminOnly),
+    (
+        Get,
+        "/review-stacks/by-chat/:chat/members/:member",
+        AdminOnly,
+    ),
+    (Post, "/review-stacks/by-chat/:chat/prepare", AdminOnly),
+    (Post, "/review-stacks/by-chat/:chat/refresh", AdminOnly),
+    (Post, "/reviews/:id/activity", AdminOnly),
+    (Post, "/reviews/:id/anchors", AdminOnly),
+    (Get, "/reviews/:id/blobs/:digest", AdminOnly),
+    (
+        Get,
+        "/reviews/:id/candidates/:candidate_id/files",
+        AdminOnly,
+    ),
+    (Post, "/reviews/:id/comments", AdminOnly),
+    (Get, "/reviews/:id/files", AdminOnly),
+    (Get, "/reviews/:id/handoff", AdminOnly),
+    (Get, "/reviews/:id/history", AdminOnly),
+    (Post, "/reviews/:id/mutations", AdminOnly),
+    (Post, "/reviews/:id/outbox", AdminOnly),
+    (Post, "/reviews/:id/pr-sync", AdminOnly),
+    (Post, "/reviews/:id/runs/:run_id/cancel", AdminOnly),
+    (Post, "/scheduler/automation", AdminOnly),
+    (Delete, "/scheduler/automation/:id", AdminOnly),
+    (Put, "/scheduler/automation/:id", AdminOnly),
+    (Post, "/scheduler/automation/:id/control", AdminOnly),
+    (Get, "/scheduler/credentials", AdminOnly),
+    (Post, "/scheduler/credentials/create", AdminOnly),
+    (Post, "/scheduler/credentials/remove", AdminOnly),
+    (Post, "/scheduler/credentials/rotate", AdminOnly),
+    (Get, "/scheduler/cron", AdminOnly),
+    (Post, "/scheduler/cron", AdminOnly),
+    (Delete, "/scheduler/cron/:id", AdminOnly),
+    (Patch, "/scheduler/cron/:id", AdminOnly),
+    (Post, "/scheduler/cron/:id/run", AdminOnly),
+    (Post, "/setup-chats/:target", AdminOnly),
+    (Get, "/shell-policy", AdminOnly),
+    (Post, "/shell-policy", AdminOnly),
+    (Get, "/shell-policy/audit", AdminOnly),
+    (Post, "/shell-policy/test", AdminOnly),
+    (Get, "/skills/marketplace", AdminOnly),
+    (Get, "/skills/marketplace/catalogs", AdminOnly),
+    (Post, "/skills/marketplace/inspect", AdminOnly),
+    (Post, "/skills/marketplace/install", AdminOnly),
+    (Post, "/skills/marketplace/stage", AdminOnly),
+    (Post, "/skills/settings", AdminOnly),
+    (Get, "/skills/temporary/:chat_id", Chat),
+    (Post, "/skills/temporary/:chat_id/enable", Chat),
+    (Post, "/skills/temporary/:chat_id/save", AdminOnly),
+    (Post, "/skills/temporary/:chat_id/stage", Chat),
+    (Post, "/skills/temporary/:chat_id/stage-save", AdminOnly),
+    (Post, "/skills/temporary/:chat_id/tools", Chat),
+    (Post, "/skills/update/decide", AdminOnly),
+    (Post, "/skills/update/stage", AdminOnly),
+    (Get, "/skills_marketplace", AdminOnly),
+    (Post, "/skills_marketplace/install", AdminOnly),
+    (Get, "/skills_marketplace/sources", AdminOnly),
+    (Post, "/skills_marketplace/sources", AdminOnly),
+    (Delete, "/skills_marketplace/sources/:id", AdminOnly),
+    (Post, "/skills_marketplace/sources/:id/configure", AdminOnly),
+    (Get, "/stats/llm/summary", AdminOnly),
+    (Get, "/subagents/marketplace", AdminOnly),
+    (Post, "/subagents/marketplace/install", AdminOnly),
+    (Get, "/subagents_marketplace", AdminOnly),
+    (Post, "/subagents_marketplace/install", AdminOnly),
+    (Get, "/subagents_marketplace/sources", AdminOnly),
+    (Post, "/subagents_marketplace/sources", AdminOnly),
+    (Delete, "/subagents_marketplace/sources/:id", AdminOnly),
+    (
+        Post,
+        "/subagents_marketplace/sources/:id/configure",
+        AdminOnly,
+    ),
+    (Post, "/sync-files-extract-tar", Host),
+    (Post, "/task/:task_id/documents", Task),
+    (Delete, "/task/:task_id/documents/:slug", Task),
+    (Get, "/task/:task_id/documents/:slug", Task),
+    (Put, "/task/:task_id/documents/:slug", Task),
+    (Post, "/task/:task_id/documents/:slug/append", Task),
+    (Get, "/task/:task_id/documents/:slug/history", Task),
+    (Post, "/task/:task_id/documents/:slug/pin", Task),
+    (Get, "/task/:task_id/memories", Task),
+    (Post, "/task/:task_id/memories/:filename/archive", Task),
+    (Post, "/task/:task_id/memories/:filename/pin", Task),
+    (Get, "/task/:task_id/memories/facets", Task),
+    (Post, "/task/:task_id/memories/triage-done", Task),
+    (Post, "/tasks", AdminOnly),
+    (Delete, "/tasks/:task_id", Task),
+    (Post, "/tasks/:task_id/board", Task),
+    (Get, "/tasks/:task_id/board/owner-recovery", AdminOnly),
+    (Post, "/tasks/:task_id/board/owner-recovery", AdminOnly),
+    (
+        Post,
+        "/tasks/:task_id/board/owner-recovery/preview",
+        AdminOnly,
+    ),
+    (Post, "/tasks/:task_id/board/provenance-repair", AdminOnly),
+    (
+        Post,
+        "/tasks/:task_id/board/provenance-repair/preview",
+        AdminOnly,
+    ),
+    (Post, "/tasks/:task_id/cards/:card_id/comments", Task),
+    (Post, "/tasks/:task_id/cards/comments", Task),
+    (Post, "/tasks/:task_id/linked-chats", Task),
+    (Patch, "/tasks/:task_id/meta", Task),
+    (Post, "/tasks/:task_id/planner-chats", Task),
+    (Delete, "/tasks/:task_id/planner-chats/:chat_id", Task),
+    (Post, "/tasks/:task_id/planner-chats/from-transition", Task),
+    (Put, "/tasks/:task_id/planner-instructions", Task),
+    (Post, "/tasks/:task_id/status", Task),
+    (Get, "/tools", Open),
+    (Post, "/tools", AdminOnly),
+    (Post, "/tools-check-if-confirmation-needed", AdminOnly),
+    (Post, "/tools-execute", Host),
+    (Delete, "/trajectories/:id", AdminOnly),
+    (Get, "/trajectories/:id", AdminOnly),
+    (Put, "/trajectories/:id", AdminOnly),
+    (Get, "/trajectories/:id/path", AdminOnly),
+    (Get, "/trajectories/all", AdminOnly),
+    (Post, "/trajectory-compress", AdminOnly),
+    (Post, "/trajectory-settings", AdminOnly),
+    (Post, "/trajectory/refresh-tools", Chat),
+    (Post, "/voice/download", AdminOnly),
+    (Post, "/voice/stream/:session_id/chunk", Open),
+    (Post, "/voice/stream/:session_id/start", Open),
+    (Post, "/voice/transcribe", Open),
+    (Post, "/web-search-settings", AdminOnly),
+    (Post, "/web-search-settings/test", AdminOnly),
+    (Delete, "/work/provenance", AdminOnly),
+    (Post, "/worktrees", AdminOnly),
+    (Delete, "/worktrees/:id", AdminOnly),
+    (Post, "/worktrees/:id/merge", AdminOnly),
+    (Post, "/worktrees/:id/open", AdminOnly),
+    (Post, "/worktrees/:id/sync", AdminOnly),
+    (Post, "/worktrees/cleanup", AdminOnly),
+    (Post, "/worktrees/cleanup-dry-run", AdminOnly),
+];
+
+pub const ANONYMOUS_UI_ROUTES: [(RouteMethod, &str); 3] =
+    [(Get, "/"), (Get, "/index.html"), (Get, "/dist/chat/*path")];
+
+pub const UNCLASSIFIED_ROOT_ROUTES: [(RouteMethod, &str); 3] = [
+    (Get, "/auth/callback"),
+    (Get, "/build_info"),
+    (Get, "/favicon.ico"),
+];
+
 /// Axum also serves HEAD for a GET registration. These pairs are not explicit registrations.
 pub const IMPLICIT_METHODS: [(RouteMethod, RouteMethod); 1] =
     [(RouteMethod::Head, RouteMethod::Get)];
@@ -60,14 +592,21 @@ pub fn route_access_class(method: RouteMethod, template: &str) -> Option<AccessC
     let declared = |method: RouteMethod| {
         PROVIDER_MANAGEMENT_ROUTES
             .iter()
-            .any(|&(declared_method, declared_template)| {
+            .map(|&(declared_method, declared_template)| {
+                (declared_method, declared_template, AccessClass::AdminOnly)
+            })
+            .chain(ROUTE_CLASSES.iter().copied())
+            .find(|&(declared_method, declared_template, _)| {
                 declared_method == method && declared_template == template
             })
+            .map(|(_, _, class)| class)
     };
-    let implicit = IMPLICIT_METHODS
-        .iter()
-        .any(|&(implicit_method, served_by)| implicit_method == method && declared(served_by));
-    (declared(method) || implicit).then_some(AccessClass::AdminOnly)
+    declared(method).or_else(|| {
+        IMPLICIT_METHODS
+            .iter()
+            .find(|&&(implicit_method, _)| implicit_method == method)
+            .and_then(|&(_, served_by)| declared(served_by))
+    })
 }
 
 #[cfg(test)]
@@ -75,8 +614,13 @@ mod tests {
     use std::collections::HashSet;
 
     use super::RouteMethod::{self, Delete, Get, Head, Options, Patch, Post, Put, Trace};
-    use super::{route_access_class, IMPLICIT_METHODS, PROVIDER_MANAGEMENT_ROUTES};
-    use crate::event_bus::topic_access::AccessClass::{AdminOnly, Open};
+    use super::{
+        route_access_class, ANONYMOUS_UI_ROUTES, IMPLICIT_METHODS, PROVIDER_MANAGEMENT_ROUTES,
+        ROUTE_CLASSES, UNCLASSIFIED_ROOT_ROUTES,
+    };
+    use crate::event_bus::topic_access::AccessClass::{
+        AdminOnly, Chat, Host, Open, ReadOnly, Task, Workspace,
+    };
     use crate::event_bus::Topic;
 
     const METHODS: [RouteMethod; 8] = [Get, Head, Post, Put, Patch, Delete, Options, Trace];
@@ -245,15 +789,9 @@ mod tests {
     #[test]
     fn neighboring_and_similarly_named_routes_are_unclassified() {
         for template in [
-            "/providers/quotas/refresh",
-            "/providers/:name/litellm/mcp",
-            "/providers/:name/litellm/mcp/rescan",
-            "/providers/:name/litellm/mcp/:server_id/enable",
-            "/providers/:name/litellm/mcp/:server_id/disable",
             "/providers/:name/models",
             "/providers/:name/usage",
             "/providers/:name/quota",
-            "/catalog/caps/refresh",
             "/caps",
             "/models",
             "/model-capabilities",
@@ -262,11 +800,6 @@ mod tests {
             "/openrouter/health",
             "/openrouter/account-info",
             "/google-gemini/health",
-            "/mcp/oauth/start",
-            "/mcp/oauth/exchange",
-            "/mcp/oauth/logout",
-            "/mcp/oauth/callback",
-            "/buddy/drafts/defaults",
             "/settings/defaults",
             "/project-configs",
             "/provider",
@@ -274,6 +807,146 @@ mod tests {
             "/defaults-update",
         ] {
             assert_unclassified_for_every_method(template);
+        }
+    }
+
+    #[test]
+    fn mounted_neighbors_of_the_provider_table_have_their_own_classes() {
+        for (registered, template) in [
+            (Post, "/providers/quotas/refresh"),
+            (Get, "/providers/:name/litellm/mcp"),
+            (Post, "/providers/:name/litellm/mcp/rescan"),
+            (Post, "/providers/:name/litellm/mcp/:server_id/enable"),
+            (Post, "/providers/:name/litellm/mcp/:server_id/disable"),
+            (Post, "/catalog/caps/refresh"),
+            (Post, "/mcp/oauth/start"),
+            (Post, "/mcp/oauth/exchange"),
+            (Post, "/mcp/oauth/logout"),
+            (Get, "/mcp/oauth/callback"),
+            (Post, "/buddy/drafts/defaults"),
+        ] {
+            for method in METHODS {
+                let mounted = method == registered || (registered == Get && method == Head);
+                assert_eq!(
+                    route_access_class(method, template),
+                    mounted.then_some(AdminOnly),
+                    "{method:?} {template}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn anonymous_routes_are_only_the_ui_document_and_its_assets() {
+        assert_eq!(
+            ANONYMOUS_UI_ROUTES,
+            [(Get, "/"), (Get, "/index.html"), (Get, "/dist/chat/*path")]
+        );
+        for template in [
+            "/auth/whoami",
+            "/auth/login",
+            "/auth/logout",
+            "/auth/callback",
+            "/build_info",
+            "/favicon.ico",
+        ] {
+            assert_unclassified_for_every_method(template);
+        }
+    }
+
+    #[test]
+    fn inventory_tables_are_disjoint_and_declare_no_implicit_methods() {
+        let mut seen = HashSet::new();
+        for (method, template) in PROVIDER_MANAGEMENT_ROUTES.iter().copied().chain(
+            ROUTE_CLASSES
+                .iter()
+                .map(|&(method, template, _)| (method, template)),
+        ) {
+            assert!(seen.insert((method, template)), "{method:?} {template}");
+            assert!(template.starts_with('/'), "{template}");
+            assert!(!template.starts_with("/v1/"), "{template}");
+            assert_ne!(method, Head, "{template}");
+        }
+        assert_eq!(seen.len(), 29 + ROUTE_CLASSES.len());
+        let mut root = HashSet::new();
+        for (method, template) in ANONYMOUS_UI_ROUTES
+            .iter()
+            .chain(UNCLASSIFIED_ROOT_ROUTES.iter())
+        {
+            assert!(root.insert((*method, *template)), "{method:?} {template}");
+            assert_eq!(route_access_class(*method, template), None, "{template}");
+        }
+    }
+
+    #[test]
+    fn route_classes_follow_the_declared_table() {
+        for &(method, template, class) in &ROUTE_CLASSES {
+            assert_eq!(
+                route_access_class(method, template),
+                Some(class),
+                "{method:?} {template}"
+            );
+            if method == Get {
+                assert_eq!(
+                    route_access_class(Head, template),
+                    Some(class),
+                    "{template}"
+                );
+            }
+        }
+        for (method, template, class) in [
+            (Post, "/exec/spawn", Host),
+            (Post, "/tools-execute", Host),
+            (Get, "/graceful-shutdown", Host),
+            (Post, "/browser/start", Host),
+            (Post, "/lsp-add-folder", Host),
+            (Get, "/tools", Open),
+            (Post, "/tools", AdminOnly),
+            (Post, "/at-command-completion", Open),
+            (Post, "/at-command-preview", Open),
+            (Post, "/at-command-execute", Chat),
+            (Post, "/voice/transcribe", Open),
+            (Post, "/voice/download", AdminOnly),
+            (Get, "/code-intel/overview", ReadOnly),
+            (Post, "/knowledge/read-memory", ReadOnly),
+            (Post, "/knowledge/update-memory", AdminOnly),
+            (Get, "/files/read", Workspace),
+            (Post, "/git/stage", Workspace),
+            (Get, "/git/commit", Workspace),
+            (Post, "/git/commit", AdminOnly),
+            (Post, "/git/push", AdminOnly),
+            (Post, "/chats/:chat_id/commands", Chat),
+            (Get, "/chats/:chat_id/tool-jobs/:job_id/result", Chat),
+            (Post, "/chats", AdminOnly),
+            (Post, "/trajectory-compress", AdminOnly),
+            (Get, "/trajectories/:id", AdminOnly),
+            (Get, "/trajectories/all", AdminOnly),
+            (Get, "/task/:task_id/memories", Task),
+            (Post, "/tasks/:task_id/planner-chats", Task),
+            (Post, "/tasks/:task_id/board/owner-recovery", AdminOnly),
+            (Get, "/event-bus", AdminOnly),
+        ] {
+            assert_eq!(
+                route_access_class(method, template),
+                Some(class),
+                "{method:?} {template}"
+            );
+        }
+        for (method, template) in [
+            (Options, "/files/read"),
+            (Trace, "/exec/spawn"),
+            (Put, "/chats/:chat_id/commands"),
+            (Get, "/chats"),
+            (Get, "/auth/whoami"),
+            (Get, "/"),
+            (Get, "/build_info"),
+            (Get, "/v1/files/read"),
+        ] {
+            assert_eq!(
+                route_access_class(method, template),
+                None,
+                "{method:?} {template}"
+            );
         }
     }
 

@@ -387,7 +387,7 @@ mod tests {
             (Get, "/defaults"),
             (Get, "/providers/openai"),
             (Get, "/v1/providers"),
-            (Post, "/providers/quotas/refresh"),
+            (Get, "/providers/quotas/refresh"),
             (Get, "/auth/whoami"),
             (Get, "/chats/:chat_id"),
         ];

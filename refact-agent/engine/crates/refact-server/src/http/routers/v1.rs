@@ -132,6 +132,8 @@ mod plugins;
 pub mod privacy;
 pub(crate) mod project_configs;
 pub mod project_information;
+#[cfg(test)]
+mod route_inventory_tests;
 pub mod settings_config;
 pub mod setup_status;
 pub mod shell_policy;
