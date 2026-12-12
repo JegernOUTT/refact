@@ -14,10 +14,10 @@ mod username_tests;
 
 pub use accounts::{
     AccountId, AccountRole, AccountState, AccountStore, AccountStoreError, AccountSummary,
-    Inconsistency, Invite, InviteAccess, InviteCode, InviteError, InviteExpiry, InviteId,
-    InviteRedemption, InviteRole, InviteSummary, IssuedInvite, MultiUserMode, NewSession,
-    PendingGrant, ProjectId, ResetCode, ResetLink, ResetLinkError, SessionToken, SignInError,
-    SignOut, StorageError,
+    AdministrationActor, AdministrationError, Inconsistency, Invite, InviteAccess, InviteCode,
+    InviteError, InviteExpiry, InviteId, InviteRedemption, InviteRole, InviteSummary, IssuedInvite,
+    MultiUserMode, NewSession, PendingGrant, ProjectId, ResetCode, ResetLink, ResetLinkError,
+    SessionToken, SignInError, SignOut, StorageError,
 };
 pub use password::{hash_password, verify_password, PasswordError};
 pub use username::{Username, UsernameError};

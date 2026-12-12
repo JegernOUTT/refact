@@ -1,7 +1,10 @@
+mod administration;
 mod invites;
 mod reset_links;
 mod session;
 
+#[cfg(test)]
+mod administration_tests;
 #[cfg(test)]
 mod invites_tests;
 #[cfg(test)]
@@ -24,6 +27,7 @@ use crate::store_file::{StoreFile, StoreFileError};
 use crate::username::{Username, UsernameError};
 use invites::{StoredInvite, StoredPendingGrant};
 
+pub use administration::{AdministrationActor, AdministrationError};
 pub use invites::{
     Invite, InviteAccess, InviteCode, InviteError, InviteExpiry, InviteId, InviteRedemption,
     InviteRole, InviteSummary, IssuedInvite, PendingGrant, ProjectId,

@@ -118,7 +118,7 @@ pub(super) struct StoredInvite {
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(super) struct StoredPendingGrant {
-    account_id: String,
+    pub(super) account_id: String,
     project: String,
     access: InviteAccess,
 }
