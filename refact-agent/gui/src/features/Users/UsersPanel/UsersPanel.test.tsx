@@ -204,6 +204,78 @@ afterEach(() => {
 });
 
 describe("UsersPanel", () => {
+  it("signs out only an eligible row with an explicit capability and handler", async () => {
+    const onSignOutEverywhere = vi.fn();
+    const accounts = ACCOUNTS.map((account) => ({
+      ...account,
+      capabilities: { ...DENIED, signOutEverywhere: true },
+    }));
+    const { user, props, rerender } = renderPanel({
+      state: { ...ON_STATE, accounts },
+    });
+    expect(screen.queryByRole("button", { name: /^More actions/ })).toBeNull();
+    rerender(
+      <UsersPanel {...props} onSignOutEverywhere={onSignOutEverywhere} />,
+    );
+    for (const name of [OWNER.username, OLGA.username]) {
+      expect(within(rowFor(name)).queryByRole("button")).toBeNull();
+    }
+    await user.click(actionsButton(MARIA.username));
+    await user.click(
+      screen.getByRole("menuitem", { name: "Sign out everywhere" }),
+    );
+    expect(onSignOutEverywhere).toHaveBeenCalledExactlyOnceWith(MARIA.id);
+    for (const capabilities of [
+      DENIED,
+      { ...DENIED, signOutEverywhere: false },
+    ]) {
+      rerender(
+        <UsersPanel
+          {...props}
+          onSignOutEverywhere={onSignOutEverywhere}
+          state={{ ...ON_STATE, accounts: [{ ...MARIA, capabilities }] }}
+        />,
+      );
+      expect(within(rowFor(MARIA.username)).queryByRole("button")).toBeNull();
+    }
+  });
+
+  it("offers only authorized removal while an account is pending", async () => {
+    const pending = {
+      ...MARIA,
+      pending: true,
+      capabilities: { ...ALLOWED, signOutEverywhere: true },
+    };
+    const { user, props, rerender } = renderPanel({
+      onSignOutEverywhere: vi.fn(),
+      state: { ...ON_STATE, accounts: [pending] },
+    });
+    const row = within(rowFor(MARIA.username));
+    expect(row.getByText("Pending")).toBeInTheDocument();
+    expect(row.getByRole("combobox")).toBeDisabled();
+    expect(row.queryByRole("button", { name: /Manage access/ })).toBeNull();
+    await user.click(actionsButton(MARIA.username));
+    expect(
+      screen.getAllByRole("menuitem").map((item) => item.textContent),
+    ).toEqual(["Remove maria.k…"]);
+    await user.keyboard("{Escape}");
+    rerender(
+      <UsersPanel
+        {...props}
+        state={{
+          ...ON_STATE,
+          accounts: [
+            {
+              ...pending,
+              capabilities: { ...pending.capabilities, remove: false },
+            },
+          ],
+        }}
+      />,
+    );
+    expect(within(rowFor(MARIA.username)).queryByRole("button")).toBeNull();
+  });
+
   it("renders people, roles, access, activity and invites from controlled data", () => {
     const { handlers } = renderPanel();
 

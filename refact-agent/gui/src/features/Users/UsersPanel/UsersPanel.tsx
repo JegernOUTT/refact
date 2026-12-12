@@ -53,6 +53,7 @@ export interface UsersPanelProps {
   onRequestDisable: () => void;
   onChangeRole: (accountId: string, role: UserRole) => void;
   onResetPassword: (accountId: string) => void;
+  onSignOutEverywhere?: (accountId: string) => void;
   onRemove: (accountId: string) => void;
   onManageAccess: (accountId: string) => void;
   onRevokeInvite: (inviteId: string) => void;
@@ -131,7 +132,7 @@ function roleLockReason(
 ): string | null {
   if (account.id === selfId) return "You can’t change your own role";
   if (account.owner) return "The owner is always an admin";
-  if (!account.capabilities.changeRole) {
+  if (account.pending === true || !account.capabilities.changeRole) {
     return "Role changes aren’t available for this account";
   }
   return null;
@@ -231,12 +232,14 @@ function AccountActions({
   canReset,
   canRemove,
   onResetPassword,
+  onSignOutEverywhere,
   onRequestRemove,
 }: {
   account: AccountSummary;
   canReset: boolean;
   canRemove: boolean;
   onResetPassword: (accountId: string) => void;
+  onSignOutEverywhere?: (accountId: string) => void;
   onRequestRemove: RequestRemove;
 }) {
   const trigger = useRef<HTMLButtonElement>(null);
@@ -252,8 +255,18 @@ function AccountActions({
       </Menu.Trigger>
       <Menu.Content align="end">
         {canReset ? (
-          <Menu.Item onSelect={() => onResetPassword(account.id)}>
+          <Menu.Item
+            onSelect={() => {
+              setOpen(false);
+              onResetPassword(account.id);
+            }}
+          >
             Create password reset link…
+          </Menu.Item>
+        ) : null}
+        {onSignOutEverywhere ? (
+          <Menu.Item onSelect={() => onSignOutEverywhere(account.id)}>
+            Sign out everywhere
           </Menu.Item>
         ) : null}
         {canRemove ? (
@@ -275,7 +288,10 @@ function accountColumns(
   selfId: string | null,
   props: Pick<
     UsersPanelProps,
-    "onChangeRole" | "onManageAccess" | "onResetPassword"
+    | "onChangeRole"
+    | "onManageAccess"
+    | "onResetPassword"
+    | "onSignOutEverywhere"
   >,
   onRequestRemove: RequestRemove,
 ): DataTableColumn<AccountSummary>[] {
@@ -292,6 +308,7 @@ function accountColumns(
                 {account.username}
               </span>
               {account.id === selfId ? <Badge tone="muted">You</Badge> : null}
+              {account.pending ? <Badge tone="muted">Pending</Badge> : null}
             </span>
             {account.owner ? <span className={styles.muted}>Owner</span> : null}
           </span>
@@ -338,7 +355,8 @@ function accountColumns(
           );
         }
         const label = accessLabel(account.access);
-        if (!account.capabilities.manageAccess) return label;
+        if (account.pending === true || !account.capabilities.manageAccess)
+          return label;
         return (
           <Button
             aria-label={`Manage access for ${account.username}: ${label}`}
@@ -366,9 +384,16 @@ function accountColumns(
       align: "end",
       hideLabelOnCard: true,
       cell: (account) => {
-        const canReset = account.capabilities.resetPassword;
+        const canReset = !account.pending && account.capabilities.resetPassword;
         const canRemove = canRemoveAccount(account, selfId);
-        if (!canReset && !canRemove) return null;
+        const signOut =
+          account.capabilities.signOutEverywhere === true &&
+          !account.pending &&
+          !account.owner &&
+          account.id !== selfId
+            ? props.onSignOutEverywhere
+            : undefined;
+        if (!canReset && !canRemove && !signOut) return null;
         return (
           <AccountActions
             account={account}
@@ -376,6 +401,7 @@ function accountColumns(
             canReset={canReset}
             onRequestRemove={onRequestRemove}
             onResetPassword={props.onResetPassword}
+            onSignOutEverywhere={signOut}
           />
         );
       },
@@ -438,6 +464,7 @@ export function UsersPanel(props: UsersPanelProps) {
     onChangeRole,
     onManageAccess,
     onResetPassword,
+    onSignOutEverywhere,
     state,
     viewer,
   } = props;
@@ -455,10 +482,17 @@ export function UsersPanel(props: UsersPanelProps) {
     () =>
       accountColumns(
         selfId,
-        { onChangeRole, onManageAccess, onResetPassword },
+        { onChangeRole, onManageAccess, onResetPassword, onSignOutEverywhere },
         requestRemove,
       ),
-    [selfId, onChangeRole, onManageAccess, onResetPassword, requestRemove],
+    [
+      selfId,
+      onChangeRole,
+      onManageAccess,
+      onResetPassword,
+      onSignOutEverywhere,
+      requestRemove,
+    ],
   );
 
   if (!isAdministrator(viewer)) {

@@ -16,6 +16,7 @@ export interface ResetLinkOpening {
   readonly openingSequence: number;
   readonly viewer: UsersViewer;
   readonly projectId: string;
+  readonly mount?: string;
 }
 
 export interface ConfirmedResetLink extends ResetLinkOpening {
@@ -81,11 +82,17 @@ function shownLink({
   openingSequence,
   viewer,
   projectId,
+  mount,
   account,
 }: ResetLinkDialogProps): ShownLink | null {
   if (state.status !== "ready") return null;
   const { link } = state;
+  const projectMount = `/p/${encodeURIComponent(projectId)}/`;
   if (
+    link.mount !== mount ||
+    (mount !== undefined &&
+      (mount !== window.location.pathname ||
+        (mount !== "/" && mount !== projectMount))) ||
     link.openingSequence !== openingSequence ||
     viewerKey(link.viewer) !== viewerKey(viewer) ||
     projectId === "" ||
@@ -104,7 +111,7 @@ function shownLink({
     url.origin !== window.location.origin ||
     url.username !== "" ||
     url.password !== "" ||
-    url.pathname !== `/p/${encodeURIComponent(projectId)}/` ||
+    url.pathname !== (mount ?? projectMount) ||
     url.search !== "" ||
     parseAuthRoute(url.hash).type !== "reset"
   ) {
@@ -125,7 +132,7 @@ function expiryLabel(expiresAt: number): string {
 export function ResetLinkDialog(props: ResetLinkDialogProps) {
   const { open, viewer, projectId, account, openingSequence } = props;
   const key = open
-    ? JSON.stringify([viewerKey(viewer), projectId, account.id])
+    ? JSON.stringify([viewerKey(viewer), projectId, account.id, props.mount])
     : "closed";
   const [latest, setLatest] = useState<{
     sequence: number;

@@ -160,8 +160,73 @@ async function finish(run: () => void, promise: Promise<unknown>) {
 }
 
 describe("ResetLinkDialog", () => {
+  const initialHref = window.location.href;
   afterEach(() => {
     vi.restoreAllMocks();
+    window.history.replaceState(null, "", initialHref);
+  });
+
+  it("allows a root link only when confirmed for an explicit current root opening", async () => {
+    window.history.replaceState(null, "", "/");
+    const url = `${ORIGIN}/#/reset/${CODE}`;
+    const rootLink = { ...LINK_A, url, mount: "/" };
+    const { update, copy, user } = setup({ mount: "/", link: ready(rootLink) });
+    expect(linkBox()).toHaveValue(url);
+    await user.click(copyButton());
+    expect(copy).toHaveBeenCalledExactlyOnceWith(url);
+    update({ link: ready({ ...LINK_A, url }) });
+    expectRefused();
+    update({ link: ready({ ...rootLink, url: URL_A }) });
+    expectRefused();
+    window.history.replaceState(null, "", "/p/atlas/");
+    update({ link: ready(rootLink) });
+    expectRefused();
+  });
+
+  it("retires the previous opening across mount changes even for the same project", () => {
+    window.history.replaceState(null, "", "/");
+    const rootLink = {
+      ...LINK_A,
+      url: `${ORIGIN}/#/reset/${CODE}`,
+      mount: "/",
+    };
+    const { update } = setup({ mount: "/", link: ready(rootLink) });
+    expect(linkBox()).toHaveValue(rootLink.url);
+    window.history.replaceState(null, "", "/p/atlas/");
+    const project = { ...LINK_A, mount: "/p/atlas/" };
+    update({ mount: project.mount, link: ready(project) });
+    expectRefused();
+    update({
+      openingSequence: 2,
+      link: ready({ ...project, openingSequence: 2 }),
+    });
+    expect(linkBox()).toHaveValue(URL_A);
+    window.history.replaceState(null, "", "/");
+    update({ mount: "/", link: ready({ ...rootLink, openingSequence: 2 }) });
+    expectRefused();
+  });
+
+  it("refuses an implicit root, untrusted paths, or a mismatched explicit project mount", () => {
+    window.history.replaceState(null, "", "/");
+    const { update } = setup({
+      link: ready({ ...LINK_A, url: `${ORIGIN}/#/reset/${CODE}` }),
+    });
+    expectRefused();
+    for (const [index, mount] of ["/p/other/", "/unexpected/"].entries()) {
+      window.history.replaceState(null, "", mount);
+      const openingSequence = index + 2;
+      update({
+        mount,
+        openingSequence,
+        link: ready({
+          ...LINK_A,
+          mount,
+          openingSequence,
+          url: `${ORIGIN}${mount}#/reset/${CODE}`,
+        }),
+      });
+      expectRefused();
+    }
   });
 
   it.each([

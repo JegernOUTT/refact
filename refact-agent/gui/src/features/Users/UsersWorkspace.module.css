@@ -1,0 +1,6 @@
+.notice {
+  margin: 0 0 var(--rf-space-3);
+  color: var(--rf-color-muted);
+  font: var(--rf-weight-regular) var(--rf-text-1) / var(--rf-line-1)
+    var(--rf-font-ui);
+}

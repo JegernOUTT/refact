@@ -14,6 +14,7 @@ export interface AccountCapabilities {
   resetPassword: boolean;
   remove: boolean;
   manageAccess: boolean;
+  signOutEverywhere?: boolean;
 }
 
 export interface AccountSummary {
@@ -21,6 +22,7 @@ export interface AccountSummary {
   username: string;
   role: UserRole;
   owner: boolean;
+  pending?: boolean;
   access: AccessSummary | null;
   lastActiveAt: number | null;
   capabilities: AccountCapabilities;
