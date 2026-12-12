@@ -105,13 +105,26 @@ class Scenario:
     async def tool(self, tool, chat=None, failed=False, **args):
         self.seq += 1
         label = f"audit-{self.seq}-{tool}"
+        target = chat or self.current
+        start = len(target.events)
         try:
-            result = await call(
-                chat or self.current, self.provider, label, tool, **args
-            )
+            result = await call(target, self.provider, label, tool, **args)
         except TimeoutError as error:
+            stages, states, recoveries = [], [], []
+            for event in target.events[start:]:
+                match event:
+                    case {"type": "turn_progress_updated", "turn_progress": {"stage": str(stage)}}:
+                        stages.append(stage)
+                    case {"type": "runtime_updated", "state": str(state)}:
+                        states.append(state)
+                    case {"type": "message_added", "message": {"event": {
+                        "source": "chat.recovery",
+                        "payload": {"code": str(code), "delivery_state": str(delivery)},
+                    }}}:
+                        recoveries.append((code, delivery))
             raise AssertionError(
-                f"{label} timed out; provider calls: {self.provider.calls[-6:]}"
+                f"{label} timed out; provider calls: {self.provider.calls[-6:]}; "
+                f"stages: {stages[-8:]}; states: {states[-6:]}; recovery: {recoveries[-3:]}"
             ) from error
         text = result["content"]
         print(f"{label}: {str(text)[:1400]}", flush=True)
