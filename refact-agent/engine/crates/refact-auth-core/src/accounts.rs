@@ -1,6 +1,9 @@
+mod invites;
 mod reset_links;
 mod session;
 
+#[cfg(test)]
+mod invites_tests;
 #[cfg(test)]
 mod reset_links_tests;
 #[cfg(test)]
@@ -19,7 +22,12 @@ use uuid::Uuid;
 use crate::password::{hash_password, parse_verifier, PasswordError};
 use crate::store_file::{StoreFile, StoreFileError};
 use crate::username::{Username, UsernameError};
+use invites::{StoredInvite, StoredPendingGrant};
 
+pub use invites::{
+    Invite, InviteAccess, InviteCode, InviteError, InviteExpiry, InviteId, InviteRedemption,
+    InviteRole, InviteSummary, IssuedInvite, PendingGrant, ProjectId,
+};
 pub use reset_links::{ResetCode, ResetLink, ResetLinkError};
 pub use session::{NewSession, SessionToken, SignInError, SignOut};
 
@@ -97,6 +105,17 @@ pub enum Inconsistency {
     DuplicateResetDigest,
     DuplicateResetAccount,
     UnknownResetAccount,
+    InvalidInviteId,
+    InvalidInviteDigest,
+    InvalidInviteProject,
+    InvalidInviteUses,
+    InvalidInviteExpiry,
+    InvalidInviteAccess,
+    DuplicateInviteId,
+    DuplicateInviteDigest,
+    InvalidPendingGrant,
+    UnknownPendingGrantAccount,
+    DuplicatePendingGrant,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -119,6 +138,10 @@ struct StoredDocument {
     browser_sessions: Vec<StoredSession>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     password_resets: Vec<StoredReset>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    invites: Vec<StoredInvite>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pending_grants: Vec<StoredPendingGrant>,
 }
 
 #[derive(Clone, PartialEq, Serialize, Deserialize)]
@@ -314,6 +337,8 @@ fn first_admin_document(admin: &NewAdmin, browser_sessions: Vec<StoredSession>) 
         }],
         browser_sessions,
         password_resets: Vec::new(),
+        invites: Vec::new(),
+        pending_grants: Vec::new(),
     }
 }
 
@@ -339,6 +364,8 @@ fn load(document: Option<UnambiguousJson>) -> Result<Loaded, AccountStoreError> 
             accounts: Vec::new(),
             browser_sessions: Vec::new(),
             password_resets: Vec::new(),
+            invites: Vec::new(),
+            pending_grants: Vec::new(),
         },
     };
     let state = validate(&document).map_err(AccountStoreError::Inconsistent)?;
@@ -434,6 +461,7 @@ fn validate(document: &StoredDocument) -> Result<AccountState, Inconsistency> {
             return Err(Inconsistency::DuplicateResetAccount);
         }
     }
+    invites::validate(document, &ids)?;
     Ok(AccountState {
         mode,
         owner,
@@ -564,6 +592,21 @@ impl fmt::Display for Inconsistency {
             Inconsistency::DuplicateResetDigest => "password reset code digests are not unique",
             Inconsistency::DuplicateResetAccount => "an account has more than one password reset",
             Inconsistency::UnknownResetAccount => "a password reset account does not exist",
+            Inconsistency::InvalidInviteId => "an invite id is invalid",
+            Inconsistency::InvalidInviteDigest => "an invite code digest is invalid",
+            Inconsistency::InvalidInviteProject => "an invite project is invalid",
+            Inconsistency::InvalidInviteUses => "an invite use count is invalid",
+            Inconsistency::InvalidInviteExpiry => "an invite expiry is invalid",
+            Inconsistency::InvalidInviteAccess => "an invite role or starting access is invalid",
+            Inconsistency::DuplicateInviteId => "invite ids are not unique",
+            Inconsistency::DuplicateInviteDigest => "invite code digests are not unique",
+            Inconsistency::InvalidPendingGrant => "a pending access grant is invalid",
+            Inconsistency::UnknownPendingGrantAccount => {
+                "a pending access grant account does not exist"
+            }
+            Inconsistency::DuplicatePendingGrant => {
+                "an account has more than one pending access grant"
+            }
         })
     }
 }

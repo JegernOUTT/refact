@@ -197,6 +197,9 @@ impl Loaded {
             .accounts
             .iter()
             .find(|account| account.username.key() == username.key())?;
+        if self.is_provisional(summary.id.as_str()) {
+            return None;
+        }
         let record = self
             .document
             .accounts
@@ -217,6 +220,9 @@ impl Loaded {
             .browser_sessions
             .iter()
             .find(|session| session.token_sha256 == digest)?;
+        if self.is_provisional(&session.account_id) {
+            return None;
+        }
         self.state
             .accounts
             .iter()
@@ -247,6 +253,19 @@ impl SessionToken {
 }
 
 impl NewSession {
+    pub(super) fn mint(
+        account: AccountSummary,
+    ) -> Result<(NewSession, StoredSession), SignInError> {
+        let (token, session) = SessionToken::mint(&account.id)?;
+        Ok((
+            NewSession {
+                token,
+                account,
+            },
+            session,
+        ))
+    }
+
     pub fn token(&self) -> &SessionToken {
         &self.token
     }
