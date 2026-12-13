@@ -1576,9 +1576,19 @@ async fn g_later_send_retains_custom_policy_when_only_foreign_publication_is_cur
 #[tokio::test]
 async fn g_later_send_rebinds_shipped_policy_when_session_project_root_changes() {
     let (_workspace, app, id, policy_a) = g_admitted_custom_chat().await;
+    app.gcx.committed_registries.settle().await;
     let next = tempfile::tempdir().unwrap();
     let root_b = dunce::canonicalize(next.path()).unwrap();
-    assert!(app.gcx.client_state_refresh.committed_chat_modes(Some(&root_b)).is_none());
+    assert!(app
+        .gcx
+        .client_state_refresh
+        .committed_chat_modes(Some(&root_b))
+        .is_none());
+    {
+        let cache = app.gcx.project_registry_cache.read().unwrap();
+        assert!(cache.get(&policy_a.storage_root).is_some());
+        assert!(cache.get(&root_b).is_none());
+    }
     let live = app.chat.sessions.committed_session(&id).unwrap();
     {
         // Exercise the admission fence with a changed trusted binding, not a request-supplied root.
@@ -1591,14 +1601,30 @@ async fn g_later_send_rebinds_shipped_policy_when_session_project_root_changes()
     assert_eq!(status, StatusCode::ACCEPTED, "{body}");
     let session = live.lock().await;
     let settings = session.settings.lock().unwrap();
-    let queued = settings.queued["new-root"].committed_modes.as_ref().unwrap();
+    let queued = settings.queued["new-root"]
+        .committed_modes
+        .as_ref()
+        .unwrap();
     assert!(!Arc::ptr_eq(queued, &policy_a));
     assert_eq!(queued.effective_project_root.as_ref(), Some(&root_b));
     assert_eq!(queued.storage_root, root_b);
     assert!(queued.registry.modes.contains_key("ask"));
     assert!(!queued.registry.modes.contains_key("g-local"));
-    assert!(Arc::ptr_eq(settings.queued["initial"].committed_modes.as_ref().unwrap(), &policy_a));
-    assert_eq!(app.gcx.client_state_refresh.legacy_modes_load_count(), reads);
+    assert!(Arc::ptr_eq(
+        settings.queued["initial"].committed_modes.as_ref().unwrap(),
+        &policy_a
+    ));
+    assert_eq!(
+        app.gcx.client_state_refresh.legacy_modes_load_count(),
+        reads
+    );
+    assert!(app
+        .gcx
+        .project_registry_cache
+        .read()
+        .unwrap()
+        .get(&root_b)
+        .is_none());
 }
 
 #[tokio::test]

@@ -1,48 +1,27 @@
 use std::sync::Arc;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::Ordering;
+use std::time::Duration;
 
 use indexmap::IndexMap;
 use refact_privacy::PolicyLoad;
-use tokio::io::AsyncWriteExt;
+use tokio_util::task::AbortOnDropHandle;
 
 use crate::app_state::AppState;
 use crate::call_validation::{ChatMessage, ReasoningEffort};
 use crate::caps::{BaseModelRecord, ChatModelRecord, CodeAssistantCaps};
+use crate::chat::generation_retry_fixture::serve_statuses;
 use crate::llm::{WireFormat, params::CacheControl};
-
-async fn serve_status(
-    listener: tokio::net::TcpListener,
-    status: u16,
-    max_requests: usize,
-) -> (Arc<AtomicUsize>, tokio::task::JoinHandle<()>) {
-    let hits = Arc::new(AtomicUsize::new(0));
-    let server_hits = hits.clone();
-    let task = tokio::spawn(async move {
-        for _ in 0..max_requests {
-            let (mut socket, _) = listener.accept().await.unwrap();
-            crate::chat::generation_retry_fixture::read_provider_request(&mut socket).await;
-            server_hits.fetch_add(1, Ordering::SeqCst);
-            let (label, body) = match status {
-                401 => ("Unauthorized", r#"{"error":{"message":"invalid api key"}}"#),
-                _ => (
-                    "Service Unavailable",
-                    r#"{"error":{"message":"temporarily unavailable"}}"#,
-                ),
-            };
-            let response = format!(
-                "HTTP/1.1 {status} {label}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
-                body.len()
-            );
-            socket.write_all(response.as_bytes()).await.unwrap();
-        }
-    });
-    (hits, task)
-}
 
 async fn run_subchat(status: u16) -> (usize, String) {
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let address = listener.local_addr().unwrap();
-    let (hits, server) = serve_status(listener, status, 8).await;
+    let body = match status {
+        401 => r#"{"error":{"message":"invalid api key"}}"#,
+        503 => r#"{"error":{"message":"temporarily unavailable"}}"#,
+        _ => unreachable!(),
+    };
+    let (hits, server) = serve_statuses(listener, vec![(status, None, body); 8]).await;
+    let server = AbortOnDropHandle::new(server);
 
     let gcx = crate::global_context::tests::make_test_gcx().await;
     let app = AppState::from_gcx(gcx.clone()).await;
@@ -103,7 +82,7 @@ async fn run_subchat(status: u16) -> (usize, String) {
         )
         .await,
     ));
-    let result = crate::subchat::subchat_stream(
+    let send = crate::subchat::subchat_stream(
         ccx,
         model_id,
         "agent",
@@ -117,11 +96,13 @@ async fn run_subchat(status: u16) -> (usize, String) {
         false,
         None,
         true,
-    )
-    .await;
+    );
+    let result = tokio::time::timeout(Duration::from_secs(10), send).await;
     server.abort();
-    let _ = server.await;
-    let error = result.unwrap_err();
+    if let Err(error) = server.await {
+        assert!(error.is_cancelled(), "loopback provider failed: {error}");
+    }
+    let error = result.expect("subchat must terminate").unwrap_err();
     let count = hits.load(Ordering::SeqCst);
     (count, error)
 }
@@ -131,15 +112,15 @@ async fn run_subchat(status: u16) -> (usize, String) {
 async fn subchat_401_is_sent_once() {
     let (count, error) = run_subchat(401).await;
 
-    assert_eq!(count, 1);
+    assert_eq!(count, 1, "{error}");
     assert!(error.contains("401"), "{error}");
 }
 
-#[tokio::test(start_paused = true)]
+#[tokio::test]
 #[serial_test::serial(coordination_metrics, runtime_settings)]
 async fn subchat_persistent_503_stops_at_shared_retry_budget() {
     let (count, error) = run_subchat(503).await;
 
-    assert_eq!(count, 3);
+    assert_eq!(count, 3, "{error}");
     assert!(error.contains("503"), "{error}");
 }
