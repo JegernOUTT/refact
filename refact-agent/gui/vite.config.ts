@@ -132,6 +132,15 @@ function makeConfig(library: "browser" | "node") {
         },
       },
       plugins: [react()],
+      optimizeDeps: {
+        include: [
+          "shiki/core",
+          "shiki/engine/oniguruma",
+          "shiki/wasm",
+          "shiki/themes/github-light.mjs",
+          "shiki/themes/github-dark.mjs",
+        ],
+      },
       server: {
         host: process.env.REFACT_OFFLINE_NETNS ? "127.0.0.1" : undefined,
         proxy: {
