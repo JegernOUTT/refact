@@ -944,7 +944,7 @@ async fn send_command(app: &AppState, session: &Arc<AMutex<ChatSession>>, reques
 #[tokio::test]
 async fn committed_mode_governs_first_send_until_republished_without_it() {
     let (_temp, app, workspace) = fixture().await;
-    write_mode(
+    let mode_file = write_mode(
         &workspace,
         COMMITTED_MODE,
         COMMITTED_PROMPT,
@@ -955,9 +955,8 @@ async fn committed_mode_governs_first_send_until_republished_without_it() {
     let before = create_chat(&app, "create-before-republish", &provider.model_id).await;
     let after = create_chat(&app, "create-for-send-after-republish", &provider.model_id).await;
 
-    // The workspace modes move away and the registry invalidation is processed, while the
-    // modes snapshot that admitted both chats is not republished yet.
-    std::fs::rename(workspace.join(".refact"), workspace.join(".refact-moved")).unwrap();
+    // Remove the mode on disk without republishing the snapshot that admitted both chats.
+    std::fs::remove_file(mode_file).unwrap();
     invalidate_all_registry_caches(app.gcx.clone()).await;
 
     send_command(&app, &before, "send-before-republish").await;

@@ -16,6 +16,7 @@ import urllib.parse
 import urllib.request
 import uuid
 from pathlib import Path
+from http.client import HTTPConnection
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from event_bus_test_client import worker_bus_sync
 from test_native_browser_smoke import require, text_report, check_completion
@@ -37,6 +38,10 @@ shadow.innerHTML='<button onclick="++window.shadows">Shadow Action</button>';</s
 
 
 class Fixture(BaseHTTPRequestHandler):
+    protocol_version = 'HTTP/1.1'
+    disable_nagle_algorithm = True
+    timeout = 15
+
     def log_message(self, *_):
         pass
 
@@ -549,6 +554,20 @@ def self_check():
                                        ('redirect', b'synthetic-password-984')):
                     with opener.open(base + path, timeout=2) as response:
                         self.assertIn(expected, response.read())
+                client = HTTPConnection('127.0.0.1', server.server_port, timeout=2)
+                try:
+                    client.connect()
+                    connection = client.sock
+                    for path, expected in (('/fast?evict=0', b'{"fast":"exact-value"}'),
+                                           ('/fast?evict=1', b'{"fast":"exact-value"}'),
+                                           ('/eviction-fence', b'{}')):
+                        client.request('GET', path)
+                        with client.getresponse() as response:
+                            self.assertEqual(response.status, 200)
+                            self.assertEqual(response.read(), expected)
+                            self.assertIs(client.sock, connection, 'eviction fixture closed the connection')
+                finally:
+                    client.close()
                 request = urllib.request.Request(base + 'echo', headers={'X-Roadmap': 'SELF'})
                 with opener.open(request, timeout=2) as response:
                     self.assertEqual(json.load(response), {'header': 'SELF'})
