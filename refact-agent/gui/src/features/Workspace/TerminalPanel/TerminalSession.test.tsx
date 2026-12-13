@@ -176,6 +176,22 @@ describe("TerminalSession", () => {
     expect(FakeTerminal.instances[0].focus).toHaveBeenCalled();
   });
 
+  test("a newly active tab ignores the last search but accepts the next one", async () => {
+    const session = (searchRequest: number) => (
+      <TerminalSession
+        processId="proc-next"
+        chatId="chat-a"
+        searchRequest={searchRequest}
+        onStatusChange={vi.fn()}
+      />
+    );
+    const view = render(session(1), { preloadedState: CONFIG_STATE });
+    await waitFor(() => expect(FakeTerminal.instances).toHaveLength(1));
+    expect(view.queryByLabelText("Find in terminal")).toBeNull();
+    view.rerender(session(2));
+    expect(await view.findByLabelText("Find in terminal")).toHaveFocus();
+  });
+
   test("terminal key handler copies, pastes and searches without leaking to the pty", () => {
     const copy = vi.fn();
     const openSearch = vi.fn();

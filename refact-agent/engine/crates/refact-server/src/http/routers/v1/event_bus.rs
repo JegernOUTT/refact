@@ -1784,7 +1784,7 @@ mod tests {
         assert!(hub.current_keys(&id).is_empty());
         let (_stream, admin_id) = stream_as(worker, &f.admin).await;
         for denied in [
-            event_bus::project_key(&worker.app.gcx, Topic::ExecList),
+            event_bus::project_key(&worker.app.gcx, Topic::BrowserStatus),
             f.key(Topic::HistoryList),
         ] {
             assert_eq!(
@@ -1798,15 +1798,17 @@ mod tests {
             );
         }
         let shared = event_bus::project_key(&worker.app.gcx, Topic::HistoryList);
+        let terminals = event_bus::project_key(&worker.app.gcx, Topic::ExecList);
         assert_eq!(
             post_as(
                 worker,
                 &f.admin,
-                json!({"connection_id":admin_id,"request_id":1,"replace":[shared]})
+                json!({"connection_id":admin_id,"request_id":1,"replace":[shared, terminals]})
             )
             .await,
             StatusCode::OK
         );
+        assert_eq!(hub.current_keys(&admin_id), [shared, terminals].into());
     }
 
     #[tokio::test]

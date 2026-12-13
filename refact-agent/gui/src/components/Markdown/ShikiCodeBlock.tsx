@@ -46,7 +46,12 @@ const _ShikiCodeBlock: React.FC<ShikiCodeBlockProps> = ({
   const codeRef = React.useRef<HTMLElement | null>(null);
   const { highlight, isReady } = useShiki();
   const { appearance } = useAppearance();
-  const [highlightedHtml, setHighlightedHtml] = useState<string | null>(null);
+  const [highlighted, setHighlighted] = useState<{
+    code: string;
+    language: string;
+    isDark: boolean;
+    html: string;
+  } | null>(null);
 
   const match = /language-([^\s]+)/.exec(className ?? "");
   const textWithOutTrailingNewLine =
@@ -70,9 +75,17 @@ const _ShikiCodeBlock: React.FC<ShikiCodeBlockProps> = ({
     textWithOutIndent &&
     textWithOutIndent.length <= MAX_HIGHLIGHT_CHARS;
 
+  const highlightedHtml =
+    shouldHighlight &&
+    highlighted?.code === textWithOutIndent &&
+    highlighted.language === language &&
+    highlighted.isDark === isDark
+      ? highlighted.html
+      : null;
+
   useEffect(() => {
     if (!shouldHighlight || !textWithOutIndent) {
-      setHighlightedHtml(null);
+      setHighlighted(null);
       return;
     }
 
@@ -81,12 +94,17 @@ const _ShikiCodeBlock: React.FC<ShikiCodeBlockProps> = ({
       highlight(textWithOutIndent, language, isDark, controller.signal)
         .then((result) => {
           if (!controller.signal.aborted) {
-            setHighlightedHtml(result.html);
+            setHighlighted({
+              code: textWithOutIndent,
+              language,
+              isDark,
+              html: result.html,
+            });
           }
         })
         .catch(() => {
           if (!controller.signal.aborted) {
-            setHighlightedHtml(null);
+            setHighlighted(null);
           }
         });
     }, 300);

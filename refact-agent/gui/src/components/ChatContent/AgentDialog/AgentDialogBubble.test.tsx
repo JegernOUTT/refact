@@ -3,6 +3,7 @@ import { render, screen, waitFor, within } from "../../../utils/test-utils";
 import { Markdown } from "../../Markdown";
 import { Avatar, type AvatarKind } from "../../ui";
 import avatarStyles from "../../ui/Avatar/Avatar.module.css";
+import chatStyles from "../ChatContent.module.css";
 import {
   AgentDialogBubble,
   type AgentDialogBubbleProps,
@@ -72,6 +73,40 @@ function follows(first: Node, second: Node): boolean {
 }
 
 describe("AgentDialogBubble", () => {
+  it.each([
+    ["incoming", "Review\r\n".repeat(12) + "**Done**"],
+    ["outgoing", "x".repeat(1101)],
+  ] as const)(
+    "folds only the body of a long %s message",
+    async (direction, body) => {
+      const { user } = render(
+        <AgentDialogBubble {...base} direction={direction} body={body} />,
+      );
+      const bubble = screen.getByRole("article", { name: base.ariaLabel });
+      const content = bubble.querySelector(`.${styles.body}`);
+      const more = within(bubble).getByRole("button", { name: "Show more" });
+      expect(more).toHaveAttribute("aria-expanded", "false");
+      expect(content).toHaveClass(chatStyles.userInputTextCollapsed);
+      expect(content).not.toContainElement(more);
+      expect(content).not.toContainElement(within(bubble).getByText("fern-27"));
+      expect(content).not.toContainElement(within(bubble).getByText("replied"));
+      await user.click(more);
+      const less = within(bubble).getByRole("button", { name: "Show less" });
+      expect(less).toHaveAttribute("aria-expanded", "true");
+      expect(content).not.toHaveClass(chatStyles.userInputTextCollapsed);
+      if (direction === "incoming")
+        expect(content?.querySelector("strong")).toHaveTextContent("Done");
+      else expect(content).toHaveTextContent(body);
+      await user.click(less);
+      expect(content).toHaveClass(chatStyles.userInputTextCollapsed);
+    },
+  );
+
+  it("leaves exactly twelve lines and 1100 characters expanded", () => {
+    const bubble = renderBubble({ body: "a\n".repeat(11) + "x".repeat(1078) });
+    expect(within(bubble).queryByRole("button")).toBeNull();
+  });
+
   it("shows sender, recipient, label, message, status and meta in mockup order", () => {
     const bubble = renderBubble();
     expect(bubble).toHaveAttribute("data-direction", "incoming");

@@ -97,6 +97,7 @@ export function TerminalSession({
 }: TerminalSessionProps) {
   const containerRef = useRef<HTMLDivElement>(null);
   const searchInputRef = useRef<HTMLInputElement>(null);
+  const initialSearchRequest = useRef(searchRequest);
   const config = useConfig();
   const openUrl = useOpenUrl();
   const copyToClipboard = useCopyToClipboard();
@@ -252,8 +253,9 @@ export function TerminalSession({
   }, [focusRequest, readOnly, runtime]);
 
   useEffect(() => {
-    if (searchRequest === undefined || searchRequest === 0) return;
-    setSearchOpen(true);
+    if (searchRequest && searchRequest !== initialSearchRequest.current) {
+      setSearchOpen(true);
+    }
   }, [searchRequest]);
 
   useEffect(() => {

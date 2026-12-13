@@ -1,5 +1,5 @@
 import { http, HttpResponse } from "msw";
-import { describe, expect, test } from "vitest";
+import { afterEach, describe, expect, test } from "vitest";
 
 import {
   createDefaultChatState,
@@ -9,6 +9,7 @@ import {
   waitFor,
 } from "../../../utils/test-utils";
 import { server } from "../../../utils/mockServer";
+import { setEventBusAccount } from "../../../services/refact/eventBus/account";
 import type { ToolCall, ToolMessage } from "../../../services/refact/types";
 import { ExecToolCard } from "./ExecToolCard";
 import type { Config } from "../../../features/Config/configSlice";
@@ -61,6 +62,26 @@ async function renderExpandedStdinCard(tty: boolean, config?: Partial<Config>) {
 }
 
 describe("ProcessStdinInput", () => {
+  afterEach(() => setEventBusAccount(null));
+
+  test.each(["user", "admin"] as const)(
+    "offers live process controls only to privileged accounts: %s",
+    async (role) => {
+      setEventBusAccount({ id: "signed-in", role });
+      await renderExpandedStdinCard(true, { host: "web", engineServed: true });
+      expect(screen.getByText("exec_test")).toBeVisible();
+      const controls = [
+        screen.queryByLabelText("Process stdin"),
+        screen.queryByRole("button", { name: "Stop" }),
+        screen.queryByRole("button", { name: "Read process transcript" }),
+      ];
+      for (const control of controls) {
+        if (role === "admin") expect(control).toBeEnabled();
+        else expect(control).toBeNull();
+      }
+    },
+  );
+
   test("renders when tty is true", async () => {
     await renderExpandedStdinCard(true);
 

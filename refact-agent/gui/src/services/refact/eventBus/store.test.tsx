@@ -125,22 +125,29 @@ describe("account-aware project subscriptions", () => {
       }));
       const receive = vi.fn();
       const other = vi.fn();
-      const blocked = [
+      const adminOnly = [
         "worker.health",
         "settings.defaults",
         "provider.catalog",
         "provider.readiness",
         "daemon.workers",
         "apps.catalog",
+        "exec.list",
+        "exec.process",
       ];
-      const host = ["exec.list", "browser.status", "daemon.runtime"];
+      const host = ["browser.status", "daemon.runtime"];
       for (const interest of lists)
         store.dispatch(subscribeToBus(interest, receive));
       store.dispatch(
         subscribeToBus({ topic: "history.list", resource_id: "other" }, other),
       );
-      for (const topic of [...blocked, ...host])
-        store.dispatch(subscribeToBus({ topic }, other));
+      for (const topic of [...adminOnly, ...host]) {
+        const interest =
+          topic === "exec.process"
+            ? { topic, chat_id: "a", resource_id: "session", variant: "raw" }
+            : { topic };
+        store.dispatch(subscribeToBus(interest, other));
+      }
       store.dispatch(subscribeToBus({ topic: "catalog.caps" }, other));
       store.dispatch(startEventBus());
       try {
@@ -155,7 +162,7 @@ describe("account-aware project subscriptions", () => {
         ).toEqual(expected);
         const topics = actual.map(({ topic }) => topic);
         expect(topics).toContain("catalog.caps");
-        for (const topic of blocked)
+        for (const topic of adminOnly)
           expect(topics.includes(topic as (typeof topics)[number])).toBe(
             role !== "user",
           );

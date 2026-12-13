@@ -10,7 +10,8 @@
   line-height: var(--rf-line-3);
 }
 
-.viewer h1 {
+.transcript > h1,
+.app > h1 {
   margin: 0;
   font-size: var(--rf-text-5);
   font-weight: var(--rf-weight-semibold);
@@ -24,27 +25,12 @@
   line-height: var(--rf-line-2);
 }
 
-.transcript {
-  max-width: var(--rf-content-max);
-  margin-inline: auto;
-}
-
-.transcript article {
+.transcript > article {
   margin-block-start: var(--rf-space-4);
-  padding-block-start: var(--rf-space-4);
-  border-block-start: var(--rf-hairline) solid var(--rf-border);
 }
 
-.transcript header {
-  display: flex;
-  flex-wrap: wrap;
-  align-items: baseline;
-  gap: var(--rf-space-2);
-  margin-block-end: var(--rf-space-1);
-}
-
-.text {
-  white-space: pre-wrap;
+.transcript [dir="auto"] {
+  text-align: start;
 }
 
 .app {

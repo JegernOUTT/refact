@@ -41,13 +41,18 @@ that result.
 | Caller | How Refact recognises it | What it may do |
 | --- | --- | --- |
 | **Owner** | The host machine itself: a browser on the host at `localhost`, a VS Code or JetBrains panel, the daemon token, or the daemon's shared password. The owner never signs in. | Everything, including host-level operations: engine update, runtime selection, bind address and shutdown. |
-| **Admin** | A signed-in account with the admin role. | Everything inside projects, plus the Users page, roles, invites, reset links, named access and public links. Not host-level operations. |
+| **Admin** | A signed-in account with the admin role. | Project administration, terminal tabs, the Users page, roles, invites, reset links, named access and public links. Not host-level controls such as engine updates or shutdown. |
 | **User** | A signed-in account with the user role. | Only the [operations allowed for users](#what-a-user-cannot-reach), under the conditions listed there. For chats and tasks, they must also have started them or been granted access. |
 | **Public link visitor** | Anyone holding a public link. No sign-in and no account. | Read the one message, chat or published App the link points to. Nothing else. |
 
 The first admin account is the account used to sign messages from the host (IDE
 panels and `localhost`). It is always an admin. Signing in to that account from another
 machine gives you admin rights, not host-level controls.
+
+**Give admin access only to people you trust with a shell on the engine machine.**
+In the browser, admins and the owner can open a terminal, read running process
+output, send input to interactive sessions and stop processes. Sharing a chat with
+an ordinary user does not share its terminal tabs.
 
 With the mode on, a request is resolved in this order, the same in both runtimes:
 
@@ -278,6 +283,8 @@ they grant different things and are revoked differently.
   revision does not change an existing link.
 - Chat views include the most recent visible user and assistant messages, up to 256
   messages and 256 KiB of text. They do not include tool output or hidden context.
+  Message and chat links use the chat layout and Markdown formatting. Links and
+  images are displayed as text; interactive previews are shown as code.
   Reading a saved transcript for a link requires a file no larger than 32 MiB.
 - Link records and snapshot contents live in a project-specific database under
   `public-links/` in the engine configuration directory, not in the project checkout.
@@ -402,6 +409,9 @@ isolated test network:
 4. Remove the grant while the chat is open in the user's browser. The chat closes without
    a reload.
 5. On the host, open `http://localhost:<port>`. No sign-in is needed.
+6. As a signed-in admin, open two terminals in the same chat, reload and switch tabs.
+   Check that the owner also sees the running sessions, but a user with a grant to
+   the chat has no terminal controls.
 
 ### Public link views
 

@@ -172,6 +172,54 @@ test("a live message follows the guarded Edit action, not the new reply or neigh
   await frozen.expectIsolated();
 });
 
+test("a public chat renders the original message formatting without workspace controls", async ({
+  owner,
+  remote,
+}) => {
+  const prompt = [
+    "Compare **two forecasts** for `Tuesday`.",
+    "",
+    "| Forecast | Chance |",
+    "| --- | --- |",
+    "| Rain | 35% |",
+    "",
+    "```ts",
+    "const weekday = 'Tuesday';",
+    "```",
+  ].join("\n");
+  await startChat(owner, admin, prompt);
+  const { link } = await issue(owner, "chat");
+  await button(owner, "Done").click();
+  const viewer = await remote();
+  const view = await openPublic(viewer, link);
+  const rows = viewer.getByRole("article");
+  await expect(rows).toHaveCount(2);
+  const sharedPrompt = rows.first();
+  await expect(sharedPrompt.locator("bdi + time[datetime]")).toBeVisible();
+  const original = owner.getByRole("tabpanel").locator("[data-author-tone]");
+  const shared = sharedPrompt.locator("[data-author-tone]");
+  await expect(original.locator("bdi")).toHaveText(admin.username);
+  await expect(shared.locator("bdi")).toHaveText(admin.username);
+  await expect(shared).toHaveCSS(
+    "border-inline-start-color",
+    await original.evaluate(
+      (node) => getComputedStyle(node).borderInlineStartColor,
+    ),
+  );
+  for (const transcript of [owner.getByRole("tabpanel"), sharedPrompt]) {
+    await expect(transcript.locator("strong")).toHaveText("two forecasts");
+    await expect(transcript.getByRole("cell", { name: "35%" })).toBeVisible();
+    await expect(transcript.locator("pre code")).toHaveText(
+      "const weekday = 'Tuesday';",
+    );
+  }
+  await expect(rows.last().getByText(reply, { exact: true })).toBeVisible();
+  await expect(
+    viewer.locator("button, input, [contenteditable], [data-editable]"),
+  ).toHaveCount(0);
+  await view.expectIsolated();
+});
+
 for (const mode of ["Snapshot", "Live"] as const) {
   test(`anonymous ${mode} chat honors its update policy and revocation without reload`, async ({
     owner,

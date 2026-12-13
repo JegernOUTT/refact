@@ -1,6 +1,7 @@
 import { describe, expect, test, vi } from "vitest";
 import { render, screen } from "../../utils/test-utils";
 import { UserInput } from "./UserInput";
+import avatarStyles from "../ui/Avatar/Avatar.module.css";
 import styles from "./ChatContent.module.css";
 import type { UserMessage } from "../../services/refact";
 
@@ -13,6 +14,41 @@ function renderUserInput(children: UserMessage["content"]) {
 }
 
 describe("UserInput", () => {
+  test("keeps the byline in the bubble and colors the edge by nickname, not ID or casing", () => {
+    const { container } = render(
+      <>
+        {["Alice", "alice", "Bob"].map((name, index) => (
+          <UserInput
+            key={name}
+            author={{ id: String(index), name, at_ms: 1234 }}
+          >
+            Hello
+          </UserInput>
+        ))}
+        <UserInput>Legacy</UserInput>
+      </>,
+    );
+    const [first, same, other, legacy] = container.querySelectorAll(
+      `.${styles.userInput}`,
+    );
+    expect(first.querySelector("bdi")).toHaveTextContent("Alice");
+    expect(first.querySelector("bdi")).toHaveAttribute("title", "Alice");
+    expect(first.querySelector(`.${avatarStyles.person}`)).toHaveClass(
+      avatarStyles.sm,
+    );
+    expect(first.querySelector("time")).toHaveAttribute(
+      "datetime",
+      new Date(1234).toISOString(),
+    );
+    const tone = (bubble: Element) => bubble.getAttribute("data-author-tone");
+    expect(tone(first)).toMatch(/^[0-7]$/u);
+    expect(tone(same)).toBe(tone(first));
+    expect(tone(other)).toMatch(/^[0-7]$/u);
+    expect(tone(other)).not.toBe(tone(first));
+    expect(tone(legacy)).toBeNull();
+    expect(legacy.querySelector("bdi, time")).toBeNull();
+  });
+
   test("clamps long text and expands without entering edit mode", async () => {
     const longText = Array.from(
       { length: 13 },
@@ -57,6 +93,26 @@ describe("UserInput", () => {
     expect(
       screen.queryByRole("button", { name: "Edit message" }),
     ).not.toBeInTheDocument();
+  });
+
+  test("selecting the author's name or timestamp does not start editing", async () => {
+    const onEdit = vi.fn();
+    const { user, container } = render(
+      <UserInput
+        author={{ id: "a", name: "Mae", at_ms: 1234 }}
+        messageId="m1"
+        onEdit={onEdit}
+      >
+        Details
+      </UserInput>,
+    );
+    const time = container.querySelector("time");
+    if (!time) throw new Error("Missing message timestamp");
+    await user.click(screen.getByText("Mae"));
+    await user.click(time);
+    expect(onEdit).not.toHaveBeenCalled();
+    await user.click(screen.getByText("Details"));
+    expect(onEdit).toHaveBeenCalledWith("m1");
   });
 
   test("does not render an expand toggle for short text", () => {

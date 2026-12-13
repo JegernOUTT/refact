@@ -1,6 +1,11 @@
-import { cleanup, render, screen } from "@testing-library/react";
+import { cleanup, fireEvent, render, screen } from "@testing-library/react";
 import { act } from "react-dom/test-utils";
+import { Provider } from "react-redux";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { setUpStore } from "../../app/store";
+import chatStyles from "../../components/ChatContent/ChatContent.module.css";
+import avatarStyles from "../../components/ui/Avatar/Avatar.module.css";
+import * as shiki from "../../hooks/useShiki";
 import { PublicShareRoutes } from "./PublicShareRoutes";
 
 const origin = window.location.origin;
@@ -32,6 +37,7 @@ afterEach(() => {
   cleanup();
   vi.useRealTimers();
   vi.unstubAllGlobals();
+  vi.restoreAllMocks();
   window.history.replaceState(null, "", previous);
 });
 
@@ -48,6 +54,19 @@ async function open(hash = `#/share/${code}`) {
     <PublicShareRoutes>
       <Workspace />
     </PublicShareRoutes>,
+  );
+  await tick();
+}
+
+async function openWithCode() {
+  window.history.replaceState(null, "", `${mount}#/share/${code}`);
+  const Workspace = workspace;
+  render(
+    <Provider store={setUpStore()}>
+      <PublicShareRoutes>
+        <Workspace />
+      </PublicShareRoutes>
+    </Provider>,
   );
   await tick();
 }
@@ -76,11 +95,140 @@ describe("anonymous public views", () => {
     expect(init?.body).toBeUndefined();
     expect(screen.getByRole("heading")).toHaveTextContent("Shared message");
     expect(screen.getByRole("article")).toHaveTextContent("Lin");
-    expect(screen.getByText(text)).toBeInTheDocument();
+    expect(screen.getByRole("article")).toHaveTextContent(
+      '<img src="https://example.org/x"> run',
+    );
+    expect(screen.getByText("run").closest("[href]")).toBeNull();
     expect(
       document.querySelector("a, img, button, form, input, iframe"),
     ).toBeNull();
     expect(document.body.innerHTML).not.toContain(code);
+  });
+
+  it("renders the chat bubble, byline and assistant Markdown without enabling actions", async () => {
+    const text = [
+      "## Forecast",
+      "",
+      "- [x] Compare `rain`",
+      "- [ ] Check [tomorrow](https://example.org)",
+      "",
+      "| Day | Chance |",
+      "| --- | --- |",
+      "| Tue | 35% |",
+      "",
+      "```ts",
+      "const day = 'Tue';",
+      "```",
+      "",
+      "![Map](https://example.org/map)",
+      "",
+      "[File](refact://artifact/chat/file.txt)",
+      "",
+      "```html",
+      "<button>Run</button>",
+      "```",
+    ].join("\n");
+    fetchMock.mockResolvedValueOnce(
+      response({
+        kind: "chat",
+        mode: "snapshot",
+        messages: [
+          { ...message, text: "**Which day?**" },
+          { role: "assistant", text },
+        ],
+      }),
+    );
+    await openWithCode();
+    const [user, assistant] = screen.getAllByRole("article");
+    expect(
+      user.querySelector(`.${chatStyles.userInput} strong`),
+    ).toHaveTextContent("Which day?");
+    expect(user.querySelector(`.${avatarStyles.person}`)).toBeInTheDocument();
+    expect(
+      user.querySelector(`.${chatStyles.userInput}[data-author-tone] bdi`),
+    ).toHaveTextContent("Lin");
+    expect(user.querySelector("time")).toHaveAttribute(
+      "datetime",
+      new Date(message.atMs).toISOString(),
+    );
+    expect(assistant.querySelector("time")).toBeNull();
+    expect(assistant.querySelector("h2")).toHaveTextContent("Forecast");
+    expect(assistant.querySelector("li code")).toHaveTextContent("rain");
+    expect(assistant.querySelector("ul")).toHaveTextContent(
+      "☑ Compare rain ☐ Check tomorrow",
+    );
+    expect(screen.getByRole("cell", { name: "35%" })).toBeInTheDocument();
+    expect(assistant.querySelector("pre code")).toHaveTextContent(
+      "const day = 'Tue';",
+    );
+    expect(assistant).toHaveTextContent("<button>Run</button>");
+    expect(assistant).toHaveTextContent("Map (https://example.org/map)");
+    expect(screen.getByText("File")).toBeInTheDocument();
+    expect(
+      document.body.querySelector(
+        "[href], img, input, button, form, iframe, [data-editable]",
+      ),
+    ).toBeNull();
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+    expect(workspace).not.toHaveBeenCalled();
+  });
+
+  it("lets readers unfold a long shared user message locally without enabling its links", async () => {
+    const text =
+      "Long message. ".repeat(100) + "[File](refact://artifact/chat/file.txt)";
+    fetchMock.mockResolvedValueOnce(
+      response({ ...snapshot, messages: [{ ...message, text }] }),
+    );
+    await open();
+    const more = screen.getByRole("button", { name: "Show more" });
+    expect(more).toHaveAttribute("aria-expanded", "false");
+    fireEvent.click(more);
+    expect(screen.getByRole("button", { name: "Show less" })).toHaveAttribute(
+      "aria-expanded",
+      "true",
+    );
+    expect(screen.getByText("File").closest("[href]")).toBeNull();
+    expect(screen.getAllByRole("button")).toHaveLength(1);
+    expect(fetchMock).toHaveBeenCalledOnce();
+    expect(workspace).not.toHaveBeenCalled();
+  });
+
+  it("replaces highlighted code immediately when a live message changes", async () => {
+    const highlight = vi
+      .fn()
+      .mockResolvedValueOnce({
+        html: "<pre><code><span>old()</span></code></pre>",
+        language: "ts",
+      })
+      .mockResolvedValueOnce({
+        html: "<pre><code><span>next()</span></code></pre>",
+        language: "ts",
+      });
+    vi.spyOn(shiki, "useShiki").mockReturnValue({ highlight, isReady: true });
+    const edited = (text: string) =>
+      response({
+        kind: "message",
+        mode: "live",
+        messages: [
+          { role: "assistant", text: ["```ts", text, "```"].join("\n") },
+        ],
+      });
+    fetchMock
+      .mockResolvedValueOnce(edited("old()"))
+      .mockResolvedValueOnce(edited("next()"))
+      .mockResolvedValueOnce(edited("next()"));
+    await openWithCode();
+    await tick(1000);
+    expect(document.querySelector("code span")).toHaveTextContent("old()");
+    await tick(2000);
+    expect(document.querySelector("pre code")).toHaveTextContent("next()");
+    await tick(1000);
+    const highlighted = document.querySelector("code span");
+    expect(highlighted).toHaveTextContent("next()");
+    await tick(3000);
+    expect(fetchMock).toHaveBeenCalledTimes(3);
+    expect(document.querySelector("code span")).toBe(highlighted);
+    expect(highlight).toHaveBeenCalledTimes(2);
   });
 
   it.each([

@@ -10,6 +10,7 @@ import {
   hasUsableEngineEndpoint,
 } from "../../../services/refact/apiUrl";
 import { killExec, useExecProcessTopic } from "../../../services/refact/exec";
+import { canSubscribe } from "../../../services/refact/eventBus/account";
 import type { ToolEnrichmentReference } from "../../../services/refact/types";
 import { ideOpenFile } from "../../../hooks/useEventBusForIDE";
 import { usePostMessage } from "../../../hooks/usePostMessage";
@@ -37,8 +38,12 @@ export function useExecProcessActions(
   const postMessage = usePostMessage();
   const host = config.host;
   const endpointIdentity = getEngineEndpointIdentity(config);
+  const canAccessProcess = canSubscribe("exec.process");
   const canReadTranscript = Boolean(
-    processId && threadId && hasUsableEngineEndpoint(config),
+    canAccessProcess &&
+      processId &&
+      threadId &&
+      hasUsableEngineEndpoint(config),
   );
   const canOpenInIde =
     capabilities.openFileInIde &&
@@ -170,6 +175,7 @@ export function useExecProcessActions(
 
   return {
     canOpenInIde,
+    canAccessProcess,
     canReadTranscript,
     state: current,
     openLog,

@@ -876,7 +876,7 @@ function expectBubble(
   );
   expect(part).toHaveAttribute("data-direction", expected.direction);
   const header = only(part, `.${bubbleStyles.header}`);
-  const names = Array.from(header.querySelectorAll(`.${bubbleStyles.name}`));
+  const names = Array.from(header.querySelectorAll("bdi"));
   expect(names.map((name) => name.textContent)).toEqual([
     expected.from,
     expected.to,
@@ -1055,7 +1055,9 @@ function approvedControl(
 
 function otherChat(container: HTMLElement): string | null {
   const bubble = only(container, "article");
-  const names = Array.from(bubble.querySelectorAll(`.${bubbleStyles.name}`));
+  const names = Array.from(
+    bubble.querySelectorAll(`.${bubbleStyles.header} bdi`),
+  );
   const other =
     bubble.getAttribute("data-direction") === "outgoing" ? names[1] : names[0];
   return other.textContent;

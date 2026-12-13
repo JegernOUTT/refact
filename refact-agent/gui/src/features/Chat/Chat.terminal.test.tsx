@@ -5,6 +5,7 @@ import { setUpStore } from "../../app/store";
 import { Chat } from "./Chat";
 import { createDefaultChatState } from "../../utils/test-utils";
 import { setDockOpen } from "../Workspace/workspaceSlice";
+import { setEventBusAccount } from "../../services/refact/eventBus/account";
 
 const viewport = vi.hoisted(() => {
   vi.resetModules();
@@ -33,6 +34,7 @@ vi.mock("../Workspace/TerminalPanel", () => ({
 
 afterEach(() => {
   cleanup();
+  setEventBusAccount(null);
   viewport.narrow = true;
   viewport.buddy = false;
 });
@@ -66,6 +68,17 @@ function setup(
 }
 
 describe("Chat terminal sidebar independence", () => {
+  it.each(["admin", "user"] as const)(
+    "shows terminal tabs only to privileged browser accounts: %s",
+    (role) => {
+      setEventBusAccount({ id: "signed-in", role });
+      setup();
+      expect(screen.queryByTestId("terminal-workbench") !== null).toBe(
+        role === "admin",
+      );
+    },
+  );
+
   it.each([
     ["narrow", true],
     ["desktop", false],

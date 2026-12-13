@@ -95,14 +95,14 @@ impl Topic {
             | Self::BuddySupervision
             | Self::BuddyEditorial
             | Self::BuddyOperator
+            | Self::ExecList
+            | Self::ExecProcess
             | Self::VoiceTranscript
             | Self::ProviderOauthAttempt
             | Self::ProjectLogs => AccessClass::AdminOnly,
             Self::DaemonUpdate
             | Self::DaemonRuntime
             | Self::DaemonSettings
-            | Self::ExecList
-            | Self::ExecProcess
             | Self::BrowserStatus
             | Self::BrowserFrame
             | Self::BrowserSelection => AccessClass::Host,
@@ -183,8 +183,8 @@ mod tests {
         ("task.memories", ScopeKind::Resource, Task),
         ("task.goal", ScopeKind::Resource, Task),
         ("jobs.status", ScopeKind::ChatResource, Chat),
-        ("exec.list", ScopeKind::Project, Host),
-        ("exec.process", ScopeKind::Resource, Host),
+        ("exec.list", ScopeKind::Project, AdminOnly),
+        ("exec.process", ScopeKind::Resource, AdminOnly),
         ("python.workspace", ScopeKind::Project, Chat),
         ("apps.catalog", ScopeKind::Project, AdminOnly),
         ("apps.views", ScopeKind::Project, AdminOnly),
@@ -271,18 +271,18 @@ mod tests {
             "apps.views",
             "buddy.approvals",
             "project.logs",
+            "exec.list",
         ] {
             assert_eq!(parse(name).access_class(), AdminOnly, "{name}");
         }
-        assert_eq!(parse("exec.list").access_class(), Host);
     }
 
     #[test]
     fn critical_boundaries_are_classified_on_both_sides() {
         for (inside, inside_class, outside, outside_class) in [
             ("chat.thread", Chat, "chat.activity", OwnList),
-            ("jobs.status", Chat, "exec.process", Host),
-            ("python.workspace", Chat, "exec.list", Host),
+            ("jobs.status", Chat, "exec.process", AdminOnly),
+            ("python.workspace", Chat, "exec.list", AdminOnly),
             ("task.board", Task, "tasks.list", OwnList),
             ("catalog.models", Open, "provider.catalog", AdminOnly),
             ("catalog.tools", Open, "catalog.hooks", AdminOnly),
@@ -324,8 +324,6 @@ mod tests {
                 "daemon.runtime",
                 "daemon.settings",
                 "daemon.update",
-                "exec.list",
-                "exec.process",
             ])
         );
     }

@@ -324,10 +324,10 @@ pub const ROUTE_CLASSES: [(RouteMethod, &str, AccessClass); 461] = [
     (Get, "/event-bus", AdminOnly),
     (Post, "/event-bus/ack", AdminOnly),
     (Post, "/event-bus/control", AdminOnly),
-    (Post, "/exec/:process_id/kill", Host),
-    (Post, "/exec/:process_id/resize", Host),
-    (Post, "/exec/:process_id/stdin", Host),
-    (Post, "/exec/spawn", Host),
+    (Post, "/exec/:process_id/kill", AdminOnly),
+    (Post, "/exec/:process_id/resize", AdminOnly),
+    (Post, "/exec/:process_id/stdin", AdminOnly),
+    (Post, "/exec/spawn", AdminOnly),
     (Post, "/ext/commands", AdminOnly),
     (Delete, "/ext/commands/:name", AdminOnly),
     (Get, "/ext/commands/:name", AdminOnly),
@@ -927,7 +927,10 @@ mod tests {
             }
         }
         for (method, template, class) in [
-            (Post, "/exec/spawn", Host),
+            (Post, "/exec/spawn", AdminOnly),
+            (Post, "/exec/:process_id/stdin", AdminOnly),
+            (Post, "/exec/:process_id/resize", AdminOnly),
+            (Post, "/exec/:process_id/kill", AdminOnly),
             (Post, "/tools-execute", Host),
             (Get, "/graceful-shutdown", Host),
             (Post, "/browser/start", Host),

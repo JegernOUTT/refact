@@ -1,15 +1,14 @@
-import { Box, Container, Flex } from "@radix-ui/themes";
+import { Flex } from "@radix-ui/themes";
 import { useCopyToClipboard } from "../../hooks/useCopyToClipboard";
-import React, { useCallback, useEffect, useMemo, useState } from "react";
+import React, { useCallback, useMemo } from "react";
 import type { UserMessage } from "../../services/refact";
+import { isMessageAuthor } from "../../services/refact/types";
 import { DialogImage } from "../DialogImage";
 import { buildImageDataUrl } from "../../utils/imageDataUrl";
 import { Markdown } from "../Markdown";
-import { Button } from "../ui";
-import styles from "./ChatContent.module.css";
 import { Reveal } from "../Reveal";
-import { MessageFooter, MessageWrapper } from "./MessageFooter";
-import { ChatAuthor } from "./ChatAuthor";
+import { MessageFooter } from "./MessageFooter";
+import { ExpandableMessageText, UserMessageLayout } from "./MessageLayout";
 
 export type UserInputProps = {
   children: UserMessage["content"];
@@ -21,9 +20,6 @@ export type UserInputProps = {
   onBranch?: (messageId: string) => void;
   onDelete?: (messageId: string) => void;
 };
-
-const LONG_USER_MESSAGE_MIN_CHARS = 1100;
-const LONG_USER_MESSAGE_MIN_LINES = 12;
 
 const _UserInput: React.FC<UserInputProps> = ({
   messageId,
@@ -37,8 +33,6 @@ const _UserInput: React.FC<UserInputProps> = ({
 }) => {
   const copyToClipboard = useCopyToClipboard();
 
-  const [expanded, setExpanded] = useState(false);
-
   const editMessage = useCallback(() => {
     if (messageId) onEdit?.(messageId);
   }, [messageId, onEdit]);
@@ -46,7 +40,11 @@ const _UserInput: React.FC<UserInputProps> = ({
 
   const handleEditClick = (event: React.MouseEvent) => {
     if (!(event.target instanceof Element)) return;
-    if (event.target.closest('a, code, pre, button, input, [role="button"]'))
+    if (
+      event.target.closest(
+        'a, code, pre, button, input, [role="button"], [data-message-author]',
+      )
+    )
       return;
     if (window.getSelection()?.toString()) return;
     editMessage();
@@ -90,118 +88,70 @@ const _UserInput: React.FC<UserInputProps> = ({
     return children.startsWith("🗜️ ");
   }, [children]);
 
-  const shouldClamp = useMemo(() => {
-    if (isCompressed) return false;
-    const lineCount = textContent.split(/\r\n|\r|\n/u).length;
-    return (
-      textContent.length > LONG_USER_MESSAGE_MIN_CHARS ||
-      lineCount > LONG_USER_MESSAGE_MIN_LINES
-    );
-  }, [isCompressed, textContent]);
-
-  useEffect(() => {
-    if (!shouldClamp) setExpanded(false);
-  }, [shouldClamp, textContent]);
-
-  const handleExpandClick = useCallback(
-    (event: React.MouseEvent<HTMLButtonElement>) => {
-      event.stopPropagation();
-      setExpanded((value) => !value);
-    },
-    [],
-  );
-
   return (
-    <MessageWrapper>
-      <Container pt="1">
-        <ChatAuthor author={author} className={styles.userAuthor} />
-        <Flex justify="end">
-          <Box
-            className={styles.userInput}
-            data-editable={editable || undefined}
-            data-editing={editing ? true : undefined}
-            onClick={editable ? handleEditClick : undefined}
-          >
-            {bodyContent !== undefined ? (
-              bodyContent
-            ) : isCompressed ? (
-              <Reveal defaultOpen={false}>
-                <Markdown canHaveInteractiveElements={false}>
-                  {textContent}
-                </Markdown>
-              </Reveal>
-            ) : (
-              <>
-                {textContent && (
-                  <div
-                    className={[
-                      styles.userInputText,
-                      shouldClamp && !expanded
-                        ? styles.userInputTextCollapsed
-                        : "",
-                    ]
-                      .filter(Boolean)
-                      .join(" ")}
-                  >
-                    <Markdown canHaveInteractiveElements={true}>
-                      {textContent}
-                    </Markdown>
-                  </div>
-                )}
-                {shouldClamp && (
-                  <Button
-                    aria-expanded={expanded}
-                    className={styles.userInputExpandButton}
-                    size="sm"
-                    type="button"
-                    variant="ghost"
-                    onClick={handleExpandClick}
-                  >
-                    {expanded ? "Show less" : "Show more"}
-                  </Button>
-                )}
-                {images.length > 0 && (
-                  <Flex
-                    gap="2"
-                    wrap="wrap"
-                    mt={textContent ? "2" : "0"}
-                    onClick={(e) => e.stopPropagation()}
-                  >
-                    {images.map((image, index) => {
-                      if ("type" in image && image.type === "image_url") {
-                        return (
-                          <DialogImage
-                            key={`img-${index}`}
-                            src={image.image_url.url}
-                          />
-                        );
-                      }
-                      if (!("m_type" in image)) return null;
-                      const content = buildImageDataUrl(
-                        image.m_type,
-                        image.m_content,
-                      );
-                      return content ? (
-                        <DialogImage key={`img-${index}`} src={content} />
-                      ) : null;
-                    })}
-                  </Flex>
-                )}
-              </>
-            )}
-          </Box>
-        </Flex>
-        <Flex justify="end">
-          <MessageFooter
-            messageId={messageId}
-            onCopy={textContent.trim() ? handleCopy : undefined}
-            onEdit={editable ? editMessage : undefined}
-            onBranch={onBranch}
-            onDelete={onDelete}
-          />
-        </Flex>
-      </Container>
-    </MessageWrapper>
+    <UserMessageLayout
+      author={
+        isMessageAuthor(author)
+          ? { name: author.name, atMs: author.at_ms }
+          : undefined
+      }
+      editing={editing}
+      onEdit={editable ? handleEditClick : undefined}
+      footer={
+        <MessageFooter
+          messageId={messageId}
+          onCopy={textContent.trim() ? handleCopy : undefined}
+          onEdit={editable ? editMessage : undefined}
+          onBranch={onBranch}
+          onDelete={onDelete}
+        />
+      }
+    >
+      {bodyContent !== undefined ? (
+        bodyContent
+      ) : isCompressed ? (
+        <Reveal defaultOpen={false}>
+          <Markdown canHaveInteractiveElements={false}>{textContent}</Markdown>
+        </Reveal>
+      ) : (
+        <>
+          {textContent && (
+            <ExpandableMessageText text={textContent}>
+              <Markdown canHaveInteractiveElements={true}>
+                {textContent}
+              </Markdown>
+            </ExpandableMessageText>
+          )}
+          {images.length > 0 && (
+            <Flex
+              gap="2"
+              wrap="wrap"
+              mt={textContent ? "2" : "0"}
+              onClick={(e) => e.stopPropagation()}
+            >
+              {images.map((image, index) => {
+                if ("type" in image && image.type === "image_url") {
+                  return (
+                    <DialogImage
+                      key={`img-${index}`}
+                      src={image.image_url.url}
+                    />
+                  );
+                }
+                if (!("m_type" in image)) return null;
+                const content = buildImageDataUrl(
+                  image.m_type,
+                  image.m_content,
+                );
+                return content ? (
+                  <DialogImage key={`img-${index}`} src={content} />
+                ) : null;
+              })}
+            </Flex>
+          )}
+        </>
+      )}
+    </UserMessageLayout>
   );
 };
 

@@ -138,8 +138,15 @@ async fn live_store_transitions_apply_on_the_next_request_and_retire_old_streams
     let who = json(admin_response).await;
     assert_eq!(who["caller"]["kind"], "account");
     assert_eq!(who["caller"]["account"]["username"], "Alina");
+    let terminal = router
+        .clone()
+        .oneshot(request(Method::POST, "/exec/spawn", Some(token)))
+        .await
+        .unwrap();
+    assert_eq!(terminal.status(), StatusCode::OK);
+    assert_eq!(json(terminal).await, who);
     for (method, path) in [
-        (Method::POST, "/exec/spawn"),
+        (Method::POST, "/browser/project/viewer/release"),
         (Method::GET, "/not-registered"),
         (Method::POST, "/access/check"),
     ] {

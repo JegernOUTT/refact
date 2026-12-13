@@ -21,6 +21,7 @@ import type {
 import { fallbackCopying } from "../../utils/fallbackCopying";
 import { ReasoningContent } from "./ReasoningContent";
 import { MessageFooter, MessageWrapper } from "./MessageFooter";
+import { AssistantProse } from "./MessageLayout";
 import { ServerContentBlocks } from "./ServerContentBlocks";
 import styles from "./ChatContent.module.css";
 
@@ -187,7 +188,7 @@ const _AssistantInput: React.FC<ChatInputProps> = ({
         </Box>
       )}
       {showProse && (
-        <Box py="4">
+        <AssistantProse>
           {bodyContent ?? (
             <Markdown
               canHaveInteractiveElements={true}
@@ -197,7 +198,7 @@ const _AssistantInput: React.FC<ChatInputProps> = ({
               {message}
             </Markdown>
           )}
-        </Box>
+        </AssistantProse>
       )}
       {/* Server-executed tools indicator with citations */}
       {parts.sources &&

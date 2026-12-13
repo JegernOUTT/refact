@@ -8,6 +8,7 @@ import {
   readPath,
   subscribeToLocation,
 } from "../Auth/AuthGate/authLocation";
+import { PublicTranscript } from "./PublicTranscript";
 import styles from "./PublicShareRoutes.module.css";
 
 const POLL_MS = 3000;
@@ -83,34 +84,7 @@ function PublicShare({ code }: { code: string }) {
       </section>
     );
   }
-  return (
-    <section className={styles.transcript}>
-      <h1>{view.kind === "message" ? "Shared message" : "Shared chat"}</h1>
-      <p className={styles.meta}>
-        Read-only · {view.mode === "live" ? "Live" : "Snapshot"}
-      </p>
-      {view.messages.map(({ role, text, author, atMs }, index) => (
-        <article key={index}>
-          <header>
-            <strong>
-              {author ?? (role === "assistant" ? "Assistant" : "User")}
-            </strong>
-            {atMs !== undefined && (
-              <time
-                className={styles.meta}
-                dateTime={new Date(atMs).toISOString()}
-              >
-                {new Date(atMs).toLocaleString()}
-              </time>
-            )}
-          </header>
-          <div className={styles.text} dir="auto">
-            {text}
-          </div>
-        </article>
-      ))}
-    </section>
-  );
+  return <PublicTranscript {...view} />;
 }
 
 export function PublicShareRoutes({ children }: { children: React.ReactNode }) {

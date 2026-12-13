@@ -124,7 +124,10 @@ export const ExecToolCard: React.FC<ExecToolCardProps> = ({
     actions.canReadTranscript &&
     live;
   const showStdin = Boolean(
-    process.processId && metadata?.tty === true && isBusyStatus(status),
+    actions.canAccessProcess &&
+      process.processId &&
+      metadata?.tty === true &&
+      isBusyStatus(status),
   );
   const listed = metadata?.processes?.slice(0, MAX_LISTED_PROCESSES) ?? [];
   const hiddenProcesses = (metadata?.processes?.length ?? 0) - listed.length;
@@ -297,7 +300,7 @@ export const ExecToolCard: React.FC<ExecToolCardProps> = ({
           Copy log path
         </Button>
       )}
-      {process.processId && (
+      {process.processId && actions.canAccessProcess && (
         <Button
           disabled={!actions.canReadTranscript}
           aria-expanded={actions.transcriptOpen}

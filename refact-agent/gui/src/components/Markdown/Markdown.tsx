@@ -202,6 +202,10 @@ const MarkdownChunk = React.memo(function MarkdownChunk({
   );
 });
 
+function TaskMark({ checked }: { checked?: boolean }) {
+  return <span>{checked ? "☑" : "☐"}</span>;
+}
+
 const _Markdown: React.FC<MarkdownProps> = ({
   children,
   allowedElements,
@@ -221,6 +225,7 @@ const _Markdown: React.FC<MarkdownProps> = ({
 
   const components: Partial<Components> = useMemo(() => {
     return {
+      input: inert && linkPolicy === "display" ? TaskMark : "input",
       div({ color: _color, ref: _ref, node, ...props }) {
         const card = artifactCardFromNode(node);
         if (!card) return <div {...props} />;

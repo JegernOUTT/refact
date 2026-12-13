@@ -2,7 +2,9 @@ import React from "react";
 import { ArrowRight } from "lucide-react";
 import { Container } from "@radix-ui/themes";
 import { Markdown } from "../../Markdown";
-import { Avatar, Badge, Icon, type AvatarKind } from "../../ui";
+import { Badge, Icon, type AvatarKind } from "../../ui";
+import { ChatAuthorByline } from "../ChatAuthor";
+import { ExpandableMessageText } from "../MessageLayout";
 import { MessageWrapper } from "../MessageFooter";
 import styles from "./AgentDialogBubble.module.css";
 
@@ -33,12 +35,7 @@ export type AgentDialogBubbleProps = {
 const Party: React.FC<{ party: AgentDialogParty }> = ({ party }) => {
   const name =
     party.name !== null && party.name.trim() !== "" ? party.name : party.id;
-  return (
-    <span className={styles.party}>
-      <Avatar name={name} kind={party.kind} decorative />
-      <span className={styles.name}>{name}</span>
-    </span>
-  );
+  return <ChatAuthorByline name={name} kind={party.kind} />;
 };
 
 export const AgentDialogBubble: React.FC<AgentDialogBubbleProps> = ({
@@ -77,7 +74,7 @@ export const AgentDialogBubble: React.FC<AgentDialogBubbleProps> = ({
                 {label}
               </Badge>
             </div>
-            <div className={styles.body}>
+            <ExpandableMessageText text={body} className={styles.body}>
               <Markdown
                 canHaveInteractiveElements={false}
                 inert
@@ -85,7 +82,7 @@ export const AgentDialogBubble: React.FC<AgentDialogBubbleProps> = ({
               >
                 {body}
               </Markdown>
-            </div>
+            </ExpandableMessageText>
             {(status !== null || meta.length > 0) && (
               <div className={styles.meta}>
                 {status !== null && (

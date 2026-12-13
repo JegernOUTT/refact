@@ -329,6 +329,33 @@ async fn head_is_served_and_classified_exactly_where_get_is_registered() {
 }
 
 #[tokio::test]
+async fn mounted_terminal_routes_allow_admins_but_not_members_with_grants() {
+    let mounted = mounted_routes(engine_router().await).await;
+    for template in [
+        "/v1/exec/spawn",
+        "/v1/exec/:process_id/stdin",
+        "/v1/exec/:process_id/resize",
+        "/v1/exec/:process_id/kill",
+    ] {
+        assert!(mounted.contains(&pair(RouteMethod::Post, template)));
+        for (caller, expected) in [
+            (Caller::Owner, RoleDecision::Allow),
+            (account(AccountRole::Admin), RoleDecision::Allow),
+            (account(AccountRole::User), RoleDecision::Deny),
+            (Caller::Unauthenticated, RoleDecision::Deny),
+        ] {
+            for scope in [None, Some(ScopeEvidence::Chat(ItemDecision::Granted))] {
+                assert_eq!(
+                    decide(&caller, "POST", template, scope.as_ref()),
+                    expected,
+                    "{caller:?} {template} {scope:?}"
+                );
+            }
+        }
+    }
+}
+
+#[tokio::test]
 async fn mounted_host_routes_are_owner_only() {
     let mounted = mounted_routes(engine_router().await).await;
     let scopes = [
@@ -348,8 +375,6 @@ async fn mounted_host_routes_are_owner_only() {
         })
         .collect();
     for expected in [
-        pair(RouteMethod::Post, "/v1/exec/spawn"),
-        pair(RouteMethod::Post, "/v1/exec/:process_id/stdin"),
         pair(RouteMethod::Post, "/v1/tools-execute"),
         pair(RouteMethod::Get, "/v1/graceful-shutdown"),
         pair(RouteMethod::Head, "/v1/graceful-shutdown"),
