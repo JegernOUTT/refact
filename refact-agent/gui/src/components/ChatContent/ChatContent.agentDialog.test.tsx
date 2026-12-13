@@ -21,6 +21,8 @@ import {
   tryIncrementalDisplayItemsUpdate,
 } from "./ChatContentDisplayItems";
 import { groupToolRuns } from "./toolRunGroups";
+import { indexResults } from "./ArchivedResults";
+import { destinations, trajectoryIndex } from "./trajectoryIndex";
 import type { AgentRoute } from "./AgentDialog/agentRoute";
 import { agentDialogGalleryCases } from "./AgentDialog/agentDialogGallery.fixtures";
 import dialogStyles from "./AgentDialog/AgentDialog.module.css";
@@ -275,6 +277,66 @@ function mount(messages: ChatMessages, chatId = parent.chat_id) {
 }
 
 describe("ChatContent agent exchanges", () => {
+  it.each(["failed", "waiting_for_approval", "completed"] as const)(
+    "indexes a validated child launch with current status %s",
+    (status) => {
+      const messages = script("launch", [launch]);
+      const { entries } = trajectoryIndex(
+        buildDisplayItems(messages, false),
+        parent.chat_id,
+        indexResults(messages),
+        {
+          agents: {
+            [child.agent_id]: {
+              agent_id: child.agent_id,
+              parent_chat_id: parent.chat_id,
+              child_chat_id: child.chat_id,
+              kind: "subagent",
+              status,
+              title: assignment,
+              progress: null,
+              step_count: 1,
+              last_activity: null,
+              target_files: [],
+              edited_files: [],
+              diff_summary: null,
+              conflict_summary: null,
+              result_summary: null,
+              error: null,
+              started_at: null,
+              finished_at: null,
+              change_seq: 1,
+            },
+          },
+        },
+      );
+      const agents = destinations(entries, "agents", assignment);
+      expect(agents).toHaveLength(1);
+      expect(agents[0].location.nested?.id).toBe(launch.call_id);
+      expect(destinations(entries, "issues", "")).toEqual(
+        status === "completed" ? [] : agents,
+      );
+    },
+  );
+  it("keeps a validated Python child launch reachable when long work is folded", async () => {
+    const context = Array.from({ length: 71 }, (_, index) => ({
+      ...event("context", `Notice ${index}`),
+      message_id: `notice-${index}`,
+    }));
+    mount([
+      ...context,
+      ...script("launch", [launch]),
+      event("context", "Next notice"),
+      done,
+    ]);
+    expect(await screen.findByTestId("background-agent-inline")).toBeVisible();
+    expect(
+      screen.getByRole("article", {
+        name: `Assignment from ${parent.alias} to ${child.alias}`,
+      }),
+    ).toHaveTextContent(assignment);
+    expect(screen.queryByTestId("tool-run-members")).toBeNull();
+  });
   it.each([false, true])(
     "renders the four matching exchanges once, in order, in the child=%s transcript",
     async (isChild) => {
@@ -966,9 +1028,51 @@ describe("collapsed Python delivery and roster previews", () => {
     });
     expect(rows).toHaveLength(2);
     expect(rows[0]).toHaveTextContent("Check these");
+    expect(rows[0].querySelector("time")).toHaveAttribute(
+      "datetime",
+      new Date(pythonCall.started_at_ms).toISOString(),
+    );
     expect(rows[1]).toHaveTextContent(reply);
     expect(screen.queryByText("Wrong")).toBeNull();
   });
+  it("keeps a rejected mail receipt visible without attributing its text to the sender", async () => {
+    mount(
+      script("mail", [mailCall(1, "mail")], {
+        delivery_receipt: {
+          ...sentMail(1, "note", "Never delivered"),
+          outcome: "sealed",
+          accepted: false,
+        },
+      }),
+    );
+    expect(await screen.findByRole("note")).toHaveTextContent(
+      /mail not sent · sealed/i,
+    );
+    expect(screen.queryByRole("article", { name: /from fern-27/u })).toBeNull();
+    expect(screen.queryByText("Never delivered")).toBeNull();
+  });
+
+  it("does not turn a recorded but undelivered planner reply into speech", async () => {
+    mount(
+      pythonRow(
+        "planner_reply",
+        { ...card, question_id: "q-1", answer: reply },
+        "Reply recorded",
+        {
+          delivery_receipt: {
+            ...receipt("planner_reply", taskAnswer, "no_live_session"),
+            seq: 1,
+            call_id: "py_run_1",
+            recorded: true,
+            accepted: false,
+          },
+        },
+      ),
+    );
+    expect(await screen.findByTestId("script-card")).toBeVisible();
+    expect(screen.queryByRole("article", { name: /Answer from/u })).toBeNull();
+  });
+
   it("binds assignment and native messages to each call and never promotes failed, denied, pending or preview cases", async () => {
     const calls = [
       { ...launch, status: "denied" as const },

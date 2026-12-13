@@ -780,7 +780,7 @@ describe("AgentDialog card", () => {
 });
 
 describe("AgentDialog controls", () => {
-  it("renders no controls, links or focus stops in any variant", () => {
+  it("offers only receipt disclosure, never interactive message content, links or unrelated focus stops", () => {
     const { container } = render(
       <>
         <AgentDialog variant="bubble" {...bubble} />
@@ -801,9 +801,12 @@ describe("AgentDialog controls", () => {
     expect(screen.getByRole("article")).toBeInTheDocument();
     expect(screen.getByRole("note")).toBeInTheDocument();
     expect(screen.getByRole("list", { name: "Agents" })).toBeInTheDocument();
+    const receipt = screen.getByLabelText(`Receipt: ${bubble.ariaLabel}`);
+    expect(receipt.closest("article")).toBe(screen.getByRole("article"));
+    expect([...container.querySelectorAll("summary")]).toEqual([receipt]);
     expect(
       container.querySelector(
-        "a, button, input, select, textarea, iframe, summary, [tabindex], [contenteditable], [role='button'], [role='link'], .rf-pressable",
+        "a, button, input, select, textarea, iframe, [tabindex], [contenteditable], [role='button'], [role='link'], .rf-pressable",
       ),
     ).toBeNull();
     for (const role of [

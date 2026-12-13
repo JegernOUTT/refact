@@ -117,10 +117,15 @@ test("Enter attaches the image without sending or clearing the draft", async ({
   ).toBeVisible();
   await draft.fill("Keep this draft");
   await ingress(page, "paste");
-  await check(page.getByRole("dialog")).toBeVisible();
+  const editor = page.getByRole("dialog", { name: "Edit image" });
+  await check(editor).toBeVisible();
   await check(
-    page.getByRole("button", { name: "Apply", exact: true }),
+    editor.getByRole("group", { name: "Annotation tools" }),
+  ).toBeVisible();
+  await check(
+    editor.getByRole("button", { name: "Apply", exact: true }),
   ).toBeEnabled();
+  await check(editor).toBeFocused();
   await page.keyboard.press("Enter");
   await check(page.getByRole("dialog")).toHaveCount(0);
   await expect
@@ -220,6 +225,9 @@ test("Retry mixed clipboard text/caret survives editor Cancel", async ({
 
 test("submits a historical image without requiring text", async ({ page }) => {
   await page.goto("/tests/e2e/image-attachments.html?retry=image-only");
+  const actions = page.getByRole("button", { name: "Message actions" });
+  await actions.focus();
+  await page.keyboard.press("Enter");
   await check(
     page.getByRole("button", { name: "Edit message" }),
   ).toBeAttached();

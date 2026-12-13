@@ -134,14 +134,14 @@ describe("EventRow", () => {
     expect(pill.textContent).toBe("Failed");
   });
 
-  it("renders a short clock in the meta and omits it when absent", () => {
+  it("renders a short clock in the time column and omits it when absent", () => {
     const { unmount } = render(
       <EventRow event={event("tick", { timestamp: "2025-01-01T12:34:56" })} />,
     );
-    expect(screen.getByTestId("transcript-meta").textContent).toBe("12:34");
+    expect(screen.getByTestId("transcript-timing").textContent).toBe("12:34");
     unmount();
     render(<EventRow event={event("tick")} />);
-    expect(screen.queryByTestId("transcript-meta")).toBeNull();
+    expect(screen.queryByTestId("transcript-timing")).toBeNull();
   });
 
   it("opens the process output", () => {

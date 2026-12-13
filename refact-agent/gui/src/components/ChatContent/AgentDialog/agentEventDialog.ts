@@ -149,6 +149,13 @@ function legacyDialog(
 }
 
 export function agentEventDialog(event: EventMessage): AgentDialogProps | null {
+  const dialog = eventDialog(event);
+  return dialog?.variant === "bubble"
+    ? { ...dialog, timestamp: eventTimestamp(event)?.slice(0, 5) }
+    : dialog;
+}
+
+function eventDialog(event: EventMessage): AgentDialogProps | null {
   if (
     event.subkind !== "system_notice" ||
     eventContentAttachments(event.content).length
@@ -159,8 +166,7 @@ export function agentEventDialog(event: EventMessage): AgentDialogProps | null {
   if (!content) return null;
   if (!route) return legacyDialog(event, content);
   const payload = eventPayloadRecord(event);
-  const time = eventTimestamp(event)?.slice(0, 5);
-  const meta: AgentDialogMeta[] = time ? [{ label: "Time", value: time }] : [];
+  const meta: AgentDialogMeta[] = [];
   const card = payloadString(payload, "card_id");
   if (card) meta.push({ label: "Card", value: card });
   function bubble(
@@ -298,6 +304,8 @@ export function childResultDialog(
   return isRecord(raw) &&
     raw.kind === "subagent_finished" &&
     raw.outcome === "recorded" &&
+    raw.preview !== true &&
+    raw.accepted !== false &&
     route?.kind === "subagent_finished" &&
     route.from.chat_id === chatId
     ? routedDialog(

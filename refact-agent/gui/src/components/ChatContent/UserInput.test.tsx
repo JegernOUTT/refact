@@ -80,6 +80,8 @@ describe("UserInput", () => {
       </UserInput>,
     );
     await user.click(screen.getByText("Editable message"));
+    await user.click(screen.getByRole("button", { name: "Message actions" }));
+    expect(onEdit).toHaveBeenCalledTimes(1);
     await user.click(screen.getByRole("button", { name: "Edit message" }));
     expect(onEdit.mock.calls).toEqual([["historical-id"], ["historical-id"]]);
     expect(screen.queryByRole("textbox")).not.toBeInTheDocument();
@@ -89,6 +91,9 @@ describe("UserInput", () => {
       <UserInput onEdit={onEdit}>Read-only message</UserInput>,
     );
     await readOnly.user.click(screen.getByText("Read-only message"));
+    await readOnly.user.click(
+      screen.getByRole("button", { name: "Message actions" }),
+    );
     expect(onEdit).toHaveBeenCalledTimes(2);
     expect(
       screen.queryByRole("button", { name: "Edit message" }),
@@ -110,10 +115,68 @@ describe("UserInput", () => {
     if (!time) throw new Error("Missing message timestamp");
     await user.click(screen.getByText("Mae"));
     await user.click(time);
+    await user.click(screen.getByRole("button", { name: "Message actions" }));
+    await user.click(screen.getByRole("group", { name: "Message actions" }));
+    await user.click(
+      screen.getByRole("button", { name: "Close message actions" }),
+    );
     expect(onEdit).not.toHaveBeenCalled();
     await user.click(screen.getByText("Details"));
     expect(onEdit).toHaveBeenCalledWith("m1");
   });
+
+  test("mounts a bounded inert preview, but copies and expands the entire request", async () => {
+    const text = [
+      "**Intro** [details](https://example.org) ![image](/preview.png)",
+      ...Array.from(
+        { length: 200 },
+        (_, i) => `**${i}** ${"words ".repeat(20)}`,
+      ),
+      "**Last block**",
+    ].join("\n\n");
+    const { container, user } = renderUserInput(text);
+    const body = container.querySelector(`.${styles.userInputText}`);
+    const more = screen.getByRole("button", { name: "Show more" });
+    expect(more).toHaveAttribute("data-message-preview", "bounded");
+    expect(body?.querySelector("strong")).toHaveTextContent("Intro");
+    expect(body?.querySelector("a, img")).toBeNull();
+    expect(body?.textContent?.length).toBeLessThan(4096);
+    expect(body).not.toHaveTextContent("Last block");
+
+    const copy = vi
+      .spyOn(navigator.clipboard, "writeText")
+      .mockResolvedValue(undefined);
+    try {
+      await user.click(screen.getByRole("button", { name: "Message actions" }));
+      await user.click(screen.getByRole("button", { name: "Copy message" }));
+      expect(copy).toHaveBeenCalledExactlyOnceWith(text);
+    } finally {
+      copy.mockRestore();
+    }
+
+    await user.click(more);
+    expect(body?.querySelectorAll("strong")).toHaveLength(202);
+    expect(body).toHaveTextContent("Last block");
+    expect(more).not.toHaveAttribute("data-message-preview");
+    await user.click(screen.getByRole("button", { name: "Show less" }));
+    expect(body).not.toHaveTextContent("Last block");
+  });
+
+  test.each([
+    "```html\n<img src='/never-load'>",
+    "[report](https://example.org/",
+  ])(
+    "keeps an unfinished %s prefix literal and avoids splitting a surrogate pair",
+    (opening) => {
+      const beforeEmoji = opening.padEnd(3071, "x");
+      const { container } = renderUserInput(
+        beforeEmoji + "😀" + "x".repeat(20000),
+      );
+      const body = container.querySelector(`.${styles.userInputText}`);
+      expect(body?.textContent).toBe(beforeEmoji);
+      expect(body?.querySelector("iframe, pre, a, img")).toBeNull();
+    },
+  );
 
   test("does not render an expand toggle for short text", () => {
     renderUserInput("A short user message.");

@@ -1106,8 +1106,8 @@ async function armRenderProbe(send: Locator, prompt: string, answer: string) {
         return readableRange(part, range);
       };
       const assistantProseSelector =
-        ':scope > .rt-ContainerInner > .rf-enter-rise:has(> [data-testid="message-footer"][data-overlay="false"])' +
-        " > .rt-Box.rt-r-py-4 > div > div:first-child";
+        ':scope > .rt-ContainerInner > .rf-enter-rise > .rt-Box:has(> :first-child > [data-testid="message-footer"][data-overlay="false"])' +
+        " > [data-assistant-prose] > div > div:first-child";
       document.addEventListener(
         "click",
         (event) => {
@@ -2208,21 +2208,23 @@ test(
           <div class="rf-enter-rise">
             <div class="rt-Box rt-r-py-4" data-assistant-lead><div><div>${marker}</div></div></div>
             <div class="rt-Box rt-r-py-4" data-testid="reasoning-content"><div><div>${marker}</div></div></div>
-            <div class="rt-Box rt-r-py-4">
-              <div style="width: 50ch; overflow: hidden; font: 16px monospace; white-space: nowrap">
-                <div id="prose">${marker.slice(0, -1)}</div>
-                <div>${marker}</div>
+            <div class="rt-Box rt-r-py-2">
+              <div><div data-testid="message-footer" data-overlay="false"></div></div>
+              <div data-assistant-prose>
+                <div style="width: 50ch; overflow: hidden; font: 16px monospace; white-space: nowrap">
+                  <div id="prose">${marker.slice(0, -1)}</div>
+                  <div>${marker}</div>
+                </div>
               </div>
             </div>
             <div class="rt-Box"><div><div>${marker}</div></div></div>
-            <div data-testid="message-footer" data-overlay="false"></div>
           </div>
         </div>
       </div>
       <div class="rt-Container" data-testid="chat-virtuoso-item" data-chat-scroll-anchor-key="unrelated">
         <div class="rt-ContainerInner">
           <div class="rf-enter-rise">
-            <div class="rt-Box rt-r-py-4"><div><div>${marker}</div></div></div>
+            <div class="rt-Box rt-r-py-2"><div data-assistant-prose><div><div>${marker}</div></div></div></div>
             <div><div data-testid="message-footer" data-overlay="false"></div></div>
           </div>
         </div>

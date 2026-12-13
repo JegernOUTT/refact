@@ -1,9 +1,10 @@
 import React from "react";
-import { ArrowRight } from "lucide-react";
-import { Container } from "@radix-ui/themes";
+import { ArrowRight, ChevronRight } from "lucide-react";
 import { Markdown } from "../../Markdown";
 import { Badge, Icon, type AvatarKind } from "../../ui";
-import { ChatAuthorByline } from "../ChatAuthor";
+import { ConversationByline } from "../ChatAuthor";
+import authorStyles from "../ChatAuthor.module.css";
+import chatStyles from "../ChatContent.module.css";
 import { ExpandableMessageText } from "../MessageLayout";
 import { MessageWrapper } from "../MessageFooter";
 import styles from "./AgentDialogBubble.module.css";
@@ -28,78 +29,97 @@ export type AgentDialogBubbleProps = {
   recipient?: AgentDialogParty;
   label: string;
   body: string;
+  atMs?: number;
+  timestamp?: string;
   status?: string | null;
   meta?: readonly AgentDialogMeta[];
 };
 
-const Party: React.FC<{ party: AgentDialogParty }> = ({ party }) => {
-  const name =
-    party.name !== null && party.name.trim() !== "" ? party.name : party.id;
-  return <ChatAuthorByline name={name} kind={party.kind} />;
-};
+function displayName(party: AgentDialogParty) {
+  return party.name?.trim() ? party.name : party.id;
+}
 
-export const AgentDialogBubble: React.FC<AgentDialogBubbleProps> = ({
+export const AgentDialogBubble: React.FC<
+  AgentDialogBubbleProps & { actions?: React.ReactNode }
+> = ({
   ariaLabel,
   direction,
   sender,
   recipient,
   label,
   body,
+  atMs,
+  timestamp,
   status = null,
   meta = [],
+  actions,
 }) => {
   return (
     <MessageWrapper>
-      <Container pt="1">
+      <div className={chatStyles.readingWidth}>
         <div className={styles.row}>
-          <article
-            aria-label={ariaLabel}
-            className={styles.bubble}
-            data-direction={direction}
-          >
-            <div className={styles.header}>
-              <Party party={sender} />
-              {recipient !== undefined && (
-                <>
+          <article aria-label={ariaLabel} data-direction={direction}>
+            <ConversationByline
+              className={styles.header}
+              name={displayName(sender)}
+              kind={sender.kind}
+              atMs={atMs}
+              timestamp={timestamp}
+            >
+              {recipient && (
+                <span className={styles.recipient}>
                   <Icon
                     icon={ArrowRight}
                     size="sm"
                     tone="muted"
                     aria-label="to"
                   />
-                  <Party party={recipient} />
-                </>
+                  <bdi>{displayName(recipient)}</bdi>
+                </span>
               )}
-              <Badge tone="accent" size="xs">
+              <Badge tone="accent" size="xs" className={styles.intent}>
                 {label}
               </Badge>
+            </ConversationByline>
+            <div className={authorStyles.body}>
+              <ExpandableMessageText text={body} className={styles.body}>
+                <Markdown
+                  canHaveInteractiveElements={false}
+                  inert
+                  linkPolicy="display"
+                >
+                  {body}
+                </Markdown>
+              </ExpandableMessageText>
+              {(status !== null || meta.length > 0) && (
+                <div className={styles.meta}>
+                  {status !== null && (
+                    <Badge tone="muted" size="xs" className={styles.status}>
+                      {status}
+                    </Badge>
+                  )}
+                  {meta.length > 0 && (
+                    <details className={styles.receipt}>
+                      <summary aria-label={`Receipt: ${ariaLabel}`}>
+                        <Icon icon={ChevronRight} size="sm" /> Receipt
+                      </summary>
+                      <dl>
+                        {meta.map((item) => (
+                          <div key={`${item.label}:${item.value}`}>
+                            <dt>{item.label}:</dt>
+                            <dd title={item.label}>{item.value}</dd>
+                          </div>
+                        ))}
+                      </dl>
+                    </details>
+                  )}
+                </div>
+              )}
             </div>
-            <ExpandableMessageText text={body} className={styles.body}>
-              <Markdown
-                canHaveInteractiveElements={false}
-                inert
-                linkPolicy="display"
-              >
-                {body}
-              </Markdown>
-            </ExpandableMessageText>
-            {(status !== null || meta.length > 0) && (
-              <div className={styles.meta}>
-                {status !== null && (
-                  <Badge tone="muted" size="xs">
-                    {status}
-                  </Badge>
-                )}
-                {meta.map((item) => (
-                  <span key={`${item.label}:${item.value}`} title={item.label}>
-                    {item.value}
-                  </span>
-                ))}
-              </div>
-            )}
           </article>
+          {actions && <div className={styles.actions}>{actions}</div>}
         </div>
-      </Container>
+      </div>
     </MessageWrapper>
   );
 };

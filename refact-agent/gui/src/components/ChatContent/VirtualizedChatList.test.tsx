@@ -12,7 +12,6 @@ import {
 
 type VirtuosoCall = {
   atBottomStateChange?: (atBottom: boolean) => void;
-  followOutput?: (isAtBottom: boolean) => false | "auto" | "smooth";
   totalListHeightChanged?: (height: number) => void;
   increaseViewportBy?: { top: number; bottom: number };
   defaultItemHeight?: number;
@@ -42,6 +41,20 @@ function getVirtuosoCalls(): VirtuosoCall[] {
   );
 }
 
+function expectFollowOnGrowth(call: VirtuosoCall | undefined, follow: boolean) {
+  const scroller = screen.getByTestId("chat-virtuoso-scroller");
+  const top = scroller.scrollTop;
+  const height =
+    Math.max(scroller.scrollHeight, top + scroller.clientHeight) + 500;
+  Object.defineProperty(scroller, "scrollHeight", {
+    configurable: true,
+    value: height,
+  });
+  expect(call?.totalListHeightChanged).toBeDefined();
+  act(() => call?.totalListHeightChanged?.(height));
+  expect(scroller.scrollTop).toBe(follow ? height : top);
+}
+
 function setElementHeight(height: number) {
   vi.spyOn(HTMLElement.prototype, "getBoundingClientRect").mockReturnValue({
     x: 0,
@@ -63,6 +76,38 @@ const items: Item[] = Array.from({ length: 4 }, (_, i) => ({
   text: `item-${i}`,
 }));
 
+function layoutRows() {
+  const scroller = screen.getByTestId("chat-virtuoso-scroller");
+  Object.defineProperties(scroller, {
+    scrollTop: { configurable: true, value: 340, writable: true },
+    clientHeight: { configurable: true, value: 300 },
+    scrollHeight: { configurable: true, value: 2200, writable: true },
+  });
+  scroller.getBoundingClientRect = () => new DOMRect(0, 60, 320, 300);
+  let growth = 0;
+  const rows = screen.getAllByTestId("chat-virtuoso-item");
+  rows.forEach((row, index) => {
+    row.getBoundingClientRect = () =>
+      new DOMRect(
+        0,
+        60 + index * 300 + (index > 0 ? growth : 0) - scroller.scrollTop,
+        320,
+        300 + (index === 0 ? growth : 0),
+      );
+  });
+  const resize = (height: number) => {
+    growth = height;
+    Object.defineProperty(scroller, "scrollHeight", { value: 2200 + height });
+    act(
+      () =>
+        getVirtuosoCalls()
+          .at(-1)
+          ?.totalListHeightChanged?.(2200 + height),
+    );
+  };
+  return { scroller, rows, resize };
+}
+
 describe("VirtualizedChatList", () => {
   beforeEach(() => {
     (globalThis as Record<string, unknown>).__VIRTUOSO_CALLS__ = [];
@@ -70,6 +115,300 @@ describe("VirtualizedChatList", () => {
     setElementHeight(768);
     vi.useRealTimers();
   });
+
+  test("holds the reading row across late history resizes without double compensating Virtuoso", () => {
+    vi.useFakeTimers();
+    render(
+      <VirtualizedChatList
+        items={items}
+        isStreaming
+        renderItem={(item) => item.text}
+      />,
+    );
+    const { scroller, rows, resize } = layoutRows();
+    fireEvent.wheel(scroller, { deltaY: -20 });
+    scroller.scrollTop -= 20;
+    fireEvent.scroll(scroller);
+    const top = rows[1].getBoundingClientRect().top;
+    act(() => {
+      vi.advanceTimersByTime(2400);
+    });
+    resize(180);
+    expect(rows[1].getBoundingClientRect().top).toBe(top);
+    scroller.scrollTop += 40;
+    resize(220);
+    expect(rows[1].getBoundingClientRect().top).toBe(top);
+    resize(80);
+    expect(rows[1].getBoundingClientRect().top).toBe(top);
+    act(() => getVirtuosoCalls().at(-1)?.atBottomStateChange?.(true));
+    expectFollowOnGrowth(getVirtuosoCalls().at(-1), false);
+    expect(screen.getByTitle("Follow stream")).toBeVisible();
+  });
+
+  test("a late nested result above the reader in a single expanded group keeps the visible member still", () => {
+    render(
+      <VirtualizedChatList
+        items={items}
+        renderItem={(item) => <div data-member-key={item.key}>{item.text}</div>}
+      />,
+    );
+    const { scroller, rows } = layoutRows();
+    const member = screen.getByText("item-1");
+    let growth = 0;
+    member.getBoundingClientRect = () =>
+      new DOMRect(
+        0,
+        rows[1].getBoundingClientRect().top + 70 + growth,
+        320,
+        50,
+      );
+    fireEvent.keyDown(scroller, { key: "PageUp" });
+    fireEvent.scroll(scroller);
+    const top = member.getBoundingClientRect().top;
+    growth = 140;
+    act(() => getVirtuosoCalls().at(-1)?.totalListHeightChanged?.(2340));
+    expect(member.getBoundingClientRect().top).toBe(top);
+  });
+
+  test("ignores a recycled DOM row and restores the captured key after remount", () => {
+    render(
+      <VirtualizedChatList items={items} renderItem={(item) => item.text} />,
+    );
+    const { scroller, rows } = layoutRows();
+    const snapshot = captureScrollAnchor(scroller);
+    if (!snapshot) throw new Error("expected a reading anchor");
+    expect(snapshot.key).toBe("k-1");
+    rows[1].dataset.chatScrollAnchorKey = "different";
+    expect(restoreScrollAnchor(scroller, snapshot)).toBe(false);
+    rows[2].dataset.chatScrollAnchorKey = "k-1";
+    expect(restoreScrollAnchor(scroller, snapshot)).toBe(true);
+    expect(scroller.scrollTop).toBe(640);
+  });
+
+  test("Back waits for an evicted archive placeholder to hydrate before revealing its member", async () => {
+    const ready = vi.fn();
+    const list = (loaded: boolean, jump = false) => (
+      <VirtualizedChatList
+        items={items}
+        jump={jump ? { index: 1, nonce: 1, onReady: ready } : undefined}
+        renderItem={(item) =>
+          item.key === "k-1" && !loaded ? (
+            <div data-history-placeholder="" />
+          ) : (
+            <div data-member-key={item.key}>{item.text}</div>
+          )
+        }
+      />
+    );
+    const { rerender } = render(list(false));
+    const { rows, scroller } = layoutRows();
+    rerender(list(false, true));
+    Object.defineProperty(scroller, "scrollHeight", { value: 300 });
+    act(() => getVirtuosoCalls().at(-1)?.totalListHeightChanged?.(300));
+    expect(screen.getByTitle("Follow stream")).toBeVisible();
+    expect(ready).not.toHaveBeenCalled();
+    Object.defineProperty(scroller, "scrollHeight", { value: 2200 });
+    rerender(list(true, true));
+    await waitFor(() => expect(ready).toHaveBeenCalledWith(rows[1]));
+    expect(ready).toHaveBeenCalledOnce();
+  });
+
+  test("resumes only a pending archive jump when its pane reappears", async () => {
+    const observers: ResizeObserverCallback[] = [];
+    const previous = globalThis.ResizeObserver;
+    vi.stubGlobal(
+      "ResizeObserver",
+      vi.fn((callback: ResizeObserverCallback) => {
+        observers.push(callback);
+        return { observe: vi.fn(), unobserve: vi.fn(), disconnect: vi.fn() };
+      }),
+    );
+    const resize = (height: number) => {
+      setElementHeight(height);
+      act(() => observers[0]([], {} as ResizeObserver));
+    };
+    try {
+      const ready = vi.fn();
+      const list = (loaded: boolean) => (
+        <VirtualizedChatList
+          items={items}
+          jump={{ index: 1, nonce: 1, onReady: ready }}
+          renderItem={(item) =>
+            !loaded ? <div data-history-placeholder="" /> : item.text
+          }
+        />
+      );
+      const { rerender } = render(list(false));
+      const first = screen.getByTestId("chat-virtuoso-scroller");
+      resize(0);
+      expect(first.isConnected).toBe(true);
+      rerender(list(true));
+      expect(ready).not.toHaveBeenCalled();
+      resize(480);
+      const { rows } = layoutRows();
+      await waitFor(() => expect(ready).toHaveBeenCalledWith(rows[1]));
+      resize(0);
+      resize(480);
+      expect(ready).toHaveBeenCalledOnce();
+    } finally {
+      vi.stubGlobal("ResizeObserver", previous);
+    }
+  });
+
+  test("Follow cancels a delayed inner reveal even after the parent has consumed the jump", () => {
+    const cancel = vi.fn();
+    const list = (jump: boolean) => (
+      <VirtualizedChatList
+        items={items}
+        renderItem={(item) => item.text}
+        jump={jump ? { index: 1, nonce: 1, onReady: () => cancel } : undefined}
+      />
+    );
+    const { rerender } = render(list(false));
+    const { scroller } = layoutRows();
+    scroller.scrollTo = vi.fn();
+    rerender(list(true));
+    rerender(list(false));
+    expect(cancel).not.toHaveBeenCalled();
+    fireEvent.click(screen.getByTitle("Follow stream"));
+    expect(cancel).toHaveBeenCalledOnce();
+  });
+
+  test("waits for a visible, measured jump row and abandons stale and superseded requests", async () => {
+    const ready = vi.fn();
+    const list = (index = -1, nonce = 1) => (
+      <VirtualizedChatList
+        items={items}
+        renderItem={(item) => item.text}
+        jump={{ index, nonce, onReady: ready }}
+      />
+    );
+    const { rerender } = render(list());
+    const { scroller, rows } = layoutRows();
+    expect(ready).not.toHaveBeenCalled();
+    expect(screen.queryByTitle("Follow stream")).not.toBeInTheDocument();
+    rows[2].style.visibility = "hidden";
+    rows[1].dataset.knownSize = "32";
+    Object.defineProperty(rows[1], "offsetHeight", { value: 300 });
+    rerender(list(2, 2));
+    expect(ready).not.toHaveBeenCalled();
+    rerender(list(1, 3));
+    rows[2].style.visibility = "visible";
+    expect(ready).not.toHaveBeenCalled();
+    rows[1].dataset.knownSize = "300";
+    await waitFor(() => expect(ready).toHaveBeenCalledWith(rows[1]));
+    expect(ready).toHaveBeenCalledOnce();
+    expect(scroller.scrollTop).toBe(300);
+    rows[2].style.visibility = "hidden";
+    rerender(list(2, 4));
+    fireEvent.wheel(scroller, { deltaY: -60 });
+    rows[2].style.visibility = "visible";
+    await act(async () => {
+      await new Promise((resolve) => setTimeout(resolve, 0));
+    });
+    expect(ready).toHaveBeenCalledOnce();
+  });
+
+  test("jumps by relative index once, keeps a delayed nested target still, and releases it for latest", async () => {
+    const ready = vi.fn();
+    const list = (nonce?: number, latest = false) => (
+      <VirtualizedChatList
+        firstItemIndex={100}
+        items={items}
+        isStreaming
+        renderItem={(item) => <div>{item.text}</div>}
+        jump={
+          nonce === undefined
+            ? undefined
+            : { index: 2, nonce, latest, offset: -10, onReady: ready }
+        }
+      />
+    );
+    const { rerender } = render(list());
+    const { scroller, rows, resize } = layoutRows();
+    rerender(list(1));
+    await waitFor(() => expect(ready).toHaveBeenCalledWith(rows[2]));
+    expect(scroller.scrollTop).toBe(610);
+    rerender(list(1));
+    expect(ready).toHaveBeenCalledOnce();
+    const target = screen.getByText("item-2");
+    let growth = 100;
+    target.getBoundingClientRect = () =>
+      new DOMRect(0, rows[2].getBoundingClientRect().top + growth, 320, 36);
+    target.dataset.trajectoryTarget = "0";
+    scroller.scrollTop = 700;
+    fireEvent.scroll(scroller);
+    await act(async () => {
+      await new Promise((resolve) => setTimeout(resolve, 0));
+    });
+    growth += 50;
+    resize(120);
+    expect(target.getBoundingClientRect().top).toBe(60);
+    act(() => getVirtuosoCalls().at(-1)?.atBottomStateChange?.(true));
+    expectFollowOnGrowth(getVirtuosoCalls().at(-1), false);
+    rerender(list(2, true));
+    expect(screen.queryByTitle("Follow stream")).not.toBeInTheDocument();
+    resize(200);
+    expect(scroller.scrollTop).toBe(scroller.scrollHeight);
+  });
+
+  test.each(["PageDown", "touch", "scrollbar"])(
+    "%s takes over from an expanding trigger",
+    (input) => {
+      vi.useFakeTimers();
+      render(
+        <VirtualizedChatList
+          items={items}
+          isStreaming
+          renderItem={(item) => (
+            <ToolCard
+              icon={null}
+              summary={item.text}
+              status="success"
+              isOpen={false}
+              onToggle={() => undefined}
+            />
+          )}
+        />,
+      );
+      const { scroller, rows } = layoutRows();
+      const trigger = screen.getByRole("button", { name: /item-1/ });
+      trigger.getBoundingClientRect = () => rows[1].getBoundingClientRect();
+      fireEvent.click(trigger);
+      if (input === "touch") fireEvent.touchStart(scroller);
+      else if (input === "scrollbar") fireEvent.pointerDown(scroller);
+      else fireEvent.keyDown(scroller, { key: input });
+      scroller.scrollTop += 100;
+      fireEvent.scroll(scroller);
+      act(() => {
+        vi.advanceTimersByTime(1000);
+      });
+      expect(scroller.scrollTop).toBe(440);
+      expect(screen.getByTitle("Follow stream")).toBeVisible();
+    },
+  );
+
+  test.each([{ ctrlKey: true }, { shiftKey: true }])(
+    "modified wheel (%j) and keyboard activation do not break following",
+    (modifier) => {
+      render(
+        <VirtualizedChatList
+          items={items}
+          isStreaming
+          renderItem={(item) => <button>{item.text}</button>}
+        />,
+      );
+      const { scroller } = layoutRows();
+      // happy-dom's WheelEvent constructor drops modifier keys.
+      const wheel = new WheelEvent("wheel", { bubbles: true, deltaY: -40 });
+      fireEvent(scroller, Object.assign(wheel, modifier));
+      fireEvent.keyDown(screen.getByText("item-1"), {
+        key: " ",
+        shiftKey: true,
+      });
+      expect(screen.queryByTitle("Follow stream")).not.toBeInTheDocument();
+    },
+  );
 
   test("reports absolute history ranges while initializing at a relative row index", () => {
     const onRangeChanged = vi.fn();
@@ -431,7 +770,7 @@ describe("VirtualizedChatList", () => {
     await waitFor(() => {
       expect(screen.queryByTitle("Follow stream")).not.toBeInTheDocument();
     });
-    expect(call?.followOutput?.(true)).toBe("auto");
+    expectFollowOnGrowth(call, true);
   });
 
   test("does not treat Virtuoso passive upward corrections as user scroll", () => {
@@ -502,7 +841,24 @@ describe("VirtualizedChatList", () => {
     );
 
     const call = getVirtuosoCalls().at(-1);
-    expect(call?.followOutput?.(false)).toBe("auto");
+    act(() => call?.atBottomStateChange?.(false));
+    expectFollowOnGrowth(call, true);
+  });
+
+  test("reversing the same scrollbar drag after reaching the bottom holds the reader", () => {
+    render(
+      <VirtualizedChatList items={items} renderItem={(item) => item.text} />,
+    );
+    const { scroller } = layoutRows();
+    fireEvent.wheel(scroller, { deltaY: -30 });
+    fireEvent.pointerDown(scroller);
+    scroller.scrollTop = 1900;
+    fireEvent.scroll(scroller);
+    expect(screen.queryByTitle("Follow stream")).not.toBeInTheDocument();
+    scroller.scrollTop = 1350;
+    fireEvent.scroll(scroller);
+    fireEvent.pointerUp(scroller);
+    expectFollowOnGrowth(getVirtuosoCalls().at(-1), false);
   });
 
   test("real pointer scroll-up disables follow even during suppression window", () => {
@@ -525,68 +881,92 @@ describe("VirtualizedChatList", () => {
     });
 
     fireEvent.scroll(scroller);
-    expect(call?.followOutput?.(false)).toBe("auto");
+    expectFollowOnGrowth(call, true);
     fireEvent.pointerDown(scroller);
     scroller.scrollTop = 40;
     fireEvent.scroll(scroller);
 
     expect(screen.getByTitle("Follow stream")).toBeInTheDocument();
-    expect(call?.followOutput?.(false)).toBe(false);
+    expectFollowOnGrowth(call, false);
   });
 
-  test("keeps following recently changed output after streaming ends", () => {
-    const { rerender } = render(
-      <div style={{ height: 400 }}>
-        <VirtualizedChatList
-          items={items}
-          isStreaming={false}
-          renderItem={(item) => <div>{item.text}</div>}
-        />
-      </div>,
+  test("pins the final post-stream row, not a recreation of the same output", () => {
+    const list = (data: Item[], streaming = false) => (
+      <VirtualizedChatList
+        items={data}
+        isStreaming={streaming}
+        renderItem={(item) => item.text}
+      />
     );
-
-    rerender(
-      <div style={{ height: 400 }}>
-        <VirtualizedChatList
-          items={[...items, { key: "task-done", text: "task done" }]}
-          isStreaming={false}
-          renderItem={(item) => <div>{item.text}</div>}
-        />
-      </div>,
-    );
-
-    const call = getVirtuosoCalls().at(-1);
-    expect(call?.followOutput?.(false)).toBe("auto");
+    const { rerender } = render(list(items, true));
+    const { scroller } = layoutRows();
+    const done = [...items, { key: "done", text: "task done" }];
+    rerender(list(done));
+    expect(scroller.scrollTop).toBe(scroller.scrollHeight);
+    scroller.scrollTop = 150;
+    rerender(list([...done]));
+    expect(scroller.scrollTop).toBe(150);
   });
 
-  test("does not grant post-stream follow when items are recreated without output change", () => {
-    vi.useFakeTimers();
-    const { rerender } = render(
-      <div style={{ height: 400 }}>
+  test.each(["wheel", "PageUp", "touch"])(
+    "%s cannot detach an already-following short transcript",
+    (input) => {
+      render(
         <VirtualizedChatList
           items={items}
-          isStreaming={false}
-          renderItem={(item) => <div>{item.text}</div>}
-        />
-      </div>,
+          isStreaming
+          renderItem={(item) => item.text}
+        />,
+      );
+      const { scroller } = layoutRows();
+      Object.defineProperty(scroller, "scrollHeight", { value: 300 });
+      scroller.scrollTop = 0;
+      if (input === "wheel") fireEvent.wheel(scroller, { deltaY: -20 });
+      else if (input === "PageUp") fireEvent.keyDown(scroller, { key: input });
+      else {
+        fireEvent.touchStart(scroller);
+        fireEvent.touchMove(scroller);
+        fireEvent.touchEnd(scroller);
+      }
+      expect(screen.queryByTitle("Follow stream")).not.toBeInTheDocument();
+      expectFollowOnGrowth(getVirtuosoCalls().at(-1), true);
+    },
+  );
+
+  test("a collapse that removes the scroll range releases an explicit hold", () => {
+    const list = (jump?: { index: number; nonce: number }) => (
+      <VirtualizedChatList
+        items={items}
+        jump={jump}
+        isStreaming
+        renderItem={(item) => item.text}
+      />
     );
+    const { rerender } = render(list());
+    const { scroller } = layoutRows();
+    rerender(list({ index: 1, nonce: 1 }));
+    expect(screen.getByTitle("Follow stream")).toBeVisible();
+    Object.defineProperty(scroller, "scrollHeight", { value: 300 });
+    act(() => getVirtuosoCalls().at(-1)?.totalListHeightChanged?.(300));
+    expect(screen.queryByTitle("Follow stream")).not.toBeInTheDocument();
+    expectFollowOnGrowth(getVirtuosoCalls().at(-1), true);
+  });
 
-    const firstCall = getVirtuosoCalls().at(-1);
-    expect(firstCall?.followOutput?.(false)).toBe("auto");
-    vi.advanceTimersByTime(300);
-
-    rerender(
-      <div style={{ height: 400 }}>
-        <VirtualizedChatList
-          items={[...items]}
-          isStreaming={false}
-          renderItem={(item) => <div>{item.text}</div>}
-        />
-      </div>,
+  test("a downward wheel that reaches the old edge pins the next stream resize, not a partial wheel", () => {
+    render(
+      <VirtualizedChatList
+        items={items}
+        isStreaming
+        renderItem={(item) => item.text}
+      />,
     );
-
-    const secondCall = getVirtuosoCalls().at(-1);
-    expect(secondCall?.followOutput?.(false)).toBe(false);
+    const { scroller } = layoutRows();
+    fireEvent.wheel(scroller, { deltaY: -30 });
+    fireEvent.wheel(scroller, { deltaY: 30, deltaMode: 0 });
+    expect(screen.getByTitle("Follow stream")).toBeVisible();
+    fireEvent.wheel(scroller, { deltaY: 2000, deltaMode: 0 });
+    expectFollowOnGrowth(getVirtuosoCalls().at(-1), true);
+    expect(screen.queryByTitle("Follow stream")).not.toBeInTheDocument();
   });
 
   test("wheel scroll-up disables follow before Virtuoso emits scroll", () => {
@@ -613,7 +993,7 @@ describe("VirtualizedChatList", () => {
     fireEvent.wheel(scroller, { deltaY: -30 });
 
     expect(screen.getByTitle("Follow stream")).toBeInTheDocument();
-    expect(call?.followOutput?.(false)).toBe(false);
+    expectFollowOnGrowth(call, false);
   });
 
   test("wheel inside nested scrollable content does not disable outer auto-follow", () => {
@@ -653,7 +1033,7 @@ describe("VirtualizedChatList", () => {
     fireEvent.wheel(nested, { deltaY: -30 });
 
     expect(screen.queryByTitle("Follow stream")).not.toBeInTheDocument();
-    expect(call?.followOutput?.(false)).toBe("auto");
+    expectFollowOnGrowth(call, true);
   });
 
   test("restores captured anchor when content above grows", () => {

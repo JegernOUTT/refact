@@ -661,11 +661,27 @@
   }
 }
 
+.compact {
+  font-size: var(--rf-text-3);
+  flex: none;
+}
+.compact.waiting {
+  gap: var(--rf-space-1);
+}
+.compact.waiting .dot {
+  width: var(--rf-space-xs);
+  height: var(--rf-space-xs);
+}
+:global(html[data-reduced-motion="on"]) .compact .el,
+:global(html[data-reduced-motion="on"]) .compact .dot {
+  animation: none;
+}
+
 @media (prefers-reduced-motion: reduce) {
   .stream,
-  .stream .el,
+  .root.stream .el,
   .glitch .glitchLayer,
-  .waiting .dot {
+  .waiting .dot:nth-child(n) {
     animation: none;
   }
 

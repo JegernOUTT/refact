@@ -1,0 +1,13 @@
+.split {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  height: 100dvh;
+}
+.split > section {
+  min-height: 0;
+  min-width: 0;
+  border-inline-end: var(--rf-hairline) solid var(--rf-border);
+}
+.split[data-narrow] {
+  grid-template-columns: minmax(0, 1fr) minmax(0, 2fr);
+}

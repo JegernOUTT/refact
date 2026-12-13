@@ -73,6 +73,8 @@ import { LoadedToolResult } from "./ToolCard/useToolCallActivity";
 import { Button } from "../ui";
 import { Text } from "@radix-ui/themes";
 import { TranscriptItem } from "./TranscriptItem";
+import { TranscriptToolCall } from "./TranscriptItem/TranscriptToolCall";
+import { useArchivedResults } from "./ArchivedResults";
 import { AgentDialog } from "./AgentDialog";
 import { agentToolExtra, receiptRoute } from "./AgentDialog/agentRoute";
 import { taskDialog } from "../Tools/AgenticTool/agentToolDialog";
@@ -436,23 +438,27 @@ const _ToolContent: React.FC<ToolContentProps> = ({
     // eslint-disable-next-line react-hooks/exhaustive-deps
     [toolThreadId, idsKey],
   );
-  const allToolResults = useAppSelector(selectResults);
+  const allToolResults = useArchivedResults(ids, useAppSelector(selectResults));
   const activeToolCallId = isActiveAssistant ? ids[ids.length - 1] : undefined;
 
   return (
     <ChatThreadProvider chatId={toolThreadId}>
       <ToolJobResultsContext.Provider value={jobResultsByToolId}>
-        {processToolCalls(
-          toolCalls,
-          allToolResults,
-          features,
-          [],
-          contextFilesByToolId,
-          diffsByToolId,
-          activeToolCallId,
-          handleOpenTrajectory,
-          toolThreadId,
-        )}
+        {toolCalls.map((call, index) => (
+          <TranscriptToolCall.Provider key={call.id ?? index} value={call}>
+            {processToolCalls(
+              [call],
+              allToolResults,
+              features,
+              [],
+              contextFilesByToolId,
+              diffsByToolId,
+              activeToolCallId,
+              handleOpenTrajectory,
+              toolThreadId,
+            )}
+          </TranscriptToolCall.Provider>
+        ))}
         {Object.entries(jobResultsByToolId).flatMap(([callId, results]) => {
           const call = toolCalls.find((candidate) => candidate.id === callId);
           const result = allToolResults.find(

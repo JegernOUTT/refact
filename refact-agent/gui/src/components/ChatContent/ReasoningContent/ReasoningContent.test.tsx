@@ -1,4 +1,5 @@
 import type React from "react";
+import { act } from "react-dom/test-utils";
 import { fireEvent, render, screen } from "@testing-library/react";
 import { describe, expect, it, vi } from "vitest";
 import { CollapsibleStoreProvider } from "../useStoredOpen";
@@ -54,6 +55,46 @@ describe("ReasoningContent", () => {
     );
     expect(toggle()).toHaveAttribute("aria-expanded", "false");
     expect(screen.queryByText("checking files")).toBeNull();
+  });
+
+  it("times observed thought only, stops on prose, and never borrows time from another thought", () => {
+    vi.useFakeTimers();
+    try {
+      const store = memoryStore();
+      const { rerender } = renderReasoning(
+        { stateKey: "re:1", isStreaming: true },
+        store,
+      );
+      act(() => {
+        vi.advanceTimersByTime(2000);
+      });
+      expect(screen.getByTestId("transcript-timing")).toHaveTextContent(
+        "2.0 s",
+      );
+      rerender(
+        <CollapsibleStoreProvider value={store}>
+          {element({
+            stateKey: "re:1",
+            isStreaming: true,
+            hasMessageContent: true,
+          })}
+        </CollapsibleStoreProvider>,
+      );
+      act(() => {
+        vi.advanceTimersByTime(5000);
+      });
+      expect(screen.getByTestId("transcript-timing")).toHaveTextContent(
+        "2.0 s",
+      );
+      rerender(
+        <CollapsibleStoreProvider value={store}>
+          {element({ stateKey: "re:2" })}
+        </CollapsibleStoreProvider>,
+      );
+      expect(screen.queryByTestId("transcript-timing")).toBeNull();
+    } finally {
+      vi.useRealTimers();
+    }
   });
 
   it("stays collapsed while streaming and shows a live last-line hint", () => {

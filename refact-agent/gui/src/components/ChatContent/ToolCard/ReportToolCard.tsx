@@ -1,8 +1,6 @@
 import { BookOpen, Check, Copy, FileText } from "lucide-react";
 import React, { useCallback, useEffect, useMemo, useState } from "react";
-import { useAppSelector } from "../../../hooks/useAppSelector";
-import { selectToolResultByThreadAndId } from "../../../features/Chat/Thread/selectors";
-import { useThreadId } from "../../../features/Chat/Thread";
+import { useToolCallActivity } from "./useToolCallActivity";
 import { ToolCall } from "../../../services/refact/types";
 import { Markdown, ShikiCodeBlock } from "../../Markdown";
 import { Button, Chip } from "../../ui";
@@ -157,10 +155,7 @@ export const ReportToolCard: React.FC<ReportToolCardProps> = ({
   input,
   facts = [],
 }) => {
-  const threadId = useThreadId();
-  const maybeResult = useAppSelector((state) =>
-    selectToolResultByThreadAndId(state, threadId, toolCall.id),
-  );
+  const { result: maybeResult } = useToolCallActivity(toolCall.id);
   const unrecorded = useUnrecordedResultState(toolCall.id);
   const content =
     maybeResult && typeof maybeResult.content === "string"

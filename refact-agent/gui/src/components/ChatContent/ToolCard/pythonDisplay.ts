@@ -11,6 +11,7 @@ import {
   type PythonCallRecord,
   type PythonRunExtra,
 } from "../../../services/refact/types";
+import { formatCallDuration } from "../TranscriptItem/formatCallDuration";
 import { formatBytes } from "../../../features/Performance/performanceFormatters";
 import { useEffect, useState } from "react";
 import {
@@ -41,6 +42,8 @@ function isLiveRun(run: PythonWorkspaceRun) {
   );
 }
 import { isOversizedDiff } from "./diffPreview";
+
+export { formatCallDuration };
 
 export type PythonArgs = Record<string, unknown>;
 
@@ -375,17 +378,6 @@ export function clampLines(text: string, limit: number) {
     head: lines.slice(0, limit).join("\n"),
     full: lines.join("\n"),
   };
-}
-
-/** One duration format for call rows, the card header and the workspace panel. */
-export function formatCallDuration(ms: number): string {
-  if (ms < 1000) return `${Math.round(ms)} ms`;
-  if (ms < 60_000) return `${(ms / 1000).toFixed(1)} s`;
-  const seconds = Math.round(ms / 1000);
-  if (seconds < 3600)
-    return `${Math.floor(seconds / 60)} min ${seconds % 60} s`;
-  const minutes = Math.floor(seconds / 60);
-  return `${Math.floor(minutes / 60)} h ${minutes % 60} min`;
 }
 
 const ROLLBACK_NOTE =

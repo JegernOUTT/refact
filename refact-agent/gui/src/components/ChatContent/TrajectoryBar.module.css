@@ -1,0 +1,220 @@
+.bar,
+.cluster,
+.stepper,
+.title,
+.detail,
+.search {
+  display: flex;
+  align-items: center;
+  min-width: 0;
+  gap: var(--rf-space-1);
+}
+.bar {
+  flex: none;
+  justify-content: space-between;
+  height: 40px;
+  padding-inline: var(--rf-space-2);
+  border-bottom: var(--rf-hairline) solid var(--rf-border);
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+}
+.cluster:first-child {
+  flex: 1;
+  container: activity / inline-size;
+}
+.cluster:last-child,
+.cluster [data-pane-sharing] {
+  flex-shrink: 0;
+}
+.cluster button {
+  flex-shrink: 0;
+  font-size: var(--rf-text-2);
+  font-weight: var(--rf-weight-medium);
+  padding-inline: var(--rf-space-1);
+}
+.cluster button:hover:not(:disabled) {
+  background: var(--rf-surface-1);
+  color: var(--rf-color-fg);
+}
+.cluster .iteration {
+  flex-shrink: 1;
+  overflow: hidden;
+  justify-content: start;
+}
+.state,
+.noTime,
+.hint,
+.stepper,
+.find kbd,
+.result > span + span,
+.detail small,
+.detail > span:last-child:not(.fill) {
+  color: var(--rf-color-muted);
+}
+.duration {
+  flex: none;
+  font-variant-numeric: tabular-nums;
+}
+.state,
+.noTime,
+.fill,
+.result span,
+.detail small {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  min-width: 0;
+}
+.divider {
+  height: var(--rf-text-2);
+  width: var(--rf-hairline);
+  background: var(--rf-border);
+  margin-inline: var(--rf-space-1);
+}
+.find kbd {
+  display: grid;
+  place-items: center;
+  line-height: 1;
+  min-width: 1.4em;
+  height: 1.5em;
+  border: var(--rf-hairline) solid var(--rf-border);
+  border-radius: var(--rf-radius-ctl);
+  font: inherit;
+  margin-inline-start: var(--rf-space-1);
+}
+.title {
+  justify-content: space-between;
+  gap: var(--rf-space-3);
+}
+.search {
+  gap: var(--rf-space-2);
+}
+.search input {
+  flex: 1;
+  min-width: 0;
+}
+.search .filter {
+  max-width: 45%;
+  font-size: var(--rf-text-2);
+}
+.stepper {
+  font-size: var(--rf-text-2);
+  padding-block: var(--rf-space-2);
+  font-variant-numeric: tabular-nums;
+}
+.fill {
+  flex: 1;
+}
+.destinations {
+  max-height: min(50dvh, 26rem);
+  overflow: auto;
+  overscroll-behavior: contain;
+}
+.result,
+.detail {
+  border: 0;
+  border-radius: var(--rf-radius-ctl);
+  font: inherit;
+  font-size: var(--rf-text-2);
+  cursor: pointer;
+  color: inherit;
+  background: none;
+  text-align: start;
+  padding: var(--rf-space-2);
+  width: 100%;
+  gap: var(--rf-space-2);
+}
+.result {
+  display: grid;
+  grid-template-columns: minmax(0, 2fr) minmax(0, 3fr);
+}
+.result:hover,
+.detail:hover:not(:disabled) {
+  background: var(--rf-surface-1);
+}
+.result[aria-selected="true"] {
+  background: var(--rf-color-accent-soft);
+}
+.result:focus-visible,
+.detail:focus-visible {
+  outline: var(--rf-focus-ring-w) solid var(--rf-focus-ring);
+  outline-offset: calc(-1 * var(--rf-focus-ring-w));
+}
+.detail:disabled {
+  cursor: default;
+}
+.detail small {
+  display: block;
+  font: inherit;
+}
+.stack {
+  display: flex;
+  flex-direction: column;
+  align-items: stretch;
+  gap: var(--rf-space-1);
+  font-size: var(--rf-text-2);
+}
+.hint {
+  margin-top: var(--rf-space-2);
+  font-size: var(--rf-text-1);
+}
+@container trajectory (max-width:500px) {
+  .bar {
+    height: 37px;
+    padding-inline: var(--rf-space-1);
+  }
+  .cluster,
+  .cluster [data-pane-sharing] {
+    gap: 0;
+  }
+  .find > span:last-child {
+    display: none;
+  }
+  .cluster .find {
+    width: var(--rf-control-h-icon-sm);
+  }
+}
+@container activity (max-width: 285px) {
+  .bar .cluster button {
+    padding-inline: var(--rf-space-2xs);
+  }
+}
+@container activity (max-width: 245px) {
+  .state {
+    display: none;
+  }
+}
+@container activity (max-width: 210px) {
+  .bar .cluster button {
+    font-size: var(--rf-text-1);
+    padding-inline: 0;
+  }
+  .divider {
+    margin-inline: var(--rf-space-2xs);
+  }
+  .cluster button + button {
+    margin-inline-start: var(--rf-space-1);
+  }
+}
+@container activity (max-width: 162px) {
+  .precision,
+  .noTime,
+  .iteration:has(.duration) svg {
+    display: none;
+  }
+}
+@media (max-width: 500px) {
+  .result {
+    grid-template-columns: minmax(0, 1fr);
+    gap: var(--rf-space-1);
+  }
+  .search {
+    flex-wrap: wrap;
+  }
+  .search .filter {
+    max-width: 100%;
+  }
+  .search input {
+    flex-basis: 100%;
+  }
+}

@@ -42,6 +42,8 @@ export interface ScrollAnchorSnapshot {
   key: string | null;
   topOffset: number;
   fallback?: { key: string; topOffset: number } | null;
+  nested?: { identity: string; topOffset: number };
+  prose?: string;
 }
 
 const ANCHOR_SELECTOR = "[data-chat-scroll-anchor-item='true']";
@@ -70,7 +72,29 @@ export function resolveAnchorTrigger(
   return target instanceof HTMLElement ? target : null;
 }
 
-function captureTriggerAnchor(
+const NESTED_SELECTOR =
+  "[data-member-key],[data-trajectory-tool],[data-nested-call-id]";
+
+function nestedIdentity(element: HTMLElement) {
+  const { nestedCallId, nestedCallSeq, trajectoryTool, memberKey } =
+    element.dataset;
+  return JSON.stringify([
+    memberKey,
+    trajectoryTool,
+    nestedCallId,
+    nestedCallSeq,
+  ]);
+}
+
+const PROSE_BLOCKS =
+  "[data-assistant-prose] > div, [data-user-message-text] > div";
+
+function blockText(element: Element) {
+  if (!element.matches("p,li,h1,h2,h3,h4,h5,h6,blockquote")) return;
+  return element.textContent?.slice(0, 160);
+}
+
+export function captureTriggerAnchor(
   scroller: HTMLElement,
   trigger: HTMLElement,
 ): ScrollAnchorSnapshot | null {
@@ -86,10 +110,20 @@ function captureTriggerAnchor(
     return null;
   }
   const key = item?.dataset.chatScrollAnchorKey ?? null;
+  const nested = trigger.closest<HTMLElement>(NESTED_SELECTOR);
   return {
     element: trigger,
     key: null,
     topOffset: rect.top - scrollerRect.top,
+    prose: trigger.parentElement?.matches(PROSE_BLOCKS)
+      ? blockText(trigger)
+      : undefined,
+    nested: nested
+      ? {
+          identity: nestedIdentity(nested),
+          topOffset: nested.getBoundingClientRect().top - scrollerRect.top,
+        }
+      : undefined,
     fallback:
       item && key
         ? {
@@ -103,6 +137,7 @@ function captureTriggerAnchor(
 export function captureScrollAnchor(
   scroller: HTMLElement,
   trigger?: ScrollAnchorTrigger,
+  includeBottom = false,
 ): ScrollAnchorSnapshot | null {
   const triggerElement = resolveAnchorTrigger(trigger);
   if (triggerElement) {
@@ -110,13 +145,16 @@ export function captureScrollAnchor(
     if (snapshot) return snapshot;
   }
 
-  if (isNearBottom(scroller)) return null;
+  if (!includeBottom && isNearBottom(scroller)) return null;
 
   const scrollerRect = scroller.getBoundingClientRect();
   const anchorItems = scroller.querySelectorAll<HTMLElement>(ANCHOR_SELECTOR);
 
   let bestAnchor: ScrollAnchorSnapshot | null = null;
-  let bestVisibleHeight = 0;
+  // Prefer what the reader sees in the middle, not the tallest row near
+  // the top. A small loading row between those two can expand by screens.
+  const middle = (scrollerRect.top + scrollerRect.bottom) / 2;
+  let bestDistance = Infinity;
 
   for (const element of anchorItems) {
     const rect = element.getBoundingClientRect();
@@ -124,23 +162,65 @@ export function captureScrollAnchor(
       continue;
     }
 
-    const visibleTop = Math.max(rect.top, scrollerRect.top);
-    const visibleBottom = Math.min(rect.bottom, scrollerRect.bottom);
-    const visibleHeight = visibleBottom - visibleTop;
-    if (visibleHeight <= bestVisibleHeight) continue;
+    const distance = Math.max(rect.top - middle, middle - rect.bottom, 0);
+    if (rect.height <= 0 || distance >= bestDistance) continue;
 
     bestAnchor = {
       element,
       key: element.dataset.chatScrollAnchorKey ?? null,
       topOffset: rect.top - scrollerRect.top,
     };
-    bestVisibleHeight = visibleHeight;
+    bestDistance = distance;
+    if (distance === 0) break;
   }
 
+  if (bestAnchor) {
+    // A single expanded run may span many viewports. Its wrapper alone
+    // cannot compensate for an earlier member loading within that run.
+    let nested: HTMLElement | undefined;
+    for (const node of bestAnchor.element.querySelectorAll<HTMLElement>(
+      NESTED_SELECTOR,
+    )) {
+      const rect = node.getBoundingClientRect();
+      if (rect.top >= scrollerRect.bottom) break;
+      if (rect.height <= 0 || rect.bottom <= scrollerRect.top) continue;
+      if (nested && !nested.contains(node)) {
+        if (nested.getBoundingClientRect().top >= scrollerRect.top) break;
+      }
+      nested = node;
+    }
+    if (nested) return captureTriggerAnchor(scroller, nested) ?? bestAnchor;
+
+    // A late image can move text inside a multi-screen reply without moving
+    // the row itself. Locate a visible Markdown block without walking every
+    // paragraph of a long answer on each scroll event.
+    const blocks = bestAnchor.element.querySelector(PROSE_BLOCKS)?.children;
+    if (blocks && blocks.length > 1) {
+      let low = 0;
+      let high = blocks.length - 1;
+      while (low < high) {
+        const index = (low + high) >>> 1;
+        if (blocks[index].getBoundingClientRect().bottom < middle)
+          low = index + 1;
+        else high = index;
+      }
+      const block = blocks[low];
+      const rect = block.getBoundingClientRect();
+      if (
+        block instanceof HTMLElement &&
+        rect.top < scrollerRect.bottom &&
+        rect.bottom > scrollerRect.top
+      )
+        return captureTriggerAnchor(scroller, block) ?? bestAnchor;
+    }
+  }
   return bestAnchor;
 }
 
-function findItemByKey(scroller: HTMLElement, key: string): HTMLElement | null {
+export function findItemByKey(
+  scroller: HTMLElement,
+  key: string,
+): HTMLElement | null {
   const anchorItems = scroller.querySelectorAll<HTMLElement>(ANCHOR_SELECTOR);
   for (const element of anchorItems) {
     if (element.dataset.chatScrollAnchorKey === key) return element;
@@ -148,20 +228,74 @@ function findItemByKey(scroller: HTMLElement, key: string): HTMLElement | null {
   return null;
 }
 
+// React can reuse a paragraph node for a different line after a rewrite. Only
+// follow a unique match in the changed blocks, never a pre-existing duplicate.
+export function reconcileProseAnchor(
+  snapshot: ScrollAnchorSnapshot,
+  records: MutationRecord[],
+) {
+  const { element, prose } = snapshot;
+  if (!prose || (element.isConnected && blockText(element) === prose))
+    return false;
+  const owner = element.closest(ANCHOR_SELECTOR);
+  const key = snapshot.fallback?.key;
+  const candidates = new Set<HTMLElement>();
+  const check = (node: Node) => {
+    const block = node instanceof HTMLElement ? node : node.parentElement;
+    if (
+      !block ||
+      !block.parentElement?.matches(PROSE_BLOCKS) ||
+      blockText(block) !== prose
+    )
+      return;
+    const row = block.closest<HTMLElement>(ANCHOR_SELECTOR);
+    if (
+      row &&
+      (owner ? row === owner : row.dataset.chatScrollAnchorKey === key)
+    )
+      candidates.add(block);
+  };
+  for (const record of records) {
+    check(record.target);
+    for (const node of record.addedNodes) check(node);
+  }
+  const [match] = candidates;
+  if (candidates.size === 1) snapshot.element = match;
+  else snapshot.prose = blockText(element);
+  return true;
+}
+
 function findAnchorTarget(
   scroller: HTMLElement,
   snapshot: ScrollAnchorSnapshot,
 ): { element: HTMLElement; topOffset: number } | null {
-  if (snapshot.element.isConnected && scroller.contains(snapshot.element)) {
-    return { element: snapshot.element, topOffset: snapshot.topOffset };
+  const key = snapshot.key ?? snapshot.fallback?.key;
+  const { element, nested } = snapshot;
+  const owner = element.closest<HTMLElement>(ANCHOR_SELECTOR);
+  const member = nested ? element.closest<HTMLElement>(NESTED_SELECTOR) : null;
+  const retained =
+    scroller.contains(element) &&
+    (!key || owner?.dataset.chatScrollAnchorKey === key);
+  if (
+    retained &&
+    (!nested || (member && nestedIdentity(member) === nested.identity))
+  ) {
+    return { element, topOffset: snapshot.topOffset };
   }
-  if (snapshot.key) {
-    const element = findItemByKey(scroller, snapshot.key);
-    if (element) return { element, topOffset: snapshot.topOffset };
-  }
-  if (snapshot.fallback) {
-    const element = findItemByKey(scroller, snapshot.fallback.key);
-    if (element) return { element, topOffset: snapshot.fallback.topOffset };
+  if (key) {
+    const row = findItemByKey(scroller, key);
+    if (!row) return null;
+    if (nested) {
+      for (const node of row.querySelectorAll<HTMLElement>(NESTED_SELECTOR)) {
+        if (nestedIdentity(node) === nested.identity) {
+          return { element: node, topOffset: nested.topOffset };
+        }
+      }
+    }
+    return {
+      element: row,
+      topOffset: snapshot.fallback?.topOffset ?? snapshot.topOffset,
+    };
   }
   return null;
 }

@@ -199,10 +199,8 @@ const EventRowComponent: React.FC<EventRowProps> = ({
       icon={<Icon icon={eventSubkindIcon(event.subkind)} size="sm" />}
       verb={eventVerb(event)}
       target={eventTarget(event)}
-      meta={
-        [clock, imageCountLabel(images.length)].filter(Boolean).join(" · ") ||
-        null
-      }
+      meta={imageCountLabel(images.length)}
+      timing={clock}
       status={eventStatus(event)}
       summary={facts}
       sectionLabels={{ output: "Message" }}

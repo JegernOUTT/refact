@@ -3,116 +3,103 @@
   min-width: 0;
 }
 
-.footerLane {
-  display: flex;
-  min-height: var(--rf-control-h-sm);
+.footerLane,
+.footerLaneOverlay {
+  --rf-control-h-icon-sm: var(--rf-trajectory-action, var(--rf-control-h-sm));
+  display: inline-flex;
+  flex: none;
   align-items: center;
+  cursor: default;
 }
 
 .footerLaneOverlay {
   position: absolute;
-  top: 0;
-  right: 0;
-  z-index: var(--rf-z-dropdown);
-  display: flex;
-  align-items: center;
-  pointer-events: none;
+  inset-block-start: 0;
+  inset-inline-end: 0;
 }
 
-.footerContent {
-  display: flex;
-  align-items: center;
-  gap: var(--rf-space-2);
-  opacity: 0;
-  pointer-events: none;
-  transition:
-    opacity var(--rf-dur-fast) var(--rf-ease-standard),
-    transform var(--rf-dur-fast) var(--rf-ease-standard);
-  transform: translateY(calc(-1 * var(--rf-space-1)));
+.messageWrapper:has(> .footerLaneOverlay)
+  > :first-child:not(.footerLaneOverlay) {
+  margin-inline-end: var(--rf-trajectory-action, var(--rf-control-h-sm));
 }
 
-.footerLaneOverlay .footerContent {
-  padding: 0 var(--rf-space-1);
-  background: var(--rf-surface-overlay);
-  border: var(--rf-hairline) solid var(--rf-border);
-  border-radius: var(--rf-radius-card);
-  box-shadow: var(--rf-elev-overlay);
+[data-element="ChatContent"]
+  .messageWrapper:has(> .footerLaneOverlay)
+  > :is(
+    [data-transcript-item],
+    [data-assistant-lead]:has(> [data-transcript-item])
+  ):first-child {
+  margin-inline-end: 0;
 }
 
-.footerLaneOverlay .footerContent:empty {
-  display: none;
-}
-
-.messageWrapper:hover
+[data-element="ChatContent"]
+  .messageWrapper:has(> .footerLaneOverlay)
   > [data-transcript-item]:first-child
-  [data-transcript-row],
-.messageWrapper:focus-within
+  > [data-transcript-row],
+[data-element="ChatContent"]
+  .messageWrapper:has(> .footerLaneOverlay)
+  > [data-assistant-lead]:first-child
   > [data-transcript-item]:first-child
-  [data-transcript-row] {
-  margin-inline-end: var(--rf-footer-overlay-w, 0);
+  > [data-transcript-row] {
+  --rf-message-action: calc(
+    var(--rf-trajectory-action) + var(--rf-trajectory-tick)
+  );
+  --untimed-end: 2;
 }
 
-.messageWrapper:hover .footerContent,
-.messageWrapper:focus-within .footerContent,
-.messageWrapper:focus-visible .footerContent {
-  opacity: 1;
-  pointer-events: auto;
-  transform: translateY(0);
+[data-element="ChatContent"]
+  .messageWrapper
+  > :is(
+    [data-transcript-item],
+    [data-assistant-lead]:has(> [data-transcript-item])
+  ):first-child
+  ~ .footerLaneOverlay {
+  inset-inline-end: calc(
+    var(--rf-trajectory-action) + var(--rf-trajectory-time)
+  );
+  inset-block-start: calc(
+    (var(--rf-transcript-row-h) - var(--rf-trajectory-action)) / 2
+  );
 }
 
-.footerButton {
+.trigger,
+.action {
   color: var(--rf-color-muted);
 }
 
-.footerDangerButton {
+.danger {
   color: var(--rf-color-danger);
 }
 
-.footerItem {
-  display: inline-flex;
-  min-width: 0;
+@media (hover: hover) and (pointer: fine) {
+  .messageWrapper .trigger {
+    opacity: 0;
+  }
+
+  .messageWrapper:hover .trigger,
+  .messageWrapper:focus-within .trigger,
+  .messageWrapper .trigger[aria-expanded="true"] {
+    opacity: 1;
+  }
+}
+
+.actions {
+  display: flex;
+  flex-wrap: wrap;
   align-items: center;
   gap: var(--rf-space-1);
-  color: var(--rf-color-muted);
-  font-size: var(--rf-text-1);
-  line-height: var(--rf-line-1);
-}
-
-.usageTrigger {
-  display: inline-flex;
   min-width: 0;
-  align-items: center;
-  gap: var(--rf-space-2);
-  padding: 0;
-  color: var(--rf-color-muted);
-  background: transparent;
-  border: 0;
-  cursor: pointer;
-  font: inherit;
 }
 
-.usageTrigger:hover .footerItem,
-.usageTrigger:focus-visible .footerItem {
-  color: var(--rf-color-fg);
+.actions > :last-child {
+  margin-inline-start: auto;
 }
 
-.usageTrigger:focus-visible {
-  outline: var(--rf-focus-ring-w) solid var(--rf-focus-ring);
-  outline-offset: var(--rf-hairline);
-}
-
-.usageContent {
-  z-index: var(--rf-z-popover);
-  width: min(300px, calc(100vw - 2 * var(--rf-space-3)));
-  max-height: min(420px, calc(100dvh - var(--rf-space-5)));
-  padding: var(--rf-space-3);
-  overflow-y: auto;
-  color: var(--rf-color-fg);
-  background: var(--rf-surface-overlay);
-  border: var(--rf-hairline) solid var(--rf-border);
-  border-radius: var(--rf-radius-card);
-  box-shadow: var(--rf-elev-overlay);
-  backdrop-filter: blur(var(--rf-blur-overlay));
+.usage {
+  padding-block-start: var(--rf-space-2);
+  margin-block-start: var(--rf-space-2);
+  border-block-start: var(--rf-hairline) solid var(--rf-border);
+  font-variant-numeric: tabular-nums;
 }
 
 .usageSeparator {

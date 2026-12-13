@@ -22,12 +22,18 @@ import { fallbackCopying } from "../../utils/fallbackCopying";
 import { ReasoningContent } from "./ReasoningContent";
 import { MessageFooter, MessageWrapper } from "./MessageFooter";
 import { AssistantProse } from "./MessageLayout";
+import { AgentDialogBubble, type AgentDialogProps } from "./AgentDialog";
+import { ConversationByline } from "./ChatAuthor";
+import authorStyles from "./ChatAuthor.module.css";
 import { ServerContentBlocks } from "./ServerContentBlocks";
 import styles from "./ChatContent.module.css";
 
 type ChatInputProps = {
   message: string | null;
   bodyContent?: React.ReactNode;
+  agentName?: string;
+  atMs?: number;
+  resultDialog?: AgentDialogProps;
   reasoningContent?: string | null;
   thinkingBlocks?: ThinkingBlock[] | null;
   toolCalls?: ToolCall[] | null;
@@ -58,6 +64,9 @@ const FULL_VIEW: Omit<AssistantView, "toolCalls"> = {
 const _AssistantInput: React.FC<ChatInputProps> = ({
   message,
   bodyContent,
+  agentName,
+  atMs,
+  resultDialog,
   reasoningContent,
   thinkingBlocks,
   toolCalls,
@@ -164,6 +173,16 @@ const _AssistantInput: React.FC<ChatInputProps> = ({
   const showReasoning = parts.reasoning && Boolean(combinedReasoning);
   const showProse = parts.prose && hasMessageContent;
   const toolsActive = isStreaming && parts.activeTools;
+  const actions = parts.footer && (
+    <MessageFooter
+      messageId={messageId}
+      onCopy={hasMessageContent ? handleCopyMessage : undefined}
+      onBranch={onBranch}
+      onDelete={onDelete}
+      usage={usage}
+      overlay={!showProse}
+    />
+  );
 
   return (
     <MessageWrapper>
@@ -187,19 +206,33 @@ const _AssistantInput: React.FC<ChatInputProps> = ({
           <ServerContentBlocks blocks={serverContentBlocks} />
         </Box>
       )}
-      {showProse && (
-        <AssistantProse>
-          {bodyContent ?? (
-            <Markdown
-              canHaveInteractiveElements={true}
-              onCopyClick={handleCopy}
-              isStreaming={isStreaming}
+      {showProse &&
+        (resultDialog?.variant === "bubble" ? (
+          <AgentDialogBubble {...resultDialog} atMs={atMs} actions={actions} />
+        ) : (
+          <AssistantProse>
+            <ConversationByline
+              name={agentName?.trim() ? agentName : "Assistant"}
+              atMs={atMs}
+              actions={actions}
+            />
+            <div
+              className={authorStyles.body}
+              data-assistant-prose=""
+              data-streaming={isStreaming && !bodyContent ? "true" : undefined}
             >
-              {message}
-            </Markdown>
-          )}
-        </AssistantProse>
-      )}
+              {bodyContent ?? (
+                <Markdown
+                  canHaveInteractiveElements={true}
+                  onCopyClick={handleCopy}
+                  isStreaming={isStreaming}
+                >
+                  {message}
+                </Markdown>
+              )}
+            </div>
+          </AssistantProse>
+        ))}
       {/* Server-executed tools indicator with citations */}
       {parts.sources &&
         (serverToolNames.length > 0 || (citations && citations.length > 0)) && (
@@ -280,16 +313,7 @@ const _AssistantInput: React.FC<ChatInputProps> = ({
           threadId={threadId}
         />
       )}
-      {parts.footer && (
-        <MessageFooter
-          messageId={messageId}
-          onCopy={hasMessageContent ? handleCopyMessage : undefined}
-          onBranch={onBranch}
-          onDelete={onDelete}
-          usage={usage}
-          overlay={view ? !showProse : !showProse && !showReasoning}
-        />
-      )}
+      {!showProse && actions}
     </MessageWrapper>
   );
 };

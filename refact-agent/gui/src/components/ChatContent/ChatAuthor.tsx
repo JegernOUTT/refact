@@ -1,4 +1,5 @@
 import classNames from "classnames";
+import type { ReactNode } from "react";
 import {
   isMessageAuthor,
   type MessageAuthor,
@@ -30,6 +31,18 @@ export function ChatAuthor({
   );
 }
 
+function MessageTime({ atMs }: { atMs?: number }) {
+  if (atMs === undefined || !Number.isSafeInteger(atMs) || atMs < 0)
+    return null;
+  const sent = new Date(atMs);
+  if (Number.isNaN(sent.getTime())) return null;
+  return (
+    <time dateTime={sent.toISOString()} title={sent.toLocaleString()}>
+      {clock.format(sent)}
+    </time>
+  );
+}
+
 export function ChatAuthorByline({
   name,
   kind,
@@ -43,7 +56,6 @@ export function ChatAuthorByline({
   className?: string;
   compact?: boolean;
 }) {
-  const sent = atMs === undefined ? null : new Date(atMs);
   return (
     <span
       data-message-author=""
@@ -60,11 +72,36 @@ export function ChatAuthorByline({
       >
         {name}
       </bdi>
-      {sent && (
-        <time dateTime={sent.toISOString()} title={sent.toLocaleString()}>
-          {clock.format(sent)}
-        </time>
-      )}
+      <MessageTime atMs={atMs} />
     </span>
+  );
+}
+
+export function ConversationByline({
+  name,
+  kind = "agent",
+  atMs,
+  timestamp,
+  children,
+  actions,
+  className,
+}: {
+  name: string;
+  kind?: AvatarKind;
+  atMs?: number;
+  timestamp?: string;
+  children?: ReactNode;
+  actions?: ReactNode;
+  className?: string;
+}) {
+  return (
+    <div className={classNames(styles.conversation, className)}>
+      <div className={styles.parties}>
+        <ChatAuthorByline name={name} kind={kind} className={styles.sender} />
+        {children}
+      </div>
+      {timestamp ? <time>{timestamp}</time> : <MessageTime atMs={atMs} />}
+      {actions}
+    </div>
   );
 }

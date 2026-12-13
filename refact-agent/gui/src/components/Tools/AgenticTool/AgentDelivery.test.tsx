@@ -157,6 +157,28 @@ describe("recorded agent delivery on the live transcript", () => {
     },
   );
 
+  test.each([
+    "failed",
+    "expired",
+    "sealed",
+    "duplicate",
+    "superseded",
+    "followup_saved",
+  ])("keeps %s as a receipt even when the route is valid", (outcome) => {
+    supplied("agent_message", mailArgs, {
+      delivery_receipt: {
+        ...mail(outcome),
+        route: {
+          kind: "agent_message",
+          from: { chat_id: "parent", alias: "fern-27" },
+          to: { chat_id: "worker", alias: "otter-41", agent_id: "child" },
+        },
+      },
+    });
+    expect(screen.getByRole("note")).toHaveTextContent("agent_message");
+    expectInertBody();
+  });
+
   test("a minimal machine receipt takes precedence over contrary prose without a route or TTL", () => {
     supplied(
       "agent_message",

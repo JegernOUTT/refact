@@ -1,7 +1,15 @@
-import React, { useCallback, useLayoutEffect, useRef } from "react";
+import React, { useRef } from "react";
 import { Flex, Text } from "@radix-ui/themes";
-import * as HoverCard from "@radix-ui/react-hover-card";
-import { BarChart3, Copy, GitBranch, Pencil, Trash2 } from "lucide-react";
+import {
+  BarChart3,
+  Copy,
+  Ellipsis,
+  GitBranch,
+  Pencil,
+  Trash2,
+  X,
+  type LucideIcon,
+} from "lucide-react";
 import { Usage } from "../../services/refact";
 import { formatNumberToFixed } from "../../utils/formatNumberToFixed";
 import {
@@ -12,11 +20,8 @@ import {
 import { formatUsd } from "../../utils/getMetering";
 import { ChatThreadContext } from "../../features/Chat/Thread/ChatThreadContext";
 import { PublicLinkButton } from "../../features/Sharing/PublicLinkDialog/PublicLinkButton";
-import { Portal } from "../Portal";
-import { Icon, IconButton, Tooltip } from "../ui";
+import { Icon, IconButton, Popover, Tooltip } from "../ui";
 import styles from "./MessageFooter.module.css";
-
-const FOOTER_OVERLAY_WIDTH_VAR = "--rf-footer-overlay-w";
 
 type MessageFooterProps = {
   messageId?: string;
@@ -52,6 +57,31 @@ const UsdDisplay: React.FC<{ label: string; value: number | undefined }> = ({
   </Flex>
 );
 
+function Action({
+  label,
+  icon,
+  onClick,
+}: {
+  label: string;
+  icon: LucideIcon;
+  onClick?: () => void;
+}) {
+  return (
+    <Tooltip content={label} delayDuration={150}>
+      <Popover.Close asChild>
+        <IconButton
+          aria-label={label}
+          icon={icon}
+          variant="plain"
+          size="sm"
+          className={icon === Trash2 ? styles.danger : styles.action}
+          onClick={onClick}
+        />
+      </Popover.Close>
+    </Tooltip>
+  );
+}
+
 export const MessageFooter = React.memo(function MessageFooter({
   messageId,
   onCopy,
@@ -62,40 +92,7 @@ export const MessageFooter = React.memo(function MessageFooter({
   overlay = false,
 }: MessageFooterProps) {
   const chatId = React.useContext(ChatThreadContext);
-  const contentRef = useRef<HTMLDivElement>(null);
-
-  useLayoutEffect(() => {
-    if (!overlay) return;
-    const content = contentRef.current;
-    const wrapper = content?.parentElement?.parentElement;
-    if (!content || !wrapper) return;
-    const apply = () =>
-      wrapper.style.setProperty(
-        FOOTER_OVERLAY_WIDTH_VAR,
-        `${content.offsetWidth}px`,
-      );
-    apply();
-    const observer =
-      typeof ResizeObserver === "undefined" ? null : new ResizeObserver(apply);
-    observer?.observe(content);
-    return () => {
-      observer?.disconnect();
-      wrapper.style.removeProperty(FOOTER_OVERLAY_WIDTH_VAR);
-    };
-  }, [overlay]);
-
-  const handleBranch = useCallback(() => {
-    if (messageId && onBranch) {
-      onBranch(messageId);
-    }
-  }, [messageId, onBranch]);
-
-  const handleDelete = useCallback(() => {
-    if (messageId && onDelete) {
-      onDelete(messageId);
-    }
-  }, [messageId, onDelete]);
-
+  const editing = useRef(false);
   const outputTokens = calculateUsageInputTokens({
     usage,
     keys: ["completion_tokens"],
@@ -116,194 +113,144 @@ export const MessageFooter = React.memo(function MessageFooter({
   const cacheCreationTokens = getCacheCreationTokens(usage);
   const hasUsageInfo = Boolean(usage && contextTokens > 0) || hasUsd;
 
+  const hasActions = Boolean(
+    onCopy ?? onEdit ?? (messageId && (onBranch ?? onDelete)),
+  );
+  if (!hasActions && !hasUsageInfo) return null;
+
   return (
     <div
       className={overlay ? styles.footerLaneOverlay : styles.footerLane}
       data-testid="message-footer"
       data-overlay={overlay}
     >
-      <div className={styles.footerContent} ref={contentRef}>
-        {onCopy && (
-          <Tooltip delayDuration={150}>
-            <Tooltip.Trigger asChild>
-              <IconButton
-                aria-label="Copy message"
-                className={styles.footerButton}
-                icon={Copy}
-                onClick={onCopy}
-                size="sm"
-                variant="plain"
+      <Popover responsive={false}>
+        <Tooltip content="Message actions">
+          <Popover.Trigger asChild>
+            <IconButton
+              aria-label="Message actions"
+              icon={Ellipsis}
+              size="sm"
+              variant="plain"
+              className={styles.trigger}
+            />
+          </Popover.Trigger>
+        </Tooltip>
+        <Popover.Content
+          align="end"
+          sideOffset={4}
+          maxWidth={hasUsageInfo ? "260px" : "220px"}
+          onCloseAutoFocus={(event) => {
+            // The composer takes focus when editing a historical message.
+            if (editing.current) event.preventDefault();
+            editing.current = false;
+          }}
+        >
+          <div
+            className={styles.actions}
+            role="group"
+            aria-label="Message actions"
+          >
+            {onCopy && (
+              <Action label="Copy message" icon={Copy} onClick={onCopy} />
+            )}
+            {messageId && chatId && onCopy && (
+              <PublicLinkButton
+                className={styles.action}
+                target={{ kind: "message", id: messageId, chatId }}
               />
-            </Tooltip.Trigger>
-            <Tooltip.Content>Copy message</Tooltip.Content>
-          </Tooltip>
-        )}
-        {messageId && chatId && onCopy && (
-          <PublicLinkButton
-            className={styles.footerButton}
-            target={{ kind: "message", id: messageId, chatId }}
-          />
-        )}
-        {onEdit && (
-          <Tooltip delayDuration={150}>
-            <Tooltip.Trigger asChild>
-              <IconButton
-                aria-label="Edit message"
-                className={styles.footerButton}
+            )}
+            {onEdit && (
+              <Action
+                label="Edit message"
                 icon={Pencil}
-                onClick={onEdit}
-                size="sm"
-                variant="plain"
+                onClick={() => {
+                  editing.current = true;
+                  onEdit();
+                }}
               />
-            </Tooltip.Trigger>
-            <Tooltip.Content>Edit message</Tooltip.Content>
-          </Tooltip>
-        )}
-        {onBranch && messageId && (
-          <Tooltip delayDuration={150}>
-            <Tooltip.Trigger asChild>
-              <IconButton
-                aria-label="Branch from here"
-                className={styles.footerButton}
+            )}
+            {messageId && onBranch && (
+              <Action
+                label="Branch from here"
                 icon={GitBranch}
-                onClick={handleBranch}
-                size="sm"
-                variant="plain"
+                onClick={() => onBranch(messageId)}
               />
-            </Tooltip.Trigger>
-            <Tooltip.Content>Branch from here</Tooltip.Content>
-          </Tooltip>
-        )}
-        {onDelete && messageId && (
-          <Tooltip delayDuration={150}>
-            <Tooltip.Trigger asChild>
-              <IconButton
-                aria-label="Delete message"
-                className={styles.footerDangerButton}
+            )}
+            {messageId && onDelete && (
+              <Action
+                label="Delete message"
                 icon={Trash2}
-                onClick={handleDelete}
-                size="sm"
-                variant="plain"
+                onClick={() => onDelete(messageId)}
               />
-            </Tooltip.Trigger>
-            <Tooltip.Content>Delete message</Tooltip.Content>
-          </Tooltip>
-        )}
+            )}
+            <Action label="Close message actions" icon={X} />
+          </div>
+          {hasUsageInfo && (
+            <Flex direction="column" gap="2" className={styles.usage}>
+              <Flex align="center" gap="1">
+                <Icon icon={BarChart3} size="sm" tone="muted" />
+                <Text size="2" weight="bold">
+                  This Message
+                </Text>
+              </Flex>
+              {usage && (
+                <>
+                  <TokenDisplay label="Context size" value={contextTokens} />
+                  {cacheReadTokens > 0 && (
+                    <TokenDisplay label="Cache read" value={cacheReadTokens} />
+                  )}
+                  {cacheCreationTokens > 0 && (
+                    <TokenDisplay
+                      label="Cache creation"
+                      value={cacheCreationTokens}
+                    />
+                  )}
+                  <TokenDisplay label="Output tokens" value={outputTokens} />
+                  {usage.completion_tokens_details?.reasoning_tokens != null &&
+                    usage.completion_tokens_details.reasoning_tokens > 0 && (
+                      <TokenDisplay
+                        label="Reasoning tokens"
+                        value={usage.completion_tokens_details.reasoning_tokens}
+                      />
+                    )}
+                </>
+              )}
 
-        {hasUsageInfo && (
-          <HoverCard.Root openDelay={150} closeDelay={120}>
-            <HoverCard.Trigger asChild>
-              <button className={styles.usageTrigger} type="button">
-                {contextTokens > 0 && (
-                  <span className={styles.footerItem}>
-                    <Icon icon={BarChart3} size="sm" tone="muted" />
-                    <span>{formatNumberToFixed(contextTokens)}</span>
-                  </span>
-                )}
-                {hasUsd && (
-                  <span className={styles.footerItem}>
-                    <span>{formatUsd(meteringUsd.total_usd)}</span>
-                  </span>
-                )}
-              </button>
-            </HoverCard.Trigger>
-            <HoverCard.Portal>
-              <Portal>
-                <HoverCard.Content
-                  align="center"
-                  className={`${styles.usageContent} rf-popover-motion`}
-                  collisionPadding={12}
-                  side="top"
-                  sideOffset={8}
-                >
-                  <Flex direction="column" gap="2">
-                    <Text size="2" weight="bold" mb="1">
-                      This Message
+              {hasUsd && (
+                <>
+                  <div className={styles.usageSeparator} />
+                  <Flex align="center" justify="between" width="100%" mb="1">
+                    <Text size="2" weight="bold">
+                      Cost
                     </Text>
-
-                    {usage && (
-                      <>
-                        <TokenDisplay
-                          label="Context size"
-                          value={contextTokens}
-                        />
-                        {cacheReadTokens > 0 && (
-                          <TokenDisplay
-                            label="Cache read"
-                            value={cacheReadTokens}
-                          />
-                        )}
-                        {cacheCreationTokens > 0 && (
-                          <TokenDisplay
-                            label="Cache creation"
-                            value={cacheCreationTokens}
-                          />
-                        )}
-                        <TokenDisplay
-                          label="Output tokens"
-                          value={outputTokens}
-                        />
-                        {usage.completion_tokens_details?.reasoning_tokens !=
-                          null &&
-                          usage.completion_tokens_details.reasoning_tokens >
-                            0 && (
-                            <TokenDisplay
-                              label="Reasoning tokens"
-                              value={
-                                usage.completion_tokens_details.reasoning_tokens
-                              }
-                            />
-                          )}
-                      </>
-                    )}
-
-                    {hasUsd && (
-                      <>
-                        <div className={styles.usageSeparator} />
-                        <Flex
-                          align="center"
-                          justify="between"
-                          width="100%"
-                          mb="1"
-                        >
-                          <Text size="2" weight="bold">
-                            Cost
-                          </Text>
-                          <Text size="2">
-                            {formatUsd(meteringUsd.total_usd)}
-                          </Text>
-                        </Flex>
-                        <UsdDisplay
-                          label="Prompt"
-                          value={meteringUsd.prompt_usd}
-                        />
-                        <UsdDisplay
-                          label="Completion"
-                          value={meteringUsd.generated_usd}
-                        />
-                        {meteringUsd.cache_read_usd !== undefined &&
-                          meteringUsd.cache_read_usd > 0 && (
-                            <UsdDisplay
-                              label="Cache read"
-                              value={meteringUsd.cache_read_usd}
-                            />
-                          )}
-                        {meteringUsd.cache_creation_usd !== undefined &&
-                          meteringUsd.cache_creation_usd > 0 && (
-                            <UsdDisplay
-                              label="Cache creation"
-                              value={meteringUsd.cache_creation_usd}
-                            />
-                          )}
-                      </>
-                    )}
+                    <Text size="2">{formatUsd(meteringUsd.total_usd)}</Text>
                   </Flex>
-                </HoverCard.Content>
-              </Portal>
-            </HoverCard.Portal>
-          </HoverCard.Root>
-        )}
-      </div>
+                  <UsdDisplay label="Prompt" value={meteringUsd.prompt_usd} />
+                  <UsdDisplay
+                    label="Completion"
+                    value={meteringUsd.generated_usd}
+                  />
+                  {meteringUsd.cache_read_usd !== undefined &&
+                    meteringUsd.cache_read_usd > 0 && (
+                      <UsdDisplay
+                        label="Cache read"
+                        value={meteringUsd.cache_read_usd}
+                      />
+                    )}
+                  {meteringUsd.cache_creation_usd !== undefined &&
+                    meteringUsd.cache_creation_usd > 0 && (
+                      <UsdDisplay
+                        label="Cache creation"
+                        value={meteringUsd.cache_creation_usd}
+                      />
+                    )}
+                </>
+              )}
+            </Flex>
+          )}
+        </Popover.Content>
+      </Popover>
     </div>
   );
 });

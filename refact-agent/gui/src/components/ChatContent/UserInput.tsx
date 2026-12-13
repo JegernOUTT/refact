@@ -10,9 +10,26 @@ import { ChatAttachmentCard } from "./ChatAttachmentCard";
 import { DialogImage } from "../DialogImage";
 import { buildImageDataUrl } from "../../utils/imageDataUrl";
 import { Markdown } from "../Markdown";
+import { useStreamingMarkdownBlocks } from "../Markdown/streamingMarkdownBlocks";
 import { Reveal } from "../Reveal";
 import { MessageFooter } from "./MessageFooter";
 import { ExpandableMessageText, UserMessageLayout } from "./MessageLayout";
+
+const DEFER_MARKDOWN_AFTER = 16 * 1024;
+const PREVIEW_CHARS = 3072;
+
+function LargeUserPreview({ text }: { text: string }) {
+  // Parse only a short prefix. Reuse the streaming parser's block boundaries
+  // so a cut through a link or fence never becomes interactive Markdown.
+  const prefix = text.slice(0, PREVIEW_CHARS).replace(/[\uD800-\uDBFF]$/u, "");
+  const { offset } = useStreamingMarkdownBlocks(prefix, true);
+  if (!offset) return <span>{prefix}</span>;
+  return (
+    <Markdown inert linkPolicy="display">
+      {prefix.slice(0, offset)}
+    </Markdown>
+  );
+}
 
 export type UserInputProps = {
   children: UserMessage["content"];
@@ -45,7 +62,11 @@ const _UserInput: React.FC<UserInputProps> = ({
   const editable = !!onEdit && !!messageId;
 
   const handleEditClick = (event: React.MouseEvent) => {
-    if (!(event.target instanceof Element)) return;
+    if (
+      !(event.target instanceof Element) ||
+      !event.currentTarget.contains(event.target)
+    )
+      return;
     if (
       event.target.closest(
         'a, code, pre, button, input, [role="button"], [data-message-author]',
@@ -132,7 +153,14 @@ const _UserInput: React.FC<UserInputProps> = ({
       ) : (
         <>
           {textContent && (
-            <ExpandableMessageText text={textContent}>
+            <ExpandableMessageText
+              text={textContent}
+              preview={
+                textContent.length > DEFER_MARKDOWN_AFTER ? (
+                  <LargeUserPreview text={textContent} />
+                ) : undefined
+              }
+            >
               <Markdown canHaveInteractiveElements={true}>
                 {textContent}
               </Markdown>

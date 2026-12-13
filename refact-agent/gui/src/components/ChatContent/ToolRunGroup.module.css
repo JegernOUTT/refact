@@ -46,11 +46,7 @@
 }
 
 .duration {
-  flex: 0 0 auto;
-  color: var(--rf-color-muted);
-  font-size: var(--rf-transcript-meta-size);
-  font-variant-numeric: tabular-nums;
-  white-space: nowrap;
+  composes: timing from "./TranscriptItem/TranscriptItem.module.css";
 }
 
 .chevron {
@@ -89,6 +85,63 @@
   flex: 0 0 auto;
   align-items: center;
   gap: var(--rf-space-2);
+}
+
+[data-element="ChatContent"] .root :is(.members, .pinned) {
+  padding-inline-start: calc(
+    var(--rf-trajectory-indent) - var(--rail) - var(--rf-hairline)
+  );
+}
+
+[data-element="ChatContent"] .metaGroup {
+  grid-area: 1 / 2 / 2 / -2;
+  display: grid;
+  grid-template-columns: auto auto var(--rf-message-action, 0px) var(
+      --rf-trajectory-time
+    );
+  gap: 0;
+  justify-self: end;
+}
+
+[data-element="ChatContent"] .metaGroup .pill {
+  grid-column: 2;
+}
+
+[data-element="ChatContent"] .metaGroup .duration {
+  grid-column: 4;
+}
+
+[data-element="ChatContent"] .summary {
+  white-space: normal;
+  overflow-wrap: anywhere;
+}
+
+.root[data-merged="true"] .summary {
+  white-space: nowrap;
+  text-overflow: ellipsis;
+}
+
+.root [data-tool-run-count],
+.root [data-tool-run-details] {
+  color: var(--rf-color-muted);
+  font-size: var(--rf-transcript-meta-size);
+  font-variant-numeric: tabular-nums;
+}
+
+.root [data-tool-run-count] {
+  margin-inline-start: var(--rf-space-2);
+}
+
+.root [data-tool-run-details] {
+  margin: 0;
+  padding: var(--rf-space-1) var(--rf-trajectory-action, 26px) var(--rf-space-1)
+    calc(var(--rf-trajectory-indent, 20px) + var(--rf-trajectory-gutter, 32px));
+}
+
+@container trajectory (max-width: 500px) {
+  .root [data-tool-run-count] {
+    display: none;
+  }
 }
 
 .member {

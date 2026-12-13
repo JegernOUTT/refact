@@ -1,5 +1,12 @@
 import { Users } from "lucide-react";
-import { useEffect, useState, useSyncExternalStore } from "react";
+import {
+  createContext,
+  useContext,
+  type ReactNode,
+  useEffect,
+  useState,
+  useSyncExternalStore,
+} from "react";
 import { createPortal } from "react-dom";
 import {
   Avatar,
@@ -148,10 +155,41 @@ function ShareControl({
   );
 }
 
+const ChatSharingContext = createContext<string | null>(null);
+
+export function ChatSharingProvider({
+  chatId,
+  children,
+}: {
+  chatId: string;
+  children: ReactNode;
+}) {
+  return (
+    <ChatSharingContext.Provider value={chatId}>
+      {children}
+    </ChatSharingContext.Provider>
+  );
+}
+
+export function ChatSharing({
+  chatId,
+  inline = false,
+}: {
+  chatId: string;
+  inline?: boolean;
+}) {
+  const surface = useContext(ChatSharingContext);
+  return surface === chatId ? (
+    <NamedAccess chatId={chatId} inline={inline} />
+  ) : null;
+}
+
 export function NamedAccess({
   chatId,
   taskId,
+  inline = false,
 }: {
+  inline?: boolean;
   chatId?: string;
   taskId?: string;
 }) {
@@ -186,6 +224,7 @@ export function NamedAccess({
       {chatId && <PublicLinkButton target={{ kind: "chat", id: chatId }} />}
     </div>
   );
+  if (inline) return controls;
   return target ? (
     createPortal(controls, target)
   ) : (

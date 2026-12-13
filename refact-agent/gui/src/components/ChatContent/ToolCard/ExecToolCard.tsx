@@ -8,7 +8,7 @@ import { useCopyToClipboard } from "../../../hooks/useCopyToClipboard";
 import { useAppSelector } from "../../../hooks/useAppSelector";
 import type { ToolCall } from "../../../services/refact/types";
 import { getToolEnrichmentPathReferences } from "../../../services/refact/types";
-import { Button } from "../../ui";
+import { Button, IconButton } from "../../ui";
 import {
   TranscriptClamp,
   TranscriptItem,
@@ -117,7 +117,7 @@ export const ExecToolCard: React.FC<ExecToolCardProps> = ({
   const meta =
     isSnapshot && !isRunning
       ? snapshotMeta(toolName, process, metadata)
-      : execMeta(toolName, process, metadata, duration, isRunning, liveHint);
+      : execMeta(toolName, process, metadata, null, isRunning, liveHint);
   const canStop =
     !isSnapshot &&
     Boolean(process.processId) &&
@@ -331,15 +331,15 @@ export const ExecToolCard: React.FC<ExecToolCardProps> = ({
   );
 
   const stopButton = canStop ? (
-    <Button
+    <IconButton
       disabled={actions.state?.stopping}
-      leftIcon={Square}
+      icon={Square}
+      aria-label="Stop"
+      title="Stop"
       size="sm"
       variant="ghost"
       onClick={() => void actions.stop()}
-    >
-      Stop
-    </Button>
+    />
   ) : null;
 
   return (
@@ -358,6 +358,7 @@ export const ExecToolCard: React.FC<ExecToolCardProps> = ({
         )
       }
       meta={meta}
+      timing={duration}
       open={open}
       onOpenChange={(nextOpen) => {
         setOpen(nextOpen);

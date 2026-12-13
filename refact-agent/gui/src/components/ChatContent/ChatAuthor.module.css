@@ -19,7 +19,8 @@
   line-height: var(--rf-line-1);
 }
 
-.byline time {
+.byline time,
+.conversation time {
   flex: none;
   margin-inline-start: var(--rf-space-1);
   font-size: var(--rf-text-1);
@@ -28,4 +29,99 @@
   color: var(--rf-color-muted);
   font-weight: var(--rf-weight-regular);
   white-space: nowrap;
+}
+
+.conversation,
+.userByline {
+  --rf-avatar-sm: var(--rf-trajectory-avatar, var(--rf-space-5));
+  --slot: var(--rf-trajectory-action, var(--rf-control-h-sm));
+  --name-inset: calc((var(--slot) - var(--rf-line-2)) / 2);
+}
+
+.conversation {
+  position: relative;
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) auto var(--slot);
+  align-items: start;
+  min-width: 0;
+  min-height: var(--slot);
+  padding-inline-start: var(--rf-trajectory-gutter, var(--rf-space-6));
+  margin-block-end: var(--rf-space-1);
+}
+
+.parties {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: var(--rf-space-2xs) var(--rf-space-xs);
+  min-width: 0;
+  padding-block: var(--name-inset);
+  overflow-wrap: anywhere;
+}
+
+.sender > :first-child {
+  position: absolute;
+  inset-inline-start: 0;
+  inset-block-start: calc((var(--slot) - var(--rf-avatar-sm)) / 2);
+}
+
+.conversation time,
+.userByline time {
+  display: flex;
+  align-items: center;
+  justify-content: end;
+  min-height: var(--slot);
+}
+
+.conversation time {
+  grid-column: 2;
+  grid-row: 1;
+  padding-inline-end: var(--rf-trajectory-tick, var(--rf-space-1));
+}
+
+.conversation > [data-overlay] {
+  grid-column: 3;
+  grid-row: 1;
+}
+
+.body {
+  min-width: 0;
+  padding-inline-start: var(--rf-trajectory-gutter, var(--rf-space-6));
+}
+
+.userByline,
+.legacyUser {
+  display: flex;
+  align-items: start;
+  width: 100%;
+  min-width: 0;
+}
+
+.userByline {
+  gap: var(--rf-trajectory-tick, var(--rf-space-1));
+}
+
+.userByline > .byline {
+  display: grid;
+  grid-template-columns:
+    var(--rf-trajectory-gutter, var(--rf-space-6)) minmax(0, 1fr)
+    auto;
+  align-items: start;
+  gap: 0;
+  flex: 1 1 auto;
+}
+
+.userByline > .byline > :first-child {
+  margin-block-start: calc((var(--slot) - var(--rf-avatar-sm)) / 2);
+}
+
+.userByline bdi {
+  padding-block: var(--name-inset);
+}
+
+.legacyBody {
+  display: flex;
+  flex-direction: column;
+  flex: 1 1 auto;
+  min-width: 0;
 }

@@ -211,9 +211,8 @@ describe("ExecToolCard", () => {
     expect(screen.getByTestId("transcript-target")).toHaveTextContent(
       "Run tests",
     );
-    expect(screen.getByTestId("transcript-meta")).toHaveTextContent(
-      "exit 0 · 0.2s",
-    );
+    expect(screen.getByTestId("transcript-meta")).toHaveTextContent(/^exit 0$/);
+    expect(screen.getByTestId("transcript-timing")).toHaveTextContent("0.2s");
     expect(screen.queryByTestId("exec-status-exited")).toBeNull();
     expect(screen.queryByText("exec_shell_1")).toBeNull();
 
@@ -223,7 +222,7 @@ describe("ExecToolCard", () => {
 
     expect(screen.getByText("npm test")).toBeInTheDocument();
     expect(screen.getByText("/workspace")).toBeInTheDocument();
-    expect(screen.getByText("0.2s")).toBeInTheDocument();
+    expect(screen.getAllByText("0.2s")).toHaveLength(2);
     expect(screen.getByText("0")).toBeInTheDocument();
   });
 
@@ -962,9 +961,8 @@ describe("ExecToolCard folded completion and missing results", () => {
       "exited",
     );
     expect(screen.queryByTestId("transcript-status-pill")).toBeNull();
-    expect(screen.getByTestId("transcript-meta")).toHaveTextContent(
-      "exit 0 · 12.0s",
-    );
+    expect(screen.getByTestId("transcript-meta")).toHaveTextContent(/^exit 0$/);
+    expect(screen.getByTestId("transcript-timing")).toHaveTextContent("12.0s");
     expect(screen.queryByRole("button", { name: "Stop" })).toBeNull();
 
     fireEvent.click(screen.getByText("Start dev server"));
@@ -1150,7 +1148,7 @@ describe("ExecToolCard historical rows without extra.exec", () => {
       "data-exec-status",
       "failed",
     );
-    expect(screen.getByTestId("transcript-meta")).toHaveTextContent("1.3s");
+    expect(screen.getByTestId("transcript-timing")).toHaveTextContent("1.3s");
   });
 });
 

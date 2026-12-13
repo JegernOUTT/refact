@@ -1,43 +1,45 @@
-.toolbar {
+.floating {
   position: fixed;
-  z-index: var(--rf-z-fixed);
+  z-index: var(--rf-z-popover);
+  padding: var(--rf-space-1);
+  border: var(--rf-hairline) solid var(--rf-border-strong);
+  border-radius: var(--rf-radius-card);
+  background: var(--rf-surface-overlay);
+  box-shadow: var(--rf-elev-overlay);
+  backdrop-filter: blur(var(--rf-blur-overlay));
+  color: var(--rf-color-fg);
+  font-size: var(--rf-text-1);
+  font-weight: var(--rf-weight-medium);
+  line-height: var(--rf-line-1);
+  user-select: none;
+}
+
+.actions,
+.confirmation > span {
   display: flex;
   align-items: center;
   gap: var(--rf-space-1);
-  padding: var(--rf-space-1) var(--rf-space-2);
-  background: var(--rf-surface-overlay);
-  border: var(--rf-hairline) solid var(--rf-border);
-  border-radius: var(--rf-radius-card);
-  box-shadow: var(--rf-elev-overlay);
-  transform: translateX(-50%);
-  backdrop-filter: blur(var(--rf-blur-overlay));
 }
 
-.item {
-  display: inline-flex;
-  width: var(--rf-control-h-sm);
-  min-width: var(--rf-control-h-sm);
-  height: var(--rf-control-h-sm);
-  align-items: center;
-  justify-content: center;
-  padding: 0;
-  color: var(--rf-color-muted);
-  background: transparent;
-  border: 0;
-  border-radius: var(--rf-radius-ctl);
-  cursor: pointer;
-  transition:
-    color var(--rf-dur-fast) var(--rf-ease-standard),
-    background-color var(--rf-dur-fast) var(--rf-ease-standard);
+.actions [role="alert"] {
+  padding-inline: var(--rf-space-1);
+  color: var(--rf-color-danger);
 }
 
-.item:hover,
-.item:focus-visible {
-  color: var(--rf-color-fg);
-  background: var(--rf-surface-1);
+.divider {
+  width: var(--rf-hairline);
+  height: var(--rf-space-4);
+  background: var(--rf-border-strong);
 }
 
-.item:focus-visible {
-  outline: var(--rf-focus-ring-w) solid var(--rf-focus-ring);
-  outline-offset: var(--rf-hairline);
+.confirmation > span {
+  min-height: var(--rf-control-h-icon-sm);
+  padding-inline: var(--rf-space-xs);
+}
+
+@media (pointer: coarse) {
+  .actions button {
+    width: var(--rf-control-h-lg);
+    height: var(--rf-control-h-lg);
+  }
 }

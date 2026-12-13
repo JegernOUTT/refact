@@ -18,7 +18,12 @@ import {
 } from "../../Tools/AgenticTool/messageReceipt";
 import { peerMailBody, peerMailKindLabel } from "../PeerMailBubble/peerMail";
 import type { AgentDialogProps } from "./AgentDialog";
-import { agentToolExtra, nonBlank, receiptRoute } from "./agentRoute";
+import {
+  acceptedDelivery,
+  agentToolExtra,
+  nonBlank,
+  receiptRoute,
+} from "./agentRoute";
 import { routedDialog, subagentAssignmentDialog } from "./normalizeAgentDialog";
 
 type AgentPreview =
@@ -75,6 +80,14 @@ function outgoingMail(
     alias: route.from.alias,
   };
   const status = humanizeIdentifier(receipt.outcome);
+  if (!acceptedDelivery(receipt)) {
+    return {
+      variant: "note",
+      icon: X,
+      via: "chat mail",
+      text: `Mail not sent · ${status}`,
+    };
+  }
   if (
     record.tool === "engine.chats.withdraw" &&
     kind === "withdrawn" &&
@@ -137,7 +150,8 @@ export function nativeAgentDialog(
     return null;
   const { name, extra, content } = native;
   const { args, malformed } = parseAgenticArgs(native.arguments);
-  if (malformed) return null;
+  if (malformed || extra?.preview === true || args.action === "preview")
+    return null;
   const receipt = extra?.delivery_receipt;
   if (name === "subagent") {
     const route = receiptRoute(receipt);
@@ -157,7 +171,7 @@ export function nativeAgentDialog(
     const assignment = subagentAssignmentDialog({
       task: args.task,
       activeChatId: chatId,
-      preview: args.action === "preview" || extra.preview === true,
+      preview: receipt.preview === true,
       failed: false,
       kind: nonBlank(extra.background_agent_kind)
         ? extra.background_agent_kind
@@ -218,6 +232,8 @@ export function pythonAgentDialogs(
       const matches = mail.filter((row) => correlated(row, record));
       dialog = matches.length === 1 ? outgoingMail(record, matches[0]) : null;
     } else dialog = nativeAgentDialog(record, chatId);
+    if (dialog?.variant === "bubble")
+      dialog = { ...dialog, atMs: record.started_at_ms };
     if (dialog) dialogs.push({ record, dialog });
   }
   return dialogs.sort((left, right) => left.record.seq - right.record.seq);

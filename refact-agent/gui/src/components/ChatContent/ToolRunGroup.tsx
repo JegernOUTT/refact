@@ -1,18 +1,20 @@
 import React from "react";
 import classNames from "classnames";
 import { ChevronDown, Layers } from "lucide-react";
-import type { BackgroundAgentSummary } from "../../services/refact";
 import { shallowEqual } from "react-redux";
 import { useAppSelector } from "../../hooks/useAppSelector";
 import { useReducedMotion } from "../../hooks/useReducedMotion";
 import {
+  selectBackgroundAgentsByThread,
   selectManyToolResultsByThreadAndIds,
+  selectPythonApprovals,
   selectPythonRun,
   selectThreadConfirmationById,
 } from "../../features/Chat/Thread/selectors";
 import type { EventMessage, ToolResult } from "../../services/refact";
 import { normalizeToolName } from "../../utils/toolNameAliases";
-import { agentTranscriptStatus } from "../BackgroundAgentCard/backgroundAgentPresentation";
+import { pythonAgentDialogs } from "./AgentDialog/pythonAgentDialog";
+import { useArchivedResults } from "./ArchivedResults";
 import { useStoredOpen } from "./useStoredOpen";
 import {
   TRANSCRIPT_COLLAPSE_FALLBACK_MS,
@@ -31,6 +33,9 @@ import { ScriptDisplays } from "./ToolCard/ScriptDisplays";
 import type { DisplayItem } from "./ChatContentDisplayItems";
 import {
   formatToolRunDuration,
+  hasFailedDelivery,
+  launchStatus,
+  type BackgroundAgents,
   pinnedToolRunItem,
   summarizeToolRun,
   toolRunCallState,
@@ -48,26 +53,6 @@ import styles from "./ToolRunGroup.module.css";
 import { ToolRunExpandedProvider } from "./useDeferredChatMessages";
 
 type CallFlags = ToolRunCallState & { attention: boolean };
-
-type BackgroundAgents = Partial<Record<string, BackgroundAgentSummary>>;
-
-const NO_AGENTS: BackgroundAgents = {};
-
-function agentNeedsAttention(
-  agents: BackgroundAgents,
-  result: ToolResult | undefined,
-): boolean {
-  const agentId =
-    result?.background_agent_id ??
-    (typeof result?.extra?.background_agent_id === "string"
-      ? result.extra.background_agent_id
-      : undefined);
-  if (!agentId) return false;
-  const agent = agents[agentId];
-  return agent
-    ? agentTranscriptStatus(agent, true, false).status === "needs_you"
-    : false;
-}
 
 function computeCallFlags(
   group: DisplayItemToolRun,
@@ -91,12 +76,44 @@ function computeCallFlags(
       foldedEvents.get(call.id),
       threadId,
     );
+    const name = normalizeToolName(call.function.name);
+    const run =
+      name === "python"
+        ? pythonRunResult(owner.jobResultsByToolId, call.id, result)
+        : undefined;
+    const python = run?.extra;
+    const launches = python?.calls.some((record) => record.tool === "subagent")
+      ? pythonAgentDialogs(python, run?.message, threadId).filter(
+          ({ record, dialog }) =>
+            record.tool === "subagent" && dialog.variant === "bubble",
+        )
+      : [];
+    const children = launches.map(({ record }) =>
+      launchStatus(agents, record.native),
+    );
+    const agent =
+      name === "subagent" ? launchStatus(agents, result) : undefined;
+    const failed =
+      callState.failed ||
+      hasFailedDelivery(owner, call.id) ||
+      children.includes("failed") ||
+      agent === "failed" ||
+      (python !== undefined &&
+        (python.status === "failed" ||
+          python.status === "timed_out" ||
+          python.status === "limit_exceeded" ||
+          python.calls.some(
+            (nested) =>
+              nested.status === "failed" || nested.status === "denied",
+          )));
     const attention =
       pausedIds.has(call.id) ||
       callState.busy ||
-      (normalizeToolName(call.function.name) === "subagent" &&
-        agentNeedsAttention(agents, result));
-    flags.set(call.id, { ...callState, attention });
+      agent === "needs_you" ||
+      children.some((status) => status !== "done") ||
+      (group.merged &&
+        (failed || agent === "cancelled" || python?.status === "cancelled"));
+    flags.set(call.id, { ...callState, failed, python, attention });
   }
   return flags;
 }
@@ -104,7 +121,8 @@ function computeCallFlags(
 function SummaryPart({ part }: { part: ToolRunSummaryPart }) {
   return (
     <>
-      <span className={styles.verb}>{part.verb}</span> {part.rest}
+      <span className={styles.verb}>{part.verb}</span>
+      {part.rest ? ` ${part.rest}` : null}
       {part.stats ? (
         <>
           {" "}
@@ -120,14 +138,26 @@ export type ToolRunGroupProps = {
   group: DisplayItemToolRun;
   threadId: string;
   renderMember: (item: DisplayItem) => React.ReactNode;
+  revealKey?: string;
+  revealNonce?: number;
 };
 
 const _ToolRunGroup: React.FC<ToolRunGroupProps> = ({
   group,
   threadId,
   renderMember,
+  revealKey,
+  revealNonce,
 }) => {
-  const [isOpen, , setOpen] = useStoredOpen(group.key, false);
+  const target =
+    revealKey !== undefined &&
+    group.members.some((member) => member.key === revealKey)
+      ? revealKey
+      : undefined;
+  const [isOpen, , setOpen] = useStoredOpen(group.key, target !== undefined);
+  React.useLayoutEffect(() => {
+    if (target !== undefined) setOpen(true);
+  }, [target, revealNonce, setOpen]);
   const calls = React.useMemo(
     () => group.owners.map((owner) => owner.call),
     [group.owners],
@@ -140,12 +170,15 @@ const _ToolRunGroup: React.FC<ToolRunGroupProps> = ({
     () => selectManyToolResultsByThreadAndIds(threadId, ids),
     [threadId, ids],
   );
-  const results = useAppSelector(selectResults);
+  const results = useArchivedResults(ids, useAppSelector(selectResults));
   const pauseReasons = useAppSelector(
     (state) => selectThreadConfirmationById(state, threadId).pause_reasons,
   );
-  const agents = useAppSelector(
-    (state) => state.chat.threads[threadId]?.background_agents ?? NO_AGENTS,
+  const pythonApprovals = useAppSelector((state) =>
+    selectPythonApprovals(state, threadId),
+  );
+  const agents = useAppSelector((state) =>
+    selectBackgroundAgentsByThread(state, threadId),
   );
   const foldedList = useAppSelector((state) => {
     const index = selectFoldedEventIndexById(
@@ -161,24 +194,31 @@ const _ToolRunGroup: React.FC<ToolRunGroupProps> = ({
       if (event) folded.set(id, event);
     });
     const paused = new Set(pauseReasons.map((reason) => reason.tool_call_id));
+    pythonApprovals.forEach((approval) => paused.add(approval.tool_call_id));
     return computeCallFlags(group, threadId, results, paused, folded, agents);
-  }, [group, threadId, results, ids, foldedList, pauseReasons, agents]);
+  }, [
+    group,
+    threadId,
+    results,
+    ids,
+    foldedList,
+    pauseReasons,
+    pythonApprovals,
+    agents,
+  ]);
   const summary = React.useMemo(
-    () => summarizeToolRun(calls, flags, group.diffsByToolId, group.cards),
-    [calls, flags, group.diffsByToolId, group.cards],
+    () =>
+      summarizeToolRun(calls, flags, group.diffsByToolId, group.cards, group),
+    [group, calls, flags],
   );
-  const collapse = useTranscriptCollapse(isOpen);
-  const resultsById = React.useMemo(
-    () => new Map(results.map((result) => [result.tool_call_id, result])),
-    [results],
-  );
-  const livePythonDisplays = useAppSelector(
+  const collapse = useTranscriptCollapse(isOpen, target === undefined);
+  const livePython = useAppSelector(
     (state) =>
       group.owners.map(({ call }) =>
         !collapse.mounted &&
         call.id &&
         normalizeToolName(call.function.name) === "python"
-          ? selectPythonRun(state, threadId, call.id)?.displays
+          ? selectPythonRun(state, threadId, call.id)
           : undefined,
       ),
     shallowEqual,
@@ -187,18 +227,27 @@ const _ToolRunGroup: React.FC<ToolRunGroupProps> = ({
     ? []
     : group.owners.flatMap<{ key: string; content: React.ReactNode }>(
         ({ call, owner }, index) => {
-          if (normalizeToolName(call.function.name) === "python") {
-            const id = call.id ?? "";
-            const result = resultsById.get(id);
-            const { extra } = pythonRunResult(
-              owner.jobResultsByToolId,
-              id,
-              result,
-            );
+          const id = call.id ?? "";
+          const flag = flags.get(id);
+          const live = livePython[index];
+          if (
+            flag?.attention === true ||
+            (group.merged &&
+              live &&
+              live.status !== "finished" &&
+              !flag?.python)
+          ) {
+            const item = pinnedToolRunItem(owner, call);
+            return [{ key: item.key, content: renderMember(item) }];
+          }
+          if (
+            !group.merged &&
+            normalizeToolName(call.function.name) === "python"
+          ) {
             const displays = pythonDisplayProps(
               id,
-              extra,
-              livePythonDisplays[index],
+              flag?.python,
+              live?.displays,
             );
             return displays
               ? [
@@ -209,10 +258,7 @@ const _ToolRunGroup: React.FC<ToolRunGroupProps> = ({
                 ]
               : [];
           }
-          if (call.id === undefined || flags.get(call.id)?.attention !== true)
-            return [];
-          const item = pinnedToolRunItem(owner, call);
-          return [{ key: item.key, content: renderMember(item) }];
+          return [];
         },
       );
   const [panelNode, setPanelNode] = React.useState<HTMLDivElement | null>(null);
@@ -306,6 +352,7 @@ const _ToolRunGroup: React.FC<ToolRunGroupProps> = ({
     <section
       className={styles.root}
       data-open={isOpen}
+      data-merged={Boolean(summary.label)}
       data-testid="tool-run-group"
       data-transcript-item="true"
     >
@@ -318,7 +365,13 @@ const _ToolRunGroup: React.FC<ToolRunGroupProps> = ({
       >
         <button
           aria-controls={panelId}
-          aria-describedby={summary.failed > 0 || duration ? metaId : undefined}
+          aria-describedby={
+            summary.failed > 0 ||
+            duration !== null ||
+            summary.count !== undefined
+              ? metaId
+              : undefined
+          }
           aria-expanded={isOpen}
           aria-label={summaryText}
           className={styles.toggle}
@@ -334,16 +387,23 @@ const _ToolRunGroup: React.FC<ToolRunGroupProps> = ({
             <Layers aria-hidden focusable="false" strokeWidth={1.5} />
           </span>
           <span className={styles.summary} data-testid="tool-run-summary">
-            {summary.parts.map((part, index) => (
-              <React.Fragment key={part.category}>
-                {index > 0 ? " · " : null}
-                <SummaryPart part={part} />
-              </React.Fragment>
-            ))}
+            {summary.label ? (
+              <span className={styles.verb}>{summary.label}</span>
+            ) : (
+              summary.parts.map((part, index) => (
+                <React.Fragment key={part.category}>
+                  {index > 0 ? " · " : null}
+                  <SummaryPart part={part} />
+                </React.Fragment>
+              ))
+            )}
           </span>
           <span className={styles.spacer} />
         </button>
         <span id={metaId} className={styles.metaGroup}>
+          {summary.count ? (
+            <span data-tool-run-count="">{summary.count}</span>
+          ) : null}
           {summary.failed > 0 ? (
             <span
               className={styles.pill}
@@ -382,10 +442,28 @@ const _ToolRunGroup: React.FC<ToolRunGroupProps> = ({
           onTransitionEnd={collapse.onTransitionEnd}
         >
           <div className={styles.panelShell}>
+            {summary.label && (
+              <p data-tool-run-details="">
+                {summary.interval &&
+                  `${new Date(
+                    summary.interval.start,
+                  ).toLocaleTimeString()} – ${new Date(
+                    summary.interval.end,
+                  ).toLocaleTimeString()} · `}
+                {group.members.length === 1
+                  ? "1 entry"
+                  : `${group.members.length} entries`}
+                {duration && ` · ${duration} elapsed`}
+              </p>
+            )}
             <div className={styles.members} data-testid="tool-run-members">
               <ToolRunExpandedProvider value={isOpen}>
                 {group.members.map((member) => (
-                  <div className={styles.member} key={member.key}>
+                  <div
+                    className={styles.member}
+                    key={member.key}
+                    data-member-key={member.key}
+                  >
                     {renderMember(member)}
                   </div>
                 ))}

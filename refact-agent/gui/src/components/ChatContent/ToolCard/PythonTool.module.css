@@ -125,15 +125,7 @@
   margin: 0;
   padding: 0;
   list-style: none;
-}
-.compactCallRow {
-  display: flex;
-  align-items: center;
-  gap: var(--rf-space-2);
-  min-width: 0;
-  min-height: var(--rf-transcript-row-h);
-  padding-inline: var(--rf-space-1);
-  font-size: var(--rf-transcript-meta-size);
+  padding-inline-start: var(--rf-trajectory-indent, 20px);
 }
 .compactCallTitle,
 .compactCallMeta {
@@ -152,6 +144,7 @@
 .compactCallMeta {
   max-width: 48%;
   color: var(--rf-color-muted);
+  font-size: var(--rf-transcript-meta-size);
   font-variant-numeric: tabular-nums;
 }
 .compactCalls .compactDiffs {
@@ -171,13 +164,16 @@
   min-width: 0;
 }
 .callRow {
-  display: flex;
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) auto var(--rf-trajectory-time, 82px) var(
+      --rf-trajectory-action,
+      26px
+    );
   align-items: center;
-  gap: var(--rf-space-2);
   width: 100%;
   min-width: 0;
   min-height: var(--rf-transcript-row-h);
-  padding: 0 var(--rf-space-1);
+  padding: var(--rf-space-2xs) 0;
   color: var(--rf-color-fg);
   background: transparent;
   border: 0;
@@ -186,22 +182,43 @@
   font: inherit;
   text-align: start;
 }
+.callTitle {
+  display: flex;
+  align-items: center;
+  min-width: 0;
+  gap: var(--rf-space-1);
+  font-size: var(--rf-transcript-title-size);
+}
 .callRow:hover {
   background: var(--rf-surface-1);
 }
 .chevron {
-  flex: 0 0 auto;
-  transition: transform var(--rf-dur-fast) var(--rf-ease-standard);
+  justify-self: center;
+  color: var(--rf-color-muted);
+  width: var(--rf-icon-sm);
+  height: var(--rf-icon-sm);
 }
-.chevronOpen {
+.callRow[aria-expanded="true"] .chevron {
   transform: rotate(90deg);
 }
 .callIcon {
   display: inline-flex;
   flex: 0 0 auto;
 }
+[data-element="ChatContent"] .callIcon {
+  margin-inline-end: calc(
+    var(--rf-trajectory-indent) - var(--rf-icon-sm) - var(--rf-space-1)
+  );
+}
+[data-element="ChatContent"] .callName {
+  flex-shrink: 0;
+}
 .callName {
-  flex: 0 0 auto;
+  min-width: 0;
+  max-width: 60%;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
   font-family: var(--rf-font-mono);
   font-size: var(--rf-transcript-mono-size);
   font-weight: var(--rf-weight-semibold);
@@ -216,24 +233,45 @@
   text-overflow: ellipsis;
   white-space: nowrap;
 }
-.callWaiting {
-  flex: 0 0 auto;
-  color: var(--rf-color-warning);
-  font-size: var(--rf-transcript-meta-size);
-  font-weight: var(--rf-weight-semibold);
-}
-.callMeta {
-  flex: 0 0 auto;
+.callTags {
+  display: flex;
+  align-items: center;
+  justify-content: end;
+  flex-wrap: wrap;
+  column-gap: var(--rf-space-1);
+  max-width: 18ch;
+  text-align: end;
   color: var(--rf-color-muted);
   font-size: var(--rf-transcript-meta-size);
   font-variant-numeric: tabular-nums;
-  white-space: nowrap;
+}
+.callTags:not(:empty) {
+  margin-inline-start: var(--rf-space-1);
+}
+.callWaiting {
+  color: var(--rf-color-warning);
+  font-weight: var(--rf-weight-medium);
+}
+.call:is([data-status="failed"], [data-status="denied"]) .callStatus {
+  color: var(--rf-color-danger);
+}
+.callTiming {
+  composes: timing from "../TranscriptItem/TranscriptItem.module.css";
+  padding-inline-end: var(--rf-trajectory-tick, 4px);
 }
 .callBody {
   display: grid;
   gap: var(--rf-space-2);
   min-width: 0;
-  padding: var(--rf-space-1) 0 var(--rf-space-3) var(--rf-space-6);
+  padding: var(--rf-space-1) 0 var(--rf-space-3)
+    var(--rf-trajectory-indent, 20px);
+}
+.compactCalls .callBody {
+  margin-block: var(--rf-space-1) var(--rf-space-2);
+  margin-inline-end: var(--rf-trajectory-action, 26px);
+  padding: var(--rf-space-2);
+  border-radius: var(--rf-radius-ctl);
+  background: var(--rf-surface-1);
 }
 .callResult {
   display: grid;
@@ -317,9 +355,9 @@
 }
 
 /* Script card */
-/* The meta keeps its width; the title gives way. */
 .scriptRow [data-testid="transcript-meta"] {
-  flex: 0 0 auto;
+  flex: none;
+  max-width: 45%;
 }
 .scriptRow {
   container: script-row / inline-size;
@@ -342,9 +380,6 @@
 .monoTitle.monoTitle.monoTitle.monoTitle {
   font-family: var(--rf-font-mono);
   font-size: var(--rf-transcript-mono-size);
-}
-.elapsed {
-  font-variant-numeric: tabular-nums;
 }
 .body {
   display: grid;
@@ -730,18 +765,39 @@
   min-width: 0;
   overflow-x: auto;
 }
-/* Nested transcript rows keep their own chevron state inside the open card. */
-.body [data-open="false"] [data-testid="transcript-chevron"] {
-  transform: none;
+@container trajectory (max-width: 500px) {
+  .callTags {
+    max-width: 11ch;
+    overflow-wrap: anywhere;
+  }
+  .compactCalls .callBody {
+    margin-inline-end: 0;
+  }
+}
+
+@container trajectory (max-width: 300px) {
+  .callRow:has(> .callTags:not(:empty)) .callTitle {
+    grid-column: 1 / 3;
+  }
+  .callTags:not(:empty) {
+    grid-area: 2 / 1 / 3 / -1;
+    justify-content: start;
+    margin-inline-start: 0;
+    max-width: none;
+  }
+
+  /* Keep a short count alongside a title even in a nested card. */
+  [data-element="ChatContent"] .scriptRow [data-testid="transcript-meta"] {
+    max-width: 4.5ch;
+    line-height: calc(var(--rf-transcript-row-h) / 2 - var(--rf-space-2xs));
+    max-height: 2lh;
+    white-space: normal;
+  }
 }
 
 @media (max-width: 560px) {
-  .callMeta {
-    display: none;
-  }
-
   .callBody {
-    padding-inline-start: var(--rf-space-2);
+    padding-inline-start: var(--rf-trajectory-indent, var(--rf-space-2));
   }
   .arg {
     grid-template-columns: minmax(0, 1fr);

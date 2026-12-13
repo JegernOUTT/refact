@@ -27,6 +27,7 @@ import type {
   ToolMessage,
 } from "../../services/refact/types";
 import { ToolContent } from "./ToolsContent";
+import { ShowInTraceContext } from "./ShowInTraceContext";
 import { pythonCall } from "../../__tests__/pythonFixtures";
 import * as chatCommands from "../../services/refact/chatCommands";
 import { formatAgentActionCommand } from "./AgentStatusModel";
@@ -381,6 +382,47 @@ function openToolCard() {
 }
 
 describe("ToolsContent routing", () => {
+  it("associates row timing and trace actions with the right tool, even after hidden calls", () => {
+    const calls = [
+      makeToolCall("activate_skill", "hidden"),
+      {
+        ...makeToolCall("cat", "read", { paths: "notes.md" }),
+        started_at_ms: 300,
+        completed_at_ms: 625,
+      },
+      {
+        ...makeToolCall("tree", "files", { path: "src" }),
+        started_at_ms: 999,
+        completed_at_ms: 929,
+      },
+    ];
+    const chat = createDefaultChatState();
+    chat.threads[chat.current_thread_id].thread.messages = [
+      makeToolMessage("read", "notes"),
+      makeToolMessage("files", "files"),
+    ];
+    const trace = vi.fn();
+    const { container } = render(
+      <ShowInTraceContext.Provider value={trace}>
+        <ToolContent toolCalls={calls} />
+      </ShowInTraceContext.Provider>,
+      { preloadedState: { chat } },
+    );
+    const row = container.querySelector<HTMLElement>(
+      '[data-trajectory-tool="read"]',
+    );
+    if (!row) throw new Error("missing tool row");
+    expect(screen.getByTestId("transcript-timing")).toHaveTextContent("325 ms");
+    expect(row).toContainElement(screen.getByTestId("transcript-timing"));
+    expect(
+      container.querySelector('[data-trajectory-tool="files"]'),
+    ).not.toHaveTextContent("ms");
+    expect(screen.queryByRole("button", { name: "Show in trace" })).toBeNull();
+    fireEvent.click(within(row).getByTestId("transcript-toggle"));
+    fireEvent.click(within(row).getByRole("button", { name: "Show in trace" }));
+    expect(trace).toHaveBeenCalledWith("read");
+  });
+
   it("missing results follow only their owning busy call group and remain unknown in idle or absent sessions", () => {
     const chat = createDefaultChatState();
     const currentThreadId = chat.current_thread_id;
@@ -1453,9 +1495,11 @@ describe("neutral dedicated outcome regressions", () => {
         "data-status",
         status,
       );
-      expect(Boolean(container.querySelector(".lucide-loader-circle"))).toBe(
-        busy,
-      );
+      const indicator = within(
+        screen.getByTestId("transcript-icon"),
+      ).queryByTestId("logo-animation");
+      if (busy) expect(indicator).toHaveAttribute("data-variant", "metronome");
+      else expect(indicator).toBeNull();
       expect(container.querySelector(".lucide-circle-check")).toBeNull();
       expect(screen.queryByTestId("generic-tool")).toBeNull();
       expect(container.querySelector("button")).toHaveAttribute(

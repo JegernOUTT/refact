@@ -4,7 +4,7 @@ import { useThreadId } from "../../features/Chat/Thread";
 import { selectMessagesById } from "../../features/Chat/Thread/selectors";
 import { normalizeToolName } from "../../utils/toolNameAliases";
 
-const FINAL_REPORT_TOOLS = new Set(["task_done", "agent_finish"]);
+export const FINAL_REPORT_TOOLS = new Set(["task_done", "agent_finish"]);
 
 export function selectLatestFinalReportId(
   state: RootState,

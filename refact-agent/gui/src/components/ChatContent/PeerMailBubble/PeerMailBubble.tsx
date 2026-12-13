@@ -4,6 +4,7 @@ import {
   eventContentText,
   type EventMessage,
 } from "../../../services/refact/types";
+import { eventTimestamp } from "../EventRow/eventTimestamp";
 import { AgentDialog, type AgentDialogMeta } from "../AgentDialog";
 import { peerMailBody, peerMailKindLabel, type PeerMail } from "./peerMail";
 
@@ -46,6 +47,7 @@ export const PeerMailBubble: React.FC<PeerMailBubbleProps> = ({
       label={kind}
       body={peerMailBody(eventContentText(event.content))}
       status={mail.status}
+      timestamp={eventTimestamp(event)?.slice(0, 5)}
       meta={meta}
     />
   );

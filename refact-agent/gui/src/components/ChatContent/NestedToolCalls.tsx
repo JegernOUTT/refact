@@ -4,10 +4,14 @@ import {
   useContext,
   useId,
   useMemo,
+  useRef,
   useState,
 } from "react";
 import classNames from "classnames";
 import { ChevronRight } from "lucide-react";
+import { useRememberedState } from "./ToolCard/useRememberedState";
+import { ElapsedTime } from "./TranscriptItem/ElapsedTime";
+import { useTranscriptAnchoredToggle } from "./TranscriptItem/useTranscriptAnchoredToggle";
 import type {
   DiffChunk,
   DiffMessage,
@@ -117,11 +121,13 @@ export function NestedToolCalls({
   waitingCallIds,
   root,
   limit = VISIBLE_CALLS,
+  live = false,
 }: {
   calls: readonly PythonCallRecord[];
   waitingCallIds?: ReadonlySet<string>;
   root?: WorkspaceRoots;
   limit?: number;
+  live?: boolean;
 }) {
   const rows = useMemo(
     () =>
@@ -149,7 +155,12 @@ export function NestedToolCalls({
       {rows.slice(hidden).map(({ record, diffs }) => {
         const card = renderNativeCard(record);
         return card ? (
-          <li key={record.seq} className={styles.call}>
+          <li
+            key={record.seq}
+            className={styles.call}
+            data-nested-call-id={record.call_id}
+            data-nested-call-seq={record.seq}
+          >
             {card}
           </li>
         ) : (
@@ -157,6 +168,7 @@ export function NestedToolCalls({
             key={record.seq}
             record={record}
             diffs={diffs}
+            live={live}
             waiting={waitingCallIds?.has(record.call_id) ?? false}
             root={root}
           />
@@ -462,14 +474,18 @@ function CompactDiffs({
 }
 
 export function PythonCompactCalls({
+  stateKey,
   calls,
   changes,
   roots,
+  live,
   waitingCallIds,
 }: {
+  stateKey?: string;
   calls: readonly PythonCallRecord[];
   changes: readonly ScriptChange[];
   roots: WorkspaceRoots;
+  live: boolean;
   waitingCallIds: ReadonlySet<string>;
 }) {
   const { rows, looseDiffs } = useMemo(() => {
@@ -477,16 +493,19 @@ export function PythonCompactCalls({
     const rows = [...calls]
       .sort((a, b) => a.seq - b.seq)
       .map((record) => {
-        const chunks = diffMessagesFor(record)[0].content;
+        const messages = diffMessagesFor(record);
         return {
           record,
-          chunks,
-          diffs: chunks.filter((diff) => remaining.delete(diff)),
+          messages,
+          diffs: messages[0].content.filter((diff) => remaining.delete(diff)),
         };
       });
     return { rows, looseDiffs: [...remaining] };
   }, [calls, changes]);
-  const [showAll, setShowAll] = useState(false);
+  const [showAll, setShowAll] = useRememberedState(
+    stateKey && `${stateKey}:show-all`,
+    false,
+  );
   const preview = rows.filter(
     ({ record, diffs }, index) =>
       showAll ||
@@ -505,21 +524,27 @@ export function PythonCompactCalls({
               <button
                 type="button"
                 className={styles.linkButton}
+                data-show-more-calls=""
                 onClick={() => setShowAll(true)}
               >
                 Show {hidden} more {hidden === 1 ? "call" : "calls"}
               </button>
             </li>
           )}
-          {preview.map(({ record, chunks, diffs }) => (
-            <li key={record.seq} className={styles.call}>
-              <CompactCallRow
-                record={record}
-                chunks={chunks}
-                waiting={waitingCallIds.has(record.call_id)}
-              />
-              {diffs.length > 0 && <CompactDiffs diffs={diffs} roots={roots} />}
-            </li>
+          {preview.map(({ record, messages, diffs }) => (
+            <NestedCallRow
+              key={record.seq}
+              record={record}
+              diffs={messages}
+              compact
+              stateKey={stateKey && `${stateKey}:call:${record.seq}`}
+              live={live}
+              root={roots}
+              waiting={waitingCallIds.has(record.call_id)}
+              preview={
+                diffs.length > 0 && <CompactDiffs diffs={diffs} roots={roots} />
+              }
+            />
           ))}
         </ol>
       )}
@@ -530,36 +555,21 @@ export function PythonCompactCalls({
   );
 }
 
-const CompactCallRow = memo(function CompactCallRow({
+function CompactCallTitle({
   record,
   chunks,
-  waiting,
 }: {
   record: PythonCallRecord;
   chunks: DiffChunk[];
-  waiting: boolean;
 }) {
-  const status: CallStatusKey =
-    waiting && record.status === "running" ? "waiting" : record.status;
-  const view = CALL_STATUS[status];
   const label = compactCallLabel(record, chunks);
   const title = [rowText(label.verb) ?? "Tool", rowText(label.target)];
-  const tokens = isModelCall(record) ? callTokens(record) : undefined;
-  const meta = [
-    label.meta,
-    APPROVAL_LABEL[record.approval],
-    tokens !== undefined ? `${compactCount(tokens)} tokens` : undefined,
-    record.duration_ms !== null &&
-    !label.meta &&
-    label.verb !== "Read" &&
-    !COMPACT_SEARCH[normalizeToolName(record.tool) ?? record.tool]
-      ? formatCallDuration(record.duration_ms)
-      : undefined,
-  ]
-    .filter(Boolean)
-    .join(" · ");
+  const meta =
+    label.meta && record.duration_ms !== null && EXIT_SUMMARY.test(label.meta)
+      ? label.meta.replace(/ · \d+(?:\.\d+)? (?:ms|s|m)\b/u, "")
+      : label.meta;
   return (
-    <div className={styles.compactCallRow} data-status={status}>
+    <>
       <span
         className={styles.compactCallTitle}
         title={title.filter(Boolean).join(" ")}
@@ -567,37 +577,38 @@ const CompactCallRow = memo(function CompactCallRow({
         <span className={styles.compactCallVerb}>{title[0]}</span>
         {title[1] && <> {title[1]}</>}
       </span>
-      {status !== "ok" && (
-        <span
-          className={
-            status === "waiting" ? styles.callWaiting : styles.callMeta
-          }
-        >
-          {status === "waiting" ? "Waiting for your approval" : view.label}
-        </span>
-      )}
       {meta && (
         <span className={styles.compactCallMeta} title={visibleText(meta)}>
           {visibleText(meta)}
         </span>
       )}
-    </div>
+    </>
   );
-});
+}
 
 const NestedCallRow = memo(function NestedCallRow({
   record,
   diffs,
   waiting,
   root,
+  live,
+  compact = false,
+  stateKey,
+  preview,
 }: {
   record: PythonCallRecord;
   diffs: DiffMessage[];
   waiting: boolean;
   root?: WorkspaceRoots;
+  live: boolean;
+  compact?: boolean;
+  stateKey?: string;
+  preview?: React.ReactNode;
 }) {
-  const [open, setOpen] = useState(false);
+  const [open, setOpen] = useRememberedState(stateKey, false);
   const bodyId = useId();
+  const body = useRef<HTMLDivElement>(null);
+  const toggle = useTranscriptAnchoredToggle(body);
   const status: CallStatusKey =
     waiting && record.status === "running" ? "waiting" : record.status;
   const view = CALL_STATUS[status];
@@ -605,12 +616,14 @@ const NestedCallRow = memo(function NestedCallRow({
   const engine = isEngineTool(record.tool);
   const summary = useMemo(
     () =>
-      model
-        ? modelCallSummary(record)
-        : engine
-          ? engineCallSummary(record)
-          : summarizePythonArgs(record.args_preview, root),
-    [engine, model, record, root],
+      compact
+        ? null
+        : model
+          ? modelCallSummary(record)
+          : engine
+            ? engineCallSummary(record)
+            : summarizePythonArgs(record.args_preview, root),
+    [compact, engine, model, record, root],
   );
   const tokens = model ? callTokens(record) : undefined;
   const args = useMemo(
@@ -619,53 +632,76 @@ const NestedCallRow = memo(function NestedCallRow({
   );
   const approval = APPROVAL_LABEL[record.approval];
   return (
-    <li className={styles.call} data-status={status}>
+    <li
+      className={styles.call}
+      data-status={status}
+      data-nested-call-id={record.call_id}
+      data-nested-call-seq={record.seq}
+    >
       <button
         type="button"
         className={styles.callRow}
         aria-expanded={open}
         aria-controls={bodyId}
-        onClick={() => setOpen((value) => !value)}
+        onClick={(event) =>
+          toggle.run(event.currentTarget, () => setOpen(!open))
+        }
+        onKeyDown={toggle.prepare}
+        onPointerDown={toggle.prepare}
       >
-        <Icon
-          icon={ChevronRight}
-          size="sm"
-          tone="muted"
-          className={classNames(styles.chevron, open && styles.chevronOpen)}
-        />
-        <span className={styles.callIcon} title={view.label}>
-          <Icon
-            icon={view.icon}
-            size="sm"
-            tone={CALL_STATUS_TONE[status]}
-            className={view.className}
-          />
+        <span className={styles.callTitle}>
+          {compact ? (
+            <CompactCallTitle record={record} chunks={diffs[0].content} />
+          ) : (
+            <>
+              <span className={styles.callIcon} title={view.label}>
+                <Icon
+                  icon={view.icon}
+                  size="sm"
+                  tone={CALL_STATUS_TONE[status]}
+                  className={view.className}
+                />
+              </span>
+              {status !== "waiting" && (
+                <span className={styles.srOnly}>{view.label}</span>
+              )}
+              <span className={styles.callName}>{record.tool}</span>
+              <span className={styles.callSummary} title={summary ?? undefined}>
+                {summary}
+              </span>
+            </>
+          )}
         </span>
-        {status !== "waiting" && (
-          <span className={styles.srOnly}>{view.label}</span>
-        )}
-        <span className={styles.callName}>{record.tool}</span>
-        <span className={styles.callSummary} title={summary || undefined}>
-          {summary}
+        <span className={styles.callTags}>
+          {status === "waiting" ? (
+            <span className={styles.callWaiting}>
+              Waiting for your approval
+            </span>
+          ) : (
+            compact &&
+            status !== "ok" && (
+              <span className={styles.callStatus}>{view.label}</span>
+            )
+          )}
+          {approval && <span>{approval}</span>}
+          {tokens !== undefined && <span>{compactCount(tokens)} tokens</span>}
         </span>
-        {status === "waiting" && (
-          <span className={styles.callWaiting}>Waiting for your approval</span>
-        )}
-        {approval && <span className={styles.callMeta}>{approval}</span>}
-        {tokens !== undefined && (
-          <span className={styles.callMeta}>{compactCount(tokens)} tokens</span>
-        )}
-        {record.duration_ms !== null && (
-          <span className={styles.callMeta}>
-            {formatCallDuration(record.duration_ms)}
-          </span>
-        )}
+        <span className={styles.callTiming}>
+          {record.duration_ms !== null
+            ? formatCallDuration(record.duration_ms)
+            : live &&
+              record.status === "running" && (
+                <ElapsedTime started={record.started_at_ms} />
+              )}
+        </span>
+        <ChevronRight aria-hidden className={styles.chevron} />
       </button>
       {open && (
-        <div id={bodyId} className={styles.callBody}>
+        <div id={bodyId} ref={body} className={styles.callBody}>
           <CallDetails record={record} diffs={diffs} args={args} root={root} />
         </div>
       )}
+      {preview}
     </li>
   );
 });

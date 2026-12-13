@@ -991,6 +991,7 @@ function buildDisplayItemsFromIndex(
   isStreaming: boolean,
   hiddenQaIndices: Set<number>,
   startIndex: number,
+  trace = false,
 ): DisplayItem[] {
   const items: DisplayItem[] = [];
   if (startIndex >= messages.length) return items;
@@ -1064,6 +1065,7 @@ function buildDisplayItemsFromIndex(
     if (event) {
       const dialog = agentEventDialog(event);
       if (
+        !trace &&
         foldedEvents.has(i) &&
         !(dialog && incomingRoute(event)?.kind === "subagent_finished")
       )
@@ -1509,6 +1511,7 @@ function tryParseSkillActivated(
 export function buildDisplayItems(
   messages: ChatMessages,
   isStreaming: boolean,
+  trace = false,
 ): DisplayItem[] {
   if (messages.length === 0) return [];
   return withEventRunPositions(
@@ -1517,6 +1520,7 @@ export function buildDisplayItems(
       isStreaming,
       computeHiddenQaMessageIndices(messages),
       0,
+      trace,
     ),
   );
 }

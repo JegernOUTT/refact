@@ -8,6 +8,7 @@ import { sameSettingsConnection } from "../../features/Chat/Thread/versionedSett
 import { useAppSelector } from "../../hooks/useAppSelector";
 import { fetchChatMessageDetail } from "../../services/refact/chatMessageDetail";
 import type { ChatMessage } from "../../services/refact/types";
+import { SourceCode } from "../Markdown/Pre";
 import { Button } from "../ui";
 import { buildDisplayItems, type DisplayItem } from "./ChatContentDisplayItems";
 
@@ -87,7 +88,19 @@ export function DeferredHistoryMessage({
       });
     return () => request.abort();
   }, [attempt, chatId, index, message, positional, revision, store]);
-  if (!loaded && !error) return null;
+  if (!loaded && !error) {
+    return (
+      <Flex
+        aria-busy="true"
+        align="center"
+        minHeight="calc(var(--rf-transcript-row-h) + 2 * var(--rf-row-pad))"
+      >
+        <Text size="1" color="gray">
+          Loading message…
+        </Text>
+      </Flex>
+    );
+  }
   const items = loaded ? buildDisplayItems([loaded], false) : [];
   return (
     <Flex direction="column" gap="2" align={loaded ? "stretch" : "start"}>
@@ -96,11 +109,13 @@ export function DeferredHistoryMessage({
           {items.length > 0 ? (
             items.map((item) => <div key={item.key}>{render(item)}</div>)
           ) : (
-            <pre>
-              {typeof loaded.content === "string"
-                ? loaded.content
-                : JSON.stringify(loaded, null, 2)}
-            </pre>
+            <SourceCode
+              code={
+                typeof loaded.content === "string"
+                  ? loaded.content
+                  : JSON.stringify(loaded, null, 2)
+              }
+            />
           )}
         </>
       ) : error ? (

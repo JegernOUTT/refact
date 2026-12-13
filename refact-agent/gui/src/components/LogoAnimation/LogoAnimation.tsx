@@ -3,6 +3,7 @@ import classNames from "classnames";
 import styles from "./LogoAnimation.module.css";
 
 export type LogoAnimationProps = {
+  compact?: boolean;
   isWaiting: boolean;
   isStreaming: boolean;
   size?: "1" | "2" | "3" | "4" | "5" | "6" | "7" | "8" | "9";
@@ -77,6 +78,7 @@ export const LogoAnimation: React.FC<LogoAnimationProps> = ({
   isWaiting,
   isStreaming,
   size = "8",
+  compact = false,
 }) => {
   const [variant, setVariant] = React.useState<StreamVariant>(() =>
     pickVariant(),
@@ -84,32 +86,42 @@ export const LogoAnimation: React.FC<LogoAnimationProps> = ({
   const wasStreamingRef = React.useRef(isStreaming);
 
   React.useEffect(() => {
-    if (isStreaming && !wasStreamingRef.current) {
+    if (!compact && isStreaming && !wasStreamingRef.current) {
       // New streaming episode: pick a fresh animation so it never gets stale.
       setVariant((previous) => pickVariant(previous));
     }
     wasStreamingRef.current = isStreaming;
-  }, [isStreaming]);
+  }, [compact, isStreaming]);
 
   if (!isStreaming && !isWaiting) return false;
 
-  const style = { fontSize: `var(--font-size-${size})` };
+  const style = compact ? undefined : { fontSize: `var(--font-size-${size})` };
+  const current = compact ? "metronome" : variant;
 
   if (isStreaming) {
     return (
       <span
-        className={classNames(styles.root, styles.stream, styles[variant])}
+        className={classNames(
+          styles.root,
+          styles.stream,
+          styles[current],
+          compact && styles.compact,
+        )}
         style={style}
         data-testid="logo-animation"
-        data-variant={variant}
+        data-variant={current}
       >
-        {variantContent(variant)}
+        {variantContent(current)}
       </span>
     );
   }
 
   return (
-    <span className={styles.waiting} style={style} data-testid="logo-animation">
+    <span
+      className={classNames(styles.waiting, compact && styles.compact)}
+      style={style}
+      data-testid="logo-animation"
+    >
       <span className={styles.dot} />
       <span className={styles.dot} />
     </span>

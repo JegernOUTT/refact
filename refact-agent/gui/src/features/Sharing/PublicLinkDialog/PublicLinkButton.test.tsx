@@ -131,7 +131,7 @@ describe("public link management", () => {
     expect(fetchMock).not.toHaveBeenCalled();
   });
 
-  it("offers a message link only when a user attachment has shareable text", () => {
+  it("offers a message link only when a user attachment has shareable text", async () => {
     const message = (text: string) =>
       scope(
         <ChatThreadProvider chatId="rendered">
@@ -146,7 +146,8 @@ describe("public link management", () => {
           </UserInput>
         </ChatThreadProvider>,
       );
-    const { rerender } = render(message("Caption"));
+    const { user, rerender } = render(message("Caption"));
+    await user.click(button("Message actions"));
     expect(button("Public link to this message")).toBeInTheDocument();
     rerender(message(" "));
     expect(button("Edit message")).toBeInTheDocument();
@@ -159,6 +160,7 @@ describe("public link management", () => {
     createResult();
     const footer = <MessageFooter messageId="m1" onCopy={vi.fn()} />;
     const { user, rerender } = render(scope(footer));
+    await user.click(button("Message actions"));
     expect(
       screen.queryByRole("button", { name: "Public link to this message" }),
     ).toBeNull();
@@ -167,6 +169,7 @@ describe("public link management", () => {
         <ChatThreadProvider chatId="rendered">{footer}</ChatThreadProvider>,
       ),
     );
+    await user.click(button("Message actions"));
     const trigger = button("Public link to this message");
     await user.click(trigger);
     expect(

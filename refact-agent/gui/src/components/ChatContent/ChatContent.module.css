@@ -6,6 +6,7 @@
 }
 
 .chatRoot {
+  container: trajectory / inline-size;
   display: flex;
   flex-direction: column;
   min-height: 0;
@@ -20,6 +21,26 @@
   max-width: var(--container-4, 1136px);
   margin-inline: auto;
   overflow: hidden;
+}
+
+.chatRoot > * {
+  --rf-trajectory-avatar: 22px;
+  --rf-trajectory-gutter: 32px;
+  --rf-trajectory-indent: 20px;
+  --rf-trajectory-action: 26px;
+  --rf-trajectory-time: 82px;
+  --rf-trajectory-tick: 4px;
+}
+
+@container trajectory (max-width: 500px) {
+  .chatRoot > * {
+    --rf-trajectory-avatar: 20px;
+    --rf-trajectory-gutter: 27px;
+    --rf-trajectory-indent: 14px;
+    --rf-trajectory-action: 24px;
+    --rf-trajectory-time: 64px;
+    --rf-trajectory-tick: 2px;
+  }
 }
 
 .chatColumn {
@@ -75,6 +96,11 @@
   width: 100%;
   max-width: calc(var(--rf-content-max) + var(--rf-space-6));
   margin-inline: auto;
+}
+
+.chatRoot .readingWidth,
+.chatRoot .readingWidth ~ [data-overlay="false"] {
+  max-width: 100%;
 }
 
 .userInput {
@@ -242,6 +268,24 @@
   margin-top: 0 !important;
 }
 
+.chatRoot [data-trajectory-highlight] {
+  animation: trajectory-focus 1.4s var(--rf-ease-standard);
+  outline: var(--rf-hairline) solid var(--rf-color-accent-soft);
+  outline-offset: calc(-1 * var(--rf-focus-ring-w));
+}
+@keyframes trajectory-focus {
+  from {
+    background-color: var(--rf-color-accent-soft);
+  }
+  to {
+    background-color: transparent;
+  }
+}
+@media (prefers-reduced-motion: reduce) {
+  .chatRoot [data-trajectory-highlight] {
+    animation: none;
+  }
+}
 .transcriptScrollRegion {
   position: relative;
   flex: 1 1 auto;
@@ -296,6 +340,37 @@
 
 .virtuosoItem {
   min-height: 1px;
+}
+
+.chatRoot[data-stream-phase]
+  :is([data-assistant-prose][data-streaming], [data-streaming-thought])
+  > div:last-child
+  > :is(p, h1, h2, h3, h4, h5, h6):last-child::after,
+.chatRoot[data-stream-phase]
+  :is([data-assistant-prose][data-streaming], [data-streaming-thought])
+  > div:last-child
+  > :is(ul, ol):last-child
+  > li:last-child::after {
+  content: "";
+  position: absolute;
+  pointer-events: none;
+  margin-inline-start: var(--rf-space-2xs);
+  margin-top: 0.22em;
+  width: var(--rf-space-2xs);
+  height: 1.05em;
+  background: var(--rf-color-accent);
+  animation: writing-caret var(--rf-motion-spin-duration) step-end infinite;
+  animation-play-state: var(--writing-motion, paused);
+}
+@media (prefers-reduced-motion: no-preference) {
+  :global(html:not([data-reduced-motion="on"])) .chatRoot[data-stream-phase] {
+    --writing-motion: running;
+  }
+}
+@keyframes writing-caret {
+  50% {
+    opacity: 0.26;
+  }
 }
 
 .transcriptFooter {

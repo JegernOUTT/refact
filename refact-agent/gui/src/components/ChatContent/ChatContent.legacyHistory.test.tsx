@@ -218,6 +218,7 @@ describe("historical chat messages with workspace checkpoint metadata", () => {
     const { user } = render(<ChatContent onStopStreaming={() => undefined} />, {
       store,
     });
+    await user.click(screen.getByRole("button", { name: "Message actions" }));
     await user.click(screen.getByRole("button", { name: "Branch from here" }));
     await waitFor(() =>
       expect(store.getState().chat.current_thread_id).toBe(target),
@@ -252,6 +253,7 @@ describe("historical chat messages with workspace checkpoint metadata", () => {
     expect(
       screen.queryByRole("button", { name: "Revert agent changes" }),
     ).not.toBeInTheDocument();
+    await user.click(screen.getByRole("button", { name: "Message actions" }));
     await user.click(screen.getByRole("button", { name: "Branch from here" }));
     await vi.waitFor(() =>
       expect(receivedCommand).toHaveBeenCalledWith(

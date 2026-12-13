@@ -134,12 +134,30 @@ describe("AgentDialogBubble", () => {
     expect(within(bubble).queryByText("chat-2")).toBeNull();
   });
 
-  it("draws decorative avatars seeded by the visible names", () => {
+  it("shows the clock once in the byline and exposes the receipt separately from the inert body", async () => {
+    const { user } = render(<AgentDialogBubble {...base} atMs={1234} />);
+    const article = screen.getByRole("article", { name: base.ariaLabel });
+    const header = article.querySelector(`.${styles.header}`);
+    expect(header?.querySelector("time")).toHaveAttribute(
+      "datetime",
+      new Date(1234).toISOString(),
+    );
+    expect(article.querySelectorAll("time")).toHaveLength(1);
+    const receipt = within(article).getByLabelText(
+      `Receipt: ${base.ariaLabel}`,
+    );
+    expect(receipt.closest("details")).not.toHaveAttribute("open");
+    await user.click(receipt);
+    expect(receipt.closest("details")).toHaveAttribute("open");
+    expect(within(article).getByTitle("Request")).toBeVisible();
+    expect(within(article).getByTitle("Work")).toBeVisible();
+  });
+
+  it("draws only the sender's decorative avatar seeded by the visible name", () => {
     const bubble = renderBubble();
     const avatars = avatarsIn(bubble);
-    expect(avatars).toHaveLength(2);
+    expect(avatars).toHaveLength(1);
     expect(avatars[0].outerHTML).toBe(avatarMarkup("fern-27", "agent"));
-    expect(avatars[1].outerHTML).toBe(avatarMarkup("otter-41", "agent"));
     expect(avatarMarkup("chat-1", "agent")).not.toBe(
       avatarMarkup("fern-27", "agent"),
     );
@@ -152,7 +170,7 @@ describe("AgentDialogBubble", () => {
     expect(screen.queryByRole("img")).toBeNull();
   });
 
-  it("marks outgoing messages and keeps each party's explicit avatar kind", () => {
+  it("marks outgoing messages and keeps the sender's explicit avatar kind", () => {
     const bubble = renderBubble({
       ariaLabel: "Note from fern-27 to maria.k",
       direction: "outgoing",
@@ -161,11 +179,11 @@ describe("AgentDialogBubble", () => {
       label: "Note",
     });
     expect(bubble).toHaveAttribute("data-direction", "outgoing");
-    const [sender, recipient] = avatarsIn(bubble);
+    expect(avatarsIn(bubble)).toHaveLength(1);
+    const [sender] = avatarsIn(bubble);
     expect(sender).toHaveClass(avatarStyles.person);
     expect(sender).not.toHaveClass(avatarStyles.agent);
-    expect(recipient).toHaveClass(avatarStyles.agent);
-    expect(recipient).not.toHaveClass(avatarStyles.person);
+    expect(within(bubble).getByLabelText("to")).toBeVisible();
     expect(within(bubble).getByText("fern-27")).toBeInTheDocument();
     expect(within(bubble).getByText("maria.k")).toBeInTheDocument();
   });
@@ -197,7 +215,7 @@ describe("AgentDialogBubble", () => {
   });
 
   it.each(["", "   ", "\t\n "])(
-    "shows and seeds each party by its id when the small name is %j",
+    "shows each party by id and seeds the sender by id when the small name is %j",
     (blank) => {
       const bubble = renderBubble({
         ariaLabel: "Request from chat-1 to chat-2",
@@ -213,15 +231,12 @@ describe("AgentDialogBubble", () => {
       expect(recipient.closest("[aria-hidden]")).toBeNull();
 
       const avatars = avatarsIn(bubble);
-      expect(avatars).toHaveLength(2);
+      expect(avatars).toHaveLength(1);
       expect(avatars[0].outerHTML).toBe(avatarMarkup("chat-1", "agent"));
-      expect(avatars[1].outerHTML).toBe(avatarMarkup("chat-2", "person"));
       expect(avatarMarkup(blank, "agent")).not.toBe(
         avatarMarkup("chat-1", "agent"),
       );
-      expect(avatarMarkup(blank, "person")).not.toBe(
-        avatarMarkup("chat-2", "person"),
-      );
+      expect(avatars[0]).not.toHaveClass(avatarStyles.person);
     },
   );
 
@@ -234,9 +249,8 @@ describe("AgentDialogBubble", () => {
     expect(within(named).getByText("chat-1")).toBeInTheDocument();
     expect(within(named).getByText("otter-41")).toBeInTheDocument();
     expect(within(named).queryByText("chat-2")).toBeNull();
-    expect(avatarsIn(named)[1].outerHTML).toBe(
-      avatarMarkup("otter-41", "agent"),
-    );
+    expect(avatarsIn(named)).toHaveLength(1);
+    expect(avatarsIn(named)[0].outerHTML).toBe(avatarMarkup("chat-1", "agent"));
 
     const reversed = renderBubble({
       ariaLabel: "Request from fern-27 to chat-2",

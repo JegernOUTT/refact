@@ -11,6 +11,9 @@ import {
   buildDisplayItems,
   tryIncrementalDisplayItemsUpdate,
 } from "../ChatContentDisplayItems";
+import { groupToolRuns } from "../toolRunGroups";
+import { ToolRunGroup } from "../ToolRunGroup";
+import { ArchivedResults, indexResults } from "../ArchivedResults";
 import { ToolContent } from "../ToolsContent";
 
 vi.mock("../../../services/refact/toolJobs", async (original) => ({
@@ -102,6 +105,31 @@ function view(messages: ChatMessages, store = setUpStore()) {
 }
 
 describe("background results attached to original calls", () => {
+  it("pins a failed final delivery even when the original receipt succeeded", () => {
+    const failed = { ...completion(), tool_failed: true };
+    const messages: ChatMessages = [
+      ...initial.slice(0, 2),
+      failed,
+      { role: "assistant", content: "Checking" },
+      { role: "assistant", content: "Done" },
+    ];
+    const group = groupToolRuns(buildDisplayItems(messages, false), [], 100)[0];
+    if (group.type !== "tool_run") throw new Error("Expected merged work");
+    expect(
+      group.owners[0].owner.jobResultsByToolId.call?.[0].message,
+    ).toMatchObject({ tool_failed: true });
+    render(
+      <ArchivedResults.Provider value={indexResults(messages)}>
+        <ToolRunGroup
+          group={group}
+          threadId="chat"
+          renderMember={(item) => item.key}
+        />
+      </ArchivedResults.Provider>,
+    );
+    expect(screen.getByTestId("tool-run-failed")).toHaveTextContent("1 failed");
+    expect(screen.getByTestId("tool-run-pinned")).toHaveTextContent("pin:call");
+  });
   it("attaches late multipart output once and keeps incremental builds equivalent", () => {
     const previous = buildDisplayItems(initial, false);
     const messages = [

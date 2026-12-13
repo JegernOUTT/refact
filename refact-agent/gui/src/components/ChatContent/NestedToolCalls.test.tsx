@@ -66,6 +66,8 @@ describe("NestedToolCalls", () => {
       />,
     );
     const rows = [...container.querySelectorAll("li")];
+    expect(rows[0]).toHaveAttribute("data-nested-call-id", "a");
+    expect(rows[1]).toHaveAttribute("data-nested-call-seq", "2");
     expect(rows.map((row) => row.querySelector("button")?.textContent)).toEqual(
       [
         expect.stringContaining("shellls -la20 ms"),

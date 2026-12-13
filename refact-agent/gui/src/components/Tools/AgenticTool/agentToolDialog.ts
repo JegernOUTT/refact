@@ -14,6 +14,7 @@ import { recognizedReceipt } from "./compactCollaboration";
 import { isRecord } from "../../../utils/isRecord";
 import { humanizeIdentifier } from "../../../utils/displayNames";
 import {
+  acceptedDelivery,
   nonBlank,
   receiptRoute,
 } from "../../ChatContent/AgentDialog/agentRoute";
@@ -218,7 +219,14 @@ export function routedMessageDialog(
   body: string,
 ): AgentDialogProps | null {
   const route = receiptRoute(raw);
-  if (!route || !isRecord(raw) || receipt.kind !== "agent_message") return null;
+  if (
+    !route ||
+    !isRecord(raw) ||
+    receipt.kind !== "agent_message" ||
+    !acceptedDelivery(raw) ||
+    args.action === "preview"
+  )
+    return null;
   const to = str(args, "to");
   const reply = str(args, "reply_to");
   const expectedKind =
@@ -263,8 +271,20 @@ export function taskDialog(
   content: string | null,
 ): AgentDialogProps | null {
   const route = receiptRoute(raw);
-  if (!route || !isRecord(raw) || raw.kind !== name || !nonBlank(raw.outcome))
+  if (
+    !route ||
+    !isRecord(raw) ||
+    raw.kind !== name ||
+    !nonBlank(raw.outcome) ||
+    args.action === "preview"
+  )
     return null;
+  const recordedQuestion =
+    name === "agent_ask_planner" &&
+    raw.recorded === true &&
+    raw.outcome === "recorded" &&
+    raw.preview !== true;
+  if (!recordedQuestion && !acceptedDelivery(raw)) return null;
   const status = humanizeIdentifier(raw.outcome);
   const card = str(args, "card_id");
   const meta = card ? [{ label: "Card", value: card }] : [];

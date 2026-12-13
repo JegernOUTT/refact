@@ -3,7 +3,10 @@ import classNames from "classnames";
 import { MessageSquare } from "lucide-react";
 import { lazy, Suspense, useCallback } from "react";
 
-import { NamedAccess } from "../Sharing/NamedAccess/NamedAccess";
+import {
+  ChatSharingProvider,
+  NamedAccess,
+} from "../Sharing/NamedAccess/NamedAccess";
 import { LockedResource } from "../Sharing/NamedAccess/LockedResource";
 import { getEventBusAccount } from "../../services/refact/eventBus/account";
 import { useBusProjection } from "../../services/refact/eventBus/store";
@@ -147,15 +150,16 @@ export function SurfacePane({
       return (
         <div className={styles.surfacePane} data-surface-key={surfaceKey}>
           <ChatThreadProvider chatId={parsed.id}>
-            <NamedAccess chatId={parsed.id} />
-            <ReviewChatSurface chatId={parsed.id}>
-              <Chat
-                host={config.host}
-                tabbed={config.tabbed}
-                backFromChat={backFromChat}
-                chatId={parsed.id}
-              />
-            </ReviewChatSurface>
+            <ChatSharingProvider chatId={parsed.id}>
+              <ReviewChatSurface chatId={parsed.id}>
+                <Chat
+                  host={config.host}
+                  tabbed={config.tabbed}
+                  backFromChat={backFromChat}
+                  chatId={parsed.id}
+                />
+              </ReviewChatSurface>
+            </ChatSharingProvider>
           </ChatThreadProvider>
         </div>
       );

@@ -1,10 +1,8 @@
 import { ExternalLink, FileText } from "lucide-react";
 import React, { useMemo } from "react";
 import { ContextFileList } from "./ContextFileList";
-import { useAppSelector } from "../../../hooks/useAppSelector";
+import { useToolCallActivity } from "./useToolCallActivity";
 import { useOpenFileInApp } from "../../../hooks/useOpenFileInApp";
-import { selectToolResultByThreadAndId } from "../../../features/Chat/Thread/selectors";
-import { useThreadId } from "../../../features/Chat/Thread";
 import { ChatContextFile, ToolCall } from "../../../services/refact/types";
 import { ShikiCodeBlock } from "../../Markdown";
 import { Button } from "../../ui";
@@ -35,10 +33,7 @@ export const ReadTool: React.FC<ReadToolProps> = ({
   contextFiles = [],
 }) => {
   const { canOpen, openFile } = useOpenFileInApp();
-  const threadId = useThreadId();
-  const result = useAppSelector((state) =>
-    selectToolResultByThreadAndId(state, threadId, toolCall.id),
-  );
+  const { result } = useToolCallActivity(toolCall.id);
 
   const paths = useMemo(() => {
     try {

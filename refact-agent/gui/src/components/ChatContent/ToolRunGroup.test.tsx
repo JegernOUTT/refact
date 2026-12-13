@@ -16,7 +16,9 @@ import type {
   PythonRunExtra,
   ToolCall,
 } from "../../services/refact";
-import { pythonCall } from "../../__tests__/pythonFixtures";
+import { pythonApproval, pythonCall } from "../../__tests__/pythonFixtures";
+import { flattenedPythonDeliveryEvent } from "../../__tests__/pythonWireFixtures";
+import { ArchivedResults, indexResults } from "./ArchivedResults";
 import { ToolContent } from "./ToolsContent";
 import { buildDisplayItems, type DisplayItem } from "./ChatContentDisplayItems";
 import { groupToolRuns, type DisplayItemToolRun } from "./toolRunGroups";
@@ -411,6 +413,10 @@ describe("ToolRunGroup", () => {
         { preloadedState: { chat } },
       );
       const toggle = screen.getByTestId("tool-run-toggle");
+      expect(toggle).toHaveAccessibleName("My script");
+      if (kind !== "live") {
+        expect(screen.getByTestId("tool-run-duration")).toHaveTextContent("1s");
+      }
       const pinned = screen.getByTestId("tool-run-pinned");
       expect(pinned).toContainElement(screen.getByTestId("script-displays"));
       expect(pinned).toHaveTextContent("Explicit table");
@@ -439,6 +445,201 @@ describe("ToolRunGroup", () => {
       expect(screen.queryByText("@@ -1 +1 @@")).toBeNull();
     },
   );
+
+  it("reveals only matching member jumps, respects manual collapse and repeats via a new nonce", async () => {
+    const messages = messagesWith("exited");
+    const chat = createDefaultChatState();
+    const threadId = chat.current_thread_id;
+    chat.threads[threadId].thread.messages = messages;
+    const group = toolRunOf(messages);
+    const view = (revealKey: string, revealNonce: number) => (
+      <ToolRunGroup
+        group={group}
+        threadId={threadId}
+        renderMember={renderMember}
+        revealKey={revealKey}
+        revealNonce={revealNonce}
+      />
+    );
+    const { user, rerender } = render(view("other", 1), {
+      preloadedState: { chat },
+    });
+    const toggle = screen.getByTestId("tool-run-toggle");
+    expect(toggle).toHaveAttribute("aria-expanded", "false");
+    rerender(view("a1", 1));
+    expect(toggle).toHaveAttribute("aria-expanded", "true");
+    expect(screen.getByTestId("member").parentElement).toHaveAttribute(
+      "data-member-key",
+      "a1",
+    );
+    await user.click(toggle);
+    rerender(view("a1", 1));
+    expect(toggle).toHaveAttribute("aria-expanded", "false");
+    rerender(view("a1", 2));
+    expect(toggle).toHaveAttribute("aria-expanded", "true");
+  });
+
+  it("keeps Python descriptions primary even on a short run with a notice", () => {
+    const messages: ChatMessages = [
+      {
+        role: "assistant",
+        content: "",
+        tool_calls: [
+          call("s", "t_python", {
+            description: "Python:  Check\nthe graph\u202e",
+            code: "print('private')",
+          }),
+        ],
+      },
+      {
+        role: "event",
+        subkind: "system_notice",
+        source: "chat",
+        content: "Done",
+      },
+      { role: "assistant", content: "Reply" },
+    ];
+    render(
+      <ToolRunGroup
+        group={toolRunOf(messages)}
+        threadId="thread"
+        renderMember={renderMember}
+      />,
+    );
+    const toggle = screen.getByRole("button", {
+      name: "Check the graph⟨U+202E⟩",
+    });
+    expect(toggle).toHaveAttribute("title", "Check the graph⟨U+202E⟩");
+    expect(toggle).not.toHaveTextContent(/private|script|Python|notice|1×/);
+  });
+
+  it("shows one accurate archived work summary and expands all members in order", async () => {
+    const python = {
+      ...flattenedPythonDeliveryEvent.python,
+      description: "Inspect module boundaries",
+      started_at_ms: 2_000,
+      finished_at_ms: 5_500,
+      calls_total: 17,
+      calls_truncated: true,
+      llm: { calls: 2, input_tokens: 120, output_tokens: 50, models: ["test"] },
+      calls: [
+        {
+          ...pythonCall,
+          started_at_ms: 2_100,
+          duration_ms: 2_500,
+          status: "ok",
+        },
+      ],
+    };
+    const messages: ChatMessages = [
+      { role: "assistant", message_id: "lead", content: "I’ll look." },
+      {
+        role: "assistant",
+        message_id: "py",
+        content: "",
+        tool_calls: [call("script", "python", { code: "print('sensitive')" })],
+      },
+      tool("script", "result", { python }),
+      {
+        role: "event",
+        message_id: "event",
+        subkind: "system_notice",
+        source: "chat",
+        content: "Notice",
+        payload: { started_at_ms: 1_000, finished_at_ms: 2_000 },
+      },
+      {
+        role: "assistant",
+        message_id: "read",
+        content: "",
+        tool_calls: [
+          {
+            ...call("read", "cat", {}),
+            started_at_ms: 3_000,
+            completed_at_ms: 4_000,
+          },
+          { ...call("partial", "tree", {}), completed_at_ms: 30_000 },
+        ],
+      },
+      { role: "assistant", message_id: "reply", content: "Done" },
+    ];
+    const group = groupToolRuns(buildDisplayItems(messages, false), [], 100)[0];
+    if (group.type !== "tool_run") throw new Error("expected work group");
+    const { user, container } = render(
+      <ArchivedResults.Provider value={indexResults(messages)}>
+        <ToolRunGroup
+          group={group}
+          threadId="archived"
+          renderMember={renderMember}
+        />
+      </ArchivedResults.Provider>,
+    );
+    const toggle = screen.getByRole("button", {
+      name: "Inspect module boundaries",
+    });
+    expect(screen.getByTestId("tool-run-duration")).toHaveTextContent("4.5s");
+    expect(container.querySelector("[data-tool-run-count]")).toHaveTextContent(
+      "17 calls · 2 model calls",
+    );
+    expect(toggle).not.toHaveTextContent(
+      /sensitive|Python|script|Ran|Searched|1×/,
+    );
+    expect(screen.queryByTestId("tool-run-members")).toBeNull();
+    await user.click(toggle);
+    expect(
+      container.querySelector("[data-tool-run-details]"),
+    ).toHaveTextContent("4 entries · 4.5s elapsed");
+    expect(
+      Array.from(container.querySelectorAll("[data-member-key]"), (member) =>
+        member.getAttribute("data-member-key"),
+      ),
+    ).toEqual(["lead", "py", "event", "read"]);
+    expect(screen.getByTestId("tool-run-members")).toHaveTextContent("python");
+  });
+
+  it("pins failed and waiting calls in long groups without mounting ordinary work twice", async () => {
+    const messages: ChatMessages = [
+      {
+        role: "assistant",
+        message_id: "work",
+        content: "",
+        tool_calls: [
+          call("pending", "python", {}),
+          call("failed", "cat", {}),
+          call("ordinary", "glob", {}),
+        ],
+      },
+      tool("failed", "Unable to read", {}, true),
+      tool("ordinary", "ok"),
+      { role: "assistant", content: "Done" },
+    ];
+    const chat = createDefaultChatState();
+    const threadId = chat.current_thread_id;
+    chat.threads[threadId].thread.messages = messages;
+    chat.threads[threadId].pythonApprovals = {
+      q: { ...pythonApproval, tool_call_id: "pending" },
+    };
+    const group = groupToolRuns(buildDisplayItems(messages, false), [], 100)[0];
+    if (group.type !== "tool_run") throw new Error("expected work group");
+    const { user } = render(
+      <ToolRunGroup
+        group={group}
+        threadId={threadId}
+        renderMember={renderMember}
+      />,
+      { preloadedState: { chat } },
+    );
+    const pinned = screen.getByTestId("tool-run-pinned");
+    expect(pinned).toHaveTextContent("pythoncat");
+    expect(pinned).not.toHaveTextContent("glob");
+    expect(screen.getByTestId("tool-run-failed")).toHaveTextContent("1 failed");
+    await user.click(screen.getByTestId("tool-run-toggle"));
+    expect(screen.queryByTestId("tool-run-pinned")).toBeNull();
+    expect(screen.getAllByTestId("member")).toHaveLength(1);
+    expect(screen.getByTestId("tool-run-members")).toHaveTextContent(
+      "pythoncatglob",
+    );
+  });
 
   it("starts collapsed with a summary row and no member rows", () => {
     renderGroup("exited");

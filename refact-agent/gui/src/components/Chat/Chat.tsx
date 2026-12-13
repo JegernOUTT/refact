@@ -5,6 +5,10 @@ import type {
 import React, { useCallback, useEffect, useRef, useState } from "react";
 import { ChatForm, ChatFormProps } from "../ChatForm";
 import { ChatContent } from "../ChatContent";
+import {
+  ChatQuoteContext,
+  type ChatQuoteTarget,
+} from "../ChatForm/ChatQuoteContext";
 import { ErrorState, LoadingState } from "../ui";
 import {
   accountKey,
@@ -172,6 +176,7 @@ const ChatSurface: React.FC<
     composerOwnsDraftImages: !isCompanionChat,
   });
   const historyEdit = useHistoryEditDraft(chatId, historyEditDraft);
+  const [quoteTarget, setQuoteTarget] = useState<ChatQuoteTarget | null>(null);
 
   const preventSend = useAppSelector((state) =>
     selectPreventSendById(state, chatId),
@@ -235,14 +240,17 @@ const ChatSurface: React.FC<
               overflow: "hidden",
             }}
           >
-            <ChatContent
-              onEditMessage={historyEdit.onEditMessage}
-              editingMessageId={historyEdit.messageId}
-              onStopStreaming={handleAbort}
-              onRetryGeneration={
-                isCompanionChat ? undefined : handleRetryGeneration
-              }
-            />
+            <ChatQuoteContext.Provider value={quoteTarget}>
+              <ChatContent
+                terminalAvailable={showTerminalWorkbench}
+                onEditMessage={historyEdit.onEditMessage}
+                editingMessageId={historyEdit.messageId}
+                onStopStreaming={handleAbort}
+                onRetryGeneration={
+                  isCompanionChat ? undefined : handleRetryGeneration
+                }
+              />
+            </ChatQuoteContext.Provider>
           </Flex>
 
           <Flex
@@ -291,6 +299,7 @@ const ChatSurface: React.FC<
                   <ChatForm
                     embedded
                     historyEdit={historyEdit.composer}
+                    quoteRef={setQuoteTarget}
                     onSubmit={handleSubmit}
                     onClose={maybeSendToSidebar}
                   />

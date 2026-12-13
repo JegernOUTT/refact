@@ -15,6 +15,7 @@ import {
 import {
   formatToolRunDuration,
   groupToolRuns,
+  isGenuineRequest,
   summarizeToolRun,
   toolRunCallState,
   toolRunDurationMs,
@@ -338,6 +339,231 @@ describe("groupToolRuns segmentation", () => {
       "run[a1,diffs-a1]",
       "a2",
     ]);
+  });
+});
+
+describe("long conversation grouping", () => {
+  const archived = (messages: ChatMessages, streaming = false) =>
+    groupToolRuns(buildDisplayItems(messages, streaming), [], 100);
+
+  it("retains each request and final prose through notices while folding intermediate work in order", () => {
+    const agent = call("agent_message", { to: "parent", text: "Ready" });
+    const script = call("python", { description: "Check the import graph" });
+    const messages = turn(
+      assistant("plan", "First I’ll inspect the dependencies.", [agent], {
+        reasoning_content: "Look for a cycle",
+      }),
+      ...results([agent]),
+      notice("mail", "[message from parent] Good call"),
+      assistant("thought", "", [], {
+        reasoning_content: "Check both directions",
+      }),
+      assistant("check", "", [script]),
+      ...results([script]),
+      assistant("reply", "No cycle."),
+      notice("late1", "Review complete"),
+      notice("late2", "Idle"),
+      { role: "user", content: "Next request", message_id: "u2" },
+      ...Array.from({ length: 65 }, (_, i) =>
+        assistant(`progress${i}`, `Step ${i}`),
+      ),
+      assistant("second", "Done"),
+    );
+    const display = buildDisplayItems(messages, false);
+    const items = groupToolRuns(display);
+    expect(shape(items).slice(0, 5)).toEqual([
+      "u1",
+      "run[plan,mail,thought,check]",
+      "reply",
+      "run[late1,late2]",
+      "u2",
+    ]);
+    expect(items).toHaveLength(7);
+    expect(items.at(-1)?.key).toBe("second");
+    const run = runOf(items);
+    expect(run.merged).toBe(true);
+    expect(run.members[0]).toMatchObject({
+      view: { reasoning: true, prose: true, toolCalls: [agent], footer: true },
+    });
+    expect(run.members[1]).toMatchObject({
+      dialog: { variant: "bubble", body: "Good call" },
+    });
+    expect(run.owners.map((entry) => entry.call)).toEqual([agent, script]);
+    expect(
+      items.flatMap((item) =>
+        item.type === "tool_run"
+          ? item.members.map((member) => member.key)
+          : [item.key],
+      ),
+    ).toEqual(display.map((item) => item.key));
+    const rebuilt = groupToolRuns(
+      buildDisplayItems([...messages, notice("late", "update")], false),
+      items,
+    );
+    expect(rebuilt[1]).toBe(run);
+    expect(rebuilt[5]).toBe(items[5]);
+  });
+
+  it("uses the total history and the 100-call threshold even on short pages", () => {
+    const messages = turn(
+      assistant("one", "First"),
+      assistant("two", "Second"),
+      assistant("last", "Last"),
+    );
+    const display = buildDisplayItems(messages, false);
+    expect(shape(groupToolRuns(display, [], 69))).toEqual([
+      "u1",
+      "one",
+      "two",
+      "last",
+    ]);
+    expect(shape(groupToolRuns(display, [], 70))).toEqual([
+      "u1",
+      "run[one,two]",
+      "last",
+    ]);
+    const many = Array.from({ length: 100 }, () => call("cat"));
+    expect(
+      shape(
+        group(
+          turn(
+            assistant("one", "First"),
+            assistant("two", "", many),
+            assistant("last", "Last"),
+          ),
+        ),
+      ),
+    ).toEqual(["u1", "run[one,two]", "last"]);
+  });
+
+  it("keeps reports, child results, questions, approvals, failed processes and errors out of folded work", () => {
+    const boundaries: ChatMessages = [
+      assistant("reply", "My answer"),
+      assistant("report", "", [call("t_finish")]),
+      assistant("finished", "", [], {
+        server_executed_tools: [call("agent_finish")],
+      }),
+      assistant("outbound", "Child report", [], {
+        extra: {
+          delivery_receipt: { kind: "subagent_finished", outcome: "recorded" },
+        },
+      }),
+      notice(
+        "result",
+        "[background subagent finished]\nSummary:\nTests passed",
+        {
+          source: "agents.spawn",
+          payload: { agent_id: "child", status: "completed" },
+        },
+      ),
+      notice("verifier", "More evidence needed", {
+        subkind: "verifier_report",
+      }),
+      assistant("questions", "", [call("ask_questions")]),
+      assistant("ask", "", [
+        call("agent_message", { text: "Ready?", expects_reply: true }),
+      ]),
+      notice("question", "[subagent question] agent child asks: Which file?", {
+        source: "agents.notice",
+      }),
+      notice("approval", "Allow?", { source: "agents.approval" }),
+      notice("failed", "Build failed", {
+        subkind: "process_completed",
+        payload: { exit_code: 1 },
+      }),
+      notice("cancelled", "Stopped", { subkind: "cancellation_note" }),
+      assistant("aborted", "Partial", [], { finish_reason: "abort" }),
+      { role: "error", content: "Provider failed", message_id: "error" },
+      { role: "user", content: "More", message_id: "u2" },
+    ];
+    const messages = turn(
+      assistant("work", "Checking"),
+      notice("update", "reviewing"),
+      ...boundaries,
+    );
+    expect(shape(archived(messages))).toEqual([
+      "u1",
+      "run[work,update]",
+      ...boundaries.map((item) => item.message_id),
+    ]);
+  });
+
+  it("leaves the streaming tail and late notices visible, including reasoning without prose", () => {
+    const messages = turn(
+      assistant("one", "First"),
+      notice("update", "reviewing"),
+      assistant("last", "Working"),
+      assistant("live", "", [call("cat"), call("tree")], {
+        reasoning_content: "Still checking",
+      }),
+      notice("late1", "Late"),
+      notice("late2", "Later"),
+    );
+    expect(shape(archived(messages, true))).toEqual([
+      "u1",
+      "run[one,update]",
+      "last",
+      "live",
+      "late1",
+      "late2",
+    ]);
+    expect(shape(archived(messages))).toEqual([
+      "u1",
+      "run[one,update]",
+      "last",
+      "live",
+      "run[late1,late2]",
+    ]);
+  });
+
+  it("does not end a request for a validated successful job receipt, or fold a real author or failed job", () => {
+    const job = {
+      job_id: "j",
+      chat_id: "thread",
+      tool_call_id: "c",
+      tool_name: "python",
+      model: "model",
+      turn_id: "turn",
+      status: "succeeded",
+    };
+    const receipt = {
+      role: "user" as const,
+      content: "Result",
+      message_id: "receipt",
+      extra: { tool_job: job },
+    };
+    const authored = {
+      ...receipt,
+      author: { id: "u", name: "Me", at_ms: 42 },
+      message_id: "human",
+    };
+    const failed = {
+      ...receipt,
+      extra: { tool_job: { ...job, status: "failed" } },
+      message_id: "failed",
+    };
+    expect(isGenuineRequest(receipt)).toBe(false);
+    expect(isGenuineRequest(failed)).toBe(false);
+    expect(isGenuineRequest(authored)).toBe(true);
+    expect(
+      isGenuineRequest({
+        ...receipt,
+        extra: { tool_job: { status: "succeeded" } },
+      }),
+    ).toBe(true);
+    expect(
+      shape(
+        archived(
+          turn(
+            assistant("one", "Pending"),
+            receipt,
+            assistant("a", "Done"),
+            failed,
+            authored,
+          ),
+        ),
+      ),
+    ).toEqual(["u1", "run[one,receipt]", "a", "failed", "human"]);
   });
 });
 
@@ -1925,9 +2151,31 @@ describe("tool run duration", () => {
     ).toBeNull();
   });
 
-  it("formats durations", () => {
-    expect(formatToolRunDuration(0)).toBe("1s");
-    expect(formatToolRunDuration(400)).toBe("1s");
+  it("ignores partial, reversed, invalid and placeholder stamps without poisoning valid spans", () => {
+    const invalid = [
+      call("cat", {}, [-10, 200_000]),
+      call("cat", {}, [0, 100_000]),
+      call("cat", {}, [1_000, 500]),
+      call("cat", {}, [Number.NaN, 2_000]),
+      call("cat", {}, [1_000, Infinity]),
+      call("cat", {}, [1_000, Number.MAX_SAFE_INTEGER]),
+      { ...call("cat"), completed_at_ms: 90_000 },
+      { ...call("cat"), started_at_ms: 1 },
+    ];
+    expect(toolRunDurationMs(invalid)).toBeNull();
+    expect(
+      toolRunDurationMs([
+        call("cat", {}, [5_000, 6_000]),
+        ...invalid,
+        call("shell", {}, [2_000, 2_010]),
+      ]),
+    ).toBe(4_000);
+  });
+
+  it("formats durations without rounding subsecond runs up to one second", () => {
+    expect(formatToolRunDuration(0)).toBe("0 ms");
+    expect(formatToolRunDuration(400)).toBe("400 ms");
+    expect(formatToolRunDuration(1_240)).toBe("1.2s");
     expect(formatToolRunDuration(45_000)).toBe("45s");
     expect(formatToolRunDuration(134_000)).toBe("2m 14s");
     expect(formatToolRunDuration(120_000)).toBe("2m");

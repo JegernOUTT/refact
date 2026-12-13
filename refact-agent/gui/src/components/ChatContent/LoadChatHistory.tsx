@@ -14,6 +14,7 @@ import {
 } from "../../services/refact/apiUrl";
 import { isChatHistoryCursor } from "../../services/refact/chatSubscription";
 import type { ChatMessages } from "../../services/refact/types";
+import { indexResults, type ResultIndex } from "./ArchivedResults";
 import { buildDisplayItems } from "./ChatContentDisplayItems";
 import { groupToolRuns, type TranscriptDisplayItem } from "./toolRunGroups";
 
@@ -32,22 +33,84 @@ export type ArchivedChatRow = {
   height: number;
   messageOffset: number;
   item?: TranscriptDisplayItem;
+  results?: ResultIndex;
 };
 
+type PageRow = ArchivedChatRow & { absoluteIndex: number };
+
 type Page = {
+  start: number;
   before: number;
-  firstItemIndex: number;
-  rows: ArchivedChatRow[];
+  rows: PageRow[];
+  traceRows: PageRow[];
+  bytes: number;
+  status: "loaded" | "evicted" | "stale";
 };
 
 type HistoryWindow = {
   scope: string;
-  before: number;
-  firstItemIndex: number;
+  revision?: string;
   pages: Page[];
-  bytes: number;
-  large: boolean;
+  failed: ReadonlySet<number>;
+  conflict: boolean;
 };
+
+function releasePage(
+  page: Page,
+  heights: ReadonlyMap<string, number>,
+  status: "evicted" | "stale",
+): Page {
+  if (page.status !== "loaded")
+    return page.status === status ? page : { ...page, status };
+  const release = (rows: PageRow[]) =>
+    rows.map(({ type, key, height, messageOffset, absoluteIndex }) => ({
+      type,
+      key,
+      messageOffset,
+      absoluteIndex,
+      height: heights.get(key) ?? height,
+    }));
+  return {
+    ...page,
+    rows: release(page.rows),
+    traceRows: release(page.traceRows),
+    status,
+  };
+}
+
+// The server can cut a new revision's page at a different message. Replace
+// exactly [start, before), leaving any uncovered prefix reloadable in place.
+function installPage(
+  pages: Page[],
+  page: Page,
+  heights: ReadonlyMap<string, number>,
+) {
+  const last = pages.findIndex((p) => p.before === page.before);
+  if (last < 0) return [page, ...pages];
+  let first = last;
+  while (first > 0 && pages[first - 1].before > page.start) first--;
+  const older = pages.slice(0, first);
+  if (pages[first].start < page.start) {
+    const prefix = releasePage(pages[first], heights, "stale");
+    // The new page may reuse positional keys from the old page (messages
+    // without ids). Give its placeholder prefix a distinct key space.
+    const uncovered = (rows: PageRow[], mode: string) =>
+      rows
+        .filter((row) => row.absoluteIndex < page.start)
+        .map((row, index) => ({
+          ...row,
+          key: `history:${mode}${page.start}:gap:${index}`,
+        }));
+    older.push({
+      ...prefix,
+      before: page.start,
+      rows: uncovered(prefix.rows, ""),
+      traceRows: uncovered(prefix.traceRows, "trace:"),
+      bytes: 0,
+    });
+  }
+  return [...older, page, ...pages.slice(last + 1)];
+}
 
 function isPage(
   value: unknown,
@@ -59,10 +122,10 @@ function isPage(
   );
 }
 
-function intersects(page: Page, range: ListRange, padding: number) {
+function intersects(page: ListRange, range: ListRange, padding: number) {
   return (
-    page.firstItemIndex <= range.endIndex + padding &&
-    page.firstItemIndex + page.rows.length > range.startIndex - padding
+    page.startIndex <= range.endIndex + padding &&
+    page.endIndex >= range.startIndex - padding
   );
 }
 
@@ -70,59 +133,110 @@ export function useChatHistoryWindow(
   chatId: string,
   recentMessages: ChatMessages,
   estimateHeight: (item: TranscriptDisplayItem) => number,
+  trace = false,
 ) {
   const store = useAppStore();
   const cursor = useAppSelector((state) =>
     selectChatHistoryById(state, chatId),
   );
   const connection = useAppSelector((state) =>
-    JSON.stringify([
-      getEngineEndpointIdentity(state.config),
-      selectApiKey(state),
-      state.current_project.projectRoot,
-      state.current_project.name,
-      state.current_project.workspaceRoots,
-    ]),
+    JSON.stringify({
+      endpoint: getEngineEndpointIdentity(state.config),
+      apiKey: selectApiKey(state),
+      workspace: state.config.currentWorkspaceName,
+      projectRoot: state.current_project.projectRoot,
+      name: state.current_project.name,
+      roots: state.current_project.workspaceRoots,
+    }),
   );
   const start = cursor?.start ?? 0;
   const revision = cursor?.revision;
-  const scope = JSON.stringify([chatId, connection, start, revision]);
-  const initialWindow = useMemo<HistoryWindow>(
-    () => ({
-      scope,
-      before: start,
-      firstItemIndex: HISTORY_INDEX_ORIGIN,
-      pages: [],
-      bytes: 0,
-      large: false,
-    }),
-    [scope, start],
-  );
-  const [window, setWindow] = useState(initialWindow);
-  const currentWindow = window.scope === scope ? window : initialWindow;
-  const { before, firstItemIndex, pages } = currentWindow;
-  const [range, setRange] = useState<ListRange>();
-  const blocked = useRef({ scope, pages: new Set<number>(), refreshed: false });
+  const scope = JSON.stringify([chatId, connection, start]);
+  const [position, setRange] = useState<
+    ListRange & { trace: boolean; scope: string }
+  >();
   const measuredHeights = useRef(new Map<string, number>());
+  const initialWindow = (): HistoryWindow => ({
+    scope,
+    revision,
+    pages: [],
+    failed: new Set(),
+    conflict: false,
+  });
+  const [stored, setWindow] = useState(initialWindow);
+  // Reset synchronously: even the first render of a revision must not expose
+  // old messages or tool results. Virtuoso may not report an unchanged range.
+  let window = stored;
+  if (stored.scope !== scope || stored.revision !== revision) {
+    window = initialWindow();
+    if (stored.scope !== scope) setRange(undefined);
+    else
+      window.pages = stored.pages.map((page) =>
+        releasePage(page, measuredHeights.current, "stale"),
+      );
+    setWindow(window);
+  }
   useEffect(() => {
-    blocked.current = { scope, pages: new Set(), refreshed: false };
     measuredHeights.current.clear();
-  }, [scope]);
+  }, [scope, revision]);
+  const { pages } = window;
+  const before = pages.at(0)?.start ?? start;
+  const projection = useMemo(() => {
+    let first = HISTORY_INDEX_ORIGIN;
+    let bytes = 0;
+    const projected = new Map<Page, ListRange>();
+    for (let i = pages.length - 1; i >= 0; i--) {
+      const page = pages[i];
+      const rows = trace ? page.traceRows : page.rows;
+      const endIndex = first - 1;
+      first -= rows.length;
+      bytes += page.bytes;
+      projected.set(page, { startIndex: first, endIndex });
+    }
+    return {
+      first,
+      bytes,
+      projected,
+      rows: pages.flatMap((page) => (trace ? page.traceRows : page.rows)),
+    };
+  }, [pages, trace]);
+  const firstItemIndex = projection.first;
+  // A revision can hide or regroup rows. Don't chase an obsolete viewport
+  // backwards through the archive while Virtuoso computes its new range.
+  const range =
+    position?.trace === trace &&
+    position.scope === scope &&
+    position.endIndex >= firstItemIndex
+      ? position
+      : undefined;
 
-  const onRangeChanged = useCallback((next: ListRange) => {
-    setRange((prev) =>
-      prev?.startIndex === next.startIndex && prev.endIndex === next.endIndex
-        ? prev
-        : next,
-    );
-  }, []);
+  const onRangeChanged = useCallback(
+    (next: ListRange) => {
+      setRange((prev) =>
+        prev?.scope === scope &&
+        prev.trace === trace &&
+        prev.startIndex === next.startIndex &&
+        prev.endIndex === next.endIndex
+          ? prev
+          : { ...next, trace, scope },
+      );
+    },
+    [trace, scope],
+  );
   const onStartReached = useCallback(() => {
     setRange((prev) =>
-      prev?.startIndex === firstItemIndex
+      prev?.scope === scope &&
+      prev.trace === trace &&
+      prev.startIndex === firstItemIndex
         ? prev
-        : { startIndex: firstItemIndex, endIndex: firstItemIndex },
+        : {
+            startIndex: firstItemIndex,
+            endIndex: firstItemIndex,
+            trace,
+            scope,
+          },
     );
-  }, [firstItemIndex]);
+  }, [firstItemIndex, trace, scope]);
   const onItemMeasured = useCallback((key: string, height: number) => {
     if (key.startsWith("history:") && height > 0)
       measuredHeights.current.set(key, height);
@@ -136,58 +250,58 @@ export function useChatHistoryWindow(
     [recentMessages, start],
   );
   const large =
-    currentWindow.large ||
     start + recentMessages.length > WHOLE_HISTORY_ROW_LIMIT ||
-    currentWindow.bytes + tailBytes > WHOLE_HISTORY_BYTE_LIMIT;
+    projection.bytes + tailBytes > WHOLE_HISTORY_BYTE_LIMIT;
   const pinnedFrom = Math.max(
     0,
     start + recentMessages.length - PINNED_RECENT_ROWS,
   );
-  const hasFailed = (index: number) =>
-    blocked.current.scope === scope && blocked.current.pages.has(index);
-  const reload = pages.find(
-    (page) =>
-      page.rows.length > 0 &&
-      !page.rows[0]?.item &&
-      (page.before > pinnedFrom ||
-        (range && intersects(page, range, PREFETCH_ROWS))) &&
-      !hasFailed(page.before),
-  );
+  let reload: Page | undefined;
+  for (const page of pages) {
+    if (page.status === "loaded" || window.failed.has(page.before)) continue;
+    const bounds = projection.projected.get(page);
+    if (range && bounds && intersects(bounds, range, 0)) {
+      reload = page;
+      break;
+    }
+    if (
+      !large ||
+      page.before > pinnedFrom ||
+      (range && bounds && intersects(bounds, range, PREFETCH_ROWS))
+    )
+      reload ??= page;
+  }
   const loadOlder =
     before > 0 &&
     (!large ||
       before > pinnedFrom ||
       (range !== undefined &&
         range.startIndex <= firstItemIndex + PREFETCH_ROWS));
-  const target =
-    reload?.before ?? (loadOlder && !hasFailed(before) ? before : undefined);
+  const target = window.conflict
+    ? undefined
+    : reload?.before ??
+      (loadOlder && !window.failed.has(before) ? before : undefined);
 
   useEffect(() => {
     if (!large || !range) return;
     setWindow((old) => {
-      if (old.scope !== scope) return old;
+      if (old.scope !== scope || old.revision !== revision) return old;
       const next = old.pages.map((page) => {
+        const bounds = projection.projected.get(page);
         if (
-          !page.rows[0]?.item ||
+          page.status !== "loaded" ||
           page.before > pinnedFrom ||
-          intersects(page, range, RETAIN_ROWS)
+          !bounds ||
+          intersects(bounds, range, RETAIN_ROWS)
         )
           return page;
-        return {
-          ...page,
-          rows: page.rows.map(({ type, key, height, messageOffset }) => ({
-            type,
-            key,
-            messageOffset,
-            height: measuredHeights.current.get(key) ?? height,
-          })),
-        };
+        return releasePage(page, measuredHeights.current, "evicted");
       });
       return next.some((page, index) => page !== old.pages[index])
         ? { ...old, pages: next }
         : old;
     });
-  }, [large, pages, pinnedFrom, range, scope]);
+  }, [large, projection, pinnedFrom, range, scope, revision]);
 
   useEffect(() => {
     if (target === undefined || revision === undefined) return;
@@ -202,6 +316,13 @@ export function useChatHistoryWindow(
         sameSettingsConnection(initialState, state) &&
         latest?.start === start &&
         latest.revision === revision
+      );
+    };
+    const fail = (conflict = false) => {
+      setWindow((old) =>
+        old.scope === scope && old.revision === revision
+          ? { ...old, failed: new Set(old.failed).add(target), conflict }
+          : old,
       );
     };
     const retry = () => {
@@ -230,11 +351,8 @@ export function useChatHistoryWindow(
         if (!current()) return;
         retryable = response.status === 429 || response.status >= 500;
         if (response.status === 409) {
-          blocked.current.pages.add(target);
-          if (!blocked.current.refreshed) {
-            blocked.current.refreshed = true;
-            store.dispatch(requestSseRefresh({ chatId }));
-          }
+          fail(true);
+          store.dispatch(requestSseRefresh({ chatId }));
           return;
         }
         if (!response.ok)
@@ -250,55 +368,77 @@ export function useChatHistoryWindow(
           throw new Error("Invalid history page");
         }
         const messages = page.messages.map(normalizeMessage);
-        const items = groupToolRuns(buildDisplayItems(messages, false));
-        const rows: ArchivedChatRow[] = items.map((item, index) => ({
-          type: "archived",
-          key: `history:${target}:${index}:${item.key}`,
-          height: estimateHeight(item),
-          messageOffset: page.start - start,
-          item,
-        }));
+        const items = groupToolRuns(
+          buildDisplayItems(messages, false),
+          [],
+          start,
+        );
+        const results = indexResults(messages);
+        const project = (
+          items: TranscriptDisplayItem[],
+          prefix: string,
+          previous: PageRow[] | undefined,
+        ): PageRow[] =>
+          items.map((item, index) => {
+            const key = `history:${prefix}${target}:${index}:${item.key}`;
+            const prior = previous?.[index];
+            const absoluteIndex = page.start + item.messageIndex;
+            return {
+              type: "archived",
+              key,
+              height:
+                prior?.key === key && prior.absoluteIndex === absoluteIndex
+                  ? prior.height
+                  : estimateHeight(item),
+              messageOffset: page.start - start,
+              absoluteIndex,
+              item,
+              results,
+            };
+          });
+        const rows = project(items, "", reload?.rows);
+        const traceRows = project(
+          buildDisplayItems(messages, false, true),
+          "trace:",
+          reload?.traceRows,
+        );
+        if (reload?.status === "evicted") {
+          const changed = (old: PageRow[], fresh: PageRow[]) =>
+            old.length !== fresh.length ||
+            old.some((row, i) => row.key !== fresh[i].key);
+          if (
+            reload.start !== page.start ||
+            changed(reload.rows, rows) ||
+            changed(reload.traceRows, traceRows)
+          )
+            throw new Error("History page changed without a revision");
+        }
         const bytes = new TextEncoder().encode(
           JSON.stringify(page.messages),
         ).length;
         setWindow((old) => {
-          if (!current()) return old;
-          const state = old.scope === scope ? old : initialWindow;
-          const existing = state.pages.find((entry) => entry.before === target);
-          if (existing) {
-            if (
-              existing.rows.length !== rows.length ||
-              existing.rows.some((row, index) => row.key !== rows[index]?.key)
-            ) {
-              blocked.current.pages.add(target);
-              return state;
-            }
-            return {
-              ...state,
-              pages: state.pages.map((entry) =>
-                entry === existing ? { ...entry, rows } : entry,
-              ),
-            };
-          }
-          if (state.before !== target) return state;
-          const first = state.firstItemIndex - rows.length;
+          if (!current() || old.scope !== scope || old.revision !== revision)
+            return old;
           return {
-            ...state,
-            before: page.start,
-            firstItemIndex: first,
-            pages: [
-              { before: target, firstItemIndex: first, rows },
-              ...state.pages,
-            ],
-            bytes: state.bytes + bytes,
-            large:
-              state.large || state.bytes + bytes > WHOLE_HISTORY_BYTE_LIMIT,
+            ...old,
+            pages: installPage(
+              old.pages,
+              {
+                start: page.start,
+                before: target,
+                rows,
+                traceRows,
+                bytes,
+                status: "loaded",
+              },
+              measuredHeights.current,
+            ),
           };
         });
       } catch {
         if (!current()) return;
         if (canRetry && retryable) retry();
-        else blocked.current.pages.add(target);
+        else fail();
       }
     };
     void load(true);
@@ -306,23 +446,11 @@ export function useChatHistoryWindow(
       controller.abort();
       globalThis.clearTimeout(retryTimer);
     };
-  }, [
-    chatId,
-    estimateHeight,
-    initialWindow,
-    revision,
-    scope,
-    start,
-    store,
-    target,
-  ]);
+  }, [chatId, estimateHeight, reload, revision, scope, start, store, target]);
 
-  const archivedRows = useMemo(
-    () => pages.flatMap((page) => page.rows),
-    [pages],
-  );
   return {
-    archivedRows,
+    archivedRows: projection.rows,
+    partial: before > 0 || pages.some((page) => page.status !== "loaded"),
     firstItemIndex,
     onRangeChanged,
     onStartReached,

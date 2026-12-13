@@ -1,12 +1,4 @@
-import {
-  memo,
-  useContext,
-  useEffect,
-  useId,
-  useMemo,
-  useRef,
-  useState,
-} from "react";
+import { useContext, useEffect, useId, useMemo, useRef, useState } from "react";
 import classNames from "classnames";
 import {
   ChevronsDownUp,
@@ -61,6 +53,7 @@ import {
   type TranscriptRawBlock,
 } from "../TranscriptItem";
 import { useUnrecordedResultState } from "../TranscriptItem/useUnrecordedResultState";
+import { ElapsedTime } from "../TranscriptItem/ElapsedTime";
 import { useStoredOpen } from "../useStoredOpen";
 import {
   NestedToolCalls,
@@ -338,21 +331,8 @@ export function PythonTool({
       ) : (
         metaParts.join(" · ")
       )}
-      {started !== undefined && (
-        <>
-          {metaParts.length > 0 && " · "}
-          <Elapsed
-            started={started}
-            finished={extra?.finished_at_ms}
-            busy={busy}
-          />
-        </>
-      )}
       {background && !live && (extra ?? run) && (
-        <>
-          {metaParts.length > 0 || started !== undefined ? " · " : ""}ran in
-          background
-        </>
+        <>{metaParts.length > 0 && " · "}ran in background</>
       )}
     </>
   );
@@ -380,7 +360,16 @@ export function PythonTool({
           {title.text}
         </span>
       }
+      toolCallId={toolCall.id}
+      previewDisclosure="Script and output"
       meta={meta}
+      timing={
+        extra && extra.finished_at_ms >= extra.started_at_ms ? (
+          formatCallDuration(extra.finished_at_ms - extra.started_at_ms)
+        ) : busy && started !== undefined ? (
+          <ElapsedTime started={started} />
+        ) : undefined
+      }
       status={transcriptStatus}
       statusLabel={transcriptStatus === "done" ? undefined : statusLabel}
       rowClassName={styles.scriptRow}
@@ -389,15 +378,15 @@ export function PythonTool({
           <>
             {readOnly && <ReadOnlyChip />}
             {busy && (
-              <Button
-                leftIcon={Square}
+              <IconButton
+                icon={Square}
                 size="sm"
                 variant="ghost"
                 disabled={stopping}
+                aria-label={stopping ? "Stopping…" : "Stop"}
+                title={stopping ? "Stopping…" : "Stop"}
                 onClick={() => void stop()}
-              >
-                {stopping ? "Stopping…" : "Stop"}
-              </Button>
+              />
             )}
             {open && (
               <IconButton
@@ -422,12 +411,18 @@ export function PythonTool({
         changes.length > plainChanges.length ||
         scriptDisplays ? (
           <div className={styles.scriptPreview}>
-            <PythonCompactCalls
-              calls={calls}
-              changes={changes}
-              roots={roots}
-              waitingCallIds={waitingCallIds}
-            />
+            <EngineChangesContext.Provider value={engineChanges}>
+              <PythonCodeCallDetails.Provider value={true}>
+                <PythonCompactCalls
+                  stateKey={toolCall.id && `script:${chatId}:${toolCall.id}`}
+                  calls={calls}
+                  changes={changes}
+                  roots={roots}
+                  live={busy}
+                  waitingCallIds={waitingCallIds}
+                />
+              </PythonCodeCallDetails.Provider>
+            </EngineChangesContext.Provider>
             {dialogs.map(({ record, dialog }) => (
               <div key={record.call_id}>
                 {dialog.variant === "delivery" ? (
@@ -736,6 +731,7 @@ function ScriptBody({
               </span>
               <NestedToolCalls
                 calls={unplaced}
+                live={busy}
                 waitingCallIds={waitingCallIds}
                 root={roots}
               />
@@ -1224,25 +1220,3 @@ function ScriptActions({
     </>
   );
 }
-
-const Elapsed = memo(function Elapsed({
-  started,
-  finished,
-  busy,
-}: {
-  started: number;
-  finished?: number | null;
-  busy: boolean;
-}) {
-  const [now, setNow] = useState(Date.now);
-  useEffect(() => {
-    if (!busy) return;
-    const timer = setInterval(() => setNow(Date.now()), 1000);
-    return () => clearInterval(timer);
-  }, [busy]);
-  return (
-    <span className={styles.elapsed}>
-      {formatCallDuration(Math.max(0, (finished ?? now) - started))}
-    </span>
-  );
-});

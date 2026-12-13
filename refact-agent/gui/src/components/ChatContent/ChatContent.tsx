@@ -13,7 +13,6 @@ import { getEventBusAccount } from "../../services/refact/eventBus/account";
 import { setError } from "../../features/Errors/errorsSlice";
 import { sameSettingsConnection } from "../../features/Chat/Thread/versionedSettings";
 import { v4 as uuidv4 } from "uuid";
-import { ChatMessages } from "../../services/refact";
 import { UserInput } from "./UserInput";
 import { ScrollArea } from "../ScrollArea";
 import { Flex, Container, Box, Text } from "@radix-ui/themes";
@@ -36,14 +35,14 @@ import { useSkillsStatus } from "../../hooks/useSkillsStatus";
 import {
   selectIntegrationById,
   selectIsStreamingById,
-  selectIsWaitingById,
+  selectChatActivityById,
+  selectPythonApprovals,
   selectMessagesById,
   selectChatHistoryById,
   selectSnapshotReceivedById,
   selectSubscriptionFailureById,
   selectThreadModeById,
   selectThreadById,
-  selectThreadPauseById,
   selectThreadTitleById,
   selectThreadWorktreeById,
   selectIsCompressingById,
@@ -64,24 +63,21 @@ import { PlaceHolderText } from "./PlaceHolderText";
 import { SkillActivatedCard } from "./SkillActivatedCard";
 import { SkillPreloadedCard } from "./SkillPreloadedCard";
 import { SkillReportCard } from "./SkillReportCard";
-import {
-  buildDisplayItems,
-  DisplayItem,
-  tryIncrementalDisplayItemsUpdate,
-} from "./ChatContentDisplayItems";
+import type { DisplayItem } from "./ChatContentDisplayItems";
+import { createTranscriptProjection } from "./transcriptProjection";
 import { EventRow } from "./EventRow";
 import { PeerMailBubble, peerMailOf } from "./PeerMailBubble";
 import { AgentDialog } from "./AgentDialog";
 import { childResultDialog } from "./AgentDialog/agentEventDialog";
 import {
-  groupToolRuns,
   isInterruptedAssistant,
   type TranscriptDisplayItem,
 } from "./toolRunGroups";
 import { ToolRunGroup } from "./ToolRunGroup";
 import { revealProcessOutput } from "./revealProcessOutput";
 import { selectSseStatusForChat } from "../../features/Connection";
-import { LogoAnimation } from "../LogoAnimation/LogoAnimation.tsx";
+import { describeActivity } from "./describeActivity";
+import { TrajectoryActivity } from "./TrajectoryActivity";
 import { ChatLoading } from "./ChatLoading";
 import { useChatHistoryWindow, type ArchivedChatRow } from "./LoadChatHistory";
 import { DeferredHistoryMessage } from "./DeferredHistoryMessage";
@@ -92,6 +88,12 @@ import {
 } from "../../services/refact/chatCommands";
 import { ChatThreadProvider, useThreadId } from "../../features/Chat/Thread";
 import { selectConfig, selectApiKey } from "../../features/Config/configSlice";
+import { ChatSharing } from "../../features/Sharing/NamedAccess/NamedAccess";
+import { ArchivedResults } from "./ArchivedResults";
+import { ShowInTraceContext } from "./ShowInTraceContext";
+import { TrajectoryBar } from "./TrajectoryBar";
+import { messageTime } from "./trajectoryIndex";
+import { useTrajectoryNavigation } from "./useTrajectoryNavigation";
 import { VirtualizedChatList } from "./VirtualizedChatList";
 import { RecoveryCard } from "./RecoveryCard";
 import {
@@ -221,6 +223,7 @@ const startupSkills = {
 };
 
 export type ChatContentProps = {
+  terminalAvailable?: boolean;
   onEditMessage?: (messageId: string, content?: UserMessage["content"]) => void;
   editingMessageId?: string;
   onStopStreaming: () => void;
@@ -229,6 +232,7 @@ export type ChatContentProps = {
 
 export const ChatContent: React.FC<ChatContentProps> = ({
   onStopStreaming,
+  terminalAvailable = false,
   onEditMessage,
   editingMessageId,
   onRetryGeneration,
@@ -249,15 +253,35 @@ export const ChatContent: React.FC<ChatContentProps> = ({
   const switching = chatId !== renderChatId;
 
   const messages = useAppSelector((s) => selectMessagesById(s, renderChatId));
-  const hasOlderHistory = useAppSelector(
-    (state) => (selectChatHistoryById(state, renderChatId)?.start ?? 0) > 0,
+  const historyStart = useAppSelector(
+    (state) => selectChatHistoryById(state, renderChatId)?.start ?? 0,
   );
+  const hasOlderHistory = historyStart > 0;
   const queuedItems = useAppSelector((s) =>
     selectQueuedItemsById(s, renderChatId),
   );
+  const isStreaming = useAppSelector((s) =>
+    selectIsStreamingById(s, renderChatId),
+  );
+  const [following, setFollowing] = useState(true);
+  const [traceId, setTraceId] = useState<string>();
+  const trace = traceId === renderChatId;
+  const setTrace = useCallback(
+    (next: boolean) => setTraceId(next ? renderChatId : undefined),
+    [renderChatId],
+  );
+  const project = useMemo(
+    () => createTranscriptProjection(trace, historyStart),
+    [trace, historyStart],
+  );
+  const { rows: transcriptItems, structure } = useMemo(
+    () => project(renderChatId, messages, isStreaming, following),
+    [project, renderChatId, messages, isStreaming, following],
+  );
+  const { messages: structuralMessages, display: displayItems } = structure;
   const userSubmissions = useMemo(
     () => [
-      ...messages.flatMap((message, index) =>
+      ...structuralMessages.flatMap((message, index) =>
         message.role === "user"
           ? [`message:${message.message_id ?? index}`]
           : [],
@@ -268,13 +292,16 @@ export const ChatContent: React.FC<ChatContentProps> = ({
           : [],
       ),
     ],
-    [messages, queuedItems],
+    [structuralMessages, queuedItems],
   );
-  const seenSubmissions = useRef(new Set(userSubmissions));
+  const seenSubmissions = useRef<Set<string> | null>(null);
+  if (!seenSubmissions.current)
+    seenSubmissions.current = new Set(userSubmissions);
   const [submissionVersion, setSubmissionVersion] = useState(0);
   useEffect(() => {
-    if (!userSubmissions.some((id) => !seenSubmissions.current.has(id))) return;
-    userSubmissions.forEach((id) => seenSubmissions.current.add(id));
+    const seen = seenSubmissions.current;
+    if (!seen || !userSubmissions.some((id) => !seen.has(id))) return;
+    userSubmissions.forEach((id) => seen.add(id));
     setSubmissionVersion((version) => version + 1);
   }, [userSubmissions]);
   const submissionKey = `${renderChatId}:${submissionVersion}`;
@@ -283,11 +310,9 @@ export const ChatContent: React.FC<ChatContentProps> = ({
     boundary: turnBoundary,
     live: recoveryLive,
   } = useMemo(
-    () => partitionTranscriptErrors(messages, recovery, hasOlderHistory),
-    [messages, recovery, hasOlderHistory],
-  );
-  const isStreaming = useAppSelector((s) =>
-    selectIsStreamingById(s, renderChatId),
+    () =>
+      partitionTranscriptErrors(structuralMessages, recovery, hasOlderHistory),
+    [structuralMessages, recovery, hasOlderHistory],
   );
   const isCompressing = useAppSelector((s) =>
     selectIsCompressingById(s, renderChatId),
@@ -346,12 +371,13 @@ export const ChatContent: React.FC<ChatContentProps> = ({
   );
 
   const isConfig = threadMode === "configurator";
-  const isWaiting = useAppSelector((s) => selectIsWaitingById(s, renderChatId));
+  const activity = useAppSelector((s) =>
+    selectPythonApprovals(s, renderChatId).length
+      ? "needs_approval"
+      : selectChatActivityById(s, renderChatId),
+  );
   const integrationMeta = useAppSelector((s) =>
     selectIntegrationById(s, renderChatId),
-  );
-  const isWaitingForConfirmation = useAppSelector((s) =>
-    selectThreadPauseById(s, renderChatId),
   );
   const config = useAppSelector(selectConfig);
   const apiKey = useAppSelector(selectApiKey);
@@ -359,12 +385,6 @@ export const ChatContent: React.FC<ChatContentProps> = ({
   const collapsibleState = useCollapsibleState(false);
   const collapsibleStore = useCollapsibleStoreProvider(renderChatId);
   const prevChatIdRef = useRef(renderChatId);
-  const prevDisplayMessagesRef = useRef<ChatMessages | null>(null);
-  const prevDisplayItemsRef = useRef<DisplayItem[] | null>(null);
-  const prevTranscriptRef = useRef<{
-    chatId: string;
-    items: TranscriptDisplayItem[];
-  } | null>(null);
   const [visibleCompression, setVisibleCompression] =
     useState(compressionActive);
   const compressionVisibleSinceRef = useRef<number | null>(
@@ -419,8 +439,6 @@ export const ChatContent: React.FC<ChatContentProps> = ({
   useEffect(() => {
     if (prevChatIdRef.current !== renderChatId) {
       collapsibleState.reset();
-      prevDisplayMessagesRef.current = null;
-      prevDisplayItemsRef.current = null;
       compressionVisibleSinceRef.current = compressionActive
         ? Date.now()
         : null;
@@ -539,39 +557,11 @@ export const ChatContent: React.FC<ChatContentProps> = ({
       messages.length === 0 &&
       (!snapshotReceived || sseStatus === "connecting"));
 
-  const displayItems = useMemo(() => {
-    const prevMessages = prevDisplayMessagesRef.current;
-    const prevItems = prevDisplayItemsRef.current;
-
-    const incremental = tryIncrementalDisplayItemsUpdate(
-      prevMessages,
-      messages,
-      prevItems,
-      isStreaming,
-    );
-
-    const nextItems = incremental ?? buildDisplayItems(messages, isStreaming);
-
-    prevDisplayMessagesRef.current = messages;
-    prevDisplayItemsRef.current = nextItems;
-
-    return nextItems;
-  }, [messages, isStreaming]);
-
-  const transcriptItems = useMemo(() => {
-    const previous = prevTranscriptRef.current;
-    const items = groupToolRuns(
-      displayItems,
-      previous?.chatId === renderChatId ? previous.items : [],
-    );
-    prevTranscriptRef.current = { chatId: renderChatId, items };
-    return items;
-  }, [displayItems, renderChatId]);
-
   const historyWindow = useChatHistoryWindow(
     renderChatId,
     messages,
     estimateDisplayItemHeight,
+    trace,
   );
   const { archivedRows } = historyWindow;
   const chatListItems = useMemo(
@@ -581,11 +571,37 @@ export const ChatContent: React.FC<ChatContentProps> = ({
         : transcriptItems,
     [archivedRows, transcriptItems],
   );
+  const navigation = useTrajectoryNavigation(
+    renderChatId,
+    chatListItems,
+    trace,
+    setTrace,
+  );
+  const reveal = navigation.destination;
+  const agentName = useMemo(() => {
+    for (const item of displayItems) {
+      const dialog =
+        item.type === "event"
+          ? item.dialog
+          : item.type === "assistant"
+            ? childResultDialog(item.message, renderChatId)
+            : null;
+      if (dialog?.variant !== "bubble") continue;
+      const lead = [dialog.sender, dialog.recipient].find(
+        (party) => party?.id === renderChatId && party.kind === "agent",
+      );
+      if (lead?.name) return lead.name;
+    }
+    return undefined;
+  }, [displayItems, renderChatId]);
   const initialScrollIndex =
     chatListItems.length > 0 ? chatListItems.length - 1 : undefined;
 
   const liveRecovery = recoveryLive ? recovery : null;
-  const statusHosts = useMemo(() => recoveryStatusHosts(messages), [messages]);
+  const statusHosts = useMemo(
+    () => recoveryStatusHosts(structuralMessages),
+    [structuralMessages],
+  );
   const archivedEpisodeRecords = useMemo(
     () =>
       episodeErrors.flatMap((error) => {
@@ -663,6 +679,31 @@ export const ChatContent: React.FC<ChatContentProps> = ({
     [renderChatId],
   );
 
+  const { label: description, phase } = useMemo(
+    () => describeActivity(messages, activity),
+    [messages, activity],
+  );
+  const activityProps = useMemo(
+    () => ({
+      activity,
+      description,
+      agentName,
+      compression: visibleCompression ? compressionStatusText : undefined,
+    }),
+    [
+      activity,
+      description,
+      agentName,
+      visibleCompression,
+      compressionStatusText,
+    ],
+  );
+  const renderFollow = useCallback(
+    (onFollow: () => void) => (
+      <TrajectoryActivity {...activityProps} onFollow={onFollow} />
+    ),
+    [activityProps],
+  );
   const virtuosoFooter = useMemo(
     () => (
       <>
@@ -680,34 +721,7 @@ export const ChatContent: React.FC<ChatContentProps> = ({
             />
           )}
         </Container>
-        <Flex
-          justify="center"
-          pt="4"
-          pb="8"
-          direction="column"
-          align="center"
-          gap="2"
-        >
-          {!isWaitingForConfirmation && (
-            <>
-              <LogoAnimation
-                size="8"
-                isStreaming={isStreaming || visibleCompression}
-                isWaiting={isWaiting || visibleCompression}
-              />
-              {visibleCompression && (
-                <Text
-                  size="2"
-                  role="status"
-                  aria-live="polite"
-                  data-testid="compression-progress"
-                >
-                  {compressionStatusText}
-                </Text>
-              )}
-            </>
-          )}
-        </Flex>
+        <TrajectoryActivity {...activityProps} />
         <div aria-hidden="true" className={styles.composerClearance} />
       </>
     ),
@@ -720,11 +734,7 @@ export const ChatContent: React.FC<ChatContentProps> = ({
       archivedEpisodeRecords,
       submissionKey,
       chatId,
-      compressionStatusText,
-      isStreaming,
-      isWaiting,
-      isWaitingForConfirmation,
-      visibleCompression,
+      activityProps,
     ],
   );
 
@@ -805,10 +815,11 @@ export const ChatContent: React.FC<ChatContentProps> = ({
               )}
               <AssistantInput
                 message={item.message.content}
+                agentName={agentName}
+                atMs={messageTime(item.message)}
+                resultDialog={result ?? undefined}
                 bodyContent={
-                  result ? (
-                    <AgentDialog {...result} />
-                  ) : isRichReviewContribution(item.message.extra) ? (
+                  isRichReviewContribution(item.message.extra) ? (
                     <ReviewChatContribution
                       extra={item.message.extra}
                       chatId={renderChatId}
@@ -981,6 +992,7 @@ export const ChatContent: React.FC<ChatContentProps> = ({
       handleBranch,
       handleDelete,
       handleProcessCompletedClick,
+      agentName,
       onEditMessage,
       editingMessageId,
       switching,
@@ -1006,7 +1018,13 @@ export const ChatContent: React.FC<ChatContentProps> = ({
     (row: TranscriptDisplayItem | ArchivedChatRow): React.ReactNode => {
       const item = row.type === "archived" ? row.item : row;
       if (!item && row.type === "archived") {
-        return <div aria-hidden="true" style={{ height: row.height }} />;
+        return (
+          <div
+            data-history-placeholder=""
+            aria-hidden="true"
+            style={{ height: row.height }}
+          />
+        );
       }
       if (!item) return null;
       const render =
@@ -1014,17 +1032,29 @@ export const ChatContent: React.FC<ChatContentProps> = ({
           ? (member: DisplayItem) =>
               renderDisplayItem(member, row.messageOffset)
           : renderDisplayItem;
-      return item.type === "tool_run" ? (
-        <ToolRunGroup
-          group={item}
-          threadId={renderChatId}
-          renderMember={render}
-        />
+      const content =
+        item.type === "tool_run" ? (
+          <ToolRunGroup
+            group={item}
+            threadId={renderChatId}
+            renderMember={render}
+            revealKey={reveal?.rowKey === row.key ? reveal.key : undefined}
+            revealNonce={
+              reveal?.rowKey === row.key ? reveal.jump.nonce : undefined
+            }
+          />
+        ) : (
+          render(item)
+        );
+      return row.type === "archived" ? (
+        <ArchivedResults.Provider value={row.results}>
+          {content}
+        </ArchivedResults.Provider>
       ) : (
-        render(item)
+        content
       );
     },
-    [renderChatId, renderDisplayItem],
+    [renderChatId, renderDisplayItem, reveal],
   );
 
   if (subscriptionFailure) {
@@ -1084,6 +1114,7 @@ export const ChatContent: React.FC<ChatContentProps> = ({
         p="2"
         gap="1"
       >
+        <ChatSharing chatId={renderChatId} />
         {preload}
         <Container height="100%">
           <PlaceHolderText />
@@ -1095,12 +1126,24 @@ export const ChatContent: React.FC<ChatContentProps> = ({
   return (
     <ChatThreadProvider chatId={renderChatId}>
       <CollapsibleStoreProvider value={collapsibleStore}>
-        <SelectionToolbar />
+        <SelectionToolbar key={renderChatId} root={navigation.root} />
         <Flex
           direction="column"
+          ref={navigation.root}
+          data-stream-phase={
+            isStreaming && !visibleCompression ? phase : undefined
+          }
           className={styles.chatRoot}
           data-element="ChatContent"
         >
+          <TrajectoryBar
+            key={renderChatId}
+            chatId={renderChatId}
+            rows={chatListItems}
+            nav={navigation}
+            terminalAvailable={terminalAvailable}
+            partial={historyWindow.partial}
+          />
           {/* Keep the startup row visible even when only the history tail is mounted. */}
           {preload && (
             <Box px="2" pt="2" pb="1" flexShrink="0">
@@ -1108,20 +1151,27 @@ export const ChatContent: React.FC<ChatContentProps> = ({
             </Box>
           )}
           <Box className={styles.transcriptScrollRegion}>
-            <VirtualizedChatList
-              key={renderChatId}
-              items={chatListItems}
-              firstItemIndex={historyWindow.firstItemIndex}
-              onRangeChanged={historyWindow.onRangeChanged}
-              onStartReached={historyWindow.onStartReached}
-              onItemMeasured={historyWindow.onItemMeasured}
-              renderItem={renderTranscriptItem}
-              estimateItemHeight={estimateChatListRowHeight}
-              initialScrollIndex={initialScrollIndex}
-              footer={virtuosoFooter}
-              header={virtuosoHeader}
-              isStreaming={isStreaming}
-            />
+            <ShowInTraceContext.Provider
+              value={trace ? null : navigation.showInTrace}
+            >
+              <VirtualizedChatList
+                key={`${renderChatId}:${trace ? "trace" : "conversation"}`}
+                jump={reveal?.jump}
+                items={chatListItems}
+                firstItemIndex={historyWindow.firstItemIndex}
+                onRangeChanged={historyWindow.onRangeChanged}
+                onStartReached={historyWindow.onStartReached}
+                onItemMeasured={historyWindow.onItemMeasured}
+                renderItem={renderTranscriptItem}
+                estimateItemHeight={estimateChatListRowHeight}
+                initialScrollIndex={initialScrollIndex}
+                onFollowingChange={setFollowing}
+                renderFollow={renderFollow}
+                footer={virtuosoFooter}
+                header={virtuosoHeader}
+                isStreaming={isStreaming}
+              />
+            </ShowInTraceContext.Provider>
 
             <Box className={styles.floatingLinks}>
               <ScrollArea scrollbars="horizontal">

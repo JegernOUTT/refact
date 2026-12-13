@@ -1,0 +1,51 @@
+.tail,
+.follow {
+  display: grid;
+  align-items: center;
+  grid-template-columns: var(--rf-trajectory-gutter) minmax(0, 1fr) var(
+      --rf-trajectory-action
+    );
+  min-width: 0;
+  min-height: calc(var(--rf-control-h) + var(--rf-space-xs));
+  padding-inline: var(--rf-space-2) var(--rf-space-4);
+  font-size: var(--rf-text-2);
+  color: var(--rf-color-muted);
+}
+.mark {
+  width: var(--rf-trajectory-avatar);
+  display: grid;
+  place-items: center;
+}
+.label {
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  padding-inline-end: var(--rf-space-2);
+}
+.follow {
+  position: absolute;
+  bottom: 0;
+  inset-inline: 0;
+  background: var(--rf-bg);
+  border-top: var(--rf-hairline) solid var(--rf-border);
+  z-index: 1;
+}
+.follow button {
+  justify-self: center;
+  color: var(--rf-color-accent);
+}
+@media (prefers-reduced-motion: no-preference) {
+  :global(html:not([data-reduced-motion="on"])) :is(.tail, .follow) {
+    animation: appear var(--rf-dur-med) var(--rf-ease-entrance);
+  }
+}
+@keyframes appear {
+  from {
+    opacity: 0;
+    transform: translateY(var(--rf-space-1));
+  }
+  to {
+    opacity: 1;
+    transform: translateY(0);
+  }
+}

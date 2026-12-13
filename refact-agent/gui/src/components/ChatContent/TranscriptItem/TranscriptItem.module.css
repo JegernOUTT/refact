@@ -213,7 +213,7 @@
   color: var(--rf-color-muted);
 }
 
-.root[data-open="true"] .chevron {
+.root[data-open="true"] > .row > .chevron {
   transform: rotate(180deg);
 }
 
@@ -298,6 +298,214 @@
   flex-wrap: wrap;
   align-items: center;
   gap: var(--rf-space-1);
+}
+
+.timing {
+  flex: none;
+  color: var(--rf-color-muted);
+  font-size: var(--rf-transcript-meta-size);
+  font-variant-numeric: tabular-nums;
+  line-height: var(--rf-line-1);
+  text-align: end;
+  overflow-wrap: anywhere;
+}
+
+[data-element="ChatContent"] .row {
+  display: grid;
+  grid-template-columns:
+    minmax(0, 1fr) auto auto var(--rf-message-action, 0px) var(
+      --rf-trajectory-time
+    )
+    var(--rf-trajectory-action);
+  gap: 0;
+  height: auto;
+  min-height: var(--rf-transcript-row-h);
+  padding: var(--rf-space-2xs) 0;
+}
+
+[data-element="ChatContent"] .row > .toggle {
+  grid-area: 1 / 1;
+  min-width: 0;
+  gap: 0;
+}
+
+[data-element="ChatContent"] .icon {
+  width: var(--rf-trajectory-avatar);
+  margin-inline-end: calc(
+    var(--rf-trajectory-gutter) - var(--rf-trajectory-avatar)
+  );
+}
+
+[data-element="ChatContent"] .spacer {
+  display: none;
+}
+
+[data-element="ChatContent"] .meta {
+  flex: none;
+  max-width: 55%;
+  margin-inline-start: auto;
+  padding-inline-start: var(--rf-space-2);
+  text-align: end;
+  font-variant-numeric: tabular-nums;
+}
+
+[data-element="ChatContent"] .quickAction {
+  --rf-control-h-icon-sm: var(--rf-trajectory-action);
+  grid-area: 1 / 2;
+  margin-inline-start: var(--rf-space-1);
+}
+
+[data-element="ChatContent"] .pill {
+  grid-area: 1 / 3;
+  padding: 0;
+  margin-inline-start: var(--rf-space-2);
+  max-width: 18ch;
+  height: auto;
+  background: none;
+  text-align: end;
+  white-space: normal;
+  overflow-wrap: anywhere;
+  font-weight: var(--rf-weight-regular);
+}
+
+[data-element="ChatContent"] .timing {
+  grid-area: 1 / -3;
+  padding-inline-end: var(--rf-trajectory-tick);
+}
+
+[data-element="ChatContent"] .row > .chevron,
+.previewDisclosure > .chevron {
+  grid-area: 1 / -2;
+  justify-self: center;
+  transform: rotate(-90deg);
+}
+
+[data-element="ChatContent"]
+  [data-transcript-item][data-open="true"]
+  > .row
+  > .chevron,
+.previewDisclosure[aria-expanded="true"] > .chevron {
+  transform: none;
+}
+
+[data-element="ChatContent"] :is(.panel, .preview) {
+  --rail: calc((var(--rf-trajectory-avatar) - var(--rf-hairline)) / 2);
+  margin-block: 0 var(--rf-space-1);
+  margin-inline-start: var(--rail);
+  padding-inline-start: calc(
+    var(--rf-trajectory-gutter) - var(--rail) - var(--rf-hairline)
+  );
+}
+
+[data-element="ChatContent"] .preview:has(> .previewDisclosure) {
+  gap: 0;
+  padding-block: 0;
+  margin-block: 0;
+}
+
+.previewDisclosure,
+.trace {
+  padding: 0;
+  border: 0;
+  border-radius: var(--rf-radius-ctl);
+  background: none;
+  font: inherit;
+  font-size: var(--rf-transcript-meta-size);
+  min-height: var(--rf-control-h);
+  cursor: pointer;
+}
+
+.previewDisclosure {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) var(--rf-trajectory-action, 26px);
+  align-items: center;
+  text-align: start;
+  color: var(--rf-color-muted);
+  margin-inline-start: var(--rf-trajectory-indent, 20px);
+}
+
+.previewDisclosure:hover {
+  background: var(--rf-surface-2);
+}
+
+.trace {
+  color: var(--rf-color-accent);
+  justify-self: start;
+}
+
+.trace:hover {
+  text-decoration: underline;
+}
+
+.previewDisclosure:focus-visible,
+.trace:focus-visible {
+  outline: var(--rf-focus-ring-w) solid var(--rf-focus-ring);
+  outline-offset: calc(-1 * var(--rf-focus-ring-w));
+}
+
+@container trajectory (max-width: 500px) {
+  [data-element="ChatContent"] .meta {
+    padding-inline-start: var(--rf-space-1);
+  }
+
+  /* A long duration may need two lines in the 64px clock column. */
+  [data-element="ChatContent"] .timing {
+    line-height: calc(var(--rf-transcript-row-h) / 2 - var(--rf-space-2xs));
+  }
+
+  [data-element="ChatContent"] .pill {
+    max-width: 11ch;
+    margin-inline-start: var(--rf-space-1);
+  }
+}
+
+/* Keep the first line on the clock/menu tracks when status and actions
+   would otherwise squeeze the title and count down to nothing. */
+@container trajectory (max-width: 360px) {
+  [data-element="ChatContent"] .row:has(> .quickAction, > .pill) {
+    grid-template-rows:
+      calc(var(--rf-transcript-row-h) - 2 * var(--rf-space-2xs))
+      auto;
+    grid-template-columns:
+      var(--rf-trajectory-gutter) auto minmax(0, 1fr)
+      var(--rf-message-action, 0px) var(--rf-trajectory-time) var(--rf-trajectory-action);
+  }
+
+  [data-element="ChatContent"] .row:has(> .quickAction, > .pill) > .toggle {
+    grid-column: 1 / 4;
+  }
+
+  [data-element="ChatContent"] .quickAction {
+    grid-area: 2 / 2;
+    margin-inline-start: 0;
+  }
+
+  [data-element="ChatContent"] .row > .pill {
+    grid-area: 2 / 3 / 3 / -1;
+    justify-self: start;
+    max-width: 100%;
+    margin-inline-start: 0;
+    text-align: start;
+  }
+
+  [data-element="ChatContent"] .row:has(> .pill) > .quickAction {
+    margin-inline-end: var(--rf-space-1);
+  }
+}
+
+@container trajectory (max-width: 300px) {
+  /* Untimed skills and thoughts can borrow the otherwise empty clock. */
+  [data-element="ChatContent"]
+    .row:not(:has(> .timing, > .quickAction, > .pill))
+    > .toggle:has(> .meta) {
+    grid-column-end: var(--untimed-end, -2);
+  }
+
+  [data-element="ChatContent"] .row .verb {
+    flex-shrink: 1;
+    overflow: hidden;
+    text-overflow: ellipsis;
+  }
 }
 
 @media (prefers-reduced-motion: no-preference) {

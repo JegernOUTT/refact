@@ -78,6 +78,8 @@ import {
 } from "../../features/Errors/errorsSlice";
 import { useAttachedFiles, useCheckboxes } from "./useCheckBoxes";
 import { useInputValue } from "./useInputValue";
+import type { ChatQuoteTarget } from "./ChatQuoteContext";
+import { appendSelectionQuote } from "../ChatContent/selectionQuote";
 import {
   clearInformation,
   getInformationMessage,
@@ -173,6 +175,7 @@ export type ComposerHistoryEdit = {
 
 export type ChatFormProps = {
   historyEdit?: ComposerHistoryEdit;
+  quoteRef?: React.Ref<ChatQuoteTarget>;
   onSubmit:
     | ((
         str: string,
@@ -199,6 +202,7 @@ export const ChatForm: React.FC<ChatFormProps> = ({
   embedded = false,
   onExpandedChange,
   historyEdit,
+  quoteRef,
 }) => {
   const editingHistory = historyEdit !== undefined;
   const dispatch = useAppDispatch();
@@ -433,6 +437,31 @@ export const ChatForm: React.FC<ChatFormProps> = ({
       : value);
   const historyEditKey = historyEdit?.key;
   const composerPaused = pauseReasonsWithPause.pause;
+  const focusAfterQuote = React.useRef(false);
+  const canQuote = !editingHistory && !composerPaused && !isVoiceActive;
+  React.useImperativeHandle(
+    canQuote ? quoteRef : null,
+    () => ({
+      chatId,
+      insert(text: string) {
+        const input = editorRef.current?.querySelector("textarea");
+        if (!input || input.disabled || input.readOnly) return false;
+        focusAfterQuote.current = true;
+        setIsSendImmediately(false);
+        setValue((draft) => appendSelectionQuote(draft, text));
+        return true;
+      },
+    }),
+    [chatId, setIsSendImmediately, setValue],
+  );
+  useLayoutEffect(() => {
+    if (!focusAfterQuote.current) return;
+    focusAfterQuote.current = false;
+    const input = editorRef.current?.querySelector("textarea");
+    if (!canQuote || !input) return;
+    input.focus({ preventScroll: true });
+    input.setSelectionRange(input.value.length, input.value.length);
+  }, [canQuote, value]);
   useLayoutEffect(() => {
     if (historyEditKey === undefined || composerPaused) return;
     composerRef.current?.querySelector("textarea")?.focus();

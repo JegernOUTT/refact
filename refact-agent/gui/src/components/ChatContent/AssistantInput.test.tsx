@@ -77,6 +77,9 @@ describe("AssistantInput", () => {
       .spyOn(navigator.clipboard, "writeText")
       .mockResolvedValue(undefined);
     try {
+      await view.user.click(
+        screen.getByRole("button", { name: "Message actions" }),
+      );
       const copy = screen.getByRole("button", { name: "Copy message" });
       view.rerender(
         <AssistantInput
@@ -99,10 +102,46 @@ describe("AssistantInput", () => {
           }}
         />,
       );
-      expect(screen.getByTestId("message-footer")).toHaveTextContent("321");
+      await view.user.click(
+        screen.getByRole("button", { name: "Message actions" }),
+      );
+      expect(screen.getByText("321")).toBeVisible();
     } finally {
       writeText.mockRestore();
     }
+  });
+
+  test("keeps the lead alias and trusted clock with the prose, not with the reasoning", () => {
+    const view = render(
+      <AssistantInput
+        message="one"
+        reasoningContent="Think"
+        atMs={1234}
+        agentName="fern-27"
+      />,
+    );
+    const alias = screen.getByText("fern-27");
+    expect(
+      view.container.querySelectorAll("[data-message-author]"),
+    ).toHaveLength(1);
+    expect(view.container.querySelector("time")).toHaveAttribute(
+      "datetime",
+      new Date(1234).toISOString(),
+    );
+    expect(screen.getByTestId("reasoning-content")).not.toContainElement(alias);
+    view.rerender(
+      <AssistantInput message="two" atMs={Number.MAX_SAFE_INTEGER} />,
+    );
+    expect(screen.getByText("Assistant")).toBeVisible();
+    expect(view.container.querySelector("time")).toBeNull();
+    view.rerender(
+      <AssistantInput
+        message={null}
+        reasoningContent="Thinking"
+        agentName="fern-27"
+      />,
+    );
+    expect(view.container.querySelector("[data-message-author]")).toBeNull();
   });
 
   test("renders streaming message content as markdown immediately", () => {
@@ -133,7 +172,12 @@ describe("AssistantInput", () => {
         },
       };
       const view = render(
-        <AssistantInput message={message} toolCalls={[toolCall]} />,
+        <AssistantInput
+          message={message}
+          toolCalls={[toolCall]}
+          messageId="m1"
+          onBranch={vi.fn()}
+        />,
       );
       const footer = screen.getByTestId("message-footer");
       expect(footer).toHaveAttribute("data-overlay", "true");
@@ -152,7 +196,11 @@ describe("AssistantInput", () => {
         />,
       );
       expect(screen.getByText("Actual answer")).toBeVisible();
-      expect(footer).toHaveAttribute("data-overlay", "false");
+      expect(screen.getByTestId("message-footer")).toHaveAttribute(
+        "data-overlay",
+        "false",
+      );
+      fireEvent.click(screen.getByRole("button", { name: "Message actions" }));
       expect(
         screen.getByRole("button", { name: "Copy message" }),
       ).toBeDefined();

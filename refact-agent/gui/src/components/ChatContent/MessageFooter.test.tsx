@@ -1,4 +1,4 @@
-import { render, screen } from "@testing-library/react";
+import { render, screen, waitFor } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { readFileSync } from "node:fs";
 import { join } from "node:path";
@@ -11,10 +11,7 @@ const footerCss = readFileSync(
   "utf8",
 );
 
-function rule(selector: string): string {
-  const escaped = selector.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
-  return footerCss.match(new RegExp(`${escaped}\\s*\\{([^}]*)\\}`))?.[1] ?? "";
-}
+const getButton = (name: string) => screen.getByRole("button", { name });
 
 function renderFooter() {
   return render(
@@ -56,7 +53,9 @@ describe("MessageFooter", () => {
   it("shows Anthropic cache usage token details", async () => {
     renderFooter();
 
-    await userEvent.hover(screen.getByText("16.00k"));
+    expect(screen.queryByText("16.00k")).toBeNull();
+    await userEvent.click(getButton("Message actions"));
+    expect(screen.getByText("16.00k")).toBeVisible();
 
     expect(await screen.findByText("Context size")).toBeInTheDocument();
     expect(screen.getByText("Cache read")).toBeInTheDocument();
@@ -71,7 +70,9 @@ describe("MessageFooter", () => {
   it("shows cache usage token details from legacy aliases", async () => {
     renderFooterWithAliases();
 
-    await userEvent.hover(screen.getByText("16.00k"));
+    expect(screen.queryByText("16.00k")).toBeNull();
+    await userEvent.click(getButton("Message actions"));
+    expect(screen.getByText("16.00k")).toBeVisible();
 
     expect(await screen.findByText("Context size")).toBeInTheDocument();
     expect(screen.getByText("Cache read")).toBeInTheDocument();
@@ -80,79 +81,81 @@ describe("MessageFooter", () => {
     expect(screen.getByText("5.40k")).toBeInTheDocument();
   });
 
-  it("reserves the overlay width on the first transcript row instead of covering it", () => {
-    const widthSpy = vi
-      .spyOn(HTMLElement.prototype, "offsetWidth", "get")
-      .mockReturnValue(96);
-    const { unmount } = render(
-      <MessageWrapper>
-        <section data-transcript-item="">
-          <div data-transcript-row="" />
-        </section>
-        <MessageFooter
-          messageId="m1"
-          onBranch={() => undefined}
-          onDelete={() => undefined}
-          overlay
-        />
-      </MessageWrapper>,
+  it("reserves a stable slot only for the first transcript row of a tool message", () => {
+    expect(footerCss).toContain(":has(> .footerLaneOverlay)");
+    expect(footerCss).toMatch(
+      /\[data-transcript-item\]:first-child\s*>\s*\[data-transcript-row\]/u,
     );
-    const wrapper = screen.getByTestId("message-footer").parentElement;
-    expect(wrapper?.style.getPropertyValue("--rf-footer-overlay-w")).toBe(
-      "96px",
+    expect(footerCss).toMatch(
+      /--rf-message-action: calc\(\s*var\(--rf-trajectory-action\) \+ var\(--rf-trajectory-tick\)\s*\)/u,
     );
-    unmount();
-    expect(wrapper?.style.getPropertyValue("--rf-footer-overlay-w")).toBe("");
-    widthSpy.mockRestore();
-  });
-
-  it("does not reserve row space for the in-flow footer", () => {
-    render(
-      <MessageWrapper>
-        <MessageFooter messageId="m1" onCopy={() => undefined} />
-      </MessageWrapper>,
+    expect(footerCss).toContain(
+      "var(--rf-trajectory-action) + var(--rf-trajectory-time)",
     );
-    const wrapper = screen.getByTestId("message-footer").parentElement;
-    expect(wrapper?.style.getPropertyValue("--rf-footer-overlay-w")).toBe("");
+    expect(footerCss).not.toMatch(/visibility\s*:\s*hidden/u);
+    expect(footerCss).toContain("(hover: hover) and (pointer: fine)");
+    expect(footerCss).toContain(".messageWrapper:focus-within .trigger");
   });
 
   it.each([false, true])(
-    "lets Tab reach hidden footer buttons (overlay %s)",
+    "exposes only the trigger until a keyboard user requests the actions (overlay %s)",
     async (overlay) => {
       const user = userEvent.setup();
       render(
         <MessageWrapper>
           <MessageFooter
             messageId="m1"
-            onCopy={() => undefined}
-            onBranch={() => undefined}
-            onDelete={() => undefined}
+            onCopy={vi.fn()}
+            onBranch={vi.fn()}
+            onDelete={vi.fn()}
             overlay={overlay}
           />
         </MessageWrapper>,
       );
-      const copy = screen.getByRole("button", { name: "Copy message" });
-      const branch = screen.getByRole("button", { name: "Branch from here" });
-      const remove = screen.getByRole("button", { name: "Delete message" });
+      const trigger = getButton("Message actions");
+      expect(screen.getAllByRole("button")).toEqual([trigger]);
+      expect(trigger).toHaveAttribute("aria-expanded", "false");
       await user.tab();
-      expect(copy).toHaveFocus();
+      expect(trigger).toHaveFocus();
+      await user.keyboard("{Enter}");
+      expect(trigger).toHaveAttribute("aria-expanded", "true");
+      expect(getButton("Copy message")).toHaveFocus();
       await user.tab();
-      expect(branch).toHaveFocus();
+      expect(getButton("Branch from here")).toHaveFocus();
       await user.tab();
-      expect(remove).toHaveFocus();
+      expect(getButton("Delete message")).toHaveFocus();
+      await user.tab();
+      expect(getButton("Close message actions")).toHaveFocus();
+      await user.keyboard("{Escape}");
+      await waitFor(() => expect(trigger).toHaveFocus());
+      expect(
+        screen.queryByRole("group", { name: "Message actions" }),
+      ).toBeNull();
     },
   );
 
-  it("hides footer content without visibility so it stays focusable", () => {
-    expect(footerCss).not.toMatch(/visibility\s*:\s*hidden/u);
-    const content = rule(".footerContent");
-    expect(content).toContain("opacity: 0");
-    expect(content).toContain("pointer-events: none");
-    const overlayLane = rule(".footerLaneOverlay");
-    expect(overlayLane).toContain("position: absolute");
-    expect(overlayLane).not.toContain("min-height");
-    expect(footerCss).toMatch(
-      /\.messageWrapper:focus-within \.footerContent,\s*\.messageWrapper:focus-visible \.footerContent\s*\{[^}]*opacity: 1;[^}]*pointer-events: auto;/u,
+  it("hides the trigger if no action or usage is available and binds operations to the current id", async () => {
+    const user = userEvent.setup();
+    const onBranch = vi.fn();
+    const onDelete = vi.fn();
+    const view = render(
+      <MessageFooter onBranch={onBranch} onDelete={onDelete} />,
     );
+    expect(screen.queryByRole("button")).toBeNull();
+    view.rerender(
+      <MessageFooter messageId="m1" onBranch={onBranch} onDelete={onDelete} />,
+    );
+    await user.click(getButton("Message actions"));
+    expect(screen.queryByRole("button", { name: "Copy message" })).toBeNull();
+    await user.click(getButton("Branch from here"));
+    expect(onBranch).toHaveBeenCalledExactlyOnceWith("m1");
+    expect(onDelete).not.toHaveBeenCalled();
+    view.rerender(<MessageFooter messageId="m2" onDelete={onDelete} />);
+    await user.click(getButton("Message actions"));
+    expect(
+      screen.queryByRole("button", { name: "Branch from here" }),
+    ).toBeNull();
+    await user.click(getButton("Delete message"));
+    expect(onDelete).toHaveBeenCalledExactlyOnceWith("m2");
   });
 });

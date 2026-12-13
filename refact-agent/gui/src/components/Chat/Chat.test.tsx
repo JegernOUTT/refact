@@ -58,6 +58,7 @@ async function startEdit(
   user: ReturnType<typeof render>["user"],
   text: string,
 ) {
+  await user.click(screen.getByRole("button", { name: "Message actions" }));
   await user.click(screen.getByRole("button", { name: "Edit message" }));
   expect(screen.getByText("Editing a previous message")).toBeInTheDocument();
   fireEvent.change(screen.getByTestId("chat-form-textarea"), {

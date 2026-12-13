@@ -1,4 +1,4 @@
-import React, { useEffect, useMemo, useRef, useState } from "react";
+import React, { useEffect, useMemo, useState } from "react";
 import { useStoredOpen } from "../useStoredOpen";
 import { Zap } from "lucide-react";
 import { Icon } from "../../ui";
@@ -8,6 +8,8 @@ import {
   addBuddyCrashBreadcrumb,
   setBuddyCrashHotSlot,
 } from "../../../features/Buddy/reportBuddyFrontendError";
+import { ElapsedTime } from "../TranscriptItem/ElapsedTime";
+import { formatCallDuration } from "../TranscriptItem/formatCallDuration";
 import { TranscriptClamp, TranscriptItem } from "../TranscriptItem";
 
 // Bold titles glued to the previous sentence ("done.**Next Step**") get a
@@ -36,15 +38,6 @@ function truncate(text: string): string {
     : text;
 }
 
-function formatDuration(seconds: number): string {
-  if (seconds < 60) return `${Math.max(1, Math.round(seconds))}s`;
-  const minutes = Math.floor(seconds / 60);
-  const remainingSeconds = Math.round(seconds % 60);
-  return remainingSeconds === 0
-    ? `${minutes}m`
-    : `${minutes}m ${remainingSeconds}s`;
-}
-
 function stepCount(text: string): number {
   return (text.match(/(^|\n)\s*\*\*[A-Z][^*\n]*\*\*/g) ?? []).length;
 }
@@ -57,20 +50,28 @@ type ReasoningContentProps = {
   stateKey?: string;
 };
 
-function useThinkingDuration(isActivelyThinking: boolean): number | null {
-  const [duration, setDuration] = useState<number | null>(null);
-  const startRef = useRef<number | null>(null);
+function useThinkingTime(active: boolean, stateKey?: string) {
+  const [interval, setTimes] = useState<{
+    key?: string;
+    start: number;
+    end?: number;
+  }>();
   useEffect(() => {
-    if (isActivelyThinking) {
-      startRef.current ??= Date.now();
-      return;
+    if (active) {
+      setTimes({ key: stateKey, start: Date.now() });
+    } else {
+      const end = Date.now();
+      setTimes((prev) =>
+        prev && prev.key === stateKey && prev.end === undefined
+          ? { ...prev, end }
+          : prev,
+      );
     }
-    if (startRef.current !== null) {
-      setDuration((Date.now() - startRef.current) / 1000);
-      startRef.current = null;
-    }
-  }, [isActivelyThinking]);
-  return duration;
+  }, [active, stateKey]);
+  if (!interval || interval.key !== stateKey) return null;
+  if (interval.end === undefined)
+    return <ElapsedTime started={interval.start} />;
+  return formatCallDuration(Math.max(0, interval.end - interval.start));
 }
 
 export const ReasoningContent: React.FC<ReasoningContentProps> = ({
@@ -82,7 +83,7 @@ export const ReasoningContent: React.FC<ReasoningContentProps> = ({
 }) => {
   const isActivelyThinking =
     isStreaming && !!reasoningContent && !hasMessageContent;
-  const duration = useThinkingDuration(isActivelyThinking);
+  const timing = useThinkingTime(isActivelyThinking, stateKey);
   const [open, , setOpen] = useStoredOpen(stateKey, false);
 
   const formattedContent = useMemo(
@@ -114,32 +115,33 @@ export const ReasoningContent: React.FC<ReasoningContentProps> = ({
     ? lines.length > 1
       ? truncate(lines[lines.length - 1])
       : null
-    : duration !== null
-      ? formatDuration(duration)
-      : steps > 1
-        ? `${steps} steps`
-        : null;
+    : steps > 1
+      ? `${steps} steps`
+      : null;
 
   return (
     <TranscriptItem
       data-testid="reasoning-content"
       icon={<Icon icon={Zap} size="sm" />}
-      verb="Thought"
+      verb={isActivelyThinking ? "Thinking" : "Thought"}
       target={target}
       meta={meta}
+      timing={timing}
       status={isActivelyThinking ? "running" : "done"}
       open={open}
       onOpenChange={setOpen}
       sectionLabels={{ output: "" }}
       output={
         <TranscriptClamp>
-          <Markdown
-            canHaveInteractiveElements={true}
-            onCopyClick={onCopyClick}
-            isStreaming={isStreaming}
-          >
-            {deferredContent ?? formattedContent}
-          </Markdown>
+          <div data-streaming-thought={isActivelyThinking || undefined}>
+            <Markdown
+              canHaveInteractiveElements={true}
+              onCopyClick={onCopyClick}
+              isStreaming={isActivelyThinking}
+            >
+              {deferredContent ?? formattedContent}
+            </Markdown>
+          </div>
         </TranscriptClamp>
       }
     />

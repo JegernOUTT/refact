@@ -51,6 +51,16 @@ export function incomingRoute(message: {
   return isRoute(route) ? route : null;
 }
 
+export function acceptedDelivery(receipt: Record<string, unknown>) {
+  return (
+    receipt.preview !== true &&
+    receipt.accepted !== false &&
+    (receipt.outcome === "queued" ||
+      receipt.outcome === "delivered" ||
+      receipt.outcome === "consumed")
+  );
+}
+
 export function receiptRoute(receipt: unknown): AgentRoute | null {
   if (!isRecord(receipt) || !isRoute(receipt.route)) return null;
   const { route, to } = receipt;

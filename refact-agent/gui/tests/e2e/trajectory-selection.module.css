@@ -1,0 +1,16 @@
+:global(body) {
+  margin: 0;
+}
+
+.panes {
+  display: grid;
+  height: 100dvh;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  background: var(--rf-bg);
+  color: var(--rf-color-fg);
+}
+
+.panes > section {
+  min-width: 0;
+  min-height: 0;
+}

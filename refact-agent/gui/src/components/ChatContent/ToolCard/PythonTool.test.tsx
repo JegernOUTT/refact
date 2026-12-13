@@ -245,8 +245,9 @@ describe("PythonTool", () => {
     expect(card()).toHaveAttribute("data-python-run-id", "r");
     expect(card()).toHaveAttribute("aria-label", "Script: Count the answer");
     expect(card().textContent).not.toMatch(/python/i);
+    expect(screen.getByTestId("transcript-timing")).toHaveTextContent("1.0 s");
     expect(screen.getByTestId("transcript-meta")).toHaveTextContent(
-      "1 call · 1 file · 1.0 s",
+      "1 call · 1 file",
     );
     expect(screen.queryByTestId("transcript-status-pill")).toBeNull();
   });
@@ -738,7 +739,7 @@ describe("PythonTool", () => {
         /^Count the answer$/,
       );
       expect(screen.getByTestId("transcript-meta")).toHaveTextContent(
-        "1 call · 1 file · 1.0 s",
+        "1 call · 1 file",
       );
       expect(toggle()).toHaveAttribute("aria-expanded", "false");
       expect(screen.queryByTestId("script-code")).toBeNull();
@@ -748,6 +749,62 @@ describe("PythonTool", () => {
       expect(
         screen.getByRole("list", { name: "Script calls" }),
       ).toHaveTextContent("Run");
+    });
+    it("exposes earlier nested calls and shares the header disclosure with Script and output", () => {
+      const calls = Array.from({ length: 21 }, (_, i) => ({
+        ...pythonCall,
+        seq: i + 1,
+        status: "ok" as const,
+        call_id: `nested-${i}`,
+      }));
+      const stored = new Map<string, boolean>();
+      const store = {
+        get: (key: string) => stored.get(key),
+        set: (key: string, value: boolean) => stored.set(key, value),
+      };
+      const view = () =>
+        render(
+          <CollapsibleStoreProvider value={store}>
+            <PythonTool
+              toolCall={call}
+              result={done({ calls, calls_total: calls.length })}
+            />
+          </CollapsibleStoreProvider>,
+        );
+      const first = view();
+      expect(card()).toHaveAttribute("data-trajectory-tool", "t");
+      const list = screen.getByRole("list", { name: "Script calls" });
+      expect(list.querySelector('[data-nested-call-id="nested-0"]')).toBeNull();
+      const earlier = within(list).getByRole("button", {
+        name: "Show 1 more call",
+      });
+      expect(earlier).toHaveAttribute("data-show-more-calls");
+      fireEvent.click(earlier);
+      expect(
+        list.querySelector('[data-nested-call-id="nested-0"]'),
+      ).toHaveAttribute("data-nested-call-seq", "1");
+      const child = within(list).getAllByRole("button")[0];
+      fireEvent.click(child);
+      first.unmount();
+      view();
+      const restored = screen.getByRole("list", { name: "Script calls" });
+      expect(within(restored).getAllByRole("button")).toHaveLength(21);
+      expect(
+        within(restored).getByRole("button", { expanded: true }).closest("li"),
+      ).toHaveAttribute("data-nested-call-id", "nested-0");
+      const script = screen.getByRole("button", {
+        name: "Script and output",
+        expanded: false,
+      });
+      fireEvent.click(script);
+      expect(toggle()).toHaveAttribute("aria-expanded", "true");
+      expect(script).toHaveAttribute(
+        "aria-controls",
+        screen.getByTestId("transcript-panel").id,
+      );
+      expect(screen.getByTestId("script-code")).toBeVisible();
+      openCard();
+      expect(script).toHaveAttribute("aria-expanded", "false");
     });
     it("keeps the Failed status pill on a collapsed failed run", () => {
       render(
@@ -886,7 +943,7 @@ describe("PythonTool", () => {
       );
       openCard();
       const before = new Map(rowRenders);
-      const elapsed = screen.getByText(/ s$/);
+      const elapsed = screen.getByTestId("transcript-timing");
       const first = elapsed.textContent;
       act(() => {
         vi.advanceTimersByTime(3000);
@@ -956,6 +1013,8 @@ describe("PythonTool", () => {
     expect(preview).toHaveTextContent("Edit file");
     expect(preview).toHaveTextContent("+2 −1");
     expect(within(preview).getByText("@@ -1 +1,2 @@")).toBeVisible();
+    fireEvent.click(within(preview).getByRole("button", { name: /Edit file/ }));
+    expect(within(preview).getAllByText("@@ -1 +1,2 @@")).toHaveLength(1);
     expect(screen.queryByTestId("script-code")).toBeNull();
     openCard();
     const row = lineEl(2);
@@ -1155,12 +1214,24 @@ describe("PythonTool", () => {
     const [search, edit] = within(list).getAllByRole("listitem");
     expect(search).toHaveTextContent("Search widget");
     expect(search).toHaveTextContent("2 matches");
-    expect(search).not.toHaveTextContent("500 ms");
-    expect(search.querySelector("svg")).toBeNull();
+    expect(search).toHaveTextContent("500 ms");
+    expect(search).toHaveAttribute("data-nested-call-id", "nested-search");
+    expect(search).toHaveAttribute("data-nested-call-seq", "1");
+    const disclosure = within(search).getByRole("button", { expanded: false });
+    expect(disclosure.querySelector("svg")).toHaveAttribute(
+      "aria-hidden",
+      "true",
+    );
     expect(edit).toHaveTextContent("Edit file");
     expect(edit).toHaveTextContent("Failed");
     expect(edit).not.toHaveTextContent("secret patch body");
     expect(screen.queryByTestId("search-tool")).not.toBeInTheDocument();
+    fireEvent.click(disclosure);
+    expect(disclosure).toHaveAttribute("aria-expanded", "true");
+    expect(within(search).getByTestId("search-tool")).toBeInTheDocument();
+    expect(toggle()).toHaveAttribute("aria-expanded", "false");
+    fireEvent.click(disclosure);
+    expect(within(search).queryByTestId("search-tool")).toBeNull();
     openCard();
     fireEvent.click(lineEl(1));
     expect(screen.getAllByTestId("search-tool")).toHaveLength(1);

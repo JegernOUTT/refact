@@ -1,5 +1,6 @@
 import { createContext, useContext } from "react";
 import type { ToolResult } from "../../../services/refact/types";
+import { ArchivedResults } from "../ArchivedResults";
 import type { RootState } from "../../../app/store";
 import { useThreadId } from "../../../features/Chat/Thread";
 import {
@@ -44,6 +45,7 @@ export const LoadedToolResult = createContext<ToolResult | undefined>(
 );
 
 export function useToolCallActivity(toolCallId?: string, threadId?: string) {
+  const page = useContext(ArchivedResults);
   const loaded = useContext(LoadedToolResult);
   const contextThreadId = useThreadId();
   const resolvedThreadId = threadId ?? contextThreadId;
@@ -56,8 +58,13 @@ export function useToolCallActivity(toolCallId?: string, threadId?: string) {
       selectIsToolCallInFlight(state, resolvedThreadId, toolCallId),
   );
   return {
-    result: toolCallId && loaded?.tool_call_id === toolCallId ? loaded : result,
-    isRunning,
+    result:
+      toolCallId && loaded?.tool_call_id === toolCallId
+        ? loaded
+        : page
+          ? page.get(toolCallId ?? "")
+          : result,
+    isRunning: !page && isRunning,
     threadId: resolvedThreadId,
   };
 }

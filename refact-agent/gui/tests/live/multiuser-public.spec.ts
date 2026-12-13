@@ -14,7 +14,7 @@ const followup = "The later meeting is at noon.";
 
 function messageLinkButton(owner: Page) {
   return owner
-    .getByTestId("message-footer")
+    .getByRole("group", { name: "Message actions" })
     .filter({ has: button(owner, "Edit message") })
     .getByRole("button", { name: "Public link to this message", exact: true });
 }
@@ -25,10 +25,14 @@ async function issue(
   live = false,
 ) {
   if (kind === "message") {
-    await owner
+    const message = owner
       .getByRole("tabpanel")
-      .getByText(question, { exact: true })
-      .hover();
+      .locator("[data-user-message]")
+      .filter({ has: owner.getByText(question, { exact: true }) });
+    await message.hover();
+    const actions = message.getByRole("button", { name: "Message actions" });
+    if ((await actions.getAttribute("aria-expanded")) !== "true")
+      await actions.click();
     await messageLinkButton(owner).click();
   } else {
     await button(owner, `Public link to this ${kind}`).click();

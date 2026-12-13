@@ -1,6 +1,11 @@
 import React from "react";
 import classNames from "classnames";
-import { ChevronDown, LoaderCircle } from "lucide-react";
+import { ChevronDown } from "lucide-react";
+import { LogoAnimation } from "../../LogoAnimation/LogoAnimation";
+import { ShowInTraceContext } from "../ShowInTraceContext";
+import { TranscriptToolCall } from "./TranscriptToolCall";
+import { ElapsedTime } from "./ElapsedTime";
+import { formatCallDuration } from "./formatCallDuration";
 import { Tooltip } from "../../ui/Tooltip";
 import { useStoredOpen } from "../useStoredOpen";
 import {
@@ -33,6 +38,9 @@ export interface TranscriptItemProps
   target?: React.ReactNode;
   separator?: TranscriptSeparator;
   meta?: React.ReactNode;
+  timing?: React.ReactNode;
+  toolCallId?: string;
+  previewDisclosure?: string;
   status?: TranscriptStatus;
   statusLabel?: React.ReactNode;
   statusDetail?: React.ReactNode;
@@ -110,6 +118,9 @@ export function TranscriptItem({
   target,
   separator = "dot",
   meta,
+  timing,
+  toolCallId,
+  previewDisclosure,
   status = "done",
   statusLabel,
   statusDetail,
@@ -137,6 +148,9 @@ export function TranscriptItem({
   className,
   ...rootProps
 }: TranscriptItemProps) {
+  const call = React.useContext(TranscriptToolCall);
+  const id = toolCallId ?? call?.id;
+  const showInTrace = React.useContext(ShowInTraceContext);
   const labels = { ...DEFAULT_SECTION_LABELS, ...sectionLabels };
   const sections: Partial<Record<TranscriptSectionId, React.ReactNode>> = {
     summary: isFactList(summary) ? (
@@ -192,6 +206,7 @@ export function TranscriptItem({
   const anchoredToggle = useTranscriptAnchoredToggle(collapse.panelRef);
   const panelId = React.useId();
   const pillId = React.useId();
+  const timingId = React.useId();
 
   const handleToggle = React.useCallback(
     (trigger: HTMLElement) => {
@@ -212,7 +227,21 @@ export function TranscriptItem({
   };
 
   const running = status === "running";
+  const started = call?.started_at_ms;
+  const finished = call?.completed_at_ms;
+  const time =
+    timing ??
+    (started !== undefined && Number.isFinite(started)
+      ? finished !== undefined
+        ? Number.isFinite(finished) &&
+          finished >= started &&
+          formatCallDuration(finished - started)
+        : running && <ElapsedTime started={started} />
+      : null);
   const pillVisible = !isQuietStatus(status) || hasContent(statusLabel);
+  const description = [pillVisible && pillId, hasContent(time) && timingId]
+    .filter(Boolean)
+    .join(" ");
   const pillText = statusLabel ?? transcriptStatusLabel(status);
   const pill = (
     <span
@@ -234,7 +263,7 @@ export function TranscriptItem({
         </span>
         <span className={styles.iconLayer} data-active={running}>
           {running ? (
-            <LoaderCircle aria-hidden className="rf-spin" focusable="false" />
+            <LogoAnimation compact isStreaming isWaiting={false} />
           ) : null}
         </span>
       </span>
@@ -267,7 +296,7 @@ export function TranscriptItem({
   const head = canExpand ? (
     <button
       aria-controls={panelId}
-      aria-describedby={pillVisible ? pillId : undefined}
+      aria-describedby={description || undefined}
       aria-expanded={effectiveOpen}
       className={styles.toggle}
       data-testid="transcript-toggle"
@@ -307,6 +336,15 @@ export function TranscriptItem({
           {quickAction}
         </span>
       ) : null}
+      {hasContent(time) && (
+        <span
+          className={styles.timing}
+          id={timingId}
+          data-testid="transcript-timing"
+        >
+          {time}
+        </span>
+      )}
       {canExpand ? (
         <ChevronDown
           aria-hidden
@@ -317,9 +355,10 @@ export function TranscriptItem({
     </div>
   );
 
-  return (
+  const item = (
     <section
       className={classNames(styles.root, className)}
+      data-trajectory-tool={id}
       data-open={effectiveOpen}
       data-status={status}
       data-transcript-item="true"
@@ -330,6 +369,20 @@ export function TranscriptItem({
       {hasContent(preview) ? (
         <div className={styles.preview} data-testid="transcript-preview">
           {preview}
+          {previewDisclosure && canExpand && (
+            <button
+              type="button"
+              className={styles.previewDisclosure}
+              aria-controls={panelId}
+              aria-expanded={effectiveOpen}
+              onClick={(event) => handleToggle(event.currentTarget)}
+              onKeyDown={anchoredToggle.prepare}
+              onPointerDown={anchoredToggle.prepare}
+            >
+              {previewDisclosure}
+              <ChevronDown aria-hidden className={styles.chevron} />
+            </button>
+          )}
         </div>
       ) : null}
       {renderPanel ? (
@@ -358,11 +411,27 @@ export function TranscriptItem({
                   <div className={styles.sectionBody}>{sections[id]}</div>
                 </div>
               ))}
+              {id && showInTrace && (
+                <button
+                  type="button"
+                  className={styles.trace}
+                  onClick={() => showInTrace(id)}
+                >
+                  Show in trace
+                </button>
+              )}
             </div>
           </div>
         </div>
       ) : null}
     </section>
+  );
+  return call ? (
+    <TranscriptToolCall.Provider value={null}>
+      {item}
+    </TranscriptToolCall.Provider>
+  ) : (
+    item
   );
 }
 
