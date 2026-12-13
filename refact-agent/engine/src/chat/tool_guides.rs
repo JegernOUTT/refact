@@ -353,10 +353,8 @@ mod tests {
         let guide = for_results(&history, &session, &available).unwrap();
         assert_eq!(guide.id, engine);
         let notice = guide.render().await.unwrap();
-        assert!(notice
-            .content
-            .content_text_only()
-            .contains(builtin::load_body(engine).unwrap().trim()));
+        let body = builtin::load_body(engine).unwrap().replace("\r\n", "\n");
+        assert!(notice.content.content_text_only().contains(body.trim()));
         history.push(notice);
         assert!(for_results(&history, &session, &available).is_none());
         history.extend(batch(

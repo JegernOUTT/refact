@@ -1,6 +1,8 @@
 import argparse
 import base64
+import hashlib
 import json
+import re
 from pathlib import Path
 import tempfile
 import threading
@@ -31,12 +33,40 @@ def require(condition, message):
         raise AssertionError(message)
 
 
-def text_report(response, call_id):
+def saved_content(message, workspace, chat_id):
+    manifest = message["result_artifact"]
+    require(workspace is not None, "saved report requires the isolated worker's --workspace")
+    require(re.fullmatch(r"[A-Za-z0-9_-]+", chat_id), "invalid chat ID")
+    digest, size = manifest["sha256"], manifest["bytes"]
+    require(re.fullmatch(r"[0-9a-f]{64}", digest) and type(size) is int and 0 < size <= 12 * 1024 * 1024,
+            "invalid saved report hash or byte budget")
+    name = f"result-{digest}.json"
+    require(manifest["kind"] == "model_output" and manifest["format"] == "json"
+            and manifest["path"] == name and manifest["uri"] == f"refact://artifact/{chat_id}/{name}",
+            "unexpected model output artifact")
+    path = (Path(workspace).resolve(strict=True) / ".refact" / "trajectories" / chat_id
+            / "python" / chat_id / "artifacts" / name)
+    require(path.resolve(strict=True) == path and path.is_file(), "report outside owned chat")
+    with path.open("rb") as file:
+        raw = file.read(size + 1)
+    require(len(raw) == size and hashlib.sha256(raw).hexdigest() == digest, "saved report mismatch")
+    records = json.loads(raw)
+    require(isinstance(records, list) and len(records) == 1, "expected one saved tool record")
+    record = records[0]
+    require(record["role"] == "tool" and record["call_id"] == message["tool_call_id"]
+            and record["failed"] is False and message.get("tool_failed") is False,
+            "failed or mismatched saved tool record")
+    return record["content"]
+
+
+def text_report(response, call_id, *, workspace=None, chat_id=None):
     require(isinstance(response.get("messages"), list), "missing tool messages")
     messages = [m for m in response["messages"]
                 if m.get("role") == "tool" and m.get("tool_call_id") == call_id]
     require(len(messages) == 1, "expected exactly one matching tool response")
-    content = messages[0]["content"]
+    message = messages[0]
+    content = (saved_content(message, workspace, chat_id) if "result_artifact" in message
+               else message["content"])
     if isinstance(content, list):
         texts = [e.get("text", e.get("m_content")) for e in content
                  if e.get("type", e.get("m_type")) == "text"]
@@ -124,7 +154,8 @@ class Smoke:
              "arguments": json.dumps({"request": request}, ensure_ascii=False)}}]}],
             "n_ctx": 131072, "maxgen": 4096, "subchat_tool_parameters": {},
             "postprocess_parameters": {}, "model_name": self.args.model, "chat_id": self.chat}
-        report, size = text_report(self.http_json("/v1/tools-execute", payload), call_id)
+        report, size = text_report(self.http_json("/v1/tools-execute", payload), call_id,
+                                   workspace=getattr(self.args, "workspace", None), chat_id=self.chat)
         self.metrics["calls"].append({"steps": len(steps), "report_bytes": size,
                                        "completion": report.get("completion")})
         for step in report.get("steps", []):
@@ -258,6 +289,45 @@ def self_check():
                 text_report({"tools_ran": True, "messages": [{"role": "tool",
                     "tool_call_id": "x", "content": text + " trailing"}]}, "x")
 
+        def test_saved_report_is_bound_to_the_chat_call_and_exact_bytes(self):
+            with tempfile.TemporaryDirectory() as directory:
+                root = Path(directory) / ".refact/trajectories/chat/python/chat/artifacts"
+                root.mkdir(parents=True)
+                text = json.dumps({"tool": "chrome", "ok": True, "value": UNICODE}, ensure_ascii=False)
+                record = dict(role="tool", call_id="x", failed=False,
+                              content=[dict(m_type="text", m_content=text)])
+
+                def save(records):
+                    raw = json.dumps(records, ensure_ascii=False).encode()
+                    digest = hashlib.sha256(raw).hexdigest()
+                    name = f"result-{digest}.json"
+                    (root / name).write_bytes(raw)
+                    return dict(kind="model_output", format="json", path=name, bytes=len(raw),
+                                sha256=digest, uri=f"refact://artifact/chat/{name}")
+
+                def parse(manifest):
+                    message = dict(role="tool", tool_call_id="x", tool_failed=False,
+                                   result_artifact=manifest, content="Full output saved")
+                    return text_report({"messages": [message]}, "x", workspace=directory, chat_id="chat")
+
+                valid = save([record])
+                self.assertEqual(parse(valid), (json.loads(text), len(text.encode())))
+                for changes in ({"kind": "other"}, {"path": "../other"}, {"bytes": valid["bytes"] + 1},
+                                {"uri": valid["uri"].replace("/chat/", "/other/")}):
+                    with self.subTest(changes=changes), self.assertRaises(AssertionError):
+                        parse({**valid, **changes})
+                for records in ([], [record, record], [dict(record, call_id="other")],
+                                [dict(record, failed=True)], [dict(record, role="user")]):
+                    with self.assertRaises(AssertionError):
+                        parse(save(records))
+                path = root / valid["path"]
+                path.write_bytes(path.read_bytes().replace(b"chrome", b"broken"))
+                with self.assertRaisesRegex(AssertionError, "saved report mismatch"):
+                    parse(valid)
+                path.unlink()
+                with self.assertRaises(FileNotFoundError):
+                    parse(valid)
+
         def test_fixture_and_async_oracle(self):
             require("await (Promise.resolve(false))" in Smoke.oracle(None, "Promise.resolve(false)")["expression"],
                     "oracle must await rejected/false promises")
@@ -302,6 +372,7 @@ def main():
     parser.add_argument("--model", default="")
     parser.add_argument("--rounds", type=int, default=4)
     parser.add_argument("--output-dir")
+    parser.add_argument("--workspace", type=Path, help="owned worker project root for saved reports")
     parser.add_argument("--self-check", action="store_true")
     args = parser.parse_args()
     if args.self_check:

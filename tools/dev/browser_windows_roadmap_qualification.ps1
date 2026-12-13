@@ -259,7 +259,7 @@ try {
     # Use argument quoting because runner.temp can contain spaces.
     $python = (Get-Command python -CommandType Application | Select-Object -First 1).Source
     $receiptDir = Join-Path $evidence 'roadmap'
-    $roadmap = Start-Process -FilePath $python -ArgumentList @('tests/test_native_browser_roadmap.py','--url','http://127.0.0.1:18991','--output-dir',('"' + $receiptDir + '"'),'--eviction') -PassThru -RedirectStandardOutput (Join-Path $evidence 'roadmap.stdout.log') -RedirectStandardError (Join-Path $evidence 'roadmap.stderr.log')
+    $roadmap = Start-Process -FilePath $python -ArgumentList @('tests/test_native_browser_roadmap.py','--url','http://127.0.0.1:18991','--output-dir',('"' + $receiptDir + '"'),'--workspace',('"' + $project + '"'),'--eviction') -PassThru -RedirectStandardOutput (Join-Path $evidence 'roadmap.stdout.log') -RedirectStandardError (Join-Path $evidence 'roadmap.stderr.log')
     while (-not $roadmap.WaitForExit(250)) {
         if ($worker.HasExited) { throw 'Worker exited during roadmap' }
         try { Capture-OwnedTree } catch { $script:inspectionFailed = $true; throw }

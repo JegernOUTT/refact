@@ -94,7 +94,8 @@ def main():
                   transport_requested=args.transport, transport_observed='unverified',
                   source_head=subprocess.check_output(['git', 'rev-parse', 'HEAD'], text=True).strip())
     result['lane_source_sha256'] = {name: sha(Path(__file__).with_name(name)) for name in (
-        'owned_engine.py', 'owned_browser_benchmark.py', 'test_native_browser_benchmark.py')}
+        'owned_engine.py', 'owned_browser_benchmark.py', 'test_native_browser_benchmark.py',
+        'test_native_browser_smoke.py')}
     engine = None
     try:
         with tempfile.TemporaryDirectory(prefix='owned-browser-') as directory:

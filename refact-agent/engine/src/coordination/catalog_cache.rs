@@ -349,38 +349,7 @@ pub(super) async fn neutral(
 
 // Independent trajectory saves and file observations invalidate an in-flight catalog process-wide.
 #[cfg(test)]
-pub(crate) async fn run_with_isolated_catalog() -> bool {
-    use std::time::Duration;
-    const CHILD: &str = "REFACT_TEST_ISOLATED_CATALOG";
-    let thread = std::thread::current();
-    let name = thread.name().expect("named libtest thread");
-    assert!(name.contains("::"), "expected a libtest case name: {name}");
-    if let Some(expected) = std::env::var_os(CHILD) {
-        assert_eq!(expected, name);
-        return false;
-    }
-
-    let mut command = tokio::process::Command::new(std::env::current_exe().unwrap());
-    command
-        .args(["--exact", name, "--test-threads=1", "--color=never"])
-        .env(CHILD, name)
-        .stdin(std::process::Stdio::null())
-        .kill_on_drop(true);
-    let output = tokio::time::timeout(Duration::from_secs(300), command.output())
-        .await
-        .unwrap_or_else(|_| panic!("isolated catalog test timed out: {name}"))
-        .expect("run isolated catalog test");
-    let stdout = String::from_utf8_lossy(&output.stdout);
-    assert!(
-        output.status.success()
-            && stdout.contains(name)
-            && stdout.contains("test result: ok. 1 passed; 0 failed; 0 ignored;"),
-        "isolated catalog test {name} exited with {}:\n{stdout}{}",
-        output.status,
-        String::from_utf8_lossy(&output.stderr)
-    );
-    true
-}
+pub(crate) use crate::test_mode::run_in_isolated_process as run_with_isolated_catalog;
 
 #[cfg(test)]
 pub(super) async fn has_cached_catalog(app: &AppState, caller: &WorkCaller) -> bool {

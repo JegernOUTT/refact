@@ -13,6 +13,7 @@ import uuid
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 from event_bus_test_client import open_chat_sync, worker_bus_sync
+from test_native_browser_smoke import text_report
 
 HTML = b'''<!doctype html><title>Local pinned benchmark</title>
 <button id="click" onclick="window.clicks++">Count</button>
@@ -30,6 +31,7 @@ class Client:
         from owned_engine import owns_listener
         assert engine.process.poll() is None and owns_listener(engine.process.pid, engine.port)
         self.engine = f'http://127.0.0.1:{engine.port}'
+        self.workspace = engine.workspace
         self.chat = 'isolated-perf-' + uuid.uuid4().hex
         self.generation = None
         self.project_runtime = None
@@ -80,12 +82,7 @@ class Client:
         messages = [m for m in resolved if m.get('tool_call_id') == call and m['role'] == 'tool']
         assert all(not m.get('tool_failed') for m in messages), messages
         assert len(messages) == 1
-        content = messages[0]['content']
-        if isinstance(content, list):
-            texts = [e.get('m_content', e.get('text')) for e in content if e.get('m_type', e.get('type')) == 'text']
-            assert len(texts) == 1
-            content = texts[0]
-        report = json.loads(content)
+        report, _ = text_report({'messages': messages}, call, workspace=self.workspace, chat_id=self.chat)
         assert report.get('ok') is True, report
         completion = report['completion']
         assert not any(completion.get(k) for k in ['failed', 'unknown', 'skipped', 'incomplete']), completion
@@ -217,7 +214,9 @@ def run(engine, args):
         c = Client(engine)
         rows = {name: [] for name in ['click', 'form', 'tab_churn', 'empty_report']}
         profiles = []
-        output = dict(timer_scope='client perf_counter_ns HTTP send through native-job completion/response parse including 10ms receipt polling; setup/oracles excluded except final exact-effect oracle per batch',
+        output = dict(timer_scope=('single calls: HTTP send through job completion and response envelope parsing, '
+                                   'excluding saved-file reads and report decoding; tab churn: entire batch including '
+                                   'report validation; setup excluded, final exact-effect oracle included'),
                       warmup_samples=1, browser_version=subprocess.check_output(['/usr/bin/google-chrome', '--version'], text=True).strip(),
                       fixture_sha256=hashlib.sha256(HTML).hexdigest(), binary_sha256=sha(args.binary),
                       build_profile='explicit prebuilt binary; compiled-source provenance unverified', source_head=subprocess.check_output(['git', 'rev-parse', 'HEAD'], text=True).strip(),
@@ -388,7 +387,7 @@ class OfflineEngine:
         assert path == '/v1/tools-execute', path
         call = json.loads(request.data)['messages'][0]['tool_calls'][0]
         steps = json.loads(call['function']['arguments'])['request']['steps']
-        report = dict(ok=True, session_generation=self.generation, browser_profile=dict(total_ms=1),
+        report = dict(tool='chrome', ok=True, session_generation=self.generation, browser_profile=dict(total_ms=1),
                       completion=dict(steps_requested=len(steps), steps_reported=len(steps)),
                       steps=[dict(ok=True) for _ in steps])
         message = dict(role='tool', tool_call_id=call['id'], content=json.dumps(report))
@@ -403,7 +402,7 @@ def offline_client(monkeypatch, engine):
     monkeypatch.setitem(sys.modules, 'owned_engine', SimpleNamespace(owns_listener=lambda _pid, _port: True))
     monkeypatch.setattr(__import__(__name__), 'open_chat_sync', lambda *_args, **_kwargs: None)
     monkeypatch.setattr(urllib.request, 'build_opener', lambda *_handlers: engine)
-    return Client(SimpleNamespace(port=1, process=SimpleNamespace(pid=1, poll=lambda: None)))
+    return Client(SimpleNamespace(port=1, workspace=None, process=SimpleNamespace(pid=1, poll=lambda: None)))
 
 
 def test_project_browser_is_left_to_worker_shutdown_not_the_chat_stop(monkeypatch):

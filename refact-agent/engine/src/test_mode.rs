@@ -48,6 +48,40 @@ pub fn active() -> bool {
     }
 }
 
+#[cfg(any(test, feature = "test-support"))]
+pub async fn run_in_isolated_process() -> bool {
+    use std::time::Duration;
+    const CHILD: &str = "REFACT_TEST_ISOLATED_CASE";
+    let thread = std::thread::current();
+    let name = thread.name().expect("named libtest thread");
+    assert!(name.contains("::"), "expected a libtest case name: {name}");
+    if let Some(expected) = std::env::var_os(CHILD) {
+        assert_eq!(expected, name);
+        return false;
+    }
+
+    let mut command = tokio::process::Command::new(std::env::current_exe().unwrap());
+    command
+        .args(["--exact", name, "--test-threads=1", "--color=never"])
+        .env(CHILD, name)
+        .stdin(std::process::Stdio::null())
+        .kill_on_drop(true);
+    let output = tokio::time::timeout(Duration::from_secs(300), command.output())
+        .await
+        .unwrap_or_else(|_| panic!("isolated test timed out: {name}"))
+        .expect("run isolated test");
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert!(
+        output.status.success()
+            && stdout.contains(name)
+            && stdout.contains("test result: ok. 1 passed; 0 failed; 0 ignored;"),
+        "isolated test {name} exited with {}:\n{stdout}{}",
+        output.status,
+        String::from_utf8_lossy(&output.stderr)
+    );
+    true
+}
+
 #[cfg(test)]
 mod tests {
     #[test]

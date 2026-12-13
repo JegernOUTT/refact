@@ -1531,7 +1531,7 @@ mod tests {
     use tower::ServiceExt;
 
     pub(super) async fn fixture() -> (tempfile::TempDir, Arc<DaemonState>, String) {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = refact_lsp::test_paths::tempdir();
         let mut config = super::super::config::DaemonConfig::default();
         config.auth.enabled = true;
         config.auth.token = Some("fixture-auth".into());

@@ -434,7 +434,7 @@ mod tests {
 
     #[tokio::test(flavor = "multi_thread")]
     async fn superseded_is_display_only_and_evidence_requires_a_detail_read() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = crate::test_paths::tempdir();
         let root = dir.path().join(crate::file_filter::KNOWLEDGE_FOLDER_NAME);
         tokio::fs::create_dir_all(&root).await.unwrap();
         let gcx = crate::global_context::tests::make_test_gcx().await;

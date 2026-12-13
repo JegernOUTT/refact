@@ -1,6 +1,6 @@
 """Explicit, isolated actual-native roadmap qualification; never a default unit test.
 
-Run: python test_native_browser_roadmap.py --url http://127.0.0.1:PORT --output-dir DIR
+Run: python test_native_browser_roadmap.py --url http://127.0.0.1:PORT --workspace PROJECT --output-dir DIR
 The URL must identify an operator-owned candidate, never the shared :8001 service.
 """
 import argparse
@@ -80,7 +80,8 @@ class Qualification:
         self.args = args
         self.out = Path(args.output_dir)
         self.out.mkdir(parents=True, exist_ok=True)
-        self.chat = 'roadmap-' + uuid.uuid4().hex
+        # The ID occurs twice in the artifact path; stay below Windows MAX_PATH.
+        self.chat = 'rm-' + uuid.uuid4().hex[:16]
         self.seq = 0
         self.sessions = {}
         self.results = {}
@@ -124,16 +125,16 @@ class Qualification:
             'postprocess_parameters': {}, 'model_name': '', 'chat_id': chat or self.chat}
         response = self.http_json('/v1/tools-execute', payload)
         # tools_ran denotes correction processing, not whether a tool executed.
-        try:
-            report, _ = text_report(response, call_id)
-        except (ValueError, AssertionError, KeyError):
-            if failure:
-                messages = [m for m in response.get('messages', []) if m.get('role') == 'tool'
-                            and m.get('tool_call_id') == call_id]
-                require(len(messages) == 1 and 'error' in str(messages[0].get('content', '')).lower(),
-                        'expected explicit error, not help or malformed response')
+        if failure:
+            messages = [m for m in response.get('messages', []) if m.get('role') == 'tool'
+                        and m.get('tool_call_id') == call_id]
+            if (len(messages) == 1 and messages[0].get('tool_failed') is True
+                    and 'result_artifact' not in messages[0]
+                    and isinstance(messages[0].get('content'), str)
+                    and messages[0]['content'].startswith('Error: ')):
                 return None
-            raise
+        report, _ = text_report(response, call_id, workspace=getattr(self.args, 'workspace', None),
+                                chat_id=payload['chat_id'])
         for index, step in enumerate(steps):
             if session is None and step['action'] == 'open_tab':
                 data = next((s.get('data') or {} for s in report.get('steps', [])
@@ -356,7 +357,11 @@ class Qualification:
                 {'action': 'wait_for_response', 'pattern': '**/eviction-fence', 'method': 'GET', 'status': 200, 'timeout_ms': 10000},
             ], session=name)
             require(fence['steps'][1]['data']['url'] == self.base + 'eviction-fence', 'network monitor did not observe the final eviction fence')
-            self.call([{'action': 'network_request', 'request_id': sid}], session=name, failure=True)
+            evicted = self.call([{'action': 'network_request', 'request_id': sid}], session=name, failure=True)
+            require(evicted is not None, 'eviction requires a structured rejection')
+            check_completion(evicted, 1, failed=1)
+            require(evicted['steps'][0]['error'] == 'Unknown, stale, evicted, or cross-tab network request ID',
+                    'request lookup failed for a reason other than eviction')
             bounded = self.data(name, {'action': 'network_requests', 'limit': 200})
             require(len(bounded['requests']) == 200, 'bounded retained listing incorrect')
         else:
@@ -600,6 +605,20 @@ def self_check():
                 lifecycle_request = json.loads(captured[-1]['messages'][0]['tool_calls'][0]['function']['arguments'])['request']
                 self.assertEqual(set(lifecycle_request), {'steps'})
 
+        def test_storage_error_cannot_satisfy_expected_browser_failure(self):
+            with tempfile.TemporaryDirectory() as directory:
+                runner = Qualification(argparse.Namespace(output_dir=directory))
+                calls = []
+                def unavailable(path, payload):
+                    calls.append(path)
+                    call_id = payload['messages'][0]['tool_calls'][0]['id']
+                    return {'messages': [{'role': 'tool', 'tool_call_id': call_id, 'tool_failed': True,
+                            'content': 'Tool output unavailable: Cannot store complete model_output result (os error 3)'}]}
+                runner.http_json = unavailable
+                with self.assertRaises(json.JSONDecodeError):
+                    runner.call([{'action': 'help'}], failure=True)
+                self.assertEqual(calls, ['/v1/tools-execute'])
+
         def test_failure_cannot_be_help_or_success(self):
             with tempfile.TemporaryDirectory() as directory:
                 runner = Qualification(argparse.Namespace(output_dir=directory, url='http://127.0.0.1:18991'))
@@ -634,6 +653,7 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--url')
     parser.add_argument('--output-dir')
+    parser.add_argument('--workspace', type=Path, help='owned worker project root for saved reports')
     parser.add_argument('--eviction', action='store_true', help='also execute bounded 1001-request eviction stress')
     parser.add_argument('--self-check', action='store_true', help='fixture/parser tests only; does not qualify an engine')
     parser.add_argument('--verify-summary', type=Path, help='validate an existing full qualification receipt')

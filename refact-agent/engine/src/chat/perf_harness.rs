@@ -1222,9 +1222,11 @@ impl AutoEnrichmentFixture {
         let config_dir = temp_dir.path().join("config");
         let gcx =
             crate::global_context::tests::make_test_gcx_with_dirs(cache_dir, config_dir).await;
+        let base = dunce::canonicalize(temp_dir.path())
+            .map_err(|error| format!("failed to resolve enrichment fixture: {error}"))?;
         let mut roots = Vec::with_capacity(workload.root_count);
         for root_index in 0..workload.root_count {
-            let root = temp_dir.path().join(format!("root-{root_index}"));
+            let root = base.join(format!("root-{root_index}"));
             tokio::fs::create_dir_all(root.join(crate::file_filter::KNOWLEDGE_FOLDER_NAME))
                 .await
                 .map_err(|error| format!("failed to create enrichment root: {error}"))?;
@@ -1254,8 +1256,15 @@ impl AutoEnrichmentFixture {
                 frontmatter.source_chat_id = Some("auto-enrichment-current-chat".to_string());
                 excluded_paths.insert(path.clone());
             }
+            let detail = if file_index < workload.privacy_exclusion_count {
+                "RelayCursor::flush_pending contains current-chat evidence."
+            } else if file_index == workload.root_count {
+                "RelayCursor::flush_pending commits a batch before advancing the cursor."
+            } else {
+                "Background indexing uses the default queue."
+            };
             let content = format!(
-                "{}\n\nEnrichment codegraph fixture result number {file_index}.",
+                "{}\n\nEnrichment codegraph fixture result number {file_index}. {detail}",
                 frontmatter.to_yaml()
             );
             tokio::fs::write(&path, content)
@@ -1264,6 +1273,11 @@ impl AutoEnrichmentFixture {
         }
 
         let index = crate::knowledge_index::build_knowledge_index(gcx.clone()).await;
+        for path in &excluded_paths {
+            if index.source_chat_id_for_path(path) != Some("auto-enrichment-current-chat") {
+                return Err("current-chat exclusion missing from enrichment index".into());
+            }
+        }
         *gcx.knowledge_index.lock().await = index;
         Ok(Self {
             _temp_dir: temp_dir,
@@ -1512,7 +1526,9 @@ fn auto_enrichment_history(
     };
     messages.push(ChatMessage {
         role: "user".to_string(),
-        content: ChatContent::SimpleText(format!("find enrichment codegraph {suffix}")),
+        content: ChatContent::SimpleText(format!(
+            "find enrichment codegraph RelayCursor::flush_pending {suffix}"
+        )),
         ..Default::default()
     });
     messages
@@ -4569,7 +4585,7 @@ mod tests {
         assert_eq!(report.workload.chat_count, 10);
         assert_eq!(report.privacy_exclusion_violations, 0);
         assert_eq!(report.repeated_work.attempts, 10);
-        assert!(report.inserted_contexts > 0);
+        assert_eq!(report.inserted_contexts, report.repeated_work.attempts);
         assert!(report.injected_file_count > 0);
         assert!(report.injected_char_count > 0);
         assert!(report.injected_estimated_tokens > 0);

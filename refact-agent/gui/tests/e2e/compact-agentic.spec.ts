@@ -48,24 +48,35 @@ test.beforeEach(async ({ page }) => {
   );
 });
 
-test("agent_message names the recipient and shows Sent without a Queued pill", async ({
+test("agent_message names the recipient and shows queue expiry without claiming delivery", async ({
   page,
 }) => {
   await page.goto("/tests/e2e/compact-agentic.html");
   const row = page.getByTestId("compact-message");
+  await expect(toggle(row)).toHaveAttribute("aria-expanded", "false");
   await expect(row.getByTestId("transcript-target")).toHaveText("bg-agent");
-  await expect(row.getByTestId("transcript-meta")).toHaveText(
-    "Keep the change scoped to the parser",
-  );
+  await expect(row.getByTestId("transcript-meta")).toHaveCount(0);
   await expect(row.getByText("Queued", { exact: true })).toHaveCount(0);
-  await toggle(row).click();
-  await expect(row.getByTestId("transcript-facts")).toContainText("Sent");
-  await expect(row.getByTestId("agentic-tool-message")).toHaveText(
-    "Keep the change scoped to the parser",
+  const receipt = row.getByRole("region", { name: "Agent message receipt" });
+  const note = receipt.getByRole("note");
+  await expect(note).toBeVisible();
+  await expect(note).toContainText(
+    "Message queued (expires after 60s unless landed)",
   );
+  const message = receipt.getByTestId("agentic-tool-message");
+  await expect(message).toBeVisible();
+  await expect(message).toHaveText("Keep the change scoped to the parser");
+  const deliveryClaim = row.getByText(/\b(Sent|Delivered)\b/i);
+  await expect(deliveryClaim).toHaveCount(0);
+  await toggle(row).click();
+  await expect(toggle(row)).toHaveAttribute("aria-expanded", "true");
+  await expect(note).toBeVisible();
+  await expect(message).toBeVisible();
+  await expect(deliveryClaim).toHaveCount(0);
   const raw = row.getByTestId("transcript-raw");
   await raw.getByRole("button", { name: "Raw" }).click();
   await expect(raw).toContainText("Message queued.");
+  await expect(raw).toContainText("delivery-local");
 });
 
 test("stored open choice survives unmount and remount", async ({ page }) => {

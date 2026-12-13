@@ -222,6 +222,10 @@ async fn operator_snapshot_carries_status_home_panels_and_change_state() {
 
 #[tokio::test]
 async fn store_write_publishes_once_with_attributed_change_and_reads_publish_nothing() {
+    // Other stores opening or closing can wake a home refresh during this single write.
+    if refact_lsp::test_mode::run_in_isolated_process().await {
+        return;
+    }
     let f = fixture(false).await;
     super::start(&f.gcx);
     let mut probe = subscribed(&f.gcx, &[Topic::BuddyOperator]).await;
@@ -235,6 +239,7 @@ async fn store_write_publishes_once_with_attributed_change_and_reads_publish_not
     let high_water = *f.runtime.subscribe_changes().borrow();
     assert_eq!(changed["change_seq"], high_water);
     assert_eq!(changed["changes_floor"], floor);
+    assert!(panel_ids(&changed, "delivered").contains(&work_id));
     let recent = changed["recent_changes"].as_array().unwrap();
     assert!(recent
         .iter()

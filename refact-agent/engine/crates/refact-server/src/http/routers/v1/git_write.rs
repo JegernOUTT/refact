@@ -1550,19 +1550,20 @@ mod tests {
 
     #[tokio::test]
     async fn git_file_revisions_and_head_diff_use_literal_repeated_paths() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = crate::test_paths::tempdir();
         let repository = init_repo(dir.path());
+        let literal = if cfg!(windows) { "a[b].txt" } else { "a*.txt" };
         let first = commit_all(
             &repository,
-            &[("a*.txt", "star v1\n"), ("ab.txt", "ab v1\n")],
+            &[(literal, "star v1\n"), ("ab.txt", "ab v1\n")],
             "one",
         );
-        commit_all(&repository, &[("a*.txt", "star v2\n")], "two");
-        fs::write(dir.path().join("a*.txt"), "star index\n").unwrap();
+        commit_all(&repository, &[(literal, "star v2\n")], "two");
+        fs::write(dir.path().join(literal), "star index\n").unwrap();
         let mut index = repository.index().unwrap();
-        index.add_path(Path::new("a*.txt")).unwrap();
+        index.add_path(Path::new(literal)).unwrap();
         index.write().unwrap();
-        fs::write(dir.path().join("a*.txt"), "star worktree\n").unwrap();
+        fs::write(dir.path().join(literal), "star worktree\n").unwrap();
         fs::write(dir.path().join("ab.txt"), "ab worktree\n").unwrap();
         fs::write(dir.path().join("new.txt"), "untracked body\n").unwrap();
         fs::write(dir.path().join("blob.bin"), b"\x00\x01binary").unwrap();
@@ -1585,7 +1586,7 @@ mod tests {
             ("WORKTREE", "star worktree\n"),
             (first.to_string().as_str(), "star v1\n"),
         ] {
-            let (status, body) = send(&router, "GET", &file(rev, "a*.txt"), None).await;
+            let (status, body) = send(&router, "GET", &file(rev, literal), None).await;
             assert_eq!(status, StatusCode::OK, "{rev}: {body}");
             assert_eq!(body["exists"], true, "{rev}");
             assert_eq!(body["content"], expected, "{rev}");
@@ -1601,7 +1602,7 @@ mod tests {
             (body["binary"].clone(), body["content"].clone()),
             (json!(true), json!(""))
         );
-        let (status, body) = send(&router, "GET", &file("no-such-rev", "a*.txt"), None).await;
+        let (status, body) = send(&router, "GET", &file("no-such-rev", literal), None).await;
         assert_eq!(
             (status, body["code"].clone()),
             (StatusCode::NOT_FOUND, json!("not_found"))
@@ -1614,7 +1615,7 @@ mod tests {
                 gcx,
                 super::super::git_read::DiffQuery {
                     root: Some(root),
-                    paths: vec!["a*.txt".into(), "new.txt".into()],
+                    paths: vec![literal.into(), "new.txt".into()],
                     against_head: true,
                     ..Default::default()
                 },
