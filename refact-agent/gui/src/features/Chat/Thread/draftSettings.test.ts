@@ -2,11 +2,15 @@ import { http, HttpResponse } from "msw";
 import { expect, test } from "vitest";
 import { waitFor } from "@testing-library/react";
 import { setUpStore } from "../../../app/store";
+import { createDefaultChatState } from "../../../utils/test-utils";
 import { server } from "../../../utils/mockServer";
 import { saveModeParams } from "../../../utils/threadStorage";
 import { setBackendStatus } from "../../Connection";
+import { pendingSubmissionScope } from "../PendingSubmission/state";
+import { selectModelById, selectThreadAttachments } from "./selectors";
 import {
   addThreadTextFile,
+  addThreadAttachment,
   newOrdinaryChat,
   observeChatSettingsHeader,
   setChatModel,
@@ -14,6 +18,11 @@ import {
   setTemperature,
   submitChatMessage,
 } from "./actions";
+
+import {
+  createDraftAttachment,
+  draftAttachmentFiles,
+} from "../../../utils/attachmentFiles";
 
 const chatId = "4de488c9-6ecc-420b-811f-48c7bd16e099";
 const revision = "12345678901234567890123456789012.0000000000000001";
@@ -240,4 +249,180 @@ test("an explicit pre-publication 503 keeps local intent and permits only a user
     type: "user_message",
     content: input.content,
   });
+});
+
+test("stages attachments after adoption, retaining the original on a failed upload and never posting incomplete messages", async () => {
+  const store = setup();
+  const paths: string[] = [];
+  const body: Record<string, unknown>[] = [];
+  const file = new File(["original"], "first.txt", { type: "text/plain" });
+  const item = createDraftAttachment(file);
+  const path = `attachment-${"a".repeat(64)}.txt`;
+  let reject = true;
+  server.use(
+    http.post("*/v1/chats", async ({ request }) => {
+      paths.push(new URL(request.url).pathname);
+      return creationReceipt((await request.json()) as Record<string, unknown>);
+    }),
+    http.post(`*/v1/chats/${chatId}/attachments`, ({ request }) => {
+      paths.push(new URL(request.url).pathname);
+      return reject
+        ? new HttpResponse(null, { status: 413 })
+        : HttpResponse.json({
+            name: file.name,
+            mime: file.type,
+            bytes: file.size,
+            path,
+          });
+    }),
+    http.post(`*/v1/chats/${chatId}/commands`, async ({ request }) => {
+      paths.push(new URL(request.url).pathname);
+      const data = (await request.json()) as Record<string, unknown>;
+      body.push(data);
+      return HttpResponse.json(
+        { status: "queued", client_request_id: data.client_request_id },
+        { status: 202 },
+      );
+    }),
+  );
+  store.dispatch(newOrdinaryChat());
+  const draftId = store.getState().chat.current_thread_id;
+  store.dispatch(addThreadAttachment({ id: draftId, file: item }));
+  expect(paths).toEqual([]);
+  const input = { chatId: draftId, content: "", draftAttachments: [item] };
+  await expect(submitChatMessage(store, input)).rejects.toThrow(/413/);
+  expect(paths).toEqual(["/v1/chats", `/v1/chats/${chatId}/attachments`]);
+  expect(pendingSubmissionScope(store, chatId).getSnapshot()).toMatchObject([
+    { phase: "failed", attachmentCount: 1 },
+  ]);
+  const retained = store.getState().chat.threads[chatId]?.attached_files;
+  expect(retained).toEqual([item]);
+  expect(retained && draftAttachmentFiles(retained[0])?.original).toBe(file);
+  reject = false;
+  await expect(
+    submitChatMessage(store, { ...input, chatId, draftAttachments: retained }),
+  ).resolves.toBe(true);
+  expect(body).toMatchObject([
+    {
+      content: "",
+      attachments: [
+        {
+          type: "attachment",
+          name: "first.txt",
+          mime: "text/plain",
+          bytes: 8,
+          path,
+        },
+      ],
+    },
+  ]);
+});
+
+test("a model switch while staging an approved image stops Send without losing the draft", async () => {
+  const chat = createDefaultChatState();
+  const id = chat.current_thread_id;
+  chat.threads[id].thread.model = "original/model";
+  const store = setUpStore({
+    chat,
+    config: { host: "web", themeProps: {}, lspPort: 8187, lspUrl: baseUrl },
+  });
+  const file = createDraftAttachment(
+    new File(["test"], "test.png", { type: "image/png" }),
+  );
+  store.dispatch(addThreadAttachment({ id, file }));
+  const waiting = gate();
+  const done = gate();
+  const commands: unknown[] = [];
+  server.use(
+    http.post(`*/v1/chats/${id}/attachments`, async () => {
+      waiting.release();
+      await done.ready;
+      return HttpResponse.json({
+        name: file.name,
+        mime: file.mime,
+        bytes: file.bytes,
+        path: `attachment-${"a".repeat(64)}.png`,
+      });
+    }),
+    http.post(`*/v1/chats/${id}/commands`, async ({ request }) => {
+      commands.push(await request.json());
+      return new HttpResponse(null, { status: 400 });
+    }),
+  );
+  const pending = submitChatMessage(store, {
+    chatId: id,
+    content: "inspect",
+    draftAttachments: [file],
+    uploadChoice: { upload_model: "original/model" },
+  });
+  await waiting.ready;
+  store.dispatch(
+    observeChatSettingsHeader({
+      chatId: id,
+      revision,
+      thread: {
+        id,
+        title: "Changed",
+        is_title_generated: false,
+        context_tokens_cap: null,
+        model: "new/model",
+        mode: "agent",
+        tool_use: "agent",
+        include_project_info: true,
+        auto_approve_editing_tools: false,
+        auto_approve_dangerous_commands: false,
+      },
+    }),
+  );
+  done.release();
+  expect(selectModelById(store.getState(), id)).toBe("new/model");
+  await expect(pending).rejects.toThrow("selected model changed");
+  expect(commands).toEqual([]);
+  expect(selectThreadAttachments(store.getState(), id)).toEqual([file]);
+});
+
+test("Buddy keeps large text inline, rejects oversized text, and never stages attachments", async () => {
+  const chat = createDefaultChatState();
+  const chatId = chat.current_thread_id;
+  chat.threads[chatId].thread.buddy_meta = {
+    is_buddy_chat: true,
+    buddy_chat_kind: "companion",
+    source_chat_id: null,
+    workflow_id: null,
+  };
+  const store = setUpStore({
+    chat,
+    config: { host: "web", themeProps: {}, lspPort: 8187, lspUrl: baseUrl },
+  });
+  const posts: Record<string, unknown>[] = [];
+  server.use(
+    http.post(`*/v1/chats/${chatId}/commands`, async ({ request }) => {
+      const data = (await request.json()) as Record<string, unknown>;
+      posts.push(data);
+      return HttpResponse.json(
+        {
+          status: "queued",
+          client_request_id: data.client_request_id,
+        },
+        { status: 202 },
+      );
+    }),
+  );
+  const text = "x".repeat(70000);
+  await expect(
+    submitChatMessage(store, { chatId, content: text }),
+  ).resolves.toBe(true);
+  expect(posts[0].content).toBe(text);
+  expect(posts[0]).not.toHaveProperty("attachments");
+  await expect(
+    submitChatMessage(store, { chatId, content: "💡".repeat(525000) }),
+  ).rejects.toThrow(/2 MiB/);
+  await expect(
+    submitChatMessage(store, {
+      chatId,
+      content: "",
+      draftAttachments: [createDraftAttachment(new File(["x"], "x"))],
+    }),
+  ).rejects.toThrow(/text messages only/);
+  expect(posts).toHaveLength(1);
 });

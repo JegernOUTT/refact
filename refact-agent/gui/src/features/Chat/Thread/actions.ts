@@ -1,3 +1,10 @@
+import {
+  exceedsChatCommandTextLimit,
+  messageNeedsFile,
+  stageMessageAttachments,
+  type DraftAttachment,
+  type UploadChoice,
+} from "../../../utils/attachmentFiles";
 import { captureChatOpenReset } from "../../../services/refact/eventBus/store";
 import { createAction, createAsyncThunk } from "@reduxjs/toolkit";
 import { v4 as uuidv4 } from "uuid";
@@ -60,8 +67,10 @@ import { sameSettingsConnection } from "./versionedSettings";
 import { selectConfig, selectApiKey } from "../../Config/configSlice";
 import { hasUsableEngineEndpoint } from "../../../services/refact/apiUrl";
 import {
+  selectIsCompanionChat,
   selectCurrentThreadId,
   selectMessagesById,
+  selectModelById,
   selectRuntimeById,
 } from "./selectors";
 import { push } from "../../Pages/pagesSlice";
@@ -147,6 +156,8 @@ type SubmitChatMessage = {
   priority?: boolean;
   contextFiles?: unknown[];
   attachments?: unknown[];
+  draftAttachments?: DraftAttachment[];
+  uploadChoice?: UploadChoice;
   suppressAutoEnrichment?: boolean;
   appContextIds?: string[];
   initialSettings?: OrdinarySettingsPatch;
@@ -408,18 +419,23 @@ async function submitToChat(
   const state = store.getState();
   const config = selectConfig(state);
   const apiKey = selectApiKey(state) ?? undefined;
+  const previewText =
+    typeof content === "string"
+      ? content
+      : content
+          .flatMap((part) => (part.type === "text" ? [part.text] : []))
+          .join("\n");
   const preview: SubmissionContent = {
     author: input.previewAuthor,
-    text:
-      typeof content === "string"
-        ? content
-        : content
-            .flatMap((part) => (part.type === "text" ? [part.text] : []))
-            .join("\n"),
-    imageCount:
-      typeof content === "string"
+    text: messageNeedsFile(previewText)
+      ? previewText.slice(0, 1024) + "…"
+      : previewText,
+    attachmentCount:
+      (input.draftAttachments?.length ?? 0) +
+      (input.attachments?.length ?? 0) +
+      (typeof content === "string"
         ? 0
-        : content.filter((part) => part.type === "image_url").length,
+        : content.filter((part) => part.type === "image_url").length),
   };
   const pending = beginPendingSubmission(store, chatId, preview);
   const stillCurrent = () =>
@@ -495,6 +511,51 @@ async function submitToChat(
     }
     if (!stillCurrent())
       throw new Error("The engine connection changed before sending.");
+    const companion = selectIsCompanionChat(state, chatId);
+    if (
+      companion &&
+      (Boolean(input.draftAttachments?.length) ||
+        Boolean(input.attachments?.length))
+    )
+      throw new Error("Buddy accepts text messages only.");
+    if (companion && exceedsChatCommandTextLimit(previewText))
+      throw new Error(
+        "Buddy accepts text messages up to 2 MiB. Shorten this message before sending.",
+      );
+    const confirmedModel =
+      input.uploadChoice && "upload_model" in input.uploadChoice
+        ? input.uploadChoice.upload_model
+        : undefined;
+    let initialModel = selectModelById(state, chatId);
+    const stagingCurrent = () => {
+      const now = store.getState();
+      if (!stillCurrent() || !selectRuntimeById(now, chatId)) return false;
+      const model = selectModelById(now, chatId);
+      if (freshRevision && !initialModel) initialModel = model;
+      if (
+        model !== initialModel ||
+        (confirmedModel && model && confirmedModel !== model)
+      )
+        throw new Error(
+          "The selected model changed. Review the attachments before sending.",
+        );
+      return true;
+    };
+    const staged =
+      companion ||
+      (!input.draftAttachments?.length && !messageNeedsFile(previewText))
+        ? { content, attachments: [] }
+        : await stageMessageAttachments(
+            chatId,
+            content,
+            input.draftAttachments ?? [],
+            input.uploadChoice,
+            config,
+            apiKey,
+            stagingCurrent,
+          );
+    if (!(staged.attachments.length ? stagingCurrent() : stillCurrent()))
+      throw new Error("The engine connection changed before sending.");
     const requestId = uuidv4();
     pending.sending(requestId);
     input.onRequestId?.(requestId);
@@ -504,22 +565,25 @@ async function submitToChat(
       requestId,
       priority: input.priority,
       contextFiles: input.contextFiles,
-      attachments: input.attachments,
+      attachments: staged.attachments.length
+        ? [...(input.attachments ?? []), ...staged.attachments]
+        : input.attachments,
       suppressAutoEnrichment: input.suppressAutoEnrichment,
       appContextIds: input.appContextIds,
     };
-    attemptedPost = true;
-    const request = captureUserMessageRequest(content, options);
+    const request = captureUserMessageRequest(staged.content, options);
     if (freshRevision)
       freshSendRetries(store).set(chatId, {
         state,
         revision: freshRevision,
         request,
         clientMessageId: pending.id,
+        fileIds: input.draftAttachments?.map((file) => file.id),
         preview,
       });
     let receipt;
     try {
+      attemptedPost = true;
       receipt = await sendCapturedUserMessage(chatId, config, apiKey, request);
     } catch (cause) {
       if (
@@ -576,6 +640,7 @@ type FreshSendRetry = {
   state: RootState;
   revision: string;
   request: UserMessageRequest;
+  fileIds?: string[];
   clientMessageId: string;
   preview: SubmissionContent;
 };
@@ -635,6 +700,10 @@ export async function retryFreshSend(store: AppStore, chatId: string) {
       return false;
     }
     retries.delete(chatId);
+    if (retry.fileIds?.length)
+      store.dispatch(
+        removeThreadAttachments({ id: chatId, fileIds: retry.fileIds }),
+      );
     pending.accepted();
     if (receipt.status === "duplicate")
       store.dispatch(requestSseRefresh({ chatId }));
@@ -977,6 +1046,15 @@ export const setThreadConfirmationStatus = createAction<{
   wasInteracted: boolean;
   confirmationStatus: boolean;
 }>("chatThread/setConfirmationStatus");
+
+export const addThreadAttachment = createAction<{
+  id: string;
+  file: DraftAttachment;
+}>("chatThread/addAttachment");
+export const removeThreadAttachments = createAction<{
+  id: string;
+  fileIds: string[];
+}>("chatThread/removeAttachments");
 
 export const addThreadImage = createAction<{ id: string; image: ImageFile }>(
   "chatThread/addImage",

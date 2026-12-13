@@ -505,8 +505,79 @@ fn trajectories_routes() -> Router<AppState> {
         .route("/trajectory/refresh-tools", post(handle_refresh_tools))
 }
 
+mod attachment_http {
+    use axum::body::{boxed, Body, Bytes};
+    use axum::extract::{Path, Query, State};
+    use axum::http::{header, HeaderMap, StatusCode};
+    use axum::response::Response;
+    use axum::Json;
+    use tokio::io::AsyncReadExt;
+
+    use crate::app_state::AppState;
+    use crate::chat::attachment_store::{self, Upload, UploadResult};
+    use crate::custom_error::ScratchError;
+
+    pub(super) async fn upload(
+        State(app): State<AppState>,
+        Path(chat): Path<String>,
+        Query(upload): Query<Upload>,
+        headers: HeaderMap,
+        body: Bytes,
+    ) -> Result<Json<UploadResult>, ScratchError> {
+        if !headers
+            .get(header::CONTENT_TYPE)
+            .and_then(|v| v.to_str().ok())
+            .is_some_and(|s| s.eq_ignore_ascii_case("application/octet-stream"))
+        {
+            return Err(ScratchError::new(
+                StatusCode::UNSUPPORTED_MEDIA_TYPE,
+                "Expected application/octet-stream".into(),
+            ));
+        }
+        attachment_store::upload_chunk(&app, &chat, upload, body)
+            .await
+            .map(Json)
+    }
+
+    pub(super) async fn download(
+        State(app): State<AppState>,
+        Path((chat, name)): Path<(String, String)>,
+    ) -> Result<Response, ScratchError> {
+        let (snapshot, len, slot) = attachment_store::download(&app, &chat, name.clone()).await?;
+        let file = tokio::fs::File::from_std(snapshot);
+        let stream = futures::stream::try_unfold((file, slot), |(mut file, slot)| async move {
+            let mut buf = vec![0; 64 * 1024];
+            let n = file.read(&mut buf).await?;
+            buf.truncate(n);
+            Ok::<_, std::io::Error>((n != 0).then(|| (Bytes::from(buf), (file, slot))))
+        });
+        Ok(Response::builder()
+            .header(header::CONTENT_TYPE, "application/octet-stream")
+            .header(
+                header::CONTENT_DISPOSITION,
+                format!("attachment; filename=\"{name}\""),
+            )
+            .header(header::CONTENT_LENGTH, len)
+            .header(header::CACHE_CONTROL, "private, no-store")
+            .header("x-content-type-options", "nosniff")
+            .header("content-security-policy", "sandbox; default-src 'none'")
+            .body(boxed(Body::wrap_stream(stream)))
+            .expect("validated attachment download headers"))
+    }
+}
+
 fn chats_routes() -> Router<AppState> {
     Router::new()
+        .route(
+            "/chats/:chat_id/attachments",
+            post(attachment_http::upload).layer(axum::extract::DefaultBodyLimit::max(
+                crate::chat::attachment_store::CHUNK_BYTES,
+            )),
+        )
+        .route(
+            "/chats/:chat_id/attachments/:path",
+            get(attachment_http::download),
+        )
         .route(
             "/chats/:chat_id/memory-enrichment/preview",
             post(handle_v1_memory_enrichment_preview),
@@ -888,6 +959,127 @@ mod router_tests {
 
     use super::make_v1_router;
     use crate::app_state::AppState;
+
+    #[tokio::test]
+    async fn attachment_http_round_trip_is_chat_scoped_and_download_only() {
+        use hyper::body::to_bytes;
+        use refact_core::chat_types::AttachmentFile;
+        use crate::chat::attachment_store;
+        use crate::python_tool::workspace::PythonWorkspace;
+
+        let temp = tempfile::tempdir().unwrap();
+        let gcx = crate::global_context::tests::make_test_gcx().await;
+        *gcx.documents_state.workspace_folders.lock().unwrap() = vec![temp.path().to_path_buf()];
+        let dir = temp.path().join(".refact/trajectories");
+        std::fs::create_dir_all(&dir).unwrap();
+        for id in ["one", "two"] {
+            std::fs::write(
+                dir.join(format!("{id}.json")),
+                serde_json::json!({"id": id, "messages": []}).to_string(),
+            )
+            .unwrap();
+        }
+        let app = AppState::from_gcx(gcx).await;
+        let router = make_v1_router(app.clone()).with_state(app.clone());
+        let uri = |chat: &str, offset: usize| {
+            format!("/chats/{chat}/attachments?upload_id=cc6ebe88-67eb-4b07-9c57-08603c820c1d&offset={offset}&total=4&name=Raw%20sample.HTML&mime=text%2Fhtml")
+        };
+        let post = |chat: &str, offset: usize, content_type: &str, bytes: Vec<u8>| {
+            router.clone().oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri(uri(chat, offset))
+                    .header("content-type", content_type)
+                    .body(Body::from(bytes))
+                    .unwrap(),
+            )
+        };
+        let raw = "application/octet-stream";
+        assert_eq!(
+            post("missing", 0, raw, vec![0]).await.unwrap().status(),
+            StatusCode::NOT_FOUND
+        );
+        assert_eq!(
+            post("one", 0, "text/plain", vec![0])
+                .await
+                .unwrap()
+                .status(),
+            StatusCode::UNSUPPORTED_MEDIA_TYPE
+        );
+        assert_eq!(
+            post("one", 0, raw, vec![0; attachment_store::CHUNK_BYTES + 1])
+                .await
+                .unwrap()
+                .status(),
+            StatusCode::PAYLOAD_TOO_LARGE
+        );
+        let more = post("one", 0, raw, vec![0, 255]).await.unwrap();
+        assert_eq!(more.status(), StatusCode::OK);
+        assert_eq!(
+            serde_json::from_slice::<serde_json::Value>(&to_bytes(more.into_body()).await.unwrap())
+                .unwrap(),
+            serde_json::json!({"offset":2})
+        );
+        let done = post("one", 2, raw, vec![1, 0]).await.unwrap();
+        assert_eq!(done.status(), StatusCode::OK);
+        let file: AttachmentFile =
+            serde_json::from_slice(&to_bytes(done.into_body()).await.unwrap()).unwrap();
+        assert_eq!(file.name, "Raw sample.HTML");
+        assert_eq!(file.mime, "text/html");
+        assert_eq!(file.bytes, 4);
+        assert!(file.path.ends_with(".html"));
+        let get = |chat: &str| {
+            router.clone().oneshot(
+                Request::builder()
+                    .uri(format!("/chats/{chat}/attachments/{}", file.path))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+        };
+        assert_eq!(get("two").await.unwrap().status(), StatusCode::NOT_FOUND);
+        assert!(attachment_store::verify_file(&app, "two", &file)
+            .await
+            .is_err());
+        attachment_store::verify_file(&app, "one", &file)
+            .await
+            .unwrap();
+        assert_eq!(
+            attachment_store::read_bytes(&app, "one", &file.path, 4)
+                .await
+                .unwrap(),
+            [0, 255, 1, 0]
+        );
+        assert_eq!(
+            attachment_store::save_bytes(&app, "one", "HTML", &[0, 255, 1, 0])
+                .await
+                .unwrap(),
+            file.path
+        );
+        let download = get("one").await.unwrap();
+        assert_eq!(download.status(), StatusCode::OK);
+        assert_eq!(download.headers()["content-type"], raw);
+        assert!(download.headers()["content-disposition"]
+            .to_str()
+            .unwrap()
+            .starts_with("attachment;"));
+        assert_eq!(download.headers()["x-content-type-options"], "nosniff");
+        let ws = PythonWorkspace::existing_for_chat(&app, "one")
+            .await
+            .unwrap()
+            .unwrap();
+        std::fs::write(ws.artifacts_dir().join(&file.path), b"XXXX").unwrap();
+        assert_eq!(
+            to_bytes(download.into_body()).await.unwrap().as_ref(),
+            &[0, 255, 1, 0]
+        );
+        assert_eq!(get("one").await.unwrap().status(), StatusCode::CONFLICT);
+        assert!(attachment_store::verify_file(&app, "one", &file)
+            .await
+            .is_err());
+        assert!(attachment_store::read_bytes(&app, "one", &file.path, 4)
+            .await
+            .is_err());
+    }
 
     #[tokio::test]
     async fn v1_router_routes_each_domain_and_keeps_shared_layers() {

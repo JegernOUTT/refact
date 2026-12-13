@@ -11,6 +11,7 @@ import { createEvent, fireEvent, screen } from "@testing-library/react";
 import { waitFor } from "../../utils/test-utils";
 import * as voiceInput from "../../hooks/useVoiceInput";
 import { ChatForm, ChatFormProps } from "./ChatForm";
+import { STUB_CAPS_RESPONSE } from "../../__fixtures__/caps";
 import { composerRenderer } from "./composerBusFixture";
 import { QueuePanel } from "../ChatContent/QueuePanel";
 import { beginPendingSubmission } from "../../features/Chat/PendingSubmission/state";
@@ -308,6 +309,62 @@ describe("ChatForm", () => {
     expect(screen.queryByTitle(/Sending as/)).not.toBeInTheDocument();
   });
 
+  test("uses named icons to load and cancel archived text without submitting", async () => {
+    const edit = {
+      key: 1,
+      value: "",
+      onChange: vi.fn(),
+      onSubmit: vi.fn(),
+      onCancel: vi.fn(),
+      onLoadOriginal: vi.fn(),
+      pending: false,
+      locked: false,
+    };
+    const { user, rerender } = render(<App historyEdit={edit} />, {
+      preloadedState: engineConfigState,
+    });
+    const load = screen.getByRole("button", {
+      name: "Load original text for editing",
+    });
+    expect(load).toHaveTextContent(/^$/);
+    expect(load.querySelector("svg")).toBeInTheDocument();
+    await user.click(load);
+    expect(edit.onLoadOriginal).toHaveBeenCalledOnce();
+    const onCancelLoad = vi.fn();
+    rerender(<App historyEdit={{ ...edit, locked: true, onCancelLoad }} />);
+    const cancel = screen.getByRole("button", { name: "Cancel loading" });
+    expect(cancel).toHaveTextContent(/^$/);
+    expect(cancel.querySelector("svg")).toBeInTheDocument();
+    await user.click(cancel);
+    expect(onCancelLoad).toHaveBeenCalledOnce();
+    expect(edit.onSubmit).not.toHaveBeenCalled();
+    expect(edit.onCancel).not.toHaveBeenCalled();
+  });
+
+  test("Enter respects the history edit block without discarding the replacement", async () => {
+    const edit = {
+      key: 1,
+      value: "Replacement",
+      onChange: vi.fn(),
+      onSubmit: vi.fn(),
+      onCancel: vi.fn(),
+      pending: false,
+      locked: false,
+      blockReason: "Remove the original message link from this edit.",
+    };
+    const { user } = render(<App historyEdit={edit} />, {
+      preloadedState: engineConfigState,
+    });
+    const input = screen.getByTestId("chat-form-textarea");
+    expect(screen.getByText(edit.blockReason)).toBeVisible();
+    expect(screen.getByRole("button", { name: "Submit" })).toBeDisabled();
+    await user.click(input);
+    await user.keyboard("{Enter}");
+    expect(edit.onSubmit).not.toHaveBeenCalled();
+    expect(edit.onCancel).not.toHaveBeenCalled();
+    expect(input).toHaveValue(edit.value);
+  });
+
   test("only slow sends use the animated input placeholder", () => {
     vi.useFakeTimers();
     onTestFinished(() => {
@@ -321,7 +378,7 @@ describe("ChatForm", () => {
     const start = () =>
       beginPendingSubmission(store, chatId, {
         text: "My prompt",
-        imageCount: 0,
+        attachmentCount: 0,
       });
 
     let quick!: ReturnType<typeof start>;
@@ -426,7 +483,7 @@ describe("ChatForm", () => {
       const onSubmit = vi.fn((text: string) => {
         submission = beginPendingSubmission(store, chatId, {
           text,
-          imageCount: 0,
+          attachmentCount: 0,
         });
         submission.sending();
       });
@@ -717,8 +774,8 @@ describe("ChatForm", () => {
     expect(thread?.attached_text_files).toHaveLength(0);
   });
 
-  test("a submit clears submitted text attachments", async () => {
-    const onSubmit = vi.fn();
+  test("a failed submission keeps the file and typed draft", async () => {
+    const onSubmit = vi.fn().mockResolvedValue(false);
     const { user, store } = render(<App onSubmit={onSubmit} />, {
       preloadedState: {
         chat: chatStateWithThread({ model: "openai/gpt-4o" }),
@@ -733,18 +790,14 @@ describe("ChatForm", () => {
       new File(["attachment"], "notes.md", { type: "text/markdown" }),
     );
     await waitFor(() =>
-      expect(
-        store.getState().chat.threads[id]?.attached_text_files,
-      ).toHaveLength(1),
+      expect(store.getState().chat.threads[id]?.attached_files).toHaveLength(1),
     );
     await user.type(textarea, "first{Enter}");
     expect(onSubmit).toHaveBeenCalledTimes(1);
     await waitFor(() =>
-      expect(
-        store.getState().chat.threads[id]?.attached_text_files,
-      ).toHaveLength(0),
+      expect(store.getState().chat.threads[id]?.attached_files).toHaveLength(1),
     );
-    expect(screen.getByTestId("chat-form-textarea")).toHaveValue("");
+    expect(screen.getByTestId("chat-form-textarea")).toHaveValue("first");
   });
 
   test("when I push enter it should call onSubmit", async () => {
@@ -800,6 +853,46 @@ describe("ChatForm", () => {
       await user.type(textarea, "{Shift>}{enter}{/Shift}");
     }
     expect(fakeOnSubmit).not.toHaveBeenCalled();
+  });
+
+  test("long typed text stays separate from the selected snippet and file reference", async () => {
+    const onSubmit = vi.fn();
+    const { user } = render(<App onSubmit={onSubmit} />, {
+      preloadedState: {
+        selected_snippet: {
+          language: "python",
+          code: "print(1)",
+          path: "foo.py",
+          basename: "foo.py",
+        },
+        active_file: {
+          name: "foo.py",
+          cursor: 2,
+          path: "foo.py",
+          line1: 1,
+          line2: 3,
+          can_paste: true,
+        },
+        config: { host: "vscode", themeProps: {}, lspPort: 8001 },
+      },
+    });
+    const textarea = screen.getByTestId("chat-form-textarea");
+    const text = `  ${"x".repeat(65000)}  `;
+    await user.click(textarea);
+    fireEvent.change(textarea, { target: { value: text } });
+    await user.keyboard("{Enter}");
+    expect(onSubmit).toHaveBeenCalledWith(
+      text,
+      "after_flow",
+      [
+        expect.objectContaining({
+          name: "composer-context.md",
+          mime: "text/markdown",
+          as_context: true,
+        }),
+      ],
+      undefined,
+    );
   });
 
   test("checkbox snippet", async () => {
@@ -1368,7 +1461,30 @@ describe("ChatForm", () => {
     expect(fakeOnSubmit).not.toHaveBeenCalled();
   });
 
-  test("pasting a text file attaches its contents to the submitted prompt", async () => {
+  test("pasting a file with plain text also replaces the selected text in a new message", async () => {
+    const { user } = render(<App onSubmit={vi.fn()} />, {
+      preloadedState: engineConfigState,
+    });
+    const input = screen.getByTestId<HTMLTextAreaElement>("chat-form-textarea");
+    await user.type(input, "before OLD after");
+    input.setSelectionRange(7, 10);
+    const file = new File(["notes"], "notes.md");
+    fireEvent.paste(input, {
+      clipboardData: {
+        items: [
+          { kind: "file", getAsFile: () => file },
+          { kind: "string", type: "text/plain" },
+        ],
+        files: [file],
+        getData: () => "new text",
+      },
+    });
+    expect(input).toHaveValue("before new text after");
+    expect(input.selectionStart).toBe(15);
+    expect(screen.getByText("notes.md")).toBeVisible();
+  });
+
+  test("pasting a text file sends a descriptor rather than embedding its contents", async () => {
     const fakeOnSubmit = vi.fn();
 
     const { user, ...app } = render(<App onSubmit={fakeOnSubmit} />, {
@@ -1391,7 +1507,7 @@ describe("ChatForm", () => {
       expect(
         app.store.getState().chat.threads[
           app.store.getState().chat.current_thread_id
-        ]?.attached_text_files,
+        ]?.attached_files,
       ).toHaveLength(1);
     });
 
@@ -1399,12 +1515,67 @@ describe("ChatForm", () => {
     await user.keyboard("{Enter}");
 
     expect(fakeOnSubmit).toHaveBeenCalledWith(
-      "```md notes.md\nalpha\nbeta\n```\n\nsummarize this\n",
+      "summarize this",
       "after_flow",
+      [
+        expect.objectContaining({
+          name: "notes.md",
+          mime: "text/markdown",
+          bytes: 10,
+        }),
+      ],
+      undefined,
     );
   });
 
-  test("pasting an image is gated by current model multimodality support", () => {
+  test.each([
+    ["Upload images and send", { upload_model: "openai/gpt-4o" }],
+    ["Send links only", { link_only: true }],
+  ] as const)(
+    "requires explicit provider upload choice: %s",
+    async (button, choice) => {
+      const model = "openai/gpt-4o";
+      const renderWithUpload = composerRenderer({ modes: [] }, () => ({
+        ...STUB_CAPS_RESPONSE,
+        chat_models: {
+          ...STUB_CAPS_RESPONSE.chat_models,
+          [model]: {
+            ...STUB_CAPS_RESPONSE.chat_models[model],
+            supports_file_upload: true,
+          },
+        },
+      }));
+      const onSubmit = vi.fn();
+      const { user } = renderWithUpload(<App onSubmit={onSubmit} />, {
+        preloadedState: {
+          chat: chatStateWithThread({ model }),
+          ...engineConfigState,
+        },
+      });
+      const input =
+        screen.getByTestId<HTMLTextAreaElement>("chat-form-textarea");
+      await user.click(input);
+      pasteFile(
+        input,
+        new File(["source"], "photo.png", { type: "image/png" }),
+      );
+      await user.keyboard("{Enter}");
+      const prompt = await screen.findByRole("dialog", {
+        name: "Upload images to the model provider?",
+      });
+      expect(prompt).toHaveTextContent("photo.png");
+      expect(onSubmit).not.toHaveBeenCalled();
+      await user.click(screen.getByRole("button", { name: button }));
+      expect(onSubmit).toHaveBeenCalledWith(
+        "",
+        "after_flow",
+        [expect.objectContaining({ name: "photo.png" })],
+        choice,
+      );
+    },
+  );
+
+  test("pasting an image attaches it on a text-only model", () => {
     const imageFile = new File(["image"], "diagram.png", { type: "image/png" });
 
     const { ...app } = render(<App />, {
@@ -1413,6 +1584,7 @@ describe("ChatForm", () => {
         ...engineConfigState,
       },
     });
+    expect(screen.getByRole("button", { name: "Attach files" })).toBeEnabled();
     const textarea = app.container.querySelector("textarea");
     expect(textarea).not.toBeNull();
     if (!textarea) return;
@@ -1423,8 +1595,8 @@ describe("ChatForm", () => {
     expect(
       app.store.getState().chat.threads[
         app.store.getState().chat.current_thread_id
-      ]?.attached_images,
-    ).toHaveLength(0);
+      ]?.attached_files,
+    ).toHaveLength(1);
   });
 
   test("pasting WebP and GIF images uses the image attachment path", async () => {
@@ -1446,7 +1618,7 @@ describe("ChatForm", () => {
     expect(textarea).not.toBeNull();
     if (!textarea) return;
     await user.click(textarea);
-    await screen.findByRole("button", { name: "Attach images" });
+    await screen.findByRole("button", { name: "Attach files" });
 
     expect(
       pasteFile(
@@ -1479,13 +1651,14 @@ describe("ChatForm", () => {
           .getState()
           .chat.threads[
             app.store.getState().chat.current_thread_id
-          ]?.attached_images.map((image) => image.type),
-      ).toEqual(["image/png"]);
+          ]?.attached_files?.map((file) => [file.mime, file.edited?.mime]),
+      ).toEqual([["image/gif", "image/png"]]);
     });
   });
 
-  test("pasting an unknown binary reports an error and does not attach text", async () => {
-    const { ...app } = render(<App />, {
+  test("pasting an arbitrary binary keeps its bytes out of Redux and supports file-only send", async () => {
+    const onSubmit = vi.fn();
+    const { user, ...app } = render(<App onSubmit={onSubmit} />, {
       preloadedState: {
         chat: chatStateWithThread({ model: "openai/gpt-4o" }),
         ...engineConfigState,
@@ -1504,16 +1677,27 @@ describe("ChatForm", () => {
       ),
     ).toBe(false);
 
-    await waitFor(() => {
-      expect(app.store.getState().error.message).toBe(
-        "Could not attach payload.bin: unsupported file type",
-      );
-    });
     expect(
-      app.store.getState().chat.threads[
-        app.store.getState().chat.current_thread_id
-      ]?.attached_text_files,
-    ).toHaveLength(0);
+      await screen.findByRole("region", { name: "Attachment: payload.bin" }),
+    ).toHaveTextContent("payload.bin");
+    expect(
+      screen.getByRole("button", { name: "Remove payload.bin" }),
+    ).toBeEnabled();
+    await user.click(textarea);
+    await user.keyboard("{Enter}");
+    expect(onSubmit).toHaveBeenCalledWith(
+      "",
+      "after_flow",
+      [
+        {
+          id: expect.any(String) as unknown,
+          name: "payload.bin",
+          bytes: 2,
+          mime: "application/octet-stream",
+        },
+      ],
+      undefined,
+    );
   });
 
   test("focusing the input expands and an open settings popover keeps it expanded", async () => {

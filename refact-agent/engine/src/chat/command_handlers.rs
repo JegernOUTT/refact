@@ -994,7 +994,7 @@ async fn handle_retry_from_index(
     let session_arc = context.session_arc.clone();
     let mut session = session_arc.lock().await;
     let guarded = is_guarded_retry(&retry);
-    let pin = if guarded {
+    let mut pin = if guarded {
         if guarded_retry_blocked_at_dispatch(&session) {
             reject_guard(&mut session, &context.request_id, RETRY_BUSY.into());
             return QueueCommandOutcome::Continue;
@@ -1048,6 +1048,12 @@ async fn handle_retry_from_index(
             false,
         );
         user_message = delivery.stamp_messages().pop().unwrap_or(user_message);
+    }
+    if let Some(pin) = &mut pin {
+        Arc::make_mut(pin).upload_consent = crate::chat::attachments::UploadConsent::for_send(
+            &user_message.message_id,
+            &attachments,
+        );
     }
     if let Some(edit_root) = edit_root {
         user_message.extra.insert(
@@ -2440,6 +2446,11 @@ async fn handle_browser_context_decision(
         if let Some(files) = manual_context_files_message(&pending.context_files) {
             input.push(files);
         }
+        Arc::make_mut(&mut pin.ordinary).upload_consent =
+            crate::chat::attachments::UploadConsent::for_send(
+                &prompt.message_id,
+                &pending.attachments,
+            );
         input.push(prompt);
         for message in deferred {
             session.add_message(message);
@@ -3595,9 +3606,17 @@ async fn finish_user_message(
         for message in deferred {
             session.add_message(message);
         }
-        if appended.is_none() {
-            append_user_context_batch(&mut session, input, false);
+        let appended_batch;
+        let batch = if let Some((batch, _)) = appended {
+            batch
+        } else {
+            appended_batch = append_user_context_batch(&mut session, input, false);
             crate::chat::app_context::commit(&session.chat_id, request_id);
+            &appended_batch
+        };
+        if let Some(id) = batch.ids.last() {
+            Arc::make_mut(&mut pin.ordinary).upload_consent =
+                crate::chat::attachments::UploadConsent::for_send(id, &attachments);
         }
         let accepted_user_message = AcceptedUserMessage {
             chat_id: session.chat_id.clone(),
@@ -3676,6 +3695,10 @@ async fn finish_user_message(
     }
     true
 }
+
+#[cfg(test)]
+#[path = "attachment_send_tests.rs"]
+mod attachment_send_tests;
 
 #[cfg(test)]
 mod legacy_planner_use_tests {

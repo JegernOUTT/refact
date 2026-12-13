@@ -39,6 +39,7 @@ import {
   clearManualPreviewItems,
 } from "../features/Chat/Thread";
 import {
+  removeThreadAttachments,
   submitChatMessage,
   markQueuedCommandCancelled,
   requestSseRefresh,
@@ -60,48 +61,19 @@ import {
   type MessageContent,
 } from "../services/refact/chatCommands";
 import type { PushMode } from "../services/refact/chatSubscription";
-import type { UserMessage } from "../services/refact/types";
+import type { ChatAttachment } from "../services/refact/types";
+import {
+  MAX_ATTACHED_IMAGES,
+  selectedFileCount,
+  stageMessageAttachments,
+  type DraftAttachment,
+  type UploadChoice,
+} from "../utils/attachmentFiles";
 import {
   sameSettingsConnection,
   stageOrdinarySettings,
 } from "../features/Chat/Thread/versionedSettings";
 import { useChatCommandRequest } from "./useChatCommandRequest";
-
-type ContentItem =
-  | { type: "text"; text: string }
-  | { type: "image_url"; image_url: { url: string } };
-
-function convertUserMessageContent(
-  newContent: UserMessage["content"],
-): MessageContent {
-  if (typeof newContent === "string") {
-    return newContent;
-  }
-  if (!Array.isArray(newContent)) {
-    return "";
-  }
-  const mapped: ContentItem[] = [];
-  for (const item of newContent) {
-    if ("type" in item) {
-      if (item.type === "text" && "text" in item) {
-        mapped.push({ type: "text", text: item.text });
-      } else if ("image_url" in item) {
-        mapped.push({ type: "image_url", image_url: item.image_url });
-      }
-    } else if ("m_type" in item && "m_content" in item) {
-      const { m_type, m_content } = item;
-      if (m_type === "text") {
-        mapped.push({ type: "text", text: String(m_content) });
-      } else if (m_type.startsWith("image/")) {
-        mapped.push({
-          type: "image_url",
-          image_url: { url: `data:${m_type};base64,${String(m_content)}` },
-        });
-      }
-    }
-  }
-  return mapped.length > 0 ? mapped : "";
-}
 
 const useAppStore = useStore.withTypes<AppStore>();
 
@@ -147,11 +119,19 @@ export function useHistoryEdit(chatId: string) {
     (state: RootState) => selectRuntimeById(state, chatId) !== null,
     [chatId],
   );
-  const { run, pending, phase, uncertain, error, checkStatus } =
+  const { run, isCurrent, pending, phase, uncertain, error, checkStatus } =
     useChatCommandRequest(chatId, "history-edit", chatExists);
   const dispatch = useAppDispatch();
   const retryFromIndex = useCallback(
-    async (messageId: string, newContent: UserMessage["content"]) => {
+    async (
+      messageId: string,
+      newContent: MessageContent,
+      edit?: {
+        files: DraftAttachment[];
+        stored: ChatAttachment[];
+        choice?: UploadChoice;
+      },
+    ) => {
       const state = store.getState();
       const reason = selectHistoryEditBlockReason(state, chatId);
       if (reason) throw new Error(reason);
@@ -163,13 +143,53 @@ export function useHistoryEdit(chatId: string) {
       );
       if (index === -1)
         throw new Error("This message is no longer in the chat.");
+      const current = () => {
+        const now = store.getState();
+        return (
+          isCurrent() &&
+          sameSettingsConnection(state, now) &&
+          selectRuntimeById(now, chatId)?.settings_revision === revision &&
+          !selectHistoryEditBlockReason(now, chatId) &&
+          selectMessagesById(now, chatId)[index]?.message_id === messageId
+        );
+      };
+      const stored = edit?.stored ?? [];
+      if (
+        selectedFileCount(stored) + (edit?.files.length ?? 0) >
+        MAX_ATTACHED_IMAGES
+      )
+        throw new Error("Attach at most 50 files per message.");
+      if (
+        edit?.choice &&
+        "upload_model" in edit.choice &&
+        edit.choice.upload_model !==
+          selectRuntimeById(state, chatId)?.thread.model
+      )
+        throw new Error(
+          "The selected model changed. Review your upload choice.",
+        );
+      const staged = edit
+        ? await stageMessageAttachments(
+            chatId,
+            newContent,
+            edit.files,
+            edit.choice,
+            selectConfig(state),
+            selectApiKey(state) ?? undefined,
+            current,
+          )
+        : { content: newContent, attachments: [] };
+      if (!current())
+        throw new Error("The chat changed before the edit could be sent.");
+      const attachments = [...stored, ...staged.attachments];
       const requestId = uuidv4();
       return run(
         {
           type: "retry_from_index",
           index:
             index + (selectRuntimeById(state, chatId)?.history?.start ?? 0),
-          content: convertUserMessageContent(newContent),
+          content: staged.content,
+          ...(attachments.length > 0 && { attachments }),
           expected_message_id: messageId,
           expected_settings_revision: revision,
         },
@@ -182,7 +202,7 @@ export function useHistoryEdit(chatId: string) {
         requestId,
       );
     },
-    [chatId, run, store],
+    [chatId, isCurrent, run, store],
   );
   const refreshStatus = useCallback(() => {
     dispatch(requestSseRefresh({ chatId }));
@@ -265,14 +285,19 @@ export function useChatActions(
   );
 
   const submit = useCallback(
-    async (question: string, priority?: boolean) => {
+    async (
+      question: string,
+      priority?: boolean,
+      files?: DraftAttachment[],
+      choice?: UploadChoice,
+    ) => {
       if (!chatId) return;
       const stateAtSend = store.getState();
       const content = buildMessageContent(question);
       const frozenAppContexts = takeAppContextSubmission(chatId);
       const isEmpty =
         typeof content === "string" ? !content.trim() : !content.length;
-      if (isEmpty && !frozenAppContexts.length) return;
+      if (isEmpty && !files?.length && !frozenAppContexts.length) return;
       const releaseAppContexts = markAppContextsInFlight(
         chatId,
         frozenAppContexts,
@@ -284,6 +309,8 @@ export function useChatActions(
         const current = await submitChatMessage(store, {
           chatId,
           content,
+          draftAttachments: files,
+          uploadChoice: choice,
           previewAuthor: sendingAccount
             ? {
                 id: sendingAccount.id,
@@ -307,6 +334,13 @@ export function useChatActions(
               (rt) => rt?.client_draft_id === chatId,
             )?.thread.id;
         if (!sentChatId) return;
+        if (files?.length)
+          dispatch(
+            removeThreadAttachments({
+              id: sentChatId,
+              fileIds: files.map((file) => file.id),
+            }),
+          );
         const consumedIds = sentAppContextIds(
           selectStagedAppContextsById(stateAfterSend, sentChatId),
           frozenAppContexts,

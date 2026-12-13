@@ -1,3 +1,7 @@
+import type {
+  DraftAttachment,
+  UploadChoice,
+} from "../../utils/attachmentFiles";
 import React, { useCallback, useEffect, useRef, useState } from "react";
 import { ChatForm, ChatFormProps } from "../ChatForm";
 import { ChatContent } from "../ChatContent";
@@ -178,14 +182,17 @@ const ChatSurface: React.FC<
   useBottomDockClearance(bottomDockRef);
 
   const handleSubmit = useCallback(
-    (value: string, sendPolicy?: "immediate" | "after_flow") => {
+    (
+      value: string,
+      sendPolicy?: "immediate" | "after_flow",
+      files?: DraftAttachment[],
+      choice?: UploadChoice,
+    ) => {
       const priority = sendPolicy === "immediate";
       if (isViewingRawJSON) setIsViewingRawJSON(false);
-      if (isCompanionChat) {
-        void submit(value, priority);
-        return;
-      }
-      return submit(value, priority).catch(() => undefined);
+      if (isCompanionChat)
+        return submit(value, priority).catch(() => undefined);
+      return submit(value, priority, files, choice).catch(() => undefined);
     },
     [isCompanionChat, submit, isViewingRawJSON],
   );

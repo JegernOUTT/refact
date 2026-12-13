@@ -27,6 +27,20 @@ pub(super) struct UploadedImage {
     pub(super) expires_at_unix: Option<u64>,
 }
 
+pub(crate) fn supports_image_file_upload(model: &refact_core::llm_types::BaseModelRecord) -> bool {
+    model.credential.is_none()
+        && !model
+            .extra_headers
+            .contains_key(refact_core::claude_backend::CLAUDE_TRANSPORT_HEADER)
+        && match model.wire_format {
+            WireFormat::GoogleCloudCode => {
+                let name = model.name.strip_prefix("models/").unwrap_or(&model.name);
+                model.endpoint.trim_end_matches('/') == GEMINI_ORIGIN && is_token(name, true)
+            }
+            wire => ImageFiles::for_route(wire, &model.endpoint).is_some(),
+        }
+}
+
 impl ImageFiles {
     pub(super) fn credential_header(self) -> &'static str {
         match self {
@@ -403,6 +417,27 @@ fn valid_gemini_file_uri(uri: &str) -> bool {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn advertises_separate_uploads_only_for_direct_image_routes() {
+        let mut model = refact_core::llm_types::BaseModelRecord {
+            endpoint: format!("{GEMINI_ORIGIN}/"),
+            wire_format: WireFormat::GoogleCloudCode,
+            name: "models/gemini-3-flash-preview".into(),
+            ..Default::default()
+        };
+        assert!(supports_image_file_upload(&model));
+        model.name = "another/route".into();
+        assert!(!supports_image_file_upload(&model));
+        model.name = "gemini-3-flash-preview".into();
+        model.endpoint = "https://daily-cloudcode-pa.googleapis.com".into();
+        assert!(!supports_image_file_upload(&model));
+        model.wire_format = WireFormat::OpenaiResponses;
+        model.endpoint = "https://chatgpt.com/backend-api/codex/responses".into();
+        assert!(!supports_image_file_upload(&model));
+        model.endpoint = "https://api.openai.com/v1/responses".into();
+        assert!(supports_image_file_upload(&model));
+    }
 
     #[test]
     fn only_official_image_file_routes_are_eligible() {

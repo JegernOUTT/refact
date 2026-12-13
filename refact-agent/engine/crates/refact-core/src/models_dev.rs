@@ -604,7 +604,7 @@ fn is_active_chat_model(model: &ModelsDevModel) -> bool {
     if modalities
         .output
         .iter()
-        .any(|modality| !modality.eq_ignore_ascii_case("text"))
+        .any(|modality| !modality_matches(modality, "text"))
     {
         return false;
     }
@@ -655,10 +655,25 @@ fn is_special_purpose_model(model: &ModelsDevModel) -> bool {
     .any(|marker| searchable.contains(marker))
 }
 
+/// Catalogs and live provider APIs use both bare modality names and MIME types.
+pub fn modality_matches(value: &str, expected: &str) -> bool {
+    let value = value.trim();
+    if value.eq_ignore_ascii_case(expected) {
+        return true;
+    }
+    let Some((kind, subtype)) = value.split_once('/') else {
+        return false;
+    };
+    if expected == "pdf" {
+        return kind.eq_ignore_ascii_case("application") && subtype.eq_ignore_ascii_case("pdf");
+    }
+    !subtype.is_empty() && kind.eq_ignore_ascii_case(expected)
+}
+
 fn has_modality(modalities: &[String], expected: &str) -> bool {
     modalities
         .iter()
-        .any(|modality| modality.eq_ignore_ascii_case(expected))
+        .any(|modality| modality_matches(modality, expected))
 }
 
 fn provider_aliases(provider_key: &str, provider: &ModelsDevProvider) -> Vec<String> {
@@ -1044,6 +1059,27 @@ mod tests {
             cost,
             ..Default::default()
         }
+    }
+
+    #[test]
+    fn media_capabilities_accept_mime_types_and_bare_names_without_promoting_other_files() {
+        let mut model = test_model(None);
+        model.modalities = Some(ModelsDevModalities {
+            input: [
+                "text/plain",
+                "audio/wav",
+                "video",
+                "application/pdf",
+                "imagex/png",
+            ]
+            .map(str::to_owned)
+            .into(),
+            output: vec!["text/plain".into()],
+        });
+        let caps = models_dev_model_to_model_caps("anthropic", &test_provider(), &model);
+        assert!(caps.supports_audio && caps.supports_video && caps.supports_pdf);
+        assert!(!caps.supports_vision);
+        assert!(!modality_matches("application/pdfx", "pdf"));
     }
 
     #[test]

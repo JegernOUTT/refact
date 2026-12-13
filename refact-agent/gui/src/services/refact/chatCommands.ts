@@ -6,6 +6,7 @@ import {
   type EngineApiConfig,
 } from "./apiUrl";
 import type {
+  ChatAttachment,
   PendingQuestionAnswer,
   QuestionResponse,
   WorkProgress,
@@ -156,7 +157,7 @@ export type ChatCommandBase =
       type: "retry_from_index";
       index: number;
       content?: MessageContent;
-      attachments?: unknown[];
+      attachments?: ChatAttachment[];
       expected_message_id?: string;
       expected_settings_revision?: string;
     }

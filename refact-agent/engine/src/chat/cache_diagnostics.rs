@@ -397,7 +397,7 @@ mod tests {
                 .with_cache_control(CacheControl::Ephemeral);
             request.append_only_history = true;
             OpenAiChatAdapter
-                .build_http_before_tool_result_order(&request, &settings)
+                .build_http_before_tool_result_order(&request, &settings, &mut Default::default())
                 .unwrap()
         };
         let (rejected, _) = render(messages.clone());

@@ -14,10 +14,11 @@ pub const OLLAMA_KEEP_ALIVE_HEADER: &str = "x-refact-internal-ollama-keep-alive"
 pub struct OllamaAdapter;
 
 impl LlmWireAdapter for OllamaAdapter {
-    fn build_http(
+    fn build_http_with_images(
         &self,
         req: &LlmRequest,
         settings: &AdapterSettings,
+        wire_images: &mut crate::adapter::WireImages,
     ) -> Result<HttpParts, String> {
         let mut headers = HeaderMap::new();
         headers.insert(CONTENT_TYPE, HeaderValue::from_static("application/json"));
@@ -37,7 +38,7 @@ impl LlmWireAdapter for OllamaAdapter {
 
         let mut body = json!({
             "model": settings.model_name,
-            "messages": convert_messages_to_ollama(&req.messages, req.append_only_history),
+            "messages": convert_messages_to_ollama(&req.messages, req.append_only_history, wire_images),
             "stream": req.stream,
         });
 
@@ -198,7 +199,11 @@ fn reasoning_requested(reasoning: &ReasoningIntent) -> bool {
     )
 }
 
-fn convert_messages_to_ollama(messages: &[ChatMessage], append_only: bool) -> Vec<Value> {
+fn convert_messages_to_ollama(
+    messages: &[ChatMessage],
+    append_only: bool,
+    wire_images: &mut crate::adapter::WireImages,
+) -> Vec<Value> {
     use super::render_extra::{
         append_text_to_tool_json, is_context_role, is_event_role, is_goal_role, is_plan_role,
         render_context_message, render_event_message, render_goal_message, render_plan_message,
@@ -290,6 +295,9 @@ fn convert_messages_to_ollama(messages: &[ChatMessage], append_only: bool) -> Ve
         }
 
         let (text, images) = ollama_text_and_images(&msg.content);
+        if role == "user" || role == "tool" {
+            wire_images.record(msg, images.len());
+        }
         let mut obj = json!({"role": role, "content": text});
 
         if role == "user" {
@@ -635,7 +643,7 @@ mod tests {
             plan_message("agent", 1, "Do the thing"),
         ];
 
-        let converted = convert_messages_to_ollama(&messages, false);
+        let converted = convert_messages_to_ollama(&messages, false, &mut Default::default());
         let serialized = json!({"messages": converted}).to_string();
 
         assert_eq!(serialized.matches("<goal mode=").count(), 1);
@@ -775,7 +783,7 @@ mod tests {
             },
         ];
 
-        let converted = convert_messages_to_ollama(&messages, false);
+        let converted = convert_messages_to_ollama(&messages, false, &mut Default::default());
 
         assert_eq!(converted[0]["role"], "assistant");
         assert_eq!(converted[0]["tool_calls"][0]["type"], "function");
@@ -950,9 +958,13 @@ mod edit_projection_wire_tests {
             };
             let before = serde_json::to_vec(&diff).unwrap();
             let messages = vec![call.clone(), diff];
-            let wire = serde_json::to_value(convert_messages_to_ollama(&messages, false))
-                .unwrap()
-                .to_string();
+            let wire = serde_json::to_value(convert_messages_to_ollama(
+                &messages,
+                false,
+                &mut Default::default(),
+            ))
+            .unwrap()
+            .to_string();
             assert!(wire.contains(expected), "{wire}");
             assert!(!wire.contains("REMOVED_SENTINEL"), "{wire}");
             assert!(!wire.contains("lines_remove"), "{wire}");

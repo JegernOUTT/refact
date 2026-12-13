@@ -95,6 +95,8 @@ import {
   setThreadPauseReasons,
   clearThreadPauseReasons,
   setThreadConfirmationStatus,
+  addThreadAttachment,
+  removeThreadAttachments,
   addThreadImage,
   removeThreadImageByIndex,
   resetThreadImages,
@@ -913,6 +915,8 @@ const metadataActions = new Set<string>([
   setThreadPauseReasons.type,
   clearThreadPauseReasons.type,
   setThreadConfirmationStatus.type,
+  addThreadAttachment.type,
+  removeThreadAttachments.type,
   addThreadImage.type,
   removeThreadImageByIndex.type,
   resetThreadImages.type,
@@ -1858,6 +1862,22 @@ export const chatReducer = createReducer(initialState, (builder) => {
     }
   });
 
+  builder.addCase(addThreadAttachment, (state, { payload }) => {
+    const rt = getRuntime(state, payload.id);
+    if (!rt) return;
+    if ((rt.attached_files?.length ?? 0) >= MAX_ATTACHED_IMAGES) {
+      rt.error = `Attachment limit reached (${MAX_ATTACHED_IMAGES})`;
+      return;
+    }
+    (rt.attached_files ??= []).push(payload.file);
+  });
+  builder.addCase(removeThreadAttachments, (state, { payload }) => {
+    const rt = getRuntime(state, payload.id);
+    if (rt?.attached_files)
+      rt.attached_files = rt.attached_files.filter(
+        (file) => !payload.fileIds.includes(file.id),
+      );
+  });
   builder.addCase(addThreadImage, (state, action) => {
     const rt = getRuntime(state, action.payload.id);
     if (rt && rt.attached_images.length < MAX_ATTACHED_IMAGES) {
@@ -2509,6 +2529,7 @@ export const chatReducer = createReducer(initialState, (builder) => {
           command_acks: existingRuntime?.command_acks ?? {},
           cancelled_command_ids: existingRuntime?.cancelled_command_ids,
           send_immediately: existingRuntime?.send_immediately ?? false,
+          attached_files: existingRuntime?.attached_files,
           attached_images: existingRuntime?.attached_images ?? [],
           attached_text_files: existingRuntime?.attached_text_files ?? [],
           background_agents: backgroundAgents,

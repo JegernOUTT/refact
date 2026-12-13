@@ -154,7 +154,6 @@ fn build_chat_model_record(
     let (
         n_ctx,
         supports_tools,
-        supports_multimodality,
         reasoning_effort_options,
         supports_thinking_budget,
         supports_adaptive_thinking_budget,
@@ -167,7 +166,6 @@ fn build_chat_model_record(
         (
             model.n_ctx,
             model.supports_tools,
-            model.supports_multimodality,
             model.reasoning_effort_options.clone(),
             model.supports_thinking_budget,
             model.supports_adaptive_thinking_budget,
@@ -199,7 +197,6 @@ fn build_chat_model_record(
             (
                 clamped_n_ctx,
                 model.supports_tools,
-                model.supports_multimodality,
                 model.reasoning_effort_options.clone(),
                 model.supports_thinking_budget,
                 model.supports_adaptive_thinking_budget,
@@ -228,10 +225,6 @@ fn build_chat_model_record(
             (
                 effective_n_ctx,
                 caps.supports_tools,
-                caps.supports_vision
-                    || caps.supports_video
-                    || caps.supports_audio
-                    || caps.supports_pdf,
                 caps.reasoning_effort_options.clone(),
                 caps.supports_thinking_budget,
                 caps.supports_adaptive_thinking_budget,
@@ -252,7 +245,6 @@ fn build_chat_model_record(
         (
             model.n_ctx,
             model.supports_tools,
-            model.supports_multimodality,
             model.reasoning_effort_options.clone(),
             model.supports_thinking_budget,
             model.supports_adaptive_thinking_budget,
@@ -320,7 +312,7 @@ fn build_chat_model_record(
 
     let image_token_mode = resolve_image_token_mode(model.image_token_mode, effective_wire_format);
 
-    ChatModelRecord {
+    let mut record = ChatModelRecord {
         base: BaseModelRecord {
             n_ctx,
             name: model.id.clone(),
@@ -372,7 +364,12 @@ fn build_chat_model_record(
         scratchpad: String::new(),
         scratchpad_patch: serde_json::Value::Null,
         supports_tools,
-        supports_multimodality,
+        supports_multimodality: model.supports_multimodality,
+        supports_vision: model.supports_vision,
+        supports_audio: model.supports_audio,
+        supports_video: model.supports_video,
+        supports_pdf: model.supports_pdf,
+        supports_file_upload: false,
         supports_clicks,
         supports_agent,
         reasoning_effort_options,
@@ -428,7 +425,12 @@ fn build_chat_model_record(
         available_providers: model.available_providers.clone(),
         selected_provider: model.selected_provider.clone(),
         live_fields: model.live_fields.clone(),
+    };
+    if let Some(resolved) = &resolved_caps {
+        apply_registry_modalities(&mut record, &resolved.caps);
     }
+    record.supports_file_upload = crate::chat::supports_image_file_upload(&record.base);
+    record
 }
 
 struct DiscoveredProvider {
@@ -1339,7 +1341,32 @@ fn apply_model_caps_to_all_chat_models(caps: &mut CodeAssistantCaps) {
     }
 }
 
+fn apply_registry_modalities(record: &mut ChatModelRecord, caps: &ModelCapabilities) {
+    let live = &record.live_fields;
+    if record.base.user_configured && live.is_empty() {
+        return;
+    }
+    record.supports_vision = live
+        .supports_vision
+        .or(live.supports_multimodality)
+        .unwrap_or(record.supports_vision || caps.supports_vision);
+    record.supports_audio = live
+        .supports_audio
+        .unwrap_or(record.supports_audio || caps.supports_audio);
+    record.supports_video = live
+        .supports_video
+        .unwrap_or(record.supports_video || caps.supports_video);
+    record.supports_pdf = live
+        .supports_pdf
+        .unwrap_or(record.supports_pdf || caps.supports_pdf);
+    record.supports_multimodality = record.supports_vision
+        || record.supports_audio
+        || record.supports_video
+        || record.supports_pdf;
+}
+
 fn apply_registry_caps_to_chat_model(record: &mut ChatModelRecord, caps: &ModelCapabilities) {
+    apply_registry_modalities(record, caps);
     if record.pricing.is_none() {
         record.pricing = caps.pricing.clone();
     }
@@ -1360,12 +1387,6 @@ fn apply_registry_caps_to_chat_model(record: &mut ChatModelRecord, caps: &ModelC
         }
         if live.supports_strict_tools.is_none() {
             record.supports_strict_tools = caps.supports_strict_tools;
-        }
-        if live.supports_multimodality.is_none() {
-            record.supports_multimodality = caps.supports_vision
-                || caps.supports_video
-                || caps.supports_audio
-                || caps.supports_pdf;
         }
         if live.supports_clicks.is_none() {
             record.supports_clicks = caps.supports_clicks;
@@ -1444,11 +1465,6 @@ fn apply_registry_caps_to_chat_model(record: &mut ChatModelRecord, caps: &ModelC
     record.supports_tools = record.supports_tools || caps.supports_tools;
     record.supports_parallel_tools = record.supports_parallel_tools || caps.supports_parallel_tools;
     record.supports_strict_tools = record.supports_strict_tools || caps.supports_strict_tools;
-    record.supports_multimodality = record.supports_multimodality
-        || caps.supports_vision
-        || caps.supports_video
-        || caps.supports_audio
-        || caps.supports_pdf;
     record.supports_clicks = record.supports_clicks || caps.supports_clicks;
     record.default_temperature = caps.default_temperature;
     record.default_max_tokens = caps.default_max_tokens;
@@ -1975,6 +1991,52 @@ mod tests {
     }
 
     #[test]
+    fn live_modality_negatives_survive_chat_caps_projection_and_resolution() {
+        let catalog = ModelCapabilities {
+            supports_vision: true,
+            supports_pdf: true,
+            supports_video: true,
+            ..Default::default()
+        };
+        let live = refact_core::provider_types::LiveModelFields {
+            supports_vision: Some(false),
+            supports_video: Some(false),
+            supports_audio: Some(true),
+            ..Default::default()
+        };
+        let available = refact_core::provider_types::available_model_from_catalog_and_live(
+            "model",
+            Some(&catalog),
+            &live,
+            true,
+            4096,
+        );
+        let mut caps = CodeAssistantCaps::default();
+        Arc::make_mut(&mut caps.model_caps).insert("provider/model".into(), catalog);
+        let record = build_chat_model_record(
+            "provider",
+            &[],
+            &available,
+            &caps.model_caps,
+            WireFormat::AnthropicMessages,
+            "https://api.anthropic.com/v1/messages",
+            "",
+            "",
+            "",
+            &HashMap::new(),
+            None,
+            true,
+        );
+        caps.chat_models
+            .insert(record.base.id.clone(), Arc::new(record));
+        apply_model_caps_to_all_chat_models(&mut caps);
+        let record = resolve_chat_model(Arc::new(caps), "provider/model").unwrap();
+        assert!(record.supports_audio && record.supports_pdf && record.supports_multimodality);
+        assert!(!record.supports_vision && !record.supports_video);
+        assert!(record.supports_file_upload);
+    }
+
+    #[test]
     fn test_build_chat_model_record_uses_registry_cache_control_with_runtime_gate() {
         let mut model_caps = HashMap::new();
         model_caps.insert(
@@ -1996,6 +2058,7 @@ mod tests {
             supports_parallel_tools: false,
             supports_strict_tools: false,
             supports_multimodality: false,
+            supports_vision: false,
             supports_video: false,
             supports_audio: false,
             supports_pdf: false,
@@ -2064,6 +2127,7 @@ mod tests {
         );
 
         assert!(!unsupported_runtime_record.base.supports_cache_control);
+        assert!(!unsupported_runtime_record.supports_file_upload);
     }
 
     #[test]

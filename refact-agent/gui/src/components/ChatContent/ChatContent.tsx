@@ -101,7 +101,7 @@ import {
   recoveryStatusHosts,
   retryableErrorIndex,
 } from "../../services/refact/recoveryPresentation";
-import type { ErrorMessage } from "../../services/refact/types";
+import type { ErrorMessage, UserMessage } from "../../services/refact/types";
 import {
   selectRuntimeById,
   selectRecoveryById,
@@ -221,7 +221,7 @@ const startupSkills = {
 };
 
 export type ChatContentProps = {
-  onEditMessage?: (messageId: string) => void;
+  onEditMessage?: (messageId: string, content?: UserMessage["content"]) => void;
   editingMessageId?: string;
   onStopStreaming: () => void;
   onRetryGeneration?: () => void;
@@ -845,11 +845,16 @@ export const ChatContent: React.FC<ChatContentProps> = ({
               : null;
           return (
             <UserInput
+              chatId={switching ? undefined : renderChatId}
               author={item.message.author}
               onEdit={
-                isCompanionChat || completion !== null || switching
+                isCompanionChat ||
+                completion !== null ||
+                switching ||
+                !onEditMessage
                   ? undefined
-                  : onEditMessage
+                  : (messageId) =>
+                      onEditMessage(messageId, item.message.content)
               }
               editing={
                 editingMessageId === item.message.message_id &&

@@ -1,12 +1,16 @@
 import React, { useCallback, useEffect, useLayoutEffect, useMemo } from "react";
 import { useDebounceCallback } from "usehooks-ts";
+import { CircleStop, FilePen } from "lucide-react";
+import { BlockAction } from "../Markdown/MarkdownBlock";
 
 import { Button as RadixButton, Flex, Text } from "@radix-ui/themes";
 import styles from "./ChatForm.module.css";
 import {
-  attachmentFileError,
-  isSupportedImageFile,
-  isSupportedTextFile,
+  createComposerContext,
+  messageNeedsFile,
+  attachmentSupportsUpload,
+  type DraftAttachment,
+  type UploadChoice,
 } from "../../utils/attachmentFiles";
 
 function isEditableElement(element: Element | null): boolean {
@@ -50,7 +54,6 @@ import { PendingSubmissionList } from "../../features/Chat/PendingSubmission";
 import { useSendProgress } from "./useSendProgress";
 import { useOnPressedEnter } from "../../hooks/useOnPressedEnter";
 import { selectEngineNetworkAvailable } from "../../features/Connection";
-import { useConfig } from "../../hooks/useConfig";
 import { useCapsForToolUse } from "../../hooks/useCapsForToolUse";
 import { useAutoFocusOnce } from "../../hooks/useAutoFocusOnce";
 import { useChatActions } from "../../hooks/useChatActions";
@@ -83,8 +86,8 @@ import { ErrorCallout, InformationCallout } from "../Callout";
 import { PythonApprovalBar } from "./PythonApprovalBar";
 import { ToolConfirmation } from "./ToolConfirmation";
 import { selectThreadConfirmationById } from "../../features/Chat/Thread";
-import { AttachImagesButton } from "../Dropzone";
-import { Avatar, Button, Chip } from "../ui";
+import { AttachFilesButton } from "../Dropzone";
+import { Avatar, Button, Chip, Dialog } from "../ui";
 import { MicrophoneButton, MicrophoneButtonRef } from "./MicrophoneButton";
 import { useAttachedImages } from "../../hooks/useAttachedImages";
 import {
@@ -157,9 +160,11 @@ export type ComposerHistoryEdit = {
   key: number;
   value: string;
   onChange: (value: string) => void;
-  onSubmit: () => void;
+  onSubmit: (choice?: UploadChoice) => void;
   onCancel: () => void;
   onCheckStatus?: () => void;
+  onLoadOriginal?: () => void;
+  onCancelLoad?: () => void;
   pending: boolean;
   locked: boolean;
   blockReason?: string;
@@ -169,8 +174,18 @@ export type ComposerHistoryEdit = {
 export type ChatFormProps = {
   historyEdit?: ComposerHistoryEdit;
   onSubmit:
-    | ((str: string, sendPolicy?: SendPolicy) => Promise<boolean | undefined>)
-    | ((str: string, sendPolicy?: SendPolicy) => void);
+    | ((
+        str: string,
+        sendPolicy?: SendPolicy,
+        files?: DraftAttachment[],
+        choice?: UploadChoice,
+      ) => Promise<boolean | undefined>)
+    | ((
+        str: string,
+        sendPolicy?: SendPolicy,
+        files?: DraftAttachment[],
+        choice?: UploadChoice,
+      ) => void);
   onClose?: () => void;
   className?: string;
   embedded?: boolean;
@@ -215,7 +230,6 @@ export const ChatForm: React.FC<ChatFormProps> = ({
       (draft &&
         (!hasDraftConnection || Boolean(draft.creating) || draft.unknown)),
   );
-  const config = useConfig();
   const host = useAppSelector(selectHost);
   const { queryPathThenOpenFile } = useEventsBusForIDE();
   const globalError = useAppSelector(getRouteErrorMessage);
@@ -342,81 +356,14 @@ export const ChatForm: React.FC<ChatFormProps> = ({
 
   const {
     images: attachedImages,
-    processAndInsertImages,
-    processAndInsertTextFiles,
+    processFiles,
+    files: localFiles,
+    storedFiles,
+    attachmentSession,
     setError,
     textFiles,
     resetAllTextFiles,
   } = useAttachedImages();
-  const pastedCaret = React.useRef<number>();
-  const handlePastingFile = useCallback(
-    (event: React.ClipboardEvent<HTMLTextAreaElement>) => {
-      if (isCompanionChat) {
-        const hasFile = Array.from(event.clipboardData.items).some(
-          (item) => item.kind === "file",
-        );
-        if (hasFile) event.preventDefault();
-        return;
-      }
-      const imageFiles: File[] = [];
-      const textFilesList: File[] = [];
-      const items = event.clipboardData.items;
-      let handledFile = false;
-
-      for (const item of items) {
-        if (item.kind === "file") {
-          const file = item.getAsFile();
-          if (file) {
-            handledFile = true;
-            const validationError = attachmentFileError(file);
-            if (validationError) {
-              setError(validationError);
-            } else if (isSupportedImageFile(file)) {
-              if (isMultimodalitySupportedForCurrentModel) {
-                imageFiles.push(file);
-              } else {
-                setError("Current model does not support images");
-              }
-            } else if (isSupportedTextFile(file)) {
-              textFilesList.push(file);
-            }
-          }
-        }
-      }
-
-      if (handledFile) {
-        event.preventDefault();
-        if (historyEdit) {
-          if (historyEdit.locked) return;
-          const pastedText = event.clipboardData.getData("text/plain");
-          if (pastedText) {
-            const { value, selectionStart, selectionEnd } = event.currentTarget;
-            pastedCaret.current = selectionStart + pastedText.length;
-            historyEdit.onChange(
-              value.slice(0, selectionStart) +
-                pastedText +
-                value.slice(selectionEnd),
-            );
-          }
-        }
-        if (imageFiles.length > 0) {
-          processAndInsertImages(imageFiles);
-        }
-        if (textFilesList.length > 0) {
-          processAndInsertTextFiles(textFilesList);
-        }
-      }
-    },
-    [
-      isCompanionChat,
-      historyEdit,
-      processAndInsertImages,
-      processAndInsertTextFiles,
-      isMultimodalitySupportedForCurrentModel,
-      setError,
-    ],
-  );
-
   const visibleError =
     (isInterrupted || chatErrorHidden ? null : chatError) ?? globalError;
   const showsChatError =
@@ -438,6 +385,44 @@ export const ChatForm: React.FC<ChatFormProps> = ({
 
   const [value, setValue, isSendImmediately, setIsSendImmediately] =
     useInputValue(() => unCheckAll());
+
+  const pastedCaret = React.useRef<number>();
+  const handlePastingFile = useCallback(
+    (event: React.ClipboardEvent<HTMLTextAreaElement>) => {
+      if (isCompanionChat) {
+        const hasFile = Array.from(event.clipboardData.items).some(
+          (item) => item.kind === "file",
+        );
+        if (hasFile) event.preventDefault();
+        return;
+      }
+      const files = Array.from(event.clipboardData.items).flatMap((item) => {
+        const file = item.kind === "file" ? item.getAsFile() : null;
+        return file ? [file] : [];
+      });
+      if (files.length) {
+        event.preventDefault();
+        if (historyEdit?.locked) return;
+        if (
+          Array.from(event.clipboardData.items).some(
+            (item) => item.type === "text/plain" && item.kind === "string",
+          )
+        ) {
+          const text = event.clipboardData.getData("text/plain");
+          if (text) {
+            const { value, selectionStart, selectionEnd } = event.currentTarget;
+            pastedCaret.current = selectionStart + text.length;
+            const nextValue =
+              value.slice(0, selectionStart) + text + value.slice(selectionEnd);
+            if (historyEdit) historyEdit.onChange(nextValue);
+            else setValue(nextValue);
+          }
+        }
+        processFiles(files);
+      }
+    },
+    [historyEdit, isCompanionChat, processFiles, setValue],
+  );
 
   const displayedInputValue =
     historyEdit?.value ??
@@ -515,15 +500,67 @@ export const ChatForm: React.FC<ChatFormProps> = ({
       displayedInputValue,
       checkboxes,
       attachedFiles.addFilesToInput,
-      !isCompanionChat && !editingHistory && !composerPaused,
+      !isCompanionChat &&
+        !editingHistory &&
+        !composerPaused &&
+        !messageNeedsFile(displayedInputValue),
     );
 
   const ignoreCompletion = useDebounceCallback(() => undefined, 500);
 
+  const [uploadPrompt, setUploadPrompt] = React.useState<{
+    model: string;
+    session: object;
+    filesKey: string;
+    policy: SendPolicy;
+  }>();
+  const imageNames = [...localFiles, ...(storedFiles ?? [])]
+    .filter(attachmentSupportsUpload)
+    .map((file) =>
+      file.edited
+        ? `${file.edited.name} (edited from ${file.name})`
+        : file.name,
+    );
+  const filesKey = JSON.stringify([
+    localFiles.map((file) => file.id),
+    storedFiles,
+  ]);
+  const uploadModel =
+    imageNames.length &&
+    !isCompanionChat &&
+    isMultimodalitySupportedForCurrentModel &&
+    /^[^/]+\/.+/.test(caps.currentModel) &&
+    caps.data?.chat_models[caps.currentModel]?.supports_file_upload === true
+      ? caps.currentModel
+      : undefined;
+  const promptCurrent =
+    uploadPrompt &&
+    uploadPrompt.session === attachmentSession &&
+    uploadPrompt.model === uploadModel &&
+    uploadPrompt.filesKey === filesKey;
+  useEffect(() => {
+    if (uploadPrompt && !promptCurrent) setUploadPrompt(undefined);
+  }, [uploadPrompt, promptCurrent]);
+  const submitInFlight = React.useRef(false);
   const handleSubmit = useCallback(
-    (sendPolicy: SendPolicy = "after_flow", inputValue = value) => {
+    (sendPolicy: SendPolicy = "after_flow", choice?: UploadChoice) => {
+      if (
+        submitInFlight.current ||
+        historyEdit?.locked === true ||
+        historyEdit?.blockReason !== undefined
+      )
+        return;
+      if (uploadModel && !choice) {
+        setUploadPrompt({
+          model: uploadModel,
+          session: attachmentSession,
+          filesKey,
+          policy: sendPolicy,
+        });
+        return;
+      }
       if (historyEdit) {
-        historyEdit.onSubmit();
+        historyEdit.onSubmit(choice);
         return;
       }
       if (draftImagesNotSupported) return;
@@ -539,10 +576,15 @@ export const ChatForm: React.FC<ChatFormProps> = ({
             currentDraft.unknown))
       )
         return;
-      const trimmedValue = stripUnfilledPlaceholders(
-        inputValue,
-        argumentPlaceholdersRef.current,
-      ).trim();
+      const largeMessage = messageNeedsFile(value);
+      const preserveOriginal = value.length >= 1024 || localFiles.length > 0;
+      const trimmedValue =
+        preserveOriginal && !argumentPlaceholdersRef.current.length
+          ? value
+          : stripUnfilledPlaceholders(
+              value,
+              argumentPlaceholdersRef.current,
+            ).trim();
       const hasImages = attachedImages.length > 0;
       if (
         currentDraft &&
@@ -565,11 +607,21 @@ export const ChatForm: React.FC<ChatFormProps> = ({
         (trimmedValue.length > 0 ||
           hasImages ||
           hasTextFiles ||
+          localFiles.length > 0 ||
           hasStagedAppContexts) &&
         isOnline;
 
       if (canSubmit) {
-        const valueWithFiles = attachedFiles.addFilesToInput(trimmedValue);
+        const separateContext =
+          !isCompanionChat &&
+          largeMessage &&
+          ((checkboxes.selected_lines.checked &&
+            !checkboxes.selected_lines.hide) ||
+            attachedFiles.files.length > 0 ||
+            textFiles.length > 0);
+        const valueWithFiles = attachedFiles.addFilesToInput(
+          separateContext ? "" : trimmedValue,
+        );
         const valueWithTextFiles = textFiles.reduce((acc, file) => {
           const ext = file.name.split(".").pop() ?? "";
           return `\`\`\`${ext} ${file.name}\n${file.content}\n\`\`\`\n\n${acc}`;
@@ -578,38 +630,58 @@ export const ChatForm: React.FC<ChatFormProps> = ({
           valueWithTextFiles,
           checkboxes,
         );
+        const files = separateContext
+          ? [...localFiles, createComposerContext(valueIncludingChecks)]
+          : localFiles;
+        const content =
+          separateContext ||
+          (preserveOriginal &&
+            (!checkboxes.selected_lines.checked ||
+              checkboxes.selected_lines.hide) &&
+            !attachedFiles.files.length &&
+            !textFiles.length)
+            ? trimmedValue
+            : valueIncludingChecks;
         const capture = latestComposer.current;
         const capturedCheckboxEdits = checkboxEdits.current;
         const result = runWithArmedAppContexts(
           chatId,
           appContextPlan.included,
-          () => onSubmit(valueIncludingChecks, sendPolicy),
+          () =>
+            files.length
+              ? onSubmit(content, sendPolicy, files, choice)
+              : onSubmit(content, sendPolicy),
         );
-        if (currentDraft) {
-          void Promise.resolve(result).then(
-            (accepted) => {
-              const now = latestComposer.current;
-              if (
-                accepted === true &&
-                (now.chatId === capture.chatId ||
-                  selectRuntimeById(store.getState(), now.chatId)
-                    ?.client_draft_id === capture.chatId) &&
-                now.value === capture.value &&
-                now.textFiles === capture.textFiles &&
-                now.images === capture.images &&
-                checkboxEdits.current === capturedCheckboxEdits &&
-                ((!capture.includesSelectedSnippet &&
-                  !now.includesSelectedSnippet) ||
-                  now.selectedSnippet === capture.selectedSnippet) &&
-                now.files === capture.files
-              ) {
-                if (now.images.length)
-                  dispatch(resetThreadImages({ id: now.chatId }));
-                now.clearInput();
-              }
-            },
-            () => undefined,
-          );
+        if (Boolean(currentDraft) || localFiles.length > 0 || largeMessage) {
+          submitInFlight.current = true;
+          void Promise.resolve(result)
+            .then(
+              (accepted) => {
+                const now = latestComposer.current;
+                if (
+                  accepted === true &&
+                  (now.chatId === capture.chatId ||
+                    selectRuntimeById(store.getState(), now.chatId)
+                      ?.client_draft_id === capture.chatId) &&
+                  now.value === capture.value &&
+                  now.textFiles === capture.textFiles &&
+                  now.images === capture.images &&
+                  checkboxEdits.current === capturedCheckboxEdits &&
+                  ((!capture.includesSelectedSnippet &&
+                    !now.includesSelectedSnippet) ||
+                    now.selectedSnippet === capture.selectedSnippet) &&
+                  now.files === capture.files
+                ) {
+                  if (now.images.length)
+                    dispatch(resetThreadImages({ id: now.chatId }));
+                  now.clearInput();
+                }
+              },
+              () => undefined,
+            )
+            .finally(() => {
+              submitInFlight.current = false;
+            });
         } else clearInput();
       }
     },
@@ -617,6 +689,11 @@ export const ChatForm: React.FC<ChatFormProps> = ({
       historyEdit,
       dispatch,
       draftImagesNotSupported,
+      isCompanionChat,
+      uploadModel,
+      attachmentSession,
+      filesKey,
+      localFiles,
       store,
       isMultimodalitySupportedForCurrentModel,
       setError,
@@ -850,6 +927,7 @@ export const ChatForm: React.FC<ChatFormProps> = ({
     value.trim().length > 0 ||
     attachedImages.length > 0 ||
     textFiles.length > 0 ||
+    localFiles.length > 0 ||
     attachedFiles.files.length > 0 ||
     manualPreviewItems.length > 0 ||
     stagedAppContexts.length > 0;
@@ -970,6 +1048,53 @@ export const ChatForm: React.FC<ChatFormProps> = ({
   return (
     <div ref={setComposerNode} className={styles.composerRoot}>
       {notices}
+      {promptCurrent && (
+        <Dialog
+          open
+          onOpenChange={(open) => {
+            if (!open) setUploadPrompt(undefined);
+          }}
+        >
+          <Dialog.Content maxWidth="480px">
+            <Dialog.Title>Upload images to the model provider?</Dialog.Title>
+            <Dialog.Description>
+              Allow a separate upload to {uploadPrompt.model}? The provider may
+              retain a copy. Choose links only to keep these images in this chat
+              without sending their bytes to the provider.
+            </Dialog.Description>
+            <ul>
+              {imageNames.map((name, i) => (
+                <li key={i}>{name}</li>
+              ))}
+            </ul>
+            <Dialog.Footer>
+              <Button type="button" onClick={() => setUploadPrompt(undefined)}>
+                Cancel
+              </Button>
+              <Button
+                type="button"
+                onClick={() => {
+                  setUploadPrompt(undefined);
+                  handleSubmit(uploadPrompt.policy, { link_only: true });
+                }}
+              >
+                Send links only
+              </Button>
+              <Button
+                type="button"
+                onClick={() => {
+                  setUploadPrompt(undefined);
+                  handleSubmit(uploadPrompt.policy, {
+                    upload_model: uploadPrompt.model,
+                  });
+                }}
+              >
+                Upload images and send
+              </Button>
+            </Dialog.Footer>
+          </Dialog.Content>
+        </Dialog>
+      )}
       <PythonApprovalBar chatId={chatId} />
       <InterruptionBanner chatId={chatId} />
       <ReviewReadinessBanner chatId={chatId} />
@@ -1076,9 +1201,27 @@ export const ChatForm: React.FC<ChatFormProps> = ({
         >
           {historyEdit && (
             <div className={styles.historyEditNotice}>
-              <Text size="2" weight="medium" role="status">
-                Editing a previous message
-              </Text>
+              <Flex align="center" gap="1">
+                <Text size="2" weight="medium" role="status">
+                  Editing a previous message
+                </Text>
+                {historyEdit.onCancelLoad ? (
+                  <BlockAction
+                    aria-label="Cancel loading"
+                    icon={CircleStop}
+                    onClick={historyEdit.onCancelLoad}
+                  />
+                ) : (
+                  historyEdit.onLoadOriginal && (
+                    <BlockAction
+                      aria-label="Load original text for editing"
+                      icon={FilePen}
+                      disabled={historyEdit.locked}
+                      onClick={historyEdit.onLoadOriginal}
+                    />
+                  )
+                )}
+              </Flex>
               <Text size="1" color="gray">
                 Submitting replaces this message and the conversation after it.
               </Text>
@@ -1197,7 +1340,13 @@ export const ChatForm: React.FC<ChatFormProps> = ({
                           <TextAreaWithChips
                             key={inputResetKey}
                             data-testid="chat-form-textarea"
-                            required={!editingHistory}
+                            required={
+                              !editingHistory &&
+                              !localFiles.length &&
+                              !attachedImages.length &&
+                              !textFiles.length &&
+                              !hasAppContexts
+                            }
                             {...props}
                             host={host}
                             onOpenFile={queryPathThenOpenFile}
@@ -1413,12 +1562,8 @@ export const ChatForm: React.FC<ChatFormProps> = ({
                     id: "image",
                     row: "bottom",
                     side: "right",
-                    hidden:
-                      !isComposerExpanded ||
-                      isCompanionChat ||
-                      config.features?.images === false ||
-                      !isMultimodalitySupportedForCurrentModel,
-                    content: <AttachImagesButton />,
+                    hidden: isCompanionChat,
+                    content: <AttachFilesButton />,
                   },
                   {
                     id: "mic",
@@ -1506,7 +1651,9 @@ export const ChatForm: React.FC<ChatFormProps> = ({
                             !!historyEdit.blockReason ||
                             (!historyEdit.value.trim() &&
                               !attachedImages.length &&
-                              !textFiles.length)
+                              !textFiles.length &&
+                              !localFiles.length &&
+                              !storedFiles?.length)
                           }
                         >
                           {historyEdit.pending ? "Submitting…" : "Submit"}
@@ -1525,6 +1672,7 @@ export const ChatForm: React.FC<ChatFormProps> = ({
                           value.trim().length > 0 ||
                           attachedImages.length > 0 ||
                           textFiles.length > 0 ||
+                          localFiles.length > 0 ||
                           hasAppContexts
                         }
                         hasMessages={hasMessages && !isCompanionChat}

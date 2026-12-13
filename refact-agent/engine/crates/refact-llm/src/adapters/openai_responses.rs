@@ -49,10 +49,11 @@ fn supports_openai_include_extensions(endpoint: &str) -> bool {
 }
 
 impl LlmWireAdapter for OpenAiResponsesAdapter {
-    fn build_http(
+    fn build_http_with_images(
         &self,
         req: &LlmRequest,
         settings: &AdapterSettings,
+        wire_images: &mut crate::adapter::WireImages,
     ) -> Result<HttpParts, String> {
         let mut headers = HeaderMap::new();
         headers.insert(CONTENT_TYPE, HeaderValue::from_static("application/json"));
@@ -87,6 +88,7 @@ impl LlmWireAdapter for OpenAiResponsesAdapter {
             &req.messages,
             req.append_only_history,
             req.codex_mode.is_some(),
+            wire_images,
         );
         let mut body = json!({
             "model": settings.model_name,
@@ -788,6 +790,7 @@ fn convert_to_responses_format(
     messages: &[refact_core::chat_types::ChatMessage],
     append_only: bool,
     codex_turn: bool,
+    wire_images: &mut crate::adapter::WireImages,
 ) -> (Value, Option<String>) {
     use super::render_extra::{
         is_context_role, is_event_role, is_goal_role, is_plan_role, render_context_message,
@@ -893,6 +896,13 @@ fn convert_to_responses_format(
             }
             "user" => {
                 let mut content = msg_content_to_responses(&msg.content);
+                wire_images.record(
+                    msg,
+                    content
+                        .iter()
+                        .filter(|b| b["type"] == "input_image")
+                        .count(),
+                );
                 // Prepend pending blocks (context text + deferred tool images).
                 if !pending_user_content.is_empty() {
                     content = [std::mem::take(&mut pending_user_content), content].concat();
@@ -954,6 +964,7 @@ fn convert_to_responses_format(
                     if let refact_core::chat_types::ChatContent::Multimodal(elements) = &msg.content
                     {
                         for el in elements.iter().filter(|el| el.is_image()) {
+                            wire_images.record(msg, 1);
                             pending_user_content.push(json!({
                                 "type": "input_image",
                                 "image_url": format!("data:{};base64,{}", el.m_type, el.m_content)
@@ -996,14 +1007,20 @@ fn msg_content_to_responses(content: &refact_core::chat_types::ChatContent) -> V
         }
         refact_core::chat_types::ChatContent::Multimodal(elements) => elements
             .iter()
-            .map(|el| {
-                if el.is_image() {
-                    json!({
-                        "type": "input_image",
-                        "image_url": format!("data:{};base64,{}", el.m_type, el.m_content)
-                    })
-                } else {
-                    json!({"type": "input_text", "text": el.m_content})
+            .filter_map(|el| {
+                let data_url = || format!("data:{};base64,{}", el.m_type, el.m_content);
+                match el.m_type.as_str() {
+                    "text" => Some(json!({"type": "input_text", "text": el.m_content})),
+                    _ if el.is_image() => {
+                        Some(json!({"type": "input_image", "image_url": data_url()}))
+                    }
+                    "audio/wav" | "audio/mpeg" | "audio/mp4" | "audio/ogg" | "audio/webm" => {
+                        Some(json!({"type": "input_audio", "audio_url": data_url()}))
+                    }
+                    "application/pdf" => Some(json!({
+                        "type": "input_file", "filename": "attachment.pdf", "file_data": data_url()
+                    })),
+                    _ => None,
                 }
             })
             .collect(),
@@ -1432,6 +1449,46 @@ mod tests {
     }
 
     #[test]
+    fn responses_serialize_user_media_without_rendering_other_elements_as_text() {
+        let mut message = ChatMessage::new("user".into(), String::new());
+        let mut elements = vec![];
+        let mut expected = vec![];
+        for mime in [
+            "audio/wav",
+            "audio/mpeg",
+            "audio/mp4",
+            "audio/ogg",
+            "audio/webm",
+        ] {
+            elements.push(json!({"m_type": mime, "m_content": "YQ=="}));
+            expected.push(
+                json!({"type": "input_audio", "audio_url": format!("data:{mime};base64,YQ==")}),
+            );
+        }
+        elements.extend([
+            json!({"m_type": "attachment", "m_content": r#"{"blob":"private"}"#}),
+            json!({"m_type": "audio/pcm", "m_content": "private-pcm"}),
+            json!({"m_type": "video/webm", "m_content": "private-video"}),
+            json!({"m_type": "text", "m_content": "Review"}),
+            json!({"m_type": "application/pdf", "m_content": "Yg=="}),
+            json!({"m_type": "image/png", "m_content": "Yw=="}),
+        ]);
+        expected.extend([
+            json!({"type": "input_text", "text": "Review"}),
+            json!({"type": "input_file", "filename": "attachment.pdf", "file_data": "data:application/pdf;base64,Yg=="}),
+            json!({"type": "input_image", "image_url": "data:image/png;base64,Yw=="}),
+        ]);
+        message.content = serde_json::from_value(Value::Array(elements)).unwrap();
+        let request = LlmRequest::new("test".into(), vec![message]);
+        for settings in [default_settings(), chatgpt_backend_settings()] {
+            let http = OpenAiResponsesAdapter
+                .build_http(&request, &settings)
+                .unwrap();
+            assert_eq!(http.body["input"][0]["content"], json!(expected));
+        }
+    }
+
+    #[test]
     fn build_http_omits_privacy_metadata() {
         let mut message = ChatMessage::new("user".to_string(), "hello".to_string());
         message
@@ -1496,7 +1553,8 @@ mod tests {
             plan_message("agent", 1, "Do the thing"),
         ];
 
-        let (input, instructions) = convert_to_responses_format(&messages, false, false);
+        let (input, instructions) =
+            convert_to_responses_format(&messages, false, false, &mut Default::default());
         let serialized = json!({"input": input, "instructions": instructions}).to_string();
 
         assert!(instructions.is_none());
@@ -1516,7 +1574,8 @@ mod tests {
             ChatMessage::new("user".to_string(), "third user".to_string()),
         ];
 
-        let (input, instructions) = convert_to_responses_format(&messages, false, false);
+        let (input, instructions) =
+            convert_to_responses_format(&messages, false, false, &mut Default::default());
         let input = input.as_array().unwrap();
         let serialized = json!({"input": input, "instructions": instructions}).to_string();
 
@@ -1890,7 +1949,8 @@ mod tests {
             },
         ];
 
-        let (input, _) = convert_to_responses_format(&messages, false, false);
+        let (input, _) =
+            convert_to_responses_format(&messages, false, false, &mut Default::default());
         let input_arr = input.as_array().unwrap();
 
         assert_eq!(input_arr.len(), 3);
@@ -2072,7 +2132,8 @@ mod tests {
             },
         ];
 
-        let (input, _) = convert_to_responses_format(&messages, false, false);
+        let (input, _) =
+            convert_to_responses_format(&messages, false, false, &mut Default::default());
         let items = input.as_array().unwrap();
 
         // Should be: user message, reasoning item, function_call, function_call_output
@@ -2114,7 +2175,8 @@ mod tests {
             },
         ];
 
-        let (input, _) = convert_to_responses_format(&messages, false, false);
+        let (input, _) =
+            convert_to_responses_format(&messages, false, false, &mut Default::default());
         let items = input.as_array().unwrap();
 
         // Should only have user message + assistant message, no thinking blocks
@@ -2363,9 +2425,14 @@ mod edit_projection_wire_tests {
             };
             let before = serde_json::to_vec(&diff).unwrap();
             let messages = vec![call.clone(), diff];
-            let wire = serde_json::to_value(convert_to_responses_format(&messages, false, false))
-                .unwrap()
-                .to_string();
+            let wire = serde_json::to_value(convert_to_responses_format(
+                &messages,
+                false,
+                false,
+                &mut Default::default(),
+            ))
+            .unwrap()
+            .to_string();
             assert!(wire.contains(expected), "{wire}");
             assert!(!wire.contains("REMOVED_SENTINEL"), "{wire}");
             assert!(!wire.contains("lines_remove"), "{wire}");

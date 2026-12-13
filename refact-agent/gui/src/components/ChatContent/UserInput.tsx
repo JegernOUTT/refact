@@ -2,7 +2,11 @@ import { Flex } from "@radix-ui/themes";
 import { useCopyToClipboard } from "../../hooks/useCopyToClipboard";
 import React, { useCallback, useMemo } from "react";
 import type { UserMessage } from "../../services/refact";
-import { isMessageAuthor } from "../../services/refact/types";
+import {
+  decodeChatAttachment,
+  isMessageAuthor,
+} from "../../services/refact/types";
+import { ChatAttachmentCard } from "./ChatAttachmentCard";
 import { DialogImage } from "../DialogImage";
 import { buildImageDataUrl } from "../../utils/imageDataUrl";
 import { Markdown } from "../Markdown";
@@ -12,6 +16,7 @@ import { ExpandableMessageText, UserMessageLayout } from "./MessageLayout";
 
 export type UserInputProps = {
   children: UserMessage["content"];
+  chatId?: string;
   author?: UserMessage["author"];
   bodyContent?: React.ReactNode;
   messageId?: string;
@@ -23,6 +28,7 @@ export type UserInputProps = {
 
 const _UserInput: React.FC<UserInputProps> = ({
   messageId,
+  chatId,
   author,
   children,
   bodyContent,
@@ -83,6 +89,16 @@ const _UserInput: React.FC<UserInputProps> = ({
     });
   }, [children]);
 
+  const attachments = useMemo(
+    () =>
+      typeof children === "string"
+        ? []
+        : children
+            .filter((part) => "m_type" in part && part.m_type === "attachment")
+            .map(decodeChatAttachment),
+    [children],
+  );
+
   const isCompressed = useMemo(() => {
     if (typeof children !== "string") return false;
     return children.startsWith("🗜️ ");
@@ -121,6 +137,26 @@ const _UserInput: React.FC<UserInputProps> = ({
                 {textContent}
               </Markdown>
             </ExpandableMessageText>
+          )}
+          {attachments.length > 0 && (
+            <Flex
+              gap="1"
+              wrap="wrap"
+              mt={textContent ? "2" : "0"}
+              maxWidth="100%"
+            >
+              {attachments.map((file, i) =>
+                file && chatId ? (
+                  <ChatAttachmentCard
+                    key={`${chatId}:${file.path}:${i}`}
+                    chatId={chatId}
+                    attachment={file}
+                  />
+                ) : (
+                  <span key={i}>Attachment unavailable</span>
+                ),
+              )}
+            </Flex>
           )}
           {images.length > 0 && (
             <Flex

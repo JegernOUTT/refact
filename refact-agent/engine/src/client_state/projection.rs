@@ -87,6 +87,11 @@ struct ModelMetadata {
     enabled: bool,
     supports_tools: bool,
     supports_multimodality: bool,
+    supports_vision: bool,
+    supports_audio: bool,
+    supports_video: bool,
+    supports_pdf: bool,
+    supports_file_upload: bool,
     supports_clicks: bool,
     supports_agent: bool,
     reasoning_effort_options: Option<Vec<String>>,
@@ -113,6 +118,11 @@ impl ModelMetadata {
             enabled: model.base.enabled,
             supports_tools: model.supports_tools,
             supports_multimodality: model.supports_multimodality,
+            supports_vision: model.supports_vision,
+            supports_audio: model.supports_audio,
+            supports_video: model.supports_video,
+            supports_pdf: model.supports_pdf,
+            supports_file_upload: model.supports_file_upload,
             supports_clicks: model.supports_clicks,
             supports_agent: model.supports_agent,
             reasoning_effort_options: model.reasoning_effort_options.as_ref().map(|v| labels(v, 16)),
@@ -127,6 +137,28 @@ impl ModelMetadata {
             pricing: model.pricing.as_ref().filter(|v| v.is_valid()).map(Pricing::from),
         }
     }
+}
+
+#[test]
+fn attachment_metadata_reaches_the_composer_without_credentials() {
+    let mut caps = CodeAssistantCaps::default();
+    let mut model = ChatModelRecord {
+        supports_multimodality: true,
+        supports_audio: true,
+        supports_pdf: true,
+        supports_file_upload: true,
+        ..Default::default()
+    };
+    model.base.api_key = "not-for-the-composer".into();
+    caps.chat_models.insert("test/audio".into(), model.into());
+    let view = serde_json::to_value(CapsMetadata::from_caps(&caps)).unwrap();
+    let model = &view["chat_models"]["test/audio"];
+    assert_eq!(model["supports_vision"], false);
+    assert_eq!(model["supports_audio"], true);
+    assert_eq!(model["supports_video"], false);
+    assert_eq!(model["supports_pdf"], true);
+    assert_eq!(model["supports_file_upload"], true);
+    assert!(!view.to_string().contains("not-for-the-composer"));
 }
 
 #[derive(Serialize)]

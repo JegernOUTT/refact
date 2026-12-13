@@ -633,6 +633,13 @@ fn json_summary_cache_guard_preview(summary: String) -> Value {
 }
 
 fn redact_and_truncate_cache_guard_preview(text: &str, parent_key: Option<&str>) -> String {
+    if matches!(
+        parent_key,
+        Some("data" | "audio_url" | "file_data" | "image_url")
+    ) || text.starts_with("data:") && text.contains(";base64,")
+    {
+        return fingerprint_cache_guard_payload(text);
+    }
     let redacted = if parent_key.is_some_and(is_sensitive_key) {
         "[REDACTED]".to_string()
     } else {
@@ -1466,6 +1473,20 @@ mod tests {
         ] {
             assert!(guard_pauses(prev_body, next_body).await, "{name}");
         }
+    }
+
+    #[test]
+    fn paperclip_payloads_are_fingerprinted_in_cache_diagnostics() {
+        let body = json!([
+            {"audio_url":"data:audio/wav;base64,cHJpdmF0ZQ=="},
+            {"file_data":"data:application/pdf;base64,cHJpdmF0ZQ=="},
+            {"inlineData":{"data":"cHJpdmF0ZQ==","mimeType":"video/mp4"}},
+            {"image_url":{"url":"data:image/jpeg;base64,cHJpdmF0ZQ=="}}
+        ]);
+        let preview = preview_body_for_cache_guard_diff(&body).to_string();
+        assert!(!preview.contains("cHJpdmF0ZQ=="));
+        assert_eq!(preview.matches("sha256=").count(), 4);
+        assert!(preview.contains("video/mp4"));
     }
 
     #[test]

@@ -1,4 +1,9 @@
 import React, { useMemo } from "react";
+import { useThreadId } from "../../features/Chat/Thread";
+import {
+  ChatAttachmentCard,
+  DraftAttachmentCard,
+} from "../ChatContent/ChatAttachmentCard";
 import { AttachmentTile, AttachmentTileProps } from "./AttachmentTile";
 import { useAttachedImages } from "../../hooks/useAttachedImages";
 import { useAttachedFiles } from "./useCheckBoxes";
@@ -61,8 +66,17 @@ export const UnifiedAttachmentsTray: React.FC<UnifiedAttachmentsTrayProps> = ({
   onRemoveManualPreviewItem,
   onOpenFile,
 }) => {
-  const { images, removeImage, textFiles, removeTextFile } =
-    useAttachedImages();
+  const chatId = useThreadId();
+  const {
+    files,
+    removeFile,
+    storedFiles,
+    removeStoredFile,
+    images,
+    removeImage,
+    textFiles,
+    removeTextFile,
+  } = useAttachedImages();
 
   const items = useMemo(() => {
     const result: AttachmentTileProps[] = [];
@@ -181,12 +195,29 @@ export const UnifiedAttachmentsTray: React.FC<UnifiedAttachmentsTrayProps> = ({
     onOpenFile,
   ]);
 
-  if (items.length === 0) {
+  if (items.length === 0 && !files.length && !storedFiles?.length) {
     return null;
   }
 
   return (
     <div className={styles.tray}>
+      {files.map((item, index) => (
+        <DraftAttachmentCard
+          key={item.id}
+          attachment={item}
+          onRemove={attachmentsLocked ? undefined : () => removeFile(index)}
+        />
+      ))}
+      {storedFiles?.map((item, index) => (
+        <ChatAttachmentCard
+          key={`${chatId}:${item.path}:${index}`}
+          chatId={chatId}
+          attachment={item}
+          onRemove={
+            attachmentsLocked ? undefined : () => removeStoredFile?.(index)
+          }
+        />
+      ))}
       {items.map((item) => (
         <AttachmentTile key={item.id} {...item} />
       ))}

@@ -994,24 +994,15 @@ impl LiteLLMProvider {
                     .any(|parameter| matches!(*parameter, "tools" | "functions" | "tool_choice"))
             })
         });
-        let multimodal_flags = [
-            "supports_vision",
-            "supports_audio_input",
-            "supports_pdf_input",
-            "supports_video_input",
-        ]
-        .iter()
-        .filter_map(|name| Self::bool_field(info, &[*name]))
-        .collect::<Vec<_>>();
-        let supports_multimodality = (!multimodal_flags.is_empty())
-            .then(|| multimodal_flags.iter().any(|value| *value))
-            .or_else(|| {
-                modalities.as_ref().map(|modalities| {
-                    modalities
+        let has_input = |flag, kind| {
+            Self::bool_field(info, &[flag]).or_else(|| {
+                modalities.as_ref().map(|values| {
+                    values
                         .iter()
-                        .any(|modality| matches!(*modality, "image" | "audio" | "pdf" | "video"))
+                        .any(|value| refact_core::models_dev::modality_matches(value, kind))
                 })
-            });
+            })
+        };
         let max_output_tokens = Self::usize_field(
             info,
             &["max_output_tokens", "max_tokens", "max_completion_tokens"],
@@ -1083,7 +1074,10 @@ impl LiteLLMProvider {
                         .any(|parameter| matches!(*parameter, "response_format" | "json_schema"))
                 })
             }),
-            supports_multimodality,
+            supports_vision: has_input("supports_vision", "image"),
+            supports_audio: has_input("supports_audio_input", "audio"),
+            supports_video: has_input("supports_video_input", "video"),
+            supports_pdf: has_input("supports_pdf_input", "pdf"),
             supports_clicks: Self::bool_field(
                 info,
                 &["supports_computer_use", "supports_clicks", "supports_click"],
@@ -1154,8 +1148,6 @@ impl LiteLLMProvider {
             })
             .or_else(|| Self::string_field(row, &["litellm_provider", "provider"])),
             api_mode: mode.clone(),
-            // LiteLLM's /model/info does not report per-modality detail or a
-            // minimum thinking budget; left absent so the catalog can answer.
             ..Default::default()
         };
         DeploymentMetadata {
@@ -1230,7 +1222,10 @@ impl LiteLLMProvider {
         merge_bool!(supports_tools);
         merge_bool!(supports_parallel_tools);
         merge_bool!(supports_strict_tools);
-        merge_bool!(supports_multimodality);
+        merge_bool!(supports_vision);
+        merge_bool!(supports_audio);
+        merge_bool!(supports_video);
+        merge_bool!(supports_pdf);
         merge_bool!(supports_clicks);
         merge_bool!(supports_thinking_budget);
         merge_bool!(supports_adaptive_thinking_budget);
@@ -2912,6 +2907,20 @@ mod tests {
         assert_eq!(result.len(), 1);
         assert_eq!(result[0].id, "public");
         assert_eq!(result[0].n_ctx, 4096);
+    }
+
+    #[test]
+    fn merged_deployments_keep_only_supported_inputs_and_respect_explicit_denials() {
+        let provider = LiteLLMProvider::default();
+        let models = json!({"data": [{"id":"model"}]});
+        let info = json!({"data":[
+            {"model_name":"model", "model_info":{"input_modalities":["image", "audio/wav", "video", "pdf"], "supports_vision":false}},
+            {"model_name":"model", "model_info":{"supports_video_input":false, "supports_audio_input":true}}
+        ]});
+        let mut result = provider.available_from_discovery(&models, Some(&info), &HashMap::new());
+        let model = result.pop().unwrap();
+        assert!(model.supports_multimodality && model.supports_pdf && model.supports_audio);
+        assert!(!model.supports_video && !model.supports_vision);
     }
 
     #[test]

@@ -4,6 +4,7 @@ import { describe, expect, it, vi } from "vitest";
 
 import {
   ChatThreadProvider,
+  createChatWithId,
   selectThreadTextFilesById,
 } from "../../features/Chat/Thread";
 import { setBackendStatus } from "../../features/Connection";
@@ -12,7 +13,7 @@ import { goodCaps, server } from "../../utils/mockServer";
 import { DropzoneProvider } from "./Dropzone";
 
 describe("DropzoneProvider", () => {
-  it("rejects an unknown binary without reading it as text", async () => {
+  it("accepts an arbitrary binary without reading it as text", async () => {
     server.use(
       http.get("*/v1/ping", () => HttpResponse.text("pong")),
       goodCaps,
@@ -45,10 +46,7 @@ describe("DropzoneProvider", () => {
         },
       },
     );
-    store.dispatch({
-      type: "chatThread/createChatWithId",
-      payload: { id: "drop-chat", title: "Drop chat" },
-    });
+    store.dispatch(createChatWithId({ id: "drop-chat", title: "Drop chat" }));
     store.dispatch(setBackendStatus({ status: "online" }));
 
     const dropzone = container.querySelector('[role="presentation"]');
@@ -63,9 +61,16 @@ describe("DropzoneProvider", () => {
     });
 
     await waitFor(() => {
-      expect(store.getState().error.message).toBe(
-        "Could not attach payload.bin: unsupported file type",
-      );
+      expect(
+        store.getState().chat.threads["drop-chat"]?.attached_files,
+      ).toEqual([
+        {
+          id: expect.any(String) as unknown,
+          name: "payload.bin",
+          bytes: 3,
+          mime: "application/octet-stream",
+        },
+      ]);
     });
     expect(readAsText).not.toHaveBeenCalled();
   });

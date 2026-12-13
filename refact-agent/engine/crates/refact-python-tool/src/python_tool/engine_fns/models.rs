@@ -17,7 +17,7 @@ pub fn functions() -> Vec<EngineFn> {
                 "provider":{"type":"string","minLength":1,"description":"Provider instance name to keep."},
                 "include_disabled":{"type":"boolean","description":"Include disabled models; false by default."}
             }}),
-            output: || Some(json!({"type":"object","required":["models"],"properties":{"models":{"type":"array","items":{"type":"object","properties":{"id":{"type":"string"},"provider":{"type":"string"},"display_name":{"type":"string"},"n_ctx":{"type":"integer"},"max_output_tokens":{"type":"integer"},"supports_tools":{"type":"boolean"},"supports_agent":{"type":"boolean"},"supports_multimodality":{"type":"boolean"},"supports_parallel_tools":{"type":"boolean"},"supports_temperature":{"type":"boolean"},"reasoning_effort_options":{"type":"array"},"supports_thinking_budget":{"type":"boolean"},"max_thinking_tokens":{"type":"integer"},"pricing":{"type":"object","description":"USD per 1M tokens as stored"},"slots":{"type":"array","items":{"enum":["chat","chat_model_2","task_planner","light","thinking","buddy"]}},"enabled":{"type":"boolean"},"experimental":{"type":"boolean"}}}}}})),
+            output: || Some(json!({"type":"object","required":["models"],"properties":{"models":{"type":"array","items":{"type":"object","properties":{"id":{"type":"string"},"provider":{"type":"string"},"display_name":{"type":"string"},"n_ctx":{"type":"integer"},"max_output_tokens":{"type":"integer"},"supports_tools":{"type":"boolean"},"supports_agent":{"type":"boolean"},"supports_multimodality":{"type":"boolean"},"supports_vision":{"type":"boolean"},"supports_audio":{"type":"boolean"},"supports_video":{"type":"boolean"},"supports_pdf":{"type":"boolean"},"supports_file_upload":{"type":"boolean"},"supports_parallel_tools":{"type":"boolean"},"supports_temperature":{"type":"boolean"},"reasoning_effort_options":{"type":"array"},"supports_thinking_budget":{"type":"boolean"},"max_thinking_tokens":{"type":"integer"},"pricing":{"type":"object","description":"USD per 1M tokens as stored"},"slots":{"type":"array","items":{"enum":["chat","chat_model_2","task_planner","light","thinking","buddy"]}},"enabled":{"type":"boolean"},"experimental":{"type":"boolean"}}}}}})),
             handler: list,
             preview: None,
             timeout: None,
@@ -61,6 +61,11 @@ fn features(m: &ChatModelRecord) -> Value {
         "supports_tools":m.supports_tools,
         "supports_agent":m.supports_agent,
         "supports_multimodality":m.supports_multimodality,
+        "supports_vision":m.supports_vision,
+        "supports_audio":m.supports_audio,
+        "supports_video":m.supports_video,
+        "supports_pdf":m.supports_pdf,
+        "supports_file_upload":m.supports_file_upload,
         "supports_parallel_tools":m.supports_parallel_tools,
         "supports_temperature":m.supports_temperature,
         "supports_thinking_budget":m.supports_thinking_budget,
@@ -177,7 +182,7 @@ fn get<'a>(
             Err(error) => match &registry {
                 Some(r) => {
                     let c = &r.caps;
-                    json!({"id":model,"resolved":false,"in_caps":false,"n_ctx":c.n_ctx,"max_output_tokens":c.max_output_tokens,"features":{"supports_tools":c.supports_tools,"supports_vision":c.supports_vision,"supports_parallel_tools":c.supports_parallel_tools,"supports_temperature":c.supports_temperature,"supports_thinking_budget":c.supports_thinking_budget,"reasoning_effort_options":c.reasoning_effort_options}})
+                    json!({"id":model,"resolved":false,"in_caps":false,"n_ctx":c.n_ctx,"max_output_tokens":c.max_output_tokens,"features":{"supports_tools":c.supports_tools,"supports_vision":c.supports_vision,"supports_audio":c.supports_audio,"supports_video":c.supports_video,"supports_pdf":c.supports_pdf,"supports_parallel_tools":c.supports_parallel_tools,"supports_temperature":c.supports_temperature,"supports_thinking_budget":c.supports_thinking_budget,"reasoning_effort_options":c.reasoning_effort_options}})
                 }
                 None => return Err(EngineError::Type(format!("unknown model {model}: {error}"))),
             },

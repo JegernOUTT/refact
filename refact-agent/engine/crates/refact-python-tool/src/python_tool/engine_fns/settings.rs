@@ -115,6 +115,10 @@ pub const ORDINARY: &[(&str, &str)] = &[
     ("max_images_per_message", "images kept in one message"),
     ("max_file_size", "largest file the editor tools read"),
     (
+        "max_user_text_chars",
+        "inline characters shared by a user message and its files",
+    ),
+    (
         "auto_enrichment_total_token_cap",
         "size of automatic context",
     ),

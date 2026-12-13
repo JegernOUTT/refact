@@ -1,5 +1,5 @@
 import { useAppSelector } from "../../hooks/useAppSelector";
-import { useCapsForToolUse } from "../../hooks/useCapsForToolUse";
+import { selectModelById } from "../../features/Chat/Thread/selectors";
 import { chatActivityIdentity } from "../../services/refact/trajectories";
 import { selectIsCompanionChat, useThreadId } from "../../features/Chat/Thread";
 
@@ -9,8 +9,8 @@ export function useImageAttachmentScope() {
   const companion = useAppSelector((state) =>
     selectIsCompanionChat(state, chatId),
   );
-  const caps = useCapsForToolUse();
-  const allowed = !companion && caps.isMultimodalitySupportedForCurrentModel;
-  const key = JSON.stringify([chatId, identity, caps.currentModel, allowed]);
+  const allowed = !companion;
+  const model = useAppSelector((state) => selectModelById(state, chatId));
+  const key = JSON.stringify([chatId, identity, allowed, model]);
   return { chatId, key, allowed, companion };
 }

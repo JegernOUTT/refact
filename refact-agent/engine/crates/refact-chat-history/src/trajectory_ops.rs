@@ -711,8 +711,10 @@ pub fn approx_token_count_for_image_mode(
                 ChatContent::Multimodal(v) => {
                     v.iter()
                         .fold((0usize, 0usize), |(text_chars, image_tokens), element| {
-                            if element.m_type == "text" {
+                            if element.is_text() || element.is_attachment() {
                                 (text_chars + element.m_content.len(), image_tokens)
+                            } else if let Some(tokens) = element.media_token_estimate() {
+                                (text_chars, image_tokens.saturating_add(tokens))
                             } else {
                                 (
                                     text_chars,

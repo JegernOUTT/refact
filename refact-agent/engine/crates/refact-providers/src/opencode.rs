@@ -198,6 +198,7 @@ impl OpenCodeProvider {
                         || accepts("video/")
                         || accepts("application/pdf")
                 }),
+                supports_vision: modalities.map(|_| accepts("image/")),
                 supports_audio: modalities.map(|_| accepts("audio/")),
                 supports_video: modalities.map(|_| accepts("video/")),
                 supports_pdf: modalities.map(|_| accepts("application/pdf")),

@@ -58,6 +58,13 @@
   object-fit: cover;
 }
 
+.dialogTitle {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--rf-space-2);
+}
+
 .previewImage {
   width: 100%;
   height: 100%;
@@ -95,4 +102,10 @@
 .chip:hover .actions,
 .chip:focus-within .actions {
   display: inline-flex;
+}
+
+@media (hover: none), (pointer: coarse) {
+  .chip > .actions {
+    display: inline-flex;
+  }
 }

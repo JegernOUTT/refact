@@ -103,7 +103,7 @@ impl ClaudeCodeProvider {
                     display_name: model.display_name.clone(),
                     n_ctx: Some(model.n_ctx),
                     supports_tools: Some(model.supports_tools),
-                    supports_multimodality: Some(model.supports_multimodality),
+                    supports_vision: Some(model.supports_vision),
                     supports_thinking_budget: Some(model.supports_thinking_budget),
                     supports_adaptive_thinking_budget: Some(
                         model.supports_adaptive_thinking_budget,
@@ -1503,7 +1503,7 @@ fn claude_available_models_from_live(
             supports_cache_control: Some(SUPPORTS_CACHE_CONTROL),
             pricing: provider.custom_model_pricing(&api_id),
             supports_strict_tools: claude_capability_supported(capabilities, "structured_outputs"),
-            supports_multimodality: image_input.or_else(|| resolved.is_none().then_some(true)),
+            supports_vision: image_input.or_else(|| resolved.is_none().then_some(true)),
             supports_pdf: claude_capability_supported(capabilities, "pdf_input"),
             reasoning_effort_options: claude_reasoning_effort_options(capabilities),
             supports_thinking_budget: thinking_enabled

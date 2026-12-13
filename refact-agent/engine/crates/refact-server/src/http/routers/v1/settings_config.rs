@@ -527,6 +527,7 @@ pub fn trajectory_settings_fields() -> Vec<TrajectorySettingField> {
         live_usize("recent_request_ids_capacity", 1, 100_000),
         live_usize("max_images_per_message", 1, 1_000),
         live_usize("max_file_size", 1_024, 50_000_000),
+        live_usize("max_user_text_chars", 1_024, 1_000_000),
         live_usize("auto_enrichment_total_token_cap", 64, 32_000),
         live_usize("auto_enrichment_card_token_cap", 32, 16_000),
         live_usize("auto_enrichment_knowledge_top_n", 1, 20),

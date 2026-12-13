@@ -101,12 +101,14 @@ fn normalize_legacy_function_call_delta(fc: &Value) -> Option<Value> {
 }
 
 impl LlmWireAdapter for OpenAiChatAdapter {
-    fn build_http(
+    fn build_http_with_images(
         &self,
         req: &LlmRequest,
         settings: &AdapterSettings,
+        wire_images: &mut crate::adapter::WireImages,
     ) -> Result<HttpParts, String> {
-        let (mut http, order) = self.build_http_before_tool_result_order(req, settings)?;
+        let (mut http, order) =
+            self.build_http_before_tool_result_order(req, settings, wire_images)?;
         order.apply(&mut http);
         Ok(http)
     }
@@ -122,6 +124,7 @@ impl OpenAiChatAdapter {
         &self,
         req: &LlmRequest,
         settings: &AdapterSettings,
+        wire_images: &mut crate::adapter::WireImages,
     ) -> Result<(HttpParts, ToolResultOrder), String> {
         let mut headers = HeaderMap::new();
         headers.insert(CONTENT_TYPE, HeaderValue::from_static("application/json"));
@@ -142,8 +145,12 @@ impl OpenAiChatAdapter {
         crate::provider_quirks::apply_github_copilot_request_headers(&mut headers, req, settings);
 
         let litellm = is_litellm(settings);
-        let (mut messages, order) =
-            convert_messages_to_openai(&req.messages, litellm, req.append_only_history);
+        let (mut messages, order) = convert_messages_to_openai(
+            &req.messages,
+            litellm,
+            req.append_only_history,
+            wire_images,
+        );
 
         // OpenRouter Anthropic targets use provider automatic caching via the top-level field only.
         let use_top_level_cache_control = matches!(req.cache_control, CacheControl::Ephemeral)
@@ -554,6 +561,7 @@ fn convert_messages_to_openai(
     messages: &[refact_core::chat_types::ChatMessage],
     is_litellm: bool,
     append_only: bool,
+    wire_images: &mut crate::adapter::WireImages,
 ) -> (Vec<Value>, ToolResultOrder) {
     use super::render_extra::{
         append_text_to_tool_json, is_context_role, is_event_role, is_goal_role, is_plan_role,
@@ -668,26 +676,41 @@ fn convert_messages_to_openai(
                 }
             }
             refact_core::chat_types::ChatContent::Multimodal(elements) => {
-                // Only use array format when content actually contains images.
+                // Use array format for user messages containing media.
                 // Text-only multimodal (e.g. from trajectory deserialization or clients
                 // sending [{"type":"text","text":"..."}]) must be normalized to plain string —
                 // OpenAI Chat Completions requires string content for assistant/tool messages.
-                let has_images = elements.iter().any(|el| el.is_image());
                 if role == "user" {
-                    if !pending_user_content.is_empty() || has_images {
+                    let has_media = elements.iter().any(|el| {
+                        el.is_image()
+                            || matches!(
+                                el.m_type.as_str(),
+                                "application/pdf" | "audio/wav" | "audio/mpeg"
+                            )
+                    });
+                    if !pending_user_content.is_empty() || has_media {
                         // Prepend pending blocks, then the message's own content blocks.
                         let mut content = std::mem::take(&mut pending_user_content);
-                        if has_images {
-                            content.extend(elements.iter().map(|el| {
-                                if el.is_image() {
-                                    json!({
-                                        "type": "image_url",
-                                        "image_url": {
-                                            "url": format!("data:{};base64,{}", el.m_type, el.m_content)
+                        if has_media {
+                            wire_images
+                                .record(msg, elements.iter().filter(|el| el.is_image()).count());
+                            content.extend(elements.iter().filter_map(|el| {
+                                let data_url = || format!("data:{};base64,{}", el.m_type, el.m_content);
+                                match el.m_type.as_str() {
+                                    "text" => Some(json!({"type": "text", "text": el.m_content})),
+                                    _ if el.is_image() => Some(json!({
+                                        "type": "image_url", "image_url": {"url": data_url()}
+                                    })),
+                                    "audio/wav" | "audio/mpeg" => Some(json!({
+                                        "type": "input_audio", "input_audio": {
+                                            "data": el.m_content,
+                                            "format": if el.m_type == "audio/wav" { "wav" } else { "mp3" }
                                         }
-                                    })
-                                } else {
-                                    json!({"type": "text", "text": el.m_content})
+                                    })),
+                                    "application/pdf" => Some(json!({
+                                        "type": "file", "file": {"filename": "attachment.pdf", "file_data": data_url()}
+                                    })),
+                                    _ => None,
                                 }
                             }));
                         } else {
@@ -698,7 +721,7 @@ fn convert_messages_to_openai(
                         }
                         obj["content"] = json!(content);
                     } else {
-                        // No pending content and no images: collapse to plain string.
+                        // No pending content and no media: collapse to plain string.
                         obj["content"] = json!(msg.content.content_text_only());
                     }
                 } else {
@@ -766,6 +789,7 @@ fn convert_messages_to_openai(
         if role == "tool" {
             if let refact_core::chat_types::ChatContent::Multimodal(elements) = &msg.content {
                 for el in elements.iter().filter(|el| el.is_image()) {
+                    wire_images.record(msg, 1);
                     pending_user_content.push(json!({
                         "type": "image_url",
                         "image_url": {
@@ -1060,6 +1084,34 @@ mod tests {
     }
 
     #[test]
+    fn chat_completions_serialize_pdf_without_rendering_other_files_as_text() {
+        let mut message = ChatMessage::new("user".into(), String::new());
+        message.content = serde_json::from_value(json!([
+            {"m_type": "text", "m_content": "Review"},
+            {"m_type": "audio/mp4", "m_content": "private-audio"},
+            {"m_type": "audio/mpeg", "m_content": "Yg=="},
+            {"m_type": "attachment", "m_content": r#"{"blob":"private"}"#},
+            {"m_type": "application/pdf", "m_content": "YQ=="},
+            {"m_type": "video/mp4", "m_content": "private-video"},
+            {"m_type": "text", "m_content": "Thanks"}
+        ]))
+        .unwrap();
+        let request = LlmRequest::new("test".into(), vec![message]);
+        let http = OpenAiChatAdapter
+            .build_http(&request, &default_settings())
+            .unwrap();
+        assert_eq!(
+            http.body["messages"][0]["content"],
+            json!([
+                {"type": "text", "text": "Review"},
+                {"type": "input_audio", "input_audio":{"format":"mp3","data":"Yg=="}},
+                {"type": "file", "file": {"filename": "attachment.pdf", "file_data": "data:application/pdf;base64,YQ=="}},
+                {"type": "text", "text": "Thanks"}
+            ])
+        );
+    }
+
+    #[test]
     fn append_only_litellm_keeps_review_open_result_before_worktree_notice() {
         let wire = append_only_litellm_messages(json!([
             {"role":"user", "content":"Review the changes"},
@@ -1191,7 +1243,8 @@ mod tests {
             plan_message("agent", 1, "Do the thing"),
         ];
 
-        let converted = convert_messages_to_openai(&messages, false, false).0;
+        let converted =
+            convert_messages_to_openai(&messages, false, false, &mut Default::default()).0;
         let serialized = json!({"messages": converted}).to_string();
 
         assert_eq!(serialized.matches("<goal mode=").count(), 1);
@@ -1676,7 +1729,8 @@ mod tests {
             },
         ];
 
-        let converted = convert_messages_to_openai(&messages, false, false).0;
+        let converted =
+            convert_messages_to_openai(&messages, false, false, &mut Default::default()).0;
 
         // Should have 3 messages: user, assistant (with only regular tool call), tool result (only regular)
         assert_eq!(converted.len(), 3);
@@ -1930,7 +1984,9 @@ mod edit_projection_wire_tests {
             {"role":"assistant", "content":"answer"}
         ]))
         .unwrap();
-        let wire = json!(convert_messages_to_openai(&messages, false, false).0).to_string();
+        let wire =
+            json!(convert_messages_to_openai(&messages, false, false, &mut Default::default()).0)
+                .to_string();
         assert!(wire.contains("question"));
         assert!(wire.contains("answer"));
         assert!(!wire.contains("sensitive diagnostic"));
@@ -1961,9 +2017,11 @@ mod edit_projection_wire_tests {
             };
             let before = serde_json::to_vec(&diff).unwrap();
             let messages = vec![call.clone(), diff];
-            let wire = serde_json::to_value(convert_messages_to_openai(&messages, false, false).0)
-                .unwrap()
-                .to_string();
+            let wire = serde_json::to_value(
+                convert_messages_to_openai(&messages, false, false, &mut Default::default()).0,
+            )
+            .unwrap()
+            .to_string();
             assert!(wire.contains(expected), "{wire}");
             assert!(!wire.contains("REMOVED_SENTINEL"), "{wire}");
             assert!(!wire.contains("lines_remove"), "{wire}");

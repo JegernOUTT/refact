@@ -53,7 +53,7 @@ pub const PROVIDER_MANAGEMENT_ROUTES: [(RouteMethod, &str); 29] = [
     (RouteMethod::Post, "/project-defaults"),
 ];
 
-pub const ROUTE_CLASSES: [(RouteMethod, &str, AccessClass); 461] = [
+pub const ROUTE_CLASSES: [(RouteMethod, &str, AccessClass); 463] = [
     (Post, "/access/check", Host),
     (Get, "/access/items/:key", AdminOnly),
     (Put, "/access/items/:key/users/:id", AdminOnly),
@@ -269,6 +269,8 @@ pub const ROUTE_CLASSES: [(RouteMethod, &str, AccessClass); 461] = [
     (Post, "/catalog/caps/refresh", AdminOnly),
     (Post, "/chats", Chat),
     (Post, "/chats/:chat_id/app-workspace", Chat),
+    (Post, "/chats/:chat_id/attachments", Chat),
+    (Get, "/chats/:chat_id/attachments/:path", Chat),
     (Post, "/chats/:chat_id/commands", Chat),
     (Get, "/chats/:chat_id/history", Chat),
     (Get, "/chats/:chat_id/history/message", Chat),

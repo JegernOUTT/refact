@@ -11,6 +11,7 @@ import { ChatThreadProvider } from "../features/Chat/Thread";
 import { updateConfig } from "../features/Config/configSlice";
 import { setBackendStatus } from "../features/Connection";
 import { startEventBus, stopEventBus } from "../services/refact/eventBus/store";
+import { draftAttachmentFiles } from "../utils/attachmentFiles";
 import { useAttachedImages } from "./useAttachedImages";
 import { createDefaultChatState } from "../utils/test-utils";
 
@@ -20,91 +21,41 @@ describe("useAttachedImages", () => {
     for (const store of stores.splice(0)) store.dispatch(stopEventBus());
   });
 
-  it("keeps the native data URL for a large PNG without canvas re-encoding", async () => {
-    const chat = createDefaultChatState();
-    const chatId = chat.current_thread_id;
-    chat.threads[chatId].thread.model = "openai/gpt-4o";
-    const store = setUpStore({
-      chat,
-      config: { host: "web", themeProps: {}, lspPort: 8001 },
-    });
-    store.dispatch(setBackendStatus({ status: "online" }));
-
-    const nativeDataUrl = "data:image/png;base64,bmF0aXZlLTQwMDB4MjI1MQ==";
-    const readAsDataURL = vi
-      .spyOn(FileReader.prototype, "readAsDataURL")
-      .mockImplementation(function (this: FileReader) {
-        Object.defineProperty(this, "result", {
-          configurable: true,
-          value: nativeDataUrl,
-        });
-        this.dispatchEvent(new ProgressEvent("load"));
-      });
-    const canvasSpy = vi.spyOn(document, "createElement");
-    const wrapper = ({ children }: React.PropsWithChildren) => (
-      <Provider store={store}>
-        <ChatThreadProvider chatId={chatId}>{children}</ChatThreadProvider>
-      </Provider>
-    );
-    const { result } = renderHook(() => useAttachedImages(), { wrapper });
-
-    result.current.processEditedImages([
-      new File(["native-png-bytes"], "4000x2251.png", {
-        type: "image/png",
-      }),
-    ]);
-
-    await waitFor(() => {
-      expect(store.getState().chat.threads[chatId]?.attached_images).toEqual([
-        {
-          name: "4000x2251.png",
-          content: nativeDataUrl,
-          type: "image/png",
-        },
-      ]);
-    });
-    expect(readAsDataURL).toHaveBeenCalledOnce();
-    expect(canvasSpy).not.toHaveBeenCalledWith("canvas");
-  });
-
-  it("ignores a late edited file read after endpoint changes away and back", async () => {
+  it("stores scoped descriptors without reading image bytes into the store", () => {
     const chat = createDefaultChatState();
     const chatId = chat.current_thread_id;
     const store = setUpStore({
       chat,
       config: { host: "web", themeProps: {}, lspPort: 8001 },
     });
+    const readAsDataURL = vi.spyOn(FileReader.prototype, "readAsDataURL");
     const wrapper = ({ children }: React.PropsWithChildren) => (
       <Provider store={store}>
         <ChatThreadProvider chatId={chatId}>{children}</ChatThreadProvider>
       </Provider>
     );
-    const readers: FileReader[] = [];
-    vi.spyOn(FileReader.prototype, "readAsDataURL").mockImplementation(
-      function (this: FileReader) {
-        readers.push(this);
-      },
-    );
     const { result } = renderHook(() => useAttachedImages(), { wrapper });
-    act(() =>
-      result.current.processEditedImages([
-        new File(["raw"], "late.png", { type: "image/png" }),
-      ]),
-    );
+    const image = new File(["PNG"], "photo.png", { type: "image/png" });
+    const stale = result.current.processFiles;
     act(() => {
       store.dispatch(updateConfig({ lspPort: 8002 }));
     });
     act(() => {
       store.dispatch(updateConfig({ lspPort: 8001 }));
     });
-    Object.defineProperty(readers[0], "result", {
-      value: "data:image/png;base64,bGF0ZQ==",
-    });
-    act(() => {
-      readers[0].dispatchEvent(new ProgressEvent("load"));
-    });
-    await Promise.resolve();
-    expect(store.getState().chat.threads[chatId]?.attached_images).toEqual([]);
+    act(() => stale([image]));
+    expect(result.current.files).toEqual([]);
+    act(() => result.current.processFiles([image]));
+    expect(result.current.files).toEqual([
+      {
+        id: expect.any(String) as unknown,
+        name: "photo.png",
+        mime: "image/png",
+        bytes: 3,
+      },
+    ]);
+    expect(draftAttachmentFiles(result.current.files[0])?.original).toBe(image);
+    expect(readAsDataURL).not.toHaveBeenCalled();
   });
 
   const ATTACHED = [

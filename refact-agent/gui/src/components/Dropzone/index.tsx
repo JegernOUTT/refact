@@ -2,6 +2,6 @@ export {
   DropzoneProvider,
   DropzoneConsumer,
   FileUploadContext,
-  AttachImagesButton,
+  AttachFilesButton,
   FileList,
 } from "./Dropzone";

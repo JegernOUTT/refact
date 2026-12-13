@@ -129,7 +129,8 @@ impl OllamaProvider {
                 available.supports_parallel_tools = available.supports_tools;
             }
             if live.supports_multimodality.is_none() {
-                available.supports_multimodality = Self::family_supports_vision(family, families);
+                available.supports_vision = Self::family_supports_vision(family, families);
+                available.supports_multimodality = available.supports_vision;
             }
         }
         Some(available)

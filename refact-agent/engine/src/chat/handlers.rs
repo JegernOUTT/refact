@@ -1509,6 +1509,17 @@ async fn dispatch_chat_command(
     } else {
         None
     };
+    let attachment_error = match &request.command {
+        ChatCommand::RetryFromIndex {
+            attachments, ..
+        }
+        | ChatCommand::UpdateMessage {
+            attachments, ..
+        } => super::attachments::verify(&app, &chat_id, attachments)
+            .await
+            .err(),
+        _ => None,
+    };
     let (session_arc, mut session, _app_workspace_lease) = match live_stop {
         Some((session_arc, session)) => (session_arc, session, None),
         None => {
@@ -2099,7 +2110,7 @@ async fn dispatch_chat_command(
         _ => None,
     };
 
-    if let Some(error) = validation_error {
+    if let Some(error) = validation_error.or(attachment_error) {
         return Ok(invalid_content_response(
             &mut session,
             request.client_request_id,
@@ -2542,6 +2553,9 @@ async fn admit_send(
             !ScopeBinding::of(&session).is_bound(),
         )
     };
+    let attachment_error = super::attachments::verify(&app, &chat_id, &send.attachments)
+        .await
+        .err();
     let staged_reload = if reconcile_pending {
         super::trajectories::prepare_own_pending_update(app.gcx.clone(), &session_arc).await
     } else {
@@ -2676,6 +2690,15 @@ async fn admit_send(
     }) {
         let (status, code, detail) = DraftError::Mode.wire();
         return Ok(reject_send(&mut session, &request_id, status, json!({"code":code,"error":detail})));
+    }
+    if let Some(error) = attachment_error {
+        let payload = json!({"status":"invalid_content", "code":"invalid_content", "error":error});
+        return Ok(reject_send(
+            &mut session,
+            &request_id,
+            StatusCode::BAD_REQUEST,
+            payload,
+        ));
     }
     if let Err(error) = super::app_context::admit(&chat_id, &request) {
         let payload = json!({"status":"invalid_content", "code":"invalid_content", "error":error});

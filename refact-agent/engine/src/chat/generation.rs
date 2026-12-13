@@ -5375,6 +5375,7 @@ async fn run_llm_generation_with_progress(
     let options = ChatPrepareOptions {
         prepend_system_prompt: false,
         append_only_history: !reconciling,
+        project_user_inputs: true,
         delivery_reconciliation: reconciling,
         allow_at_commands: !reconciling,
         allow_tool_prerun: !reconciling && goal_execution.is_none(),

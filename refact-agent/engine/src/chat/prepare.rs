@@ -297,6 +297,7 @@ pub struct OptionalSkillCatalog {
 pub struct ChatPrepareOptions {
     pub prepend_system_prompt: bool,
     pub pinned_mode_scope: Option<crate::yaml_configs::mode_scope::ModeScope>,
+    pub project_user_inputs: bool,
     pub allow_at_commands: bool,
     pub allow_tool_prerun: bool,
     pub supports_tools: bool,
@@ -332,6 +333,7 @@ impl Default for ChatPrepareOptions {
         Self {
             prepend_system_prompt: true,
             pinned_mode_scope: None,
+            project_user_inputs: false,
             allow_at_commands: true,
             allow_tool_prerun: true,
             supports_tools: true,
@@ -438,6 +440,7 @@ pub(super) async fn prepare_chat_passthrough_with_model(
         companion_options = ChatPrepareOptions {
             prepend_system_prompt: false,
             pinned_mode_scope: None,
+            project_user_inputs: false,
             allow_at_commands: false,
             allow_tool_prerun: false,
             supports_tools: options.supports_tools && model_record.supports_tools,
@@ -533,10 +536,18 @@ pub(super) async fn prepare_chat_passthrough_with_model(
     let task_meta = ccx.lock().await.task_meta.clone();
     let app = AppState::from_gcx(gcx.clone()).await;
     crate::wiring::features::verify_review_child_binding(&app, &meta.chat_id).await?;
+    let mut upload_consent = None;
     let has_project_scope = app.chat.sessions.committed_session(&meta.chat_id);
     if let Some(session) = has_project_scope {
         let project_owned = {
             let session = session.lock().await;
+            upload_consent = session
+                .settings
+                .lock()
+                .unwrap()
+                .turn_settings
+                .as_ref()
+                .and_then(|pin| pin.upload_consent.clone());
             crate::coordination::scope::session_source_root(&session)
         };
         if let Some(root) = project_owned {
@@ -718,8 +729,21 @@ pub(super) async fn prepare_chat_passthrough_with_model(
     // operate on exactly what reaches the model. Running the limiter first
     // mutates/reorders messages, which previously made suppression unreliable
     // and silently re-sent every summarized source under context pressure.
-    messages.iter_mut().for_each(project_author);
-    let linearized_msgs = apply_summarization_linearize(messages)?;
+    let mut linearized_msgs = apply_summarization_linearize(messages)?;
+    let attachment_images = if !options.project_user_inputs {
+        Default::default()
+    } else {
+        super::attachments::project(
+            &app,
+            &meta.chat_id,
+            model_record,
+            effective_n_ctx,
+            upload_consent.as_deref(),
+            &mut linearized_msgs,
+        )
+        .await?
+    };
+    linearized_msgs.iter_mut().for_each(project_author);
 
     // 7.5. History validation and fixing
     let limited_msgs = if options.append_only_history {
@@ -845,6 +869,7 @@ pub(super) async fn prepare_chat_passthrough_with_model(
         )
         .with_cache_control(options.cache_control);
 
+    llm_request.attachment_images = attachment_images;
     llm_request.native_web_search_enabled = native_web_search_enabled;
     llm_request.append_only_history = options.append_only_history;
     llm_request.codex_mode = options.codex_mode;
@@ -1146,14 +1171,12 @@ fn strip_thinking_blocks_if_disabled(
 pub(crate) const TEXT_ONLY_IMAGE_PLACEHOLDER: &str =
     "[image removed: model does not support image input]";
 
-/// Replace image (and other non-text) multimodal elements with a text
-/// placeholder when the target model has no multimodality support, so
-/// text-only providers never receive `image_url` content parts.
+/// Keep non-image inputs on routes with audio or document support but no vision.
 fn replace_images_for_text_only_model(
     messages: Vec<ChatMessage>,
     model_record: &ChatModelRecord,
 ) -> Vec<ChatMessage> {
-    if model_record.supports_multimodality {
+    if model_record.supports_vision {
         return messages;
     }
     messages
@@ -1161,7 +1184,7 @@ fn replace_images_for_text_only_model(
         .map(|mut msg| {
             if let ChatContent::Multimodal(elements) = &mut msg.content {
                 for element in elements.iter_mut() {
-                    if element.m_type != "text" {
+                    if element.is_image() {
                         element.m_type = "text".to_string();
                         element.m_content = TEXT_ONLY_IMAGE_PLACEHOLDER.to_string();
                     }
@@ -2144,6 +2167,7 @@ mod tests {
                     ..Default::default()
                 },
                 supports_multimodality: true,
+                supports_vision: true,
                 ..Default::default()
             }),
         );

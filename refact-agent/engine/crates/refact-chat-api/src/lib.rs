@@ -2102,11 +2102,20 @@ impl CommandRequest {
             } => ("recovery_retry_now".into(), String::new(), String::new()),
             ChatCommand::UserMessage {
                 content,
+                attachments,
                 context_files,
                 ..
             } => {
-                let full = extract_full_text_capped(content);
                 let mut preview = extract_preview(content);
+                let full = if attachments.is_empty() {
+                    extract_full_text_capped(content)
+                } else {
+                    let n = attachments.len();
+                    let label = if n == 1 { "attachment" } else { "attachments" };
+                    preview = format!("[{n} {label}] {preview}").trim_end().to_owned();
+                    // The queue editor cancels the original and hands off only plain text.
+                    String::new()
+                };
                 if !context_files.is_empty() {
                     preview = format!("[+{} ctx] {}", context_files.len(), preview);
                 }

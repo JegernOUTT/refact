@@ -337,6 +337,7 @@ pub struct TrajectoryRuntimeSettings {
     pub recent_request_ids_capacity: usize,
     pub max_images_per_message: usize,
     pub max_file_size: usize,
+    pub max_user_text_chars: usize,
     pub auto_enrichment_total_token_cap: usize,
     pub auto_enrichment_card_token_cap: usize,
     pub auto_enrichment_knowledge_top_n: usize,
@@ -406,6 +407,7 @@ impl Default for TrajectoryRuntimeSettings {
             recent_request_ids_capacity: RECENT_REQUEST_IDS_CAPACITY_DEFAULT,
             max_images_per_message: MAX_IMAGES_PER_MESSAGE_DEFAULT,
             max_file_size: MAX_FILE_SIZE_DEFAULT,
+            max_user_text_chars: 64_000,
             auto_enrichment_total_token_cap: AUTO_ENRICHMENT_TOTAL_TOKEN_CAP_DEFAULT,
             auto_enrichment_card_token_cap: AUTO_ENRICHMENT_CARD_TOKEN_CAP_DEFAULT,
             auto_enrichment_knowledge_top_n: KNOWLEDGE_TOP_N_DEFAULT,
@@ -696,6 +698,12 @@ pub fn validate(settings: &TrajectoryRuntimeSettings) -> Result<(), String> {
         1_000,
     )?;
     validate_usize("max_file_size", settings.max_file_size, 1_024, 50_000_000)?;
+    validate_usize(
+        "max_user_text_chars",
+        settings.max_user_text_chars,
+        1_024,
+        1_000_000,
+    )?;
     validate_usize(
         "auto_enrichment_total_token_cap",
         settings.auto_enrichment_total_token_cap,

@@ -3,7 +3,7 @@ use std::collections::HashMap;
 
 use async_trait::async_trait;
 use serde::{Deserialize, Serialize};
-use serde_json::json;
+use serde_json::{json, Value};
 
 use refact_core::model_caps::{resolve_model_caps, ModelCapabilities};
 use refact_core::provider_types::{available_model_from_catalog_and_live, LiveModelFields};
@@ -178,7 +178,10 @@ impl OpenRouterProvider {
         let mut selected_max_output: Option<usize> = None;
         let mut supports_tools = None;
         let mut supports_parallel_tools = None;
-        let mut supports_multimodality = None;
+        let mut input_modalities = model
+            .pointer("/architecture/input_modalities")
+            .and_then(Value::as_array);
+        let mut endpoint_vision = None;
         let mut reasoning_effort_options: Option<Vec<String>> = None;
         let mut selected_parameters: Option<Vec<String>> = None;
 
@@ -305,14 +308,15 @@ impl OpenRouterProvider {
                             .any(|p| p.as_str() == Some("parallel_tool_calls"))
                     });
 
-                supports_multimodality = ep
-                    .get("supported_parameters")
-                    .and_then(|v| v.as_array())
-                    .map(|params| {
-                        params.iter().any(|p| {
-                            matches!(p.as_str(), Some("vision") | Some("image") | Some("images"))
-                        })
-                    });
+                if let Some(modalities) = ep.get("input_modalities").and_then(Value::as_array) {
+                    input_modalities = Some(modalities);
+                }
+                endpoint_vision = selected_parameters.as_ref().and_then(|params| {
+                    params
+                        .iter()
+                        .any(|p| matches!(p.as_str(), "vision" | "image" | "images"))
+                        .then_some(true)
+                });
 
                 reasoning_effort_options = Self::parse_reasoning_effort_options(ep);
             }
@@ -352,6 +356,14 @@ impl OpenRouterProvider {
             .and_then(|v| v.get("supported_parameters"))
             .and_then(|v| v.as_array())
             .or_else(|| model.get("supported_parameters").and_then(|v| v.as_array()));
+        let accepts = |kind| {
+            input_modalities.map(|values| {
+                values
+                    .iter()
+                    .filter_map(Value::as_str)
+                    .any(|value| refact_core::models_dev::modality_matches(value, kind))
+            })
+        };
         let live = LiveModelFields {
             display_name: model
                 .get("name")
@@ -376,13 +388,10 @@ impl OpenRouterProvider {
                         .any(|p| p.as_str() == Some("parallel_tool_calls"))
                 })
             }),
-            supports_multimodality: supports_multimodality.or_else(|| {
-                model
-                    .get("architecture")
-                    .and_then(|v| v.get("input_modalities"))
-                    .and_then(|v| v.as_array())
-                    .map(|modalities| modalities.iter().any(|v| v.as_str() == Some("image")))
-            }),
+            supports_vision: accepts("image").or(endpoint_vision),
+            supports_audio: accepts("audio"),
+            supports_video: accepts("video"),
+            supports_pdf: accepts("pdf"),
             reasoning_effort_options,
             pricing: selected_pricing.or(fallback_pricing),
             supported_parameters: selected_parameters.or_else(|| {
@@ -1069,6 +1078,18 @@ extra_body: |
             .provider_settings_apply(serde_yaml::from_str("extra_body: \"[1,2]\"\n").unwrap())
             .unwrap_err();
         assert!(err.contains("must be a JSON/YAML object") || err.contains("valid JSON object"));
+    }
+
+    #[test]
+    fn selected_endpoint_input_list_overrides_model_architecture() {
+        let model = json!({
+            "id": "author/model", "context_length": 4096,
+            "architecture": {"input_modalities": ["text", "image"]},
+            "endpoints": [{"tag":"alpha", "input_modalities": ["text", "audio", "file"], "supported_parameters": ["tools"]}]
+        });
+        let parsed = OpenRouterProvider::parse_openrouter_model(&model, true, None, None).unwrap();
+        assert!(parsed.supports_audio && parsed.supports_multimodality);
+        assert!(!parsed.supports_vision && !parsed.supports_pdf && !parsed.supports_video);
     }
 
     #[test]

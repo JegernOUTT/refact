@@ -383,6 +383,8 @@ pub fn add_models_to_caps(caps: &mut CodeAssistantCaps, providers: Vec<CapsProvi
                 );
             }
 
+            model_rec.supports_file_upload =
+                crate::chat::supports_image_file_upload(&model_rec.base);
             caps.chat_models
                 .insert(model_rec.base.id.clone(), Arc::new(model_rec));
         }
@@ -416,6 +418,12 @@ fn apply_models_dict_patch(provider: &mut CapsProvider) {
                 .and_then(|v| v.as_bool())
             {
                 chat_rec.supports_multimodality = supports_multimodality;
+                chat_rec.supports_vision = supports_multimodality;
+                if !supports_multimodality {
+                    chat_rec.supports_audio = false;
+                    chat_rec.supports_video = false;
+                    chat_rec.supports_pdf = false;
+                }
             }
         }
     }

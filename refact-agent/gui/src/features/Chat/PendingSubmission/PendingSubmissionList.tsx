@@ -50,9 +50,10 @@ export function PendingSubmissionList({ chatId }: { chatId: string }) {
             {item.phase === "preparing" ? "Preparing…" : "Sending…"}
           </span>
           <span className="rf-truncate">{item.text}</span>
-          {item.imageCount > 0 && (
+          {item.attachmentCount > 0 && (
             <span className={styles.status}>
-              {item.imageCount} {item.imageCount === 1 ? "image" : "images"}
+              {item.attachmentCount}{" "}
+              {item.attachmentCount === 1 ? "attachment" : "attachments"}
             </span>
           )}
         </li>
@@ -84,10 +85,10 @@ export function PendingSubmissionList({ chatId }: { chatId: string }) {
             {item.detail && <div>{item.detail}</div>}
           </div>
           {item.text && <div className={styles.text}>{item.text}</div>}
-          {item.imageCount > 0 && (
+          {item.attachmentCount > 0 && (
             <div className={styles.status}>
-              {item.imageCount} image{" "}
-              {item.imageCount === 1 ? "attachment" : "attachments"}
+              {item.attachmentCount}{" "}
+              {item.attachmentCount === 1 ? "attachment" : "attachments"}
             </div>
           )}
           <div className={styles.actions}>

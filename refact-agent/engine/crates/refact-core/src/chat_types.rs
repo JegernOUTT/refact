@@ -48,6 +48,99 @@ pub struct MultimodalElement {
     pub m_content: String,
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct AttachmentFile {
+    pub name: String,
+    pub mime: String,
+    pub bytes: u64,
+    pub path: String,
+}
+
+pub fn is_attachment_path(path: &str) -> bool {
+    let Some((hash, extension)) = path
+        .strip_prefix("attachment-")
+        .and_then(|s| s.split_once('.'))
+    else {
+        return false;
+    };
+    hash.len() == 64
+        && hash
+            .bytes()
+            .all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase())
+        && (1..=12).contains(&extension.len())
+        && extension
+            .bytes()
+            .all(|b| b.is_ascii_digit() || b.is_ascii_lowercase())
+}
+
+impl AttachmentFile {
+    fn valid(&self) -> bool {
+        is_attachment_path(&self.path)
+            && self.bytes <= 512 * 1024 * 1024
+            && !self.name.is_empty()
+            && self.name.len() <= 1024
+            && !matches!(self.name.as_str(), "." | "..")
+            && !self.name.contains(['/', '\\'])
+            && !self.name.chars().any(char::is_control)
+            && self.mime.len() <= 255
+            && !self.mime.chars().any(char::is_control)
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(tag = "type", rename = "attachment")]
+pub struct ChatAttachment {
+    #[serde(flatten)]
+    pub file: AttachmentFile,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub edited: Option<AttachmentFile>,
+    #[serde(default, skip_serializing)]
+    pub upload_model: Option<String>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub link_only: bool,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub as_message: bool,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub as_context: bool,
+}
+
+impl ChatAttachment {
+    pub fn parse(value: &Value) -> Result<Self, String> {
+        if value.get("type").and_then(Value::as_str) != Some("attachment") {
+            return Err("Expected a chat attachment".into());
+        }
+        let attachment: Self = serde_json::from_value(value.clone())
+            .map_err(|e| format!("Invalid file attachment: {e}"))?;
+        if !attachment.file.valid()
+            || attachment.edited.as_ref().is_some_and(|file| !file.valid())
+            || attachment.upload_model.as_ref().is_some_and(|model| {
+                attachment.link_only
+                    || model.is_empty()
+                    || model.len() > 512
+                    || model.chars().any(char::is_control)
+            })
+            || (attachment.as_context
+                && (attachment.as_message
+                    || attachment.file.name != "composer-context.md"
+                    || attachment.file.mime != "text/markdown"))
+            || ((attachment.as_message || attachment.as_context)
+                && (attachment.edited.is_some()
+                    || attachment.upload_model.is_some()
+                    || attachment.link_only))
+        {
+            return Err("Invalid file attachment metadata".into());
+        }
+        Ok(attachment)
+    }
+
+    pub fn to_element(&self) -> Result<MultimodalElement, String> {
+        Ok(MultimodalElement {
+            m_type: "attachment".into(),
+            m_content: serde_json::to_string(self).map_err(|e| e.to_string())?,
+        })
+    }
+}
+
 const MAX_IMAGE_BASE64_LEN: usize = 40 * 1024 * 1024;
 const MAX_IMAGE_BYTES: usize = 32 * 1024 * 1024;
 const MAX_IMAGE_PIXELS: u64 = 40_000_000;
@@ -266,9 +359,34 @@ impl MultimodalElement {
                 "openai" => calculate_image_tokens_openai(&self.m_content, "high"),
                 _ => unreachable!(),
             }
+        } else if self.is_attachment() {
+            Ok(count_text_tokens(tokenizer, &self.m_content)? as i32)
+        } else if let Some(tokens) = self.media_token_estimate() {
+            Ok(tokens.min(i32::MAX as usize) as i32)
         } else {
-            unreachable!()
+            Err(format!("Unsupported message element: {}", self.m_type))
         }
+    }
+
+    pub fn is_attachment(&self) -> bool {
+        self.m_type == "attachment"
+    }
+
+    pub fn attachment(&self) -> Result<ChatAttachment, String> {
+        let value = serde_json::from_str(&self.m_content)
+            .map_err(|e| format!("Invalid attachment: {e}"))?;
+        ChatAttachment::parse(&value)
+    }
+
+    pub fn media_token_estimate(&self) -> Option<usize> {
+        let bytes = self.m_content.len().saturating_mul(3) / 4;
+        let estimate = match self.m_type.as_str() {
+            "application/pdf" => 1024 + bytes / 64,
+            mime if mime.starts_with("audio/") => 128 + bytes / 256,
+            mime if mime.starts_with("video/") => 512 + bytes / 128,
+            _ => return None,
+        };
+        Some(estimate)
     }
 }
 
@@ -776,6 +894,8 @@ impl ChatContent {
                             el.m_content.clone()
                         } else if el.is_image() {
                             "[image]".to_string()
+                        } else if el.is_attachment() {
+                            "[attachment]".to_string()
                         } else {
                             format!("[unsupported:{}]", el.m_type)
                         }

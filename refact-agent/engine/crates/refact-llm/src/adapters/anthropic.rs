@@ -30,10 +30,11 @@ const PROTECTED_FIELDS: &[&str] = &[
 pub struct AnthropicAdapter;
 
 impl LlmWireAdapter for AnthropicAdapter {
-    fn build_http(
+    fn build_http_with_images(
         &self,
         req: &LlmRequest,
         settings: &AdapterSettings,
+        wire_images: &mut crate::adapter::WireImages,
     ) -> Result<HttpParts, String> {
         let mut headers = HeaderMap::new();
         headers.insert(CONTENT_TYPE, HeaderValue::from_static("application/json"));
@@ -85,7 +86,10 @@ impl LlmWireAdapter for AnthropicAdapter {
             None
         };
         let (system, mut messages) = convert_anthropic_history(
-            &req.messages, instruction_sanitizer.as_deref(), req.append_only_history,
+            &req.messages,
+            instruction_sanitizer.as_deref(),
+            req.append_only_history,
+            wire_images,
         );
 
         if !settings.native_web_search_enabled || !settings.supports_tools {
@@ -558,13 +562,19 @@ fn convert_to_anthropic(
     messages: &[refact_core::chat_types::ChatMessage],
     instruction_sanitizer: Option<&dyn Fn(&str) -> String>,
 ) -> (Option<Value>, Vec<Value>) {
-    convert_anthropic_history(messages, instruction_sanitizer, false)
+    convert_anthropic_history(
+        messages,
+        instruction_sanitizer,
+        false,
+        &mut Default::default(),
+    )
 }
 
 fn convert_anthropic_history(
     messages: &[refact_core::chat_types::ChatMessage],
     instruction_sanitizer: Option<&dyn Fn(&str) -> String>,
     append_only: bool,
+    wire_images: &mut crate::adapter::WireImages,
 ) -> (Option<Value>, Vec<Value>) {
     use super::render_extra::{
         is_context_role, is_event_role, is_goal_role, is_plan_role, render_context_message,
@@ -709,7 +719,7 @@ fn convert_anthropic_history(
                             seq += 1;
                         }
                     } else {
-                        for block in msg_content_to_anthropic(&msg.content) {
+                        for block in msg_content_to_anthropic(msg) {
                             ordered_blocks.push((u64::MAX, seq, block));
                             seq += 1;
                         }
@@ -893,9 +903,10 @@ fn convert_anthropic_history(
                         content.push(block);
                     }
                 } else {
-                    content.extend(msg_content_to_anthropic(&msg.content));
+                    content.extend(msg_content_to_anthropic(msg));
                 }
                 let content = sanitize_anthropic_content(content);
+                wire_images.record(msg, content.iter().filter(|b| b["type"] == "image").count());
                 result.push(json!({"role": msg.role, "content": content}));
             }
             "tool" | "diff" => {
@@ -916,6 +927,7 @@ fn convert_anthropic_history(
                         {
                             let mut blocks = vec![json!({"type": "text", "text": tool_text})];
                             for el in elements.iter().filter(|el| el.is_image()) {
+                                wire_images.record(msg, 1);
                                 blocks.push(json!({
                                     "type": "image",
                                     "source": {
@@ -1209,16 +1221,19 @@ fn sanitize_anthropic_content(mut blocks: Vec<Value>) -> Vec<Value> {
     blocks
 }
 
-fn msg_content_to_anthropic(content: &refact_core::chat_types::ChatContent) -> Vec<Value> {
+fn msg_content_to_anthropic(msg: &refact_core::chat_types::ChatMessage) -> Vec<Value> {
+    let content = &msg.content;
     match content {
         refact_core::chat_types::ChatContent::SimpleText(text) => vec![json!({"type": "text", "text": text})],
         refact_core::chat_types::ChatContent::Multimodal(elements) => {
-            elements.iter().map(|el| {
-                if el.is_image() {
-                    json!({"type": "image", "source": {"type": "base64", "media_type": el.m_type, "data": el.m_content}})
-                } else {
-                    json!({"type": "text", "text": el.m_content})
-                }
+            elements.iter().filter_map(|el| {
+                let block_type = match el.m_type.as_str() {
+                    "text" => return Some(json!({"type": "text", "text": el.m_content})),
+                    _ if el.is_image() => "image",
+                    "application/pdf" if msg.role == "user" => "document",
+                    _ => return None,
+                };
+                Some(json!({"type": block_type, "source": {"type": "base64", "media_type": el.m_type, "data": el.m_content}}))
             }).collect()
         }
         refact_core::chat_types::ChatContent::ContextFiles(_) => {
@@ -1583,6 +1598,29 @@ mod tests {
     use refact_core::chat_types::{
         ChatContent, ChatMessage, ChatToolCall, ChatToolFunction, ContextFile,
     };
+
+    #[test]
+    fn anthropic_serializes_user_pdf_as_document_without_rendering_other_files_as_text() {
+        let mut message = ChatMessage::new("user".into(), String::new());
+        message.content = serde_json::from_value(json!([
+            {"m_type": "text", "m_content": "Review"},
+            {"m_type": "application/pdf", "m_content": "YQ=="},
+            {"m_type": "audio/wav", "m_content": "private-audio"},
+            {"m_type": "attachment", "m_content": r#"{"blob":"private"}"#},
+            {"m_type": "image/png", "m_content": "Yg=="}
+        ]))
+        .unwrap();
+        let request = LlmRequest::new("test".into(), vec![message]);
+        let http = AnthropicAdapter.build_http(&request, &settings()).unwrap();
+        assert_eq!(
+            http.body["messages"][0]["content"],
+            json!([
+                {"type": "text", "text": "Review"},
+                {"type": "document", "source": {"type": "base64", "media_type": "application/pdf", "data": "YQ=="}},
+                {"type": "image", "source": {"type": "base64", "media_type": "image/png", "data": "Yg=="}}
+            ])
+        );
+    }
 
     #[test]
     fn native_search_replay_tracks_request_permission_without_mutating_history() {

@@ -4,9 +4,8 @@ import React, {
   useCallback,
   useRef,
 } from "react";
-import { Image, X } from "lucide-react";
+import { Paperclip, X } from "lucide-react";
 import { DropzoneInputProps, FileRejection, useDropzone } from "react-dropzone";
-import { useCapsForToolUse } from "../../hooks/useCapsForToolUse";
 import { useAppSelector } from "../../hooks/useAppSelector";
 import { selectIsCompanionChat, useThreadId } from "../../features/Chat/Thread";
 import {
@@ -16,12 +15,7 @@ import {
 import { useAttachedFiles } from "../ChatForm/useCheckBoxes";
 import { TruncateLeft } from "../Text";
 import { Button, Icon } from "../ui";
-import {
-  attachmentFileError,
-  isSupportedImageFile,
-  isSupportedTextFile,
-  MAX_ATTACHMENT_FILE_SIZE,
-} from "../../utils/attachmentFiles";
+import { MAX_ATTACHMENT_FILE_SIZE } from "../../utils/attachmentFiles";
 import { ComposerTrigger, KitTooltip } from "../ComposerKit";
 import styles from "./Dropzone.module.css";
 import { ImageAttachmentEditorProvider } from "../ImageAttachmentEditor/ImageAttachmentEditorProvider";
@@ -56,15 +50,13 @@ const DropzoneRoot: React.FC<
 > = ({ asChild, ...props }) => {
   const {
     setError,
-    processAndInsertImages,
-    processAndInsertTextFiles,
+    processFiles,
     attachmentSession,
     attachmentsLocked,
     isCurrent,
   } = useAttachedImages();
   const ingress = useRef(new WeakMap<object, object>());
   const fileDialogSession = useRef<object>();
-  const { isMultimodalitySupportedForCurrentModel } = useCapsForToolUse();
   const chatId = useThreadId();
   const textOnly = useAppSelector((state) =>
     selectIsCompanionChat(state, chatId),
@@ -84,32 +76,8 @@ const DropzoneRoot: React.FC<
         }
         return;
       }
-      const imageFiles: File[] = [];
-      const textFiles: File[] = [];
       const rejectedFileMessages: string[] = [];
-
-      for (const file of acceptedFiles) {
-        const validationError = attachmentFileError(file);
-        if (validationError) {
-          rejectedFileMessages.push(validationError);
-        } else if (isSupportedImageFile(file)) {
-          imageFiles.push(file);
-        } else if (isSupportedTextFile(file)) {
-          textFiles.push(file);
-        }
-      }
-
-      if (imageFiles.length > 0) {
-        if (!isMultimodalitySupportedForCurrentModel) {
-          setError("Current model does not support images");
-        } else {
-          processAndInsertImages(imageFiles);
-        }
-      }
-
-      if (textFiles.length > 0) {
-        processAndInsertTextFiles(textFiles);
-      }
+      processFiles(acceptedFiles);
 
       if (fileRejections.length) {
         rejectedFileMessages.push(
@@ -126,15 +94,7 @@ const DropzoneRoot: React.FC<
         setError(rejectedFileMessages.join("\n"));
       }
     },
-    [
-      textOnly,
-      isCurrent,
-      attachmentSession,
-      processAndInsertImages,
-      processAndInsertTextFiles,
-      setError,
-      isMultimodalitySupportedForCurrentModel,
-    ],
+    [textOnly, isCurrent, attachmentSession, processFiles, setError],
   );
 
   const dropzone = useDropzone({
@@ -192,7 +152,7 @@ const DropzoneRoot: React.FC<
 
 export const DropzoneConsumer = FileUploadContext.Consumer;
 
-export const AttachImagesButton = () => {
+export const AttachFilesButton = () => {
   const attachFileOnClick = useCallback(
     (
       event: { preventDefault: () => void; stopPropagation: () => void },
@@ -212,12 +172,12 @@ export const AttachImagesButton = () => {
         return (
           <>
             <input {...inputProps} className={styles.hiddenInput} />
-            <KitTooltip label="Attach images">
+            <KitTooltip label="Attach files">
               <ComposerTrigger
                 iconOnly
-                aria-label="Attach images"
+                aria-label="Attach files"
                 disabled={inputProps.disabled}
-                icon={Image}
+                icon={Paperclip}
                 onClick={(event) => {
                   attachFileOnClick(event, open);
                 }}

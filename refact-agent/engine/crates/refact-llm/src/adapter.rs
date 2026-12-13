@@ -3,7 +3,7 @@ use std::collections::HashMap;
 use reqwest::header::HeaderMap;
 use serde_json::{Map, Value};
 
-use crate::canonical::{LlmRequest, LlmStreamDelta};
+use crate::canonical::{AttachmentImage, LlmRequest, LlmStreamDelta};
 
 pub use refact_core::llm_types::WireFormat;
 
@@ -31,11 +31,51 @@ pub struct AdapterSettings {
     pub supports_cache_control: bool,
 }
 
+#[derive(Default)]
+pub struct WireImages {
+    pending: HashMap<String, Vec<AttachmentImage>>,
+    emitted: usize,
+    pub attachments: HashMap<usize, AttachmentImage>,
+}
+
+impl WireImages {
+    pub fn take_from(request: &mut LlmRequest) -> Self {
+        Self {
+            pending: std::mem::take(&mut request.attachment_images),
+            ..Self::default()
+        }
+    }
+
+    pub(crate) fn record(&mut self, message: &refact_core::chat_types::ChatMessage, count: usize) {
+        self.emitted += count;
+        if message.role != "user" {
+            return;
+        }
+        if let Some(images) = self
+            .pending
+            .remove(&message.message_id)
+            .filter(|images| images.len() <= count)
+        {
+            self.attachments
+                .extend((self.emitted - images.len()..self.emitted).zip(images));
+        }
+    }
+}
+
 pub trait LlmWireAdapter: Send + Sync {
     fn build_http(
         &self,
         req: &LlmRequest,
         settings: &AdapterSettings,
+    ) -> Result<HttpParts, String> {
+        self.build_http_with_images(req, settings, &mut WireImages::default())
+    }
+
+    fn build_http_with_images(
+        &self,
+        req: &LlmRequest,
+        settings: &AdapterSettings,
+        images: &mut WireImages,
     ) -> Result<HttpParts, String>;
 
     fn parse_stream_chunk(&self, data: &str) -> Result<Vec<LlmStreamDelta>, StreamParseError>;

@@ -2,7 +2,8 @@ use tracing::warn;
 
 use crate::config::limits;
 use refact_core::chat_types::{
-    ChatContent, ContextFile, MultimodalElement, parse_image_b64_from_image_url_openai,
+    ChatAttachment, ChatContent, ContextFile, MultimodalElement,
+    parse_image_b64_from_image_url_openai,
 };
 
 pub fn validate_content_with_attachments(
@@ -68,7 +69,35 @@ pub fn validate_content_with_attachments(
         return Err(format!("Content must be string or array, got {}", content));
     }
 
+    let mut files = 0;
+    let mut has_message = false;
+    let mut has_context = false;
     for (idx, attachment) in attachments.iter().enumerate() {
+        if attachment.get("type").and_then(|v| v.as_str()) == Some("attachment") {
+            let item = ChatAttachment::parse(attachment)?;
+            if item.as_message {
+                if has_message
+                    || elements
+                        .iter()
+                        .any(|p| p.is_text() && !p.m_content.is_empty())
+                {
+                    return Err("A message may only have one original text source".into());
+                }
+                has_message = true;
+            } else if item.as_context {
+                if has_context {
+                    return Err("Only one generated composer context is allowed".into());
+                }
+                has_context = true;
+            } else {
+                files += 1;
+                if files > 50 {
+                    return Err("Too many file attachments: max 50 allowed".into());
+                }
+            }
+            elements.push(item.to_element()?);
+            continue;
+        }
         let url = attachment
             .get("image_url")
             .and_then(|u| u.get("url"))
@@ -151,6 +180,19 @@ pub fn parse_content_with_attachments(
     };
 
     for attachment in attachments {
+        if attachment.get("type").and_then(|v| v.as_str()) == Some("attachment") {
+            match ChatAttachment::parse(attachment).and_then(|a| a.to_element()) {
+                Ok(element) => elements.push(element),
+                Err(error) => {
+                    warn!("Invalid saved attachment: {error}");
+                    elements.push(MultimodalElement {
+                        m_type: "text".into(),
+                        m_content: "[Invalid file attachment]".into(),
+                    });
+                }
+            }
+            continue;
+        }
         if let Some(url) = attachment
             .get("image_url")
             .and_then(|u| u.get("url"))
@@ -230,6 +272,101 @@ fn parse_content_from_value(content: &serde_json::Value) -> ChatContent {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    fn file() -> serde_json::Value {
+        json!({"type": "attachment", "name": "files.zip", "mime": "application/zip",
+            "bytes": 18, "path": format!("attachment-{}.zip", "a".repeat(64))})
+    }
+
+    #[test]
+    fn file_only_send_and_replay_preserve_descriptors_not_payloads() {
+        let mut file = file();
+        file["link_only"] = json!(true);
+        let original = std::slice::from_ref(&file);
+        let validated = validate_content_with_attachments(&json!(""), original).unwrap();
+        let parsed = parse_content_with_attachments(&json!(""), original);
+        assert_eq!(validated, parsed);
+        let message = refact_core::chat_types::ChatMessage {
+            role: "user".into(),
+            content: parsed,
+            ..Default::default()
+        };
+        let value = serde_json::to_value(message).unwrap();
+        let restored: refact_core::chat_types::ChatMessage = serde_json::from_value(value).unwrap();
+        assert_eq!(restored.content, validated);
+        let ChatContent::Multimodal(parts) = restored.content else {
+            panic!()
+        };
+        assert_eq!(parts.len(), 1);
+        assert!(parts[0].is_attachment());
+        assert_eq!(
+            serde_json::from_str::<serde_json::Value>(&parts[0].m_content).unwrap(),
+            file
+        );
+        assert!(parts[0].count_tokens(None, &None).unwrap() > 0);
+        assert_eq!(parts[0].attachment().unwrap().file.bytes, 18);
+    }
+
+    #[test]
+    fn full_tray_reserves_one_context_and_one_message_without_relaxing_the_file_limit() {
+        let mut items = vec![file(); 50];
+        let mut message = file();
+        message["as_message"] = json!(true);
+        items.push(message);
+        let mut context = file();
+        context["name"] = json!("composer-context.md");
+        context["mime"] = json!("text/markdown");
+        context["as_context"] = json!(true);
+        items.push(context.clone());
+        let parsed = validate_content_with_attachments(&json!(""), &items).unwrap();
+        assert_eq!(parsed, parse_content_with_attachments(&json!(""), &items));
+        let ChatContent::Multimodal(parts) = parsed else {
+            panic!()
+        };
+        assert_eq!(parts.len(), 52);
+        assert_eq!(
+            serde_json::from_str::<serde_json::Value>(&parts[51].m_content).unwrap(),
+            context
+        );
+        for extra in [file(), context.clone()] {
+            items.push(extra);
+            assert!(validate_content_with_attachments(&json!(""), &items).is_err());
+            items.pop();
+        }
+        let mut invalid = file();
+        invalid["as_context"] = json!(true);
+        assert!(validate_content_with_attachments(&json!(""), &[invalid]).is_err());
+        context["as_message"] = json!(true);
+        assert!(validate_content_with_attachments(&json!(""), &[context]).is_err());
+    }
+
+    #[test]
+    fn invalid_references_and_ambiguous_consent_are_rejected() {
+        for (field, bad) in [
+            ("path", json!("../other/file.txt")),
+            ("path", json!("attachment-x.txt")),
+            ("name", json!("secret\nfile")),
+            ("name", json!("x/y")),
+            ("bytes", json!(-1)),
+            ("bytes", json!(536870913)),
+            ("edited", json!({"path":"../etc"})),
+        ] {
+            let mut item = file();
+            item[field] = bad;
+            assert!(
+                validate_content_with_attachments(&json!(""), &[item]).is_err(),
+                "{field}"
+            );
+        }
+        let mut item = file();
+        item["upload_model"] = json!("openai/example");
+        item["link_only"] = json!(true);
+        assert!(validate_content_with_attachments(&json!(""), &[item]).is_err());
+        let mut message = file();
+        message["as_message"] = json!(true);
+        assert!(validate_content_with_attachments(&json!("other"), &[message]).is_err());
+        assert!(validate_content_with_attachments(&json!(""), &vec![file(); 51]).is_err());
+    }
 
     #[test]
     fn context_files_use_the_configured_size_limit() {

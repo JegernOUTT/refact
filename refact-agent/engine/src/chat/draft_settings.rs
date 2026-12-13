@@ -207,6 +207,11 @@ pub(super) fn capabilities(model: &ChatModelRecord) -> Value {
         "parallel": model.supports_parallel_tools,
         "strict_tools": model.supports_strict_tools,
         "multimodal": model.supports_multimodality,
+        "supports_vision": model.supports_vision,
+        "supports_audio": model.supports_audio,
+        "supports_video": model.supports_video,
+        "supports_pdf": model.supports_pdf,
+        "supports_file_upload": model.supports_file_upload,
         "selected_provider": model.selected_provider,
     })
 }

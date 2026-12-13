@@ -9800,6 +9800,9 @@ pub fn extract_text_with_image_placeholders_from_json(
                     if m_type.starts_with("image/") {
                         return Some("[image]".to_string());
                     }
+                    if m_type == "attachment" {
+                        return Some("[attachment]".to_string());
+                    }
                 }
                 item.get("text")
                     .and_then(|t| t.as_str())

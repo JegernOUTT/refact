@@ -18,7 +18,7 @@ export const CONFIRMATION_WAIT_MS = 15_000;
 
 export type SubmissionContent = {
   text: string;
-  imageCount: number;
+  attachmentCount: number;
   author?: MessageAuthor;
 };
 

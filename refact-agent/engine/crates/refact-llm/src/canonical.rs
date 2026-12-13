@@ -7,6 +7,14 @@ use crate::params::{CacheControl, CommonParams, ReasoningIntent};
 
 pub use crate::codex::CodexMode;
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AttachmentImage {
+    pub digest: [u8; 32],
+    pub message_id: String,
+    pub slot: Option<usize>,
+    pub may_upload: bool,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct LlmRequest {
     pub model_id: String,
@@ -18,6 +26,8 @@ pub struct LlmRequest {
     pub codex_developer_instructions: bool,
     #[serde(skip)]
     pub codex_mode: Option<CodexMode>,
+    #[serde(skip)]
+    pub attachment_images: std::collections::HashMap<String, Vec<AttachmentImage>>,
     pub messages: Vec<ChatMessage>,
     pub params: CommonParams,
     #[serde(skip)]
@@ -67,6 +77,7 @@ impl LlmRequest {
             append_only_history: false,
             codex_developer_instructions: false,
             codex_mode: None,
+            attachment_images: Default::default(),
             messages,
             params: CommonParams::default(),
             output_token_room: None,

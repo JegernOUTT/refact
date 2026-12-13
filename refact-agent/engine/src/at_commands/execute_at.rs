@@ -70,7 +70,7 @@ pub async fn run_at_commands_locally(
                 .join("\n");
             let images = parts
                 .iter()
-                .filter(|p| p.m_type.starts_with("image/"))
+                .filter(|p| p.is_image() || p.is_attachment())
                 .cloned()
                 .collect::<Vec<_>>();
             (text, Some(images))

@@ -87,6 +87,11 @@ function isCapsMetadata(json: unknown): json is CapsMetadata {
 }
 
 export type CapsModelMetadata = Omit<CodeChatModel, "tokenizer"> & {
+  supports_file_upload?: boolean;
+  supports_pdf?: boolean;
+  supports_vision?: boolean;
+  supports_audio?: boolean;
+  supports_video?: boolean;
   max_thinking_tokens?: number | null;
   supports_temperature?: boolean;
 };
@@ -201,6 +206,21 @@ function readModel(id: string, value: unknown): CapsModelMetadata | undefined {
     enabled: value.enabled,
     supports_tools: value.supports_tools,
     supports_multimodality: value.supports_multimodality,
+    ...(typeof value.supports_file_upload === "boolean"
+      ? { supports_file_upload: value.supports_file_upload }
+      : {}),
+    ...(typeof value.supports_pdf === "boolean"
+      ? { supports_pdf: value.supports_pdf }
+      : {}),
+    ...(typeof value.supports_vision === "boolean"
+      ? { supports_vision: value.supports_vision }
+      : {}),
+    ...(typeof value.supports_audio === "boolean"
+      ? { supports_audio: value.supports_audio }
+      : {}),
+    ...(typeof value.supports_video === "boolean"
+      ? { supports_video: value.supports_video }
+      : {}),
     supports_clicks: value.supports_clicks,
     supports_agent: value.supports_agent,
     reasoning_effort_options: isStringArray(value.reasoning_effort_options)

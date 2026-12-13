@@ -5,6 +5,7 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use base64::{engine::general_purpose::STANDARD, Engine};
 use refact_core::llm_types::WireFormat;
+use refact_llm::canonical::AttachmentImage;
 use reqwest::header::{HeaderMap, AUTHORIZATION};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
@@ -106,8 +107,16 @@ fn image_parts(item: &Value, wire: WireFormat) -> Vec<ImagePart> {
     found
 }
 
+pub(super) fn path_notice(path: &str) -> String {
+    format!("Local image artifact: {path} (relative to ARTIFACTS_DIR in Python; copy to a new file before editing)")
+}
+
+pub(super) fn max_path_notice_chars() -> usize {
+    path_notice("").len() + super::image_artifacts::MAX_NAME_LEN + "\n\n".len()
+}
+
 fn add_path(item: &mut Value, wire: WireFormat, pointer: &str, path: &str) {
-    let text = format!("Local image artifact: {path} (relative to ARTIFACTS_DIR in Python; copy to a new file before editing)");
+    let text = path_notice(path);
     if wire == WireFormat::OllamaNative {
         let prior = item["content"].as_str().unwrap_or_default();
         item["content"] = json!(format!("{prior}\n\n{text}"));
@@ -157,9 +166,22 @@ fn item_list(body: &mut Value, wire: WireFormat) -> Option<&mut Vec<Value>> {
     body.pointer_mut(pointer)?.as_array_mut()
 }
 
-fn cache_key(url: &str, headers: &HeaderMap, mime: &str, bytes: &[u8]) -> String {
+fn cache_key(
+    url: &str,
+    headers: &HeaderMap,
+    mime: &str,
+    bytes: &[u8],
+    message_id: &str,
+    slot: usize,
+) -> String {
     let mut digest = Sha256::new();
-    for part in [url.as_bytes(), mime.as_bytes(), bytes] {
+    for part in [
+        url.as_bytes(),
+        mime.as_bytes(),
+        bytes,
+        message_id.as_bytes(),
+        &(slot as u64).to_le_bytes(),
+    ] {
         digest.update((part.len() as u64).to_le_bytes());
         digest.update(part);
     }
@@ -205,17 +227,28 @@ async fn file_reference<F, Fut>(
     headers: &HeaderMap,
     mime: &str,
     bytes: &[u8],
+    image: &AttachmentImage,
     previously_sent: bool,
     authorize: &F,
-) -> Result<String, LlmStreamError>
+) -> Result<Option<String>, LlmStreamError>
 where
     F: Fn() -> Fut,
     Fut: std::future::Future<Output = Result<(), LlmStreamError>>,
 {
+    let Some(slot) = image.slot else {
+        return Ok(None);
+    };
     let _lock = UPLOAD_LOCK.lock().await;
     let dir = workspace.dir().join("image-file-refs");
     crate::chat::trajectories::ensure_real_dir_tree(&dir).await?;
-    let entry = dir.join(cache_key(url, headers, mime, bytes));
+    let entry = dir.join(cache_key(
+        url,
+        headers,
+        mime,
+        bytes,
+        &image.message_id,
+        slot,
+    ));
     let now = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map_err(|e| e.to_string())?
@@ -225,11 +258,11 @@ where
             return Err("Invalid cached image file reference".to_owned().into());
         }
         if cached.expires_at_unix.is_some_and(|expiry| expiry > now) {
-            return Ok(cached.reference);
+            return Ok(Some(cached.reference));
         }
     }
-    if previously_sent {
-        return Err("A previously sent image file reference expired or is missing. Rebuild the chat context or start a new chat before continuing.".to_owned().into());
+    if previously_sent || !image.may_upload {
+        return Ok(None);
     }
     let client = CLIENT
         .get_or_init(|| {
@@ -250,7 +283,7 @@ where
         &serde_json::to_vec(&value).map_err(|e| e.to_string())?,
     )
     .await?;
-    Ok(value.reference)
+    Ok(Some(value.reference))
 }
 
 pub(super) async fn project<F, Fut>(
@@ -260,7 +293,8 @@ pub(super) async fn project<F, Fut>(
     http: &mut HttpParts,
     start: usize,
     previous_len: usize,
-    direct_transport: bool,
+    attachments: &HashMap<usize, AttachmentImage>,
+    allow_uploads: bool,
     authorize: F,
 ) -> Result<bool, LlmStreamError>
 where
@@ -270,7 +304,8 @@ where
     let Some(items) = item_list(&mut http.body, wire) else {
         return Ok(false);
     };
-    let kind = direct_transport
+    let mut occurrence = 0;
+    let kind = allow_uploads
         .then(|| ImageFiles::for_route(wire, &http.url))
         .flatten()
         .filter(|kind| http.headers.contains_key(kind.credential_header()));
@@ -298,43 +333,58 @@ where
             } else {
                 &image.mime
             };
-            let key = format!("{mime}:{}", hex::encode(Sha256::digest(&bytes)));
-            let path = match paths.get(&key) {
-                Some(path) => path.clone(),
-                None => {
-                    let path =
-                        super::image_artifacts::save(app, chat_id, mime, &bytes).await?;
-                    paths.insert(key, path.clone());
-                    path
+            let digest: [u8; 32] = Sha256::digest(&bytes).into();
+            let attachment = attachments.get(&occurrence).filter(|a| a.digest == digest);
+            occurrence += 1;
+            if attachment.is_none() {
+                let key = format!("{mime}:{}", hex::encode(digest));
+                let path = match paths.get(&key) {
+                    Some(path) => path.clone(),
+                    None => {
+                        let path = super::image_artifacts::save(app, chat_id, mime, &bytes).await?;
+                        paths.insert(key, path.clone());
+                        path
+                    }
+                };
+                if index >= start {
+                    add_path(item, wire, &image.pointer, &path);
+                    changed = true;
                 }
-            };
+                continue;
+            }
             if index < start {
                 continue;
             }
-            add_path(item, wire, &image.pointer, &path);
-            changed = true;
-            if let Some(kind) = kind {
+            if let (Some(kind), Some(attachment)) = (
+                kind,
+                attachment.filter(|a| a.may_upload || index < previous_len),
+            ) {
                 let workspace = match &workspace {
                     Some(workspace) => workspace,
                     None => workspace.insert(PythonWorkspace::for_chat(app, chat_id).await?),
                 };
-                let reference = file_reference(
+                let Some(reference) = file_reference(
                     workspace,
                     kind,
                     &http.url,
                     &http.headers,
                     mime,
                     &bytes,
+                    attachment,
                     index < previous_len,
                     &authorize,
                 )
-                .await?;
+                .await?
+                else {
+                    continue;
+                };
                 apply_reference(
                     item.pointer_mut(&image.pointer).expect("image part"),
                     kind,
                     mime,
                     &reference,
                 );
+                changed = true;
                 anthropic_file_references |= kind == ImageFiles::Anthropic;
             }
         }
@@ -400,6 +450,7 @@ mod tests {
             &mut http,
             1,
             1,
+            &HashMap::new(),
             true,
             || async { panic!("unsupported route must not upload") }
         )
@@ -454,6 +505,181 @@ mod tests {
                 .file_name(),
             name
         );
+    }
+
+    #[tokio::test]
+    async fn paperclip_approval_for_a_repeat_does_not_try_to_upload_an_earlier_inline_copy() {
+        let app = AppState::from_gcx(crate::global_context::tests::make_test_gcx().await).await;
+        let id = uuid::Uuid::new_v4().to_string();
+        let url = format!("data:image/png;base64,{PNG}");
+        let message = json!({"role":"user","content":[{"type":"input_image","image_url":url}]});
+        let mut http = HttpParts {
+            url: "https://api.openai.com/v1/responses".into(),
+            headers: HeaderMap::new(),
+            body: json!({"input":[message.clone(),message]}),
+        };
+        http.headers
+            .insert(AUTHORIZATION, "Bearer fixture".parse().unwrap());
+        let bytes = STANDARD.decode(PNG).unwrap();
+        let digest = Sha256::digest(&bytes).into();
+        let approved = HashMap::from([
+            (
+                0,
+                AttachmentImage {
+                    digest,
+                    message_id: "old".into(),
+                    slot: Some(0),
+                    may_upload: false,
+                },
+            ),
+            (
+                1,
+                AttachmentImage {
+                    digest,
+                    message_id: "new".into(),
+                    slot: Some(0),
+                    may_upload: true,
+                },
+            ),
+        ]);
+        let result = project(
+            &app,
+            &id,
+            WireFormat::OpenaiResponses,
+            &mut http,
+            0,
+            1,
+            &approved,
+            true,
+            || async { Err("stopped before sending".to_owned().into()) },
+        )
+        .await;
+        assert_eq!(result.unwrap_err().message, "stopped before sending");
+        assert_eq!(http.body["input"][0]["content"][0]["image_url"], url);
+        let workspace = PythonWorkspace::for_chat(&app, &id).await.unwrap();
+        let key = cache_key(&http.url, &http.headers, "image/png", &bytes, "new", 0);
+        std::fs::write(
+            workspace.dir().join("image-file-refs").join(key),
+            json!({"reference":"file-cached", "expires_at_unix":u64::MAX}).to_string(),
+        )
+        .unwrap();
+        let before = http.body.clone();
+        for historical in [false, true] {
+            http.body = before.clone();
+            let mut images = approved.clone();
+            images.get_mut(&1).unwrap().may_upload = !historical;
+            assert!(project(
+                &app,
+                &id,
+                WireFormat::OpenaiResponses,
+                &mut http,
+                0,
+                if historical { 2 } else { 1 },
+                &images,
+                true,
+                || async { panic!("replay must never upload") }
+            )
+            .await
+            .unwrap());
+            assert_eq!(http.body["input"][0], before["input"][0]);
+            assert_eq!(
+                http.body["input"][1]["content"],
+                json!([{"type":"input_image","file_id":"file-cached"}])
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn paperclip_identical_images_in_one_message_replay_their_own_reference_only() {
+        let app = AppState::from_gcx(crate::global_context::tests::make_test_gcx().await).await;
+        let id = uuid::Uuid::new_v4().to_string();
+        let url = format!("data:image/png;base64,{PNG}");
+        let block = json!({"type":"input_image", "image_url":url});
+        let mut http = HttpParts {
+            url: "https://api.openai.com/v1/responses".into(),
+            headers: HeaderMap::new(),
+            body: json!({"input":[{"role":"user","content":[block,block]}]}),
+        };
+        http.headers
+            .insert(AUTHORIZATION, "Bearer fixture".parse().unwrap());
+        let bytes = STANDARD.decode(PNG).unwrap();
+        let digest = Sha256::digest(&bytes).into();
+        let images = HashMap::from([0, 1].map(|slot| {
+            (
+                slot,
+                AttachmentImage {
+                    digest,
+                    message_id: "same".into(),
+                    slot: Some(slot),
+                    may_upload: false,
+                },
+            )
+        }));
+        let workspace = PythonWorkspace::for_chat(&app, &id).await.unwrap();
+        let dir = workspace.dir().join("image-file-refs");
+        std::fs::create_dir_all(&dir).unwrap();
+        let key = cache_key(&http.url, &http.headers, "image/png", &bytes, "same", 1);
+        std::fs::write(
+            dir.join(key),
+            json!({"reference":"file-second", "expires_at_unix":u64::MAX}).to_string(),
+        )
+        .unwrap();
+        assert!(project(
+            &app,
+            &id,
+            WireFormat::OpenaiResponses,
+            &mut http,
+            0,
+            1,
+            &images,
+            true,
+            || async { panic!("replay must never upload") }
+        )
+        .await
+        .unwrap());
+        assert_eq!(
+            http.body["input"][0]["content"],
+            json!([block,{"type":"input_image","file_id":"file-second"}])
+        );
+    }
+
+    #[tokio::test]
+    async fn direct_route_does_not_upload_without_consent_for_these_bytes() {
+        let app = AppState::from_gcx(crate::global_context::tests::make_test_gcx().await).await;
+        let id = uuid::Uuid::new_v4().to_string();
+        let url = format!("data:image/png;base64,{PNG}");
+        let mut http = HttpParts {
+            url: "https://api.openai.com/v1/responses".into(),
+            headers: HeaderMap::new(),
+            body: json!({"input":[{"role":"user","content":[{"type":"input_image", "image_url":url}]}]}),
+        };
+        http.headers
+            .insert(AUTHORIZATION, "Bearer fixture".parse().unwrap());
+        let approved = HashMap::from([(
+            0,
+            AttachmentImage {
+                digest: [0; 32],
+                message_id: "new".into(),
+                slot: Some(0),
+                may_upload: true,
+            },
+        )]);
+        project(
+            &app,
+            &id,
+            WireFormat::OpenaiResponses,
+            &mut http,
+            0,
+            0,
+            &approved,
+            true,
+            || async { panic!("no consent for this file") },
+        )
+        .await
+        .unwrap();
+        let part = &http.body["input"][0]["content"][0];
+        assert_eq!(part["image_url"], url);
+        assert!(part.get("file_id").is_none());
     }
 
     #[test]

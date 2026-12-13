@@ -19,16 +19,17 @@ pub const GEMINI_API_BASE_URL: &str = "https://generativelanguage.googleapis.com
 pub struct GoogleCloudCodeAdapter;
 
 impl LlmWireAdapter for GoogleCloudCodeAdapter {
-    fn build_http(
+    fn build_http_with_images(
         &self,
         req: &LlmRequest,
         settings: &AdapterSettings,
+        wire_images: &mut crate::adapter::WireImages,
     ) -> Result<HttpParts, String> {
         if settings.endpoint.trim_end_matches('/') == GEMINI_API_BASE_URL {
-            return build_public_gemini_http(req, settings, false);
+            return build_public_gemini_http(req, settings, false, wire_images);
         }
         if crate::provider_quirks::is_opencode_inference_endpoint(&settings.endpoint, "google/v1beta") {
-            return build_public_gemini_http(req, settings, true);
+            return build_public_gemini_http(req, settings, true, wire_images);
         }
 
         let mut extra_headers = settings.extra_headers.clone();
@@ -57,7 +58,7 @@ impl LlmWireAdapter for GoogleCloudCodeAdapter {
         }
         insert_extra_headers(&mut headers, &extra_headers);
 
-        let mut inner = generate_content_body(req, settings, false);
+        let mut inner = generate_content_body(req, settings, false, wire_images);
         let session_id = session_id(&req.messages);
         inner.insert("sessionId".to_string(), json!(session_id));
         let request_id = request_id(&project, &settings.model_name, &inner);
@@ -356,6 +357,7 @@ fn build_public_gemini_http(
     req: &LlmRequest,
     settings: &AdapterSettings,
     opencode: bool,
+    wire_images: &mut crate::adapter::WireImages,
 ) -> Result<HttpParts, String> {
     if !settings.auth_token.is_empty() || settings.extra_headers.contains_key(PROJECT_HEADER) {
         return Err("Antigravity Cloud Code credentials cannot be used with public Gemini".into());
@@ -384,7 +386,7 @@ fn build_public_gemini_http(
     Ok(HttpParts {
         url: format!("{base}/models/{model}:streamGenerateContent?alt=sse"),
         headers,
-        body: Value::Object(generate_content_body(req, settings, true)),
+        body: Value::Object(generate_content_body(req, settings, true, wire_images)),
     })
 }
 
@@ -392,8 +394,10 @@ fn generate_content_body(
     req: &LlmRequest,
     settings: &AdapterSettings,
     public: bool,
+    wire_images: &mut crate::adapter::WireImages,
 ) -> Map<String, Value> {
-    let (system, contents) = convert_history(&req.messages, req.append_only_history, public);
+    let (system, contents) =
+        convert_history(&req.messages, req.append_only_history, public, wire_images);
     let mut inner = Map::new();
     inner.insert("contents".to_string(), Value::Array(contents));
     if !system.is_empty() {
@@ -484,10 +488,15 @@ fn generate_content_body(
 
 #[cfg(test)]
 fn convert_messages(messages: &[ChatMessage]) -> (String, Vec<Value>) {
-    convert_history(messages, false, false)
+    convert_history(messages, false, false, &mut Default::default())
 }
 
-fn convert_history(messages: &[ChatMessage], append_only: bool, public: bool) -> (String, Vec<Value>) {
+fn convert_history(
+    messages: &[ChatMessage],
+    append_only: bool,
+    public: bool,
+    wire_images: &mut crate::adapter::WireImages,
+) -> (String, Vec<Value>) {
     let mut systems = Vec::new();
     let mut contents = Vec::new();
     let mut call_names = HashMap::new();
@@ -527,14 +536,14 @@ fn convert_history(messages: &[ChatMessage], append_only: bool, public: bool) ->
         }
 
         let (role, parts) = match message.role.as_str() {
-            "user" => ("user", content_parts(&message.content)),
-            "event" if is_agent_launch_prompt(message) => ("user", content_parts(&message.content)),
+            "user" => ("user", content_parts(message)),
+            "event" if is_agent_launch_prompt(message) => ("user", content_parts(message)),
             "assistant" => {
                 let parts = if let Some(parts) = exact_cloud_code_parts(message) {
                     parts
                 } else {
                     let mut parts = signed_thinking_parts(message);
-                    parts.extend(content_parts(&message.content));
+                    parts.extend(content_parts(message));
                     if let Some(calls) = message.tool_calls.as_ref() {
                         for call in calls {
                             if call.function.name.is_empty() {
@@ -593,9 +602,11 @@ fn convert_history(messages: &[ChatMessage], append_only: bool, public: bool) ->
                     part["functionResponse"]["id"] = json!(message.tool_call_id);
                 }
                 if public {
-                    tool_images.extend(
-                        content_parts(&message.content).into_iter().filter(|part| part.get("inlineData").is_some()),
-                    );
+                    let images = content_parts(message).into_iter().filter(is_inline_image);
+                    for image in images {
+                        wire_images.record(message, 1);
+                        tool_images.push(image);
+                    }
                 }
                 ("user", vec![part])
             }
@@ -605,6 +616,10 @@ fn convert_history(messages: &[ChatMessage], append_only: bool, public: bool) ->
         if parts.is_empty() {
             continue;
         }
+        wire_images.record(
+            message,
+            parts.iter().filter(|part| is_inline_image(part)).count(),
+        );
         let is_tool_result = matches!(message.role.as_str(), "tool" | "diff");
         if !is_tool_result && !tool_images.is_empty() {
             push_merged_content(&mut contents, "user", std::mem::take(&mut tool_images));
@@ -806,14 +821,26 @@ fn exact_parts_match_message(parts: &[Value], message: &ChatMessage) -> bool {
     )
 }
 
-fn content_parts(content: &ChatContent) -> Vec<Value> {
+fn is_inline_image(part: &Value) -> bool {
+    part["inlineData"]["mimeType"]
+        .as_str()
+        .is_some_and(|mime| mime.starts_with("image/"))
+}
+
+fn content_parts(message: &ChatMessage) -> Vec<Value> {
+    let content = &message.content;
     match content {
         ChatContent::Multimodal(elements) => elements
             .iter()
             .filter_map(|element| {
                 if element.is_text() {
                     Some(json!({"text": element.m_content}))
-                } else if element.is_image() {
+                } else if element.is_image()
+                    || (message.role == "user"
+                        && (element.m_type.starts_with("audio/")
+                            || element.m_type.starts_with("video/")
+                            || element.m_type == "application/pdf"))
+                {
                     Some(json!({
                         "inlineData": {
                             "mimeType": element.m_type,
@@ -1361,6 +1388,35 @@ mod tests {
         settings.api_key = "test-gemini-key".to_string();
         settings.extra_headers.clear();
         settings
+    }
+
+    #[test]
+    fn google_serializes_user_audio_video_and_pdf_without_rendering_other_files_as_text() {
+        let mut message = ChatMessage::new("user".into(), String::new());
+        message.content = serde_json::from_value(json!([
+            {"m_type": "audio/wav", "m_content": "YQ=="},
+            {"m_type": "text", "m_content": "Review"},
+            {"m_type": "application/octet-stream", "m_content": "private-data"},
+            {"m_type": "video/webm", "m_content": "Yg=="},
+            {"m_type": "attachment", "m_content": r#"{"blob":"private"}"#},
+            {"m_type": "application/pdf", "m_content": "Yw=="}
+        ]))
+        .unwrap();
+        let request = LlmRequest::new("test".into(), vec![message]);
+        let expected = json!([
+            {"inlineData": {"mimeType": "audio/wav", "data": "YQ=="}},
+            {"text": "Review"},
+            {"inlineData": {"mimeType": "video/webm", "data": "Yg=="}},
+            {"inlineData": {"mimeType": "application/pdf", "data": "Yw=="}}
+        ]);
+        let public = GoogleCloudCodeAdapter
+            .build_http(&request, &public_settings())
+            .unwrap();
+        let cloud = GoogleCloudCodeAdapter
+            .build_http(&request, &cloudcode_settings(true, "test"))
+            .unwrap();
+        assert_eq!(public.body["contents"][0]["parts"], expected);
+        assert_eq!(cloud.body["request"]["contents"][0]["parts"], expected);
     }
 
     #[test]

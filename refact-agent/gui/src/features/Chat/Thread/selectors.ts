@@ -69,6 +69,10 @@ const EMPTY_PLAN_HISTORY: PlanHistoryItem[] = [];
 export const PLAN_SYNTHESIS_SEPARATOR = "\n\n---\n\n## Plan updates\n\n";
 const EMPTY_QUEUED: QueuedItem[] = [];
 const EMPTY_PAUSE_REASONS: ThreadConfirmation["pause_reasons"] = [];
+const EMPTY_ATTACHMENTS: import("../../../utils/attachmentFiles").DraftAttachment[] =
+  [];
+export const selectThreadAttachments = (state: RootState, chatId: string) =>
+  state.chat.threads[chatId]?.attached_files ?? EMPTY_ATTACHMENTS;
 const EMPTY_IMAGES: ImageFile[] = [];
 const EMPTY_TOOL_RESULTS: ToolResult[] = [];
 const EMPTY_TOOL_RESULTS_BY_ID: ReadonlyMap<string, ToolResult> = new Map();

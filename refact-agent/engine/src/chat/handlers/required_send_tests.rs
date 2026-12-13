@@ -149,6 +149,49 @@ fn assert_one_admission(live: &ChatSession, id: &str) {
 }
 
 #[tokio::test]
+async fn paperclip_file_only_send_requires_this_chats_complete_file_and_preserves_receipt_identity()
+{
+    let fixture = Fixture::new().await;
+    let bytes = b"local data";
+    let path =
+        crate::chat::attachment_store::save_bytes(&fixture.app, &fixture.chat_id, "txt", bytes)
+            .await
+            .unwrap();
+    let body = json!({"type":"user_message", "client_request_id":SEND_ID, "content":"",
+        "attachments":[{"type":"attachment", "path":path, "name":"notes.txt", "mime":"text/plain", "bytes":bytes.len()}]});
+    let mut missing = body.clone();
+    missing["attachments"][0]["path"] = json!(format!("attachment-{}.txt", "0".repeat(64)));
+    let (status, error) = fixture.send(missing).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    assert_eq!(error["code"], "invalid_content");
+    assert_pending_admission(&*fixture.session.lock().await);
+    assert_eq!(
+        fixture.send(body.clone()).await,
+        (StatusCode::ACCEPTED, fixture.queued())
+    );
+    assert_eq!(
+        fixture.send(body.clone()).await,
+        (StatusCode::OK, fixture.duplicate())
+    );
+    let mut changed = body;
+    changed["attachments"][0]["link_only"] = json!(true);
+    assert_eq!(fixture.send(changed).await.0, StatusCode::CONFLICT);
+    let live = fixture.session.lock().await;
+    assert_one_admission(&live, SEND_ID);
+    let mut queued = live.command_queue[0].clone();
+    assert_eq!(queued.to_queued_item().preview, "[1 attachment]");
+    let ChatCommand::UserMessage {
+        content, ..
+    } = &mut queued.command
+    else {
+        panic!()
+    };
+    *content = json!("summarize");
+    assert_eq!(queued.to_queued_item().preview, "[1 attachment] summarize");
+    assert!(queued.to_queued_item().content.is_empty());
+}
+
+#[tokio::test]
 async fn no_registration_accepts_then_deduplicates_identical_input_only() {
     let mut fixture = Fixture::new().await;
     let body = fixture.user_message(SEND_ID, &[]);

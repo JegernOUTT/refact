@@ -4585,6 +4585,7 @@ async fn prepare_owned_llm_stream_request(
     };
 
     let model_id = request.model_id.clone();
+    let mut wire_images = refact_llm::adapter::WireImages::take_from(&mut request);
     let request_message_count = request.messages.len();
     let chat_id = params.chat_id.clone();
     let request_chat_id = chat_id.clone();
@@ -4617,7 +4618,7 @@ async fn prepare_owned_llm_stream_request(
         None
     };
     let flattened_paths = FLATTENED_CONTEXT_PATHS.try_with(Arc::clone).unwrap_or_default();
-    let (mut http_parts, adapter_settings, filename, tool_order) = tokio::select! {
+    let (mut http_parts, adapter_settings, filename, tool_order, attachment_images) = tokio::select! {
         biased;
         _ = wait_for_abort_signal(params.abort_token.clone()) => {
             return Err(LlmStreamError::new(ABORT_ERROR_MESSAGE, false));
@@ -4631,7 +4632,7 @@ async fn prepare_owned_llm_stream_request(
             let (mut http_parts, tool_order) = if append_only && litellm && wire_format == WireFormat::OpenaiChatCompletions {
                 filename_filter::check_messages(&gcx, &request.messages, &model.id)?;
                 let (parts, order) = crate::llm::adapters::openai_chat::OpenAiChatAdapter
-                    .build_http_before_tool_result_order(&request, &adapter_settings)
+                    .build_http_before_tool_result_order(&request, &adapter_settings, &mut wire_images)
                     .map_err(|error| format!("Failed to build LLM request: {error}"))?;
                 (parts, Some(order))
             } else if audit_secondary_request {
@@ -4639,7 +4640,7 @@ async fn prepare_owned_llm_stream_request(
             } else {
                 filename_filter::check_messages(&gcx, &request.messages, &model.id)?;
                 let parts = adapter
-                    .build_http(&request, &adapter_settings)
+                    .build_http_with_images(&request, &adapter_settings, &mut wire_images)
                     .map_err(|error| format!("Failed to build LLM request: {error}"))?;
                 (parts, None)
             };
@@ -4653,7 +4654,7 @@ async fn prepare_owned_llm_stream_request(
                 mcp_skill_servers: filename_filter::mcp_skill_servers(&request.messages),
                 model: model.id,
             };
-            Ok((http_parts, adapter_settings, filename, tool_order))
+            Ok((http_parts, adapter_settings, filename, tool_order, wire_images.attachments))
         }) => prepared?,
     };
     let mut fence = RequestFence {
@@ -4684,12 +4685,10 @@ async fn prepare_owned_llm_stream_request(
     let image_start = previous.and_then(|old| old.image_projection_start);
     let start = image_start.unwrap_or(previous_len);
     // Durable runs send images only through the fenced prompt, not a separate upload.
-    let direct_transport = params.goal_run.is_none()
-        && !params
-            .model_rec
-            .extra_headers
-            .contains_key(refact_core::claude_backend::CLAUDE_TRANSPORT_HEADER)
-        && params.model_rec.credential.is_none();
+    let allow_uploads = params.goal_run.is_none()
+        && !audit_secondary_request
+        && model_id == params.model_rec.id
+        && super::supports_image_file_upload(&params.model_rec);
     let mutated = if let Some(id) = chat_id.as_deref() {
         let authorize = || async {
             verify_provider_request().await?;
@@ -4711,7 +4710,8 @@ async fn prepare_owned_llm_stream_request(
                 return Err(LlmStreamError::new(ABORT_ERROR_MESSAGE, false));
             }
             result = super::image_dispatch::project(
-                app, id, wire_format, &mut http_parts, start, previous_len, direct_transport, authorize,
+                app, id, wire_format, &mut http_parts, start, previous_len,
+                &attachment_images, allow_uploads, authorize,
             ) => result?,
         }
     } else {

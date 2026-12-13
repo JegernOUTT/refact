@@ -307,7 +307,7 @@ impl GoogleAntigravityProvider {
                     .map(|value| value as usize),
                 supports_tools: Some(SUPPORTS_TOOLS),
                 supports_parallel_tools: Some(SUPPORTS_TOOLS),
-                supports_multimodality: Some(supports_images),
+                supports_vision: Some(supports_images),
                 supports_video: metadata
                     .get("supportsVideo")
                     .and_then(|value| value.as_bool())

@@ -1,5 +1,6 @@
 import React, { useCallback, useEffect, useState } from "react";
 import { Check, Copy, FileText, X } from "lucide-react";
+import { fileTypeIcon } from "../../features/Workspace/FilesPanel/fileTypeIcon";
 import { Dialog } from "../ui";
 import { KitIconButton, KitTooltip } from "../ComposerKit";
 import styles from "./AttachmentTile.module.css";
@@ -45,6 +46,15 @@ export type AttachmentTileProps =
       onRemove?: () => void;
     }
   | {
+      kind: "attachment";
+      id: string;
+      name: string;
+      src?: string;
+      canPreview: boolean;
+      details: React.ReactNode;
+      onRemove?: () => void;
+    }
+  | {
       kind: "file";
       id: string;
       name: string;
@@ -61,38 +71,79 @@ export type AttachmentTileProps =
       copyText: string;
     };
 
-const ImageTile: React.FC<{
-  src: string;
-  name: string;
-  onRemove?: () => void;
-}> = ({ src, name, onRemove }) => {
+const PreviewTile: React.FC<
+  Extract<AttachmentTileProps, { kind: "image" | "attachment" }>
+> = (props) => {
+  const { src, name, onRemove } = props;
+  const Icon = fileTypeIcon(name);
+  const canPreview = props.kind === "image" || props.canPreview;
+  const removeLabel =
+    props.kind === "image" ? "Remove image" : `Remove ${name}`;
+  const [failedSrc, setFailedSrc] = useState<string>();
   return (
-    <div className={`${styles.chip} rf-enter`}>
+    <div
+      className={`${styles.chip} rf-enter`}
+      role="region"
+      aria-label={`Attachment: ${name}`}
+      onClick={(e) => e.stopPropagation()}
+    >
       <Dialog>
         <Dialog.Trigger asChild>
           <button
-            aria-label={`Preview ${name}`}
+            aria-label={
+              canPreview ? `Preview ${name}` : `Attachment details: ${name}`
+            }
             className={styles.imageTrigger}
             type="button"
+            title={name}
           >
-            <img src={src} alt="" className={styles.imageThumbnail} />
+            {src && src !== failedSrc ? (
+              <img
+                src={src}
+                alt=""
+                className={styles.imageThumbnail}
+                onError={() => setFailedSrc(src)}
+              />
+            ) : (
+              <Icon aria-hidden="true" className={styles.icon} />
+            )}
             <span className={styles.filename}>{name}</span>
           </button>
         </Dialog.Trigger>
-        <Dialog.Content maxWidth="800px">
-          <img className={styles.previewImage} src={src} alt={name} />
+        <Dialog.Content
+          maxWidth="800px"
+          aria-describedby={undefined}
+          onOpenAutoFocus={(event) => {
+            event.preventDefault();
+            if (event.target instanceof HTMLElement) event.target.focus();
+          }}
+        >
+          <Dialog.Title className={styles.dialogTitle} aria-label={name}>
+            <span className={styles.filename} title={name}>
+              {name}
+            </span>
+            <KitTooltip label="Close">
+              <Dialog.Close asChild>
+                <KitIconButton aria-label="Close" icon={X} />
+              </Dialog.Close>
+            </KitTooltip>
+          </Dialog.Title>
+          {props.kind === "image" ? (
+            <img className={styles.previewImage} src={props.src} alt={name} />
+          ) : (
+            props.details
+          )}
         </Dialog.Content>
       </Dialog>
       {onRemove && (
         <span className={styles.actions}>
-          <KitIconButton
-            aria-label="Remove image"
-            icon={X}
-            onClick={(e) => {
-              e.stopPropagation();
-              onRemove();
-            }}
-          />
+          <KitTooltip label={removeLabel}>
+            <KitIconButton
+              aria-label={removeLabel}
+              icon={X}
+              onClick={onRemove}
+            />
+          </KitTooltip>
         </span>
       )}
     </div>
@@ -247,13 +298,8 @@ const PlainTextTile: React.FC<{
 export const AttachmentTile: React.FC<AttachmentTileProps> = (props) => {
   switch (props.kind) {
     case "image":
-      return (
-        <ImageTile
-          src={props.src}
-          name={props.name}
-          onRemove={props.onRemove}
-        />
-      );
+    case "attachment":
+      return <PreviewTile {...props} />;
     case "file":
       return (
         <FileTile

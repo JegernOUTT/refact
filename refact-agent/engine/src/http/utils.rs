@@ -13,6 +13,9 @@ pub(super) fn private_request(path: &str) -> bool {
         return true;
     }
     let Some(path) = path.strip_prefix("/chats/") else { return false };
+    if path.split('/').nth(1) == Some("attachments") {
+        return true;
+    }
     let mut parts = path.split('/');
     matches!((parts.next(), parts.next(), parts.next(), parts.next()),
         (Some(chat), Some("submissions"), Some(request), None) if !chat.is_empty() && !request.is_empty())

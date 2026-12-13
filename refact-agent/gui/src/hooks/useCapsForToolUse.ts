@@ -91,8 +91,7 @@ export function useCapsForToolUse() {
     const models = caps.data?.chat_models;
     const item = models?.[currentModel];
     if (!item) return false;
-    if (!item.supports_multimodality) return false;
-    return true;
+    return item.supports_vision ?? item.supports_multimodality;
   }, [caps.data?.chat_models, currentModel]);
 
   const modelsSupportingTools = useMemo(() => {

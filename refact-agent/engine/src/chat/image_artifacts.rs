@@ -82,6 +82,8 @@ fn long_artifact_paths_distinguish_unicode_spaces_from_dos_device_names() {
     }
 }
 
+pub(super) const MAX_NAME_LEN: usize = "model-image-".len() + 64 + ".webp".len();
+
 fn image_filename(mime: &str, bytes: &[u8]) -> Result<String, String> {
     let format = image::guess_format(bytes).map_err(|_| "Unsupported image artifact format")?;
     let extension = match (mime, format) {

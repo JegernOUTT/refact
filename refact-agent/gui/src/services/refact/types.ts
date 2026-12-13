@@ -668,6 +668,69 @@ export interface ChatContextFileMessage extends BaseMessage {
   tool_call_id?: string;
 }
 
+export type AttachmentFileRef = {
+  name: string;
+  mime: string;
+  bytes: number;
+  path: string;
+};
+
+export type ChatAttachment = AttachmentFileRef & {
+  type: "attachment";
+  edited?: AttachmentFileRef;
+  upload_model?: string;
+  link_only?: true;
+  as_message?: true;
+  as_context?: true;
+};
+
+function attachmentFileRef(value: unknown): AttachmentFileRef | null {
+  if (
+    !isRecord(value) ||
+    typeof value.name !== "string" ||
+    typeof value.mime !== "string" ||
+    typeof value.bytes !== "number" ||
+    !Number.isSafeInteger(value.bytes) ||
+    value.bytes < 0 ||
+    value.bytes > 512 * 1024 * 1024 ||
+    typeof value.path !== "string" ||
+    !/^attachment-[a-f0-9]{64}\.[a-z0-9]{1,12}$/u.test(value.path)
+  )
+    return null;
+  const { name, mime, bytes, path } = value;
+  return { name, mime, bytes, path };
+}
+
+export function decodeChatAttachment(part: unknown): ChatAttachment | null {
+  if (
+    !isRecord(part) ||
+    part.m_type !== "attachment" ||
+    typeof part.m_content !== "string"
+  )
+    return null;
+  let value: unknown;
+  try {
+    value = JSON.parse(part.m_content);
+  } catch {
+    return null;
+  }
+  if (!isRecord(value) || value.type !== "attachment") return null;
+  const file = attachmentFileRef(value);
+  const edited = attachmentFileRef(value.edited);
+  if (!file || (value.edited !== undefined && !edited)) return null;
+  return {
+    type: "attachment",
+    ...file,
+    ...(edited && { edited }),
+    ...(typeof value.upload_model === "string" && {
+      upload_model: value.upload_model,
+    }),
+    ...(value.link_only === true && { link_only: true }),
+    ...(value.as_message === true && { as_message: true }),
+    ...(value.as_context === true && { as_context: true }),
+  };
+}
+
 export type UserImage = {
   type: "image_url";
   image_url: { url: string };

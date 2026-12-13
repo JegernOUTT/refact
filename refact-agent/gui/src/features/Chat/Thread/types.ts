@@ -293,6 +293,7 @@ export type ChatThreadRuntime = {
   command_acks?: Record<string, { accepted: boolean; result: unknown }>;
   cancelled_command_ids?: string[];
   send_immediately: boolean;
+  attached_files?: import("../../../utils/attachmentFiles").DraftAttachment[];
   attached_images: ImageFile[];
   attached_text_files: TextFile[];
   background_agents: Record<string, BackgroundAgentSummary>;

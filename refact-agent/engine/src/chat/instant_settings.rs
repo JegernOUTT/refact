@@ -460,6 +460,7 @@ impl ChatSession {
 /// Ordinary settings captured for a Send before preparation. Authority fields stay live.
 #[derive(Clone, Debug, PartialEq)]
 pub(crate) struct PinnedOrdinary {
+    pub(in crate::chat) upload_consent: Option<Arc<crate::chat::attachments::UploadConsent>>,
     model: String,
     generation_baseline: Option<refact_chat_api::GenerationBaseline>,
     mode: String,
@@ -481,6 +482,7 @@ pub(crate) struct PinnedOrdinary {
 impl PinnedOrdinary {
     pub(crate) fn capture(thread: &ThreadParams) -> Self {
         Self {
+            upload_consent: None,
             model: thread.model.clone(),
             generation_baseline: thread.generation_baseline.clone(),
             mode: thread.mode.clone(),

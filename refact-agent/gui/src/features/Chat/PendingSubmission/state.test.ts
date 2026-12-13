@@ -23,7 +23,7 @@ function fixture() {
   const store = setUpStore({ chat });
   const pending = beginPendingSubmission(store, chatId, {
     text: "original project prompt",
-    imageCount: 0,
+    attachmentCount: 0,
   });
   pending.sending();
   return { store, chatId, pending };

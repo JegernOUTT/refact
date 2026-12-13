@@ -850,6 +850,7 @@ pub struct LiveModelFields {
     pub supports_parallel_tools: Option<bool>,
     pub supports_strict_tools: Option<bool>,
     pub supports_multimodality: Option<bool>,
+    pub supports_vision: Option<bool>,
     pub supports_video: Option<bool>,
     pub supports_audio: Option<bool>,
     pub supports_pdf: Option<bool>,
@@ -885,6 +886,7 @@ impl LiveModelFields {
             && self.supports_parallel_tools.is_none()
             && self.supports_strict_tools.is_none()
             && self.supports_multimodality.is_none()
+            && self.supports_vision.is_none()
             && self.supports_video.is_none()
             && self.supports_audio.is_none()
             && self.supports_pdf.is_none()
@@ -922,6 +924,8 @@ pub struct AvailableModel {
     #[serde(default)]
     pub supports_strict_tools: bool,
     pub supports_multimodality: bool,
+    #[serde(default)]
+    pub supports_vision: bool,
     #[serde(default)]
     pub supports_video: bool,
     #[serde(default)]
@@ -1005,6 +1009,7 @@ pub fn available_model_from_catalog_and_live(
             supports_parallel_tools: false,
             supports_strict_tools: false,
             supports_multimodality: false,
+            supports_vision: false,
             supports_video: false,
             supports_audio: false,
             supports_pdf: false,
@@ -1061,10 +1066,14 @@ pub fn available_model_from_catalog_and_live(
     apply_live_value!(supports_tools);
     apply_live_value!(supports_parallel_tools);
     apply_live_value!(supports_strict_tools);
-    apply_live_value!(supports_multimodality);
+    if let Some(vision) = live.supports_vision.or(live.supports_multimodality) {
+        model.supports_vision = vision;
+    }
     apply_live_value!(supports_video);
     apply_live_value!(supports_audio);
     apply_live_value!(supports_pdf);
+    model.supports_multimodality =
+        model.supports_vision || model.supports_audio || model.supports_video || model.supports_pdf;
     apply_live_value!(supports_clicks);
     apply_live_option!(reasoning_effort_options);
     apply_live_value!(supports_thinking_budget);
@@ -1107,6 +1116,7 @@ impl AvailableModel {
                 || caps.supports_video
                 || caps.supports_audio
                 || caps.supports_pdf,
+            supports_vision: caps.supports_vision,
             supports_video: caps.supports_video,
             supports_audio: caps.supports_audio,
             supports_pdf: caps.supports_pdf,
@@ -1155,6 +1165,10 @@ impl AvailableModel {
             supports_parallel_tools: config.supports_parallel_tools,
             supports_strict_tools: config.supports_strict_tools,
             supports_multimodality: config.supports_multimodality,
+            supports_vision: config.supports_multimodality,
+            supports_audio: config.supports_multimodality.filter(|enabled| !enabled),
+            supports_video: config.supports_multimodality.filter(|enabled| !enabled),
+            supports_pdf: config.supports_multimodality.filter(|enabled| !enabled),
             reasoning_effort_options: config.reasoning_effort_options.clone(),
             supports_thinking_budget: config.supports_thinking_budget,
             supports_adaptive_thinking_budget: config.supports_adaptive_thinking_budget,
@@ -1171,6 +1185,7 @@ impl AvailableModel {
             supports_parallel_tools: config.supports_parallel_tools.unwrap_or(false),
             supports_strict_tools: config.supports_strict_tools.unwrap_or(false),
             supports_multimodality: config.supports_multimodality.unwrap_or(false),
+            supports_vision: config.supports_multimodality.unwrap_or(false),
             supports_video: false,
             supports_audio: false,
             supports_pdf: false,
@@ -1297,7 +1312,17 @@ pub fn merge_custom_models(
             }
             if let Some(v) = config.supports_multimodality {
                 existing.supports_multimodality = v;
+                existing.supports_vision = v;
+                existing.live_fields.supports_vision = Some(v);
                 existing.live_fields.supports_multimodality = Some(v);
+                if !v {
+                    existing.supports_audio = false;
+                    existing.supports_video = false;
+                    existing.supports_pdf = false;
+                    existing.live_fields.supports_audio = Some(false);
+                    existing.live_fields.supports_video = Some(false);
+                    existing.live_fields.supports_pdf = Some(false);
+                }
             }
             if config.image_max_side_px.is_some() {
                 existing.image_max_side_px = config.image_max_side_px;

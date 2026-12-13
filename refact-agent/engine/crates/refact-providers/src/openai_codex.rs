@@ -1102,29 +1102,6 @@ impl OpenAICodexProvider {
         )
     }
 
-    fn live_model_supports_multimodality(model: &Value) -> Option<bool> {
-        Self::live_bool_field(
-            model,
-            &[
-                "supports_multimodality",
-                "supportsMultimodality",
-                "supports_vision",
-                "supportsVision",
-            ],
-        )
-        .or_else(|| {
-            model
-                .get("input_modalities")
-                .or_else(|| model.get("inputModalities"))
-                .and_then(Value::as_array)
-                .map(|modalities| {
-                    modalities
-                        .iter()
-                        .any(|modality| modality.as_str() == Some("image"))
-                })
-        })
-    }
-
     /// The live payload reports web search availability as `supports_search_tool`
     /// (with `web_search_tool_type` naming the concrete tool).
     fn live_model_supports_web_search(model: &Value) -> Option<bool> {
@@ -1216,6 +1193,18 @@ impl OpenAICodexProvider {
     /// Any field the API does not report stays `None` so that models.dev
     /// enrichment (pricing, tokenizer, ...) can still fill it in.
     fn live_model_fields(&self, model: &Value, id: &str) -> LiveModelFields {
+        let accepts = |expected| {
+            model
+                .get("input_modalities")
+                .or_else(|| model.get("inputModalities"))?
+                .as_array()
+                .map(|values| {
+                    values
+                        .iter()
+                        .filter_map(Value::as_str)
+                        .any(|value| refact_core::models_dev::modality_matches(value, expected))
+                })
+        };
         let levels = Self::live_model_reasoning_levels(model);
         let codex_reasoning = levels
             .as_ref()
@@ -1250,7 +1239,19 @@ impl OpenAICodexProvider {
             max_output_tokens: Self::live_model_max_output_tokens(model),
             supports_tools: Self::live_model_supports_tools(model),
             supports_parallel_tools: Self::live_model_supports_parallel_tools(model),
-            supports_multimodality: Self::live_model_supports_multimodality(model),
+            supports_multimodality: Self::live_bool_field(
+                model,
+                &["supports_multimodality", "supportsMultimodality"],
+            ),
+            supports_vision: Self::live_bool_field(model, &["supports_vision", "supportsVision"])
+                .or_else(|| accepts("image")),
+            supports_audio: Self::live_bool_field(model, &["supports_audio", "supportsAudio"])
+                .or_else(|| accepts("audio")),
+            // Codex's input modality enum omits document inputs. A missing PDF is not a denial.
+            supports_pdf: Self::live_bool_field(model, &["supports_pdf", "supportsPdf"])
+                .or_else(|| accepts("pdf").filter(|v| *v)),
+            supports_video: Self::live_bool_field(model, &["supports_video", "supportsVideo"])
+                .or_else(|| accepts("video")),
             supports_web_search: Self::live_model_supports_web_search(model),
             reasoning_effort_options: levels,
             pricing: self.custom_model_pricing(id),
@@ -1803,6 +1804,26 @@ mod tests {
                 ][..]
             )
         );
+    }
+
+    #[test]
+    fn codex_audio_only_inputs_preserve_unreported_catalog_pdf_but_not_vision() {
+        let provider = provider_with_oauth("tok", "acct-123");
+        let mut catalog = caps_map();
+        catalog.get_mut("openai/gpt-5.5").unwrap().supports_pdf = true;
+        let mut record = live_record("gpt-5.5", "list", true, 272_000);
+        record["input_modalities"] = json!(["text", "audio"]);
+        for (flag, expected_pdf) in [(None, true), (Some(false), false)] {
+            if let Some(flag) = flag {
+                record["supports_pdf"] = json!(flag);
+            }
+            let models = provider
+                .available_models_from_live_chatgpt_models(std::slice::from_ref(&record), &catalog);
+            let model = models.iter().find(|m| m.id == "gpt-5.5").unwrap();
+            assert!(model.supports_multimodality && model.supports_audio);
+            assert!(!model.supports_vision && !model.supports_video);
+            assert_eq!(model.supports_pdf, expected_pdf);
+        }
     }
 
     #[test]

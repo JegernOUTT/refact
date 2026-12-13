@@ -58,6 +58,7 @@ const SETTINGS_GROUPS: SettingsGroup[] = [
       "recent_request_ids_capacity",
       "max_images_per_message",
       "max_file_size",
+      "max_user_text_chars",
     ],
   },
   {
