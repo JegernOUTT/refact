@@ -602,6 +602,7 @@ function processToolCalls(
         ...processed,
         <PythonTool
           key={`python-${head.id}`}
+          diffs={diffs}
           toolCall={normalizedHead}
           result={result}
           renderLaunch={({ native, seq }) =>

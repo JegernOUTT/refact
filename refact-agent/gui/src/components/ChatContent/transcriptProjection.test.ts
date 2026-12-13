@@ -82,6 +82,30 @@ it("holds reading boundaries across new reports without freezing edits, then rel
   ]);
 });
 
+it("includes every source message in Trace without applying conversation visibility or grouping", () => {
+  const messages: ChatMessages = [
+    { role: "system", content: "instructions" },
+    ...prefix,
+    { role: "cd_instruction", content: "directive" },
+    { role: "assistant", content: "" },
+    { role: "error", content: "first" },
+    { role: "error", content: "second" },
+    {
+      role: "event",
+      source: "review.comment",
+      subkind: "system_notice",
+      content: "comment",
+    },
+    tail,
+  ];
+  const { rows } = createTranscriptProjection(true, 0)("a", messages, false);
+  expect(rows).toHaveLength(messages.length);
+  rows.forEach((row, index) => {
+    expect(row.type).toBe("trace");
+    if (row.type === "trace") expect(row.message).toBe(messages[index]);
+  });
+});
+
 describe.each([true, false])("per-pane projection (trace=%s)", (trace) => {
   it("preserves the historical projection across text deltas and invalidates it at completion", () => {
     const project = createTranscriptProjection(trace, 100000);

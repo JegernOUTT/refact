@@ -19,11 +19,13 @@ export function DeferredHistoryMessage({
   message,
   messageIndex,
   render,
+  renderRaw,
 }: {
   chatId: string;
   message: ChatMessage;
   messageIndex: number;
   render: (item: DisplayItem) => ReactNode;
+  renderRaw?: (message: ChatMessage) => ReactNode;
 }) {
   const store = useAppStore();
   const history = useAppSelector((root) => selectChatHistoryById(root, chatId));
@@ -101,6 +103,7 @@ export function DeferredHistoryMessage({
       </Flex>
     );
   }
+  if (loaded && renderRaw) return renderRaw(loaded);
   const items = loaded ? buildDisplayItems([loaded], false) : [];
   return (
     <Flex direction="column" gap="2" align={loaded ? "stretch" : "start"}>

@@ -2,6 +2,7 @@ import { describe, it, expect, vi } from "vitest";
 import { render, screen } from "@testing-library/react";
 import type { ChatMessages } from "../../services/refact/types";
 import { describeActivity } from "./describeActivity";
+import { LogoAnimation } from "../LogoAnimation/LogoAnimation";
 import { TrajectoryActivity } from "./TrajectoryActivity";
 
 const tools: ChatMessages = [
@@ -24,6 +25,19 @@ const tools: ChatMessages = [
   },
 ];
 describe("Live activity", () => {
+  it("keeps one compact style through deltas and changes it on the next episode", () => {
+    const live = <LogoAnimation compact isStreaming isWaiting={false} />;
+    const { rerender } = render(live);
+    const variant = () => screen.getByTestId("logo-animation").dataset.variant;
+    const first = variant();
+    expect(first).toBeTruthy();
+    rerender(<LogoAnimation compact isStreaming isWaiting={false} />);
+    expect(variant()).toBe(first);
+    rerender(<LogoAnimation compact isStreaming={false} isWaiting />);
+    expect(variant()).toBeUndefined();
+    rerender(live);
+    expect(variant()).not.toBe(first);
+  });
   it("uses only an unresolved operation description, never raw code or a previous request", () => {
     expect(describeActivity(tools, "running_tools").label).toBe(
       "Check attachment consent",

@@ -232,7 +232,7 @@ const _ToolRunGroup: React.FC<ToolRunGroupProps> = ({
           const live = livePython[index];
           if (
             flag?.attention === true ||
-            (group.merged &&
+            ((group.merged || live?.status === "running") &&
               live &&
               live.status !== "finished" &&
               !flag?.python)

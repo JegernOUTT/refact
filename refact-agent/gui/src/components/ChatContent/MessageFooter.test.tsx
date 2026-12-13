@@ -97,6 +97,17 @@ describe("MessageFooter", () => {
     expect(footerCss).toContain(".messageWrapper:focus-within .trigger");
   });
 
+  it("lets Tab reach the first action after a pointer open without Copy", async () => {
+    const user = userEvent.setup();
+    render(<MessageFooter onEdit={vi.fn()} />);
+
+    await user.click(getButton("Message actions"));
+    expect(screen.getByRole("dialog")).toHaveFocus();
+    expect(screen.queryByRole("tooltip")).toBeNull();
+    await user.tab();
+    expect(getButton("Edit message")).toHaveFocus();
+  });
+
   it.each([false, true])(
     "exposes only the trigger until a keyboard user requests the actions (overlay %s)",
     async (overlay) => {

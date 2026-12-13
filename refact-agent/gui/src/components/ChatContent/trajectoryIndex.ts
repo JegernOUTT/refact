@@ -601,6 +601,18 @@ export function trajectoryIndex(
         case "system":
           add("events", "System", item.content);
           break;
+        case "trace": {
+          const message = item.message;
+          if (message.role === "user" && isMessageAuthor(message.author))
+            addParty({ ...message.author, kind: "person" }, location);
+          add(
+            "events",
+            message.role,
+            JSON.stringify(message),
+            message.role === "user",
+          );
+          break;
+        }
         case "deferred":
           if (item.message.role === "user" && isGenuineRequest(item.message)) {
             finish();

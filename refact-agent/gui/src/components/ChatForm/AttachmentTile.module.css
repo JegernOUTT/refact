@@ -49,6 +49,28 @@
   border-radius: var(--rf-radius-chip);
 }
 
+.chip[data-inline-preview] {
+  align-self: flex-start;
+  width: calc(10 * var(--rf-space-6));
+  min-width: 0;
+  max-width: 100%;
+  height: auto;
+  padding: var(--rf-space-1);
+}
+
+.chip[data-inline-preview] .imageTrigger {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  width: 100%;
+  height: auto;
+  gap: var(--rf-space-1);
+  text-align: start;
+}
+
+.chip[data-inline-preview] .filename {
+  padding-inline: var(--rf-space-1);
+}
+
 .imageThumbnail {
   width: 20px;
   height: 20px;

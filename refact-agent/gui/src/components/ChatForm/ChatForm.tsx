@@ -37,7 +37,6 @@ import {
   WandButton,
   AutoEnrichmentToggleButton,
   AutoCompactToggleButton,
-  ThreadInfoButton,
 } from "../Buttons";
 import {
   StreamingTokenCounter,
@@ -92,7 +91,7 @@ import { PythonApprovalBar } from "./PythonApprovalBar";
 import { ToolConfirmation } from "./ToolConfirmation";
 import { selectThreadConfirmationById } from "../../features/Chat/Thread";
 import { AttachFilesButton } from "../Dropzone";
-import { Avatar, Button, Chip, Dialog } from "../ui";
+import { Avatar, Button, Dialog } from "../ui";
 import { MicrophoneButton, MicrophoneButtonRef } from "./MicrophoneButton";
 import { useAttachedImages } from "../../hooks/useAttachedImages";
 import {
@@ -393,9 +392,10 @@ export const ChatForm: React.FC<ChatFormProps> = ({
     setLineSelectionInteracted,
   } = useCheckboxes();
 
-  const [value, setValue, isSendImmediately, setIsSendImmediately] =
+  const [value, setValue, isSendImmediately, setIsSendImmediately, clearDraft] =
     useInputValue(() => unCheckAll());
 
+  const composerEdits = React.useRef(0);
   const pastedCaret = React.useRef<number>();
   const handlePastingFile = useCallback(
     (event: React.ClipboardEvent<HTMLTextAreaElement>) => {
@@ -413,6 +413,7 @@ export const ChatForm: React.FC<ChatFormProps> = ({
       if (files.length) {
         event.preventDefault();
         if (historyEdit?.locked) return;
+        composerEdits.current += 1;
         if (
           Array.from(event.clipboardData.items).some(
             (item) => item.type === "text/plain" && item.kind === "string",
@@ -486,10 +487,9 @@ export const ChatForm: React.FC<ChatFormProps> = ({
     !isMultimodalitySupportedForCurrentModel;
 
   const argumentPlaceholdersRef = React.useRef<string[]>([]);
-  const checkboxEdits = React.useRef(0);
   const handleToggleCheckbox = useCallback(
     (name: string) => {
-      checkboxEdits.current += 1;
+      composerEdits.current += 1;
       onToggleCheckbox(name);
     },
     [onToggleCheckbox],
@@ -498,7 +498,7 @@ export const ChatForm: React.FC<ChatFormProps> = ({
     setLineSelectionInteracted(false);
     if (outcomeKey) setSupersededOutcome(outcomeKey);
     argumentPlaceholdersRef.current = [];
-    setValue("");
+    clearDraft();
     setInputResetKey((k) => k + 1);
     unCheckAll();
     attachedFiles.removeAll();
@@ -506,7 +506,7 @@ export const ChatForm: React.FC<ChatFormProps> = ({
   }, [
     setLineSelectionInteracted,
     outcomeKey,
-    setValue,
+    clearDraft,
     unCheckAll,
     attachedFiles,
     resetAllTextFiles,
@@ -514,6 +514,8 @@ export const ChatForm: React.FC<ChatFormProps> = ({
   const selectedLines = checkboxes.selected_lines;
   const composer = {
     chatId,
+    editingHistory,
+    senderId: sendingAccount?.id,
     value,
     textFiles,
     images: attachedImages,
@@ -679,7 +681,7 @@ export const ChatForm: React.FC<ChatFormProps> = ({
             ? trimmedValue
             : valueIncludingChecks;
         const capture = latestComposer.current;
-        const capturedCheckboxEdits = checkboxEdits.current;
+        const capturedEdits = composerEdits.current;
         const result = runWithArmedAppContexts(
           chatId,
           appContextPlan.included,
@@ -702,12 +704,14 @@ export const ChatForm: React.FC<ChatFormProps> = ({
                 if (capture.images.length) dispatch(resetThreadImages({ id }));
                 if (
                   isMounted() &&
+                  !now.editingHistory &&
+                  now.senderId === capture.senderId &&
                   now.chatId === id &&
                   now.value === capture.value &&
                   selectThreadTextFilesById(state, id) === capture.textFiles &&
                   now.textFiles === capture.textFiles &&
                   now.images === capture.images &&
-                  checkboxEdits.current === capturedCheckboxEdits &&
+                  composerEdits.current === capturedEdits &&
                   ((!capture.includesSelectedSnippet &&
                     !now.includesSelectedSnippet) ||
                     now.selectedSnippet === capture.selectedSnippet) &&
@@ -789,6 +793,7 @@ export const ChatForm: React.FC<ChatFormProps> = ({
 
   const handleDraftChange = useCallback(
     (command: string) => {
+      composerEdits.current += 1;
       setValue(command);
       const trimmedCommand = command.trim();
       if (!trimmedCommand) {
@@ -1291,22 +1296,6 @@ export const ChatForm: React.FC<ChatFormProps> = ({
                 editor={
                   <div ref={editorRef} className={styles.textareaWrapper}>
                     <div className={styles.inputHeader}>
-                      {!editingHistory && sendingAccount && (
-                        <Chip
-                          className={styles.sendingAs}
-                          icon={
-                            <Avatar
-                              decorative
-                              kind="person"
-                              name={sendingAccount.username}
-                              size="xs"
-                            />
-                          }
-                          title={`Sending as ${sendingAccount.username}`}
-                        >
-                          Sending as <bdi>{sendingAccount.username}</bdi>
-                        </Chip>
-                      )}
                       <UnifiedAttachmentsTray
                         attachedFiles={
                           editingHistory ? undefined : attachedFiles
@@ -1356,6 +1345,21 @@ export const ChatForm: React.FC<ChatFormProps> = ({
                         placeholderOverlay ? "true" : undefined
                       }
                     >
+                      {!editingHistory && sendingAccount && (
+                        <span
+                          role="img"
+                          className={styles.sendingAs}
+                          aria-label={`Sending as ${sendingAccount.username}`}
+                          title={`Sending as ${sendingAccount.username}`}
+                        >
+                          <Avatar
+                            decorative
+                            kind="person"
+                            name={sendingAccount.username}
+                            size="xs"
+                          />
+                        </span>
+                      )}
                       <ComboBox
                         resetVersion={inputResetKey}
                         onHelpClick={handleHelpCommand}
@@ -1629,18 +1633,6 @@ export const ChatForm: React.FC<ChatFormProps> = ({
                           !isVoiceActive &&
                           (disableMicrophone || isCompanionChat)
                         }
-                      />
-                    ),
-                  },
-                  {
-                    id: "threadInfo",
-                    row: "bottom",
-                    side: "right",
-                    hidden: !isComposerExpanded || isCompanionChat,
-                    content: (
-                      <ThreadInfoButton
-                        chatId={chatId}
-                        onOpenChange={handleComposerMenuOpenChange}
                       />
                     ),
                   },

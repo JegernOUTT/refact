@@ -122,6 +122,7 @@ export const ReasoningContent: React.FC<ReasoningContentProps> = ({
   return (
     <TranscriptItem
       data-testid="reasoning-content"
+      thinking={isActivelyThinking}
       icon={<Icon icon={Zap} size="sm" />}
       verb={isActivelyThinking ? "Thinking" : "Thought"}
       target={target}

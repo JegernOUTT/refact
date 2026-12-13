@@ -30,6 +30,9 @@
   --rf-trajectory-action: 26px;
   --rf-trajectory-time: 82px;
   --rf-trajectory-tick: 4px;
+  --rf-message-action: calc(
+    var(--rf-trajectory-action) + var(--rf-trajectory-tick)
+  );
 }
 
 @container trajectory (max-width: 500px) {
@@ -41,6 +44,21 @@
     --rf-trajectory-time: 64px;
     --rf-trajectory-tick: 2px;
   }
+}
+
+@container trajectory (max-width: 300px) {
+  .chatRoot > * {
+    --rf-message-action: 0px;
+  }
+}
+
+.rawMessage {
+  margin: var(--rf-space-1) 0;
+  font-family: var(--rf-font-mono);
+  font-size: var(--rf-transcript-mono-size);
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  unicode-bidi: plaintext;
 }
 
 .chatColumn {

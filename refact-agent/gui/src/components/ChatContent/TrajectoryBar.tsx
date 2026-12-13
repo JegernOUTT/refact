@@ -16,6 +16,7 @@ import {
   CornerUpLeft,
   Ellipsis,
   ExternalLink,
+  Info,
   ListTree,
   MessagesSquare,
   Search,
@@ -25,10 +26,12 @@ import {
 } from "lucide-react";
 import { useAppSelector } from "../../hooks/useAppSelector";
 import { useAppDispatch } from "../../hooks/useAppDispatch";
+import { ThreadInfo } from "../Buttons/ThreadInfoButton";
 import { ChatSharing } from "../../features/Sharing/NamedAccess/NamedAccess";
 import { useInternalNavigation } from "../../hooks/useInternalNavigation";
 import {
   selectActiveBackgroundAgents,
+  selectIsCompanionChat,
   selectBackgroundAgentsByThread,
   selectThreadConfirmationById,
   selectChatActivityById,
@@ -74,6 +77,7 @@ import styles from "./TrajectoryBar.module.css";
 const PANELS = {
   find: "Find or jump",
   people: "Participants",
+  info: "Thread info",
   agents: "Active agents",
   terminals: "Active terminals",
   iteration: "Current work",
@@ -230,7 +234,9 @@ function Picker({
 }) {
   const [query, setQuery] = useState("");
   const [chosen, setFilter] = useState<Filter>();
-  const filter = chosen ?? (query.trim() ? "all" : "sections");
+  const filter = nav.trace
+    ? "all"
+    : chosen ?? (query.trim() ? "all" : "sections");
   const [active, setActive] = useState(0);
   const [limit, setLimit] = useState(RESULT_PAGE);
   const id = useId();
@@ -301,27 +307,29 @@ function Picker({
             }
           }}
         />
-        <Select
-          value={filter}
-          onValueChange={(value) => {
-            if (Object.prototype.hasOwnProperty.call(filters, value)) {
-              setFilter(value as Filter);
-              change();
-            }
-          }}
-        >
-          <Select.Trigger
-            aria-label="Filter destinations"
-            className={styles.filter}
-          />
-          <Select.Content>
-            {Object.entries(filters).map(([value, label]) => (
-              <Select.Item key={value} value={value}>
-                {label}
-              </Select.Item>
-            ))}
-          </Select.Content>
-        </Select>
+        {!nav.trace && (
+          <Select
+            value={filter}
+            onValueChange={(value) => {
+              if (Object.prototype.hasOwnProperty.call(filters, value)) {
+                setFilter(value as Filter);
+                change();
+              }
+            }}
+          >
+            <Select.Trigger
+              aria-label="Filter destinations"
+              className={styles.filter}
+            />
+            <Select.Content>
+              {Object.entries(filters).map(([value, label]) => (
+                <Select.Item key={value} value={value}>
+                  {label}
+                </Select.Item>
+              ))}
+            </Select.Content>
+          </Select>
+        )}
       </div>
       <div className={styles.stepper}>
         <IconButton
@@ -405,6 +413,9 @@ export function TrajectoryBar({
   partial,
 }: Props) {
   const [panel, setPanel] = useState<Panel>();
+  const companion = useAppSelector((state) =>
+    selectIsCompanionChat(state, chatId),
+  );
   const trigger = useRef<HTMLElement | null>(null);
   const find = useRef<HTMLButtonElement>(null);
   const menu = useRef<HTMLButtonElement>(null);
@@ -443,8 +454,8 @@ export function TrajectoryBar({
       selectFocusedWorkspaceChatId(state) ?? selectCurrentThreadId(state),
   );
   const bounds = useMemo(
-    () => iterationBounds(rows, results, live),
-    [rows, results, live],
+    () => iterationBounds(nav.trace ? [] : rows, results, live),
+    [nav.trace, rows, results, live],
   );
   const buildIndex = useCallback(
     () =>
@@ -537,11 +548,15 @@ export function TrajectoryBar({
     <>
       <header aria-label="Chat activity" className={styles.bar}>
         <div className={styles.cluster}>
-          <Iteration
-            chatId={chatId}
-            bounds={bounds}
-            open={() => open("iteration")}
-          />
+          {nav.trace ? (
+            <span>Trace</span>
+          ) : (
+            <Iteration
+              chatId={chatId}
+              bounds={bounds}
+              open={() => open("iteration")}
+            />
+          )}
           <span className={styles.divider} />
           <Button
             variant="plain"
@@ -628,6 +643,11 @@ export function TrajectoryBar({
               <Menu.Item onSelect={() => open("people", menu.current)}>
                 <Icon icon={Users} size="sm" /> Participants
               </Menu.Item>
+              {!companion && (
+                <Menu.Item onSelect={() => open("info", menu.current)}>
+                  <Icon icon={Info} size="sm" /> Thread info
+                </Menu.Item>
+              )}
             </Menu.Content>
           </Menu>
         </div>
@@ -669,6 +689,7 @@ export function TrajectoryBar({
               />
             </Dialog.Close>
           </Dialog.Title>
+          {panel === "info" && !companion && <ThreadInfo chatId={chatId} />}
           {panel === "find" && index && (
             <Picker
               entries={index.entries}

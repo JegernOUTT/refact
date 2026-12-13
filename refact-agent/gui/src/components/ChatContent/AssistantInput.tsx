@@ -191,7 +191,9 @@ const _AssistantInput: React.FC<ChatInputProps> = ({
           <ReasoningContent
             reasoningContent={combinedReasoning}
             onCopyClick={handleCopy}
-            isStreaming={isStreaming}
+            isStreaming={
+              isStreaming && !toolCalls?.length && !serverExecutedTools?.length
+            }
             hasMessageContent={hasMessageContent}
             stateKey={messageId ? `re:${messageId}` : undefined}
           />

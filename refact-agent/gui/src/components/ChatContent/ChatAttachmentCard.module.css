@@ -1,3 +1,44 @@
+/* Reserve the same slot before and after decoding in a virtualized row. */
+.inline {
+  position: relative;
+  display: grid;
+  place-items: center;
+  overflow: hidden;
+  width: 100%;
+  aspect-ratio: 16 / 9;
+  min-height: calc(3 * var(--rf-space-6));
+  border-radius: var(--rf-radius-chip);
+  background: var(--rf-surface-glass);
+  color: var(--rf-color-muted);
+}
+
+.inline img {
+  position: absolute;
+  inset: 0;
+  width: 100%;
+  height: 100%;
+  object-fit: contain;
+}
+
+.inline[data-kind="text"] {
+  aspect-ratio: auto;
+  height: calc(4 * var(--rf-line-2) + 2 * var(--rf-space-2));
+  padding: var(--rf-space-2);
+}
+
+.snippet {
+  place-self: start;
+  display: -webkit-box;
+  -webkit-line-clamp: 4;
+  -webkit-box-orient: vertical;
+  overflow: hidden;
+  max-width: 100%;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  color: var(--rf-color-fg);
+  font-family: var(--rf-font-mono);
+}
+
 .card {
   margin-block: var(--rf-space-1);
   min-width: 0;

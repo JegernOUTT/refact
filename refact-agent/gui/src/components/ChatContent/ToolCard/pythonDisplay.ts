@@ -895,6 +895,7 @@ export function scriptChanges(
   extra: Pick<PythonRunExtra, "calls" | "files_written">,
   liveCalls: readonly PythonCallRecord[] | undefined,
   artifactsDir: string | undefined,
+  attachedDiffs?: readonly DiffChunk[],
 ): ScriptChange[] {
   const byPath = new Map<string, ScriptChange & { seen: Set<string> }>();
   const add = (path: string, chunks: DiffChunk[], bytes?: number) => {
@@ -931,6 +932,7 @@ export function scriptChanges(
       file.bytes,
     );
   }
+  for (const chunk of attachedDiffs ?? []) add(chunk.file_name, [chunk]);
   return [...byPath.values()].map(({ path, chunks, bytes }) =>
     bytes === undefined ? { path, chunks } : { path, chunks, bytes },
   );

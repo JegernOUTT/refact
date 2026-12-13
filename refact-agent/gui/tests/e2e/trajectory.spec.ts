@@ -309,13 +309,18 @@ test("Show in trace focuses the same script near the end of a long chat", async 
 }) => {
   await open(page, 320);
   const script = page.locator('[data-trajectory-tool="recheck"]').first();
+  await script.getByTestId("transcript-toggle").press("Enter");
   await script
     .getByRole("button", { name: "Script and output" })
     .press("Enter");
   await script.getByRole("button", { name: "Show in trace" }).click();
-  await expect(script).toBeFocused();
-  await expect(script).toBeInViewport();
-  await expect(script).toHaveAttribute("data-open", "true");
+  const record = page
+    .locator("pre[data-trace-message]")
+    .filter({ hasText: '"message_id": "recheck"' });
+  await expect(record).toBeFocused();
+  await expect(record).toBeInViewport();
+  await expect(record).toContainText('"tool_calls"');
+  await expect(script).toHaveCount(0);
   await expect(page.getByTestId("tool-run-group")).toHaveCount(0);
 });
 
@@ -332,10 +337,12 @@ test("Trace, Back and latest retain the selected conversation", async ({
   await page.getByRole("button", { name: "Chat options" }).click();
   await page.getByRole("menuitem", { name: "Trace" }).click();
   await expect(page.getByTestId("tool-run-group")).toHaveCount(0);
-  await expect(target.first()).toBeInViewport();
-  await expect
-    .poll(async () => Math.abs((await top()) - before))
-    .toBeLessThan(2);
+  await expect(target).toHaveCount(0);
+  await expect(
+    page
+      .locator("pre[data-trace-message]")
+      .filter({ hasText: '"message_id": "audit-4"' }),
+  ).toBeInViewport();
   await page
     .getByRole("button", { name: "Return to previous location" })
     .click();

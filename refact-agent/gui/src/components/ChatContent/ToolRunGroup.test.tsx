@@ -429,6 +429,10 @@ describe("ToolRunGroup", () => {
       expect(screen.queryByTestId("tool-run-pinned")).not.toBeInTheDocument();
       expect(screen.getAllByTestId("script-card")).toHaveLength(2);
       expect(screen.getAllByTestId("script-displays")).toHaveLength(1);
+      expect(screen.queryByText("@@ -1 +1 @@")).toBeNull();
+      await user.click(
+        screen.getByRole("button", { name: /^Changes/, expanded: false }),
+      );
       expect(screen.getByText("@@ -1 +1 @@")).toBeVisible();
       expect(screen.queryByTestId("script-code")).toBeNull();
       if (kind === "live")

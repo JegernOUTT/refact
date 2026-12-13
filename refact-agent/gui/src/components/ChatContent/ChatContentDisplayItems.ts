@@ -823,6 +823,13 @@ function isEmptyUserMessage(message: UserMessage): boolean {
 
 export type DisplayItem =
   | {
+      type: "trace";
+      key: string;
+      messageIndex: number;
+      message: ChatMessage;
+      isStreaming: boolean;
+    }
+  | {
       type: "deferred";
       key: string;
       messageIndex: number;
@@ -991,7 +998,6 @@ function buildDisplayItemsFromIndex(
   isStreaming: boolean,
   hiddenQaIndices: Set<number>,
   startIndex: number,
-  trace = false,
 ): DisplayItem[] {
   const items: DisplayItem[] = [];
   if (startIndex >= messages.length) return items;
@@ -1065,7 +1071,6 @@ function buildDisplayItemsFromIndex(
     if (event) {
       const dialog = agentEventDialog(event);
       if (
-        !trace &&
         foldedEvents.has(i) &&
         !(dialog && incomingRoute(event)?.kind === "subagent_finished")
       )
@@ -1193,7 +1198,8 @@ function buildDisplayItemsFromIndex(
         (tc) =>
           tc.id &&
           tc.function.name &&
-          EDIT_TOOLS.has(normalizeToolName(tc.function.name) ?? ""),
+          (normalizeToolName(tc.function.name) === "python" ||
+            EDIT_TOOLS.has(normalizeToolName(tc.function.name) ?? "")),
       );
       const editToolIds = new Set(
         editToolCalls
@@ -1513,6 +1519,17 @@ export function buildDisplayItems(
   isStreaming: boolean,
   trace = false,
 ): DisplayItem[] {
+  if (trace)
+    return messages.map((message, messageIndex) => ({
+      type: "trace",
+      key: getMessageKey(message, messageIndex),
+      messageIndex,
+      message,
+      isStreaming:
+        isStreaming &&
+        messageIndex === messages.length - 1 &&
+        message.role === "assistant",
+    }));
   if (messages.length === 0) return [];
   return withEventRunPositions(
     buildDisplayItemsFromIndex(
@@ -1520,7 +1537,6 @@ export function buildDisplayItems(
       isStreaming,
       computeHiddenQaMessageIndices(messages),
       0,
-      trace,
     ),
   );
 }

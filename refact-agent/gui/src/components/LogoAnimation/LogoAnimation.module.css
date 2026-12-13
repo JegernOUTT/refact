@@ -672,20 +672,26 @@
   width: var(--rf-space-xs);
   height: var(--rf-space-xs);
 }
-:global(html[data-reduced-motion="on"]) .compact .el,
-:global(html[data-reduced-motion="on"]) .compact .dot {
+:global(html[data-reduced-motion="on"]) :is(.stream, .waiting .dot) {
   animation: none;
+}
+:global(html[data-reduced-motion="on"]) .stream > span {
+  display: none;
+}
+:global(html[data-reduced-motion="on"]) .stream::before {
+  content: "•••";
 }
 
 @media (prefers-reduced-motion: reduce) {
   .stream,
-  .root.stream .el,
-  .glitch .glitchLayer,
   .waiting .dot:nth-child(n) {
     animation: none;
   }
 
-  .glitch .glitchLayer:first-child {
-    opacity: 1;
+  .stream > span {
+    display: none;
+  }
+  .stream::before {
+    content: "•••";
   }
 }

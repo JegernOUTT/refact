@@ -217,13 +217,42 @@ describe("groupToolRuns segmentation", () => {
     expect(items[1]).toBe(built[1]);
   });
 
-  it("never groups the tail segment", () => {
+  it("collapses previous completed scripts before a live operation even without a prose boundary", () => {
+    const work = (id: string) =>
+      assistant(id, "", [call("python", { description: id })]);
+    const messages = turn(work("one"), work("two"), work("three"));
+    expect(shape(group(messages, true))).toEqual([
+      "u1",
+      "run[one,two]",
+      "three",
+    ]);
+    expect(shape(group(messages))).toEqual(["u1", "run[one,two]", "three"]);
+  });
+
+  it("does not fold calls from the latest assistant message into a group", () => {
     const first = [call("cat"), call("tree")];
     const messages = turn(assistant("a1", "", first), ...results(first));
     const built = buildDisplayItems(messages, true);
     const items = groupToolRuns(built);
     expect(shape(items)).toEqual(["u1", "a1"]);
     expect(items[1]).toBe(built[1]);
+  });
+
+  it("folds completed calls through notices but leaves the current thought and late updates alone", () => {
+    const tools = [call("python")];
+    const messages = turn(
+      assistant("first", "", tools),
+      ...results(tools),
+      notice("event", "Context refreshed"),
+      assistant("thinking", "", [], { reasoning_content: "Inspecting" }),
+      notice("late", "Another update"),
+    );
+    expect(shape(group(messages, true))).toEqual([
+      "u1",
+      "run[first,event]",
+      "thinking",
+      "late",
+    ]);
   });
 
   it("counts calls across assistant messages and server tools", () => {
@@ -308,6 +337,29 @@ describe("groupToolRuns segmentation", () => {
     const once = groupToolRuns(built);
     const twice = groupToolRuns([...built], once);
     expect(twice[1]).toBe(once[1]);
+  });
+
+  it("keeps correlated Python patches inside the script, without claiming unrelated diffs", () => {
+    const script = call("python");
+    const patch = diffChunk("edit.ts", "new text");
+    const other = diffChunk("other.ts", "other text");
+    const items = buildDisplayItems(
+      turn(
+        assistant("work", "", [script]),
+        ...results([script]),
+        { role: "diff", tool_call_id: script.id ?? "", content: [patch] },
+        { role: "diff", tool_call_id: "other", content: [other] },
+      ),
+      false,
+    );
+    expect(items[1]).toMatchObject({
+      type: "assistant",
+      diffsByToolId: { [script.id ?? ""]: [patch] },
+    });
+    expect(items[2]).toMatchObject({
+      type: "diff_group",
+      diffs: [{ content: [other] }],
+    });
   });
 
   it("includes diff attachments that follow assistant work", () => {
@@ -402,6 +454,24 @@ describe("long conversation grouping", () => {
     );
     expect(rebuilt[1]).toBe(run);
     expect(rebuilt[5]).toBe(items[5]);
+  });
+
+  it("merges a progress comment attached to a tool rather than mistaking it for a report", () => {
+    const messages = turn(
+      assistant("one", "", [call("python")]),
+      assistant("two", "I’ll check", [call("python")]),
+      assistant("live", "", [call("python")]),
+    );
+    expect(shape(group(messages, true))).toEqual([
+      "u1",
+      "run[one,two]",
+      "live",
+    ]);
+    expect(shape(archived(messages, true))).toEqual([
+      "u1",
+      "run[one,two]",
+      "live",
+    ]);
   });
 
   it("uses the total history and the 100-call threshold even on short pages", () => {

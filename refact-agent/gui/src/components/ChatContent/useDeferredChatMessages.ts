@@ -8,6 +8,7 @@ import { sameSettingsConnection } from "../../features/Chat/Thread/versionedSett
 import { fetchChatMessageDetail } from "../../services/refact/chatMessageDetail";
 import type { ToolResult } from "../../services/refact";
 
+export const LatestScript = createContext<string | null | undefined>(undefined);
 const ToolRunExpanded = createContext<boolean | null>(null);
 export const ToolRunExpandedProvider = ToolRunExpanded.Provider;
 

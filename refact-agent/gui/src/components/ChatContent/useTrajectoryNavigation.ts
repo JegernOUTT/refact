@@ -31,7 +31,7 @@ function capture(
   if (!scroller) return { trace };
   if (
     scroller.scrollHeight - scroller.clientHeight - scroller.scrollTop <= 1 &&
-    scroller.scrollTop > 0
+    (scroller.scrollTop > 0 || scroller.scrollHeight <= scroller.clientHeight)
   )
     return { trace, latest: true };
   const top = scroller.getBoundingClientRect().top;
@@ -118,6 +118,8 @@ function reveal(row: HTMLElement, position: Position, key: string | undefined) {
         )
       : row;
     if (!member) return;
+    const raw = member.querySelector<HTMLElement>("[data-trace-message]");
+    if (position.trace && !raw) return;
     let element = target?.prose
       ? member.querySelector<HTMLElement>("[data-assistant-prose]") ?? member
       : member;
@@ -126,7 +128,8 @@ function reveal(row: HTMLElement, position: Position, key: string | undefined) {
         member.querySelector<HTMLElement>(
           '[data-testid="reasoning-content"]',
         ) ?? member;
-    if (target?.toolId) {
+    if (raw) element = raw;
+    else if (target?.toolId) {
       const tool = Array.from(
         member.querySelectorAll<HTMLElement>("[data-trajectory-tool]"),
       ).find((el) => el.dataset.trajectoryTool === target.toolId);
@@ -164,7 +167,8 @@ function reveal(row: HTMLElement, position: Position, key: string | undefined) {
       }
     }
     let match: HTMLElement | undefined;
-    if (target?.query && !target.toolId && !target.thought) {
+    if (raw && target?.query) match = raw;
+    else if (target?.query && !target.toolId && !target.thought) {
       const more = member.querySelector<HTMLButtonElement>(
         '[data-message-preview][aria-expanded="false"]',
       );
@@ -303,7 +307,19 @@ export function useTrajectoryNavigation(
     [go, trace],
   );
   const switchView = (next: boolean) => {
-    if (next !== trace) go({ ...current(), trace: next });
+    if (next === trace) return;
+    if (!next) {
+      const previous = history.current
+        .map((position) => position.trace)
+        .lastIndexOf(false);
+      if (previous >= 0) {
+        const [conversation] = history.current.splice(previous);
+        go(conversation, false);
+        return;
+      }
+    }
+    const position = current();
+    go({ ...position, trace: next, offset: position.location ? 0 : undefined });
   };
   const showInTrace = useCallback(
     (toolId: string) => {

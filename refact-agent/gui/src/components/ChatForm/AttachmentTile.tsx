@@ -51,6 +51,7 @@ export type AttachmentTileProps =
       name: string;
       src?: string;
       canPreview: boolean;
+      inlinePreview?: React.ReactNode;
       details: React.ReactNode;
       onRemove?: () => void;
     }
@@ -77,6 +78,7 @@ const PreviewTile: React.FC<
   const { src, name, onRemove } = props;
   const Icon = fileTypeIcon(name);
   const canPreview = props.kind === "image" || props.canPreview;
+  const inline = props.kind === "attachment" ? props.inlinePreview : undefined;
   const removeLabel =
     props.kind === "image" ? "Remove image" : `Remove ${name}`;
   const [failedSrc, setFailedSrc] = useState<string>();
@@ -85,6 +87,7 @@ const PreviewTile: React.FC<
       className={`${styles.chip} rf-enter`}
       role="region"
       aria-label={`Attachment: ${name}`}
+      data-inline-preview={inline ? "" : undefined}
       onClick={(e) => e.stopPropagation()}
     >
       <Dialog>
@@ -97,16 +100,17 @@ const PreviewTile: React.FC<
             type="button"
             title={name}
           >
-            {src && src !== failedSrc ? (
-              <img
-                src={src}
-                alt=""
-                className={styles.imageThumbnail}
-                onError={() => setFailedSrc(src)}
-              />
-            ) : (
-              <Icon aria-hidden="true" className={styles.icon} />
-            )}
+            {inline ??
+              (src && src !== failedSrc ? (
+                <img
+                  src={src}
+                  alt=""
+                  className={styles.imageThumbnail}
+                  onError={() => setFailedSrc(src)}
+                />
+              ) : (
+                <Icon aria-hidden="true" className={styles.icon} />
+              ))}
             <span className={styles.filename}>{name}</span>
           </button>
         </Dialog.Trigger>

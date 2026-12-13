@@ -19,7 +19,7 @@ import styles from "./trajectory.module.css";
 const chatId = "geometry";
 const store = setUpStore();
 store.dispatch(createChatWithId({ id: chatId }));
-const at = Date.parse("2026-01-01T10:12:05Z");
+const at = Date.now() - 300_000;
 const extra = { created_at_ms: at };
 const from = {
   chat_id: "child",
@@ -204,6 +204,61 @@ messages.push(
     content: "No files missing.",
   },
 );
+const params = new URLSearchParams(location.search);
+if (params.has("series")) {
+  messages.splice(1);
+  for (let n = 0; n < 6; n++)
+    script(`batch-${n}`, `Check step ${n}`, at + n * 2000, [`item-${n}.ts`]);
+}
+if (params.has("exchange")) {
+  messages.splice(1);
+  script("inspect", "Trace the attachment handling", at, [
+    "providers.rs",
+    "attachments.rs",
+  ]);
+  notice("context", "context", "Added workspace context", {});
+  script("delegate", "Ask for an independent check", at + 140000, ["subagent"]);
+  const result = messages.at(-1);
+  if (result?.role !== "tool" || !result.extra) throw Error("Missing script");
+  const run = result.extra.python as PythonRunExtra;
+  const child = {
+    chat_id: "subchat-child",
+    agent_id: "bgagent-1",
+    alias: "swift-51",
+  };
+  const assignment =
+    "Check the selected attachment tests on Linux and Windows.";
+  run.calls[0] = {
+    ...run.calls[0],
+    tool: "subagent",
+    args_preview: "{}",
+    summary: "Queued",
+    native: {
+      tool_call_id: "delegate_0",
+      name: "subagent",
+      arguments: JSON.stringify({ task: assignment }),
+      content: "Queued",
+      tool_failed: false,
+      extra: {
+        background_agent_id: child.agent_id,
+        background_agent_kind: "subagent",
+        background_agent_status: "queued",
+        child_chat_id: child.chat_id,
+        background_agent_parent_chat_id: chatId,
+        delivery_receipt: {
+          kind: "subagent",
+          route: { kind: "subagent_brief", from: to, to: child },
+          to: child,
+          delivery_id: "launch",
+          outcome: "queued",
+          accepted: true,
+          seq: 1,
+          call_id: "delegate_0",
+        },
+      },
+    },
+  };
+}
 const started = Date.now() - 134000;
 messages.push({
   role: "assistant",
@@ -249,7 +304,37 @@ store.dispatch(
           status: "running",
           started_at_ms: started,
           stdout_tail: "",
-          calls: [{ ...pythonCall, started_at_ms: started }],
+          calls: [
+            ...(params.has("exchange")
+              ? [
+                  {
+                    ...pythonCall,
+                    tool: "update_textdoc",
+                    seq: 0,
+                    call_id: "edit",
+                    status: "ok" as const,
+                    started_at_ms: started,
+                    duration_ms: 78,
+                    args_preview: '{"path":"attachment.ts"}',
+                    diffs: [
+                      {
+                        file_name: "attachment.ts",
+                        file_action: "edit",
+                        line1: 1,
+                        line2: 1,
+                        lines_remove: "const limit = 1;\n",
+                        lines_add: "const limit = 2;\n",
+                      },
+                    ],
+                  },
+                ]
+              : []),
+            {
+              ...pythonCall,
+              started_at_ms: started,
+              args_preview: '{"command":"npm run build"}',
+            },
+          ],
         },
       ],
       paused: false,
@@ -261,6 +346,19 @@ store.dispatch(
     messages,
     background_agents: [],
   }),
+);
+window.addEventListener("next-message", () =>
+  store.dispatch(
+    applyChatEvent({
+      chat_id: chatId,
+      seq: "2",
+      type: "message_added",
+      index: messages.length,
+      message: params.has("blank")
+        ? { role: "assistant", message_id: "next", content: "" }
+        : { role: "user", message_id: "next", content: "One more thing" },
+    }),
+  ),
 );
 window.fetch = () => Promise.resolve(Response.json({ users: [], links: [] }));
 const root = document.getElementById("root");

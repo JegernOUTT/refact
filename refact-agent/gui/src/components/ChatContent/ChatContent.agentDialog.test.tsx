@@ -329,13 +329,20 @@ describe("ChatContent agent exchanges", () => {
       event("context", "Next notice"),
       done,
     ]);
-    expect(await screen.findByTestId("background-agent-inline")).toBeVisible();
-    expect(
-      screen.getByRole("article", {
-        name: `Assignment from ${parent.alias} to ${child.alias}`,
-      }),
-    ).toHaveTextContent(assignment);
+    const article = await screen.findByRole("article", {
+      name: `Assignment from ${parent.alias} to ${child.alias}`,
+    });
+    expect(article).toHaveTextContent(assignment);
+    const scriptRow = screen.getByTestId("script-card");
+    expect(scriptRow.nextElementSibling).toContainElement(article);
     expect(screen.queryByTestId("tool-run-members")).toBeNull();
+    expect(screen.queryByTestId("background-agent-inline")).toBeNull();
+    const scriptCard = within(screen.getByTestId("script-card"));
+    fireEvent.click(scriptCard.getByTestId("transcript-toggle"));
+    expect(scriptCard.getByTestId("background-agent-inline")).toBeVisible();
+    expect(
+      screen.getByRole("article", { name: /Assignment from/u }),
+    ).toHaveTextContent(assignment);
   });
   it.each([false, true])(
     "renders the four matching exchanges once, in order, in the child=%s transcript",
@@ -385,9 +392,18 @@ describe("ChatContent agent exchanges", () => {
           /answer with agent_message|call agent_result|Do not infer/u,
         );
       });
-      if (!isChild)
-        expect(screen.getByTestId("background-agent-inline")).toBeVisible();
-      else expect(screen.getAllByText(summary)).toHaveLength(1);
+      if (isChild) expect(screen.getAllByText(summary)).toHaveLength(1);
+      else {
+        expect(screen.queryByTestId("background-agent-inline")).toBeNull();
+        const [launchCard] = screen.getAllByTestId("script-card");
+        fireEvent.click(within(launchCard).getByTestId("transcript-toggle"));
+        expect(
+          within(launchCard).getByTestId("background-agent-inline"),
+        ).toBeVisible();
+        expect(
+          screen.getAllByRole("article", { name: /Assignment from/u }),
+        ).toHaveLength(1);
+      }
     },
   );
 
@@ -438,6 +454,32 @@ describe("ChatContent agent exchanges", () => {
       "assistant",
     ]);
     expect(groups[1]).toMatchObject({ view: { toolCalls: [calls[2]] } });
+  });
+
+  it("keeps a late Python roster inside the short run", () => {
+    const previous: ChatMessages = [
+      {
+        role: "assistant",
+        content: "",
+        message_id: "call",
+        tool_calls: [
+          call("tree", "before"),
+          call("python", "roster"),
+          call("cat", "after"),
+        ],
+      },
+      done,
+    ];
+    const items = buildDisplayItems(previous, false);
+    const list = native(1, "agent_list", {}, { agent_dialog_roster: children });
+    const next = [...previous, script("roster", [list])[1]];
+    const updated =
+      tryIncrementalDisplayItemsUpdate(previous, next, items, false) ??
+      buildDisplayItems(next, false);
+    expect(groupToolRuns(updated).map((item) => item.type)).toEqual([
+      "tool_run",
+      "assistant",
+    ]);
   });
 
   it.each([
@@ -594,7 +636,17 @@ function pythonRow(
   return script("run", [native(1, name, args, extra, content)]);
 }
 
-const recordedCases: [string, ChatMessages, string][] = [
+function openNestedCalls() {
+  const scriptCard = within(screen.getByTestId("script-card"));
+  if (!scriptCard.queryByRole("list", { name: "Script calls" }))
+    fireEvent.click(scriptCard.getByTestId("transcript-toggle"));
+  const calls = within(scriptCard.getByRole("list", { name: "Script calls" }));
+  for (const row of calls.getAllByRole("button", { expanded: false })) {
+    fireEvent.click(row);
+  }
+}
+
+const recordedCases: [string, ChatMessages, string, "details"?][] = [
   ["subagent", script("run", [launch]), assignment],
   [
     "agent_message",
@@ -659,6 +711,7 @@ const recordedCases: [string, ChatMessages, string][] = [
       ),
     ],
     "Approved request q-1",
+    "details",
   ],
   [
     "agent_message · peer",
@@ -694,6 +747,7 @@ const recordedCases: [string, ChatMessages, string][] = [
       `✓ Cancel requested for: ${child.agent_id}.`,
     ),
     "Cancel requested",
+    "details",
   ],
   [
     "agent_lifecycle · inspect / recover / close",
@@ -703,6 +757,7 @@ const recordedCases: [string, ChatMessages, string][] = [
       lifecycle("close", 3),
     ]),
     "Recovery queued",
+    "details",
   ],
   [
     "agent_peer_grant",
@@ -712,6 +767,7 @@ const recordedCases: [string, ChatMessages, string][] = [
       "Directional peer Mail authority granted for 3600s.",
     ),
     "chat-out",
+    "details",
   ],
   [
     "team_seat",
@@ -724,6 +780,7 @@ const recordedCases: [string, ChatMessages, string][] = [
       },
     }),
     "Team seat claim recorded",
+    "details",
   ],
   [
     "team_role_grant",
@@ -735,6 +792,7 @@ const recordedCases: [string, ChatMessages, string][] = [
       },
     }),
     "Role grant receipt recorded",
+    "details",
   ],
   [
     "agent_status",
@@ -744,6 +802,7 @@ const recordedCases: [string, ChatMessages, string][] = [
       `# Subagent: Review\n- Status: 🟢 running\n- Agent ID: ${child.agent_id}\n- Progress: Comparing swatches`,
     ),
     "Comparing swatches",
+    "details",
   ],
   [
     "agent_list",
@@ -751,6 +810,7 @@ const recordedCases: [string, ChatMessages, string][] = [
       agent_dialog_roster: children,
     }),
     "Test palette",
+    "details",
   ],
   [
     "agents_overview",
@@ -760,6 +820,7 @@ const recordedCases: [string, ChatMessages, string][] = [
       `# Agents Overview\n\n- ${child.agent_id} — Subagent: Color tests — 🟢 running — step 7 — tool: cat — targets: - — questions: 1`,
     ),
     "Color tests",
+    "details",
   ],
   [
     "agent_mailbox",
@@ -775,6 +836,7 @@ const recordedCases: [string, ChatMessages, string][] = [
       },
     }),
     "Expired",
+    "details",
   ],
   [
     "spawn_agent",
@@ -848,6 +910,7 @@ const recordedCases: [string, ChatMessages, string][] = [
       "P1 ✅  T-4   done-card              | done       | 4m ago\nshowing 1 of 1; no more pages",
     ),
     "T-4 · done-card",
+    "details",
   ],
   [
     "task_questions_list",
@@ -857,6 +920,7 @@ const recordedCases: [string, ChatMessages, string][] = [
       "# Unanswered Planner Questions\n\n| Card | Title | Question ID | Urgency | Question |\n|---|---|---|---|---|\n| `T-3` | Review | `q-1` | block | Indigo or cobalt? |",
     ),
     "Indigo or cobalt?",
+    "details",
   ],
   [
     "board_discover",
@@ -866,6 +930,7 @@ const recordedCases: [string, ChatMessages, string][] = [
       "coverage: partial\nprojection_unavailable: false\ncards:\n- task_id: colors\n  card_id: T-3\n  title: Palette review\n  column: doing",
     ),
     "T-3 · Palette review",
+    "details",
   ],
   ["chats.mail · note", [incomingMail("note")], "Please review the swatches"],
   ["chats.mail · request", [incomingMail("request")], "r-3"],
@@ -883,24 +948,8 @@ const recordedCases: [string, ChatMessages, string][] = [
     }),
     reply,
   ],
-  [
-    "chats.withdraw",
-    script("run", [mailCall(1, "withdraw")], {
-      delivery_receipt: sentMail(1, "withdrawn", "Request withdrawn"),
-    }),
-    "withdrew request r-3",
-  ],
-  [
-    "chats.branch",
-    script("run", [mailCall(1, "goal_control")], {
-      delivery_receipt: sentMail(
-        1,
-        "branch",
-        "[branch from fern-27] Try another palette",
-      ),
-    }),
-    "branched",
-  ],
+  ["chats.withdraw", [incomingMail("withdrawn")], "withdrew request r-3"],
+  ["chats.branch", [incomingMail("branch")], "branched"],
 ];
 
 describe("recorded Agent messaging paths", () => {
@@ -911,7 +960,7 @@ describe("recorded Agent messaging paths", () => {
   });
   it.each(recordedCases)(
     "renders %s via its production adapter",
-    async (id, messages, expected) => {
+    async (id, messages, expected, visibility) => {
       const sample = agentDialogGalleryCases.find((item) => item.id === id);
       if (!sample) throw new Error(id);
       const view = mount([...messages, done]);
@@ -922,6 +971,12 @@ describe("recorded Agent messaging paths", () => {
           : sample.shape === "note"
             ? '[role="note"]'
             : `.${dialogStyles.card}`;
+      if (visibility === "details") {
+        expect(
+          screen.getByTestId("script-card").querySelector(selector),
+        ).toBeNull();
+        openNestedCalls();
+      }
       const rendered = Array.from(view.container.querySelectorAll(selector));
       expect(rendered).toHaveLength(sample.dialogs.length);
       expect(rendered.map((row) => row.textContent).join(" ")).toContain(
@@ -930,6 +985,8 @@ describe("recorded Agent messaging paths", () => {
       for (const [index, row] of rendered.entries()) {
         const reference = sample.dialogs[index];
         if (reference.variant === "bubble") {
+          if (visibility !== "details")
+            expect(row.closest('[data-testid="script-card"]')).toBeNull();
           expect(row).toHaveAttribute("data-direction", reference.direction);
           expect(row).toHaveAccessibleName(
             new RegExp(`^${reference.label} from `, "u"),
@@ -941,8 +998,77 @@ describe("recorded Agent messaging paths", () => {
   );
 });
 
-describe("collapsed Python delivery and roster previews", () => {
+describe("Python delivery previews and on-demand operations", () => {
+  it("does not promote branch or withdrawal operations to messages", async () => {
+    mount(
+      script("mail", [mailCall(1, "withdraw"), mailCall(2, "goal_control")], {
+        delivery_receipts: [
+          sentMail(1, "withdrawn", "Request withdrawn"),
+          sentMail(2, "branch", "[branch from fern-27] Try another palette"),
+        ],
+      }),
+    );
+    expect(await screen.findByTestId("script-card")).toBeVisible();
+    expect(screen.queryByRole("note")).toBeNull();
+    expect(screen.queryByRole("article", { name: /from fern-27/u })).toBeNull();
+  });
+
+  it.each([
+    "Agent finished with status completed.",
+    "This child was closed by its parent, not finished. Nothing was produced by this generation; its saved history, goal and plan remain resumable.",
+  ])(
+    "does not attribute a generated result placeholder to the child: %s",
+    async (body) => {
+      mount(
+        pythonRow(
+          "agent_result",
+          agent,
+          `# Agent Result: Palette\n- Status: completed\n- Agent ID: ${child.agent_id}\n\n${body}\n`,
+        ),
+      );
+      expect(await screen.findByTestId("script-card")).toBeVisible();
+      expect(
+        screen.queryByRole("article", { name: /Result from/u }),
+      ).toBeNull();
+    },
+  );
   const address = { seq: 1, call_id: "py_run_1" };
+
+  it("keeps authored task questions and reports, not adjacent management notes", async () => {
+    const questionCall = native(
+      1,
+      "agent_ask_planner",
+      { ...card, question: prompt },
+      {
+        delivery_receipt: {
+          ...address,
+          ...receipt("agent_ask_planner", taskQuestion, "recorded"),
+          recorded: true,
+        },
+      },
+    );
+    const report = native(
+      3,
+      "agent_finish",
+      { report: { summary } },
+      {
+        delivery_receipt: {
+          seq: 3,
+          call_id: "py_run_3",
+          ...receipt("agent_finish", taskFinished),
+        },
+      },
+    );
+    mount(script("task", [report, lifecycle("inspect", 2), questionCall]));
+    const rows = await screen.findAllByRole("article", {
+      name: / from .+ to /u,
+    });
+    expect(rows).toHaveLength(2);
+    expect(rows[0]).toHaveTextContent(prompt);
+    expect(rows[1]).toHaveTextContent(summary);
+    expect(screen.queryByRole("note")).toBeNull();
+  });
+
   const steering = native(
     1,
     "agent_steer",
@@ -1105,6 +1231,11 @@ describe("collapsed Python delivery and roster previews", () => {
         ? tools("agent_list", "list", {}, "# Historical snapshot", meta)
         : pythonRow("agent_list", {}, "# Historical snapshot", meta);
       mount([...messages, done]);
+      if (!flat) {
+        await screen.findByText(done.content);
+        expect(screen.queryByRole("list", { name: "Subagents" })).toBeNull();
+        openNestedCalls();
+      }
       const list = await screen.findByRole("list", { name: "Subagents" });
       const rows = within(list).getAllByRole("listitem");
       expect(rows).toHaveLength(3);
@@ -1115,7 +1246,11 @@ describe("collapsed Python delivery and roster previews", () => {
         "budget stopped (stored status: failed)",
       );
       expect(list.querySelector("a,button")).toBeNull();
-      fireEvent.click(screen.getByTestId("transcript-toggle"));
+      fireEvent.click(
+        within(screen.getByTestId("agentic-tool")).getByTestId(
+          "transcript-toggle",
+        ),
+      );
       expect(screen.getByRole("list", { name: "Subagents" })).toBe(list);
     },
   );

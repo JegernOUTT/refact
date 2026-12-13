@@ -110,12 +110,12 @@ describe("automatic chat history pagination", () => {
     const origin = result.current.firstItemIndex;
     expect(result.current.archivedRows[0].item?.type).toBe("tool_run");
     rerender({ trace: true });
-    expect(result.current.firstItemIndex).toBe(origin - 1);
-    expect(result.current.archivedRows.map((row) => row.item?.type)).toEqual([
-      "assistant",
-      "event",
-      "assistant",
-    ]);
+    expect(result.current.firstItemIndex).toBe(origin - 2);
+    expect(
+      result.current.archivedRows.map(
+        ({ item }) => item?.type === "trace" && item.message.role,
+      ),
+    ).toEqual(["assistant", "tool", "event", "assistant"]);
     expect(result.current.archivedRows[0].results?.get("read")?.content).toBe(
       "archived result",
     );
@@ -128,7 +128,7 @@ describe("automatic chat history pagination", () => {
     expect(result.current.archivedRows[0].item).toBeUndefined();
     expect(result.current.archivedRows[0].results).toBeUndefined();
     rerender({ trace: true });
-    expect(result.current.firstItemIndex).toBe(origin - 1);
+    expect(result.current.firstItemIndex).toBe(origin - 2);
     expect(result.current.archivedRows[0].item).toBeUndefined();
     expect(result.current.archivedRows[0].results).toBeUndefined();
     await waitFor(() => expect(result.current.partial).toBe(false));

@@ -13,8 +13,12 @@ import {
   screen,
 } from "@testing-library/react";
 
-import { waitFor } from "../../utils/test-utils";
+import { postMessage, waitFor } from "../../utils/test-utils";
+import { ideAttachFileToChat } from "../../hooks/useEventBusForApp";
 import * as voiceInput from "../../hooks/useVoiceInput";
+import { useChatActions } from "../../hooks/useChatActions";
+import * as threadActions from "../../features/Chat/Thread/actions";
+import { getDraftMessage, saveDraftMessage } from "../../utils/threadStorage";
 import { Chat } from "../Chat/Chat";
 import { ChatForm, ChatFormProps } from "./ChatForm";
 import { STUB_CAPS_RESPONSE } from "../../__fixtures__/caps";
@@ -285,8 +289,11 @@ describe("ChatForm", () => {
         config: { host: "web", themeProps: {}, lspPort: 8001 },
       },
     });
-    expect(screen.getByTitle("Sending as Alice")).toHaveTextContent(
-      "Sending as Alice",
+    const avatar = screen.getByRole("img", { name: "Sending as Alice" });
+    expect(avatar).toHaveAttribute("title", "Sending as Alice");
+    expect(avatar).not.toHaveTextContent(/Alice/);
+    expect(avatar.nextElementSibling).toBe(
+      screen.getByTestId("chat-form-textarea"),
     );
     rerender(
       provideSessionPermissions(
@@ -785,6 +792,110 @@ describe("ChatForm", () => {
     expect(thread?.attached_images).toHaveLength(0);
     expect(thread?.attached_text_files).toHaveLength(0);
   });
+
+  test.each([
+    "unchanged",
+    "typing",
+    "retyped",
+    "mixed paste",
+    "IDE reference",
+    "switched chat",
+  ])(
+    "clears only the submitted draft after a pasted image is accepted (%s)",
+    async (scenario) => {
+      let accept!: (accepted: boolean) => void;
+      const receipt = new Promise<boolean>((resolve) => {
+        accept = resolve;
+      });
+      const send = vi
+        .spyOn(threadActions, "submitChatMessage")
+        .mockReturnValue(receipt);
+      onTestFinished(() => {
+        send.mockRestore();
+      });
+      function Composer() {
+        const { submit } = useChatActions(undefined, {
+          composerOwnsDraftImages: true,
+        });
+        return (
+          <ChatForm
+            onSubmit={(value, policy, files, choice) =>
+              submit(value, policy === "immediate", files, choice)
+            }
+          />
+        );
+      }
+      const chat = chatStateWithThread({ model: "openai/gpt-4o" });
+      const id = chat.current_thread_id;
+      saveDraftMessage(id, "first");
+      const { user, store } = render(<Composer />, {
+        preloadedState: {
+          chat,
+          config: { host: "web", themeProps: {}, lspPort: 8001 },
+        },
+      });
+      const input =
+        screen.getByTestId<HTMLTextAreaElement>("chat-form-textarea");
+      pasteFile(input, new File(["test"], "image.png", { type: "image/png" }));
+      await user.type(input, "{Enter}");
+      expect(send).toHaveBeenCalledTimes(1);
+      expect(send.mock.calls[0][1]).toMatchObject({
+        content: "first",
+        draftAttachments: [{ name: "image.png" }],
+      });
+      expect(input).toHaveValue("first");
+      if (scenario === "typing") await user.type(input, " draft");
+      if (scenario === "IDE reference") {
+        postMessage(ideAttachFileToChat("/later.txt"));
+        expect(await screen.findByText("later.txt")).toBeVisible();
+      }
+      if (scenario === "mixed paste") {
+        input.select();
+        const file = new File(["next"], "next.png", { type: "image/png" });
+        fireEvent.paste(input, {
+          clipboardData: {
+            items: [
+              { kind: "file", getAsFile: () => file },
+              { kind: "string", type: "text/plain" },
+            ],
+            files: [file],
+            getData: () => "first",
+          },
+        });
+        expect(input).toHaveValue("first");
+      }
+      if (scenario === "retyped") {
+        await user.clear(input);
+        await user.type(input, "first");
+      }
+      if (scenario === "switched chat") {
+        const otherId = createDefaultChatState().current_thread_id;
+        saveDraftMessage(otherId, "first");
+        act(() => {
+          store.dispatch(threadActions.createChatWithId({ id: otherId }));
+        });
+        expect(store.getState().chat.current_thread_id).toBe(otherId);
+      }
+      await act(async () => {
+        accept(true);
+        await receipt;
+      });
+      expect(store.getState().chat.threads[id]?.attached_files).toHaveLength(
+        scenario === "mixed paste" ? 1 : 0,
+      );
+      const textarea = screen.getByTestId("chat-form-textarea");
+      if (scenario === "IDE reference")
+        expect(screen.getByText("later.txt")).toBeVisible();
+      if (scenario === "unchanged") {
+        expect(textarea).toHaveValue("");
+        expect(getDraftMessage(id)).toBe("");
+      } else {
+        expect(textarea).toHaveValue(
+          scenario === "typing" ? "first draft" : "first",
+        );
+      }
+    },
+  );
 
   test.each(["unchanged", "new text", "remount", "rejected"] as const)(
     "settles a staged file and a browser screenshot after a late receipt: %s",
@@ -1839,6 +1950,7 @@ describe("ChatForm", () => {
     await waitFor(() => {
       expect(form.className).toContain("chatFormExpanded");
     });
+    expect(screen.queryByLabelText("Thread info")).not.toBeInTheDocument();
 
     const settingsButton = await screen.findByRole("button", {
       name: /openai\/gpt-4o/,

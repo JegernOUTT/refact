@@ -70,13 +70,7 @@ export const ThreadInfoButton: React.FC<ThreadInfoButtonProps> = ({
   onOpenChange,
 }) => {
   const [open, setOpen] = useState(false);
-  const activeThread = useAppSelector((state) =>
-    chatId ? selectThreadById(state, chatId) : undefined,
-  );
-
   const isDisabled = disabled === true || !chatId;
-  const idCopy = useCopyStatus();
-  const pathCopy = useCopyStatus();
 
   const handleOpenChange = useCallback(
     (next: boolean) => {
@@ -87,27 +81,50 @@ export const ThreadInfoButton: React.FC<ThreadInfoButtonProps> = ({
     [isDisabled, onOpenChange],
   );
 
-  const pathQuery = useGetTrajectoryPathQuery(chatId ?? "", {
-    skip: !chatId || !open,
-  });
+  return (
+    <Popover open={open && !isDisabled} onOpenChange={handleOpenChange}>
+      <Popover.Trigger asChild>
+        <ComposerTrigger
+          icon={Info}
+          iconOnly
+          aria-label="Thread info"
+          data-testid="thread-info-button"
+          disabled={isDisabled}
+        />
+      </Popover.Trigger>
+      <Popover.Content
+        side="top"
+        align="end"
+        sideOffset={8}
+        maxWidth="340px"
+        className={kit.popover}
+      >
+        <KitHeader title="Thread" />
+        {chatId && <ThreadInfo chatId={chatId} />}
+      </Popover.Content>
+    </Popover>
+  );
+};
+
+ThreadInfoButton.displayName = "ThreadInfoButton";
+
+export function ThreadInfo({ chatId }: { chatId: string }) {
+  const activeThread = useAppSelector((state) =>
+    selectThreadById(state, chatId),
+  );
+  const idCopy = useCopyStatus();
+  const pathCopy = useCopyStatus();
+  const pathQuery = useGetTrajectoryPathQuery(chatId);
 
   const [fetchTrajectory, trajectoryQuery] = useLazyGetTrajectoryQuery();
   const [trajectoryRequested, setTrajectoryRequested] = useState(false);
   const [isCopyingAll, setIsCopyingAll] = useState(false);
   const [copyAllError, setCopyAllError] = useState<string | null>(null);
 
-  useEffect(() => {
-    if (!open) {
-      setTrajectoryRequested(false);
-      setIsCopyingAll(false);
-      setCopyAllError(null);
-    }
-  }, [open]);
-
   const handleCopyWholeThread = useCallback(
     (event: React.MouseEvent) => {
       event.stopPropagation();
-      if (!chatId || isCopyingAll) return;
+      if (isCopyingAll) return;
       setCopyAllError(null);
       if (activeThread && activeThread.messages.length > 0) {
         setIsCopyingAll(true);
@@ -150,66 +167,41 @@ export const ThreadInfoButton: React.FC<ThreadInfoButtonProps> = ({
   })();
   const threadPath = pathQuery.data?.path ?? null;
   const copyAllDisabled =
-    !chatId ||
     isLoadingPath ||
     isCopyingAll ||
     (trajectoryRequested && isFetchingTrajectory);
 
   return (
-    <Popover open={open && !isDisabled} onOpenChange={handleOpenChange}>
-      <Popover.Trigger asChild>
-        <ComposerTrigger
-          icon={Info}
-          iconOnly
-          aria-label="Thread info"
-          data-testid="thread-info-button"
-          disabled={isDisabled}
-        />
-      </Popover.Trigger>
-      <Popover.Content
-        side="top"
-        align="end"
-        sideOffset={8}
-        maxWidth="340px"
-        className={kit.popover}
-      >
-        <KitPanel data-testid="thread-info-popover">
-          <KitHeader title="Thread" />
-          <KitKeyValue
-            mono
-            label="Thread id"
-            value={chatId ?? "—"}
-            title={chatId ?? undefined}
-            copyLabel="Copy thread id"
-            copied={idCopy.copied}
-            onCopy={chatId ? () => idCopy.trigger(chatId) : undefined}
-          />
-          <KitKeyValue
-            mono
-            label="JSON path"
-            value={
-              pathError ?? (isLoadingPath ? "Loading…" : threadPath ?? "—")
-            }
-            title={threadPath ?? undefined}
-            tone={pathError ? "danger" : undefined}
-            copyLabel="Copy thread JSON path"
-            copied={pathCopy.copied}
-            onCopy={threadPath ? () => pathCopy.trigger(threadPath) : undefined}
-          />
-          <KitDivider />
-          <KitRow
-            label="Copy thread as JSON"
-            disabled={copyAllDisabled}
-            onClick={handleCopyWholeThread}
-            trailing={<Copy aria-hidden="true" size={13} />}
-          />
-          {copyAllError ? (
-            <KitStaticRow tone="danger" label={copyAllError} />
-          ) : null}
-        </KitPanel>
-      </Popover.Content>
-    </Popover>
+    <KitPanel data-testid="thread-info-popover">
+      <KitKeyValue
+        mono
+        label="Thread id"
+        value={chatId}
+        title={chatId}
+        copyLabel="Copy thread id"
+        copied={idCopy.copied}
+        onCopy={() => idCopy.trigger(chatId)}
+      />
+      <KitKeyValue
+        mono
+        label="JSON path"
+        value={pathError ?? (isLoadingPath ? "Loading…" : threadPath ?? "—")}
+        title={threadPath ?? undefined}
+        tone={pathError ? "danger" : undefined}
+        copyLabel="Copy thread JSON path"
+        copied={pathCopy.copied}
+        onCopy={threadPath ? () => pathCopy.trigger(threadPath) : undefined}
+      />
+      <KitDivider />
+      <KitRow
+        label="Copy thread as JSON"
+        disabled={copyAllDisabled}
+        onClick={handleCopyWholeThread}
+        trailing={<Copy aria-hidden="true" size={13} />}
+      />
+      {copyAllError ? (
+        <KitStaticRow tone="danger" label={copyAllError} />
+      ) : null}
+    </KitPanel>
   );
-};
-
-ThreadInfoButton.displayName = "ThreadInfoButton";
+}

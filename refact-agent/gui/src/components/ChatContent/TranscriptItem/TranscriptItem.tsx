@@ -1,7 +1,7 @@
 import React from "react";
 import classNames from "classnames";
 import { ChevronDown } from "lucide-react";
-import { LogoAnimation } from "../../LogoAnimation/LogoAnimation";
+import { InlineActivity } from "../TrajectoryActivity";
 import { ShowInTraceContext } from "../ShowInTraceContext";
 import { TranscriptToolCall } from "./TranscriptToolCall";
 import { ElapsedTime } from "./ElapsedTime";
@@ -40,7 +40,9 @@ export interface TranscriptItemProps
   meta?: React.ReactNode;
   timing?: React.ReactNode;
   toolCallId?: string;
+  thinking?: boolean;
   previewDisclosure?: string;
+  previewToggle?: { open: boolean; onToggle: () => void };
   status?: TranscriptStatus;
   statusLabel?: React.ReactNode;
   statusDetail?: React.ReactNode;
@@ -120,7 +122,9 @@ export function TranscriptItem({
   meta,
   timing,
   toolCallId,
+  thinking = false,
   previewDisclosure,
+  previewToggle,
   status = "done",
   statusLabel,
   statusDetail,
@@ -215,6 +219,12 @@ export function TranscriptItem({
     [anchoredToggle, toggleOpen],
   );
 
+  const previewId = React.useId();
+  const headerOpen = previewToggle?.open ?? effectiveOpen;
+  const toggleHeader = (trigger: HTMLElement) => {
+    if (previewToggle) anchoredToggle.run(trigger, previewToggle.onToggle);
+    else handleToggle(trigger);
+  };
   const toggleRef = React.useRef<HTMLButtonElement>(null);
   const handleRowClick = (event: React.MouseEvent<HTMLDivElement>) => {
     if (!canExpand || !toggleRef.current) return;
@@ -223,7 +233,7 @@ export function TranscriptItem({
       toggleRef.current.contains(event.target)
     )
       return;
-    handleToggle(toggleRef.current);
+    toggleHeader(toggleRef.current);
   };
 
   const running = status === "running";
@@ -262,9 +272,7 @@ export function TranscriptItem({
           {icon}
         </span>
         <span className={styles.iconLayer} data-active={running}>
-          {running ? (
-            <LogoAnimation compact isStreaming isWaiting={false} />
-          ) : null}
+          {running ? <InlineActivity toolId={id} thinking={thinking} /> : null}
         </span>
       </span>
       <span className={styles.title} data-testid="transcript-title">
@@ -295,14 +303,14 @@ export function TranscriptItem({
 
   const head = canExpand ? (
     <button
-      aria-controls={panelId}
+      aria-controls={previewToggle ? previewId : panelId}
       aria-describedby={description || undefined}
-      aria-expanded={effectiveOpen}
+      aria-expanded={headerOpen}
       className={styles.toggle}
       data-testid="transcript-toggle"
       ref={toggleRef}
       type="button"
-      onClick={(event) => handleToggle(event.currentTarget)}
+      onClick={(event) => toggleHeader(event.currentTarget)}
       onKeyDown={anchoredToggle.prepare}
       onPointerDown={anchoredToggle.prepare}
     >
@@ -359,7 +367,7 @@ export function TranscriptItem({
     <section
       className={classNames(styles.root, className)}
       data-trajectory-tool={id}
-      data-open={effectiveOpen}
+      data-open={headerOpen}
       data-status={status}
       data-transcript-item="true"
       data-transcript-status={status}
@@ -367,7 +375,11 @@ export function TranscriptItem({
     >
       {row}
       {hasContent(preview) ? (
-        <div className={styles.preview} data-testid="transcript-preview">
+        <div
+          id={previewId}
+          className={styles.preview}
+          data-testid="transcript-preview"
+        >
           {preview}
           {previewDisclosure && canExpand && (
             <button

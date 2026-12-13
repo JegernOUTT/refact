@@ -11,7 +11,10 @@ import {
 import { ToolJobResultsContext } from "./ToolJobResultsContext";
 import { ToolJobResult } from "./ToolJobResult";
 import { ToolContent } from "../ToolsContent";
-import { ToolRunExpandedProvider } from "../useDeferredChatMessages";
+import {
+  LatestScript,
+  ToolRunExpandedProvider,
+} from "../useDeferredChatMessages";
 import { fetchChatMessageDetail } from "../../../services/refact/chatMessageDetail";
 import { CollapsibleStoreProvider } from "../useStoredOpen";
 import {
@@ -215,6 +218,50 @@ describe("PythonTool", () => {
     );
     expect(screen.getAllByTestId("script-card")).toHaveLength(1);
   });
+
+  it.each([null, "t"])(
+    "loads calls but not raw code for a deferred count (latest=%s)",
+    async (latest) => {
+      live.status = undefined;
+      const fetchDetail = vi.mocked(fetchChatMessageDetail);
+      fetchDetail
+        .mockReset()
+        .mockRejectedValueOnce(new Error("Unavailable detail"))
+        .mockResolvedValue({
+          role: "tool",
+          message_id: "result-1",
+          ...done({}),
+        });
+      const compact = {
+        ...done({ calls: [] }),
+        message_id: "result-1",
+        deferred_output: true,
+      };
+      render(
+        <LatestScript.Provider value={latest}>
+          <PythonTool toolCall={call} result={compact} />
+        </LatestScript.Provider>,
+      );
+      if (!latest) {
+        expect(fetchDetail).not.toHaveBeenCalled();
+        openCard();
+      }
+      expect(await screen.findByRole("alert")).toHaveTextContent(
+        "Unavailable detail",
+      );
+      fireEvent.click(screen.getByRole("button", { name: "Retry" }));
+      expect(
+        await screen.findByRole("list", { name: "Script calls" }),
+      ).toBeVisible();
+      expect(screen.queryByTestId("script-code")).toBeNull();
+      expect(screen.queryByText("answer")).toBeNull();
+      fireEvent.click(
+        screen.getByRole("button", { name: "Script and output" }),
+      );
+      expect(await screen.findByText("answer")).toBeVisible();
+      expect(fetchDetail).toHaveBeenCalledTimes(2);
+    },
+  );
 
   it("opens an already complete run without requesting history detail", () => {
     live.status = undefined;
@@ -864,7 +911,7 @@ describe("PythonTool", () => {
       expect(toggle()).toHaveAttribute("aria-expanded", "false");
       expect(hasBody()).toBe(false);
     });
-    it("opens itself and shows the alert when Stop fails", async () => {
+    it("shows a Stop failure without opening the script", async () => {
       vi.mocked(sendPythonRunControl).mockRejectedValueOnce(new Error("boom"));
       render(<PythonTool toolCall={call} />);
       expect(toggle()).toHaveAttribute("aria-expanded", "false");
@@ -873,8 +920,9 @@ describe("PythonTool", () => {
       expect(await screen.findByRole("alert")).toHaveTextContent(
         "Could not stop this script. Please try again.",
       );
-      expect(toggle()).toHaveAttribute("aria-expanded", "true");
-      expect(screen.getByRole("button", { name: "Details" })).toBeVisible();
+      expect(toggle()).toHaveAttribute("aria-expanded", "false");
+      expect(screen.queryByTestId("script-code")).toBeNull();
+      expect(screen.queryByRole("button", { name: "Details" })).toBeNull();
     });
     it("remembers the open state per tool call, apart from the details flag", () => {
       const preferences = new Map<string, boolean>();
@@ -983,7 +1031,7 @@ describe("PythonTool", () => {
     expect(rowRenders.get(2)).toBe((before.get(2) ?? 0) + 1);
     live.calls = [];
   });
-  it("shows an edit diff once before script disclosure and preserves its line annotation", () => {
+  it("keeps patches closed independently of call and script disclosure, preserving line annotations", () => {
     const code = 'x = 1\nawait update_textdoc(path="/file")\nprint(x)';
     const edited = {
       calls: [
@@ -1012,8 +1060,15 @@ describe("PythonTool", () => {
     const preview = screen.getByTestId("transcript-preview");
     expect(preview).toHaveTextContent("Edit file");
     expect(preview).toHaveTextContent("+2 −1");
-    expect(within(preview).getByText("@@ -1 +1,2 @@")).toBeVisible();
+    expect(within(preview).queryByText("@@ -1 +1,2 @@")).toBeNull();
     fireEvent.click(within(preview).getByRole("button", { name: /Edit file/ }));
+    expect(within(preview).queryByText("@@ -1 +1,2 @@")).toBeNull();
+    fireEvent.click(
+      within(preview).getByRole("button", {
+        name: /^Changes/,
+        expanded: false,
+      }),
+    );
     expect(within(preview).getAllByText("@@ -1 +1,2 @@")).toHaveLength(1);
     expect(screen.queryByTestId("script-code")).toBeNull();
     openCard();

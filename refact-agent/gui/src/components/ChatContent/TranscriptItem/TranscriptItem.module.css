@@ -421,7 +421,6 @@
   align-items: center;
   text-align: start;
   color: var(--rf-color-muted);
-  margin-inline-start: var(--rf-trajectory-indent, 20px);
 }
 
 .previewDisclosure:hover {

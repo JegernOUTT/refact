@@ -44,14 +44,21 @@ for (const id of ["alpha", "beta", "gamma"]) {
         queued_items: [],
       },
       background_agents: [],
-      messages: [
-        { role: "user", message_id: "prompt", content: `Prompt in ${id}` },
-        {
-          role: "assistant",
-          message_id: "answer",
-          content: `${padding}Answer in ${id}\n\n\`\`\`\nheader\n    line one\n  line two\n\`\`\``,
-        },
-      ],
+      messages:
+        location.search === "?empty"
+          ? []
+          : [
+              {
+                role: "user",
+                message_id: "prompt",
+                content: `Prompt in ${id}`,
+              },
+              {
+                role: "assistant",
+                message_id: "answer",
+                content: `${padding}Answer in ${id}\n\n\`\`\`\nheader\n    line one\n  line two\n\`\`\``,
+              },
+            ],
     }),
   );
 }

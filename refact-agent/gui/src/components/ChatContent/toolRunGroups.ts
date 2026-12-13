@@ -911,7 +911,7 @@ function wholePiece(item: DisplayItemAssistant, work: boolean): Piece[] {
 }
 
 function buildAssistantPieces(item: DisplayItemAssistant): Piece[] {
-  if (isInterruptedAssistant(item.message)) return wholePiece(item, false);
+  if (hasAssistantIssue(item.message)) return wholePiece(item, false);
   const prose = Boolean(
     typeof item.message.content === "string" && item.message.content.trim(),
   );
@@ -1018,7 +1018,7 @@ function isWorkCard(item: DisplayItem): boolean {
   switch (item.type) {
     case "event":
       return (
-        item.event.subkind !== VERIFIER_REPORT_SUBKIND &&
+        !isImportantEvent(item) &&
         !item.dialog &&
         peerMailOf(item.event) === null
       );
@@ -1228,6 +1228,7 @@ function replyBoundaries(items: readonly DisplayItem[]): Set<DisplayItem> {
         needsReply &&
         !item.isStreaming &&
         !result &&
+        !item.message.tool_calls?.length &&
         !hasAssistantIssue(item.message) &&
         item.message.content?.trim()
       ) {
@@ -1294,6 +1295,9 @@ function historyPiece(
           const name = normalizeToolName(call.function.name) ?? "";
           return (
             BREAKER_TOOLS.has(name) ||
+            (name === "python" &&
+              !!call.id &&
+              item.dialogCallIds?.includes(call.id) === true) ||
             name === "agent_ask_planner" ||
             name === "agent_approval" ||
             (name === "agent_message" &&
@@ -1332,6 +1336,17 @@ export function groupToolRuns(
 ): TranscriptDisplayItem[] {
   const merged = isLongHistory(items, historySize);
   const boundaries = merged ? replyBoundaries(items) : null;
+  let tail: DisplayItemAssistant | undefined;
+  if (!merged) {
+    for (let i = items.length - 1; i >= 0; i--) {
+      const item = items[i];
+      if (isRequest(item)) break;
+      if (item.type === "assistant") {
+        tail = item;
+        break;
+      }
+    }
+  }
   const output: TranscriptDisplayItem[] = [];
   const groups = previousGroups(previous);
   let segment: Piece[] = [];
@@ -1358,6 +1373,31 @@ export function groupToolRuns(
       : item.type === "assistant"
         ? assistantPieces(item)
         : [cardPiece(item)];
+    if (!merged && item.type === "assistant") {
+      if (item === tail && !item.message.content?.trim()) close(true);
+      else if (
+        item !== tail &&
+        !held?.has(item.key) &&
+        !hasAssistantIssue(item.message) &&
+        item.message.content?.trim() &&
+        !item.message.citations?.length &&
+        item.message.tool_calls?.some(
+          (call) => normalizeToolName(call.function.name) === "python",
+        ) &&
+        pieces.every(
+          (piece) =>
+            piece.work ||
+            (piece.item.type === "assistant" && piece.item.view?.prose),
+        )
+      ) {
+        segment.push({
+          item,
+          work: true,
+          steps: item.message.tool_calls.length,
+        });
+        continue;
+      }
+    }
     for (const piece of pieces) {
       if (piece.work && !held?.has(piece.item.key)) {
         segment.push(piece);

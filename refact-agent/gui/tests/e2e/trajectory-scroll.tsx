@@ -40,6 +40,12 @@ if (params.has("regroup")) {
       content: `Reviewing phase ${i}.`,
     };
 }
+if (params.has("deep"))
+  messages[53] = {
+    role: "assistant",
+    message_id: "row-53",
+    content: "Deep.\n\n".repeat(140),
+  };
 const diagram = `${location.origin}/late-diagram.svg`;
 const body = Array.from({ length: 72 }, (_, index) =>
   params.has("repeat") && (index < 10 || (index >= 45 && index <= 55))

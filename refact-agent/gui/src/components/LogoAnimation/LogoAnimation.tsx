@@ -86,17 +86,16 @@ export const LogoAnimation: React.FC<LogoAnimationProps> = ({
   const wasStreamingRef = React.useRef(isStreaming);
 
   React.useEffect(() => {
-    if (!compact && isStreaming && !wasStreamingRef.current) {
+    if (isStreaming && !wasStreamingRef.current) {
       // New streaming episode: pick a fresh animation so it never gets stale.
       setVariant((previous) => pickVariant(previous));
     }
     wasStreamingRef.current = isStreaming;
-  }, [compact, isStreaming]);
+  }, [isStreaming]);
 
   if (!isStreaming && !isWaiting) return false;
 
   const style = compact ? undefined : { fontSize: `var(--font-size-${size})` };
-  const current = compact ? "metronome" : variant;
 
   if (isStreaming) {
     return (
@@ -104,14 +103,15 @@ export const LogoAnimation: React.FC<LogoAnimationProps> = ({
         className={classNames(
           styles.root,
           styles.stream,
-          styles[current],
+          styles[variant],
           compact && styles.compact,
         )}
         style={style}
         data-testid="logo-animation"
-        data-variant={current}
+        aria-hidden="true"
+        data-variant={variant}
       >
-        {variantContent(current)}
+        {variantContent(variant)}
       </span>
     );
   }

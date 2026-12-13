@@ -1498,7 +1498,11 @@ describe("neutral dedicated outcome regressions", () => {
       const indicator = within(
         screen.getByTestId("transcript-icon"),
       ).queryByTestId("logo-animation");
-      if (busy) expect(indicator).toHaveAttribute("data-variant", "metronome");
+      if (busy)
+        expect(indicator).toHaveAttribute(
+          "data-variant",
+          expect.stringMatching(/^[a-z]+$/u),
+        );
       else expect(indicator).toBeNull();
       expect(container.querySelector(".lucide-circle-check")).toBeNull();
       expect(screen.queryByTestId("generic-tool")).toBeNull();

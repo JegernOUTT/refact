@@ -242,6 +242,29 @@ for (const reducedMotion of ["reduce", "no-preference"] as const) {
   });
 }
 
+test("switching from deep inside a reply shows its shorter JSON record then restores the original offset", async ({
+  page,
+}) => {
+  await open(page, "deep");
+  const reply = row(page, "row-53");
+  await scroller(page).hover();
+  await page.mouse.wheel(0, -1750);
+  await expect(reply).toBeInViewport();
+  const top = () => reply.evaluate((node) => node.getBoundingClientRect().top);
+  await expect.poll(top).toBeLessThan(-1000);
+  const before = await top();
+  const options = page.getByRole("button", { name: "Chat options" });
+  await options.click();
+  await page.getByRole("menuitem", { name: "Trace" }).click();
+  await expect(reply.locator("pre[data-trace-message]")).toBeInViewport();
+  await options.click();
+  await page.getByRole("menuitem", { name: "Conversation" }).click();
+  await expect(reply.locator("[data-assistant-prose]")).toBeInViewport();
+  await expect
+    .poll(async () => Math.abs((await top()) - before))
+    .toBeLessThan(2);
+});
+
 test("automatic regrouping waits until the reader releases a visible turn", async ({
   page,
 }) => {

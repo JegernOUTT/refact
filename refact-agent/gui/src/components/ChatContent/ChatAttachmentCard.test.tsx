@@ -1,6 +1,9 @@
 import { readFileSync } from "node:fs";
 import { afterEach, describe, expect, test, vi } from "vitest";
-import { within } from "@testing-library/react";
+import { act as testingAct, waitFor, within } from "@testing-library/react";
+import type { act as domAct } from "react-dom/test-utils";
+import { provideSessionPermissions } from "../../features/Auth/AuthGate/authPermissions";
+import { setApiKey } from "../../features/Config/configSlice";
 import { render, screen } from "../../utils/test-utils";
 import { createDraftAttachment } from "../../utils/attachmentFiles";
 import {
@@ -8,7 +11,7 @@ import {
   type ChatAttachment,
 } from "../../services/refact/types";
 import { UserInput } from "./UserInput";
-import { DraftAttachmentCard } from "./ChatAttachmentCard";
+import { ChatAttachmentCard, DraftAttachmentCard } from "./ChatAttachmentCard";
 import {
   previewFormat,
   readAttachmentBytes,
@@ -16,6 +19,7 @@ import {
 } from "./attachmentPreview";
 import { workbookExcerpt } from "./attachmentWorkbook";
 
+const act = testingAct as typeof domAct;
 const html = "<b>Not rendered as HTML</b>";
 const file: ChatAttachment = {
   type: "attachment",
@@ -33,6 +37,196 @@ afterEach(() => {
   vi.unstubAllGlobals();
   vi.restoreAllMocks();
   fetchMock.mockReset();
+});
+
+const image: ChatAttachment = {
+  ...file,
+  name: "screenshot.png",
+  path: `attachment-${"b".repeat(64)}.png`,
+  mime: "image/png",
+  bytes: 4,
+};
+const engine = {
+  host: "web" as const,
+  lspPort: 0,
+  lspUrl: "https://engine.test",
+  apiKey: "fixture",
+  themeProps: {},
+};
+
+function showAttachments(visible = true) {
+  const observers = new Set<(value: boolean) => void>();
+  vi.stubGlobal(
+    "IntersectionObserver",
+    class {
+      constructor(private readonly callback: IntersectionObserverCallback) {}
+      notify?: (value: boolean) => void;
+      observe(target: Element) {
+        this.notify = (isIntersecting) =>
+          this.callback(
+            [{ target, isIntersecting } as IntersectionObserverEntry],
+            this as unknown as IntersectionObserver,
+          );
+        observers.add(this.notify);
+        this.notify(visible);
+      }
+      disconnect() {
+        if (this.notify) observers.delete(this.notify);
+      }
+    },
+  );
+  return (value: boolean) =>
+    act(() => observers.forEach((notify) => notify(value)));
+}
+
+describe("sent attachment previews", () => {
+  test("does not fetch offscreen and cancels a pending request when scrolled away", () => {
+    const visible = showAttachments(false);
+    vi.stubGlobal(
+      "fetch",
+      fetchMock.mockImplementation(() => new Promise(() => undefined)),
+    );
+    render(<UserInput chatId="chat">{[part(image)]}</UserInput>, {
+      preloadedState: { config: engine },
+    });
+    expect(fetchMock).not.toHaveBeenCalled();
+    visible(true);
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+    const signal = fetchMock.mock.calls[0][1]?.signal;
+    expect(signal?.aborted).toBe(false);
+    visible(false);
+    expect(signal?.aborted).toBe(true);
+  });
+
+  test("loads the edited screenshot only, clearing it on account, key and session changes", async () => {
+    showAttachments();
+    vi.stubGlobal(
+      "fetch",
+      fetchMock
+        .mockResolvedValueOnce(new Response("edit"))
+        .mockImplementation(() => new Promise(() => undefined)),
+    );
+    const create = vi
+      .spyOn(URL, "createObjectURL")
+      .mockReturnValue("blob:edit");
+    const release = vi
+      .spyOn(URL, "revokeObjectURL")
+      .mockImplementation(() => undefined);
+    const message = (
+      <UserInput chatId="chat A">
+        {[part({ ...file, edited: image })]}
+      </UserInput>
+    );
+    const account = (id: string) =>
+      provideSessionPermissions(
+        {
+          mode: "on",
+          caller: {
+            kind: "account",
+            account: { id, username: id, role: "user" },
+          },
+        },
+        message,
+      );
+    const view = render(account("first"), {
+      preloadedState: { config: engine },
+    });
+    const trigger = screen.getByRole("button", { name: "Preview index.html" });
+    await waitFor(() =>
+      expect(trigger.querySelector("img")).toHaveAttribute("src", "blob:edit"),
+    );
+    expect(trigger).toHaveTextContent(file.name);
+    expect(create.mock.calls[0][0]).toMatchObject({
+      type: image.mime,
+      size: image.bytes,
+    });
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+    expect(fetchMock).toHaveBeenCalledWith(
+      `https://engine.test/v1/chats/chat%20A/attachments/${image.path}`,
+      expect.objectContaining({
+        headers: { Authorization: "Bearer fixture" },
+        redirect: "error",
+        cache: "no-store",
+      }),
+    );
+    view.rerender(account("second"));
+    expect(release).toHaveBeenCalledWith("blob:edit");
+    expect(view.container.querySelector("img")).toBeNull();
+    const pending = fetchMock.mock.calls[1][1]?.signal;
+    expect(pending?.aborted).toBe(false);
+    act(() => {
+      view.store.dispatch(setApiKey("other"));
+    });
+    expect(pending?.aborted).toBe(true);
+    expect(fetchMock.mock.calls[2][1]?.headers).toEqual({
+      Authorization: "Bearer other",
+    });
+    view.rerender(
+      provideSessionPermissions(
+        { mode: "on", caller: { kind: "unauthenticated" } },
+        message,
+      ),
+    );
+    expect(fetchMock.mock.calls[2][1]?.signal?.aborted).toBe(true);
+    expect(
+      screen.queryByRole("button", { name: "Preview index.html" }),
+    ).toBeNull();
+    expect(fetchMock).toHaveBeenCalledTimes(3);
+  });
+
+  test("renders only a short inert snippet; leaves large, risky, and composer files on demand", async () => {
+    showAttachments();
+    const text = html + "x".repeat(1000) + "omitted";
+    vi.stubGlobal("fetch", fetchMock.mockResolvedValue(new Response(text)));
+    const view = render(
+      <>
+        <ChatAttachmentCard chatId="draft" attachment={image} />
+        <UserInput chatId="chat">
+          {[
+            part({ ...file, bytes: text.length }),
+            part({ ...file, bytes: TEXT_PREVIEW_BYTES + 1 }),
+            part({ ...image, bytes: 16 * 1024 * 1024 }),
+            ...[
+              "application/pdf",
+              "video/mp4",
+              "audio/ogg",
+              "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+            ].map((mime) => part({ ...file, mime })),
+          ]}
+        </UserInput>
+      </>,
+      { preloadedState: { config: engine } },
+    );
+    const content = await screen.findByText(/Not rendered as HTML/);
+    expect(content).toHaveTextContent(html);
+    expect(content).not.toHaveTextContent("omitted");
+    expect(
+      view.container.querySelector("button b,iframe,video,audio"),
+    ).toBeNull();
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+  });
+
+  test("keeps the full dialog usable after an inline size mismatch", async () => {
+    showAttachments();
+    vi.stubGlobal(
+      "fetch",
+      fetchMock
+        .mockResolvedValueOnce(new Response("bad"))
+        .mockResolvedValueOnce(new Response(html)),
+    );
+    const view = render(<UserInput chatId="chat">{[part(file)]}</UserInput>, {
+      preloadedState: { config: engine },
+    });
+    await screen.findByText("Preview unavailable");
+    await view.user.click(
+      screen.getByRole("button", { name: "Preview index.html" }),
+    );
+    const dialog = await screen.findByRole("dialog", { name: file.name });
+    expect(await within(dialog).findByText(html)).toBeVisible();
+    expect(
+      within(dialog).getByRole("button", { name: "Download" }),
+    ).toBeEnabled();
+  });
 });
 
 describe("chat attachment references", () => {
@@ -138,17 +332,11 @@ describe("chat attachment references", () => {
     expect(next?.aborted).toBe(true);
   });
 
-  test("renders metadata only, then requests authenticated bytes and previews inert text", async () => {
+  test("opens an authenticated, inert dialog even without an intersection notification", async () => {
     vi.stubGlobal("fetch", fetchMock.mockResolvedValue(new Response(html)));
     const view = render(<UserInput chatId="chat A">{[part(file)]}</UserInput>, {
       preloadedState: {
-        config: {
-          host: "web",
-          lspPort: 0,
-          lspUrl: "https://engine.test",
-          apiKey: "fixture",
-          themeProps: {},
-        },
+        config: engine,
       },
     });
     expect(screen.getByText(file.name)).toBeVisible();

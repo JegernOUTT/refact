@@ -93,6 +93,7 @@ export const MessageFooter = React.memo(function MessageFooter({
 }: MessageFooterProps) {
   const chatId = React.useContext(ChatThreadContext);
   const editing = useRef(false);
+  const pointerActivation = useRef(false);
   const outputTokens = calculateUsageInputTokens({
     usage,
     keys: ["completion_tokens"],
@@ -133,6 +134,10 @@ export const MessageFooter = React.memo(function MessageFooter({
               size="sm"
               variant="plain"
               className={styles.trigger}
+              onClick={(event) => {
+                // Keyboard and assistive activations have no click count.
+                pointerActivation.current = event.detail > 0;
+              }}
             />
           </Popover.Trigger>
         </Tooltip>
@@ -140,6 +145,16 @@ export const MessageFooter = React.memo(function MessageFooter({
           align="end"
           sideOffset={4}
           maxWidth={hasUsageInfo ? "260px" : "220px"}
+          onOpenAutoFocus={(event) => {
+            // Focus the popover, not the first tooltip trigger, on click or tap.
+            if (
+              pointerActivation.current &&
+              event.currentTarget instanceof HTMLElement
+            ) {
+              event.preventDefault();
+              event.currentTarget.focus({ preventScroll: true });
+            }
+          }}
           onCloseAutoFocus={(event) => {
             // The composer takes focus when editing a historical message.
             if (editing.current) event.preventDefault();

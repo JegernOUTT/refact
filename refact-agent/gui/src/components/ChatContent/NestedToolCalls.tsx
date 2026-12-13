@@ -488,29 +488,27 @@ export function PythonCompactCalls({
   live: boolean;
   waitingCallIds: ReadonlySet<string>;
 }) {
-  const { rows, looseDiffs } = useMemo(() => {
-    const remaining = new Set(changes.flatMap((change) => change.chunks));
-    const rows = [...calls]
-      .sort((a, b) => a.seq - b.seq)
-      .map((record) => {
-        const messages = diffMessagesFor(record);
-        return {
-          record,
-          messages,
-          diffs: messages[0].content.filter((diff) => remaining.delete(diff)),
-        };
-      });
-    return { rows, looseDiffs: [...remaining] };
-  }, [calls, changes]);
+  const rows = useMemo(() => [...calls].sort((a, b) => a.seq - b.seq), [calls]);
+  const patches = useMemo(
+    () => changes.flatMap((change) => change.chunks),
+    [changes],
+  );
+  const [showDiffs, setShowDiffs] = useRememberedState(
+    stateKey && `${stateKey}:changes`,
+    false,
+  );
+  const panel = useRef<HTMLDivElement>(null);
+  const toggle = useTranscriptAnchoredToggle(panel);
+  const panelId = useId();
   const [showAll, setShowAll] = useRememberedState(
     stateKey && `${stateKey}:show-all`,
     false,
   );
   const preview = rows.filter(
-    ({ record, diffs }, index) =>
+    (record, index) =>
       showAll ||
       index >= rows.length - VISIBLE_CALLS ||
-      diffs.length > 0 ||
+      record.diffs.length > 0 ||
       record.status !== "ok" ||
       waitingCallIds.has(record.call_id),
   );
@@ -531,25 +529,42 @@ export function PythonCompactCalls({
               </button>
             </li>
           )}
-          {preview.map(({ record, messages, diffs }) => (
+          {preview.map((record) => (
             <NestedCallRow
               key={record.seq}
               record={record}
-              diffs={messages}
+              diffs={diffMessagesFor(record)}
               compact
               stateKey={stateKey && `${stateKey}:call:${record.seq}`}
               live={live}
               root={roots}
               waiting={waitingCallIds.has(record.call_id)}
-              preview={
-                diffs.length > 0 && <CompactDiffs diffs={diffs} roots={roots} />
-              }
             />
           ))}
         </ol>
       )}
-      {looseDiffs.length > 0 && (
-        <CompactDiffs diffs={looseDiffs} roots={roots} />
+      {patches.length > 0 && (
+        <div>
+          <button
+            type="button"
+            className={styles.changesToggle}
+            aria-controls={panelId}
+            aria-expanded={showDiffs}
+            onClick={(event) =>
+              toggle.run(event.currentTarget, () => setShowDiffs(!showDiffs))
+            }
+            onKeyDown={toggle.prepare}
+            onPointerDown={toggle.prepare}
+          >
+            Changes · {diffStatsMeta(patches)}
+            <ChevronRight aria-hidden className={styles.chevron} />
+          </button>
+          {showDiffs && (
+            <div ref={panel} id={panelId}>
+              <CompactDiffs diffs={patches} roots={roots} />
+            </div>
+          )}
+        </div>
       )}
     </>
   );
@@ -594,7 +609,6 @@ const NestedCallRow = memo(function NestedCallRow({
   live,
   compact = false,
   stateKey,
-  preview,
 }: {
   record: PythonCallRecord;
   diffs: DiffMessage[];
@@ -603,7 +617,6 @@ const NestedCallRow = memo(function NestedCallRow({
   live: boolean;
   compact?: boolean;
   stateKey?: string;
-  preview?: React.ReactNode;
 }) {
   const [open, setOpen] = useRememberedState(stateKey, false);
   const bodyId = useId();
@@ -701,7 +714,6 @@ const NestedCallRow = memo(function NestedCallRow({
           <CallDetails record={record} diffs={diffs} args={args} root={root} />
         </div>
       )}
-      {preview}
     </li>
   );
 });

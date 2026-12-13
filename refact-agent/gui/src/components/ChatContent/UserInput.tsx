@@ -179,6 +179,7 @@ const _UserInput: React.FC<UserInputProps> = ({
                     key={`${chatId}:${file.path}:${i}`}
                     chatId={chatId}
                     attachment={file}
+                    transcript
                   />
                 ) : (
                   <span key={i}>Attachment unavailable</span>

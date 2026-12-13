@@ -11,6 +11,18 @@
   font-size: var(--rf-text-2);
   color: var(--rf-color-muted);
 }
+.inline {
+  display: inline-flex;
+}
+.follow[data-inline] {
+  inset-inline-start: auto;
+  grid-template-columns: var(--rf-trajectory-action);
+  border: 0;
+  border-radius: var(--rf-radius-ctl);
+}
+:global([data-following-scrollbar]):has(> .follow) .tail {
+  visibility: hidden;
+}
 .mark {
   width: var(--rf-trajectory-avatar);
   display: grid;

@@ -6,7 +6,6 @@ import {
   buildDisplayItems,
   tryIncrementalDisplayItemsUpdate,
   type DisplayItem,
-  type DisplayItemAssistant,
 } from "./ChatContentDisplayItems";
 import {
   groupToolRuns,
@@ -44,19 +43,20 @@ function patchReply(
   const last = previous.display.at(-1);
   const after = messages.at(-1);
   if (
-    last?.type !== "assistant" ||
+    (last?.type !== "assistant" && last?.type !== "trace") ||
     !last.isStreaming ||
     last !== previous.rows.at(-1) ||
-    last.index !== messages.length - 1 ||
+    last.messageIndex !== messages.length - 1 ||
     messages.length !== previous.messages.length ||
     after?.role !== "assistant" ||
-    last.message !== previous.messages[last.index] ||
+    last.message.role !== "assistant" ||
+    last.message !== previous.messages[last.messageIndex] ||
     !sameExceptText(last.message, after)
   )
     return null;
-  for (let i = 0; i < last.index; i++)
+  for (let i = 0; i < last.messageIndex; i++)
     if (messages[i] !== previous.messages[i]) return null;
-  const next: DisplayItemAssistant = { ...last, message: after };
+  const next: DisplayItem = { ...last, message: after };
   const display = previous.display.slice();
   display[display.length - 1] = next;
   const rows =

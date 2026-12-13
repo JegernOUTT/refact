@@ -55,8 +55,11 @@ for (const theme of ["dark", "light"]) {
           );
         await panel.scrollIntoViewIfNeeded();
         // The whitespace-only assistant must start with tools, not a padded Markdown box.
+        await expect(
+          page.locator('[data-chat-scroll-anchor-key="goal-notice"]'),
+        ).toBeVisible();
         const group = page.locator(
-          '[data-chat-scroll-anchor-key="run:goal-notice"]',
+          '[data-chat-scroll-anchor-key="run:tool-only"]',
         );
         const toolOnly = page.locator(
           '[data-chat-scroll-anchor-key="tool-only"]',

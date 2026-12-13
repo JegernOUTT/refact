@@ -1,4 +1,4 @@
-import { GitBranch, X } from "lucide-react";
+import { X } from "lucide-react";
 import type {
   PythonCallRecord,
   PythonRunExtra,
@@ -10,13 +10,14 @@ import { parseAgenticArgs } from "../../Tools/AgenticTool/agenticToolModel";
 import {
   recordedToolDialog,
   routedMessageDialog,
+  taskDialog,
 } from "../../Tools/AgenticTool/agentToolDialog";
 import {
   isDeliveryTool,
   recordedDelivery,
   type BoardReceipt,
 } from "../../Tools/AgenticTool/messageReceipt";
-import { peerMailBody, peerMailKindLabel } from "../PeerMailBubble/peerMail";
+import { peerMailKindLabel } from "../PeerMailBubble/peerMail";
 import type { AgentDialogProps } from "./AgentDialog";
 import {
   acceptedDelivery,
@@ -68,17 +69,13 @@ function outgoingMail(
     !isRecord(receipt) ||
     route?.kind !== "chat_mail" ||
     receipt.kind !== "chat_mail" ||
+    receipt.preview === true ||
     !nonBlank(receipt.text) ||
     !nonBlank(receipt.delivery_id) ||
     !nonBlank(receipt.outcome)
   )
     return null;
   const kind = receipt.mail_kind;
-  const sender = {
-    kind: "agent" as const,
-    id: route.from.chat_id,
-    alias: route.from.alias,
-  };
   const status = humanizeIdentifier(receipt.outcome);
   if (!acceptedDelivery(receipt)) {
     return {
@@ -86,37 +83,6 @@ function outgoingMail(
       icon: X,
       via: "chat mail",
       text: `Mail not sent · ${status}`,
-    };
-  }
-  if (
-    record.tool === "engine.chats.withdraw" &&
-    kind === "withdrawn" &&
-    route.question_id
-  ) {
-    return {
-      variant: "note",
-      icon: X,
-      via: "chats.withdraw",
-      text: [
-        sender,
-        {
-          kind: "text",
-          text: ` withdrew request ${route.question_id} · ${status}`,
-        },
-      ],
-    };
-  }
-  if (record.tool === "engine.chats.goal_control" && kind === "branch") {
-    return {
-      variant: "note",
-      icon: GitBranch,
-      via: "chats.branch",
-      text: [
-        sender,
-        { kind: "text", text: " branched " },
-        { kind: "agent", id: route.to.chat_id, alias: route.to.alias },
-        { kind: "text", text: ` · ${peerMailBody(receipt.text)}` },
-      ],
     };
   }
   if (
@@ -198,13 +164,33 @@ export function nativeAgentDialog(
       }
     );
   }
-  return recordedToolDialog(
+  // Rosters, management actions and synthesized approval bubbles belong in
+  // the nested card, not in the conversation or its tool-group boundaries.
+  const text = typeof content === "string" ? content : null;
+  if (
+    name !== "agent_result" &&
+    !(name === "agent_lifecycle" && args.action === "continue")
+  )
+    return taskDialog(name, args, receipt, text);
+
+  const dialog = recordedToolDialog(
     name,
     args,
-    typeof content === "string" ? content : null,
+    text,
     extra ?? undefined,
     chatId,
   );
+  if (dialog?.variant !== "bubble") return null;
+  // format_agent_result emits these placeholders when no report exists.
+  if (
+    name === "agent_result" &&
+    (/^Agent finished with status [a-z_]+\.(?:\n|$)/u.test(dialog.body) ||
+      dialog.body.startsWith(
+        "This child was closed by its parent, not finished. Nothing was produced by this generation;",
+      ))
+  )
+    return null;
+  return dialog;
 }
 
 export function pythonAgentDialogs(

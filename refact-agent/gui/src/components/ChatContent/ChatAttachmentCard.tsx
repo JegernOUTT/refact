@@ -6,10 +6,16 @@ import {
 } from "../../utils/attachmentFiles";
 import { useAppSelector } from "../../hooks/useAppSelector";
 import { useEffectOnce } from "../../hooks/useEffectOnce";
+import { useVerifiedSession } from "../../features/Auth/AuthGate/authPermissions";
+import { useIsIntersecting } from "../ScrollArea/useIsIntersecting";
+import { MAX_IMAGE_PREVIEW_BYTES } from "../Markdown/ArtifactLink/artifactKind";
 import { AttachmentTile } from "../ChatForm/AttachmentTile";
 import { selectApiKey } from "../../features/Config/configSlice";
 import { formatBytes } from "../../features/Performance/performanceFormatters";
-import { buildApiUrlFromState } from "../../services/refact/apiUrl";
+import {
+  buildApiUrlFromState,
+  hasUsableEngineEndpoint,
+} from "../../services/refact/apiUrl";
 import type {
   AttachmentFileRef,
   ChatAttachment,
@@ -28,11 +34,103 @@ type Preview =
   | { rows: string[][] }
   | { url: string; kind: "image" | "video" | "audio" | "pdf" };
 
+type RemoteSource = { url: string; apiKey?: string | null };
+
+async function loadAttachment(
+  source: RemoteSource,
+  signal: AbortSignal,
+  bytes: number,
+  limit = bytes,
+) {
+  const response = await fetch(source.url, {
+    signal,
+    redirect: "error",
+    cache: "no-store",
+    headers: source.apiKey
+      ? { Authorization: `Bearer ${source.apiKey}` }
+      : undefined,
+  });
+  if (!response.ok)
+    throw new Error(`Could not load attachment (${response.status}).`);
+  return readAttachmentBytes(response, bytes, limit);
+}
+
+type InlineFormat = { kind: "text" | "image"; mime: string };
+const visibility = { rootMargin: "200px" };
+
+function InlinePreview({
+  file,
+  source,
+  format,
+}: {
+  file: AttachmentFileRef;
+  source: RemoteSource;
+  format: InlineFormat;
+}) {
+  const [element, setElement] = useState<HTMLSpanElement | null>(null);
+  const visible = useIsIntersecting(element, visibility);
+  const [preview, setPreview] = useState<
+    { url: string } | { text: string } | null
+  >();
+  const { apiKey, url } = source;
+  const { bytes } = file;
+  const { kind, mime } = format;
+  useEffect(() => {
+    if (!visible) return;
+    const controller = new AbortController();
+    const { signal } = controller;
+    let src: string | undefined;
+    async function load() {
+      try {
+        const blob = await loadAttachment({ url, apiKey }, signal, bytes);
+        signal.throwIfAborted();
+        if (kind === "image") {
+          src = URL.createObjectURL(blob.slice(0, bytes, mime));
+          setPreview({ url: src });
+        } else {
+          const text = await blob.text();
+          if (!signal.aborted) setPreview({ text: text.slice(0, 512) });
+        }
+      } catch {
+        if (!signal.aborted) {
+          controller.abort();
+          setPreview(null);
+        }
+      }
+    }
+    void load();
+    return () => {
+      controller.abort();
+      if (src) URL.revokeObjectURL(src);
+      setPreview(undefined);
+    };
+  }, [visible, apiKey, url, bytes, kind, mime]);
+
+  return (
+    <span ref={setElement} className={styles.inline} data-kind={kind}>
+      {preview === undefined ? (
+        "Loading preview…"
+      ) : preview === null ? (
+        "Preview unavailable"
+      ) : "url" in preview ? (
+        <img
+          src={preview.url}
+          alt={file.name}
+          decoding="async"
+          onError={() => setPreview(null)}
+        />
+      ) : (
+        <span className={styles.snippet}>{preview.text || "(Empty file)"}</span>
+      )}
+    </span>
+  );
+}
+
 type FileProps = {
   file: Pick<AttachmentFileRef, "name" | "mime" | "bytes">;
   label?: string;
   initialPreview?: boolean;
-  source: { url: string; apiKey?: string | null } | { file: File };
+  source: RemoteSource | { file: File };
 };
 
 function FileCard({ source, file, label, initialPreview }: FileProps) {
@@ -68,17 +166,12 @@ function FileCard({ source, file, label, initialPreview }: FileProps) {
       if ("file" in source) {
         blob = source.file.slice(0, limit);
       } else {
-        const response = await fetch(source.url, {
-          signal: controller.signal,
-          redirect: "error",
-          cache: "no-store",
-          headers: source.apiKey
-            ? { Authorization: `Bearer ${source.apiKey}` }
-            : undefined,
-        });
-        if (!response.ok)
-          throw new Error(`Could not load attachment (${response.status}).`);
-        blob = await readAttachmentBytes(response, file.bytes, limit);
+        blob = await loadAttachment(
+          source,
+          controller.signal,
+          file.bytes,
+          limit,
+        );
       }
       controller.signal.throwIfAborted();
       if (download) {
@@ -268,9 +361,11 @@ export function ChatAttachmentCard({
   chatId,
   attachment,
   onRemove,
+  transcript,
 }: {
   chatId: string;
   attachment: ChatAttachment;
+  transcript?: boolean;
   onRemove?: () => void;
 }) {
   const url = useAppSelector((state) =>
@@ -283,17 +378,41 @@ export function ChatAttachmentCard({
   const auth = useRef({ apiKey, version: 0 });
   if (auth.current.apiKey !== apiKey)
     auth.current = { apiKey, version: auth.current.version + 1 };
+  const caller = useVerifiedSession()?.caller;
+  const connected = useAppSelector((state) =>
+    hasUsableEngineEndpoint(state.config),
+  );
+  if (caller?.kind === "unauthenticated")
+    return <span>Attachment unavailable</span>;
+  const file = attachment.edited ?? attachment;
+  const format = previewFormat(file);
   const source = (file: AttachmentFileRef) => ({
     url: `${url}/${encodeURIComponent(file.path)}`,
     apiKey,
   });
   return (
     <AttachmentTile
-      key={JSON.stringify([url, auth.current.version, attachment])}
+      key={JSON.stringify([
+        url,
+        auth.current.version,
+        caller?.kind,
+        caller?.account?.id,
+        caller?.account?.role,
+        attachment,
+      ])}
       kind="attachment"
       id={attachment.path}
       name={attachment.name}
-      canPreview={!!previewFormat(attachment.edited ?? attachment)}
+      canPreview={!!format}
+      inlinePreview={
+        transcript &&
+        connected &&
+        typeof IntersectionObserver !== "undefined" &&
+        ((format?.kind === "image" && file.bytes <= MAX_IMAGE_PREVIEW_BYTES) ||
+          (format?.kind === "text" && file.bytes <= TEXT_PREVIEW_BYTES)) ? (
+          <InlinePreview file={file} format={format} source={source(file)} />
+        ) : undefined
+      }
       onRemove={onRemove}
       details={
         <>

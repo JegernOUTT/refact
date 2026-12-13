@@ -29,6 +29,7 @@ import {
   setDockSection,
 } from "../../../features/Workspace/workspaceSlice";
 import {
+  type DiffChunk,
   type PythonCallRecord,
   type PythonLlmTotals,
   type PythonRunExtra,
@@ -45,7 +46,11 @@ import {
 } from "../../../services/refact/chatCommands";
 import { formatBytes } from "../../../features/Performance/performanceFormatters";
 import { Button, IconButton } from "../../ui";
-import { useDeferredToolOutput } from "../useDeferredChatMessages";
+import {
+  LatestScript,
+  useDeferredToolOutput,
+} from "../useDeferredChatMessages";
+import { useRememberedState } from "./useRememberedState";
 import {
   TranscriptFacts,
   TranscriptItem,
@@ -122,10 +127,12 @@ export const STOP_RETRY_MS = 10_000;
 export function PythonTool({
   toolCall,
   result: suppliedResult,
+  diffs,
   renderLaunch,
 }: {
   toolCall: ToolCall;
   result?: ToolResult;
+  diffs?: readonly DiffChunk[];
   renderLaunch?: (record: PythonCallRecord) => React.ReactNode;
 }) {
   const activity = useToolCallActivity(toolCall.id);
@@ -148,8 +155,19 @@ export function PythonTool({
     toolCall.id ? `tc:${toolCall.id}` : undefined,
     false,
   );
+  const latest = useContext(LatestScript);
+  const [manualCalls, setManualCalls] = useRememberedState<boolean | undefined>(
+    toolCallId && `script:${chatId}:${toolCallId}:calls`,
+    undefined,
+  );
+  const showCalls =
+    latest === undefined || open || (manualCalls ?? latest === toolCallId);
   const compact = suppliedResult ?? activity.result;
-  const deferred = useDeferredToolOutput(chatId, compact, open);
+  const deferred = useDeferredToolOutput(
+    chatId,
+    compact,
+    open || (latest !== undefined && showCalls),
+  );
   const result = deferred.result ?? compact;
   const pendingDetail = deferred.enabled && !deferred.result;
   const { extra, rawContent, message } = useMemo(
@@ -246,7 +264,6 @@ export function PythonTool({
           ? "This script is no longer running."
           : "Could not stop this script. Please try again.",
       );
-      setOpen(true);
       lock.current = false;
       setStopping(false);
     }
@@ -269,8 +286,9 @@ export function PythonTool({
         { calls, files_written: extra?.files_written ?? [] },
         undefined,
         artifactsDir,
+        diffs,
       ),
-    [artifactsDir, calls, extra?.files_written],
+    [artifactsDir, calls, diffs, extra?.files_written],
   );
   const callsTotal = extra?.calls_total ?? calls.length;
   const counts = callCounts(calls, callsTotal, extra?.llm?.calls);
@@ -280,6 +298,11 @@ export function PythonTool({
     () => changes.filter((change) => change.chunks.length === 0),
     [changes],
   );
+  const hasCalls =
+    calls.length > 0 ||
+    changes.length > plainChanges.length ||
+    (compact?.deferred_output === true && callsTotal > 0);
+  const separateCalls = latest !== undefined && hasCalls;
   const started =
     extra?.started_at_ms ??
     (run && run.status !== "finished" ? run.started_at_ms : undefined);
@@ -347,147 +370,188 @@ export function PythonTool({
   );
 
   return (
-    <TranscriptItem
-      data-testid="script-card"
-      data-python-run-id={extra?.run_id ?? run?.run_id}
-      aria-label={`Script: ${title.text}`}
-      icon={<SquareCode />}
-      target={
-        <span
-          className={classNames(title.mono && styles.monoTitle)}
-          title={title.text}
-        >
-          {title.text}
-        </span>
-      }
-      toolCallId={toolCall.id}
-      previewDisclosure="Script and output"
-      meta={meta}
-      timing={
-        extra && extra.finished_at_ms >= extra.started_at_ms ? (
-          formatCallDuration(extra.finished_at_ms - extra.started_at_ms)
-        ) : busy && started !== undefined ? (
-          <ElapsedTime started={started} />
-        ) : undefined
-      }
-      status={transcriptStatus}
-      statusLabel={transcriptStatus === "done" ? undefined : statusLabel}
-      rowClassName={styles.scriptRow}
-      quickAction={
-        busy || open || readOnly ? (
-          <>
-            {readOnly && <ReadOnlyChip />}
-            {busy && (
-              <IconButton
-                icon={Square}
-                size="sm"
-                variant="ghost"
-                disabled={stopping}
-                aria-label={stopping ? "Stopping…" : "Stop"}
-                title={stopping ? "Stopping…" : "Stop"}
-                onClick={() => void stop()}
-              />
-            )}
-            {open && (
-              <IconButton
-                icon={expanded ? ChevronsDownUp : ChevronsUpDown}
-                size="sm"
-                variant="ghost"
-                className={styles.detailsToggle}
-                aria-expanded={expanded}
-                aria-controls={bodyId}
-                aria-label="Details"
-                onClick={toggleExpanded}
-              />
-            )}
-          </>
-        ) : null
-      }
-      open={open}
-      expandable={compact?.deferred_output === true || undefined}
-      onOpenChange={setOpen}
-      preview={
-        calls.length > 0 ||
-        changes.length > plainChanges.length ||
-        scriptDisplays ? (
-          <div className={styles.scriptPreview}>
-            <EngineChangesContext.Provider value={engineChanges}>
-              <PythonCodeCallDetails.Provider value={true}>
-                <PythonCompactCalls
-                  stateKey={toolCall.id && `script:${chatId}:${toolCall.id}`}
-                  calls={calls}
-                  changes={changes}
-                  roots={roots}
-                  live={busy}
-                  waitingCallIds={waitingCallIds}
-                />
-              </PythonCodeCallDetails.Provider>
-            </EngineChangesContext.Provider>
-            {dialogs.map(({ record, dialog }) => (
-              <div key={record.call_id}>
-                {dialog.variant === "delivery" ? (
-                  <DeliveryPreview {...dialog} />
-                ) : (
-                  <AgentDialog {...dialog} />
-                )}
-                {record.tool === "subagent" && renderLaunch?.(record)}
-              </div>
-            ))}
-            {scriptDisplays}
-          </div>
-        ) : null
-      }
-      sectionLabels={HIDDEN_LABELS}
-      output={
-        pendingDetail ? (
-          deferred.error ? (
+    <>
+      <TranscriptItem
+        data-testid="script-card"
+        data-python-run-id={extra?.run_id ?? run?.run_id}
+        aria-label={`Script: ${title.text}`}
+        icon={<SquareCode />}
+        target={
+          <span
+            className={classNames(title.mono && styles.monoTitle)}
+            title={title.text}
+          >
+            {title.text}
+          </span>
+        }
+        toolCallId={toolCall.id}
+        previewDisclosure={showCalls ? "Script and output" : undefined}
+        previewToggle={
+          separateCalls
+            ? {
+                open: showCalls,
+                onToggle: () => {
+                  setManualCalls(!showCalls);
+                  if (open) setOpen(false);
+                },
+              }
+            : undefined
+        }
+        meta={meta}
+        timing={
+          extra && extra.finished_at_ms >= extra.started_at_ms ? (
+            formatCallDuration(extra.finished_at_ms - extra.started_at_ms)
+          ) : busy && started !== undefined ? (
+            <ElapsedTime started={started} />
+          ) : undefined
+        }
+        status={transcriptStatus}
+        statusLabel={transcriptStatus === "done" ? undefined : statusLabel}
+        rowClassName={styles.scriptRow}
+        quickAction={
+          busy || open || readOnly ? (
             <>
-              <div role="alert">{deferred.error}</div>
-              <Button onClick={deferred.retry}>Retry</Button>
+              {readOnly && <ReadOnlyChip />}
+              {busy && (
+                <IconButton
+                  icon={Square}
+                  size="sm"
+                  variant="ghost"
+                  disabled={stopping}
+                  aria-label={stopping ? "Stopping…" : "Stop"}
+                  title={stopping ? "Stopping…" : "Stop"}
+                  onClick={() => void stop()}
+                />
+              )}
+              {open && (
+                <IconButton
+                  icon={expanded ? ChevronsDownUp : ChevronsUpDown}
+                  size="sm"
+                  variant="ghost"
+                  className={styles.detailsToggle}
+                  aria-expanded={expanded}
+                  aria-controls={bodyId}
+                  aria-label="Details"
+                  onClick={toggleExpanded}
+                />
+              )}
             </>
           ) : null
-        ) : (
-          <ScriptBody
-            id={bodyId}
-            code={code}
-            codeCut={codeCut}
-            announce={sawLive.current}
-            extra={extra}
-            rawContent={rawContent}
-            liveStdout={run?.stdout ?? ""}
-            calls={calls}
-            waitingCallIds={waitingCallIds}
-            toolNames={toolNames}
-            waiting={waiting}
-            receipt={receipt !== null}
-            receiptPending={receiptPending}
-            busy={busy}
-            backgroundLive={busy && run.status === "background"}
-            stopError={stopError}
-            changes={plainChanges}
-            artifactsDir={artifactsDir}
-            roots={roots}
-            expanded={expanded}
-            onToggleExpanded={toggleExpanded}
-          />
-        )
-      }
-      actions={
-        expanded && !pendingDetail ? (
-          <ScriptActions
-            code={code}
-            codeCut={codeCut}
-            extra={extra}
-            stdout={extra?.stdout_preview ?? run?.stdout ?? ""}
-          />
-        ) : null
-      }
-      raw={
-        expanded && !pendingDetail
-          ? rawBlocks(toolCall.function.arguments, rawContent)
-          : undefined
-      }
-    />
+        }
+        open={open}
+        expandable={compact?.deferred_output === true || undefined}
+        onOpenChange={(next) => {
+          if (separateCalls && next) setManualCalls(true);
+          setOpen(next);
+        }}
+        preview={
+          (showCalls && hasCalls) ||
+          Boolean(scriptDisplays) ||
+          Boolean(stopError) ? (
+            <div className={styles.scriptPreview}>
+              {stopError && (
+                <p role="alert" className={styles.stateDanger}>
+                  {stopError}
+                </p>
+              )}
+              {showCalls &&
+                pendingDetail &&
+                !open &&
+                (deferred.error ? (
+                  <div role="alert">
+                    {deferred.error}{" "}
+                    <Button onClick={deferred.retry}>Retry</Button>
+                  </div>
+                ) : (
+                  <span role="status">Loading calls…</span>
+                ))}
+              {showCalls && (
+                <EngineChangesContext.Provider value={engineChanges}>
+                  <PythonCodeCallDetails.Provider value={true}>
+                    <PythonCompactCalls
+                      stateKey={
+                        toolCall.id && `script:${chatId}:${toolCall.id}`
+                      }
+                      calls={calls}
+                      changes={changes}
+                      roots={roots}
+                      live={busy}
+                      waitingCallIds={waitingCallIds}
+                    />
+                  </PythonCodeCallDetails.Provider>
+                </EngineChangesContext.Provider>
+              )}
+              {showCalls &&
+                dialogs.map(
+                  ({ record }) =>
+                    record.tool === "subagent" && (
+                      <div key={record.call_id}>{renderLaunch?.(record)}</div>
+                    ),
+                )}
+              {scriptDisplays}
+            </div>
+          ) : null
+        }
+        sectionLabels={HIDDEN_LABELS}
+        output={
+          pendingDetail ? (
+            deferred.error ? (
+              <>
+                <div role="alert">{deferred.error}</div>
+                <Button onClick={deferred.retry}>Retry</Button>
+              </>
+            ) : null
+          ) : (
+            <ScriptBody
+              id={bodyId}
+              code={code}
+              codeCut={codeCut}
+              announce={sawLive.current}
+              extra={extra}
+              rawContent={rawContent}
+              liveStdout={run?.stdout ?? ""}
+              calls={calls}
+              waitingCallIds={waitingCallIds}
+              toolNames={toolNames}
+              waiting={waiting}
+              receipt={receipt !== null}
+              receiptPending={receiptPending}
+              busy={busy}
+              backgroundLive={busy && run.status === "background"}
+              changes={plainChanges}
+              artifactsDir={artifactsDir}
+              roots={roots}
+              expanded={expanded}
+              onToggleExpanded={toggleExpanded}
+            />
+          )
+        }
+        actions={
+          expanded && !pendingDetail ? (
+            <ScriptActions
+              code={code}
+              codeCut={codeCut}
+              extra={extra}
+              stdout={extra?.stdout_preview ?? run?.stdout ?? ""}
+            />
+          ) : null
+        }
+        raw={
+          expanded && !pendingDetail
+            ? rawBlocks(toolCall.function.arguments, rawContent)
+            : undefined
+        }
+      />
+      {dialogs.map(({ record, dialog }) => (
+        <div key={record.call_id}>
+          {dialog.variant === "delivery" ? (
+            <DeliveryPreview {...dialog} />
+          ) : (
+            <AgentDialog {...dialog} />
+          )}
+        </div>
+      ))}
+    </>
   );
 }
 
@@ -628,7 +692,6 @@ type BodyProps = {
   receiptPending: boolean;
   busy: boolean;
   backgroundLive: boolean;
-  stopError: string | undefined;
   changes: ScriptChange[];
   artifactsDir: string | undefined;
   roots: WorkspaceRoots;
@@ -652,7 +715,6 @@ function ScriptBody({
   receiptPending,
   busy,
   backgroundLive,
-  stopError,
   changes,
   artifactsDir,
   roots,
@@ -664,6 +726,7 @@ function ScriptBody({
     () => placeCalls(calls, code.trim() ? lineCount : 0).unplaced,
     [calls, code, lineCount],
   );
+  const standalone = useContext(LatestScript) === undefined;
   const unplacedModels = unplaced.filter(isModelCall).length;
   const unplacedLabel =
     unplacedModels === 0
@@ -687,11 +750,6 @@ function ScriptBody({
     <EngineChangesContext.Provider value={extra?.engine_changes}>
       <PythonCodeCallDetails.Provider value={true}>
         <div className={styles.body} id={id}>
-          {stopError && (
-            <p role="alert" className={styles.stateDanger}>
-              {stopError}
-            </p>
-          )}
           <StateLine
             extra={extra}
             waiting={waiting}
@@ -724,7 +782,7 @@ function ScriptBody({
               Showing {extra.calls.length} of {extra.calls_total} calls
             </p>
           )}
-          {unplaced.length > 0 && (
+          {standalone && unplaced.length > 0 && (
             <section className={styles.block} aria-label={unplacedLabel}>
               <span className={styles.label}>
                 {unplacedLabel} · {unplaced.length}

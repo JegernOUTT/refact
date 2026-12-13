@@ -74,6 +74,8 @@ import {
   type TranscriptDisplayItem,
 } from "./toolRunGroups";
 import { ToolRunGroup } from "./ToolRunGroup";
+import { LatestScript } from "./useDeferredChatMessages";
+import { InlineActivityContext, useInlineActivity } from "./useInlineActivity";
 import { revealProcessOutput } from "./revealProcessOutput";
 import { selectSseStatusForChat } from "../../features/Connection";
 import { describeActivity } from "./describeActivity";
@@ -88,7 +90,6 @@ import {
 } from "../../services/refact/chatCommands";
 import { ChatThreadProvider, useThreadId } from "../../features/Chat/Thread";
 import { selectConfig, selectApiKey } from "../../features/Config/configSlice";
-import { ChatSharing } from "../../features/Sharing/NamedAccess/NamedAccess";
 import { ArchivedResults } from "./ArchivedResults";
 import { ShowInTraceContext } from "./ShowInTraceContext";
 import { TrajectoryBar } from "./TrajectoryBar";
@@ -103,7 +104,11 @@ import {
   recoveryStatusHosts,
   retryableErrorIndex,
 } from "../../services/refact/recoveryPresentation";
-import type { ErrorMessage, UserMessage } from "../../services/refact/types";
+import type {
+  ChatMessage,
+  ErrorMessage,
+  UserMessage,
+} from "../../services/refact/types";
 import {
   selectRuntimeById,
   selectRecoveryById,
@@ -126,6 +131,22 @@ import type {
   CompressionPhase,
   CompressionReason,
 } from "../../services/refact/chatSubscription";
+
+const RawMessage = React.memo(function RawMessage({
+  message,
+}: {
+  message: ChatMessage;
+}) {
+  return (
+    <pre data-trace-message="" className={styles.rawMessage}>
+      {JSON.stringify(message, null, 2)}
+    </pre>
+  );
+});
+
+function renderRaw(message: ChatMessage) {
+  return <RawMessage message={message} />;
+}
 
 function estimateChatListRowHeight(
   row: TranscriptDisplayItem | ArchivedChatRow,
@@ -159,6 +180,8 @@ function estimateTextHeight(text: string): number {
 
 function estimateDisplayItemHeight(item: TranscriptDisplayItem): number {
   switch (item.type) {
+    case "trace":
+      return ESTIMATED_USER_MESSAGE_PX;
     case "tool_run":
       return ESTIMATED_TOOL_RUN_PX;
     case "assistant": {
@@ -679,21 +702,43 @@ export const ChatContent: React.FC<ChatContentProps> = ({
     [renderChatId],
   );
 
+  const lastRow = transcriptItems.at(-1);
+  const lastCall =
+    lastRow?.type === "assistant"
+      ? (lastRow.view?.toolCalls ?? lastRow.message.tool_calls)?.at(-1)
+      : undefined;
+  const latestScript =
+    lastCall?.id &&
+    lastRow?.type === "assistant" &&
+    messages
+      .slice(lastRow.index + 1)
+      .every(
+        (message) =>
+          (message.role === "tool" || message.role === "diff") &&
+          lastRow.message.tool_calls?.some(
+            (call) => call.id === message.tool_call_id,
+          ),
+      )
+      ? lastCall.id
+      : null;
   const { label: description, phase } = useMemo(
     () => describeActivity(messages, activity),
     [messages, activity],
   );
+  const { inline, report } = useInlineActivity(messages, activity, phase);
   const activityProps = useMemo(
     () => ({
       activity,
       description,
       agentName,
+      inline: !visibleCompression && inline,
       compression: visibleCompression ? compressionStatusText : undefined,
     }),
     [
       activity,
       description,
       agentName,
+      inline,
       visibleCompression,
       compressionStatusText,
     ],
@@ -741,7 +786,14 @@ export const ChatContent: React.FC<ChatContentProps> = ({
   const renderDisplayItem = useCallback(
     (item: DisplayItem, historyOffset?: number): React.ReactNode => {
       switch (item.type) {
+        case "trace":
         case "deferred":
+          if (
+            item.type === "trace" &&
+            !item.message.deferred_output &&
+            !item.message.deferred_history_row
+          )
+            return renderRaw(item.message);
           return (
             <DeferredHistoryMessage
               key={item.key}
@@ -749,6 +801,7 @@ export const ChatContent: React.FC<ChatContentProps> = ({
               message={item.message}
               messageIndex={item.messageIndex + (historyOffset ?? 0)}
               render={renderDisplayItem}
+              renderRaw={item.type === "trace" ? renderRaw : undefined}
             />
           );
 
@@ -1100,6 +1153,16 @@ export const ChatContent: React.FC<ChatContentProps> = ({
     );
   }
 
+  const bar = (
+    <TrajectoryBar
+      key={renderChatId}
+      chatId={renderChatId}
+      rows={chatListItems}
+      nav={navigation}
+      terminalAvailable={terminalAvailable}
+      partial={historyWindow.partial}
+    />
+  );
   if (
     messages.length === 0 &&
     !hasOlderHistory &&
@@ -1109,16 +1172,17 @@ export const ChatContent: React.FC<ChatContentProps> = ({
     return (
       <Flex
         direction="column"
-        className={`${styles.content} ${styles.chatColumn}`}
+        ref={navigation.root}
+        className={styles.chatRoot}
         data-element="ChatContent"
-        p="2"
-        gap="1"
       >
-        <ChatSharing chatId={renderChatId} />
-        {preload}
-        <Container height="100%">
-          <PlaceHolderText />
-        </Container>
+        {bar}
+        {!trace && preload}
+        {!trace && (
+          <Container flexGrow="1" minHeight="0">
+            <PlaceHolderText />
+          </Container>
+        )}
       </Flex>
     );
   }
@@ -1136,16 +1200,9 @@ export const ChatContent: React.FC<ChatContentProps> = ({
           className={styles.chatRoot}
           data-element="ChatContent"
         >
-          <TrajectoryBar
-            key={renderChatId}
-            chatId={renderChatId}
-            rows={chatListItems}
-            nav={navigation}
-            terminalAvailable={terminalAvailable}
-            partial={historyWindow.partial}
-          />
+          {bar}
           {/* Keep the startup row visible even when only the history tail is mounted. */}
-          {preload && (
+          {!trace && preload && (
             <Box px="2" pt="2" pb="1" flexShrink="0">
               {preload}
             </Box>
@@ -1154,23 +1211,27 @@ export const ChatContent: React.FC<ChatContentProps> = ({
             <ShowInTraceContext.Provider
               value={trace ? null : navigation.showInTrace}
             >
-              <VirtualizedChatList
-                key={`${renderChatId}:${trace ? "trace" : "conversation"}`}
-                jump={reveal?.jump}
-                items={chatListItems}
-                firstItemIndex={historyWindow.firstItemIndex}
-                onRangeChanged={historyWindow.onRangeChanged}
-                onStartReached={historyWindow.onStartReached}
-                onItemMeasured={historyWindow.onItemMeasured}
-                renderItem={renderTranscriptItem}
-                estimateItemHeight={estimateChatListRowHeight}
-                initialScrollIndex={initialScrollIndex}
-                onFollowingChange={setFollowing}
-                renderFollow={renderFollow}
-                footer={virtuosoFooter}
-                header={virtuosoHeader}
-                isStreaming={isStreaming}
-              />
+              <InlineActivityContext.Provider value={report}>
+                <LatestScript.Provider value={latestScript}>
+                  <VirtualizedChatList
+                    key={`${renderChatId}:${trace ? "trace" : "conversation"}`}
+                    jump={reveal?.jump}
+                    items={chatListItems}
+                    firstItemIndex={historyWindow.firstItemIndex}
+                    onRangeChanged={historyWindow.onRangeChanged}
+                    onStartReached={historyWindow.onStartReached}
+                    onItemMeasured={historyWindow.onItemMeasured}
+                    renderItem={renderTranscriptItem}
+                    estimateItemHeight={estimateChatListRowHeight}
+                    initialScrollIndex={initialScrollIndex}
+                    onFollowingChange={setFollowing}
+                    renderFollow={trace ? undefined : renderFollow}
+                    footer={trace ? undefined : virtuosoFooter}
+                    header={trace ? undefined : virtuosoHeader}
+                    isStreaming={isStreaming}
+                  />
+                </LatestScript.Provider>
+              </InlineActivityContext.Provider>
             </ShowInTraceContext.Provider>
 
             <Box className={styles.floatingLinks}>
