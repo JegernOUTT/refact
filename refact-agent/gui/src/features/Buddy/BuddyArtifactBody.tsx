@@ -1,6 +1,7 @@
 import ReactMarkdown, { type Components } from "react-markdown";
 import remarkGfm from "remark-gfm";
 import classNames from "classnames";
+import { MarkdownTable } from "../../components/Markdown/MarkdownTable";
 import markdownStyles from "../../components/Markdown/Markdown.module.css";
 import { fenceMachinePayloads } from "./BuddyArtifactBodyText";
 import { humanizeBuddyKey } from "./ui";
@@ -26,11 +27,6 @@ const components: Components = {
   h4: heading,
   h5: heading,
   h6: heading,
-  ul: ({ children }) => <ul className={markdownStyles.list}>{children}</ul>,
-  ol: ({ children }) => <ol className={markdownStyles.list}>{children}</ol>,
-  li: ({ children }) => (
-    <li className={markdownStyles.list_item}>{children}</li>
-  ),
   code: ({ className, children }) =>
     className ? (
       <code className={className}>{children}</code>
@@ -41,12 +37,12 @@ const components: Components = {
     <span>{alt ? `Image omitted: ${alt}` : "Image omitted"}</span>
   ),
   input: ({ checked }) => <span>{checked ? "[x]" : "[ ]"}</span>,
-  pre: ({ children }) => <pre className={styles.code}>{children}</pre>,
-  table: ({ children }) => (
-    <div className={markdownStyles.tableScroll}>
-      <table className={markdownStyles.table}>{children}</table>
-    </div>
+  pre: ({ children }) => (
+    <pre className={classNames(markdownStyles.shiki_pre, styles.code)}>
+      {children}
+    </pre>
   ),
+  table: MarkdownTable,
 };
 
 export function BuddyArtifactBody({ body }: { body: string }) {

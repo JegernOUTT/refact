@@ -120,7 +120,15 @@ describe("streaming assistant Markdown", () => {
     expect(view.container.querySelector("code")?.textContent).toContain(
       "A --> B",
     );
-    expect(view.container.querySelector("svg")).toBeNull();
+    for (const svg of view.container.querySelectorAll("svg")) {
+      expect(svg.closest("a")).toHaveAttribute(
+        "href",
+        "https://example.com/page",
+      );
+      expect(svg).toHaveAttribute("aria-hidden", "true");
+    }
+    expect(view.queryByTestId("mermaid-canvas")).toBeNull();
+    expect(view.queryByText("Rendering…")).toBeNull();
     view.rerender(<Markdown isStreaming>{"Replacement text"}</Markdown>);
     expect(view.queryByRole("heading")).not.toBeInTheDocument();
     expect(view.getByText("Replacement text")).toBeInTheDocument();

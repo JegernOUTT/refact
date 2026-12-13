@@ -13,12 +13,13 @@ import {
   ExternalLink,
   Eye,
   FileCode,
-  Globe,
+  ChevronDown,
+  ChevronUp,
   RefreshCw,
 } from "lucide-react";
-import { Button, Icon, IconButton, Tooltip } from "../ui";
-import { ToolCard, type ToolStatus } from "../ChatContent/ToolCard";
-import { PreTag } from "./Pre";
+import { Button, Tooltip } from "../ui";
+import { BlockAction, MarkdownBlock } from "./MarkdownBlock";
+import { SourceCode } from "./Pre";
 import { useAppearance } from "../../hooks/useAppearance";
 import { useConfig } from "../../hooks/useConfig";
 import { useEventsBusForIDE } from "../../hooks/useEventBusForIDE";
@@ -30,8 +31,6 @@ import {
   wrapArtifactHtml,
 } from "./renderUtils";
 import styles from "./ArtifactBlock.module.css";
-import markdownStyles from "./Markdown.module.css";
-import classNames from "classnames";
 import { QuestionArtifactContext } from "./questionArtifactContext";
 import { ArtifactPolicyContext } from "./ArtifactPolicyContext";
 import {
@@ -390,33 +389,19 @@ const _ArtifactBlock: React.FC<ArtifactBlockProps> = ({
   }, [wrappedHtml]);
 
   const handleOpenInTab = useCallback(() => {
+    const frame = document.createElement("iframe");
+    frame.setAttribute("sandbox", "allow-scripts");
+    frame.referrerPolicy = "no-referrer";
+    frame.srcdoc = wrappedHtml;
     const wrapperHtml = `<!DOCTYPE html>
-<html><head><meta charset="utf-8"><title>HTML Preview</title>
-<style>*{margin:0;padding:0}html,body{height:100%}iframe{width:100%;height:100vh;border:0}</style>
-</head><body>
-<iframe id="f" sandbox="allow-scripts" referrerpolicy="no-referrer"></iframe>
-<script>document.getElementById('f').srcdoc=${JSON.stringify(
-      wrappedHtml,
-    )};</script>
-</body></html>`;
+<html><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><title>HTML Preview</title>
+<style>*{margin:0;padding:0}html,body{height:100%}iframe{display:block;width:100%;height:100%;border:0}</style>
+</head><body>${frame.outerHTML}</body></html>`;
     const blob = new Blob([wrapperHtml], { type: "text/html" });
     const url = URL.createObjectURL(blob);
-    const win = window.open(url, "_blank", "noopener,noreferrer");
-    if (!win) {
-      // Pop-up blocked: fall back to downloading the preview instead of
-      // silently doing nothing.
-      handleDownload();
-    }
+    window.open(url, "_blank", "noopener,noreferrer");
     setTimeout(() => URL.revokeObjectURL(url), BLOB_URL_REVOKE_DELAY_MS);
-  }, [wrappedHtml, handleDownload]);
-
-  const lineCount = useMemo(() => code.split("\n").length, [code]);
-
-  const status: ToolStatus = useMemo(() => {
-    if (isStreaming) return "running";
-    if (error) return "error";
-    return "success";
-  }, [isStreaming, error]);
+  }, [wrappedHtml]);
 
   const effectiveShowSource = isStreaming || showSource;
   const showIframe = !isReview && !isStreaming && !showSource;
@@ -481,21 +466,13 @@ const _ArtifactBlock: React.FC<ArtifactBlockProps> = ({
   }
 
   return (
-    <ToolCard
-      icon={<Icon icon={Globe} size="sm" />}
-      summary="HTML Preview"
-      meta={`${lineCount} lines`}
-      status={status}
-      isOpen={isOpen}
-      onToggle={handleToggle}
-    >
-      <div className={styles.artifact_container}>
-        <div className={styles.tab_bar}>
-          <Tooltip>
-            <Tooltip.Trigger asChild>
-              <IconButton
-                size="sm"
-                variant="ghost"
+    <MarkdownBlock
+      previewHeight={isOpen ? height : undefined}
+      actions={
+        <>
+          {isOpen && (
+            <>
+              <BlockAction
                 onClick={handleToggleSource}
                 disabled={isStreaming}
                 aria-label={
@@ -503,120 +480,88 @@ const _ArtifactBlock: React.FC<ArtifactBlockProps> = ({
                 }
                 icon={effectiveShowSource ? Eye : Code}
               />
-            </Tooltip.Trigger>
-            <Tooltip.Content>
-              {effectiveShowSource ? "Show preview" : "Show source"}
-            </Tooltip.Content>
-          </Tooltip>
-          <Tooltip>
-            <Tooltip.Trigger asChild>
-              <IconButton
-                size="sm"
-                variant="ghost"
+              <BlockAction
                 onClick={handleReload}
                 disabled={!showIframe}
                 aria-label="Re-run preview"
                 icon={RefreshCw}
               />
-            </Tooltip.Trigger>
-            <Tooltip.Content>Re-run preview</Tooltip.Content>
-          </Tooltip>
-          <div className={styles.tab_bar_spacer} />
-          {isIdeHost ? (
-            <Tooltip>
-              <Tooltip.Trigger asChild>
-                <IconButton
-                  size="sm"
-                  variant="ghost"
+              {isIdeHost ? (
+                <BlockAction
                   onClick={handleOpenAsIdeFile}
                   disabled={isStreaming}
                   aria-label="Open as file in IDE"
                   icon={FileCode}
                 />
-              </Tooltip.Trigger>
-              <Tooltip.Content>Open as file in IDE</Tooltip.Content>
-            </Tooltip>
-          ) : (
-            <>
-              <Tooltip>
-                <Tooltip.Trigger asChild>
-                  <IconButton
-                    size="sm"
-                    variant="ghost"
+              ) : (
+                <>
+                  <BlockAction
                     onClick={handleOpenInTab}
                     disabled={isStreaming}
                     aria-label="Open in new tab"
                     icon={ExternalLink}
                   />
-                </Tooltip.Trigger>
-                <Tooltip.Content>Open in new tab</Tooltip.Content>
-              </Tooltip>
-              <Tooltip>
-                <Tooltip.Trigger asChild>
-                  <IconButton
-                    size="sm"
-                    variant="ghost"
+                  <BlockAction
                     onClick={handleDownload}
                     disabled={isStreaming}
                     aria-label="Download HTML file"
+                    tooltip="Download as .html"
                     icon={Download}
                   />
-                </Tooltip.Trigger>
-                <Tooltip.Content>Download as .html</Tooltip.Content>
-              </Tooltip>
-            </>
-          )}
-          {onCopyClick && (
-            <Tooltip>
-              <Tooltip.Trigger asChild>
-                <IconButton
-                  size="sm"
-                  variant="ghost"
+                </>
+              )}
+              {onCopyClick && (
+                <BlockAction
                   onClick={handleCopy}
                   aria-label="Copy HTML source"
+                  tooltip="Copy source"
                   icon={Copy}
                 />
-              </Tooltip.Trigger>
-              <Tooltip.Content>Copy source</Tooltip.Content>
-            </Tooltip>
+              )}
+            </>
           )}
+          <Tooltip content={isOpen ? "Collapse preview" : "Expand preview"}>
+            <Button
+              size="sm"
+              variant={isOpen ? "plain" : "ghost"}
+              onClick={handleToggle}
+              aria-expanded={isOpen}
+              aria-label={isOpen ? "Collapse preview" : "Expand preview"}
+              leftIcon={isOpen ? ChevronUp : ChevronDown}
+            >
+              {!isOpen && "Show preview"}
+            </Button>
+          </Tooltip>
+        </>
+      }
+    >
+      {isOpen && (
+        <>
+          {effectiveShowSource && <SourceCode code={code} />}
+          {showIframe && (
+            <iframe
+              key={`${codeKey}_${reloadNonce}`}
+              ref={iframeRef}
+              className={styles.iframe}
+              srcDoc={wrappedHtml}
+              sandbox="allow-scripts"
+              referrerPolicy="no-referrer"
+              title="HTML Preview"
+              style={{ height: `${height}px` }}
+              onLoad={() => {
+                postThemeToIframe();
+                postQuestionState();
+              }}
+            />
+          )}
+        </>
+      )}
+      {error && (
+        <div role="alert" className={styles.error_bar}>
+          JS Error: {error}
         </div>
-
-        {effectiveShowSource && (
-          <div className={classNames("scrollX", styles.source_view)}>
-            <PreTag className={markdownStyles.shiki_pre}>
-              <code
-                className={classNames(
-                  markdownStyles.code,
-                  markdownStyles.code_block,
-                )}
-              >
-                {code}
-              </code>
-            </PreTag>
-          </div>
-        )}
-
-        {showIframe && (
-          <iframe
-            key={`${codeKey}_${reloadNonce}`}
-            ref={iframeRef}
-            className={styles.iframe}
-            srcDoc={wrappedHtml}
-            sandbox="allow-scripts"
-            referrerPolicy="no-referrer"
-            title="HTML Preview"
-            style={{ height: `${height}px` }}
-            onLoad={() => {
-              postThemeToIframe();
-              postQuestionState();
-            }}
-          />
-        )}
-
-        {error && <div className={styles.error_bar}>JS Error: {error}</div>}
-      </div>
-    </ToolCard>
+      )}
+    </MarkdownBlock>
   );
 };
 

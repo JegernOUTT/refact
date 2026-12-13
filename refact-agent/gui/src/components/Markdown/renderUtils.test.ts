@@ -243,7 +243,7 @@ describe("artifact resize reporting", () => {
       },
       documentElement: {
         get scrollHeight() {
-          return size.content;
+          return Math.max(this.clientHeight, size.content);
         },
         offsetHeight: 0,
         get clientHeight() {
@@ -298,6 +298,12 @@ describe("artifact resize reporting", () => {
     expect(posted).toEqual([400]);
     relayout(380);
     expect(posted).toEqual([400, 380]);
+  });
+
+  test("shrinks a short preview even when the viewport is taller than its content", () => {
+    const { posted, relayout } = startResizeReporter();
+    relayout(48);
+    expect(posted).toEqual([400, 48]);
   });
 
   test("includes a horizontal scrollbar in the reported height", () => {

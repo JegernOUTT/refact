@@ -71,23 +71,15 @@
   outline-offset: var(--rf-hairline);
 }
 
-/* Table: the chat's markdown table (tokens, borders, header weight) in a bounded scroller. */
 .tableScroll {
-  composes: scrollbarThin from "../../shared/scrollbar.module.css";
+  composes: tableScroll from "../../Markdown/Markdown.module.css";
   --script-table-rows: 12;
-
-  min-width: 0;
-  max-width: 100%;
   max-height: calc(
-    (
-        var(--rf-text-2) * var(--rf-line) + var(--rf-space-1) * 2 +
-          var(--rf-hairline)
-      ) * (var(--script-table-rows) + 1)
+    (var(--rf-line-2) + var(--rf-space-1) * 2 + var(--rf-hairline)) *
+      (var(--script-table-rows) + 1)
   );
   overflow: auto;
   overscroll-behavior: contain;
-  border: var(--rf-hairline) solid var(--rf-border);
-  border-radius: var(--rf-radius-ctl);
 }
 .tableScrollRail {
   --script-table-rows: 8;
@@ -95,35 +87,12 @@
 .tableScrollRail .table :where(th, td) {
   max-width: 24ch;
 }
-.tableScroll:focus-visible {
-  outline: var(--rf-focus-ring-w) solid var(--rf-focus-ring);
-  outline-offset: var(--rf-hairline);
-}
 .table {
-  width: max-content;
-  min-width: 100%;
-  border-collapse: separate;
-  border-spacing: 0;
-  overflow-wrap: normal;
-  word-break: normal;
-  font: var(--rf-weight-regular) var(--rf-text-2) / var(--rf-line)
-    var(--rf-font-ui);
+  composes: table from "../../Markdown/Markdown.module.css";
 }
-.table :where(th, td) {
+.tableScroll .table :where(th, td) {
   min-width: 8ch;
-  max-width: 60ch;
   padding: var(--rf-space-1) var(--rf-space-2);
-  border-right: var(--rf-hairline) solid var(--rf-border);
-  border-bottom: var(--rf-hairline) solid var(--rf-border);
-  overflow-wrap: break-word;
-  text-align: start;
-  vertical-align: top;
-}
-.table :where(th, td):last-child {
-  border-right: 0;
-}
-.table tbody tr:last-child td {
-  border-bottom: 0;
 }
 .table th {
   position: sticky;
@@ -132,7 +101,6 @@
   color: var(--rf-color-fg);
   background: var(--rf-bg);
   background-image: linear-gradient(var(--rf-surface-1), var(--rf-surface-1));
-  font-weight: var(--rf-weight-semibold);
   white-space: nowrap;
 }
 .table td {

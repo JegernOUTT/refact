@@ -40,6 +40,7 @@ export const DialogImage: React.FC<{
         <button
           type="button"
           className={styles.trigger}
+          data-intrinsic={size === "auto" || undefined}
           style={thumbnailStyle}
           aria-label={alt ? `Open image: ${alt}` : "Open image viewer"}
         >

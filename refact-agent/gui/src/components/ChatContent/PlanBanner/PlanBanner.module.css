@@ -75,30 +75,9 @@
   overflow: auto;
 }
 
-.body pre {
-  background-color: transparent !important;
-}
-
-.body code {
-  background-color: transparent !important;
-}
-
 .body > * {
   min-width: 0;
   max-width: 100%;
-}
-
-.body hr {
-  width: 100%;
-  max-width: 100%;
-  border: none;
-  border-top: var(--rf-hairline) solid var(--rf-border);
-  margin: var(--rf-space-2) 0;
-}
-
-.body h3 {
-  font-size: var(--rf-text-2);
-  font-weight: var(--rf-weight-bold);
 }
 
 .actions {

@@ -72,7 +72,7 @@ export function UserMessageLayout({
 }) {
   return (
     <MessageWrapper>
-      <Container pt="1">
+      <Container pt="1" className={styles.readingWidth}>
         <Flex justify="end">
           <Box
             className={styles.userInput}
@@ -100,5 +100,9 @@ export function UserMessageLayout({
 }
 
 export function AssistantProse({ children }: { children: ReactNode }) {
-  return <Box py="4">{children}</Box>;
+  return (
+    <Box py="2" className={styles.readingWidth}>
+      {children}
+    </Box>
+  );
 }

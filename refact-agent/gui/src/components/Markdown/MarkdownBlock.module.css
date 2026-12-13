@@ -1,0 +1,85 @@
+:where(.block) {
+  margin-block: var(--rf-code-block-margin, var(--rf-space-3));
+}
+
+.block {
+  container: markdown / inline-size;
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) auto;
+  min-width: 0;
+  max-width: 100%;
+  contain-intrinsic-inline-size: var(--rf-content-max);
+  white-space: normal;
+}
+
+.body {
+  min-width: 0;
+  grid-column: 1;
+  align-self: center;
+}
+
+.actions {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  padding-inline-start: var(--rf-space-1);
+  color: var(--rf-color-muted);
+  user-select: none;
+}
+
+.actions:empty {
+  display: none;
+}
+
+.actions button {
+  min-height: var(--rf-control-h-icon-sm);
+}
+
+.actions button svg {
+  color: var(--rf-color-muted);
+}
+
+.actions button:is(:hover, :focus-visible) svg {
+  color: var(--rf-color-fg);
+}
+
+.actions button:focus-visible {
+  outline-offset: calc(-1 * var(--rf-focus-ring-w));
+}
+
+@media (hover: hover) and (pointer: fine) and (not (any-pointer: coarse)) {
+  .block:not(:hover, :focus-within)
+    > .actions:not(:has([aria-expanded="false"])) {
+    opacity: 0;
+    pointer-events: none;
+  }
+}
+
+@media (prefers-reduced-motion: no-preference) {
+  .block:not(:focus-within) > .actions {
+    transition: opacity var(--rf-dur-fast) var(--rf-ease-standard);
+  }
+}
+
+.compact {
+  grid-column: 1 / -1;
+  flex-flow: row wrap;
+  justify-content: flex-end;
+  padding-inline-start: 0;
+}
+
+@container markdown (max-width: 440px) {
+  .actions {
+    grid-column: 1 / -1;
+    flex-flow: row wrap;
+    justify-content: flex-end;
+    padding-inline-start: 0;
+  }
+}
+
+.actions:has([aria-expanded="false"]) {
+  grid-column: 1 / -1;
+  flex-direction: row;
+  justify-content: flex-start;
+  padding-inline-start: 0;
+}

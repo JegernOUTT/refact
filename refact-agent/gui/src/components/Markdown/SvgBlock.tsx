@@ -1,10 +1,8 @@
 import React, { useMemo, useState } from "react";
 import { Code, Copy, Eye } from "lucide-react";
-import { IconButton, Tooltip } from "../ui";
-import { PreTag } from "./Pre";
-import styles from "./Markdown.module.css";
+import { BlockAction, MarkdownBlock } from "./MarkdownBlock";
+import { SourceCode } from "./Pre";
 import diagramStyles from "./DiagramBlock.module.css";
-import classNames from "classnames";
 import DOMPurify from "dompurify";
 import { stripExternalRefs } from "./renderUtils";
 
@@ -133,67 +131,37 @@ const _SvgBlock: React.FC<SvgBlockProps> = ({ code, onCopyClick }) => {
     return stripExternalRefs(sanitized);
   }, [code]);
 
-  if (!sanitizedSvg) {
-    return (
-      <div className={styles.shiki_wrapper}>
-        <PreTag className={styles.shiki_pre}>
-          <code className={classNames(styles.code, styles.code_block)}>
-            {code}
-          </code>
-        </PreTag>
-      </div>
-    );
-  }
-
   return (
-    <div className={styles.shiki_wrapper}>
-      <div className={diagramStyles.diagram_container}>
-        <div className={diagramStyles.diagram_toolbar}>
-          <Tooltip>
-            <Tooltip.Trigger asChild>
-              <IconButton
-                size="sm"
-                variant="ghost"
-                onClick={() => setShowSource((v) => !v)}
-                aria-label={showSource ? "Show rendered" : "Show source"}
-                icon={showSource ? Eye : Code}
-              />
-            </Tooltip.Trigger>
-            <Tooltip.Content>
-              {showSource ? "Show rendered" : "Show source"}
-            </Tooltip.Content>
-          </Tooltip>
-          {onCopyClick && (
-            <Tooltip>
-              <Tooltip.Trigger asChild>
-                <IconButton
-                  size="sm"
-                  variant="ghost"
-                  onClick={() => onCopyClick(code)}
-                  aria-label="Copy SVG source"
-                  icon={Copy}
-                />
-              </Tooltip.Trigger>
-              <Tooltip.Content>Copy SVG</Tooltip.Content>
-            </Tooltip>
+    <MarkdownBlock
+      actions={
+        <>
+          {sanitizedSvg && (
+            <BlockAction
+              onClick={() => setShowSource((v) => !v)}
+              aria-label={showSource ? "Show rendered" : "Show source"}
+              icon={showSource ? Eye : Code}
+            />
           )}
-        </div>
-        {showSource ? (
-          <div className="scrollX">
-            <PreTag className={styles.shiki_pre}>
-              <code className={classNames(styles.code, styles.code_block)}>
-                {code}
-              </code>
-            </PreTag>
-          </div>
-        ) : (
-          <div
-            className={diagramStyles.svg_render}
-            dangerouslySetInnerHTML={{ __html: sanitizedSvg }}
-          />
-        )}
-      </div>
-    </div>
+          {onCopyClick && (
+            <BlockAction
+              onClick={() => onCopyClick(code)}
+              aria-label="Copy SVG source"
+              tooltip="Copy SVG"
+              icon={Copy}
+            />
+          )}
+        </>
+      }
+    >
+      {showSource || !sanitizedSvg ? (
+        <SourceCode code={code} />
+      ) : (
+        <div
+          className={diagramStyles.svg_render}
+          dangerouslySetInnerHTML={{ __html: sanitizedSvg }}
+        />
+      )}
+    </MarkdownBlock>
   );
 };
 

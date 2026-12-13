@@ -202,7 +202,9 @@ export function wrapArtifactHtml(userCode: string): string {
 :where(html:not([data-artifact-styled])) { color-scheme: light dark; }
 html[data-refact-theme="dark"]:not([data-artifact-styled]) { color-scheme: dark; }
 html[data-refact-theme="light"]:not([data-artifact-styled]) { color-scheme: light; }
-:where(html:not([data-artifact-styled]) body) { margin: 8px; font-family: system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif; background: Canvas; color: CanvasText; }
+:where(html:not([data-artifact-styled]) body) { margin: 0; font: 14px/1.5 system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif; color: CanvasText; }
+:where(html:not([data-artifact-styled]) :is(button, input, select, textarea)) { font: inherit; }
+:where(html:not([data-artifact-styled]) img) { max-width: 100%; height: auto; }
 </style>`;
   const bootstrapScript = `<script data-refact-artifact-bootstrap>
 (function() {
@@ -234,12 +236,11 @@ html[data-refact-theme="light"]:not([data-artifact-styled]) { color-scheme: ligh
   var lastViewport = 0;
   var timer = null;
   function measure() {
-    return Math.max(
-      document.body.scrollHeight,
-      document.body.offsetHeight,
-      document.documentElement.scrollHeight,
-      document.documentElement.offsetHeight
-    ) + Math.max(0, window.innerHeight - document.documentElement.clientHeight);
+    var root = document.documentElement;
+    var content = Math.max(document.body.scrollHeight, document.body.offsetHeight, root.offsetHeight);
+    // Root scrollHeight has a viewport floor, even for a single short line.
+    if (!content || root.scrollHeight > root.clientHeight) content = Math.max(content, root.scrollHeight);
+    return content + Math.max(0, window.innerHeight - root.clientHeight);
   }
   function sendHeight() {
     var h = measure();

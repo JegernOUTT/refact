@@ -286,21 +286,22 @@ describe("AssistantInput", () => {
     expect(screen.getByTitle("HTML Preview")).toBeInTheDocument();
   });
 
-  test("does not mount the HTML preview card at all while streaming", () => {
+  test("keeps HTML source inert while streaming, then mounts a title-free preview", () => {
     const { rerender } = render(
       <AssistantInput message={"```html\n<div>hello</div>\n```"} isStreaming />,
     );
 
-    // No preview card chrome mid-stream — the fence renders as plain code, so
-    // there are no disabled-looking buttons and no remount when the iframe
-    // appears at stream end.
+    expect(screen.queryByRole("button", { name: "Re-run preview" })).toBeNull();
     expect(screen.queryByText("HTML Preview")).not.toBeInTheDocument();
     expect(screen.getByText(/<div>hello<\/div>/)).toBeInTheDocument();
 
     rerender(<AssistantInput message={"```html\n<div>hello</div>\n```"} />);
 
-    expect(screen.getByText("HTML Preview")).toBeInTheDocument();
+    expect(screen.queryByText("HTML Preview")).not.toBeInTheDocument();
     expect(screen.getByTitle("HTML Preview")).toBeInTheDocument();
+    expect(
+      screen.getByRole("button", { name: "Re-run preview" }),
+    ).toBeEnabled();
   });
 
   test("dispatches uppercase fence languages to the special renderers", async () => {

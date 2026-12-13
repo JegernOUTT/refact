@@ -124,9 +124,13 @@ async function mockArtifacts(page: Page, reads: string[]) {
   });
 }
 
-async function renderArtifactMessage(page: Page) {
+async function renderArtifactMessage(
+  page: Page,
+  message = MESSAGE,
+  theme = "dark",
+) {
   await page.goto(
-    "/tests/e2e/route-showcase.html?route=chat-dnd&toolbar_alignment&unsplit&active=0",
+    `/tests/e2e/route-showcase.html?route=chat-dnd&toolbar_alignment&unsplit&active=0&theme=${theme}`,
   );
   await page.evaluate(
     ({ chatId, content }) => {
@@ -167,7 +171,7 @@ async function renderArtifactMessage(page: Page) {
         },
       });
     },
-    { chatId: CHAT_ID, content: MESSAGE },
+    { chatId: CHAT_ID, content: message },
   );
 }
 
@@ -243,4 +247,199 @@ test("renders artifact cards and chips and opens the resolved absolute path", as
   expect(reads.every((path) => path.startsWith(`${ARTIFACTS_DIR}/`))).toBe(
     true,
   );
+});
+
+const mixedReply = [
+  "## Rendered answer",
+  "First paragraph.",
+  "Second paragraph with `inline code` and [the reference](https://example.org/docs).",
+  "| Kind | Count |\n| --- | ---: |\n| Snapshots with full transparency retained in the downloaded image | 42 |",
+  '```ts\nconst key = "' + "wide-".repeat(32) + '";\n```',
+  "```mermaid\nflowchart LR\n  Parse --> Render --> Preview\n```",
+  '```svg\n<svg viewBox="0 0 120 20" xmlns="http://www.w3.org/2000/svg"><title>Plot</title><path stroke="currentColor" d="M0 10H120"/></svg>\n```',
+  "```html\n<button onclick=\"this.textContent='Done'\">Try it</button>\n```",
+  `![Sample](data:image/png;base64,${PNG_BASE64})`,
+].join("\n\n");
+
+for (const [width, theme] of [
+  [375, "light"],
+  [1280, "dark"],
+] as const) {
+  test(`mixed Markdown keeps actions off the content at ${width}px in ${theme}`, async ({
+    page,
+  }) => {
+    test.setTimeout(60_000);
+    await page.setViewportSize({ width, height: 1400 });
+    await page.emulateMedia({ reducedMotion: "reduce", colorScheme: theme });
+    await renderArtifactMessage(page, mixedReply, theme);
+    const answer = page
+      .getByRole("heading", { name: "Rendered answer" })
+      .locator("..");
+    const canvas = answer.getByTestId("mermaid-canvas");
+    await expect(canvas).toBeVisible({ timeout: 30_000 });
+    const block = answer.locator("pre");
+    await expect(block).toHaveCount(1);
+    await expect(answer.locator("pre pre, pre iframe, pre button")).toHaveCount(
+      0,
+    );
+    await expect(answer.getByText("HTML Preview", { exact: true })).toHaveCount(
+      0,
+    );
+    await expect(answer.getByRole("cell", { name: "42" })).toHaveCSS(
+      "text-align",
+      "right",
+    );
+    const table = answer.getByRole("region", { name: "Table" });
+    expect(
+      await table.evaluate((el) => el.scrollWidth <= el.clientWidth + 1),
+    ).toBe(true);
+    await expect(answer.getByRole("img", { name: "Sample" })).toBeVisible();
+    await expect(
+      answer.locator("svg title").filter({ hasText: "Plot" }),
+    ).toHaveCount(1);
+    expect(
+      await answer.evaluate((el) => {
+        const [first, second] = el.querySelectorAll("p");
+        return (
+          second.getBoundingClientRect().top >
+            first.getBoundingClientRect().bottom &&
+          el.scrollWidth <= el.clientWidth
+        );
+      }),
+    ).toBe(true);
+    expect(await block.evaluate((el) => el.scrollWidth > el.clientWidth)).toBe(
+      true,
+    );
+    expect(
+      await canvas.evaluate((el) => el.scrollWidth <= el.clientWidth + 1),
+    ).toBe(true);
+    await canvas.hover();
+    await expect(answer.getByRole("button", { name: "Zoom in" })).toBeVisible();
+    await canvas.focus();
+    await page.keyboard.press("Tab");
+    const zoom = answer.getByRole("button", { name: "Zoom in" });
+    await expect(zoom).toBeFocused();
+    await expect(zoom.locator("..")).toHaveCSS("opacity", "1");
+    const diagram = await canvas.boundingBox();
+    const controls = await zoom.locator("..").boundingBox();
+    if (!diagram || !controls) throw new Error("Missing diagram controls");
+    expect(
+      controls.x >= diagram.x + diagram.width - 1 ||
+        controls.y >= diagram.y + diagram.height - 1,
+    ).toBe(true);
+    await zoom.press("Enter");
+    await expect(answer.getByText("140%")).toBeVisible();
+    await answer.getByRole("button", { name: "Reset zoom to 100%" }).click();
+    await expect(answer.getByText("100%")).toBeVisible();
+    const source = zoom
+      .locator("..")
+      .getByRole("button", { name: "Show source" });
+    await source.click();
+    const back = answer.getByRole("button", { name: "Show diagram" });
+    await expect(back).toBeFocused();
+    const code = answer.locator("pre").filter({ hasText: "Parse --> Render" });
+    await expect(code).toBeVisible();
+    if (width === 1280) {
+      const sourceBox = await code.boundingBox();
+      const backBox = await back.boundingBox();
+      if (!sourceBox || !backBox) throw new Error("Missing source or toggle");
+      expect(backBox.y).toBeLessThan(sourceBox.y + sourceBox.height);
+    }
+    await back.press("Enter");
+    await expect(canvas).toBeVisible();
+    const frame = answer.locator('iframe[title="HTML Preview"]');
+    await expect(frame).toHaveAttribute("sandbox", "allow-scripts");
+    await frame.contentFrame().getByRole("button", { name: "Try it" }).click();
+    await expect(
+      frame.contentFrame().getByRole("button", { name: "Done" }),
+    ).toBeVisible();
+    await expect
+      .poll(() => frame.evaluate((el) => el.clientHeight))
+      .toBeLessThan(100);
+    await answer.getByRole("button", { name: "Collapse preview" }).focus();
+    await page.keyboard.press("Enter");
+    const expand = answer.getByRole("button", { name: "Expand preview" });
+    await expect(expand).toBeFocused();
+    await expect(frame).toHaveCount(0);
+    await expand.press("Enter");
+    await expect(frame).toBeVisible();
+  });
+}
+
+test.describe("touch input", () => {
+  test.use({
+    hasTouch: true,
+    isMobile: true,
+    viewport: { width: 320, height: 1200 },
+  });
+
+  test("exposes preview actions without hover and keeps tiny images tappable", async ({
+    page,
+  }) => {
+    await renderArtifactMessage(
+      page,
+      [
+        "```html\n<button>Try it</button>\n```",
+        `![Sample](data:image/png;base64,${PNG_BASE64})`,
+      ].join("\n\n"),
+    );
+    const collapse = page.getByRole("button", { name: "Collapse preview" });
+    const picture = page.getByRole("button", { name: "Open image: Sample" });
+    await expect(collapse.locator("..")).toHaveCSS("opacity", "1");
+    for (const button of [picture, collapse]) {
+      const size = await button.boundingBox();
+      if (!size) throw new Error("Missing touch target");
+      expect(Math.min(size.width, size.height)).toBeGreaterThanOrEqual(28);
+    }
+    await collapse.tap();
+    await expect(page.getByTitle("HTML Preview")).toHaveCount(0);
+    await page.getByRole("button", { name: "Expand preview" }).tap();
+    await expect(page.getByTitle("HTML Preview")).toBeVisible();
+    const opened = page.context().waitForEvent("page");
+    await page.getByRole("button", { name: "Open in new tab" }).tap();
+    const tab = await opened;
+    await expect(tab.locator("iframe")).toBeVisible();
+    expect(await tab.evaluate(() => innerWidth)).toBe(320);
+    await tab.close();
+    await picture.tap();
+    await expect(page.getByRole("dialog", { name: "Sample" })).toBeVisible();
+  });
+});
+
+test("opens HTML in a sandboxed tab without starting an unsolicited download", async ({
+  page,
+  context,
+}) => {
+  const downloads: string[] = [];
+  page.on("download", (download) =>
+    downloads.push(download.suggestedFilename()),
+  );
+  await renderArtifactMessage(
+    page,
+    [
+      "```html",
+      '<p id="result">Waiting</p>',
+      `<script>document.getElementById("result").textContent = "Ready";</script>`,
+      "```",
+    ].join("\n"),
+  );
+  const open = page.getByRole("button", {
+    name: "Open in new tab",
+    exact: true,
+  });
+  await open.focus();
+  const opened = context.waitForEvent("page");
+  await open.press("Enter");
+  const tab = await opened;
+  const frame = tab.locator("iframe");
+  await expect(frame).toHaveAttribute("sandbox", "allow-scripts");
+  await expect(frame).toHaveAttribute("referrerpolicy", "no-referrer");
+  await expect(frame.contentFrame().getByText("Ready")).toBeVisible();
+  await expect(tab.locator("body > script, body > p")).toHaveCount(0);
+  expect(await tab.evaluate(() => window.opener === null)).toBe(true);
+  expect(downloads).toEqual([]);
+  await tab.close();
+  const requested = page.waitForEvent("download");
+  await page.getByRole("button", { name: "Download HTML file" }).press("Enter");
+  expect((await requested).suggestedFilename()).toBe("artifact.html");
 });

@@ -1,6 +1,8 @@
-import React, { CSSProperties, useEffect, useState, useMemo } from "react";
+import React, { CSSProperties, useEffect, useState } from "react";
 import classNames from "classnames";
-import { PreTag, PreTagProps } from "./Pre";
+import { Copy } from "lucide-react";
+import { PreTag } from "./Pre";
+import { BlockAction, MarkdownBlock } from "./MarkdownBlock";
 import styles from "./Markdown.module.css";
 import type { Element } from "hast";
 import { trimIndent } from "../../utils";
@@ -31,6 +33,13 @@ export type ShikiCodeBlockProps = React.JSX.IntrinsicElements["code"] & {
 } & Partial<MarkdownControls>;
 
 const MAX_HIGHLIGHT_CHARS = 50000;
+const InPre = React.createContext(false);
+
+export function MarkdownPre({ children }: React.PropsWithChildren) {
+  if (typeof children === "string" || children === undefined)
+    return <PreTag>{children}</PreTag>;
+  return <InPre.Provider value>{children}</InPre.Provider>;
+}
 
 const _ShikiCodeBlock: React.FC<ShikiCodeBlockProps> = ({
   children,
@@ -43,7 +52,6 @@ const _ShikiCodeBlock: React.FC<ShikiCodeBlockProps> = ({
   isStreaming,
   inert = false,
 }) => {
-  const codeRef = React.useRef<HTMLElement | null>(null);
   const { highlight, isReady } = useShiki();
   const { appearance } = useAppearance();
   const [highlighted, setHighlighted] = useState<{
@@ -58,7 +66,8 @@ const _ShikiCodeBlock: React.FC<ShikiCodeBlockProps> = ({
     children === undefined ? undefined : String(children).replace(/\n$/, "");
   const textWithOutIndent = trimIndent(textWithOutTrailingNewLine);
 
-  const isBlock = match !== null || String(children).includes("\n");
+  const inPre = React.useContext(InPre);
+  const isBlock = inPre || match !== null || String(children).includes("\n");
   const language: string = (match?.[1] ?? "text").toLowerCase();
   const isDark = appearance === "dark";
 
@@ -115,19 +124,6 @@ const _ShikiCodeBlock: React.FC<ShikiCodeBlockProps> = ({
     };
   }, [shouldHighlight, textWithOutIndent, language, isDark, highlight]);
 
-  const preTagProps: PreTagProps = useMemo(() => {
-    if (onCopyClick && textWithOutIndent) {
-      return {
-        onCopyClick: () => {
-          if (codeRef.current?.textContent) {
-            onCopyClick(codeRef.current.textContent);
-          }
-        },
-      };
-    }
-    return {};
-  }, [onCopyClick, textWithOutIndent]);
-
   if (isBlock && !inert && DIAGRAM_LANGUAGES.has(language) && !isStreaming) {
     const diagramCode = textWithOutIndent ?? String(children);
     if (language === "mermaid") {
@@ -146,7 +142,7 @@ const _ShikiCodeBlock: React.FC<ShikiCodeBlockProps> = ({
   if (!isBlock) {
     return (
       <code
-        className={classNames(styles.code, styles.code_inline, className)}
+        className={classNames(styles.code_inline, className)}
         data-color={color}
       >
         {children}
@@ -155,53 +151,48 @@ const _ShikiCodeBlock: React.FC<ShikiCodeBlockProps> = ({
   }
 
   return (
-    <div className={classNames("scrollX", "rf-enter", styles.shiki_wrapper)}>
+    <MarkdownBlock
+      className={classNames(
+        "rf-enter",
+        preOptions.noMargin && styles.code_no_margin,
+      )}
+      actions={
+        onCopyClick && textWithOutIndent ? (
+          <BlockAction
+            aria-label="Copy code"
+            icon={Copy}
+            tooltip="Copy"
+            onClick={() => onCopyClick(textWithOutIndent)}
+          />
+        ) : null
+      }
+    >
       <PreTag
-        className={classNames({
-          [styles.pre_width_max_content]: preOptions.widthMaxContent,
-          [styles.code_no_margin]: preOptions.noMargin,
-          [styles.shiki_pre]: true,
-        })}
-        {...preTagProps}
+        className={classNames(
+          styles.shiki_code,
+          preOptions.widthMaxContent && styles.pre_width_max_content,
+          wrap && styles.code_wrap,
+        )}
       >
-        <div
-          className={classNames(styles.shiki_code, wrap && styles.code_wrap)}
-        >
-          {showLineNumbers && highlightedHtml && (
-            <div className={styles.line_numbers}>
-              {textWithOutIndent?.split("\n").map((_, i) => (
-                <span key={i} className={styles.line_number}>
-                  {i + 1}
-                </span>
-              ))}
-            </div>
-          )}
-          {highlightedHtml ? (
-            <code
-              ref={codeRef}
-              className={classNames(styles.code, styles.code_block)}
-              dangerouslySetInnerHTML={{
-                __html: stripShikiBackground(
-                  extractCodeContent(highlightedHtml),
-                ),
-              }}
-            />
-          ) : (
-            <code
-              className={classNames(
-                styles.code,
-                styles.code_block,
-                wrap && styles.code_wrap,
-              )}
-              ref={codeRef}
-              style={!wrap ? { whiteSpace: "pre" } : undefined}
-            >
-              {textWithOutIndent}
-            </code>
-          )}
-        </div>
+        {showLineNumbers && highlightedHtml && (
+          <span className={styles.line_numbers} aria-hidden="true">
+            {textWithOutIndent
+              ?.split("\n")
+              .map((_, i) => <span key={i}>{i + 1}</span>)}
+          </span>
+        )}
+        {highlightedHtml ? (
+          <code
+            className={styles.code_block}
+            dangerouslySetInnerHTML={{
+              __html: stripShikiBackground(extractCodeContent(highlightedHtml)),
+            }}
+          />
+        ) : (
+          <code className={styles.code_block}>{textWithOutIndent}</code>
+        )}
       </PreTag>
-    </div>
+    </MarkdownBlock>
   );
 };
 

@@ -4,8 +4,9 @@ import ReactMarkdown, {
   type UrlTransform,
 } from "react-markdown";
 import styles from "./Command.module.css";
+import markdownStyles from "../Markdown/Markdown.module.css";
 import classNames from "classnames";
-import { ShikiCodeBlock } from "../Markdown/ShikiCodeBlock";
+import { MarkdownPre, ShikiCodeBlock } from "../Markdown/ShikiCodeBlock";
 
 const dataUrlPattern =
   /^data:image\/(png|jpeg|gif|bmp|webp);base64,[A-Za-z0-9+/]+={0,2}$/;
@@ -24,15 +25,6 @@ export type MarkdownProps = {
   variant?: "chat" | "tool" | "terminal";
 };
 
-const Image: React.FC<
-  React.DetailedHTMLProps<
-    React.ImgHTMLAttributes<HTMLImageElement>,
-    HTMLImageElement
-  >
-> = ({ ...props }) => {
-  return <img {...props} className={styles.image} />;
-};
-
 export const Markdown: React.FC<MarkdownProps> = ({
   children,
   className,
@@ -43,8 +35,8 @@ export const Markdown: React.FC<MarkdownProps> = ({
     <ReactMarkdown
       urlTransform={urlTransform}
       className={classNames(
-        styles.markdown,
-        styles[`variant_${variant}`],
+        markdownStyles.markdown,
+        markdownStyles[`variant_${variant}`],
         className,
         {
           [styles.isInsideScrollArea]: isInsideScrollArea,
@@ -54,11 +46,9 @@ export const Markdown: React.FC<MarkdownProps> = ({
         code({ color: _color, ref: _ref, node: _node, ...props }) {
           return <ShikiCodeBlock {...props} />;
         },
-        p({ color: _color, ref: _ref, node: _node, ...props }) {
-          return <div {...props} />;
-        },
+        pre: MarkdownPre,
         img({ color: _color, ref: _ref, node: _node, ...props }) {
-          return <Image {...props} />;
+          return <img {...props} className={markdownStyles.image} />;
         },
       }}
     >

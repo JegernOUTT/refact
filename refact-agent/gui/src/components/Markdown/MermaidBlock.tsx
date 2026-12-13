@@ -1,8 +1,7 @@
 import React, { useEffect, useState, useId, useCallback, useRef } from "react";
 import { Code, Copy, Eye, RotateCcw, ZoomIn, ZoomOut } from "lucide-react";
-import { IconButton, Tooltip } from "../ui";
-import { PreTag } from "./Pre";
-import styles from "./Markdown.module.css";
+import { BlockAction, MarkdownBlock } from "./MarkdownBlock";
+import { SourceCode } from "./Pre";
 import diagramStyles from "./DiagramBlock.module.css";
 import classNames from "classnames";
 import { useAppearance } from "../../hooks/useAppearance";
@@ -259,6 +258,10 @@ function initializeMermaid(
   }
 
   const fontFamily = resolveAppFontFamily();
+  const root = getThemeRoot();
+  const fontSize =
+    root &&
+    window.getComputedStyle(root).getPropertyValue("--rf-text-3").trim();
   mermaid.initialize({
     startOnLoad: false,
     theme: theme === "dark" ? "dark" : "default",
@@ -267,14 +270,15 @@ function initializeMermaid(
     themeVariables: {
       ...createMermaidThemeVariables(theme),
       fontFamily,
+      ...(fontSize ? { fontSize } : {}),
     },
     flowchart: {
       defaultRenderer: flowchartRenderer,
       curve: "linear",
       htmlLabels: false,
-      nodeSpacing: 70,
-      padding: 16,
-      rankSpacing: 90,
+      nodeSpacing: 20,
+      padding: 8,
+      rankSpacing: 40,
       wrappingWidth: 240,
     },
   });
@@ -448,134 +452,86 @@ const _MermaidBlock: React.FC<MermaidBlockProps> = ({ code, onCopyClick }) => {
 
   const zoomPercent = Math.round(scale * 100);
 
-  if (error) {
-    return (
-      <div className={styles.shiki_wrapper}>
-        <PreTag className={styles.shiki_pre}>
-          <code className={classNames(styles.code, styles.code_block)}>
-            {code}
-          </code>
-        </PreTag>
-      </div>
-    );
-  }
-
   const crispSvg =
     rawSvg && svgMeta ? makeCrispSvg(rawSvg, svgMeta.viewBox) : null;
   const displayW = svgMeta ? svgMeta.width * scale : 0;
   const displayH = svgMeta ? svgMeta.height * scale : 0;
 
   return (
-    <div className={styles.shiki_wrapper}>
-      <div className={diagramStyles.diagram_container}>
-        <div className={diagramStyles.diagram_toolbar}>
+    <MarkdownBlock
+      previewHeight={showSource ? undefined : svgMeta?.height}
+      previewWidth={svgMeta?.width}
+      actions={
+        <>
           {!showSource && crispSvg && (
             <>
-              <Tooltip>
-                <Tooltip.Trigger asChild>
-                  <IconButton
-                    size="sm"
-                    variant="ghost"
-                    onClick={handleZoomIn}
-                    aria-label="Zoom in"
-                    icon={ZoomIn}
-                  />
-                </Tooltip.Trigger>
-                <Tooltip.Content>Zoom in</Tooltip.Content>
-              </Tooltip>
+              <BlockAction
+                icon={ZoomIn}
+                onClick={handleZoomIn}
+                aria-label="Zoom in"
+              />
               <span className={diagramStyles.diagram_zoom_info}>
                 {zoomPercent}%
               </span>
-              <Tooltip>
-                <Tooltip.Trigger asChild>
-                  <IconButton
-                    size="sm"
-                    variant="ghost"
-                    onClick={handleZoomOut}
-                    aria-label="Zoom out"
-                    icon={ZoomOut}
-                  />
-                </Tooltip.Trigger>
-                <Tooltip.Content>Zoom out</Tooltip.Content>
-              </Tooltip>
-              <Tooltip>
-                <Tooltip.Trigger asChild>
-                  <IconButton
-                    size="sm"
-                    variant="ghost"
-                    onClick={handleResetZoom}
-                    aria-label="Reset zoom to 100%"
-                    icon={RotateCcw}
-                  />
-                </Tooltip.Trigger>
-                <Tooltip.Content>Reset zoom to 100%</Tooltip.Content>
-              </Tooltip>
+              <BlockAction
+                icon={ZoomOut}
+                onClick={handleZoomOut}
+                aria-label="Zoom out"
+              />
+              <BlockAction
+                icon={RotateCcw}
+                onClick={handleResetZoom}
+                aria-label="Reset zoom to 100%"
+              />
             </>
           )}
-          <Tooltip>
-            <Tooltip.Trigger asChild>
-              <IconButton
-                size="sm"
-                variant="ghost"
-                onClick={handleToggleSource}
-                aria-label={showSource ? "Show diagram" : "Show source"}
-                icon={showSource ? Eye : Code}
-              />
-            </Tooltip.Trigger>
-            <Tooltip.Content>
-              {showSource ? "Show diagram" : "Show source"}
-            </Tooltip.Content>
-          </Tooltip>
-          {onCopyClick && (
-            <Tooltip>
-              <Tooltip.Trigger asChild>
-                <IconButton
-                  size="sm"
-                  variant="ghost"
-                  onClick={handleCopy}
-                  aria-label="Copy mermaid source"
-                  icon={Copy}
-                />
-              </Tooltip.Trigger>
-              <Tooltip.Content>Copy source</Tooltip.Content>
-            </Tooltip>
-          )}
-        </div>
-        {showSource ? (
-          <div className="scrollX">
-            <PreTag className={styles.shiki_pre}>
-              <code className={classNames(styles.code, styles.code_block)}>
-                {code}
-              </code>
-            </PreTag>
-          </div>
-        ) : crispSvg ? (
-          <div
-            data-testid="mermaid-canvas"
-            ref={canvasRef}
-            tabIndex={0}
-            aria-label="Mermaid diagram"
-            className={classNames("scrollX", diagramStyles.diagram_canvas)}
-          >
-            <div
-              className={diagramStyles.diagram_render}
-              style={{
-                width: displayW,
-                height: displayH,
-              }}
-              dangerouslySetInnerHTML={{ __html: crispSvg }}
+          {!error && (
+            <BlockAction
+              onClick={handleToggleSource}
+              aria-label={showSource ? "Show diagram" : "Show source"}
+              icon={showSource ? Eye : Code}
             />
-          </div>
-        ) : rawSvg ? (
+          )}
+          {onCopyClick && (
+            <BlockAction
+              icon={Copy}
+              onClick={handleCopy}
+              aria-label="Copy mermaid source"
+              tooltip="Copy source"
+            />
+          )}
+        </>
+      }
+    >
+      {showSource || error ? (
+        <SourceCode code={code} />
+      ) : crispSvg ? (
+        <div
+          data-testid="mermaid-canvas"
+          ref={canvasRef}
+          tabIndex={0}
+          aria-label="Mermaid diagram"
+          className={classNames("scrollX", diagramStyles.diagram_canvas)}
+        >
           <div
-            className={diagramStyles.diagram_fallback}
-            dangerouslySetInnerHTML={{ __html: rawSvg }}
+            className={diagramStyles.diagram_render}
+            style={{
+              width: displayW,
+              maxWidth: `${scale * 100}%`,
+              aspectRatio: `${displayW} / ${displayH}`,
+            }}
+            dangerouslySetInnerHTML={{ __html: crispSvg }}
           />
-        ) : (
-          <div className={diagramStyles.diagram_loading}>Rendering…</div>
-        )}
-      </div>
-    </div>
+        </div>
+      ) : rawSvg ? (
+        <div
+          className={diagramStyles.diagram_fallback}
+          dangerouslySetInnerHTML={{ __html: rawSvg }}
+        />
+      ) : (
+        <div className={diagramStyles.diagram_loading}>Rendering…</div>
+      )}
+    </MarkdownBlock>
   );
 };
 

@@ -24,8 +24,7 @@ export const Link: FC<LinkProps> = ({ onClick, size: _size, ...props }) => {
   const route = routeFromContentLink(props.href ?? "");
   const href =
     config.host === "web" && route ? contentRouteHref(route) : props.href ?? "";
-  const isExternalUrl =
-    href.startsWith("http://") || href.startsWith("https://");
+  const isExternalUrl = /^https?:\/\//i.test(href);
 
   const handleClick: React.MouseEventHandler<HTMLAnchorElement> = useCallback(
     (e) => {

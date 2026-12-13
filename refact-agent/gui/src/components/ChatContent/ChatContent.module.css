@@ -70,6 +70,13 @@
   cursor: text;
 }
 
+.readingWidth,
+.readingWidth ~ [data-overlay="false"] {
+  width: 100%;
+  max-width: calc(var(--rf-content-max) + var(--rf-space-6));
+  margin-inline: auto;
+}
+
 .userInput {
   display: inline-flex;
   flex-shrink: 1;
@@ -85,11 +92,11 @@
   height: auto;
   white-space: pre-wrap;
   word-break: break-word;
-  background: color-mix(in oklab, var(--rf-surface-glass) 62%, transparent);
-  border: var(--rf-hairline) solid var(--rf-border);
-  border-inline-start-color: var(--message-edge, var(--rf-color-accent));
+  background: var(--rf-surface-2);
+  border: var(--rf-hairline) solid transparent;
+  border-inline-start-color: var(--message-edge, transparent);
   border-radius: var(--rf-radius-card);
-  box-shadow: var(--rf-elev-panel);
+  border-end-end-radius: var(--rf-radius-chip);
   transition:
     background-color var(--rf-dur-fast) var(--rf-ease-standard),
     border-color var(--rf-dur-fast) var(--rf-ease-standard),
@@ -134,7 +141,7 @@
 
 .userInput[data-editing],
 .userInput[data-editable]:hover {
-  background: color-mix(in oklab, var(--rf-surface-glass) 72%, transparent);
+  background: var(--rf-surface-3);
   border-color: var(--rf-border-strong);
   border-inline-start-color: var(--message-edge, var(--rf-border-strong));
 }
@@ -175,40 +182,6 @@
   margin-top: var(--rf-space-1);
   padding-inline: var(--rf-space-1);
   color: var(--rf-color-muted);
-}
-
-.userInput :global(.rt-Text),
-.userInput :global(.rt-Heading),
-.userInput :global(p),
-.userInput :global(h1),
-.userInput :global(h2),
-.userInput :global(h3),
-.userInput :global(h4),
-.userInput :global(h5),
-.userInput :global(h6),
-.userInput :global(ul),
-.userInput :global(ol),
-.userInput :global(pre) {
-  margin: 0 !important;
-  margin-top: 0 !important;
-  margin-bottom: 0 !important;
-}
-
-.userInput :global(.rt-Text + .rt-Text),
-.userInput :global(.rt-Text + pre),
-.userInput :global(pre + .rt-Text),
-.userInput :global(p + p),
-.userInput :global(p + pre),
-.userInput :global(pre + p) {
-  margin-top: var(--rf-space-1) !important;
-}
-
-.userInput :global(li) {
-  margin-bottom: var(--rf-space-1);
-}
-
-.userInput :global(li:last-child) {
-  margin-bottom: 0;
 }
 
 .break_word {

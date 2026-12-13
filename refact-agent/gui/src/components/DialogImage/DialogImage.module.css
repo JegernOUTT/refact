@@ -10,12 +10,27 @@
   cursor: zoom-in;
 }
 
-/* Inline markdown images render at content size (~16px tall), far under the
-   28px tap floor (audit N-32); expand the hit area without moving pixels. */
 .trigger::before {
   content: "";
   position: absolute;
   inset: calc(-1 * var(--rf-space-xs));
+}
+
+.trigger[data-intrinsic]::before {
+  inset-inline: 0;
+}
+
+.trigger[data-intrinsic] {
+  min-height: var(--rf-control-h-icon-sm);
+  min-width: min(100%, var(--rf-control-h-icon-sm));
+  align-items: center;
+  justify-content: center;
+  vertical-align: middle;
+}
+
+.trigger[data-intrinsic] .thumbnail {
+  min-width: 0;
+  object-fit: contain;
 }
 
 .trigger:focus-visible {

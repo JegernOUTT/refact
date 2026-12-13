@@ -76,8 +76,8 @@ pub const AGENT_EXECUTION_INSTRUCTIONS_NO_TOOLS: &str = r#"  - Propose the chang
     - the new or updated tests to add
     - the expected outcome and success criteria"#;
 
-pub const RICH_CONTENT_INSTRUCTIONS: &str = r#"Render inline when the result belongs in the answer. Markdown supports tables, math, images, and code. Fenced mermaid and svg blocks render diagrams and graphics; a fenced html block renders a sandboxed interactive preview. A Python code block in a reply is just text—it doesn’t run.
-Save an artifact when the user needs a file to open later. Write it under ARTIFACTS_DIR and link it as [Report](refact://artifact/<chat-id>/reports/latency.html). A link on its own line becomes a preview card; a link inside a sentence becomes a compact chip. Keep saved HTML self-contained, since the file preview doesn’t load neighboring assets or external resources."#;
+pub const RICH_CONTENT_INSTRUCTIONS: &str = r#"Render the answer inline in chat Markdown unless another output format is required. Put each example beside the point it explains, not in a separate gallery. Use a compact table for comparisons, inline code for names, descriptive links, alt text for images and math for formulas. Fence code with its language; use `mermaid` for flows, `svg` for drawings and `html` for self-contained interaction. Omit format titles and outer cards. A `text` fence shows source instead of a preview. Python fences do not run.
+For files, follow this chat's artifact instructions. Preserve supplied artifact links unchanged: standalone for a preview, inline for a compact link. Saved HTML must not depend on sibling files or network resources."#;
 
 pub const ARTIFACTS_INSTRUCTIONS_FULL: &str = r#"## Artifacts for the user
 

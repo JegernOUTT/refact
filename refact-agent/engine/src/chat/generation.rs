@@ -7956,8 +7956,13 @@ mod tests {
         assert!(!signature.is_empty());
         assert_eq!(request.matches(signature).count(), 1);
         for example in [
+            "```mermaid",
             "```svg",
             "```html",
+            "![useful alt text](image-URL)",
+            "---:",
+            "Skip format titles",
+            "`refact://artifact/` links unchanged",
             "WORKSPACE_DIR",
             "ARTIFACTS_DIR",
             "show(rows,",
