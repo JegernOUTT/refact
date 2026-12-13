@@ -160,8 +160,18 @@ fn file_options() -> OpenOptions {
 
 fn open_regular(folder: &Dir, name: &str, create_lock: bool) -> io::Result<File> {
     let mut options = file_options();
-    options.read(true).write(create_lock).create(create_lock);
-    let file = folder.open_with(name, &options)?.into_std();
+    // A racing nonexclusive openat(O_CREAT) can return ENOENT on macOS.
+    options
+        .read(true)
+        .write(create_lock)
+        .create_new(create_lock);
+    let file = match folder.open_with(name, &options) {
+        Err(error) if create_lock && error.kind() == io::ErrorKind::AlreadyExists => {
+            folder.open_with(name, options.create_new(false))?
+        }
+        result => result?,
+    }
+    .into_std();
     let metadata = file.metadata()?;
     if !metadata.is_file() {
         return Err(io::ErrorKind::InvalidData.into());

@@ -159,6 +159,71 @@ fn linked_lock_is_not_created_outside_the_project() {
     assert!(!access_file(root.path()).exists());
 }
 
+#[cfg(unix)]
+#[test]
+fn existing_lock_rejects_links_and_special_files_without_publishing() {
+    use std::os::unix::ffi::OsStrExt;
+    use std::os::unix::fs::symlink;
+
+    for kind in ["symlink", "hardlink", "fifo"] {
+        let root = tempfile::tempdir().unwrap();
+        let folder = root.path().join(".refact");
+        fs::create_dir(&folder).unwrap();
+        let lock = folder.join("access.json.lock");
+        let target = folder.join("unrelated");
+        fs::write(&target, b"untouched").unwrap();
+        match kind {
+            "symlink" => symlink("unrelated", &lock).unwrap(),
+            "hardlink" => fs::hard_link(&target, &lock).unwrap(),
+            "fifo" => {
+                let name = std::ffi::CString::new(lock.as_os_str().as_bytes()).unwrap();
+                assert_eq!(unsafe { libc::mkfifo(name.as_ptr(), 0o600) }, 0);
+            }
+            _ => unreachable!(),
+        }
+        let result = store(root.path()).replace(&account(BOB), Some(no_keys()));
+        assert!(
+            matches!(result, Err(GrantStoreError::Locking(_))),
+            "{kind}: {result:?}"
+        );
+        assert_eq!(fs::read(&target).unwrap(), b"untouched");
+        assert_eq!(
+            folder_entries(root.path()),
+            BTreeSet::from(["access.json.lock", "unrelated"].map(String::from))
+        );
+    }
+}
+
+#[test]
+fn new_and_existing_lock_exclude_other_handles_until_the_guard_drops() {
+    let root = tempfile::tempdir().unwrap();
+    let path = root.path().join(".refact").join("access.json.lock");
+    for id in [BOB, CAROL] {
+        let locked = store(root.path()).project().unwrap().lock().unwrap();
+        let probe = fs::File::options()
+            .read(true)
+            .write(true)
+            .open(&path)
+            .unwrap();
+        assert!(matches!(
+            probe.try_lock_shared(),
+            Err(fs::TryLockError::WouldBlock)
+        ));
+        assert_eq!(locked.replace(&account(id), Some(no_keys())), Ok(true));
+        assert!(matches!(
+            probe.try_lock(),
+            Err(fs::TryLockError::WouldBlock)
+        ));
+        drop(locked);
+        probe.try_lock().unwrap();
+        drop(probe);
+        if id == BOB {
+            fs::write(&path, b"keep").unwrap();
+        }
+    }
+    assert_eq!(fs::read(&path).unwrap(), b"keep");
+}
+
 #[test]
 fn failed_publication_does_not_report_a_change_or_leave_staged_files() {
     let root = tempfile::tempdir().unwrap();
@@ -307,7 +372,7 @@ fn concurrent_disjoint_updates_from_separate_stores_all_survive() {
                     let key = format!("chat:w{writer}-r{round}");
                     grants
                         .replace(&id, Some(selected(&[key.as_str()])))
-                        .unwrap();
+                        .unwrap_or_else(|error| panic!("{key}: {error:?}"));
                 }
             })
         })
