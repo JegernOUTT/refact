@@ -230,6 +230,13 @@ export const selectRuntimeById = (
   return state.chat.threads[chatId] ?? null;
 };
 
+export function selectSubmittedChatId(state: RootState, chatId: string) {
+  if (selectRuntimeById(state, chatId)) return chatId;
+  return Object.values(selectAllThreads(state)).find(
+    (runtime) => runtime?.client_draft_id === chatId,
+  )?.thread.id;
+}
+
 export const selectCurrentRuntime = (
   state: RootState,
 ): ChatThreadRuntime | null =>

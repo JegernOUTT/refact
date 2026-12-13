@@ -1,5 +1,5 @@
 import React, { useCallback, useEffect, useLayoutEffect, useMemo } from "react";
-import { useDebounceCallback } from "usehooks-ts";
+import { useDebounceCallback, useIsMounted } from "usehooks-ts";
 import { CircleStop, FilePen } from "lucide-react";
 import { BlockAction } from "../Markdown/MarkdownBlock";
 
@@ -56,7 +56,10 @@ import { useOnPressedEnter } from "../../hooks/useOnPressedEnter";
 import { selectEngineNetworkAvailable } from "../../features/Connection";
 import { useCapsForToolUse } from "../../hooks/useCapsForToolUse";
 import { useAutoFocusOnce } from "../../hooks/useAutoFocusOnce";
-import { useChatActions } from "../../hooks/useChatActions";
+import {
+  composerWaitsForReceipt,
+  useChatActions,
+} from "../../hooks/useChatActions";
 import { useFirstSendAutoFlip } from "../../hooks/useFirstSendAutoFlip";
 import { Callout } from "../Callout";
 import { ComboBox } from "../ComboBox";
@@ -100,6 +103,9 @@ import {
   selectIsStreamingById,
   selectRecoveryById,
   selectRuntimeById,
+  selectSubmittedChatId,
+  selectThreadImagesById,
+  selectThreadTextFilesById,
   selectIsWaitingById,
   selectTurnProgressById,
   selectManualPreviewItemsById,
@@ -570,6 +576,7 @@ export const ChatForm: React.FC<ChatFormProps> = ({
   useEffect(() => {
     if (uploadPrompt && !promptCurrent) setUploadPrompt(undefined);
   }, [uploadPrompt, promptCurrent]);
+  const isMounted = useIsMounted();
   const submitInFlight = React.useRef(false);
   const handleSubmit = useCallback(
     (sendPolicy: SendPolicy = "after_flow", choice?: UploadChoice) => {
@@ -681,18 +688,23 @@ export const ChatForm: React.FC<ChatFormProps> = ({
               ? onSubmit(content, sendPolicy, files, choice)
               : onSubmit(content, sendPolicy),
         );
-        if (Boolean(currentDraft) || localFiles.length > 0 || largeMessage) {
+        if (composerWaitsForReceipt(Boolean(currentDraft), content, files)) {
           submitInFlight.current = true;
           void Promise.resolve(result)
             .then(
               (accepted) => {
+                if (accepted !== true) return;
+                const state = store.getState();
+                const id = selectSubmittedChatId(state, capture.chatId);
+                if (!id || selectThreadImagesById(state, id) !== capture.images)
+                  return;
                 const now = latestComposer.current;
+                if (capture.images.length) dispatch(resetThreadImages({ id }));
                 if (
-                  accepted === true &&
-                  (now.chatId === capture.chatId ||
-                    selectRuntimeById(store.getState(), now.chatId)
-                      ?.client_draft_id === capture.chatId) &&
+                  isMounted() &&
+                  now.chatId === id &&
                   now.value === capture.value &&
+                  selectThreadTextFilesById(state, id) === capture.textFiles &&
                   now.textFiles === capture.textFiles &&
                   now.images === capture.images &&
                   checkboxEdits.current === capturedCheckboxEdits &&
@@ -700,11 +712,8 @@ export const ChatForm: React.FC<ChatFormProps> = ({
                     !now.includesSelectedSnippet) ||
                     now.selectedSnippet === capture.selectedSnippet) &&
                   now.files === capture.files
-                ) {
-                  if (now.images.length)
-                    dispatch(resetThreadImages({ id: now.chatId }));
+                )
                   now.clearInput();
-                }
               },
               () => undefined,
             )
@@ -717,6 +726,7 @@ export const ChatForm: React.FC<ChatFormProps> = ({
     [
       historyEdit,
       dispatch,
+      isMounted,
       draftImagesNotSupported,
       isCompanionChat,
       uploadModel,
@@ -1050,8 +1060,10 @@ export const ChatForm: React.FC<ChatFormProps> = ({
     !isVoiceActive &&
     !isInterrupted &&
     commands.completions.length === 0;
-  const showOutcomeInPlaceholder =
-    !!outcome && canShowStatus && displayedInputValue.length === 0;
+  const statusLabel =
+    outcome ?? (activity !== "working" ? sendLabel : undefined);
+  const showStatusInPlaceholder =
+    canShowStatus && displayedInputValue.length === 0;
   const progressLabel =
     stage === "waiting_for_startup_model" && busyLabel
       ? busyLabel
@@ -1068,7 +1080,7 @@ export const ChatForm: React.FC<ChatFormProps> = ({
           ? ""
           : outcome ?? progressLabel ?? "Type @ or / for commands";
   const placeholderOverlay =
-    canShowStatus && displayedInputValue.length === 0 && !outcome
+    showStatusInPlaceholder && !outcome
       ? progressLabel
         ? "working"
         : activity
@@ -1332,11 +1344,11 @@ export const ChatForm: React.FC<ChatFormProps> = ({
                     <div
                       role="status"
                       className={classNames(styles.requestOutcome, {
-                        [styles.srOnly]: !outcome || showOutcomeInPlaceholder,
+                        [styles.srOnly]:
+                          !statusLabel || showStatusInPlaceholder,
                       })}
                     >
-                      {outcome ??
-                        (activity !== "working" ? sendLabel : undefined)}
+                      {statusLabel}
                     </div>
                     <div
                       className={styles.inputField}

@@ -5,11 +5,17 @@ import {
 import React from "react";
 import { beforeEach, describe, expect, onTestFinished, test, vi } from "vitest";
 import { http, HttpResponse } from "msw";
-import { act } from "react-dom/test-utils";
-import { createEvent, fireEvent, screen } from "@testing-library/react";
+import type { act as ReactDOMAct } from "react-dom/test-utils";
+import {
+  act as testingAct,
+  createEvent,
+  fireEvent,
+  screen,
+} from "@testing-library/react";
 
 import { waitFor } from "../../utils/test-utils";
 import * as voiceInput from "../../hooks/useVoiceInput";
+import { Chat } from "../Chat/Chat";
 import { ChatForm, ChatFormProps } from "./ChatForm";
 import { STUB_CAPS_RESPONSE } from "../../__fixtures__/caps";
 import { composerRenderer } from "./composerBusFixture";
@@ -18,9 +24,13 @@ import { beginPendingSubmission } from "../../features/Chat/PendingSubmission/st
 import { provideSessionPermissions } from "../../features/Auth/AuthGate/authPermissions";
 import { createDefaultChatState } from "../../utils/test-utils";
 import {
+  addThreadImage,
   applyChatEvent,
   clearThreadPauseReasons,
   newOrdinaryChat,
+  removeThreadImageByIndex,
+  selectThreadAttachments,
+  selectThreadImagesById,
 } from "../../features/Chat/Thread";
 import type {
   ChatMessage,
@@ -42,6 +52,8 @@ import {
   goodUser,
   trajectorySave,
 } from "../../utils/mockServer";
+
+const act = testingAct as typeof ReactDOMAct;
 
 const modeDefaults = {
   include_project_info: true,
@@ -773,6 +785,113 @@ describe("ChatForm", () => {
     expect(thread?.attached_images).toHaveLength(0);
     expect(thread?.attached_text_files).toHaveLength(0);
   });
+
+  test.each(["unchanged", "new text", "remount", "rejected"] as const)(
+    "settles a staged file and a browser screenshot after a late receipt: %s",
+    async (scenario) => {
+      const chat = chatStateWithThread({ model: "openai/gpt-4o" });
+      const id = chat.current_thread_id;
+      const image = {
+        name: "a.png",
+        type: "image/png",
+        content: "data:image/png;base64,YQ==",
+      };
+      const next = {
+        ...image,
+        name: "b.png",
+        content: "data:image/png;base64,Yg==",
+      };
+      chat.threads[id].attached_images = [image];
+      const file = {
+        name: "notes.txt",
+        mime: "text/plain",
+        bytes: 5,
+        path: `attachment-${"a".repeat(64)}.txt`,
+      };
+      let release!: () => void;
+      const receipt = new Promise<void>((resolve) => {
+        release = resolve;
+      });
+      const commands: Record<string, unknown>[] = [];
+      server.use(
+        http.post(`*/v1/chats/${id}/attachments`, () =>
+          HttpResponse.json(file),
+        ),
+        http.post(`*/v1/chats/${id}/commands`, async ({ request }) => {
+          const command = (await request.json()) as Record<string, unknown>;
+          commands.push(command);
+          await receipt;
+          if (scenario === "rejected")
+            return new HttpResponse(null, { status: 400 });
+          return HttpResponse.json(
+            { status: "queued", client_request_id: command.client_request_id },
+            { status: 202 },
+          );
+        }),
+      );
+      const surface = (key: string) => (
+        <Chat
+          key={key}
+          host="vscode"
+          tabbed={false}
+          backFromChat={vi.fn()}
+          unCalledTools={false}
+          maybeSendToSidebar={undefined}
+        />
+      );
+      const { user, store, rerender } = render(surface("original"), {
+        preloadedState: { chat, ...engineConfigState },
+      });
+      const input = () =>
+        screen.getByTestId<HTMLTextAreaElement>("chat-form-textarea");
+      const images = () => selectThreadImagesById(store.getState(), id);
+      const files = () => selectThreadAttachments(store.getState(), id);
+      try {
+        pasteFile(input(), new File(["notes"], file.name, { type: file.mime }));
+        await screen.findByRole("region", { name: "Attachment: notes.txt" });
+        await user.type(input(), "first{Enter}");
+        await waitFor(() => expect(commands).toHaveLength(1));
+        expect(commands[0]).toMatchObject({
+          type: "user_message",
+          content: [
+            { type: "text", text: "first" },
+            { type: "image_url", image_url: { url: image.content } },
+          ],
+          attachments: [{ type: "attachment", ...file }],
+        });
+        expect(input()).toHaveValue("first");
+        expect(images()).toEqual([image]);
+        expect(files()).toHaveLength(1);
+        if (scenario === "remount") {
+          const original = input();
+          rerender(surface("replacement"));
+          expect(input()).not.toBe(original);
+          act(() => {
+            store.dispatch(removeThreadImageByIndex({ id, index: 0 }));
+            store.dispatch(addThreadImage({ id, image: next }));
+          });
+          expect(images()).toEqual([next]);
+        }
+        if (scenario === "new text" || scenario === "remount")
+          fireEvent.change(input(), { target: { value: "new draft" } });
+      } finally {
+        release();
+      }
+      if (scenario === "rejected") {
+        await screen.findByText("Message not sent");
+        expect(files()).toMatchObject([{ name: file.name }]);
+        expect(images()).toEqual([image]);
+        expect(input()).toHaveValue("first");
+      } else {
+        await waitFor(() => expect(files()).toHaveLength(0));
+        expect(images()).toEqual(scenario === "remount" ? [next] : []);
+        expect(input()).toHaveValue(
+          scenario === "unchanged" ? "" : "new draft",
+        );
+      }
+      expect(commands).toHaveLength(1);
+    },
+  );
 
   test("a failed submission keeps the file and typed draft", async () => {
     const onSubmit = vi.fn().mockResolvedValue(false);

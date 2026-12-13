@@ -21,6 +21,7 @@ import {
   selectMessagesById,
   selectRecoveryById,
   selectRuntimeById,
+  selectSubmittedChatId,
   selectSessionStateById,
   selectThreadPauseById,
   selectThreadImagesById,
@@ -64,6 +65,7 @@ import type { PushMode } from "../services/refact/chatSubscription";
 import type { ChatAttachment } from "../services/refact/types";
 import {
   MAX_ATTACHED_IMAGES,
+  messageNeedsFile,
   selectedFileCount,
   stageMessageAttachments,
   type DraftAttachment,
@@ -218,6 +220,14 @@ export function useHistoryEdit(chatId: string) {
   };
 }
 
+export function composerWaitsForReceipt(
+  draft: boolean,
+  content: string,
+  files?: DraftAttachment[],
+) {
+  return draft || Boolean(files?.length) || messageNeedsFile(content);
+}
+
 export function useChatActions(
   explicitChatId?: string,
   { composerOwnsDraftImages = false } = {},
@@ -328,11 +338,7 @@ export function useChatActions(
         const stateAfterSend = store.getState();
         if (!current || !sameSettingsConnection(stateAtSend, stateAfterSend))
           return;
-        const sentChatId = stateAfterSend.chat.threads[chatId]
-          ? chatId
-          : Object.values(stateAfterSend.chat.threads).find(
-              (rt) => rt?.client_draft_id === chatId,
-            )?.thread.id;
+        const sentChatId = selectSubmittedChatId(stateAfterSend, chatId);
         if (!sentChatId) return;
         if (files?.length)
           dispatch(
@@ -357,12 +363,18 @@ export function useChatActions(
         ) {
           dispatch(clearManualPreviewItems({ chatId: sentChatId }));
         }
+        const composerWillSettleImages =
+          composerOwnsDraftImages &&
+          composerWaitsForReceipt(
+            Boolean(selectRuntimeById(stateAtSend, chatId)?.draft_settings),
+            question,
+            files,
+          );
         if (
-          !(
-            composerOwnsDraftImages &&
-            selectRuntimeById(stateAtSend, chatId)?.draft_settings
-          ) &&
-          selectThreadImagesById(stateAfterSend, sentChatId) === attachedImages
+          !composerWillSettleImages &&
+          attachedImages.length > 0 &&
+          selectThreadImagesById(store.getState(), sentChatId) ===
+            attachedImages
         )
           dispatch(resetThreadImages({ id: sentChatId }));
         if (

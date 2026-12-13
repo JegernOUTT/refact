@@ -1,4 +1,4 @@
-import { randomUUID } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import { createServer, type ServerResponse } from "node:http";
 import { expect, test, type Page } from "@playwright/test";
 import { STUB_CAPS_RESPONSE } from "../../src/__fixtures__/caps";
@@ -13,6 +13,7 @@ import type {} from "./instant-chat-pending";
 
 const REVISION = "2c26744e0d724da6bd9da5c62592f246.0000000000000000";
 const DELIVERY_WARNINGS = "Message delivery warnings";
+const PREPARING = "Preparing message…";
 const SENDING = "Sending message…";
 
 const PROJECT = "pending-fixture";
@@ -104,6 +105,12 @@ async function startInstantChatMock(
   const historyRevision = "fixture-history";
   let opened = !fresh;
   const subscriptions: { url: URL; response: ServerResponse }[] = [];
+  const uploads: {
+    url: URL;
+    contentType: string | undefined;
+    bytes: Buffer;
+    response: ServerResponse;
+  }[] = [];
   const commands: {
     command: ChatCommand | { type: "open_chat"; client_request_id: string };
     response: ServerResponse;
@@ -261,6 +268,20 @@ async function startInstantChatMock(
           });
         });
         return;
+      case `/v1/chats/${chatId}/attachments`: {
+        if (request.method !== "POST") break;
+        const body: Buffer[] = [];
+        request.on("data", (chunk: Buffer) => body.push(chunk));
+        request.on("end", () => {
+          uploads.push({
+            url,
+            contentType: request.headers["content-type"],
+            bytes: Buffer.concat(body),
+            response,
+          });
+        });
+        return;
+      }
       case commandPath: {
         if (request.method !== "POST") break;
         const body: Buffer[] = [];
@@ -319,6 +340,7 @@ async function startInstantChatMock(
     commandPath,
     subscriptions,
     commands,
+    uploads,
     open,
     close,
     finishSend() {
@@ -448,7 +470,7 @@ test("standalone Send reports progress before HTTP or chat SSE delivery", async 
     }`,
   }));
   const chunks = [history.slice(0, 12), history.slice(12)];
-  const { chatId, commandPath, subscriptions, commands, open, close } =
+  const { chatId, commandPath, subscriptions, commands, uploads, open, close } =
     await startInstantChatMock(baseURL, chunks);
 
   try {
@@ -473,7 +495,7 @@ test("standalone Send reports progress before HTTP or chat SSE delivery", async 
     const [{ response: stream }] = subscriptions;
     await draft.fill(prompt);
     await expect(send).toBeEnabled();
-    await draft.evaluate((input) => {
+    const png = await draft.evaluate((input) => {
       const canvas = document.createElement("canvas");
       canvas.width = 40;
       canvas.height = 30;
@@ -493,11 +515,16 @@ test("standalone Send reports progress before HTTP or chat SSE delivery", async 
           clipboardData,
         }),
       );
+      return Array.from(bytes);
     });
     const editor = page.getByRole("dialog", { name: "Edit image" });
+    await expect(
+      editor.getByRole("group", { name: "Annotation tools" }),
+    ).toBeVisible();
     await expect(editor.getByText(/Original bytes unchanged/)).toBeVisible();
     const apply = editor.getByRole("button", { name: "Apply", exact: true });
     await expect(apply).toBeEnabled();
+    await expect(editor).toBeFocused();
     await page.keyboard.press("Enter");
     await expect(editor).toHaveCount(0);
     await expect(attachedImage).toBeVisible();
@@ -514,10 +541,13 @@ test("standalone Send reports progress before HTTP or chat SSE delivery", async 
               "click",
               (event) => {
                 const sampleFrame = () => {
-                  const input = document.querySelector(
-                    `[data-testid="chat-form-textarea"][placeholder="${label}"]`,
-                  );
-                  if (!input?.checkVisibility({ checkVisibilityCSS: true })) {
+                  const status = Array.from(
+                    document.querySelectorAll('[role="status"]'),
+                  ).find((node) => node.textContent === label);
+                  if (
+                    !status?.checkVisibility({ checkVisibilityCSS: true }) ||
+                    getComputedStyle(status).clipPath !== "none"
+                  ) {
                     requestAnimationFrame(sampleFrame);
                     return;
                   }
@@ -534,19 +564,60 @@ test("standalone Send reports progress before HTTP or chat SSE delivery", async 
           }),
         };
       },
-      { label: SENDING },
+      { label: PREPARING },
     );
 
+    expect(uploads).toHaveLength(0);
     await send.click();
+    await expect.poll(() => uploads.length).toBe(1);
+    const [upload] = uploads;
+    expect(upload.contentType?.toLowerCase()).toBe("application/octet-stream");
+    expect(upload.url.searchParams.size).toBe(5);
+    expect(upload.bytes).toEqual(Buffer.from(png));
+    const file = {
+      name: "fixture.png",
+      mime: "image/png",
+      bytes: png.length,
+      path: `attachment-${createHash("sha256")
+        .update(upload.bytes)
+        .digest("hex")}.png`,
+    };
+    expect(Object.fromEntries(upload.url.searchParams)).toEqual({
+      upload_id: expect.stringMatching(
+        /^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/u,
+      ),
+      name: file.name,
+      mime: file.mime,
+      offset: "0",
+      total: String(file.bytes),
+    });
+    const status = page
+      .getByRole("status")
+      .filter({ hasText: /^(Preparing|Sending) message…$/ });
+    await expect(draft).toHaveAttribute("placeholder", PREPARING);
+    await expect(status).toHaveText(PREPARING);
+    await expect(status).toHaveCSS("clip-path", "none");
+    await expect(status).toBeInViewport();
+    const sample = await paintProxy.evaluate(({ sample }) => sample);
+    await paintProxy.dispose();
+    expect(upload.response.headersSent).toBe(false);
+    expect(commands).toHaveLength(0);
+    json(upload.response, file);
     await expect(draft).toHaveAttribute("placeholder", SENDING);
+    await expect(status).toHaveText(SENDING);
+    await expect(status).toHaveCSS("clip-path", "none");
+    await expect(status).toBeInViewport();
     await expect(pending).toHaveCount(0);
-    await expect(page.getByText(prompt, { exact: true })).toHaveCount(0);
+    await expect(draft).toHaveValue(prompt);
+    await expect(page.getByText(prompt, { exact: true })).toHaveAttribute(
+      "data-testid",
+      "chat-form-textarea",
+    );
     await expect(canonical.getByText(prompt, { exact: true })).toHaveCount(0);
     expect(await readChat()).toMatchObject({
       snapshotReceived: true,
       messages: history,
     });
-    const sample = await paintProxy.evaluate(({ sample }) => sample);
     expect(sample.trustedClick).toBe(true);
     expect(sample.clickToFirstRenderOpportunityMs).toBeGreaterThanOrEqual(0);
     await testInfo.attach("pending-send-paint-proxy", {
@@ -555,7 +626,8 @@ test("standalone Send reports progress before HTTP or chat SSE delivery", async 
         {
           ...sample,
           method:
-            "trusted click event.timeStamp to first requestAnimationFrame with send progress visible; paint proxy, not actual paint",
+            "trusted click event.timeStamp to first requestAnimationFrame with Preparing visible before upload acknowledgement; paint proxy, not actual paint",
+          uploadHttpHeld: true,
           sendHttpHeld: true,
           chatSseHeldAfterSettingsHeader: true,
           snapshotMessagesHeld: history.length,
@@ -564,7 +636,6 @@ test("standalone Send reports progress before HTTP or chat SSE delivery", async 
         2,
       ),
     });
-    await paintProxy.dispose();
 
     await expect
       .poll(() => commands.map(({ command }) => command.type))
@@ -575,18 +646,12 @@ test("standalone Send reports progress before HTTP or chat SSE delivery", async 
     const clientMessageId = command.client_message_id;
     expect(requestId).toMatch(/^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/i);
     expect(receipt.headersSent).toBe(false);
-    expect(command).toMatchObject({
-      client_message_id: expect.any(String),
-      content: [
-        { type: "text", text: `${prompt}\n` },
-        {
-          type: "image_url",
-          image_url: {
-            url: expect.stringMatching(/^data:image\/png;base64,/u),
-          },
-        },
-      ],
-    });
+    const attachment = { type: "attachment", ...file };
+    expect(clientMessageId).toMatch(
+      /^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/u,
+    );
+    expect(command.content).toBe(prompt);
+    expect(command.attachments).toEqual([attachment]);
 
     await expect
       .poll(async () => (await readChat()).messages.length)
@@ -606,6 +671,7 @@ test("standalone Send reports progress before HTTP or chat SSE delivery", async 
     });
     await expect(pending).toHaveCount(0);
     await expect(draft).not.toHaveAttribute("placeholder", SENDING);
+    await expect(status).toHaveCount(0);
     expect((await readChat(requestId)).ack).toMatchObject({
       accepted: true,
       result: accepted,
@@ -616,23 +682,18 @@ test("standalone Send reports progress before HTTP or chat SSE delivery", async 
     json(receipt, accepted, 202);
     expect((await receiptResponse).status()).toBe(202);
     await expect(attachedImage).toHaveCount(0);
+    await expect(draft).toHaveValue("");
     await expect(pending).toHaveCount(0);
     await expect(canonical.getByText(prompt, { exact: true })).toHaveCount(0);
 
-    if (!Array.isArray(command.content))
-      throw new Error("Expected multimodal content");
     const message = {
       role: "user" as const,
       message_id: "canonical-prompt",
       client_message_id: clientMessageId,
-      content: command.content.map((part) =>
-        part.type === "text"
-          ? { m_type: "text", m_content: part.text }
-          : {
-              m_type: "image/png",
-              m_content: part.image_url.url.split(",")[1],
-            },
-      ),
+      content: [
+        { m_type: "text", m_content: prompt },
+        { m_type: "attachment", m_content: JSON.stringify(attachment) },
+      ],
     };
     frame(stream, {
       chat_id: chatId,
@@ -646,6 +707,10 @@ test("standalone Send reports progress before HTTP or chat SSE delivery", async 
     await expect(pending).toHaveCount(0);
     await expect(canonical.getByText(prompt, { exact: true })).toBeVisible();
     await expect(page.getByText(prompt, { exact: true })).toHaveCount(1);
+    await expect(
+      canonical.getByRole("button", { name: "Preview fixture.png" }),
+    ).toBeVisible();
+    expect(uploads).toHaveLength(1);
     const final = await readChat(requestId);
     expect(final.messages).toHaveLength(history.length + 1);
     expect(

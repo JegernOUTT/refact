@@ -410,7 +410,7 @@ test("an unavailable ordinary seed is rejected before Send, preserving input unt
   expect(posts[2]?.body.content).toContain(draft);
 });
 
-test.each(["none", "text", "checkbox", "snippet", "image"] as const)(
+test.each(["none", "text", "checkbox", "snippet", "image", "pause"] as const)(
   "accepts the first Send after its transcript event (edited while pending: %s)",
   async (edit) => {
     const snippet = {
@@ -419,6 +419,7 @@ test.each(["none", "text", "checkbox", "snippet", "image"] as const)(
       path: "sample.ts",
       basename: "sample.ts",
     };
+    const unchanged = edit === "none" || edit === "pause";
     const addsSnippet = edit === "checkbox" || edit === "snippet";
     const host = addsSnippet ? "vscode" : "web";
     const canonicalId = "1c9935e7-53d2-4ad2-99a1-568ad0180df3";
@@ -474,7 +475,7 @@ test.each(["none", "text", "checkbox", "snippet", "image"] as const)(
     const draftId = store.getState().chat.current_thread_id;
     store.dispatch(addThreadTextFile({ id: draftId, file: textFile }));
     if (addsSnippet) store.dispatch(setSelectedSnippet(snippet));
-    if (edit === "image" || edit === "none") {
+    if (edit === "image" || unchanged) {
       store.dispatch(addThreadImage({ id: draftId, image }));
     }
     const { user } = render(
@@ -509,7 +510,7 @@ test.each(["none", "text", "checkbox", "snippet", "image"] as const)(
       expect(text).toContain(draft);
       expect(text).toContain(textFile.content);
       if (addsSnippet) expect(text).toContain(snippet.code);
-      if (edit === "image" || edit === "none")
+      if (edit === "image" || unchanged)
         expect(content).toEqual(
           expect.arrayContaining([
             expect.objectContaining({ type: "image_url" }),
@@ -529,6 +530,28 @@ test.each(["none", "text", "checkbox", "snippet", "image"] as const)(
       const message = await screen.findByTestId("chat-virtuoso-item");
       expect(within(message).getByText(draft)).toBeVisible();
       expect(textarea).toHaveValue(draft);
+      if (edit === "pause") {
+        act(() => {
+          store.dispatch(
+            applyChatEvent({
+              chat_id: canonicalId,
+              seq: "2",
+              type: "pause_required",
+              reasons: [
+                {
+                  type: "confirmation",
+                  tool_name: "update_textdoc",
+                  tool_call_id: "edit-1",
+                  command: "update_textdoc",
+                  rule: "default",
+                  integr_config_path: null,
+                },
+              ],
+            }),
+          );
+        });
+        expect(screen.queryByTestId("chat-form-textarea")).toBeNull();
+      }
       if (edit === "text") await user.type(textarea, " with new edits");
       if (edit === "checkbox") {
         await user.click(
@@ -557,16 +580,29 @@ test.each(["none", "text", "checkbox", "snippet", "image"] as const)(
         store.getState().chat.threads[canonicalId]?.fresh_send_pending,
       ).toBeUndefined(),
     );
+    if (edit === "pause") {
+      await waitFor(() =>
+        expect(
+          store.getState().chat.threads[canonicalId]?.attached_text_files,
+        ).toEqual([]),
+      );
+      expect(screen.queryByTestId("chat-form-textarea")).toBeNull();
+      act(() => {
+        store.dispatch(
+          applyChatEvent({
+            chat_id: canonicalId,
+            seq: "3",
+            type: "pause_cleared",
+          }),
+        );
+      });
+    }
     expect(screen.getByTestId("chat-form-textarea")).toHaveValue(
-      edit === "none"
-        ? ""
-        : edit === "text"
-          ? `${draft} with new edits`
-          : draft,
+      unchanged ? "" : edit === "text" ? `${draft} with new edits` : draft,
     );
     expect(
       store.getState().chat.threads[canonicalId]?.attached_text_files,
-    ).toEqual(edit === "none" ? [] : [textFile]);
+    ).toEqual(unchanged ? [] : [textFile]);
     expect(store.getState().chat.threads[canonicalId]?.attached_images).toEqual(
       [],
     );
