@@ -549,7 +549,27 @@ class InventoryTests(unittest.TestCase):
         rows = {r['id']: r for r in ci.qualification(data, {**needs, lane: {'result': 'abandoned'}})}
         self.assertEqual(rows[lane]['status'], 'BLOCKED')
         self.assertIn('without running it', rows[lane]['reason'])
+        self.assertIn('all Tests jobs', rows[lane]['reason'])
+        self.assertIn('same run attempt', rows[lane]['reason'])
         self.assertTrue(all(rows[other]['status'] == 'PASS' for other in needs if other != lane))
+
+    def test_qualification_logs_abandoned_lane_and_other_failures(self):
+        needs = {lane: {'result': 'success'} for lane in ci.load_inventory()['required_jobs']}
+        needs['engine']['result'] = 'abandoned'
+        needs['gui']['result'] = 'failure'
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / 'qualification.json'
+            with unittest.mock.patch.object(subprocess, 'check_output', return_value='a' * 40), \
+                    contextlib.redirect_stderr(io.StringIO()) as log:
+                code = ci.main(['--source-sha', 'a' * 40, '--toolchain', '1.90.0', '--node-version', '22.23.4',
+                                '--needs-json', json.dumps(needs), '--reports-dir', directory, '--report', str(path)])
+            self.assertEqual(code, 1)
+            report = json.loads(path.read_text())
+            self.assertEqual(report['status'], 'BLOCKED')
+            rows = {row['id']: row for row in report['results']}
+            for lane in ('engine', 'gui'):
+                self.assertIn(f"{lane}: {rows[lane]['reason']}", log.getvalue())
+            self.assertNotIn('performance:', log.getvalue())
 
     def test_fake_execution_evidence(self):
         entry = {'id': 'fixture', 'cwd': '.', 'command': ['fixture'],
@@ -628,6 +648,7 @@ class InventoryTests(unittest.TestCase):
             path.write_text('<testsuite tests="1"><testsuite tests="1"><testcase/></testsuite></testsuite>')
             self.assertEqual(ci.junit_count([path]), 1)
 
+    @unittest.mock.patch.dict(os.environ, GITHUB_RUN_ID='123', GITHUB_RUN_ATTEMPT='2')
     def test_collected_entry_identity_and_missing_evidence(self):
         data = {'required_jobs': ['gui'], 'entries': [{'id': 'fixture', 'lane': 'gui', 'kind': 'test', 'required': True}]}
         needs = {'gui': {'result': 'success'}}
@@ -644,9 +665,12 @@ class InventoryTests(unittest.TestCase):
                 path.write_text(json.dumps(report))
                 self.assertEqual(ci.collect_results(data, needs, temporary, 'a' * 40, 'b' * 64, inputs)[1]['status'], 'BLOCKED')
             report['inputs'] = inputs
-            report['run_id'] = 'wrong'
-            path.write_text(json.dumps(report))
-            self.assertEqual(ci.collect_results(data, needs, temporary, 'a' * 40, 'b' * 64, inputs)[1]['status'], 'BLOCKED')
+            for key, stale in [('run_id', '122'), ('run_attempt', '1')]:
+                with self.subTest(key=key):
+                    path.write_text(json.dumps({**report, key: stale}))
+                    rows = ci.collect_results(data, needs, temporary, 'a' * 40, 'b' * 64, inputs)
+                    self.assertEqual(rows[0]['status'], 'PASS')
+                    self.assertEqual(rows[1]['status'], 'BLOCKED')
 
     def test_rust_output_requires_execution(self):
         self.assertTrue(ci.test_output_valid('test result: ok. 12 passed; 0 failed'))

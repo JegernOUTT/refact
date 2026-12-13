@@ -281,9 +281,9 @@ jobs:
           # leave this job without a machine for ~15 minutes and then cancel it. Such a job has no
           # runner and no steps, its check run says "The job was not acquired by Runner of type
           # hosted even after multiple attempts", and the Tests qualification reports the engine
-          # lane as 'abandoned'. Nothing ran, so it is no test result: re-run that job
-          # (`gh run rerun <run-id> --job <job-id>`). macos-15-intel would test a target we do not
-          # ship; larger and self-hosted runners are not used.
+          # lane as 'abandoned'. Rerunning only this job cannot qualify Tests: lane reports
+          # must all come from the same run attempt. macos-15-intel is not a target we ship;
+          # larger and self-hosted runners are not used.
           - os: macos-15
             target: aarch64-apple-darwin
     runs-on: ${{ matrix.os }}

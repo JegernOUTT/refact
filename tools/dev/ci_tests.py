@@ -75,7 +75,8 @@ def lane_block_reason(result):
     """
     if result == 'abandoned':
         return ("job result 'abandoned': GitHub ended a job of this lane without running it (no hosted "
-                "runner acquired it); re-run that job and check the lane's other jobs")
+                "runner acquired it). Check the other jobs for failures. To qualify, rerun all Tests jobs "
+                "together: lane reports must come from the same run attempt.")
     return f'job result {result!r}' if result else 'job reported no result'
 
 
@@ -246,6 +247,9 @@ def main(argv=None):
     results = collect_results(data, json.loads(args.needs_json), args.reports_dir, args.source_sha, inventory_hash, lane_inputs) if args.needs_json else run_lane(data, args.lane)
     build_metadata = {}
     if args.needs_json:
+        for row in results:
+            if row['id'] in data['required_jobs'] and row['status'] == 'BLOCKED':
+                print(f"{row['id']}: {row['reason']}", file=sys.stderr)
         from runtime_manifest import compute_build_inputs, build_inputs_digest
         inputs = compute_build_inputs(ROOT, args.toolchain, args.node_version, args.build_profile)
         build_metadata = {'build_inputs': inputs, 'build_inputs_digest': build_inputs_digest(inputs)}
