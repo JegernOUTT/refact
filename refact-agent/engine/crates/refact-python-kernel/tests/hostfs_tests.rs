@@ -3047,8 +3047,10 @@ fn grep_missing_path_explains_literal_paths_without_guessing_or_listing_files() 
         let (kind, message) = helper(&mut fs, "grep", json!(["pattern", path]), json!({}))
             .expect_err("a missing literal path is not a no-match result");
         assert_eq!(kind, "FileNotFoundError");
+        let shown = path.replace(std::path::MAIN_SEPARATOR, "/");
         assert!(
-            message.contains(path) && message.contains(advice),
+            message.starts_with(&format!("grep(): no such file or directory: {shown};"))
+                && message.contains(advice),
             "{message}"
         );
         assert!(!message.contains("other.rs"));
