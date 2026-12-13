@@ -332,7 +332,10 @@ async fn resolve_session(
 }
 
 fn account_store(app: &AppState) -> Result<Arc<AccountStore>, StatusCode> {
-    let path = if crate::test_mode::active() {
+    let fixture = crate::test_mode::active();
+    #[cfg(feature = "test-support")]
+    let fixture = fixture || app.paths.use_config_dir_for_test_accounts;
+    let path = if fixture {
         app.gcx.config_dir.join("multiuser.json")
     } else {
         crate::host::paths::multiuser_config_path().map_err(|_| UNAVAILABLE)?

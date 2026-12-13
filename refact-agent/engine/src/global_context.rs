@@ -660,6 +660,8 @@ impl GlobalContext {
                 cache_dir: self.cache_dir.clone(),
                 config_dir: self.config_dir.clone(),
                 app_searchable_id: self.app_searchable_id.lock().unwrap().clone(),
+                #[cfg(feature = "test-support")]
+                use_config_dir_for_test_accounts: false,
             },
             model: ModelServices {
                 caps: self.caps_state.clone(),

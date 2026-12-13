@@ -88,8 +88,6 @@ impl Engine {
         callback: Option<&str>,
         listener: std::net::TcpListener,
     ) -> Self {
-        // The engine runs in this process like the binary, test mode off; only its private
-        // automation runtime state goes under the test process root instead of the user's cache.
         refact_lsp::test_mode::isolate_private_runtime();
         let workspace = dirs.path().join("workspace");
         let config = dirs.path().join(".config/refact");
@@ -105,14 +103,19 @@ impl Engine {
         cmd.daemon_auth_token = Some(ADMIN_TOKEN.to_owned());
         cmd.http_port = listener.local_addr().unwrap().port();
         cmd.mcp_oauth_callback_url = callback.map(std::ffi::OsString::from);
-        let app = timeout(WAIT, async {
+        let mut app = timeout(WAIT, async {
             let cache = dirs.path().join("cache");
-            refact_lsp::yaml_configs::create_configs::yaml_configs_for_startup(&config, &cache, &cmd)
-                .await.expect("bootstrap worker configuration before publishing CLI roots");
+            refact_lsp::yaml_configs::create_configs::yaml_configs_for_startup(
+                &config, &cache, &cmd,
+            )
+            .await
+            .expect("bootstrap worker configuration before publishing CLI roots");
             // A production-mode context (test mode stays inactive) with every install a binary makes.
             refact_app::install_runtimes();
             let (gcx, _) = create_global_context(cache, config, cmd).await.unwrap();
-            refact_lsp::privacy::initialize_privacy(gcx.clone()).await.unwrap();
+            refact_lsp::privacy::initialize_privacy(gcx.clone())
+                .await
+                .unwrap();
             assert!(gcx.privacy_policy_load.read().unwrap().error.is_none());
             gcx.caps_state
                 .write()
@@ -135,6 +138,8 @@ impl Engine {
         })
         .await
         .expect("engine initialization timed out");
+        assert!(!app.paths.use_config_dir_for_test_accounts);
+        app.paths.use_config_dir_for_test_accounts = true;
         Self {
             server: HttpServer::start(make_refact_http_server(app), listener),
             dirs,
@@ -254,6 +259,16 @@ impl Engine {
         }
     }
 
+    async fn detail_without_admin(&self, transport: Transport) -> reqwest::StatusCode {
+        self.client
+            .post(format!("{}/v1/mcp/server/detail", self.server.base))
+            .json(&json!({"config_path": self.config(transport.config_name())}))
+            .send()
+            .await
+            .unwrap()
+            .status()
+    }
+
     async fn detail(&self, config: &str) -> Value {
         let response = self
             .post("/v1/mcp/server/detail", json!({"config_path": config}))
@@ -318,18 +333,47 @@ impl Engine {
     }
 }
 
+#[tokio::test]
+async fn account_changes_are_live_and_private_to_each_engine() {
+    use reqwest::StatusCode;
+
+    let first = Engine::start().await;
+    let second = Engine::start().await;
+    assert!(!refact_lsp::test_mode::active());
+    let transport = Transport::Http;
+    assert_eq!(
+        first.detail_without_admin(transport).await,
+        StatusCode::FORBIDDEN
+    );
+    let path = first.dirs.path().join(".config/refact/multiuser.json");
+    refact_auth_core::AccountStore::new(path)
+        .unwrap()
+        .bootstrap_first_admin("admin", "fixture-password")
+        .unwrap();
+    assert_eq!(
+        first.detail_without_admin(transport).await,
+        StatusCode::UNAUTHORIZED
+    );
+    assert_eq!(
+        second.detail_without_admin(transport).await,
+        StatusCode::FORBIDDEN
+    );
+    let restarted = first.restart().await;
+    assert_eq!(
+        restarted.detail_without_admin(transport).await,
+        StatusCode::UNAUTHORIZED
+    );
+    assert!(!refact_lsp::test_mode::active());
+}
+
 async fn static_auth(transport: Transport, auth: Auth) {
     let engine = Engine::start().await;
     let mcp = McpFixture::start(transport, auth);
     let config = engine.config(transport.config_name());
-    let admin_probe = engine
-        .client
-        .post(format!("{}/v1/mcp/server/detail", engine.server.base))
-        .json(&json!({"config_path": config}))
-        .send()
-        .await
-        .unwrap();
-    assert_eq!(admin_probe.status(), reqwest::StatusCode::FORBIDDEN);
+    assert_eq!(
+        engine.detail_without_admin(transport).await,
+        reqwest::StatusCode::FORBIDDEN
+    );
 
     if auth != Auth::None {
         let denied = match transport {

@@ -63,6 +63,8 @@ pub struct PathServices {
     pub cache_dir: PathBuf,
     pub config_dir: PathBuf,
     pub app_searchable_id: String,
+    #[cfg(feature = "test-support")]
+    pub use_config_dir_for_test_accounts: bool,
 }
 
 #[derive(Clone)]
