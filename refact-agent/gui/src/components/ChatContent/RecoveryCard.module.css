@@ -1,12 +1,7 @@
 .card {
+  composes: card from "./ErrorMessage.module.css";
   min-width: 0;
-  padding-block: var(--rf-space-2);
-  font-size: var(--rf-text-2);
-  line-height: var(--rf-line-2);
   overflow-wrap: anywhere;
-  border-inline-start: var(--rf-hairline) solid var(--rf-border-strong);
-  margin-inline-start: calc(var(--rf-space-2) + var(--rf-transcript-icon) / 2);
-  padding-inline-start: calc(var(--rf-space-2) + var(--rf-transcript-icon) / 2);
   container-type: inline-size;
 }
 

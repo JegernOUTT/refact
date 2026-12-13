@@ -97,7 +97,7 @@ for (const theme of ["dark", "light"]) {
               .toBe(0);
           }
         }
-        if (!standalone && scenario !== "unbroken") {
+        if (scenario !== "unbroken") {
           const title = grouped
             ? group.getByTestId("tool-run-summary")
             : toolOnly.getByTestId("transcript-title").last();

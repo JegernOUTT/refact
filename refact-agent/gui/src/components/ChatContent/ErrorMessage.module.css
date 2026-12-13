@@ -1,7 +1,10 @@
 .card {
   padding-block: var(--rf-space-2);
-  margin-inline-start: calc(var(--rf-space-2) + var(--rf-transcript-icon) / 2);
-  padding-inline-start: calc(var(--rf-space-2) + var(--rf-transcript-icon) / 2);
+  --rail: calc((var(--rf-trajectory-avatar) - var(--rf-hairline)) / 2);
+  margin-inline-start: var(--rail);
+  padding-inline-start: calc(
+    var(--rf-trajectory-gutter) - var(--rail) - var(--rf-hairline)
+  );
   border-inline-start: var(--rf-hairline) solid var(--rf-border-strong);
   font-size: var(--rf-text-2);
   line-height: var(--rf-line-2);
