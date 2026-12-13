@@ -416,6 +416,84 @@ async fn http_transport_refuses_repointed_provider_instance_after_preparation() 
 }
 
 #[tokio::test]
+async fn queued_cap_resolution_keeps_its_turn_ahead_of_later_readers() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let (_, params, scope, _) = http_fixture(&listener, "pending-cap", false).await;
+    let held = scope.session.lock().await;
+    assert!(held.thread.auto_compression_cap_pending);
+    tokio::time::pause();
+    let boundary = scope.lock_for_boundary(false, false);
+    tokio::pin!(boundary);
+    assert!(futures::poll!(&mut boundary).is_pending());
+    let reader = scope.session.lock();
+    tokio::pin!(reader);
+    assert!(futures::poll!(&mut reader).is_pending());
+    drop(held);
+
+    let mut live = tokio::time::timeout(DEADLINE, boundary)
+        .await
+        .unwrap()
+        .expect("the queued send must not surrender its session guard to the next reader");
+    assert!(scope
+        .resolve_compression_cap_locked(&scope.session, &mut live, &params.model_rec.id, 100_000)
+        .unwrap());
+    drop(live);
+    let observed = tokio::time::timeout(DEADLINE, reader).await.unwrap();
+    assert_eq!(observed.thread.auto_compression_cap, Some(60_000));
+    assert!(!observed.thread.auto_compression_cap_pending);
+}
+
+#[tokio::test]
+async fn queued_admission_rechecks_authority_and_honors_stop_and_deadline() {
+    use crate::chat::handlers::instant_settings::admit_provider_request_checked;
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let (_, _, scope, mut count) = http_fixture(&listener, "pending-admission", false).await;
+    tokio::time::pause();
+    let pending = || {
+        with_provider_scope(
+            Some(scope.clone()),
+            admit_provider_request_checked(false, || panic!("stale send reached admission")),
+        )
+    };
+    let mut held = scope.session.lock().await;
+    let stale = pending();
+    tokio::pin!(stale);
+    assert!(futures::poll!(&mut stale).is_pending());
+    assert!(held.thread.auto_compression_cap_pending);
+    held.thread.auto_compression_cap_pending = false;
+    drop(held);
+    let error = stale
+        .now_or_never()
+        .expect("the changed cap must be rejected on acquisition")
+        .unwrap_err();
+    assert_eq!(error.message, SETTINGS_DISPATCH_REFUSED);
+    assert_not_dispatched(&scope, &mut count, &listener);
+
+    let mut held = scope.session.lock().await;
+    held.thread.auto_compression_cap_pending = true;
+    let blocked = pending();
+    tokio::pin!(blocked);
+    assert!(futures::poll!(&mut blocked).is_pending());
+    tokio::time::advance(Duration::from_millis(249)).await;
+    assert!(futures::poll!(&mut blocked).is_pending());
+    let error = tokio::time::timeout(Duration::from_millis(1), blocked)
+        .await
+        .expect("session wait exceeded its deadline")
+        .unwrap_err();
+    assert_eq!(error.message, SETTINGS_DISPATCH_REFUSED);
+    let stopped = pending();
+    tokio::pin!(stopped);
+    assert!(futures::poll!(&mut stopped).is_pending());
+    held.cancel_execution();
+    assert_eq!(
+        stopped.now_or_never().unwrap().unwrap_err().message,
+        ABORT_ERROR_MESSAGE
+    );
+    assert_not_dispatched(&scope, &mut count, &listener);
+}
+
+#[tokio::test]
 async fn prepared_http_transport_admits_while_provider_registry_writer_is_held() {
     let (listener, app, params, scope, mut count, _, mut prepared) =
         prepared_draft_http_fixture().await;

@@ -766,43 +766,6 @@ impl SettingsCheckError {
     }
 }
 
-async fn wait_for_settings<T>(
-    app: &AppState,
-    session: &tokio::sync::Mutex<ChatSession>,
-    mut cancelled: impl FnMut() -> bool,
-    stop: impl std::future::Future<Output = ()>,
-    mut check: impl FnMut() -> Result<T, SettingsCheckError>,
-) -> Result<T, &'static str> {
-    let expires = tokio::time::sleep(AUTHORITY_WAIT);
-    tokio::pin!(stop, expires);
-    loop {
-        if cancelled() {
-            return Err("send_interrupted");
-        }
-        if app.runtime.shutdown_flag.load(Ordering::Acquire) {
-            return Err("engine_stopping");
-        }
-        let busy = match check() {
-            Ok(value) => return Ok(value),
-            Err(SettingsCheckError::Refused(reason)) => return Err(reason),
-            Err(busy) => busy,
-        };
-        let available = async {
-            match busy {
-                SettingsCheckError::Session => drop(session.lock().await),
-                SettingsCheckError::Refused(_) => unreachable!(),
-            }
-        };
-        tokio::select! {
-            biased;
-            _ = &mut stop => return Err("send_interrupted"),
-            _ = app.gcx.shutdown.cancelled() => return Err("engine_stopping"),
-            _ = &mut expires => return Err(SETTINGS_BUSY),
-            _ = available => {},
-        }
-    }
-}
-
 pub(crate) fn verify_session_locked(
     app: &AppState,
     arc: &Arc<tokio::sync::Mutex<ChatSession>>,
@@ -930,39 +893,43 @@ impl ProviderScope {
         retry: bool,
         admit: bool,
     ) -> Result<tokio::sync::MutexGuard<'_, ChatSession>, LlmStreamError> {
-        let result = wait_for_settings(&self.app, &self.session, || self.execution_abort.load(Ordering::Acquire), self.execution_cancellation.cancelled(), || {
-            let session = self.session.try_lock().map_err(|_| SettingsCheckError::Session)?;
-            if self.check_execution(&session).is_err() {
-                return Err("send_interrupted".into());
-            }
-            if retry || !self.admitted.load(Ordering::Acquire) {
-                match self.verify_pending_locked(&session) {
-                    Ok(()) => {},
-                    Err(SettingsCheckError::Refused(reason)) => {
-                        tracing::debug!(reason, "pre-dispatch authority check refused reply");
-                        return Ok(Err(SETTINGS_DISPATCH_REFUSED.to_owned().into()));
-                    }
-                    Err(busy) => return Err(busy),
-                }
-            } else if admit {
-                match SettingsPin::verify_scope(&self.app, &self.session, &session)
-                    .and_then(|()| self.pin.verify_incarnation(&session))
-                {
-                    Ok(()) => {},
-                    Err(SettingsCheckError::Refused(_)) => return Ok(Err(SETTINGS_DISPATCH_REFUSED.to_owned().into())),
-                    Err(busy) => return Err(busy),
-                }
-            }
-            Ok(Ok(session))
-        }).await;
-        match result {
-            Ok(result) => result,
-            Err("send_interrupted") => Err(crate::chat::stream_core::ABORT_ERROR_MESSAGE.to_owned().into()),
-            Err(reason) => {
-                tracing::debug!(reason, "reply authority unavailable");
-                Err(SETTINGS_DISPATCH_REFUSED.to_owned().into())
-            }
+        let interrupted =
+            || LlmStreamError::from(crate::chat::stream_core::ABORT_ERROR_MESSAGE.to_owned());
+        let refused = |error: SettingsCheckError| {
+            tracing::debug!(
+                reason = error.reason(),
+                "pre-dispatch authority check refused reply"
+            );
+            LlmStreamError::from(SETTINGS_DISPATCH_REFUSED.to_owned())
+        };
+        if self.execution_abort.load(Ordering::Acquire) {
+            return Err(interrupted());
         }
+        if self.app.runtime.shutdown_flag.load(Ordering::Acquire) {
+            return Err(refused("engine_stopping".into()));
+        }
+        let session = match self.session.try_lock() {
+            Ok(session) => session,
+            Err(_) => tokio::select! {
+                biased;
+                _ = self.execution_cancellation.cancelled() => return Err(interrupted()),
+                _ = self.app.gcx.shutdown.cancelled() => return Err(refused("engine_stopping".into())),
+                _ = tokio::time::sleep(AUTHORITY_WAIT) => return Err(refused(SettingsCheckError::Session)),
+                session = self.session.lock() => session,
+            },
+        };
+        self.check_execution(&session)?;
+        if self.app.runtime.shutdown_flag.load(Ordering::Acquire) {
+            return Err(refused("engine_stopping".into()));
+        }
+        if retry || !self.admitted.load(Ordering::Acquire) {
+            self.verify_pending_locked(&session).map_err(refused)?;
+        } else if admit {
+            SettingsPin::verify_scope(&self.app, &self.session, &session)
+                .and_then(|()| self.pin.verify_incarnation(&session))
+                .map_err(refused)?;
+        }
+        Ok(session)
     }
 
     pub(crate) fn resolve_compression_cap_locked(
