@@ -10359,9 +10359,9 @@ mod tests {
         let roots = app.gcx.documents_state.workspace_folders.clone();
         let (held, held_rx) = std::sync::mpsc::channel();
         let holder = std::thread::spawn(move || {
-            let _roots = roots.lock().unwrap();
-            let reader = policy.read().unwrap();
             std::thread::scope(|scope| {
+                let reader = policy.read().unwrap();
+                let roots = roots.lock().unwrap();
                 scope.spawn(|| drop(policy.write().unwrap()));
                 // Where readers may overtake a queued writer, stop waiting for it to queue.
                 let queued_by = std::time::Instant::now() + std::time::Duration::from_secs(5);
@@ -10370,6 +10370,8 @@ mod tests {
                 }
                 held.send(()).unwrap();
                 std::thread::sleep(hold);
+                // A policy reader can be waiting for roots while the scoped writer waits for it.
+                drop(roots);
                 drop(reader);
             });
         });
@@ -10382,25 +10384,7 @@ mod tests {
         let (app, session) = automatic_enrichment_fixture(true).await;
         let hold = std::time::Duration::from_secs(2);
         let holder = hold_committed_locks(&app, hold);
-        let started = std::time::Instant::now();
-        let enrichment = KNOWLEDGE_LOOKUP_RESULT
-            .scope(
-                std::cell::RefCell::new(Some(Box::pin(async {
-                    Some(automatic_enrichment_card())
-                }))),
-                prepare_automatic_enrichment(&app, &session, None, false, None),
-            )
-            .await;
-        let sent = drain_generation_deliveries(&app, &session, None, enrichment).await;
-        let elapsed = started.elapsed();
-        tokio::task::spawn_blocking(move || holder.join().unwrap())
-            .await
-            .unwrap();
-        assert!(sent);
-        assert!(
-            elapsed < hold / 2,
-            "the turn boundary waited {elapsed:?} for held locks"
-        );
+        assert_ready_card_while_locked(&app, &session, holder, hold).await;
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -10415,13 +10399,22 @@ mod tests {
             std::thread::sleep(hold);
         });
         held_rx.recv().unwrap();
+        assert_ready_card_while_locked(&app, &session, holder, hold).await;
+    }
+
+    async fn assert_ready_card_while_locked(
+        app: &AppState,
+        session: &Arc<AMutex<ChatSession>>,
+        holder: std::thread::JoinHandle<()>,
+        hold: std::time::Duration,
+    ) {
         let started = std::time::Instant::now();
         let enrichment = KNOWLEDGE_LOOKUP_RESULT
             .scope(
                 std::cell::RefCell::new(Some(Box::pin(async {
                     Some(automatic_enrichment_card())
                 }))),
-                prepare_automatic_enrichment(&app, &session, None, false, None),
+                prepare_automatic_enrichment(app, session, None, false, None),
             )
             .await;
         // The ready card's lookup finishes before the boundary looks at it: on several workers
@@ -10437,7 +10430,7 @@ mod tests {
         })
         .await
         .expect("the ready knowledge lookup never finished");
-        let sent = drain_generation_deliveries(&app, &session, None, enrichment).await;
+        let sent = drain_generation_deliveries(app, session, None, enrichment).await;
         let elapsed = started.elapsed();
         tokio::task::spawn_blocking(move || holder.join().unwrap())
             .await
@@ -10445,12 +10438,17 @@ mod tests {
         assert!(sent);
         assert!(
             elapsed < hold / 2,
-            "the turn boundary waited {elapsed:?} for the client-state hub lock"
+            "the turn boundary waited {elapsed:?} for held locks"
         );
-        assert!(session
-            .lock()
-            .await
-            .has_enrichment_identity("test-enrichment-card"));
+        let live = session.lock().await;
+        assert!(live.has_enrichment_identity("test-enrichment-card"));
+        assert_eq!(
+            live.messages
+                .iter()
+                .filter_map(enrichment_identity_from_context)
+                .collect::<Vec<_>>(),
+            ["test-enrichment-card"]
+        );
     }
 
     #[tokio::test(flavor = "current_thread")]
