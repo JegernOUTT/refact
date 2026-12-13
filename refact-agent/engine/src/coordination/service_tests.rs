@@ -658,6 +658,9 @@ async fn board_model_disclosure_preserves_tracked_writer_updates() {
 #[serial(coordination_work_overview)]
 #[tokio::test]
 async fn catalog_does_not_memoize_inventory_with_a_reload_pending() {
+    if crate::coordination::catalog_cache::run_with_isolated_catalog().await {
+        return;
+    }
     use super::board_index::AFTER_BOOTSTRAP_LOAD;
     use super::catalog_cache::neutral;
 

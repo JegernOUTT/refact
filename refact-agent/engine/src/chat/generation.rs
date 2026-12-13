@@ -1922,6 +1922,7 @@ tokio::task_local! {
     /// Replaces the lookup lifetime for a test that checks something other than expiry, so the
     /// wall-clock time a loaded machine takes cannot expire its lookups.
     static LOOKUP_LIFETIME_FOR_TEST: std::time::Duration;
+    static WORK_CAPSULE_AT_INSERT: std::cell::Cell<Option<refact_privacy::DestinationId>>;
 }
 
 /// Test hooks run at points of a chat's turn, in whichever task runs it (the queue processor
@@ -2088,6 +2089,14 @@ impl WorkContextLookup {
         {
             return;
         }
+        #[cfg(test)]
+        let _ = WORK_CAPSULE_AT_INSERT.try_with(|observed| {
+            observed.set(
+                self.message
+                    .as_ref()
+                    .and_then(crate::coordination::capsule::cleared_destination),
+            );
+        });
         // A capsule goes only to the destination it was cleared for; the send path never
         // clears it again, so another destination drops it.
         if self.message.as_ref().is_some_and(|capsule| {
@@ -10528,17 +10537,12 @@ mod tests {
         (app, dir, caller)
     }
 
-    async fn sent_capsule(session: &Arc<AMutex<ChatSession>>) -> bool {
-        session.lock().await.messages.iter().any(|message| {
-            message
-                .extra
-                .contains_key(crate::coordination::capsule::CAPSULE_MARKER_KEY)
-        })
-    }
-
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     #[serial_test::serial(runtime_settings)]
     async fn work_capsule_cleared_for_another_destination_is_not_sent() {
+        if crate::coordination::catalog_cache::run_with_isolated_catalog().await {
+            return;
+        }
         for (model_override, move_default, sent) in
             [(None, false, true), (Some("y/b"), true, false)]
         {
@@ -10568,11 +10572,32 @@ mod tests {
                 // The default now resolves to provider y, where the override lives.
                 install_destination_caps(&app.gcx, "y/b").await;
             }
-            assert!(drain_generation_deliveries(&app, &session, None, Some(enrichment)).await);
+            let expected_provider = if move_default { "y" } else { "x" };
             assert_eq!(
-                sent_capsule(&session).await,
+                instant_enrichment::dispatch_destination(&app, &*session.lock().await),
+                refact_privacy::DestinationId(expected_provider.into()),
+            );
+            let boundary = drain_generation_deliveries(&app, &session, None, Some(enrichment));
+            WORK_CAPSULE_AT_INSERT
+                .scope(std::cell::Cell::new(None), async {
+                    assert!(boundary.await);
+                    assert_eq!(
+                        WORK_CAPSULE_AT_INSERT.with(std::cell::Cell::take),
+                        Some(refact_privacy::DestinationId("x".into())),
+                        "override {model_override:?}: no capsule cleared for x reached the boundary"
+                    );
+                })
+                .await;
+            let live = session.lock().await;
+            assert_eq!(live.work_capsule_state.last_fingerprint.is_some(), sent);
+            assert_eq!(
+                live.messages.iter().any(|message| {
+                    message
+                        .extra
+                        .contains_key(crate::coordination::capsule::CAPSULE_MARKER_KEY)
+                }),
                 sent,
-                "override {model_override:?}: a capsule cleared for x reached another destination"
+                "override {model_override:?}: unexpected delivery of the capsule cleared for x"
             );
         }
     }

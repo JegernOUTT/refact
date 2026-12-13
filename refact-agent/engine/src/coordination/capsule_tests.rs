@@ -102,6 +102,9 @@ pub(super) async fn fixture() -> (AppState, tempfile::TempDir, Arc<Mutex<ChatSes
 #[serial_test::serial(runtime_settings)]
 #[tokio::test]
 async fn generation_appends_one_capsule_without_rewriting_existing_messages() {
+    if crate::coordination::catalog_cache::run_with_isolated_catalog().await {
+        return;
+    }
     let (app, _dir, caller) = fixture().await;
     let before = serde_json::to_vec(&caller.lock().await.messages).unwrap();
     tokio::join!(
@@ -128,6 +131,9 @@ async fn generation_appends_one_capsule_without_rewriting_existing_messages() {
 #[serial_test::serial(runtime_settings)]
 #[tokio::test]
 async fn reloaded_session_reuses_capsule_marker_and_removed_capsule_can_be_regenerated() {
+    if crate::coordination::catalog_cache::run_with_isolated_catalog().await {
+        return;
+    }
     let (app, dir, caller) = fixture().await;
     crate::chat::prepare_project_work_context(&app, &caller).await;
     let before = caller.lock().await.messages.len();
@@ -161,6 +167,9 @@ async fn reloaded_session_reuses_capsule_marker_and_removed_capsule_can_be_regen
 #[serial_test::serial(runtime_settings)]
 #[tokio::test]
 async fn many_rows_shrink_to_total_message_budget_and_supply_a_recoverable_inventory_cursor() {
+    if crate::coordination::catalog_cache::run_with_isolated_catalog().await {
+        return;
+    }
     let (app, dir, _caller) = fixture().await;
     for number in 0..40 {
         let id = format!("peer-{number}");
@@ -277,6 +286,9 @@ async fn many_rows_shrink_to_total_message_budget_and_supply_a_recoverable_inven
 #[serial_test::serial(runtime_settings)]
 #[tokio::test]
 async fn cached_tokenizer_branch_keeps_the_complete_capsule_within_budget() {
+    if crate::coordination::catalog_cache::run_with_isolated_catalog().await {
+        return;
+    }
     let (app, dir, _caller) = fixture().await;
     let vocab: serde_json::Map<String, serde_json::Value> = (0u8..=127)
         .enumerate()
@@ -330,6 +342,9 @@ async fn cached_tokenizer_branch_keeps_the_complete_capsule_within_budget() {
 #[serial_test::serial(runtime_settings)]
 #[tokio::test]
 async fn escaped_peer_titles_remain_bounded_after_provider_xml_rendering() {
+    if crate::coordination::catalog_cache::run_with_isolated_catalog().await {
+        return;
+    }
     let (app, dir, _caller) = fixture().await;
     for index in 0..10 {
         let id = format!("escaped-{index}");
@@ -364,6 +379,9 @@ async fn escaped_peer_titles_remain_bounded_after_provider_xml_rendering() {
 #[serial_test::serial(runtime_settings)]
 #[tokio::test]
 async fn provider_event_rendering_keeps_prior_capsule_prefix_and_hides_private_marker_metadata() {
+    if crate::coordination::catalog_cache::run_with_isolated_catalog().await {
+        return;
+    }
     let (app, _dir, caller) = fixture().await;
     crate::chat::prepare_project_work_context(&app, &caller).await;
     let prior = caller.lock().await.messages.last().unwrap().clone();
@@ -386,6 +404,9 @@ async fn provider_event_rendering_keeps_prior_capsule_prefix_and_hides_private_m
 #[serial_test::serial(runtime_settings)]
 #[tokio::test]
 async fn model_policy_changes_force_recheck_inside_debounce_and_never_disclose_denied_peer() {
+    if crate::coordination::catalog_cache::run_with_isolated_catalog().await {
+        return;
+    }
     let (app, dir, caller) = fixture().await;
     let path = dir.path().join("guarded.rs");
     std::fs::write(&path, "source").unwrap();
@@ -551,6 +572,9 @@ impl crate::chat::perf_diagnostics::PerfClock for CapsuleTestClock {
 #[serial_test::serial(runtime_settings)]
 #[tokio::test(flavor = "current_thread")]
 async fn capsule_projection_errors_are_failures_but_dropped_futures_are_cancelled() {
+    if crate::coordination::catalog_cache::run_with_isolated_catalog().await {
+        return;
+    }
     use crate::chat::perf_diagnostics::{install_test_recorder, MemoryPerfSink, PerfRecorder};
     for cancel in [false, true] {
         let (app, _dir, _) = fixture().await;
@@ -593,6 +617,9 @@ async fn capsule_projection_errors_are_failures_but_dropped_futures_are_cancelle
 #[serial_test::serial(runtime_settings, coordination_work_overview)]
 #[tokio::test(flavor = "current_thread")]
 async fn capsule_inventory_capacity_error_records_failure_without_consuming_cadence() {
+    if crate::coordination::catalog_cache::run_with_isolated_catalog().await {
+        return;
+    }
     use crate::chat::perf_diagnostics::{install_test_recorder, MemoryPerfSink, PerfRecorder};
     let (app, dir, _) = fixture().await;
     for number in 0..40 {

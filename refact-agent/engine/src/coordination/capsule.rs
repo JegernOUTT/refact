@@ -574,6 +574,9 @@ mod tests {
     #[serial_test::serial(runtime_settings)]
     #[tokio::test]
     async fn observation_expires_at_terminal_boundary_and_rejects_changed_inputs() {
+        if crate::coordination::catalog_cache::run_with_isolated_catalog().await {
+            return;
+        }
         let (app, _dir, _) = super::super::capsule_tests::fixture().await;
         let mut state = CapsuleState::default();
         assert!(
