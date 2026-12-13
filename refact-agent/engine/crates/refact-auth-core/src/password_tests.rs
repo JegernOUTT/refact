@@ -24,33 +24,21 @@ fn cheap_verifier(algorithm: Algorithm, version: Version) -> String {
 }
 
 #[test]
-fn creation_requires_at_least_eight_characters() {
-    for short in ["", "a", "1234567", "seven c", " 12345 "] {
-        assert_eq!(
-            hash_password(short),
-            Err(PasswordError::TooShort),
-            "{short:?}"
-        );
-    }
-    let padded = " 123456 ";
-    let encoded = hashed(padded);
-    assert_eq!(verify_password(padded, &encoded), Ok(true));
-    assert_eq!(verify_password("123456", &encoded), Ok(false));
-}
-
-#[test]
-fn length_counts_characters_not_bytes() {
-    let seven_cyrillic = "\u{43f}\u{430}\u{440}\u{43e}\u{43b}\u{44c}1";
+fn creation_rejects_only_the_empty_password() {
+    assert_eq!(hash_password(""), Err(PasswordError::TooShort));
     let seven_emoji = "\u{1f511}".repeat(7);
-    assert_eq!(seven_cyrillic.chars().count(), 7);
-    assert_eq!(seven_cyrillic.len(), 13);
-    assert_eq!(seven_emoji.len(), 28);
-    assert_eq!(hash_password(seven_cyrillic), Err(PasswordError::TooShort));
-    assert_eq!(hash_password(&seven_emoji), Err(PasswordError::TooShort));
     let eight_emoji = "\u{1f511}".repeat(8);
-    let encoded = hashed(&eight_emoji);
-    assert_eq!(verify_password(&eight_emoji, &encoded), Ok(true));
-    assert_eq!(verify_password(&seven_emoji, &encoded), Ok(false));
+    for (password, wrong) in [
+        ("a", "A"),
+        (" ", ""),
+        (" 12345 ", "12345"),
+        ("\u{e9}", "e\u{301}"),
+        (eight_emoji.as_str(), seven_emoji.as_str()),
+    ] {
+        let encoded = hashed(password);
+        assert_eq!(verify_password(password, &encoded), Ok(true));
+        assert_eq!(verify_password(wrong, &encoded), Ok(false));
+    }
 }
 
 #[test]
@@ -205,7 +193,7 @@ fn verifiers_for_other_algorithms_or_versions_are_unsupported() {
 fn errors_describe_the_failure() {
     assert_eq!(
         PasswordError::TooShort.to_string(),
-        "password must be at least 8 characters long"
+        "password must not be empty"
     );
     assert_eq!(
         PasswordError::HashingFailed.to_string(),

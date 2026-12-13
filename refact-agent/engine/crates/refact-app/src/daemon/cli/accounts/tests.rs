@@ -1,6 +1,6 @@
 use std::fs;
 
-use refact_auth_core::{InviteAccess, InviteExpiry, InviteRole, ProjectId};
+use refact_auth_core::{InviteAccess, InviteExpiry, InviteRole, ProjectId, SignInError};
 use serde_json::Value;
 use tempfile::TempDir;
 
@@ -153,15 +153,17 @@ async fn first_setup_is_explicit_and_reenabling_preserves_the_owner() {
         .message
         .contains("--admin"));
     assert!(!files.accounts.parent().unwrap().exists());
-    let error = invoke(&files, SETUP, Some("short")).await.unwrap_err();
-    assert!(!error.message.contains("short"));
-    assert!(!files.accounts.exists());
+    for input in ["", "fixture-secret\nsecond"] {
+        let error = invoke(&files, SETUP, Some(input)).await.unwrap_err();
+        assert!(!error.message.contains("fixture-secret"));
+        assert!(!files.accounts.parent().unwrap().exists());
+    }
     assert_eq!(
-        invoke(&files, SETUP, Some(PASSWORD)).await.unwrap(),
+        invoke(&files, SETUP, Some("x")).await.unwrap(),
         json!({"mode":"on"})
     );
     let store = AccountStore::new(files.accounts.clone()).unwrap();
-    let alice = store.sign_in("Alice", PASSWORD).unwrap();
+    let alice = store.sign_in("Alice", "x").unwrap();
     assert_eq!(store.state().unwrap().owner(), Some(alice.account().id()));
     assert_eq!(
         invoke(&files, &off, None).await.unwrap(),
@@ -207,6 +209,8 @@ async fn list_reset_and_remove_match_names_case_insensitively_and_protect_the_ow
         )
         .unwrap();
     assert!(store.complete_pending_grant(bob.grant().unwrap()).unwrap());
+    let old_token = bob.session().token().as_str();
+    assert!(store.session_account(old_token).unwrap().is_some());
     let list = ["users", "list"];
     let owner = json!({"username":"Alice", "role":"admin", "owner":true});
     assert_eq!(
@@ -223,18 +227,20 @@ async fn list_reset_and_remove_match_names_case_insensitively_and_protect_the_ow
             AdministrationError::OwnerProtected.to_string()
         );
     }
-    invoke(&files, RESET, Some("two\npasswords"))
-        .await
-        .unwrap_err();
-    assert_eq!(fs::read(&files.accounts).unwrap(), before);
+    for input in ["\n", "two\npasswords"] {
+        invoke(&files, RESET, Some(input)).await.unwrap_err();
+        assert_eq!(fs::read(&files.accounts).unwrap(), before);
+    }
     assert_eq!(
-        invoke(&files, RESET, Some(" new passphrase \n"))
-            .await
-            .unwrap(),
+        invoke(&files, RESET, Some(" é \n")).await.unwrap(),
         json!({"password_reset":"Bob"})
     );
-    let new = store.sign_in("Bob", " new passphrase ").unwrap();
+    let new = store.sign_in("Bob", " é ").unwrap();
     assert_eq!(new.account().id(), bob.session().account().id());
+    assert!(store.session_account(old_token).unwrap().is_none());
+    for wrong in [PASSWORD, "é"] {
+        assert_eq!(store.sign_in("Bob", wrong).err(), Some(SignInError::Denied));
+    }
     let remove = ["users", "remove", "BOB"];
     assert_eq!(
         invoke(&files, &remove, None).await.unwrap(),

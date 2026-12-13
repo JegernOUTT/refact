@@ -86,7 +86,6 @@ async fn real_account_routes_publish_starting_access_and_revoke_it_on_the_same_c
     let project = refact_lsp::test_paths::tempdir();
     let gcx = crate::global_context::tests::make_test_gcx().await;
     *gcx.documents_state.workspace_folders.lock().unwrap() = vec![project.path().into()];
-    let store = AccountStore::new(gcx.config_dir.join("multiuser.json")).unwrap();
     let app = AppState::from_gcx(gcx).await;
     refact_lsp::chat::open_chat_buddy_fixture::seed_model(&app).await;
     let router = make_refact_http_server(app.clone());
@@ -94,19 +93,23 @@ async fn real_account_routes_publish_starting_access_and_revoke_it_on_the_same_c
     let mut member = Browser::new(&router);
     let before = admin.get("auth/whoami").await;
     assert_eq!(before["mode"], "off");
-    assert_eq!(before["setupAllowed"], false);
-    store
-        .bootstrap_first_admin("Alina", "fixture-password")
-        .unwrap();
+    assert_eq!(before["setupAllowed"], true);
+    admin
+        .submit("auth/enable", "username=Alina&password=a")
+        .await;
+    let first = admin.get("auth/whoami").await;
+    assert_eq!(first["caller"]["kind"], "account");
+    assert_eq!(first["caller"]["account"]["role"], "admin");
+    assert_eq!(first["setupAllowed"], false);
     assert_eq!(
         member.get("auth/whoami").await["caller"]["kind"],
         "unauthenticated"
     );
-    admin
-        .submit("auth/login", "username=Alina&password=fixture-password")
+    let mut returning = Browser::new(&router);
+    returning
+        .submit("auth/login", "username=Alina&password=a")
         .await;
-    let first = admin.get("auth/whoami").await;
-    assert_eq!(first["caller"]["account"]["role"], "admin");
+    assert_eq!(returning.get("auth/whoami").await, first);
     let project_id = first["projectId"].as_str().unwrap();
     let task = admin
         .call(

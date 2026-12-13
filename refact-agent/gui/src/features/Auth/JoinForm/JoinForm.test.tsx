@@ -24,8 +24,7 @@ const CODE_B = "Q3ZT-8LNC";
 const HASH_B = `#/invite/${CODE_B}`;
 const PASSWORD = "hunter2-correct-horse";
 const USERNAME_HELP =
-  "2–32 letters, digits, dots, dashes or underscores, starting with a letter or digit.";
-const PASSWORD_HELP = "At least 8 characters.";
+  "2–32 ASCII letters, digits, dots, dashes or underscores, starting with a letter or digit.";
 const FAILURE =
   "Could not create your account. Check the username and password, then try again.";
 const STAY = "After joining you stay signed in on this browser.";
@@ -187,7 +186,7 @@ describe("JoinForm", () => {
     expect(form).toHaveAttribute("method", "post");
     expect(form.method).toBe("post");
     expect(form).toHaveAttribute("action", `v1/auth/invite/${CODE}`);
-    expect(form.noValidate).toBe(true);
+    expect(form.noValidate).toBe(false);
 
     expect(username.form).toBe(form);
     expect(username).toHaveAttribute("name", "username");
@@ -196,8 +195,7 @@ describe("JoinForm", () => {
     expect(username).toHaveAttribute("autocapitalize", "none");
     expect(username).toHaveAttribute("autocorrect", "off");
     expect(username).toHaveAttribute("spellcheck", "false");
-    expect(username).toHaveAttribute("maxlength", "32");
-    expect(username).not.toBeRequired();
+    expect(username).toBeRequired();
     expect(username).toHaveAccessibleDescription(USERNAME_HELP);
     expect(username.value).toBe("");
 
@@ -205,9 +203,9 @@ describe("JoinForm", () => {
     expect(password).toHaveAttribute("name", "password");
     expect(password).toHaveAttribute("type", "password");
     expect(password).toHaveAttribute("autocomplete", "new-password");
-    expect(password).not.toBeRequired();
+    expect(password).toBeRequired();
     expect(password).not.toHaveAttribute("minlength");
-    expect(password).toHaveAccessibleDescription(PASSWORD_HELP);
+    expect(password).not.toHaveAccessibleDescription();
     expect(password.value).toBe("");
 
     expect(Array.from(new FormData(form).keys())).toEqual([
@@ -382,31 +380,62 @@ describe("JoinForm", () => {
     ]);
   });
 
-  it("leaves blank or rule-breaking fields for the server to judge", async () => {
+  it("blocks missing fields and submits a short password unchanged", async () => {
     const { user } = render(<JoinForm hash={HASH} invite={READY} />);
     const submit = screen.getByRole("button", {
       name: "Create account and sign in",
     });
 
+    await user.type(getInput("Username"), "Ada-1");
     await user.click(submit);
-    await user.type(getInput("Username"), "-x");
-    await user.type(getInput("Password"), "short");
+    expect(submissions).toHaveLength(0);
+    await user.clear(getInput("Username"));
+    await user.type(getInput("Password"), " é ");
     await user.click(submit);
+    expect(submissions).toHaveLength(0);
 
-    expect(submissions.map((submission) => submission.entries)).toEqual([
-      [
-        ["username", ""],
-        ["password", ""],
-      ],
-      [
-        ["username", "-x"],
-        ["password", "short"],
-      ],
+    await user.type(getInput("Username"), "Ada-1");
+    await user.click(submit);
+    expect(submissions).toHaveLength(1);
+    expect(submissions[0].preventedByForm).toBe(false);
+    expect(submissions[0].entries).toEqual([
+      ["username", "Ada-1"],
+      ["password", " é "],
     ]);
-    expect(submissions.every((submission) => !submission.preventedByForm)).toBe(
-      true,
-    );
+  });
+
+  it.each<[string, RegExp]>([
+    ["-x", /Start your username/],
+    ["A".repeat(33), /2 to 32/],
+    ["Refact", /reserved/],
+    ["Ada-01", /chat alias/],
+  ])("lets the user correct %s in place", async (name, reason) => {
+    const { user } = render(<JoinForm hash={HASH} invite={READY} />);
+    const username = getInput("Username");
+    await user.type(username, name);
+    await user.type(getInput("Password"), "draft{Enter}");
+
+    expect(submissions).toMatchObject([{ preventedByForm: true }]);
+    expect(username).toHaveValue(name);
+    expect(username).toHaveFocus();
+    expect(username).toHaveAttribute("aria-invalid", "true");
+    expect(username).toHaveAccessibleDescription(reason);
+    expect(screen.getByRole("alert")).toHaveTextContent(reason);
+    expect(document.body.textContent).not.toContain("draft");
+    expect(document.body.textContent).not.toContain(CODE);
+
+    await user.clear(username);
+    await user.type(username, "Ada_01");
     expect(screen.queryByRole("alert")).not.toBeInTheDocument();
+    expect(username).not.toHaveAttribute("aria-invalid");
+    expect(username).toHaveAccessibleDescription(USERNAME_HELP);
+    await user.keyboard("{Enter}");
+    expect(submissions).toHaveLength(2);
+    expect(submissions[1].preventedByForm).toBe(false);
+    expect(submissions[1].entries).toEqual([
+      ["username", "Ada_01"],
+      ["password", "draft"],
+    ]);
   });
 
   it.each([
@@ -567,7 +596,7 @@ describe("JoinForm", () => {
     expect(alerts[0].textContent).toBe(FAILURE);
     expect(within(getForm()).getByRole("alert")).toBe(alerts[0]);
     expect(getInput("Username")).toHaveAccessibleDescription(USERNAME_HELP);
-    expect(getInput("Password")).toHaveAccessibleDescription(PASSWORD_HELP);
+    expect(getInput("Password")).not.toHaveAccessibleDescription();
     expect(getInput("Username")).not.toHaveAttribute("aria-invalid");
     expect(getInput("Password")).not.toHaveAttribute("aria-invalid");
     expect(document.body.textContent).not.toContain(PASSWORD);
@@ -810,7 +839,6 @@ describe("JoinForm", () => {
     expectChildren(passwordField, [
       screen.getByText("Password"),
       passwordControl,
-      screen.getByText(PASSWORD_HELP),
     ]);
     expectChildren(passwordControl, [password, reveal]);
 

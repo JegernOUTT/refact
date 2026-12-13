@@ -905,12 +905,10 @@ fn refused_redemptions_keep_the_stored_bytes_and_the_invite() {
             "{name}"
         );
     }
-    for password in ["", "seven77", "пароль1"] {
-        assert_eq!(
-            refused(&store, KNOWN_CODE, PROJECT, "mona", password, at(ISSUED)),
-            InviteError::Password(PasswordError::TooShort)
-        );
-    }
+    assert_eq!(
+        refused(&store, KNOWN_CODE, PROJECT, "mona", "", at(ISSUED)),
+        InviteError::Password(PasswordError::TooShort)
+    );
     for code in [
         KNOWN_CODE.to_uppercase(),
         digest(KNOWN_CODE),
@@ -926,15 +924,12 @@ fn refused_redemptions_keep_the_stored_bytes_and_the_invite() {
     assert_eq!(bytes(dir.path()), unchanged);
     assert!(!dir.path().join(LOCK).exists(), "nothing took the lock");
     assert_eq!(usable(&store, KNOWN_CODE, PROJECT, at(ISSUED)), Some(1));
-    store
-        .redeem_invite(
-            KNOWN_CODE,
-            &project(PROJECT),
-            "mona",
-            "пароль12",
-            at(ISSUED),
-        )
+    let redemption = store
+        .redeem_invite(KNOWN_CODE, &project(PROJECT), "mona", "я", at(ISSUED))
         .unwrap();
+    completed(&store, redemption.grant().unwrap());
+    let login = store.sign_in("mona", "я").unwrap();
+    assert_eq!(login.account().id(), redemption.session().account().id());
 }
 
 #[test]

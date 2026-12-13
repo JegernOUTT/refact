@@ -13,7 +13,7 @@ import {
   type VerifiedWhoami,
   type WhoamiResult,
 } from "../../../services/refact/authApi";
-import { parseAuthRoute } from "../authRoute";
+import { authFormAction, parseAuthRoute } from "../authRoute";
 import { JoinForm } from "../JoinForm";
 import type { JoinInvite, JoinRole } from "../JoinForm";
 import { ResetPasswordForm } from "../ResetPasswordForm";
@@ -239,9 +239,10 @@ function nativeAuthForm(event: Event, mount: string): NativeAuth | undefined {
     readPath() !== mount
   )
     return;
-  const action = new URL(form.action);
+  const action = authFormAction(form);
   const prefix = `${mount}v1/auth/`;
   if (
+    !action ||
     action.origin !== window.location.origin ||
     !action.pathname.startsWith(prefix)
   )

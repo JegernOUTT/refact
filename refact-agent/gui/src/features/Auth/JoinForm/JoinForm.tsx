@@ -5,11 +5,13 @@ import React, { useId, useState } from "react";
 import {
   Avatar,
   Button,
+  FieldError,
   Icon,
   IconButton,
   LoadingState,
 } from "../../../components/ui";
 import { RefactIcon } from "../../../images/RefactIcon";
+import { useUsernameValidation } from "../accountValidation";
 import { parseAuthRoute } from "../authRoute";
 import styles from "./JoinForm.module.css";
 
@@ -157,7 +159,7 @@ function JoinReady({
   const usernameId = useId();
   const usernameHelpId = useId();
   const passwordId = useId();
-  const passwordHelpId = useId();
+  const validation = useUsernameValidation();
   const [username, setUsername] = useState("");
   const [passwordShown, setPasswordShown] = useState(false);
   const role = ROLES[invite.role];
@@ -187,7 +189,7 @@ function JoinReady({
           aria-labelledby={titleId}
           className={styles.form}
           method="post"
-          noValidate
+          onSubmit={validation.validate}
         >
           <div className={styles.identity}>
             <Avatar decorative kind="person" name={preview} size="xl" />
@@ -212,22 +214,29 @@ function JoinReady({
             </label>
             <input
               aria-describedby={usernameHelpId}
+              aria-invalid={validation.error ? true : undefined}
               autoCapitalize="none"
               autoComplete="username"
               autoCorrect="off"
               className={styles.input}
               id={usernameId}
-              maxLength={32}
               name="username"
               onChange={(event) => setUsername(event.currentTarget.value)}
+              onInput={validation.clear}
+              ref={validation.ref}
+              required
               spellCheck={false}
               type="text"
               value={username}
             />
-            <small className={styles.help} id={usernameHelpId}>
-              2–32 letters, digits, dots, dashes or underscores, starting with a
-              letter or digit.
-            </small>
+            {validation.error ? (
+              <FieldError id={usernameHelpId}>{validation.error}</FieldError>
+            ) : (
+              <small className={styles.help} id={usernameHelpId}>
+                2–32 ASCII letters, digits, dots, dashes or underscores,
+                starting with a letter or digit.
+              </small>
+            )}
           </div>
           <div className={styles.field}>
             <label className={styles.label} htmlFor={passwordId}>
@@ -235,11 +244,11 @@ function JoinReady({
             </label>
             <div className={styles.passwordControl}>
               <input
-                aria-describedby={passwordHelpId}
                 autoComplete="new-password"
                 className={classNames(styles.input, styles.passwordInput)}
                 id={passwordId}
                 name="password"
+                required
                 type={passwordShown ? "text" : "password"}
               />
               <IconButton
@@ -252,11 +261,8 @@ function JoinReady({
                 size="sm"
               />
             </div>
-            <small className={styles.help} id={passwordHelpId}>
-              At least 8 characters.
-            </small>
           </div>
-          {failed ? (
+          {failed && !validation.error ? (
             <p className={styles.error} role="alert">
               <Icon icon={TriangleAlert} size="sm" tone="danger" />
               Could not create your account. Check the username and password,

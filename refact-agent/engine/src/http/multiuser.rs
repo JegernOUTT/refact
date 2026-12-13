@@ -45,6 +45,7 @@ pub struct RequestIdentity {
     pub setup_allowed: bool,
     pub resume_allowed: bool,
     pub disable_allowed: bool,
+    host_owner: bool,
     account: Option<AccountSummary>,
     session: Option<Arc<str>>,
     forwarded: bool,
@@ -78,6 +79,10 @@ fn runtime_account(summary: &AccountSummary) -> Result<Account, StatusCode> {
 }
 
 impl RequestIdentity {
+    pub fn is_host_owner(&self) -> bool {
+        self.host_owner && self.caller == Caller::Owner
+    }
+
     pub fn principal_id(&self) -> String {
         match &self.caller {
             Caller::Owner if self.mode == MultiUserMode::Off => "engine-operator".to_owned(),
@@ -206,9 +211,10 @@ fn read_identity(
         root: None,
         project: None,
         mount: "/".into(),
-        setup_allowed: host_owner && mode == MultiUserMode::Off && state.owner().is_none(),
-        resume_allowed: host_owner && mode == MultiUserMode::Off && state.owner().is_some(),
+        setup_allowed: mode == MultiUserMode::Off && state.owner().is_none(),
+        resume_allowed: mode == MultiUserMode::Off && state.owner().is_some(),
         disable_allowed: true,
+        host_owner,
         forwarded: false,
     })
 }
@@ -221,7 +227,12 @@ fn single<'a>(headers: &'a HeaderMap, name: &str) -> Option<&'a str> {
 
 fn browser_origin(headers: &HeaderMap) -> Origin {
     if !headers.contains_key(header::ORIGIN) {
-        return Origin::Absent;
+        if !headers.contains_key(header::HOST) {
+            return Origin::Absent;
+        }
+        return single(headers, "host")
+            .map(|host| http_origin(&format!("http://{host}")))
+            .unwrap_or(Origin::Untrusted);
     }
     let Some(value) = single(headers, "origin") else {
         return Origin::Untrusted;
@@ -229,6 +240,10 @@ fn browser_origin(headers: &HeaderMap) -> Origin {
     if origin_is_trusted_ide_webview(value) {
         return Origin::TrustedIde;
     }
+    http_origin(value)
+}
+
+fn http_origin(value: &str) -> Origin {
     let Some((scheme, host)) = value.split_once("://") else {
         return Origin::Untrusted;
     };

@@ -10,6 +10,13 @@ export type AuthRoute =
 const ROUTE_NAME = /^#\/([A-Za-z0-9_-]*)/u;
 const CODE_SEGMENT = /^\/([A-Za-z0-9._~-]+)$/u;
 
+export function authFormAction(form: HTMLFormElement): URL | null {
+  // The resume field named "action" shadows form.action in browsers.
+  const action = form.getAttribute("action");
+  if (!action || !URL.canParse(action, form.baseURI)) return null;
+  return new URL(action, form.baseURI);
+}
+
 export function parseAuthRoute(hash: string): AuthRoute {
   const kind = ROUTE_NAME.exec(hash)?.[1];
   if (kind !== "sign-in" && kind !== "invite" && kind !== "reset")

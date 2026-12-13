@@ -134,9 +134,9 @@ describe("ResetPasswordForm", () => {
     expect(password).toHaveAttribute("name", "password");
     expect(password).toHaveAttribute("type", "password");
     expect(password).toHaveAttribute("autocomplete", "new-password");
-    expect(password).toHaveAttribute("minlength", "8");
+    expect(password).not.toHaveAttribute("minlength");
     expect(password).toBeRequired();
-    expect(password).toHaveAccessibleDescription("At least 8 characters.");
+    expect(password).not.toHaveAccessibleDescription();
     expect(password.value).toBe("");
     expect(Array.from(new FormData(form).keys())).toEqual(["password"]);
 
@@ -220,7 +220,7 @@ describe("ResetPasswordForm", () => {
     expect(form).toHaveAttribute("action", `v1/auth/reset/${CODE}`);
   });
 
-  it("blocks blank and too-short passwords natively and submits from the keyboard", async () => {
+  it("blocks an empty password and posts a single character from the keyboard", async () => {
     const { user } = render(<ResetPasswordForm code={CODE} />);
     const password = getPassword();
     const submit = screen.getByRole("button", { name: "Save new password" });
@@ -228,15 +228,12 @@ describe("ResetPasswordForm", () => {
     await user.click(submit);
     expect(submissions).toHaveLength(0);
 
-    await user.type(password, "1234567{Enter}");
-    expect(submissions).toHaveLength(0);
-
-    await user.type(password, "8{Enter}");
+    await user.type(password, "é{Enter}");
     expect(submissions).toHaveLength(1);
     const [submission] = submissions;
     expect(submission.submitter).toBe(submit);
     expect(submission.preventedByForm).toBe(false);
-    expect(submission.entries).toEqual([["password", "12345678"]]);
+    expect(submission.entries).toEqual([["password", "é"]]);
   });
 
   it("clears and masks the draft when the reset link changes directly", async () => {
@@ -489,11 +486,7 @@ describe("ResetPasswordForm", () => {
     expectChildren(card, [header, form, note]);
     expectChildren(header, [logo, heading, account, host]);
     expectChildren(form, [field, alert, submit]);
-    expectChildren(field, [
-      screen.getByText("New password"),
-      passwordControl,
-      screen.getByText("At least 8 characters."),
-    ]);
+    expectChildren(field, [screen.getByText("New password"), passwordControl]);
     expectChildren(passwordControl, [password, reveal]);
 
     expect(logo).toHaveAttribute("aria-hidden", "true");

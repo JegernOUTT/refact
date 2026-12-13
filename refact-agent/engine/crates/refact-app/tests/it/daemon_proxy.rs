@@ -801,6 +801,8 @@ async fn wildcard_listener_without_auth_is_loopback_only_and_refuses_a_rebinding
     config.port = 0;
     let listener = refact_app::daemon::server::bind_listener(&config).unwrap();
     let addr = listener.local_addr().unwrap();
+    // This harness infers listener_ip from bind; production passes the bound address.
+    config.bind = addr.ip().to_string();
     let harness = Harness::with_config("tcp-wildcard-no-auth", config, None).await;
     let mut server = serve_daemon(listener, harness.state.clone(), addr.port());
     let port = addr.port();

@@ -285,7 +285,7 @@ async fn member_rights_are_rechecked_in_the_real_nested_router() {
 }
 
 #[tokio::test]
-async fn only_the_host_can_resume_existing_accounts_without_another_setup() {
+async fn setup_and_resume_follow_account_state_not_the_browser_host() {
     let state = app().await;
     let accounts = account_store(&state).unwrap();
     let host = Some("127.0.0.1:1234".parse().unwrap());
@@ -294,6 +294,11 @@ async fn only_the_host_can_resume_existing_accounts_without_another_setup() {
         .await
         .unwrap();
     assert!(initial.setup_allowed && !initial.resume_allowed);
+    let peer = Some("192.0.2.5:8080".parse().unwrap());
+    let remote = resolve(accounts.clone(), peer, &headers, false)
+        .await
+        .unwrap();
+    assert!(remote.setup_allowed && !remote.resume_allowed);
     accounts
         .bootstrap_first_admin("Alina", "temporary password")
         .unwrap();
@@ -311,8 +316,33 @@ async fn only_the_host_can_resume_existing_accounts_without_another_setup() {
         .await
         .unwrap();
     assert!(!preserved.setup_allowed && preserved.resume_allowed);
-    let remote = resolve(accounts, None, &headers, false).await.unwrap();
-    assert!(!remote.setup_allowed && !remote.resume_allowed);
+    let remote = resolve(accounts, peer, &headers, false).await.unwrap();
+    assert!(!remote.setup_allowed && remote.resume_allowed);
+}
+
+#[tokio::test]
+async fn remote_setup_accepts_the_project_origin_but_not_another_site() {
+    let state = app().await;
+    let root = crate::test_paths::tempdir();
+    *state.gcx.documents_state.workspace_folders.lock().unwrap() = vec![root.path().to_owned()];
+    let router = router(state);
+    let mut same_site = request(Method::POST, "/auth/enable", None);
+    same_site
+        .headers_mut()
+        .insert("forwarded", HeaderValue::from_static("for=192.0.2.13"));
+    assert_eq!(
+        router.clone().oneshot(same_site).await.unwrap().status(),
+        StatusCode::OK
+    );
+    for origin in [None, Some("http://other.test")] {
+        let mut req = request(Method::POST, "/auth/enable", None);
+        req.headers_mut().remove(header::ORIGIN);
+        if let Some(origin) = origin {
+            req.headers_mut()
+                .insert(header::ORIGIN, HeaderValue::from_static(origin));
+        }
+        assert_eq!(router.clone().oneshot(req).await.unwrap().status(), DENIED);
+    }
 }
 
 #[tokio::test]
@@ -380,6 +410,24 @@ async fn rejected_browser_project_forwarding_preserves_the_browser_error_contrac
     let response = router.oneshot(req).await.unwrap();
     assert_eq!(response.status(), DENIED);
     assert_eq!(json(response).await["code"], "untrusted_caller");
+}
+
+#[test]
+fn custom_browser_host_does_not_switch_principal_between_get_and_post() {
+    let local = Some("127.0.0.1:8000".parse().unwrap());
+    for (host, owner) in [
+        ("workspace.test:8001", false),
+        ("192.0.2.13:8001", false),
+        ("localhost:8001", true),
+        ("127.0.0.1:8001", true),
+        ("[::1]:8001", true),
+    ] {
+        let mut headers = HeaderMap::new();
+        headers.insert(header::HOST, HeaderValue::from_static(host));
+        assert_eq!(direct_owner(local, &headers, false), owner, "GET {host}");
+        headers.insert(header::ORIGIN, format!("http://{host}").parse().unwrap());
+        assert_eq!(direct_owner(local, &headers, false), owner, "POST {host}");
+    }
 }
 
 #[test]

@@ -15,8 +15,6 @@ export interface ResetPasswordFormProps {
   account?: string;
 }
 
-const MIN_PASSWORD_LENGTH = 8;
-
 function resetAction(code: string | undefined): string | null {
   if (code === undefined) return null;
   const route = parseAuthRoute(`#/reset/${code}`);
@@ -97,7 +95,6 @@ const NewPasswordView: React.FC<NewPasswordViewProps> = ({
 }) => {
   const titleId = useId();
   const passwordId = useId();
-  const hintId = useId();
   const [passwordShown, setPasswordShown] = useState(false);
 
   return (
@@ -118,11 +115,9 @@ const NewPasswordView: React.FC<NewPasswordViewProps> = ({
           </label>
           <div className={styles.passwordControl}>
             <input
-              aria-describedby={hintId}
               autoComplete="new-password"
               className={classNames(styles.input, styles.passwordInput)}
               id={passwordId}
-              minLength={MIN_PASSWORD_LENGTH}
               name="password"
               required
               type={passwordShown ? "text" : "password"}
@@ -137,9 +132,6 @@ const NewPasswordView: React.FC<NewPasswordViewProps> = ({
               size="sm"
             />
           </div>
-          <p className={styles.hint} id={hintId}>
-            At least {MIN_PASSWORD_LENGTH} characters.
-          </p>
         </div>
         {failed ? (
           <p className={styles.error} role="alert">

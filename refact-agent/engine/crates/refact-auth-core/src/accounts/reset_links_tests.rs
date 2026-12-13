@@ -1383,7 +1383,7 @@ fn reset_errors_describe_the_failure_and_keep_store_distinctions() {
         ),
         (
             ResetLinkError::Password(PasswordError::TooShort).to_string(),
-            "password must be at least 8 characters long",
+            "password must not be empty",
         ),
         (
             ResetLinkError::Clock.to_string(),
@@ -1775,14 +1775,10 @@ fn refused_redemptions_keep_the_stored_bytes_and_the_link() {
             "{code:?}"
         );
     }
-    let too_short = ["", "seven77", "пароль1", "ééééééé", "🔑🔑🔑🔑🔑🔑🔑"];
-    for password in too_short {
-        assert_eq!(
-            redeem_refused(&store, KNOWN_CODE, password, at(ISSUED)),
-            ResetLinkError::Password(PasswordError::TooShort),
-            "{password:?}"
-        );
-    }
+    assert_eq!(
+        redeem_refused(&store, KNOWN_CODE, "", at(ISSUED)),
+        ResetLinkError::Password(PasswordError::TooShort)
+    );
     assert!(
         bytes(dir.path()) == content.as_bytes(),
         "a refused redemption changed the store"
@@ -1794,9 +1790,11 @@ fn refused_redemptions_keep_the_stored_bytes_and_the_link() {
     );
     assert_eq!(session_holder(&store, BOB_TOKEN).as_deref(), Some("Bob"));
 
-    redeemed(&store, KNOWN_CODE, "пароль12", at(ISSUED));
-    assert_eq!(session_holder(&store, BOB_TOKEN), None);
-    assert!(signs_in(&store_in(dir.path()), "Bob", "пароль12"));
+    redeemed(&store, KNOWN_CODE, "x", at(ISSUED));
+    let reopened = store_in(dir.path());
+    assert_eq!(session_holder(&reopened, BOB_TOKEN), None);
+    assert!(!signs_in(&reopened, "Bob", BOB_PASSWORD));
+    assert!(signs_in(&reopened, "Bob", "x"));
 }
 
 #[test]
@@ -1899,9 +1897,9 @@ fn redemption_persists_and_renders_no_raw_password_or_code() {
     let code = issued(&store, BOB_ID, at(ISSUED));
     let token = session_token(&store, "Bob", BOB_PASSWORD);
     let old_verifier = bob_verifier(&persisted(dir.path())).to_owned();
-    let refused_password = redeem_refused(&store, alice_code.as_str(), short, at(ISSUED));
+    let refused_password = redeem_refused(&store, alice_code.as_str(), "", at(ISSUED));
     let account = redeemed(&store, code.as_str(), NEW_PASSWORD, at(ISSUED));
-    let refused_link = redeem_refused(&store, code.as_str(), NEW_PASSWORD, at(ISSUED));
+    let refused_link = redeem_refused(&store, code.as_str(), short, at(ISSUED));
 
     let at_rest = String::from_utf8(bytes(dir.path())).unwrap();
     let code_digest = digest(code.as_str());

@@ -2,7 +2,15 @@ import classNames from "classnames";
 import { Eye, EyeOff, TriangleAlert } from "lucide-react";
 import React, { useId, useState } from "react";
 
-import { Button, Dialog, Icon, IconButton } from "../../../components/ui";
+import {
+  Button,
+  Dialog,
+  FieldError,
+  Icon,
+  IconButton,
+} from "../../../components/ui";
+import { useUsernameValidation } from "../../Auth/accountValidation";
+import { authFormAction } from "../../Auth/authRoute";
 import type { UsersViewer } from "../UsersPanel";
 import styles from "./FirstAdminDialog.module.css";
 
@@ -30,7 +38,8 @@ function setupMount(pathname: string): string | null {
 function targetsMount(form: HTMLFormElement, mount: string): boolean {
   return (
     setupMount(window.location.pathname) === mount &&
-    form.action === `${window.location.origin}${mount}${ENABLE_ACTION}`
+    authFormAction(form)?.href ===
+      `${window.location.origin}${mount}${ENABLE_ACTION}`
   );
 }
 
@@ -50,7 +59,7 @@ function EnableForm({
   const usernameId = useId();
   const usernameHelpId = useId();
   const passwordId = useId();
-  const passwordHelpId = useId();
+  const validation = useUsernameValidation();
   const [initialUsername] = useState(suggestedUsername ?? "");
   const [passwordShown, setPasswordShown] = useState(false);
 
@@ -60,12 +69,13 @@ function EnableForm({
       className={styles.form}
       id={formId}
       method="post"
-      noValidate
       onSubmit={(event) => {
         if (!targetsMount(event.currentTarget, mount)) {
           event.preventDefault();
           onRetarget();
+          return;
         }
+        validation.validate(event);
       }}
     >
       <div className={styles.field}>
@@ -73,7 +83,10 @@ function EnableForm({
           Username
         </label>
         <input
-          aria-describedby={initialUsername ? usernameHelpId : undefined}
+          aria-describedby={
+            validation.error ?? initialUsername ? usernameHelpId : undefined
+          }
+          aria-invalid={validation.error ? true : undefined}
           autoCapitalize="none"
           autoComplete="username"
           autoCorrect="off"
@@ -81,10 +94,15 @@ function EnableForm({
           defaultValue={initialUsername}
           id={usernameId}
           name="username"
+          onInput={validation.clear}
+          ref={validation.ref}
+          required
           spellCheck={false}
           type="text"
         />
-        {initialUsername ? (
+        {validation.error ? (
+          <FieldError id={usernameHelpId}>{validation.error}</FieldError>
+        ) : initialUsername ? (
           <small className={styles.help} id={usernameHelpId}>
             Suggested from your system user name.
           </small>
@@ -96,11 +114,11 @@ function EnableForm({
         </label>
         <div className={styles.passwordControl}>
           <input
-            aria-describedby={passwordHelpId}
             autoComplete="new-password"
             className={classNames(styles.input, styles.passwordInput)}
             id={passwordId}
             name="password"
+            required
             type={passwordShown ? "text" : "password"}
           />
           <IconButton
@@ -113,11 +131,8 @@ function EnableForm({
             size="sm"
           />
         </div>
-        <small className={styles.help} id={passwordHelpId}>
-          At least 8 characters.
-        </small>
       </div>
-      {failed ? (
+      {failed && !validation.error ? (
         <p className={styles.error} role="alert">
           <Icon icon={TriangleAlert} size="sm" tone="danger" />
           Could not turn on multi-user mode. Check the username and password,

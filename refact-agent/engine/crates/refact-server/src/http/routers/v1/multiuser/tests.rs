@@ -161,21 +161,23 @@ async fn get_info(identity: RequestIdentity, path: &str) -> Value {
 }
 
 #[tokio::test]
-async fn native_setup_creates_a_missing_account_directory_only_for_the_owner() {
+async fn native_setup_creates_a_missing_account_directory_only_when_eligible() {
     let mut fixture = Fixture::new();
     let config = fixture.temp.path().join("nested/daemon");
     fixture.accounts = Arc::new(AccountStore::new(config.join("multiuser.json")).unwrap());
-    let owner = fixture.identity(true, None);
+    let browser = fixture.identity(false, None);
     assert_eq!(
-        get_info(owner.clone(), "whoami").await["setupAllowed"],
+        get_info(browser.clone(), "whoami").await["setupAllowed"],
         true
     );
-    send(fixture.identity(false, None), "enable", post_form(LOGIN))
+    let mut unavailable = browser.clone();
+    unavailable.setup_allowed = false;
+    send(unavailable, "enable", post_form(LOGIN))
         .await
         .refused(StatusCode::FORBIDDEN);
     assert!(!config.exists());
 
-    let page = send(owner, "enable", post_form(LOGIN)).await;
+    let page = send(browser, "enable", post_form(LOGIN)).await;
     let token = page.session("/");
     let reopened = AccountStore::new(config.join("multiuser.json")).unwrap();
     let (state, account) = reopened.state_with_session(Some(token)).unwrap();
@@ -184,7 +186,7 @@ async fn native_setup_creates_a_missing_account_directory_only_for_the_owner() {
 }
 
 #[tokio::test]
-async fn only_eligible_owner_can_bootstrap_and_cannot_replace_existing_admin() {
+async fn setup_reports_the_invalid_field_and_cannot_replace_existing_admin() {
     let fixture = Fixture::new();
     let owner = fixture.identity(true, None);
     assert_eq!(
@@ -194,16 +196,17 @@ async fn only_eligible_owner_can_bootstrap_and_cannot_replace_existing_admin() {
             "projectId":"demo", "setupAllowed":true,
         })
     );
-    send(fixture.identity(false, None), "enable", post_form(LOGIN))
-        .await
-        .refused(StatusCode::FORBIDDEN);
-    send(
-        owner.clone(),
-        "enable",
-        post_form("username=owner&password=12345678"),
-    )
-    .await
-    .refused(StatusCode::BAD_REQUEST);
+    for (form, message) in [
+        (
+            "username=owner&password=12345678",
+            "This username is reserved. Choose a different one.",
+        ),
+        ("username=Ada&password=", "Enter a password."),
+    ] {
+        let rejected = send(owner.clone(), "enable", post_form(form)).await;
+        rejected.refused(StatusCode::BAD_REQUEST);
+        assert_eq!(rejected.body, message);
+    }
     assert!(!fixture.temp.path().join("multiuser.json").exists());
 
     let page = send(owner.clone(), "enable", post_form(LOGIN)).await;
@@ -348,47 +351,44 @@ async fn disabled_accounts_reject_actions_without_altering_preserved_state_or_co
 }
 
 #[tokio::test]
-async fn resume_requires_an_explicit_owner_action_and_preserves_the_account() {
+async fn remote_resume_requires_an_explicit_action_and_preserves_the_account() {
     let fixture = Fixture::new();
     let existing = fixture.bootstrap();
     fixture
         .accounts
         .set_mode(AdministrationActor::VerifiedHostOwner, StoreMode::Off)
         .unwrap();
-    let mut owner = fixture.identity(true, None);
-    owner.mount = "/p/demo/".into();
+    let browser = fixture.project_browser();
     let before = fixture.stored();
     assert_eq!(
-        get_info(owner.clone(), "whoami").await,
+        get_info(browser.clone(), "whoami").await,
         json!({
             "mode":"off", "caller":{"kind":"owner", "account":null},
             "projectId":"demo", "setupAllowed":false, "resumeAllowed":true,
         })
     );
-    send(
-        fixture.project_browser(),
-        "enable",
-        post_form("action=resume"),
-    )
-    .await
-    .refused(StatusCode::FORBIDDEN);
+    let mut unavailable = browser.clone();
+    unavailable.resume_allowed = false;
+    send(unavailable, "enable", post_form("action=resume"))
+        .await
+        .refused(StatusCode::FORBIDDEN);
     for form in [
         "",
         "action=resume&action=resume",
         "action=resume&username=Bob",
         "action=enable",
     ] {
-        send(owner.clone(), "enable", post_form(form))
+        send(browser.clone(), "enable", post_form(form))
             .await
             .refused(StatusCode::FORBIDDEN);
     }
     let oversized = format!("action=resume{}", "x".repeat(SIGN_IN_FORM_MAX_BYTES));
-    send(owner.clone(), "enable", post_form(&oversized))
+    send(browser.clone(), "enable", post_form(&oversized))
         .await
         .refused(StatusCode::PAYLOAD_TOO_LARGE);
     assert_eq!(fixture.stored(), before);
 
-    let result = send(owner, "enable", post_form("action=resume")).await;
+    let result = send(browser, "enable", post_form("action=resume")).await;
     result.redirect("/p/demo/");
     assert!(!result.headers.contains_key(header::SET_COOKIE));
     let state = fixture.accounts.state().unwrap();
@@ -533,12 +533,7 @@ async fn reset_is_password_only_one_time_and_invalidates_existing_sessions() {
         get_info(browser.clone(), &path).await,
         json!({"status":"ready","account":"Ada"})
     );
-    for invalid in [
-        LOGIN,
-        "password=tiny",
-        "password=a&password=b",
-        "password=%ff",
-    ] {
+    for invalid in [LOGIN, "password=", "password=a&password=b", "password=%ff"] {
         let refused = send(browser.clone(), &path, post_form(invalid)).await;
         refused.refused(StatusCode::BAD_REQUEST);
         assert!(!refused.body.contains(code.as_str()));

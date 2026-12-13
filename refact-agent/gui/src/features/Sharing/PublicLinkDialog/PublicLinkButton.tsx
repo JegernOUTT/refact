@@ -1,5 +1,5 @@
 import { Link2 } from "lucide-react";
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { IconButton, Tooltip } from "../../../components/ui";
 import { useAppSelector } from "../../../hooks/useAppSelector";
 import {
@@ -78,6 +78,7 @@ function LinkControl({
     controller: AbortController;
     trigger: HTMLButtonElement;
   }>();
+  const restoringMessageFocus = useRef(false);
   useEffect(() => () => opening?.controller.abort(), [opening]);
   const label = `Public link to this ${target.kind}`;
   const api = opening && publicLinkApi(project, opening.controller.signal);
@@ -91,6 +92,12 @@ function LinkControl({
           icon={Link2}
           size="sm"
           variant="plain"
+          onFocus={(event) => {
+            if (!restoringMessageFocus.current) return;
+            restoringMessageFocus.current = false;
+            // Skip Radix's focus tooltip, not the dialog's focus restoration.
+            event.preventDefault();
+          }}
           onClick={(event) =>
             setOpening({
               controller: new AbortController(),
@@ -103,7 +110,9 @@ function LinkControl({
         <PublicLinkDialog
           open
           onOpenChange={(open) => {
-            if (!open) setOpening(undefined);
+            if (open) return;
+            restoringMessageFocus.current = target.kind === "message";
+            setOpening(undefined);
           }}
           target={target}
           returnFocusTo={opening.trigger}

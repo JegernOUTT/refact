@@ -9,7 +9,7 @@ use axum::routing::{get, post};
 use axum::{Extension, Json, Router};
 use refact_auth_core::{
     AccountRole, AccountStoreError, AdministrationError, Invite, InviteError, NewSession,
-    PasswordError, ProjectId, ResetLink, ResetLinkError, SignInError,
+    PasswordError, ProjectId, ResetLink, ResetLinkError, SignInError, UsernameError,
 };
 use refact_lsp::event_bus_core::grant_store::GrantStore;
 use refact_lsp::event_bus_core::project_access::{ProjectAccess, ProjectAccessError};
@@ -66,12 +66,22 @@ const UNAVAILABLE: Failure = (
     "Account service unavailable. Try again later.",
 );
 const FORBIDDEN: Failure = (StatusCode::FORBIDDEN, "This action is not allowed.");
-const INVALID_INPUT: Failure = (
-    StatusCode::BAD_REQUEST,
-    "Check the username and password and try again.",
-);
+const EMPTY_PASSWORD: Failure = (StatusCode::BAD_REQUEST, "Enter a password.");
 const EXPIRED: Failure = (StatusCode::GONE, "This link is no longer available.");
 const TRANSPORT: SessionCookieTransport = SessionCookieTransport::Http;
+
+fn username_error(error: UsernameError) -> Failure {
+    let message = match error {
+        UsernameError::InvalidLength => "Username must be 2 to 32 characters long.",
+        UsernameError::InvalidFirstCharacter => "Start your username with A–Z, a–z or 0–9.",
+        UsernameError::InvalidCharacter => "Use only A–Z, a–z, 0–9, dots, dashes or underscores.",
+        UsernameError::Reserved => "This username is reserved. Choose a different one.",
+        UsernameError::LooksLikeChatAlias => {
+            "This looks like a chat alias. Try replacing the dash with _."
+        }
+    };
+    (StatusCode::BAD_REQUEST, message)
+}
 
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -211,10 +221,12 @@ async fn enable(Extension(identity): Extension<RequestIdentity>, request: Reques
             .bootstrap_first_admin_session(form.username(), form.password())
         {
             Ok(session) => signed_in(mount, &session),
-            Err(SignInError::Store(
-                AccountStoreError::Username(_)
-                | AccountStoreError::Password(PasswordError::TooShort),
-            )) => Err(INVALID_INPUT),
+            Err(SignInError::Store(AccountStoreError::Username(error))) => {
+                Err(username_error(error))
+            }
+            Err(SignInError::Store(AccountStoreError::Password(PasswordError::TooShort))) => {
+                Err(EMPTY_PASSWORD)
+            }
             Err(SignInError::Store(AccountStoreError::AlreadyInitialized)) => {
                 Err((StatusCode::CONFLICT, "Accounts have already been set up."))
             }
@@ -307,9 +319,12 @@ async fn accept_invite(
             Err(ProjectAccessError::Invite(InviteError::Unavailable | InviteError::Disabled)) => {
                 Err(EXPIRED)
             }
-            Err(ProjectAccessError::Invite(
-                InviteError::Username(_) | InviteError::Password(PasswordError::TooShort),
-            )) => Err(INVALID_INPUT),
+            Err(ProjectAccessError::Invite(InviteError::Username(error))) => {
+                Err(username_error(error))
+            }
+            Err(ProjectAccessError::Invite(InviteError::Password(PasswordError::TooShort))) => {
+                Err(EMPTY_PASSWORD)
+            }
             Err(ProjectAccessError::Invite(InviteError::UsernameTaken)) => Err((
                 StatusCode::CONFLICT,
                 "That username is unavailable. Choose another.",
@@ -356,10 +371,7 @@ async fn reset_password(
         {
             Ok(_) => Ok(Redirect::to(&format!("{mount}#/sign-in")).into_response()),
             Err(ResetLinkError::Unavailable | ResetLinkError::Disabled) => Err(EXPIRED),
-            Err(ResetLinkError::Password(PasswordError::TooShort)) => Err((
-                StatusCode::BAD_REQUEST,
-                "The password must be at least 8 characters long.",
-            )),
+            Err(ResetLinkError::Password(PasswordError::TooShort)) => Err(EMPTY_PASSWORD),
             Err(_) => Err(UNAVAILABLE),
         }
     })

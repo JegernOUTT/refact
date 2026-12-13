@@ -284,7 +284,7 @@ fn password_replacement_is_one_publication_and_invalidates_only_the_target_crede
         ResetLink::Usable(name) if name.as_str() == "Bob"
     ));
 
-    let replacement = "replacement passphrase";
+    let replacement = "new!";
     let writer = open(&dir);
     writer
         .set_password(VerifiedHostOwner, id, replacement)
@@ -342,7 +342,7 @@ fn refused_password_replacements_leave_sessions_resets_and_verifiers_untouched()
         Err(AdministrationError::Provisional)
     );
     assert_eq!(
-        writer.set_password(VerifiedHostOwner, admin, "short"),
+        writer.set_password(VerifiedHostOwner, admin, ""),
         Err(AdministrationError::Store(AccountStoreError::Password(
             crate::PasswordError::TooShort
         )))

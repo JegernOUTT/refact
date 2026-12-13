@@ -3,8 +3,6 @@ use std::fmt;
 use argon2::password_hash::Error as HashError;
 use argon2::{Argon2, Params, PasswordHash, PasswordHasher, PasswordVerifier, Version, ARGON2ID_IDENT};
 
-const MIN_LENGTH: usize = 8;
-
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum PasswordError {
     TooShort,
@@ -14,7 +12,7 @@ pub enum PasswordError {
 }
 
 pub fn hash_password(password: &str) -> Result<String, PasswordError> {
-    if password.chars().count() < MIN_LENGTH {
+    if password.is_empty() {
         return Err(PasswordError::TooShort);
     }
     Argon2::default()
@@ -47,7 +45,7 @@ pub(crate) fn parse_verifier(encoded: &str) -> Result<PasswordHash, PasswordErro
 impl fmt::Display for PasswordError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.write_str(match self {
-            PasswordError::TooShort => "password must be at least 8 characters long",
+            PasswordError::TooShort => "password must not be empty",
             PasswordError::HashingFailed => "password hashing failed",
             PasswordError::MalformedVerifier => "stored password verifier is malformed",
             PasswordError::UnsupportedAlgorithm => {

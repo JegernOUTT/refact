@@ -6,8 +6,10 @@ import type { WhoamiSession } from "../../../services/refact/authApi";
 import {
   cleanup,
   createDefaultChatState,
+  fireEvent,
   render,
   screen,
+  waitFor,
   within,
 } from "../../../utils/test-utils";
 import { AppsCatalog } from "../../Apps/AppsCatalog";
@@ -195,6 +197,35 @@ describe("public link management", () => {
     expect(init?.signal?.aborted).toBe(true);
     expect(document.body.innerHTML).not.toContain(code);
     expect(trigger).toHaveFocus();
+  });
+
+  it("suppresses the message tooltip only while Done restores focus", async () => {
+    fetchMock.mockResolvedValueOnce(response({ links: [] }));
+    const { user } = render(
+      scope(
+        <PublicLinkButton
+          target={{ kind: "message", id: "m1", chatId: "rendered" }}
+        />,
+      ),
+    );
+    const label = "Public link to this message";
+    const trigger = button(label);
+    await user.click(trigger);
+    await user.click(button("Done"));
+    await waitFor(() => expect(trigger).toHaveFocus());
+    expect(screen.queryByRole("tooltip")).toBeNull();
+
+    fireEvent.pointerOut(trigger, {
+      pointerType: "mouse",
+      relatedTarget: document.body,
+    });
+    fireEvent.pointerMove(trigger, { pointerType: "mouse" });
+    expect(await screen.findByRole("tooltip")).toHaveTextContent(label);
+    await user.tab();
+    expect(screen.queryByRole("tooltip")).toBeNull();
+    await user.tab({ shift: true });
+    expect(trigger).toHaveFocus();
+    expect(await screen.findByRole("tooltip")).toHaveTextContent(label);
   });
 
   it("does not show an adjacent message or another chat's links and revokes a matching previously created link", async () => {

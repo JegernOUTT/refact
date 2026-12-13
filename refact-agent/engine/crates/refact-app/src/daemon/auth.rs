@@ -761,17 +761,19 @@ where
         if !state.listener_ip.is_loopback()
             && !daemon_lan_auth_ok(&state.config)
             && peer.is_some()
-            && !(local && (identity.setup_allowed || identity.resume_allowed))
+            && !(local && identity.is_host_owner())
             && !is_public_request(&req)
         {
             return unauthorized_basic();
         }
-        if bus.is_none() && !local && !is_public_request(&req) && !legacy {
+        let project_setup = req.method() == Method::POST
+            && multiuser::api_path(req.uri().path()) == Some("auth/enable")
+            && requested_project_id(req.uri().path()).is_some()
+            && state.listener_ip.is_loopback()
+            && peer.is_some_and(|addr| addr.ip().is_loopback())
+            && !policy.requires_auth();
+        if bus.is_none() && !local && !is_public_request(&req) && !legacy && !project_setup {
             return unauthorized_basic();
-        }
-        if transport && !legacy && !local {
-            identity.setup_allowed = false;
-            identity.resume_allowed = false;
         }
     }
     if enabled || (bus.is_some() && peer_is_loopback(&req)) {
@@ -871,6 +873,71 @@ mod tests {
     #[test]
     fn resolve_token_uses_config_when_set() {
         assert_eq!(resolve_token(Some("my-token")), "my-token");
+    }
+
+    #[tokio::test]
+    async fn project_setup_at_a_custom_hostname_keeps_daemon_admission_scoped() {
+        use axum::routing::post;
+        use tower::ServiceExt;
+
+        let dir = tempfile::tempdir().unwrap();
+        let router = |auth: bool| {
+            let mut config = DaemonConfig::default();
+            config.auth.enabled = auth;
+            let state = DaemonState::new_with_daemon_dir(
+                config,
+                crate::daemon::events::EventBus::new(dir.path().join("events.jsonl")),
+                Some("fixture-transport".into()),
+                dir.path().to_owned(),
+                0,
+            );
+            let endpoint = |axum::Extension(identity): axum::Extension<RequestIdentity>| async move {
+                assert!(identity.setup_allowed);
+                assert!(!identity.is_host_owner());
+                StatusCode::NO_CONTENT
+            };
+            Router::new()
+                .route("/p/demo/v1/auth/whoami", get(endpoint))
+                .route("/p/demo/v1/auth/enable", post(endpoint))
+                .route("/p/demo/v1/chats", post(endpoint))
+                .layer(axum::middleware::from_fn(move |req, next| {
+                    enforce(state.clone(), req, next)
+                }))
+        };
+        let local = "127.0.0.1:4012";
+        let origin = "http://workspace.test:8488";
+        let send = |auth, peer: &str, api, site: Option<&str>| {
+            let mut request = Request::builder()
+                .method(if api == "auth/whoami" { "GET" } else { "POST" })
+                .uri(format!("/p/demo/v1/{api}"))
+                .header(header::HOST, "workspace.test:8488")
+                .header("x-forwarded-for", "192.0.2.10")
+                .extension(ConnectInfo(peer.parse::<SocketAddr>().unwrap()));
+            if let Some(site) = site {
+                request = request.header(header::ORIGIN, site);
+            }
+            router(auth).oneshot(request.body(Body::empty()).unwrap())
+        };
+        let who = send(false, local, "auth/whoami", None).await.unwrap();
+        assert_eq!(who.status(), StatusCode::NO_CONTENT);
+        let enable = send(false, local, "auth/enable", Some(origin))
+            .await
+            .unwrap();
+        assert_eq!(enable.status(), StatusCode::NO_CONTENT);
+        let denied = StatusCode::FORBIDDEN;
+        let challenge = StatusCode::UNAUTHORIZED;
+        let remote = "192.0.2.10:4012";
+        let other = "http://other.test";
+        for (auth, peer, api, site, expected) in [
+            (false, local, "auth/enable", None, denied),
+            (false, local, "auth/enable", Some(other), denied),
+            (true, local, "auth/enable", Some(origin), challenge),
+            (false, remote, "auth/enable", Some(origin), challenge),
+            (false, local, "chats", Some(origin), challenge),
+        ] {
+            let response = send(auth, peer, api, site).await.unwrap();
+            assert_eq!(response.status(), expected, "{peer} {api} {site:?}");
+        }
     }
 
     #[test]

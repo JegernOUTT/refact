@@ -45,25 +45,25 @@ that result.
 | **User** | A signed-in account with the user role. | Only the [operations allowed for users](#what-a-user-cannot-reach), under the conditions listed there. For chats and tasks, they must also have started them or been granted access. |
 | **Public link visitor** | Anyone holding a public link. No sign-in and no account. | Read the one message, chat or published App the link points to. Nothing else. |
 
-When the mode is turned on, the owner creates the first admin account. That account is
-the owner's account: it is always an admin, and messages sent from the host (IDE panels
-and `localhost`) are signed with it.
+The first admin account is the account used to sign messages from the host (IDE
+panels and `localhost`). It is always an admin. Signing in to that account from another
+machine gives you admin rights, not host-level controls.
 
 With the mode on, a request is resolved in this order, the same in both runtimes:
 
 1. The daemon token or the daemon's existing shared password: owner. This applies to the
    daemon only and keeps the command line and automation working.
-2. A loopback caller whose `Origin` is absent, a loopback address or a recognised IDE
-   webview, and whose request carries no forwarding header (`Forwarded`,
-   `X-Forwarded-*` or `X-Real-IP`): owner.
+2. A direct loopback caller using a loopback origin or a recognised IDE webview,
+   with no forwarding header (`Forwarded`, `X-Forwarded-*` or `X-Real-IP`): owner.
+   When a request omits `Origin`, Refact checks `Host` if present.
 3. A valid `refact_session` cookie: that account.
 4. Anything else is not signed in. API calls get a JSON `401` with no
    `WWW-Authenticate` header, so the browser never shows its own password prompt. The UI
    page and its static files still load, so the sign-in form can appear.
 
-A valid session cookie never outranks rule 2: any browser on the host itself is the
-owner, even after someone signs in there. Public link visitors are not resolved by these
-rules; their links are served on separate read-only routes.
+A valid session cookie never outranks rule 2. Opening `localhost` directly on the
+host gives owner access; a custom hostname uses account sign-in even if it resolves
+to loopback. Public links use separate read-only routes.
 
 ### What a user cannot reach
 
@@ -89,7 +89,9 @@ The UI hides what a user cannot use, but the engine refuses it regardless of the
 
 ## Turning the mode on
 
-Turning the mode on is always a deliberate step by the owner.
+While the mode is off, **anyone who can open the project workspace in a browser
+can create the first admin** or turn existing accounts back on. Setup is not
+limited to `localhost`. Keep access restricted to trusted people during setup.
 
 Before you start:
 
@@ -97,8 +99,7 @@ Before you start:
 - Keep Refact off untrusted networks, even with the mode on.
 - Read [Limits of the design](#limits-of-the-design). The mode keeps honest people in their
   own chats; it does not contain a determined user.
-- Use a machine where you are the owner: you need a browser on the host, an IDE panel, or
-  the daemon token.
+- Use the project in a browser, not an IDE panel or the daemon dashboard.
 
 The on/off state lives in `multiuser.json` next to `daemon.yaml` in the Refact
 config directory (or in `REFACT_DAEMON_DIR` when overridden). The standalone engine, the daemon
@@ -115,10 +116,10 @@ With the mode off, a standalone engine started with `--http-host 0.0.0.0` logs a
 warning but performs no access check. Keep it isolated before setup and whenever the
 mode is off. Turning the mode on does not make exposure to an untrusted network safe.
 
-1. On the host, open `http://localhost:<port>`. You are the owner.
-2. Open **Users** from the menu and turn on **Multi-user mode**.
-3. In **Create your admin account**, choose a username and a password of at least 8
-   characters. The mode turns on and this browser is signed in as the first admin.
+1. Open the workspace at its usual address, such as `http://<host>:<port>/`.
+2. Open **Menu → Users** and turn on **Multi-user mode**.
+3. In **Create your admin account**, choose a [username](#managing-people) and a
+   nonempty password. The mode turns on and this browser signs in as the first admin.
 4. Invite people from the Users page ([Managing people](#managing-people)).
 
 For first setup from the command line, use
@@ -126,12 +127,17 @@ For first setup from the command line, use
 password as a single UTF-8 line from a private pipe or protected file, never as an
 argument. The command refuses a terminal as password input. Check the mode with
 `refact multi-user status`. To restore previously configured accounts, use the **Users**
-switch on the host or `refact multi-user on` without either setup option.
+switch in any admitted project browser or `refact multi-user on` without either
+setup option. Turning accounts back on does not create a new session or replace
+the original admin. Sign in if prompted.
 
 ### Daemon
 
 `refact daemon` is what the IDE plugins start. It binds to `127.0.0.1` by default and
-serves one engine per project under `/p/<project>/`.
+serves one engine per project under `/p/<project>/`. Open that project URL for
+**Menu → Users**. Existing daemon access requirements still apply while the mode is off.
+If the project allows setup but the daemon refuses the workspace stream at a custom
+hostname, Refact opens **Users** alone. Turn on the mode there to continue.
 
 With the mode on, the daemon:
 
@@ -166,10 +172,9 @@ traffic, not the host: [agents still run with the host account's rights](#limits
   forwarded headers to decide that a connection was encrypted.
 - **State changes must be same-origin.** A cookie-authenticated request that changes
   something is refused when it comes from another site.
-- **A reverse proxy on the host must add a forwarding header.** Refact treats a loopback
-  request with no forwarding header as the owner. Configure the proxy to add
-  `X-Forwarded-For` or `Forwarded` to every request; otherwise every visitor arriving
-  through it is the owner.
+- **A reverse proxy on the host must add a forwarding header.** Preserve `Host` and
+  add `X-Forwarded-For` or `Forwarded` to every request. Without that header a
+  request through a loopback address can be treated as the owner.
 - **Do not assume HTTPS proxy compatibility.** Native forms and account requests
   validate the origin against the transport seen by the server. A proxy that terminates
   TLS may cause these checks to fail. Forwarded headers do not opt a request into secure
@@ -217,8 +222,11 @@ command line on the host.
 | Remove someone | Choose **Remove** for the person and confirm. Their sessions end and their open views close. |
 | List or remove from the host | `refact users list`, `refact users reset-password <name> --password-stdin`, `refact users remove <name>`. |
 
-Usernames are 2 to 32 letters, digits, dots, dashes or underscores, start with a letter
-or digit and are unique ignoring case. Names that look like a chat's small name (such as
+Passwords must not be empty. There are no other length or character requirements
+beyond the form or CLI input limits. Spaces count and are not trimmed.
+
+Usernames are 2 to 32 ASCII letters, digits, dots, dashes or underscores, start with a
+letter or digit and are unique ignoring case. Names that look like a chat's small name (such as
 `fern-27`) and the reserved words `owner`, `parent`, `peer`, `agent`, `system` and
 `refact` are refused, so people, agents and message headers stay distinguishable.
 
@@ -362,6 +370,8 @@ It does not replace the password-manager, network or IDE checks below.
    another trial machine. Neither browser should show a sign-in form or store a
    `refact_session` cookie.
 3. On the daemon, the existing daemon token and shared password still work.
+4. From another trial machine, open **Menu → Users** in the project. Set up the first
+   admin and invite a member. Confirm the admin can manage people, but the member cannot.
 
 ### Sign-in and password managers
 

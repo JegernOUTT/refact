@@ -1,5 +1,6 @@
 import { useLayoutEffect, useRef, useState, type ReactNode } from "react";
 import { store } from "../../app/store";
+import { ScrollArea } from "../../components/ScrollArea";
 import { Button, ErrorState, LoadingState } from "../../components/ui";
 import { AuthGate } from "../../features/Auth/AuthGate";
 import { PublicShareRoutes } from "../../features/Sharing/PublicShareRoutes";
@@ -7,6 +8,7 @@ import {
   provideUsersNavigation,
   type UsersNavigationContext,
 } from "../../features/Users/AccountNavigation";
+import { UsersWorkspace } from "../../features/Users/UsersWorkspace";
 import { useAppSelector } from "../../hooks/useAppSelector";
 import type { VerifiedWhoami } from "../../services/refact/authApi";
 import { loadInvite, loadReset } from "../../services/refact/authLinkApi";
@@ -198,7 +200,25 @@ export function BrowserWorkspace({
             caller.account.role === "user"
           )
             return children;
-          if (invalidated)
+          if (invalidated) {
+            const setup =
+              mode === "off" && !dashboard && mount !== "/"
+                ? usersNavigation(verified, mount, revalidate)
+                : null;
+            if (setup?.availability.status === "available")
+              return (
+                <ScrollArea asChild scrollbars="vertical">
+                  <main>
+                    <Button
+                      variant="soft"
+                      onClick={() => window.location.reload()}
+                    >
+                      Reload workspace
+                    </Button>
+                    <UsersWorkspace {...setup} session={verified.session} />
+                  </main>
+                </ScrollArea>
+              );
             return (
               <ErrorState
                 title="Workspace access could not be verified"
@@ -210,6 +230,7 @@ export function BrowserWorkspace({
                 variant="full"
               />
             );
+          }
           return (
             <VerifiedWorkspace
               verified={verified}

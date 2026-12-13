@@ -187,7 +187,7 @@ fn absent_store_reads_disabled_without_owner_or_accounts() {
 fn first_admin_is_the_enabled_owner_and_survives_reopening() {
     let dir = TempDir::new().unwrap();
     let store = store_in(dir.path());
-    let admin = bootstrap(&store, "Alice.Admin", PASSWORD);
+    let admin = bootstrap(&store, "Alice.Admin", "x");
     let id = admin.id().as_str();
     assert_eq!(id.len(), 32);
     assert!(
@@ -419,11 +419,6 @@ fn invalid_bootstrap_inputs_are_refused_before_anything_is_written() {
             "",
             AccountStoreError::Password(PasswordError::TooShort),
         ),
-        (
-            "Alice",
-            "seven c",
-            AccountStoreError::Password(PasswordError::TooShort),
-        ),
     ];
     for (username, password, expected) in cases {
         assert_eq!(
@@ -597,7 +592,7 @@ fn valid_password_verifiers_reload_after_reopening_without_rewrite() {
     let cases = [
         (
             "library default verifier",
-            hash_password(PASSWORD).expect("the fixture password is long enough"),
+            hash_password(PASSWORD).expect("the fixture password can be hashed"),
         ),
         ("default cost fixture", VERIFIER.to_owned()),
         (
@@ -967,7 +962,7 @@ fn errors_describe_the_failure_without_store_contents() {
         ),
         (
             AccountStoreError::Password(PasswordError::TooShort).to_string(),
-            "password must be at least 8 characters long".to_owned(),
+            "password must not be empty".to_owned(),
         ),
         (
             AccountStoreError::AlreadyInitialized.to_string(),

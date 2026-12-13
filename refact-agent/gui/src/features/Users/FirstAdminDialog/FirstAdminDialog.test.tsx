@@ -180,7 +180,7 @@ describe("FirstAdminDialog", () => {
     expect(form).toHaveAttribute("action", "v1/auth/enable");
     expect(form).toHaveAttribute("method", "post");
     expect(form.method).toBe("post");
-    expect(form.noValidate).toBe(true);
+    expect(form.noValidate).toBe(false);
     expect(form.id).not.toBe("");
 
     expect(username).toHaveAttribute("name", "username");
@@ -188,16 +188,17 @@ describe("FirstAdminDialog", () => {
     expect(username).toHaveAttribute("autocomplete", "username");
     expect(username).toHaveAttribute("autocapitalize", "none");
     expect(username).toHaveAttribute("spellcheck", "false");
-    expect(username).not.toBeRequired();
+    expect(username).toBeRequired();
     expect(username.value).toBe("");
     expect(username).not.toHaveAttribute("aria-describedby");
 
     expect(password).toHaveAttribute("name", "password");
     expect(password).toHaveAttribute("type", "password");
     expect(password).toHaveAttribute("autocomplete", "new-password");
-    expect(password).not.toBeRequired();
+    expect(password).toBeRequired();
+    expect(password).not.toHaveAttribute("minlength");
     expect(password.value).toBe("");
-    expect(password).toHaveAccessibleDescription("At least 8 characters.");
+    expect(password).not.toHaveAccessibleDescription();
 
     expect(reveal).toHaveAttribute("type", "button");
     expect(reveal).toHaveAttribute("aria-controls", password.id);
@@ -232,7 +233,6 @@ describe("FirstAdminDialog", () => {
     expectChildren(passwordField, [
       screen.getByText("Password"),
       passwordControl,
-      screen.getByText("At least 8 characters."),
     ]);
     expectChildren(passwordControl, [password, reveal]);
     expectChildren(footer, [actions]);
@@ -348,6 +348,47 @@ describe("FirstAdminDialog", () => {
 
     expectFreshForm("ada");
     expect(submissions).toHaveLength(0);
+  });
+
+  it("blocks an empty password but posts a single space unchanged", async () => {
+    const { user } = render(<FirstAdminDialog {...dialogProps()} />);
+    await user.type(getInput("Username"), "7z");
+    await user.click(getSubmit());
+    expect(submissions).toHaveLength(0);
+
+    await user.type(getInput("Password"), " ");
+    await user.click(getSubmit());
+    expect(submissions).toHaveLength(1);
+    expect(submissions[0].preventedByForm).toBe(false);
+    expect(submissions[0].entries).toEqual([
+      ["username", "7z"],
+      ["password", " "],
+    ]);
+  });
+
+  it.each<[string, RegExp]>([
+    ["a", /2 to 32/],
+    ["a".repeat(33), /2 to 32/],
+    ["_ada", /Start your username/],
+    ["rené", /Use only A–Z/],
+    ["ada ", /Use only A–Z/],
+    ["OwNeR", /reserved/],
+    ["Fern-12345678", /chat alias/],
+  ])("explains invalid %s and keeps the draft", async (name, reason) => {
+    const { user } = render(
+      <FirstAdminDialog {...dialogProps({ suggestedUsername: name })} />,
+    );
+    await user.type(getInput("Password"), "draft");
+    await user.click(getSubmit());
+
+    expect(submissions).toMatchObject([{ preventedByForm: true }]);
+    expect(getInput("Username")).toHaveFocus();
+    expect(getInput("Username")).toHaveValue(name);
+    expect(getInput("Username")).toHaveAttribute("aria-invalid", "true");
+    expect(getInput("Username")).toHaveAccessibleDescription(reason);
+    expect(screen.getByRole("alert")).toHaveTextContent(reason);
+    expect(getInput("Password")).toHaveValue("draft");
+    expect(getDialog()).not.toHaveTextContent("draft");
   });
 
   it("submits natively through Turn on and sign in and leaves the outcome to the server", async () => {

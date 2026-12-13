@@ -1852,14 +1852,15 @@ fn a_session_bootstrap_publishes_the_owner_and_its_browser_session_together() {
 #[test]
 fn a_bootstrap_session_coexists_with_later_sign_ins() {
     let dir = TempDir::new().unwrap();
-    let first = bootstrapped(&store_in(dir.path()), "Alice", PASSWORD);
-    let later = signed_in(&store_in(dir.path()), "alice", PASSWORD);
+    let password = "🔑";
+    let first = bootstrapped(&store_in(dir.path()), "Alice", password);
+    let later = signed_in(&store_in(dir.path()), "alice", password);
     let tokens = [first.token().as_str(), later.token().as_str()];
     assert!(
         tokens[0] != tokens[1],
         "the bootstrap and sign-in tokens are equal"
     );
-    assert_owner_with_sessions(dir.path(), first.account(), PASSWORD, &tokens);
+    assert_owner_with_sessions(dir.path(), first.account(), password, &tokens);
     let reopened = store_in(dir.path());
     for token in tokens {
         let account = resolved(&reopened, token).expect("both sessions resolve");
@@ -1925,12 +1926,6 @@ fn invalid_session_bootstrap_inputs_are_refused_before_anything_is_written() {
             "empty password",
             "Alice",
             "",
-            AccountStoreError::Password(PasswordError::TooShort),
-        ),
-        (
-            "seven-character password",
-            "Alice",
-            "seven c",
             AccountStoreError::Password(PasswordError::TooShort),
         ),
     ];

@@ -400,13 +400,7 @@ fn with_identity(
     marker.set_sensitive(true);
     let label = match &identity.caller {
         _ if shared => "anonymous".to_owned(),
-        Caller::Owner
-            if identity.mode == MultiUserMode::On
-                || identity.setup_allowed
-                || identity.resume_allowed =>
-        {
-            "owner".to_owned()
-        }
+        Caller::Owner if identity.is_host_owner() => "owner".to_owned(),
         Caller::Account(account) => format!("account:{}", account.id.as_str()),
         _ => "anonymous".to_owned(),
     };
@@ -1301,6 +1295,25 @@ mod tests {
         };
         state.sync_project_liveness(&entry).await;
         (dir, state, entry)
+    }
+
+    #[tokio::test]
+    async fn off_mode_setup_permission_is_not_worker_owner_authority() {
+        let (_dir, state, _) = proxy_harness().await;
+        let identity = refact_lsp::http::multiuser::resolve(
+            state.accounts.clone(),
+            Some("192.0.2.10:4000".parse().unwrap()),
+            &HeaderMap::new(),
+            false,
+        )
+        .await
+        .unwrap();
+        assert!(identity.setup_allowed);
+        let request = reqwest::Client::new().get("http://localhost/v1/auth/whoami");
+        let forwarded = with_identity(request, "marker", &identity, false)
+            .build()
+            .unwrap();
+        assert_eq!(forwarded.headers()[CALLER_HEADER], "anonymous");
     }
 
     #[tokio::test]

@@ -12,24 +12,26 @@ import {
 const question = "Summarize the fixture schedule.";
 const followup = "The later meeting is at noon.";
 
+function messageLinkButton(owner: Page) {
+  return owner
+    .getByTestId("message-footer")
+    .filter({ has: button(owner, "Edit message") })
+    .getByRole("button", { name: "Public link to this message", exact: true });
+}
+
 async function issue(
   owner: Page,
   kind: "chat" | "message" | "app",
   live = false,
 ) {
-  const name = `Public link to this ${kind}`;
   if (kind === "message") {
     await owner
       .getByRole("tabpanel")
       .getByText(question, { exact: true })
       .hover();
-    await owner
-      .getByTestId("message-footer")
-      .filter({ has: button(owner, "Edit message") })
-      .getByRole("button", { name, exact: true })
-      .click();
+    await messageLinkButton(owner).click();
   } else {
-    await button(owner, name).click();
+    await button(owner, `Public link to this ${kind}`).click();
   }
   const dialog = owner.getByRole("dialog", { name: "Public link" });
   const create = dialog.getByRole("button", { name: "Create link" });
@@ -141,13 +143,13 @@ test("a live message follows the guarded Edit action, not the new reply or neigh
   await startChat(owner, admin, question);
   const snapshot = await issue(owner, "message");
   await button(owner, "Done").click();
-  await owner.keyboard.press("Escape");
+  await expect(messageLinkButton(owner)).toBeFocused();
   const live = await issue(owner, "message", true);
-  await button(owner, "Done").click();
-  await owner.keyboard.press("Escape");
   const viewer = await remote();
   const view = await openPublic(viewer, live.link);
   await expect(viewer.getByText(question, { exact: true })).toBeVisible();
+  await button(owner, "Done").click();
+  await expect(messageLinkButton(owner)).toBeFocused();
   await owner
     .getByRole("tabpanel")
     .getByText(question, { exact: true })

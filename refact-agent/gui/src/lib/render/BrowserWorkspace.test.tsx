@@ -623,6 +623,55 @@ describe("workspace revalidation", () => {
     },
   );
 
+  it.each([false, true])(
+    "keeps only verified account setup available when the project stream is refused (resume: %s)",
+    async (resume) => {
+      info = {
+        ...off,
+        ...project,
+        setupAllowed: !resume,
+        ...(resume && { resumeAllowed: true }),
+      };
+      start();
+      await screen.findByText(workspace);
+      revoke();
+      const enable = await screen.findByRole("button", {
+        name: "Turn on multi-user mode…",
+      });
+      expectClosed();
+      expect(bus).toHaveBeenCalledOnce();
+      fireEvent.click(enable);
+      const dialog = screen.getByRole("dialog", {
+        name: resume
+          ? "Turn multi-user mode back on?"
+          : "Create your admin account",
+      });
+      const form = dialog.querySelector("form");
+      if (!form) throw new Error("Expected the project setup form");
+      if (resume) {
+        const field = form.querySelector('[name="action"]');
+        expect(field).toHaveValue("resume");
+        Object.defineProperty(form, "action", { value: field });
+        submitNatively(form);
+        expect(
+          window.sessionStorage.getItem(`refact:native-auth-form:${path}`),
+        ).toBe("enable");
+      }
+      expect(form.getAttribute("action")).toBe("v1/auth/enable");
+    },
+  );
+
+  it("does not offer setup if rechecking the project withdraws permission", async () => {
+    info = { ...off, ...project, setupAllowed: true };
+    start();
+    await screen.findByText(workspace);
+    info = { ...off, ...project };
+    revoke();
+    await screen.findByRole("button", { name: "Reload" });
+    expect(screen.queryByText("Turn on multi-user mode…")).toBeNull();
+    expectClosed();
+  });
+
   it("does not loop when a denied bus returns the same whoami session", async () => {
     info = { ...user, ...project };
     start();
