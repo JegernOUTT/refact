@@ -158,8 +158,21 @@ jobs:
           node-version: ${{ needs.resolve.outputs.node_version }}
       - run: npm ci --include=dev
         working-directory: refact-agent/gui
-      - run: npx --no-install playwright install --with-deps chromium
+      - name: Install Chromium and its Ubuntu dependencies
         working-directory: refact-agent/gui
+        shell: bash
+        run: |
+          set -euo pipefail
+          test -s /etc/apt/sources.list.d/ubuntu.sources
+          apt_config=$(sudo mktemp /etc/apt/apt.conf.d/zz-refact-playwright-XXXXXXXX)
+          trap 'sudo rm -f -- "$apt_config"' EXIT
+          sudo tee "$apt_config" >/dev/null <<'APT'
+          Dir::Etc::sourcelist "/etc/apt/sources.list.d/ubuntu.sources";
+          Dir::Etc::sourceparts "-";
+          APT::Update::Error-Mode "any";
+          APT::Get::List-Cleanup "false";
+          APT
+          npx --no-install playwright install --with-deps chromium
       - name: Execute required gui inventory
         env:
           SOURCE_SHA: ${{ needs.resolve.outputs.source_sha }}

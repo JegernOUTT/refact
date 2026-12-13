@@ -1523,11 +1523,54 @@ class InventoryTests(unittest.TestCase):
         gui = workflow['jobs']['gui']
         self.assertEqual(gui['runs-on'], 'ubuntu-24.04')
         steps = gui['steps']
-        install = next(i for i, step in enumerate(steps) if step.get('run') == 'npx --no-install playwright install --with-deps chromium')
+        command = 'npx --no-install playwright install --with-deps chromium'
+        install = next(i for i, step in enumerate(steps) if command in step.get('run', '').splitlines())
         execute = next(i for i, step in enumerate(steps) if step.get('name') == 'Execute required gui inventory')
         self.assertLess(install, execute)
-        self.assertEqual(steps[install]['working-directory'], 'refact-agent/gui')
-        self.assertNotIn('continue-on-error', steps[install])
+        step = steps[install]
+        self.assertEqual(step['working-directory'], 'refact-agent/gui')
+        self.assertNotIn('continue-on-error', step)
+        self.assertNotIn('if', step)
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            ubuntu = root / 'sources.list.d/ubuntu.sources'
+            ubuntu.parent.mkdir()
+            extra = ubuntu.with_name('microsoft-prod.list')
+            extra.write_text('unrelated repository')
+            parts = root / 'apt.conf.d'
+            parts.mkdir()
+            script = step['run'].replace('/etc/apt/', './')
+            stubs = r"""
+                sudo() { case "$1" in mktemp|tee|rm) "$@" ;; *) exit 99 ;; esac; }
+                npx() {
+                    echo "npx $*"
+                    cat apt.conf.d/zz-refact-playwright-*
+                    return "$INSTALL_STATUS"
+                }
+            """
+
+            def run_install(status):
+                return subprocess.run(['bash', '-eu', '-c', stubs + script], cwd=root,
+                                      env={**os.environ, 'INSTALL_STATUS': str(status)},
+                                      capture_output=True, text=True)
+
+            ubuntu.write_text('Ubuntu mirror')
+            for status in (0, 41):
+                result = run_install(status)
+                self.assertEqual(result.returncode, status, result.stderr)
+                self.assertEqual(result.stdout.splitlines(), [
+                    command, 'Dir::Etc::sourcelist "./sources.list.d/ubuntu.sources";',
+                    'Dir::Etc::sourceparts "-";', 'APT::Update::Error-Mode "any";',
+                    'APT::Get::List-Cleanup "false";',
+                ])
+                self.assertEqual(list(parts.iterdir()), [])
+                self.assertEqual(ubuntu.read_text(), 'Ubuntu mirror')
+                self.assertEqual(extra.read_text(), 'unrelated repository')
+            ubuntu.unlink()
+            missing = run_install(0)
+            self.assertNotEqual(missing.returncode, 0)
+            self.assertEqual(missing.stdout, '')
+            self.assertEqual(list(parts.iterdir()), [])
 
     def test_performance_uses_the_engine_test_stack_without_skipping_fixtures(self):
         import yaml
