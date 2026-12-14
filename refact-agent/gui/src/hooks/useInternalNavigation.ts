@@ -132,6 +132,7 @@ async function memberChatMetadata(
 
 const useAppStore = useStore.withTypes<AppStore>();
 export const INTERNAL_NAVIGATION_TIMEOUT_MS = 15_000;
+const LOCAL_PROGRESS_DELAY_MS = 350;
 export type NavigationOutcome = "opened" | "failed" | "superseded" | "busy";
 type LocalTaskChatContext = {
   task: TaskMeta;
@@ -163,8 +164,7 @@ export function useInternalNavigation({
   localContext.current = localTaskChatContext;
   const inFlight = useRef(false);
   const cancellation = useRef<AbortController | null>(null);
-  const [pending, setPending] = useState(false);
-  const [localPending, setLocalPending] = useState(false);
+  const [progress, setProgress] = useState<"quiet" | "visible" | null>(null);
   const [error, setError] = useState<string | null>(null);
   useEffect(() => {
     mounted.current = true;
@@ -238,8 +238,8 @@ export function useInternalNavigation({
       }
       if (inFlight.current) return "busy";
       inFlight.current = true;
-      setPending(true);
-      setLocalPending(Boolean(local ?? directAgent));
+      const delayProgress = Boolean(local ?? directAgent);
+      setProgress(delayProgress ? "quiet" : "visible");
       setError(null);
       const initial = store.getState();
       const endpoint = getEngineEndpointIdentity(initial.config);
@@ -304,6 +304,11 @@ export function useInternalNavigation({
         deadline.timedOut = true;
         controller.abort();
       }, INTERNAL_NAVIGATION_TIMEOUT_MS);
+      const progressTimer = delayProgress
+        ? setTimeout(() => {
+            if (!controller.signal.aborted) setProgress("visible");
+          }, LOCAL_PROGRESS_DELAY_MS)
+        : undefined;
       const read = async <T>(request: {
         abort: () => void;
         unwrap: () => Promise<T>;
@@ -599,13 +604,11 @@ export function useInternalNavigation({
         unsubscribe();
         for (const stop of release) stop();
         clearTimeout(timer);
+        clearTimeout(progressTimer);
         controller.signal.removeEventListener("abort", onAbort);
         if (cancellation.current === controller) cancellation.current = null;
         inFlight.current = false;
-        if (mounted.current) {
-          setPending(false);
-          setLocalPending(false);
-        }
+        if (mounted.current) setProgress(null);
       }
     },
     [
@@ -664,8 +667,8 @@ export function useInternalNavigation({
     navigateWithOutcome,
     navigateKnownAgent,
     navigateLocalTaskChat,
-    pending,
-    showProgress: pending && !localPending,
+    pending: progress !== null,
+    showProgress: progress === "visible",
     error,
   };
 }

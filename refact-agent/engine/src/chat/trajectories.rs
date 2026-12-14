@@ -2278,6 +2278,9 @@ async fn indexed_candidate_paths_in_dirs(
     let app = AppState::from_gcx(gcx.clone()).await;
     for dir in dirs {
         if READ_ONLY_WORKSPACE_LOOKUP.try_with(|_| ()).is_ok() {
+            app.chat
+                .trajectory_index_coordinator
+                .record_listing_caller(caller);
             let index = match fs::symlink_metadata(dir.join("index.json")).await {
                 Ok(meta) if meta.is_file() && !meta.file_type().is_symlink() => {
                     fs::read(dir.join("index.json"))
@@ -2624,32 +2627,6 @@ async fn find_normal_snapshot_file(
     None
 }
 
-async fn first_normal_trajectory_candidate(
-    gcx: Arc<GlobalContext>,
-    chat_id: &str,
-) -> Option<ValidTrajectoryCandidate> {
-    let direct = direct_normal_trajectory_candidate_paths(gcx.clone(), chat_id).await;
-    let seen: std::collections::HashSet<_> = direct.iter().cloned().collect();
-    if let Some(found) = first_valid_trajectory_candidate(direct, chat_id).await {
-        return Some(found);
-    }
-    let indexed = indexed_candidate_paths_in_dirs(
-        &gcx,
-        &get_all_trajectories_dirs(gcx.clone()).await,
-        chat_id,
-        trajectory_index::TrajectoryIndexListingCaller::ChatPathLookup,
-    )
-    .await;
-    first_valid_trajectory_candidate(
-        indexed
-            .into_iter()
-            .filter(|path| !seen.contains(path))
-            .collect(),
-        chat_id,
-    )
-    .await
-}
-
 /// Whether a saved chat with exactly this ID exists.
 pub async fn trajectory_file_exists(gcx: Arc<GlobalContext>, chat_id: &str) -> bool {
     find_trajectory_file(gcx, chat_id).await.is_some()
@@ -2777,9 +2754,15 @@ async fn find_validated_trajectory_path_for_source(
     gcx: Arc<GlobalContext>,
     chat_id: &str,
     source: &TrajectorySourceIdentity,
+    root_chat_id: Option<&str>,
 ) -> Option<PathBuf> {
     match source {
-        TrajectorySourceIdentity::Normal => find_normal_trajectory_path(gcx, chat_id).await,
+        TrajectorySourceIdentity::Normal => match root_chat_id {
+            Some(root) => find_normal_snapshot_file(gcx, chat_id, Some(root), true)
+                .await
+                .map(|candidate| candidate.path),
+            None => find_normal_trajectory_path(gcx, chat_id).await,
+        },
         TrajectorySourceIdentity::Buddy => {
             let dirs = get_buddy_conversations_dir(gcx)
                 .await
@@ -2791,8 +2774,10 @@ async fn find_validated_trajectory_path_for_source(
         TrajectorySourceIdentity::Task {
             ..
         } => {
-            let dirs = list_task_trajectory_dirs(&gcx).await;
-            find_validated_trajectory_path_in_dirs(chat_id, dirs).await
+            let paths = task_trajectory_candidate_paths(gcx, chat_id).await;
+            first_valid_trajectory_candidate(paths, chat_id)
+                .await
+                .map(|candidate| candidate.path)
         }
     }
 }
@@ -2950,26 +2935,28 @@ pub async fn find_trajectory_path_for_active_chat(
     chat_id: &str,
 ) -> Option<PathBuf> {
     validate_trajectory_id(chat_id).ok()?;
-    let source = {
-        let session_arc = sessions.read().await.get(chat_id).cloned();
-        match session_arc {
-            Some(arc) => {
-                let session = arc.lock().await;
-                TrajectorySourceIdentity::from_session(&session)
-            }
-            None => {
-                return find_trajectory_or_buddy_path(gcx, chat_id).await;
-            }
-        }
+    let session = sessions.read().await.get(chat_id).cloned();
+    let Some(session) = session else {
+        return find_trajectory_or_buddy_path(gcx, chat_id).await;
     };
-    find_validated_trajectory_path_for_source(gcx, chat_id, &source).await
+    let (source, root) = {
+        let session = session.lock().await;
+        (
+            TrajectorySourceIdentity::from_session(&session),
+            session.thread.root_chat_id.clone(),
+        )
+    };
+    find_validated_trajectory_path_for_source(gcx, chat_id, &source, root.as_deref()).await
 }
 
 async fn find_trajectory_or_buddy_file(
     gcx: Arc<GlobalContext>,
     chat_id: &str,
 ) -> Option<ValidTrajectoryCandidate> {
-    find_trajectory_candidate_with_worker_refusal(gcx, chat_id, false).await.ok().flatten()
+    find_trajectory_candidate_with_worker_refusal(gcx, chat_id, false)
+        .await
+        .ok()
+        .flatten()
 }
 
 async fn find_trajectory_candidate_with_worker_refusal(
@@ -2980,18 +2967,48 @@ async fn find_trajectory_candidate_with_worker_refusal(
     if validate_trajectory_id(chat_id).is_err() {
         return Ok(None);
     }
-    if let Some(found) = first_normal_trajectory_candidate(gcx.clone(), chat_id).await {
-        return Ok(Some(found));
+    let direct = direct_normal_trajectory_candidate_paths(gcx.clone(), chat_id).await;
+    for path in &direct {
+        if let Some(found) = read_valid_trajectory_candidate(path.clone(), chat_id).await {
+            return Ok(Some(found));
+        }
     }
-    let mut candidates = task_trajectory_candidate_paths(gcx.clone(), chat_id).await;
+
+    // Probe just this filename. Only collisions need the index to distinguish an indexed
+    // conversation from the legacy nested fallback, which ranks below task and buddy files.
+    let (mut nested, mut candidates) = tokio::join!(
+        nested_chat_folder_candidate_paths(gcx.clone(), chat_id),
+        task_trajectory_candidate_paths(gcx.clone(), chat_id),
+    );
+    nested.retain(|path| !direct.contains(path));
     let task_count = candidates.len();
-    if let Ok(buddy_dir) = get_buddy_conversations_dir(gcx.clone()).await {
-        if let Some(buddy_path) = safe_trajectory_file_in_dir(&buddy_dir, chat_id).await {
-            candidates.push(buddy_path);
+    if let Ok(dir) = get_buddy_conversations_dir(gcx.clone()).await {
+        if is_real_dir(&dir).await {
+            if let Some(path) = safe_trajectory_file_in_dir(&dir, chat_id).await {
+                candidates.push(path);
+            }
+        }
+    }
+    if !nested.is_empty() && nested.len() + candidates.len() > 1 {
+        let indexed = indexed_candidate_paths_in_dirs(
+            &gcx,
+            &get_all_trajectories_dirs(gcx.clone()).await,
+            chat_id,
+            trajectory_index::TrajectoryIndexListingCaller::ChatPathLookup,
+        )
+        .await;
+        for path in indexed {
+            let Some(index) = nested.iter().position(|p| *p == path) else {
+                continue;
+            };
+            let path = nested.remove(index);
+            if let Some(found) = read_valid_trajectory_candidate(path, chat_id).await {
+                return Ok(Some(found));
+            }
         }
     }
     let mut invalid_worker = false;
-    for (index, path) in candidates.into_iter().enumerate() {
+    for (index, path) in candidates.into_iter().chain(nested).enumerate() {
         if let Some(found) = read_valid_trajectory_candidate(path.clone(), chat_id).await {
             return Ok(Some(found));
         }
@@ -2999,14 +3016,10 @@ async fn find_trajectory_candidate_with_worker_refusal(
             invalid_worker = is_worker_backing(gcx.clone(), &path).await;
         }
     }
-    let nested = nested_chat_folder_candidate_paths(gcx.clone(), chat_id).await;
-    let found = first_valid_trajectory_candidate(nested, chat_id).await;
-    if found.is_none() && refuse_invalid_worker
-        && (invalid_worker || has_unsafe_worker_leaf(gcx, chat_id).await)
-    {
+    if refuse_invalid_worker && (invalid_worker || has_unsafe_worker_leaf(gcx, chat_id).await) {
         return Err(InvalidWorkerBacking);
     }
-    Ok(found)
+    Ok(None)
 }
 
 async fn read_existing_trajectory_object(
@@ -4412,7 +4425,10 @@ pub(super) async fn find_session_restore_candidate(
     chat_id: &str,
 ) -> Result<Option<ValidTrajectoryCandidate>, InvalidWorkerBacking> {
     READ_ONLY_WORKSPACE_LOOKUP
-        .scope((), find_trajectory_candidate_with_worker_refusal(gcx, chat_id, true))
+        .scope(
+            (),
+            find_trajectory_candidate_with_worker_refusal(gcx, chat_id, true),
+        )
         .await
 }
 
@@ -15459,6 +15475,59 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn linked_chat_navigation_does_not_list_or_repair_unrelated_history() {
+        let workspace = tempfile::tempdir().unwrap();
+        let (gcx, app) = make_app_with_workspace(workspace.path()).await;
+        let root = normalized_test_path(workspace.path()).join(".refact");
+        let normal = root.join("trajectories");
+        let task = root.join("tasks/board/trajectories");
+        let child = normal.join("root-fallback/child.json");
+        let planner = task.join("planner/plan.json");
+        let worker = task.join("agents/worker/card.json");
+        write_trajectory_file_with_metadata(&child, "child", "Child", "2024-01-01T00:00:00Z", "a")
+            .await;
+        let owner = task_meta("board", "planner", None, None, Some("plan"));
+        let agent = task_meta("board", "agents", Some("worker"), Some("T-1"), Some("plan"));
+        write_task_trajectory_file_with_user_message(&planner, "plan", "Planner", "b", &owner)
+            .await;
+        write_task_trajectory_file_with_user_message(&worker, "card", "Worker", "c", &agent).await;
+        let index = normal.join("index.json");
+        fs::write(&index, "{broken").await.unwrap();
+        let caller = trajectory_index::TrajectoryIndexListingCaller::ChatPathLookup;
+        let before = listing_calls_for(&app, caller);
+        for (id, path, title, message) in [
+            ("child", child, "Child", "a"),
+            ("plan", planner, "Planner", "b"),
+            ("card", worker, "Worker", "c"),
+        ] {
+            let response = handle_v1_trajectories_get(
+                State(app.clone()),
+                AxumPath(id.to_owned()),
+                axum::extract::Query(TrajectoryGetQuery {
+                    metadata_only: true,
+                }),
+            )
+            .await
+            .unwrap();
+            let body = hyper::body::to_bytes(response.into_body()).await.unwrap();
+            let meta: Value = serde_json::from_slice(&body).unwrap();
+            assert_eq!(meta["id"], id);
+            assert_eq!(meta["title"], title);
+            assert!(meta.get("messages").is_none());
+            let restored = find_session_restore_candidate(gcx.clone(), id)
+                .await
+                .ok()
+                .flatten()
+                .expect("valid saved chat");
+            assert_same_path(restored.path(), &path);
+            assert_eq!(restored.json["messages"][0]["content"], message);
+            assert_eq!(meta["task_meta"], restored.json["task_meta"]);
+        }
+        assert_eq!(listing_calls_for(&app, caller), before);
+        assert_eq!(fs::read_to_string(index).await.unwrap(), "{broken");
+    }
+
+    #[tokio::test]
     async fn direct_chat_path_lookup_does_not_list_or_rebuild_index() {
         for own_folder in [false, true] {
             let workspace = tempfile::tempdir().unwrap();
@@ -15532,6 +15601,58 @@ mod tests {
         assert_same_optional_path(find_trajectory_path(gcx.clone(), chat_id).await, &indexed);
         tokio::fs::write(&indexed, "{corrupt").await.unwrap();
         assert_same_optional_path(find_trajectory_path(gcx, chat_id).await, &task);
+    }
+
+    #[tokio::test]
+    async fn linked_chat_navigation_respects_indexed_and_unindexed_collisions() {
+        let workspace = tempfile::tempdir().unwrap();
+        let (gcx, app) = make_app_with_workspace(workspace.path()).await;
+        let root = normalized_test_path(workspace.path()).join(".refact");
+        let normal = root.join("trajectories");
+        let nested = normal.join("parent/shared.json");
+        let task = root.join("tasks/t/trajectories/planner/shared.json");
+        write_trajectory_file(&nested, "shared", "Nested", "2024-01-01T00:00:00Z").await;
+        write_trajectory_file(&task, "shared", "Planner", "2024-01-01T00:00:01Z").await;
+        let restore = || find_session_restore_candidate(gcx.clone(), "shared");
+        let caller = trajectory_index::TrajectoryIndexListingCaller::ChatPathLookup;
+        let before = listing_calls_for(&app, caller);
+        let saved = restore().await.ok().flatten().unwrap();
+        assert_same_path(saved.path(), &task);
+        assert!(listing_calls_for(&app, caller) > before);
+        let entries = trajectory_index::rebuild_trajectory_index_from_disk(&normal, None)
+            .await
+            .unwrap();
+        assert_eq!(entries[0].file_name, "parent/shared.json");
+        let saved = restore().await.ok().flatten().unwrap();
+        assert_same_path(saved.path(), &nested);
+        let get = |metadata_only| {
+            handle_v1_trajectories_get(
+                State(app.clone()),
+                AxumPath("shared".into()),
+                axum::extract::Query(TrajectoryGetQuery {
+                    metadata_only,
+                }),
+            )
+        };
+        let response = get(true).await.unwrap();
+        let body = hyper::body::to_bytes(response.into_body()).await.unwrap();
+        let metadata: Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(metadata["title"], "Nested");
+
+        fs::remove_file(&nested).await.unwrap();
+        let deep = format!("{}0{}", "[".repeat(150), "]".repeat(150));
+        let malformed = format!(r#"{{"id":"shared","messages":[],"ignored":{deep}}}"#);
+        fs::write(normal.join("shared.json"), malformed)
+            .await
+            .unwrap();
+        let saved = restore().await.ok().flatten().unwrap();
+        assert_same_path(saved.path(), &task);
+        for metadata_only in [true, false] {
+            let response = get(metadata_only).await.unwrap();
+            let body = hyper::body::to_bytes(response.into_body()).await.unwrap();
+            let data: Value = serde_json::from_slice(&body).unwrap();
+            assert_eq!(data["title"], "Planner");
+        }
     }
 
     #[tokio::test]
@@ -16657,6 +16778,18 @@ mod tests {
         let err = get(true).await.unwrap_err();
         assert_eq!(err.status_code, StatusCode::UNPROCESSABLE_ENTITY);
         assert!(get(false).await.is_ok());
+
+        for invalid in [
+            json!({ "id": "other", "messages": [] }),
+            json!({ "id": chat_id, "messages": {} }),
+            json!({ "id": chat_id }),
+        ] {
+            fs::write(&path, invalid.to_string()).await.unwrap();
+            for metadata_only in [true, false] {
+                let error = get(metadata_only).await.unwrap_err();
+                assert_eq!(error.status_code, StatusCode::NOT_FOUND);
+            }
+        }
     }
 
     #[tokio::test]
@@ -26300,13 +26433,16 @@ mod tests {
             .await
             .insert(chat_id.to_string(), session_arc);
 
-        let response = handle_v1_trajectory_path(State(app), AxumPath(chat_id.to_string()))
+        let caller = trajectory_index::TrajectoryIndexListingCaller::ChatPathLookup;
+        let before = listing_calls_for(&app, caller);
+        let response = handle_v1_trajectory_path(State(app.clone()), AxumPath(chat_id.to_string()))
             .await
             .unwrap();
         assert_eq!(response.status(), StatusCode::OK);
         let body = hyper::body::to_bytes(response.into_body()).await.unwrap();
         let payload: serde_json::Value = serde_json::from_slice(&body).unwrap();
         assert_same_path_str(payload["path"].as_str().unwrap(), &path);
+        assert_eq!(listing_calls_for(&app, caller), before);
     }
 
     #[serial(trajectory_perf)]

@@ -366,6 +366,7 @@ describe("useInternalNavigation local task chats", () => {
     };
     context.board.cards = [card];
     const { result, store } = setup(context);
+    vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
     let navigation!: Promise<boolean>;
     act(() => {
       navigation = result.current.navigateLocalTaskChat(
@@ -375,6 +376,11 @@ describe("useInternalNavigation local task chats", () => {
       );
     });
     await started.promise;
+    expect(result.current.showProgress).toBe(false);
+    act(() => {
+      vi.advanceTimersByTime(400);
+    });
+    expect(result.current.showProgress).toBe(true);
     publishTaskProjection(store, "task.board", {
       ...context.board,
       cards: [{ ...card, id: "T-2" }],
@@ -383,6 +389,7 @@ describe("useInternalNavigation local task chats", () => {
       response.resolve();
       expect(await navigation).toBe(false);
     });
+    expect(result.current.showProgress).toBe(false);
     expect(result.current.error).toContain("not a current planner or agent");
     expect(store.getState().chat.threads.child).toBeUndefined();
   });
@@ -511,6 +518,10 @@ describe("useInternalNavigation local task chats", () => {
         navigation = result.current.navigateLocalTaskChat("child", "task-1");
       });
       await started.promise;
+      act(() => {
+        vi.advanceTimersByTime(350);
+      });
+      expect(result.current.showProgress).toBe(true);
       if (change === "scope") rerender({ scope: "other", context });
       await act(async () => {
         if (change === "endpoint")
@@ -521,10 +532,13 @@ describe("useInternalNavigation local task chats", () => {
           store.dispatch(updateConfig({ dev: true }));
         }
         if (change === "timeout")
-          await vi.advanceTimersByTimeAsync(INTERNAL_NAVIGATION_TIMEOUT_MS);
+          await vi.advanceTimersByTimeAsync(
+            INTERNAL_NAVIGATION_TIMEOUT_MS - 350,
+          );
         expect(await navigation).toBe(false);
       });
       expect(result.current.pending).toBe(false);
+      expect(result.current.showProgress).toBe(false);
       if (change === "timeout")
         expect(result.current.error).toMatch(/timed out/);
       await act(async () => {
@@ -560,8 +574,8 @@ describe("useInternalNavigation direct agents", () => {
     change_seq: 1,
   } as BackgroundAgentSummary;
 
-  it.each(["direct", "generic", "unknown", "descendant"])(
-    "waits quietly only for known direct selections: %s",
+  it.each(["direct", "fast direct", "generic", "unknown", "descendant"])(
+    "delays feedback only for known direct selections: %s",
     async (intent) => {
       const started = deferred();
       const response = deferred();
@@ -589,6 +603,7 @@ describe("useInternalNavigation direct agents", () => {
           : []),
         ...(intent === "unknown" ? [] : [agent]),
       ]);
+      vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
       let navigation!: Promise<boolean>;
       act(() => {
         navigation =
@@ -601,11 +616,19 @@ describe("useInternalNavigation direct agents", () => {
       expect(result.current.showProgress).toBe(
         intent === "generic" || intent === "unknown",
       );
+      act(() => {
+        vi.advanceTimersByTime(intent === "fast direct" ? 300 : 400);
+      });
+      expect(result.current.showProgress).toBe(intent !== "fast direct");
       expect(store.getState().chat.current_thread_id).toBe(source);
       await act(async () => {
         response.resolve();
         expect(await navigation).toBe(true);
       });
+      act(() => {
+        vi.advanceTimersByTime(400);
+      });
+      expect(result.current.showProgress).toBe(false);
       expect(store.getState().chat.threads.child?.thread).toMatchObject({
         parent_id: "pane-parent",
         link_type: "subagent",

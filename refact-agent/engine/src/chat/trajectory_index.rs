@@ -1416,7 +1416,7 @@ impl TrajectoryIndexCoordinator {
         self.listing_counter_scope.snapshot()
     }
 
-    fn record_listing_caller(&self, caller: TrajectoryIndexListingCaller) {
+    pub(super) fn record_listing_caller(&self, caller: TrajectoryIndexListingCaller) {
         self.listing_counter_scope.record_listing_caller(caller);
     }
 

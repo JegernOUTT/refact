@@ -140,22 +140,28 @@ test("a hung metadata preflight surfaces a timeout error and the next click stil
   await page.goto(`/tests/e2e/linked-navigation.html?task=${taskId}`);
   await expect(transcriptOf(page, plannerA)).toBeVisible();
 
-  await page.clock.install();
+  const now = new Date();
+  await page.clock.install({ time: now });
+  await page.clock.pauseAt(new Date(now.getTime() + 5000));
   await openFromSwitcher(page, `Open chat ${titles[plannerB]}`);
   const pending = page
     .getByRole("status")
     .filter({ hasText: /Opening linked target(?:…|\.\.\.)/ });
   await expect.poll(() => mock.metadata).toEqual([plannerB]);
-  // The task switcher is a trusted local target: retain the current transcript
-  // without a global loading notice while metadata authorization is pending.
+  await page.clock.runFor(300);
   await expect(pending).toHaveCount(0);
   await expect(transcriptOf(page, plannerA)).toBeVisible();
 
-  await page.clock.fastForward(15_000);
+  await page.clock.runFor(100);
+  await expect(pending).toBeVisible();
+  await expect(transcriptOf(page, plannerA)).toBeVisible();
+
+  await page.clock.fastForward(14_600);
   await expect(page.getByRole("alert")).toContainText("timed out");
   await expect(pending).toHaveCount(0);
   await expect(transcriptOf(page, plannerA)).toBeVisible();
 
+  await page.clock.resume();
   mock.holdMetadata.delete(plannerB);
   await openFromSwitcher(page, `Open chat ${titles[plannerB]}`);
   await expect(transcriptOf(page, plannerB)).toBeVisible();

@@ -759,6 +759,9 @@ export function TrajectoryBar({
           )}
           {panel === "agents" && (
             <div className={styles.stack}>
+              {navigation.showProgress && (
+                <div role="status">Opening linked target...</div>
+              )}
               {!agents.length && "No active agents"}
               {agents.map((agent) => (
                 <button
