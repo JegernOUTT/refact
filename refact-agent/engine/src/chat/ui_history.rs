@@ -645,9 +645,32 @@ impl Write for BoundedRow {
     }
 }
 
+fn archive_message(message: &ChatMessage) -> Cow<'_, ChatMessage> {
+    let blocks = message.thinking_blocks.as_deref().unwrap_or_default();
+    let has_replay_data =
+        |block: &Value| block["type"] == "reasoning" && block.get("encrypted_content").is_some();
+    if message.role != "assistant" || !blocks.iter().any(has_replay_data) {
+        return Cow::Borrowed(message);
+    }
+
+    let mut row = message.clone();
+    for block in row.thinking_blocks.iter_mut().flatten() {
+        if block["type"] != "reasoning" {
+            continue;
+        }
+        if let Some(fields) = block.as_object_mut() {
+            fields.shift_remove("encrypted_content");
+        }
+    }
+    Cow::Owned(row)
+}
+
 fn encode_row(message: &ChatMessage, limit: usize) -> Option<(usize, Box<RawValue>)> {
-    let mut row = BoundedRow { remaining: Remaining(limit), bytes: Vec::new() };
-    serde_json::to_writer(&mut row, message).ok()?;
+    let mut row = BoundedRow {
+        remaining: Remaining(limit),
+        bytes: Vec::new(),
+    };
+    serde_json::to_writer(&mut row, &archive_message(message)).ok()?;
     let size = row.bytes.len();
     let text = String::from_utf8(row.bytes).ok()?;
     Some((size, RawValue::from_string(text).ok()?))
@@ -1060,6 +1083,72 @@ mod tests {
         let full_size = wire_size(&messages[0], PAGE_BYTES).unwrap();
         assert!(encode_row(&messages[0], full_size - 1).is_none());
         assert_eq!(encode_row(&messages[0], full_size).unwrap().0, full_size);
+    }
+
+    #[test]
+    fn archive_fits_tool_pairs_without_charging_for_encrypted_reasoning() {
+        let mut messages = Vec::new();
+        let encrypted = "z".repeat(64 * 1024);
+        let summary = json!([{"type": "summary_text", "text": "Checking results"}]);
+        let signed = json!({
+            "type": "thinking", "thinking": "Keep this", "signature": "sig=",
+            "encrypted_content": "not a Responses reasoning block",
+        });
+        for i in 0..16 {
+            let id = format!("call-{i}");
+            let mut reply = ChatMessage::new("assistant".into(), String::new());
+            reply.thinking_blocks = Some(vec![
+                signed.clone(),
+                json!({
+                    "type": "reasoning", "id": i.to_string(),
+                    "summary": summary, "encrypted_content": encrypted,
+                }),
+            ]);
+            reply.tool_calls = Some(
+                serde_json::from_value(json!([{
+                    "id": id, "type": "function",
+                    "function": {"name": "search", "arguments": "{}"},
+                }]))
+                .unwrap(),
+            );
+            let mut result = ChatMessage::new("tool".into(), format!("result {i}"));
+            result.tool_call_id = id;
+            messages.extend([reply, result]);
+        }
+
+        let (start, rows) = encode_page_rows(messages.len(), &messages, messages.len());
+        assert_eq!(start, 0);
+        assert_eq!(rows.len(), messages.len());
+        assert!(wire_size(&rows, PAGE_BYTES).is_some());
+        for (i, pair) in rows.chunks_exact(2).enumerate() {
+            let reply: Value = serde_json::from_str(pair[0].get()).unwrap();
+            let result: Value = serde_json::from_str(pair[1].get()).unwrap();
+            let id = format!("call-{i}");
+            assert_eq!(reply["tool_calls"][0]["id"], id);
+            assert_eq!(result["tool_call_id"], id);
+            assert_eq!(result["content"], format!("result {i}"));
+            assert_eq!(reply["thinking_blocks"][0], signed);
+            let reasoning = &reply["thinking_blocks"][1];
+            assert_eq!(reasoning["summary"], summary);
+            assert_eq!(reasoning["id"], i.to_string());
+            assert!(reasoning.get("encrypted_content").is_none());
+            let original = messages[i * 2].thinking_blocks.as_ref().unwrap();
+            assert_eq!(original[1]["encrypted_content"], encrypted);
+        }
+    }
+
+    #[test]
+    fn archive_preserves_unrelated_payloads_and_bounds_visible_data() {
+        let mut message = ChatMessage::new("tool".into(), "tool output".into());
+        message.thinking_blocks = Some(vec![json!({
+            "type": "reasoning", "encrypted_content": "not an assistant message",
+        })]);
+        let (_, row) = encode_row(&message, PAGE_BYTES).unwrap();
+        assert_eq!(row.get(), serde_json::to_string(&message).unwrap());
+
+        message.role = "assistant".into();
+        message.reasoning_content = Some("x".repeat(PAGE_BYTES));
+        assert!(encode_row(&message, PAGE_BYTES).is_none());
     }
 
     #[test]
