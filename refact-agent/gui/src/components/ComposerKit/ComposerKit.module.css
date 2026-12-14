@@ -88,10 +88,6 @@
   transform: rotate(180deg);
 }
 
-.popover > div {
-  padding: var(--rf-space-1);
-}
-
 .panel {
   display: flex;
   min-width: 0;
@@ -636,11 +632,7 @@ button.row:disabled {
 }
 
 .tooltipChip.tooltipChip {
-  padding: var(--rf-space-1) var(--rf-space-2);
-  border-radius: var(--rf-radius-chip);
   background: var(--rf-surface-3);
-  font-size: var(--rf-text-1);
-  line-height: var(--rf-line-1);
 }
 
 .tooltip {

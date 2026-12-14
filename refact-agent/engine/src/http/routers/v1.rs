@@ -33,6 +33,7 @@ use crate::providers::http::{
 
 pub mod browser_settings;
 pub mod tool_jobs;
+mod workspaces;
 
 pub fn make_v1_router(app_state: AppState) -> Router<AppState> {
     if crate::wiring::server::hooks().is_none() {
@@ -45,7 +46,8 @@ pub fn make_v1_router(app_state: AppState) -> Router<AppState> {
         .merge(tool_jobs::router())
         .merge(task_chats_routes())
         .merge(providers_routes())
-        .merge(browser_settings_routes());
+        .merge(browser_settings_routes())
+        .merge(workspaces::router());
 
     let builder = crate::wiring::http::apply(builder, &app_state);
     builder

@@ -26,7 +26,7 @@ describe("Dashboard composition", () => {
     server.use(http.get("*/v1/tasks", () => HttpResponse.json([])));
   });
 
-  it("keeps Buddy, filters and the main stream without the removed home sections", async () => {
+  it("places Workspaces between the search bar and the main stream", async () => {
     const { store, user, container } = render(<Dashboard />);
     act(() => {
       store.dispatch(setBackendStatus({ status: "online" }));
@@ -47,10 +47,29 @@ describe("Dashboard composition", () => {
     expect(container.querySelector(".rf-stagger > :first-child")).toBe(
       screen.getByRole("region", { name: "Home Buddy" }),
     );
-    expect(container.querySelectorAll(".rf-stagger > *")).toHaveLength(3);
+    expect(
+      container.querySelector(".rf-stagger > :nth-child(2)"),
+    ).toContainElement(screen.getByRole("searchbox"));
+    expect(container.querySelector(".rf-stagger > :nth-child(3)")).toBe(
+      screen.getByRole("region", { name: "Workspaces" }),
+    );
+    expect(container.querySelectorAll(".rf-stagger > *")).toHaveLength(4);
     await user.click(screen.getByRole("combobox", { name: "Type" }));
     await user.click(screen.getByRole("option", { name: /^Tasks/ }));
     expect(screen.getByTestId("main-stream")).toHaveTextContent("task:");
+  });
+
+  it("keeps IDE Home free of web workspace controls", () => {
+    const { store } = render(<Dashboard />, {
+      preloadedState: {
+        config: { host: "vscode", lspPort: 8001, themeProps: {} },
+      },
+    });
+    act(() => {
+      store.dispatch(setBackendStatus({ status: "online" }));
+    });
+    expect(screen.getByRole("searchbox")).toBeInTheDocument();
+    expect(screen.queryByRole("region", { name: "Workspaces" })).toBeNull();
   });
 
   it("preserves offline, loading and error states instead of rendering the stream", () => {

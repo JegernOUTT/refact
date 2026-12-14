@@ -18,6 +18,12 @@ import {
   closePaneTab,
   addSurfaceToPane,
 } from "../Workspace/workspaceSlice";
+import {
+  createWorkspace,
+  DEFAULT_WORKSPACE_ID,
+  removeWorkspace,
+  switchWorkspace,
+} from "../Workspace/namedWorkspaces";
 import { collectTabIds, findLeafByTab } from "../ChatPanes/panesTree";
 import type { AppWorkspace } from "./appWorkspace";
 import { paneToAppLayout } from "./appLayout";
@@ -112,6 +118,241 @@ afterEach(() => {
   vi.restoreAllMocks();
   vi.useRealTimers();
 });
+describe("app workspace ownership", () => {
+  const acknowledgeSave = () =>
+    vi.spyOn(globalThis, "fetch").mockImplementation((_url, options) => {
+      const { workspace } = JSON.parse(String(options?.body)) as {
+        workspace: AppWorkspace;
+      };
+      return Promise.resolve(
+        new Response(
+          JSON.stringify({
+            app_workspace: { ...workspace, revision: workspace.revision + 1 },
+          }),
+        ),
+      );
+    });
+
+  test("a snapshot and a bound tool request cannot activate an inactive workspace", async () => {
+    vi.useFakeTimers();
+    const fetchMock = vi
+      .spyOn(globalThis, "fetch")
+      .mockRejectedValue(new Error("Unexpected save"));
+    const store = setup();
+    store.dispatch(createWorkspace({ name: "Other" }));
+    store.dispatch(openTab("chat:b"));
+    const before = store.getState().workspace;
+    store.dispatch({ type: "test/snapshot", payload: remoteWorkspace(7) });
+    store.dispatch(
+      openRequestedApp({ appId, chatId: "a", name: "App", bindingId }),
+    );
+    expect(store.getState().workspace).toEqual(before);
+    expect(store.getState().apps.views).toEqual({});
+    store.dispatch(switchWorkspace(DEFAULT_WORKSPACE_ID));
+    expect(
+      collectTabIds(store.getState().workspace.groups["chat:a"]!.root),
+    ).toEqual(["chat:a", `app:${bindingId}`]);
+    await vi.advanceTimersByTimeAsync(500);
+    expect(fetchMock).not.toHaveBeenCalled();
+  });
+
+  test("background snapshots and deferred tools preserve the selected chat", () => {
+    const store = setup(true, false);
+    const intent = openRequestedApp({
+      appId,
+      name: "App",
+      chatId: "a",
+      bindingId,
+    });
+    store.dispatch(intent);
+    store.dispatch(openTab("chat:b"));
+    store.dispatch({ type: "test/snapshot", payload: remoteWorkspace(7) });
+    expect(store.getState().workspace.activeTabId).toBe("chat:b");
+    store.dispatch(intent);
+    expect(store.getState().workspace.activeTabId).toBe("chat:b");
+    expect(
+      collectTabIds(store.getState().workspace.groups["chat:b"]!.root),
+    ).toEqual(["chat:b"]);
+  });
+
+  test("opening an app isolates the focused chat from a mixed leaf", async () => {
+    vi.useFakeTimers();
+    const fetchMock = acknowledgeSave();
+    const store = setup();
+    store.dispatch(openTab("chat:b"));
+    store.dispatch(setActiveTab("chat:a"));
+    expect(
+      collectTabIds(store.getState().workspace.groups["chat:a"]!.root),
+    ).toEqual(["chat:a", "chat:b"]);
+    store.dispatch(openRailApp({ appId, name: "App" }));
+    await vi.advanceTimersByTimeAsync(500);
+    const { workspace } = store.getState();
+    expect(workspace.activeTabId).toBe("chat:a");
+    expect(collectTabIds(workspace.groups["chat:b"]!.root)).toEqual(["chat:b"]);
+    expect(collectTabIds(workspace.groups["chat:a"]!.root)).toEqual([
+      "chat:a",
+      expect.stringMatching(/^app:/),
+    ]);
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+  });
+
+  test("switching between a shared chat's distinct layouts does not echo either layout", async () => {
+    vi.useFakeTimers();
+    const fetchMock = acknowledgeSave();
+    const store = setup();
+    store.dispatch({ type: "test/snapshot", payload: remoteWorkspace(7) });
+    const copy = createWorkspace({ name: "Copy", copy: true });
+    store.dispatch(copy);
+    const root = () => store.getState().workspace.groups["chat:a"]!.root;
+    store.dispatch(
+      resizeGroupSplit({
+        tabId: "chat:a",
+        splitId: root().id,
+        sizes: [0.6, 0.4],
+      }),
+    );
+    store.dispatch(switchWorkspace(DEFAULT_WORKSPACE_ID));
+    await vi.advanceTimersByTimeAsync(500);
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+    expect(JSON.parse(String(fetchMock.mock.calls[0][1]?.body))).toMatchObject({
+      workspace: { layout: { sizes: [0.6, 0.4] } },
+    });
+    expect(root()).toMatchObject({ sizes: [0.72, 0.28] });
+    store.dispatch(setActiveTab("chat:a"));
+    store.dispatch(switchWorkspace(copy.payload.id));
+    store.dispatch(setActiveTab("chat:a"));
+    expect(root()).toMatchObject({ sizes: [0.6, 0.4] });
+    await vi.advanceTimersByTimeAsync(500);
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+  });
+
+  test.each([
+    ["active", "close"],
+    ["inactive", "close"],
+    ["active", "open"],
+    ["inactive", "open"],
+  ] as const)(
+    "removing an %s copy after an app %s preserves Default's exact layout",
+    async (removed, edit) => {
+      vi.useFakeTimers();
+      const fetchMock = acknowledgeSave();
+      const store = setup();
+      const initial = remoteWorkspace(7);
+      if (edit === "open")
+        initial.layout = {
+          kind: "leaf",
+          tabs: [{ kind: "chat", ref: "self" }],
+        };
+      store.dispatch({ type: "test/snapshot", payload: initial });
+      const key = `app:${bindingId}`;
+      const group = () => store.getState().workspace.groups["chat:a"]!;
+      if (edit === "close") store.dispatch(setActiveTab(key));
+      const original = group();
+      const copy = createWorkspace({ name: "Copy", copy: true });
+      store.dispatch(copy);
+      if (edit === "close")
+        store.dispatch(
+          closePaneTab({
+            tabId: "chat:a",
+            leafId: findLeafByTab(group().root, key)!.id,
+            surfaceKey: key,
+          }),
+        );
+      else store.dispatch(openRailApp({ appId, name: "App" }));
+      const edited = group();
+      expect(store.getState().apps.views[key]).toMatchObject({ bindingId });
+      expect(collectTabIds(edited.root)).toEqual(
+        edit === "close" ? ["chat:a"] : ["chat:a", key],
+      );
+      if (removed === "inactive") {
+        await vi.advanceTimersByTimeAsync(500);
+        store.dispatch(switchWorkspace(DEFAULT_WORKSPACE_ID));
+      }
+      store.dispatch(removeWorkspace(copy.payload.id));
+      expect(group()).toEqual(original);
+      store.dispatch(createWorkspace({ name: "Other" }));
+      store.dispatch(switchWorkspace(DEFAULT_WORKSPACE_ID));
+      expect(group()).toEqual(original);
+      await vi.advanceTimersByTimeAsync(500);
+      expect(fetchMock).toHaveBeenCalledTimes(1);
+      const saved = JSON.parse(String(fetchMock.mock.calls[0][1]?.body)) as {
+        workspace: AppWorkspace;
+      };
+      expect(saved).toMatchObject({
+        expected_revision: 7,
+        workspace: {
+          bindings: initial.bindings,
+          layout: paneToAppLayout(edited.root, "a"),
+        },
+      });
+      const metadataUpdate = { ...saved.workspace, revision: 9 };
+      metadataUpdate.bindings[0].state = { remote: true };
+      store.dispatch({ type: "test/snapshot", payload: metadataUpdate });
+      expect(group()).toEqual(original);
+      store.dispatch(setActiveTab("chat:a"));
+      await vi.advanceTimersByTimeAsync(500);
+      expect(fetchMock).toHaveBeenCalledTimes(1);
+    },
+  );
+
+  test("remote detach prunes every copy, but remote unpin keeps the binding", async () => {
+    vi.useFakeTimers();
+    const fetchMock = vi
+      .spyOn(globalThis, "fetch")
+      .mockRejectedValue(new Error("Unexpected save"));
+    const store = setup();
+    const key = `app:${bindingId}`;
+    const tabs = () =>
+      collectTabIds(store.getState().workspace.groups["chat:a"]!.root);
+    store.dispatch({ type: "test/snapshot", payload: remoteWorkspace(7) });
+    const copy = createWorkspace({ name: "Copy", copy: true });
+    store.dispatch(copy);
+    store.dispatch(removeWorkspace(copy.payload.id));
+    const unpinned = remoteWorkspace(8);
+    unpinned.layout = { kind: "leaf", tabs: [{ kind: "chat", ref: "self" }] };
+    store.dispatch({ type: "test/snapshot", payload: unpinned });
+    expect(tabs()).toEqual(["chat:a"]);
+    expect(store.getState().apps.views[key]).toMatchObject({ bindingId });
+    store.dispatch({ type: "test/snapshot", payload: remoteWorkspace(9) });
+    expect(tabs()).toEqual(["chat:a", key]);
+    store.dispatch(createWorkspace({ name: "Another", copy: true }));
+    store.dispatch({
+      type: "test/snapshot",
+      payload: { ...unpinned, revision: 10, bindings: [] },
+    });
+    expect(store.getState().apps.views[key]).toBeUndefined();
+    expect(tabs()).toEqual(["chat:a"]);
+    expect(
+      collectTabIds(
+        store.getState().workspace.catalog!.inactive[0].layout.groups["chat:a"]!
+          .root,
+      ),
+    ).toEqual(["chat:a"]);
+    store.dispatch(switchWorkspace(DEFAULT_WORKSPACE_ID));
+    expect(tabs()).toEqual(["chat:a"]);
+    await vi.advanceTimersByTimeAsync(500);
+    expect(fetchMock).not.toHaveBeenCalled();
+  });
+
+  test("a pending tool request cannot open a binding in another copy of its chat", () => {
+    const store = setup(true, false);
+    store.dispatch(
+      openRequestedApp({ appId, name: "App", chatId: "a", bindingId }),
+    );
+    store.dispatch(createWorkspace({ name: "Copy", copy: true }));
+    store.dispatch({ type: "test/snapshot", payload: remoteWorkspace(7) });
+    expect(
+      collectTabIds(store.getState().workspace.groups["chat:a"]!.root),
+    ).toEqual(["chat:a"]);
+    store.dispatch(
+      openRequestedApp({ appId, name: "App", chatId: "a", bindingId }),
+    );
+    expect(
+      collectTabIds(store.getState().workspace.groups["chat:a"]!.root),
+    ).toEqual(["chat:a", `app:${bindingId}`]);
+  });
+});
+
 describe("app workspace coordinator", () => {
   test("member rail opens do not write shared layouts or wait for a draft chat", () => {
     setEventBusAccount({ id: "bob", role: "user" });

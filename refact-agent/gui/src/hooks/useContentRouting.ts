@@ -1,3 +1,4 @@
+import { addListener } from "@reduxjs/toolkit";
 import { useEffect, useRef, useState } from "react";
 import { useStore } from "react-redux";
 import type { AppStore } from "../app/store";
@@ -11,11 +12,20 @@ import { setContentCard } from "../features/Workspace/workspaceSlice";
 import { getEngineEndpointIdentity } from "../services/refact/apiUrl";
 import {
   buildContentRoute,
+  contentRouteHref,
   contentRoutePage,
+  isReservedContentHash,
   parseContentRoute,
   selectContentRoute,
+  selectWorkspaceRouteId,
+  workspaceRouteSelected,
   type ContentRoute,
 } from "../utils/contentRoutes";
+import {
+  DEFAULT_WORKSPACE_ID,
+  selectActiveWorkspaceId,
+} from "../features/Workspace/namedWorkspaces";
+import { selectWorkspaceSyncEnabled } from "../features/Workspace/sharedWorkspaceStatus";
 import { useAppSelector } from "./useAppSelector";
 import { useConfig } from "./useConfig";
 import { useInternalNavigation } from "./useInternalNavigation";
@@ -26,6 +36,7 @@ const NAVIGATION_ERROR_PREFIX = "Could not open link: ";
 const DEFAULT_REASON =
   "it is unavailable or cannot be opened in this workspace";
 const CAPABILITY_WAIT_MS = 10_000;
+const workspaceAddress = /^#\/workspace(?:$|[^a-z0-9_-])/iu;
 
 type LinkFailure = {
   subject: string | null;
@@ -54,7 +65,12 @@ function describeFailure(
   }
   if (route.type === "page")
     return { subject: `Page ${route.path}`, reason, fromNavigation: false };
-  const kind = { chat: "Chat", task: "Task", app: "App" }[route.type];
+  const kind = {
+    chat: "Chat",
+    task: "Task",
+    app: "App",
+    workspace: "Workspace",
+  }[route.type];
   const card =
     route.type === "task" && route.cardId
       ? ` card ${shortId(route.cardId)}`
@@ -107,6 +123,9 @@ function navigationSource(state: ReturnType<AppStore["getState"]>) {
     state.pages.at(-1),
     state.chat.current_thread_id,
     state.workspace.activeTabId,
+    selectActiveWorkspaceId(state),
+    getEngineEndpointIdentity(state.config),
+    JSON.stringify(state.current_project),
   ] as const;
 }
 
@@ -119,7 +138,13 @@ function readLocation() {
     : null;
 }
 
-export function useContentRouting(ready: boolean, restored: boolean) {
+type OpenWorkspace = (id: string, cancelled: () => boolean) => Promise<boolean>;
+
+export function useContentRouting(
+  ready: boolean,
+  restored: boolean,
+  openWorkspace?: OpenWorkspace,
+) {
   const store = useAppStore();
   const config = useConfig();
   const enabled = config.host === "web";
@@ -127,8 +152,10 @@ export function useContentRouting(ready: boolean, restored: boolean) {
     route: readLocation(),
     revision: 0,
   }));
-  const [initialTarget] = useState(() =>
-    Boolean(window.location.hash || readLocation()),
+  const [initialTarget] = useState(
+    () =>
+      !isReservedContentHash(window.location.hash) &&
+      Boolean(window.location.hash || readLocation()),
   );
   const [applying, setApplying] = useState(initialTarget);
   const [failure, setFailure] = useState<LinkFailure | null>(null);
@@ -154,10 +181,29 @@ export function useContentRouting(ready: boolean, restored: boolean) {
     const timer = setTimeout(() => setWorkspaceWaitExpired(true), 8000);
     return () => clearTimeout(timer);
   }, [enabled, ready, workspaceLoaded]);
-  const routeHash = useAppSelector((state) => {
+  const contentHash = useAppSelector((state) => {
     const route = selectContentRoute(state);
     return route ? buildContentRoute(route) : "";
   });
+  const workspaceLoadFailed = useAppSelector(
+    (state) => state.workspaceSync.issue === "load",
+  );
+  const activeWorkspaceId = useAppSelector(selectActiveWorkspaceId);
+  const savedWorkspaceId = useAppSelector(selectWorkspaceRouteId);
+  const canSaveWorkspace = useAppSelector(
+    (state) =>
+      selectWorkspaceSyncEnabled(state) &&
+      !state.workspaceSync.issue &&
+      !(
+        selectActiveWorkspaceId(state) === DEFAULT_WORKSPACE_ID &&
+        state.workspaceSync.defaultUnavailable
+      ),
+  );
+  const inWorkspace = useAppSelector(
+    (state) => state.pages.at(-1)?.name === "chat",
+  );
+  const [workspaceIntent, setWorkspaceIntent] = useState<string | null>(null);
+  const latestWorkspaceIntent = useRef<string | null>(null);
   const projectScope = useAppSelector((state) =>
     JSON.stringify(state.current_project),
   );
@@ -167,12 +213,30 @@ export function useContentRouting(ready: boolean, restored: boolean) {
   const navigation = useInternalNavigation({ scope });
   const navigate = useRef(navigation.navigateWithOutcome);
   navigate.current = navigation.navigateWithOutcome;
+  const openWorkspaceRef = useRef(openWorkspace);
+  openWorkspaceRef.current = openWorkspace;
   const serial = useRef(Promise.resolve());
   const revision = useRef(0);
   const lastWritten = useRef("");
+  const stopWorkspaceOpen = useRef<(() => void) | null>(null);
   const initialized = useRef(false);
   const suppress = useRef(initialTarget);
   const lastLocation = useRef(window.location.href);
+
+  useEffect(() => {
+    if (!enabled) return;
+    return store.dispatch(
+      addListener({
+        actionCreator: workspaceRouteSelected,
+        effect: (action, api) => {
+          if (api.getState() !== store.getState()) return;
+          stopWorkspaceOpen.current?.();
+          latestWorkspaceIntent.current = action.payload;
+          setWorkspaceIntent(action.payload);
+        },
+      }),
+    );
+  }, [enabled, store]);
 
   useEffect(() => {
     if (!enabled) return;
@@ -183,7 +247,7 @@ export function useContentRouting(ready: boolean, restored: boolean) {
       revision.current += 1;
       endWait.current(true);
       suppress.current = true;
-      setApplying(true);
+      setApplying(!isReservedContentHash(window.location.hash));
       setRequest({ route: readLocation(), revision: revision.current });
     };
     window.addEventListener("popstate", onLocation);
@@ -197,13 +261,24 @@ export function useContentRouting(ready: boolean, restored: boolean) {
   const canApply =
     enabled &&
     ready &&
+    (request.route?.type !== "workspace" || !workspaceLoadFailed) &&
     (workspaceLoaded || workspaceWaitExpired) &&
     (initialTarget || restored);
   useEffect(() => {
-    if (!canApply || appliedScope.current === scope) return;
+    if (
+      !canApply ||
+      appliedScope.current === scope ||
+      isReservedContentHash(window.location.hash)
+    )
+      return;
     appliedScope.current = undefined;
-    const lifecycle = { cancelled: false };
-    const isCancelled = () => lifecycle.cancelled;
+    let disposed = false;
+    const targetLocation = window.location.href;
+    const isCancelled = () =>
+      disposed ||
+      revision.current !== request.revision ||
+      window.location.href !== targetLocation;
+    const interrupt = new AbortController();
     suppress.current = true;
     setApplying(true);
     serial.current = serial.current.then(async () => {
@@ -225,12 +300,9 @@ export function useContentRouting(ready: boolean, restored: boolean) {
         return;
       }
       const route =
-        request.revision === 0 &&
-        awaitingCapability.current !== request.revision &&
-        !window.location.hash &&
-        !new URLSearchParams(window.location.search).has("chat")
-          ? null
-          : request.route;
+        awaitingCapability.current === request.revision
+          ? request.route
+          : readLocation();
       const fromChatQuery =
         !window.location.hash &&
         new URLSearchParams(window.location.search).has("chat");
@@ -240,7 +312,44 @@ export function useContentRouting(ready: boolean, restored: boolean) {
       let reason: string | null = null;
       setFailure(null);
       const focused = selectContentRoute(store.getState());
-      if (
+      if (route?.type === "workspace") {
+        const sourcePage = store.getState().pages;
+        const cancel = () => interrupt.abort();
+        stopWorkspaceOpen.current = cancel;
+        try {
+          const open = openWorkspaceRef.current;
+          if (open && contentRouteHref(route)) {
+            const cancelled = () =>
+              isCancelled() ||
+              interrupt.signal.aborted ||
+              store.getState().pages !== sourcePage;
+            const interrupted = new Promise<false>((resolve) =>
+              interrupt.signal.addEventListener("abort", () => resolve(false), {
+                once: true,
+              }),
+            );
+            opened = await Promise.race([
+              open(route.id, cancelled),
+              interrupted,
+            ]);
+            opened &&= selectWorkspaceRouteId(store.getState()) === route.id;
+          }
+        } catch {
+          reason = "it could not be loaded";
+        } finally {
+          if (stopWorkspaceOpen.current === cancel)
+            stopWorkspaceOpen.current = null;
+        }
+        if (isCancelled()) return;
+        if (!opened && store.getState().workspaceSync.issue === "load") {
+          setApplying(false);
+          return;
+        }
+        superseded =
+          !opened &&
+          (interrupt.signal.aborted || store.getState().pages !== sourcePage);
+        reason ??= "it is not saved or you do not have access to it";
+      } else if (
         route &&
         focused &&
         buildContentRoute(route) === buildContentRoute(focused)
@@ -254,7 +363,6 @@ export function useContentRouting(ready: boolean, restored: boolean) {
         );
         opened = outcome === "opened";
         superseded = outcome === "superseded" || outcome === "busy";
-        if (superseded) failedRevision.current = request.revision;
         if (opened && route.type === "task")
           store.dispatch(
             setContentCard({ taskId: route.id, cardId: route.cardId ?? null }),
@@ -294,24 +402,42 @@ export function useContentRouting(ready: boolean, restored: boolean) {
             clearTimeout(timer);
           };
         }
-      } else if (!window.location.hash) opened = true;
+      } else if (!window.location.hash) {
+        if (request.revision !== 0 && !fromChatQuery)
+          store.dispatch(popBackTo({ name: "history" }));
+        opened = true;
+      }
       if (isCancelled()) return;
+      if (!opened && awaitingCapability.current === null)
+        failedRevision.current = request.revision;
       if (!opened && !superseded) {
-        if (awaitingCapability.current === null)
-          failedRevision.current = request.revision;
         setFailure(describeFailure(route, reason));
       }
-      const current = selectContentRoute(store.getState());
+      const state = store.getState();
+      const current = selectContentRoute(state);
       const hash = current ? buildContentRoute(current) : "";
+      const savedId = selectWorkspaceRouteId(state);
+      const savedHash = savedId
+        ? buildContentRoute({ type: "workspace", id: savedId })
+        : "";
       const canonical =
-        opened && route?.type === "task"
+        opened && route
           ? buildContentRoute(route)
-          : hash || (opened && route ? buildContentRoute(route) : "");
+          : !opened && savedHash && lastWritten.current === savedHash
+            ? savedHash
+            : hash;
+      if (opened) {
+        const intent = route?.type === "workspace" ? route.id : null;
+        latestWorkspaceIntent.current = intent;
+        setWorkspaceIntent(intent);
+      }
       if (!opened)
         window.history.replaceState(
           window.history.state,
           "",
-          addressAfterFailure(fromChatQuery, canonical),
+          workspaceAddress.test(window.location.hash)
+            ? `${window.location.pathname}${canonical}`
+            : addressAfterFailure(fromChatQuery, canonical),
         );
       else if (canonical)
         window.history.replaceState(
@@ -324,7 +450,8 @@ export function useContentRouting(ready: boolean, restored: boolean) {
       finish();
     });
     return () => {
-      lifecycle.cancelled = true;
+      disposed = true;
+      interrupt.abort();
     };
   }, [
     canApply,
@@ -343,18 +470,49 @@ export function useContentRouting(ready: boolean, restored: boolean) {
       applying ||
       suppress.current ||
       !initialized.current ||
-      !routeHash
+      isReservedContentHash(window.location.hash)
+    )
+      return;
+    // The latest selection can precede its React render when Redux delivers a layout change.
+    const intent = latestWorkspaceIntent.current;
+    if (intent && (!inWorkspace || intent !== activeWorkspaceId))
+      latestWorkspaceIntent.current = null;
+    const intendedHref = latestWorkspaceIntent.current
+      ? contentRouteHref({
+          type: "workspace",
+          id: latestWorkspaceIntent.current,
+        })
+      : "";
+    const workspaceHref = intent === savedWorkspaceId ? intendedHref : "";
+    if (intendedHref && !workspaceHref && canSaveWorkspace) return;
+    const href = workspaceHref || `${window.location.pathname}${contentHash}`;
+    const routeHash = workspaceHref
+      ? workspaceHref.slice(window.location.pathname.length)
+      : contentHash;
+    if (
+      !routeHash &&
+      !inWorkspace &&
+      !workspaceAddress.test(window.location.hash)
     )
       return;
     if (lastWritten.current === routeHash) return;
-    window.history.pushState(
-      window.history.state,
-      "",
-      `${window.location.pathname}${routeHash}`,
-    );
+    if (window.location.hash)
+      window.history.pushState(window.history.state, "", href);
+    else window.history.replaceState(window.history.state, "", href);
     lastLocation.current = window.location.href;
     lastWritten.current = routeHash;
-  }, [enabled, ready, restored, applying, routeHash]);
+  }, [
+    enabled,
+    ready,
+    restored,
+    applying,
+    contentHash,
+    workspaceIntent,
+    activeWorkspaceId,
+    savedWorkspaceId,
+    canSaveWorkspace,
+    inWorkspace,
+  ]);
 
   const error = failure
     ? formatFailure(

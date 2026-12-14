@@ -4,7 +4,7 @@ import { act } from "react-dom/test-utils";
 import { sidebarSectionSnapshotReceived } from "../features/Sidebar/sidebarSlice";
 import React from "react";
 import { Provider } from "react-redux";
-import { renderHook, waitFor } from "@testing-library/react";
+import { fireEvent, renderHook, waitFor } from "@testing-library/react";
 import {
   afterEach,
   beforeEach,
@@ -17,16 +17,38 @@ import {
 import { http, HttpResponse } from "msw";
 import { coreBusFixture } from "../__tests__/coreBusFixture";
 import { setUpStore } from "../app/store";
-import { createChatWithId } from "../features/Chat/Thread";
+import {
+  createChatWithId,
+  newOrdinaryChat,
+  switchToThread,
+} from "../features/Chat/Thread";
+import {
+  adoptFreshChat,
+  replaceDraftSettings,
+} from "../features/Chat/Thread/draftSettings";
 import { setCurrentProjectInfo } from "../features/Chat/currentProject";
-import { change } from "../features/Pages/pagesSlice";
+import { change, push } from "../features/Pages/pagesSlice";
 import { updateConfig } from "../features/Config/configSlice";
 import {
+  createWorkspace,
+  selectActiveWorkspaceId,
+  selectNamedWorkspaces,
+  switchWorkspace,
+} from "../features/Workspace/namedWorkspaces";
+import {
+  sharedWorkspacesReceived,
+  workspaceSyncChanged,
+} from "../features/Workspace/sharedWorkspaceStatus";
+import { useWorkspaceShortcuts } from "../features/Workspace/useWorkspaceShortcuts";
+import {
   openTab,
+  setActiveTab,
+  showBrowserTabForChat,
   selectFocusedWorkspaceSurfaceKey,
 } from "../features/Workspace/workspaceSlice";
 import { startEventBus, stopEventBus } from "../services/refact/eventBus/store";
 import type { TaskBoard, TaskDetailProjection } from "../services/refact/tasks";
+import { openLocalWorkspace } from "../utils/contentRoutes";
 import { server } from "../utils/mockServer";
 import { useContentRouting } from "./useContentRouting";
 import type { NavigationOutcome } from "./useInternalNavigation";
@@ -70,8 +92,12 @@ function setup(
   host: "web" | "vscode" = "web",
   filesPanel = true,
   bus?: ReturnType<typeof coreBusFixture>,
+  options?: {
+    store?: ReturnType<typeof setUpStore>;
+    openWorkspace?: Parameters<typeof useContentRouting>[2];
+  },
 ) {
-  const store = setUpStore();
+  const store = options?.store ?? setUpStore();
   store.dispatch(updateConfig({ host, capabilities: { filesPanel } }));
   if (bus) {
     server.use(...bus.handlers);
@@ -92,14 +118,48 @@ function setup(
     </Provider>
   );
   const hook = renderHook(
-    ({ ready, restored }) => useContentRouting(ready, restored),
+    ({ ready, restored }) => {
+      useWorkspaceShortcuts();
+      return useContentRouting(ready, restored, options?.openWorkspace);
+    },
     { wrapper, initialProps: { ready, restored } },
   );
   return { ...hook, store };
 }
 function visit(hash: string) {
-  window.history.pushState(null, "", `/${hash}`);
+  window.history.pushState(null, "", `${window.location.pathname}${hash}`);
   window.dispatchEvent(new PopStateEvent("popstate"));
+}
+
+function seedWorkspace(store: ReturnType<typeof setUpStore>, saved = true) {
+  const current = store.getState().workspace;
+  store.dispatch(
+    sharedWorkspacesReceived({
+      workspace: {
+        ...current,
+        catalog: {
+          activeId: "default",
+          activeName: "Default",
+          activeIndex: 0,
+          inactive: [
+            {
+              id: "review",
+              name: "Review",
+              layout: { tabs: [], groups: {}, activeTabId: null },
+            },
+          ],
+        },
+      },
+      chats: [],
+      removed: [],
+    }),
+  );
+  store.dispatch(
+    workspaceSyncChanged({
+      enabled: true,
+      savedIds: saved ? ["default", "review"] : ["default"],
+    }),
+  );
 }
 beforeEach(() => window.history.replaceState(null, "", "/"));
 afterEach(() => {
@@ -109,6 +169,429 @@ afterEach(() => {
 });
 
 describe("useContentRouting", () => {
+  it("returns to the preceding chat with one Back after a draft is sent", async () => {
+    server.use(
+      http.get("*/v1/trajectories/first", () =>
+        HttpResponse.json({ id: "first", title: "First chat" }),
+      ),
+    );
+    const { store, result } = setup();
+    await waitFor(() => expect(result.current.pending).toBe(false));
+    act(() => {
+      store.dispatch(createChatWithId({ id: "first" }));
+      store.dispatch(change({ name: "chat" }));
+    });
+    await waitFor(() => expect(window.location.hash).toBe("#/chat/first"));
+    act(() => {
+      store.dispatch(newOrdinaryChat());
+    });
+    const draftId = store.getState().chat.current_thread_id;
+    expect(draftId).toMatch(/^draft:/);
+    expect(window.location.hash).toBe("");
+    act(() => {
+      store.dispatch(
+        replaceDraftSettings({
+          chatId: draftId,
+          draft: { seed: {}, creating: "create" },
+        }),
+      );
+      store.dispatch(
+        adoptFreshChat({
+          draftId,
+          chatId: "second",
+          creationId: "create",
+          revision: "1",
+        }),
+      );
+    });
+    expect(store.getState().chat.current_thread_id).toBe("second");
+    await waitFor(() => expect(window.location.hash).toBe("#/chat/second"));
+    act(() => window.history.back());
+    await waitFor(() => expect(window.location.hash).toBe("#/chat/first"));
+    act(() => {
+      window.dispatchEvent(new PopStateEvent("popstate"));
+    });
+    await waitFor(() =>
+      expect(selectFocusedWorkspaceSurfaceKey(store.getState())).toBe(
+        "chat:first",
+      ),
+    );
+  });
+
+  it.each(["app:standalone:local", "browser:preview"])(
+    "does not replay the previous chat after focusing %s and changing project",
+    async (key) => {
+      const { store, result } = setup();
+      await waitFor(() => expect(result.current.pending).toBe(false));
+      act(() => {
+        store.dispatch(createChatWithId({ id: "previous" }));
+        store.dispatch(change({ name: "chat" }));
+      });
+      await waitFor(() => expect(window.location.hash).toBe("#/chat/previous"));
+      act(() => {
+        if (key === "browser:preview") {
+          store.dispatch(
+            showBrowserTabForChat({ chatId: "previous", tabId: "preview" }),
+          );
+          store.dispatch(setActiveTab(key));
+        } else store.dispatch(openTab(key));
+      });
+      expect(selectFocusedWorkspaceSurfaceKey(store.getState())).toBe(key);
+      expect.soft(window.location.hash).toBe("");
+      forced.outcome = "busy";
+      act(() => {
+        store.dispatch(setCurrentProjectInfo({ name: "other" }));
+      });
+      await waitFor(() => expect(result.current.pending).toBe(false));
+      expect(forced.calls).toBe(0);
+      expect(result.current.error).toBeNull();
+    },
+  );
+
+  it.each(["project", "endpoint"])(
+    "does not carry a pending file link into another %s",
+    async (kind) => {
+      const store = setUpStore();
+      store.dispatch(setCurrentProjectInfo({ name: "first" }));
+      window.history.replaceState(null, "", "/#/file/%2Ffirst%2Fprivate.ts");
+      const { result } = setup(true, true, "web", false, undefined, { store });
+      await waitFor(() =>
+        expect(result.current.error).toContain("files cannot be opened"),
+      );
+      act(() => {
+        if (kind === "project")
+          store.dispatch(setCurrentProjectInfo({ name: "second" }));
+        else
+          store.dispatch(
+            updateConfig({
+              dev: false,
+              engineServed: false,
+              lspUrl: "http://127.0.0.1:37241",
+            }),
+          );
+        store.dispatch(updateConfig({ capabilities: { filesPanel: true } }));
+      });
+      await waitFor(() => expect(result.current.pending).toBe(false));
+      expect(store.getState().workspace.tabs).toHaveLength(0);
+      expect(window.location.hash).toBe("#/dashboard");
+    },
+  );
+
+  it("rechecks the selected workspace, not an old deep link, after a project change", async () => {
+    const store = setUpStore();
+    seedWorkspace(store);
+    window.history.replaceState(null, "", "/#/workspace/review");
+    const openWorkspace = vi.fn((id: string) => {
+      store.dispatch(switchWorkspace(id));
+      store.dispatch(change({ name: "chat" }));
+      return Promise.resolve(true);
+    });
+    const { result } = setup(true, true, "web", true, undefined, {
+      store,
+      openWorkspace,
+    });
+    await waitFor(() => expect(result.current.pending).toBe(false));
+    expect(selectActiveWorkspaceId(store.getState())).toBe("review");
+    act(() => store.dispatch(openLocalWorkspace("default")));
+    await waitFor(() =>
+      expect(window.location.hash).toBe("#/workspace/default"),
+    );
+    act(() => {
+      store.dispatch(setCurrentProjectInfo({ name: "other" }));
+    });
+    await waitFor(() => expect(openWorkspace).toHaveBeenCalledTimes(2));
+    await waitFor(() => expect(result.current.pending).toBe(false));
+    expect(openWorkspace.mock.calls.map(([id]) => id)).toEqual([
+      "review",
+      "default",
+    ]);
+    expect(selectActiveWorkspaceId(store.getState())).toBe("default");
+    expect(window.location.hash).toBe("#/workspace/default");
+  });
+  it("retains the workspace URI through a failed list until retry succeeds", async () => {
+    const store = setUpStore();
+    seedWorkspace(store);
+    window.history.replaceState(null, "", "/p/test/#/workspace/review");
+    let first = true;
+    const openWorkspace = vi.fn((id: string) => {
+      if (first) {
+        first = false;
+        store.dispatch(
+          workspaceSyncChanged({ enabled: true, savedIds: [], issue: "load" }),
+        );
+        return Promise.resolve(false);
+      }
+      store.dispatch(switchWorkspace(id));
+      store.dispatch(push({ name: "chat" }));
+      return Promise.resolve(true);
+    });
+    const { result } = setup(true, true, "web", true, undefined, {
+      store,
+      openWorkspace,
+    });
+    await waitFor(() =>
+      expect(store.getState().workspaceSync.issue).toBe("load"),
+    );
+    expect(window.location.hash).toBe("#/workspace/review");
+    expect(result.current.error).toBeNull();
+    act(() => seedWorkspace(store));
+    await waitFor(() =>
+      expect(selectActiveWorkspaceId(store.getState())).toBe("review"),
+    );
+    expect(window.location.hash).toBe("#/workspace/review");
+    expect(openWorkspace).toHaveBeenCalledTimes(2);
+  });
+
+  it("opens a cold workspace link after readiness and drops the bootstrap query", async () => {
+    window.history.replaceState(
+      null,
+      "",
+      "/p/project-a/?token=secret&apiKey=private#/workspace/review",
+    );
+    const store = setUpStore();
+    const openWorkspace = vi.fn((id: string, cancelled: () => boolean) => {
+      if (cancelled()) return Promise.resolve(false);
+      seedWorkspace(store);
+      store.dispatch(switchWorkspace(id));
+      store.dispatch(push({ name: "chat" }));
+      return Promise.resolve(true);
+    });
+    const { result, rerender } = setup(false, false, "web", true, undefined, {
+      store,
+      openWorkspace,
+    });
+    expect(result.current.hasInitialTarget).toBe(true);
+    expect(selectActiveWorkspaceId(store.getState())).toBe("default");
+    expect(openWorkspace).not.toHaveBeenCalled();
+    rerender({ ready: true, restored: true });
+    await waitFor(() => expect(result.current.pending).toBe(false));
+    expect(result.current.error).toBeNull();
+    expect(openWorkspace).toHaveBeenCalledExactlyOnceWith(
+      "review",
+      expect.any(Function),
+    );
+    expect(selectActiveWorkspaceId(store.getState())).toBe("review");
+    expect(window.location.pathname).toBe("/p/project-a/");
+    expect(window.location.search).toBe("");
+    expect(window.location.hash).toBe("#/workspace/review");
+    expect(store.getState().workspace.activeTabId).toMatch(/^chat:draft:/);
+  });
+
+  it.each(["unknown", "review"])(
+    "does not create or activate %s if the opener denies access",
+    async (id) => {
+      const store = setUpStore();
+      seedWorkspace(store, false);
+      const openWorkspace = vi.fn().mockResolvedValue(false);
+      window.history.replaceState(
+        null,
+        "",
+        `/p/project-a/?token=secret#/workspace/${id}`,
+      );
+      const { result } = setup(true, true, "web", true, undefined, {
+        store,
+        openWorkspace,
+      });
+      const before = store.getState().workspace;
+      await waitFor(() =>
+        expect(result.current.error).toContain(
+          "it is not saved or you do not have access to it",
+        ),
+      );
+      expect(openWorkspace).toHaveBeenCalledExactlyOnceWith(
+        id,
+        expect.any(Function),
+      );
+      expect(store.getState().workspace).toBe(before);
+      expect(
+        selectNamedWorkspaces(store.getState()).map((item) => item.id),
+      ).toEqual(["default", "review"]);
+      expect(store.getState().pages.at(-1)?.name).toBe("history");
+      expect(window.location.hash).toBe("#/dashboard");
+      expect(window.location.search).toBe("");
+    },
+  );
+
+  it("keeps workspace history through chat focus, while Back and Forward reopen exact destinations", async () => {
+    const store = setUpStore();
+    seedWorkspace(store);
+    const openWorkspace = vi.fn((id: string, cancelled: () => boolean) => {
+      if (cancelled()) return Promise.resolve(false);
+      store.dispatch(switchWorkspace(id));
+      if (store.getState().pages.at(-1)?.name !== "chat")
+        store.dispatch(push({ name: "chat" }));
+      return Promise.resolve(true);
+    });
+    const { result } = setup(true, true, "web", true, undefined, {
+      store,
+      openWorkspace,
+    });
+    await waitFor(() => expect(result.current.pending).toBe(false));
+    act(() => store.dispatch(openLocalWorkspace("default")));
+    await waitFor(() =>
+      expect(window.location.hash).toBe("#/workspace/default"),
+    );
+    fireEvent.keyDown(window, { key: "2", altKey: true });
+    expect(selectActiveWorkspaceId(store.getState())).toBe("review");
+    await waitFor(() =>
+      expect(window.location.hash).toBe("#/workspace/review"),
+    );
+    const entryCount = window.history.length;
+    act(() => {
+      store.dispatch(createChatWithId({ id: "first-chat" }));
+      store.dispatch(createChatWithId({ id: "second-chat" }));
+      store.dispatch(switchToThread({ id: "first-chat" }));
+    });
+    expect(selectFocusedWorkspaceSurfaceKey(store.getState())).toBe(
+      "chat:first-chat",
+    );
+    expect(window.location.hash).toBe("#/workspace/review");
+    expect(window.history.length).toBe(entryCount);
+    act(() => window.history.back());
+    await waitFor(() =>
+      expect(window.location.hash).toBe("#/workspace/default"),
+    );
+    act(() => {
+      window.dispatchEvent(new PopStateEvent("popstate"));
+    });
+    await waitFor(() =>
+      expect(selectActiveWorkspaceId(store.getState())).toBe("default"),
+    );
+    act(() => window.history.forward());
+    await waitFor(() =>
+      expect(window.location.hash).toBe("#/workspace/review"),
+    );
+    act(() => {
+      window.dispatchEvent(new PopStateEvent("popstate"));
+    });
+    await waitFor(() =>
+      expect(selectActiveWorkspaceId(store.getState())).toBe("review"),
+    );
+    await waitFor(() => expect(result.current.pending).toBe(false));
+    expect(window.location.hash).toBe("#/workspace/review");
+    act(() => visit("#/file/%2Fworkspace%2Flinked.ts"));
+    await waitFor(() => expect(result.current.pending).toBe(false));
+    expect(selectFocusedWorkspaceSurfaceKey(store.getState())).toBe(
+      "file:/workspace/linked.ts",
+    );
+    expect(window.location.hash).toBe("#/file/%2Fworkspace%2Flinked.ts");
+    fireEvent.keyDown(window, { key: "2", altKey: true });
+    await waitFor(() =>
+      expect(window.location.hash).toBe("#/workspace/review"),
+    );
+    expect(openWorkspace).toHaveBeenCalledTimes(2);
+  });
+
+  it("does not enqueue an intermediate content entry while a copied workspace saves", async () => {
+    const store = setUpStore();
+    seedWorkspace(store);
+    const { result } = setup(true, true, "web", true, undefined, { store });
+    await waitFor(() => expect(result.current.pending).toBe(false));
+    act(() => {
+      store.dispatch(openLocalWorkspace("default"));
+      store.dispatch(openTab("file:/workspace/review.ts"));
+    });
+    await waitFor(() =>
+      expect(window.location.hash).toBe("#/workspace/default"),
+    );
+    const count = window.history.length;
+    const copy = createWorkspace({ name: "Copy", copy: true });
+    act(() => {
+      store.dispatch(openLocalWorkspace(copy));
+    });
+    expect(window.location.hash).toBe("#/workspace/default");
+    expect(window.history.length).toBe(count);
+    act(() => {
+      store.dispatch(
+        workspaceSyncChanged({
+          enabled: true,
+          savedIds: ["default", "review", copy.payload.id],
+        }),
+      );
+    });
+    await waitFor(() =>
+      expect(window.location.hash).toBe(`#/workspace/${copy.payload.id}`),
+    );
+    expect(window.history.length).toBe(count + 1);
+  });
+
+  it("uses the focused content route for local-only Default without awaiting a save", async () => {
+    const store = setUpStore();
+    seedWorkspace(store);
+    store.dispatch(
+      workspaceSyncChanged({
+        enabled: true,
+        savedIds: ["review"],
+        defaultUnavailable: true,
+      }),
+    );
+    const { result } = setup(true, true, "web", true, undefined, { store });
+    await waitFor(() => expect(result.current.pending).toBe(false));
+    act(() => {
+      store.dispatch(openLocalWorkspace("review"));
+    });
+    await waitFor(() =>
+      expect(window.location.hash).toBe("#/workspace/review"),
+    );
+    act(() => {
+      store.dispatch(openLocalWorkspace("default"));
+      store.dispatch(openTab("file:/workspace/default.ts"));
+    });
+    await waitFor(() =>
+      expect(window.location.hash).toBe("#/file/%2Fworkspace%2Fdefault.ts"),
+    );
+  });
+
+  it("does not wait on a superseded workspace open before handling the newer address", async () => {
+    let release!: () => void;
+    const held = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    const store = setUpStore();
+    seedWorkspace(store);
+    const openWorkspace = vi.fn(
+      async (id: string, cancelled: () => boolean) => {
+        await held;
+        if (cancelled()) return false;
+        store.dispatch(switchWorkspace(id));
+        store.dispatch(push({ name: "chat" }));
+        return true;
+      },
+    );
+    window.history.replaceState(null, "", "/#/workspace/review");
+    const { result } = setup(true, true, "web", true, undefined, {
+      store,
+      openWorkspace,
+    });
+    await waitFor(() => expect(openWorkspace).toHaveBeenCalledTimes(1));
+    act(() => visit("#/settings/privacy"));
+    await waitFor(() => expect(result.current.pending).toBe(false));
+    await act(() => {
+      release();
+      return held;
+    });
+    expect(selectActiveWorkspaceId(store.getState())).toBe("default");
+    expect(store.getState().pages.at(-1)?.name).toBe("privacy settings");
+    expect(result.current.error).toBeNull();
+    expect(window.location.hash).toBe("#/settings/privacy");
+  });
+
+  it.each([
+    "#/sign-in",
+    "#/invite/test-code",
+    "#/reset/test-code",
+    "#/share/test-code",
+  ])("leaves %s to its dedicated route owner", async (hash) => {
+    window.history.replaceState(null, "", `/p/project-a/${hash}`);
+    const { result, store } = setup();
+    await act(async () => Promise.resolve());
+    expect(result.current.hasInitialTarget).toBe(false);
+    expect(result.current.pending).toBe(false);
+    expect(result.current.error).toBeNull();
+    expect(store.getState().pages.at(-1)?.name).toBe("history");
+    expect(window.location.hash).toBe(hash);
+  });
+
   it("waits for readiness then opens a direct page without pushing a duplicate", async () => {
     window.history.replaceState(null, "", "/?token=secret#/settings/privacy");
     const { result, rerender, store } = setup(false, false);

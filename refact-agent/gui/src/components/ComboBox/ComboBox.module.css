@@ -19,7 +19,7 @@
     calc(100vw - 2 * var(--rf-space-3))
   );
   max-height: var(--rf-combobox-max-height);
-  padding: var(--rf-space-1);
+  padding: var(--rf-popup-inset);
   overflow: hidden;
   color: var(--rf-color-fg);
   background: var(--rf-surface-overlay);

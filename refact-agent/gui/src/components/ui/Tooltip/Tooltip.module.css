@@ -1,3 +1,7 @@
+.portal {
+  pointer-events: none;
+}
+
 .content {
   --rf-overlay-ideal-width: var(
     --rf-overlay-max-width,
@@ -17,19 +21,26 @@
   );
   max-height: min(
     var(--rf-overlay-ideal-height),
-    var(--rf-overlay-viewport-max-height)
+    var(--rf-overlay-viewport-max-height),
+    var(--radix-tooltip-content-available-height, 100dvh)
   );
-  overflow-y: auto;
-  padding: var(--rf-space-3);
+  pointer-events: none !important;
+  padding: var(--rf-space-1) var(--rf-space-2);
   color: var(--rf-color-fg);
+  overflow-y: auto;
   overflow-wrap: anywhere;
   background: var(--rf-surface-overlay);
   border: var(--rf-hairline) solid var(--rf-border-strong);
-  border-radius: var(--rf-radius-card);
-  box-shadow: var(--rf-elev-overlay);
+  border-radius: var(--rf-radius-chip);
+  box-shadow: var(--rf-elev-raised);
   backdrop-filter: blur(var(--rf-blur-overlay));
-  font: var(--rf-weight-regular) var(--rf-text-2) / var(--rf-line)
+  font: var(--rf-weight-regular) var(--rf-text-1) / var(--rf-line-1)
     var(--rf-font-ui);
+}
+
+.content[data-scrollable] {
+  pointer-events: auto !important;
+  overscroll-behavior: contain;
 }
 
 .contentInModal {

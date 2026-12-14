@@ -311,6 +311,7 @@
   --rf-settings-measure: 52rem;
   --rf-settings-copy-min: 12rem;
   --rf-dock-clearance: 64px;
+  --rf-popup-inset: var(--rf-space-1);
   --rf-overlay-popover-min: 210px;
   --rf-overlay-popover-max: 360px;
   --rf-overlay-dialog-w: 340px;

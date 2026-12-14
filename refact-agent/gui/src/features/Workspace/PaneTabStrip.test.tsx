@@ -140,6 +140,18 @@ describe("compact pane tabs", () => {
     });
   });
 
+  it("focuses the next visible neighbor after keyboard close of a middle tab", async () => {
+    const store = setup();
+    store.dispatch(openTab("file:/project/gamma.ts"));
+    const { user } = render(<WorkspaceToolbarTabs />, { store });
+    await user.click(screen.getByRole("tab", { name: "beta.ts" }));
+    screen.getByRole("button", { name: "Close beta.ts" }).focus();
+    await user.keyboard("{Enter}");
+
+    expect(screen.queryByRole("tab", { name: "beta.ts" })).toBeNull();
+    expect(screen.getByRole("tab", { name: "gamma.ts" })).toHaveFocus();
+  });
+
   it.each(["alpha.ts", "beta.ts"])(
     "non-web middle-click closes %s without activating it and focuses the surviving tab",
     (title) => {
@@ -342,6 +354,61 @@ describe("compact pane tabs", () => {
       width.mockRestore();
       rect.mockRestore();
     }
+  });
+
+  it("bounds measurement and searches all tabs by path beyond the measured set", async () => {
+    const keys = Array.from(
+      { length: 400 },
+      (_, index) => `file:/project/${index}/notes.ts`,
+    );
+    const onActivateLeaf = vi.fn();
+    const { user, container, rerender } = render(
+      <PaneTabStrip
+        leaf={{
+          kind: "leaf",
+          id: "root",
+          tabIds: keys,
+          activeTabId: keys[399],
+        }}
+        tabId={a}
+        hidePaneActions
+        onActivateLeaf={onActivateLeaf}
+      />,
+    );
+    expect(
+      container.querySelectorAll('[aria-hidden="true"] > span'),
+    ).toHaveLength(32);
+    expect(screen.getAllByRole("tab").length).toBeLessThanOrEqual(32);
+    expect(screen.getByRole("tab", { selected: true })).toHaveAttribute(
+      "title",
+      "/project/399/notes.ts",
+    );
+    screen.getByRole("button", { name: /more pane tabs/ }).focus();
+    await user.keyboard("{Enter}");
+    const search = await screen.findByRole("combobox", { name: "Search tabs" });
+    await waitFor(() => expect(search).toHaveFocus());
+    await user.keyboard("missing");
+    expect(screen.getByText("No matching tabs")).toBeInTheDocument();
+    await user.clear(search);
+    await user.keyboard("PROJECT/37{ArrowDown}{Enter}");
+    await waitFor(() => expect(onActivateLeaf).toHaveBeenCalledWith(keys[370]));
+    rerender(
+      <PaneTabStrip
+        leaf={{
+          kind: "leaf",
+          id: "root",
+          tabIds: keys,
+          activeTabId: keys[370],
+        }}
+        tabId={a}
+        hidePaneActions
+        onActivateLeaf={onActivateLeaf}
+      />,
+    );
+    const selected = screen.getByRole("tab", { selected: true });
+    expect(selected).toHaveAttribute("title", "/project/370/notes.ts");
+    fireEvent.keyDown(selected, { key: "ArrowRight" });
+    expect(onActivateLeaf).toHaveBeenLastCalledWith(keys[371]);
   });
 
   it("measures overflow and retains the active tab with keyboard access to hidden tabs", () => {

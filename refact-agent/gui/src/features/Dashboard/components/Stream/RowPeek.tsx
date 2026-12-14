@@ -9,7 +9,8 @@ import {
   isPrimaryContentClick,
 } from "../../../../utils/contentRoutes";
 import classNames from "classnames";
-import { Button } from "../../../../components/ui";
+import { Button, Menu } from "../../../../components/ui";
+import { selectNamedWorkspaces } from "../../../Workspace/namedWorkspaces";
 import { DeletePopover } from "../../../../components/DeletePopover/DeletePopover";
 import type { StreamItem } from "../../streamSelectors";
 import { formatCompactNumber, staggerClass } from "./streamRowUtils";
@@ -44,10 +45,17 @@ function modelLabel(item: StreamItem): string | null {
 export type RowPeekProps = {
   item: StreamItem;
   onOpen: () => void;
+  onOpenInWorkspace: (id: string) => void;
   onDelete: () => void;
 };
 
-export const RowPeek: React.FC<RowPeekProps> = ({ item, onOpen, onDelete }) => {
+export const RowPeek: React.FC<RowPeekProps> = ({
+  item,
+  onOpen,
+  onOpenInWorkspace,
+  onDelete,
+}) => {
+  const workspaces = useAppSelector(selectNamedWorkspaces);
   const { host } = useConfig();
   const activity = useAppSelector((state) =>
     selectChatActivityById(state, item.id),
@@ -168,6 +176,22 @@ export const RowPeek: React.FC<RowPeekProps> = ({ item, onOpen, onDelete }) => {
           <Button variant="primary" size="sm" onClick={onOpen}>
             Open
           </Button>
+        )}
+        {item.kind === "chat" && host === "web" && workspaces.length > 1 && (
+          <Menu>
+            <Menu.Trigger asChild>
+              <Button size="sm" variant="soft">
+                Open in workspace…
+              </Button>
+            </Menu.Trigger>
+            <Menu.Content>
+              {workspaces.map(({ id, name }) => (
+                <Menu.Item key={id} onSelect={() => onOpenInWorkspace(id)}>
+                  <bdi className="rf-truncate">{name}</bdi>
+                </Menu.Item>
+              ))}
+            </Menu.Content>
+          </Menu>
         )}
         {item.kind === "chat" && (
           <DeletePopover

@@ -1,4 +1,29 @@
-import { createSelector, createSlice, PayloadAction } from "@reduxjs/toolkit";
+import {
+  createSelector,
+  createSlice,
+  isAnyOf,
+  PayloadAction,
+} from "@reduxjs/toolkit";
+import {
+  createWorkspace,
+  removeWorkspace,
+  renameWorkspace,
+  switchWorkspace,
+  toggleWorkspaceZoom,
+  updateCatalog,
+  workspaceHasSurface,
+  type WorkspaceCatalog,
+} from "./namedWorkspaces";
+import { sharedWorkspacesReceived } from "./sharedWorkspaceStatus";
+import {
+  chatScope,
+  isPinnedView,
+  movePinnedView,
+  paneNodeIds,
+  replacePaneNode,
+  type MovePinnedViewPayload,
+} from "./pinnedViews";
+import { appBindingRemoved } from "../Apps/appsSlice";
 import { accountChanged } from "../../services/refact/eventBus/account";
 import { adoptFreshChat } from "../Chat/Thread/draftSettings";
 import {
@@ -38,7 +63,12 @@ export type PaneGroup = {
 
 export type WorkspaceGroups = Record<SurfaceKey, PaneGroup | undefined>;
 
-export type WorkspaceState = {
+export type WorkspaceState = WorkspaceLayout & {
+  catalog?: WorkspaceCatalog;
+  zoomedSurface?: SurfaceKey;
+};
+
+export type WorkspaceLayout = {
   contentTaskView?: Record<string, "chat" | "board" | "memories" | "documents">;
   contentCardByTask?: Record<string, string | null>;
   tabs: SurfaceKey[];
@@ -99,6 +129,7 @@ export type WorkspaceHydrationState = Pick<
   Partial<
     Pick<
       WorkspaceState,
+      | "catalog"
       | "contextChatByTab"
       | "panelsForced"
       | "liveEditsByChat"
@@ -109,9 +140,7 @@ export type WorkspaceHydrationState = Pick<
   >;
 
 export const INITIAL_WORKSPACE_LEAF_ID = "root";
-export const MAX_WORKSPACE_TABS = 30;
 export const MAX_GROUP_LEAVES = 6;
-export const MAX_WORKSPACE_SURFACES = MAX_WORKSPACE_TABS * MAX_WORKSPACE_TABS;
 export const DOCK_MIN_WIDTH = 240;
 export const DOCK_MAX_WIDTH = 640;
 export const DOCK_DEFAULT_WIDTH = 280;
@@ -184,6 +213,11 @@ const initialState: WorkspaceState = {
   dock: { ...DEFAULT_WORKSPACE_DOCK },
   drawer: { ...DEFAULT_WORKSPACE_DRAWER },
 };
+
+const allLayouts = (state: WorkspaceState): WorkspaceLayout[] => [
+  state,
+  ...(state.catalog?.inactive.map(({ layout }) => layout) ?? []),
+];
 
 const DEFAULT_WORKSPACE_CAPABILITIES: WorkspaceCapabilities = {
   filesPanel: true,
@@ -324,19 +358,13 @@ const chatIdFromSurface = (surfaceKey: SurfaceKey | null): string | null =>
 const isChatBoundGroup = (group: PaneGroup | undefined): boolean =>
   group ? collectTabIds(group.root).some(isChatBoundSurface) : false;
 
-const browserGroupOwner = (
-  groupKey: SurfaceKey,
-  group: PaneGroup,
-): string | null => {
-  const surfaces = collectTabIds(group.root);
-  return (
-    chatIdFromSurface(surfaces.includes(groupKey) ? groupKey : null) ??
-    chatIdFromSurface(surfaces.find(isChatSurface) ?? null)
-  );
+const scopeForSurface = (root: PaneNode, surface: SurfaceKey) => {
+  const leaf = findLeafByTab(root, surface);
+  return leaf ? chatScope(root, leaf.id) : null;
 };
 
 const findGroupWithSurface = (
-  state: WorkspaceState,
+  state: WorkspaceLayout,
   surfaceKey: SurfaceKey,
 ): [SurfaceKey, PaneGroup] | null => {
   for (const [key, group] of Object.entries(state.groups)) {
@@ -345,6 +373,38 @@ const findGroupWithSurface = (
   }
   return null;
 };
+
+export function crossesPinnedGroup(
+  state: WorkspaceState,
+  target: SurfaceKey,
+  source: SurfaceKey,
+  targetLeafId?: string,
+): boolean {
+  const isChat = isChatSurface(source);
+  const isPin = isPinnedView(source);
+  if (!isChat && !isPin) return false;
+  const sourceGroup = findGroupWithSurface(state, source);
+  const targetGroup = state.groups[target];
+  if (isPin) {
+    if (!targetGroup || !targetLeafId) return true;
+    const owner = chatScope(targetGroup.root, targetLeafId)?.chatKey;
+    return (
+      !owner ||
+      Boolean(
+        sourceGroup &&
+          (sourceGroup[0] !== target ||
+            scopeForSurface(sourceGroup[1].root, source)?.chatKey !== owner),
+      )
+    );
+  }
+  if (!sourceGroup || sourceGroup[0] !== target)
+    return isChatBoundGroup(sourceGroup?.[1]) || isChatBoundGroup(targetGroup);
+  if (!targetGroup || !targetLeafId) return false;
+  const { root } = targetGroup;
+  return [scopeForSurface(root, source), chatScope(root, targetLeafId)].some(
+    (scope) => scope && collectTabIds(scope.root).some(isChatBoundSurface),
+  );
+}
 
 const findBrowserLeaf = (node: PaneNode): LeafPane | null => {
   if (node.kind === "leaf")
@@ -356,11 +416,27 @@ const findBrowserLeaf = (node: PaneNode): LeafPane | null => {
   return null;
 };
 
-const withoutBrowserSurfaces = (root: PaneNode): PaneNode =>
-  mapLeaves(root, (leaf) => ({
+const withoutDepartedChatViews = (
+  previous: PaneNode,
+  root: PaneNode,
+): PaneNode => {
+  const retained = new Set(collectTabIds(root).filter(isChatSurface));
+  if (
+    collectTabIds(previous)
+      .filter(isChatSurface)
+      .every((key) => retained.has(key))
+  )
+    return root;
+
+  return mapLeaves(root, (leaf) => ({
     ...leaf,
-    tabIds: leaf.tabIds.filter((key) => !isBrowserTabSurface(key)),
+    tabIds: leaf.tabIds.filter((key) => {
+      if (!isPinnedView(key)) return true;
+      const owner = scopeForSurface(previous, key)?.chatKey;
+      return owner !== undefined && retained.has(owner);
+    }),
   }));
+};
 
 const contextTabForSurface = (
   state: WorkspaceState,
@@ -442,14 +518,14 @@ const sanitizeContextChatByTab = (
   openThreadIds?: ReadonlySet<string>,
 ): WorkspaceState["contextChatByTab"] => {
   if (!contextChatByTab) return undefined;
+  const surfaces = new Set([
+    ...tabs,
+    ...Object.values(groups).flatMap((group) =>
+      group ? collectTabIds(group.root) : [],
+    ),
+  ]);
   const entries = Object.entries(contextChatByTab).filter(([tabId, chatId]) => {
-    if (
-      !tabs.includes(tabId) &&
-      !Object.values(groups).some(
-        (group) => group && collectTabIds(group.root).includes(tabId),
-      )
-    )
-      return false;
+    if (!surfaces.has(tabId)) return false;
     if (!isContextChatSurface(tabId)) return false;
     if (!chatId.trim()) return isFileSurface(tabId);
     if (openThreadIds && !openThreadIds.has(chatId)) return false;
@@ -467,8 +543,10 @@ const focusedWorkspaceChatId = (state: WorkspaceState): string | null => {
   );
   if (focusedChatId) return focusedChatId;
   const surface = group ? focusedSurfaceKey(group) : activeTabId;
-  if (group && surface && isBrowserTabSurface(surface))
-    return browserGroupOwner(activeTabId, group);
+  if (group && surface && isChatBoundSurface(surface))
+    return chatIdFromSurface(
+      scopeForSurface(group.root, surface)?.chatKey ?? null,
+    );
   if (surface && !isChatSurface(surface) && isContextChatSurface(surface))
     return state.contextChatByTab?.[surface]?.trim()
       ? state.contextChatByTab[surface]
@@ -795,10 +873,6 @@ const insertTabAt = (
     return tabs;
   }
 
-  if (tabs.length >= MAX_WORKSPACE_TABS) {
-    return tabs;
-  }
-
   const next = [...tabs];
   next.splice(Math.min(index, next.length), 0, key);
   return next;
@@ -844,10 +918,23 @@ const writeGroup = (
   _dropEmptyTab = false,
 ): void => {
   const contextChatId = state.contextChatByTab?.[tabId] ?? null;
-  const normalizedGroup = normalizeGroup({
-    root: collapseEmpty ? collapseEmptyLeaves(group.root) : group.root,
-    focusedLeafId: group.focusedLeafId,
-  });
+  const previous = state.groups[tabId]?.root;
+  const root = previous
+    ? withoutDepartedChatViews(previous, group.root)
+    : group.root;
+  const nextRoot = collapseEmpty ? collapseEmptyLeaves(root) : root;
+  const oldFocus = previous && findLeaf(previous, group.focusedLeafId);
+  const owner =
+    previous &&
+    oldFocus?.activeTabId &&
+    isChatBoundSurface(oldFocus.activeTabId)
+      ? chatScope(previous, oldFocus.id)?.chatKey
+      : undefined;
+  const focusedLeafId =
+    owner && !findLeaf(nextRoot, group.focusedLeafId)
+      ? findLeafByTab(nextRoot, owner)?.id ?? group.focusedLeafId
+      : group.focusedLeafId;
+  const normalizedGroup = normalizeGroup({ root: nextRoot, focusedLeafId });
   const leafCount = collectLeafIds(normalizedGroup.root).length;
   const surfaceCount = collectTabIds(normalizedGroup.root).length;
   const tabIndex = tabIndexOrEnd(state.tabs, tabId);
@@ -916,7 +1003,7 @@ const removeSurfaceFromGroups = (
 ): void => {
   for (const tabId of Object.keys(state.groups)) {
     const group = state.groups[tabId];
-    if (!group) continue;
+    if (!group || !findLeafByTab(group.root, surfaceKey)) continue;
 
     writeGroup(
       state,
@@ -989,7 +1076,7 @@ const detachSurfaceForGroup = (
   for (const groupTabId of Object.keys(state.groups)) {
     if (groupTabId === tabId) continue;
     const otherGroup = state.groups[groupTabId];
-    if (!otherGroup) continue;
+    if (!otherGroup || !findLeafByTab(otherGroup.root, surfaceKey)) continue;
     writeGroup(
       state,
       groupTabId,
@@ -1064,7 +1151,6 @@ const normalizeHydratedGroup = (group: PaneGroup): PaneGroup | null => {
   if (
     leafCount > MAX_GROUP_LEAVES ||
     surfaceCount === 0 ||
-    surfaceCount > MAX_WORKSPACE_SURFACES ||
     surfaces.some((key) => !isSplittableSurface(key))
   ) {
     return null;
@@ -1267,14 +1353,12 @@ export const sanitizeWorkspaceSurfaceUniqueness = (
     state,
     workspaceCapabilities,
   );
-  const tabs = unique(state.tabs)
-    .filter(
-      (key) =>
-        !isFilesSurface(key) &&
-        (isWorkspaceSurfaceEnabled(key, capabilities) ||
-          (isSplittableSurface(key) && !!state.groups[key])),
-    )
-    .slice(0, MAX_WORKSPACE_TABS);
+  const tabs = unique(state.tabs).filter(
+    (key) =>
+      !isFilesSurface(key) &&
+      (isWorkspaceSurfaceEnabled(key, capabilities) ||
+        (isSplittableSurface(key) && !!state.groups[key])),
+  );
   const groups: WorkspaceGroups = {};
   for (const key of tabs) {
     const group = state.groups[key];
@@ -1340,21 +1424,15 @@ const openInFocusedChatBoundGroup = (
   const tabId = state.activeTabId;
   const group = tabId ? state.groups[tabId] : undefined;
   if (!tabId || !group || !isChatBoundGroup(group)) return false;
-  const chatId = browserGroupOwner(tabId, group);
-  const surfaces = collectTabIds(group.root);
-  if (
-    !surfaces.includes(key) &&
-    (surfaces.length >= MAX_WORKSPACE_SURFACES ||
-      (isFileSurface(key) &&
-        surfaces.filter(isFileSurface).length >= MAX_WORKSPACE_TABS))
-  )
-    return true;
+  const chatId = focusedWorkspaceChatId(state);
+  if (!chatId) return false;
+  const scope = scopeForSurface(group.root, `chat:${chatId}`);
+  if (!scope || !collectTabIds(scope.root).some(isChatBoundSurface))
+    return false;
   detachSurfaceForGroup(state, tabId, key);
   const current = state.groups[tabId] ?? group;
-  const contextLeaf = findFirstContextLeaf(current.root);
-  const chatLeaf = chatId
-    ? findFirstChatLeaf(current.root, `chat:${chatId}`)
-    : null;
+  const contextLeaf = findFirstContextLeaf(scope.root);
+  const chatLeaf = findLeafByTab(scope.root, scope.chatKey);
   const split =
     !contextLeaf &&
     chatLeaf &&
@@ -1372,10 +1450,8 @@ const openInFocusedChatBoundGroup = (
     contextLeaf?.id ??
     split?.siblingLeafId ??
     chatLeaf?.id ??
-    findFirstLeaf(
-      current.root,
-      (leaf) => !leaf.tabIds.some(isBrowserTabSurface),
-    )?.id ??
+    findFirstLeaf(scope.root, (leaf) => !leaf.tabIds.some(isBrowserTabSurface))
+      ?.id ??
     current.focusedLeafId;
   state.groups[tabId] = ensureGroupFocus(
     {
@@ -1390,17 +1466,47 @@ const openInFocusedChatBoundGroup = (
 };
 
 const openLocalSurface = (state: WorkspaceState, key: SurfaceKey): void => {
+  const bound = findGroupWithSurface(state, key);
+  if (bound && (isChatBoundSurface(key) || isChatBoundGroup(bound[1]))) {
+    activateGroupSurface(state, bound[0], bound[1], key);
+    return;
+  }
   if (isAppSurface(key)) {
     if (!state.tabs.includes(key)) state.tabs.push(key);
     state.activeTabId = key;
     return;
   }
-  const bound = findGroupWithSurface(state, key);
-  if (bound && (isBrowserTabSurface(key) || isChatBoundGroup(bound[1]))) {
-    activateGroupSurface(state, bound[0], bound[1], key);
-    return;
-  }
   if (isBrowserTabSurface(key)) return;
+  if (!bound && isChatSurface(key) && state.catalog) {
+    const linked = state.catalog.inactive
+      .map(({ layout }) => {
+        const location = findGroupWithSurface(layout, key);
+        const scope = location && scopeForSurface(location[1].root, key);
+        return location && scope
+          ? { root: scope.root, focusedLeafId: location[1].focusedLeafId }
+          : undefined;
+      })
+      .find(isChatBoundGroup);
+    if (linked) {
+      const root = collapseEmptyLeaves(
+        mapLeaves(linked.root, (leaf) => ({
+          ...leaf,
+          tabIds: leaf.tabIds.filter(
+            (id) =>
+              id === key ||
+              (isChatBoundSurface(id) && !workspaceHasSurface(state, id)),
+          ),
+        })),
+      );
+      state.groups[key] = ensureGroupFocus({
+        root,
+        focusedLeafId: linked.focusedLeafId,
+      });
+      if (!state.tabs.includes(key)) state.tabs.push(key);
+      state.activeTabId = key;
+      return;
+    }
+  }
   if (openInFocusedChatBoundGroup(state, key)) return;
   Object.assign(state, ensureSingleWorkspaceLayout(state));
   if (isFileSurface(key) && !(key in (state.contextChatByTab ?? {})))
@@ -1425,14 +1531,6 @@ const openLocalSurface = (state: WorkspaceState, key: SurfaceKey): void => {
     return;
   }
   const existing = findLeafByTab(group.root, key);
-  if (
-    !existing &&
-    isFileSurface(key) &&
-    collectTabIds(group.root).filter(isFileSurface).length >= MAX_WORKSPACE_TABS
-  )
-    return;
-  if (!existing && collectTabIds(group.root).length >= MAX_WORKSPACE_SURFACES)
-    return;
   const leafId = existing?.id ?? group.focusedLeafId;
   state.groups[tabId] = {
     root: existing
@@ -1533,18 +1631,89 @@ const withBrowserLeaf = (
   });
 };
 
-const ensureChatOwnGroup = (
+const restoreScopedApps = (
+  group: PaneGroup,
+  scope: PaneNode,
+  chatKey: SurfaceKey,
+  restored: PaneNode,
+  restoredFocus: string,
+): PaneGroup => {
+  const isPortableApp = (key: SurfaceKey) =>
+    isAppSurface(key) && !key.startsWith("app:standalone:");
+  const emptied: string[] = [];
+  let retained = mapLeaves(scope, (leaf) => {
+    const tabIds = leaf.tabIds.filter((key) => !isPortableApp(key));
+    if (!tabIds.length && leaf.tabIds.length) emptied.push(leaf.id);
+    return { ...leaf, tabIds };
+  });
+  for (const id of emptied) retained = closeLeaf(retained, id);
+  const anchor = findLeafByTab(retained, chatKey);
+  if (!anchor) return group;
+  const base = replacePaneNode(group.root, scope.id, retained);
+  const fits =
+    collectLeafIds(base).length - 1 + collectLeafIds(restored).length <=
+    MAX_GROUP_LEAVES;
+  const localTabs = anchor.tabIds.filter((key) => key !== chatKey);
+  const used = new Set(paneNodeIds(base));
+  const graft = (node: PaneNode): PaneNode => {
+    if (node.kind === "leaf" && node.tabIds.includes(chatKey)) {
+      return {
+        ...node,
+        id: anchor.id,
+        tabIds: [...node.tabIds, ...localTabs],
+        activeTabId:
+          anchor.activeTabId && anchor.activeTabId !== chatKey
+            ? anchor.activeTabId
+            : node.activeTabId,
+      };
+    }
+    let id = node.id;
+    for (let suffix = 2; used.has(id); suffix++) id = `${node.id}:${suffix}`;
+    used.add(id);
+    return node.kind === "leaf"
+      ? { ...node, id }
+      : { ...node, id, children: node.children.map(graft) };
+  };
+  const root = replacePaneNode(
+    base,
+    anchor.id,
+    fits
+      ? graft(restored)
+      : {
+          ...anchor,
+          tabIds: [
+            ...anchor.tabIds,
+            ...collectTabIds(restored).filter(isPortableApp),
+          ],
+        },
+  );
+  const active = findLeaf(group.root, group.focusedLeafId)?.activeTabId;
+  const preferred = findLeaf(restored, restoredFocus)?.activeTabId;
+  const leaf =
+    (active ? findLeafByTab(root, active) : null) ??
+    findLeaf(root, group.focusedLeafId) ??
+    (preferred ? findLeafByTab(root, preferred) : null);
+  return ensureGroupFocus(
+    { root, focusedLeafId: group.focusedLeafId },
+    leaf ? leaf.id : undefined,
+  );
+};
+
+const ensureChatPlacement = (
   state: WorkspaceState,
   chatKey: SurfaceKey,
-): PaneGroup | null => {
+): [SurfaceKey, PaneGroup] => {
   const located = findGroupWithSurface(state, chatKey);
-  if (
-    located &&
-    located[0] === chatKey &&
-    (isChatBoundGroup(located[1]) ||
-      collectTabIds(located[1].root).every((key) => key === chatKey))
-  )
-    return located[1];
+  if (located) {
+    const { root } = located[1];
+    if (
+      scopeForSurface(root, chatKey) &&
+      (root.kind === "split" ||
+        isChatBoundGroup(located[1]) ||
+        root.tabIds.every((key) => key === chatKey))
+    )
+      return located;
+  }
   const focused =
     focusedWorkspaceChatId(state) === chatKey.slice("chat:".length);
   if (located) {
@@ -1560,7 +1729,6 @@ const ensureChatOwnGroup = (
     );
   }
   if (!state.tabs.includes(chatKey)) {
-    if (state.tabs.length >= MAX_WORKSPACE_TABS) return null;
     state.tabs.push(chatKey);
   }
   const leafId = `${chatKey}:chat`;
@@ -1570,7 +1738,7 @@ const ensureChatOwnGroup = (
   };
   state.groups[chatKey] = group;
   if (focused || !state.activeTabId) state.activeTabId = chatKey;
-  return group;
+  return [chatKey, group];
 };
 
 export const isBrowserViewHeldByVisibleChat = (
@@ -1578,10 +1746,18 @@ export const isBrowserViewHeldByVisibleChat = (
   chatId: string,
   tabId: string,
 ): boolean => {
-  const holder = findGroupWithSurface(state, `browser:${tabId}`);
-  if (!holder || holder[0] !== state.activeTabId) return false;
-  const owner = browserGroupOwner(holder[0], holder[1]);
-  return Boolean(owner && owner !== chatId);
+  const heldByOther = (layout: WorkspaceLayout) => {
+    const surface = `browser:${tabId}`;
+    const holder = findGroupWithSurface(layout, surface);
+    if (!holder) return false;
+    return (
+      scopeForSurface(holder[1].root, surface)?.chatKey !== `chat:${chatId}`
+    );
+  };
+  return (
+    heldByOther(state) ||
+    Boolean(state.catalog?.inactive.some(({ layout }) => heldByOther(layout)))
+  );
 };
 
 export type BrowserTabPlacement = {
@@ -1622,11 +1798,13 @@ const rememberedBrowserLeaf = (
 ): string | undefined => state.browserLeafByChat?.[chatId];
 
 const rememberFocusedBrowserLeaves = (state: WorkspaceState): void => {
-  for (const [key, group] of Object.entries(state.groups)) {
+  for (const group of Object.values(state.groups)) {
     if (!group) continue;
     const focused = findLeaf(group.root, group.focusedLeafId);
     if (!isBrowserLeaf(focused)) continue;
-    const chatId = browserGroupOwner(key, group);
+    const chatId = chatIdFromSurface(
+      chatScope(group.root, focused.id)?.chatKey ?? null,
+    );
     if (!chatId || state.browserLeafByChat?.[chatId] === focused.id) continue;
     state.browserLeafByChat = {
       ...state.browserLeafByChat,
@@ -1664,65 +1842,57 @@ export const insertBrowserTabInWorkspace = (
     afterTabId && afterTabId !== tabId && isValidBrowserTabId(afterTabId)
       ? `browser:${afterTabId}`
       : null;
-  if (automatic && isBrowserViewHeldByVisibleChat(state, chatId, tabId))
-    return false;
-  if (!ensureChatOwnGroup(state, chatKey)) return false;
   if (
-    state.tabs.includes(surface) ||
-    Object.entries(state.groups).some(
-      ([key, other]) =>
-        key !== chatKey && other && collectTabIds(other.root).includes(surface),
-    )
+    automatic &&
+    (!workspaceHasSurface(state, chatKey) ||
+      isBrowserViewHeldByVisibleChat(state, chatId, tabId))
   )
-    detachSurfaceForGroup(state, chatKey, surface);
-  const group = state.groups[chatKey];
-  if (!group) return false;
-  const existing = findLeafByTab(group.root, surface);
+    return false;
+  const [groupKey, group] = ensureChatPlacement(state, chatKey);
+  const oldLeaf = findLeafByTab(group.root, surface);
+  const transferred =
+    oldLeaf && chatScope(group.root, oldLeaf.id)?.chatKey !== chatKey;
+  const base = transferred
+    ? oldLeaf.tabIds.length === 1
+      ? closeLeaf(group.root, oldLeaf.id)
+      : removeSurfaceFromTree(group.root, surface)
+    : group.root;
+  const scope = scopeForSurface(base, chatKey);
+  if (!scope) return false;
+  const existing = findLeafByTab(scope.root, surface);
   const browserLeaf = placementLeaf(
-    group,
+    { ...group, root: scope.root },
     afterSurface,
     leafId,
     rememberedBrowserLeaf(state, chatId),
   );
-  const chatLeaf = findLeafByTab(group.root, chatKey);
+  const chatLeaf = findLeafByTab(scope.root, chatKey);
   let root: PaneNode;
   if (existing) {
-    root = activate
-      ? setLeafActiveSurface(group.root, existing.id, surface)
-      : group.root;
-  } else if (
-    collectTabIds(group.root).length >= MAX_WORKSPACE_SURFACES ||
-    (!browserLeaf && collectLeafIds(group.root).length >= MAX_GROUP_LEAVES)
-  ) {
-    return false;
+    root = activate ? setLeafActiveSurface(base, existing.id, surface) : base;
   } else if (browserLeaf) {
-    root = mapLeaves(group.root, (leaf) =>
-      leaf.id === browserLeaf.id
-        ? {
-            ...leaf,
-            tabIds: insertAfter(leaf.tabIds, surface, afterSurface),
-            activeTabId: activate ? surface : leaf.activeTabId,
-          }
-        : leaf,
-    );
-  } else if (chatLeaf) {
-    root = replaceLeafWithNode(group.root, chatLeaf.id, {
+    root = replacePaneNode(base, browserLeaf.id, {
+      ...browserLeaf,
+      tabIds: insertAfter(browserLeaf.tabIds, surface, afterSurface),
+      activeTabId: activate ? surface : browserLeaf.activeTabId,
+    });
+  } else if (chatLeaf && collectLeafIds(base).length < MAX_GROUP_LEAVES) {
+    root = replacePaneNode(base, chatLeaf.id, {
       kind: "split",
-      id: uniquePaneNodeId(group.root, `${chatKey}:browser-split`),
+      id: uniquePaneNodeId(base, `${chatKey}:browser-split`),
       dir: "row",
       children: [
-        normalizeLeaf(chatLeaf),
-        createLeaf(uniquePaneNodeId(group.root, `${chatKey}:browser`), [
-          surface,
-        ]),
+        chatLeaf,
+        createLeaf(uniquePaneNodeId(base, `${chatKey}:browser`), [surface]),
       ],
       sizes: [0.5, 0.5],
     });
   } else {
     return false;
   }
-  state.groups[chatKey] = ensureGroupFocus({
-    root: normalizePaneRoot(root),
+  detachSurfaceForGroup(state, groupKey, surface);
+  state.groups[groupKey] = ensureGroupFocus({
+    root,
     focusedLeafId: group.focusedLeafId,
   });
   pruneContextChatByTab(state);
@@ -1749,16 +1919,13 @@ export const canInsertBrowserTab = (
   placement: BrowserTabPlacement,
 ): boolean => {
   const trial = structuredClone(workspace);
-  const group = () => trial.groups[`chat:${placement.chatId}`];
-  return (
-    insertBrowserTabInWorkspace(trial, placement) &&
-    Boolean(
-      group() &&
-        findLeafByTab(
-          group()?.root ?? createLeaf("check"),
-          `browser:${placement.tabId}`,
-        ),
-    )
+  if (!insertBrowserTabInWorkspace(trial, placement)) return false;
+  const surface = `browser:${placement.tabId}`;
+  const location = findGroupWithSurface(trial, surface);
+  return Boolean(
+    location &&
+      scopeForSurface(location[1].root, surface)?.chatKey ===
+        `chat:${placement.chatId}`,
   );
 };
 
@@ -1794,22 +1961,19 @@ export const reconcileWorkspaceState = (
     return !chatId || contextOwners.has(chatId);
   };
   const nextState: WorkspaceState = {
-    contentCardByTask: state.contentCardByTask,
-    contentTaskView: state.contentTaskView,
-    tabs: unique(state.tabs)
-      .filter(
-        (key) =>
-          (isWorkspaceSurfaceEnabled(key, effectiveCapabilities) ||
-            !!state.groups[key]) &&
-          (isChatSurface(key)
-            ? openChatSurface(key, openThreads) || !!state.groups[key]
-            : isBrowserTabSurface(key)
-              ? !!state.groups[key]
-              : !isFileSurface(key) ||
-                !!state.groups[key] ||
-                contextOwnerIsOpen(key)),
-      )
-      .slice(0, MAX_WORKSPACE_TABS),
+    ...state,
+    tabs: unique(state.tabs).filter(
+      (key) =>
+        (isWorkspaceSurfaceEnabled(key, effectiveCapabilities) ||
+          !!state.groups[key]) &&
+        (isChatSurface(key)
+          ? openChatSurface(key, openThreads) || !!state.groups[key]
+          : isBrowserTabSurface(key)
+            ? !!state.groups[key]
+            : !isFileSurface(key) ||
+              !!state.groups[key] ||
+              contextOwnerIsOpen(key)),
+    ),
     activeTabId: state.activeTabId,
     groups: {},
     ...(state.contextChatByTab
@@ -1839,9 +2003,7 @@ export const reconcileWorkspaceState = (
       ),
     }));
     const nextGroup = {
-      root: collectTabIds(ownedRoot).some(isChatSurface)
-        ? ownedRoot
-        : withoutBrowserSurfaces(ownedRoot),
+      root: withoutDepartedChatViews(group.root, ownedRoot),
       focusedLeafId: group.focusedLeafId,
     };
     nextState.groups[tabId] = nextGroup;
@@ -1870,7 +2032,14 @@ export const reconcileWorkspaceState = (
     effectiveCapabilities,
   );
 
-  return workspaceStatesEqual(state, sanitizedState) ? state : sanitizedState;
+  const next = workspaceStatesEqual(state, sanitizedState)
+    ? state
+    : sanitizedState;
+  if (next.zoomedSurface && !workspaceHasSurface(next, next.zoomedSurface)) {
+    const { zoomedSurface: _zoom, ...rest } = next;
+    return rest;
+  }
+  return next;
 };
 
 export const workspaceSlice = createSlice({
@@ -1878,6 +2047,56 @@ export const workspaceSlice = createSlice({
   reducerPath: "workspace",
   initialState,
   reducers: {
+    pinAppToChat: (
+      state,
+      {
+        payload: { chatId, surfaceKey },
+      }: PayloadAction<{ chatId: string; surfaceKey: SurfaceKey }>,
+    ) => {
+      const key = `chat:${chatId}`;
+      if (
+        !isAppSurface(surfaceKey) ||
+        !isPinnedView(surfaceKey) ||
+        !workspaceHasSurface(state, key)
+      )
+        return;
+      const location = findGroupWithSurface(state, surfaceKey);
+      if (location) {
+        if (scopeForSurface(location[1].root, surfaceKey)?.chatKey === key)
+          activateGroupSurface(state, location[0], location[1], surfaceKey);
+        return;
+      }
+      const [tabId, group] = ensureChatPlacement(state, key);
+      const leaf = findLeafByTab(group.root, key);
+      if (!leaf || collectLeafIds(group.root).length >= MAX_GROUP_LEAVES)
+        return;
+      const id = uniquePaneNodeId(group.root, `${key}:${surfaceKey}`);
+      state.groups[tabId] = {
+        root: replacePaneNode(group.root, leaf.id, {
+          kind: "split",
+          id: uniquePaneNodeId(group.root, `${id}:split`),
+          dir: "row",
+          sizes: [0.5, 0.5],
+          children: [leaf, createLeaf(id, [surfaceKey])],
+        }),
+        focusedLeafId: id,
+      };
+      state.activeTabId = tabId;
+    },
+    positionPinnedView: (
+      state,
+      action: PayloadAction<MovePinnedViewPayload>,
+    ) => {
+      const { tabId } = action.payload;
+      const group = state.groups[tabId];
+      if (group && state.activeTabId === tabId) {
+        state.groups[tabId] = movePinnedView(
+          group,
+          action.payload,
+          MAX_GROUP_LEAVES,
+        );
+      }
+    },
     restoreAppWorkspace: (
       state,
       action: PayloadAction<{
@@ -1888,16 +2107,58 @@ export const workspaceSlice = createSlice({
     ) => {
       const key = `chat:${action.payload.chatId}`;
       const owner = findGroupWithSurface(state, key);
+      const scope = owner && scopeForSurface(owner[1].root, key);
       const restored = collectTabIds(action.payload.root);
+      if (
+        !restored.includes(key) ||
+        restored.some((surface) => surface !== key && !isAppSurface(surface)) ||
+        new Set(restored).size !== restored.length ||
+        restored.some((surface) => {
+          if (surface === key) return false;
+          const location = findGroupWithSurface(state, surface);
+          return (
+            location &&
+            scopeForSurface(location[1].root, surface)?.chatKey !== key
+          );
+        })
+      )
+        return;
+      const foreground =
+        !state.activeTabId ||
+        focusedWorkspaceChatId(state) === action.payload.chatId;
+      if (state.catalog && !owner && !state.tabs.includes(key)) return;
+      if (
+        state.catalog &&
+        scope &&
+        (owner[0] === key || owner[1].root !== scope.root)
+      ) {
+        const currentApps = collectTabIds(scope.root).filter(isAppSurface);
+        const nextApps = restored.filter(isAppSurface);
+        if (
+          currentApps.length === nextApps.length &&
+          currentApps.every((k) => nextApps.includes(k))
+        )
+          return;
+      }
+      if (owner && scope && owner[1].root !== scope.root) {
+        state.groups[owner[0]] = restoreScopedApps(
+          owner[1],
+          scope.root,
+          key,
+          action.payload.root,
+          action.payload.focusedLeafId,
+        );
+        return;
+      }
       const carried = (matches: (surface: SurfaceKey) => boolean) =>
-        owner
-          ? collectTabIds(owner[1].root).filter(
+        scope
+          ? collectTabIds(scope.root).filter(
               (surface) => matches(surface) && !restored.includes(surface),
             )
           : [];
       const browserSurfaces = carried(isBrowserTabSurface);
-      const browserActive = owner
-        ? findBrowserLeaf(owner[1].root)?.activeTabId ?? null
+      const browserActive = scope
+        ? findBrowserLeaf(scope.root)?.activeTabId ?? null
         : null;
       const contextSurfaces =
         owner && owner[0] === key && isChatBoundGroup(owner[1])
@@ -1946,7 +2207,7 @@ export const workspaceSlice = createSlice({
         ),
         focusedLeafId: action.payload.focusedLeafId,
       };
-      state.activeTabId = key;
+      if (foreground) state.activeTabId = key;
     },
     setContentTaskView: (
       state,
@@ -2080,12 +2341,18 @@ export const workspaceSlice = createSlice({
       const located = findGroupWithSurface(state, `chat:${action.payload}`);
       if (!located) return;
       const [key, group] = located;
-      if (!collectTabIds(group.root).some(isBrowserTabSurface)) return;
+      const scope = scopeForSurface(group.root, `chat:${action.payload}`);
+      if (!scope || !collectTabIds(scope.root).some(isBrowserTabSurface))
+        return;
+      const root = mapLeaves(scope.root, (leaf) => ({
+        ...leaf,
+        tabIds: leaf.tabIds.filter((surface) => !isBrowserTabSurface(surface)),
+      }));
       writeGroup(
         state,
         key,
         {
-          root: withoutBrowserSurfaces(group.root),
+          root: replacePaneNode(group.root, scope.root.id, root),
           focusedLeafId: group.focusedLeafId,
         },
         true,
@@ -2099,21 +2366,35 @@ export const workspaceSlice = createSlice({
       action: PayloadAction<{ liveTabIds: string[] }>,
     ) => {
       const live = new Set(action.payload.liveTabIds);
-      const stale = unique([
-        ...state.tabs,
-        ...Object.values(state.groups).flatMap((group) =>
-          group ? collectTabIds(group.root) : [],
-        ),
-      ]).filter(
-        (key) =>
-          isBrowserTabSurface(key) && !live.has(key.slice("browser:".length)),
-      );
-      for (const key of stale) closeWorkspaceSurface(state, key);
-      if (stale.length > 0) pruneContextChatByTab(state);
+      for (const layout of allLayouts(state)) {
+        const stale = unique([
+          ...layout.tabs,
+          ...Object.values(layout.groups).flatMap((group) =>
+            group ? collectTabIds(group.root) : [],
+          ),
+        ]).filter(
+          (key) =>
+            isBrowserTabSurface(key) && !live.has(key.slice("browser:".length)),
+        );
+        for (const key of stale) closeWorkspaceSurface(layout, key);
+        if (stale.length > 0) pruneContextChatByTab(layout);
+      }
     },
     openSurfaceInNewTab: (state, action: PayloadAction<SurfaceKey>) => {
       if (isSplittableSurface(action.payload))
         openLocalSurface(state, action.payload);
+    },
+    clearTaskSurfaces: (state, action: PayloadAction<string>) => {
+      const key = `task:${action.payload}`;
+      for (const layout of allLayouts(state)) {
+        if (!workspaceHasSurface(layout, key)) continue;
+        closeWorkspaceSurface(layout, key);
+        pruneContextChatByTab(layout);
+        if (layout.contentTaskView)
+          Reflect.deleteProperty(layout.contentTaskView, action.payload);
+        if (layout.contentCardByTask)
+          Reflect.deleteProperty(layout.contentCardByTask, action.payload);
+      }
     },
     closeTab: (state, action: PayloadAction<SurfaceKey>) => {
       closeWorkspaceSurface(state, action.payload);
@@ -2186,13 +2467,9 @@ export const workspaceSlice = createSlice({
       if (!focusedLeaf || !surfaceKey) return;
       if (draggedSurfaceKey) {
         if (!isSplittableSurface(draggedSurfaceKey)) return;
-        if (draggedSurfaceKey === surfaceKey) return;
         if (
-          !collectTabIds(currentGroup.root).includes(draggedSurfaceKey) &&
-          (collectTabIds(currentGroup.root).length >= MAX_WORKSPACE_SURFACES ||
-            (isFileSurface(draggedSurfaceKey) &&
-              collectTabIds(currentGroup.root).filter(isFileSurface).length >=
-                MAX_WORKSPACE_TABS))
+          draggedSurfaceKey === surfaceKey ||
+          crossesPinnedGroup(state, tabId, draggedSurfaceKey, focusedLeaf.id)
         )
           return;
       }
@@ -2251,13 +2528,6 @@ export const workspaceSlice = createSlice({
           root: createLeaf(INITIAL_WORKSPACE_LEAF_ID, [chatKey], chatKey),
           focusedLeafId: INITIAL_WORKSPACE_LEAF_ID,
         });
-      const existingSurfaces = collectTabIds(currentGroup.root);
-      if (
-        !existingSurfaces.includes(fileKey) &&
-        (existingSurfaces.length >= MAX_WORKSPACE_SURFACES ||
-          existingSurfaces.filter(isFileSurface).length >= MAX_WORKSPACE_TABS)
-      )
-        return;
       const fileLeaf = findFirstFileLeaf(currentGroup.root);
 
       if (fileLeaf) {
@@ -2465,27 +2735,13 @@ export const workspaceSlice = createSlice({
       const { tabId, leafId, surfaceKey } = action.payload;
       if (!isSplittableSurface(tabId) || !isSplittableSurface(surfaceKey))
         return;
+      if (crossesPinnedGroup(state, tabId, surfaceKey, leafId)) return;
       if (!state.tabs.includes(tabId)) return;
       const group = state.groups[tabId] ?? {
         root: createLeaf(INITIAL_WORKSPACE_LEAF_ID, [tabId], tabId),
         focusedLeafId: INITIAL_WORKSPACE_LEAF_ID,
       };
       if (!findLeaf(group.root, leafId)) return;
-      if (
-        !collectTabIds(group.root).includes(surfaceKey) &&
-        (collectTabIds(group.root).length >= MAX_WORKSPACE_SURFACES ||
-          (isFileSurface(surfaceKey) &&
-            collectTabIds(group.root).filter(isFileSurface).length >=
-              MAX_WORKSPACE_TABS))
-      )
-        return;
-      if (
-        isFileSurface(surfaceKey) &&
-        !collectTabIds(group.root).includes(surfaceKey) &&
-        collectTabIds(group.root).filter(isFileSurface).length >=
-          MAX_WORKSPACE_TABS
-      )
-        return;
       if (
         isFileSurface(surfaceKey) &&
         !(surfaceKey in (state.contextChatByTab ?? {}))
@@ -2533,19 +2789,12 @@ export const workspaceSlice = createSlice({
       const { tabId, leafId, surfaceKey, dir, placement } = action.payload;
       if (!isSplittableSurface(tabId) || !isSplittableSurface(surfaceKey))
         return;
+      if (crossesPinnedGroup(state, tabId, surfaceKey, leafId)) return;
       const group = state.groups[tabId];
       if (!group || !findLeaf(group.root, leafId)) return;
 
       const leafCount = collectLeafIds(group.root).length;
       if (leafCount >= MAX_GROUP_LEAVES) return;
-      if (
-        !collectTabIds(group.root).includes(surfaceKey) &&
-        (collectTabIds(group.root).length >= MAX_WORKSPACE_SURFACES ||
-          (isFileSurface(surfaceKey) &&
-            collectTabIds(group.root).filter(isFileSurface).length >=
-              MAX_WORKSPACE_TABS))
-      )
-        return;
       if (
         isFileSurface(surfaceKey) &&
         !(surfaceKey in (state.contextChatByTab ?? {}))
@@ -2649,14 +2898,12 @@ export const workspaceSlice = createSlice({
         ? { ...workspaceCapabilities, filesPanel: true }
         : workspaceCapabilities;
       const legacyTerminalTab = action.payload.tabs.some(isTerminalSurface);
-      const tabs = unique(action.payload.tabs)
-        .filter(
-          (key) =>
-            !isFilesSurface(key) &&
-            (isWorkspaceSurfaceEnabled(key, hydrationCapabilities) ||
-              (isSplittableSurface(key) && !!action.payload.groups[key])),
-        )
-        .slice(0, MAX_WORKSPACE_TABS);
+      const tabs = unique(action.payload.tabs).filter(
+        (key) =>
+          !isFilesSurface(key) &&
+          (isWorkspaceSurfaceEnabled(key, hydrationCapabilities) ||
+            (isSplittableSurface(key) && !!action.payload.groups[key])),
+      );
       const groups: Record<SurfaceKey, PaneGroup> = {};
 
       for (const [tabId, group] of Object.entries(action.payload.groups)) {
@@ -2677,6 +2924,7 @@ export const workspaceSlice = createSlice({
       const hydratedState = sanitizeWorkspaceSurfaceUniqueness(
         {
           tabs,
+          catalog: action.payload.catalog,
           activeTabId:
             activeTabId &&
             isSplittableSurface(activeTabId) &&
@@ -2718,15 +2966,17 @@ export const workspaceSlice = createSlice({
       const restoredSurface = restoredGroup
         ? focusedSurfaceKey(restoredGroup)
         : null;
-      for (const id of action.payload.openThreadIds ?? []) {
-        const key = `chat:${id}`;
-        if (
-          !hydratedState.tabs.includes(key) &&
-          !Object.values(hydratedState.groups).some(
-            (group) => group && collectTabIds(group.root).includes(key),
-          )
-        )
-          openLocalSurface(hydratedState, key);
+      if (!action.payload.catalog) {
+        const present = new Set([
+          ...hydratedState.tabs,
+          ...Object.values(hydratedState.groups).flatMap((group) =>
+            group ? collectTabIds(group.root) : [],
+          ),
+        ]);
+        for (const id of action.payload.openThreadIds ?? []) {
+          const key = `chat:${id}`;
+          if (!present.has(key)) openLocalSurface(hydratedState, key);
+        }
       }
       if (restoredActiveTabId) {
         hydratedState.activeTabId = restoredActiveTabId;
@@ -2762,6 +3012,38 @@ export const workspaceSlice = createSlice({
   extraReducers: (builder) => {
     builder.addCase(accountChanged, () => initialState);
     builder.addCase(
+      sharedWorkspacesReceived,
+      (_, action) => action.payload.workspace,
+    );
+    builder.addCase(
+      appBindingRemoved,
+      (state, { payload: { chatId, bindingId } }) => {
+        const key = `app:${bindingId}`;
+        for (const layout of allLayouts(state)) {
+          const location = findGroupWithSurface(layout, key);
+          if (
+            location
+              ? scopeForSurface(location[1].root, key)?.chatKey !==
+                `chat:${chatId}`
+              : !layout.tabs.includes(key) ||
+                !workspaceHasSurface(layout, `chat:${chatId}`)
+          )
+            continue;
+          closeWorkspaceSurface(layout, key);
+          pruneContextChatByTab(layout);
+        }
+      },
+    );
+    builder.addCase(toggleWorkspaceZoom, (state) => {
+      if (state.zoomedSurface) {
+        delete state.zoomedSurface;
+        return;
+      }
+      const id = focusedWorkspaceChatId(state);
+      if (id && workspaceHasSurface(state, `chat:${id}`))
+        state.zoomedSurface = `chat:${id}`;
+    });
+    builder.addCase(
       adoptFreshChat,
       (state, { payload: { draftId, chatId } }) => {
         const oldKey: SurfaceKey = `chat:${draftId}`;
@@ -2775,42 +3057,65 @@ export const workspaceSlice = createSlice({
                 activeTabId:
                   node.activeTabId === oldKey ? newKey : node.activeTabId,
               };
-        state.tabs = state.tabs.map((id) => (id === oldKey ? newKey : id));
-        if (state.activeTabId === oldKey) state.activeTabId = newKey;
-        for (const [key, group] of Object.entries(state.groups)) {
-          if (!group || !collectTabIds(group.root).includes(oldKey)) continue;
-          if (key === oldKey) Reflect.deleteProperty(state.groups, oldKey);
-          state.groups[key === oldKey ? newKey : key] = {
-            ...group,
-            root: rekey(group.root),
-          };
-        }
-        if (state.contextChatByTab) {
-          const context = state.contextChatByTab;
-          for (const [key, id] of Object.entries(context)) {
-            if (key === oldKey) Reflect.deleteProperty(context, oldKey);
-            context[key === oldKey ? newKey : key] =
-              id === draftId ? chatId : id;
+        if (state.zoomedSurface === oldKey) state.zoomedSurface = newKey;
+        for (const layout of allLayouts(state)) {
+          layout.tabs = layout.tabs.map((id) => (id === oldKey ? newKey : id));
+          if (layout.activeTabId === oldKey) layout.activeTabId = newKey;
+          for (const [key, group] of Object.entries(layout.groups)) {
+            if (!group || !collectTabIds(group.root).includes(oldKey)) continue;
+            if (key === oldKey) Reflect.deleteProperty(layout.groups, oldKey);
+            layout.groups[key === oldKey ? newKey : key] = {
+              ...group,
+              root: rekey(group.root),
+            };
           }
-        }
-        if (state.liveEditsByChat?.[draftId] !== undefined) {
-          state.liveEditsByChat[chatId] = state.liveEditsByChat[draftId];
-          Reflect.deleteProperty(state.liveEditsByChat, draftId);
-        }
-        if (state.browserLeafByChat?.[draftId] !== undefined) {
-          state.browserLeafByChat[chatId] = state.browserLeafByChat[draftId];
-          Reflect.deleteProperty(state.browserLeafByChat, draftId);
+          if (layout.contextChatByTab) {
+            const context = layout.contextChatByTab;
+            for (const [key, id] of Object.entries(context)) {
+              if (key === oldKey) Reflect.deleteProperty(context, oldKey);
+              context[key === oldKey ? newKey : key] =
+                id === draftId ? chatId : id;
+            }
+          }
+          if (layout.liveEditsByChat?.[draftId] !== undefined) {
+            layout.liveEditsByChat[chatId] = layout.liveEditsByChat[draftId];
+            Reflect.deleteProperty(layout.liveEditsByChat, draftId);
+          }
+          if (layout.browserLeafByChat?.[draftId] !== undefined) {
+            layout.browserLeafByChat[chatId] =
+              layout.browserLeafByChat[draftId];
+            Reflect.deleteProperty(layout.browserLeafByChat, draftId);
+          }
         }
       },
     );
     builder.addMatcher(
+      isAnyOf(
+        switchWorkspace,
+        createWorkspace,
+        renameWorkspace,
+        removeWorkspace,
+      ),
+      updateCatalog,
+    );
+    builder.addMatcher(
       (action: { type: string }) => action.type.startsWith("workspace/"),
-      rememberFocusedBrowserLeaves,
+      (state) => {
+        if (
+          state.zoomedSurface &&
+          `chat:${focusedWorkspaceChatId(state)}` !== state.zoomedSurface
+        )
+          delete state.zoomedSurface;
+        rememberFocusedBrowserLeaves(state);
+      },
     );
   },
 });
 
 export const {
+  pinAppToChat,
+  positionPinnedView,
+  clearTaskSurfaces,
   restoreAppWorkspace,
   setContentTaskView,
   setContentCard,
@@ -2894,7 +3199,9 @@ type FocusedChatWorkspaceRootState = WorkspaceRootState & {
 
 const EMPTY_WORKSPACE_ROOTS: string[] = [];
 
-const selectLinkedAppChatId = (state: WorkspaceRootState): string | null => {
+export const selectLinkedAppChatId = (
+  state: WorkspaceRootState,
+): string | null => {
   const page = state.pages?.[state.pages.length - 1];
   if (page && page.name !== "chat") return null;
   const group = state.workspace.activeTabId
@@ -2915,13 +3222,15 @@ export const selectBrowserViewOwners = createSelector(
   [(state: WorkspaceRootState) => state.workspace.groups],
   (groups): Record<string, string> => {
     const owners: Record<string, string> = {};
-    for (const [key, group] of Object.entries(groups)) {
+    for (const group of Object.values(groups)) {
       if (!group) continue;
-      const owner = browserGroupOwner(key, group);
-      if (!owner) continue;
-      for (const surface of collectTabIds(group.root))
-        if (isBrowserTabSurface(surface))
-          owners[surface.slice("browser:".length)] = owner;
+      for (const leaf of browserLeaves(group.root)) {
+        const owner = chatScope(group.root, leaf.id)?.chatKey;
+        if (!owner) continue;
+        for (const surface of leaf.tabIds)
+          if (isBrowserTabSurface(surface))
+            owners[surface.slice("browser:".length)] = owner.slice(5);
+      }
     }
     return owners;
   },
@@ -2952,19 +3261,25 @@ export const selectBrowserWindows = createSelector(
   [(state: WorkspaceRootState) => state.workspace.groups],
   (groups): BrowserWindow[] =>
     Object.entries(groups).flatMap(([groupKey, group]) => {
-      const chatId = group ? browserGroupOwner(groupKey, group) : null;
-      if (!group || !chatId) return [];
-      return browserLeaves(group.root).map((leaf) => ({
-        chatId,
-        groupKey,
-        leafId: leaf.id,
-        tabIds: leaf.tabIds.flatMap((surface) => {
-          const tabId = browserTabIdOf(surface);
-          return tabId ? [tabId] : [];
-        }),
-        activeTabId: browserTabIdOf(leaf.activeTabId),
-        focused: group.focusedLeafId === leaf.id,
-      }));
+      if (!group) return [];
+      return browserLeaves(group.root).flatMap((leaf) => {
+        const owner = chatScope(group.root, leaf.id);
+        return owner
+          ? [
+              {
+                chatId: owner.chatKey.slice(5),
+                groupKey,
+                leafId: leaf.id,
+                tabIds: leaf.tabIds.flatMap((surface) => {
+                  const tabId = browserTabIdOf(surface);
+                  return tabId ? [tabId] : [];
+                }),
+                activeTabId: browserTabIdOf(leaf.activeTabId),
+                focused: group.focusedLeafId === leaf.id,
+              },
+            ]
+          : [];
+      });
     }),
 );
 
@@ -2978,11 +3293,14 @@ export const selectBrowserPlacementWindow = (
   chatId: string,
   afterTabId?: string,
 ): BrowserWindow | null => {
-  const groupKey = `chat:${chatId}`;
-  const group = state.workspace.groups[groupKey];
-  if (!group || browserGroupOwner(groupKey, group) !== chatId) return null;
+  const chatKey = `chat:${chatId}`;
+  const location = findGroupWithSurface(state.workspace, chatKey);
+  if (!location) return null;
+  const [groupKey, group] = location;
+  const scope = scopeForSurface(group.root, chatKey);
+  if (!scope) return null;
   const leaf = placementLeaf(
-    group,
+    { ...group, root: scope.root },
     afterTabId && isValidBrowserTabId(afterTabId)
       ? `browser:${afterTabId}`
       : null,
@@ -3057,16 +3375,21 @@ export const selectActiveTabId = (
 export const selectWorkspaceGroups = createSelector(
   [
     (state: WorkspaceRootState) => state.workspace.groups,
+    (state: WorkspaceRootState) => state.apps?.views,
+    selectActiveTabId,
     selectAppSurfaceVisibility,
   ],
-  (groups, visible): WorkspaceGroups => {
-    const project = (node: PaneNode): PaneNode | null => {
+  (groups, views, activeTabId, visible): WorkspaceGroups => {
+    const project = (
+      node: PaneNode,
+      keep: (surface: SurfaceKey, leafId: string) => boolean,
+    ): PaneNode | null => {
       if (node.kind === "leaf") {
-        const tabIds = node.tabIds.filter(visible);
+        const tabIds = node.tabIds.filter((key) => keep(key, node.id));
         if (tabIds.length === node.tabIds.length) return node;
         return tabIds.length ? normalizeLeaf({ ...node, tabIds }) : null;
       }
-      const children = node.children.map(project);
+      const children = node.children.map((child) => project(child, keep));
       if (children.every((child, index) => child === node.children[index]))
         return node;
       const kept = children.filter(
@@ -3083,7 +3406,16 @@ export const selectWorkspaceGroups = createSelector(
     const projected = Object.fromEntries(
       Object.entries(groups).map(([key, group]) => {
         if (!group) return [key, group];
-        const root = project(group.root);
+        const root = project(group.root, (surface, leafId) => {
+          if (!isPinnedView(surface)) return visible(surface);
+          const owner = chatScope(group.root, leafId)?.chatKey;
+          const appOwner = views?.[surface]?.chatId;
+          return Boolean(
+            owner &&
+              (!appOwner || owner === `chat:${appOwner}`) &&
+              (key === activeTabId || visible(surface)),
+          );
+        });
         if (root === group.root) return [key, group];
         return [key, root ? ensureGroupFocus({ ...group, root }) : undefined];
       }),
@@ -3120,6 +3452,7 @@ export const selectIsTabSplit = (
 export const selectVisibleSurfaceKeys = (
   state: WorkspaceRootState,
 ): SurfaceKey[] => {
+  if (state.workspace.zoomedSurface) return [state.workspace.zoomedSurface];
   const activeTabId = selectActiveTabId(state);
   if (!activeTabId) return [];
 

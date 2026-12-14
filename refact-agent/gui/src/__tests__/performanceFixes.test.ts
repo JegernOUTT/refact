@@ -2,6 +2,7 @@ import React from "react";
 import { describe, it, expect, vi } from "vitest";
 import * as shiki from "../hooks/useShiki";
 import { fireEvent } from "@testing-library/react";
+import { act } from "react-dom/test-utils";
 import { applyDeltaOps, DeltaOp } from "../services/refact/chatSubscription";
 import type { ChatMessage } from "../services/refact/types";
 import type { ToolCall } from "../services/refact/types";
@@ -665,6 +666,38 @@ describe("selectToolResultById optimization", () => {
 });
 
 describe("ToolCallTooltip", () => {
+  it("cancels pending and visible previews when leaving the window", () => {
+    vi.useFakeTimers();
+    const { getByText, queryByText, unmount } = render(
+      renderTooltip({
+        id: "tool-preview",
+        type: "function",
+        index: 0,
+        function: { name: "update_textdoc", arguments: "{}" },
+      }),
+    );
+    try {
+      const trigger = getByText("show tool");
+      fireEvent.mouseEnter(trigger);
+      fireEvent(window, new Event("blur"));
+      act(() => {
+        vi.advanceTimersByTime(10_000);
+      });
+      expect(queryByText("Update Textdoc")).toBeNull();
+      fireEvent.mouseLeave(trigger);
+      fireEvent.mouseEnter(trigger);
+      act(() => {
+        vi.advanceTimersByTime(10_000);
+      });
+      expect(getByText("Update Textdoc")).toBeVisible();
+      fireEvent(window, new Event("blur"));
+      expect(queryByText("Update Textdoc")).toBeNull();
+    } finally {
+      unmount();
+      vi.useRealTimers();
+    }
+  });
+
   it("truncates oversized arguments and caps entries when visible", async () => {
     vi.useFakeTimers();
     const largeValue = "x".repeat(700);

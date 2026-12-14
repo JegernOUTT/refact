@@ -46,7 +46,7 @@ function flatten(groups: StreamGroup[]): FlatEntry[] {
 
 export type StreamSectionProps = {
   filter: StreamFilter;
-  onOpenChat: (id: string) => void;
+  onOpenChat: (id: string, workspaceId?: string) => void;
   onOpenTask: (id: string) => void;
 };
 
@@ -215,6 +215,7 @@ export const StreamSection: React.FC<StreamSectionProps> = ({
                 <RowPeek
                   item={item}
                   onOpen={() => handleOpen(item)}
+                  onOpenInWorkspace={(id) => onOpenChat(item.id, id)}
                   onDelete={() => {
                     if (item.kind === "chat") {
                       void deleteTrajectory(item.id);

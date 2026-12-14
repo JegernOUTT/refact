@@ -1,0 +1,873 @@
+import { afterEach, describe, expect, it, vi } from "vitest";
+import { setUpStore } from "../../app/store";
+import {
+  accountChanged,
+  setEventBusAccount,
+} from "../../services/refact/eventBus/account";
+import { setProjectStorageNamespace } from "../../utils/chatUiPersistence";
+import { openRailApp } from "../Apps/appsSlice";
+import { createChatWithId, newOrdinaryChat } from "../Chat/Thread";
+import { setCurrentProjectInfo } from "../Chat/currentProject";
+import {
+  createWorkspace,
+  removeWorkspace,
+  renameWorkspace,
+  selectActiveWorkspaceId,
+  selectNamedWorkspaces,
+  switchWorkspace,
+  toggleWorkspaceZoom,
+} from "./namedWorkspaces";
+import {
+  portableWorkspace,
+  type SavedWorkspace,
+  type SharedWorkspace,
+} from "./sharedLayout";
+import {
+  sharedWorkspaceApi,
+  WorkspaceRequestError,
+  type WorkspaceApi,
+} from "./sharedWorkspaceApi";
+import { createWorkspaceSync } from "./sharedWorkspaceSync";
+import {
+  selectVisibleThreadIds,
+  setDockWidth,
+  splitPaneWithSurface,
+  setActiveTab,
+} from "./workspaceSlice";
+
+function entry(
+  id = "default",
+  name = "Default",
+  chat = "alpha",
+): SavedWorkspace {
+  const key = `chat:${chat}`;
+  return {
+    id,
+    name,
+    revision: 1,
+    layout: {
+      tabs: [key],
+      activeTabId: key,
+      groups: {
+        [key]: {
+          root: { kind: "leaf", id: "n0", tabIds: [key], activeTabId: key },
+          focusedLeafId: "n0",
+        },
+      },
+    },
+  };
+}
+
+function service(...values: SavedWorkspace[]) {
+  const data = new Map(values.map((item) => [item.id, item]));
+  const list = vi.fn<WorkspaceApi["list"]>(() =>
+    Promise.resolve({ workspaces: [...data.values()], etag: undefined }),
+  );
+  const save = vi.fn<WorkspaceApi["save"]>(
+    (item: SharedWorkspace, revision) => {
+      if ((data.get(item.id)?.revision ?? 0) !== revision)
+        return Promise.reject(new WorkspaceRequestError(409));
+      const updated = { ...item, revision: revision + 1 };
+      data.set(item.id, updated);
+      return Promise.resolve(updated);
+    },
+  );
+  const remove = vi.fn<WorkspaceApi["remove"]>((id, revision) => {
+    if (data.get(id)?.revision !== revision)
+      return Promise.reject(new WorkspaceRequestError(409));
+    data.delete(id);
+    return Promise.resolve();
+  });
+  return { data, list, save, remove };
+}
+const cleanups: (() => void)[] = [];
+function client(api: WorkspaceApi, project = "alpha", seed = false) {
+  const store = setUpStore({ pages: [{ name: "history" }] });
+  store.dispatch(
+    setCurrentProjectInfo({
+      name: project,
+      workspaceRoots: [`/project/${project}`],
+    }),
+  );
+  if (seed)
+    store.dispatch(
+      createChatWithId({ id: "old-chat", title: "Private title" }),
+    );
+  const sync = createWorkspaceSync(store, api, () => true);
+  cleanups.push(() => sync.stop());
+  return { store, sync };
+}
+
+afterEach(() => {
+  cleanups.splice(0).forEach((stop) => stop());
+  setProjectStorageNamespace(undefined);
+  setEventBusAccount(null);
+  localStorage.clear();
+  sessionStorage.clear();
+  window.history.replaceState(null, "", "/");
+  vi.restoreAllMocks();
+});
+
+describe("shared workspaces", () => {
+  it("keeps the shared selection when the initial workspace draft is reselected", async () => {
+    const api = service(entry());
+    const { store, sync } = client(api);
+    await sync.open("default", () => false);
+    const workspace = createWorkspace({ name: "Team" });
+    store.dispatch(workspace);
+    const draft = store.getState().chat.current_thread_id;
+    expect(draft).toMatch(/^draft:/);
+    store.dispatch(createChatWithId({ id: "first" }));
+    store.dispatch(createChatWithId({ id: "second" }));
+    await sync.save();
+    const saved = api.data.get(workspace.payload.id);
+    expect(saved?.layout.groups["chat:first"]?.root).toMatchObject({
+      activeTabId: "chat:second",
+      tabIds: ["chat:first", "chat:second"],
+    });
+    api.save.mockClear();
+    store.dispatch(setActiveTab(`chat:${draft}`));
+    expect(selectVisibleThreadIds(store.getState())).toEqual([draft]);
+    await sync.save();
+    expect(api.save).not.toHaveBeenCalled();
+    expect(api.data.get(workspace.payload.id)).toEqual(saved);
+  });
+
+  it.each(["private app", "draft"])(
+    "preserves the selected shared chat while a member uses a %s",
+    async (kind) => {
+      setEventBusAccount({ id: "alice", role: "user" });
+      const team = entry("team", "Review", "first");
+      const root = team.layout.groups["chat:first"]?.root;
+      if (root?.kind !== "leaf") throw new Error("Missing chat pane");
+      root.tabIds.push("chat:second");
+      root.activeTabId = "chat:second";
+      const api = service(entry(), team);
+      const { store, sync } = client(api);
+      await sync.open("team", () => false);
+      expect(selectVisibleThreadIds(store.getState())).toEqual(["second"]);
+      if (kind === "private app") {
+        const appId = "11111111-1111-4111-8111-111111111111";
+        store.dispatch(openRailApp({ appId, name: "Published app" }));
+        expect(store.getState().workspace.activeTabId).toBe(
+          `app:standalone:${appId}`,
+        );
+      } else {
+        store.dispatch(newOrdinaryChat());
+        expect(store.getState().chat.current_thread_id).toMatch(/^draft:/);
+      }
+      await sync.save();
+      expect(api.save).not.toHaveBeenCalled();
+      store.dispatch(renameWorkspace({ id: "team", name: "Reviewed" }));
+      await sync.save();
+      expect(api.data.get("team")).toEqual({
+        ...team,
+        name: "Reviewed",
+        revision: 2,
+      });
+      store.dispatch(setActiveTab("chat:first"));
+      await sync.save();
+      expect(
+        api.data.get("team")?.layout.groups["chat:first"]?.root,
+      ).toMatchObject({ activeTabId: "chat:first" });
+    },
+  );
+
+  it("keeps a member's published app local while the shared workspace changes", async () => {
+    setEventBusAccount({ id: "alice", role: "user" });
+    const api = service(entry(), entry("team", "Review", "beta"));
+    const { store, sync } = client(api);
+    await sync.open("team", () => false);
+    const appId = "11111111-1111-4111-8111-111111111111";
+    const key = `app:standalone:${appId}`;
+    store.dispatch(openRailApp({ appId, name: "Published app" }));
+    expect(store.getState().workspace.activeTabId).toBe(key);
+    await sync.save();
+    expect(api.save).not.toHaveBeenCalled();
+    api.data.set("team", { ...entry("team", "Peer", "gamma"), revision: 2 });
+    await sync.refresh();
+    expect(store.getState().workspace.tabs).toEqual(["chat:gamma", key]);
+    expect(store.getState().workspace.activeTabId).toBe(key);
+    store.dispatch(renameWorkspace({ id: "team", name: "Reviewed" }));
+    await sync.save();
+    expect(api.data.get("team")).toEqual({
+      ...entry("team", "Reviewed", "gamma"),
+      revision: 3,
+    });
+    expect(store.getState().workspaceSync.issue).toBeUndefined();
+  });
+  it("keeps edits made while a conflicted copy is being saved", async () => {
+    const api = service(entry(), entry("team", "Review", "beta"));
+    const { store, sync } = client(api);
+    await sync.open("team", () => false);
+    store.dispatch(renameWorkspace({ id: "team", name: "Edited" }));
+    api.data.set("team", { ...entry("team", "Peer", "beta"), revision: 2 });
+    await sync.refresh();
+    const copying = sync.saveCopy();
+    expect(api.save).toHaveBeenCalledTimes(1);
+    store.dispatch(renameWorkspace({ id: "team", name: "Later" }));
+    await copying;
+    expect(store.getState().workspace.catalog?.activeName).toBe("Later");
+    expect(store.getState().workspaceSync.canSaveCopy).toBe(true);
+    await sync.saveCopy();
+    expect([...api.data.values()].map((item) => item.name)).toEqual([
+      "Default",
+      "Peer",
+      "Edited (copy)",
+      "Later (copy)",
+    ]);
+    expect(store.getState().workspaceSync.issue).toBeUndefined();
+  });
+  it("evicts a visible conflict when copying is denied and access cannot be rechecked", async () => {
+    const api = service(entry(), entry("team", "Review", "beta"));
+    const { store, sync } = client(api);
+    await sync.open("team", () => false);
+    store.dispatch(renameWorkspace({ id: "team", name: "Edited" }));
+    api.data.set("team", { ...entry("team", "Peer", "beta"), revision: 2 });
+    await sync.refresh();
+    expect(store.getState().workspace.catalog?.activeName).toBe("Edited");
+    api.data.delete("team");
+    api.save.mockRejectedValueOnce(new WorkspaceRequestError(403));
+    api.list.mockRejectedValueOnce(new WorkspaceRequestError(503));
+    await sync.saveCopy();
+    expect(store.getState().workspaceSync.savedIds).toEqual(["default"]);
+    expect(selectActiveWorkspaceId(store.getState())).toBe("default");
+    expect(store.getState().chat.open_thread_ids).not.toContain("beta");
+    expect(store.getState().workspaceSync.issue).toBe("load");
+    await sync.recover(false);
+    expect(store.getState().workspaceSync.issue).toBe("denied");
+    expect(api.save).toHaveBeenCalledTimes(1);
+  });
+  it.each(["visible", "detached"])(
+    "acknowledges a saved %s edit before a failed refresh and reload",
+    async (mode) => {
+      const api = service(entry(), entry("team", "Review", "beta"));
+      const { store, sync } = client(api);
+      await sync.open("team", () => false);
+      store.dispatch(renameWorkspace({ id: "team", name: "Edited" }));
+      if (mode === "detached") api.data.delete("team");
+      else
+        api.data.set("team", { ...entry("team", "Peer", "beta"), revision: 2 });
+      await sync.refresh();
+      expect(store.getState().workspaceSync.canSaveCopy).toBe(true);
+      api.list.mockRejectedValueOnce(new WorkspaceRequestError(503));
+      await sync.saveCopy();
+      expect(store.getState().workspaceSync.issue).toBe("load");
+      const names = () => [...api.data.values()].map((item) => item.name);
+      expect(names()).toContain("Edited (copy)");
+      expect(
+        selectNamedWorkspaces(store.getState()).map((w) => w.name),
+      ).toEqual(names());
+      sync.stop();
+      setProjectStorageNamespace(undefined);
+      const next = client(api);
+      await next.sync.refresh();
+      expect(next.store.getState().workspaceSync.issue).toBeUndefined();
+      expect(
+        selectNamedWorkspaces(next.store.getState()).map((w) => w.name),
+      ).toEqual(names());
+      await next.sync.saveCopy();
+      expect(api.save).toHaveBeenCalledTimes(1);
+    },
+  );
+  it("hides denied changes immediately even if rechecking access fails", async () => {
+    const api = service(entry(), entry("team", "Review", "beta"));
+    const { store, sync } = client(api);
+    await sync.open("team", () => false);
+    store.dispatch(renameWorkspace({ id: "team", name: "Unsaved" }));
+    api.data.delete("team");
+    api.save.mockRejectedValueOnce(new WorkspaceRequestError(403));
+    api.list.mockRejectedValueOnce(new WorkspaceRequestError(503));
+    await sync.save();
+    expect(store.getState().workspaceSync.issue).toBe("load");
+    expect(store.getState().workspaceSync.savedIds).toEqual(["default"]);
+    expect(selectActiveWorkspaceId(store.getState())).toBe("default");
+    expect(store.getState().chat.open_thread_ids).not.toContain("beta");
+    await sync.recover(false);
+    expect(store.getState().workspaceSync.canSaveCopy).toBe(true);
+    expect(api.save).toHaveBeenCalledTimes(1);
+    await sync.recover(true);
+    expect(store.getState().workspaceSync.issue).toBeUndefined();
+  });
+  it("saves a later edit of a refreshed layout without losing the displaced edit on reload", async () => {
+    const api = service(entry(), entry("team", "Review", "beta"));
+    const { store, sync } = client(api);
+    await sync.open("team", () => false);
+    store.dispatch(createChatWithId({ id: "gamma" }));
+    api.data.set("team", { ...entry("team", "Peer", "beta"), revision: 2 });
+    await sync.refresh();
+    expect(selectVisibleThreadIds(store.getState())).toEqual(["beta"]);
+    expect(store.getState().workspaceSync.canSaveCopy).toBe(true);
+    store.dispatch(renameWorkspace({ id: "team", name: "Reviewed" }));
+    sync.stop();
+    setProjectStorageNamespace(undefined);
+    const b = client(api);
+    await b.sync.refresh();
+    expect(api.data.get("team")).toMatchObject({
+      name: "Reviewed",
+      revision: 3,
+    });
+    expect(JSON.stringify(api.data.get("team"))).not.toContain("gamma");
+    expect(b.store.getState().workspaceSync.canSaveCopy).toBe(true);
+    await b.sync.saveCopy();
+    const copy = [...api.data.values()].find((item) =>
+      item.name.includes("(copy)"),
+    );
+    expect(JSON.stringify(copy?.layout)).toContain("chat:gamma");
+    expect(api.data.get("team")?.revision).toBe(3);
+    expect(b.store.getState().workspaceSync.issue).toBeUndefined();
+  });
+  it("echoes the server's file projection on conditional edits and removals, but never in a copy", async () => {
+    const projection = "f".repeat(64);
+    const remote = { ...entry("team", "Review", "beta"), projection };
+    const fetch = vi
+      .spyOn(globalThis, "fetch")
+      .mockResolvedValueOnce(
+        new Response(JSON.stringify({ workspaces: [entry(), remote] })),
+      );
+    const api = sharedWorkspaceApi(
+      "/",
+      new AbortController().signal,
+      "off:owner",
+    );
+    const { store, sync } = client(api);
+    await sync.refresh();
+    expect(store.getState().workspaceSync.issue).toBeUndefined();
+    store.dispatch(switchWorkspace("team"));
+    const copy = createWorkspace({ name: "New copy", copy: true });
+    store.dispatch(copy);
+    fetch.mockResolvedValueOnce(
+      new Response(JSON.stringify(entry(copy.payload.id, "New copy", "beta"))),
+    );
+    await sync.save();
+    expect(
+      JSON.parse(String(fetch.mock.calls.at(-1)?.[1]?.body)),
+    ).not.toHaveProperty("projection");
+    store.dispatch(renameWorkspace({ id: "team", name: "Edits" }));
+    fetch.mockResolvedValueOnce(
+      new Response(
+        JSON.stringify({ ...entry("team", "Edits", "beta"), revision: 2 }),
+      ),
+    );
+    await sync.save();
+    expect(
+      JSON.parse(String(fetch.mock.calls.at(-1)?.[1]?.body)),
+    ).toMatchObject({ revision: 1, projection });
+    fetch.mockResolvedValueOnce(
+      new Response(
+        JSON.stringify({
+          workspaces: [entry(), { ...remote, name: "Edits", revision: 2 }],
+        }),
+      ),
+    );
+    await sync.refresh();
+    store.dispatch(removeWorkspace("team"));
+    fetch.mockResolvedValueOnce(new Response(null, { status: 204 }));
+    await sync.save();
+    expect(fetch.mock.calls.at(-1)?.[0]).toBe(
+      `${window.location.origin}/v1/workspaces/team?revision=2&projection=${projection}`,
+    );
+    expect(store.getState().workspaceSync.issue).toBeUndefined();
+  });
+  it("quarantines an edit if a poll sees removal, then saves a distinct copy only on request", async () => {
+    const api = service(entry(), entry("team", "Review", "beta"));
+    const { store, sync } = client(api);
+    expect(await sync.open("team", () => false)).toBe(true);
+    store.dispatch(newOrdinaryChat());
+    const draft = store.getState().chat.current_thread_id;
+    api.data.delete("team");
+    const polling = sync.refresh();
+    store.dispatch(renameWorkspace({ id: "team", name: "My work" }));
+    await polling;
+    expect(selectActiveWorkspaceId(store.getState())).toBe("default");
+    expect(store.getState().chat.open_thread_ids).not.toContain("beta");
+    expect(store.getState().chat.open_thread_ids).toContain(draft);
+    expect(await sync.open("team", () => false)).toBe(false);
+    expect(api.save).not.toHaveBeenCalled();
+    expect(store.getState().workspaceSync.canSaveCopy).toBe(true);
+    await sync.saveCopy();
+    const copy = [...api.data.values()].find((item) => item.id !== "default");
+    expect(copy?.id).not.toBe("team");
+    expect(copy?.name).toContain("My work");
+    expect(copy?.layout.tabs).toEqual(["chat:beta"]);
+    expect(JSON.stringify(copy)).not.toContain(draft);
+    expect(api.save).toHaveBeenCalledExactlyOnceWith(
+      expect.objectContaining({ id: copy?.id }),
+      0,
+    );
+    expect(api.data.has("team")).toBe(false);
+    expect(store.getState().workspaceSync.issue).toBeUndefined();
+  });
+  it("never displays or recreates a revoked pending layout, even if saving a copy is denied", async () => {
+    const api = service(entry(), entry("team", "Review", "beta"));
+    const { store, sync } = client(api);
+    await sync.refresh();
+    store.dispatch(renameWorkspace({ id: "team", name: "Edited" }));
+    api.data.delete("team");
+    api.save.mockRejectedValueOnce(new WorkspaceRequestError(403));
+    await sync.save();
+    expect(store.getState().chat.open_thread_ids).not.toContain("beta");
+    expect(store.getState().workspaceSync.savedIds).toEqual(["default"]);
+    api.save.mockRejectedValueOnce(new WorkspaceRequestError(403));
+    await sync.saveCopy();
+    expect(store.getState().workspaceSync.issue).toBe("denied");
+    expect(
+      selectNamedWorkspaces(store.getState()).map((item) => item.id),
+    ).toEqual(["default"]);
+    expect(store.getState().chat.open_thread_ids).not.toContain("beta");
+    await sync.recover(true);
+    expect(api.save).toHaveBeenCalledTimes(2);
+    expect(api.remove).not.toHaveBeenCalled();
+    expect(store.getState().workspaceSync.issue).toBeUndefined();
+  });
+  it("retains a failed edit through reload and retries against its original revision only", async () => {
+    const api = service(entry(), {
+      ...entry("saved", "Before", "beta"),
+      revision: 7,
+    });
+    const a = client(api);
+    await a.sync.refresh();
+    a.store.dispatch(renameWorkspace({ id: "saved", name: "One edit" }));
+    api.save.mockRejectedValueOnce(new WorkspaceRequestError(503));
+    await a.sync.save();
+    a.sync.stop();
+    setProjectStorageNamespace(undefined);
+    const b = client(api);
+    await b.sync.refresh();
+    expect(api.data.get("saved")).toMatchObject({
+      name: "One edit",
+      revision: 8,
+    });
+    expect(api.save).toHaveBeenLastCalledWith(
+      expect.objectContaining({ name: "One edit" }),
+      7,
+      undefined,
+    );
+    b.sync.stop();
+    setProjectStorageNamespace(undefined);
+    const c = client(api);
+    await c.sync.refresh();
+    expect(api.save).toHaveBeenCalledTimes(2);
+  });
+  it("never upgrades a pending base to a peer revision across polls, reload or discard", async () => {
+    const api = service(entry(), entry("team", "Original", "beta"));
+    const a = client(api);
+    await a.sync.refresh();
+    a.store.dispatch(renameWorkspace({ id: "team", name: "Local edit" }));
+    api.data.set("team", {
+      ...entry("team", "Peer edit", "beta"),
+      revision: 2,
+    });
+    await a.sync.refresh();
+    expect(a.store.getState().workspaceSync.issue).toBe("conflict");
+    a.sync.stop();
+    setProjectStorageNamespace(undefined);
+    const b = client(api);
+    await b.sync.refresh();
+    expect(b.store.getState().workspaceSync.issue).toBe("conflict");
+    expect(selectNamedWorkspaces(b.store.getState()).at(-1)?.name).toBe(
+      "Local edit",
+    );
+    await b.sync.refresh();
+    await b.sync.recover(true);
+    expect(api.save).not.toHaveBeenCalled();
+    expect(selectNamedWorkspaces(b.store.getState()).at(-1)?.name).toBe(
+      "Peer edit",
+    );
+    b.sync.stop();
+    setProjectStorageNamespace(undefined);
+    const c = client(api);
+    await c.sync.refresh();
+    expect(c.store.getState().workspaceSync.issue).toBeUndefined();
+  });
+  it("keeps queued edits scoped to their project and verified account", async () => {
+    const api = service(entry(), entry("team", "Before", "beta"));
+    setEventBusAccount({ id: "alice", role: "user" });
+    const a = client(api);
+    await a.sync.refresh();
+    a.store.dispatch(renameWorkspace({ id: "team", name: "Unsaved" }));
+    a.sync.stop();
+    const other = client(api, "other");
+    await other.sync.refresh();
+    other.sync.stop();
+    setEventBusAccount({ id: "bob", role: "user" });
+    setProjectStorageNamespace(undefined);
+    const b = client(api);
+    await b.sync.refresh();
+    expect(api.save).not.toHaveBeenCalled();
+    expect(selectNamedWorkspaces(b.store.getState()).at(-1)?.name).toBe(
+      "Before",
+    );
+    b.sync.stop();
+    setEventBusAccount({ id: "alice", role: "user" });
+    setProjectStorageNamespace(undefined);
+    const back = client(api);
+    await back.sync.refresh();
+    expect(api.data.get("team")?.name).toBe("Unsaved");
+  });
+  it("opens a freshly checked independent link without resolving another layout's conflict", async () => {
+    const api = service(entry(), entry("team", "Original", "beta"));
+    const { store, sync } = client(api);
+    await sync.refresh();
+    store.dispatch(renameWorkspace({ id: "team", name: "Edited" }));
+    api.data.set("team", { ...entry("team", "Peer", "beta"), revision: 2 });
+    await sync.save();
+    api.data.set("link", entry("link", "Peer link", "gamma"));
+    expect(await sync.open("link", () => false)).toBe(true);
+    expect(selectVisibleThreadIds(store.getState())).toEqual(["gamma"]);
+    expect(store.getState().workspaceSync.issue).toBe("conflict");
+    expect(api.data.get("team")?.name).toBe("Peer");
+    expect(api.save).toHaveBeenCalledTimes(1);
+  });
+  it("acknowledges the same concurrent split even when the API reorders node fields", async () => {
+    const api = service(entry());
+    const { store, sync } = client(api);
+    await sync.refresh();
+    store.dispatch(createChatWithId({ id: "beta" }));
+    store.dispatch(
+      splitPaneWithSurface({
+        tabId: "chat:alpha",
+        leafId: "n0",
+        dir: "row",
+        surfaceKey: "chat:beta",
+      }),
+    );
+    const local = portableWorkspace(selectNamedWorkspaces(store.getState())[0]);
+    expect(local.layout.groups["chat:alpha"]?.root.kind).toBe("split");
+    vi.spyOn(globalThis, "fetch").mockResolvedValueOnce(
+      new Response(JSON.stringify({ workspaces: [{ ...local, revision: 2 }] })),
+    );
+    const parsed = await sharedWorkspaceApi(
+      "/",
+      new AbortController().signal,
+      "off:owner",
+    ).list();
+    if (!parsed) throw new Error("Missing fixture catalog");
+    api.list.mockResolvedValueOnce(parsed);
+    await sync.refresh();
+    expect(store.getState().workspaceSync.issue).toBeUndefined();
+    expect(api.save).not.toHaveBeenCalled();
+  });
+  it("imports once, keeps draft text and node identifiers out of the wire layout, and never pushes a stale cache over the server", async () => {
+    const api = service();
+    const { store, sync } = client(api, "import", true);
+    await sync.refresh();
+    expect(api.save).toHaveBeenCalledTimes(1);
+    expect(api.data.get("default")?.layout.tabs).toEqual(["chat:old-chat"]);
+    store.dispatch(newOrdinaryChat());
+    const draft = store.getState().chat.current_thread_id;
+    expect(draft).toMatch(/^draft:/);
+    store.dispatch(
+      splitPaneWithSurface({
+        tabId: "chat:old-chat",
+        leafId: "root",
+        dir: "row",
+        surfaceKey: `chat:${draft}`,
+      }),
+    );
+    expect(store.getState().workspace.groups["chat:old-chat"]?.root.kind).toBe(
+      "split",
+    );
+    const remote = portableWorkspace(
+      selectNamedWorkspaces(store.getState())[0],
+    );
+    expect(JSON.stringify(remote)).not.toMatch(
+      /draft:|Private title|"id":"root|dock|liveEdits/,
+    );
+    expect(remote.layout.tabs).toEqual(["chat:old-chat"]);
+    store.dispatch(setDockWidth(471));
+    store.dispatch(toggleWorkspaceZoom());
+    await sync.save();
+    expect(api.save).toHaveBeenCalledTimes(1);
+    sync.stop();
+    api.data.set("default", { ...entry(), revision: 2 });
+    setProjectStorageNamespace(undefined);
+    const second = client(api, "import");
+    expect(second.store.getState().chat.open_thread_ids).toContain(draft);
+    expect(second.store.getState().chat.open_thread_ids).toContain("old-chat");
+    await second.sync.refresh();
+    expect(second.store.getState().chat.open_thread_ids).toContain(draft);
+    expect(second.store.getState().chat.open_thread_ids).toContain("alpha");
+    expect(second.store.getState().chat.open_thread_ids).not.toContain(
+      "old-chat",
+    );
+    expect(api.save).toHaveBeenCalledTimes(1);
+  });
+  it("opens the latest layout in a fresh store, propagates a rename and deletion, and does not republish removed records", async () => {
+    const api = service(entry());
+    const { sync, store } = client(api);
+    await sync.refresh();
+    const make = createWorkspace({ name: "Audit", copy: true });
+    store.dispatch(make);
+    const { id } = make.payload;
+    await sync.save();
+    expect(api.data.get(id)?.layout.tabs).toEqual(["chat:alpha"]);
+    const b = client(api, "other");
+    expect(await b.sync.open(id, () => false)).toBe(true);
+    expect(selectVisibleThreadIds(b.store.getState())).toEqual(["alpha"]);
+    b.store.dispatch(renameWorkspace({ id, name: "Release" }));
+    await b.sync.save();
+    await sync.refresh();
+    expect(store.getState().workspace.catalog?.activeName).toBe("Release");
+    expect(api.save).toHaveBeenCalledTimes(2);
+    store.dispatch(removeWorkspace(id));
+    await sync.save();
+    expect(api.remove).toHaveBeenCalledWith(id, 2, undefined);
+    await b.sync.refresh();
+    expect(selectActiveWorkspaceId(b.store.getState())).toBe("default");
+    expect(await b.sync.open(id, () => false)).toBe(false);
+    expect(api.save).toHaveBeenCalledTimes(2);
+  });
+  it("protects newer server changes and only discards the conflicted record on explicit reload", async () => {
+    const api = service(entry(), entry("named", "Layout", "beta"));
+    const { store, sync } = client(api);
+    await sync.refresh();
+    store.dispatch(switchWorkspace("named"));
+    api.data.set("named", { ...entry("named", "Newer", "beta"), revision: 2 });
+    store.dispatch(renameWorkspace({ id: "named", name: "Stale" }));
+    await sync.save();
+    expect(store.getState().workspaceSync.issue).toBe("conflict");
+    expect(store.getState().workspace.catalog?.activeName).toBe("Stale");
+    expect(api.data.get("named")?.name).toBe("Newer");
+    const copy = createWorkspace({ name: "Preserve my changes", copy: true });
+    store.dispatch(copy);
+    await sync.recover(true);
+    expect(api.data.get(copy.payload.id)?.name).toBe("Preserve my changes");
+    expect(store.getState().workspaceSync.issue).toBeUndefined();
+    expect(api.data.get("named")?.revision).toBe(2);
+    expect(
+      selectNamedWorkspaces(store.getState()).find(
+        (item) => item.id === "named",
+      )?.name,
+    ).toBe("Newer");
+  });
+  it("serializes changes arriving during a save and never writes another account's reset", async () => {
+    const api = service(entry(), entry("named", "Team", "beta"));
+    const { store, sync } = client(api);
+    await sync.refresh();
+    let finish!: (result: SavedWorkspace) => void;
+    api.save.mockImplementationOnce(
+      () =>
+        new Promise((resolve) => {
+          finish = resolve;
+        }),
+    );
+    store.dispatch(renameWorkspace({ id: "named", name: "One" }));
+    const saving = sync.save();
+    expect(api.save).toHaveBeenCalledTimes(1);
+    store.dispatch(renameWorkspace({ id: "named", name: "Two" }));
+    const saved = { ...entry("named", "One", "beta"), revision: 2 };
+    api.data.set("named", saved);
+    finish(saved);
+    await saving;
+    expect(api.save).toHaveBeenLastCalledWith(
+      expect.objectContaining({ name: "Two" }),
+      2,
+      undefined,
+    );
+    expect(api.data.get("named")?.revision).toBe(3);
+    store.dispatch(accountChanged());
+    await sync.save();
+    expect(api.remove).not.toHaveBeenCalled();
+    expect(api.save).toHaveBeenCalledTimes(2);
+    expect(store.getState().workspaceSync.savedIds).toEqual([]);
+  });
+  it("rejects an inaccessible or cancelled URI, removes revoked entries, and never creates them on a later read", async () => {
+    const api = service(entry(), entry("team", "Team", "beta"));
+    const { store, sync } = client(api);
+    await sync.refresh();
+    expect(await sync.open("team", () => true)).toBe(false);
+    expect(selectActiveWorkspaceId(store.getState())).toBe("default");
+    expect(await sync.open("team", () => false)).toBe(true);
+    api.data.delete("team");
+    await sync.refresh();
+    expect(await sync.open("team", () => false)).toBe(false);
+    expect(store.getState().chat.open_thread_ids).not.toContain("beta");
+    expect(store.getState().workspaceSync.savedIds).toEqual(["default"]);
+    expect(api.save).not.toHaveBeenCalled();
+    expect(api.remove).not.toHaveBeenCalled();
+  });
+  it("never applies or writes a previous session's slow response", async () => {
+    const api = service();
+    const { store, sync } = client(api);
+    const loading = sync.refresh();
+    sync.stop();
+    await loading;
+    expect(api.save).not.toHaveBeenCalled();
+    expect(store.getState().workspace.catalog).toBeUndefined();
+  });
+  it("reports a failed save, refreshes before retry, and preserves an unrelated tab change", async () => {
+    const api = service(entry(), entry("review", "Review", "beta"));
+    const { store, sync } = client(api);
+    await sync.refresh();
+    store.dispatch(setActiveTab("chat:alpha"));
+    api.save.mockRejectedValueOnce(new WorkspaceRequestError(503));
+    store.dispatch(renameWorkspace({ id: "review", name: "Ready" }));
+    await sync.save();
+    expect(store.getState().workspaceSync.issue).toBe("save");
+    api.data.set("default", {
+      ...entry("default", "Default", "remote"),
+      revision: 2,
+    });
+    await sync.recover(false);
+    expect(api.data.get("review")?.name).toBe("Ready");
+    expect(selectVisibleThreadIds(store.getState())).toEqual(["remote"]);
+    expect(store.getState().workspaceSync.issue).toBeUndefined();
+  });
+  it("clears a previously shared Default on a cold access loss, but keeps a private local Default on later starts", async () => {
+    const api = service(entry());
+    const a = client(api, "restricted");
+    await a.sync.refresh();
+    a.store.dispatch(newOrdinaryChat());
+    const draft = a.store.getState().chat.current_thread_id;
+    a.sync.stop();
+    api.list.mockResolvedValue({ workspaces: [], defaultUnavailable: true });
+    setProjectStorageNamespace(undefined);
+    const b = client(api, "restricted");
+    expect(b.store.getState().chat.open_thread_ids).toContain("alpha");
+    await b.sync.refresh();
+    expect(b.store.getState().chat.open_thread_ids).not.toContain("alpha");
+    expect(b.store.getState().chat.open_thread_ids).toContain(draft);
+    expect(b.store.getState().workspaceSync.defaultUnavailable).toBe(true);
+    expect(await b.sync.open("default", () => false)).toBe(false);
+    b.store.dispatch(createChatWithId({ id: "personal" }));
+    await b.sync.save();
+    b.sync.stop();
+    setProjectStorageNamespace(undefined);
+    const c = client(api, "restricted");
+    await c.sync.refresh();
+    expect(c.store.getState().chat.open_thread_ids).toContain("personal");
+    expect(api.save).not.toHaveBeenCalled();
+  });
+  it("removes previously visible entries when access to the whole project is denied", async () => {
+    const api = service(entry(), entry("team", "Review", "beta"));
+    const { store, sync } = client(api);
+    expect(await sync.open("team", () => false)).toBe(true);
+    api.list.mockRejectedValueOnce(new WorkspaceRequestError(403));
+    await sync.refresh();
+    expect(store.getState().workspaceSync.issue).toBe("denied");
+    expect(store.getState().workspaceSync.savedIds).toEqual([]);
+    expect(selectNamedWorkspaces(store.getState()).map((w) => w.id)).toEqual([
+      "default",
+    ]);
+    expect(store.getState().chat.open_thread_ids).not.toContain("beta");
+    expect(api.remove).not.toHaveBeenCalled();
+    await sync.recover(true);
+    expect(store.getState().workspaceSync.savedIds).toContain("team");
+    expect(api.save).not.toHaveBeenCalled();
+  });
+  it("does not reuse a pre-write ETag after a new layout vanishes before the next refresh", async () => {
+    const api = service(entry());
+    api.list.mockImplementation((etag) =>
+      Promise.resolve(
+        etag === '"base"'
+          ? null
+          : { workspaces: [...api.data.values()], etag: '"base"' },
+      ),
+    );
+    const { store, sync } = client(api);
+    await sync.refresh();
+    const make = createWorkspace({ name: "Short lived", copy: true });
+    store.dispatch(make);
+    await sync.save();
+    expect(api.data.delete(make.payload.id)).toBe(true);
+    expect(await sync.open(make.payload.id, () => false)).toBe(false);
+    expect(selectActiveWorkspaceId(store.getState())).toBe("default");
+  });
+  it("a URL opened during a pending save still refreshes access before switching", async () => {
+    const api = service(entry(), entry("mine", "Mine", "beta"));
+    const { store, sync } = client(api);
+    await sync.refresh();
+    store.dispatch(renameWorkspace({ id: "mine", name: "New name" }));
+    const saving = sync.save();
+    api.data.set("linked", entry("linked", "New link", "gamma"));
+    const opening = sync.open("linked", () => false);
+    await saving;
+    expect(await opening).toBe(true);
+    expect(selectVisibleThreadIds(store.getState())).toEqual(["gamma"]);
+  });
+  it("does not overwrite a concurrent server edit if reloading a conflict fails once", async () => {
+    const api = service(entry(), entry("team", "Initial", "beta"));
+    const { store, sync } = client(api);
+    await sync.refresh();
+    store.dispatch(renameWorkspace({ id: "team", name: "My rename" }));
+    api.data.set("team", {
+      ...entry("team", "Peer rename", "beta"),
+      revision: 2,
+    });
+    await sync.refresh();
+    expect(store.getState().workspaceSync.issue).toBe("conflict");
+    api.list.mockRejectedValueOnce(new WorkspaceRequestError(503));
+    await sync.recover(true);
+    expect(store.getState().workspaceSync.issue).toBe("load");
+    await sync.recover(false);
+    expect(api.data.get("team")?.name).toBe("Peer rename");
+    expect(api.save).not.toHaveBeenCalled();
+    expect(selectNamedWorkspaces(store.getState()).at(-1)?.name).toBe(
+      "Peer rename",
+    );
+  });
+  it("rejects malformed group references and inherited properties from the wire", async () => {
+    const fetch = vi.spyOn(globalThis, "fetch");
+    const api = sharedWorkspaceApi(
+      "/",
+      new AbortController().signal,
+      "off:owner",
+    );
+    const malformed = entry();
+    const group = malformed.layout.groups["chat:alpha"];
+    if (!group) throw new Error("Missing fixture group");
+    group.focusedLeafId = "not-in-tree";
+    for (const item of [
+      malformed,
+      entry("bad", "Invalid", "__proto__"),
+      entry("bad", "Invalid", "constructor"),
+    ]) {
+      fetch.mockResolvedValueOnce(
+        new Response(JSON.stringify({ workspaces: [item] })),
+      );
+      await expect(api.list()).rejects.toThrow();
+    }
+  });
+  it("uses only the current mount, rejects invalid catalogs, and handles conditional responses", async () => {
+    window.history.replaceState(
+      null,
+      "",
+      "/p/sample/?token=private#/workspace/test",
+    );
+    const fetch = vi
+      .spyOn(globalThis, "fetch")
+      .mockResolvedValueOnce(
+        new Response(JSON.stringify({ workspaces: [entry()] }), {
+          headers: { ETag: '"first"' },
+        }),
+      )
+      .mockResolvedValueOnce(new Response(null, { status: 304 }))
+      .mockResolvedValueOnce(
+        new Response(JSON.stringify({ workspaces: [entry(), entry()] })),
+      );
+    const api = sharedWorkspaceApi(
+      "/p/sample/",
+      new AbortController().signal,
+      "on:user:a",
+    );
+    const a = await api.list();
+    expect(a?.workspaces).toEqual([entry()]);
+    expect(await api.list(a?.etag)).toBeNull();
+    expect(fetch).toHaveBeenLastCalledWith(
+      `${window.location.origin}/p/sample/v1/workspaces`,
+      expect.objectContaining({
+        headers: {
+          "If-None-Match": '"first"',
+          "x-refact-workspace-caller": "on:user:a",
+        },
+        redirect: "error",
+        mode: "same-origin",
+      }),
+    );
+    await expect(api.list()).rejects.toThrow();
+    window.history.replaceState(null, "", "/p/other/");
+    await expect(api.list()).rejects.toThrow();
+    expect(fetch).toHaveBeenCalledTimes(3);
+  });
+});

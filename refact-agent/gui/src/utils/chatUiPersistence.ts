@@ -1,6 +1,7 @@
 import {
   closeLeaf,
   collectTabIds,
+  findLeafByTab,
   type PaneNode,
 } from "../features/ChatPanes/panesTree";
 import {
@@ -13,8 +14,6 @@ import {
   DEFAULT_WORKSPACE_DOCK,
   DEFAULT_WORKSPACE_DRAWER,
   MAX_GROUP_LEAVES,
-  MAX_WORKSPACE_TABS,
-  MAX_WORKSPACE_SURFACES,
   normalizeWorkspaceDock,
   normalizeWorkspaceDrawer,
   reconcileWorkspaceState,
@@ -39,6 +38,13 @@ import {
   type SurfaceKey,
 } from "../features/Workspace/surfaceKey";
 
+import {
+  DEFAULT_WORKSPACE_ID,
+  DEFAULT_WORKSPACE_NAME,
+  type NamedWorkspace,
+  type WorkspaceCatalog,
+} from "../features/Workspace/namedWorkspaces";
+
 type JsonRecord = Record<string, unknown>;
 
 const CHAT_TABS_STORAGE_KEY = "refact:chat-ui:tabs:v1";
@@ -54,8 +60,9 @@ const PROJECT_STORAGE_NAMESPACE_SESSION_KEY =
 let projectStorageNamespace: string | null = null;
 let projectStorageNamespaceTrusted = false;
 
-const MAX_OPEN_CHAT_TABS = 50;
-const MAX_WORKSPACE_TREE_NODES = MAX_WORKSPACE_TABS * (MAX_GROUP_LEAVES * 2);
+const LEGACY_TAB_LIMIT = 30;
+const LEGACY_SURFACE_LIMIT = 900;
+const MAX_WORKSPACE_TREE_NODES = MAX_GROUP_LEAVES * 2;
 const MAX_OPEN_TASKS = 25;
 const MAX_PLANNER_CHATS_PER_TASK = 50;
 const MAX_ASK_QUESTIONS_DRAFTS = 100;
@@ -67,6 +74,7 @@ function workspacePanelsStorageKey(host: Config["host"]): string {
 
 export type PersistedChatTab = {
   id: string;
+  draftModel?: string;
   title?: string;
   mode?: string;
   tool_use?: "quick" | "explore" | "agent";
@@ -284,6 +292,22 @@ function isRecord(value: unknown): value is JsonRecord {
   return typeof value === "object" && value !== null && !Array.isArray(value);
 }
 
+const SHARED_WORKSPACE_KEY = "refact:shared-workspaces:v1";
+
+export function sharedWorkspaceCacheState() {
+  const key = trustedProjectScopedStorageKey(SHARED_WORKSPACE_KEY);
+  const record = key ? readRecord(key) : null;
+  return {
+    imported: record?.imported === true,
+    localDefault: record?.localDefault === true,
+  };
+}
+
+export function markSharedWorkspaceMigrationComplete(localDefault: boolean) {
+  const key = trustedProjectScopedStorageKey(SHARED_WORKSPACE_KEY);
+  if (key) writeRecord(key, { imported: true, localDefault });
+}
+
 function readRecord(key: string): JsonRecord | null {
   const storage = getStorage();
   if (!storage) return null;
@@ -372,6 +396,7 @@ function normalizeChatTab(
 
   return {
     id: id.trim(),
+    draftModel: stringOrUndefined(value.draftModel),
     title: stringOrUndefined(value.title),
     mode: stringOrUndefined(value.mode),
     tool_use: normalizeToolUse(value.tool_use),
@@ -385,7 +410,7 @@ export function loadPersistedChatTabs(): PersistedChatTabsState {
   const trustedKey = trustedProjectScopedStorageKey(CHAT_TABS_STORAGE_KEY);
   const record = trustedKey ? readRecord(trustedKey) : null;
   const rawOpenThreadIds = dedupeStrings(
-    stringArrayOrEmpty(record?.openThreadIds).slice(-MAX_OPEN_CHAT_TABS),
+    stringArrayOrEmpty(record?.openThreadIds),
   );
   const rawTabs = Array.isArray(record?.tabs) ? record.tabs : [];
   const tabsById = new Map<string, PersistedChatTab>();
@@ -407,11 +432,15 @@ export function loadPersistedChatTabs(): PersistedChatTabsState {
   return { openThreadIds, currentThreadId, tabs };
 }
 
+function retainedActiveThread(storageKey: string, ids: string[]): string {
+  const previous = stringOrUndefined(readRecord(storageKey)?.currentThreadId);
+  return previous && ids.includes(previous) ? previous : ids.at(-1) ?? "";
+}
+
 export function savePersistedChatTabs(input: PersistedChatTabsState): void {
   const storageKey = trustedProjectScopedStorageKey(CHAT_TABS_STORAGE_KEY);
   if (!storageKey) return;
 
-  const existing = loadPersistedChatTabs();
   const tabsById = new Map<string, PersistedChatTab>();
 
   for (const tab of input.tabs) {
@@ -419,15 +448,11 @@ export function savePersistedChatTabs(input: PersistedChatTabsState): void {
   }
 
   const openThreadIds = dedupeStrings(
-    input.openThreadIds
-      .filter((id) => tabsById.has(id))
-      .slice(-MAX_OPEN_CHAT_TABS),
+    input.openThreadIds.filter((id) => tabsById.has(id)),
   );
   const currentThreadId = openThreadIds.includes(input.currentThreadId)
     ? input.currentThreadId
-    : openThreadIds.includes(existing.currentThreadId)
-      ? existing.currentThreadId
-      : openThreadIds[openThreadIds.length - 1] ?? "";
+    : retainedActiveThread(storageKey, openThreadIds);
 
   writeRecord(storageKey, {
     version: 1,
@@ -510,11 +535,9 @@ function normalizePersistedDrawer(value: unknown): WorkspaceDrawerState {
 }
 
 type WorkspaceNodeValidationContext = {
-  openThreadIds: ReadonlySet<string>;
   seenNodeIds: Set<string>;
-  totalNodeCount: { value: number };
-  surfacePlacementCount: { value: number };
   legacyOnlyLeafIds: string[];
+  shared: boolean;
 };
 
 function normalizePersistedWorkspaceNode(
@@ -525,9 +548,10 @@ function normalizePersistedWorkspaceNode(
 
   const id = stringOrUndefined(value.id)?.trim();
   if (!id || context.seenNodeIds.has(id)) return null;
+  if (context.shared && (value.id !== id || !/^n[0-9]{1,16}$/u.test(id)))
+    return null;
 
-  context.totalNodeCount.value += 1;
-  if (context.totalNodeCount.value > MAX_WORKSPACE_TREE_NODES) return null;
+  if (context.seenNodeIds.size >= MAX_WORKSPACE_TREE_NODES) return null;
   context.seenNodeIds.add(id);
 
   if (value.kind === "leaf") {
@@ -541,6 +565,7 @@ function normalizePersistedWorkspaceNode(
     }
 
     const tabIds: SurfaceKey[] = [];
+    const seen = new Set<SurfaceKey>();
     let legacySurfaces = 0;
     for (const rawSurfaceKey of value.tabIds) {
       if (isLegacyBrowserSurface(rawSurfaceKey)) {
@@ -551,10 +576,8 @@ function normalizePersistedWorkspaceNode(
       if (!surfaceKey) return null;
       if (isWorktreeDiffSurface(surfaceKey)) continue;
       if (!isSplittableSurface(surfaceKey)) return null;
-      context.surfacePlacementCount.value += 1;
-      if (context.surfacePlacementCount.value > MAX_WORKSPACE_SURFACES)
-        return null;
-      if (tabIds.includes(surfaceKey)) continue;
+      if (seen.has(surfaceKey)) continue;
+      seen.add(surfaceKey);
       tabIds.push(surfaceKey);
     }
 
@@ -578,12 +601,14 @@ function normalizePersistedWorkspaceNode(
         ? rawActiveTabId
         : tabIds[0] ?? null;
 
-    return {
-      kind: "leaf",
-      id,
-      tabIds,
-      activeTabId,
-    };
+    if (
+      context.shared &&
+      (value.activeTabId !== activeTabId ||
+        tabIds.length !== value.tabIds.length ||
+        Object.keys(value).length !== 4)
+    )
+      return null;
+    return { kind: "leaf", id, tabIds, activeTabId };
   }
 
   if (value.kind === "split") {
@@ -613,7 +638,12 @@ function normalizePersistedWorkspaceNode(
     }
 
     const sizeSum = sizes.reduce((total, size) => total + size, 0);
-    if (sizeSum <= 0) return null;
+    if (
+      !Number.isFinite(sizeSum) ||
+      sizeSum <= 0 ||
+      (context.shared && Object.keys(value).length !== 5)
+    )
+      return null;
 
     return {
       kind: "split",
@@ -627,18 +657,15 @@ function normalizePersistedWorkspaceNode(
   return null;
 }
 
-function normalizePersistedWorkspaceGroup(
+export function normalizePersistedWorkspaceGroup(
   value: unknown,
-  openThreadIds: ReadonlySet<string>,
-  totalNodeCount: { value: number },
+  source: "cache" | "shared" = "cache",
 ): PaneGroup | null {
   if (!isRecord(value)) return null;
 
   const context: WorkspaceNodeValidationContext = {
-    openThreadIds,
+    shared: source === "shared",
     seenNodeIds: new Set<string>(),
-    totalNodeCount,
-    surfacePlacementCount: { value: 0 },
     legacyOnlyLeafIds: [],
   };
   const parsed = normalizePersistedWorkspaceNode(value.root, context);
@@ -651,7 +678,7 @@ function normalizePersistedWorkspaceGroup(
   const leafIds = collectPaneLeafIds(root);
   const surfaceCount = collectTabIds(root).length;
   if (leafIds.length > MAX_GROUP_LEAVES) return null;
-  if (surfaceCount === 0 || surfaceCount > MAX_WORKSPACE_SURFACES) return null;
+  if (surfaceCount === 0) return null;
 
   const rawFocusedLeafId = stringOrUndefined(value.focusedLeafId)?.trim();
   const focusedLeafId =
@@ -659,6 +686,11 @@ function normalizePersistedWorkspaceGroup(
       ? rawFocusedLeafId
       : leafIds[0];
 
+  if (
+    context.shared &&
+    (value.focusedLeafId !== focusedLeafId || Object.keys(value).length !== 2)
+  )
+    return null;
   return { root, focusedLeafId };
 }
 
@@ -674,23 +706,107 @@ export function loadPersistedWorkspace(
   const panelsRecord = panelsKey ? readRecord(panelsKey) : null;
   if (
     !record ||
-    (record.version !== 2 && record.version !== 3 && record.version !== 4)
-  ) {
+    ![2, 3, 4, 5].includes(Number(record.version)) ||
+    typeof record.version !== "number"
+  )
     return fallback;
-  }
+  const openThreadIds = loadPersistedChatTabs().openThreadIds;
+  const panelsForced = panelsRecord?.panelsForced === true;
+  const catalog =
+    record.version === 5 && isRecord(record.catalog)
+      ? parseCatalog(record.catalog, openThreadIds, panelsForced)
+      : undefined;
+  const layout = parseLayout(
+    record,
+    openThreadIds,
+    panelsForced,
+    Boolean(catalog),
+  );
+  if (!layout) return fallback;
+  return catalog ? { ...layout, catalog } : layout;
+}
 
-  const persistedTabs = loadPersistedChatTabs();
-  const openThreadIds = new Set(persistedTabs.openThreadIds);
-  if (!Array.isArray(record.tabs) || record.tabs.length > MAX_WORKSPACE_TABS) {
-    return fallback;
+function parseCatalog(
+  record: JsonRecord,
+  ids: string[],
+  panelsForced: boolean,
+): WorkspaceCatalog | undefined {
+  const { activeId, activeIndex, inactive } = record;
+  const activeName = stringOrUndefined(record.activeName)?.trim();
+  if (
+    !Array.isArray(inactive) ||
+    typeof activeId !== "string" ||
+    !activeId ||
+    !activeName ||
+    activeName.length > 64 ||
+    typeof activeIndex !== "number" ||
+    !Number.isInteger(activeIndex) ||
+    activeIndex < 0 ||
+    activeIndex > inactive.length ||
+    (activeIndex === 0) !== (activeId === DEFAULT_WORKSPACE_ID) ||
+    (activeId === DEFAULT_WORKSPACE_ID && activeName !== DEFAULT_WORKSPACE_NAME)
+  )
+    return undefined;
+  const seen = new Set([activeId]);
+  const names = new Set([activeName.toLowerCase()]);
+  const layouts: NamedWorkspace[] = [];
+  for (const entry of inactive) {
+    if (!isRecord(entry) || !isRecord(entry.layout)) return undefined;
+    const name = stringOrUndefined(entry.name)?.trim();
+    const id = stringOrUndefined(entry.id);
+    if (
+      !name ||
+      name.length > 64 ||
+      !id ||
+      names.has(name.toLowerCase()) ||
+      seen.has(id)
+    )
+      return undefined;
+    if (
+      id === DEFAULT_WORKSPACE_ID &&
+      (layouts.length !== 0 || name !== DEFAULT_WORKSPACE_NAME)
+    )
+      return undefined;
+    const layout = parseLayout(entry.layout, ids, panelsForced, true);
+    if (!layout) return undefined;
+    layouts.push({ id, name, layout });
+    seen.add(id);
+    names.add(name.toLowerCase());
   }
+  if (!seen.has(DEFAULT_WORKSPACE_ID)) return undefined;
+  const previousId = stringOrUndefined(record.previousId);
+  return {
+    activeId,
+    activeName,
+    activeIndex,
+    inactive: layouts,
+    previousId:
+      previousId && seen.has(previousId) && previousId !== activeId
+        ? previousId
+        : undefined,
+  };
+}
+
+function parseLayout(
+  record: JsonRecord,
+  ids: string[],
+  panelsForced: boolean,
+  allowEmpty: boolean,
+): WorkspaceState | null {
+  const openThreadIds = new Set(ids);
+  const legacy = record.version !== 5;
+  if (
+    !Array.isArray(record.tabs) ||
+    (legacy && record.tabs.length > LEGACY_TAB_LIMIT)
+  )
+    return null;
 
   const tabs: SurfaceKey[] = [];
   let legacyTerminalTab = false;
   for (const rawSurfaceKey of record.tabs) {
     if (isLegacyBrowserSurface(rawSurfaceKey)) continue;
     const surfaceKey = normalizeSurfaceKey(rawSurfaceKey);
-    if (!surfaceKey) return fallback;
+    if (!surfaceKey) return null;
     if (isTerminalSurface(surfaceKey)) {
       legacyTerminalTab = true;
       continue;
@@ -710,13 +826,12 @@ export function loadPersistedWorkspace(
     tabs.push(surfaceKey);
   }
 
-  if (tabs.length === 0 && persistedTabs.openThreadIds.length > 0) {
-    return fallback;
+  if (!allowEmpty && tabs.length === 0 && ids.length > 0) {
+    return null;
   }
 
-  if (!isRecord(record.groups)) return fallback;
+  if (!isRecord(record.groups)) return null;
 
-  const totalNodeCount = { value: 0 };
   const groups: WorkspaceGroups = {};
   const aggregateSurfaces = new Set<string>();
   for (const [rawTabId, rawGroup] of Object.entries(record.groups)) {
@@ -725,15 +840,11 @@ export function loadPersistedWorkspace(
     if (!tabs.includes(tabId)) continue;
     if (rawGroup === null || rawGroup === undefined) continue;
 
-    const group = normalizePersistedWorkspaceGroup(
-      rawGroup,
-      openThreadIds,
-      totalNodeCount,
-    );
+    const group = normalizePersistedWorkspaceGroup(rawGroup);
     if (!group) continue;
     groups[tabId] = group;
     for (const key of collectTabIds(group.root)) aggregateSurfaces.add(key);
-    if (aggregateSurfaces.size > MAX_WORKSPACE_SURFACES) return fallback;
+    if (legacy && aggregateSurfaces.size > LEGACY_SURFACE_LIMIT) return null;
   }
 
   if (
@@ -741,7 +852,7 @@ export function loadPersistedWorkspace(
     record.activeTabId !== undefined &&
     typeof record.activeTabId !== "string"
   ) {
-    return fallback;
+    return null;
   }
   const rawActiveTabId =
     record.activeTabId === null ||
@@ -754,7 +865,7 @@ export function loadPersistedWorkspace(
     !rawActiveTabId &&
     !isLegacyBrowserSurface(record.activeTabId)
   )
-    return fallback;
+    return null;
   const contextChatEntries = isRecord(record.contextChatByTab)
     ? Object.entries(record.contextChatByTab).filter(
         (entry): entry is [string, string] =>
@@ -783,7 +894,7 @@ export function loadPersistedWorkspace(
         : tabs[0] ?? null,
     groups,
     contextChatByTab,
-    panelsForced: panelsRecord?.panelsForced === true ? true : undefined,
+    panelsForced: panelsForced || undefined,
     liveEditsByChat: isRecord(record.liveEditsByChat)
       ? Object.fromEntries(
           Object.entries(record.liveEditsByChat).filter(
@@ -812,25 +923,19 @@ export function loadPersistedWorkspace(
           },
         }
       : sanitizedWorkspace,
-    persistedTabs.openThreadIds,
+    ids,
   );
 }
 
-export function savePersistedWorkspace(
+export function projectWorkspaceLayout(
   workspace: WorkspaceHydrationState,
-  host: Config["host"] = "web",
-): void {
-  const storageKey = trustedProjectScopedStorageKey(WORKSPACE_STORAGE_KEY);
-  const panelsKey = trustedProjectScopedStorageKey(
-    workspacePanelsStorageKey(host),
-  );
-  if (!storageKey || !panelsKey) return;
-
-  const persistent = (key: string) => !isWorktreeDiffSurface(key);
-  const prune = (node: PaneNode): PaneNode | null => {
+  persistent: (key: string) => boolean,
+  previous?: WorkspaceHydrationState,
+) {
+  const prune = (node: PaneNode, prior?: PaneNode): PaneNode | null => {
     if (node.kind === "split") {
       const retained = node.children.flatMap((child, index) => {
-        const value = prune(child);
+        const value = prune(child, prior);
         return value ? [{ value, size: node.sizes[index] }] : [];
       });
       if (!retained.length) return null;
@@ -842,24 +947,29 @@ export function savePersistedWorkspace(
         sizes: retained.map((item) => item.size / total),
       };
     }
+    if (!node.tabIds.length) return node;
     const tabIds = node.tabIds.filter(persistent);
     if (!tabIds.length) return null;
+    const selected =
+      node.activeTabId && tabIds.includes(node.activeTabId)
+        ? node.activeTabId
+        : prior && findLeafByTab(prior, tabIds[0])?.activeTabId;
     return {
       ...node,
       tabIds,
-      activeTabId:
-        node.activeTabId && tabIds.includes(node.activeTabId)
-          ? node.activeTabId
-          : tabIds[0],
+      activeTabId: selected && tabIds.includes(selected) ? selected : tabIds[0],
     };
   };
   const remapped = new Map<string, string>();
   const groups: WorkspaceGroups = {};
   for (const [key, group] of Object.entries(workspace.groups)) {
     if (!group) continue;
-    const root = prune(group.root);
+    const newKey = persistent(key)
+      ? key
+      : collectTabIds(group.root).find(persistent);
+    if (!newKey) continue;
+    const root = prune(group.root, previous?.groups[newKey]?.root);
     if (!root) continue;
-    const newKey = persistent(key) ? key : collectTabIds(root)[0];
     remapped.set(key, newKey);
     const leaves = collectPaneLeafIds(root);
     groups[newKey] = {
@@ -870,17 +980,30 @@ export function savePersistedWorkspace(
         : leaves[0],
     };
   }
-  const tabs = workspace.tabs
-    .flatMap((key) => remapped.get(key) ?? (persistent(key) ? [key] : []))
-    .slice(0, MAX_WORKSPACE_TABS);
+  const tabs = workspace.tabs.flatMap(
+    (key) => remapped.get(key) ?? (persistent(key) ? [key] : []),
+  );
   const active = workspace.activeTabId
     ? remapped.get(workspace.activeTabId) ?? workspace.activeTabId
     : null;
-  writeRecord(storageKey, {
-    version: 4,
+  const fallback = previous?.activeTabId;
+  return {
     tabs,
-    activeTabId: active && tabs.includes(active) ? active : tabs[0] ?? null,
+    activeTabId:
+      active && tabs.includes(active)
+        ? active
+        : fallback && tabs.includes(fallback)
+          ? fallback
+          : tabs[0] ?? null,
     groups,
+  };
+}
+
+function serializeLayout(workspace: WorkspaceHydrationState): JsonRecord {
+  const persistent = (key: string) => !isWorktreeDiffSurface(key);
+  return {
+    version: 5,
+    ...projectWorkspaceLayout(workspace, persistent),
     contextChatByTab: workspace.contextChatByTab
       ? Object.fromEntries(
           Object.entries(workspace.contextChatByTab).filter(([key]) =>
@@ -892,6 +1015,28 @@ export function savePersistedWorkspace(
     liveEditsDefault: workspace.liveEditsDefault,
     dock: normalizeWorkspaceDock(workspace.dock),
     drawer: normalizeWorkspaceDrawer(workspace.drawer),
+  };
+}
+
+export function savePersistedWorkspace(
+  workspace: WorkspaceHydrationState,
+  host: Config["host"] = "web",
+): void {
+  const storageKey = trustedProjectScopedStorageKey(WORKSPACE_STORAGE_KEY);
+  const panelsKey = trustedProjectScopedStorageKey(
+    workspacePanelsStorageKey(host),
+  );
+  if (!storageKey || !panelsKey) return;
+  writeRecord(storageKey, {
+    ...serializeLayout(workspace),
+    catalog: workspace.catalog && {
+      ...workspace.catalog,
+      inactive: workspace.catalog.inactive.map(({ id, name, layout }) => ({
+        id,
+        name,
+        layout: serializeLayout(layout),
+      })),
+    },
     updatedAt: Date.now(),
   });
   writeRecord(panelsKey, {

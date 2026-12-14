@@ -157,7 +157,7 @@ const PopoverContent = React.forwardRef<HTMLDivElement, PopoverContentProps>(
         <Sheet open={context.open} onOpenChange={context.onOpenChange}>
           <Sheet.Content
             ref={ref}
-            className={className}
+            className={classNames(styles.sheet, className)}
             maxWidth={maxWidth}
             maxHeight={maxHeight}
             scrollable={scrollable}

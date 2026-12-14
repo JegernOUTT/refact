@@ -1,0 +1,149 @@
+.panel,
+.list {
+  display: flex;
+  flex-direction: column;
+  gap: var(--rf-space-1);
+  min-width: 0;
+}
+
+.strip {
+  composes: scrollX from global;
+}
+
+.home,
+.header,
+.row,
+.strip {
+  display: flex;
+  align-items: center;
+  min-width: 0;
+  gap: var(--rf-space-1);
+}
+
+.home,
+.strip {
+  gap: var(--rf-space-xs);
+}
+
+.home {
+  container-type: inline-size;
+  flex: none;
+}
+
+.header {
+  flex-wrap: wrap;
+  justify-content: space-between;
+}
+
+.home .header {
+  flex: none;
+  margin-inline-end: var(--rf-space-1);
+}
+
+.title {
+  margin: 0;
+  font-size: var(--rf-text-2);
+  line-height: var(--rf-line-2);
+  color: var(--rf-color-muted);
+  font-weight: var(--rf-weight-semibold);
+}
+
+.strip .workspace {
+  flex: none;
+  max-width: min(100%, 16rem);
+  outline-offset: var(--rf-focus-ring-offset-inset);
+}
+
+.workspace[aria-current] {
+  border-color: var(--rf-selected-border);
+  background: var(--rf-color-accent-soft);
+}
+
+.diagram,
+.split {
+  display: flex;
+  gap: var(--rf-hairline);
+}
+
+.diagram {
+  flex: none;
+  width: var(--rf-space-5);
+  height: var(--rf-space-4);
+  margin-inline-end: var(--rf-space-1);
+  color: var(--rf-color-muted);
+}
+
+@container (inline-size < 400px) {
+  .home .header {
+    margin-inline-end: 0;
+  }
+
+  .home .title,
+  .strip .workspace {
+    font-size: var(--rf-text-1);
+  }
+
+  .strip {
+    gap: var(--rf-space-1);
+  }
+
+  .strip .workspace {
+    flex-shrink: 1;
+    min-inline-size: min(7ch, 100%);
+    padding-inline: var(--rf-space-2xs);
+  }
+
+  .strip .diagram,
+  .strip .count {
+    display: none;
+  }
+}
+
+.workspace[aria-current] .diagram {
+  color: var(--rf-color-accent);
+}
+
+.split,
+.pane {
+  flex: 1;
+  min-width: 0;
+  min-height: 0;
+}
+
+.split[data-direction="col"] {
+  flex-direction: column;
+}
+
+.pane {
+  background: color-mix(in srgb, currentColor 22%, transparent);
+  border: var(--rf-hairline) solid currentColor;
+  border-radius: var(--rf-space-2xs);
+}
+
+.panel .title {
+  margin-inline-start: calc(var(--rf-row-pad) + var(--rf-hairline));
+}
+
+.list {
+  max-height: 60vh;
+  overflow-y: auto;
+}
+
+.row .workspace {
+  padding-inline: var(--rf-row-pad);
+  justify-content: flex-start;
+  flex: 1;
+}
+
+.copyFeedback {
+  display: grid;
+  gap: var(--rf-space-1);
+  min-width: 0;
+  color: var(--rf-color-muted);
+  font-size: var(--rf-text-1);
+}
+
+.copyFeedback > input {
+  width: 100%;
+  min-width: 0;
+}

@@ -3,13 +3,27 @@ export type PaneTabFitChange = (
   naturalWidth: number | null,
 ) => void;
 
+const MEASUREMENT_LIMIT = 32;
+
+export function paneTabCandidates(keys: string[], activeKey?: string) {
+  if (keys.length <= MEASUREMENT_LIMIT) return keys;
+  const candidates = keys.slice(0, MEASUREMENT_LIMIT);
+  if (activeKey && !candidates.includes(activeKey) && keys.includes(activeKey))
+    candidates[MEASUREMENT_LIMIT - 1] = activeKey;
+  return candidates;
+}
+
 export function fitPaneTabs(
   minimums: number[],
   available: number,
   overflowWidth: number,
   activeIndex: number,
+  hasUnmeasuredTabs = false,
 ): number[] {
-  if (minimums.reduce((sum, width) => sum + width, 0) <= available)
+  if (
+    !hasUnmeasuredTabs &&
+    minimums.reduce((sum, width) => sum + width, 0) <= available
+  )
     return minimums.map((_, index) => index);
   if (minimums.length === 0) return [];
   const active = Math.max(0, activeIndex);

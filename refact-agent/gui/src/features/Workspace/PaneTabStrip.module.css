@@ -51,6 +51,35 @@
   composes: action from "../../components/ui/Tabs/TabAppearance.module.css";
 }
 
+.results {
+  margin-top: var(--rf-row-gap);
+}
+
+.result {
+  composes: item from "../../components/ui/Menu/Menu.module.css";
+  height: var(--rf-control-h);
+  cursor: pointer;
+}
+
+.result[aria-selected="true"],
+.result:hover {
+  background: var(--rf-surface-3);
+}
+
+.result > :not(.title, .path) {
+  flex-shrink: 0;
+}
+
+.path {
+  overflow: hidden;
+  white-space: nowrap;
+  text-overflow: ellipsis;
+  margin-left: auto;
+  max-width: 55%;
+  color: var(--rf-color-muted);
+  font-size: var(--rf-text-1);
+}
+
 .favicon {
   width: var(--rf-icon-sm);
   height: var(--rf-icon-sm);

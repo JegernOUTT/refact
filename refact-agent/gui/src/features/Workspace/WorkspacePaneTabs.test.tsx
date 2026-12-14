@@ -8,6 +8,7 @@ import {
   within,
   waitFor,
 } from "../../utils/test-utils";
+import { appViewOpened } from "../Apps/appsSlice";
 import { createChatWithId } from "../Chat/Thread";
 import { setTabDragData } from "../ChatPanes/tabDrag";
 import { collectTabIds, findLeaf } from "../ChatPanes/panesTree";
@@ -19,7 +20,9 @@ import { makeGitDiffSurfaceKey } from "./surfaceKey";
 import {
   bindSurfaceToChat,
   openTab,
+  restoreAppWorkspace,
   setActiveTab,
+  showBrowserTabForChat,
   splitTab,
 } from "./workspaceSlice";
 import { WorkspaceSurfaceRoutes } from "./WorkspaceSurfaceRoutes";
@@ -86,6 +89,184 @@ describe("pane header geometry", () => {
 });
 
 describe("WorkspacePaneTabs", () => {
+  it("keeps a header for an empty split without duplicating the chat", () => {
+    const store = setUpStore({ pages: [{ name: "chat" }] });
+    store.dispatch(createChatWithId({ id: "alpha", title: "Alpha" }));
+    store.dispatch(splitTab({ tabId: root, dir: "row" }));
+    render(<WorkspaceToolbarTabs />, { store });
+
+    const rows = screen.getAllByRole("tablist");
+    expect(rows).toHaveLength(2);
+    expect(
+      within(rows[0]).getByRole("tab", { selected: true }),
+    ).toHaveTextContent("Alpha");
+    expect(within(rows[1]).queryByRole("tab")).toBeNull();
+  });
+
+  it.each(["browser:preview", "app:board"])(
+    "keeps one owning chat selected and other tabs reachable while %s is focused",
+    (focused) => {
+      const store = setUpStore({ pages: [{ name: "chat" }] });
+      for (const id of ["alpha", "beta"]) {
+        store.dispatch(createChatWithId({ id, title: id }));
+        store.dispatch(openTab(`chat:${id}`));
+      }
+      store.dispatch(openTab("app:standalone:canvas"));
+      store.dispatch(
+        restoreAppWorkspace({
+          chatId: "alpha",
+          focusedLeafId: "board",
+          root: {
+            kind: "split",
+            id: "split",
+            dir: "row",
+            sizes: [0.5, 0.5],
+            children: [
+              {
+                kind: "leaf",
+                id: "board",
+                tabIds: ["app:board"],
+                activeTabId: "app:board",
+              },
+              { kind: "leaf", id: "owner", tabIds: [root], activeTabId: root },
+            ],
+          },
+        }),
+      );
+      for (const tabId of ["preview", "docs"]) {
+        store.dispatch(showBrowserTabForChat({ chatId: "alpha", tabId }));
+      }
+      store.dispatch(setActiveTab(focused));
+      const before = store.getState().workspace;
+      expect(
+        findLeaf(getGroup(store).root, getGroup(store).focusedLeafId)
+          ?.activeTabId,
+      ).toBe(focused);
+      render(<WorkspaceToolbarTabs />, { store });
+      expect(screen.getAllByRole("tablist")).toHaveLength(1);
+      expect(screen.getAllByRole("tab")).toHaveLength(3);
+      expect(screen.getByRole("tab", { selected: true })).toHaveTextContent(
+        "alpha",
+      );
+      expect(screen.getByRole("tab", { name: "App" })).toHaveAttribute(
+        "id",
+        paneTabId("toolbar", "app:standalone:canvas"),
+      );
+      act(() => {
+        store.dispatch(
+          appViewOpened({
+            key: "app:standalone:canvas",
+            view: { appId: "canvas", scopeChatId: "alpha", name: "Canvas" },
+          }),
+        );
+        store.dispatch(
+          appViewOpened({
+            key: "app:board",
+            view: { appId: "board", chatId: "alpha", name: "Attached board" },
+          }),
+        );
+      });
+      expect(screen.getAllByRole("tablist")).toHaveLength(1);
+      expect(screen.getAllByRole("tab")).toHaveLength(3);
+      expect(screen.getByRole("tab", { selected: true })).toHaveTextContent(
+        "alpha",
+      );
+      expect(screen.getByRole("tab", { name: "Canvas" })).toBeInTheDocument();
+      expect(screen.queryByText("Attached board")).toBeNull();
+      expect(store.getState().workspace).toBe(before);
+      fireEvent.click(screen.getByRole("tab", { name: /beta/ }));
+      expect(screen.getByRole("tab", { selected: true })).toHaveTextContent(
+        "beta",
+      );
+      expect(screen.getByRole("tab", { name: /alpha/ })).toBeInTheDocument();
+    },
+  );
+
+  it("restores keyboard focus when search switches to another chat group with linked views", async () => {
+    const store = setUpStore({ pages: [{ name: "chat" }] });
+    for (const id of ["alpha", "beta"]) {
+      store.dispatch(createChatWithId({ id, title: id }));
+      store.dispatch(openTab(`chat:${id}`));
+    }
+    store.dispatch(
+      showBrowserTabForChat({ chatId: "alpha", tabId: "preview" }),
+    );
+    store.dispatch(setActiveTab("chat:beta"));
+    for (let i = 0; i < 45; i++)
+      store.dispatch(openTab(`file:/project/${i}.ts`));
+    const { user } = render(<WorkspaceToolbarTabs />, { store });
+    const trigger = screen.getByRole("button", { name: /more pane tabs/ });
+    await user.click(trigger);
+    const search = await screen.findByRole("combobox", { name: "Search tabs" });
+    await waitFor(() => expect(search).toHaveFocus());
+    await user.keyboard("alpha{Enter}");
+    await waitFor(() =>
+      expect(
+        screen.getByRole("tab", { name: /alpha/, selected: true }),
+      ).toHaveFocus(),
+    );
+    expect(
+      screen.getByRole("button", { name: "15 more pane tabs" }),
+    ).toBeInTheDocument();
+    expect(screen.queryByRole("tab", { name: /browser/i })).toBeNull();
+  });
+
+  it("focuses the surviving pane after keyboard close of its sibling with a foreign chat tab", async () => {
+    const store = setUpStore({ pages: [{ name: "chat" }] });
+    for (const id of ["alpha", "beta", "gamma"]) {
+      store.dispatch(createChatWithId({ id, title: id }));
+      store.dispatch(openTab(`chat:${id}`));
+    }
+    store.dispatch(
+      showBrowserTabForChat({ chatId: "gamma", tabId: "preview" }),
+    );
+    store.dispatch(setActiveTab(root));
+    store.dispatch(
+      splitTab({ tabId: root, dir: "row", surfaceKey: "chat:beta" }),
+    );
+    const { user } = render(<WorkspaceToolbarTabs />, { store });
+    const sibling = screen.getByRole("tablist", {
+      name: "Workspace tabs: pane 2",
+    });
+    expect(within(sibling).getByRole("tab", { name: /gamma/ })).toHaveAttribute(
+      "id",
+      paneTabId("toolbar", "nav:chat:gamma"),
+    );
+    within(sibling).getByRole("button", { name: "Close beta" }).focus();
+    await user.keyboard("{Enter}");
+
+    expect(screen.getAllByRole("tablist")).toHaveLength(1);
+    expect(screen.getByRole("tab", { name: /gamma/ })).toBeInTheDocument();
+    const survivor = screen.getByRole("tab", { name: /alpha/, selected: true });
+    await waitFor(() => expect(survivor).toHaveFocus());
+  });
+
+  it("focuses the selected tab after keyboard close when the neighbor is outside the measured tabs", async () => {
+    const store = setUpStore({ pages: [{ name: "chat" }] });
+    for (let i = 1; i <= 96; i++)
+      store.dispatch(openTab(`file:/project/${i}.ts`));
+    store.dispatch(setActiveTab("file:/project/1.ts"));
+    const { user } = render(<WorkspaceToolbarTabs />, { store });
+    expect(screen.queryByRole("tab", { name: "96.ts" })).toBeNull();
+    screen.getByRole("button", { name: /more pane tabs/ }).focus();
+    await user.keyboard("{Enter}");
+    const search = await screen.findByRole("combobox", { name: "Search tabs" });
+    await waitFor(() => expect(search).toHaveFocus());
+    await user.keyboard("96.ts{Enter}");
+    await waitFor(() =>
+      expect(
+        screen.getByRole("tab", { name: "96.ts", selected: true }),
+      ).toHaveFocus(),
+    );
+    screen.getByRole("button", { name: "Close 96.ts" }).focus();
+    await user.keyboard("{Enter}");
+
+    expect(screen.queryByRole("tab", { name: "96.ts" })).toBeNull();
+    expect(screen.queryByRole("tab", { name: "95.ts" })).toBeNull();
+    const first = screen.getByRole("tab", { name: "1.ts", selected: true });
+    await waitFor(() => expect(first).toHaveFocus());
+  });
+
   it("keeps every split leaf reachable in one strip outside the chat page", () => {
     const store = setup();
     store.dispatch(splitTab({ tabId: root, dir: "col", surfaceKey: root }));

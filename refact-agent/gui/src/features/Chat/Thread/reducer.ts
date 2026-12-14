@@ -12,10 +12,12 @@ import {
   adoptFreshChat,
   finishFreshChatSend,
   invalidateDraftCreation,
+  isLocalDraftChatId,
   replaceDraftSettings,
   setFreshSendUnknown,
 } from "./draftSettings";
 import { isAppWorkspace } from "../../Apps/appWorkspace";
+import { sharedWorkspacesReceived } from "../../Workspace/sharedWorkspaceStatus";
 import {
   setSseStatus,
   removeSseConnection,
@@ -227,10 +229,41 @@ const createThreadRuntime = (
   };
 };
 
+function createOrdinaryDraft({
+  mode,
+  model,
+  title,
+}: Pick<Partial<ChatThread>, "mode" | "model" | "title">): ChatThreadRuntime {
+  const draft = createThreadRuntime("agent", null, mode);
+  draft.locally_created = true;
+  draft.draft_settings = {
+    seed: {
+      ...(mode ? { mode } : {}),
+      ...(model ? { model } : {}),
+    },
+  };
+  if (model) draft.thread.model = model;
+  draft.thread.title = title ?? "";
+  draft.thread.boost_reasoning = undefined;
+  draft.thread.include_project_info = undefined;
+  draft.thread.auto_enrichment_enabled = undefined;
+  draft.thread.id = `draft:${draft.thread.id}`;
+  return draft;
+}
+
 function createPersistedThreadRuntime(
   tab: ReturnType<typeof loadPersistedChatTabs>["tabs"][number],
   fallbackToolUse: ToolUse,
 ): ChatThreadRuntime {
+  if (isLocalDraftChatId(tab.id)) {
+    const draft = createOrdinaryDraft({
+      mode: tab.mode,
+      model: tab.draftModel,
+      title: tab.title,
+    });
+    draft.thread.id = tab.id;
+    return draft;
+  }
   const toolUse = tab.tool_use ?? fallbackToolUse;
   const runtime = createThreadRuntime(
     toolUse,
@@ -1021,6 +1054,24 @@ export const chatReducer = createReducer(initialState, (builder) => {
       rt.pythonApprovals = pending;
     }
   });
+  builder.addCase(sharedWorkspacesReceived, (state, { payload }) => {
+    const removed = new Set(payload.removed);
+    const open = new Set(
+      state.open_thread_ids.filter((id) => !removed.has(id)),
+    );
+    for (const tab of payload.chats) {
+      if (!getRuntime(state, tab.id))
+        state.threads[tab.id] = createPersistedThreadRuntime(
+          tab,
+          state.tool_use,
+        );
+      open.add(tab.id);
+    }
+    state.open_thread_ids = [...open];
+    if (!open.has(state.current_thread_id))
+      state.current_thread_id = state.open_thread_ids.at(-1) ?? "";
+    refreshThreadMetadata(state);
+  });
   builder.addCase(hydratePersistedChatTabs, (state) => {
     const persistedTabs = loadPersistedChatTabs();
     const threads: Chat["threads"] = {};
@@ -1115,21 +1166,8 @@ export const chatReducer = createReducer(initialState, (builder) => {
   builder.addCase(newChatAction, (state, action) => {
     const mode = action.payload?.mode ?? getThreadMode({});
     if (action.payload?.ordinaryDraft) {
-      const draft = createThreadRuntime("agent", null, action.payload.mode);
-      draft.locally_created = true;
-      draft.draft_settings = {
-        seed: {
-          ...(action.payload.mode ? { mode: action.payload.mode } : {}),
-          ...(action.payload.model ? { model: action.payload.model } : {}),
-        },
-      };
-      if (action.payload.model) draft.thread.model = action.payload.model;
-      draft.thread.title = action.payload.title ?? "";
-      draft.thread.boost_reasoning = undefined;
-      draft.thread.include_project_info = undefined;
-      draft.thread.auto_enrichment_enabled = undefined;
-      const id = `draft:${draft.thread.id}`;
-      draft.thread.id = id;
+      const draft = createOrdinaryDraft(action.payload);
+      const id = draft.thread.id;
       state.threads[id] = draft;
       state.open_thread_ids.push(id);
       state.current_thread_id = id;

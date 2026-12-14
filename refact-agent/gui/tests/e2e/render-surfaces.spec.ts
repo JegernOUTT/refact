@@ -628,6 +628,31 @@ for (const expanded of [false, true]) {
   });
 }
 
+test("usage hover clears on window blur and stays usable when deliberately opened", async ({
+  page,
+}) => {
+  await page.goto("/tests/e2e/render-surfaces.html?view=combined&busy");
+  const trigger = page.getByRole("button", { name: "Context usage details" });
+  const heading = page.getByText("Context usage", { exact: true });
+  const blur = () =>
+    page.evaluate(() => window.dispatchEvent(new Event("blur")));
+  await trigger.hover();
+  await expect(heading).toBeVisible();
+  await heading.hover();
+  await expect(heading).toBeVisible();
+  await blur();
+  await expect(heading).toBeHidden();
+  await trigger.click();
+  await expect(heading).toBeVisible();
+  await page.mouse.move(5, 5);
+  await blur();
+  await expect(heading).toBeVisible();
+  await page.getByRole("tab", { name: "Breakdown" }).click();
+  await expect(
+    page.getByRole("tab", { name: "Breakdown", selected: true }),
+  ).toBeVisible();
+});
+
 test("hovered context popover stays open on click and its tabs work", async ({
   page,
 }) => {

@@ -1,5 +1,7 @@
 import { useLayoutEffect, useRef, useState } from "react";
 
+export const MIN_PANE_TAB_WIDTH = 60;
+
 type Bounds = { left: number; right: number; top: number; bottom: number };
 export type PaneTabBounds = Bounds & { id: string };
 export type PaneTabSection = { id: string; left: number; width: number };
@@ -32,7 +34,7 @@ export function projectPaneTabGeometry(
     const right = Math.min(slot.right, ordered[index + 1]?.left ?? pane.right);
     return { id: pane.id, left: left - slot.left, width: right - left };
   });
-  return sections.filter((section) => section.width >= 60);
+  return sections.filter((section) => section.width >= MIN_PANE_TAB_WIDTH);
 }
 
 export function usePaneTabGeometry(

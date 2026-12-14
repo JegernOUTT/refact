@@ -14,6 +14,13 @@ import {
 } from "../Sidebar/sidebarSlice";
 import { push } from "../Pages/pagesSlice";
 import { restoreChat } from "../Chat/Thread";
+import { selectHost } from "../Config/configSlice";
+import {
+  DEFAULT_WORKSPACE_ID,
+  selectActiveWorkspaceId,
+  switchWorkspace,
+} from "../Workspace/namedWorkspaces";
+import { WorkspaceSwitcher } from "../Workspace/WorkspaceSwitcher";
 import type { ChatHistoryItem } from "../History/historySlice";
 import { type StreamFilter } from "./streamSelectors";
 
@@ -39,6 +46,8 @@ export const Dashboard: React.FC = () => {
   const containerRef = useRef<HTMLDivElement>(null);
   const dispatch = useAppDispatch();
   const backendStatus = useAppSelector(selectBackendStatus);
+  const host = useAppSelector(selectHost);
+  const activeWorkspace = useAppSelector(selectActiveWorkspaceId);
   const chatsSection = useAppSelector(selectChatsSection);
   const tasksSection = useAppSelector(selectTasksSection);
   const history = useAppSelector((state) => state.history.chats, {
@@ -59,14 +68,16 @@ export const Dashboard: React.FC = () => {
   const chatsError = historyError;
 
   const handleOpenChat = useCallback(
-    (chatId: string) => {
+    (chatId: string, workspaceId = DEFAULT_WORKSPACE_ID) => {
+      if (workspaceId !== activeWorkspace)
+        dispatch(switchWorkspace(workspaceId));
       const item = history[chatId] as ChatHistoryItem | undefined;
       if (item) {
         dispatch(restoreChat(item));
       }
       dispatch(push({ name: "chat" }));
     },
-    [dispatch, history],
+    [activeWorkspace, dispatch, history],
   );
 
   const handleOpenTask = useCallback(
@@ -89,6 +100,7 @@ export const Dashboard: React.FC = () => {
         <div className={`${styles.page} rf-stagger`}>
           {canSubscribe("buddy.state") && <BuddyDashboardScene />}
           <FilterBar filter={filter} onFilterChange={setFilter} />
+          {host === "web" && <WorkspaceSwitcher placement="home" />}
 
           {loadError ? (
             <ErrorState

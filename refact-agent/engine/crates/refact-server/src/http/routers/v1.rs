@@ -155,6 +155,8 @@ pub mod voice;
 pub(crate) mod web_search_settings;
 pub mod work;
 mod workspace;
+#[cfg(test)]
+mod workspaces_integration;
 pub mod worktrees;
 
 use crate::http::routers::v1::ext_management::{

@@ -11,6 +11,7 @@ import "./theme-config.css";
 import "../shared/tokens.css";
 import { useAppearance } from "../../hooks/useAppearance";
 import { useConfig } from "../../hooks/useConfig";
+import { TooltipInputProvider } from "../ui/Tooltip/Tooltip";
 import {
   ThemePropsContext,
   type ResolvedThemeProps,
@@ -30,14 +31,16 @@ export const Theme = React.forwardRef<HTMLDivElement, ThemeProps>(
 
     return (
       <ThemePropsContext.Provider value={resolved}>
-        <RadixTheme
-          {...themeProps}
-          {...props}
-          ref={ref}
-          appearance={appearance}
-          data-host={host}
-          data-appearance={appearance}
-        />
+        <TooltipInputProvider>
+          <RadixTheme
+            {...themeProps}
+            {...props}
+            ref={ref}
+            appearance={appearance}
+            data-host={host}
+            data-appearance={appearance}
+          />
+        </TooltipInputProvider>
       </ThemePropsContext.Provider>
     );
   },

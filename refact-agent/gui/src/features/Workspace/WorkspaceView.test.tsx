@@ -16,6 +16,7 @@ import {
   setDockSection,
   setPanelsForced,
   setActiveTab,
+  showBrowserTabForChat,
   splitTab,
 } from "./workspaceSlice";
 import { makeSurfaceKey, type SurfaceKey } from "./surfaceKey";
@@ -459,6 +460,34 @@ describe("WorkspaceView", () => {
     ]);
   });
 
+  it("zooms the owning chat from a separate file group and restores the file on Escape", () => {
+    const store = setUpStore({ pages: [{ name: "chat" }] });
+    const owner = chat("chat-a");
+    const file = "file:/x";
+    store.dispatch(createChatWithId({ id: "chat-a", title: "Chat Alpha" }));
+    store.dispatch(setPanelsForced(true));
+    store.dispatch(openTab(file));
+    store.dispatch(setActiveTab(owner));
+    store.dispatch(showBrowserTabForChat({ chatId: "chat-a", tabId: "docs" }));
+    store.dispatch(setActiveTab(file));
+    renderWorkspaceView(store);
+
+    const before = store.getState().workspace;
+    expect(before.activeTabId).toBe(file);
+    expect(before.contextChatByTab?.[file]).toBe("chat-a");
+    expectSurface(file);
+    fireEvent.keyDown(window, { key: "z", altKey: true });
+    expect(store.getState().workspace.zoomedSurface).toBe(owner);
+    expectSurface(owner);
+    expect(screen.getByRole("tabpanel")).toHaveAccessibleName("Chat Alpha");
+    expect(document.querySelector(`[data-surface-key="${file}"]`)).toBeNull();
+
+    fireEvent.keyDown(window, { key: "Escape" });
+    expectSurface(file);
+    expect(store.getState().workspace.activeTabId).toBe(file);
+    expect(store.getState().workspace.groups).toEqual(before.groups);
+  });
+
   it("renders split panes with distinct surfaces and normal tab close controls", async () => {
     renderWorkspaceView(createSplitWorkspaceStore());
 
@@ -723,7 +752,9 @@ describe("WorkspaceView", () => {
       [chat("chat-a"), chat("chat-b"), chat("chat-c")].sort(),
     );
     expect(store.getState().workspace.tabs).toEqual([chat("chat-a")]);
-    expectSurface(chat("chat-a"));
+    expect(
+      document.querySelector('[data-surface-key="chat:chat-a"]'),
+    ).toBeNull();
     expectSurface(chat("chat-b"));
     expectSurface(chat("chat-c"));
     expect(screen.getAllByLabelText("Workspace pane controls")).toHaveLength(2);
@@ -731,6 +762,11 @@ describe("WorkspaceView", () => {
       chat("chat-a"),
       chat("chat-c"),
     ]);
+    fireEvent.click(screen.getByRole("tab", { name: /Chat Alpha/ }));
+    expectSurface(chat("chat-a"));
+    expect(
+      document.querySelector('[data-surface-key="chat:chat-c"]'),
+    ).toBeNull();
   });
 
   it("keeps split sizes unchanged for non-finite resize input", async () => {

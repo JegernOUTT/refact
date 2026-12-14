@@ -256,7 +256,11 @@ test("floating pane menus stay absent while tab drag splitting and closing work"
   await expect(
     page.getByRole("button", { name: "Split active tab", exact: true }),
   ).toHaveCount(0);
-  await expect(panes.first().locator("[data-pane-controls]")).toBeHidden();
+  const paneControls = panes.first().locator("[data-pane-controls]");
+  await expect(paneControls.getByRole("button")).toHaveCount(1);
+  await expect(
+    paneControls.getByRole("button", { name: "Pin a view" }),
+  ).toBeVisible();
   const paneBounds = await panes.first().boundingBox();
   if (!paneBounds) throw new Error("Missing pane bounds");
   await page.getByRole("tab", { name: /Middle chat$/ }).dragTo(panes.first(), {

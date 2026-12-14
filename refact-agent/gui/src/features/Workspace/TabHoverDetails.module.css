@@ -1,7 +1,7 @@
 .details {
   display: flex;
   flex-direction: column;
-  gap: var(--rf-space-3);
+  gap: var(--rf-space-1);
   min-width: 0;
   white-space: normal;
   overflow-wrap: anywhere;
@@ -23,16 +23,16 @@
 .metadata {
   display: flex;
   flex-direction: column;
-  gap: var(--rf-space-2);
+  gap: var(--rf-space-1);
   margin: 0;
-  padding-top: var(--rf-space-3);
+  padding-top: var(--rf-space-1);
   border-top: var(--rf-hairline) solid var(--rf-border-strong);
 }
 
 .row {
   display: grid;
   grid-template-columns: max-content minmax(0, 1fr);
-  gap: var(--rf-space-3);
+  gap: var(--rf-space-2);
 }
 
 .row dt,

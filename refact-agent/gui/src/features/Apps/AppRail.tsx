@@ -13,13 +13,11 @@ import {
   subscribeToBus,
   type ProjectionFrame,
 } from "../../services/refact/eventBus/store";
-import {
-  selectOpenThreadIds,
-  selectSnapshotReceivedById,
-} from "../Chat/Thread/selectors";
+import { selectSnapshotReceivedById } from "../Chat/Thread/selectors";
 import { AppEventCursor, isAppViewEvent } from "./appViewsBus";
 import { openRequestedApp } from "./appWorkspacePersistence";
 import {
+  selectLinkedAppChatId,
   selectWorkspaceDock,
   setDockOpen,
   setDockSection,
@@ -91,7 +89,7 @@ export function AppRail({ className }: { className?: string }) {
   const ready = useAppSelector((state) =>
     hasUsableEngineEndpoint(state.config),
   );
-  const chatIds = useAppSelector(selectOpenThreadIds);
+  const chatId = useAppSelector(selectLinkedAppChatId);
   const dock = useAppSelector(selectWorkspaceDock);
   const catalogOpen = dock.open && dock.section === "apps";
   const listenForOpens = ready && canSubscribe("apps.views");
@@ -99,10 +97,9 @@ export function AppRail({ className }: { className?: string }) {
   return (
     <>
       {listenForOpens && <AppOpenRequests catalog={data} />}
-      {listenForOpens &&
-        chatIds.map((chatId) => (
-          <AppOpenRequests key={chatId} chatId={chatId} catalog={data} />
-        ))}
+      {listenForOpens && chatId && (
+        <AppOpenRequests key={chatId} chatId={chatId} catalog={data} />
+      )}
       <IconButton
         aria-label="Apps"
         aria-controls="workspace-apps-panel"

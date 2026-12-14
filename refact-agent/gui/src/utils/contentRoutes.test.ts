@@ -20,20 +20,27 @@ describe("content routes", () => {
   it.each<ContentRoute>([
     { type: "chat", id: "chat-1" },
     { type: "task", id: "task_1", cardId: "T-2" },
+    { type: "workspace", id: "default" },
+    { type: "workspace", id: "workspace_QA-3" },
     { type: "file", path: "/workspace/my file #1?.ts" },
     { type: "file", path: "C:\\work\\日本語.ts" },
     { type: "page", path: "settings/privacy" },
     { type: "app", id: "missing-app" },
   ])("round trips %j without a server path", (route) => {
     expect(parseContentRoute(buildContentRoute(route))).toEqual(route);
-    expect(contentRouteHref(route, "/index.html")).toBe(
-      `/index.html${buildContentRoute(route)}`,
+    expect(contentRouteHref(route, "/p/project-a/")).toBe(
+      `/p/project-a/${buildContentRoute(route)}`,
     );
   });
   it.each([
     "#/chat/",
     "#/chat/a/b",
     "#/task/a/chat/b",
+    "#/workspace/",
+    "#/workspace/default/card/T-1",
+    "#/workspace/%2Fdefault",
+    "#/workspace/draft%3Afoo",
+    "#/workspace/default?token=secret",
     "#/chat/%2f",
     "#/file/%00",
     "#/file/%zz",
@@ -51,6 +58,31 @@ describe("content routes", () => {
     expect(route && contentRouteHref(route)).toBe("/#/task/task-1/card/T-1");
     expect(routeFromContentLink("https://evil.example/#/chat/a")).toBeNull();
     expect(routeFromContentLink("/?token=secret#/chat/a")).toBeNull();
+  });
+  it("uses the project mount for workspace links without accepting credentials or other routes", () => {
+    const { origin, host, protocol } = window.location;
+    window.history.replaceState(
+      null,
+      "",
+      "/p/project-a/?token=secret&apiKey=private#/chat/current",
+    );
+    const route = { type: "workspace", id: "default" } as const;
+    const href = "/p/project-a/#/workspace/default";
+    expect(contentRouteHref(route)).toBe(href);
+    expect(contentRouteHref(route, "/")).toBe("/#/workspace/default");
+    expect(contentRouteHref(route, "/p/project-a/?token=secret")).toBe("");
+    expect(routeFromContentLink(`${origin}${href}`)).toEqual(route);
+    for (const link of [
+      `${protocol}//name:password@${host}${href}`,
+      "/p/other/#/workspace/default",
+      "/p/project-a/?token=secret#/workspace/default",
+      "/p/project-a/#/sign-in",
+      "/p/project-a/#/invite/test-code",
+      "/p/project-a/#/reset/test-code",
+      "/p/project-a/#/share/test-code",
+    ]) {
+      expect(routeFromContentLink(link)).toBeNull();
+    }
   });
   it("uses focused file and task surfaces, never their context chat", () => {
     const store = setUpStore();

@@ -13,24 +13,33 @@ import {
   useSyncExternalStore,
 } from "react";
 
+import { useStore } from "react-redux";
+import type { RootState } from "../../app/store";
+import { selectRuntimeById } from "../Chat/Thread/selectors";
 import { useAppDispatch, useAppSelector } from "../../hooks";
 import { useDashboardLayout } from "../Dashboard/hooks/useDashboardLayout";
 import {
   collectLeafIds,
+  collectTabIds,
+  findLeaf,
+  findLeafByTab,
   type LeafPane,
   type PaneNode,
   type SplitNode,
 } from "../ChatPanes/panesTree";
 import {
   addSurfaceToPane,
+  crossesPinnedGroup,
   focusPane,
   MAX_GROUP_LEAVES,
+  positionPinnedView,
   resizeGroupSplit,
   selectGroupForTab,
   splitPaneWithSurface,
 } from "./workspaceSlice";
 import {
-  isBrowserTabSurface,
+  isChatBoundSurface,
+  isFileSurface,
   isChatSurface,
   isSplittableSurface,
   type SurfaceKey,
@@ -47,6 +56,9 @@ import {
 } from "../ChatPanes/usePointerDrag";
 import { pointerDragController, type Point } from "../ChatPanes/pointerDrag";
 import { resolvePaneDropTarget, type PaneDropTarget } from "./paneDropTarget";
+import { selectWorkspaceZoom } from "./namedWorkspaces";
+import { chatScope, draggedPinnedView, isPinnedView } from "./pinnedViews";
+import { PinnedViewHeader, PinViewButton } from "./PinnedViews.tsx";
 import { SurfacePane } from "./SurfacePane";
 import { panePanelId } from "./paneTabIds";
 import { useTabDisplay } from "./tabDisplay";
@@ -193,14 +205,16 @@ function LeafView({
   entering: boolean;
 }) {
   const dispatch = useAppDispatch();
+  const store = useStore<RootState>();
   const pointerDragEnabled = usePointerDragHost();
   const resolveDisplay = useTabDisplay();
-  const canSplit = useAppSelector((state) => {
-    const group = state.workspace.groups[tabId];
-    return Boolean(
-      group && collectLeafIds(group.root).length < MAX_GROUP_LEAVES,
-    );
-  });
+  const group = useAppSelector((state) => selectGroupForTab(state, tabId));
+  const canSplit =
+    group && collectLeafIds(group.root).length < MAX_GROUP_LEAVES;
+  const zoom = useAppSelector(selectWorkspaceZoom);
+  const scope = group ? chatScope(group.root, leaf.id) : null;
+  const hasPinnedViews =
+    !zoom && Boolean(scope && collectTabIds(scope.root).some(isPinnedView));
   const [nativeTarget, setNativeTarget] = useState<PaneDropTarget | null>(null);
   const paneRef = useRef<HTMLElement | null>(null);
   const nativeSource = useRef<SurfaceKey | null>(null);
@@ -215,35 +229,34 @@ function LeafView({
   const surfaceKey =
     leaf.activeTabId ?? (leaf.tabIds.length > 0 ? leaf.tabIds[0] : null);
 
-  const draftKeys = useAppSelector((state) =>
-    leaf.tabIds
-      .map((key) =>
-        key.startsWith("chat:")
-          ? state.chat.threads[key.slice(5)]?.client_draft_id
-          : undefined,
-      )
-      .join("|"),
+  const pinned = hasPinnedViews && surfaceKey && isPinnedView(surfaceKey);
+  const draftId = useAppSelector((state) =>
+    surfaceKey && isChatSurface(surfaceKey)
+      ? selectRuntimeById(state, surfaceKey.slice(5))?.client_draft_id
+      : undefined,
   );
-  const stableKeys = new Map(
-    leaf.tabIds.map((key, index) => {
-      const draftId = draftKeys.split("|")[index];
-      return [key, draftId ? `chat:${draftId}` : key];
-    }),
-  );
-  const visited = useRef(new Set<string>());
-  if (surfaceKey) visited.current.add(stableKeys.get(surfaceKey) ?? surfaceKey);
-  for (const key of visited.current) {
-    if (![...stableKeys.values()].includes(key)) visited.current.delete(key);
-  }
+  const file = surfaceKey && isFileSurface(surfaceKey) ? surfaceKey : undefined;
+  const recentFiles = useRef<{ active?: string; previous?: string }>({});
+  const warmFile =
+    file &&
+    (file === recentFiles.current.active
+      ? recentFiles.current.previous
+      : recentFiles.current.active);
+  useLayoutEffect(() => {
+    recentFiles.current = { active: file, previous: warmFile };
+  }, [file, warmFile]);
 
   const handleFocusPane = useCallback(() => {
-    dispatch(focusPane({ tabId, leafId: leaf.id }));
-  }, [dispatch, leaf.id, tabId]);
+    if (!zoom) dispatch(focusPane({ tabId, leafId: leaf.id }));
+  }, [dispatch, leaf.id, tabId, zoom]);
 
   const targetAt = useCallback(
     (point: Point, sourceKey?: SurfaceKey | null) => {
       const pane = paneRef.current;
       if (!pane) return null;
+      const target = resolvePaneDropTarget(pane.getBoundingClientRect(), point);
+      if (sourceKey && isChatBoundSurface(sourceKey))
+        return target === "center" ? null : target;
       const controls = pane.querySelector<HTMLElement>("[data-pane-controls]");
       const controlRect = controls?.getBoundingClientRect();
       if (
@@ -259,20 +272,22 @@ function LeafView({
       ) {
         return null;
       }
-      const rect = pane.getBoundingClientRect();
-      const target = resolvePaneDropTarget(rect, point);
-      if (target === "center" && sourceKey === surfaceKey) return null;
+      if (target === "center" && (sourceKey === surfaceKey || pinned))
+        return null;
       return target === "center" || canSplit ? target : null;
     },
-    [canSplit, surfaceKey],
+    [canSplit, surfaceKey, pinned],
   );
 
   const acceptsSurface = useCallback(
     (key: SurfaceKey | null): key is SurfaceKey =>
+      !zoom &&
       key !== null &&
       isSplittableSurface(key) &&
+      !isChatBoundSurface(key) &&
+      !crossesPinnedGroup(store.getState().workspace, tabId, key, leaf.id) &&
       (key !== surfaceKey || leaf.tabIds.length > 1),
-    [surfaceKey, leaf.tabIds.length],
+    [store, tabId, surfaceKey, leaf.id, leaf.tabIds.length, zoom],
   );
 
   const performDrop = useCallback(
@@ -387,29 +402,42 @@ function LeafView({
 
   const paneAccepts = useCallback(
     (payload: TabDragPayload) => {
-      const draggedSurfaceKey = surfaceKeyFromTabDragPayload(payload);
-      pointerSource.current = draggedSurfaceKey;
-      return acceptsSurface(draggedSurfaceKey);
+      const source = group && draggedPinnedView(payload, tabId, group.root);
+      pointerSource.current =
+        source?.activeTabId ?? surfaceKeyFromTabDragPayload(payload);
+      return source
+        ? Boolean(
+            scope && source.id !== leaf.id && findLeaf(scope.root, source.id),
+          )
+        : acceptsSurface(pointerSource.current);
     },
-    [acceptsSurface],
+    [acceptsSurface, group, scope, tabId, leaf.id],
   );
 
   const panePointerDrop = usePointerDropZone({
-    enabled: pointerDragEnabled,
+    enabled: !zoom && (pointerDragEnabled || hasPinnedViews),
     accepts: paneAccepts,
-    onDrop: useCallback(
-      (payload: TabDragPayload) => {
-        const draggedSurfaceKey = surfaceKeyFromTabDragPayload(payload);
-        if (draggedSurfaceKey && paneAccepts(payload)) {
-          performDrop(
-            draggedSurfaceKey,
-            targetAt(pointerPoint.current, draggedSurfaceKey),
-          );
-        }
-        setNativeTarget(null);
-      },
-      [paneAccepts, performDrop, targetAt],
-    ),
+    onDrop: (payload) => {
+      if (!paneAccepts(payload)) return;
+      const key = pointerSource.current;
+      const target = targetAt(pointerPoint.current, key);
+      if (!key || !target) return;
+      const source = group && draggedPinnedView(payload, tabId, group.root);
+      if (source && target !== "center") {
+        dispatch(
+          positionPinnedView({
+            tabId,
+            leafId: source.id,
+            targetLeafId: leaf.id,
+            surfaceKey: key,
+            edge: target,
+          }),
+        );
+      } else {
+        performDrop(key, target);
+      }
+      setNativeTarget(null);
+    },
   });
 
   const previewTarget = pointerSnapshot.active
@@ -433,7 +461,7 @@ function LeafView({
         className={classNames(
           styles.pane,
           surfaceKey && isChatSurface(surfaceKey) && styles.chatPane,
-          surfaceKey && isBrowserTabSurface(surfaceKey) && styles.browserPane,
+          pinned && styles.pinnedPane,
           entering && styles.paneEntering,
         )}
         aria-label={`Workspace pane ${leaf.id}`}
@@ -456,8 +484,27 @@ function LeafView({
         <div
           className={styles.paneControls}
           data-pane-controls
+          data-chat-pin={
+            !zoom && surfaceKey && isChatSurface(surfaceKey) ? true : undefined
+          }
           aria-label="Workspace pane controls"
         >
+          {!zoom && surfaceKey && isChatSurface(surfaceKey) && (
+            <PinViewButton
+              chatId={surfaceKey.slice(5)}
+              tabId={tabId}
+              leaf={leaf}
+              display={resolveDisplay}
+            />
+          )}
+          {pinned && surfaceKey && (
+            <PinnedViewHeader
+              tabId={tabId}
+              leaf={leaf}
+              surfaceKey={surfaceKey}
+              display={resolveDisplay}
+            />
+          )}
           <PaneHeaderActions className={styles.fileActions} />
         </div>
         {previewTarget ? (
@@ -473,28 +520,32 @@ function LeafView({
             </div>
           </div>
         ) : null}
-        {leaf.tabIds.map((key) => (
-          <div
-            key={stableKeys.get(key) ?? key}
-            className={styles.paneBody}
-            hidden={key !== surfaceKey}
-            role="tabpanel"
-            id={panePanelId(leaf.id, key)}
-            aria-label={resolveDisplay(key).title}
-          >
-            {visited.current.has(stableKeys.get(key) ?? key) ? (
-              <PaneSurfaceActivityProvider
-                active={key === surfaceKey}
-                focused={focused && key === surfaceKey}
-              >
-                <SurfacePane
-                  surfaceKey={key}
+        {leaf.tabIds
+          .filter(
+            (key) => key === surfaceKey || (!zoom && !isChatBoundSurface(key)),
+          )
+          .map((key) => (
+            <div
+              key={key === surfaceKey && draftId ? `chat:${draftId}` : key}
+              className={styles.paneBody}
+              hidden={key !== surfaceKey}
+              role="tabpanel"
+              id={panePanelId(leaf.id, key)}
+              aria-label={resolveDisplay(key).title}
+            >
+              {key === surfaceKey || key === warmFile ? (
+                <PaneSurfaceActivityProvider
+                  active={key === surfaceKey}
                   focused={focused && key === surfaceKey}
-                />
-              </PaneSurfaceActivityProvider>
-            ) : null}
-          </div>
-        ))}
+                >
+                  <SurfacePane
+                    surfaceKey={key}
+                    focused={focused && key === surfaceKey}
+                  />
+                </PaneSurfaceActivityProvider>
+              ) : null}
+            </div>
+          ))}
         {leaf.tabIds.length === 0 ? (
           <div className={styles.paneBody}>
             <SurfacePane surfaceKey={null} />
@@ -707,11 +758,24 @@ function SplitView({
   );
 }
 
+function zoomTree(node: PaneNode, surfaceKey: SurfaceKey): PaneNode {
+  if (node.kind === "leaf") return { ...node, activeTabId: surfaceKey };
+  return {
+    ...node,
+    sizes: [1],
+    children: node.children
+      .filter((child) => findLeafByTab(child, surfaceKey))
+      .map((child) => zoomTree(child, surfaceKey)),
+  };
+}
+
 export function GroupSplitView({ tabId }: { tabId: SurfaceKey }) {
   const containerRef = useRef<HTMLDivElement>(null);
   const group = useAppSelector((state) => selectGroupForTab(state, tabId));
   const breakpoint = useDashboardLayout(containerRef);
-  const stacked = breakpoint !== "wide";
+  const zoom = useAppSelector(selectWorkspaceZoom);
+  const zoomLeaf = zoom && group ? findLeafByTab(group.root, zoom) : null;
+  const stacked = !zoomLeaf && breakpoint !== "wide";
   const leafSignature = JSON.stringify(group ? collectLeafIds(group.root) : []);
   const previousLeaves = useRef<Set<string>>();
   const enteringLeaves = useMemo(() => {
@@ -738,9 +802,9 @@ export function GroupSplitView({ tabId }: { tabId: SurfaceKey }) {
     >
       <div className={styles.tree}>
         <PaneNodeView
-          node={group.root}
+          node={zoom && zoomLeaf ? zoomTree(group.root, zoom) : group.root}
           tabId={tabId}
-          focusedLeafId={group.focusedLeafId}
+          focusedLeafId={zoomLeaf?.id ?? group.focusedLeafId}
           stacked={stacked}
           enteringLeaves={enteringLeaves}
         />

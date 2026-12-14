@@ -137,7 +137,6 @@ export function BranchPopup({
       {open ? (
         <Popover.Content
           align="start"
-          className={styles.popup}
           maxHeight={POPUP_HEIGHT}
           maxWidth={POPUP_WIDTH}
           scrollable={false}

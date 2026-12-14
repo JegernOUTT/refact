@@ -16,6 +16,7 @@ use crate::http::multiuser::RequestIdentity;
 mod inventory;
 mod request;
 pub mod workspace;
+pub(crate) mod workspace_catalog;
 
 #[cfg(test)]
 mod tests;

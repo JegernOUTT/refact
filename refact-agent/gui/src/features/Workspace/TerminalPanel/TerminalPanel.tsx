@@ -36,6 +36,7 @@ import {
 import { getEngineEndpointIdentity } from "../../../services/refact/apiUrl";
 import { useBusProjection } from "../../../services/refact/eventBus/store";
 import { TerminalSession } from "./TerminalSession";
+import { selectWorkspaceZoom } from "../namedWorkspaces";
 import {
   clampDrawerHeight,
   DRAWER_MIN_HEIGHT,
@@ -149,8 +150,10 @@ function ChatTerminalPanel({ chatId }: { chatId: string }) {
   const activeProcessId = useAppSelector((state) =>
     selectActiveTerminalProcessId(state, chatId),
   );
-  const workbenchOpen = useAppSelector((state) =>
-    selectTerminalWorkbenchOpen(state, chatId),
+  const workbenchOpen = useAppSelector(
+    (state) =>
+      selectWorkspaceZoom(state) === null &&
+      selectTerminalWorkbenchOpen(state, chatId),
   );
   const drawer = useAppSelector(selectWorkspaceDrawer);
   const {

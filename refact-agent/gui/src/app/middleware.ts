@@ -15,6 +15,7 @@ import {
 } from "@reduxjs/toolkit";
 import {
   newChatAction,
+  newOrdinaryChat,
   restoreChat,
   newIntegrationChat,
   applyChatEvent,
@@ -111,12 +112,26 @@ import {
 import { resetSidebarState } from "../features/Sidebar/sidebarSlice";
 import { nextTip } from "../features/TipOfTheDay";
 import { tasksApi } from "../services/refact/tasks";
+import { appBindingRemoved } from "../features/Apps/appsSlice";
 import {
   closeTask,
   openTask,
   taskSseEventReceived,
 } from "../features/Tasks/tasksSlice";
-import { popBackTo, selectCurrentPage } from "../features/Pages/pagesSlice";
+import {
+  popBackTo,
+  push,
+  selectCurrentPage,
+} from "../features/Pages/pagesSlice";
+import {
+  createWorkspace,
+  removeWorkspace,
+  switchWorkspace,
+  selectActiveWorkspaceId,
+  toggleWorkspaceZoom,
+  workspaceHasSurface,
+} from "../features/Workspace/namedWorkspaces";
+import { sharedWorkspacesReceived } from "../features/Workspace/sharedWorkspaceStatus";
 import { cronFireReceived } from "../features/Scheduler";
 import {
   processCompletionsRecovered,
@@ -170,40 +185,27 @@ import {
 } from "../features/ChatPanes/panesTree";
 import {
   addSurfaceToPane as addSurfaceToWorkspacePane,
-  bindSurfaceToChat,
   closePaneTab,
-  consolidateWorkspaceTabs,
-  reorderPaneTabs,
   openSurfaceInNewTab,
   closePane as closeWorkspacePane,
   ensureLiveEditSplit,
-  hideBrowserTabsForChat,
-  pruneBrowserTabSurfaces,
-  showBrowserTabForChat,
   closeTab as closeWorkspaceTab,
   focusPane as focusWorkspacePane,
   hydrateWorkspace,
   openTab as openWorkspaceTab,
+  positionPinnedView,
+  pinAppToChat,
+  clearTaskSurfaces,
+  setContentTaskView,
+  setContentCard,
   reconcileWorkspace,
-  reorderTabs as reorderWorkspaceTabs,
-  resizeGroupSplit,
-  setPanelsForced,
-  setDockOpen,
-  setDockSection,
-  setDockWidth,
-  setDrawerHeight,
-  setDrawerOpen,
-  toggleDock,
-  toggleDrawer,
   clearWorkspaceChatState,
   selectWorkspaceContextChatIds,
   selectWorkspaceFocusedChatId,
   selectLiveEditsForChat,
-  setLiveEditsForChat,
   setActiveTab as setWorkspaceActiveTab,
   setPaneActive as setWorkspacePaneActive,
   splitPaneWithSurface,
-  splitTab as splitWorkspaceTab,
   type WorkspaceState,
 } from "../features/Workspace/workspaceSlice";
 import {
@@ -365,14 +367,16 @@ function hasConfiguredEngineEndpoint(state: RootState): boolean {
 
 function persistOpenChatTabs(state: RootState): void {
   syncProjectStorageNamespace(state);
-  const openThreadIds = state.chat.open_thread_ids.filter(
-    (id) => !isLocalDraftChatId(id),
-  );
+  const openThreadIds = state.workspace.catalog
+    ? state.chat.open_thread_ids
+    : state.chat.open_thread_ids.filter((id) => !isLocalDraftChatId(id));
   savePersistedChatTabs({
     openThreadIds,
-    currentThreadId: isLocalDraftChatId(state.chat.current_thread_id)
-      ? openThreadIds.at(-1) ?? ""
-      : state.chat.current_thread_id,
+    currentThreadId:
+      !state.workspace.catalog &&
+      isLocalDraftChatId(state.chat.current_thread_id)
+        ? openThreadIds.at(-1) ?? ""
+        : state.chat.current_thread_id,
     tabs: openThreadIds.map((id) => {
       const runtime = state.chat.threads[id];
       const historyItem = state.history.chats[id] as
@@ -381,7 +385,10 @@ function persistOpenChatTabs(state: RootState): void {
       return {
         id,
         title: runtime?.thread.title ?? historyItem?.title,
-        mode: runtime?.thread.mode ?? historyItem?.mode,
+        draftModel: runtime?.draft_settings?.seed.model,
+        mode: runtime?.draft_settings
+          ? runtime.draft_settings.seed.mode
+          : runtime?.thread.mode ?? historyItem?.mode,
         tool_use: runtime?.thread.tool_use,
         session_state: runtime?.session_state ?? historyItem?.session_state,
         is_buddy_chat: Boolean(runtime?.thread.buddy_meta?.is_buddy_chat),
@@ -506,7 +513,16 @@ function closeRemovedWorkspaceChats(
   // Diff against post-action workspace state so corrupt duplicates and future
   // reducer shape changes cannot force-close a surviving chat surface.
   for (const key of new Set(originalSurfaceKeys)) {
-    if (!isChatSurface(key) || remainingSurfaceKeys.has(key)) continue;
+    if (
+      !isChatSurface(key) ||
+      remainingSurfaceKeys.has(key) ||
+      listenerApi
+        .getState()
+        .workspace.catalog?.inactive.some(({ layout }) =>
+          workspaceHasSurface(layout, key),
+        )
+    )
+      continue;
     listenerApi.dispatch(
       closeThread({ id: key.slice("chat:".length), force: true }),
     );
@@ -546,65 +562,77 @@ startListening({
 });
 
 startListening({
-  matcher: isAnyOf(
-    openWorkspaceTab,
-    consolidateWorkspaceTabs,
-    closePaneTab,
-    reorderPaneTabs,
-    openSurfaceInNewTab,
-    bindSurfaceToChat,
-    showBrowserTabForChat,
-    hideBrowserTabsForChat,
-    pruneBrowserTabSurfaces,
-    closeWorkspaceTab,
-    setWorkspaceActiveTab,
-    reorderWorkspaceTabs,
-    splitWorkspaceTab,
-    closeWorkspacePane,
-    setWorkspacePaneActive,
-    focusWorkspacePane,
-    addSurfaceToWorkspacePane,
-    splitPaneWithSurface,
-    resizeGroupSplit,
-    setPanelsForced,
-    setLiveEditsForChat,
-    setDockOpen,
-    setDockSection,
-    setDockWidth,
-    setDrawerHeight,
-    setDrawerOpen,
-    toggleDock,
-    toggleDrawer,
-    clearWorkspaceChatState,
-    hydrateWorkspace,
-    reconcileWorkspace,
-    adoptFreshChat,
-    newChatAction,
-    restoreChat,
-    newIntegrationChat,
-    removeChatFromCache,
-    closeThread,
-    switchToThread,
-    reorderOpenThreads,
-    saveTitle,
-    createChatWithId,
-    updateChatRuntimeFromSessionState,
-    openBuddyChat,
-    newBuddyChatAction,
-    applyChatEvent,
-  ),
-  effect: (action, listenerApi) => {
-    if (
-      applyChatEvent.match(action) &&
-      action.payload.type !== "snapshot" &&
-      action.payload.type !== "thread_updated" &&
-      action.payload.type !== "runtime_updated" &&
-      action.payload.type !== "stream_finished"
-    ) {
+  actionCreator: sharedWorkspacesReceived,
+  effect: (_, api) => {
+    persistOpenChatTabs(api.getState());
+    persistWorkspaceLayout(api.getState());
+  },
+});
+
+startListening({
+  predicate: (action, state, previous) =>
+    state.workspace !== previous.workspace &&
+    !toggleWorkspaceZoom.match(action) &&
+    !setContentTaskView.match(action) &&
+    !setContentCard.match(action) &&
+    (action.type.startsWith("workspace/") ||
+      adoptFreshChat.match(action) ||
+      appBindingRemoved.match(action) ||
+      closeThread.match(action) ||
+      removeChatFromCache.match(action)),
+  effect: (_action, api) => persistWorkspaceLayout(api.getState()),
+});
+
+startListening({
+  matcher: isAnyOf(createWorkspace, switchWorkspace, removeWorkspace),
+  effect: (action, api) => {
+    const before = api.getOriginalState();
+    const state = api.getState();
+    if (before.workspace === state.workspace) {
+      if (
+        switchWorkspace.match(action) &&
+        action.payload === selectActiveWorkspaceId(state) &&
+        !state.workspace.tabs.length &&
+        !state.chat.open_thread_ids.length
+      )
+        api.dispatch(newOrdinaryChat());
       return;
     }
+    if (createWorkspace.match(action)) persistOpenChatTabs(state);
+    if (removeWorkspace.match(action)) {
+      const removed =
+        selectActiveWorkspaceId(before) === action.payload
+          ? before.workspace
+          : before.workspace.catalog?.inactive.find(
+              ({ id }) => id === action.payload,
+            )?.layout;
+      if (removed)
+        closeRemovedWorkspaceChats(api, collectWorkspaceSurfaceKeys(removed));
+    }
+    if (selectActiveWorkspaceId(before) === selectActiveWorkspaceId(state))
+      return;
+    switchToFocusedWorkspaceChat(api);
+    if (
+      !state.workspace.tabs.length &&
+      selectCurrentPage(state)?.name === "chat"
+    ) {
+      api.dispatch(newOrdinaryChat());
+    }
+  },
+});
 
-    persistWorkspaceLayout(listenerApi.getState());
+startListening({
+  predicate: (action, state, before) =>
+    push.match(action) ||
+    (state.pages !== before.pages && Boolean(state.workspace.zoomedSurface)),
+  effect: (_action, api) => {
+    const { workspace } = api.getState();
+    if (selectCurrentPage(api.getState())?.name !== "chat") {
+      if (workspace.zoomedSurface) api.dispatch(toggleWorkspaceZoom());
+      return;
+    }
+    if (workspace.catalog && !workspace.tabs.length)
+      api.dispatch(newOrdinaryChat());
   },
 });
 
@@ -899,6 +927,9 @@ function closeWorkspacePaneChats(
 startListening({
   matcher: isAnyOf(
     setWorkspaceActiveTab,
+    clearTaskSurfaces,
+    pinAppToChat,
+    positionPinnedView,
     closePaneTab,
     openSurfaceInNewTab,
     closeWorkspaceTab,
@@ -907,6 +938,7 @@ startListening({
     focusWorkspacePane,
     addSurfaceToWorkspacePane,
     splitPaneWithSurface,
+    sharedWorkspacesReceived,
     hydrateWorkspace,
     reconcileWorkspace,
   ),
@@ -2047,7 +2079,13 @@ startListening({
       return;
     if (!isChatSurface(surfaceKey)) return;
     const state = listenerApi.getState();
-    if (collectWorkspaceSurfaceKeys(state.workspace).has(surfaceKey)) return;
+    if (
+      workspaceHasSurface(state.workspace, surfaceKey) ||
+      state.workspace.catalog?.inactive.some(({ layout }) =>
+        workspaceHasSurface(layout, surfaceKey),
+      )
+    )
+      return;
     const chatId = surfaceKey.slice("chat:".length);
     listenerApi.dispatch(closeThread({ id: chatId }));
   },
@@ -2066,28 +2104,40 @@ startListening({
 startListening({
   actionCreator: closeTask,
   effect: (action, api) => {
-    const key = makeSurfaceKey("task", action.payload);
-    for (const [tabId, group] of Object.entries(
-      api.getState().workspace.groups,
-    )) {
-      const leaf = group && findLeafByTab(group.root, key);
-      if (leaf)
-        api.dispatch(closePaneTab({ tabId, leafId: leaf.id, surfaceKey: key }));
-    }
+    api.dispatch(clearTaskSurfaces(action.payload));
   },
 });
 startListening({
-  matcher: isAnyOf(closePaneTab, closeWorkspaceTab, closeWorkspacePane),
-  effect: (_action, api) => {
-    const before = collectWorkspaceSurfaceKeys(
-      api.getOriginalState().workspace,
-    );
+  matcher: isAnyOf(
+    closePaneTab,
+    closeWorkspaceTab,
+    closeWorkspacePane,
+    removeWorkspace,
+    clearTaskSurfaces,
+  ),
+  effect: (action, api) => {
+    const original = api.getOriginalState().workspace;
+    const removed = removeWorkspace.match(action)
+      ? original.catalog?.inactive.find((item) => item.id === action.payload)
+          ?.layout
+      : undefined;
+    const before = collectWorkspaceSurfaceKeys(removed ?? original);
     const after = collectWorkspaceSurfaceKeys(api.getState().workspace);
     for (const key of before) {
-      if (key.startsWith("task:") && !after.has(key))
+      if (
+        !clearTaskSurfaces.match(action) &&
+        key.startsWith("task:") &&
+        !after.has(key) &&
+        !api
+          .getState()
+          .workspace.catalog?.inactive.some(({ layout }) =>
+            workspaceHasSurface(layout, key),
+          )
+      )
         api.dispatch(closeTask(key.slice("task:".length)));
     }
     if (
+      !removeWorkspace.match(action) &&
       before.size > 0 &&
       after.size === 0 &&
       selectCurrentPage(api.getState())?.name === "chat"

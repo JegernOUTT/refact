@@ -13,10 +13,6 @@
   line-height: var(--rf-line-2);
 }
 
-.hoverCard {
-  padding: var(--rf-panel-pad);
-}
-
 .formStack {
   display: flex;
   width: 100%;

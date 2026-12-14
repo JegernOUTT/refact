@@ -1,4 +1,5 @@
 import { describe, expect, it } from "vitest";
+import { appBindingRemoved } from "../Apps/appsSlice";
 import {
   collectLeafIds,
   collectTabIds,
@@ -17,6 +18,7 @@ import {
   addSurfaceToPane,
   bindSurfaceToChat,
   canShowBrowserTabForChat,
+  closePaneTab,
   focusPane,
   hideBrowserTabsForChat,
   hydrateWorkspace,
@@ -24,6 +26,7 @@ import {
   MAX_GROUP_LEAVES,
   normalizeWorkspaceDock,
   openTab,
+  pinAppToChat,
   pruneBrowserTabSurfaces,
   reconcileWorkspace,
   resizeGroupSplit,
@@ -33,6 +36,7 @@ import {
   selectBrowserWindows,
   selectWorkspaceFocusedChatId,
   selectWorkspaceGroups,
+  setActiveTab,
   showBrowserTabForChat,
   splitPaneWithSurface,
   workspaceSlice,
@@ -59,6 +63,301 @@ function twoChats(): WorkspaceState {
   state = reducer(state, openTab("chat:b"));
   return state;
 }
+
+const required = <T>(value: T | null | undefined, key: string): T => {
+  if (value == null) throw new Error(`Missing ${key}`);
+  return value;
+};
+
+const leafFor = (root: PaneNode, surface: string) =>
+  required(findLeafByTab(root, surface), `leaf for ${surface}`);
+
+function threeSplitChats() {
+  let state = reducer(twoChats(), openTab("chat:c"));
+  const key = state.activeTabId ?? "";
+  const root = () => required(state.groups[key], key).root;
+  const leafId = (surface: string) => leafFor(root(), surface).id;
+  state = reducer(
+    state,
+    splitPaneWithSurface({
+      tabId: key,
+      leafId: leafId("chat:a"),
+      surfaceKey: "chat:b",
+      dir: "row",
+    }),
+  );
+  state = reducer(
+    state,
+    splitPaneWithSurface({
+      tabId: key,
+      leafId: leafId("chat:b"),
+      surfaceKey: "chat:c",
+      dir: "col",
+    }),
+  );
+  state = reducer(
+    state,
+    resizeGroupSplit({ tabId: key, splitId: root().id, sizes: [0.6, 0.4] }),
+  );
+  return { key, state, root: root() };
+}
+
+describe("attachments in a shared split", () => {
+  it("nests each chat's browser without moving or hiding the other split panes", () => {
+    const { key, state, root } = threeSplitChats();
+    if (root.kind !== "split") throw new Error("missing outer split");
+    const focused = reducer(
+      state,
+      focusPane({ tabId: key, leafId: leafFor(root, "chat:a").id }),
+    );
+    const pinned = reducer(
+      focused,
+      showBrowserTabForChat({ chatId: "a", tabId: "left-view" }),
+    );
+    expect(pinned.tabs).toEqual(state.tabs);
+    expect(pinned.activeTabId).toBe(key);
+    expect(pinned.groups[key]?.root).toMatchObject({
+      id: root.id,
+      sizes: [0.6, 0.4],
+      children: [{ dir: "row" }, root.children[1]],
+    });
+    expect(selectWorkspaceFocusedChatId({ workspace: pinned })).toBe("a");
+    expect(canShowBrowserTabForChat(pinned, "b", "right-view")).toBe(true);
+    const withPeer = reducer(
+      pinned,
+      showBrowserTabForChat({ chatId: "b", tabId: "right-view" }),
+    );
+    const shared = required(withPeer.groups[key], key);
+    const view = (surface: string) => leafFor(shared.root, surface).id;
+    for (const [surface, owner] of [
+      ["browser:left-view", "a"],
+      ["browser:right-view", "b"],
+      ["chat:c", "c"],
+    ]) {
+      const next = reducer(
+        withPeer,
+        focusPane({ tabId: key, leafId: view(surface) }),
+      );
+      expect(selectWorkspaceFocusedChatId({ workspace: next })).toBe(owner);
+      expect(
+        collectTabIds(
+          required(selectWorkspaceGroups({ workspace: next })[key], key).root,
+        ),
+      ).toEqual([
+        "chat:a",
+        "browser:left-view",
+        "chat:b",
+        "browser:right-view",
+        "chat:c",
+      ]);
+    }
+    expect(selectBrowserViewOwners({ workspace: withPeer })).toEqual({
+      "left-view": "a",
+      "right-view": "b",
+    });
+  });
+
+  it("keeps popup anchors and automatic browser hints within the owning split", () => {
+    const { key, state } = threeSplitChats();
+    let pinned = reducer(
+      state,
+      showBrowserTabForChat({ chatId: "a", tabId: "left" }),
+    );
+    pinned = reducer(
+      pinned,
+      showBrowserTabForChat({ chatId: "b", tabId: "right" }),
+    );
+    const right = leafFor(
+      required(pinned.groups[key], key).root,
+      "browser:right",
+    );
+    pinned = reducer(pinned, focusPane({ tabId: key, leafId: right.id }));
+    const next = reducer(
+      pinned,
+      insertBrowserTab({
+        chatId: "a",
+        tabId: "popup",
+        afterTabId: "right",
+        leafId: right.id,
+        activate: true,
+      }),
+    );
+    expect(
+      selectBrowserPlacementWindow({ workspace: next }, "a", "right"),
+    ).toMatchObject({
+      chatId: "a",
+      groupKey: key,
+      tabIds: ["left", "popup"],
+    });
+    expect(
+      selectBrowserPlacementWindow({ workspace: next }, "b"),
+    ).toMatchObject({
+      chatId: "b",
+      groupKey: key,
+      tabIds: ["right"],
+    });
+    expect(selectWorkspaceFocusedChatId({ workspace: next })).toBe("b");
+    expect(
+      reducer(
+        next,
+        showBrowserTabForChat({ chatId: "b", tabId: "popup", automatic: true }),
+      ),
+    ).toBe(next);
+  });
+
+  it("keeps only each chat's own pins across close, reload, and separate tab navigation", () => {
+    const { key, state } = threeSplitChats();
+    let pinned = reducer(
+      state,
+      showBrowserTabForChat({ chatId: "a", tabId: "left" }),
+    );
+    pinned = reducer(
+      pinned,
+      showBrowserTabForChat({ chatId: "b", tabId: "right" }),
+    );
+    pinned = reducer(
+      pinned,
+      pinAppToChat({ chatId: "b", surfaceKey: "app:peer" }),
+    );
+    const root = required(pinned.groups[key], key).root;
+    const canonicalize = (node: PaneNode, id = "root"): PaneNode =>
+      node.kind === "leaf"
+        ? { ...node, id }
+        : {
+            ...node,
+            id,
+            children: node.children.map((child, index) =>
+              canonicalize(child, `${id}.${index}`),
+            ),
+          };
+    const rekeyed = canonicalize(root);
+    const hydrated = reducer(
+      undefined,
+      hydrateWorkspace({
+        tabs: pinned.tabs,
+        activeTabId: key,
+        groups: {
+          [key]: {
+            root: rekeyed,
+            focusedLeafId: leafFor(rekeyed, "app:peer").id,
+          },
+        },
+        openThreadIds: ["a", "b", "c"],
+      }),
+    );
+    expect(selectBrowserViewOwners({ workspace: hydrated })).toEqual({
+      left: "a",
+      right: "b",
+    });
+    expect(selectWorkspaceFocusedChatId({ workspace: hydrated })).toBe("b");
+    const separate = reducer(hydrated, openTab("chat:new"));
+    expect(separate.activeTabId).toBe("chat:new");
+    expect(
+      collectTabIds(required(separate.groups["chat:new"], "chat:new").root),
+    ).toEqual(["chat:new"]);
+    const back = reducer(separate, setActiveTab("chat:c"));
+    expect(
+      collectTabIds(
+        required(selectWorkspaceGroups({ workspace: back })[key], key).root,
+      ),
+    ).toEqual(collectTabIds(root));
+    const closed = reducer(
+      back,
+      closePaneTab({
+        tabId: key,
+        leafId: leafFor(rekeyed, "chat:a").id,
+        surfaceKey: "chat:a",
+      }),
+    );
+    expect(closed.activeTabId).toBe("chat:b");
+    expect(
+      collectTabIds(required(closed.groups["chat:b"], "chat:b").root),
+    ).toEqual(["chat:b", "app:peer", "browser:right", "chat:c"]);
+    expect(selectBrowserViewOwners({ workspace: closed })).toEqual({
+      right: "b",
+    });
+    const reconciled = reducer(
+      back,
+      reconcileWorkspace({ openThreadIds: ["a", "c", "new"] }),
+    );
+    expect(selectBrowserViewOwners({ workspace: reconciled })).toEqual({
+      left: "a",
+    });
+    expect(allSurfaces(reconciled)).not.toContain("app:peer");
+  });
+
+  it("restores only the selected owner's apps without moving either browser or the peers", () => {
+    const { key, state } = threeSplitChats();
+    let pinned = reducer(
+      state,
+      showBrowserTabForChat({ chatId: "a", tabId: "left" }),
+    );
+    pinned = reducer(
+      pinned,
+      showBrowserTabForChat({ chatId: "b", tabId: "right" }),
+    );
+    pinned = reducer(
+      pinned,
+      pinAppToChat({ chatId: "a", surfaceKey: "app:left" }),
+    );
+    const before = required(pinned.groups[key], key).root;
+    if (before.kind !== "split") throw new Error("missing shared split");
+    const left = leafFor(before, "app:left");
+    const branch = (app: string): PaneNode => ({
+      kind: "split",
+      id: before.id,
+      dir: "col",
+      sizes: [0.7, 0.3],
+      children: [
+        { kind: "leaf", id: "chat", tabIds: ["chat:b"], activeTabId: "chat:b" },
+        { kind: "leaf", id: left.id, tabIds: [app], activeTabId: app },
+      ],
+    });
+    const next = reducer(
+      pinned,
+      restoreAppWorkspace({
+        chatId: "b",
+        root: branch("app:right"),
+        focusedLeafId: "chat",
+      }),
+    );
+    expect(next.tabs).toEqual([key]);
+    expect(next.groups[key]?.root).toMatchObject({
+      id: before.id,
+      sizes: before.sizes,
+      children: [before.children[0], { dir: "col" }],
+    });
+    const root = required(next.groups[key], key).root;
+    expect(findLeafByTab(root, "browser:right")).toEqual(
+      findLeafByTab(before, "browser:right"),
+    );
+    expect(findLeafByTab(root, "chat:c")).toEqual(
+      findLeafByTab(before, "chat:c"),
+    );
+    expect(findLeafByTab(root, "app:right")?.id).not.toBe(left.id);
+    expect(selectWorkspaceFocusedChatId({ workspace: next })).toBe("a");
+    expect(
+      reducer(
+        next,
+        restoreAppWorkspace({
+          chatId: "b",
+          root: branch("app:left"),
+          focusedLeafId: "chat",
+        }),
+      ),
+    ).toBe(next);
+    expect(
+      reducer(next, appBindingRemoved({ chatId: "b", bindingId: "left" })),
+    ).toBe(next);
+    const hidden = reducer(next, hideBrowserTabsForChat("b"));
+    expect(selectBrowserViewOwners({ workspace: hidden })).toEqual({
+      left: "a",
+    });
+    expect(collectTabIds(required(hidden.groups[key], key).root)).toContain(
+      "app:right",
+    );
+  });
+});
 
 describe("browser tab surface keys", () => {
   it("accepts Chromium tab ids and rejects the retired singleton", () => {
@@ -558,16 +857,16 @@ describe("chat-bound browser views: review round 2", () => {
     );
   });
 
-  it("lets an automatic hint take a view from a background chat's group", () => {
+  it("prevents an automatic hint from taking a view from a background chat's group", () => {
     let state = twoChats();
     state = reducer(state, showBrowserTabForChat({ chatId: "a", tabId: "t1" }));
     expect(state.activeTabId).not.toBe("chat:a");
-    expect(canShowBrowserTabForChat(state, "b", "t1", true)).toBe(true);
+    expect(canShowBrowserTabForChat(state, "b", "t1", true)).toBe(false);
     state = reducer(
       state,
       showBrowserTabForChat({ chatId: "b", tabId: "t1", automatic: true }),
     );
-    expect(selectBrowserViewOwners({ workspace: state })).toEqual({ t1: "b" });
+    expect(selectBrowserViewOwners({ workspace: state })).toEqual({ t1: "a" });
   });
 
   it("keeps files opened next to the chat when its app workspace is restored", () => {

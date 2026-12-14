@@ -64,12 +64,7 @@ export const ComposerSkillsControl: React.FC<ComposerSkillsControlProps> = ({
           </span>
         </ComposerTrigger>
       </Popover.Trigger>
-      <Popover.Content
-        className={kit.popover}
-        align="end"
-        maxWidth="260px"
-        side="top"
-      >
+      <Popover.Content align="end" maxWidth="260px" side="top">
         <KitPanel>
           <KitHeader title="Skills" meta={availability} />
           <KitStaticRow tone="muted" label="Type / to find invocable skills" />

@@ -25,6 +25,8 @@ import {
   selectRuntimeById,
   switchToThread,
 } from "../../features/Chat/Thread";
+import { selectVisibleChatMountIds } from "../../features/Connection";
+import { PaneSurfaceActivityProvider } from "../../features/Workspace/PaneHeaderContext";
 import { Chat } from "./Chat";
 import { useBottomDockClearance } from "./useBottomDockClearance";
 
@@ -66,6 +68,27 @@ async function startEdit(
   });
   expect(screen.getByTestId("chat-form-textarea")).toHaveValue(text);
 }
+
+it("registers only active chat surfaces and standalone mounts as visible", () => {
+  const chat = createDefaultChatState();
+  const store = setUpStore({ chat });
+  const surface = (active: boolean) => (
+    <PaneSurfaceActivityProvider active={active}>
+      <ChatView />
+    </PaneSurfaceActivityProvider>
+  );
+  const view = render(surface(false), { store });
+  const visible = () => selectVisibleChatMountIds(store.getState());
+  expect(visible()).toEqual([]);
+  view.rerender(surface(true));
+  expect(visible()).toEqual([chat.current_thread_id]);
+  view.rerender(surface(false));
+  expect(visible()).toEqual([]);
+  view.rerender(<ChatView />);
+  expect(visible()).toEqual([chat.current_thread_id]);
+  view.unmount();
+  expect(visible()).toEqual([]);
+});
 
 describe("member transcript admission", () => {
   afterEach(() => {

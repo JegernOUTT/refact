@@ -9,7 +9,7 @@ import {
   selectOpenThreadIds,
   switchToThread,
 } from "../Chat/Thread";
-import { collectTabIds } from "../ChatPanes/panesTree";
+import { collectTabIds, findLeafByTab } from "../ChatPanes/panesTree";
 import {
   hasSplittableTabDrag,
   readTabDragSurfaceKey,
@@ -19,6 +19,7 @@ import {
   usePointerDragHost,
   usePointerDropZone,
 } from "../ChatPanes/usePointerDrag";
+import { selectWorkspaceZoom } from "./namedWorkspaces";
 import { GroupSplitView } from "./GroupSplitView";
 import { SurfacePane } from "./SurfacePane";
 import {
@@ -42,11 +43,18 @@ export function WorkspaceView() {
   useAppWorkspaceRestore();
   const dispatch = useAppDispatch();
   const [unsplitDragActive, setUnsplitDragActive] = useState(false);
-  const activeTabId = useAppSelector(selectActiveTabId);
+  const selectedTabId = useAppSelector(selectActiveTabId);
   const currentThreadId = useAppSelector(selectCurrentThreadId);
   const openThreadIds = useAppSelector(selectOpenThreadIds);
+  const zoom = useAppSelector(selectWorkspaceZoom);
+  const named = useAppSelector((state) => Boolean(state.workspace.catalog));
   const tabs = useAppSelector(selectTabs);
   const groups = useAppSelector(selectWorkspaceGroups);
+  const activeTabId = zoom
+    ? Object.entries(groups).find(
+        ([, group]) => group && findLeafByTab(group.root, zoom),
+      )?.[0] ?? zoom
+    : selectedTabId;
   const currentSurfaceKey = currentThreadId
     ? makeSurfaceKey("chat", currentThreadId)
     : null;
@@ -93,6 +101,7 @@ export function WorkspaceView() {
 
   useEffect(() => {
     if (
+      named ||
       currentSurfaceKey === null ||
       activeTabId !== null ||
       currentSurfaceKnown ||
@@ -104,6 +113,7 @@ export function WorkspaceView() {
     activeTabId,
     currentSurfaceKey,
     currentSurfaceKnown,
+    named,
     currentThreadIsOpen,
     dispatch,
   ]);
@@ -217,7 +227,7 @@ export function WorkspaceView() {
   return (
     <div className={styles.workspaceView}>
       <div className={styles.mainColumn}>
-        <AppWorkspaceControls />
+        {!zoom && <AppWorkspaceControls />}
         <div
           className={classNames(
             styles.body,

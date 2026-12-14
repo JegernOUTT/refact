@@ -356,7 +356,7 @@ describe("App chat deep link", () => {
 
     expect(await screen.findByTestId("workspace-view")).toBeInTheDocument();
     await waitFor(() => {
-      expect(screen.queryByText("Opening chat…")).not.toBeInTheDocument();
+      expect(screen.queryByText("Opening link…")).not.toBeInTheDocument();
     });
     expect(
       screen.queryByText("Opening linked target…"),

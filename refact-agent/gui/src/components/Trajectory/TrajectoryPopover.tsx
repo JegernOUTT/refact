@@ -17,7 +17,6 @@ import {
   KitPanel,
   KitSection,
   KitStaticRow,
-  kit,
 } from "../ComposerKit";
 import {
   useTrajectoryOps,
@@ -348,7 +347,6 @@ export const TrajectoryPopoverContent: React.FC<
       side="top"
       align="end"
       sideOffset={8}
-      className={kit.popover}
       onEscapeKeyDown={(event) => {
         if (continuing) event.preventDefault();
       }}

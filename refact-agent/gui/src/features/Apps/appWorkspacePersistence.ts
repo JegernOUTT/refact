@@ -1,24 +1,36 @@
 import {
+  createAction,
+  createSelector,
+  type Middleware,
+} from "@reduxjs/toolkit";
+import {
   accountChanged,
   canSubscribe,
 } from "../../services/refact/eventBus/account";
-import { createAction, type Middleware } from "@reduxjs/toolkit";
 import type { RootState, AppDispatch } from "../../app/store";
 import {
   buildApiUrl,
   getEngineEndpointIdentity,
   hasUsableEngineEndpoint,
 } from "../../services/refact/apiUrl";
-import { collectTabIds, findLeafByTab } from "../ChatPanes/panesTree";
+import { applyChatEvent, switchToThread } from "../Chat/Thread/actions";
+import { selectAllThreads, selectRuntimeById } from "../Chat/Thread/selectors";
+import { collectTabIds, type PaneNode } from "../ChatPanes/panesTree";
 import { change } from "../Pages/pagesSlice";
 import {
+  selectActiveWorkspaceId,
+  workspaceHasSurface,
+} from "../Workspace/namedWorkspaces";
+import { sharedWorkspacesReceived } from "../Workspace/sharedWorkspaceStatus";
+import { isChatSurface } from "../Workspace/surfaceKey";
+import {
   closeTab,
+  hydrateWorkspace,
   openTab,
+  pinAppToChat,
   restoreAppWorkspace,
   selectWorkspaceFocusedChatId,
   selectFocusedWorkspaceSurfaceKey,
-  setActiveTab,
-  splitPaneWithSurface,
 } from "../Workspace/workspaceSlice";
 import {
   appLayoutToPane,
@@ -27,6 +39,7 @@ import {
 } from "./appLayout";
 import {
   appBindingPending,
+  appBindingRemoved,
   appViewOpened,
   openRailApp,
   retryAppWorkspaceSave,
@@ -54,21 +67,59 @@ type Entry = {
   sentWorkspace?: AppWorkspace;
   dirty: boolean;
   needsRefresh?: boolean;
-  restored: boolean;
+  restoreLayout: boolean;
+  restoredIn?: string;
   observedLayout?: string;
   timer?: ReturnType<typeof setTimeout>;
 };
+const stableJson = (data: unknown) =>
+  JSON.stringify(data, (_key, value: unknown) =>
+    typeof value === "object" && value !== null && !Array.isArray(value)
+      ? Object.fromEntries(
+          Object.entries(value).sort(([left], [right]) =>
+            left.localeCompare(right),
+          ),
+        )
+      : value,
+  );
+const layoutKey = (layout: AppWorkspace["layout"]) =>
+  stableJson(canonicalAppLayout(layout));
 const fingerprint = (workspace: AppWorkspace) =>
-  JSON.stringify(
-    { ...workspace, revision: 0, layout: canonicalAppLayout(workspace.layout) },
-    (_key, value: unknown) =>
-      typeof value === "object" && value !== null && !Array.isArray(value)
-        ? Object.fromEntries(
-            Object.entries(value).sort(([left], [right]) =>
-              left.localeCompare(right),
-            ),
-          )
-        : value,
+  stableJson({
+    ...workspace,
+    revision: 0,
+    layout: canonicalAppLayout(workspace.layout),
+  });
+
+const selectChatRoots = createSelector(
+  [
+    (state: RootState) => state.workspace.groups,
+    (state: RootState) => state.workspace.tabs,
+  ],
+  (groups, tabs) => {
+    const roots = new Map<string, PaneNode | undefined>();
+    for (const tab of tabs) {
+      const root = groups[tab]?.root;
+      for (const key of root ? collectTabIds(root) : [tab])
+        if (isChatSurface(key)) roots.set(key.slice(5), root);
+    }
+    return roots;
+  },
+);
+
+const focusedOwner = (state: RootState) => {
+  const surface = selectFocusedWorkspaceSurfaceKey(state);
+  return (
+    selectWorkspaceFocusedChatId(state) ??
+    (surface ? state.apps.views[surface]?.chatId : undefined)
+  );
+};
+
+const projectLayout = (root: PaneNode, chatId: string, entry: Entry) =>
+  paneToAppLayout(
+    root,
+    chatId,
+    new Set(entry.desired.bindings.map((binding) => binding.binding_id)),
   );
 
 /** One latest-desired queue per store, endpoint and trajectory. Acks never restore UI. */
@@ -80,7 +131,13 @@ export const appWorkspacePersistenceMiddleware: Middleware = (api) => {
   let restoring = false;
   const pendingOpens = new Map<
     string,
-    ReturnType<typeof openRailApp> | ReturnType<typeof openRequestedApp>
+    {
+      workspaceId: string;
+      chatId: string;
+      intent:
+        | ReturnType<typeof openRailApp>
+        | ReturnType<typeof openRequestedApp>;
+    }
   >();
   const reset = (force = false) => {
     const nextScope = getEngineEndpointIdentity(getState().config);
@@ -97,13 +154,13 @@ export const appWorkspacePersistenceMiddleware: Middleware = (api) => {
     remote: AppWorkspace,
     hasLocalEdits: boolean,
   ) => {
+    const previous = entry.desired;
     const base = entry.sentWorkspace ?? entry.acknowledged;
     entry.acknowledged = remote;
     if (!hasLocalEdits) {
-      if (fingerprint(entry.desired) !== fingerprint(remote))
-        entry.restored = false;
+      if (layoutKey(previous.layout) !== layoutKey(remote.layout))
+        entry.restoreLayout = true;
       entry.desired = remote;
-      entry.dirty = false;
     } else {
       // Remote records own updates and deletions; only genuinely new local
       // bindings absent from the save/base may be carried forward.
@@ -125,12 +182,15 @@ export const appWorkspacePersistenceMiddleware: Middleware = (api) => {
           chatId,
           new Set(bindings.map((binding) => binding.binding_id)),
         ) ?? remote.layout;
-      const desired = { ...entry.desired, bindings, layout };
-      if (fingerprint(desired) !== fingerprint(entry.desired))
-        entry.restored = false;
-      entry.desired = desired;
+      entry.desired = { ...entry.desired, bindings, layout };
     }
-    entry.dirty = fingerprint(entry.desired) !== fingerprint(remote);
+    if (fingerprint(previous) !== fingerprint(entry.desired))
+      entry.restoredIn = undefined;
+    entry.dirty =
+      hasLocalEdits && fingerprint(entry.desired) !== fingerprint(remote);
+    for (const { binding_id: bindingId } of previous.bindings)
+      if (!entry.desired.bindings.some((b) => b.binding_id === bindingId))
+        dispatch(appBindingRemoved({ chatId, bindingId }));
     if (!entry.dirty) {
       entry.needsRefresh = false;
       if (!entry.inFlight && getState().apps.saveStatus?.[chatId] === "error")
@@ -143,7 +203,7 @@ export const appWorkspacePersistenceMiddleware: Middleware = (api) => {
         );
   };
   const entryFor = (chatId: string): Entry | undefined => {
-    const thread = getState().chat.threads[chatId]?.thread;
+    const thread = selectRuntimeById(getState(), chatId)?.thread;
     if (
       thread?.app_workspace_raw != null &&
       !isAppWorkspace(thread.app_workspace_raw)
@@ -155,10 +215,10 @@ export const appWorkspacePersistenceMiddleware: Middleware = (api) => {
       entry = {
         desired: remote,
         acknowledged: remote,
+        restoreLayout: true,
         dirty: false,
         inFlight: false,
         localGeneration: 0,
-        restored: false,
       };
       entries.set(chatId, entry);
     }
@@ -235,11 +295,7 @@ export const appWorkspacePersistenceMiddleware: Middleware = (api) => {
       entry.dirty =
         entry.localGeneration !== entry.sentGeneration &&
         fingerprint(entry.desired) !== fingerprint(entry.acknowledged);
-      if (!entry.dirty) {
-        entry.desired = entry.acknowledged;
-        if (fingerprint(workspace) !== fingerprint(entry.acknowledged))
-          entry.restored = false;
-      }
+      if (!entry.dirty) entry.desired = entry.acknowledged;
       for (const binding of workspace.bindings)
         dispatch(
           appBindingPending({
@@ -310,7 +366,7 @@ export const appWorkspacePersistenceMiddleware: Middleware = (api) => {
         fingerprint(entry.desired) !== fingerprint(entry.acknowledged);
       entry.needsRefresh = false;
       refreshed = true;
-      if (!entry.restored && getState().chat.open_thread_ids.includes(chatId))
+      if (getState().chat.open_thread_ids.includes(chatId))
         restore(chatId, entry);
     } catch {
       entry.needsRefresh = entry.dirty;
@@ -327,21 +383,16 @@ export const appWorkspacePersistenceMiddleware: Middleware = (api) => {
   };
   const capture = (state: RootState) => {
     if (!canSubscribe("apps.views")) return;
+    const workspaceId = selectActiveWorkspaceId(state);
+    const roots = selectChatRoots(state);
     for (const chatId of state.chat.open_thread_ids) {
+      const root = roots.get(chatId);
+      if (!root) continue;
       const entry = entryFor(chatId);
-      if (!entry?.restored) continue;
-      const group = Object.values(state.workspace.groups).find(
-        (group) =>
-          group && collectTabIds(group.root).includes(`chat:${chatId}`),
-      );
-      if (!group) continue;
-      const layout = paneToAppLayout(
-        group.root,
-        chatId,
-        new Set(entry.desired.bindings.map((binding) => binding.binding_id)),
-      );
+      if (entry?.restoredIn !== workspaceId) continue;
+      const layout = projectLayout(root, chatId, entry);
       if (!layout) continue;
-      const observed = JSON.stringify(canonicalAppLayout(layout));
+      const observed = layoutKey(layout);
       if (entry.observedLayout === observed) continue;
       entry.observedLayout = observed;
       const desired = { ...entry.desired, layout };
@@ -358,6 +409,10 @@ export const appWorkspacePersistenceMiddleware: Middleware = (api) => {
     }
   };
   const restore = (chatId: string, entry: Entry) => {
+    const state = getState();
+    const workspaceId = selectActiveWorkspaceId(state);
+    if (entry.restoredIn === workspaceId || !selectChatRoots(state).has(chatId))
+      return;
     restoring = true;
     try {
       for (const binding of entry.desired.bindings)
@@ -372,14 +427,28 @@ export const appWorkspacePersistenceMiddleware: Middleware = (api) => {
             },
           }),
         );
-      const root = appLayoutToPane(entry.desired.layout, chatId);
-      let leaf = root;
-      while (leaf.kind === "split") leaf = leaf.children[0];
-      dispatch(restoreAppWorkspace({ chatId, root, focusedLeafId: leaf.id }));
-      entry.observedLayout = JSON.stringify(
-        canonicalAppLayout(entry.desired.layout),
+      const shared = state.workspace.catalog?.inactive.some(({ layout }) =>
+        workspaceHasSurface(layout, `chat:${chatId}`),
       );
-      entry.restored = true;
+      // A portable layout is a one-time restore, not a template for every copy.
+      if (
+        !shared &&
+        !(
+          "workspaceSync" in state &&
+          state.workspaceSync.savedIds.includes(workspaceId)
+        ) &&
+        entry.restoreLayout
+      ) {
+        const root = appLayoutToPane(entry.desired.layout, chatId);
+        let leaf = root;
+        while (leaf.kind === "split") leaf = leaf.children[0];
+        dispatch(restoreAppWorkspace({ chatId, root, focusedLeafId: leaf.id }));
+      }
+      const local = selectChatRoots(getState()).get(chatId);
+      const layout = local && projectLayout(local, chatId, entry);
+      entry.observedLayout = layout ? layoutKey(layout) : undefined;
+      entry.restoreLayout = false;
+      entry.restoredIn = workspaceId;
     } finally {
       restoring = false;
     }
@@ -391,62 +460,91 @@ export const appWorkspacePersistenceMiddleware: Middleware = (api) => {
     }
     reset();
     const before = getState();
-    if (!restoring) capture(before);
-    if (
-      typeof action === "object" &&
-      action !== null &&
-      "type" in action &&
-      action.type === "chatThread/switchToThread"
-    ) {
+    if (switchToThread.match(action)) {
       for (const [chatId, entry] of entries) void save(chatId, entry);
     }
     const result = next(action);
     reset();
     if (restoring) return result;
     const state = getState();
-    for (const chatId of before.chat.open_thread_ids) {
-      if (state.chat.open_thread_ids.includes(chatId)) continue;
-      const entry = entries.get(chatId);
-      if (entry) {
-        entry.restored = false;
-        void save(chatId, entry);
+    const workspaceId = selectActiveWorkspaceId(state);
+    const switched =
+      workspaceId !== selectActiveWorkspaceId(before) ||
+      hydrateWorkspace.match(action) ||
+      sharedWorkspacesReceived.match(action);
+    const changedOpen =
+      before.chat.open_thread_ids !== state.chat.open_thread_ids;
+    const changedLayout =
+      before.workspace.groups !== state.workspace.groups ||
+      before.workspace.tabs !== state.workspace.tabs;
+    if (changedOpen) {
+      const open = new Set(state.chat.open_thread_ids);
+      const closed = new Set(
+        before.chat.open_thread_ids.filter((id) => !open.has(id)),
+      );
+      for (const chatId of closed) {
+        const entry = entries.get(chatId);
+        if (entry) {
+          entry.restoredIn = undefined;
+          entry.restoreLayout = true;
+          void save(chatId, entry);
+        }
       }
-      for (const [key, view] of Object.entries(state.apps.views))
-        if (view?.chatId === chatId) dispatch(closeTab(key));
+      if (closed.size)
+        for (const [key, view] of Object.entries(state.apps.views))
+          if (view?.chatId && closed.has(view.chatId)) dispatch(closeTab(key));
     }
-    for (const chatId of state.chat.open_thread_ids) {
-      const entry = entryFor(chatId);
-      if (
-        entry &&
-        !entry.restored &&
-        state.chat.threads[chatId]?.snapshot_received
-      )
-        restore(chatId, entry);
+    const streamDelta =
+      applyChatEvent.match(action) && action.payload.type === "stream_delta";
+    if (
+      switched ||
+      changedOpen ||
+      changedLayout ||
+      (!streamDelta && selectAllThreads(before) !== selectAllThreads(state)) ||
+      before.config !== state.config
+    ) {
+      const roots = selectChatRoots(state);
+      for (const chatId of state.chat.open_thread_ids) {
+        if (!roots.has(chatId) && !entries.has(chatId)) continue;
+        const entry = entryFor(chatId);
+        if (!entry) continue;
+        if (!roots.has(chatId) || switched) entry.restoredIn = undefined;
+        if (
+          roots.has(chatId) &&
+          selectRuntimeById(state, chatId)?.snapshot_received
+        )
+          restore(chatId, entry);
+      }
     }
     if (openRailApp.match(action) || openRequestedApp.match(action)) {
       const requested = openRequestedApp.match(action)
         ? action.payload
         : undefined;
-      const surface = selectFocusedWorkspaceSurfaceKey(state);
-      const focused =
-        selectWorkspaceFocusedChatId(state) ??
-        (surface ? state.apps.views[surface]?.chatId : undefined);
+      const focused = focusedOwner(state);
       const owner = canSubscribe("apps.views")
         ? requested
           ? requested.chatId
           : focused
         : null;
       const chatId =
-        owner && state.chat.open_thread_ids.includes(owner) ? owner : null;
-      // A bound tool request never becomes a standalone or another chat's view.
-      if (requested?.chatId && !chatId) return result;
+        owner &&
+        state.chat.open_thread_ids.includes(owner) &&
+        selectChatRoots(state).has(owner)
+          ? owner
+          : null;
+      if (requested?.chatId && (!chatId || focused !== chatId)) return result;
       let key = `app:standalone:${action.payload.appId}`;
       if (chatId) {
-        if (!state.chat.threads[chatId]?.snapshot_received) {
-          pendingOpens.set(`${chatId}:${action.payload.appId}`, action);
+        const runtime = selectRuntimeById(state, chatId);
+        if (!runtime?.snapshot_received) {
+          pendingOpens.set(`${chatId}:${action.payload.appId}`, {
+            workspaceId,
+            chatId,
+            intent: action,
+          });
           return result;
         }
-        const thread = state.chat.threads[chatId].thread;
+        const { thread } = runtime;
         if (
           thread.app_workspace_raw != null &&
           !isAppWorkspace(thread.app_workspace_raw)
@@ -465,14 +563,14 @@ export const appWorkspacePersistenceMiddleware: Middleware = (api) => {
           entry = {
             desired: workspace,
             acknowledged: workspace,
+            restoreLayout: false,
             inFlight: false,
             localGeneration: 0,
             dirty: false,
-            restored: true,
           };
           entries.set(chatId, entry);
         }
-        entry.restored = true;
+        entry.restoredIn = workspaceId;
         let binding = entry.desired.bindings.find(
           (binding) =>
             binding.app_id === action.payload.appId &&
@@ -480,7 +578,11 @@ export const appWorkspacePersistenceMiddleware: Middleware = (api) => {
               binding.binding_id === requested.bindingId),
         );
         if (requested?.bindingId && !binding) {
-          pendingOpens.set(`${chatId}:${action.payload.appId}`, action);
+          pendingOpens.set(`${chatId}:${action.payload.appId}`, {
+            workspaceId,
+            chatId,
+            intent: action,
+          });
           return result;
         }
         if (!binding) {
@@ -507,29 +609,7 @@ export const appWorkspacePersistenceMiddleware: Middleware = (api) => {
             view: { ...action.payload, bindingId: binding.binding_id, chatId },
           }),
         );
-        const current = getState();
-        const owner = Object.entries(current.workspace.groups).find(
-          ([, group]) =>
-            group && collectTabIds(group.root).includes(`chat:${chatId}`),
-        );
-        if (owner?.[1]) {
-          const [tabId, group] = owner;
-          if (findLeafByTab(group.root, key)) dispatch(setActiveTab(key));
-          else {
-            const leaf = findLeafByTab(group.root, `chat:${chatId}`);
-            if (leaf)
-              dispatch(
-                splitPaneWithSurface({
-                  tabId,
-                  leafId: leaf.id,
-                  surfaceKey: key,
-                  dir: "row",
-                  placement: "after",
-                }),
-              );
-          }
-        }
-        capture(getState());
+        dispatch(pinAppToChat({ chatId, surfaceKey: key }));
         void save(chatId, entry);
       } else {
         dispatch(appViewOpened({ key, view: action.payload }));
@@ -540,6 +620,8 @@ export const appWorkspacePersistenceMiddleware: Middleware = (api) => {
       const entry = entries.get(action.payload);
       if (entry) void retry(action.payload, entry);
     } else if (
+      changedLayout &&
+      !switched &&
       typeof action === "object" &&
       action !== null &&
       "type" in action &&
@@ -549,22 +631,17 @@ export const appWorkspacePersistenceMiddleware: Middleware = (api) => {
       action.type !== "workspace/reconcileWorkspace"
     )
       capture(getState());
-    // Replay only against the original still-focused chat after its authoritative
-    // snapshot. Never reinterpret a delayed click as a new chat/endpoint intent.
-    for (const [intentKey, intent] of pendingOpens) {
-      const chatId = intentKey.slice(0, intentKey.lastIndexOf(":"));
+    for (const [intentKey, { intent, chatId, workspaceId }] of pendingOpens) {
       const current = getState();
-      const surface = selectFocusedWorkspaceSurfaceKey(current);
-      const focused =
-        selectWorkspaceFocusedChatId(current) ??
-        (surface ? current.apps.views[surface]?.chatId : undefined);
       if (
+        workspaceId !== selectActiveWorkspaceId(current) ||
         !current.chat.open_thread_ids.includes(chatId) ||
-        (!openRequestedApp.match(intent) && focused !== chatId)
+        !selectChatRoots(current).has(chatId) ||
+        focusedOwner(current) !== chatId
       ) {
         pendingOpens.delete(intentKey);
       } else if (
-        current.chat.threads[chatId]?.snapshot_received &&
+        selectRuntimeById(current, chatId)?.snapshot_received &&
         (!openRequestedApp.match(intent) ||
           !intent.payload.bindingId ||
           entryFor(chatId)?.desired.bindings.some(

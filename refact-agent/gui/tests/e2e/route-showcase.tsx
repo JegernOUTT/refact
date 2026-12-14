@@ -27,6 +27,7 @@ import { Dashboard } from "../../src/features/Dashboard";
 import { Toolbar } from "../../src/components/Toolbar/Toolbar";
 import { WorkspaceView } from "../../src/features/Workspace/WorkspaceView";
 import { InnerApp } from "../../src/features/App";
+import { provideSessionPermissions } from "../../src/features/Auth/AuthGate/authPermissions";
 import { WorkspaceShell } from "../../src/features/Workspace/WorkspaceShell";
 import { terminalSlice } from "../../src/features/Workspace/TerminalPanel/terminalSlice";
 import { WorkPanel } from "../../src/features/Workspace/WorkPanel/WorkPanel";
@@ -71,6 +72,13 @@ import {
 } from "../../src/features/MarketplaceHub";
 import { setBackendStatus } from "../../src/features/Connection";
 import { applyChatEvent } from "../../src/features/Chat/Thread/actions";
+import {
+  setProjectStorageNamespaceFromProjectInfo,
+  savePersistedChatTabs,
+  loadPersistedChatTabs,
+  loadPersistedWorkspace,
+  savePersistedWorkspace,
+} from "../../src/utils/chatUiPersistence";
 import * as threadSelectors from "../../src/features/Chat/Thread/selectors";
 import { selectMessagesById } from "../../src/features/Chat/Thread/selectors";
 import type { EventEnvelope } from "../../src/services/refact/chatSubscription";
@@ -571,6 +579,9 @@ const chatSurface = (id: string) => makeSurfaceKey("chat", id);
 const route =
   new URLSearchParams(window.location.search).get("route") ?? "dashboard";
 const performanceRoute = route === "ui-performance";
+const sharedLayouts = window.location.pathname === "/p/showcase-project/";
+const layoutsRoute = route === "named-workspaces" || sharedLayouts;
+const releaseAppId = "11111111-1111-4111-8111-111111111111";
 const terminalDisabledRoute = route === "workspace-chrome-disabled";
 const worktreesRoute = route === "worktrees";
 const workspaceGitDiffRoute = route === "workspace-git-diff";
@@ -2111,6 +2122,7 @@ const showcaseBusEnabled =
     homeActivityRoute ||
     chatRoute ||
     chatDndRoute ||
+    layoutsRoute ||
     performanceRoute);
 const showcaseWorkCursor = "w1.89a61160-0064-4e63-82fc-e1248eff3458";
 const showcaseBusProject =
@@ -2162,13 +2174,160 @@ function showcaseParams(variant: string, prefix: string): unknown {
   ) as unknown;
 }
 
+type PreviewViewport = {
+  width: number;
+  height: number;
+  device_scale_factor: number;
+};
+let previewViewport: PreviewViewport | undefined;
+function publishCheckoutFrame(key: TopicKey) {
+  if (!previewViewport) return;
+  const { width, height } = previewViewport;
+  const canvas = document.createElement("canvas");
+  canvas.width = width;
+  canvas.height = height;
+  const ctx = canvas.getContext("2d");
+  if (!ctx) throw Error("Canvas unavailable");
+  ctx.fillStyle = "#f7f6f1";
+  ctx.fillRect(0, 0, width, height);
+  const wide = width >= 540;
+  const end = wide ? Math.floor(width * 0.53) : width - 24;
+  ctx.fillStyle = "#203932";
+  ctx.font = "bold 21px sans-serif";
+  ctx.fillText("Checkout", 24, 39);
+  ctx.font = "13px sans-serif";
+  ctx.fillText("Shipping address", 24, 77);
+  for (const [i, label] of [
+    "Alex Morgan",
+    "84 Willow Street",
+    "Portland, OR  97205",
+  ].entries()) {
+    ctx.fillStyle = "#fff";
+    ctx.fillRect(24, 90 + i * 46, end - 24, 38);
+    ctx.strokeStyle = "#dddcd6";
+    ctx.strokeRect(24, 90 + i * 46, end - 24, 38);
+    ctx.fillStyle = "#293c36";
+    ctx.fillText(label, 36, 114 + i * 46);
+  }
+  ctx.translate(wide ? end + 22 : 24, wide ? 67 : 250);
+  const span = width - (wide ? end + 46 : 48);
+  for (const [i, [label, cost]] of [
+    ["Canvas tote", "$48.00"],
+    ["Travel pouch", "$30.00"],
+    ["Shipping", "$6.00"],
+    ["Total", "$84.00"],
+  ].entries()) {
+    ctx.font = i === 3 ? "bold 16px sans-serif" : "13px sans-serif";
+    ctx.fillText(label, 0, 16 + i * 34);
+    ctx.fillText(cost, span - ctx.measureText(cost).width, 16 + i * 34);
+  }
+  ctx.fillStyle = "#285746";
+  ctx.fillRect(0, 145, span, 39);
+  ctx.fillStyle = "white";
+  ctx.textAlign = "center";
+  ctx.font = "bold 13px sans-serif";
+  ctx.fillText("Continue to payment", span / 2, 170);
+  sendShowcaseProjection(key, "snapshot", {
+    runtime_id: "demo",
+    tab_id: "checkout",
+    mime: "image/jpeg",
+    data: canvas.toDataURL("image/jpeg", 0.92).split(",")[1],
+    url: "https://shop.example.test/checkout",
+    title: "Checkout preview",
+    width,
+    height,
+    spatial_input: true,
+    spatial_revision: `${width}:${height}`,
+    viewport: previewViewport,
+  });
+}
+
 function publishShowcaseKey(key: TopicKey) {
   if (
     key.scope.kind !== "project" ||
     key.scope.project_id !== showcaseBusProject
   )
     return;
-  if (route === "buddy" && key.topic.startsWith("buddy.")) {
+  if (layoutsRoute) {
+    if (key.topic === "worker.health")
+      return sendShowcaseProjection(key, "snapshot", { state: "ready" });
+    if (key.topic === "history.list") {
+      const trajectories = Object.values(preloadedState.history!.chats).map(
+        ({ id, title, createdAt, updatedAt, model, mode, message_count }) => ({
+          id,
+          title,
+          created_at: createdAt,
+          updated_at: updatedAt,
+          model,
+          mode,
+          message_count,
+        }),
+      );
+      return sendShowcaseProjection(key, "snapshot", {
+        trajectories,
+        pagination: {
+          next_cursor: null,
+          has_more: false,
+          total_count: trajectories.length,
+        },
+      });
+    }
+    if (key.topic === "tasks.list")
+      return sendShowcaseProjection(key, "snapshot", {
+        type: "snapshot",
+        tasks: [],
+      });
+    if (key.topic === "apps.catalog")
+      return sendShowcaseProjection(key, "snapshot", {
+        diagnostics: [],
+        apps: [
+          {
+            slug: "release",
+            revision: "r1",
+            active_revision: "r1",
+            manifest: {
+              schema_version: 1,
+              app_id: releaseAppId,
+              name: "Release checks",
+              description: "Checkout tests",
+              entrypoint: "index.html",
+              actions: [],
+              permissions: [],
+              sources: [],
+            },
+          },
+        ],
+      });
+    if (key.topic === "apps.views")
+      return sendShowcaseProjection(key, "snapshot", {
+        events: [],
+        views: [],
+        sources: [],
+      });
+    if (key.topic === "browser.frame") return publishCheckoutFrame(key);
+    if (key.topic === "browser.status")
+      return sendShowcaseProjection(key, "snapshot", {
+        project_id: showcaseBusProject,
+        running: true,
+        connected: true,
+        runtime_id: "demo",
+        active_tab: "checkout",
+        tabs: [
+          {
+            tab_id: "checkout",
+            active: true,
+            url: "https://shop.example.test/checkout",
+            title: "Checkout preview",
+            zoom: 1,
+            name: null,
+            opened_by_chat: null,
+            last_chat: null,
+            last_used_ms: null,
+          },
+        ],
+      });
+  }
+  if ((route === "buddy" || layoutsRoute) && key.topic.startsWith("buddy.")) {
     const topic = key.topic as BuddyTopic;
     const base = buddyBodies[topic];
     const override = window.buddyFixtureBus?.bodies[topic];
@@ -2611,6 +2770,8 @@ window.fetch = async (input: RequestInfo | URL, init?: RequestInit) => {
     window.location.origin,
   );
   const path = url.pathname;
+  if (sharedLayouts && path.startsWith("/p/showcase-project/v1/workspaces"))
+    return nativeFetch(input, init);
   const method =
     init?.method ?? (input instanceof Request ? input.method : "GET");
   let body: unknown = null;
@@ -2774,6 +2935,62 @@ window.fetch = async (input: RequestInfo | URL, init?: RequestInit) => {
     return jsonResponse({ revision: organizationRevision, results });
   }
 
+  if (layoutsRoute) {
+    if (
+      path.endsWith("/commands") &&
+      typeof body === "object" &&
+      body &&
+      "type" in body &&
+      body.type === "open_chat" &&
+      "client_request_id" in body
+    ) {
+      const incarnation = "a".repeat(32);
+      return jsonResponse({
+        status: "existing",
+        client_request_id: body.client_request_id,
+        incarnation,
+        settings_revision: incarnation + ".1",
+      });
+    }
+    if (path === "/v1/browser/project/resize") {
+      previewViewport = body as PreviewViewport;
+      showcaseBusKeys
+        .filter(({ topic }) => topic === "browser.frame")
+        .forEach(publishCheckoutFrame);
+      return jsonResponse({ applied: true, reason: null });
+    }
+    if (path === "/v1/browser/project/viewer/release")
+      return new Response(null, { status: 204 });
+    if (path.endsWith("/app-workspace")) {
+      const { workspace } = body as { workspace: { revision: number } };
+      const record = { ...workspace, revision: workspace.revision + 1 };
+      sessionStorage.setItem(`fixture:${path}`, JSON.stringify(record));
+      return jsonResponse({ app_workspace: record });
+    }
+    if (path === "/v1/apps/commands")
+      return jsonResponse({
+        ...(body as object),
+        revision: "r1",
+        generation: "demo",
+        view_token: "demo",
+      });
+    if (path === `/v1/apps/${releaseAppId}/document`)
+      return jsonResponse({
+        app_id: releaseAppId,
+        revision: "r1",
+        state: { revision: 0, value: null },
+        sources: [],
+        html: `<style>main{padding:22px}header,p{display:flex;align-items:center;justify-content:space-between;gap:12px}header{font-size:16px;margin-bottom:16px}p{border-top:1px solid #80808040;margin:0;padding:14px 0}small{font-size:12px;color:#59c798}</style><main><header><b>Checkout checks</b><small>5 of 5 passed</small></header>${[
+          "Shipping address validation",
+          "Order total after shipping",
+          "Card declined and retried",
+          "Duplicate payment protection",
+          "Mobile checkout",
+        ]
+          .map((name) => `<p>${name}<small>✓ Passed</small></p>`)
+          .join("")}</main>`,
+      });
+  }
   if (path.startsWith("/v1/chats/")) {
     if (deferredHistoryLayout && method === "GET") {
       const detail = deferredHistoryDetails.find(
@@ -3023,7 +3240,7 @@ window.fetch = async (input: RequestInfo | URL, init?: RequestInit) => {
     );
   }
   if (rebuildRoute) return jsonResponse({});
-  if (performanceRoute || worktreesRoute) {
+  if (performanceRoute || layoutsRoute || worktreesRoute) {
     if (path.includes("subscribe")) {
       return new Response(new ReadableStream(), {
         headers: { "Content-Type": "text/event-stream" },
@@ -3040,8 +3257,8 @@ const preloadedState: Partial<RootState> = {
     host: "web",
     lspPort: 8001,
     lspUrl: "",
-    dev: true,
-    engineServed: false,
+    dev: !sharedLayouts,
+    engineServed: sharedLayouts,
     apiKey: null,
     features: { statistics: true, ast: true, images: true },
     themeProps: {
@@ -3183,7 +3400,7 @@ const preloadedState: Partial<RootState> = {
     loadError: null,
     pagination: { cursor: null, hasMore: false, totalCount: 2, generation: 1 },
   },
-  pages: [{ name: "history" }],
+  pages: [{ name: chatDndRoute ? "chat" : "history" }],
 };
 
 const toolbarAlignmentRoute = new URLSearchParams(window.location.search).has(
@@ -3315,7 +3532,119 @@ if (worktreesRoute) {
   };
   preloadedState.pages = [{ name: "chat" }];
 }
+if (layoutsRoute) {
+  const projectRoot = "/workspace/refact";
+  const project = {
+    name: "refact",
+    workspaceRoots: [projectRoot],
+    projectRoot,
+  };
+  preloadedState.current_project = project;
+  setProjectStorageNamespaceFromProjectInfo(project);
+  const titles = [
+    "Checkout flow",
+    "Review API changes",
+    "Keyboard navigation",
+    "Payment retries",
+    "Release checklist",
+    "Cart summary",
+    "Fix mobile spacing",
+    "Receipt template",
+    "Product search",
+    "Cache invalidation",
+    "Shipping options",
+    "Filter empty states",
+  ];
+  const overflow = new URLSearchParams(location.search).has("overflow");
+  if (overflow)
+    titles.push(
+      ...Array.from(
+        { length: 84 },
+        (_, i) => `Review pull request #${710 + i}`,
+      ),
+    );
+  const chats = titles.map((title, index) =>
+    historyItem(
+      `sample-${index}`,
+      title,
+      new Date(Date.now() - (index + 1) * 600000).toISOString(),
+    ),
+  );
+  const ids = chats.map(({ id }) => id).slice(0, overflow ? titles.length : 3);
+  if (!sharedLayouts && !loadPersistedChatTabs().tabs.length) {
+    savePersistedChatTabs({
+      openThreadIds: ids,
+      currentThreadId: ids[0],
+      tabs: chats.map(({ id, title }) => ({ id, title })),
+    });
+    const keys = ids.map(chatSurface);
+    savePersistedWorkspace({
+      tabs: [keys[0]],
+      activeTabId: keys[0],
+      groups: {
+        [keys[0]]: {
+          root: {
+            kind: "leaf",
+            id: "root",
+            tabIds: keys,
+            activeTabId: keys[0],
+          },
+          focusedLeafId: "root",
+        },
+      },
+      dock: { open: false, width: 300, section: "files" },
+    });
+  }
+  const saved = loadPersistedChatTabs();
+  const messages: ChatMessages = [
+    {
+      role: "user",
+      content:
+        "Can you check the new checkout flow? I want the order total to stay visible while I enter the shipping address.",
+    },
+    {
+      role: "assistant",
+      content:
+        "The order summary now stays beside the address form on desktop. On narrow screens, the total moves above the payment button.\n\nI checked three cases:\n\n- Changing the shipping method updates the total.\n- Going back keeps the address you entered.\n- The payment button stays disabled until the address is valid.",
+    },
+    { role: "user", content: "What happens if a payment fails?" },
+    {
+      role: "assistant",
+      content:
+        "The cart and address stay intact. The error appears beside the payment field, and **Try again** reuses the same order so the customer isn’t charged twice.",
+    },
+  ];
+  preloadedState.history = {
+    ...preloadedState.history!,
+    chats: Object.fromEntries(chats.map((item) => [item.id, item])),
+  };
+  preloadedState.chat = {
+    ...preloadedState.chat!,
+    current_thread_id: saved.currentThreadId,
+    open_thread_ids: saved.openThreadIds,
+    threads: Object.fromEntries(
+      chats.map(({ id, title }) => [
+        id,
+        {
+          ...chatRuntime,
+          thread: {
+            ...chatRuntime.thread,
+            id,
+            title,
+            messages: id === ids[0] ? messages : [],
+            app_workspace: JSON.parse(
+              sessionStorage.getItem(`fixture:/v1/chats/${id}/app-workspace`) ??
+                "null",
+            ) as ChatThreadRuntime["thread"]["app_workspace"],
+          },
+        },
+      ]),
+    ),
+  };
+  preloadedState.workspace = loadPersistedWorkspace();
+}
 const store = setUpStore(preloadedState);
+if (layoutsRoute) Object.assign(window, { __layoutStore: store });
 if (worktreesRoute) {
   Object.assign(window, { __worktreesFixtureStore: store });
 }
@@ -4083,7 +4412,12 @@ const ShowcaseSurface = () => {
       : marketplaceTabToPage(marketplaceTab);
   });
 
-  if (performanceRoute) return <InnerApp />;
+  if (sharedLayouts)
+    return provideSessionPermissions(
+      { mode: "off", caller: { kind: "owner", account: null } },
+      <InnerApp />,
+    );
+  if (performanceRoute || layoutsRoute) return <InnerApp />;
 
   if (route === "overlay-regression") {
     return <OverlayRegressionSurface />;

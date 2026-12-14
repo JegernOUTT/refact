@@ -36,6 +36,15 @@ import {
 import { StreamSection } from "./StreamSection";
 import { StreamRow } from "./StreamRow";
 import { RowPeek } from "./RowPeek";
+import { Dashboard } from "../../Dashboard";
+import { setBackendStatus } from "../../../Connection/connectionSlice";
+import { sidebarSectionSnapshotReceived } from "../../../Sidebar/sidebarSlice";
+import {
+  createWorkspace,
+  selectActiveWorkspaceId,
+  switchWorkspace,
+} from "../../../Workspace/namedWorkspaces";
+import { selectFocusedWorkspaceSurfaceKey } from "../../../Workspace/workspaceSlice";
 import { ThreadRail } from "./ThreadRail";
 import type { StreamItem } from "../../streamSelectors";
 import type { ChatHistoryItem } from "../../../History/historySlice";
@@ -201,6 +210,43 @@ function streamRange(endIndex: number) {
 }
 
 describe("StreamSection", () => {
+  it.each([true, false])(
+    "routes history chat into the selected workspace (explicit: %s)",
+    async (explicit) => {
+      const { store, user } = renderWithoutOrganization(<Dashboard />, {
+        preloadedState: preloadedStateWith([makeChat({ id: "history-chat" })]),
+      });
+      const workspace = createWorkspace({ name: "Review" });
+      act(() => {
+        store.dispatch(setBackendStatus({ status: "online" }));
+        store.dispatch(
+          sidebarSectionSnapshotReceived({ section: "chats", status: "ready" }),
+        );
+        store.dispatch(
+          sidebarSectionSnapshotReceived({ section: "tasks", status: "ready" }),
+        );
+        store.dispatch(workspace);
+        if (explicit) store.dispatch(switchWorkspace("default"));
+      });
+      if (explicit) {
+        await user.click(screen.getByTestId("stream-expand-history-chat"));
+        await user.click(
+          screen.getByRole("button", { name: /Open in workspace/ }),
+        );
+        await user.click(screen.getByRole("menuitem", { name: "Review" }));
+      } else {
+        await user.click(screen.getByTestId("stream-row-history-chat"));
+      }
+      expect(selectActiveWorkspaceId(store.getState())).toBe(
+        explicit ? workspace.payload.id : "default",
+      );
+      expect(selectFocusedWorkspaceSurfaceKey(store.getState())).toBe(
+        "chat:history-chat",
+      );
+      expect(store.getState().pages.at(-1)).toEqual({ name: "chat" });
+    },
+  );
+
   it.each(["recent", "oldest", "title"])(
     "preserves ordered nonempty groups when sorting %s",
     (sort) => {
@@ -482,7 +528,12 @@ describe("StreamSection", () => {
           onTogglePeek={vi.fn()}
           onToggleFamily={vi.fn()}
         />
-        <RowPeek item={item} onOpen={vi.fn()} onDelete={vi.fn()} />
+        <RowPeek
+          item={item}
+          onOpen={vi.fn()}
+          onDelete={vi.fn()}
+          onOpenInWorkspace={vi.fn()}
+        />
       </>,
     );
     const row = screen.getByTestId("stream-row-content-id");
@@ -1241,7 +1292,12 @@ describe("Stream native content links", () => {
               onTogglePeek={vi.fn()}
               onToggleFamily={vi.fn()}
             />
-            <RowPeek item={item} onOpen={onOpen} onDelete={vi.fn()} />
+            <RowPeek
+              item={item}
+              onOpen={onOpen}
+              onDelete={vi.fn()}
+              onOpenInWorkspace={vi.fn()}
+            />
           </>,
         );
 
@@ -1355,7 +1411,12 @@ describe("Stream native content links", () => {
             onTogglePeek={vi.fn()}
             onToggleFamily={vi.fn()}
           />
-          <RowPeek item={item} onOpen={onOpen} onDelete={vi.fn()} />
+          <RowPeek
+            item={item}
+            onOpen={onOpen}
+            onDelete={vi.fn()}
+            onOpenInWorkspace={vi.fn()}
+          />
           <ThreadRail rootId="root" onOpenChat={onOpenChat} />
         </>,
         {

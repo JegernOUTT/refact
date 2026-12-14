@@ -16,7 +16,11 @@ import {
   setThreadConfirmationStatus,
   switchToThread,
 } from "../../features/Chat/Thread";
-import { popBackTo, push } from "../../features/Pages/pagesSlice";
+import {
+  popBackTo,
+  push,
+  selectCurrentPage,
+} from "../../features/Pages/pagesSlice";
 import { v4 as uuidv4 } from "uuid";
 import { selectApiKey, selectHost } from "../../features/Config/configSlice";
 import { useAccountNavigation } from "../../features/Users/AccountNavigation";
@@ -37,7 +41,18 @@ import { useEventsBusForIDE } from "../../hooks/useEventBusForIDE";
 import { useCreateTaskMutation } from "../../services/refact/tasks";
 import { EngineStatusChip } from "../ConnectionStatus";
 import { NewSplitButton } from "./NewSplitButton";
+import { MIN_PANE_TAB_WIDTH } from "../../features/Workspace/usePaneTabGeometry";
 import { WorkspaceToolbarTabs } from "../../features/Workspace/WorkspacePaneTabs";
+import {
+  DEFAULT_WORKSPACE_ID,
+  selectActiveWorkspaceId,
+  selectWorkspaceZoom,
+  switchWorkspace,
+  toggleWorkspaceZoom,
+  workspaceHasSurface,
+} from "../../features/Workspace/namedWorkspaces";
+import { Maximize2, Minimize2 } from "lucide-react";
+import { IconButton, Tooltip } from "../ui";
 import {
   needsCompactEngine,
   type PaneTabFitChange,
@@ -73,6 +88,17 @@ const useAppStore = useStore.withTypes<AppStore>();
 
 export const Toolbar = ({ activeTab }: ToolbarProps) => {
   const host = useAppSelector(selectHost);
+  const isHome = useAppSelector(
+    (state) => selectCurrentPage(state)?.name === "history",
+  );
+  const zoomed = useAppSelector(selectWorkspaceZoom) !== null;
+  const canZoom = useAppSelector((state) => {
+    const chatId = selectWorkspaceFocusedChatId(state);
+    return (
+      chatId !== null && workspaceHasSurface(state.workspace, `chat:${chatId}`)
+    );
+  });
+  const zoomLabel = zoomed ? "Restore layout" : "Zoom chat";
   const { manageProjectSettings } = useAccountNavigation(host);
   const toolbarRef = useRef<HTMLDivElement>(null);
   const tabsRef = useRef<HTMLDivElement>(null);
@@ -110,7 +136,12 @@ export const Toolbar = ({ activeTab }: ToolbarProps) => {
           naturalWidth,
         }),
       );
-      setCompactEngine(needsCompactEngine(strips, expandedRight));
+      const insufficientSlot =
+        Boolean(slot.firstElementChild) &&
+        expandedRight - slot.getBoundingClientRect().left < MIN_PANE_TAB_WIDTH;
+      setCompactEngine(
+        insufficientSlot || needsCompactEngine(strips, expandedRight),
+      );
     };
     const schedule = () => {
       if (!frame) frame = requestAnimationFrame(measure);
@@ -129,7 +160,7 @@ export const Toolbar = ({ activeTab }: ToolbarProps) => {
       observer.disconnect();
       cancelAnimationFrame(frame);
     };
-  }, [manageProjectSettings]);
+  }, [manageProjectSettings, isHome, zoomed]);
   const dispatch = useAppDispatch();
   const store = useAppStore();
   const { openSettings } = useEventsBusForIDE();
@@ -166,6 +197,12 @@ export const Toolbar = ({ activeTab }: ToolbarProps) => {
     (reviewChatId?: string) => {
       // These values matter only when creating a chat. Read them at click time
       // instead of subscribing the toolbar to every streamed message.
+      if (
+        isHome &&
+        selectActiveWorkspaceId(store.getState()) !== DEFAULT_WORKSPACE_ID
+      ) {
+        dispatch(switchWorkspace(DEFAULT_WORKSPACE_ID));
+      }
       const state = store.getState();
       const currentChatId = selectChatId(state);
       const targetChatId = activeChatId ?? selectWorkspaceFocusedChatId(state);
@@ -193,6 +230,7 @@ export const Toolbar = ({ activeTab }: ToolbarProps) => {
       if (
         currentThread &&
         currentThread.thread.messages.length === 0 &&
+        !state.workspace.catalog &&
         !selectTabs(state).some(isFileSurface) &&
         !Object.values(selectWorkspaceGroups(state)).some((group) =>
           group ? collectTabIds(group.root).some(isFileSurface) : false,
@@ -208,7 +246,7 @@ export const Toolbar = ({ activeTab }: ToolbarProps) => {
       }
       handleNavigation("chat");
     },
-    [activeChatId, dispatch, handleNavigation, store],
+    [activeChatId, dispatch, handleNavigation, isHome, store],
   );
 
   const creatingReview = useRef(false);
@@ -261,8 +299,21 @@ export const Toolbar = ({ activeTab }: ToolbarProps) => {
       aria-label="Workspace toolbar"
     >
       <div ref={tabsRef} className={styles.toolbarTabs}>
-        <WorkspaceToolbarTabs onFitChange={onFitChange} />
+        {!isHome && !zoomed && (
+          <WorkspaceToolbarTabs onFitChange={onFitChange} />
+        )}
       </div>
+      {host === "web" && activeTab.type === "chat" && (canZoom || zoomed) && (
+        <Tooltip content={`${zoomLabel} · Alt+Z`}>
+          <IconButton
+            aria-label={zoomLabel}
+            className={styles.iconButton}
+            icon={zoomed ? Minimize2 : Maximize2}
+            size="sm"
+            onClick={() => dispatch(toggleWorkspaceZoom())}
+          />
+        </Tooltip>
+      )}
 
       {manageProjectSettings && (
         <>

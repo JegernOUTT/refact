@@ -7,6 +7,7 @@ import { selectCapabilities, selectHost } from "../Config/configSlice";
 import { push, selectCurrentPage } from "../Pages/pagesSlice";
 import { ActivityRail } from "./ActivityRail";
 import { Dock } from "./Dock";
+import { selectWorkspaceZoom } from "./namedWorkspaces";
 import { selectEditPlayer } from "./FilesPanel/filesPanelSlice";
 import {
   isFileSurface,
@@ -88,6 +89,7 @@ export function WorkspaceShell({
   const capabilities = useAppSelector(selectCapabilities);
   const panelsForced = useAppSelector(selectPanelsForced);
   const dock = useAppSelector(selectWorkspaceDock);
+  const zoomed = useAppSelector(selectWorkspaceZoom) !== null;
   const isNarrow = useMediaQuery(WORKSPACE_NARROW_QUERY);
   const wasNarrow = useRef(false);
   const enteringNarrow = isNarrow && !wasNarrow.current;
@@ -102,8 +104,8 @@ export function WorkspaceShell({
 
   return (
     <div className={styles.shell} data-testid="workspace-shell">
-      <ActivityRail />
-      {dockMounted ? <Dock enteringNarrow={enteringNarrow} /> : null}
+      {!zoomed && <ActivityRail />}
+      {!zoomed && dockMounted ? <Dock enteringNarrow={enteringNarrow} /> : null}
       <div className={styles.content}>
         {toolbar}
         {children}

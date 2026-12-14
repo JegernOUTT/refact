@@ -1,5 +1,7 @@
 import React, { useCallback, useEffect, useRef, useState } from "react";
 
+import { crossingHoverGap, onHoverInterrupt } from "../ui/hover";
+
 export const HOVER_OPEN_DELAY_MS = 200;
 export const HOVER_CLOSE_DELAY_MS = 150;
 
@@ -43,7 +45,17 @@ export function useHoverPopover(onHoldChange?: (held: boolean) => void) {
     [clearTimers],
   );
 
-  useEffect(() => clearTimers, [clearTimers]);
+  useEffect(() => {
+    const stop = onHoverInterrupt(() => {
+      pointerInsideRef.current = false;
+      if (sourceRef.current === "hover") update(false, "hover");
+      else clearTimers();
+    });
+    return () => {
+      stop();
+      clearTimers();
+    };
+  }, [clearTimers, update]);
 
   useEffect(() => {
     if (!open) return;
@@ -62,16 +74,26 @@ export function useHoverPopover(onHoldChange?: (held: boolean) => void) {
     [update],
   );
 
-  const scheduleClose = useCallback(() => {
-    window.clearTimeout(openTimer.current);
-    openTimer.current = undefined;
-    if (sourceRef.current !== "hover" || focusHeldRef.current) return;
-    window.clearTimeout(closeTimer.current);
-    closeTimer.current = window.setTimeout(
-      () => update(false, "hover"),
-      HOVER_CLOSE_DELAY_MS,
-    );
-  }, [update]);
+  const scheduleClose = useCallback(
+    (leaving?: React.PointerEvent) => {
+      window.clearTimeout(openTimer.current);
+      openTimer.current = undefined;
+      if (sourceRef.current !== "hover" || focusHeldRef.current) return;
+      if (
+        !leaving ||
+        !crossingHoverGap(leaving, triggerElRef.current, contentElRef.current)
+      ) {
+        update(false, "hover");
+        return;
+      }
+      window.clearTimeout(closeTimer.current);
+      closeTimer.current = window.setTimeout(
+        () => update(false, "hover"),
+        HOVER_CLOSE_DELAY_MS,
+      );
+    },
+    [update],
+  );
 
   const handleEnter = useCallback(
     (event: React.PointerEvent) => {
@@ -88,10 +110,13 @@ export function useHoverPopover(onHoldChange?: (held: boolean) => void) {
     [update],
   );
 
-  const handleLeave = useCallback(() => {
-    pointerInsideRef.current = false;
-    scheduleClose();
-  }, [scheduleClose]);
+  const handleLeave = useCallback(
+    (event: React.PointerEvent) => {
+      pointerInsideRef.current = false;
+      scheduleClose(event);
+    },
+    [scheduleClose],
+  );
 
   const handleFocusOut = useCallback(
     (next: EventTarget | null) => {

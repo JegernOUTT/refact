@@ -1,33 +1,35 @@
 .tooltipPopup {
   composes: scrollbarThin from "../../shared/scrollbar.module.css";
   position: fixed;
-  z-index: 9999;
+  z-index: var(--rf-z-tooltip);
   background: var(--rf-surface-overlay);
   border: var(--rf-hairline) solid var(--rf-border-strong);
-  border-radius: var(--rf-radius-card);
-  padding: var(--rf-space-3);
+  border-radius: var(--rf-radius-chip);
+  padding: var(--rf-space-1) var(--rf-space-2);
   font-family: var(--rf-font-mono);
   font-size: var(--rf-text-1);
   line-height: var(--rf-line-1);
   color: var(--rf-color-fg);
-  max-width: 600px;
-  min-width: 200px;
-  max-height: 400px;
+  max-width: min(
+    var(--rf-overlay-popover-max),
+    calc(100vw - var(--rf-space-5))
+  );
+  max-height: min(400px, 50dvh);
+  overflow-wrap: anywhere;
   overflow-y: auto;
-  box-shadow: var(--rf-elev-overlay);
+  box-shadow: var(--rf-elev-raised);
   backdrop-filter: blur(var(--rf-blur-overlay));
 }
 
 .toolName {
   font-weight: var(--rf-weight-semibold);
   color: var(--rf-color-accent);
-  white-space: nowrap;
 }
 
 .separator {
   height: 1px;
   background: var(--rf-border-strong);
-  margin: var(--rf-space-2) 0;
+  margin: var(--rf-space-1) 0;
 }
 
 .args {

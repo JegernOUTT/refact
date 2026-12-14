@@ -1,10 +1,9 @@
 import React from "react";
-import * as HoverCardPrimitive from "@radix-ui/react-hover-card";
 import * as RadioGroupPrimitive from "@radix-ui/react-radio-group";
 import { CircleHelp } from "lucide-react";
 
 import { type ProjectLabelInfo } from "../../../utils/createProjectLabelsWithConflictMarkers";
-import { Icon, Surface } from "../../ui";
+import { Icon, Tooltip } from "../../ui";
 import styles from "./IntermediateIntegration.module.css";
 
 export type IntegrationPathFieldProps = {
@@ -69,29 +68,23 @@ export const IntegrationPathField: React.FC<IntegrationPathFieldProps> = ({
     return (
       <span className={styles.pathOption}>
         {content}
-        <HoverCardPrimitive.Root>
-          <HoverCardPrimitive.Trigger asChild>
-            <span className={styles.pathHelp}>
+        <Tooltip>
+          <Tooltip.Trigger asChild>
+            <span
+              className={styles.pathHelp}
+              tabIndex={0}
+              role="img"
+              aria-label="Full project path"
+            >
               <Icon icon={CircleHelp} size="sm" tone="muted" />
             </span>
-          </HoverCardPrimitive.Trigger>
-          <HoverCardPrimitive.Portal>
-            <HoverCardPrimitive.Content
-              className="rf-popover-motion"
-              side="right"
-              align="center"
-            >
-              <Surface
-                variant="overlay"
-                radius="card"
-                className={styles.hoverCard}
-              >
-                <p className={styles.text}>Full project path:</p>
-                <p className={styles.text}>{projectInfo.fullPath}</p>
-              </Surface>
-            </HoverCardPrimitive.Content>
-          </HoverCardPrimitive.Portal>
-        </HoverCardPrimitive.Root>
+          </Tooltip.Trigger>
+          <Tooltip.Content side="right">
+            Full project path:
+            <br />
+            {projectInfo.fullPath}
+          </Tooltip.Content>
+        </Tooltip>
       </span>
     );
   }

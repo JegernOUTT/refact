@@ -1,4 +1,15 @@
 import { useEffect } from "react";
+import { useStore } from "react-redux";
+import type { RootState } from "../../app/store";
+import { openLocalWorkspace } from "../../utils/contentRoutes";
+import { selectCurrentPage } from "../Pages/pagesSlice";
+import {
+  selectNamedWorkspaces,
+  selectPreviousWorkspaceId,
+  selectWorkspaceZoom,
+  toggleWorkspaceZoom,
+  workspaceHasSurface,
+} from "./namedWorkspaces";
 
 import { useAppDispatch, useAppSelector } from "../../hooks";
 import { shortcutKey } from "../Browser/shell/keyRouting";
@@ -79,6 +90,7 @@ function ownsWorkspaceShortcut(target: EventTarget | null): boolean {
 
 export function useWorkspaceShortcuts() {
   const dispatch = useAppDispatch();
+  const store = useStore<RootState>();
   const host = useAppSelector(selectHost);
   const capabilities = useAppSelector(selectCapabilities);
   const panelsForced = useAppSelector(selectPanelsForced);
@@ -96,23 +108,49 @@ export function useWorkspaceShortcuts() {
 
     const handleShortcut = (event: ShortcutInput) => {
       if (
-        isGitLogShortcut(event) &&
-        gitAvailable &&
-        !ownsWorkspaceShortcut(event.target)
-      ) {
+        event.defaultPrevented ||
+        event.repeat ||
+        event.isComposing ||
+        ownsWorkspaceShortcut(event.target)
+      )
+        return;
+      const state = store.getState();
+      const inChat = selectCurrentPage(state)?.name === "chat";
+      if (!event.ctrlKey && !event.metaKey && !event.shiftKey) {
+        const zoom = selectWorkspaceZoom(state);
+        const zoomKey = event.altKey && shortcutKey(event) === "z";
+        const restoreKey = !event.altKey && event.key === "Escape" && zoom;
+        if (
+          inChat &&
+          (zoomKey || restoreKey) &&
+          (zoom !== null ||
+            (focusedChatId &&
+              workspaceHasSurface(state.workspace, `chat:${focusedChatId}`)))
+        ) {
+          event.preventDefault();
+          dispatch(toggleWorkspaceZoom());
+          return;
+        }
+        const digit = shortcutKey(event);
+        if (event.altKey && /^[0-8]$/.test(digit)) {
+          const id =
+            digit === "0"
+              ? selectPreviousWorkspaceId(state)
+              : selectNamedWorkspaces(state)[Number(digit) - 1]?.id;
+          if (id) {
+            event.preventDefault();
+            dispatch(openLocalWorkspace(id));
+          }
+          return;
+        }
+      }
+      if (selectWorkspaceZoom(state)) return;
+      if (isGitLogShortcut(event) && gitAvailable) {
         event.preventDefault();
         void dispatch(openGitLog());
         return;
       }
-      if (
-        event.defaultPrevented ||
-        event.repeat ||
-        event.isComposing ||
-        event.altKey ||
-        event.shiftKey ||
-        !(event.ctrlKey || event.metaKey) ||
-        ownsWorkspaceShortcut(event.target)
-      ) {
+      if (event.altKey || event.shiftKey || !(event.ctrlKey || event.metaKey)) {
         return;
       }
 
@@ -180,7 +218,7 @@ export function useWorkspaceShortcuts() {
       window.removeEventListener("keydown", handleKeyDown);
       window.removeEventListener(WORKSPACE_SHORTCUT_EVENT, handleDeclined);
     };
-  }, [capabilities, dispatch, focusedChatId, host, panelsForced]);
+  }, [capabilities, dispatch, focusedChatId, host, panelsForced, store]);
 }
 
 /** Alt+9 (JetBrains "Git" tool window). Uses `code` so macOS Option works. */

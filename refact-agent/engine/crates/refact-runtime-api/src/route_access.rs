@@ -53,7 +53,7 @@ pub const PROVIDER_MANAGEMENT_ROUTES: [(RouteMethod, &str); 29] = [
     (RouteMethod::Post, "/project-defaults"),
 ];
 
-pub const ROUTE_CLASSES: [(RouteMethod, &str, AccessClass); 464] = [
+pub const ROUTE_CLASSES: [(RouteMethod, &str, AccessClass); 467] = [
     (Post, "/access/check", Host),
     (Get, "/access/items/:key", AdminOnly),
     (Put, "/access/items/:key/users/:id", AdminOnly),
@@ -595,6 +595,9 @@ pub const ROUTE_CLASSES: [(RouteMethod, &str, AccessClass); 464] = [
     (Post, "/web-search-settings", AdminOnly),
     (Post, "/web-search-settings/test", AdminOnly),
     (Delete, "/work/provenance", AdminOnly),
+    (Get, "/workspaces", Workspace),
+    (Delete, "/workspaces/:workspace_id", Workspace),
+    (Put, "/workspaces/:workspace_id", Workspace),
     (Post, "/worktrees", AdminOnly),
     (Delete, "/worktrees/:id", AdminOnly),
     (Post, "/worktrees/:id/merge", AdminOnly),
@@ -949,6 +952,9 @@ mod tests {
             (Post, "/knowledge/read-memory", ReadOnly),
             (Post, "/knowledge/update-memory", AdminOnly),
             (Get, "/files/read", Workspace),
+            (Get, "/workspaces", Workspace),
+            (Put, "/workspaces/:workspace_id", Workspace),
+            (Delete, "/workspaces/:workspace_id", Workspace),
             (Post, "/git/stage", Workspace),
             (Get, "/git/commit", Workspace),
             (Post, "/git/commit", AdminOnly),

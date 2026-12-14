@@ -1,0 +1,412 @@
+import { nanoid } from "@reduxjs/toolkit";
+import type { AppStore } from "../../app/store";
+import {
+  markSharedWorkspaceMigrationComplete,
+  sharedWorkspaceCacheState,
+} from "../../utils/chatUiPersistence";
+import { newOrdinaryChat } from "../Chat/Thread/actions";
+import { push } from "../Pages/pagesSlice";
+import {
+  DEFAULT_WORKSPACE_ID,
+  selectActiveWorkspaceId,
+  selectNamedWorkspaces,
+  switchWorkspace,
+} from "./namedWorkspaces";
+import {
+  portableWorkspace,
+  receiveCatalog,
+  surfaces,
+  type SavedWorkspace,
+  type SharedWorkspace,
+} from "./sharedLayout";
+import { WorkspaceRequestError, type WorkspaceApi } from "./sharedWorkspaceApi";
+import { workspaceSyncChanged } from "./sharedWorkspaceStatus";
+import { workspaceRecovery, type PendingEdit } from "./workspaceRecovery";
+
+const SETTLE_MS = 250;
+
+function signature({ name, layout }: SharedWorkspace) {
+  return JSON.stringify([
+    name,
+    layout.activeTabId,
+    layout.tabs.map((key) => [key, layout.groups[key]?.root]),
+  ]);
+}
+
+function matches(a?: SharedWorkspace | null, b?: SharedWorkspace | null) {
+  return a && b ? signature(a) === signature(b) : !a && !b;
+}
+
+function sameRecord(a?: SavedWorkspace | null, b?: SavedWorkspace | null) {
+  return (
+    a?.revision === b?.revision &&
+    a?.projection === b?.projection &&
+    matches(a, b)
+  );
+}
+
+function visibleEdit(edit: PendingEdit, saved?: SavedWorkspace) {
+  if (edit.blocked === "denied") return false;
+  if (!edit.base) return !saved;
+  if (!saved) return false;
+  if (!edit.blocked || !edit.local) return true;
+  const allowed = surfaces(saved.layout);
+  return [...surfaces(edit.local.layout)].every((key) => allowed.has(key));
+}
+
+function rejection(error: unknown) {
+  if (!(error instanceof WorkspaceRequestError)) return;
+  if (error.status === 409) return "conflict" as const;
+  if ([400, 401, 403, 404, 413, 422].includes(error.status))
+    return "denied" as const;
+}
+
+export function createWorkspaceSync(
+  store: AppStore,
+  api: WorkspaceApi,
+  current: () => boolean,
+  scope = window.location.pathname,
+) {
+  const { dispatch } = store;
+  const getState = () => store.getState();
+  const locals = (previous?: ReadonlyMap<string, SharedWorkspace>) =>
+    new Map(
+      selectNamedWorkspaces(getState()).map((entry) => [
+        entry.id,
+        portableWorkspace(entry, previous?.get(entry.id)?.layout),
+      ]),
+    );
+  let confirmed = new Map<string, SavedWorkspace>();
+  let observed = locals();
+  let lastState = getState().workspace;
+  let started = false;
+  let stopped = false;
+  let applying = false;
+  let etag: string | undefined;
+  let unavailable = false;
+  const cache = sharedWorkspaceCacheState();
+  const { edits, detached, persist } = workspaceRecovery(scope);
+  let discard: PendingEdit | undefined;
+  let failure: "load" | "save" | "denied" | undefined;
+  let timer: number | undefined;
+  let running: Promise<void> | undefined;
+  const alive = () => !stopped && current() && getState().workspaceSync.enabled;
+  const blocked = () =>
+    [...detached, ...edits.values()].find((edit) => edit.blocked);
+
+  function detach(id: string, edit: PendingEdit) {
+    edits.delete(id);
+    detached.add(edit);
+  }
+
+  function status() {
+    const rejected = blocked();
+    const issue = failure ?? rejected?.blocked;
+    const canSaveCopy = !!(started && !failure && rejected?.local);
+    const volatile = !persist();
+    const savedIds = [...confirmed.keys()].filter((id) => observed.has(id));
+    const before = getState().workspaceSync;
+    if (
+      before.enabled &&
+      before.ready === started &&
+      before.issue === issue &&
+      !!before.canSaveCopy === canSaveCopy &&
+      !!before.volatile === volatile &&
+      !!before.defaultUnavailable === unavailable &&
+      before.savedIds.length === savedIds.length &&
+      savedIds.every((id, i) => before.savedIds[i] === id)
+    )
+      return;
+    dispatch(
+      workspaceSyncChanged({
+        enabled: true,
+        savedIds,
+        issue,
+        ready: started,
+        canSaveCopy,
+        volatile,
+        defaultUnavailable: unavailable || undefined,
+      }),
+    );
+  }
+
+  function changed() {
+    const state = getState().workspace;
+    if (applying || lastState === state || !alive() || !started) return;
+    lastState = state;
+    const next = locals(observed);
+    let edited = false;
+    for (const id of new Set([...next.keys(), ...observed.keys()])) {
+      if (id === DEFAULT_WORKSPACE_ID && unavailable) continue;
+      const local = next.get(id) ?? null;
+      if (matches(observed.get(id), local)) continue;
+      const prior = edits.get(id);
+      const base = confirmed.get(id) ?? null;
+      edits.set(id, prior ? { ...prior, local } : { base, local });
+      edited = true;
+    }
+    observed = next;
+    if (!edited) return;
+    status();
+    window.clearTimeout(timer);
+    timer = window.setTimeout(() => void flush(), SETTLE_MS);
+  }
+
+  function install(records: SharedWorkspace[], keep: ReadonlySet<string>) {
+    applying = true;
+    try {
+      dispatch(receiveCatalog(getState(), records, keep));
+      const state = getState();
+      if (!state.workspace.tabs.length && state.pages.at(-1)?.name === "chat")
+        dispatch(newOrdinaryChat());
+      lastState = getState().workspace;
+      observed = locals(
+        new Map([
+          ...observed,
+          ...records.map((record) => [record.id, record] as const),
+        ]),
+      );
+    } finally {
+      applying = false;
+    }
+  }
+
+  async function read() {
+    const result = await api.list(
+      discard !== undefined || failure !== undefined ? undefined : etag,
+    );
+    if (!alive() || !result) return;
+    etag = result.etag;
+    reconcile(result.workspaces, result.defaultUnavailable === true);
+  }
+
+  function reconcile(workspaces: SavedWorkspace[], restricted: boolean) {
+    const remote = new Map(workspaces.map((item) => [item.id, item]));
+    const first = !started;
+    const keep = new Set(
+      workspaces
+        .filter((item) => sameRecord(confirmed.get(item.id), item))
+        .map((item) => item.id),
+    );
+    const wasLocal = first
+      ? cache.localDefault || !cache.imported
+      : unavailable;
+    const changed =
+      first ||
+      !!failure ||
+      !!discard ||
+      restricted !== unavailable ||
+      keep.size !== confirmed.size ||
+      keep.size !== remote.size;
+    failure = undefined;
+    if (!changed && !edits.size) return;
+    unavailable = restricted;
+    if (unavailable && wasLocal) keep.add(DEFAULT_WORKSPACE_ID);
+    if (first && !cache.imported) {
+      for (const [id, local] of observed) {
+        if (
+          !remote.has(id) &&
+          !edits.has(id) &&
+          !(unavailable && id === DEFAULT_WORKSPACE_ID)
+        )
+          edits.set(id, { base: null, local });
+      }
+    }
+    if (
+      !unavailable &&
+      !remote.has(DEFAULT_WORKSPACE_ID) &&
+      !edits.has(DEFAULT_WORKSPACE_ID)
+    ) {
+      const local = observed.get(DEFAULT_WORKSPACE_ID);
+      if (local) edits.set(local.id, { base: null, local });
+    }
+    if (discard) detached.delete(discard);
+    const display = new Map<string, SharedWorkspace>(remote);
+    for (const [id, edit] of edits) {
+      const saved = remote.get(id);
+      const { local, base } = edit;
+      keep.delete(id);
+      if (edit === discard || matches(local, saved)) {
+        edits.delete(id);
+        continue;
+      }
+      if (id === DEFAULT_WORKSPACE_ID && unavailable) edit.blocked = "denied";
+      else if (!sameRecord(base, saved)) edit.blocked ??= "conflict";
+      if (!visibleEdit(edit, saved)) {
+        detach(id, edit);
+        continue;
+      }
+      if (local) display.set(id, local);
+      else display.delete(id);
+      if (matches(observed.get(id), local)) keep.add(id);
+    }
+    discard = undefined;
+    confirmed = remote;
+    started = true;
+    install([...display.values()], keep);
+    status();
+    if (!cache.imported || cache.localDefault !== unavailable) {
+      markSharedWorkspaceMigrationComplete(unavailable);
+      cache.imported = true;
+      cache.localDefault = unavailable;
+    }
+  }
+
+  function rejectWrite(id: string, error: unknown, copy?: PendingEdit) {
+    const hidden = copy && detached.has(copy);
+    const edit = hidden ? copy : edits.get(id);
+    const reason = rejection(error);
+    if (!edit || !reason) failure = "save";
+    else {
+      edit.blocked = reason;
+      if (reason === "denied" && !hidden) {
+        detach(id, edit);
+        confirmed.delete(id);
+        if (id === DEFAULT_WORKSPACE_ID) unavailable = true;
+        const keep = new Set(observed.keys());
+        keep.delete(id);
+        install([], keep);
+      }
+    }
+    status();
+    return failure === undefined;
+  }
+
+  async function write() {
+    while (alive() && !failure) {
+      const next = [...edits].find(([, edit]) => !edit.blocked);
+      if (!next) return;
+      const [id, edit] = next;
+      const { base, local } = edit;
+      if (matches(base, local)) {
+        edits.delete(id);
+        status();
+        continue;
+      }
+      etag = undefined;
+      let saved: SavedWorkspace | null = null;
+      try {
+        if (local)
+          saved = await api.save(local, base?.revision ?? 0, base?.projection);
+        else if (base) await api.remove(id, base.revision, base.projection);
+      } catch (error) {
+        if (!alive()) return;
+        if (!rejectWrite(id, error)) return;
+        await read();
+        continue;
+      }
+      if (!alive()) return;
+      if (saved) confirmed.set(id, saved);
+      else confirmed.delete(id);
+      const latest = edits.get(id);
+      if (!latest || matches(latest.local, local)) edits.delete(id);
+      else latest.base = saved;
+      status();
+    }
+  }
+
+  async function copy(edit: PendingEdit) {
+    if (!edit.local || !edit.blocked || !alive()) return;
+    const { local } = edit;
+    const taken = new Set(
+      [...confirmed.values(), ...observed.values()].map((item) =>
+        item.name.toLowerCase(),
+      ),
+    );
+    const prefix = local.name.slice(0, 48).trimEnd();
+    let name = `${prefix} (copy)`;
+    for (let index = 2; taken.has(name.toLowerCase()); index++)
+      name = `${prefix} (copy ${index})`;
+    etag = undefined;
+    let saved: SavedWorkspace;
+    try {
+      saved = await api.save({ ...local, id: nanoid(), name }, 0);
+    } catch (error) {
+      if (alive()) rejectWrite(local.id, error, edit);
+      return;
+    }
+    if (!alive()) return;
+    discard = edit;
+    reconcile([...confirmed.values(), saved], unavailable);
+  }
+
+  async function perform(refresh: boolean, saveAs?: PendingEdit) {
+    try {
+      if (saveAs) {
+        await copy(saveAs);
+        if (!alive() || failure) return;
+      }
+      if (refresh || !started) await read();
+      if (alive()) await write();
+    } catch (error) {
+      if (!alive()) return;
+      if (rejection(error) === "denied") {
+        confirmed.clear();
+        etag = undefined;
+        unavailable = true;
+        started = false;
+        failure = "denied";
+        install([], new Set());
+      } else failure = "load";
+      status();
+    }
+  }
+
+  function flush(refresh = false, saveAs?: PendingEdit): Promise<void> {
+    if (!alive() || (failure && !refresh)) return Promise.resolve();
+    if (running) return running;
+    window.clearTimeout(timer);
+    running = perform(refresh, saveAs).finally(() => {
+      running = undefined;
+    });
+    return running;
+  }
+  status();
+  const stopWatching = store.subscribe(changed);
+  return {
+    refresh: () => (failure ? Promise.resolve() : flush(true)),
+    save: () => flush(),
+    async recover(drop: boolean) {
+      const edit = blocked();
+      if (running) await running;
+      if (!alive()) return;
+      if (drop && !failure) discard = edit;
+      await flush(true);
+    },
+    async saveCopy() {
+      const edit = blocked();
+      if (running) await running;
+      if (
+        !edit?.local ||
+        edit !== blocked() ||
+        failure !== undefined ||
+        !started
+      )
+        return;
+      await flush(true, edit);
+    },
+    async open(id: string, cancelled: () => boolean) {
+      if (running) await running;
+      if (cancelled() || !alive()) return false;
+      await flush(true);
+      if (
+        !alive() ||
+        cancelled() ||
+        failure === "load" ||
+        !confirmed.has(id) ||
+        !observed.has(id)
+      )
+        return false;
+      dispatch(switchWorkspace(id));
+      if (selectActiveWorkspaceId(getState()) !== id) return false;
+      if (getState().pages.at(-1)?.name !== "chat")
+        dispatch(push({ name: "chat" }));
+      return true;
+    },
+    stop() {
+      stopped = true;
+      window.clearTimeout(timer);
+      stopWatching();
+    },
+  };
+}

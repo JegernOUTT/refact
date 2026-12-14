@@ -541,7 +541,7 @@ export const ChatSettingsDropdown: React.FC<ChatSettingsDropdownProps> = ({
 
       <KitPopover.Content
         align="end"
-        className={classNames(kit.popover, styles.content)}
+        className={styles.content}
         maxHeight="min(640px, calc(100dvh - 2 * var(--rf-space-5)))"
         maxWidth="min(380px, calc(100vw - var(--rf-space-4)))"
         scrollable={false}

@@ -1,5 +1,7 @@
 import { useEffect, useMemo, useState } from "react";
 import { shallowEqual } from "react-redux";
+import { isAppCatalog } from "../../services/refact/apps";
+import { selectBusProjection } from "../../services/refact/eventBus/store";
 import type { RootState } from "../../app/store";
 import { visibleText } from "../../components/ChatContent/ToolCard/safeText";
 import { useAppDispatch, useAppSelector } from "../../hooks";
@@ -276,11 +278,13 @@ export function displayInfoForSurface(
   const chatId = surfaceKey.slice("chat:".length);
   const tab = tabsById.get(chatId);
   if (tab) {
+    const title = nonBlank(tab.title) ?? "New Chat";
     return {
       ...tab,
+      title,
       ...threadContext(threads[chatId]),
       mode: threads[chatId]?.mode ?? tab.mode,
-      tooltip: tab.title,
+      tooltip: title,
       kind: "chat",
       activity: threads[chatId]?.activity ?? tab.activity,
     };
@@ -367,6 +371,21 @@ function useBrowserFavicons(
 
 export function useTabDisplay() {
   const views = useAppSelector((state) => state.apps.views);
+  const catalog = useAppSelector((state) =>
+    selectBusProjection<unknown>(state, { topic: "apps.catalog" }),
+  );
+  const appNames = useMemo(
+    () =>
+      isAppCatalog(catalog)
+        ? new Map(
+            catalog.apps.map(({ manifest }) => [
+              manifest.app_id,
+              manifest.name,
+            ]),
+          )
+        : undefined,
+    [catalog],
+  );
   const tabs = useAppSelector(selectTabsDisplayData);
   const threads = useAppSelector(selectThreadDisplayMetadata);
   const history = useAppSelector(selectHistoryChats);
@@ -436,7 +455,7 @@ export function useTabDisplay() {
   return (key: SurfaceKey) =>
     views[key]
       ? {
-          title: views[key].name,
+          title: appNames?.get(views[key].appId) ?? views[key].name,
           kind: "app" as const,
           unreadNotificationCount: 0,
         }

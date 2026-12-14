@@ -68,7 +68,7 @@
     var(--rf-overlay-viewport-max-height)
   );
   overflow-y: auto;
-  padding: var(--rf-space-1);
+  padding: var(--rf-popup-inset);
   color: var(--rf-color-fg);
   background: var(--rf-surface-overlay);
   border: var(--rf-hairline) solid var(--rf-border-strong);

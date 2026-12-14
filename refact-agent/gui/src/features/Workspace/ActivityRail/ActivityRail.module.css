@@ -8,7 +8,8 @@
   height: 100%;
   min-height: 0;
   padding: var(--rf-space-2) 0;
-  overflow: hidden;
+  overflow-y: auto;
+  scrollbar-width: none;
   background: var(--rf-surface-1);
   border-right: var(--rf-hairline) solid var(--rf-border);
 }

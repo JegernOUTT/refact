@@ -2,9 +2,15 @@ import {
   openTask,
   addPlannerChat,
   closeTask,
+  taskSseEventReceived,
 } from "../features/Tasks/tasksSlice";
 import { afterEach, describe, expect, it } from "vitest";
 import { setUpStore } from "./store";
+import {
+  createWorkspace,
+  switchWorkspace,
+  workspaceHasSurface,
+} from "../features/Workspace/namedWorkspaces";
 import { createChatWithId } from "../features/Chat/Thread/actions";
 import { setCurrentProjectInfo } from "../features/Chat/currentProject";
 import { push, selectCurrentPage } from "../features/Pages/pagesSlice";
@@ -354,7 +360,7 @@ describe("single-layer workspace migration", () => {
     });
     expect(store.getState().chat.current_thread_id).toBe("pane-a");
   });
-  it("allows thirty files in addition to fifty already open chats", () => {
+  it("retains all open chats and files past the former 30-file threshold", () => {
     let state = workspaceSlice.getInitialState();
     for (let i = 0; i < 50; i++)
       state = workspaceSlice.reducer(state, actions.openTab(`chat:${i}`));
@@ -363,7 +369,11 @@ describe("single-layer workspace migration", () => {
     const root = state.groups["chat:0"]?.root;
     expect(root && collectTabIds(root)).toHaveLength(80);
     state = workspaceSlice.reducer(state, actions.openTab("file:/overflow"));
-    expect(state.groups["chat:0"]?.root).toEqual(root);
+    const extended = state.groups["chat:0"]?.root;
+    expect(extended && collectTabIds(extended)).toEqual([
+      ...(root ? collectTabIds(root) : []),
+      "file:/overflow",
+    ]);
   });
   it("live edits keep manually opened editors and previous live files reachable", () => {
     const { store } = setup();
@@ -473,6 +483,32 @@ describe("real Task pane lifecycle", () => {
     );
     const group = store.getState().workspace.groups["chat:pane-a"];
     expect(group && collectTabIds(group.root)).not.toContain("task:owned-task");
+  });
+  it("keeps shared tasks open but removes deleted tasks from inactive layouts", () => {
+    const { store, leafId } = setup();
+    store.dispatch(openTask({ id: "shared", name: "Shared" }));
+    const copy = createWorkspace({ name: "Review", copy: true });
+    store.dispatch(copy);
+    store.dispatch(
+      actions.closePaneTab({
+        tabId: "chat:pane-a",
+        leafId,
+        surfaceKey: "task:shared",
+      }),
+    );
+    expect(store.getState().tasksUI.openTasks.map((task) => task.id)).toContain(
+      "shared",
+    );
+    store.dispatch(
+      taskSseEventReceived({ type: "task_deleted", task_id: "shared" }),
+    );
+    store.dispatch(switchWorkspace("default"));
+    expect(workspaceHasSurface(store.getState().workspace, "task:shared")).toBe(
+      false,
+    );
+    expect(workspaceHasSurface(loadPersistedWorkspace(), "task:shared")).toBe(
+      false,
+    );
   });
   it("explicit Task UI close removes its real owned surface", () => {
     const { store } = setup();

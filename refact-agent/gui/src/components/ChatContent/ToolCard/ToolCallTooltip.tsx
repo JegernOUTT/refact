@@ -8,6 +8,7 @@ import React, {
 import { formatToolDisplayName } from "../../../utils/toolNameAliases";
 import type { ToolCall } from "../../../services/refact/types";
 import { Portal } from "../../Portal";
+import { crossingHoverGap, onHoverInterrupt } from "../../ui/hover";
 import styles from "./ToolCallTooltip.module.css";
 
 const DELAY_MS = 10000;
@@ -64,9 +65,10 @@ export const ToolCallTooltip: React.FC<ToolCallTooltipProps> = ({
 }) => {
   const [visible, setVisible] = useState(false);
   const [pos, setPos] = useState({ x: 0, y: 0 });
-  const openTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
-  const closeTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const wrapperRef = useRef<HTMLDivElement>(null);
+  const popupRef = useRef<HTMLDivElement>(null);
+  const timer = useRef<number>();
+  const stopWatching = useRef<() => void>();
 
   const toolName = formatToolDisplayName(toolCall.function.name ?? "unknown");
   const entries = useMemo(
@@ -74,76 +76,45 @@ export const ToolCallTooltip: React.FC<ToolCallTooltipProps> = ({
     [toolCall, visible],
   );
 
-  const clearOpenTimer = useCallback(() => {
-    if (openTimerRef.current) {
-      clearTimeout(openTimerRef.current);
-      openTimerRef.current = null;
-    }
+  const clear = useCallback(() => {
+    window.clearTimeout(timer.current);
+    stopWatching.current?.();
+    stopWatching.current = undefined;
   }, []);
+  useEffect(() => clear, [clear]);
 
-  const clearCloseTimer = useCallback(() => {
-    if (closeTimerRef.current) {
-      clearTimeout(closeTimerRef.current);
-      closeTimerRef.current = null;
-    }
-  }, []);
-
-  const scheduleClose = useCallback(() => {
-    clearCloseTimer();
-    closeTimerRef.current = setTimeout(() => {
-      setVisible(false);
-    }, 100);
-  }, [clearCloseTimer]);
-
-  const cancelClose = useCallback(() => {
-    clearCloseTimer();
-  }, [clearCloseTimer]);
-
-  const handleWrapperEnter = useCallback(() => {
-    cancelClose();
-    openTimerRef.current = setTimeout(() => {
-      if (wrapperRef.current) {
-        const rect = wrapperRef.current.getBoundingClientRect();
-        setPos({ x: rect.left, y: rect.top - 8 });
-      }
+  const dismiss = () => {
+    clear();
+    setVisible(false);
+  };
+  const enter = () => {
+    window.clearTimeout(timer.current);
+    if (visible) return;
+    stopWatching.current?.();
+    stopWatching.current = onHoverInterrupt(dismiss);
+    timer.current = window.setTimeout(() => {
+      const rect = wrapperRef.current?.getBoundingClientRect();
+      if (!rect) return;
+      setPos({ x: rect.left, y: rect.top - 8 });
       setVisible(true);
     }, DELAY_MS);
-  }, [cancelClose]);
-
-  const handleWrapperLeave = useCallback(() => {
-    clearOpenTimer();
-    scheduleClose();
-  }, [clearOpenTimer, scheduleClose]);
-
-  const handlePopupEnter = useCallback(() => {
-    cancelClose();
-  }, [cancelClose]);
-
-  const handlePopupLeave = useCallback(() => {
-    scheduleClose();
-  }, [scheduleClose]);
-
-  useEffect(() => {
-    return () => {
-      clearOpenTimer();
-      clearCloseTimer();
-    };
-  }, [clearOpenTimer, clearCloseTimer]);
+  };
+  const leave = (event: React.MouseEvent) => {
+    window.clearTimeout(timer.current);
+    if (crossingHoverGap(event, wrapperRef.current, popupRef.current)) {
+      timer.current = window.setTimeout(dismiss, 100);
+    } else dismiss();
+  };
 
   return (
-    <div
-      ref={wrapperRef}
-      onMouseEnter={handleWrapperEnter}
-      onMouseLeave={handleWrapperLeave}
-    >
+    <div ref={wrapperRef} onMouseEnter={enter} onMouseLeave={leave}>
       {children}
       {visible && (
         <Portal>
           <div
+            ref={popupRef}
             className={styles.tooltipPopup}
             style={{ left: pos.x, top: pos.y, transform: "translateY(-100%)" }}
-            onMouseEnter={handlePopupEnter}
-            onMouseLeave={handlePopupLeave}
           >
             <div className={styles.toolName}>{toolName}</div>
             {entries.length > 0 && (

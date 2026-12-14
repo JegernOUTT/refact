@@ -1,3 +1,4 @@
+import { http, HttpResponse } from "msw";
 import type { act as DomAct } from "react-dom/test-utils";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { STUB_CAPS_RESPONSE } from "../../__fixtures__/caps";
@@ -7,6 +8,7 @@ import { Toolbar } from "../../components/Toolbar/Toolbar";
 import { useAppSelector } from "../../hooks/useAppSelector";
 import type { WhoamiSession } from "../../services/refact/authApi";
 import { setEventBusAccount } from "../../services/refact/eventBus/account";
+import { server } from "../../utils/mockServer";
 import {
   act as rtlAct,
   render,
@@ -438,6 +440,11 @@ describe("App workspace page permissions", () => {
 
   it("requires current caps and drops the member workspace immediately on bus revocation", async () => {
     vi.unstubAllGlobals();
+    server.use(
+      http.get("*/v1/workspaces", () =>
+        HttpResponse.json({ workspaces: [], defaultUnavailable: true }),
+      ),
+    );
     const bus = catalogEventBus({
       "catalog.caps": {
         schema_version: 1,
@@ -478,6 +485,10 @@ describe("App workspace page permissions", () => {
         });
       });
       await screen.findByRole("toolbar", { name: "Workspace toolbar" });
+      expect(store.getState().workspaceSync).toMatchObject({
+        ready: true,
+        defaultUnavailable: true,
+      });
       act(() => {
         store.dispatch(push({ name: "knowledge graph" }));
       });

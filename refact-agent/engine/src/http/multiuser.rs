@@ -29,6 +29,7 @@ use crate::http::resource_guard;
 mod tests;
 
 const CALLER_HEADER: &str = "x-refact-multiuser-caller";
+const WORKSPACE_CALLER_HEADER: &str = "x-refact-workspace-caller";
 const DISABLE_HEADER: &str = "x-refact-multiuser-disable";
 const PROJECT_HEADER: &str = "x-refact-project-id";
 const UNAVAILABLE: StatusCode = StatusCode::SERVICE_UNAVAILABLE;
@@ -448,6 +449,30 @@ fn anonymous(path: &str, method: &Method) -> bool {
     }
 }
 
+fn workspace_caller_matches(identity: &RequestIdentity, headers: &HeaderMap) -> bool {
+    if !headers.contains_key(WORKSPACE_CALLER_HEADER) {
+        return true;
+    }
+    let Some(expected) = single(headers, WORKSPACE_CALLER_HEADER) else {
+        return false;
+    };
+    match &identity.caller {
+        Caller::Owner if identity.mode == MultiUserMode::Off => expected == "off:owner",
+        Caller::Owner => identity.account().is_some_and(|account| {
+            expected.strip_prefix("on:owner:") == Some(account.id().as_str())
+        }),
+        Caller::Account(account) => {
+            let prefix = if account.role == AccountRole::Admin {
+                "on:admin:"
+            } else {
+                "on:user:"
+            };
+            expected.strip_prefix(prefix) == Some(account.id.as_str())
+        }
+        Caller::Unauthenticated => false,
+    }
+}
+
 async fn authorize(
     app: &AppState,
     identity: &RequestIdentity,
@@ -456,6 +481,32 @@ async fn authorize(
 ) -> Result<(), StatusCode> {
     let verb = request.method();
     let auth = path.starts_with("/auth/");
+    if matches!(path, "/workspaces" | "/workspaces/:workspace_id") {
+        if identity.caller == Caller::Unauthenticated
+            || (identity.mode == MultiUserMode::Off && !identity.is_host_owner())
+        {
+            return Err(StatusCode::UNAUTHORIZED);
+        }
+        if identity.root.is_none() || identity.project.is_none() {
+            return Err(DENIED);
+        }
+        let headers = request.headers();
+        if !workspace_caller_matches(identity, headers) {
+            return Err(DENIED);
+        }
+        if headers.contains_key(header::ORIGIN)
+            && !(identity.is_host_owner() && browser_origin(headers) == Origin::TrustedIde)
+        {
+            let transport = if identity.forwarded
+                && single(headers, "origin").is_some_and(|origin| origin.starts_with("https://"))
+            {
+                TrustedTransport::Https
+            } else {
+                TrustedTransport::Http
+            };
+            verify_browser_same_origin(headers, transport).map_err(|_| DENIED)?;
+        }
+    }
     if path == "/access/check" {
         return if *verb == Method::POST
             && identity.forwarded

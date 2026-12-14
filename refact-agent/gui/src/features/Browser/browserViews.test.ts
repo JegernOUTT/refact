@@ -10,6 +10,11 @@ import { setUpStore } from "../../app/store";
 import { browserApi } from "../../services/refact/browser";
 import { server } from "../../utils/mockServer";
 import { createDefaultChatState } from "../../utils/test-utils";
+import {
+  createWorkspace,
+  switchWorkspace,
+  DEFAULT_WORKSPACE_ID,
+} from "../Workspace/namedWorkspaces";
 import { displayInfoForSurface } from "../Workspace/tabDisplay";
 import {
   openTab,
@@ -22,6 +27,7 @@ import {
   mostRecentChatTab,
 } from "./browserTabTitle";
 import {
+  browserTabCloseStarted,
   openBrowserTabForChat,
   selectProjectBrowserStatus,
 } from "./browserViews";
@@ -166,6 +172,76 @@ describe("browser workspace middleware", () => {
     );
   });
 
+  it("keeps a live hidden view while pruning a stale view from the active workspace", async () => {
+    const chat = createDefaultChatState();
+    const chatId = chat.current_thread_id;
+    const store = setUpStore({ chat });
+    store.dispatch(openTab(`chat:${chatId}`));
+    store.dispatch(showBrowserTabForChat({ chatId, tabId: "hidden" }));
+    store.dispatch(createWorkspace({ name: "Copy", copy: true }));
+    store.dispatch(closeTab("browser:hidden"));
+    store.dispatch(showBrowserTabForChat({ chatId, tabId: "gone" }));
+    const status = {
+      running: true,
+      connected: true,
+      runtime_id: "r",
+      tabs: [tab("hidden")],
+    };
+    const bus = browserEventBus(status);
+    const first = vi.fn();
+    store.dispatch(subscribeToBus({ topic: "browser.status" }, first));
+    bus.start(store);
+    await vi.waitFor(() => expect(first).toHaveBeenCalledTimes(1));
+    expect(selectBrowserViewOwners(store.getState())).toEqual({ gone: chatId });
+    bus.snapshot(browserStatusKey, status);
+    await vi.waitFor(() =>
+      expect(selectBrowserViewOwners(store.getState())).toEqual({}),
+    );
+    store.dispatch(switchWorkspace(DEFAULT_WORKSPACE_ID));
+    expect(selectBrowserViewOwners(store.getState())).toEqual({
+      hidden: chatId,
+    });
+  });
+
+  it("does not let an automatic hint move another chat's background view", () => {
+    const first = createDefaultChatState();
+    const second = createDefaultChatState();
+    const a = first.current_thread_id;
+    const b = second.current_thread_id;
+    const chat = {
+      ...second,
+      open_thread_ids: [a, b],
+      threads: { ...first.threads, ...second.threads },
+    };
+    const store = setUpStore({ chat });
+    store.dispatch(openTab(`chat:${a}`));
+    store.dispatch(showBrowserTabForChat({ chatId: a, tabId: "owned" }));
+    store.dispatch(openTab(`chat:${b}`));
+    store.dispatch(
+      openBrowserTabForChat({ chatId: b, tabId: "owned", automatic: true }),
+    );
+    expect(selectBrowserViewOwners(store.getState())).toEqual({ owned: a });
+    expect(store.getState().browserViews.awaitingTabs).toEqual({});
+    store.dispatch(openBrowserTabForChat({ chatId: b, tabId: "owned" }));
+    expect(selectBrowserViewOwners(store.getState())).toEqual({ owned: b });
+  });
+
+  it("ignores hints for a chat belonging only to another workspace", () => {
+    const chat = createDefaultChatState();
+    const chatId = chat.current_thread_id;
+    const store = setUpStore({ chat });
+    store.dispatch(openTab(`chat:${chatId}`));
+    store.dispatch(createWorkspace({ name: "Second" }));
+    const state = store.getState();
+    expect(state.workspace.tabs).toEqual([]);
+    expect(state.chat.open_thread_ids).toContain(chatId);
+    store.dispatch(
+      openBrowserTabForChat({ chatId, tabId: "hidden", automatic: true }),
+    );
+    expect(store.getState().workspace).toEqual(state.workspace);
+    expect(store.getState().browserViews.awaitingTabs).toEqual({});
+  });
+
   it("opens next to the focused chat when no chat is given", () => {
     const chat = createDefaultChatState();
     const chatId = chat.current_thread_id;
@@ -262,46 +338,55 @@ describe("browser workspace middleware: busy and conflict statuses", () => {
     );
   });
 
-  it("opens a deferred view once the chat snapshot arrives", () => {
-    const chat = createDefaultChatState();
-    const chatId = chat.current_thread_id;
-    chat.threads[chatId].snapshot_received = false;
-    const store = setUpStore({ chat });
-    store.dispatch(openTab(`chat:${chatId}`));
-    store.dispatch(openBrowserTabForChat({ chatId, tabId: "tab-1" }));
-    expect(selectBrowserViewOwners(store.getState())).toEqual({});
-    store.dispatch(
-      applyChatEvent({
-        chat_id: chatId,
-        seq: "1",
-        type: "snapshot",
-        thread: {
-          id: chatId,
-          title: "Test",
-          model: "test-model",
-          mode: "AGENT",
-          tool_use: "agent",
-          boost_reasoning: false,
-          context_tokens_cap: null,
-          include_project_info: true,
-          is_title_generated: false,
-        },
-        runtime: {
-          state: "idle",
-          paused: false,
-          error: null,
-          queue_size: 0,
-          pause_reasons: [],
-          queued_items: [],
-        },
-        messages: [],
-        background_agents: [],
-      }),
-    );
-    expect(selectBrowserViewOwners(store.getState())).toEqual({
-      "tab-1": chatId,
-    });
-  });
+  it.each([false, true])(
+    "replays a deferred view only in the original workspace (switched: %s)",
+    (switched) => {
+      const chat = createDefaultChatState();
+      const chatId = chat.current_thread_id;
+      chat.threads[chatId].snapshot_received = false;
+      const store = setUpStore({ chat });
+      store.dispatch(openTab(`chat:${chatId}`));
+      store.dispatch(openBrowserTabForChat({ chatId, tabId: "tab-1" }));
+      expect(selectBrowserViewOwners(store.getState())).toEqual({});
+      if (switched)
+        store.dispatch(createWorkspace({ name: "Copy", copy: true }));
+      store.dispatch(
+        applyChatEvent({
+          chat_id: chatId,
+          seq: "1",
+          type: "snapshot",
+          thread: {
+            id: chatId,
+            title: "Test",
+            model: "test-model",
+            mode: "AGENT",
+            tool_use: "agent",
+            boost_reasoning: false,
+            context_tokens_cap: null,
+            include_project_info: true,
+            is_title_generated: false,
+          },
+          runtime: {
+            state: "idle",
+            paused: false,
+            error: null,
+            queue_size: 0,
+            pause_reasons: [],
+            queued_items: [],
+          },
+          messages: [],
+          background_agents: [],
+        }),
+      );
+      expect(selectBrowserViewOwners(store.getState())).toEqual(
+        switched
+          ? {}
+          : {
+              "tab-1": chatId,
+            },
+      );
+    },
+  );
 });
 
 describe("browser workspace middleware: shell tab events", () => {
@@ -361,6 +446,18 @@ describe("browser workspace middleware: shell tab events", () => {
     expect(leafOf("t1")?.activeTabId).toBe("browser:t1");
   });
 
+  it("keeps a delayed leave-page prompt in its original workspace", () => {
+    const { store, history, chatId } = storeWithWindow(["t1"]);
+    store.dispatch(browserTabCloseStarted("t1"));
+    store.dispatch(createWorkspace({ name: "Other", copy: true }));
+    store.dispatch(closeTab("browser:t1"));
+    expect(selectBrowserViewOwners(store.getState())).toEqual({});
+    applyShellFixture(store, history.next(beforeunload("t1", false)));
+    expect(selectBrowserViewOwners(store.getState())).toEqual({});
+    store.dispatch(switchWorkspace(DEFAULT_WORKSPACE_ID));
+    expect(selectBrowserViewOwners(store.getState())).toEqual({ t1: chatId });
+  });
+
   it("shows a foreground popup right after its opener and activates it", () => {
     const { store, history, leafOf } = storeWithWindow(["t1", "t2"]);
     applyShellFixture(store, history.next(created("p1", "t1", "foreground")));
@@ -405,6 +502,24 @@ describe("browser workspace middleware: shell tab events", () => {
     );
     expect(Object.keys(selectBrowserViewOwners(store.getState()))).toEqual([
       "t2",
+    ]);
+  });
+
+  it("removes a closed tab from both layouts without pruning live hidden views", () => {
+    const { store, history } = storeWithWindow(["shared", "hidden"]);
+    store.dispatch(createWorkspace({ name: "Copy", copy: true }));
+    store.dispatch(closeTab("browser:hidden"));
+    expect(Object.keys(selectBrowserViewOwners(store.getState()))).toEqual([
+      "shared",
+    ]);
+    applyShellFixture(
+      store,
+      history.next({ type: "tab_closed", tab_id: "shared", reason: "page" }),
+    );
+    expect(selectBrowserViewOwners(store.getState())).toEqual({});
+    store.dispatch(switchWorkspace(DEFAULT_WORKSPACE_ID));
+    expect(Object.keys(selectBrowserViewOwners(store.getState()))).toEqual([
+      "hidden",
     ]);
   });
 

@@ -46,6 +46,7 @@ import {
 import { TrajectoryButton } from "../Trajectory";
 import { TextAreaWithChips } from "../TextAreaWithChips";
 import { selectHost } from "../../features/Config/configSlice";
+import { usePaneSurfaceFocused } from "../../features/Workspace/PaneHeaderContext";
 import { useEventsBusForIDE } from "../../hooks/useEventBusForIDE";
 import { Form } from "./Form";
 import { ChatPersistenceWarning } from "./ChatPersistenceWarning";
@@ -340,8 +341,10 @@ export const ChatForm: React.FC<ChatFormProps> = ({
     () => planAppContexts(stagedAppContexts).included.length > 0,
     [stagedAppContexts],
   );
+  const paneFocused = usePaneSurfaceFocused();
   const autoFocusOnce = useAutoFocusOnce();
   const autoFocus =
+    paneFocused &&
     autoFocusOnce &&
     !document.activeElement?.matches(
       '[aria-label="Workspace toolbar"] :is([role="tab"], [data-pane-tab-overflow])',

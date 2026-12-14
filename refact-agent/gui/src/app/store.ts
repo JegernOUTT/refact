@@ -9,6 +9,7 @@ import { browserShellApi } from "../services/refact/browserShellApi";
 import { appsSlice } from "../features/Apps/appsSlice";
 import { appsApi } from "../services/refact/apps";
 import { surfaceSessionMiddleware } from "../features/Workspace/surfaceSessionState";
+import { workspaceSyncReducer } from "../features/Workspace/sharedWorkspaceStatus";
 import { combineSlices, configureStore } from "@reduxjs/toolkit";
 import { storage } from "./storage";
 import { registerPendingSubmissionStore } from "../features/Chat/PendingSubmission/state";
@@ -164,6 +165,7 @@ const rootReducer = combineSlices(
     // tipOfTheDay: persistedTipOfTheDayReducer,
     [tipOfTheDaySlice.reducerPath]: persistedTipOfTheDayReducer,
     [workspaceSlice.reducerPath]: persistedWorkspaceReducer,
+    workspaceSync: workspaceSyncReducer,
     config: configReducer,
     active_file: activeFileReducer,
     current_project: currentProjectInfoReducer,
@@ -253,14 +255,50 @@ const rootPersistConfig = {
 
 const APPLY_CHAT_EVENT_ACTION = "chatThread/applyChatEvent";
 
-const workspaceInvariantReducer = (state: ReturnType<typeof rootReducer>) => {
+type AppState = ReturnType<typeof rootReducer>;
+
+const workspaceInvariantReducer = (
+  state: AppState,
+  previous?: Partial<AppState>,
+): AppState => {
+  if (
+    previous?.chat &&
+    state.workspace === previous.workspace &&
+    state.chat.open_thread_ids === previous.chat.open_thread_ids &&
+    state.config === previous.config &&
+    state.tasksUI === previous.tasksUI &&
+    state.pages === previous.pages &&
+    (!state.tasksUI.openTasks.length ||
+      state.chat.threads === previous.chat.threads)
+  )
+    return state;
   const capabilities = selectCapabilities(state as RootState);
-  const nextWorkspace = reconcileWorkspaceState(
-    state.workspace,
-    state.chat.open_thread_ids,
-    capabilities,
-    selectWorkspaceContextChatIds(state),
-  );
+  const context = selectWorkspaceContextChatIds(state);
+  const reconcile = (layout: PersistedWorkspaceState) =>
+    reconcileWorkspaceState(
+      layout,
+      state.chat.open_thread_ids,
+      capabilities,
+      context,
+    );
+  let nextWorkspace = reconcile(state.workspace);
+  const catalog = nextWorkspace.catalog;
+  if (
+    catalog &&
+    (!previous?.chat ||
+      state.chat.open_thread_ids !== previous.chat.open_thread_ids ||
+      state.config !== previous.config ||
+      state.workspace.catalog !== previous.workspace?.catalog ||
+      state.tasksUI !== previous.tasksUI)
+  ) {
+    const inactive = catalog.inactive.map((item) => {
+      const layout = reconcile(item.layout);
+      return layout === item.layout ? item : { ...item, layout };
+    });
+    if (inactive.some((item, index) => item !== catalog.inactive[index])) {
+      nextWorkspace = { ...nextWorkspace, catalog: { ...catalog, inactive } };
+    }
+  }
 
   if (nextWorkspace === state.workspace) {
     return state;
@@ -268,13 +306,17 @@ const workspaceInvariantReducer = (state: ReturnType<typeof rootReducer>) => {
 
   return {
     ...state,
-    workspace: { ...state.workspace, ...nextWorkspace },
+    workspace: nextWorkspace,
   };
 };
 
 const persistedReducer = persistReducer<ReturnType<typeof rootReducer>>(
   rootPersistConfig,
-  (state, action) => workspaceInvariantReducer(rootReducer(state, action)),
+  (state, action) =>
+    workspaceInvariantReducer(
+      rootReducer(state, action),
+      action.type.startsWith("@@redux/INIT") ? undefined : state,
+    ),
 );
 
 export type RootState = ReturnType<typeof persistedReducer>;

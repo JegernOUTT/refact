@@ -69,6 +69,17 @@ export const appsSlice = createSlice({
       state.pendingBindings ??= {};
       state.pendingBindings[action.payload.bindingId] = action.payload.pending;
     },
+    appBindingRemoved(
+      state,
+      action: PayloadAction<{ chatId: string; bindingId: string }>,
+    ) {
+      const { chatId, bindingId } = action.payload;
+      const key = `app:${bindingId}`;
+      if (state.views[key]?.chatId !== chatId) return;
+      Reflect.deleteProperty(state.views, key);
+      if (state.pendingBindings)
+        Reflect.deleteProperty(state.pendingBindings, bindingId);
+    },
     workspaceSaveStatus(
       state,
       action: PayloadAction<{
@@ -132,6 +143,7 @@ export const appsSlice = createSlice({
 export const {
   appViewOpened,
   appBindingPending,
+  appBindingRemoved,
   appContextStaged,
   appContextRemoved,
   appContextsCleared,

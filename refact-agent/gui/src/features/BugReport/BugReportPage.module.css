@@ -107,9 +107,8 @@
 .pathsList {
   display: flex;
   flex-direction: column;
-  gap: var(--rf-space-2);
-  padding: var(--rf-space-1);
-  min-width: 280px;
+  gap: var(--rf-row-gap);
+  min-width: min(280px, 100%);
 }
 
 .pathsEmpty {

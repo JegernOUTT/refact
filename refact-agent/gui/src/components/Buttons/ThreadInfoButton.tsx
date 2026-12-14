@@ -9,7 +9,6 @@ import {
   KitPanel,
   KitRow,
   KitStaticRow,
-  kit,
 } from "../ComposerKit";
 import { useCopyToClipboard } from "../../hooks/useCopyToClipboard";
 import {
@@ -92,13 +91,7 @@ export const ThreadInfoButton: React.FC<ThreadInfoButtonProps> = ({
           disabled={isDisabled}
         />
       </Popover.Trigger>
-      <Popover.Content
-        side="top"
-        align="end"
-        sideOffset={8}
-        maxWidth="340px"
-        className={kit.popover}
-      >
+      <Popover.Content side="top" align="end" sideOffset={8} maxWidth="340px">
         <KitHeader title="Thread" />
         {chatId && <ThreadInfo chatId={chatId} />}
       </Popover.Content>

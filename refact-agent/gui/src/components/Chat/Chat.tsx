@@ -53,6 +53,7 @@ import {
   selectCapabilities,
   selectHost,
 } from "../../features/Config/configSlice";
+import { usePaneSurfaceActive } from "../../features/Workspace/PaneHeaderContext";
 import { TerminalPanel } from "../../features/Workspace/TerminalPanel";
 import { resolveWorkspaceDockAvailability } from "../../features/Workspace/workspaceAvailability";
 import { selectPanelsForced } from "../../features/Workspace/workspaceSlice";
@@ -77,12 +78,14 @@ export const Chat: React.FC<ChatProps> = (props) => {
   const denied = useAppSelector((state) =>
     selectBusAccessDenied(state, { topic: "chat.thread", chat_id: chatId }),
   );
+  const active = usePaneSurfaceActive();
   useEffect(() => {
+    if (!active) return;
     dispatch(registerVisibleChatMount({ chatId }));
     return () => {
       dispatch(unregisterVisibleChatMount({ chatId }));
     };
-  }, [dispatch, chatId]);
+  }, [dispatch, chatId, active]);
   const composerId =
     useAppSelector(
       (state) => selectRuntimeById(state, chatId)?.client_draft_id,

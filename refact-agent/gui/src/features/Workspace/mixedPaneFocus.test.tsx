@@ -84,7 +84,7 @@ describe("mixed Task and Chat pane focus convergence", () => {
       }),
     ).toBeNull();
   });
-  it("lets only the focused active Task synchronize while retaining two real Task workspaces", async () => {
+  it("lets only the focused active Task synchronize and restores its selected chat on remount", async () => {
     localStorage.clear();
     sessionStorage.clear();
     setProjectStorageNamespace(undefined);
@@ -312,7 +312,11 @@ describe("mixed Task and Chat pane focus convergence", () => {
       );
     });
     await settles("hidden-control");
-    expect(within(taskB).getByTestId("chat-probe-agent-b")).not.toBeVisible();
+    expect(within(taskB).getByLabelText("Task b")).not.toBeVisible();
+    expect(
+      within(taskB).queryByTestId("chat-probe-agent-b"),
+    ).not.toBeInTheDocument();
+    expect(within(taskA).getByTestId("chat-probe-agent-a")).toBeVisible();
     expect(
       within(taskB).getByTestId("chat-probe-hidden-control"),
     ).toBeVisible();
@@ -322,6 +326,14 @@ describe("mixed Task and Chat pane focus convergence", () => {
       );
     });
     await settles("agent-b");
+    expect(within(taskB).getByRole("tab", { name: "Chat" })).toHaveAttribute(
+      "data-state",
+      "active",
+    );
+    expect(within(taskB).getByTestId("chat-probe-agent-b")).toBeVisible();
+    expect(
+      within(taskB).queryByTestId("chat-probe-hidden-control"),
+    ).not.toBeInTheDocument();
     const before = switches().length;
     act(() => {
       store.dispatch(switchToThread({ id: "regular", openTab: false }));

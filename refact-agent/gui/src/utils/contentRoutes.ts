@@ -1,11 +1,27 @@
+import { createAction } from "@reduxjs/toolkit";
 import { parseRefactLink } from "../contexts/internalLinkUtils";
-import type { RootState } from "../app/store";
-import type { Page } from "../features/Pages/pagesSlice";
+import type { AppDispatch, RootState } from "../app/store";
+import { parseAuthRoute } from "../features/Auth/authRoute";
+import {
+  push,
+  selectCurrentPage,
+  type Page,
+} from "../features/Pages/pagesSlice";
+import {
+  createWorkspace,
+  selectActiveWorkspaceId,
+  switchWorkspace,
+} from "../features/Workspace/namedWorkspaces";
+import {
+  selectSharedWorkspaceIds,
+  selectWorkspaceSyncEnabled,
+} from "../features/Workspace/sharedWorkspaceStatus";
 import { selectFocusedWorkspaceSurfaceKey } from "../features/Workspace/workspaceSlice";
 
 export type ContentRoute =
   | { type: "chat"; id: string }
   | { type: "task"; id: string; cardId?: string }
+  | { type: "workspace"; id: string }
   | { type: "app"; id: string }
   | { type: "file"; path: string }
   | { type: "page"; path: string };
@@ -38,6 +54,7 @@ const pages: Record<string, Page> = {
 export const contentRoutePage = (path: string): Page | undefined =>
   Object.prototype.hasOwnProperty.call(pages, path) ? pages[path] : undefined;
 const validId = (id: string) => /^[A-Za-z0-9_-]{1,128}$/u.test(id);
+const workspaceMount = /^\/(?:p\/[A-Za-z0-9_-]+\/)?$/u;
 const validPath = (path: string) =>
   path.length > 0 &&
   path.length <= 8192 &&
@@ -58,7 +75,10 @@ export function parseContentRoute(hash: string): ContentRoute | null {
     }
     const id = decodeURIComponent(parts[1] ?? "");
     if (!validId(id)) return null;
-    if ((parts[0] === "chat" || parts[0] === "app") && parts.length === 2)
+    if (
+      parts.length === 2 &&
+      (parts[0] === "chat" || parts[0] === "app" || parts[0] === "workspace")
+    )
       return { type: parts[0], id };
     if (parts[0] === "task") {
       if (parts.length === 2) return { type: "task", id };
@@ -90,25 +110,40 @@ export function contentRouteHref(
   route: ContentRoute,
   pathname = window.location.pathname,
 ): string {
+  if (route.type === "workspace" && !workspaceMount.test(pathname)) return "";
   const hash = buildContentRoute(route);
   return hash ? `${pathname}${hash}` : "";
 }
+
+export const isReservedContentHash = (hash: string) =>
+  parseAuthRoute(hash).type !== "none" ||
+  /^#\/share(?:$|[^a-z0-9_-])/iu.test(hash);
 
 export function routeFromContentLink(href: string): ContentRoute | null {
   if (href.startsWith("refact://")) {
     const target = parseRefactLink(href);
     return target && target.type !== "worktree" ? target : null;
   }
-  if (href.startsWith("#/")) return parseContentRoute(href);
+  if (href.startsWith("#/")) {
+    const route = parseContentRoute(href);
+    return route?.type === "workspace" && !contentRouteHref(route)
+      ? null
+      : route;
+  }
   try {
     const url = new URL(href, window.location.href);
     if (
       url.origin !== window.location.origin ||
       url.pathname !== window.location.pathname ||
-      url.search
+      url.search ||
+      url.username ||
+      url.password
     )
       return null;
-    return parseContentRoute(url.hash);
+    const route = parseContentRoute(url.hash);
+    return route?.type === "workspace" && !workspaceMount.test(url.pathname)
+      ? null
+      : route;
   } catch {
     return null;
   }
@@ -121,8 +156,7 @@ export function selectContentRoute(state: RootState): ContentRoute | null {
     return { type: "task", id: page.taskId, cardId: page.cardId };
   if (page.name === "chat") {
     const surface = selectFocusedWorkspaceSurfaceKey(state);
-    if (surface?.startsWith("chat:"))
-      return { type: "chat", id: surface.slice(5) };
+    if (surface?.startsWith("chat:")) return contentRouteForSurface(surface);
     if (surface?.startsWith("task:")) {
       const taskId = surface.slice(5);
       const cardId = state.workspace.contentCardByTask?.[taskId] ?? undefined;
@@ -132,7 +166,8 @@ export function selectContentRoute(state: RootState): ContentRoute | null {
       if (
         !cardId &&
         state.workspace.contentTaskView?.[taskId] === "chat" &&
-        activeChat
+        activeChat &&
+        validId(activeChat.chatId)
       )
         return { type: "chat", id: activeChat.chatId };
       return { type: "task", id: taskId, cardId };
@@ -162,8 +197,10 @@ export const isPrimaryContentClick = (event: {
   !event.altKey;
 
 export function contentRouteForSurface(surface: string): ContentRoute | null {
-  if (surface.startsWith("chat:"))
-    return { type: "chat", id: surface.slice(5) };
+  if (surface.startsWith("chat:")) {
+    const id = surface.slice(5);
+    return validId(id) ? { type: "chat", id } : null;
+  }
   if (surface.startsWith("task:"))
     return { type: "task", id: surface.slice(5) };
   if (surface.startsWith("file:"))
@@ -171,3 +208,34 @@ export function contentRouteForSurface(surface: string): ContentRoute | null {
   if (surface === "buddy:home") return { type: "page", path: "buddy" };
   return null;
 }
+
+export function selectWorkspaceRouteId(state: RootState): string | null {
+  if (
+    state.config.host !== "web" ||
+    selectCurrentPage(state)?.name !== "chat" ||
+    !selectWorkspaceSyncEnabled(state)
+  )
+    return null;
+  const id = selectActiveWorkspaceId(state);
+  return validId(id) && selectSharedWorkspaceIds(state).includes(id)
+    ? id
+    : null;
+}
+
+export const workspaceRouteSelected = createAction<string>(
+  "contentRoutes/workspaceSelected",
+);
+
+export const openLocalWorkspace =
+  (workspace: string | ReturnType<typeof createWorkspace>) =>
+  (dispatch: AppDispatch, getState: () => RootState) => {
+    const id = typeof workspace === "string" ? workspace : workspace.payload.id;
+    dispatch(
+      typeof workspace === "string" ? switchWorkspace(workspace) : workspace,
+    );
+    const state = getState();
+    if (selectActiveWorkspaceId(state) !== id) return;
+    if (selectCurrentPage(state)?.name !== "chat")
+      dispatch(push({ name: "chat" }));
+    dispatch(workspaceRouteSelected(id));
+  };

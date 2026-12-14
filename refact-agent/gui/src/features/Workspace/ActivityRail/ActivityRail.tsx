@@ -61,6 +61,7 @@ import {
 } from "../workspaceAvailability";
 import styles from "./ActivityRail.module.css";
 import { DaemonConsoleIcon } from "./DaemonConsoleIcon";
+import { WorkspaceSwitcher } from "../WorkspaceSwitcher";
 import { canSubscribe } from "../../../services/refact/eventBus/account";
 import { daemonConsoleUrl } from "./daemonConsoleUrl";
 
@@ -203,6 +204,7 @@ export function ActivityRail() {
       if (
         currentThread &&
         currentThread.thread.messages.length === 0 &&
+        !state.workspace.catalog &&
         !hasOpenFiles
       ) {
         dispatch(closeThread({ id: chatId }));
@@ -261,6 +263,11 @@ export function ActivityRail() {
           />
         </Tooltip>
       </div>
+      {host === "web" && (
+        <div className={styles.slot}>
+          <WorkspaceSwitcher placement="rail" className={styles.button} />
+        </div>
+      )}
       {RAIL_ITEMS.map((item) => {
         const badgeCount =
           item.id === "python"

@@ -8,7 +8,6 @@ import {
   KitProgress,
   KitSection,
   KitTabs,
-  kit,
 } from "../ComposerKit";
 import classNames from "classnames";
 import React, { useState } from "react";
@@ -315,7 +314,6 @@ const DefaultHoverTriggerContent: React.FC<{
         </ComposerTrigger>
       </Popover.Trigger>
       <Popover.Content
-        className={kit.popover}
         side="top"
         align="end"
         maxWidth="300px"

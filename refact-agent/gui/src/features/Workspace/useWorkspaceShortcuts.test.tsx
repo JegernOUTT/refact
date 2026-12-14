@@ -3,6 +3,12 @@ import { Provider } from "react-redux";
 import { fireEvent, renderHook } from "@testing-library/react";
 import { describe, expect, it } from "vitest";
 
+import { push } from "../Pages/pagesSlice";
+import {
+  createWorkspace,
+  selectActiveWorkspaceId,
+  selectWorkspaceZoom,
+} from "./namedWorkspaces";
 import { setUpStore } from "../../app/store";
 import { createChatWithId } from "../Chat/Thread";
 import { updateConfig } from "../Config/configSlice";
@@ -33,6 +39,30 @@ function renderShortcuts() {
 }
 
 describe("useWorkspaceShortcuts", () => {
+  it("switches layouts, returns to the previous workspace and zooms without taking text undo", () => {
+    const { store, rerender } = renderShortcuts();
+    store.dispatch(push({ name: "chat" }));
+    const second = createWorkspace({ name: "QA", copy: true });
+    store.dispatch(second);
+    rerender();
+    fireEvent.keyDown(window, { key: "1", altKey: true });
+    expect(selectActiveWorkspaceId(store.getState())).toBe("default");
+    fireEvent.keyDown(window, { key: "0", altKey: true });
+    expect(selectActiveWorkspaceId(store.getState())).toBe(second.payload.id);
+    const input = document.createElement("textarea");
+    document.body.appendChild(input);
+    try {
+      fireEvent.keyDown(input, { key: "z", altKey: true });
+      fireEvent.keyDown(window, { key: "z", ctrlKey: true });
+      expect(selectWorkspaceZoom(store.getState())).toBeNull();
+    } finally {
+      input.remove();
+    }
+    fireEvent.keyDown(window, { key: "Ω", code: "KeyZ", altKey: true });
+    expect(selectWorkspaceZoom(store.getState())).toBe("chat:chat-a");
+    fireEvent.keyDown(window, { key: "Escape" });
+    expect(selectWorkspaceZoom(store.getState())).toBeNull();
+  });
   it("opens Python workspace with Ctrl+5", () => {
     const { store } = renderShortcuts();
     fireEvent.keyDown(window, { key: "5", ctrlKey: true });

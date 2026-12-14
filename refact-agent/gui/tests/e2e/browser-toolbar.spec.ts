@@ -160,8 +160,12 @@ for (const deviceScaleFactor of [1, 1.8]) {
         );
         const toolbar = page.getByRole("toolbar", { name: "Browser toolbar" });
         const pane = page.locator("[data-workspace-leaf-id]").filter({
-          has: page.locator('[data-surface-key="browser:tab-fixture"]'),
+          has: page.locator('[data-surface-key^="browser:"]'),
         });
+        const original = pane.locator(
+          '[data-surface-key="browser:tab-fixture"]',
+        );
+        await expect(original).toBeVisible();
         const menuButton = toolbar.getByRole("button", {
           name: "Browser menu",
         });
@@ -218,10 +222,37 @@ for (const deviceScaleFactor of [1, 1.8]) {
         await expect
           .poll(operations)
           .toEqual([expect.objectContaining({ op: "new" })]);
-        await expect(panels).toHaveCount(2);
+        await expect(panels).toHaveCount(1);
+        await expect(
+          pane.getByRole("tabpanel", { name: "New tab", exact: true }),
+        ).toBeVisible();
+        await expect(
+          page
+            .getByRole("tablist", { name: "Workspace tabs" })
+            .getByRole("tab"),
+        ).toHaveCount(1);
         await expect(
           page.getByRole("tab", { name: "New tab", exact: true }),
+        ).toHaveCount(0);
+        await paneControls
+          .getByRole("button", { name: "Switch tabs: New tab" })
+          .click();
+        const choices = page.getByRole("menuitem");
+        await expect(choices).toHaveCount(2);
+        await expect(
+          page.getByRole("menuitem", { name: "New tab" }),
+        ).toHaveAttribute("aria-current", "true");
+        await page.getByRole("menuitem", { name: "Fixture page" }).click();
+        await expect(original).toBeVisible();
+        await expect(panels).toHaveCount(1);
+        await expect(
+          paneControls.getByRole("button", {
+            name: "Switch tabs: Fixture page",
+          }),
         ).toBeVisible();
+        expect(await operations()).toEqual([
+          expect.objectContaining({ op: "new" }),
+        ]);
 
         const more = page.getByRole("button", { name: "More new actions" });
         const moreHit = await centerHit(more);

@@ -1,20 +1,15 @@
-.popup {
-  padding: 0;
-}
-
 .popupBody {
   display: flex;
   min-height: 0;
   flex: 1 1 auto;
   flex-direction: column;
-  margin: calc(-1 * var(--rf-space-3));
+  gap: var(--rf-row-gap);
 }
 
 .popupSearch {
   flex: 0 0 auto;
   height: var(--rf-control-h);
-  margin: var(--rf-space-2);
-  padding: 0 var(--rf-space-2);
+  padding: 0 var(--rf-row-pad);
   color: var(--rf-color-fg);
   background: var(--rf-surface-1);
   border: var(--rf-hairline) solid var(--rf-border);
@@ -36,19 +31,18 @@
   composes: scrollbarThin from "../../../../components/shared/scrollbar.module.css";
   min-height: 0;
   flex: 1 1 auto;
-  padding-bottom: var(--rf-space-2);
   overflow-y: auto;
 }
 
 .popupHeader {
-  padding: var(--rf-space-2) var(--rf-space-3) var(--rf-space-1);
+  padding: var(--rf-space-2) var(--rf-row-pad) var(--rf-space-1);
   color: var(--rf-color-muted);
   font: var(--rf-weight-semibold) var(--rf-text-1) / var(--rf-line-1)
     var(--rf-font-ui);
 }
 
 .popupHeader[data-depth="1"] {
-  padding-inline-start: calc(var(--rf-space-3) + var(--rf-space-4));
+  padding-inline-start: calc(var(--rf-row-pad) + var(--rf-space-4));
   font-weight: var(--rf-weight-medium);
 }
 
@@ -58,18 +52,18 @@
   height: var(--rf-control-h-sm);
   align-items: center;
   gap: var(--rf-space-2);
-  padding: 0 var(--rf-space-2) 0 var(--rf-space-3);
+  padding: 0 var(--rf-row-pad);
   color: var(--rf-color-fg);
   cursor: default;
   user-select: none;
 }
 
 .popupRow[data-depth="1"] {
-  padding-inline-start: calc(var(--rf-space-3) + var(--rf-space-4));
+  padding-inline-start: calc(var(--rf-row-pad) + var(--rf-space-4));
 }
 
 .popupRow[data-depth="2"] {
-  padding-inline-start: calc(var(--rf-space-3) + 2 * var(--rf-space-4));
+  padding-inline-start: calc(var(--rf-row-pad) + 2 * var(--rf-space-4));
 }
 
 .popupRow[data-active="true"] {

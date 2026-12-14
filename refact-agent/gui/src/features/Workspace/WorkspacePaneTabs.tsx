@@ -14,15 +14,21 @@ import {
   type PaneNavigationEntry,
   type PaneTabOwner,
 } from "./PaneTabStrip";
-import { isSplittableSurface, type SurfaceKey } from "./surfaceKey";
+import {
+  isChatBoundSurface,
+  isSplittableSurface,
+  type SurfaceKey,
+} from "./surfaceKey";
 import {
   closeTab,
   closePaneTab,
   selectActiveTabId,
+  selectWorkspaceFocusedChatId,
   selectTabs,
   selectWorkspaceGroups,
   setActiveTab,
 } from "./workspaceSlice";
+import { paneTabId } from "./paneTabIds";
 import { usePaneTabGeometry } from "./usePaneTabGeometry";
 import type { PaneTabFitChange } from "./paneTabFit";
 import styles from "./WorkspacePaneTabs.module.css";
@@ -91,14 +97,24 @@ export function WorkspaceToolbarTabs({
   const groups = useAppSelector(selectWorkspaceGroups);
   const activeTabId = useAppSelector(selectActiveTabId);
   const page = useAppSelector(selectCurrentPage);
+  const focusedChatId = useAppSelector(selectWorkspaceFocusedChatId);
+  const navigable = (key: SurfaceKey) =>
+    !isChatBoundSurface(key) || key.startsWith("app:standalone:");
   const ownerBySurface: Record<SurfaceKey, PaneTabOwner> = {};
+  const leaves: LeafPane[] = [];
   const surfaceKeys: SurfaceKey[] = [];
   const visit = (node: PaneNode, tabId: SurfaceKey) => {
     if (node.kind === "split") {
       node.children.forEach((child) => visit(child, tabId));
       return;
     }
-    for (const key of node.tabIds) {
+    const tabIds = node.tabIds.filter(navigable);
+    if (
+      tabId === activeTabId &&
+      (node.tabIds.length === 0 || tabIds.length > 0)
+    )
+      leaves.push({ ...node, tabIds });
+    for (const key of tabIds) {
       if (key in ownerBySurface) continue;
       ownerBySurface[key] = { tabId, leaf: node };
       surfaceKeys.push(key);
@@ -109,53 +125,68 @@ export function WorkspaceToolbarTabs({
     if (group) visit(group.root, tabId);
   }
   for (const key of tabs) {
-    if (isSplittableSurface(key) && !surfaceKeys.includes(key))
+    if (!(key in ownerBySurface) && navigable(key) && isSplittableSurface(key))
       surfaceKeys.push(key);
   }
   const activeGroup = activeTabId ? groups[activeTabId] : undefined;
-  const leaves: LeafPane[] = [];
-  const collectLeaves = (node: PaneNode) => {
-    if (node.kind === "leaf") leaves.push(node);
-    else node.children.forEach(collectLeaves);
-  };
-  if (activeGroup) collectLeaves(activeGroup.root);
-  const { slotRef, sections, targets } = usePaneTabGeometry(
-    page?.name === "chat" && activeGroup ? activeTabId : null,
-    JSON.stringify(leaves.map((pane) => pane.id)),
-  );
   const focusedLeaf = activeGroup
     ? findLeaf(activeGroup.root, activeGroup.focusedLeafId)
     : null;
+  const focusedKey =
+    focusedLeaf?.activeTabId ?? focusedLeaf?.tabIds[0] ?? activeTabId;
+  const selectedKey =
+    focusedKey && !navigable(focusedKey) && focusedChatId
+      ? `chat:${focusedChatId}`
+      : focusedKey;
+  const focusedPane =
+    leaves.find((pane) => selectedKey && pane.tabIds.includes(selectedKey)) ??
+    leaves[0];
+  const projectPanes =
+    activeGroup &&
+    page?.name === "chat" &&
+    leaves.length > 0 &&
+    !(activeGroup.root.kind === "split" && leaves.length === 1);
+  const { slotRef, sections, targets } = usePaneTabGeometry(
+    projectPanes ? activeTabId : null,
+    JSON.stringify(leaves.map((pane) => pane.id)),
+  );
   const leaf: LeafPane = {
     kind: "leaf",
     id: "toolbar",
     tabIds: surfaceKeys,
     activeTabId:
-      focusedLeaf?.activeTabId ??
-      focusedLeaf?.tabIds[0] ??
-      (activeTabId && isSplittableSurface(activeTabId) ? activeTabId : null),
+      selectedKey && surfaceKeys.includes(selectedKey) ? selectedKey : null,
   };
+  const [focusKey, setFocusKey] = useState<SurfaceKey | null>(null);
+  useLayoutEffect(() => {
+    if (!focusKey) return;
+    document.getElementById(paneTabId("toolbar", focusKey))?.focus();
+    setFocusKey(null);
+  }, [focusKey]);
   const activate = (key: SurfaceKey) => {
     dispatch(setActiveTab(key));
     if (page?.name !== "chat") dispatch(push({ name: "chat" }));
   };
-  const entries: PaneNavigationEntry[] = [];
   const selected = page && page.name !== "chat" ? null : undefined;
   const strip = (
     <PaneTabStrip
       onFitChange={onFitChange}
       leaf={leaf}
       tabId={activeTabId ?? "workspace-navigation"}
-      navigationEntries={entries}
       selectedNavigationKey={selected}
       onActivateLeaf={activate}
+      onFocusTab={setFocusKey}
       hidePaneActions
       ownerBySurface={ownerBySurface}
       tablistLabel="Workspace tabs"
     />
   );
   const foreignEntries: PaneNavigationEntry[] = surfaceKeys
-    .filter((key) => !leaves.some((pane) => pane.tabIds.includes(key)))
+    .filter(
+      (key) =>
+        projectPanes &&
+        (!(key in ownerBySurface) || ownerBySurface[key].tabId !== activeTabId),
+    )
     .map((key) => ({
       key,
       surfaceKey: key,
@@ -180,25 +211,25 @@ export function WorkspaceToolbarTabs({
       role="group"
       aria-label="Workspace toolbar tabs"
     >
-      {activeGroup && page?.name === "chat" ? (
+      {projectPanes ? (
         leaves.map((pane, index) => {
           const section = sections?.find((item) => item.id === pane.id);
           const target = targets[pane.id];
-          const focused = pane.id === (focusedLeaf?.id ?? leaves[0]?.id);
+          const focused = pane === focusedPane;
+          const active = focused ? selectedKey : pane.activeTabId;
           const content = (
             <PaneTabStrip
               onFitChange={section ? onFitChange : undefined}
-              leaf={{ ...pane, id: "toolbar" }}
+              leaf={{ ...pane, id: "toolbar", activeTabId: active }}
               tabId={activeTabId ?? "workspace-navigation"}
-              navigationEntries={focused ? [...foreignEntries, ...entries] : []}
-              selectedNavigationKey={focused ? selected : undefined}
+              navigationEntries={focused ? foreignEntries : []}
+              selectedNavigationKey={
+                active && !pane.tabIds.includes(active) ? null : undefined
+              }
               onActivateLeaf={activate}
+              onFocusTab={setFocusKey}
               hidePaneActions
-              ownerBySurface={Object.fromEntries(
-                pane.tabIds
-                  .filter((key) => key in ownerBySurface)
-                  .map((key) => [key, ownerBySurface[key]]),
-              )}
+              ownerBySurface={ownerBySurface}
               tablistLabel={
                 index === 0
                   ? "Workspace tabs"

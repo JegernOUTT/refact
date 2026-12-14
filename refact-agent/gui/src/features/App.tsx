@@ -17,6 +17,8 @@ import {
 } from "./Chat";
 import { WorkspaceView } from "./Workspace/WorkspaceView";
 import { WorkspaceShell } from "./Workspace/WorkspaceShell";
+import { useSharedWorkspaces } from "./Workspace/useSharedWorkspaces";
+import { WorkspaceSyncNotice } from "./Workspace/WorkspaceSyncNotice";
 
 import {
   useAppSelector,
@@ -339,14 +341,14 @@ const WorkspaceApp: React.FC<AppProps> = ({ style }: AppProps) => {
 
   const canAccessApp =
     providerBootstrap.canAccessApp && (!isMember || !isAuthError);
-  useBuddyWorkDeepLink(canAccessApp && isLoggedIn);
-  const deepLink = useChatDeepLink(
-    canAccessApp && isLoggedIn,
-    !window.location.hash,
-  );
+  const shared = useSharedWorkspaces(canAccessApp && isLoggedIn);
+  const canNavigate = canAccessApp && isLoggedIn && !shared.pending;
+  useBuddyWorkDeepLink(canNavigate);
+  const deepLink = useChatDeepLink(canNavigate, !window.location.hash);
   const contentRouting = useContentRouting(
-    canAccessApp && isLoggedIn && !deepLink.pending,
+    canNavigate && !deepLink.pending,
     activeTabRestored,
+    shared.open,
   );
   const navigation = useInternalNavigation();
   const hadAppAccessRef = useRef(canAccessApp);
@@ -540,7 +542,7 @@ const WorkspaceApp: React.FC<AppProps> = ({ style }: AppProps) => {
 
   useEffect(() => {
     if (restoredActiveTabRef.current) return;
-    if (!canAccessApp || !isLoggedIn) return;
+    if (!canNavigate) return;
     if (contentRouting.hasInitialTarget) {
       restoredActiveTabRef.current = true;
       setActiveTabRestored(true);
@@ -599,11 +601,10 @@ const WorkspaceApp: React.FC<AppProps> = ({ style }: AppProps) => {
     }
   }, [
     threadIds,
-    canAccessApp,
+    canNavigate,
     contentRouting.hasInitialTarget,
     dispatch,
     focusedWorkspaceChatId,
-    isLoggedIn,
     openTasks,
   ]);
 
@@ -647,6 +648,17 @@ const WorkspaceApp: React.FC<AppProps> = ({ style }: AppProps) => {
     >
       {restrictedStartup ? (
         restrictedStartup
+      ) : shared.pending ? (
+        shared.issue === "load" ? (
+          <ErrorState
+            title="Couldn’t load shared workspaces"
+            retry={
+              <Button onClick={() => shared.recover(false)}>Retry sync</Button>
+            }
+          />
+        ) : (
+          <LoadingState label="Loading workspaces…" variant="full" />
+        )
       ) : showStartupSplash ? (
         <SplashScreen
           status={providerBootstrap.status}
@@ -654,6 +666,14 @@ const WorkspaceApp: React.FC<AppProps> = ({ style }: AppProps) => {
         />
       ) : (
         <>
+          {shared.issue && (
+            <WorkspaceSyncNotice
+              issue={shared.issue}
+              recover={shared.recover}
+              saveCopy={shared.canSaveCopy ? shared.saveCopy : undefined}
+              volatile={shared.volatile}
+            />
+          )}
           <MaybeWorkspaceShell
             enabled={showWorkspaceShell}
             toolbar={
@@ -704,7 +724,7 @@ const WorkspaceApp: React.FC<AppProps> = ({ style }: AppProps) => {
                 />
               )}
               {contentRouting.pending && (
-                <LoadingState label="Opening chat…" variant="full" />
+                <LoadingState label="Opening link…" variant="full" />
               )}
               {!contentRouting.pending && pageSwitching && <ChatLoading />}
               {!pageHidden && renderedPage.name === "history" && <Dashboard />}

@@ -13,7 +13,8 @@
   flex: none;
   justify-content: space-between;
   height: 40px;
-  padding-inline: var(--rf-space-2);
+  padding-inline: var(--rf-space-2)
+    var(--chat-pane-actions-width, var(--rf-space-2));
   border-bottom: var(--rf-hairline) solid var(--rf-border);
   font-variant-numeric: tabular-nums;
   white-space: nowrap;
@@ -161,7 +162,8 @@
 @container trajectory (max-width:500px) {
   .bar {
     height: 37px;
-    padding-inline: var(--rf-space-1);
+    padding-inline: var(--rf-space-1)
+      var(--chat-pane-actions-width, var(--rf-space-1));
   }
   .cluster,
   .cluster [data-pane-sharing] {

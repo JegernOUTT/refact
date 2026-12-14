@@ -16,7 +16,6 @@ import {
   ensureLiveEditSplit,
   focusPane,
   MAX_GROUP_LEAVES,
-  MAX_WORKSPACE_TABS,
   hydrateWorkspace,
   openTab,
   reconcileWorkspace,
@@ -1066,33 +1065,29 @@ describe("workspaceSlice", () => {
     );
   });
 
-  test("openTab enforces file admission limits without dropping open chats", () => {
+  test("opens more than 30 files and 50 chats without dropping or duplicating surfaces", () => {
+    const fileCount = 64;
+    const chatCount = 96;
     let state = reducer(undefined, { type: "@@INIT" });
-    for (let index = 0; index <= MAX_WORKSPACE_TABS; index += 1) {
+    for (let index = 0; index < fileCount; index += 1) {
       state = reducer(state, openTab(makeSurfaceKey("file", `/file-${index}`)));
     }
     expect(state.tabs).toEqual(["file:/file-0"]);
     expect(renderedSurfaces(state)).toEqual(
-      Array.from(
-        { length: MAX_WORKSPACE_TABS },
-        (_, index) => `file:/file-${index}`,
-      ),
+      Array.from({ length: fileCount }, (_, index) => `file:/file-${index}`),
     );
     expect(selectFocusedWorkspaceSurfaceKey(rootState(state))).toBe(
-      `file:/file-${MAX_WORKSPACE_TABS - 1}`,
+      `file:/file-${fileCount - 1}`,
     );
-    for (let index = 0; index < 50; index += 1) {
+    for (let index = 0; index < chatCount; index += 1) {
       state = reducer(state, openTab(chat(String(index))));
     }
     expect(renderedSurfaces(state)).toEqual([
-      ...Array.from(
-        { length: MAX_WORKSPACE_TABS },
-        (_, index) => `file:/file-${index}`,
-      ),
-      ...Array.from({ length: 50 }, (_, index) => chat(String(index))),
+      ...Array.from({ length: fileCount }, (_, index) => `file:/file-${index}`),
+      ...Array.from({ length: chatCount }, (_, index) => chat(String(index))),
     ]);
     state = reducer(state, openTab(chat("25")));
-    expect(renderedSurfaces(state)).toHaveLength(MAX_WORKSPACE_TABS + 50);
+    expect(renderedSurfaces(state)).toHaveLength(fileCount + chatCount);
     expect(selectFocusedWorkspaceSurfaceKey(rootState(state))).toBe(chat("25"));
   });
 
@@ -1639,7 +1634,7 @@ describe("all seven pane-capable surfaces", () => {
       expect(renderedSurfaces(restored)).toEqual([key]);
     },
   );
-  test("file capacity does not block other kinds and rejection does not detach source", () => {
+  test("moves the 31st file without dropping other kinds and rejects unknown targets without detaching", () => {
     let state = reducer(undefined, openTab("chat:a"));
     for (let index = 0; index < 30; index++)
       state = reducer(state, openTab(`file:/${index}`));
@@ -1659,26 +1654,28 @@ describe("all seven pane-capable surfaces", () => {
         },
       },
     };
+    const target = {
+      tabId: "chat:a",
+      leafId: "root",
+      surfaceKey: "file:/overflow",
+    };
+    for (const move of [
+      addSurfaceToPane(target),
+      splitPaneWithSurface({ ...target, dir: "row" }),
+    ]) {
+      const next = reducer(source, move);
+      expect(next.tabs).toEqual(["chat:a"]);
+      expect(renderedSurfaces(next).sort()).toEqual(
+        renderedSurfaces(source).sort(),
+      );
+      expect(selectFocusedWorkspaceSurfaceKey(rootState(next))).toBe(
+        target.surfaceKey,
+      );
+    }
+    const invalid = { ...target, leafId: "missing" };
+    expect(reducer(source, addSurfaceToPane(invalid))).toEqual(source);
     expect(
-      reducer(
-        source,
-        addSurfaceToPane({
-          tabId: "chat:a",
-          leafId: "root",
-          surfaceKey: "file:/overflow",
-        }),
-      ),
-    ).toEqual(source);
-    expect(
-      reducer(
-        source,
-        splitPaneWithSurface({
-          tabId: "chat:a",
-          leafId: "root",
-          surfaceKey: "file:/overflow",
-          dir: "row",
-        }),
-      ),
+      reducer(source, splitPaneWithSurface({ ...invalid, dir: "row" })),
     ).toEqual(source);
   });
   test("prunes only closed chats and explicit owned files, preserves independent surfaces", () => {

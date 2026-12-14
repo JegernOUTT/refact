@@ -49,7 +49,11 @@
 
 .inner {
   min-width: 0;
-  padding: var(--rf-space-3);
+  padding: var(--rf-popup-inset);
+}
+
+.sheet {
+  --rf-sheet-inset: var(--rf-popup-inset);
 }
 
 .innerNoScroll {

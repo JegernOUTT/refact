@@ -1,5 +1,6 @@
 import type { Middleware } from "@reduxjs/toolkit";
 import { collectTabIds } from "../ChatPanes/panesTree";
+import { selectNamedWorkspaces } from "./namedWorkspaces";
 import { useCallback, useSyncExternalStore, type SetStateAction } from "react";
 import { useStore } from "react-redux";
 import type { RootState } from "../../app/store";
@@ -32,18 +33,21 @@ export const surfaceSessionMiddleware: Middleware<object, RootState> =
     ) {
       sessions.delete(sessionKey(api));
     } else if (original.workspace !== state.workspace) {
-      const paths = (workspace: RootState["workspace"]) =>
-        new Set([
-          ...workspace.tabs,
-          ...Object.values(workspace.groups).flatMap((group) =>
-            group ? collectTabIds(group.root) : [],
-          ),
-        ]);
-      const remaining = paths(state.workspace);
       const registry = sessions.get(sessionKey(api));
+      if (!registry?.size) return result;
+      const paths = (workspace: RootState["workspace"]) =>
+        new Set(
+          selectNamedWorkspaces({ workspace }).flatMap(({ layout }) => [
+            ...layout.tabs,
+            ...Object.values(layout.groups).flatMap((group) =>
+              group ? collectTabIds(group.root) : [],
+            ),
+          ]),
+        );
+      const remaining = paths(state.workspace);
       for (const key of paths(original.workspace)) {
         if (key.startsWith("file:") && !remaining.has(key))
-          registry?.delete(key.slice(5));
+          registry.delete(key.slice(5));
       }
     }
     return result;

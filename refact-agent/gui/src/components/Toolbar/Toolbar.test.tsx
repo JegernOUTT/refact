@@ -13,6 +13,11 @@ import {
 } from "../../features/Chat/Thread";
 import { isLocalDraftChatId } from "../../features/Chat/Thread/draftSettings";
 import { push } from "../../features/Pages/pagesSlice";
+import {
+  createWorkspace,
+  selectActiveWorkspaceId,
+  selectWorkspaceZoom,
+} from "../../features/Workspace/namedWorkspaces";
 import { provideSessionPermissions } from "../../features/Auth/AuthGate/authPermissions";
 import { openTask } from "../../features/Tasks";
 import {
@@ -441,7 +446,7 @@ describe("Toolbar pane-only workspace navigation", () => {
     expect(selectFocusedWorkspaceSurfaceKey(view.store.getState())).toBe(chatA);
   });
 
-  it("offers chat and task navigation on dashboard in the top rich row", async () => {
+  it("hides chat and task tabs on Home without closing the layout", async () => {
     useToolbarHandlers();
     const view = renderToolbar({ type: "dashboard" });
     const chatA = makeSurfaceKey("chat", "chat-a");
@@ -456,11 +461,12 @@ describe("Toolbar pane-only workspace navigation", () => {
     });
     rerenderToolbar(view, { type: "dashboard" });
 
-    expect(
-      screen.getByRole("tablist", { name: "Workspace tabs" }),
-    ).toBeInTheDocument();
-    expect(screen.getByRole("tab", { name: /Chat Alpha/ })).toBeInTheDocument();
-    expect(screen.getByRole("tab", { name: /Task Alpha/ })).toBeInTheDocument();
+    expect(screen.queryByRole("tablist")).not.toBeInTheDocument();
+    expect(screen.queryByRole("tab")).not.toBeInTheDocument();
+    expect(view.store.getState().workspace.tabs).toContain(chatA);
+    expect(view.store.getState().tasksUI.openTasks).toContainEqual(
+      expect.objectContaining({ id: "task-a" }),
+    );
     await view.user.keyboard("{Escape}");
     expect(
       screen.queryByRole("button", { name: "Home" }),
@@ -471,6 +477,39 @@ describe("Toolbar pane-only workspace navigation", () => {
     expect(
       screen.getByRole("button", { name: "More new actions" }),
     ).toBeInTheDocument();
+  });
+
+  it("creates a chat in Default from Home, not the last selected layout", async () => {
+    useToolbarHandlers();
+    const view = renderToolbar({ type: "dashboard" });
+    act(() => {
+      view.store.dispatch(createWorkspace({ name: "Other" }));
+    });
+    expect(selectActiveWorkspaceId(view.store.getState())).not.toBe("default");
+    await view.user.click(screen.getByRole("button", { name: "New Chat" }));
+    const state = view.store.getState();
+    expect(selectActiveWorkspaceId(state)).toBe("default");
+    expect(selectFocusedWorkspaceSurfaceKey(state)).toBe(
+      `chat:${state.chat.current_thread_id}`,
+    );
+    expect(state.pages.at(-1)).toEqual({ name: "chat" });
+  });
+
+  it("hides tabs in chat zoom and keeps Restore layout accessible", async () => {
+    useToolbarHandlers();
+    const { store, user } = renderToolbar({ type: "chat", id: "zoom" });
+    act(() => {
+      store.dispatch(createChatWithId({ id: "zoom", title: "Zoom test" }));
+      store.dispatch(openTab("chat:zoom"));
+      store.dispatch(setActiveTab("chat:zoom"));
+    });
+    expect(screen.getByRole("tablist")).toBeInTheDocument();
+    await user.click(screen.getByRole("button", { name: "Zoom chat" }));
+    expect(selectWorkspaceZoom(store.getState())).toBe("chat:zoom");
+    expect(screen.queryByRole("tablist")).toBeNull();
+    await user.click(screen.getByRole("button", { name: "Restore layout" }));
+    expect(selectWorkspaceZoom(store.getState())).toBeNull();
+    expect(screen.getByRole("tablist")).toBeInTheDocument();
   });
 
   it("keeps the empty dashboard free of tabs and legacy panel launchers", () => {

@@ -22,9 +22,12 @@ import {
   makeBrowserTabSurfaceKey,
 } from "../Workspace/surfaceKey";
 import {
+  selectActiveWorkspaceId,
+  workspaceHasSurface,
+} from "../Workspace/namedWorkspaces";
+import {
   canInsertBrowserTab,
   canShowBrowserTabForChat,
-  closeTab,
   insertBrowserTab,
   isBrowserViewHeldByVisibleChat,
   pruneBrowserTabSurfaces,
@@ -363,12 +366,27 @@ export const selectChatHasUsableBrowserView = (
   );
 };
 
+const selectAllBrowserViewOwners = createSelector(
+  [
+    selectBrowserViewOwners,
+    (state: RootState) => state.workspace.catalog?.inactive,
+  ],
+  (active, inactive): Record<string, string> => {
+    if (!inactive?.length) return active;
+    const owners: Record<string, string> = {};
+    for (const { layout } of inactive)
+      Object.assign(owners, selectBrowserViewOwners({ workspace: layout }));
+    return Object.assign(owners, active);
+  },
+);
+
 export const browserWorkspaceMiddleware: Middleware = (api) => {
   const dispatch = api.dispatch as AppDispatch;
   const getState = () => api.getState() as RootState;
   const pending = new Map<
     string,
     {
+      workspaceId: string;
       chatId: string;
       tabId: string;
       automatic: boolean;
@@ -392,9 +410,17 @@ export const browserWorkspaceMiddleware: Middleware = (api) => {
       return;
     }
     const state = getState();
-    if (!state.chat.open_thread_ids.includes(chatId)) return;
+    if (
+      !state.chat.open_thread_ids.includes(chatId) ||
+      ((automatic || state.workspace.catalog !== undefined) &&
+        !workspaceHasSurface(state.workspace, `chat:${chatId}`)) ||
+      (automatic &&
+        isBrowserViewHeldByVisibleChat(state.workspace, chatId, tabId))
+    )
+      return;
     if (!state.chat.threads[chatId]?.snapshot_received) {
       pending.set(`${chatId}\n${tabId}`, {
+        workspaceId: selectActiveWorkspaceId(state),
         chatId,
         tabId,
         automatic,
@@ -404,12 +430,13 @@ export const browserWorkspaceMiddleware: Middleware = (api) => {
       return;
     }
     if (
-      automatic &&
-      isBrowserViewHeldByVisibleChat(state.workspace, chatId, tabId)
-    )
-      return;
-    if (
-      !canShowBrowserTabForChat(state.workspace, chatId, tabId, false, leafId)
+      !canShowBrowserTabForChat(
+        state.workspace,
+        chatId,
+        tabId,
+        automatic,
+        leafId,
+      )
     ) {
       dispatch(setInformation(BROWSER_VIEW_CAP_NOTICE));
       return;
@@ -447,6 +474,11 @@ export const browserWorkspaceMiddleware: Middleware = (api) => {
       return;
     }
     const byAgent = event.initiator === "agent";
+    if (
+      byAgent &&
+      isBrowserViewHeldByVisibleChat(state.workspace, chatId, tabId)
+    )
+      return;
     const placement = {
       chatId,
       tabId,
@@ -478,7 +510,8 @@ export const browserWorkspaceMiddleware: Middleware = (api) => {
       dispatch(setActiveTab(makeBrowserTabSurfaceKey(tabId)));
     else if (chatId)
       dispatch(insertBrowserTab({ chatId, tabId, activate: true }));
-    else if (closing) dispatch(openBrowserTabForChat({ tabId }));
+    else if (closing && !selectAllBrowserViewOwners(state)[tabId])
+      dispatch(openBrowserTabForChat({ tabId }));
   };
 
   const recordAgentActivity = (
@@ -504,11 +537,13 @@ export const browserWorkspaceMiddleware: Middleware = (api) => {
 
   const dropClosedTab = (tabId: string) => {
     misses.delete(tabId);
-    if (
-      isValidBrowserTabId(tabId) &&
-      selectBrowserViewOwners(getState())[tabId]
-    )
-      dispatch(closeTab(makeBrowserTabSurfaceKey(tabId)));
+    const owners = selectAllBrowserViewOwners(getState());
+    if (isValidBrowserTabId(tabId) && owners[tabId])
+      dispatch(
+        pruneBrowserTabSurfaces({
+          liveTabIds: Object.keys(owners).filter((id) => id !== tabId),
+        }),
+      );
   };
 
   const pruneStale = (
@@ -518,7 +553,7 @@ export const browserWorkspaceMiddleware: Middleware = (api) => {
     if (!status.running || !status.connected || status.busy) return;
     const live = new Set(status.tabs.map((tab) => tab.tab_id));
     const state = getState();
-    const owners = selectBrowserViewOwners(state);
+    const owners = selectAllBrowserViewOwners(state);
     const showing = new Set(state.browserViews.showingChats);
     const keep: string[] = [];
     let stale = false;
@@ -598,13 +633,16 @@ export const browserWorkspaceMiddleware: Middleware = (api) => {
       }
     } else if (browserShowFinished.match(action)) {
       for (const [tabId, owner] of Object.entries(
-        selectBrowserViewOwners(getState()),
+        selectAllBrowserViewOwners(getState()),
       ))
         if (owner === action.payload) misses.delete(tabId);
     }
     for (const [key, intent] of pending) {
       const state = getState();
-      if (!state.chat.open_thread_ids.includes(intent.chatId)) {
+      if (
+        intent.workspaceId !== selectActiveWorkspaceId(state) ||
+        !state.chat.open_thread_ids.includes(intent.chatId)
+      ) {
         pending.delete(key);
       } else if (state.chat.threads[intent.chatId]?.snapshot_received) {
         pending.delete(key);
@@ -618,11 +656,11 @@ export const browserWorkspaceMiddleware: Middleware = (api) => {
       }
     }
     const state = getState();
-    const owners = selectBrowserViewOwners(state);
+    const owners = selectAllBrowserViewOwners(state);
     for (const [tabId, timer] of waits) {
       if (
         selectBrowserTabAwaitingStatus(state, tabId) &&
-        (owners[tabId] || !selectBrowserViewOwners(before)[tabId])
+        (owners[tabId] || !selectAllBrowserViewOwners(before)[tabId])
       )
         continue;
       window.clearTimeout(timer);

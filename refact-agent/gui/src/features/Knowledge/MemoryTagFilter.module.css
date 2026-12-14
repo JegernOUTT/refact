@@ -21,8 +21,7 @@
 
 .searchRow {
   flex-shrink: 0;
-  padding: var(--rf-space-2);
-  border-bottom: var(--rf-hairline) solid var(--rf-border);
+  padding-bottom: var(--rf-row-gap);
 }
 
 .searchInput {
@@ -49,7 +48,6 @@
   flex: 1;
   flex-direction: column;
   gap: 1px;
-  padding: var(--rf-space-1);
   overflow-y: auto;
 }
 

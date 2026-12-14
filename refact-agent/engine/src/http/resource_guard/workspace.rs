@@ -43,7 +43,7 @@ async fn check(root: &Path, path: &Path, missing: bool) -> Result<(), StatusCode
         .map_err(|_| super::UNAVAILABLE)?
 }
 
-fn check_sync(root: &Path, path: &Path, missing: bool) -> Result<(), StatusCode> {
+pub(super) fn check_sync(root: &Path, path: &Path, missing: bool) -> Result<(), StatusCode> {
     if !root.is_absolute() || !path.is_absolute() {
         return Err(DENIED);
     }
@@ -131,6 +131,8 @@ pub(super) async fn authorize(
     request: &mut Request<Body>,
 ) -> Result<(), StatusCode> {
     match template {
+        // The handler authorizes the stored and proposed records at the requested revision.
+        "/workspaces" | "/workspaces/:workspace_id" => Ok(()),
         "/files/read" => validate_path(root, Path::new(&query::<FileQuery>(request)?.path)).await,
         "/files/open" | "/files/write" | "/files/browse" | "/code-edit" | "/fullpath" => {
             let json = body(request).await?;

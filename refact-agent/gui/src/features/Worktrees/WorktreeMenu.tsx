@@ -10,7 +10,6 @@ import {
   KitSection,
   KitStaticRow,
   KitTooltip,
-  kit,
 } from "../../components/ComposerKit";
 import {
   useDeleteWorktreeMutation,
@@ -242,7 +241,6 @@ export const WorktreeMenu: React.FC<WorktreeMenuProps> = ({
   return (
     <>
       <Popover.Content
-        className={kit.popover}
         side="top"
         align="start"
         sideOffset={8}

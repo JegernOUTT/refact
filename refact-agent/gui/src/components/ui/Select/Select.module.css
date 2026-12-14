@@ -82,7 +82,7 @@
 .viewport {
   max-height: inherit;
   min-width: 0;
-  padding: var(--rf-space-1);
+  padding: var(--rf-popup-inset);
   overflow-y: auto;
 }
 

@@ -1,3 +1,5 @@
+import { useStore } from "react-redux";
+import type { RootState } from "../../app/store";
 import { useConfig } from "../../hooks/useConfig";
 import {
   contentRouteForSurface,
@@ -23,14 +25,25 @@ import {
   Lock,
   TriangleAlert,
 } from "lucide-react";
-import { useMemo, useEffect, useLayoutEffect, useRef, useState } from "react";
+import {
+  useId,
+  useMemo,
+  useEffect,
+  useLayoutEffect,
+  useRef,
+  useState,
+} from "react";
 import {
   Badge,
+  FieldText,
   Icon,
   IconButton,
   Menu,
+  Popover,
   StatusDot,
   Tooltip,
+  VirtualList,
+  type VirtualListHandle,
 } from "../../components/ui";
 import { useAppDispatch } from "../../hooks";
 import {
@@ -62,6 +75,8 @@ import {
 } from "./surfaceKey";
 import {
   addSurfaceToPane,
+  crossesPinnedGroup,
+  reorderTabs,
   closePane,
   closePaneTab,
   closeTab,
@@ -73,7 +88,11 @@ import {
 } from "./workspaceSlice";
 import { PaneHeaderActions } from "./PaneHeaderContext";
 import { panePanelId, paneTabId } from "./paneTabIds";
-import { fitPaneTabs, type PaneTabFitChange } from "./paneTabFit";
+import {
+  fitPaneTabs,
+  paneTabCandidates,
+  type PaneTabFitChange,
+} from "./paneTabFit";
 import styles from "./PaneTabStrip.module.css";
 
 type LocalTab = {
@@ -252,6 +271,7 @@ function LocalTabButton({
 }) {
   const dispatch = useAppDispatch();
   const pointerEnabled = usePointerDragHost();
+  const store = useStore<RootState>();
   const config = useConfig();
   const route = contentRouteForSurface(tab.navigation?.surfaceKey ?? tab.key);
   const href =
@@ -259,6 +279,10 @@ function LocalTabButton({
   const cleanup = useRef<() => void>();
   useEffect(() => () => cleanup.current?.(), []);
   const drop = (key: SurfaceKey | null) => {
+    if (key && crossesPinnedGroup(store.getState().workspace, tabId, key)) {
+      dispatch(reorderTabs({ sourceKey: key, targetKey: tabId }));
+      return;
+    }
     if (tab.navigation !== undefined) {
       if (key) tab.navigation.onDropSurface?.(key);
       return;
@@ -455,12 +479,179 @@ function LocalTabButton({
   );
 }
 
+function TabSearch({
+  tabs,
+  hidden,
+  select,
+}: {
+  tabs: RenderTab[];
+  hidden: RenderTab[];
+  select: (key: string) => void;
+}) {
+  const listId = useId();
+  const list = useRef<VirtualListHandle>(null);
+  const [query, setQuery] = useState("");
+  const [cursor, setCursor] = useState(0);
+  const term = query.trim().toLocaleLowerCase();
+  const matches = term
+    ? tabs.filter(
+        ({ title, display }) =>
+          title.toLocaleLowerCase().includes(term) ||
+          display.tooltip?.toLocaleLowerCase().includes(term),
+      )
+    : hidden;
+  const index = Math.min(cursor, matches.length - 1);
+  useEffect(() => {
+    if (index >= 0) list.current?.scrollIntoView({ index });
+  }, [index, term]);
+  return (
+    <>
+      <FieldText
+        role="combobox"
+        aria-label="Search tabs"
+        aria-controls={listId}
+        aria-expanded="true"
+        aria-autocomplete="list"
+        aria-activedescendant={index >= 0 ? `${listId}-${index}` : undefined}
+        placeholder="Search tabs…"
+        value={query}
+        onChange={(value) => {
+          setQuery(value);
+          setCursor(0);
+        }}
+        onKeyDown={(event) => {
+          if (event.nativeEvent.isComposing || index < 0) return;
+          if (event.key === "Enter") {
+            event.preventDefault();
+            select(matches[index].key);
+          } else if (event.key === "ArrowDown" || event.key === "ArrowUp") {
+            event.preventDefault();
+            const step = event.key === "ArrowDown" ? 1 : -1;
+            setCursor((index + step + matches.length) % matches.length);
+          }
+        }}
+      />
+      <VirtualList
+        id={listId}
+        role="listbox"
+        aria-label="Matching tabs"
+        className={styles.results}
+        density="compact"
+        listRef={list}
+        height={`min(45dvh, ${Math.max(
+          1,
+          Math.min(matches.length, 9),
+        )} * var(--rf-control-h))`}
+        items={matches}
+        emptyMessage="No matching tabs"
+        getItemKey={(tab) => tab.key}
+        renderItem={(tab, i) => (
+          <div
+            id={`${listId}-${i}`}
+            role="option"
+            aria-posinset={i + 1}
+            aria-setsize={matches.length}
+            aria-selected={i === index}
+            className={styles.result}
+            title={tab.display.tooltip ?? tab.title}
+            onMouseDown={(event) => event.preventDefault()}
+            onClick={() => select(tab.key)}
+          >
+            <TabDisplayContent
+              display={tab.display}
+              titleClassName={styles.title}
+            />
+            {tab.display.filePath && (
+              <span className={styles.path}>{tab.display.filePath}</span>
+            )}
+          </div>
+        )}
+      />
+    </>
+  );
+}
+
+function TabOverflow({
+  tabs,
+  hidden,
+  activate,
+}: {
+  tabs: RenderTab[];
+  hidden: RenderTab[];
+  activate: (key: string, focus: boolean) => void;
+}) {
+  const trigger = useRef<HTMLButtonElement>(null);
+  const selection = useRef<string | null>(null);
+  const [open, setOpen] = useState(false);
+  const onCloseAutoFocus = (event: Event) => {
+    const key = selection.current;
+    selection.current = null;
+    if (!key) return;
+    event.preventDefault();
+    trigger.current?.focus();
+    activate(key, true);
+  };
+  const button = (
+    <button
+      type="button"
+      ref={trigger}
+      data-pane-tab-overflow="true"
+      className={styles.overflow}
+      aria-label={`${hidden.length} more pane tabs`}
+    >
+      +{hidden.length}
+    </button>
+  );
+  if (hidden.length <= 8)
+    return (
+      <Menu>
+        <Menu.Trigger asChild>{button}</Menu.Trigger>
+        <Menu.Content onCloseAutoFocus={onCloseAutoFocus}>
+          {hidden.map((tab) => (
+            <Menu.Item
+              title={tab.display.tooltip ?? tab.title}
+              key={tab.key}
+              onSelect={() => {
+                selection.current = tab.key;
+              }}
+            >
+              <TabDisplayContent
+                display={tab.display}
+                titleClassName={styles.title}
+              />
+            </Menu.Item>
+          ))}
+        </Menu.Content>
+      </Menu>
+    );
+  return (
+    <Popover open={open} onOpenChange={setOpen} responsive={false}>
+      <Popover.Trigger asChild>{button}</Popover.Trigger>
+      <Popover.Content
+        align="end"
+        maxWidth="24rem"
+        onCloseAutoFocus={onCloseAutoFocus}
+      >
+        <TabSearch
+          tabs={tabs}
+          hidden={hidden}
+          select={(key) => {
+            selection.current = key;
+            setOpen(false);
+          }}
+        />
+      </Popover.Content>
+    </Popover>
+  );
+}
+
 export function PaneTabStrip({
   leaf,
   tabId,
   navigationEntries = [],
   selectedNavigationKey,
   onActivateLeaf,
+  onFocusTab,
   onFitChange,
   hidePaneActions = false,
   ownerBySurface,
@@ -471,6 +662,7 @@ export function PaneTabStrip({
   navigationEntries?: PaneNavigationEntry[];
   selectedNavigationKey?: string | null;
   onActivateLeaf?: (surfaceKey: SurfaceKey) => void;
+  onFocusTab?: (surfaceKey: SurfaceKey) => void;
   hidePaneActions?: boolean;
   ownerBySurface?: Record<SurfaceKey, PaneTabOwner>;
   tablistLabel?: string;
@@ -485,9 +677,7 @@ export function PaneTabStrip({
   const actions = useRef<HTMLDivElement>(null);
   const preview = useRef<HTMLDivElement>(null);
   const overflowMeasure = useRef<HTMLButtonElement>(null);
-  const overflowTrigger = useRef<HTMLButtonElement>(null);
-  const overflowSelection = useRef<SurfaceKey | null>(null);
-  const [visibleKeys, setVisibleKeys] = useState(leaf.tabIds);
+  const [visibleKeys, setVisibleKeys] = useState<SurfaceKey[]>([]);
   const [minimums, setMinimums] = useState<Record<string, number>>({});
   const [focusKey, setFocusKey] = useState<SurfaceKey | null>(null);
   const activeKey =
@@ -523,26 +713,40 @@ export function PaneTabStrip({
     () => JSON.parse(keySignature) as string[],
     [keySignature],
   );
-  const renderedTabs = tabs.filter(
-    (tab) => visibleKeys.includes(tab.key) || tab.key === activeKey,
+  const candidates = useMemo(
+    () => paneTabCandidates(keys, activeKey),
+    [keys, activeKey],
   );
+  const candidateKeys = new Set(candidates);
+  const measured = tabs.filter((tab) => candidateKeys.has(tab.key));
+  const visible = new Set(visibleKeys);
+  if (activeKey) visible.add(activeKey);
+  const renderedTabs = measured.filter((tab) => visible.has(tab.key));
   const motion = useTabMotion<RenderTab>(
     renderedTabs.map((tab) => tab.key),
     `${tabId}:${leaf.id}`,
   );
-  const labels = JSON.stringify(tabs.map((tab) => [tab.key, tab.display]));
+  const labels = JSON.stringify(
+    measured.map((tab) => [
+      tab.key,
+      tab.display,
+      Boolean(tab.navigation?.onClose),
+    ]),
+  );
   useLayoutEffect(() => {
     const measure = () => {
       if (!header.current || !measures.current) return;
       const width = header.current.clientWidth;
       const nodes = Array.from(measures.current.children);
       const widths = nodes.map((node) => node.getBoundingClientRect().width);
+      const hasUnmeasured = candidates.length < keys.length;
+      const naturalWidth = widths.reduce((sum, value) => sum + value, 0);
       onFitChange?.(
         header.current,
-        widths.reduce((sum, value) => sum + value, 0),
+        hasUnmeasured ? Math.max(width + 1, naturalWidth) : naturalWidth,
       );
       if (!width) {
-        setVisibleKeys(keys);
+        setVisibleKeys(candidates);
         return;
       }
       const floors = nodes.map((node, index) => {
@@ -564,7 +768,8 @@ export function PaneTabStrip({
         floors,
         remaining,
         overflowMeasure.current?.getBoundingClientRect().width ?? 0,
-        keys.indexOf(activeKey ?? ""),
+        candidates.indexOf(activeKey ?? ""),
+        hasUnmeasured,
       );
       const tabSpace = Math.max(
         0,
@@ -574,7 +779,7 @@ export function PaneTabStrip({
             : 0),
       );
       const nextMinimums = Object.fromEntries(
-        keys.map((key, index) => [
+        candidates.map((key, index) => [
           key,
           selected.length === 1 && selected[0] === index
             ? Math.min(floors[index], tabSpace)
@@ -586,7 +791,7 @@ export function PaneTabStrip({
           ? previous
           : nextMinimums,
       );
-      setVisibleKeys(keys.filter((_, index) => selected.includes(index)));
+      setVisibleKeys(selected.map((index) => candidates[index]));
     };
     measure();
     const observer = new ResizeObserver(measure);
@@ -597,10 +802,22 @@ export function PaneTabStrip({
       observer.disconnect();
       if (element) onFitChange?.(element, null);
     };
-  }, [activeKey, labels, hidePaneActions, keys, onFitChange]);
+  }, [
+    activeKey,
+    candidates,
+    labels,
+    hidePaneActions,
+    keys.length,
+    onFitChange,
+  ]);
   useLayoutEffect(() => {
     if (!focusKey) return;
-    document.getElementById(paneTabId(leaf.id, focusKey))?.focus();
+    const target =
+      document.getElementById(paneTabId(leaf.id, focusKey)) ??
+      header.current?.querySelector<HTMLElement>(
+        '[role="tab"][aria-selected="true"]',
+      );
+    target?.focus();
     setFocusKey(null);
   }, [focusKey, leaf.id, visibleKeys]);
   const closingFocus = useRef<SurfaceKey | null>(null);
@@ -629,7 +846,10 @@ export function PaneTabStrip({
         );
       onActivateLeaf?.(surfaceKey);
     }
-    if (focus) setFocusKey(surfaceKey);
+    if (focus) {
+      if (onFocusTab) onFocusTab(navigation?.surfaceKey ?? surfaceKey);
+      else setFocusKey(surfaceKey);
+    }
   };
   const browserTabOf = (tab: RenderTab) =>
     tab.navigation ? null : browserTabIdFromSurfaceKey(tab.key);
@@ -665,13 +885,15 @@ export function PaneTabStrip({
               }),
             );
         }
-        if (successor) setFocusKey(successor);
+        // Foreign navigation entries don't keep a closing pane mounted.
+        const closesPane = !tab.navigation && leaf.tabIds.length === 1;
+        if (successor && !closesPane) setFocusKey(successor);
         else restorePaneTabFocus(!!ownerBySurface);
       },
       tab,
     );
   };
-  const hidden = tabs.filter((tab) => !visibleKeys.includes(tab.key));
+  const hidden = tabs.filter((tab) => !visible.has(tab.key));
   const split = (dir: "row" | "col") => {
     dispatch(focusPane({ tabId, leafId: leaf.id }));
     dispatch(splitTab({ tabId, dir }));
@@ -704,9 +926,7 @@ export function PaneTabStrip({
               active={activeKey === tab.key}
               focusable={
                 activeKey === tab.key ||
-                (!activeKey &&
-                  tabs.find((item) => visibleKeys.includes(item.key))?.key ===
-                    tab.key)
+                (!activeKey && renderedTabs[0]?.key === tab.key)
               }
               activate={activate}
               keys={keys}
@@ -745,45 +965,7 @@ export function PaneTabStrip({
         ))}
       </div>
       {hidden.length > 0 && (
-        <Menu>
-          <Menu.Trigger asChild>
-            <button
-              type="button"
-              ref={overflowTrigger}
-              data-pane-tab-overflow="true"
-              className={styles.overflow}
-              aria-label={`${hidden.length} more pane tabs`}
-            >
-              +{hidden.length}
-            </button>
-          </Menu.Trigger>
-          <Menu.Content
-            onCloseAutoFocus={(event) => {
-              const selected = overflowSelection.current;
-              overflowSelection.current = null;
-              if (!selected) return;
-              // Selection hands focus to the newly visible tab, not the trigger.
-              event.preventDefault();
-              overflowTrigger.current?.focus();
-              activate(selected, true);
-            }}
-          >
-            {hidden.map((tab) => (
-              <Menu.Item
-                title={tab.display.tooltip ?? tab.title}
-                key={tab.key}
-                onSelect={() => {
-                  overflowSelection.current = tab.key;
-                }}
-              >
-                <TabDisplayContent
-                  display={tab.display}
-                  titleClassName={styles.title}
-                />
-              </Menu.Item>
-            ))}
-          </Menu.Content>
-        </Menu>
+        <TabOverflow tabs={tabs} hidden={hidden} activate={activate} />
       )}
       {!hidePaneActions && (
         <div ref={preview} className={styles.previewActions}>
@@ -834,7 +1016,7 @@ export function PaneTabStrip({
         </div>
       )}
       <div className={styles.measure} aria-hidden="true" ref={measures}>
-        {tabs.map((tab) => (
+        {measured.map((tab) => (
           <span key={tab.key} className={styles.tab}>
             <span className={styles.tabButton}>
               <TabDisplayContent

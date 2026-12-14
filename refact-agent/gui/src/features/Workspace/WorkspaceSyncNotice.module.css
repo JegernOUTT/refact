@@ -1,0 +1,12 @@
+.notice {
+  display: flex;
+  flex: none;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: var(--rf-space-2);
+  min-width: 0;
+  padding: var(--rf-space-2) var(--rf-space-3);
+  background: var(--rf-color-warning-soft);
+  font-size: var(--rf-text-2);
+  overflow-wrap: anywhere;
+}

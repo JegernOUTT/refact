@@ -171,7 +171,7 @@ button.triggerActive {
   display: flex;
   flex-direction: column;
   overflow: hidden;
-  padding: var(--rf-space-1);
+  padding: var(--rf-popup-inset);
   border: var(--rf-hairline) solid var(--rf-border-strong);
   border-radius: var(--rf-radius-card);
   background: var(--rf-surface-overlay);

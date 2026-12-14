@@ -279,7 +279,6 @@ export const ProviderUsageIndicatorContent: React.FC<{
         </ComposerTrigger>
       </Popover.Trigger>
       <Popover.Content
-        className={kit.popover}
         align="end"
         maxHeight="50vh"
         maxWidth="280px"

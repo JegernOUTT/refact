@@ -1,7 +1,20 @@
 import { describe, expect, it } from "vitest";
-import { fitPaneTabs, needsCompactEngine } from "./paneTabFit";
+import {
+  fitPaneTabs,
+  needsCompactEngine,
+  paneTabCandidates,
+} from "./paneTabFit";
 
 describe("workspace tab fitting", () => {
+  it("keeps measurements bounded, reserves overflow and retains the active tail", () => {
+    const keys = Array.from({ length: 500 }, (_, i) => `chat:${i}`);
+    const candidates = paneTabCandidates(keys, "chat:499");
+    expect(candidates).toEqual([...keys.slice(0, 31), "chat:499"]);
+    expect(paneTabCandidates(keys, "chat:4")).toEqual(keys.slice(0, 32));
+    expect(fitPaneTabs([70, 70], 140, 30, 1, true)).toEqual([1]);
+    expect(fitPaneTabs([70, 70], 170, 30, 1, true)).toEqual([0, 1]);
+  });
+
   it("compresses all tabs down to their chrome floors before overflowing", () => {
     expect(fitPaneTabs([70, 70, 70], 210, 30, 2)).toEqual([0, 1, 2]);
     expect(fitPaneTabs([70, 70, 70], 209, 30, 2)).toEqual([0, 2]);
