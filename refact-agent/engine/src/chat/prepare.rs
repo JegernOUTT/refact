@@ -250,7 +250,7 @@ pub struct PreparedChat {
     pub llm_request: LlmRequest,
     pub limited_messages: Vec<ChatMessage>,
     pub rag_results: Vec<serde_json::Value>,
-    pub(super) skill_window_omissions: Option<Vec<String>>,
+    pub(super) replay_safe: bool,
 }
 
 pub enum PrepareOutcome {
@@ -259,39 +259,6 @@ pub enum PrepareOutcome {
         receipt: crate::tool_jobs::JobReceipt,
         turn_nonce: String,
     },
-}
-
-#[derive(Debug)]
-pub(super) enum PrepareError {
-    ContextTooLarge {
-        input_tokens: usize,
-        context_window: usize,
-        replay_safe: bool,
-    },
-    Other(String),
-}
-
-impl From<String> for PrepareError {
-    fn from(error: String) -> Self {
-        Self::Other(error)
-    }
-}
-
-impl std::fmt::Display for PrepareError {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        match self {
-            Self::ContextTooLarge { input_tokens, context_window, .. } => write!(f,
-                "Estimated input of {input_tokens} tokens leaves no output room in the context window of {context_window} tokens"
-            ),
-            Self::Other(error) => f.write_str(error),
-        }
-    }
-}
-
-pub struct OptionalSkillCatalog {
-    pub message_id: String,
-    pub without_catalog: Option<ChatMessage>,
-    pub offered: Vec<String>,
 }
 
 pub struct ChatPrepareOptions {
@@ -310,7 +277,6 @@ pub struct ChatPrepareOptions {
     pub code_mode_mcp_lazy: bool,
     pub code_mode_engine_restricted: bool,
     pub code_mode_execution_tools: Option<Vec<ToolDesc>>,
-    pub optional_skill_catalog: Option<OptionalSkillCatalog>,
     pub tool_guide: Option<ChatMessage>,
     pub codex_mode: Option<refact_llm::codex::CodexMode>,
     pub codex_notice: Option<ChatMessage>,
@@ -346,7 +312,6 @@ impl Default for ChatPrepareOptions {
             code_mode_mcp_lazy: false,
             code_mode_engine_restricted: false,
             code_mode_execution_tools: None,
-            optional_skill_catalog: None,
             tool_guide: None,
             codex_mode: None,
             codex_notice: None,
@@ -417,7 +382,6 @@ pub async fn prepare_chat_passthrough(
         sampling_parameters, options,
     )
     .await
-    .map_err(|error| error.to_string())
 }
 
 pub(super) async fn prepare_chat_passthrough_with_model(
@@ -433,7 +397,7 @@ pub(super) async fn prepare_chat_passthrough_with_model(
     meta: &ChatMeta,
     sampling_parameters: &mut SamplingParameters,
     options: &ChatPrepareOptions,
-) -> Result<PrepareOutcome, PrepareError> {
+) -> Result<PrepareOutcome, String> {
     let companion = crate::chat::companion::is_companion(thread);
     let companion_options;
     let options = if companion {
@@ -453,7 +417,6 @@ pub(super) async fn prepare_chat_passthrough_with_model(
             code_mode_mcp_lazy: false,
             code_mode_engine_restricted: false,
             code_mode_execution_tools: None,
-            optional_skill_catalog: None,
             tool_guide: None,
             codex_mode: None,
             codex_notice: None,
@@ -765,8 +728,6 @@ pub(super) async fn prepare_chat_passthrough_with_model(
     let stateful = !companion
         && model_record.base.wire_format == WireFormat::OpenaiResponses
         && previous_response_id.as_ref().is_some_and(|s| !s.is_empty());
-    let full_history = stateful
-        .then(|| apply_frozen_system_prompt(limited_adapted_msgs.clone(), matching_frozen_prefix));
     if stateful {
         let tail = responses_stateful_tail(limited_adapted_msgs.clone());
         let mut stitched = Vec::new();
@@ -790,47 +751,15 @@ pub(super) async fn prepare_chat_passthrough_with_model(
             }
         }
     }
-    let (input_tokens, skill_window_omissions) = fit_optional_skill_catalog(
-        &mut limited_adapted_msgs, full_history.as_deref(), options.optional_skill_catalog.as_ref(),
-        effective_n_ctx, |messages| super::context_rebuild::estimate_request_input_tokens(
-            messages, &openai_tools, t.tokenizer.clone(), model_record.base.image_token_mode,
-        ),
-    )?;
-    let mut remaining = effective_n_ctx.saturating_sub(input_tokens);
-    if remaining == 0 {
-        return Err(PrepareError::ContextTooLarge {
-            input_tokens,
-            context_window: effective_n_ctx,
-            replay_safe: !ran_at_commands && !ran_tools,
+    if let Some(guide) = options.tool_guide.as_ref().filter(|_| supports_tools) {
+        let before_clock = limited_adapted_msgs.last().is_some_and(|last| {
+            options.codex_notice.as_ref().is_some_and(|clock| last.message_id == clock.message_id)
         });
+        limited_adapted_msgs.insert(
+            limited_adapted_msgs.len() - usize::from(before_clock),
+            guide.clone(),
+        );
     }
-    // A tool guide uses only spare input room, never the reply budget or catalog space.
-    if let Some(guide) = options
-        .tool_guide
-        .as_ref()
-        .filter(|_| supports_tools && skill_window_omissions.is_none())
-    {
-        let cost = super::context_rebuild::estimate_request_input_tokens(
-            std::slice::from_ref(guide),
-            &[],
-            t.tokenizer.clone(),
-            model_record.base.image_token_mode,
-        )?;
-        if cost <= remaining.saturating_sub(sampling_parameters.max_new_tokens.max(1)) {
-            let before_clock = limited_adapted_msgs.last().is_some_and(|last| {
-                options
-                    .codex_notice
-                    .as_ref()
-                    .is_some_and(|clock| last.message_id == clock.message_id)
-            });
-            limited_adapted_msgs.insert(
-                limited_adapted_msgs.len() - usize::from(before_clock),
-                guide.clone(),
-            );
-            remaining -= cost;
-        }
-    }
-    sampling_parameters.max_new_tokens = sampling_parameters.max_new_tokens.min(remaining);
 
     // 10. Build LlmRequest
     // Enforce n=1 for chat - multi-choice not supported in streaming accumulation
@@ -873,14 +802,7 @@ pub(super) async fn prepare_chat_passthrough_with_model(
     llm_request.native_web_search_enabled = native_web_search_enabled;
     llm_request.append_only_history = options.append_only_history;
     llm_request.codex_mode = options.codex_mode;
-    llm_request.output_token_room = Some(
-        remaining.min(
-            model_record
-                .max_output_tokens
-                .filter(|limit| *limit > 0)
-                .unwrap_or(remaining),
-        ),
-    );
+    llm_request.output_token_room = model_record.max_output_tokens.filter(|limit| *limit > 0);
 
     if !companion && model_record.base.wire_format == WireFormat::OpenaiResponses {
         llm_request = llm_request.with_previous_response_id(previous_response_id);
@@ -903,49 +825,8 @@ pub(super) async fn prepare_chat_passthrough_with_model(
         llm_request,
         limited_messages: limited_adapted_msgs,
         rag_results: has_rag_results.in_json,
-        skill_window_omissions,
+        replay_safe: !ran_at_commands && !ran_tools,
     }))
-}
-
-/// Try the same provider budget with just the newly prepared catalog removed.
-/// Older notices and active skill bodies are never removed or rewritten here.
-fn fit_optional_skill_catalog<E>(
-    messages: &mut Vec<ChatMessage>,
-    full_history: Option<&[ChatMessage]>,
-    catalog: Option<&OptionalSkillCatalog>,
-    window: usize,
-    mut estimate: impl FnMut(&[ChatMessage]) -> Result<usize, E>,
-) -> Result<(usize, Option<Vec<String>>), E> {
-    let tokens = estimate(full_history.unwrap_or(messages))?;
-    if tokens < window {
-        return Ok((tokens, None));
-    }
-    let Some(catalog) = catalog else { return Ok((tokens, None)); };
-    let find = |history: &[ChatMessage]| history.iter().position(|message| {
-        message.message_id == catalog.message_id
-            && crate::ext::skill_activation::is_skill_update(message)
-    });
-    let Some(index) = find(messages) else { return Ok((tokens, None)); };
-    let replace = |history: &mut Vec<ChatMessage>, index| {
-        if let Some(replacement) = &catalog.without_catalog {
-            history[index] = replacement.clone();
-        } else {
-            history.remove(index);
-        }
-    };
-    // For Responses continuations the wire contains just the tail, but the
-    // provider's context window also includes the history behind the response ID.
-    let context = full_history.unwrap_or(messages);
-    let Some(context_index) = find(context) else { return Ok((tokens, None)); };
-    let mut reduced = context.to_vec();
-    replace(&mut reduced, context_index);
-    let smaller = estimate(&reduced)?;
-    if smaller < window {
-        replace(messages, index);
-        Ok((smaller, Some(catalog.offered.clone())))
-    } else {
-        Ok((tokens, None))
-    }
 }
 
 #[cfg(test)]
@@ -1273,91 +1154,6 @@ mod tests {
         assert!(unsupported.alias_registry.get_alias("du p").is_none());
     }
 
-    #[tokio::test]
-    async fn skill_catalog_omission_reaches_provider_wire_without_rewriting_history() {
-        use crate::ext::{skill_activation::next_skill_update_with_facts, skill_load_diagnostics::NoticeFacts};
-        use refact_llm::adapter::{get_adapter, AdapterSettings};
-
-        let gcx = crate::global_context::tests::make_test_gcx().await;
-        let app = AppState::from_gcx(gcx.clone()).await;
-        let id = "test/skill-window";
-        let settings = AdapterSettings {
-            api_key: String::new(), auth_token: String::new(),
-            endpoint: "https://example.invalid/v1/chat/completions".into(),
-            extra_headers: Default::default(), model_name: id.into(),
-            supports_tools: true, supports_reasoning: false, reasoning_type: None,
-            supports_temperature: true, supports_max_completion_tokens: false,
-            eof_is_done: false, native_web_search_enabled: false, supports_cache_control: false,
-        };
-        let original = vec![ChatMessage::new("user".into(), "preserve this turn".into())];
-        let entry = "budget-probe-skill".to_owned();
-        let candidate = format!("## Available skills\n- {entry}: {}", "catalog word ".repeat(600));
-        let notice = next_skill_update_with_facts(&original, &[], Some(&candidate), &[], NoticeFacts {
-            offered: vec![entry.clone()], ..Default::default()
-        }).unwrap();
-        let tools = crate::tools::tools_list::provider_tool_specs(true);
-        let small_window = super::super::context_rebuild::estimate_request_input_tokens(
-            &original, &tools, None, Default::default(),
-        ).unwrap() + 1_024;
-        let guide = ChatMessage::new("cd_instruction".into(), "guide-probe".into());
-        let options = ChatPrepareOptions {
-            prepend_system_prompt: false, allow_at_commands: false, allow_tool_prerun: false,
-            append_only_history: true,
-            tool_guide: Some(guide),
-            optional_skill_catalog: Some(OptionalSkillCatalog {
-                message_id: notice.message_id.clone(), without_catalog: None, offered: vec![entry.clone()],
-            }),
-            ..Default::default()
-        };
-        for wire in [WireFormat::OpenaiChatCompletions, WireFormat::OpenaiResponses, WireFormat::AnthropicMessages] {
-            let model = ChatModelRecord {
-                base: crate::caps::BaseModelRecord { id: id.into(), n_ctx: 32_000, wire_format: wire, ..Default::default() },
-                supports_tools: true, ..Default::default()
-            };
-            let thread = ThreadParams { model: id.into(), ..Default::default() };
-            let mut messages = original.clone();
-            messages.push(notice.clone());
-            let reserved_window = super::super::context_rebuild::estimate_request_input_tokens(
-                &messages,
-                &tools,
-                None,
-                Default::default(),
-            )
-            .unwrap()
-                + make_sampling_params().max_new_tokens;
-            for (window, dropped, show_guide) in [
-                (small_window, true, false),
-                (reserved_window, false, false),
-                (32_000, false, true),
-            ] {
-                let meta = ChatMeta { chat_id: "skill-window".into(), context_tokens_cap: Some(window), ..Default::default() };
-                let ccx = AtCommandsContext::new_from_app(app.clone(), window, 1, false,
-                    messages.clone(), meta.chat_id.clone(), None, id.into(), None, None).await;
-                let PrepareOutcome::Ready(prepared) = prepare_chat_passthrough_with_model(
-                    gcx.clone(), Arc::new(AMutex::new(ccx)), &HasTokenizerAndEot::new(None),
-                    messages.clone(), &thread, id, &model, "agent", vec![], &meta,
-                    &mut make_sampling_params(), &options,
-                ).await.unwrap() else { panic!("unexpected pending request") };
-                assert_eq!(prepared.skill_window_omissions, dropped.then(|| vec![entry.clone()]));
-                let body = get_adapter(wire).build_http(&prepared.llm_request, &settings).unwrap().body.to_string();
-                assert_eq!(body.contains(&entry), !dropped);
-                assert_eq!(
-                    body.contains("guide-probe"),
-                    show_guide,
-                    "{wire:?} window={window}"
-                );
-                if window == reserved_window {
-                    assert_eq!(
-                        prepared.llm_request.params.max_tokens,
-                        make_sampling_params().max_new_tokens
-                    );
-                }
-                assert!(body.contains("preserve this turn"));
-                assert!(!body.contains("skill_notice_facts"));
-            }
-        }
-    }
-
     fn make_model_record_no_reasoning() -> ChatModelRecord {
         ChatModelRecord {
             base: Default::default(),
@@ -1474,108 +1270,6 @@ mod tests {
             assert!(messages.last().unwrap().content.content_text_only() == body);
             sent = messages;
         }
-    }
-
-    #[tokio::test]
-    async fn request_output_fits_grok_context_with_frozen_prompt_and_tools() {
-        let gcx = crate::global_context::tests::make_test_gcx().await;
-        let app = AppState::from_gcx(gcx.clone()).await;
-        let id = "xai_oauth/grok-4.7";
-        let model = ChatModelRecord {
-            base: crate::caps::BaseModelRecord {
-                id: id.into(),
-                n_ctx: 256_000,
-                wire_format: WireFormat::OpenaiResponses,
-                ..Default::default()
-            },
-            max_output_tokens: Some(500_000),
-            supports_tools: true,
-            ..Default::default()
-        };
-        let thread = ThreadParams {
-            model: id.into(),
-            ..Default::default()
-        };
-        let system = "system prompt ".repeat(700);
-        let schemas = crate::tools::tools_list::provider_tool_specs(true);
-        let options = ChatPrepareOptions {
-            prepend_system_prompt: false,
-            allow_at_commands: false,
-            allow_tool_prerun: false,
-            append_only_history: true,
-            frozen_request_prefix: Some(FrozenRequestPrefix {
-                schema_version: 1,
-                system_prompt: Some(system.clone()),
-                tools_canonical: Some(json!(schemas)),
-                ..Default::default()
-            }),
-            ..Default::default()
-        };
-        let mut sent = Vec::new();
-        for (request_cap, requested) in [
-            (Some(14_000), 0),
-            (Some(14_000), 1_000),
-            (Some(14_000), 500_000),
-            (None, 0),
-        ] {
-            let meta = ChatMeta {
-                chat_id: "grok-budget-test".into(),
-                context_tokens_cap: request_cap,
-                ..Default::default()
-            };
-            let window = request_cap.unwrap_or(256_000);
-            let messages = vec![ChatMessage::new("user".into(), "hello".into())];
-            let ccx = AtCommandsContext::new_from_app(
-                app.clone(),
-                window,
-                1,
-                false,
-                messages.clone(),
-                meta.chat_id.clone(),
-                None,
-                id.into(),
-                None,
-                None,
-            )
-            .await;
-            let mut sampling = SamplingParameters {
-                max_new_tokens: requested,
-                ..Default::default()
-            };
-            let prepared = prepare_chat_passthrough_with_model(
-                gcx.clone(),
-                Arc::new(AMutex::new(ccx)),
-                &HasTokenizerAndEot::new(None),
-                messages,
-                &thread,
-                id,
-                &model,
-                "agent",
-                vec![],
-                &meta,
-                &mut sampling,
-                &options,
-            )
-            .await
-            .unwrap();
-            let PrepareOutcome::Ready(prepared) = prepared else {
-                panic!("unexpected pending request")
-            };
-            let req = prepared.llm_request;
-            assert_eq!(req.params.n_ctx, Some(window));
-            assert_eq!(req.messages[0].content.content_text_only(), system);
-            assert_eq!(req.tools.as_deref(), Some(schemas.as_slice()));
-            sent.push(req.params.max_tokens);
-        }
-        // The room left in the 14K request window by the frozen prompt and tools.
-        let room = sent[2];
-        assert!((1_000..14_000).contains(&room), "{room}");
-        // The implicit default (32K, at most half of the window: 7,000) and the
-        // inherited 500K ceiling are both clamped to that room.
-        assert_eq!(sent[0], room.min(7_000));
-        assert_eq!(sent[1], 1_000);
-        // Without the request cap the implicit default is the full 32K.
-        assert_eq!(sent[3], DEFAULT_OUTPUT_TOKENS);
     }
 
     #[tokio::test]

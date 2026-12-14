@@ -59,10 +59,6 @@ const LENGTH_STOP_NEAR_EMPTY_VISIBLE_CHARS: usize = 32;
 #[cfg(test)]
 const PARTIAL_OUTPUT_STREAM_ERROR: &str =
     "Stream interrupted after partial output and all retry attempts failed.";
-const RESPONSES_INCOMPLETE_STREAM_ERROR: &str =
-    "LLM stream ended unexpectedly without completion signal";
-const RESPONSES_CONTEXT_CUTOFF_ERROR: &str =
-    "context_length_exceeded: Responses stream ended before a terminal event at critical context pressure";
 
 const DELTA_COALESCE_WINDOW: std::time::Duration = std::time::Duration::from_millis(10);
 const MAX_DELTA_BATCH_EVENTS: usize = 64;
@@ -334,61 +330,6 @@ pub fn normalize_stop_reason(reason: &str) -> Option<NormalizedStopReason> {
         | "max_tokens_exceeded" => Some(NormalizedStopReason::ProviderLengthStop),
         _ => None,
     }
-}
-
-fn is_responses_incomplete_stream_error(error: &LlmStreamError) -> bool {
-    error.message.contains(RESPONSES_INCOMPLETE_STREAM_ERROR)
-        || error
-            .message
-            .contains("OpenAI Codex WebSocket ended before completion")
-        || error
-            .message
-            .contains("OpenAI Codex WebSocket closed before completion")
-}
-
-fn responses_incomplete_stream_at_critical_pressure(
-    error: &LlmStreamError,
-    model_rec: &BaseModelRecord,
-    messages: &[ChatMessage],
-    effective_n_ctx: usize,
-    usage_stale: bool,
-) -> bool {
-    model_rec.wire_format == crate::llm::WireFormat::OpenaiResponses
-        && effective_n_ctx > 0
-        && is_responses_incomplete_stream_error(error)
-        && matches!(
-            crate::chat::summarization::estimated_provider_context_pressure_with_usage_for_image_mode(
-                messages,
-                effective_n_ctx,
-                usage_stale,
-                model_rec.image_token_mode,
-            ),
-            ContextPressure::Critical
-        )
-}
-
-fn synthesize_responses_context_cutoff_error_if_needed(
-    mut error: LlmStreamError,
-    model_rec: &BaseModelRecord,
-    messages: &[ChatMessage],
-    effective_n_ctx: usize,
-    usage_stale: bool,
-) -> LlmStreamError {
-    if !error.partial_output_emitted
-        && responses_incomplete_stream_at_critical_pressure(
-            &error,
-            model_rec,
-            messages,
-            effective_n_ctx,
-            usage_stale,
-        )
-    {
-        error.message = format!(
-            "{RESPONSES_CONTEXT_CUTOFF_ERROR}. Original error: {}",
-            error.message
-        );
-    }
-    error
 }
 
 #[cfg(test)]
@@ -1946,7 +1887,6 @@ pub(crate) mod preamble_hooks {
         AfterPrepare,
         /// At transport admission for each physical model attempt, before locking its owner.
         BeforeProviderAdmission,
-        /// A replay-safe local overflow was classified; no provider request was sent.
         BeforeOverflowRecovery,
     }
 
@@ -3065,10 +3005,25 @@ async fn apply_invocation_settings(
 
 #[derive(Clone, Debug)]
 pub(super) struct ContextOverflowSource {
-    pub(super) version: u64,
+    replay_safe: bool,
+    history_revision: String,
+    history_len: usize,
     pub(super) settings: refact_chat_api::versioned_settings::SettingsRevision,
     output_boost: Option<usize>,
     pub(super) dispatch: Option<super::stream_core::ReconstructionDispatch>,
+}
+
+impl ContextOverflowSource {
+    fn matches(&self, session: &ChatSession) -> bool {
+        session.ui_history_revision == self.history_revision
+            && session.messages.len() == self.history_len
+            && session.settings_revision() == self.settings
+            && session.effective_thread().auto_compact_enabled_effective()
+            && !session.runtime.paused
+            && session.runtime.pause_reasons.is_empty()
+            && !session.planner_paused()
+            && session.command_queue.is_empty()
+    }
 }
 
 struct GenerationAttemptContext {
@@ -3613,14 +3568,14 @@ pub(crate) fn park_pending_verifier_at_generation_boundary(session: &mut ChatSes
     true
 }
 
-async fn recover_pre_send_overflow(
+async fn recover_provider_overflow(
     app: &AppState,
     session_arc: &Arc<AMutex<ChatSession>>,
     context: &GenerationAttemptContext,
     source: ContextOverflowSource,
     goal_wake: Option<&GoalWakePin>,
 ) -> Option<GenerationLoopControl> {
-    use super::context_rebuild::{compact_after_pre_send_overflow, CompactionOutcome};
+    use super::context_rebuild::{compact_after_provider_overflow, CompactionOutcome};
 
     let Ok(_operation) = super::session_runtime::begin_board_operation(app, session_arc).await else {
         return Some(GenerationLoopControl::Stop);
@@ -3632,13 +3587,13 @@ async fn recover_pre_send_overflow(
         Some(pin) => pin.check_custody(app, session_arc).await.ok(),
         None => None,
     };
-    if let Err(error) = instant_settings::verify_provider_request().await {
+    if let Err(error) = instant_settings::verify_provider_retry().await {
         if error.message == SETTINGS_DISPATCH_REFUSED {
             instant_settings::stop_after_settings_refusal(&mut *session_arc.lock().await);
         }
         return Some(GenerationLoopControl::Stop);
     }
-    {
+    let version = {
         let mut session = session_arc.lock().await;
         if session.closed || session.abort_flag.load(Ordering::Acquire) {
             return Some(GenerationLoopControl::Stop);
@@ -3655,28 +3610,21 @@ async fn recover_pre_send_overflow(
             }
             return Some(GenerationLoopControl::Stop);
         }
-        if session.runtime.paused || !session.runtime.pause_reasons.is_empty()
-            || session.planner_paused()
-            || !session.command_queue.is_empty()
-            || !session.effective_thread().auto_compact_enabled_effective()
-            || session.trajectory_version != source.version
-            || session.settings_revision() != source.settings
-            || !session.draft_message.as_ref().zip(context.message_id.as_ref())
-                .is_some_and(|(draft, id)| draft.message_id == *id)
-        {
+        if !source.matches(&session) || !context.owns_generation_draft(&session) {
             return None;
         }
         if session.pending_max_new_tokens_boost.is_none() {
             session.pending_max_new_tokens_boost = source.output_boost;
         }
         session.clear_stream_for_retry();
-    }
+        session.trajectory_version
+    };
     drop(custody);
     #[cfg(test)]
     if let Some(hook) = preamble_hooks::at(&context.chat_id, preamble_hooks::Point::BeforeOverflowRecovery) {
         hook().await;
     }
-    match compact_after_pre_send_overflow(app.gcx.clone(), session_arc, source).await {
+    match compact_after_provider_overflow(app.gcx.clone(), session_arc, source, version).await {
         CompactionOutcome::Applied => Some(GenerationLoopControl::Continue),
         CompactionOutcome::LlmUnavailable => Some(GenerationLoopControl::Stop),
         CompactionOutcome::NothingToCompact => None,
@@ -4501,7 +4449,7 @@ fn start_generation_inner(
                         &session_arc,
                         instant_settings::with_provider_scope(
                             scope,
-                            recover_pre_send_overflow(&app, &session_arc, &context, source, goal_wake.as_ref()),
+                            recover_provider_overflow(&app, &session_arc, &context, source, goal_wake.as_ref()),
                         ),
                     ).await else { break };
                     match result {
@@ -5151,12 +5099,10 @@ async fn run_llm_generation_with_progress(
     let (
         mut messages,
         existing_frozen_prefix,
-        history_version,
         settings_revision,
         identity_now,
         skill_binding,
         skill_update,
-        optional_skill_catalog,
         tool_guide,
         availability_notice,
         mode_notice,
@@ -5172,7 +5118,6 @@ async fn run_llm_generation_with_progress(
                 .to_owned().into());
         }
         let mut update = None;
-        let mut optional = None;
         let mut tool_guide = None;
         let mut availability_notice = None;
         let mode_notice = if let Some(mode) = codex_mode {
@@ -5199,7 +5144,7 @@ async fn run_llm_generation_with_progress(
                 .filter(|index| !index.is_empty());
             let facts = session.skill_load_diagnostics.catalog.clone();
             update = crate::ext::skill_activation::next_skill_update_with_facts(
-                &messages, &session.active_skill_instances, index, &session.mcp_skill_index_servers, facts.clone(),
+                &messages, &session.active_skill_instances, index, &session.mcp_skill_index_servers, facts,
             );
             availability_notice = view.availability.next_notice(&messages);
             if index.is_some() {
@@ -5207,15 +5152,6 @@ async fn run_llm_generation_with_progress(
                     super::tool_guides::for_results(&messages, &session, &view.availability.names);
             }
             if let Some(message) = &update {
-                if index.is_some() {
-                    optional = Some(super::prepare::OptionalSkillCatalog {
-                        message_id: message.message_id.clone(),
-                        without_catalog: crate::ext::skill_activation::next_skill_update_with_facts(
-                            &messages, &session.active_skill_instances, None, &[], Default::default(),
-                        ),
-                        offered: facts.offered,
-                    });
-                }
                 messages.push(message.clone());
             }
             if let Some(notice) = &availability_notice {
@@ -5225,12 +5161,10 @@ async fn run_llm_generation_with_progress(
         (
             messages,
             session.thread.frozen_request_prefix.clone(),
-            session.trajectory_version,
             session.settings_revision(),
             PreambleIdentity::of(&session).0,
             Binding::of(&session.effective_thread()),
             update,
-            optional,
             tool_guide,
             availability_notice,
             mode_notice,
@@ -5265,7 +5199,7 @@ async fn run_llm_generation_with_progress(
             || prefix.tools_canonical.as_ref() != Some(&canonical_value)
             || prefix.system_prompt != system_prompt
     });
-    let (frozen_request_prefix, installed_frozen_prefix, overflow_source) = {
+    let (frozen_request_prefix, installed_frozen_prefix) = {
         let mut session = session_arc.lock().await;
         if !execution_current(&session) {
             return Err(super::stream_core::GOAL_RUN_SEND_REFUSED.to_owned().into());
@@ -5277,15 +5211,13 @@ async fn run_llm_generation_with_progress(
                     .into(),
             );
         }
-        let history_current = session.trajectory_version == history_version;
         if reconciling {
-            (None, false, None)
+            (None, false)
         } else {
             if exposure_changed {
                 session.invalidate_request_prefix();
                 thread.previous_response_id = None;
             }
-            let overflow_source_current = history_current && session.settings_revision() == settings_revision;
             let installed = ensure_frozen_prefix_for_exposure(
                 &mut session,
                 system_prompt,
@@ -5293,24 +5225,7 @@ async fn run_llm_generation_with_progress(
                 code_mode_active,
             )
             .is_some();
-            let overflow_source = overflow_source_current.then_some(ContextOverflowSource {
-                version: session.trajectory_version,
-                settings: settings_revision,
-                output_boost: None,
-                dispatch: published_provider.clone().map(|selected| super::stream_core::ReconstructionDispatch {
-                    selected,
-                    publication: authorities.clone(),
-                    governance: governance.as_ref().map(|decision| super::stream_core::GovernedRequest {
-                        pin: decision.provider_pin(chat_id.clone()),
-                        owner: Arc::downgrade(&session_arc),
-                    }),
-                }),
-            });
-            (
-                session.thread.frozen_request_prefix.clone(),
-                installed,
-                overflow_source,
-            )
+            (session.thread.frozen_request_prefix.clone(), installed)
         }
     };
     if installed_frozen_prefix {
@@ -5385,7 +5300,6 @@ async fn run_llm_generation_with_progress(
         frozen_request_prefix: frozen_request_prefix.clone(),
         code_mode_mcp_lazy: !reconciling && mcp_lazy_active,
         code_mode_execution_tools: (!reconciling && code_mode_active).then(|| catalog.index.tools.clone()),
-        optional_skill_catalog,
         tool_guide: match tool_guide {
             Some(guide) => Some(guide.render().await?),
             None => None,
@@ -5410,18 +5324,7 @@ async fn run_llm_generation_with_progress(
         &mut parameters,
         &options,
     )
-    .await
-    .map_err(|error| {
-        let recoverable = matches!(error, super::prepare::PrepareError::ContextTooLarge { replay_safe: true, .. });
-        let mut error = LlmStreamError::from(error.to_string());
-        if recoverable {
-            error.context_overflow_source = overflow_source.map(|source| ContextOverflowSource {
-                output_boost,
-                ..source
-            });
-        }
-        error
-    })?;
+    .await?;
     let mut prepared = match prepared {
         PrepareOutcome::Ready(prepared) => prepared,
         PrepareOutcome::Pending {
@@ -5456,7 +5359,7 @@ async fn run_llm_generation_with_progress(
         hook().await;
     }
     let mut verified_identity = identity_now;
-    loop {
+    let (history_revision, history_len) = loop {
         let mut session = session_arc.lock().await;
         if !execution_current(&session) {
             return Err(super::stream_core::GOAL_RUN_SEND_REFUSED.to_owned().into());
@@ -5484,13 +5387,7 @@ async fn run_llm_generation_with_progress(
             );
         }
         if let Some(update) = skill_update {
-            let admitted_id = if prepared.skill_window_omissions.is_none() {
-                Some(update.message_id.as_str())
-            } else {
-                options.optional_skill_catalog.as_ref().and_then(|catalog| catalog.without_catalog.as_ref())
-                    .map(|notice| notice.message_id.as_str())
-            };
-            if let Some(message) = admitted_id.and_then(|id| prepared.llm_request.messages.iter().find(|message| message.message_id == id)) {
+            if let Some(message) = prepared.llm_request.messages.iter().find(|m| m.message_id == update.message_id) {
                 session.append_admitted_input(message.clone());
             }
         }
@@ -5515,16 +5412,26 @@ async fn run_llm_generation_with_progress(
         if let Some(notice) = options.codex_notice {
             session.append_admitted_input(notice);
         }
-        break;
-    }
+        break (session.ui_history_revision.clone(), session.messages.len());
+    };
 
-    let skill_observation = ProviderObservation::from_request(
-        skill_binding, &prepared.llm_request, prepared.skill_window_omissions.unwrap_or_default(),
-    );
+    let skill_observation = ProviderObservation::from_request(skill_binding, &prepared.llm_request);
     check_aborted_before_stream(&abort_flag)?;
     let provider_governance = governance.as_ref().map(|decision| super::stream_core::GovernedRequest {
         pin: decision.provider_pin(chat_id),
         owner: Arc::downgrade(&session_arc),
+    });
+    let overflow_source = (!reconciling).then(|| ContextOverflowSource {
+        replay_safe: prepared.replay_safe,
+        history_revision,
+        history_len,
+        settings: settings_revision,
+        output_boost,
+        dispatch: published_provider.clone().map(|selected| super::stream_core::ReconstructionDispatch {
+            selected,
+            publication: authorities,
+            governance: provider_governance.clone(),
+        }),
     });
     super::stream_core::FLATTENED_CONTEXT_PATHS.scope(skill_paths, super::stream_core::with_published_provider(
         published_provider,
@@ -5542,6 +5449,7 @@ async fn run_llm_generation_with_progress(
             provider_governance,
             Some(skill_observation),
             (!reconciling).then(|| view.availability.signature()),
+            overflow_source,
         ),
     ))
     .await
@@ -6062,20 +5970,14 @@ async fn run_stream_attempt(
         return StreamAttemptOutcome::Paused;
     }
 
-    let results = stream_outcome
-        .map(|o| match o {
-            LlmStreamOutcome::Choices(c) => c,
-            LlmStreamOutcome::PausedForCacheGuard => unreachable!(),
-        })
-        .map_err(|error| {
-            synthesize_responses_context_cutoff_error_if_needed(
-                error,
-                &model_rec.base,
-                &llm_request.messages,
-                llm_request.params.n_ctx.unwrap_or(model_rec.base.n_ctx),
-                true,
-            )
-        });
+    let results = stream_outcome.and_then(|o| match o {
+        LlmStreamOutcome::Choices(choices) if !partial_output_emitted && choices.first().is_some_and(|c| {
+            length_like_finish_reason(c.finish_reason.as_deref()) == Some(NormalizedStopReason::ContextLengthStop)
+                && is_result_empty(c)
+        }) => Err(LlmStreamError::new("context_length_exceeded", false)),
+        LlmStreamOutcome::Choices(choices) => Ok(choices),
+        LlmStreamOutcome::PausedForCacheGuard => unreachable!(),
+    });
     let duration_ms = call_start.elapsed().as_millis() as u64;
     let call_ts_end = chrono::Utc::now().to_rfc3339();
     StreamAttemptOutcome::Completed(StreamAttemptResult {
@@ -6716,6 +6618,7 @@ async fn run_streaming_generation(
     governance: Option<super::stream_core::GovernedRequest>,
     skill_observation: Option<crate::ext::skill_load_diagnostics::ProviderObservation>,
     availability_signature: Option<serde_json::Value>,
+    overflow_source: Option<ContextOverflowSource>,
 ) -> Result<GenerationResult, LlmStreamError> {
     info!(
         "session generation: model={}, messages={}",
@@ -6757,9 +6660,9 @@ async fn run_streaming_generation(
     const MAX_RETRY_TEMPERATURE: f32 = 0.5;
     let user_specified_temp = llm_request.params.temperature;
     let model_supports_temperature = model_rec.supports_temperature;
-    let recovery_controlled = session_arc.lock().await.recovery_budget.is_some();
+    let recovery_budget = session_arc.lock().await.recovery_budget.clone();
     let can_retry_with_temp_bump =
-        !is_delivery_reconciliation() && !recovery_controlled
+        !is_delivery_reconciliation() && recovery_budget.is_none()
             && user_specified_temp.is_none() && model_supports_temperature;
     let max_attempts = if can_retry_with_temp_bump {
         (MAX_RETRY_TEMPERATURE / TEMPERATURE_BUMP).floor() as usize + 2
@@ -6775,6 +6678,7 @@ async fn run_streaming_generation(
             llm_request.params.temperature = Some(retry_temp.min(MAX_RETRY_TEMPERATURE));
         }
 
+        let sends_before = recovery_budget.as_ref().map_or(0, |budget| budget.sends_used());
         let attempt_result = run_stream_attempt(
             &app,
             &session_arc,
@@ -6844,9 +6748,39 @@ async fn run_streaming_generation(
             Ok(AttemptResult::Success(result, event)) => {
                 break (result, event, partial_output_emitted, draft_id)
             }
-            outcome => {
-                outcome?;
+            Err(mut error) if error.permits_automatic_retry() && error.retry_decision().is_context_limit() => {
+                let (Some(budget), Some(source)) = (&recovery_budget, &overflow_source) else {
+                    return Err(error);
+                };
+                if partial_output_emitted || budget.sends_used() == sends_before
+                    || budget.sends_used() > budget.policy().max_retries
+                    || budget.policy().mode == refact_core::recovery::RecoveryMode::Off
+                {
+                    return Err(error);
+                }
+                instant_settings::verify_provider_retry().await?;
+                let mut session = session_arc.lock().await;
+                if !source.matches(&session)
+                    || session.draft_message.as_ref().map(|m| &m.message_id) != draft_id.as_ref()
+                    || session.abort_flag.load(Ordering::Acquire) || session.closed
+                {
+                    return Err(error);
+                }
+                budget.start_recovery();
+                if attempt != 1 || !crate::python_tool::result_artifact::omit_heaviest_output(&mut llm_request.messages) {
+                    if source.replay_safe {
+                        error.context_overflow_source = overflow_source;
+                    }
+                    return Err(error);
+                }
+                session.draft_usage = None;
+                if let Some(draft) = session.draft_message.as_mut() {
+                    draft.extra.clear();
+                }
+                session.last_prompt_messages.clone_from(&llm_request.messages);
             }
+            Ok(AttemptResult::Retry) => {}
+            Err(error) => return Err(error),
         }
     };
 
@@ -8581,6 +8515,7 @@ mod tests {
             None,
             None,
             None,
+            None,
         );
         let request = async {
             if stop_at_commit {
@@ -8756,6 +8691,7 @@ mod tests {
                             None,
                             None,
                             proof,
+                            None,
                             None,
                             None,
                             None,

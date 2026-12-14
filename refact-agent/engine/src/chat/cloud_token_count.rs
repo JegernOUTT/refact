@@ -487,14 +487,6 @@ async fn try_count_input_tokens(
     }
 }
 
-pub fn cloud_input_exceeds_context(
-    usage: &ChatUsage,
-    context_limit: usize,
-    output_token_reserve: usize,
-) -> bool {
-    context_limit > 0 && usage.prompt_tokens.saturating_add(output_token_reserve) > context_limit
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -784,17 +776,5 @@ mod tests {
             native_web_search_enabled: false,
             supports_cache_control: model.supports_cache_control,
         }
-    }
-
-    #[test]
-    fn cloud_context_limit_reserves_requested_output_tokens() {
-        let usage = ChatUsage {
-            prompt_tokens: 90,
-            total_tokens: 90,
-            ..Default::default()
-        };
-
-        assert!(!cloud_input_exceeds_context(&usage, 100, 10));
-        assert!(cloud_input_exceeds_context(&usage, 100, 11));
     }
 }

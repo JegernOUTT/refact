@@ -514,7 +514,6 @@ async fn apply_subchat_reactive_compaction(
         messages,
         "subchat_context_limit",
         0,
-        config.n_ctx,
     )
     .await;
 
@@ -528,8 +527,7 @@ async fn apply_subchat_reactive_compaction(
     compacted
 }
 
-/// Reconstructs the active subchat context to fit `target_tokens` and appends its
-/// compression report. The last `carried` active messages are left out of the
+/// Reconstructs the active subchat context. The last `carried` messages are left out of the
 /// summarized input and carried verbatim at the end of the rebuilt context.
 async fn rebuild_subchat_context(
     gcx: Arc<GlobalContext>,
@@ -537,7 +535,6 @@ async fn rebuild_subchat_context(
     messages: &mut Vec<ChatMessage>,
     trigger: &str,
     carried: usize,
-    target_tokens: usize,
 ) -> bool {
     let mut input = match refact_core::active_context::active_context(messages) {
         Ok(view) => view.messages,
@@ -558,11 +555,6 @@ async fn rebuild_subchat_context(
         })
         .collect();
     let preamble = subchat_compaction_preamble(&input);
-    let preamble_symbols: usize = preamble
-        .iter()
-        .chain(&carried)
-        .map(crate::agentic::mode_transition::message_symbols)
-        .sum();
     let owner = config.trace_parent.trace_folder_owner();
     let outcome = match config.bound_scope.clone() {
         Some(mode_scope) => Box::pin(crate::agentic::mode_transition::reconstruct_context(
@@ -578,9 +570,6 @@ async fn rebuild_subchat_context(
                 abort_flag: config.abort_flag.clone(),
                 abort_token: config.abort_token.clone(),
                 hints: None,
-                target_budget_symbols: Some(
-                    target_tokens.saturating_mul(2).saturating_sub(preamble_symbols),
-                ),
                 preserve_goal_messages: true,
                 live_agents_scope: config.chat_id.as_deref(),
             },
@@ -728,14 +717,12 @@ async fn maybe_auto_compact_subchat(
         return Ok(false);
     }
     let carried = subchat_unanswered_messages(messages);
-    let cap = thread.effective_auto_compression_cap(window);
     if !rebuild_subchat_context(
         gcx,
         config,
         messages,
         "subchat_auto_compression",
         carried,
-        cap,
     )
     .await
     {
@@ -4793,9 +4780,10 @@ async fn run_subchat_loop(
                         false,
                     )
                     .await;
-                    if compacted {
-                        reset_compacted_runner_history(&ccx, config, &messages).await?;
+                    if !compacted {
+                        return Err(original_error);
                     }
+                    reset_compacted_runner_history(&ccx, config, &messages).await?;
                 }
                 Err(err) => {
                     if config.soft_abort && is_abort_error(&err) {
@@ -4968,9 +4956,10 @@ async fn run_forced_final_answer_turn(
                     true,
                 )
                 .await;
-                if compacted {
-                    reset_compacted_runner_history(&ccx, config, &messages).await?;
+                if !compacted {
+                    return Err(original_error);
                 }
+                reset_compacted_runner_history(&ccx, config, &messages).await?;
             }
             Err(err) => {
                 if config.soft_abort && is_abort_error(&err) {
@@ -5074,9 +5063,10 @@ async fn run_subchat_with_wrap_up(
                         false,
                     )
                     .await;
-                    if compacted {
-                        reset_compacted_runner_history(&ccx, config, &messages).await?;
+                    if !compacted {
+                        return Err(original_error);
                     }
+                    reset_compacted_runner_history(&ccx, config, &messages).await?;
                 }
                 Err(err) => {
                     if config.soft_abort && is_abort_error(&err) {
@@ -5179,9 +5169,10 @@ async fn run_subchat_with_wrap_up(
                     true,
                 )
                 .await;
-                if compacted {
-                    reset_compacted_runner_history(&ccx, config, &messages).await?;
+                if !compacted {
+                    return Err(original_error);
                 }
+                reset_compacted_runner_history(&ccx, config, &messages).await?;
             }
             Err(err) => {
                 if config.soft_abort && is_abort_error(&err) {

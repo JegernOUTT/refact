@@ -16,7 +16,6 @@ use refact_core::active_context::{
     ActiveContext, MessageOrigin, ReconstructionMetadata,
 };
 use refact_chat_api::role_projection::{fold_role_messages, ProjectedRole, ProjectionLimits};
-use refact_core::provider_types::ImageTokenMode;
 
 #[derive(Clone, Debug)]
 pub struct PendingContextRebuild {
@@ -494,74 +493,6 @@ pub(crate) fn abandoned_calls_note(abandoned: &[AbandonedCall]) -> Option<ChatMe
     ))
 }
 
-fn message_text_for_units(message: &ChatMessage) -> String {
-    let mut text = if message.role == "event" {
-        refact_llm::adapters::render_extra::render_event_message(message)
-    } else {
-        refact_core::edit_results::project_edit_result(message)
-            .content
-            .content_text_only()
-    };
-    if let Some(reasoning) = &message.reasoning_content {
-        text.push_str(reasoning);
-    }
-    for call in message.tool_calls.iter().flatten() {
-        text.push_str(&call.function.name);
-        text.push_str(&call.function.arguments);
-    }
-    text
-}
-
-fn is_mandatory_control(message: &ChatMessage) -> bool {
-    matches!(message.role.as_str(), "goal" | "plan")
-        || refact_agentic::mode_transition::is_live_agents_snapshot(message)
-        || message
-            .extra
-            .get("event")
-            .and_then(|e| e.get("subkind"))
-            .and_then(serde_json::Value::as_str)
-            .is_some_and(|k| matches!(k, "plan_delta" | "goal_delta" | "goal_pursuit"))
-}
-
-pub(crate) fn token_cap_to_symbol_budget(
-    messages: &[ChatMessage],
-    cap_tokens: usize,
-    tokenizer: Option<Arc<tokenizers::Tokenizer>>,
-) -> usize {
-    let (mut control_symbols, mut control_tokens) = (0usize, 0usize);
-    let (mut symbols, mut tokens) = (0usize, 0usize);
-    for message in messages {
-        let text = message_text_for_units(message);
-        let mut s = refact_agentic::mode_transition::message_symbols(message);
-        if refact_agentic::mode_transition::is_live_agents_snapshot(message) {
-            s = s.saturating_add(
-                message
-                    .extra
-                    .get("event")
-                    .map_or(0, |event| event.to_string().chars().count()),
-            );
-        }
-        let t = crate::tokens::count_text_tokens(tokenizer.clone(), &text)
-            .unwrap_or_else(|_| text.len() / 3 + 1);
-        if is_mandatory_control(message) {
-            control_symbols = control_symbols.saturating_add(s);
-            control_tokens = control_tokens.saturating_add(t);
-        } else {
-            symbols = symbols.saturating_add(s);
-            tokens = tokens.saturating_add(t);
-        }
-    }
-    let Some(rest_tokens) = cap_tokens.checked_sub(control_tokens) else {
-        return control_symbols;
-    };
-    let rest_symbols = if tokens == 0 {
-        rest_tokens
-    } else {
-        ((rest_tokens as u128 * symbols as u128) / tokens as u128).min(usize::MAX as u128) as usize
-    };
-    control_symbols.saturating_add(rest_symbols.min(symbols.saturating_sub(1)))
-}
-
 pub(crate) fn is_abandoned_note(message: &ChatMessage) -> bool {
     message.role == "event"
         && message.extra.get("event").is_some_and(|e| {
@@ -602,22 +533,6 @@ pub(crate) fn rebuild_notes(
         .collect();
     notes.extend(abandoned_calls_note(&fresh));
     notes
-}
-
-fn notes_tokens(notes: &[ChatMessage], tokenizer: Option<Arc<tokenizers::Tokenizer>>) -> usize {
-    notes
-        .iter()
-        .map(|note| {
-            let text = format!(
-                "{}{}",
-                note.content.content_text_only(),
-                serde_json::to_string(&note.extra).unwrap_or_default()
-            );
-            crate::tokens::count_text_tokens(tokenizer.clone(), &text)
-                .unwrap_or_else(|_| text.len() / 3 + 1)
-                .saturating_add(16)
-        })
-        .fold(0usize, usize::saturating_add)
 }
 
 fn raw_rebuild_input(
@@ -888,95 +803,6 @@ impl RebuildSource {
     }
 }
 
-async fn model_tokenizer(
-    gcx: Arc<GlobalContext>,
-    model: &str,
-) -> Option<Arc<tokenizers::Tokenizer>> {
-    let caps = crate::global_context::try_load_caps_quickly_if_not_present(gcx.clone(), 0)
-        .await
-        .ok()?;
-    let record = crate::caps::resolve_chat_model(caps.clone(), model).ok()?;
-    crate::tokens::cached_tokenizer_for_caps(gcx, &record.base, &caps)
-        .await
-        .ok()
-        .flatten()
-}
-
-fn estimated_tokens(
-    messages: &[ChatMessage],
-    tokenizer: Option<Arc<tokenizers::Tokenizer>>,
-) -> usize {
-    let Ok(mut visible) = crate::chat::linearize::apply_summarization_linearize(messages.to_vec())
-    else {
-        return usize::MAX;
-    };
-    let mut counts = MessageTokenCost::default();
-    for message in &mut visible {
-        super::prepare::project_author(message);
-        counts.add(message_token_cost(message, &tokenizer));
-    }
-    counts.total()
-}
-
-#[derive(Clone, Copy, Default)]
-struct MessageTokenCost {
-    structural: usize,
-    encoded: usize,
-}
-
-impl MessageTokenCost {
-    fn add(&mut self, cost: Self) {
-        self.structural = self.structural.saturating_add(cost.structural);
-        self.encoded = self.encoded.saturating_add(cost.encoded);
-    }
-
-    fn total(self) -> usize {
-        self.structural.max(self.encoded)
-    }
-}
-
-fn message_token_cost(
-    message: &ChatMessage,
-    tokenizer: &Option<Arc<tokenizers::Tokenizer>>,
-) -> MessageTokenCost {
-    request_message_token_cost(message, tokenizer, ImageTokenMode::default())
-}
-
-fn request_message_token_cost(
-    message: &ChatMessage,
-    tokenizer: &Option<Arc<tokenizers::Tokenizer>>,
-    image_mode: ImageTokenMode,
-) -> MessageTokenCost {
-    let structural = refact_chat_history::trajectory_ops::approx_token_count_for_image_mode(
-        std::slice::from_ref(message),
-        image_mode,
-    );
-    let content = if message.role == "event" {
-        crate::tokens::count_text_tokens(
-            tokenizer.clone(),
-            &refact_llm::adapters::render_extra::render_event_message(message),
-        )
-        .unwrap_or(0)
-    } else {
-        message
-            .content
-            .count_tokens(tokenizer.clone(), &None)
-            .unwrap_or(0)
-            .max(0) as usize
-    };
-    let calls = message
-        .tool_calls
-        .as_ref()
-        .map(|calls| serde_json::to_string(calls).unwrap_or_default())
-        .unwrap_or_default();
-    let calls = crate::tokens::count_text_tokens(tokenizer.clone(), &calls)
-        .unwrap_or_else(|_| calls.len() / 3 + 1);
-    MessageTokenCost {
-        structural,
-        encoded: content.saturating_add(calls).saturating_add(8),
-    }
-}
-
 pub(crate) fn reported_context_tokens(message: &ChatMessage) -> Option<usize> {
     if message.role != "assistant" {
         return None;
@@ -989,122 +815,10 @@ pub(crate) fn reported_context_tokens(message: &ChatMessage) -> Option<usize> {
     (input > 0).then(|| input.saturating_add(usage.completion_tokens))
 }
 
-/// A prefix can budget the next request only when both mandatory parts are present
-/// and the canonical tools are the array the wire adapters serialize.
-fn budget_prefix_is_usable(prefix: &refact_chat_api::FrozenRequestPrefix) -> bool {
-    prefix.schema_version == 1
-        && crate::chat::trajectories::frozen_prefix_is_complete(prefix)
-        && prefix
-            .tools_canonical
-            .as_ref()
-            .is_some_and(serde_json::Value::is_array)
-}
-
-/// A snapshot-only evaluator: never generates prompts, runs tools, or mutates a session.
-/// Missing mandatory request components are an unavailable estimate, not zero tokens.
-fn mandatory_request_tokens(
-    thread: &ThreadParams,
-    tokenizer: Option<Arc<tokenizers::Tokenizer>>,
-) -> Result<usize, String> {
-    let (system, tools) = frozen_request_parts(thread)?;
-    let serialized = serde_json::to_string(tools).map_err(|e| e.to_string())?;
-    let system = crate::tokens::count_text_tokens(tokenizer.clone(), system)?;
-    Ok(system.saturating_add(tool_request_tokens(&serialized, tokenizer)?))
-}
-
-fn frozen_request_parts(thread: &ThreadParams) -> Result<(&str, &[serde_json::Value]), String> {
-    let prefix = thread
-        .frozen_request_prefix
-        .as_ref()
-        .filter(|p| p.schema_version == 1)
-        .ok_or("Next-request budget unavailable: no frozen request prefix")?;
-    if !budget_prefix_is_usable(prefix) {
-        return Err("Next-request budget unavailable: incomplete frozen request prefix".into());
-    }
-    let system = prefix
-        .system_prompt
-        .as_ref()
-        .ok_or("Next-request budget unavailable: missing system prompt")?;
-    let tools = prefix
-        .tools_canonical
-        .as_ref()
-        .and_then(serde_json::Value::as_array)
-        .ok_or("Next-request budget unavailable: missing canonical tools")?;
-    Ok((system, tools))
-}
-
-fn tool_request_tokens(
-    serialized: &str,
-    tokenizer: Option<Arc<tokenizers::Tokenizer>>,
-) -> Result<usize, String> {
-    Ok(crate::tokens::count_text_tokens(tokenizer, serialized)?.saturating_add(1024))
-}
-
-pub(super) fn estimate_request_input_tokens(
-    messages: &[ChatMessage],
-    tools: &[serde_json::Value],
-    tokenizer: Option<Arc<tokenizers::Tokenizer>>,
-    image_token_mode: ImageTokenMode,
-) -> Result<usize, String> {
-    let mut counts = MessageTokenCost::default();
-    for message in messages {
-        counts.add(request_message_token_cost(
-            message,
-            &tokenizer,
-            image_token_mode,
-        ));
-    }
-    let tool_tokens = if tools.is_empty() {
-        0
-    } else {
-        tool_request_tokens(
-            &serde_json::to_string(tools).map_err(|e| e.to_string())?,
-            tokenizer,
-        )?
-    };
-    Ok(counts.total().saturating_add(tool_tokens))
-}
-
-fn compression_output_reserve(desired: usize, context_window: usize, mandatory: usize) -> usize {
-    desired.min((context_window.saturating_sub(mandatory) / 2).max(1))
-}
-
-fn payload_request_cap(
-    thread: &ThreadParams,
-    n_ctx: usize,
-    output_reserve: usize,
-    tokenizer: Option<Arc<tokenizers::Tokenizer>>,
-) -> Result<usize, String> {
-    let mandatory = mandatory_request_tokens(thread, tokenizer)?;
-    let window = super::prepare::effective_context_window(n_ctx, thread.context_tokens_cap);
-    window
-        .checked_sub(mandatory)
-        .and_then(|room| {
-            room.checked_sub(compression_output_reserve(
-                output_reserve,
-                window,
-                mandatory,
-            ))
-        })
-        .filter(|v| *v > 0)
-        .ok_or_else(|| "Mandatory system/tools and output reserve exceed request cap".into())
-}
-
-#[cfg(test)]
-fn validate_output(
-    source: &[ChatMessage],
-    output: &[ChatMessage],
-    cap: usize,
-    tokenizer: Option<Arc<tokenizers::Tokenizer>>,
-) -> Result<(), String> {
-    measure_rebuild(source, output, tokenizer)?.require_fit(cap, true)
-}
-
 fn measure_rebuild(
     source: &[ChatMessage],
     output: &[ChatMessage],
-    tokenizer: Option<Arc<tokenizers::Tokenizer>>,
-) -> Result<ReconstructionMetrics, String> {
+) -> Result<serde_json::Value, String> {
     if !output
         .iter()
         .any(|m| !m.content.content_text_only().trim().is_empty())
@@ -1112,59 +826,17 @@ fn measure_rebuild(
     {
         return Err("Reconstruction produced no useful completed context".into());
     }
-    let before = estimated_tokens(source, tokenizer.clone());
-    let after = estimated_tokens(output, tokenizer);
-    if before == usize::MAX || after == usize::MAX {
-        return Err("Cannot estimate reconstruction token usage".into());
-    }
-    Ok(ReconstructionMetrics {
-        messages_before: source.len(),
-        messages_after: output.len(),
-        tokens_before: before,
-        tokens_after: after,
-    })
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-struct ReconstructionMetrics {
-    messages_before: usize,
-    messages_after: usize,
-    tokens_before: usize,
-    tokens_after: usize,
-}
-
-impl ReconstructionMetrics {
-    fn require_fit(self, cap: usize, require_reduction: bool) -> Result<(), String> {
-        let (before, after) = (self.tokens_before, self.tokens_after);
-        if after > cap || (require_reduction && after >= before) {
-            let requirement = if require_reduction {
-                "be smaller and fit"
-            } else {
-                "fit"
-            };
-            return Err(format!(
-                "Reconstruction must {requirement} request cap (before={before}, after={after}, cap={cap})"
-            ));
-        }
-        Ok(())
-    }
-
-    fn to_json(self) -> serde_json::Value {
-        let saved = self.tokens_before.saturating_sub(self.tokens_after);
-        let reduction_percent = if self.tokens_before == 0 {
-            0
-        } else {
-            saved.saturating_mul(100) / self.tokens_before
-        };
-        serde_json::json!({
-            "messages_before": self.messages_before,
-            "messages_after": self.messages_after,
-            "tokens_before": self.tokens_before,
-            "tokens_after": self.tokens_after,
-            "estimated_tokens_saved": saved,
-            "reduction_percent": reduction_percent,
-        })
-    }
+    let before = crate::chat::trajectory_ops::approx_token_count(source);
+    let after = crate::chat::trajectory_ops::approx_token_count(output);
+    let saved = before.saturating_sub(after);
+    Ok(serde_json::json!({
+        "messages_before": source.len(),
+        "messages_after": output.len(),
+        "tokens_before": before,
+        "tokens_after": after,
+        "estimated_tokens_saved": saved,
+        "reduction_percent": saved.saturating_mul(100).checked_div(before).unwrap_or(0),
+    }))
 }
 
 fn commit_report(
@@ -1212,7 +884,6 @@ fn commit_report(
     session.provider_usage_stale = true;
     session.increment_version();
     session.last_rebuild_attempt_version = Some(version);
-    session.proactive_rebuild_at = None;
     let event = session.snapshot();
     session.emit(event);
     Ok(())
@@ -1337,7 +1008,7 @@ async fn resolve_model(
     gcx: Arc<GlobalContext>,
     thread: &ThreadParams,
     requested: Option<&str>,
-) -> Result<(String, usize), String> {
+) -> Result<(String, Arc<crate::caps::ChatModelRecord>), String> {
     let caps = crate::global_context::try_load_caps_quickly_if_not_present(gcx, 0)
         .await
         .map_err(|e| e.message)?;
@@ -1349,8 +1020,8 @@ async fn resolve_model(
     } else {
         model
     };
-    let record = crate::caps::resolve_chat_model(caps.clone(), model).map_err(|e| e.to_string())?;
-    Ok((model.to_string(), record.base.n_ctx))
+    let record = crate::caps::resolve_chat_model(caps.clone(), model)?;
+    Ok((model.to_string(), record))
 }
 
 pub async fn preview_manual_context_rebuild(
@@ -1399,9 +1070,9 @@ pub async fn preview_manual_context_rebuild(
         return preview;
     }
     match resolve_model(gcx, thread, requested_model).await {
-        Ok((model, n_ctx)) => {
+        Ok((model, record)) => {
             preview.resolved_model = Some(model);
-            preview.context_window = Some(n_ctx);
+            preview.context_window = Some(record.base.n_ctx);
             preview.eligible = true;
         }
         Err(e) => preview.reason = Some(e),
@@ -1436,7 +1107,7 @@ enum AutoBudgetFence {
         thread: serde_json::Value,
         provider_context_tokens: usize,
     },
-    PreSendOverflow(refact_chat_api::versioned_settings::SettingsRevision),
+    ProviderOverflow(refact_chat_api::versioned_settings::SettingsRevision),
 }
 
 impl AutoBudgetFence {
@@ -1452,7 +1123,7 @@ impl AutoBudgetFence {
                 session.fresh_provider_context_tokens() == Some(*provider_context_tokens)
                     && serde_json::to_value(&effective).is_ok_and(|current| current == *thread)
             }
-            Self::PreSendOverflow(settings) => {
+            Self::ProviderOverflow(settings) => {
                 session.effective_thread().auto_compact_enabled_effective()
                     && session.settings_revision() == *settings
             }
@@ -1484,18 +1155,12 @@ async fn rebuild_session_checked(
     if let Some(mut guard) = guard.take() {
         let batch = {
             let mut session = session_arc.lock().await;
-            let (phase, reason) = if result == Ok(CompactionOutcome::NothingToCompact) {
-                (
-                    CompressionPhase::Skipped,
-                    CompressionReason::InsufficientSavings,
-                )
-            } else {
-                (
-                    CompressionPhase::Failed,
-                    CompressionReason::TransientFailure,
-                )
-            };
-            terminal_attempt(&mut session, guard.attempt, phase, Some(reason))
+            terminal_attempt(
+                &mut session,
+                guard.attempt,
+                CompressionPhase::Failed,
+                Some(CompressionReason::TransientFailure),
+            )
         };
         finish_held_deliveries(gcx, session_arc.clone(), batch).await;
         guard.gcx = None;
@@ -1701,9 +1366,7 @@ async fn rebuild_session_reserved(
         mode_scope,
         thread,
         version,
-        catalog,
         messages_before,
-        output_boost,
         allowed_tools,
     ) = {
         let mut session = session_arc.lock().await;
@@ -1738,9 +1401,7 @@ async fn rebuild_session_reserved(
             crate::yaml_configs::mode_scope::chat_mode_scope(&gcx, &session.thread),
             session.thread.clone(),
             session.trajectory_version,
-            session.tool_catalog.clone(),
             messages_before,
-            session.pending_max_new_tokens_boost.unwrap_or(0),
             session.active_command.allowed_tools.clone(),
         )
     };
@@ -1751,30 +1412,7 @@ async fn rebuild_session_reserved(
     } else {
         Vec::new()
     };
-    let (target_model, n_ctx) = resolve_model(gcx.clone(), &thread, None).await?;
-    let tokenizer = model_tokenizer(gcx.clone(), &target_model).await;
-    let caps = crate::global_context::try_load_caps_quickly_if_not_present(gcx.clone(), 0)
-        .await
-        .map_err(|e| e.message)?;
-    let record =
-        crate::caps::resolve_chat_model(caps.clone(), &target_model).map_err(|e| e.to_string())?;
-    let request_window = super::prepare::effective_context_window(n_ctx, thread.context_tokens_cap);
-    let requested = super::prepare::sampling_parameters_for_thread(
-        &caps.user_defaults,
-        &caps.defaults,
-        &thread,
-        &target_model,
-    )
-    .max_new_tokens;
-    let output_reserve = super::prepare::requested_output_tokens(
-        requested.max(output_boost),
-        &record,
-        request_window,
-    );
-    // Rebuild clears the persisted prefix. Prepare a local-only replacement when
-    // absent or incomplete (first-use, legacy, and repaired transition chats),
-    // using the reserved catalog.
-    let mut budget_thread = thread.clone();
+    let (target_model, record) = resolve_model(gcx.clone(), &thread, None).await?;
     let mut migrated_preamble = Vec::new();
     if migrate_model_contract {
         let app = crate::app_state::AppState::from_gcx(gcx.clone()).await;
@@ -1818,122 +1456,14 @@ async fn rebuild_session_reserved(
                 message.message_id = uuid::Uuid::new_v4().to_string();
             }
         }
-        budget_thread.frozen_request_prefix = Some(refact_chat_api::FrozenRequestPrefix {
-            schema_version: 1,
-            code_mode: false,
-            created_at: String::new(),
-            system_prompt: Some(super::prompts::BASE_SYSTEM_PROMPT.into()),
-            tools_canonical: Some(serde_json::Value::Array(
-                crate::tools::tools_list::provider_tool_specs(record.supports_tools),
-            )),
-        });
-    } else if !budget_thread
-        .frozen_request_prefix
-        .as_ref()
-        .is_some_and(budget_prefix_is_usable)
-    {
-        let app = crate::app_state::AppState::from_gcx(gcx.clone()).await;
-        let scope = thread
-            .worktree
-            .as_ref()
-            .map(|w| w.root.to_string_lossy().into_owned());
-        let tools = match catalog {
-            Some(catalog) => catalog.index.tools.clone(),
-            None => app
-                .tool_registry
-                .get_tools_index_for_mode_and_scope(
-                    &thread.mode,
-                    Some(&record.base.id),
-                    scope.as_deref(),
-                )
-                .await
-                .tools
-                .clone(),
-        };
-        let canonical =
-            crate::chat::prepare::build_canonical_openai_tools(&tools, record.supports_tools);
-        let meta = crate::call_validation::ChatMeta {
-            chat_id: thread.id.clone(),
-            chat_mode: thread.mode.clone(),
-            chat_remote: false,
-            current_config_file: String::new(),
-            context_tokens_cap: thread.context_tokens_cap,
-            include_project_info: thread.include_project_info,
-            request_attempt_id: String::new(),
-            worktree: thread.worktree.clone(),
-        };
-        // Do not call the preamble mixer: task briefing can run another LLM.
-        let preamble = if let Some(system) = messages.iter().find(|m| m.role == "system") {
-            system.content.content_text_only()
-        } else {
-            let base = crate::chat::prompts::get_mode_system_prompt(
-                app.clone(),
-                &thread.mode,
-                Some(&target_model),
-            )
-            .await;
-            crate::chat::prompts::system_prompt_add_extra_instructions(
-                app,
-                base,
-                tools.iter().map(|t| t.name.clone()).collect(),
-                &meta,
-                &thread.task_meta,
-                &thread.mode,
-            )
-            .await
-        };
-        budget_thread.frozen_request_prefix = Some(refact_chat_api::FrozenRequestPrefix {
-            schema_version: 1,
-            code_mode: false,
-            created_at: String::new(),
-            system_prompt: Some(preamble),
-            tools_canonical: Some(serde_json::Value::Array(canonical.tools)),
-        });
     }
-    let request_cap = payload_request_cap(
-        &budget_thread,
-        request_window,
-        output_reserve,
-        tokenizer.clone(),
-    )?;
-    let request_cap = if migrated_preamble.len() > 1 {
-        request_cap.checked_sub(estimated_tokens(&migrated_preamble[1..], tokenizer.clone()))
-            .filter(|cap| *cap > 0)
-            .ok_or("Migrated runtime context exceeds request cap")?
-    } else {
-        request_cap
-    };
     let live_agents =
         crate::agents::compression_context::collect_live_agents(gcx.clone(), &thread.id).await?;
     let rebuild_input = crate::agentic::mode_transition::replace_live_agents_context(
         &rebuild_input,
         live_agents.to_message(),
     );
-    let notes = rebuild_notes(&rebuild_input, &abandoned);
-    let live_tail = {
-        let session = session_arc.lock().await;
-        let live_ids = rebuild_live_tool_call_ids(&session);
-        let active = raw_rebuild_input(&session.messages, explicit, &live_ids)?;
-        split_live_suffix(&active, &live_ids).1
-    };
-    let tail_tokens = if live_tail.is_empty() {
-        0
-    } else {
-        estimated_tokens(&live_tail, tokenizer.clone())
-    };
-    let request_cap = request_cap
-        .checked_sub(tail_tokens)
-        .filter(|cap| *cap > 0)
-        .ok_or("Live tool context exceeds request cap")?;
-    let builder_cap = request_cap
-        .checked_sub(notes_tokens(&notes, tokenizer.clone()))
-        .filter(|cap| *cap > 0)
-        .ok_or("Abandoned-call notice exceeds the request cap")?;
-    let builder_cap = builder_cap.saturating_sub(if verbatim_continuation.is_empty() {
-        0
-    } else {
-        estimated_tokens(&verbatim_continuation, tokenizer.clone())
-    });
+    let mut notes = rebuild_notes(&rebuild_input, &abandoned);
     let (outcome, references) = retry_reconstruction_input(
         rebuild_input,
         &abort,
@@ -1951,15 +1481,13 @@ async fn rebuild_session_reserved(
             Ok(input)
         },
         |rebuild_input| {
-            let target_budget_symbols =
-                token_cap_to_symbol_budget(&rebuild_input, builder_cap, tokenizer.clone());
             let gcx = gcx.clone();
             let model_override = request.model.clone();
             let abort_flag = Some(abort.clone());
             let abort_token = Some(abort_token.clone());
             let thread = &thread;
             let mode_scope = mode_scope.clone();
-            let verbatim = if migrate_model_contract { &verbatim_continuation[..] } else { &[] };
+            let verbatim = &verbatim_continuation;
             async move {
                 crate::agentic::mode_transition::reconstruct_context_with_failure(
                     gcx,
@@ -1975,11 +1503,9 @@ async fn rebuild_session_reserved(
                         abort_flag,
                         abort_token,
                         hints: None,
-                        target_budget_symbols: Some(target_budget_symbols),
                         preserve_goal_messages: true,
                         live_agents_scope: Some(&thread.id),
                     },
-                    false,
                     verbatim,
                 )
                 .await
@@ -1987,7 +1513,6 @@ async fn rebuild_session_reserved(
         },
     )
     .await?;
-    let mut notes = notes;
     notes.extend(references);
     let mut output = with_abandoned_notes(outcome.messages, notes);
     if migrate_model_contract {
@@ -1998,7 +1523,7 @@ async fn rebuild_session_reserved(
         });
     }
     output.extend(verbatim_continuation);
-    let metrics = measure_rebuild(&messages, &output, tokenizer)?;
+    let metrics = measure_rebuild(&messages, &output)?;
     if migrate_model_contract {
         output.splice(0..0, migrated_preamble);
     }
@@ -2010,7 +1535,7 @@ async fn rebuild_session_reserved(
             trigger: Some(request.trigger.clone()),
             from_mode: Some(thread.mode.clone()),
             to_mode: Some(thread.mode.clone()),
-            metrics: Some(metrics.to_json()),
+            metrics: Some(metrics),
         },
     )
     .map(|mut report| {
@@ -2022,30 +1547,7 @@ async fn rebuild_session_reserved(
         }
         report
     })
-    .map_err(|e| e.to_string());
-    let report = report?;
-    if let Err(error) = metrics.require_fit(request_cap, !migrate_model_contract) {
-        let Some(AutoBudgetFence::ProviderUsage {
-            provider_context_tokens,
-            ..
-        }) = budget_fence
-        else {
-            return Err(error);
-        };
-        let mut session = session_arc.lock().await;
-        if session.active_compression_attempt != Some(attempt)
-            || abort.load(Ordering::SeqCst)
-            || !source.matches(&session)
-        {
-            return Err(SKIP_SESSION_CHANGED.into());
-        }
-        tracing::info!(chat = %thread.id, "Skipping ineffective proactive rebuild: {error}");
-        session.proactive_rebuild_at = Some(proactive_retry_threshold(
-            *provider_context_tokens,
-            request_window,
-        ));
-        return Ok(CompactionOutcome::NothingToCompact);
-    }
+    .map_err(|e| e.to_string())?;
     commit_report_then_observe(
         gcx,
         session_arc,
@@ -2131,11 +1633,6 @@ pub enum CompactionOutcome {
     LlmUnavailable,
 }
 
-// Wait for 1% of the window in new tokens. Hard pre-send overflow is checked independently.
-fn proactive_retry_threshold(tokens: usize, window: usize) -> usize {
-    tokens.saturating_add((window / 100).max(1))
-}
-
 pub async fn maybe_auto_compact(
     gcx: Arc<GlobalContext>,
     session: &Arc<Mutex<ChatSession>>,
@@ -2171,7 +1668,6 @@ pub async fn maybe_auto_compact(
             provider_context_tokens: tokens,
         };
         if tokens <= cap
-            || s.proactive_rebuild_at.is_some_and(|next| tokens < next)
             || !idle(&s)
             || s.last_rebuild_attempt_version == Some(s.trajectory_version)
             || !fence.matches(&s)
@@ -2199,10 +1695,11 @@ pub async fn maybe_auto_compact(
     }
 }
 
-pub(super) async fn compact_after_pre_send_overflow(
+pub(super) async fn compact_after_provider_overflow(
     gcx: Arc<GlobalContext>,
     session: &Arc<Mutex<ChatSession>>,
     source: super::generation::ContextOverflowSource,
+    version: u64,
 ) -> CompactionOutcome {
     match super::stream_core::RECONSTRUCTION_DISPATCH.scope(
         source.dispatch,
@@ -2210,9 +1707,9 @@ pub(super) async fn compact_after_pre_send_overflow(
             gcx,
             session,
             PendingContextRebuild { model: None, trigger: "automatic".into() },
-            Some(source.version),
+            Some(version),
             false,
-            Some(AutoBudgetFence::PreSendOverflow(source.settings)),
+            Some(AutoBudgetFence::ProviderOverflow(source.settings)),
             None,
         ),
     )
@@ -2846,142 +2343,6 @@ mod tests {
     }
 
     #[test]
-    fn unavailable_legacy_estimate_is_not_zero_or_a_successful_fit() {
-        let mut legacy = ChatMessage::new("assistant".into(), "legacy".into());
-        legacy.summarized_range = Some((0, 0));
-        assert_eq!(estimated_tokens(&[legacy.clone()], None), usize::MAX);
-        assert!(validate_output(
-            &[legacy],
-            &[ChatMessage::new("user".into(), "x".into())],
-            usize::MAX,
-            None
-        )
-        .is_err());
-    }
-
-    #[test]
-    fn smaller_output_cannot_hide_mandatory_prefix_or_missing_budget() {
-        let s = ChatSession::new("budget".into());
-        let mut thread = s.thread.clone();
-        assert!(payload_request_cap(&thread, 4096, 512, None).is_err());
-        thread.frozen_request_prefix = Some(refact_chat_api::FrozenRequestPrefix {
-            schema_version: 1,
-            code_mode: false,
-            created_at: String::new(),
-            system_prompt: Some("system".repeat(2000)),
-            tools_canonical: Some(serde_json::json!([])),
-        });
-        assert!(payload_request_cap(&thread, 4096, 512, None).is_err());
-        thread.frozen_request_prefix.as_mut().unwrap().system_prompt = Some("system".into());
-        let cap = payload_request_cap(&thread, 4096, 512, None).unwrap();
-        let source = vec![ChatMessage::new("user".into(), "x".repeat(24000))];
-        let output = vec![ChatMessage::new("user".into(), "x".repeat(9000))];
-        assert!(validate_output(&source, &output, 4096, None).is_ok());
-        assert!(validate_output(&source, &output, cap, None).is_err());
-    }
-
-    #[test]
-    fn compression_does_not_reserve_the_inherited_grok_output_ceiling() {
-        let mut thread = ThreadParams::default();
-        thread.frozen_request_prefix = Some(refact_chat_api::FrozenRequestPrefix {
-            schema_version: 1,
-            system_prompt: Some("prompt ".repeat(5_000)),
-            tools_canonical: Some(serde_json::json!([{"description": "tool ".repeat(6_000)}])),
-            ..Default::default()
-        });
-        let model = crate::caps::ChatModelRecord {
-            max_output_tokens: Some(500_000),
-            ..Default::default()
-        };
-        let window = 256_000;
-        let mandatory = mandatory_request_tokens(&thread, None).unwrap();
-        let automatic = super::super::prepare::requested_output_tokens(0, &model, window);
-        assert_eq!(automatic, super::super::prepare::DEFAULT_OUTPUT_TOKENS);
-        assert_eq!(
-            payload_request_cap(&thread, window, automatic, None),
-            Ok(window - mandatory - automatic)
-        );
-        assert_eq!(
-            payload_request_cap(&thread, window, 8192, None),
-            Ok(window - mandatory - 8192)
-        );
-        let room = window - mandatory;
-        for desired in [room - 1, room, room + 1, 500_000] {
-            assert_eq!(
-                payload_request_cap(&thread, window, desired, None),
-                Ok(room - room / 2)
-            );
-        }
-    }
-
-    #[test]
-    fn incomplete_frozen_prefix_is_an_unavailable_budget_not_a_missing_prompt() {
-        let s = ChatSession::new("incomplete-prefix".into());
-        let mut thread = s.thread.clone();
-        thread.frozen_request_prefix = Some(refact_chat_api::FrozenRequestPrefix {
-            schema_version: 1,
-            code_mode: false,
-            created_at: String::new(),
-            system_prompt: None,
-            tools_canonical: Some(serde_json::json!([])),
-        });
-        let error = payload_request_cap(&thread, 4096, 512, None).unwrap_err();
-        assert!(
-            error.contains("incomplete frozen request prefix"),
-            "{error}"
-        );
-        thread.frozen_request_prefix = Some(refact_chat_api::FrozenRequestPrefix {
-            schema_version: 1,
-            code_mode: false,
-            created_at: String::new(),
-            system_prompt: Some("system".into()),
-            tools_canonical: None,
-        });
-        let error = payload_request_cap(&thread, 4096, 512, None).unwrap_err();
-        assert!(
-            error.contains("incomplete frozen request prefix"),
-            "{error}"
-        );
-        assert!(!crate::chat::trajectories::frozen_prefix_is_complete(
-            thread.frozen_request_prefix.as_ref().unwrap()
-        ));
-        thread.frozen_request_prefix = Some(refact_chat_api::FrozenRequestPrefix {
-            schema_version: 1,
-            code_mode: false,
-            created_at: String::new(),
-            system_prompt: Some("system".into()),
-            tools_canonical: Some(serde_json::json!({})),
-        });
-        let error = payload_request_cap(&thread, 4096, 512, None).unwrap_err();
-        assert!(
-            error.contains("incomplete frozen request prefix"),
-            "{error}"
-        );
-        assert!(!budget_prefix_is_usable(
-            thread.frozen_request_prefix.as_ref().unwrap()
-        ));
-        thread
-            .frozen_request_prefix
-            .as_mut()
-            .unwrap()
-            .tools_canonical = Some(serde_json::json!([]));
-        assert!(budget_prefix_is_usable(
-            thread.frozen_request_prefix.as_ref().unwrap()
-        ));
-        assert!(payload_request_cap(&thread, 4096, 512, None).is_ok());
-    }
-
-    #[test]
-    fn reconstruction_requires_savings_but_not_a_minimum_percentage() {
-        let source = vec![ChatMessage::new("user".into(), "a".repeat(1000))];
-        let smaller = vec![ChatMessage::new("user".into(), "a".repeat(950))];
-        assert!(validate_output(&source, &smaller, usize::MAX, None).is_ok());
-        assert!(validate_output(&source, &source, usize::MAX, None).is_err());
-        assert!(validate_output(&source, &smaller, 10, None).is_err());
-        assert!(validate_output(&source, &[], usize::MAX, None).is_err());
-    }
-
-    #[test]
     fn explicit_nonstreaming_preserves_state_and_cancellation() {
         let mut generating = ChatSession::new("generating".into());
         generating.runtime.state = SessionState::Generating;
@@ -3331,25 +2692,6 @@ mod tests {
         let s = session.lock().await;
         assert_eq!(serde_json::to_value(&s.messages).unwrap(), before);
         assert!(s.last_rebuild_attempt_version.is_none());
-    }
-
-    #[test]
-    fn payload_heavy_event_output_must_fit_rendered_wire_budget() {
-        let source = vec![ChatMessage::new("user".into(), "history ".repeat(30_000))];
-        let mut event = ChatMessage::new("event".into(), "task snapshot".into());
-        event.extra.insert(
-            "event".into(),
-            serde_json::json!({
-                "subkind": "tasks_snapshot",
-                "payload": {"tasks": "<& task detail > ".repeat(2_000)}
-            }),
-        );
-        let wire = refact_llm::adapters::render_extra::render_event_message(&event);
-        let wire_tokens = crate::tokens::count_text_tokens(None, &wire).unwrap();
-        assert!(wire_tokens > 128);
-        assert!(estimated_tokens(&[event.clone()], None) >= wire_tokens);
-        assert!(validate_output(&source, &[event.clone()], usize::MAX, None).is_ok());
-        assert!(validate_output(&source, &[event], 128, None).is_err());
     }
 
     #[tokio::test]

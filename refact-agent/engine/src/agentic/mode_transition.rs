@@ -71,7 +71,6 @@ pub struct ReconstructionRequest<'a> {
     pub abort_flag: Option<Arc<AtomicBool>>,
     pub abort_token: Option<tokio_util::sync::CancellationToken>,
     pub hints: Option<ReconstructionHints>,
-    pub target_budget_symbols: Option<usize>,
     pub preserve_goal_messages: bool,
     pub live_agents_scope: Option<&'a str>,
     /// The initiating chat's bound project scope, used for transition prompt and subagent policy.
@@ -99,46 +98,7 @@ fn check_cancelled(request: &ReconstructionRequest<'_>) -> Result<(), String> {
     }
 }
 
-const ANALYSIS_PREVIEW_CAP: usize = 16000;
-const ANALYSIS_PREVIEW_FLOOR: usize = 250;
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-struct AnalysisRenderStep {
-    preview_cap: usize,
-    keep_recent: usize,
-    control_cap: Option<usize>,
-}
-
-/// Degradation ladder for the analysis prompt: shorten previews first, then omit the
-/// oldest non-mandatory messages, and only as a last resort truncate mandatory artifacts
-/// (the backend carries plan/goal controls verbatim regardless of what the analyzer saw).
-fn analysis_render_steps(non_mandatory: usize) -> impl Iterator<Item = AnalysisRenderStep> {
-    let previews = std::iter::successors(Some(ANALYSIS_PREVIEW_CAP), |cap| {
-        (*cap > ANALYSIS_PREVIEW_FLOOR).then(|| (cap / 2).max(ANALYSIS_PREVIEW_FLOOR))
-    })
-    .map(move |preview_cap| AnalysisRenderStep {
-        preview_cap,
-        keep_recent: non_mandatory,
-        control_cap: None,
-    });
-    let omissions = std::iter::successors(Some(non_mandatory / 2), |keep| {
-        (*keep > 0).then(|| keep / 2)
-    })
-    .map(|keep_recent| AnalysisRenderStep {
-        preview_cap: ANALYSIS_PREVIEW_FLOOR,
-        keep_recent,
-        control_cap: None,
-    });
-    let controls = std::iter::successors(Some(ANALYSIS_PREVIEW_CAP), |cap| {
-        (*cap > 0).then(|| cap / 2)
-    })
-    .map(|cap| AnalysisRenderStep {
-        preview_cap: ANALYSIS_PREVIEW_FLOOR,
-        keep_recent: 0,
-        control_cap: Some(cap),
-    });
-    previews.chain(omissions).chain(controls)
-}
+const ANALYSIS_PREVIEW_CAP: usize = 16_000;
 
 struct AnalysisEntry<'a> {
     id: &'a str,
@@ -200,13 +160,14 @@ fn capsule_free_history(messages: &[ChatMessage]) -> std::borrow::Cow<'_, [ChatM
     )
 }
 
-/// The current request and plan/goal controls are mandatory; everything else gets a
-/// bounded preview and may be omitted when the conversation is too long.
+/// The current request and plan/goal controls stay whole, even on retries.
 fn analysis_entries(metadata: &ConversationMetadata) -> Vec<AnalysisEntry<'_>> {
     let latest_user = metadata
         .annotated_messages
         .iter()
-        .rposition(|(_, m)| m.role == "user");
+        .rposition(|(_, m)| {
+            m.role == "user" && !refact_chat_api::diagnostics::is_never_model_visible(m)
+        });
     metadata
         .annotated_messages
         .iter()
@@ -238,150 +199,50 @@ fn analysis_entries(metadata: &ConversationMetadata) -> Vec<AnalysisEntry<'_>> {
         .collect()
 }
 
-fn render_annotated_messages(entries: &[AnalysisEntry<'_>], step: AnalysisRenderStep) -> String {
-    let first_kept = if step.keep_recent == 0 {
-        usize::MAX
-    } else {
+/// Start with the normal analysis previews. Only a provider rejection permits dropping
+/// the largest output, then shortening the other previews on further rejections.
+fn render_annotated_messages(entries: &[AnalysisEntry<'_>], retry_cap: Option<usize>) -> String {
+    let omitted = retry_cap.and_then(|_| {
         entries
             .iter()
-            .enumerate()
-            .filter(|(_, e)| !e.mandatory)
-            .map(|(i, _)| i)
-            .rev()
-            .nth(step.keep_recent - 1)
-            .unwrap_or(0)
-    };
+            .filter(|entry| {
+                !entry.mandatory
+                    && entry.message.preserve != Some(true)
+                    && matches!(
+                        entry.message.role.as_str(),
+                        "tool" | "context_file" | "plain_text" | "diff"
+                    )
+            })
+            .max_by_key(|entry| entry.text.len())
+            .map(|entry| entry.id)
+    });
     let mut out = String::new();
-    let mut omitted: Option<(usize, usize, usize)> = None;
-    let flush = |out: &mut String, omitted: &mut Option<(usize, usize, usize)>| {
-        if let Some((first, last, count)) = omitted.take() {
-            if count == 1 {
-                out.push_str(&format!("[{}] older message omitted\n", entries[first].id));
-            } else {
-                out.push_str(&format!(
-                    "[{}..{}] {count} older messages omitted\n",
-                    entries[first].id, entries[last].id
-                ));
-            }
-        }
-    };
-    for (index, entry) in entries.iter().enumerate() {
-        if !entry.mandatory && index < first_kept {
-            omitted = Some(match omitted {
-                Some((first, _, count)) => (first, index, count + 1),
-                None => (index, index, 1),
-            });
+    for entry in entries {
+        let cap = if entry.mandatory || entry.message.preserve == Some(true) {
+            ANALYSIS_PREVIEW_CAP
+        } else {
+            retry_cap.unwrap_or(ANALYSIS_PREVIEW_CAP)
+        };
+        out.push_str(&format!("[{}] [{}]\n", entry.id, entry.message.role));
+        if Some(entry.id) == omitted {
+            out.push_str("...\n");
             continue;
         }
-        flush(&mut out, &mut omitted);
-        let text: std::borrow::Cow<str> = match (entry.mandatory, step.control_cap) {
-            (true, None) => std::borrow::Cow::Borrowed(&entry.text),
-            (true, Some(cap)) => truncate_utf8(&entry.text, cap).into(),
-            (false, _) => truncate_utf8(&entry.text, step.preview_cap).into(),
-        };
-        out.push_str(&format!(
-            "[{}] [{}]\n{text}\n",
-            entry.id, entry.message.role
-        ));
+        if entry.mandatory {
+            out.push_str(&entry.text);
+        } else {
+            out.push_str(&truncate_utf8(&entry.text, cap));
+        }
+        out.push('\n');
         for call in entry.message.tool_calls.iter().flatten() {
             out.push_str(&format!(
                 "tool: {} {}\n",
                 call.function.name,
-                truncate_utf8(&call.function.arguments, step.preview_cap)
+                truncate_utf8(&call.function.arguments, cap)
             ));
         }
     }
-    flush(&mut out, &mut omitted);
     out
-}
-
-/// Consumes ladder steps until one fits, leaving the iterator positioned after it so a
-/// provider rejection can resume trimming from the next step.
-fn fit_analysis_prompt(
-    steps: &mut impl Iterator<Item = AnalysisRenderStep>,
-    input_limit: usize,
-    render: impl Fn(AnalysisRenderStep) -> String,
-    mut count_tokens: impl FnMut(&str) -> Result<usize, String>,
-) -> Result<String, String> {
-    for step in steps {
-        let prompt = render(step);
-        if count_tokens(&prompt)? <= input_limit {
-            return Ok(prompt);
-        }
-    }
-    Err(ANALYSIS_INPUT_TOO_LARGE.into())
-}
-
-const ANALYSIS_INPUT_TOO_LARGE: &str =
-    "Mandatory reconstruction input and instructions exceed resolved analyzer context";
-const ANALYSIS_DEFAULT_BYTES_PER_TOKEN: f64 = 2.0;
-const ANALYSIS_CALIBRATION_MIN_TOKENS: usize = 50_000;
-const ANALYSIS_CALIBRATION_MARGIN: f64 = 1.25;
-const ANALYSIS_CONTEXT_REJECTION_RETRIES: usize = 3;
-
-fn usage_input_tokens(message: &ChatMessage) -> Option<usize> {
-    let usage = message
-        .usage
-        .as_ref()
-        .filter(|_| message.role == "assistant")?;
-    let input = usage
-        .prompt_tokens
-        .saturating_add(usage.cache_read_tokens.unwrap_or(0))
-        .saturating_add(usage.cache_creation_tokens.unwrap_or(0));
-    (input > 0).then_some(input)
-}
-
-fn message_bytes(message: &ChatMessage) -> usize {
-    let calls = message
-        .tool_calls
-        .as_ref()
-        .and_then(|calls| serde_json::to_string(calls).ok())
-        .map_or(0, |calls| calls.len());
-    message.content.content_text_only().len() + calls
-}
-
-/// Provider-reported usage on the conversation's own messages is the only ground truth
-/// available without a local tokenizer: bytes per token measured on the context the
-/// model actually saw, discounted because the analyzer may run on a denser tokenizer.
-fn usage_calibrated_bytes_per_token(messages: &[ChatMessage]) -> Option<f64> {
-    let start = messages
-        .iter()
-        .rposition(|m| m.role == refact_core::active_context::COMPRESSION_REPORT_KEY)
-        .map_or(0, |index| index + 1);
-    let (index, input_tokens) =
-        messages
-            .iter()
-            .enumerate()
-            .skip(start)
-            .rev()
-            .find_map(|(index, message)| {
-                usage_input_tokens(message)
-                    .filter(|input| *input >= ANALYSIS_CALIBRATION_MIN_TOKENS)
-                    .map(|input| (index, input))
-            })?;
-    let seen =
-        crate::chat::linearize::apply_summarization_linearize(messages[..index].to_vec()).ok()?;
-    let bytes = seen.iter().map(message_bytes).sum::<usize>();
-    let bytes_per_token = bytes as f64 / input_tokens as f64 / ANALYSIS_CALIBRATION_MARGIN;
-    (1.5..=6.0)
-        .contains(&bytes_per_token)
-        .then_some(bytes_per_token)
-}
-
-fn analysis_prompt_tokens(
-    tokenizer: Option<Arc<tokenizers::Tokenizer>>,
-    bytes_per_token: f64,
-    prompt: &str,
-) -> Result<usize, String> {
-    if tokenizer.is_some() {
-        return crate::tokens::count_text_tokens(tokenizer, prompt);
-    }
-    Ok((prompt.len() as f64 / bytes_per_token).ceil() as usize + 1)
-}
-
-fn is_context_rejection(error: &str) -> bool {
-    error == ANALYSIS_INPUT_TOO_LARGE
-        || refact_core::retry_policy::classify_llm_error_for_retry(error).is_context_limit()
 }
 
 #[derive(Debug)]
@@ -470,12 +331,7 @@ async fn analyze_reconstruction(
         request.chat_model.as_deref(),
         &caps.defaults,
     );
-    let mut budget = calculate_transition_context_budget(request.messages);
-    if let Some(total) = request.target_budget_symbols {
-        budget.total_symbols = total;
-        budget.files_symbols = total * 70 / 100;
-        budget.messages_symbols = total - budget.files_symbols;
-    }
+    let budget = calculate_transition_context_budget(request.messages);
     let metadata = extract_conversation_metadata(request.messages);
     let hints = request
         .hints
@@ -485,11 +341,10 @@ async fn analyze_reconstruction(
         .map_err(|e| e.to_string())?
         .unwrap_or_default();
     let entries = analysis_entries(&metadata);
-    let non_mandatory = entries.iter().filter(|e| !e.mandatory).count();
     let file_list = format_file_list(&metadata);
     let memory_list = format_memory_list(&metadata);
     let budget_summary = format_budget_summary(budget, request.messages);
-    let render = |step: AnalysisRenderStep| {
+    let render = |retry_cap| {
         format!(
             "{}\nCaller preservation hints (source-grounded only): {}",
             template
@@ -497,7 +352,7 @@ async fn analyze_reconstruction(
                 .replace("{target_mode_description}", request.target_mode_description)
                 .replace(
                     "{annotated_message_list}",
-                    &render_annotated_messages(&entries, step)
+                    &render_annotated_messages(&entries, retry_cap),
                 )
                 .replace("{file_list}", &file_list)
                 .replace("{memory_list}", &memory_list)
@@ -513,8 +368,6 @@ async fn analyze_reconstruction(
             hints
         )
     };
-    let bytes_per_token = usage_calibrated_bytes_per_token(request.messages)
-        .unwrap_or(ANALYSIS_DEFAULT_BYTES_PER_TOKEN);
     let edit_paths: Vec<_> = entries.iter().flat_map(|entry| analysis_edit_paths(entry.message)).collect();
     let paths: Arc<[PathBuf]> = metadata
         .context_files
@@ -531,37 +384,30 @@ async fn analyze_reconstruction(
         .into_iter()
         .map(Path::to_owned)
         .collect();
-    let mut last_error = String::from("No analysis model is configured");
-    let mut context_rejected = false;
+    let mut last_error = String::from("No analysis model is configured").into();
     for model in candidates {
         check_cancelled(request)?;
         if let Some(dispatch) = crate::chat::stream_core::reconstruction_dispatch() {
             dispatch.verify(&gcx.provider_dispatch_authority)?;
         }
-        let attempt = AnalysisAttempt {
-            params: params.clone(),
-            model: &model,
-            non_mandatory,
-            bytes_per_token,
-            render: &render,
-        };
-        match analyze_with_model(gcx.clone(), request, attempt, &paths).await {
+        let mut params = params.clone();
+        params.subchat_model = model.clone();
+        match analyze_with_model(gcx.clone(), request, params, &paths, &render).await {
             Ok((decisions, resolved)) => return Ok((decisions, resolved, budget)),
             Err(error) => {
                 check_cancelled(request)?;
                 if crate::subchat::terminal_provider_delivery_failure(&error.message) {
                     return Err(error);
                 }
-                context_rejected |= error.context_rejected;
                 tracing::warn!(
                     "reconstruction analysis with '{model}' failed: {}",
                     refact_chat_api::diagnostics::safe_provider_error_diagnostic(&error.message)
                 );
-                last_error = error.message;
+                last_error = error;
             }
         }
     }
-    Err(ReconstructionFailure { message: last_error, context_rejected })
+    Err(last_error)
 }
 
 /// An explicitly requested model is used as-is; otherwise the chat's own model is tried
@@ -591,24 +437,16 @@ fn analysis_model_candidates(
     candidates
 }
 
-struct AnalysisAttempt<'a, R: Fn(AnalysisRenderStep) -> String> {
-    params: crate::call_validation::SubchatParameters,
-    model: &'a str,
-    non_mandatory: usize,
-    bytes_per_token: f64,
-    render: &'a R,
-}
-
-async fn analyze_with_model<R: Fn(AnalysisRenderStep) -> String>(
+async fn analyze_with_model(
     gcx: Arc<GlobalContext>,
     request: &ReconstructionRequest<'_>,
-    mut attempt: AnalysisAttempt<'_, R>,
+    params: crate::call_validation::SubchatParameters,
     paths: &Arc<[PathBuf]>,
+    render: impl Fn(Option<usize>) -> String,
 ) -> Result<(ParsedDecisions, String), ReconstructionFailure> {
-    attempt.params.subchat_model = attempt.model.to_string();
-    let model = resolve_subchat_model(gcx.clone(), &attempt.params).await?;
+    let model = resolve_subchat_model(gcx.clone(), &params).await?;
     let spec = ExplicitSubchatSpec {
-        params: attempt.params,
+        params,
         model: model.clone(),
         autonomous_no_confirm: false,
     };
@@ -641,23 +479,13 @@ async fn analyze_with_model<R: Fn(AnalysisRenderStep) -> String>(
         .await
         .map_err(|e| e.to_string())?;
     let model_rec = crate::caps::resolve_chat_model(caps, &model)?;
-    let tokenizer = crate::tokens::cached_tokenizer(gcx.clone(), &model_rec.base).await?;
-    let input_limit = config
-        .n_ctx
-        .saturating_sub(config.max_new_tokens)
-        .saturating_sub(1024);
-    let mut steps = analysis_render_steps(attempt.non_mandatory);
-    let mut rejections_left = ANALYSIS_CONTEXT_REJECTION_RETRIES;
-    let mut context_rejected = false;
+    let mut prompt = render(None);
+    let mut retries = [ANALYSIS_PREVIEW_CAP, 2_000, 250]
+        .into_iter()
+        .map(|cap| render(Some(cap)));
     let result = loop {
-        let prompt = fit_analysis_prompt(&mut steps, input_limit, attempt.render, |prompt| {
-            analysis_prompt_tokens(tokenizer.clone(), attempt.bytes_per_token, prompt)
-        })
-        .map_err(|message| ReconstructionFailure {
-            context_rejected: context_rejected || is_context_rejection(&message),
-            message,
-        })?;
         check_cancelled(request)?;
+        let sent_len = prompt.len();
         let analysis = ChatMessage::new("user".into(), prompt);
         let send = crate::chat::stream_core::RECONSTRUCTION_DELIVERY_FENCE
             .scope((), crate::chat::stream_core::FLATTENED_CONTEXT_PATHS
@@ -667,24 +495,27 @@ async fn analyze_with_model<R: Fn(AnalysisRenderStep) -> String>(
         } else {
             send.await
         };
-        match response {
+        let message = match response {
             Ok(result) => break result,
-            Err(error) if crate::subchat::terminal_provider_delivery_failure(&error) => {
-                return Err(error.into());
-            }
-            Err(error) if rejections_left > 0 && is_context_rejection(&error) => {
-                context_rejected = true;
-                rejections_left -= 1;
-                tracing::warn!(
-                    "reconstruction analysis rejected as too long, trimming further: {}",
-                    refact_chat_api::diagnostics::safe_provider_error_diagnostic(&error)
-                );
-            }
-            Err(message) => return Err(ReconstructionFailure {
-                context_rejected: context_rejected || is_context_rejection(&message),
-                message,
-            }),
+            Err(message) => message,
+        };
+        if crate::subchat::terminal_provider_delivery_failure(&message)
+            || !refact_core::retry_policy::classify_llm_error_for_retry(&message).is_context_limit()
+        {
+            return Err(message.into());
         }
+        check_cancelled(request)?;
+        let Some(smaller) = retries.find(|candidate| candidate.len() < sent_len) else {
+            return Err(ReconstructionFailure {
+                message,
+                context_rejected: true,
+            });
+        };
+        tracing::warn!(
+            "reconstruction analysis rejected as too long, retrying with less history: {}",
+            refact_chat_api::diagnostics::safe_provider_error_diagnostic(&message)
+        );
+        prompt = smaller;
     };
     check_cancelled(request)?;
     let response = result
@@ -701,16 +532,17 @@ pub async fn reconstruct_context(
     gcx: Arc<GlobalContext>,
     request: ReconstructionRequest<'_>,
 ) -> Result<ReconstructionOutcome, String> {
-    reconstruct_context_with_failure(gcx, request, true, &[]).await.map_err(|error| error.message)
+    reconstruct_context_with_failure(gcx, request, &[])
+        .await
+        .map_err(|error| error.message)
 }
 
 pub(crate) async fn reconstruct_context_with_failure(
     gcx: Arc<GlobalContext>,
     request: ReconstructionRequest<'_>,
-    enforce_symbol_budget: bool,
     verbatim_continuation: &[ChatMessage],
 ) -> Result<ReconstructionOutcome, ReconstructionFailure> {
-    reconstruct_context_inner(gcx, request, enforce_symbol_budget, &[], verbatim_continuation).await
+    reconstruct_context_inner(gcx, request, false, &[], verbatim_continuation).await
 }
 
 pub async fn reconstruct_context_with_carried_skills(
@@ -752,7 +584,6 @@ async fn reconstruct_context_inner(
         abort_flag: request.abort_flag,
         abort_token: request.abort_token,
         hints: request.hints,
-        target_budget_symbols: request.target_budget_symbols,
         preserve_goal_messages: request.preserve_goal_messages,
         live_agents_scope: request.live_agents_scope,
         mode_scope: request.mode_scope.clone(),
@@ -942,7 +773,6 @@ pub async fn analyze_mode_transition(
             abort_flag: None,
             abort_token: None,
             hints: None,
-            target_budget_symbols: None,
             preserve_goal_messages: false,
             live_agents_scope: None,
             mode_scope: None,
@@ -980,7 +810,7 @@ mod tests {
         let clean = capsule_free_history(&source);
         let metadata = extract_conversation_metadata(&clean);
         let entries = analysis_entries(&metadata);
-        let text = render_annotated_messages(&entries, analysis_render_steps(0).next().unwrap());
+        let text = render_annotated_messages(&entries, None);
         assert_eq!(text, "[MSG_ID:0] [user]\n[Alice] continue\n");
         assert_eq!(source[0].content.content_text_only(), "continue");
         assert_eq!(source[0].extra["author"]["id"], "private-id");
@@ -1020,7 +850,7 @@ mod tests {
         let entries = analysis_entries(&metadata);
         assert_eq!(entries.len(), 1);
         assert_eq!(entries[0].id, "MSG_ID:2");
-        let text = render_annotated_messages(&entries, analysis_render_steps(0).next().unwrap());
+        let text = render_annotated_messages(&entries, None);
         assert!(!text.contains("ERROR_SECRET"));
         assert!(!text.contains("UI_SECRET"));
         assert!(text.contains("question"));
@@ -1041,7 +871,6 @@ mod tests {
             abort_flag: Some(flag.clone()),
             abort_token: None,
             hints: None,
-            target_budget_symbols: None,
             preserve_goal_messages: true,
             live_agents_scope: None,
             mode_scope: None,
@@ -1079,38 +908,6 @@ mod tests {
         ChatMessage::new(role.to_string(), text.to_string())
     }
 
-    fn tool_call_message(name: &str, arguments: &str) -> ChatMessage {
-        ChatMessage {
-            role: "assistant".to_string(),
-            tool_calls: Some(vec![crate::call_validation::ChatToolCall {
-                id: "call-1".to_string(),
-                index: None,
-                function: crate::call_validation::ChatToolFunction {
-                    name: name.to_string(),
-                    arguments: arguments.to_string(),
-                },
-                tool_type: "function".to_string(),
-                extra_content: None,
-                started_at_ms: None,
-                completed_at_ms: None,
-            }]),
-            ..Default::default()
-        }
-    }
-
-    fn sample_conversation() -> Vec<ChatMessage> {
-        vec![
-            text_message("user", "first request"),
-            tool_call_message("t_cat", "{\"paths\":\"src/main.rs\"}"),
-            text_message("tool", "first tool output"),
-            text_message("plan", "PLAN BODY"),
-            text_message("assistant", "second answer"),
-            text_message("tool", "second tool output"),
-            text_message("user", "latest request"),
-            text_message("assistant", "third answer"),
-        ]
-    }
-
     #[test]
     fn analysis_prompt_never_carries_python_run_metadata() {
         let mut python = text_message("tool", "Result:\n3");
@@ -1120,14 +917,7 @@ mod tests {
         );
         let messages = vec![text_message("user", "go"), python];
         let metadata = extract_conversation_metadata(&messages);
-        let rendered = render_annotated_messages(
-            &analysis_entries(&metadata),
-            AnalysisRenderStep {
-                preview_cap: ANALYSIS_PREVIEW_CAP,
-                keep_recent: usize::MAX,
-                control_cap: None,
-            },
-        );
+        let rendered = render_annotated_messages(&analysis_entries(&metadata), None);
         assert!(rendered.contains("Result:\n3"), "{rendered}");
         for marker in ["DISPLAY_CELL_MARKER", "PREVIEW_MARKER", "RUN_DIR_MARKER"] {
             assert!(
@@ -1138,24 +928,31 @@ mod tests {
     }
 
     #[test]
-    fn render_annotated_messages_omits_oldest_but_keeps_controls_and_latest_user() {
-        let messages = sample_conversation();
+    fn analyzer_retry_drops_heaviest_output_before_shortening_other_previews() {
+        let plan = "PLAN BODY".repeat(100);
+        let user = "latest request".repeat(100);
+        let messages = vec![
+            text_message("tool", "small tool output"),
+            text_message("plan", &plan),
+            text_message("context_file", &"large file".repeat(1_000)),
+            text_message("assistant", &"older answer".repeat(500)),
+            text_message("user", &user),
+        ];
         let metadata = extract_conversation_metadata(&messages);
         let entries = analysis_entries(&metadata);
-        let rendered = render_annotated_messages(
-            &entries,
-            AnalysisRenderStep {
-                preview_cap: ANALYSIS_PREVIEW_FLOOR,
-                keep_recent: 2,
-                control_cap: None,
-            },
-        );
-        assert!(rendered.starts_with("[MSG_ID:0..MSG_ID:2] 3 older messages omitted\n"));
-        assert!(rendered.contains("[MSG_ID:3] [plan]\nPLAN BODY\n[MSG_ID:4] older message omitted\n[MSG_ID:5] [tool]\nsecond tool output\n"));
-        assert!(rendered.contains("[MSG_ID:6] [user]\nlatest request\n"));
-        assert!(rendered.contains("[MSG_ID:7] [assistant]\nthird answer\n"));
-        assert!(!rendered.contains("first request"));
-        assert!(!rendered.contains("tool: t_cat"));
+        let original = render_annotated_messages(&entries, None);
+        let retry = render_annotated_messages(&entries, Some(ANALYSIS_PREVIEW_CAP));
+        assert!(original.contains("large file"));
+        assert!(!retry.contains("large file"));
+        assert!(retry.contains(&"older answer".repeat(500)));
+        let smaller = render_annotated_messages(&entries, Some(250));
+        assert!(smaller.len() < retry.len());
+        for prompt in [&retry, &smaller] {
+            assert!(prompt.contains("[MSG_ID:0] [tool]\nsmall tool output"));
+            assert!(prompt.contains(&format!("[MSG_ID:1] [plan]\n{plan}")));
+            assert!(prompt.contains("[MSG_ID:2] [context_file]\n..."));
+            assert!(prompt.ends_with(&format!("[MSG_ID:4] [user]\n{user}\n")));
+        }
     }
 
     #[test]
@@ -1192,119 +989,12 @@ mod tests {
         let messages = vec![text_message("user", "request"), diff];
         let metadata = extract_conversation_metadata(&messages);
         let entries = analysis_entries(&metadata);
-        let rendered = render_annotated_messages(
-            &entries,
-            AnalysisRenderStep {
-                preview_cap: ANALYSIS_PREVIEW_CAP,
-                keep_recent: entries.len(),
-                control_cap: None,
-            },
-        );
+        let rendered = render_annotated_messages(&entries, None);
         assert!(rendered.contains("FINAL excerpt: safe replacement"));
         assert!(!rendered.contains("RAW_RECONSTRUCTION_DIFF_SENTINEL"));
         assert_eq!(
             messages[1].content.content_text_only(),
             "RAW_RECONSTRUCTION_DIFF_SENTINEL"
-        );
-    }
-
-    #[test]
-    fn fit_analysis_prompt_resumes_after_the_fitting_step_and_fails_after_the_ladder() {
-        let render = |step: AnalysisRenderStep| {
-            format!(
-                "{}|{}|{:?}",
-                step.preview_cap, step.keep_recent, step.control_cap
-            )
-        };
-        let count = |prompt: &str| Ok(prompt.split('|').next().unwrap().parse::<usize>().unwrap());
-        let mut steps = analysis_render_steps(8);
-        assert_eq!(
-            fit_analysis_prompt(&mut steps, 5000, &render, count).unwrap(),
-            "4000|8|None"
-        );
-        assert_eq!(
-            fit_analysis_prompt(&mut steps, 5000, &render, count).unwrap(),
-            "2000|8|None"
-        );
-        let error = fit_analysis_prompt(&mut steps, 10, &render, |_| Ok(11)).unwrap_err();
-        assert!(error.contains("exceed resolved analyzer context"));
-        assert_eq!(
-            fit_analysis_prompt(&mut analysis_render_steps(8), 10, &render, |_| Err(
-                "boom".to_string()
-            ))
-            .unwrap_err(),
-            "boom"
-        );
-    }
-
-    fn metered_assistant(input_tokens: usize) -> ChatMessage {
-        let mut message = text_message("assistant", "ok");
-        message.usage = Some(crate::call_validation::ChatUsage {
-            prompt_tokens: input_tokens / 4,
-            cache_read_tokens: Some(input_tokens / 2),
-            cache_creation_tokens: Some(input_tokens - input_tokens / 4 - input_tokens / 2),
-            ..Default::default()
-        });
-        message
-    }
-
-    #[test]
-    fn long_conversation_fits_analyzer_context_without_local_tokenizer() {
-        let mut messages = Vec::new();
-        for index in 0..1500 {
-            messages.push(tool_call_message(
-                "t_cat",
-                &format!("{{\"paths\":\"src/file_{index}.rs\"}}"),
-            ));
-            messages.push(text_message(
-                "tool",
-                &format!("output {index} ").repeat(150),
-            ));
-            if index == 20 {
-                messages.push(text_message("plan", &"PLAN LINE\n".repeat(7000)));
-            }
-            if index == 300 {
-                messages.push(text_message("goal", "GOAL BODY"));
-            }
-        }
-        let visible_bytes = messages.iter().map(message_bytes).sum::<usize>();
-        messages.push(metered_assistant(visible_bytes / 3));
-        messages.push(text_message("user", "latest request"));
-        let calibrated = usage_calibrated_bytes_per_token(&messages).unwrap();
-        assert!(
-            (calibrated - 3.0 / ANALYSIS_CALIBRATION_MARGIN).abs() < 0.01,
-            "{calibrated}"
-        );
-        let metadata = extract_conversation_metadata(&messages);
-        let entries = analysis_entries(&metadata);
-        let non_mandatory = entries.iter().filter(|e| !e.mandatory).count();
-        let input_limit = 200_000 - 32_000 - 1024;
-        let mut kept = Vec::new();
-        for bytes_per_token in [calibrated, ANALYSIS_DEFAULT_BYTES_PER_TOKEN] {
-            let renders = std::cell::Cell::new(0);
-            let prompt = fit_analysis_prompt(
-                &mut analysis_render_steps(non_mandatory),
-                input_limit,
-                |step| {
-                    renders.set(renders.get() + 1);
-                    render_annotated_messages(&entries, step)
-                },
-                |prompt| analysis_prompt_tokens(None, bytes_per_token, prompt),
-            )
-            .unwrap();
-            assert!(renders.get() <= 12, "took {} renders", renders.get());
-            assert!(analysis_prompt_tokens(None, bytes_per_token, &prompt).unwrap() <= input_limit);
-            assert!(prompt.contains(&"PLAN LINE\n".repeat(7000)));
-            assert!(prompt.contains("[goal]\nGOAL BODY\n"));
-            assert!(prompt.ends_with("[user]\nlatest request\n"));
-            assert!(prompt.starts_with("[MSG_ID:0..MSG_ID:"));
-            assert!(prompt.contains("older messages omitted\n"));
-            assert!(prompt.contains("[tool]\noutput 1499 "));
-            kept.push(prompt.matches("\n[MSG_ID:").count());
-        }
-        assert!(
-            kept[0] >= kept[1],
-            "calibrated density never keeps less: {kept:?}"
         );
     }
 

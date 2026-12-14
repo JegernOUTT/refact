@@ -326,8 +326,7 @@ fn rebuild_wiring_folds_only_after_unfolded_hook_equality_check() {
         .unwrap();
     let reconstruction = source.find("messages: &rebuild_input,").unwrap();
     let validation = source.find("measure_rebuild(&messages,").unwrap();
-    let fit = source.find("metrics.require_fit(request_cap,").unwrap();
-    assert!(validation < fit && fit < source.find("commit_report_then_observe(").unwrap());
+    assert!(validation < source.find("commit_report_then_observe(").unwrap());
     assert!(hook_equality < normalization && normalization < fold);
     assert!(fold < reconstruction && reconstruction < validation);
 }

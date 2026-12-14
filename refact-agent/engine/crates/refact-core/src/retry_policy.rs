@@ -546,9 +546,7 @@ fn classify_user_error_from_lower(lower: &str) -> UserErrorCategory {
         return UserErrorCategory::ToolSchemaInvalid;
     }
 
-    if contains_status(lower, CONTEXT_LIMIT_STATUS_CODES)
-        || contains_any(lower, CONTEXT_LIMIT_PATTERNS)
-    {
+    if contains_status(lower, CONTEXT_LIMIT_STATUS_CODES) {
         return UserErrorCategory::ContextTooLarge;
     }
 
@@ -574,6 +572,10 @@ fn classify_user_error_from_lower(lower: &str) -> UserErrorCategory {
 
     if contains_status(lower, RATE_LIMIT_STATUS_CODES) || contains_any(lower, RATE_LIMIT_PATTERNS) {
         return UserErrorCategory::ProviderRateLimit;
+    }
+
+    if contains_any(lower, CONTEXT_LIMIT_PATTERNS) {
+        return UserErrorCategory::ContextTooLarge;
     }
 
     if contains_tool_input_schema_rejection(lower) {
@@ -849,6 +851,11 @@ mod tests {
             },
             ErrorCase {
                 error: "OpenAI API error (429): rate_limit_exceeded: Please try again in 20s",
+                decision: retry_http(),
+                category: UserErrorCategory::ProviderRateLimit,
+            },
+            ErrorCase {
+                error: "HTTP 429: daily token limit exceeded",
                 decision: retry_http(),
                 category: UserErrorCategory::ProviderRateLimit,
             },

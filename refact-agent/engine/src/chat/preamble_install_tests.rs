@@ -3266,17 +3266,17 @@ pub(super) mod confirmed {
 
     #[tokio::test]
     #[serial_test::serial(coordination_metrics, runtime_settings)]
-    async fn confirmed_draft_local_overflow_refuses_endpoint_change_before_reconstruction() {
-        confirmed_draft_local_overflow(true).await;
+    async fn confirmed_draft_provider_overflow_refuses_endpoint_change_before_reconstruction() {
+        confirmed_draft_provider_overflow(true).await;
     }
 
     #[tokio::test]
     #[serial_test::serial(coordination_metrics, runtime_settings)]
-    async fn confirmed_draft_local_overflow_sends_reconstruction_to_unchanged_endpoint() {
-        confirmed_draft_local_overflow(false).await;
+    async fn confirmed_draft_provider_overflow_sends_reconstruction_to_unchanged_endpoint() {
+        confirmed_draft_provider_overflow(false).await;
     }
 
-    async fn confirmed_draft_local_overflow(replace_endpoint: bool) {
+    async fn confirmed_draft_provider_overflow(replace_endpoint: bool) {
         use crate::caps::{BaseModelRecord, ChatModelRecord, CodeAssistantCaps};
         use crate::chat::{draft_settings, stream_core::PROVIDER_CHANGED};
         use crate::global_context::tests::install_stamped_caps;
@@ -3336,8 +3336,6 @@ pub(super) mod confirmed {
         let mut live = ChatSession::new(chat_id.clone());
         live.thread = receipt.thread.clone();
         live.work_project_root = receipt.effective_project_root.clone();
-        // This synthetic history has no sent-wire checkpoint; its governing head must be
-        // the shipped base for the send to reach the local context limit.
         live.add_message(ChatMessage::new(
             "system".into(),
             crate::chat::prompts::BASE_SYSTEM_PROMPT.into(),
@@ -3372,13 +3370,24 @@ pub(super) mod confirmed {
         tokio::time::timeout(TIMEOUT, async {
             let turn = start_generation(app.clone(), session.clone());
             tokio::pin!(turn);
+            let reject = async {
+                use tokio::io::AsyncWriteExt;
+                let (mut socket, _) = previous.accept().await.unwrap();
+                let request = request_body(&mut socket).await;
+                assert!(wire_context(&request, "user").contains("Overflow private context"));
+                let body = r#"{"error":{"message":"context_length_exceeded: prompt is too long"}}"#;
+                socket.write_all(format!(
+                    "HTTP/1.1 400 Bad Request\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len()
+                ).as_bytes()).await.unwrap();
+                entered.notified().await;
+            };
             tokio::select! {
                 biased;
-                result = previous.accept() => panic!("overflowing send reached the provider: {result:?}"),
                 result = replacement.accept() => panic!("replacement received a connection before the swap: {result:?}"),
-                () = entered.notified() => {}
+                () = reject => {}
                 () = &mut turn => panic!("send stopped before overflow recovery: {:?}", session.lock().await.runtime.error),
             }
+            let checkpoint = session.lock().await.thread.sent_provider_history.clone().unwrap();
             assert!(original.verify_published(&app.gcx.provider_dispatch_authority).is_ok());
             if replace_endpoint {
                 app.gcx.providers.write().await.add(Box::new(provider(replacement.local_addr().unwrap())));
@@ -3405,7 +3414,7 @@ pub(super) mod confirmed {
                     live.runtime.error.as_deref(),
                     Some(format!("Context rebuild failed: {PROVIDER_CHANGED}").as_str()),
                 );
-                assert!(live.thread.sent_provider_history.is_none());
+                assert_eq!(live.thread.sent_provider_history.as_ref(), Some(&checkpoint));
                 assert!(!live.messages.iter().any(refact_core::active_context::is_reconstruction_report));
             } else {
                 let analysis = async {
@@ -3420,7 +3429,7 @@ pub(super) mod confirmed {
                 };
                 assert_base_system_prompt(&request);
                 assert!(wire_context(&request, "user").contains("Caller preservation hints (source-grounded only):"), "{request}");
-                assert!(session.lock().await.thread.sent_provider_history.is_none());
+                assert_eq!(session.lock().await.thread.sent_provider_history.as_ref(), Some(&checkpoint));
                 assert!(replacement.accept().now_or_never().is_none());
             }
         }).await.expect("confirmed overflow did not reach the recovery gate or complete its endpoint check");

@@ -799,29 +799,3 @@ async fn transient_error_before_output_still_resends() {
         .any(|message| message.role == "assistant"
             && message.content.content_text_only() == "answer after retry"));
 }
-
-#[test]
-fn responses_critical_pressure_synthesis_keeps_original_error_after_output() {
-    let base = BaseModelRecord {
-        wire_format: crate::llm::WireFormat::OpenaiResponses,
-        ..Default::default()
-    };
-    let messages = [ChatMessage::new("user".into(), "token ".repeat(1000))];
-    for partial_output_emitted in [false, true] {
-        let error = synthesize_responses_context_cutoff_error_if_needed(
-            LlmStreamError::new(RESPONSES_INCOMPLETE_STREAM_ERROR, partial_output_emitted),
-            &base,
-            &messages,
-            100,
-            true,
-        );
-        if partial_output_emitted {
-            assert_eq!(error.message, RESPONSES_INCOMPLETE_STREAM_ERROR);
-        } else {
-            assert!(
-                error.message.starts_with(RESPONSES_CONTEXT_CUTOFF_ERROR),
-                "{error}"
-            );
-        }
-    }
-}

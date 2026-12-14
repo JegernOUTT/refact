@@ -401,7 +401,6 @@ pub struct NoticeFacts {
 pub(crate) struct ProviderObservation {
     binding: Binding,
     facts: NoticeFacts,
-    window_omissions: Vec<String>,
     can_activate: bool,
     selected: Vec<String>,
 }
@@ -410,7 +409,6 @@ impl ProviderObservation {
     pub(crate) fn from_request(
         binding: Binding,
         request: &refact_llm::canonical::LlmRequest,
-        window_omissions: Vec<String>,
     ) -> Self {
         let mut facts: NoticeFacts = request
             .messages
@@ -452,7 +450,6 @@ impl ProviderObservation {
         Self {
             binding,
             facts,
-            window_omissions,
             can_activate,
             selected: Vec::new(),
         }
@@ -500,9 +497,7 @@ impl ProviderObservation {
                 "Active instructions were included in the last observed provider request.",
             );
         }
-        if has(&self.window_omissions) {
-            push(Status::OmittedByBudget, "provider_window", "The new catalog was left out to fit the provider context window on the last observed request.");
-        } else if has(&self.facts.omitted) {
+        if has(&self.facts.omitted) {
             push(
                 Status::OmittedByBudget,
                 "catalog_limit",
@@ -514,7 +509,6 @@ impl ProviderObservation {
         } else if self.can_activate
             && has(&self.facts.offered)
             && !has(&self.facts.active)
-            && !has(&self.window_omissions)
         {
             push(Status::OfferedNotSelected, "no_activation_call", "The last observed provider request listed this skill; the reply did not request its activation.");
         }
@@ -843,14 +837,13 @@ mod tests {
             None,
         );
         let mut observation =
-            ProviderObservation::from_request(Binding::of(&thread), &req, vec!["fourth".into()]);
+            ProviderObservation::from_request(Binding::of(&thread), &req);
         observation.record_selection(&[json!({"function": {"name": "activate_skill", "arguments":
             "{\"name\":\"first\",\"arguments\":\"SECRET ARGUMENT\"}"}})]);
         for (id, status, code) in [
             ("first", Status::Selected, "activation_requested"),
             ("second", Status::OfferedNotSelected, "no_activation_call"),
             ("third", Status::OmittedByBudget, "catalog_limit"),
-            ("fourth", Status::OmittedByBudget, "provider_window"),
         ] {
             let mut rows = vec![];
             observation.rows(id, &mut rows);

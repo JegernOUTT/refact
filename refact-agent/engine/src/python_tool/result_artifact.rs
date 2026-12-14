@@ -149,6 +149,23 @@ pub(crate) async fn deliver(
     publish(&workspace, messages).await
 }
 
+pub(crate) fn omit_heaviest_output(messages: &mut [ChatMessage]) -> bool {
+    const OMITTED: &str = "[Output omitted after provider context limit]";
+    let Some(message) = messages
+        .iter_mut()
+        .skip_while(|m| !crate::chat::prepare::is_preamble_conversation_start(m))
+        .filter(|m| output(m) && matches!(m.role.as_str(), "context_file" | "tool" | "diff"))
+        .max_by_key(|m| payload_bytes(m))
+    else {
+        return false;
+    };
+    if payload_bytes(message) <= OMITTED.len() {
+        return false;
+    }
+    replace_content(message, OMITTED.into());
+    true
+}
+
 fn replace_content(message: &mut ChatMessage, text: String) {
     message.pending_reads.clear();
     message.extra.remove("read_stamps");

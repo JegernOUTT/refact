@@ -318,106 +318,6 @@ fn genuine_failure_stops_with_redacted_detail() {
     assert!(!is_routine_rebuild_skip("disk failed"));
 }
 
-fn average_symbol_budget(messages: &[ChatMessage], cap: usize) -> usize {
-    let symbols: usize = messages
-        .iter()
-        .map(refact_agentic::mode_transition::message_symbols)
-        .sum();
-    let tokens: usize = messages
-        .iter()
-        .map(|m| crate::tokens::count_text_tokens(None, &m.content.content_text_only()).unwrap())
-        .sum();
-    cap * symbols / tokens
-}
-
-#[test]
-fn token_cap_converts_to_symbols_and_reserves_low_density_controls() {
-    let dense = "漢".repeat(30_000);
-    let mut plan = msg("plan", "plan", &"p ".repeat(20_000));
-    plan.extra.insert(
-        "plan".into(),
-        serde_json::json!({"mode":"agent","version":1,"created_at_ms":0,"supersedes":null}),
-    );
-    let messages = vec![msg("u", "user", &dense), plan.clone()];
-    let plan_symbols = refact_agentic::mode_transition::message_symbols(&plan);
-    let plan_tokens =
-        crate::tokens::count_text_tokens(None, &plan.content.content_text_only()).unwrap();
-    let cap = plan_tokens + 2_000;
-    assert!(average_symbol_budget(&messages, cap) < plan_symbols);
-    let budget = token_cap_to_symbol_budget(&messages, cap, None);
-    assert!(budget > plan_symbols, "{budget} <= {plan_symbols}");
-    let total: usize = messages
-        .iter()
-        .map(refact_agentic::mode_transition::message_symbols)
-        .sum();
-    assert!(budget < total);
-    let source_only = vec![msg("u", "user", &"a".repeat(70_000))];
-    let tokens = crate::tokens::count_text_tokens(None, &"a".repeat(70_000)).unwrap();
-    let converted = token_cap_to_symbol_budget(&source_only, tokens / 2, None);
-    assert!(
-        converted > tokens / 2,
-        "symbols must exceed tokens for ASCII"
-    );
-    assert!(converted < 70_000);
-    let huge = token_cap_to_symbol_budget(&source_only, usize::MAX / 2, None);
-    assert!(huge < 70_000, "budget can never be a no-op");
-}
-
-#[tokio::test]
-async fn fresh_live_agents_are_reserved_before_source_size_budget_cap() {
-    let history = vec![msg("request", "user", &"continue work ".repeat(40))];
-    let mut live = crate::chat::internal_roles::event(
-        crate::chat::internal_roles::EventSubkind::SystemNotice,
-        refact_agentic::mode_transition::LIVE_AGENTS_EVENT_SOURCE,
-        serde_json::json!({"agents": [{"agent_id": "bgagent-exact", "task": "retain task detail ".repeat(500)}]}),
-        "current live subagent state",
-    );
-    live.message_id = "live-state".into();
-    let mandatory_symbols = refact_agentic::mode_transition::message_symbols(&live)
-        + live.extra["event"].to_string().chars().count();
-    assert!(token_cap_to_symbol_budget(&history, 20_000, None) < mandatory_symbols);
-    let input =
-        crate::agentic::mode_transition::replace_live_agents_context(&history, Some(live.clone()));
-    let total_symbols = token_cap_to_symbol_budget(&input, 20_000, None);
-    assert!(total_symbols > mandatory_symbols);
-    let rebuilt = refact_agentic::mode_transition::assemble_reconstruction_with_mandatory(
-        &input,
-        &refact_agentic::mode_transition::ParsedDecisions::default(),
-        "agent",
-        &[],
-        refact_agentic::mode_transition::TransitionContextBudget {
-            previous_symbols: total_symbols * 2,
-            total_symbols,
-            files_symbols: total_symbols / 2,
-            messages_symbols: total_symbols / 2,
-            max_images: 0,
-        },
-        true,
-        &Default::default(),
-        std::slice::from_ref(&live),
-        true,
-    )
-    .await
-    .unwrap();
-    let carried = rebuilt
-        .iter()
-        .find(|message| refact_agentic::mode_transition::is_live_agents_snapshot(message))
-        .unwrap();
-    assert_eq!(carried.extra, live.extra);
-}
-
-#[test]
-fn token_cap_scales_down_when_characters_cost_multiple_tokens() {
-    let text = "🦀".repeat(10_000);
-    let tokens = crate::tokens::count_text_tokens(None, &text).unwrap();
-    let symbols = text.chars().count();
-    assert!(tokens > symbols);
-    let cap = tokens / 4;
-    let budget = token_cap_to_symbol_budget(&[msg("u", "user", &text)], cap, None);
-    assert_eq!(budget, cap * symbols / tokens);
-    assert!(budget < cap);
-}
-
 #[tokio::test]
 async fn preview_checks_model_without_consuming_runtime_owned_calls() {
     let gcx = crate::global_context::tests::make_test_gcx().await;
@@ -538,8 +438,7 @@ fn queued_hook_veto_stays_nonfatal_and_redacts_its_notice() {
 
 #[derive(Clone, Copy)]
 enum AnalyzerScenario {
-    FallbackRetry,
-    PruneAfterUnavailableFallback,
+    ContextRejectedThenRetried,
     LostBeforeAlternate,
     ContextRejectedThenLost,
     DeniedFallback { launch_source: bool },
@@ -559,14 +458,8 @@ async fn d10_reconstruction_does_not_prune_after_context_rejection_then_loss() {
 
 #[tokio::test]
 #[serial_test::serial(coordination_metrics, runtime_settings)]
-async fn automatic_compression_fits_and_retries_like_handoff() {
-    check_automatic_compression(AnalyzerScenario::FallbackRetry).await;
-}
-
-#[tokio::test]
-#[serial_test::serial(coordination_metrics, runtime_settings)]
-async fn automatic_compression_prunes_after_a_mixed_analyzer_failure() {
-    check_automatic_compression(AnalyzerScenario::PruneAfterUnavailableFallback).await;
+async fn automatic_compression_retries_primary_after_context_rejection() {
+    check_automatic_compression(AnalyzerScenario::ContextRejectedThenRetried).await;
 }
 
 #[tokio::test]
@@ -617,15 +510,6 @@ async fn automatic_compression_uses_only_the_latest_fresh_provider_usage() {
     // compacts there but would not at 80% (51,200) or at the window itself.
     for (label, cap, reported, confirmed, stale, compacts) in [
         ("fresh", Some(30_000), 31_000, true, false, true),
-        ("ineffective", Some(30_000), 31_000, true, false, false),
-        (
-            "ineffective at window",
-            Some(30_000),
-            63_600,
-            true,
-            false,
-            false,
-        ),
         ("stale", Some(30_000), 31_000, true, true, false),
         ("restored", Some(30_000), 31_000, false, false, false),
         ("default cap", None, 42_000, true, false, true),
@@ -670,24 +554,16 @@ async fn automatic_compression_uses_only_the_latest_fresh_provider_usage() {
         s.thread.admission_scope = Some(scope.to_admission());
         s.thread.auto_compact_enabled = Some(true);
         s.thread.auto_compression_cap = cap;
-        s.thread.frozen_request_prefix = Some(refact_chat_api::FrozenRequestPrefix {
-            schema_version: 1,
-            code_mode: false,
-            created_at: String::new(),
-            system_prompt: Some("Be concise.".into()),
-            tools_canonical: Some(serde_json::json!([])),
-        });
-        let ineffective = label.starts_with("ineffective");
-        for i in 0..if ineffective { 1 } else { 20 } {
+        for i in 0..20 {
             s.add_message(msg(
                 &format!("u{i}"),
                 "user",
-                &"An older discussion. ".repeat(if ineffective { 1 } else { 80 }),
+                &"An older discussion. ".repeat(80),
             ));
             let mut reply = msg(
                 &format!("a{i}"),
                 "assistant",
-                &"An older answer. ".repeat(if ineffective { 1 } else { 80 }),
+                &"An older answer. ".repeat(80),
             );
             reply.usage = Some(crate::call_validation::ChatUsage {
                 prompt_tokens: 1_000,
@@ -705,8 +581,9 @@ async fn automatic_compression_uses_only_the_latest_fresh_provider_usage() {
             let last_reply = s.messages.last().unwrap().message_id.clone();
             s.confirm_provider_usage(&last_reply);
         }
-        let request = "Continue the current task.".repeat(if ineffective { 500 } else { 1 });
-        s.add_message(msg("current", "user", &request));
+        let mut current = msg("current", "user", "PENDING-ONLY: Continue the current task.");
+        current.preserve = Some(true);
+        s.add_message(current);
         s.provider_usage_stale = stale;
         let thread = s.thread.clone();
         let pending = s.messages.last().unwrap().clone();
@@ -715,36 +592,10 @@ async fn automatic_compression_uses_only_the_latest_fresh_provider_usage() {
         let (calls, server) =
             super::generation_retry_tests::serve_statuses(listener, vec![(200, None, answer)])
                 .await;
-        let outcome = maybe_auto_compact(gcx.clone(), &session, &thread).await;
+        let outcome = maybe_auto_compact(gcx, &session, &thread).await;
         server.abort();
         let _ = server.await;
 
-        if ineffective {
-            let mut current = session.lock().await;
-            assert_eq!(
-                current.runtime.state,
-                SessionState::Idle,
-                "{:?}",
-                current.runtime.error
-            );
-            assert_eq!(current.compression_phase, Some(CompressionPhase::Skipped));
-            assert_eq!(
-                current.compression_reason,
-                Some(CompressionReason::InsufficientSavings)
-            );
-            assert!(!compression_attempt_active(&current));
-            assert_eq!(current.messages.len(), 3);
-            assert_eq!(
-                current.messages.last().unwrap().content.content_text_only(),
-                request
-            );
-            current.add_message(msg("next", "user", "More context"));
-            drop(current);
-            assert_eq!(
-                maybe_auto_compact(gcx, &session, &thread).await,
-                CompactionOutcome::NothingToCompact
-            );
-        }
         let session = session.lock().await;
         let expected = if compacts {
             CompactionOutcome::Applied
@@ -754,7 +605,7 @@ async fn automatic_compression_uses_only_the_latest_fresh_provider_usage() {
         assert_eq!(outcome, expected, "{label} {:?}", session.runtime.error);
         assert_eq!(
             calls.load(std::sync::atomic::Ordering::SeqCst),
-            usize::from(compacts || ineffective)
+            usize::from(compacts)
         );
         assert_eq!(
             session
@@ -766,6 +617,7 @@ async fn automatic_compression_uses_only_the_latest_fresh_provider_usage() {
         if compacts {
             let active = active_context(&session.messages).unwrap();
             let carried = active.messages.last().unwrap();
+            assert_eq!(active.messages.iter().filter(|m| m.content.content_text_only().contains("PENDING-ONLY")).count(), 1);
             assert_eq!(carried.message_id, pending.message_id);
             assert_eq!(
                 carried.content.content_text_only(),
@@ -785,14 +637,13 @@ async fn check_automatic_compression(scenario: AnalyzerScenario) {
     let address = listener.local_addr().unwrap();
     let primary = "test-primary/compaction";
     let fallback = "test-fallback/compaction";
-    let prune = matches!(scenario, AnalyzerScenario::PruneAfterUnavailableFallback);
     let rejected_then_lost = matches!(scenario, AnalyzerScenario::ContextRejectedThenLost);
     let delivery_lost = matches!(scenario, AnalyzerScenario::LostBeforeAlternate) || rejected_then_lost;
     let denied = matches!(scenario, AnalyzerScenario::DeniedFallback { .. });
-    let primary_window = if prune || delivery_lost { 8192 } else { 2048 };
+    let primary_window = if delivery_lost { 8192 } else { 2048 };
     let mut caps = CodeAssistantCaps::default();
     for (model, n_ctx) in [(primary, primary_window), (fallback, 8192)] {
-        if (prune || rejected_then_lost) && model == fallback {
+        if rejected_then_lost && model == fallback {
             continue;
         }
         caps.chat_models.insert(
@@ -842,13 +693,6 @@ async fn check_automatic_compression(scenario: AnalyzerScenario) {
     s.thread.mode = "ask".into();
     s.thread.admission_scope = Some(scope.to_admission());
     s.thread.auto_compact_enabled = Some(true);
-    s.thread.frozen_request_prefix = Some(refact_chat_api::FrozenRequestPrefix {
-        schema_version: 1,
-        code_mode: false,
-        created_at: String::new(),
-        system_prompt: Some("Be concise.".into()),
-        tools_canonical: Some(serde_json::json!([])),
-    });
     for i in 0..20 {
         s.add_message(msg(
             &format!("u{i}"),
@@ -870,50 +714,26 @@ async fn check_automatic_compression(scenario: AnalyzerScenario) {
     });
     let last_reply_id = last_reply.message_id.clone();
     s.confirm_provider_usage(&last_reply_id);
-    if rejected_then_lost {
-        s.add_message(msg("prunable", "context_file", "Context artifact eligible for pruning."));
+    if rejected_then_lost || matches!(scenario, AnalyzerScenario::ContextRejectedThenRetried) {
+        s.add_message(msg("prunable", "context_file", &"File context. ".repeat(1024)));
     }
-    if prune || denied {
-        let mut file = msg("source-file", "context_file", "");
-        let name = if prune {
-            "artifact.txt".to_owned()
-        } else {
-            "analyzer-private.txt".to_owned()
-        };
-        let files: Vec<_> = (0..if prune { 1000 } else { 1 })
-            .map(|idx| {
-                serde_json::from_value(serde_json::json!({
-                    "file_name": if prune { format!("{idx}-{name}") } else { name.clone() },
-                    "file_content": "File context.", "line1": 1, "line2": 1,
-                }))
-                .unwrap()
-            })
-            .collect();
-        if prune {
-            // One removable artifact with a large reference list, not 1,000 prune rounds.
-            file.content = crate::call_validation::ChatContent::SimpleText(
-                serde_json::to_string(&files).unwrap(),
+    if let AnalyzerScenario::DeniedFallback { launch_source } = scenario {
+        let mut file = msg("source-file", "context_file", "File context.");
+        let name = "analyzer-private.txt";
+        if launch_source {
+            file.extra.insert(
+                "launch_context_source".into(),
+                serde_json::json!({"type": "task_doc", "path": name}),
             );
         } else {
-            if matches!(
-                scenario,
-                AnalyzerScenario::DeniedFallback {
-                    launch_source: true
-                }
-            ) {
-                file.content =
-                    crate::call_validation::ChatContent::SimpleText("File context.".into());
-                file.extra.insert(
-                    "launch_context_source".into(),
-                    serde_json::json!({
-                        "type": "task_doc", "path": name,
-                    }),
-                );
-            } else {
-                file.content = crate::call_validation::ChatContent::ContextFiles(files);
-            }
-            file.preserve = Some(true);
+            file.content = crate::call_validation::ChatContent::ContextFiles(vec![
+                serde_json::from_value(serde_json::json!({
+                    "file_name": name, "file_content": "File context.", "line1": 1, "line2": 1,
+                }))
+                .unwrap(),
+            ]);
         }
+        file.preserve = Some(true);
         s.add_message(file);
     }
     s.add_message(msg("current", "user", "Continue the current task."));
@@ -932,13 +752,13 @@ async fn check_automatic_compression(scenario: AnalyzerScenario) {
         "data: [DONE]\n\n",
     ));
     let (responses, expected_calls) = match scenario {
-        AnalyzerScenario::FallbackRetry => (vec![context_rejection, answer], 2),
-        AnalyzerScenario::PruneAfterUnavailableFallback => (vec![answer], 1),
+        AnalyzerScenario::ContextRejectedThenRetried => (vec![context_rejection, answer], 2),
         AnalyzerScenario::LostBeforeAlternate => (vec![(200, None, ""), answer], 1),
         AnalyzerScenario::ContextRejectedThenLost => (vec![context_rejection, (200, None, ""), answer], 2),
-        AnalyzerScenario::DeniedFallback {
-            ..
-        } => (vec![answer], 0),
+        AnalyzerScenario::DeniedFallback { .. } => (
+            vec![(401, None, r#"{"error":{"message":"not authorized"}}"#), answer],
+            1,
+        ),
     };
     let (calls, server) = super::generation_retry_tests::serve_statuses(listener, responses).await;
     let applied = maybe_auto_compact(gcx, &session, &thread).await;
@@ -982,10 +802,7 @@ async fn check_automatic_compression(scenario: AnalyzerScenario) {
     assert_eq!(session.thread.model, primary);
     let (report, old_messages) = session.messages.split_last().unwrap();
     let metadata = parse_reconstruction_report(report).unwrap().metadata;
-    assert_eq!(
-        metadata.model.as_deref(),
-        Some(if prune { primary } else { fallback })
-    );
+    assert_eq!(metadata.model.as_deref(), Some(primary));
     assert_eq!(metadata.trigger.as_deref(), Some("automatic"));
     assert_eq!(serde_json::to_value(old_messages).unwrap(), archived);
     let active = active_context(&session.messages).unwrap();

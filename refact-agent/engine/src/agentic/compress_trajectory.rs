@@ -35,7 +35,6 @@ pub async fn compress_trajectory(
             abort_flag: None,
             abort_token: None,
             hints: None,
-            target_budget_symbols: None,
             preserve_goal_messages: true,
             live_agents_scope: None,
         },

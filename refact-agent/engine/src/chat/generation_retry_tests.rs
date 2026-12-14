@@ -89,91 +89,52 @@ async fn run_generation_with_admission(
 
 #[tokio::test]
 #[serial(coordination_metrics, runtime_settings)]
-async fn local_context_overflow_rebuilds_before_sending_the_reply() {
-    for (enabled, analyzer_fits, admit_send) in [
-        (true, true, false),
-        (true, true, true),
-        (false, true, false),
-        (true, false, false),
+async fn provider_overflow_retries_without_the_largest_output_only() {
+    for rejection in [
+        (400, r#"{"error":{"message":"context_length_exceeded: prompt is too long"}}"#),
+        (200, "data: {\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"context_length_exceeded\"}]}\n\ndata: [DONE]\n\n"),
     ] {
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let (app, session) =
-            generation_fixture(listener.local_addr().unwrap()).await;
-        let mut caps = app.gcx.caps_state.read().await.caps.as_deref().unwrap().clone();
-        let model = Arc::make_mut(caps.chat_models.get_mut("test/generation-retry").unwrap());
-        model.base.n_ctx = if analyzer_fits { 128_000 } else { 8_192 };
-        crate::global_context::tests::install_stamped_caps(
-            &app.gcx,
-            Arc::new(caps),
-            chrono::Utc::now().timestamp() as u64,
-        ).await;
-        let (hits, server) = serve_statuses(listener, vec![
-            (200, None, concat!(
-                "data: {\"choices\":[{\"index\":0,\"delta\":{\"content\":\"<summary>Earlier work reviewed.</summary><handoff_message>Continue.</handoff_message>\"},\"finish_reason\":null}]}\n\n",
-                "data: {\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n\n",
-            )),
-            (200, None, "data: {\"choices\":[{\"index\":0,\"delta\":{\"content\":\"Recovered reply\"},\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n\n"),
-        ]).await;
-        let mut tasks = TestTasks::default();
-        let server = tasks.track(server);
-        let caps = app.gcx.caps_state.read().await.caps.clone().unwrap();
-        let pending_id = {
-            let mut s = session.lock().await;
-            s.thread.context_tokens_cap = Some(8_192);
-            s.thread.max_tokens = Some(512);
-            s.thread.auto_compact_enabled = Some(enabled);
-            s.thread.auto_compression_cap = Some(6_000);
-            for _ in 0..24 {
-                for role in ["user", "assistant"] {
-                    s.add_message(ChatMessage {
-                        role: role.into(),
-                        content: ChatContent::SimpleText("Earlier discussion. ".repeat(100)),
-                        ..Default::default()
-                    });
-                }
-            }
-            let last_reply = s.messages.last_mut().unwrap();
-            last_reply.usage = Some(crate::call_validation::ChatUsage {
-                prompt_tokens: 512,
-                completion_tokens: 64,
-                total_tokens: 576,
-                ..Default::default()
-            });
-            let reply_id = last_reply.message_id.clone();
-            s.confirm_provider_usage(&reply_id);
-            s.add_message(ChatMessage::new("user".into(), "Preserve this latest question.".into()));
-            if admit_send {
-                let mut pin = super::handlers::instant_settings::SendPin::admit(&s, "overflow-send");
-                pin.refresh_before_preparation(&s, Ok(caps));
-                s.attach_send_dispatch(pin);
-                assert!(s.has_pending_settings_dispatch());
-            }
-            assert_eq!(s.fresh_provider_context_tokens(), Some(576));
-            s.messages.last().unwrap().message_id.clone()
-        };
-        let task = tasks.track(tokio::spawn(start_generation(app, session.clone())));
-        tokio::time::timeout(SAFETY_TIMEOUT, task).await.unwrap().unwrap();
-        server.abort();
-        let _ = server.await;
-
-        let s = session.lock().await;
-        let succeeds = enabled && analyzer_fits;
-        assert_eq!(hits.load(Ordering::SeqCst), if succeeds { 2 } else { 0 }, "{:?}", s.runtime.error);
-        assert_eq!(s.messages.iter().filter(|m| refact_core::active_context::is_reconstruction_report(m)).count(), usize::from(succeeds));
-        if succeeds {
-            assert_eq!(s.runtime.error, None);
-            let active = refact_core::active_context::active_context(&s.messages).unwrap().messages;
-            assert!(active.iter().any(|m| m.message_id == pending_id));
-            assert_eq!(active.last().unwrap().content.content_text_only(), "Recovered reply");
-        } else if enabled {
-            assert!(s.runtime.error.as_deref().unwrap().starts_with("Context rebuild failed:"));
-        } else {
-            assert_eq!(s.runtime.error.as_deref(), Some("Context too large"));
-            assert_eq!(s.compression_attempt_generation, 0);
-        }
-        assert!(s.draft_message.is_none());
+        check_smaller_retry(rejection).await;
     }
 }
+
+async fn check_smaller_retry(rejection: (u16, &str)) {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let (app, session) = generation_fixture(listener.local_addr().unwrap()).await;
+    let large = "large file body ".repeat(8000);
+    {
+        let mut live = session.lock().await;
+        live.thread.max_tokens = Some(2048);
+        live.add_message(ChatMessage::new("context_file".into(), large.clone()));
+        live.add_message(ChatMessage::new("context_file".into(), "small file".into()));
+        live.add_message(ChatMessage::new("user".into(), "Keep my question".into()));
+    }
+    let provider = async {
+        for (status, body) in [
+            rejection,
+            (200, "data: {\"choices\":[{\"index\":0,\"delta\":{\"content\":\"Recovered reply\"},\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n\n"),
+        ] {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            let request = super::preamble_install_fixture::request_body(&mut socket).await;
+            assert_eq!(request["max_tokens"], 2048);
+            let messages = request["messages"].to_string();
+            assert_eq!(messages.contains("large file body"), body == rejection.1);
+            assert!(messages.contains("small file") && messages.contains("Keep my question"));
+            let mime = if status == 400 { "application/json" } else { "text/event-stream" };
+            socket.write_all(format!(
+                "HTTP/1.1 {status} Fixture\r\nContent-Type: {mime}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len()
+            ).as_bytes()).await.unwrap();
+        }
+    };
+    tokio::time::timeout(SAFETY_TIMEOUT, async {
+        tokio::join!(provider, start_generation(app, session.clone()));
+    }).await.unwrap();
+    let live = session.lock().await;
+    assert_eq!(live.runtime.error, None);
+    assert!(live.messages.iter().any(|m| m.content.content_text_only() == large));
+    assert_eq!(live.messages.last().unwrap().content.content_text_only(), "Recovered reply");
+}
+
 #[tokio::test]
 async fn prepared_goal_wake_cannot_start_an_edited_goal() {
     use super::goal_monitor::{
