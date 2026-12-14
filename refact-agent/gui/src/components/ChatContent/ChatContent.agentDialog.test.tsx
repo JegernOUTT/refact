@@ -329,13 +329,17 @@ describe("ChatContent agent exchanges", () => {
       event("context", "Next notice"),
       done,
     ]);
+    expect(
+      screen.queryByRole("article", { name: /Assignment from/u }),
+    ).toBeNull();
+    fireEvent.click(await screen.findByTestId("tool-run-toggle"));
     const article = await screen.findByRole("article", {
       name: `Assignment from ${parent.alias} to ${child.alias}`,
     });
     expect(article).toHaveTextContent(assignment);
     const scriptRow = screen.getByTestId("script-card");
     expect(scriptRow.nextElementSibling).toContainElement(article);
-    expect(screen.queryByTestId("tool-run-members")).toBeNull();
+    expect(screen.getByTestId("tool-run-members")).toContainElement(article);
     expect(screen.queryByTestId("background-agent-inline")).toBeNull();
     const scriptCard = within(screen.getByTestId("script-card"));
     fireEvent.click(scriptCard.getByTestId("transcript-toggle"));

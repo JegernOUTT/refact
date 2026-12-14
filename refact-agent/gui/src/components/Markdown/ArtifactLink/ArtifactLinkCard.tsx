@@ -70,13 +70,12 @@ export const ArtifactLinkCard: React.FC<ArtifactLinkCardProps> = ({
         title={label}
       />
     );
-  } else if (loading || status === "loading" || status === "idle") {
-    previewArea =
-      kind === "none" ? null : (
-        <div className={styles.previewSkeleton}>
-          <Skeleton height="100%" radius="none" />
-        </div>
-      );
+  } else if (status === "loading" || status === "idle") {
+    previewArea = (
+      <div className={styles.previewSkeleton}>
+        <Skeleton height="100%" radius="none" />
+      </div>
+    );
   } else if (currentData?.exists && kind === "none") {
     previewArea = <div className={styles.noPreview}>No preview</div>;
   }
@@ -95,6 +94,7 @@ export const ArtifactLinkCard: React.FC<ArtifactLinkCardProps> = ({
   return (
     <div
       className={styles.card}
+      aria-busy={loading || status === "loading"}
       data-state={
         missing
           ? "missing"

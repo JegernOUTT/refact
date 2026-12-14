@@ -8,6 +8,7 @@ import {
   type ToolCall,
   type UserMessage,
 } from "../../services/refact/types";
+import { collectErrorTexts } from "../../services/refact/recoveryPresentation";
 import { humanizeIdentifier } from "../../utils/displayNames";
 import { normalizeToolName } from "../../utils/toolNameAliases";
 import type { ArchivedChatRow } from "./LoadChatHistory";
@@ -22,6 +23,7 @@ import {
   isInterruptedAssistant,
   type TranscriptDisplayItem,
 } from "./toolRunGroups";
+import { eventMessageTone } from "./EventRow/eventSubkind";
 import { FINAL_REPORT_TOOLS } from "./finalReportLatest";
 import { pythonRunResult } from "./ToolCard/pythonRunResult";
 import {
@@ -225,13 +227,15 @@ export function iterationBounds(
       if (at) last = Math.max(last ?? at, at);
       for (const call of assistantCalls(item)) {
         const id = call.id ?? "";
-        const page = row.type === "archived" ? row.results : results;
+        const archive =
+          item.archivedResults ??
+          (row.type === "archived" ? row.results : undefined);
+        const page = archive ?? results;
         const run =
           normalizeToolName(call.function.name) === "python"
             ? pythonRunResult(item.jobResultsByToolId, id, page?.get(id)).extra
             : undefined;
-        const observed =
-          row.type === "archived" ? undefined : live?.[id]?.started_at_ms;
+        const observed = archive ? undefined : live?.[id]?.started_at_ms;
         include(call.started_at_ms, call.completed_at_ms);
         include(run?.started_at_ms ?? observed, run?.finished_at_ms);
       }
@@ -301,7 +305,6 @@ export function trajectoryIndex(
     ].join(" ");
   }
   for (const row of rows) {
-    const page = row.type === "archived" ? row.results : results;
     for (const item of members(row)) {
       const location = locationOf(row, item);
       const add = (
@@ -345,6 +348,10 @@ export function trajectoryIndex(
         }
         case "assistant": {
           const { message, view } = item;
+          const archive =
+            item.archivedResults ??
+            (row.type === "archived" ? row.results : undefined);
+          const page = archive ?? results;
           if (view?.reasoning !== false) {
             const text = reasoning(message);
             if (text)
@@ -353,7 +360,9 @@ export function trajectoryIndex(
                 thought: true,
               });
           }
-          if (view?.prose !== false && message.content?.trim()) {
+          if (message.finish_reason === "error")
+            add("issues", "Error", message.content ?? "");
+          else if (view?.prose !== false && message.content?.trim()) {
             const body = dialogue(
               childResultDialog(message, chatId) ?? undefined,
               location,
@@ -369,8 +378,7 @@ export function trajectoryIndex(
               !body &&
               !isInterruptedAssistant(message) &&
               !item.isStreaming &&
-              message.finish_reason !== "abort" &&
-              message.finish_reason !== "error"
+              message.finish_reason !== "abort"
             )
               reply = entry;
             if (!people.has(`agent:${chatId}`))
@@ -383,7 +391,7 @@ export function trajectoryIndex(
             const id = call.id ?? "",
               name = normalizeToolName(call.function.name) ?? "tool";
             const where = { ...location, toolId: call.id };
-            const result = page?.get(id);
+            const result = page.get(id);
             const agent =
               name === "subagent" ? launchStatus(agents, result) : undefined;
             const report = FINAL_REPORT_TOOLS.has(name),
@@ -391,14 +399,14 @@ export function trajectoryIndex(
                 name === "ask_questions" ||
                 agent === "failed" ||
                 agent === "needs_you" ||
-                (row.type !== "archived" &&
+                (!archive &&
                   pauses.some((reason) => reason.tool_call_id === id)) ||
                 hasFailedDelivery(item, id) ||
                 toolRunCallState(
                   call,
                   message,
                   result,
-                  row.type === "archived" ? undefined : folded?.get(id),
+                  archive ? undefined : folded?.get(id),
                   chatId,
                 ).failed;
             const args = call.function.arguments;
@@ -436,16 +444,14 @@ export function trajectoryIndex(
               codePreview: extra?.code_preview,
             }).text;
             const calls =
-              extra?.calls ??
-              (row.type !== "archived" ? live?.[id]?.calls : undefined) ??
-              [];
+              extra?.calls ?? (!archive ? live?.[id]?.calls : undefined) ?? [];
             const dialogs = new Map(
               pythonAgentDialogs(extra, stored, chatId).map(
                 ({ record, dialog }) => [record.seq, dialog],
               ),
             );
             const pending =
-              !extra && row.type !== "archived"
+              !extra && !archive
                 ? approvals.filter((approval) => approval.tool_call_id === id)
                 : [];
             let hasNestedApproval = false;
@@ -526,6 +532,7 @@ export function trajectoryIndex(
             (item.dialog?.variant === "bubble" &&
               ["Result", "Report"].includes(item.dialog.label));
           const issue =
+            eventMessageTone(item.event) === "danger" ||
             item.event.subkind === "tool_decision" ||
             item.event.source === "agents.approval";
           add(
@@ -551,7 +558,7 @@ export function trajectoryIndex(
           add(
             "issues",
             "Error",
-            item.errors.map((e) => e.content).join(" "),
+            collectErrorTexts(item.errors).join(" "),
             true,
           );
           break;
@@ -614,6 +621,20 @@ export function trajectoryIndex(
           break;
         }
         case "deferred":
+          if (item.message.role === "error") {
+            add("issues", "Error", item.message.content);
+            break;
+          }
+          if (item.message.role === "context_file") {
+            add(
+              "events",
+              "Context added",
+              Array.isArray(item.message.content)
+                ? item.message.content.map((file) => file.file_name).join(", ")
+                : "",
+            );
+            break;
+          }
           if (item.message.role === "user" && isGenuineRequest(item.message)) {
             finish();
             add("people", "Request", userText(item.message), true);

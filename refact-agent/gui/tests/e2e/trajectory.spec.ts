@@ -137,6 +137,33 @@ for (const reducedMotion of ["reduce", "no-preference"] as const) {
     await expect.poll(gap).toBeLessThan(2);
   });
 }
+test("retiring the streaming indicator does not move the last reply", async ({
+  page,
+}) => {
+  await open(page, 390);
+  const last = page.locator('[data-chat-scroll-anchor-key="tail"]');
+  await expect(last).toBeInViewport();
+  await expect(page.getByTestId("trajectory-tail")).toBeInViewport();
+  await page.evaluate(async () => {
+    for (let i = 0; i < 12; i++) await new Promise(requestAnimationFrame);
+  });
+  const samples = await last.evaluate(async (node) => {
+    const top = () => node.getBoundingClientRect().bottom;
+    const positions = [top()];
+    window.dispatchEvent(new Event("trajectory-finish"));
+    for (let n = 0; n < 15; n++) {
+      await new Promise(requestAnimationFrame);
+      positions.push(top());
+    }
+    return positions;
+  });
+  await expect(page.getByTestId("trajectory-tail")).toHaveCount(0);
+  expect(
+    Math.max(...samples) - Math.min(...samples),
+    JSON.stringify(samples),
+  ).toBeLessThan(2);
+});
+
 test("scroll gestures cannot detach a short conversation before it overflows", async ({
   page,
 }) => {
@@ -308,6 +335,7 @@ test("Show in trace focuses the same script near the end of a long chat", async 
   page,
 }) => {
   await open(page, 320);
+  await page.getByTestId("tool-run-toggle").last().press("Enter");
   const script = page.locator('[data-trajectory-tool="recheck"]').first();
   await script.getByTestId("transcript-toggle").press("Enter");
   await script

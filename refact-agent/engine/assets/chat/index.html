@@ -10,9 +10,33 @@
     <title>Refact.ai Chat</title>
     <link rel="icon" href="data:," />
     <link rel="stylesheet" href="/dist/chat/style.css" />
+    <style>
+      [data-chat-boot] {
+        position: fixed;
+        inset: 0;
+        display: grid;
+        place-items: center;
+        color-scheme: light dark;
+        background: var(--rf-bg, Canvas);
+        color: var(--rf-color-fg, CanvasText);
+        font: menu;
+      }
+      @media (prefers-reduced-motion: no-preference) {
+        [data-chat-boot] {
+          animation: chat-boot-pulse 1s ease-in-out infinite alternate;
+        }
+        @keyframes chat-boot-pulse {
+          to {
+            color: color-mix(in srgb, currentColor 55%, transparent);
+          }
+        }
+      }
+    </style>
   </head>
   <body>
-    <div id="refact-chat"></div>
+    <div id="refact-chat">
+      <div data-chat-boot role="status" aria-busy="true">Loading chat…</div>
+    </div>
     <script>
       (function () {
         const port =

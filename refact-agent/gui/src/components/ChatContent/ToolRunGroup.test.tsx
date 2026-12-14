@@ -21,7 +21,11 @@ import { flattenedPythonDeliveryEvent } from "../../__tests__/pythonWireFixtures
 import { ArchivedResults, indexResults } from "./ArchivedResults";
 import { ToolContent } from "./ToolsContent";
 import { buildDisplayItems, type DisplayItem } from "./ChatContentDisplayItems";
-import { groupToolRuns, type DisplayItemToolRun } from "./toolRunGroups";
+import {
+  groupToolRuns,
+  joinToolRuns,
+  type DisplayItemToolRun,
+} from "./toolRunGroups";
 import { ToolRunGroup } from "./ToolRunGroup";
 import { EventRow } from "./EventRow";
 import { setToolUse } from "../../features/Chat/Thread/actions";
@@ -228,7 +232,7 @@ describe("ToolRunGroup", () => {
       },
     );
     const toggle = screen.getByTestId("tool-run-toggle");
-    expect(toggle).toHaveTextContent("Ran 2 commands");
+    expect(toggle).toHaveTextContent("2 calls · shell ×2");
     expect(requested).not.toHaveBeenCalled();
     await user.click(toggle);
     const shell = screen.getAllByTestId("exec-tool-card")[0];
@@ -258,10 +262,10 @@ describe("ToolRunGroup", () => {
     ).not.toBeInTheDocument();
     await user.click(toggle);
     await within(shell).findByTestId("exec-truncation-notice");
-    expect(requested).toHaveBeenCalledTimes(2);
+    expect(requested).toHaveBeenCalledTimes(1);
   });
 
-  it.each(["live", "completed", "delivery"] as const)(
+  it.each(["live", "completed", "delivery", "large"] as const)(
     "pins only explicit Python displays while collapsed (%s)",
     async (kind) => {
       const chat = createDefaultChatState();
@@ -352,7 +356,7 @@ describe("ToolRunGroup", () => {
           message_id: "a1",
           tool_calls: [script, silent],
         },
-        ...(kind === "completed"
+        ...(kind === "completed" || kind === "large"
           ? [tool("script", "return only", { python })]
           : []),
         ...(kind === "delivery"
@@ -395,7 +399,12 @@ describe("ToolRunGroup", () => {
         });
       }
       runtime.thread.messages = messages;
-      const group = toolRunOf(messages);
+      const group =
+        kind === "large"
+          ? groupToolRuns(buildDisplayItems(messages, false), [], 100)[0]
+          : toolRunOf(messages);
+      if (group.type !== "tool_run")
+        throw new Error("Expected a folded script");
       const { user } = render(
         <ToolRunGroup
           group={group}
@@ -413,7 +422,12 @@ describe("ToolRunGroup", () => {
         { preloadedState: { chat } },
       );
       const toggle = screen.getByTestId("tool-run-toggle");
-      expect(toggle).toHaveAccessibleName("My script");
+      expect(toggle).toHaveAccessibleName(
+        kind === "live"
+          ? "2 calls · python ×2"
+          : "2 calls · update_textdoc · python",
+      );
+      expect(toggle).not.toHaveTextContent("My script");
       if (kind !== "live") {
         expect(screen.getByTestId("tool-run-duration")).toHaveTextContent("1s");
       }
@@ -483,7 +497,7 @@ describe("ToolRunGroup", () => {
     expect(toggle).toHaveAttribute("aria-expanded", "true");
   });
 
-  it("keeps Python descriptions primary even on a short run with a notice", () => {
+  it("uses the tool count and name, never a script description, even on short runs", () => {
     const messages: ChatMessages = [
       {
         role: "assistant",
@@ -511,10 +525,12 @@ describe("ToolRunGroup", () => {
       />,
     );
     const toggle = screen.getByRole("button", {
-      name: "Check the graph⟨U+202E⟩",
+      name: "1 call · python",
     });
-    expect(toggle).toHaveAttribute("title", "Check the graph⟨U+202E⟩");
-    expect(toggle).not.toHaveTextContent(/private|script|Python|notice|1×/);
+    expect(toggle).toHaveAttribute("title", "1 call · python");
+    expect(toggle).not.toHaveTextContent(
+      /private|script|Check the graph|notice|1×/,
+    );
   });
 
   it("shows one accurate archived work summary and expands all members in order", async () => {
@@ -579,14 +595,14 @@ describe("ToolRunGroup", () => {
       </ArchivedResults.Provider>,
     );
     const toggle = screen.getByRole("button", {
-      name: "Inspect module boundaries",
+      name: "17 calls · 2 model calls · shell · cat · tree · 14 other calls",
     });
     expect(screen.getByTestId("tool-run-duration")).toHaveTextContent("4.5s");
     expect(container.querySelector("[data-tool-run-count]")).toHaveTextContent(
       "17 calls · 2 model calls",
     );
     expect(toggle).not.toHaveTextContent(
-      /sensitive|Python|script|Ran|Searched|1×/,
+      /sensitive|Inspect module boundaries|script|Ran|Searched|1×/,
     );
     expect(screen.queryByTestId("tool-run-members")).toBeNull();
     await user.click(toggle);
@@ -601,7 +617,7 @@ describe("ToolRunGroup", () => {
     expect(screen.getByTestId("tool-run-members")).toHaveTextContent("python");
   });
 
-  it("pins failed and waiting calls in long groups without mounting ordinary work twice", async () => {
+  it("counts historical failures without pulling them out of long groups, keeping live approvals actionable", async () => {
     const messages: ChatMessages = [
       {
         role: "assistant",
@@ -634,7 +650,8 @@ describe("ToolRunGroup", () => {
       { preloadedState: { chat } },
     );
     const pinned = screen.getByTestId("tool-run-pinned");
-    expect(pinned).toHaveTextContent("pythoncat");
+    expect(pinned).toHaveTextContent("python");
+    expect(pinned).not.toHaveTextContent("cat");
     expect(pinned).not.toHaveTextContent("glob");
     expect(screen.getByTestId("tool-run-failed")).toHaveTextContent("1 failed");
     await user.click(screen.getByTestId("tool-run-toggle"));
@@ -645,13 +662,95 @@ describe("ToolRunGroup", () => {
     );
   });
 
+  it("keeps live approvals and archived results independent inside a single work summary", async () => {
+    const chat = createDefaultChatState();
+    const id = chat.current_thread_id;
+    const archive: ChatMessages = [
+      {
+        role: "assistant",
+        message_id: "old",
+        content: "",
+        tool_calls: [
+          {
+            ...call("overlap", "cat", {}),
+            started_at_ms: 1000,
+            completed_at_ms: 2000,
+          },
+          DEV,
+        ],
+      },
+      tool("overlap", "old output", {}, true),
+      tool("c-dev", "started", {
+        exec: { process_id: "old", status: "running", mode: "background" },
+      }),
+      {
+        role: "event",
+        source: "exec",
+        subkind: "process_completed",
+        content: "Failed",
+        payload: { exit_code: 1 },
+      },
+    ];
+    const live: ChatMessages = [
+      {
+        role: "assistant",
+        message_id: "new",
+        content: "",
+        tool_calls: [
+          {
+            ...call("overlap", "python", {}),
+            started_at_ms: 5000,
+            completed_at_ms: 6000,
+          },
+        ],
+      },
+      { role: "assistant", message_id: "last", content: "Done" },
+    ];
+    chat.threads[id].pythonApprovals = {
+      q: { ...pythonApproval, tool_call_id: "overlap" },
+    };
+    chat.threads[id].thread.messages = live;
+    const earlier = groupToolRuns(buildDisplayItems(archive, false), [], 100, {
+      archived: true,
+    })[0];
+    const newer = groupToolRuns(buildDisplayItems(live, false), [], 100)[0];
+    if (earlier.type !== "tool_run" || newer.type !== "tool_run")
+      throw new Error("missing group");
+    const group = joinToolRuns(newer, [
+      { run: earlier, offset: -4, results: indexResults(archive) },
+    ]);
+    function Owner() {
+      const results = React.useContext(ArchivedResults);
+      return (
+        <span>
+          {results ? String(results.get("overlap")?.content) : "live"}
+        </span>
+      );
+    }
+    const { user } = render(
+      <ToolRunGroup
+        group={group}
+        threadId={id}
+        renderMember={(item) => (item.type === "assistant" ? <Owner /> : null)}
+      />,
+      { preloadedState: { chat } },
+    );
+    expect(screen.getByTestId("tool-run-pinned").textContent).toBe("live");
+    expect(screen.getByTestId("tool-run-duration")).toHaveTextContent("5s");
+    expect(screen.getByTestId("tool-run-failed")).toHaveTextContent("2 failed");
+    await user.click(screen.getByTestId("tool-run-toggle"));
+    expect(screen.getByTestId("tool-run-members").textContent).toBe(
+      "old outputlive",
+    );
+  });
+
   it("starts collapsed with a summary row and no member rows", () => {
     renderGroup("exited");
     const toggle = screen.getByTestId("tool-run-toggle");
     expect(toggle).toHaveAttribute("aria-expanded", "false");
     expect(screen.queryByTestId("tool-run-members")).not.toBeInTheDocument();
     expect(screen.getByTestId("tool-run-summary")).toHaveTextContent(
-      "Ran 2 commands · Read 1 file",
+      "3 calls · shell ×2 · cat",
     );
   });
 
@@ -727,10 +826,32 @@ describe("ToolRunGroup", () => {
       />,
       { preloadedState: { chat } },
     );
-    const expected = "Edited 1 file +1 −0 · Ran 1 command";
+    const expected = "2 calls · update_textdoc · shell";
     const toggle = screen.getByRole("button", { name: expected });
     expect(toggle).toHaveAttribute("title", expected);
     expect(screen.getByTestId("tool-run-summary")).toHaveTextContent(expected);
+  });
+
+  it("does not pin stale background process snapshots in archived work", async () => {
+    const messages = messagesWith("running");
+    const group = groupToolRuns(
+      buildDisplayItems(messages, false),
+      [],
+      100,
+    ).find((item) => item.type === "tool_run");
+    if (!group) throw new Error("Expected a work group");
+    const { user } = render(
+      <ArchivedResults.Provider value={indexResults(messages)}>
+        <ToolRunGroup
+          group={group}
+          threadId="old"
+          renderMember={renderMember}
+        />
+      </ArchivedResults.Provider>,
+    );
+    expect(screen.queryByTestId("tool-run-pinned")).toBeNull();
+    await user.click(screen.getByTestId("tool-run-toggle"));
+    expect(processCards("proc-dev")).toHaveLength(1);
   });
 
   it("pins calls needing the user while collapsed and never mounts them twice", async () => {
@@ -968,7 +1089,7 @@ describe("ToolRunGroup", () => {
       />,
       { preloadedState: { chat } },
     );
-    const expected = "Read 1 file · Received 2 notices";
+    const expected = "1 call · cat";
     const toggle = screen.getByRole("button", { name: expected });
     expect(toggle).toHaveAttribute("title", expected);
     expect(screen.getByTestId("tool-run-summary")).toHaveTextContent(expected);

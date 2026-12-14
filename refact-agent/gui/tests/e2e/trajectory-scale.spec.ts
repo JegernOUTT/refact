@@ -24,8 +24,9 @@ for (const resident of [false, true])
       ).toBeLessThan(48);
     }
     const toggle = left
-      .getByTestId("tool-run-toggle")
-      .filter({ hasText: "Check left file 100066" });
+      .locator('[data-chat-scroll-anchor-key="run:left-100065"]')
+      .getByTestId("tool-run-toggle");
+    await expect(toggle).toHaveAccessibleName("14 calls · python ×14");
     await toggle.click();
     await expect(toggle).toHaveAttribute("aria-expanded", "true");
     await expect(
@@ -111,26 +112,22 @@ for (const hidden of [false, true])
     const sibling = right.locator("[data-virtuoso-scroller]");
     for (const pane of [left, right])
       await expect(pane.getByTestId("trajectory-tail")).toBeInViewport();
-    const label = "Check left file 100066";
-    const toggle = left
-      .getByTestId("tool-run-toggle")
-      .filter({ hasText: label });
+    const selector =
+      '[data-chat-scroll-anchor-key="run:left-100065"] [data-testid="tool-run-toggle"]';
+    const toggle = left.locator(selector);
+    await expect(toggle).toHaveAccessibleName("14 calls · python ×14");
     await toggle.click();
     await expect(toggle).toHaveAttribute("aria-expanded", "true");
     const follow = left.getByRole("button", { name: "Follow stream" });
     await expect(follow).toBeVisible();
     await expect(toggle).toBeInViewport();
     const width = await left.evaluate((el) => el.clientWidth);
-    const finish = await left.evaluateHandle(async (pane, text) => {
+    const finish = await left.evaluateHandle(async (pane, selector) => {
       // Let the finite expansion correction finish before the external change.
       for (let i = 0; i < 24; i++) await new Promise(requestAnimationFrame);
       const measure = () => {
         const scroller = pane.querySelector("[data-virtuoso-scroller]");
-        const run = Array.from(
-          pane.querySelectorAll(
-            '[data-testid="tool-run-toggle"][aria-expanded="true"]',
-          ),
-        ).find((el) => el.textContent?.includes(text));
+        const run = pane.querySelector(`${selector}[aria-expanded="true"]`);
         if (!scroller || !run) return null;
         return (
           run.getBoundingClientRect().top - scroller.getBoundingClientRect().top
@@ -156,7 +153,7 @@ for (const hidden of [false, true])
         active = false;
         return { start, offsets, final: measure(), refollowed };
       };
-    }, label);
+    }, selector);
     if (hidden) {
       await left.evaluate((el) => {
         el.style.display = "none";

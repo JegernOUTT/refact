@@ -16,13 +16,16 @@ const chatId = "scroll";
 const store = setUpStore();
 store.dispatch(createChatWithId({ id: chatId }));
 const params = new URLSearchParams(location.search);
-const messages: ChatMessages = Array.from({ length: 64 }, (_, index) => ({
-  role: index % 2 ? "assistant" : "user",
-  message_id: `row-${index}`,
-  content: `Checkpoint ${index}. Verify the build on ${
-    index % 2 ? "Linux" : "macOS"
-  }.`,
-}));
+const messages: ChatMessages = Array.from(
+  { length: params.has("evict") ? 2048 : 64 },
+  (_, index) => ({
+    role: index % 2 ? "assistant" : "user",
+    message_id: `row-${index}`,
+    content: `Checkpoint ${index}. Verify the build on ${
+      index % 2 ? "Linux" : "macOS"
+    }.`,
+  }),
+);
 const index = Number(params.get("detail"));
 if (index) {
   messages[index] = {
@@ -55,11 +58,13 @@ const body = Array.from({ length: 72 }, (_, index) =>
 messages.push({
   role: "assistant",
   message_id: "tail",
-  content: params.has("long")
-    ? `[![Coverage](${diagram})](${diagram})\n\n${body}`
-    : params.has("rewrite")
-      ? body
-      : "Running the suite.",
+  content: params.has("missing-artifact")
+    ? "[Result](refact://artifact/scroll/missing.html)\n\nRunning the suite."
+    : params.has("long")
+      ? `[![Coverage](${diagram})](${diagram})\n\n${body}`
+      : params.has("rewrite")
+        ? body
+        : "Running the suite.",
 });
 let seq = 1;
 store.dispatch(
@@ -91,6 +96,33 @@ store.dispatch(
     ...(params.has("paged") ? { history: { start: 264, revision: "qa" } } : {}),
   }),
 );
+let nextMessage = messages.length;
+window.addEventListener("fold-tool", () => {
+  const id = `work-${nextMessage}`;
+  store.dispatch(
+    applyChatEvent({
+      type: "message_added",
+      chat_id: chatId,
+      seq: String(seq++),
+      index: 264 + nextMessage++,
+      message: {
+        role: "assistant",
+        message_id: id,
+        content: "",
+        tool_calls: [
+          {
+            index: 0,
+            id,
+            function: {
+              name: "python",
+              arguments: JSON.stringify({ description: `Inspect ${id}` }),
+            },
+          },
+        ],
+      },
+    }),
+  );
+});
 window.addEventListener("regroup", () => {
   for (let i = 0; i < 8; i++)
     store.dispatch(

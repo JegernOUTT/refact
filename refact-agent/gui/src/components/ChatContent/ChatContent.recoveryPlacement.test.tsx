@@ -4,7 +4,12 @@ import { setUpStore } from "../../app/store";
 import type { ChatMessages, ErrorMessage } from "../../services/refact";
 import type { RecoveryRecord } from "../../services/refact/chatSubscription";
 import { server } from "../../utils/mockServer";
-import { createDefaultChatState, render, screen } from "../../utils/test-utils";
+import {
+  createDefaultChatState,
+  fireEvent,
+  render,
+  screen,
+} from "../../utils/test-utils";
 import { ChatContent } from "./ChatContent";
 
 const failure =
@@ -109,7 +114,10 @@ describe("ChatContent recovery placement", () => {
     );
 
     await screen.findByText("Editing it now");
-    const card = screen.getByTestId("error-message-card");
+    expect(screen.queryByTestId("error-message-card")).toBeNull();
+    expect(screen.getByTestId("tool-run-failed")).toHaveTextContent("1 failed");
+    fireEvent.click(screen.getByTestId("tool-run-toggle"));
+    const card = await screen.findByTestId("error-message-card");
     expect(card).toHaveTextContent(failure);
     expect(
       screen.queryByRole("region", { name: "Recovery status" }),
@@ -131,6 +139,9 @@ describe("ChatContent recovery placement", () => {
       },
     ]);
 
+    const toggle = await screen.findByTestId("tool-run-toggle");
+    expect(screen.queryByTestId("error-message-card")).toBeNull();
+    fireEvent.click(toggle);
     const card = await screen.findByTestId("error-message-card");
     expect(card).toHaveTextContent(failure);
     expect(

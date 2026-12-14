@@ -385,18 +385,22 @@ function measureTracks(root: Element, width: number) {
       near(cy(box(menu)), center, "tool menu center");
     }
     const labels = all(
-      '[data-testid="transcript-meta"],[data-tool-run-count],[data-testid="transcript-status-pill"]',
+      '[data-testid="transcript-meta"],[data-testid="transcript-status-pill"]',
       row,
     );
     const controls = all(
       'button[aria-label="Stop"],button[aria-label="Details"]',
       row,
     );
+    if (title.matches('[data-testid="tool-run-summary"]')) {
+      const count = one(title, "[data-tool-run-count]");
+      if (!box(count).width || box(count).right > box(title).right + 1)
+        problems.push("hidden group count");
+      near(box(count).left, box(title).left, "group count starts title");
+      near(cy(box(count)), center, "group count center");
+      if (clockLabel) separate(count, clockLabel);
+    }
     for (const label of labels) {
-      if (label.hasAttribute("data-tool-run-count") && width <= 500) {
-        if (box(label).width !== 0) problems.push("group count not compact");
-        continue;
-      }
       fits(label);
       separate(title, label);
       if (!label.hasAttribute("data-tone"))
@@ -486,6 +490,10 @@ test.describe("touch", () => {
     page,
   }) => {
     await page.goto("/tests/e2e/trajectory.html?thinking");
+    await page.getByTestId("tool-run-toggle").last().tap();
+    await expect(
+      page.locator('[data-trajectory-tool="recheck"]').first(),
+    ).toBeVisible();
     const thought = page.getByTestId("reasoning-content");
     const active = thought.getByTestId("logo-animation");
     const clock = thought.getByTestId("transcript-timing");

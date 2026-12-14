@@ -1,3 +1,4 @@
+import type { ResultIndex } from "./ArchivedResults";
 import {
   AssistantMessage,
   type ChatMessage,
@@ -467,6 +468,7 @@ export type DisplayItemAssistant = {
   index: number;
   messageIndex: number;
   message: AssistantMessage;
+  archivedResults?: ResultIndex;
   contextFilesByToolId: Record<string, ChatContextFile[]>;
   diffsByToolId: Record<string, DiffChunk[]>;
   jobResultsByToolId: ToolJobResultsByToolId;
@@ -1117,7 +1119,12 @@ function buildDisplayItemsFromIndex(
       let j = i + 1;
       while (j < messages.length) {
         const candidate = messages[j];
-        if (!isErrorMessage(candidate)) break;
+        if (
+          !isErrorMessage(candidate) ||
+          candidate.deferred_output === true ||
+          candidate.deferred_history_row === true
+        )
+          break;
         errors.push(candidate);
         j++;
       }
@@ -1218,6 +1225,11 @@ function buildDisplayItemsFromIndex(
           continue;
         }
 
+        if (
+          nextMsg.deferred_output === true ||
+          nextMsg.deferred_history_row === true
+        )
+          break;
         if (isChatContextFileMessage(nextMsg)) {
           if (
             nextMsg.tool_call_id === "knowledge_enrichment" ||

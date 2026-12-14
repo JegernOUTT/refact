@@ -1,24 +1,23 @@
-import { useCallback, useMemo, useRef } from "react";
+import { useMemo } from "react";
 import type { CollapsibleStore } from "./CollapsibleStore";
+
+const DISCLOSURES = 256;
 
 export function useCollapsibleStoreProvider(
   resetKey: string,
-): CollapsibleStore {
-  const storeRef = useRef(new Map<string, boolean>());
-  const prevKeyRef = useRef(resetKey);
-
-  if (prevKeyRef.current !== resetKey) {
-    storeRef.current = new Map();
-    prevKeyRef.current = resetKey;
-  }
-
-  const get = useCallback((key: string): boolean | undefined => {
-    return storeRef.current.get(key);
-  }, []);
-
-  const set = useCallback((key: string, open: boolean) => {
-    storeRef.current.set(key, open);
-  }, []);
-
-  return useMemo(() => ({ get, set }), [get, set]);
+  initial?: ReadonlyMap<string, boolean>,
+) {
+  return useMemo(() => {
+    const values = new Map(initial);
+    const store: CollapsibleStore = {
+      get: (key) => values.get(key),
+      set: (key, open) => {
+        values.delete(key);
+        if (values.size >= DISCLOSURES)
+          values.delete(values.keys().next().value ?? "");
+        values.set(key, open);
+      },
+    };
+    return { store, values, sessionKey: resetKey };
+  }, [resetKey, initial]);
 }

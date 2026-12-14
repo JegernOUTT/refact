@@ -23,7 +23,16 @@ const paragraphs = Array.from(
 ).join("\n\n");
 const token = "x".repeat(8192);
 
-if (scenario === "clipped") {
+const opening = scenario === "opening" || scenario === "tall";
+if (opening) {
+  messages.push({
+    role: "assistant",
+    message_id: "latest",
+    content:
+      (scenario === "tall" ? "Detailed paragraph.\n\n".repeat(60) : "") +
+      "Latest report",
+  });
+} else if (scenario === "clipped") {
   messages.push({
     role: "user",
     message_id: "clipped",
@@ -113,7 +122,7 @@ store.dispatch(
       pause_reasons: [],
       queued_items: [],
     },
-    history: { start: 0, revision: "original" },
+    history: { start: opening ? 12133 : 0, revision: "original" },
     messages,
     background_agents: [],
   }),

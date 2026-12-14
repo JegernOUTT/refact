@@ -86,6 +86,8 @@ for (const width of [360, 1440]) {
       const checkGrowth = await watchGrowth(page);
       await more.click();
       await expect(less).toHaveAttribute("aria-expanded", "true");
+      await expect(less).toBeFocused();
+      await expect(bubble).toHaveCSS("outline-style", "none");
       await expect(bubble.locator("strong")).toHaveCount(256);
       await checkGrowth();
       await checkWidth(page, bubble);
@@ -96,6 +98,15 @@ for (const width of [360, 1440]) {
       await expect(end).toBeInViewport();
       await less.click();
       await expect(more).toHaveAttribute("aria-expanded", "false");
+      await expect(bubble).toHaveCSS("outline-style", "none");
+      const menu = bubble.getByRole("button", { name: "Message actions" });
+      await menu.click();
+      await expect(
+        page.getByRole("group", { name: "Message actions" }),
+      ).toBeVisible();
+      await page.keyboard.press("Escape");
+      await expect(menu).toBeFocused();
+      await expect(bubble).toHaveCSS("outline-style", "none");
       await expect(more).toBeInViewport();
       await expect(end).toHaveCount(0);
       expect(await bubble.evaluate((el) => el.clientHeight)).toBe(initial);

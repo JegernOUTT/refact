@@ -15,20 +15,20 @@ const MEMBER = "[data-member-key]";
 const REVEAL_TIMEOUT = 5000;
 const HISTORY_LIMIT = 24;
 
-type Position = {
+export type Position = {
   location?: Location;
   offset?: number;
   latest?: boolean;
   trace: boolean;
   collapsed?: boolean;
 };
-function capture(
+export function capture(
   root: HTMLElement | null,
   rows: TrajectoryRow[],
   trace: boolean,
 ): Position {
   const scroller = root?.querySelector<HTMLElement>(SCROLLER);
-  if (!scroller) return { trace };
+  if (!scroller?.clientHeight) return { trace };
   if (
     scroller.scrollHeight - scroller.clientHeight - scroller.scrollTop <= 1 &&
     (scroller.scrollTop > 0 || scroller.scrollHeight <= scroller.clientHeight)
@@ -128,8 +128,9 @@ function reveal(row: HTMLElement, position: Position, key: string | undefined) {
         member.querySelector<HTMLElement>(
           '[data-testid="reasoning-content"]',
         ) ?? member;
-    if (raw) element = raw;
-    else if (target?.toolId) {
+    if (raw) {
+      if (position.offset === undefined) element = raw;
+    } else if (target?.toolId) {
       const tool = Array.from(
         member.querySelectorAll<HTMLElement>("[data-trajectory-tool]"),
       ).find((el) => el.dataset.trajectoryTool === target.toolId);
@@ -215,7 +216,30 @@ function reveal(row: HTMLElement, position: Position, key: string | undefined) {
       }
       // A scroll past the previous size can evict the very row being measured.
       const host = row.closest<HTMLElement>("[data-known-size]");
-      if (host && Number(host.dataset.knownSize) + 1 < host.offsetHeight) {
+      let moving = false;
+      for (
+        let node: HTMLElement | null = element;
+        node && node !== row;
+        node = node.parentElement
+      ) {
+        if (
+          node
+            .getAnimations()
+            .some(
+              (animation) =>
+                animation.playState === "running" &&
+                "transitionProperty" in animation &&
+                animation.transitionProperty === "transform",
+            )
+        ) {
+          moving = true;
+          break;
+        }
+      }
+      if (
+        moving ||
+        (host && Number(host.dataset.knownSize) + 1 < host.offsetHeight)
+      ) {
         frame = window.requestAnimationFrame(align);
         return;
       }
@@ -258,6 +282,9 @@ export function useTrajectoryNavigation(
   rows: TrajectoryRow[],
   trace: boolean,
   setTrace: (trace: boolean) => void,
+  restore: Position | undefined,
+  finishRestore: () => void,
+  loading: boolean,
 ) {
   const root = useRef<HTMLDivElement>(null);
   const history = useRef<Position[]>([]);
@@ -338,22 +365,29 @@ export function useTrajectoryNavigation(
     [go, rows],
   );
   const destination = useMemo(() => {
-    if (!request || request.chatId !== chatId) return;
-    const { position, nonce } = request;
+    const active = request?.chatId === chatId ? request : undefined;
+    const position = active?.position ?? restore;
+    if (!position || (!active && loading)) return;
+    const nonce = active?.nonce ?? 0;
     if (position.latest)
       return { jump: { index: rows.length - 1, nonce, latest: true } };
     if (!position.location) return;
     const match = locate(rows, position.location);
     if (!match) return;
     const row = rows[match.index];
+    if (!active && !rowItem(row)) return;
     const key =
       (rowItem(row)?.type === "tool_run" ||
         (!rowItem(row) && position.location.grouped)) &&
       !position.collapsed
         ? match.key
         : undefined;
-    const clear = () =>
-      setRequest((current) => (current?.nonce === nonce ? undefined : current));
+    const clear = active
+      ? () =>
+          setRequest((current) =>
+            current?.nonce === nonce ? undefined : current,
+          )
+      : finishRestore;
     return {
       rowKey: row.key,
       key,
@@ -369,7 +403,10 @@ export function useTrajectoryNavigation(
         },
       },
     };
-  }, [chatId, request, rows]);
+  }, [chatId, request, rows, restore, finishRestore, loading]);
+  useLayoutEffect(() => {
+    if (restore && !loading && !destination) finishRestore();
+  }, [restore, loading, destination, finishRestore]);
   return {
     root,
     current,

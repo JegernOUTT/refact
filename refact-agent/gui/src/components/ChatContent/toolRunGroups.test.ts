@@ -27,7 +27,7 @@ import {
 import { BuddyNotices, FoldedCards } from "./ToolRunGroups.stories";
 import { peerMailOf } from "./PeerMailBubble/peerMail";
 
-const NO_STATES: ReadonlyMap<string, ToolRunCallState> = new Map();
+const NO_STATES: ReadonlyMap<ToolCall, ToolRunCallState> = new Map();
 
 let callSeq = 0;
 
@@ -394,6 +394,68 @@ describe("groupToolRuns segmentation", () => {
   });
 });
 
+describe("archived page boundaries", () => {
+  const page = (messages: ChatMessages, size = 12_134) =>
+    groupToolRuns(buildDisplayItems(messages, false), [], size, {
+      archived: true,
+    });
+
+  it.each([12, 12_134])(
+    "folds a completed page tail, not the active operation, at history size %i",
+    (size) => {
+      const script = call("python");
+      const work: ChatMessages = [
+        assistant("first", "", [call("wait")]),
+        assistant("check", "Checking", [script]),
+        ...results([script]),
+      ];
+      expect(shape(page(work, size))).toEqual(["run[first,check]"]);
+      expect(runOf(page(work, size)).owners.at(-1)?.call).toBe(script);
+      expect(
+        shape(groupToolRuns(buildDisplayItems(work, true), [], size)),
+      ).toContain("check");
+    },
+  );
+
+  it("folds subchat questions with notes but keeps main reports and answers visible", () => {
+    const messages = turn(
+      notice("note", "[subagent note] agent child: Testing", {
+        source: "agents.progress",
+      }),
+      assistant("work", "Checking", [call("python")]),
+      notice("question", "[subagent question] agent child asks: What next?", {
+        source: "agents.notice",
+      }),
+      assistant("report", "", [call("agent_finish")]),
+      { role: "error", message_id: "error", content: "Failed" },
+      assistant("answer", "Done"),
+      notice("late1", "Update"),
+      notice("late2", "Update"),
+    );
+    expect(shape(page(messages))).toEqual([
+      "u1",
+      "run[note,work,question]",
+      "report",
+      "run[error]",
+      "answer",
+      "run[late1,late2]",
+    ]);
+    expect(runOf(page(messages)).members[0]).toMatchObject({
+      dialog: { label: "Note", body: "Testing" },
+    });
+  });
+
+  it("keeps a lone script fragment compact at either edge of a large page", () => {
+    const work = assistant("step", "Checking", [call("python")]);
+    const reply = assistant("answer", "Done");
+    expect(shape(page([work, reply]))).toEqual(["run[step]", "answer"]);
+    expect(shape(page([reply, work]))).toEqual(["answer", "run[step]"]);
+    expect(shape(page([work], 12))).toEqual(["step"]);
+    expect(shape(page([notice("one", "Update")]))).toEqual(["run[one]"]);
+    expect(shape(page([notice("one", "Update")], 12))).toEqual(["one"]);
+  });
+});
+
 describe("long conversation grouping", () => {
   const archived = (messages: ChatMessages, streaming = false) =>
     groupToolRuns(buildDisplayItems(messages, streaming), [], 100);
@@ -506,7 +568,7 @@ describe("long conversation grouping", () => {
     ).toEqual(["u1", "run[one,two]", "last"]);
   });
 
-  it("keeps reports, child results, questions, approvals, failed processes and errors out of folded work", () => {
+  it("keeps main reports and recovery outside grouped child results, approvals, questions and notices", () => {
     const boundaries: ChatMessages = [
       assistant("reply", "My answer"),
       assistant("report", "", [call("t_finish")]),
@@ -554,11 +616,49 @@ describe("long conversation grouping", () => {
     expect(shape(archived(messages))).toEqual([
       "u1",
       "run[work,update]",
-      ...boundaries.map((item) => item.message_id),
+      "reply",
+      "report",
+      "finished",
+      "run[outbound,result,verifier,questions,ask,question,approval,failed,cancelled]",
+      "aborted",
+      "run[error]",
+      "u2",
     ]);
   });
 
-  it("leaves the streaming tail and late notices visible, including reasoning without prose", () => {
+  it("keeps even isolated subchat results and nested Python messages inside expandable work", () => {
+    const nested = call("python");
+    const messages = turn(
+      assistant("nested", "", [nested]),
+      assistant("answer", "Complete"),
+      {
+        role: "plain_text",
+        content: "Main report",
+        message_id: "report",
+        extra: { goal_completion: true },
+      },
+      assistant("child", "Subchat report", [], {
+        extra: {
+          delivery_receipt: { kind: "subagent_finished", outcome: "recorded" },
+        },
+      }),
+    );
+    const display = buildDisplayItems(messages, false);
+    if (display[1].type !== "assistant") throw new Error("missing script");
+    if (!nested.id) throw new Error("Missing call id");
+    display[1] = { ...display[1], dialogCallIds: [nested.id] };
+    const items = groupToolRuns(display, [], 100);
+    expect(shape(items)).toEqual([
+      "u1",
+      "run[nested]",
+      "answer",
+      "report",
+      "run[child]",
+    ]);
+    expect(runOf(items).owners[0].call).toBe(nested);
+  });
+
+  it("leaves the streaming tail visible but folds late notices", () => {
     const messages = turn(
       assistant("one", "First"),
       notice("update", "reviewing"),
@@ -574,8 +674,7 @@ describe("long conversation grouping", () => {
       "run[one,update]",
       "last",
       "live",
-      "late1",
-      "late2",
+      "run[late1,late2]",
     ]);
     expect(shape(archived(messages))).toEqual([
       "u1",
@@ -881,6 +980,37 @@ describe("groupToolRuns notices and cards", () => {
     expect(runText(runOf(items))).toBe("Read 1 file · Received 1 notice");
   });
 
+  it.each([0, 300])(
+    "folds context and past failures, including deferred rows, at history size %i",
+    (size) => {
+      const messages = turn(
+        MEMORIES,
+        { role: "error", message_id: "e1", content: "Failed", repeat_count: 2 },
+        { role: "error", message_id: "e2", content: "", deferred_output: true },
+        assistant("a1", "Partial", [], { finish_reason: "error" }),
+        {
+          role: "context_file",
+          message_id: "ctx2",
+          content: [],
+          deferred_output: true,
+        },
+        assistant("reply", "Done"),
+        { ...MEMORIES, message_id: "ctx3" },
+      );
+      const rows = groupToolRuns(buildDisplayItems(messages, false), [], size);
+      expect(shape(rows)).toEqual([
+        "u1",
+        "run[ctx1,e1,e2,a1,ctx2]",
+        "reply",
+        "run[ctx3]",
+      ]);
+      const run = runOf(rows);
+      expect(summarizeToolRun([], NO_STATES, {}, run.cards, run).failed).toBe(
+        4,
+      );
+    },
+  );
+
   it("folds tool job results, context files, compression and skill cards in as notices", () => {
     const one = [call("cat", { paths: "a.ts" })];
     const messages = turn(
@@ -928,10 +1058,6 @@ describe("groupToolRuns notices and cards", () => {
 
   it.each<[string, ChatMessages[number]]>([
     ["user message", { role: "user", content: "Hold on", message_id: "b1" }],
-    [
-      "error card",
-      { role: "error", content: "Provider failed", message_id: "b1" },
-    ],
     ["plain text", { role: "plain_text", content: "Note", message_id: "b1" }],
     ["system prompt", { role: "system", content: "Rules", message_id: "b1" }],
     [
@@ -1865,10 +1991,10 @@ describe("summarizeToolRun", () => {
 
   it("counts failed member calls only", () => {
     const calls = [call("shell"), call("cat")];
-    const states = new Map<string, ToolRunCallState>([
-      [calls[0].id ?? "", { failed: true, busy: false }],
-      [calls[1].id ?? "", { failed: false, busy: false }],
-      ["foreign", { failed: true, busy: false }],
+    const states = new Map<ToolCall, ToolRunCallState>([
+      [calls[0], { failed: true, busy: false }],
+      [calls[1], { failed: false, busy: false }],
+      [{ ...calls[1] }, { failed: true, busy: false }],
     ]);
     expect(summarizeToolRun(calls, states, {}).failed).toBe(1);
   });

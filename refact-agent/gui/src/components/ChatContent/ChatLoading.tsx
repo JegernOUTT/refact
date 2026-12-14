@@ -24,7 +24,7 @@ export const ChatLoading: React.FC<ChatLoadingProps> = ({
         justify="center"
         gap="4"
         py="9"
-        className={`${styles.container} rf-enter-rise`}
+        className={styles.container}
       >
         <Box className={styles.dotsContainer}>
           <Box className={styles.dot} />

@@ -952,6 +952,108 @@ describe("VirtualizedChatList", () => {
     expectFollowOnGrowth(getVirtuosoCalls().at(-1), true);
   });
 
+  test("a resize before the native scroll event compensates only the load above the reader", () => {
+    render(
+      <VirtualizedChatList items={items} renderItem={(item) => item.text} />,
+    );
+    const { scroller, rows, resize } = layoutRows();
+    fireEvent.scroll(scroller);
+    const top = () => rows[1].getBoundingClientRect().top;
+    const before = top();
+    fireEvent.wheel(scroller, { deltaY: -30 });
+    scroller.scrollTop -= 30;
+    resize(100);
+    expect(top()).toBe(before + 30);
+    fireEvent.scroll(scroller);
+    fireEvent.wheel(scroller, { deltaY: 100 });
+    scroller.scrollTop += 100;
+    resize(180);
+    expect(top()).toBe(before - 70);
+    fireEvent.scroll(scroller);
+    resize(240);
+    expect(top()).toBe(before - 70);
+    expect(screen.getByTitle("Follow stream")).toBeVisible();
+  });
+
+  test("does not count an already applied wheel delta twice toward the bottom", () => {
+    render(
+      <VirtualizedChatList items={items} renderItem={(item) => item.text} />,
+    );
+    const { scroller } = layoutRows();
+    fireEvent.wheel(scroller, { deltaY: -500 });
+    scroller.scrollTop = 1400;
+    fireEvent.scroll(scroller);
+    // The compositor can move scrollTop before the passive wheel listener.
+    scroller.scrollTop += 300;
+    fireEvent.wheel(scroller, { deltaY: 300 });
+    fireEvent.scroll(scroller);
+    expect(screen.getByTitle("Follow stream")).toBeVisible();
+    expectFollowOnGrowth(getVirtuosoCalls().at(-1), false);
+  });
+
+  test("leaves the last downward wheel to the compositor instead of racing its scroll", () => {
+    render(
+      <VirtualizedChatList items={items} renderItem={(item) => item.text} />,
+    );
+    const { scroller } = layoutRows();
+    fireEvent.scroll(scroller);
+    fireEvent.wheel(scroller, { deltaY: -300 });
+    scroller.scrollTop -= 300;
+    fireEvent.scroll(scroller);
+    const top = scroller.scrollTop;
+    fireEvent.wheel(scroller, { deltaY: 2000 });
+    expect(scroller.scrollTop).toBe(top);
+    scroller.scrollTop = 1900;
+    fireEvent.scroll(scroller);
+    expectFollowOnGrowth(getVirtuosoCalls().at(-1), true);
+  });
+
+  test("a passive wheel across virtual windows anchors the newly mounted rows", () => {
+    render(
+      <VirtualizedChatList items={items} renderItem={(item) => item.text} />,
+    );
+    const { scroller, rows, resize } = layoutRows();
+    scroller.scrollTop = 1900;
+    fireEvent.scroll(scroller);
+    // The old range is offscreen until Virtuoso receives the scroll event.
+    const bounds = rows.map((row) =>
+      vi.spyOn(row, "getBoundingClientRect").mockReturnValue(new DOMRect()),
+    );
+    scroller.scrollTop = 340;
+    fireEvent.wheel(scroller, { deltaY: -1560 });
+    for (const bound of bounds) bound.mockRestore();
+    fireEvent.scroll(scroller);
+    const before = rows[1].getBoundingClientRect().top;
+    resize(100);
+    expect(rows[1].getBoundingClientRect().top).toBe(before);
+  });
+
+  test.each(["pause", "reverse"])(
+    "a %s ends the wheel burst before another partial gesture",
+    (interrupt) => {
+      vi.useFakeTimers();
+      render(
+        <VirtualizedChatList items={items} renderItem={(item) => item.text} />,
+      );
+      const { scroller } = layoutRows();
+      fireEvent.wheel(scroller, { deltaY: -500 });
+      scroller.scrollTop = 1400;
+      fireEvent.scroll(scroller);
+      fireEvent.wheel(scroller, { deltaY: 300 });
+      scroller.scrollTop += 300;
+      fireEvent.scroll(scroller);
+      expectFollowOnGrowth(getVirtuosoCalls().at(-1), false);
+      if (interrupt === "pause") vi.advanceTimersByTime(600);
+      else {
+        fireEvent.wheel(scroller, { deltaY: -100 });
+        scroller.scrollTop -= 100;
+        fireEvent.scroll(scroller);
+      }
+      fireEvent.wheel(scroller, { deltaY: 300 });
+      expectFollowOnGrowth(getVirtuosoCalls().at(-1), false);
+    },
+  );
+
   test("a downward wheel that reaches the old edge pins the next stream resize, not a partial wheel", () => {
     render(
       <VirtualizedChatList

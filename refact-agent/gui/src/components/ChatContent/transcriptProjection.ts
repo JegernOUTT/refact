@@ -2,6 +2,11 @@ import type {
   ChatMessages,
   AssistantMessage,
 } from "../../services/refact/types";
+import type { RecoveryRecord } from "../../services/refact/chatSubscription";
+import {
+  partitionTranscriptErrors,
+  retryableErrorIndex,
+} from "../../services/refact/recoveryPresentation";
 import {
   buildDisplayItems,
   tryIncrementalDisplayItemsUpdate,
@@ -17,8 +22,39 @@ type Projection = {
   messages: ChatMessages;
   display: DisplayItem[];
   rows: TranscriptDisplayItem[];
-  structure: { messages: ChatMessages; display: DisplayItem[] };
+  structure: ReturnType<typeof transcriptStructure>;
 };
+
+function transcriptStructure(
+  messages: ChatMessages,
+  display: DisplayItem[],
+  recovery: RecoveryRecord | null | undefined,
+  older: boolean,
+) {
+  const {
+    episode: episodeErrors,
+    boundary,
+    live,
+  } = partitionTranscriptErrors(messages, recovery, older);
+  const liveRecovery = live ? recovery : null;
+  const errors = display.filter((item) => item.type === "error");
+  const latest = liveRecovery ? episodeErrors.at(-1) : undefined;
+  const liveHost = latest
+    ? errors.find((item) => item.errors.includes(latest))
+    : undefined;
+  const retryErrorIndex = liveRecovery
+    ? -1
+    : retryableErrorIndex(errors, boundary, episodeErrors);
+  return {
+    messages,
+    display,
+    recovery,
+    episodeErrors,
+    liveRecovery,
+    liveHost,
+    retryErrorIndex,
+  };
+}
 
 function sameExceptText(before: AssistantMessage, after: AssistantMessage) {
   if (!before.content?.trim() || !after.content?.trim()) return false;
@@ -77,6 +113,7 @@ export function createTranscriptProjection(
     messages: ChatMessages,
     streaming: boolean,
     following = true,
+    recovery?: RecoveryRecord | null,
   ): Projection => {
     if (chatId !== owner) {
       owner = chatId;
@@ -90,7 +127,12 @@ export function createTranscriptProjection(
       // swallow the previous one into a collapsed group under the reader.
       held = readingBoundaryKeys(previous.rows);
     }
-    if (previous && streaming && !release) {
+    if (
+      previous &&
+      streaming &&
+      !release &&
+      recovery === previous.structure.recovery
+    ) {
       const next = patchReply(previous, messages);
       if (next) {
         previous = next;
@@ -106,15 +148,20 @@ export function createTranscriptProjection(
             streaming,
           )
         : null) ?? buildDisplayItems(messages, streaming, trace);
+    const structure = transcriptStructure(
+      messages,
+      display,
+      recovery,
+      historyStart > 0,
+    );
     const rows = trace
       ? display
-      : groupToolRuns(
-          display,
-          previous?.rows,
-          historyStart + display.length,
+      : groupToolRuns(display, previous?.rows, historyStart + display.length, {
           held,
-        );
-    previous = { messages, display, rows, structure: { messages, display } };
+          actionIndex:
+            structure.liveHost?.messageIndex ?? structure.retryErrorIndex,
+        });
+    previous = { messages, display, rows, structure };
     return previous;
   };
 }

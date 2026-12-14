@@ -303,13 +303,14 @@ function findAnchorTarget(
 export function restoreScrollAnchor(
   scroller: HTMLElement,
   snapshot: ScrollAnchorSnapshot,
+  userScroll = 0,
 ): boolean {
   const target = findAnchorTarget(scroller, snapshot);
   if (!target) return false;
 
   const scrollerRect = scroller.getBoundingClientRect();
   const rect = target.element.getBoundingClientRect();
-  const delta = rect.top - scrollerRect.top - target.topOffset;
+  const delta = rect.top - scrollerRect.top - target.topOffset + userScroll;
 
   if (Math.abs(delta) < 0.5) return true;
 

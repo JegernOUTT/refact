@@ -74,11 +74,8 @@
   max-width: 100%;
 }
 
-/* Tail breathing gap inside the virtualized scroller. The transcript area
-   itself ends at the dock's top edge (margin-bottom on .transcriptArea), so
-   this spacer only keeps the streaming tail clear of the panel border. */
 .composerClearance {
-  height: var(--rf-space-4);
+  height: calc(var(--rf-control-h) + var(--rf-space-xs) + var(--rf-space-4));
   flex-shrink: 0;
 }
 
@@ -188,11 +185,6 @@
   background: var(--rf-surface-3);
   border-color: var(--rf-border-strong);
   border-inline-start-color: var(--message-edge, var(--rf-border-strong));
-}
-
-.userInput:focus-within {
-  outline: var(--rf-focus-ring-w) solid var(--rf-focus-ring);
-  outline-offset: var(--rf-hairline);
 }
 
 .userInputText {
@@ -354,6 +346,25 @@
   overflow-anchor: none;
   scroll-behavior: auto;
   scrollbar-gutter: stable;
+}
+
+.historyProgress {
+  position: absolute;
+  inset-block-start: 0;
+  inset-inline: var(--rf-trajectory-gutter);
+  pointer-events: none;
+  z-index: var(--rf-z-sticky);
+}
+
+.historyPlaceholder {
+  margin-inline-start: var(--rf-trajectory-gutter);
+  max-width: calc(100% - var(--rf-trajectory-gutter));
+  mask-image: repeating-linear-gradient(
+    to bottom,
+    transparent 0 var(--rf-space-2),
+    currentColor var(--rf-space-2) var(--rf-space-5),
+    transparent var(--rf-space-5) var(--rf-space-6)
+  );
 }
 
 .virtuosoItem {

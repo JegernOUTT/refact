@@ -8,6 +8,8 @@ import type {
   ToolResult,
   UserMessage,
 } from "../../services/refact";
+import type { ResultIndex } from "./ArchivedResults";
+import { errorRepeatCount } from "../../services/refact/recoveryPresentation";
 import { normalizeToolName } from "../../utils/toolNameAliases";
 import { isRecord } from "../../utils/isRecord";
 import {
@@ -28,9 +30,9 @@ import {
 } from "../../services/refact/toolJobs";
 import { plannerDeliveryEvent } from "./AgentDialog/agentEventDialog";
 import { eventMessageTone } from "./EventRow/eventSubkind";
+import { FINAL_REPORT_TOOLS } from "./finalReportLatest";
 import { shortText } from "./ToolCard/safeText";
-import { scriptArgs, readPythonArgs } from "./ToolCard/pythonDisplay";
-import { callCounts } from "./ToolCard/scriptDisplayHelpers";
+import { callCounts, isModelCall } from "./ToolCard/scriptDisplayHelpers";
 import { agentToolExtra } from "./AgentDialog/agentRoute";
 import { isAppToolName } from "./ToolCard/appToolModel";
 import { isRawTextDocToolCall } from "../Tools/types";
@@ -285,7 +287,7 @@ export type ToolRunSummaryPart = {
 
 type ToolRunSummary = {
   parts: ToolRunSummaryPart[];
-  label?: string;
+  tools?: string;
   count?: string;
   interval: WorkInterval | null;
   failed: number;
@@ -328,7 +330,7 @@ function validStamp(value: unknown): value is number {
 
 function workInterval(
   calls: readonly ToolCall[],
-  states?: ReadonlyMap<string, ToolRunCallState>,
+  states?: ReadonlyMap<ToolCall, ToolRunCallState>,
   members?: readonly DisplayItem[],
 ): WorkInterval | null {
   let start = Infinity;
@@ -340,7 +342,7 @@ function workInterval(
   };
   for (const call of calls) {
     include(call.started_at_ms, call.completed_at_ms);
-    const state = call.id ? states?.get(call.id) : undefined;
+    const state = states?.get(call);
     const exec = state?.execution;
     if (exec) include(exec.started_at_ms, exec.ended_at_ms);
     const run = state?.python;
@@ -480,7 +482,7 @@ function countedPart(
 
 export function summarizeToolRun(
   calls: readonly ToolCall[],
-  states: ReadonlyMap<string, ToolRunCallState>,
+  states: ReadonlyMap<ToolCall, ToolRunCallState>,
   diffsByToolId: Readonly<Record<string, readonly DiffChunk[] | undefined>>,
   cards: ToolRunCards = NO_CARDS,
   group?: DisplayItemToolRun,
@@ -506,9 +508,26 @@ export function summarizeToolRun(
     if (count > 0) parts.push(countedPart(category, count));
   }
 
-  const failed = calls.filter(
-    (call) => call.id !== undefined && states.get(call.id)?.failed === true,
-  ).length;
+  const failed =
+    calls.filter((call) => states.get(call)?.failed).length +
+    (group?.members.reduce((total, item) => {
+      if (item.type === "error")
+        return (
+          total +
+          item.errors.reduce((sum, error) => sum + errorRepeatCount(error), 0)
+        );
+      if (item.type === "deferred" && item.message.role === "error")
+        return total + errorRepeatCount(item.message);
+      if (
+        (item.type === "event" && eventMessageTone(item.event) === "danger") ||
+        (item.type === "assistant" && item.message.finish_reason === "error") ||
+        (item.type === "tool_job_result" &&
+          item.result.message.role === "tool" &&
+          item.result.message.tool_failed)
+      )
+        return total + 1;
+      return total;
+    }, 0) ?? 0);
 
   const interval = workInterval(calls, states, group?.members);
   const summary = {
@@ -520,76 +539,27 @@ export function summarizeToolRun(
   return group ? workRowSummary(summary, group, states) : summary;
 }
 
-function description(value: unknown): string | undefined {
-  if (typeof value !== "string") return undefined;
-  const text = value
-    .replace(/\s+/gu, " ")
-    .trim()
-    .replace(/^python\s*[:–—-]\s*/iu, "");
-  if (!text || /^(?:python|run (?:a )?(?:python )?script)$/iu.test(text))
-    return undefined;
-  return shortText(text).shown;
-}
-
-function workTitle(categories: ReadonlySet<ToolRunCategory>): string {
-  if (categories.has("edit"))
-    return categories.has("run") ? "Edits and checks" : "File changes";
-  if (categories.has("run")) return "Command runs";
-  if (
-    categories.has("read") ||
-    categories.has("search") ||
-    categories.has("analyze")
-  )
-    return "Code exploration";
-  if (categories.has("browse")) return "Web research";
-  if (
-    categories.has("agents") ||
-    categories.has("message") ||
-    categories.has("manage") ||
-    categories.has("check")
-  )
-    return "Agent activity";
-  if (categories.has("plan") || categories.has("planRead"))
-    return "Plan updates";
-  if (categories.size === 1 && categories.has("notice"))
-    return "Activity updates";
-  return "Work details";
-}
-
 function workRowSummary(
   summary: ToolRunSummary,
   group: DisplayItemToolRun,
-  states: ReadonlyMap<string, ToolRunCallState>,
+  states: ReadonlyMap<ToolCall, ToolRunCallState>,
 ): ToolRunSummary {
-  const categories = new Set(summary.parts.map((part) => part.category));
-  const detailed =
-    group.merged || categories.size > 2 || categories.has("script");
-  if (!detailed) {
-    return {
-      ...summary,
-      parts: summary.parts.map((part) =>
-        part.rest === "1×" ? { ...part, rest: "" } : part,
-      ),
-    };
-  }
-
-  let label: string | undefined;
-  let nestedTitle: string | undefined;
+  const names = new Map<string, number>();
+  const record = (name: string | undefined) => {
+    const normalized = normalizeToolName(name)?.trim();
+    const tool = normalized ? normalized : "tool";
+    names.set(tool, (names.get(tool) ?? 0) + 1);
+  };
   let calls = 0;
   let models = 0;
+  let missing = 0;
   for (const { call } of group.owners) {
-    const python = call.id ? states.get(call.id)?.python : undefined;
-    const name = normalizeToolName(call.function.name);
-    if (name === "python") {
-      label ??=
-        description(scriptArgs(call.function.arguments).description) ??
-        description(python?.description);
-    } else if (name && isExecToolName(name)) {
-      label ??= description(
-        parseProcessArgs(call.function.arguments).description,
-      );
-    }
-    if (!python) {
+    const python = states.get(call)?.python;
+    if (
+      !python ||
+      (!python.calls_total && !python.llm?.calls && !python.calls.length)
+    ) {
+      record(call.function.name);
       calls++;
       continue;
     }
@@ -598,22 +568,23 @@ function workRowSummary(
       python.calls_total,
       python.llm?.calls,
     );
-    calls += counts.tools;
-    models += counts.models;
+    let known = 0;
     for (const nested of python.calls) {
-      if (nested.tool === "llm") continue;
-      categories.add(
-        toolRunCategory({
-          index: nested.seq,
-          function: { name: nested.tool, arguments: nested.args_preview },
-        }),
-      );
-      if (!label && !nestedTitle)
-        nestedTitle = description(
-          readPythonArgs(nested.args_preview)?.description,
-        );
+      if (isModelCall(nested)) continue;
+      record(nested.tool);
+      known++;
     }
+    missing += Math.max(0, counts.tools - known);
+    calls += Math.max(known, counts.tools);
+    models += counts.models;
   }
+  const tools = Array.from(names)
+    .sort((a, b) => b[1] - a[1])
+    .map(
+      ([name, count]) =>
+        `${shortText(name).shown}${count > 1 ? ` ×${count}` : ""}`,
+    );
+  if (missing) tools.push(plural(missing, "other call", "other calls"));
   const count =
     [
       calls > 0 && plural(calls, "call", "calls"),
@@ -621,11 +592,7 @@ function workRowSummary(
     ]
       .filter(Boolean)
       .join(" · ") || plural(group.members.length, "entry", "entries");
-  return {
-    ...summary,
-    label: label ?? nestedTitle ?? workTitle(categories),
-    count,
-  };
+  return { ...summary, count, tools: tools.join(" · ") };
 }
 
 function toolRunPartStatsText(stats: ToolRunDiffStats): string {
@@ -633,7 +600,8 @@ function toolRunPartStatsText(stats: ToolRunDiffStats): string {
 }
 
 export function toolRunSummaryText(summary: ToolRunSummary): string {
-  if (summary.label) return summary.label;
+  if (summary.count)
+    return [summary.count, summary.tools].filter(Boolean).join(" · ");
   return summary.parts
     .map((part) =>
       [part.verb, part.rest, part.stats && toolRunPartStatsText(part.stats)]
@@ -1005,13 +973,32 @@ function assistantPieces(item: DisplayItemAssistant): Piece[] {
 export function readingBoundaryKeys(rows: readonly TranscriptDisplayItem[]) {
   const keys = new Set<string>();
   for (const row of rows) {
-    if (row.type === "tool_run") continue;
+    if (row.type === "tool_run" || row.type === "error") continue;
     keys.add(row.key);
     if (row.type === "assistant" && !row.view) {
       for (const { item } of assistantPieces(row)) keys.add(item.key);
     }
   }
   return keys;
+}
+
+function isWorkDetail(item: DisplayItem) {
+  return (
+    item.type === "context_files" ||
+    item.type === "error" ||
+    (item.type === "deferred" &&
+      (item.message.role === "context_file" ||
+        item.message.role === "error")) ||
+    (item.type === "assistant" &&
+      item.message.finish_reason === "error" &&
+      !item.isStreaming) ||
+    (item.type === "event" &&
+      eventMessageTone(item.event) === "danger" &&
+      !item.dialog &&
+      !peerMailOf(item.event) &&
+      item.event.source !== "agents.approval" &&
+      item.event.subkind !== VERIFIER_REPORT_SUBKIND)
+  );
 }
 
 function isWorkCard(item: DisplayItem): boolean {
@@ -1159,17 +1146,46 @@ function toolRunItem(
   const previous = reusable.get(key);
   if (previous?.merged === merged && sameMembers(previous.members, members))
     return previous;
+  return assembleRun(key, members, merged);
+}
+
+function assembleRun(
+  key: string,
+  members: DisplayItem[],
+  merged: boolean,
+): DisplayItemToolRun {
   const owners = groupOwners(members);
   return {
     type: "tool_run",
     merged,
     key,
-    messageIndex: first.messageIndex,
+    messageIndex: members[0].messageIndex,
     members,
     owners,
     diffsByToolId: groupDiffs(owners),
     cards: groupCards(members),
   };
+}
+
+export function joinToolRuns(
+  newest: DisplayItemToolRun,
+  older: readonly {
+    run: DisplayItemToolRun;
+    offset: number;
+    results: ResultIndex;
+  }[],
+): DisplayItemToolRun {
+  if (!older.length) return newest;
+  const members = older.flatMap(({ run, offset, results }) =>
+    run.members.map(
+      (item): DisplayItem => ({
+        ...item,
+        messageIndex: item.messageIndex + offset,
+        ...(item.type === "assistant" ? { archivedResults: results } : {}),
+      }),
+    ),
+  );
+  return assembleRun(newest.key, members.concat(newest.members), true);
 }
 
 function isLongHistory(
@@ -1211,10 +1227,13 @@ function hasAssistantIssue(message: AssistantMessage): boolean {
 }
 
 // Look back through trailing notices, tool receipts and reports, not just the last row.
-function replyBoundaries(items: readonly DisplayItem[]): Set<DisplayItem> {
+function replyBoundaries(
+  items: readonly DisplayItem[],
+  archived: boolean,
+): Set<DisplayItem> {
   const boundaries = new Set<DisplayItem>();
   let needsReply = true;
-  let tail = true;
+  let tail = !archived;
   for (let i = items.length - 1; i >= 0; i--) {
     const item = items[i];
     if (isRequest(item)) {
@@ -1222,12 +1241,11 @@ function replyBoundaries(items: readonly DisplayItem[]): Set<DisplayItem> {
       tail = false;
     } else if (item.type === "assistant") {
       const result = isChildResult(item.message);
-      if (tail || item.isStreaming || result) boundaries.add(item);
+      if (result) continue;
+      if (tail || item.isStreaming) boundaries.add(item);
       tail = false;
       if (
         needsReply &&
-        !item.isStreaming &&
-        !result &&
         !item.message.tool_calls?.length &&
         !hasAssistantIssue(item.message) &&
         item.message.content?.trim()
@@ -1291,24 +1309,26 @@ function historyPiece(
       work =
         !boundaries.has(item) &&
         !hasAssistantIssue(message) &&
-        !calls.some((call) => {
-          const name = normalizeToolName(call.function.name) ?? "";
-          return (
-            BREAKER_TOOLS.has(name) ||
-            (name === "python" &&
-              !!call.id &&
-              item.dialogCallIds?.includes(call.id) === true) ||
-            name === "agent_ask_planner" ||
-            name === "agent_approval" ||
-            (name === "agent_message" &&
-              parseArgs(call.function.arguments).expects_reply === true)
-          );
-        });
+        !calls.some((call) =>
+          FINAL_REPORT_TOOLS.has(normalizeToolName(call.function.name) ?? ""),
+        );
       steps = Math.max(1, calls.length);
       break;
     }
+    case "deferred":
+      work =
+        item.message.role === "compression_report" ||
+        item.message.role === "summarization" ||
+        item.message.role === "event";
+      break;
     case "event":
-      work = !isImportantEvent(item);
+    case "system":
+    case "skill_report":
+    case "skill_activated":
+      work = true;
+      break;
+    case "plain_text":
+      work = !item.goalCompletion;
       break;
     case "user":
       work =
@@ -1317,9 +1337,7 @@ function historyPiece(
           "succeeded";
       break;
     case "tool_job_result":
-      work =
-        item.result.message.role !== "tool" ||
-        item.result.message.tool_failed !== true;
+      work = true;
       break;
     default:
       work = isWorkCard(item);
@@ -1332,12 +1350,20 @@ export function groupToolRuns(
   items: DisplayItem[],
   previous: readonly TranscriptDisplayItem[] = [],
   historySize = items.length,
-  held?: ReadonlySet<string>,
+  {
+    held,
+    archived = false,
+    actionIndex,
+  }: {
+    held?: ReadonlySet<string>;
+    archived?: boolean;
+    actionIndex?: number;
+  } = {},
 ): TranscriptDisplayItem[] {
   const merged = isLongHistory(items, historySize);
-  const boundaries = merged ? replyBoundaries(items) : null;
+  const boundaries = merged ? replyBoundaries(items, archived) : null;
   let tail: DisplayItemAssistant | undefined;
-  if (!merged) {
+  if (!merged && !archived) {
     for (let i = items.length - 1; i >= 0; i--) {
       const item = items[i];
       if (isRequest(item)) break;
@@ -1353,7 +1379,10 @@ export function groupToolRuns(
 
   const close = (followed: boolean) => {
     const steps = segment.reduce((total, piece) => total + piece.steps, 0);
-    if (followed && steps >= MIN_GROUP_STEPS) {
+    if (
+      (followed && steps >= (merged ? 1 : MIN_GROUP_STEPS)) ||
+      segment.some(({ item }) => isWorkDetail(item))
+    ) {
       output.push(
         toolRunItem(
           segment.map((piece) => piece.item),
@@ -1368,11 +1397,18 @@ export function groupToolRuns(
   };
 
   for (const item of items) {
-    const pieces = boundaries
-      ? [historyPiece(item, boundaries)]
-      : item.type === "assistant"
-        ? assistantPieces(item)
-        : [cardPiece(item)];
+    if (item.messageIndex === actionIndex && item.type === "error") {
+      close(true);
+      output.push(item);
+      continue;
+    }
+    const pieces = isWorkDetail(item)
+      ? [{ item, work: true, steps: 1 }]
+      : boundaries
+        ? [historyPiece(item, boundaries)]
+        : item.type === "assistant"
+          ? assistantPieces(item)
+          : [cardPiece(item)];
     if (!merged && item.type === "assistant") {
       if (item === tail && !item.message.content?.trim()) close(true);
       else if (
@@ -1407,10 +1443,7 @@ export function groupToolRuns(
       }
     }
   }
-  close(
-    merged &&
-      !items.some((item) => item.type === "assistant" && item.isStreaming),
-  );
+  close(archived || merged);
   return merged ? output : mergeUngroupedPieces(output);
 }
 

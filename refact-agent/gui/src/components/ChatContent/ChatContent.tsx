@@ -16,7 +16,7 @@ import { v4 as uuidv4 } from "uuid";
 import { UserInput } from "./UserInput";
 import { ScrollArea } from "../ScrollArea";
 import { Flex, Container, Box, Text } from "@radix-ui/themes";
-import { Button, ErrorState } from "../ui";
+import { Button, ErrorState, Skeleton } from "../ui";
 import styles from "./ChatContent.module.css";
 import { BuddyPulseContent } from "./BuddyPulseContent";
 import { ContextFiles } from "./ContextFiles";
@@ -94,15 +94,14 @@ import { ArchivedResults } from "./ArchivedResults";
 import { ShowInTraceContext } from "./ShowInTraceContext";
 import { TrajectoryBar } from "./TrajectoryBar";
 import { messageTime } from "./trajectoryIndex";
-import { useTrajectoryNavigation } from "./useTrajectoryNavigation";
+import { capture, useTrajectoryNavigation } from "./useTrajectoryNavigation";
+import { useChatReadingPosition } from "./useChatReadingPosition";
 import { VirtualizedChatList } from "./VirtualizedChatList";
 import { RecoveryCard } from "./RecoveryCard";
 import {
   collectErrorTexts,
-  partitionTranscriptErrors,
   recoveryRecordFromError,
   recoveryStatusHosts,
-  retryableErrorIndex,
 } from "../../services/refact/recoveryPresentation";
 import type {
   ChatMessage,
@@ -261,20 +260,10 @@ export const ChatContent: React.FC<ChatContentProps> = ({
   onRetryGeneration,
 }) => {
   const dispatch = useAppDispatch();
-  const chatId = useThreadId();
-  const recovery = useAppSelector((state) => selectRecoveryById(state, chatId));
-  const [renderChatId, setRenderChatId] = useState(chatId);
-
-  useEffect(() => {
-    if (chatId === renderChatId) return;
-    const rafId = requestAnimationFrame(() => {
-      setRenderChatId(chatId);
-    });
-    return () => cancelAnimationFrame(rafId);
-  }, [chatId, renderChatId]);
-
-  const switching = chatId !== renderChatId;
-
+  const renderChatId = useThreadId();
+  const recovery = useAppSelector((state) =>
+    selectRecoveryById(state, renderChatId),
+  );
   const messages = useAppSelector((s) => selectMessagesById(s, renderChatId));
   const historyStart = useAppSelector(
     (state) => selectChatHistoryById(state, renderChatId)?.start ?? 0,
@@ -287,21 +276,24 @@ export const ChatContent: React.FC<ChatContentProps> = ({
     selectIsStreamingById(s, renderChatId),
   );
   const [following, setFollowing] = useState(true);
-  const [traceId, setTraceId] = useState<string>();
-  const trace = traceId === renderChatId;
-  const setTrace = useCallback(
-    (next: boolean) => setTraceId(next ? renderChatId : undefined),
-    [renderChatId],
-  );
+  const reading = useChatReadingPosition(renderChatId, historyStart);
+  const { trace, setTrace, sessionKey } = reading;
   const project = useMemo(
     () => createTranscriptProjection(trace, historyStart),
     [trace, historyStart],
   );
   const { rows: transcriptItems, structure } = useMemo(
-    () => project(renderChatId, messages, isStreaming, following),
-    [project, renderChatId, messages, isStreaming, following],
+    () => project(sessionKey, messages, isStreaming, following, recovery),
+    [project, sessionKey, messages, isStreaming, following, recovery],
   );
-  const { messages: structuralMessages, display: displayItems } = structure;
+  const {
+    messages: structuralMessages,
+    display: displayItems,
+    liveHost,
+    liveRecovery,
+    episodeErrors,
+    retryErrorIndex,
+  } = structure;
   const userSubmissions = useMemo(
     () => [
       ...structuralMessages.flatMap((message, index) =>
@@ -328,15 +320,6 @@ export const ChatContent: React.FC<ChatContentProps> = ({
     setSubmissionVersion((version) => version + 1);
   }, [userSubmissions]);
   const submissionKey = `${renderChatId}:${submissionVersion}`;
-  const {
-    episode: episodeErrors,
-    boundary: turnBoundary,
-    live: recoveryLive,
-  } = useMemo(
-    () =>
-      partitionTranscriptErrors(structuralMessages, recovery, hasOlderHistory),
-    [structuralMessages, recovery, hasOlderHistory],
-  );
   const isCompressing = useAppSelector((s) =>
     selectIsCompressingById(s, renderChatId),
   );
@@ -406,7 +389,7 @@ export const ChatContent: React.FC<ChatContentProps> = ({
   const apiKey = useAppSelector(selectApiKey);
 
   const collapsibleState = useCollapsibleState(false);
-  const collapsibleStore = useCollapsibleStoreProvider(renderChatId);
+  const disclosures = useCollapsibleStoreProvider(sessionKey, reading.open);
   const prevChatIdRef = useRef(renderChatId);
   const [visibleCompression, setVisibleCompression] =
     useState(compressionActive);
@@ -573,32 +556,40 @@ export const ChatContent: React.FC<ChatContentProps> = ({
   useDiffFileReload();
 
   const showLoading =
-    switching ||
-    (!isLocalDraft &&
-      !visibleCompression &&
-      !compressionActive &&
-      messages.length === 0 &&
-      (!snapshotReceived || sseStatus === "connecting"));
+    !isLocalDraft &&
+    !visibleCompression &&
+    !compressionActive &&
+    messages.length === 0 &&
+    (!snapshotReceived || sseStatus === "connecting");
 
   const historyWindow = useChatHistoryWindow(
     renderChatId,
     messages,
     estimateDisplayItemHeight,
     trace,
+    following,
+    transcriptItems[0]?.type === "tool_run" ? transcriptItems[0] : undefined,
+    reading.restoreIndex,
+    sessionKey,
   );
-  const { archivedRows } = historyWindow;
+  const { archivedRows, joined } = historyWindow;
   const chatListItems = useMemo(
     () =>
-      archivedRows.length > 0
-        ? [...archivedRows, ...transcriptItems]
-        : transcriptItems,
-    [archivedRows, transcriptItems],
+      joined
+        ? [...archivedRows, joined, ...transcriptItems.slice(1)]
+        : archivedRows.length > 0
+          ? [...archivedRows, ...transcriptItems]
+          : transcriptItems,
+    [archivedRows, joined, transcriptItems],
   );
   const navigation = useTrajectoryNavigation(
-    renderChatId,
+    sessionKey,
     chatListItems,
     trace,
     setTrace,
+    reading.position,
+    reading.finish,
+    showLoading || historyWindow.loadingRestore,
   );
   const reveal = navigation.destination;
   const agentName = useMemo(() => {
@@ -620,7 +611,6 @@ export const ChatContent: React.FC<ChatContentProps> = ({
   const initialScrollIndex =
     chatListItems.length > 0 ? chatListItems.length - 1 : undefined;
 
-  const liveRecovery = recoveryLive ? recovery : null;
   const statusHosts = useMemo(
     () => recoveryStatusHosts(structuralMessages),
     [structuralMessages],
@@ -633,16 +623,6 @@ export const ChatContent: React.FC<ChatContentProps> = ({
       }),
     [episodeErrors],
   );
-  const liveHost = useMemo(() => {
-    const latest = liveRecovery ? episodeErrors.at(-1) : undefined;
-    const item = latest
-      ? displayItems.find(
-          (candidate) =>
-            candidate.type === "error" && candidate.errors.includes(latest),
-        )
-      : undefined;
-    return item?.type === "error" ? item : null;
-  }, [liveRecovery, episodeErrors, displayItems]);
   const liveHostIndex = liveHost?.messageIndex ?? -1;
   const transcriptErrors = useMemo(
     () =>
@@ -672,20 +652,6 @@ export const ChatContent: React.FC<ChatContentProps> = ({
         ),
       ),
     [transcriptErrors, liveCardErrors],
-  );
-
-  const retryErrorIndex = useMemo(
-    () =>
-      liveRecovery
-        ? -1
-        : retryableErrorIndex(
-            displayItems.flatMap((item) =>
-              item.type === "error" ? [item] : [],
-            ),
-            turnBoundary,
-            episodeErrors,
-          ),
-    [liveRecovery, displayItems, turnBoundary, episodeErrors],
   );
 
   const handleProcessCompletedClick = useCallback((processId: string) => {
@@ -756,7 +722,7 @@ export const ChatContent: React.FC<ChatContentProps> = ({
           <UncommittedChangesWarning />
           {liveRecovery && liveHostIndex === -1 && (
             <RecoveryCard
-              chatId={chatId}
+              chatId={renderChatId}
               recovery={liveRecovery}
               errors={liveCardErrors}
               earlier={earlierEpisodeErrors}
@@ -766,8 +732,9 @@ export const ChatContent: React.FC<ChatContentProps> = ({
             />
           )}
         </Container>
-        <TrajectoryActivity {...activityProps} />
-        <div aria-hidden="true" className={styles.composerClearance} />
+        <div className={styles.composerClearance}>
+          <TrajectoryActivity {...activityProps} />
+        </div>
       </>
     ),
     [
@@ -778,7 +745,7 @@ export const ChatContent: React.FC<ChatContentProps> = ({
       representedErrorTexts,
       archivedEpisodeRecords,
       submissionKey,
-      chatId,
+      renderChatId,
       activityProps,
     ],
   );
@@ -800,7 +767,12 @@ export const ChatContent: React.FC<ChatContentProps> = ({
               chatId={renderChatId}
               message={item.message}
               messageIndex={item.messageIndex + (historyOffset ?? 0)}
-              render={renderDisplayItem}
+              render={(detail) =>
+                renderDisplayItem(
+                  detail,
+                  item.messageIndex + (historyOffset ?? 0),
+                )
+              }
               renderRaw={item.type === "trace" ? renderRaw : undefined}
             />
           );
@@ -823,6 +795,7 @@ export const ChatContent: React.FC<ChatContentProps> = ({
                 liveRunId={liveRecovery?.run_id}
                 onRetryGeneration={
                   historyOffset === undefined &&
+                  item.messageIndex >= 0 &&
                   item.messageIndex === retryErrorIndex
                     ? onRetryGeneration
                     : undefined
@@ -831,6 +804,7 @@ export const ChatContent: React.FC<ChatContentProps> = ({
             ) : null;
           if (
             historyOffset !== undefined ||
+            item.messageIndex < 0 ||
             !liveRecovery ||
             item.messageIndex !== liveHostIndex
           )
@@ -844,7 +818,7 @@ export const ChatContent: React.FC<ChatContentProps> = ({
             <>
               {staticCard(others(item.errors.slice(0, position)))}
               <RecoveryCard
-                chatId={chatId}
+                chatId={renderChatId}
                 recovery={liveRecovery}
                 errors={liveCardErrors}
                 earlier={earlierEpisodeErrors}
@@ -909,13 +883,10 @@ export const ChatContent: React.FC<ChatContentProps> = ({
               : null;
           return (
             <UserInput
-              chatId={switching ? undefined : renderChatId}
+              chatId={renderChatId}
               author={item.message.author}
               onEdit={
-                isCompanionChat ||
-                completion !== null ||
-                switching ||
-                !onEditMessage
+                isCompanionChat || completion !== null || !onEditMessage
                   ? undefined
                   : (messageId) =>
                       onEditMessage(messageId, item.message.content)
@@ -1048,7 +1019,6 @@ export const ChatContent: React.FC<ChatContentProps> = ({
       agentName,
       onEditMessage,
       editingMessageId,
-      switching,
       collapsibleState,
       renderChatId,
       onRetryGeneration,
@@ -1062,20 +1032,47 @@ export const ChatContent: React.FC<ChatContentProps> = ({
       representedErrorTexts,
       archivedEpisodeRecords,
       submissionKey,
-      chatId,
       isCompanionChat,
     ],
   );
+
+  const previousTail = useRef<{ session: string; key: string }>();
+  const fold = useMemo(() => {
+    const prior = previousTail.current;
+    if (
+      !isStreaming ||
+      !following ||
+      trace ||
+      prior?.session !== sessionKey ||
+      lastRow?.key === prior.key
+    )
+      return;
+    for (let i = transcriptItems.length - 1; i >= 0; i--) {
+      const row = transcriptItems[i];
+      if (row.type === "user") break;
+      if (
+        row.type === "tool_run" &&
+        row.owners.some(({ owner }) => owner.key === prior.key)
+      )
+        return row.key;
+    }
+  }, [transcriptItems, isStreaming, following, trace, sessionKey, lastRow]);
+  React.useLayoutEffect(() => {
+    previousTail.current =
+      lastRow?.type === "assistant" && lastRow.isStreaming
+        ? { session: sessionKey, key: lastRow.key }
+        : undefined;
+  }, [lastRow, sessionKey]);
 
   const renderTranscriptItem = useCallback(
     (row: TranscriptDisplayItem | ArchivedChatRow): React.ReactNode => {
       const item = row.type === "archived" ? row.item : row;
       if (!item && row.type === "archived") {
         return (
-          <div
+          <Skeleton
             data-history-placeholder=""
-            aria-hidden="true"
-            style={{ height: row.height }}
+            className={styles.historyPlaceholder}
+            height={`${row.height}px`}
           />
         );
       }
@@ -1089,6 +1086,7 @@ export const ChatContent: React.FC<ChatContentProps> = ({
         item.type === "tool_run" ? (
           <ToolRunGroup
             group={item}
+            folding={row.type !== "archived" && item.key === fold}
             threadId={renderChatId}
             renderMember={render}
             revealKey={reveal?.rowKey === row.key ? reveal.key : undefined}
@@ -1107,7 +1105,7 @@ export const ChatContent: React.FC<ChatContentProps> = ({
         content
       );
     },
-    [renderChatId, renderDisplayItem, reveal],
+    [renderChatId, renderDisplayItem, reveal, fold],
   );
 
   if (subscriptionFailure) {
@@ -1139,7 +1137,7 @@ export const ChatContent: React.FC<ChatContentProps> = ({
     );
   }
 
-  if (showLoading) {
+  if (showLoading || historyWindow.loadingRestore) {
     return (
       <Flex
         direction="column"
@@ -1148,7 +1146,15 @@ export const ChatContent: React.FC<ChatContentProps> = ({
         p="2"
         gap="1"
       >
-        <ChatLoading />
+        <div
+          onWheel={historyWindow.loadingRestore ? reading.finish : undefined}
+          onTouchMove={
+            historyWindow.loadingRestore ? reading.finish : undefined
+          }
+          className={styles.chatColumn}
+        >
+          <ChatLoading />
+        </div>
       </Flex>
     );
   }
@@ -1189,7 +1195,7 @@ export const ChatContent: React.FC<ChatContentProps> = ({
 
   return (
     <ChatThreadProvider chatId={renderChatId}>
-      <CollapsibleStoreProvider value={collapsibleStore}>
+      <CollapsibleStoreProvider value={disclosures.store}>
         <SelectionToolbar key={renderChatId} root={navigation.root} />
         <Flex
           direction="column"
@@ -1214,12 +1220,23 @@ export const ChatContent: React.FC<ChatContentProps> = ({
               <InlineActivityContext.Provider value={report}>
                 <LatestScript.Provider value={latestScript}>
                   <VirtualizedChatList
-                    key={`${renderChatId}:${trace ? "trace" : "conversation"}`}
+                    key={`${disclosures.sessionKey}:${
+                      trace ? "trace" : "conversation"
+                    }`}
+                    onLeave={(wrapper) =>
+                      reading.save(
+                        capture(wrapper, chatListItems, trace),
+                        disclosures.values,
+                      )
+                    }
+                    onUserInput={reading.position ? reading.finish : undefined}
                     jump={reveal?.jump}
                     items={chatListItems}
+                    hasOlderHistory={hasOlderHistory}
                     firstItemIndex={historyWindow.firstItemIndex}
                     onRangeChanged={historyWindow.onRangeChanged}
                     onStartReached={historyWindow.onStartReached}
+                    onHistoryEdge={historyWindow.onHistoryEdge}
                     onItemMeasured={historyWindow.onItemMeasured}
                     renderItem={renderTranscriptItem}
                     estimateItemHeight={estimateChatListRowHeight}
@@ -1234,6 +1251,16 @@ export const ChatContent: React.FC<ChatContentProps> = ({
               </InlineActivityContext.Provider>
             </ShowInTraceContext.Provider>
 
+            {historyWindow.loadingOlder && (
+              <div
+                className={styles.historyProgress}
+                role="status"
+                aria-label="Loading earlier messages"
+                aria-busy="true"
+              >
+                <Skeleton height="var(--rf-space-1)" radius="pill" />
+              </div>
+            )}
             <Box className={styles.floatingLinks}>
               <ScrollArea scrollbars="horizontal">
                 <Flex align="start" gap="3" pb="2">

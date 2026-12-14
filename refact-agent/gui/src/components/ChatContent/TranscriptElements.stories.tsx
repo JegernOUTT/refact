@@ -94,7 +94,7 @@ export const InlineEvents: Story = {
       throw new Error("Expected the events folded into one group");
     }
     const summary = within(groups[0]).getByTestId("tool-run-summary");
-    if (summary.textContent !== "Received 3 notices") {
+    if (summary.textContent !== "3 entries") {
       throw new Error(`Unexpected group summary: ${summary.textContent ?? ""}`);
     }
     await userEvent.click(within(groups[0]).getByTestId("tool-run-toggle"));

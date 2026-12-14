@@ -11,6 +11,16 @@ import { updateConfig } from "../../features/Config/configSlice";
 import { server } from "../../utils/mockServer";
 import { createDefaultChatState, waitFor } from "../../utils/test-utils";
 import { useChatHistoryWindow } from "./LoadChatHistory";
+import { buildDisplayItems } from "./ChatContentDisplayItems";
+import { groupToolRuns, type DisplayItemToolRun } from "./toolRunGroups";
+import {
+  destinations,
+  locate,
+  locationOf,
+  trajectoryIndex,
+} from "./trajectoryIndex";
+import { indexResults } from "./ArchivedResults";
+import type { ChatMessages } from "../../services/refact/types";
 
 const act = testingAct as typeof domAct;
 
@@ -21,7 +31,12 @@ const message = (id: string) => ({
 });
 const estimateHeight = () => 75;
 
-function setup(start: number, recentCount = 1) {
+function setup(
+  start: number,
+  recentCount = 1,
+  firstRun?: DisplayItemToolRun,
+  restoreIndex?: number,
+) {
   const chat = createDefaultChatState();
   const chatId = chat.current_thread_id;
   const recent = Array.from({ length: recentCount }, (_, i) =>
@@ -42,7 +57,15 @@ function setup(start: number, recentCount = 1) {
     recent,
     ...renderHook(
       ({ trace }) =>
-        useChatHistoryWindow(chatId, recent, estimateHeight, trace),
+        useChatHistoryWindow(
+          chatId,
+          recent,
+          estimateHeight,
+          trace,
+          false,
+          firstRun,
+          restoreIndex,
+        ),
       {
         initialProps: { trace: false },
         wrapper,
@@ -67,6 +90,312 @@ function changeRevision(store: ReturnType<typeof setUpStore>, chatId: string) {
 }
 
 describe("automatic chat history pagination", () => {
+  it("joins context and error pages to recent work and indexes the hidden diagnostics", async () => {
+    const firstRun = groupToolRuns(
+      buildDisplayItems(
+        [
+          {
+            role: "context_file",
+            message_id: "ctx",
+            content: [
+              {
+                file_name: "example.ts",
+                line1: 1,
+                line2: 2,
+                file_content: "body",
+              },
+            ],
+          },
+        ],
+        false,
+      ),
+      [],
+      300,
+    )[0];
+    if (firstRun.type !== "tool_run") throw new Error("missing run");
+    server.use(
+      http.get("*/v1/chats/:chatId/history", ({ request }) => {
+        const before = Number(new URL(request.url).searchParams.get("before"));
+        const messages =
+          before === 300
+            ? [
+                {
+                  role: "error",
+                  message_id: "bad",
+                  content: "Connection refused",
+                },
+                {
+                  role: "error",
+                  message_id: "more",
+                  content: "",
+                  deferred_output: true,
+                },
+              ]
+            : [
+                ...Array.from({ length: 20 }, (_, i) => message(`u${i}`)),
+                {
+                  role: "context_file",
+                  message_id: "earlier",
+                  content: [],
+                  deferred_output: true,
+                },
+              ];
+        return HttpResponse.json({
+          start: before - messages.length,
+          revision: "chat-rev",
+          messages,
+        });
+      }),
+    );
+    const { result, chatId, rerender } = setup(300, 32, firstRun);
+    act(() => result.current.onStartReached());
+    await waitFor(() =>
+      expect(result.current.joined?.members.map((m) => m.key)).toEqual([
+        "earlier",
+        "bad",
+        "more",
+        "ctx",
+      ]),
+    );
+    const joined = result.current.joined;
+    if (!joined) throw new Error("missing run");
+    const { entries } = trajectoryIndex([joined], chatId, indexResults([]));
+    expect(
+      destinations(entries, "issues", "").map((e) => e.location.messageIndex),
+    ).toEqual([-2, -1]);
+    expect(destinations(entries, "issues", "refused")[0].location.rowKey).toBe(
+      firstRun.key,
+    );
+    expect(
+      destinations(entries, "all", "example.ts")[0].location.messageIndex,
+    ).toBe(0);
+    rerender({ trace: true });
+    expect(result.current.archivedRows).toHaveLength(23);
+  });
+
+  it("joins archive pages to the live edge without offset or result collisions, even for repeated call IDs", async () => {
+    const work = (name: string, failed = false): ChatMessages => [
+      {
+        role: "assistant",
+        content: "",
+        tool_calls: [
+          {
+            id: "reused",
+            index: 0,
+            function: { name: "cat", arguments: "{}" },
+          },
+        ],
+      },
+      {
+        role: "tool",
+        tool_call_id: "reused",
+        content: name,
+        tool_failed: failed,
+      },
+    ];
+    const recent = work("recent-output");
+    const firstRun = groupToolRuns(
+      buildDisplayItems(
+        [...recent, { role: "assistant", content: "Done" }],
+        false,
+      ),
+      [],
+      300,
+    )[0];
+    if (firstRun.type !== "tool_run") throw new Error("missing run");
+    const requests: number[] = [];
+    server.use(
+      http.get("*/v1/chats/:chatId/history", ({ request }) => {
+        const query = new URL(request.url).searchParams;
+        const before = Number(query.get("before"));
+        const revision = query.get("revision");
+        requests.push(before);
+        const messages =
+          before === 300
+            ? work(`newer-${revision}`)
+            : [
+                ...Array.from({ length: 40 }, (_, i) => message(`turn-${i}`)),
+                ...work(`earlier-${revision}`, true),
+              ];
+        return HttpResponse.json({
+          start: before - messages.length,
+          revision,
+          messages,
+        });
+      }),
+    );
+    const { result, rerender, store, chatId } = setup(300, 32, firstRun);
+    const origin = result.current.firstItemIndex;
+    act(() => result.current.onStartReached());
+    await waitFor(() => expect(result.current.joined?.owners).toHaveLength(3));
+    const joined = result.current.joined;
+    if (!joined) throw new Error("Expected merged page");
+    expect(joined.key).toBe(firstRun.key);
+    expect(result.current.firstItemIndex).toBe(origin - 40);
+    expect(
+      joined.members.map((item) => locationOf(joined, item).messageIndex),
+    ).toEqual([-4, -2, 0]);
+    expect(new Set(joined.members.map((item) => item.key)).size).toBe(3);
+    const { entries } = trajectoryIndex(
+      [joined],
+      chatId,
+      indexResults(recent),
+      { pauses: [{ tool_call_id: "reused" }] },
+    );
+    expect(
+      destinations(entries, "issues", "").map(
+        (item) => item.location.messageIndex,
+      ),
+    ).toEqual([-4, 0]);
+    const [hit] = destinations(entries, "tools", "earlier-chat-rev");
+    expect(hit.location.messageIndex).toBe(-4);
+    expect(destinations(entries, "tools", "recent-output")).toHaveLength(1);
+    rerender({ trace: true });
+    expect(result.current.joined).toBeUndefined();
+    expect(result.current.archivedRows).toHaveLength(44);
+    expect(locate(result.current.archivedRows, hit.location)?.index).toBe(40);
+    rerender({ trace: false });
+    expect(requests).toEqual([300, 298]);
+    act(() =>
+      result.current.onRangeChanged({
+        startIndex: origin + 90,
+        endIndex: origin + 100,
+      }),
+    );
+    expect(result.current.joined?.members).toHaveLength(3);
+    expect(result.current.firstItemIndex).toBe(origin - 40);
+    act(() =>
+      result.current.onRangeChanged({
+        startIndex: origin,
+        endIndex: origin + 3,
+      }),
+    );
+    await waitFor(() => expect(result.current.joined?.members).toHaveLength(3));
+    expect(requests).toEqual([300, 298]);
+    changeRevision(store, chatId);
+    expect(result.current.joined).toBeUndefined();
+    await waitFor(() => expect(result.current.joined?.members).toHaveLength(3));
+    expect(
+      result.current.joined?.owners[0].owner.archivedResults?.get("reused")
+        ?.content,
+    ).toBe("earlier-fresh");
+  });
+
+  it("finishes an already requested page when the reader reverses, without starting another", async () => {
+    let release: (() => void) | undefined;
+    const gate = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    const requests: number[] = [];
+    server.use(
+      http.get("*/v1/chats/:chatId/history", async ({ request }) => {
+        const before = Number(new URL(request.url).searchParams.get("before"));
+        requests.push(before);
+        await gate;
+        return HttpResponse.json({
+          start: before - 24,
+          revision: "chat-rev",
+          messages: Array.from({ length: 24 }, (_, i) =>
+            message(`row-${before}-${i}`),
+          ),
+        });
+      }),
+    );
+    const { result } = setup(300, 80);
+    const origin = result.current.firstItemIndex;
+    act(() => result.current.onStartReached());
+    await waitFor(() => expect(requests).toEqual([300]));
+    act(() =>
+      result.current.onRangeChanged({
+        startIndex: origin + 65,
+        endIndex: origin + 79,
+      }),
+    );
+    release?.();
+    await waitFor(() => expect(result.current.archivedRows).toHaveLength(24));
+    expect(result.current.archivedRows[0].item?.key).toBe("row-300-0");
+    act(() =>
+      result.current.onRangeChanged({
+        startIndex: origin - 8,
+        endIndex: origin - 1,
+      }),
+    );
+    expect(requests).toEqual([300]);
+  });
+
+  it("bounds speculative prefetch for a collapsed turn, then automatically continues at the visible edge", async () => {
+    let requests = 0;
+    server.use(
+      http.get("*/v1/chats/:chatId/history", ({ request }) => {
+        const before = Number(new URL(request.url).searchParams.get("before"));
+        requests++;
+        const messages =
+          requests <= 8
+            ? [
+                {
+                  role: "compression_report",
+                  message_id: `c-${before}`,
+                  deferred_output: true,
+                  content: "",
+                },
+              ]
+            : Array.from({ length: 40 }, (_, i) => message(`turn-${i}`));
+        return HttpResponse.json({
+          start: before - messages.length,
+          revision: "chat-rev",
+          messages,
+        });
+      }),
+    );
+    const { result } = setup(100000, 32);
+    act(() => result.current.onStartReached());
+    await waitFor(() => {
+      const item = result.current.archivedRows[0]?.item;
+      expect(item?.type === "tool_run" && item.members.length).toBe(8);
+    });
+    expect(requests).toBe(8);
+    expect(result.current.archivedRows).toHaveLength(1);
+    const newest = result.current.archivedRows[0];
+    expect(newest.item?.type === "tool_run" && newest.item.members.length).toBe(
+      8,
+    );
+    act(() => result.current.onHistoryEdge(true));
+    expect(result.current.loadingOlder).toBe(true);
+    act(() => result.current.onHistoryEdge(false));
+    expect(result.current.loadingOlder).toBe(false);
+    act(() => result.current.onHistoryEdge(true));
+    await waitFor(() => expect(result.current.archivedRows).toHaveLength(41));
+    expect(result.current.archivedRows.at(-1)?.key).toBe(newest.key);
+    expect(requests).toBe(9);
+  });
+
+  it.each([400, 200])(
+    "ends a cold archive seek after an unavailable or distant target (%s)",
+    async (status) => {
+      let requests = 0;
+      server.use(
+        http.get("*/v1/chats/:chatId/history", ({ request }) => {
+          requests++;
+          const before = Number(
+            new URL(request.url).searchParams.get("before"),
+          );
+          return HttpResponse.json(
+            {
+              start: before - 1,
+              revision: "chat-rev",
+              messages: [message(`turn-${before}`)],
+            },
+            { status },
+          );
+        }),
+      );
+      const { result } = setup(100000, 32, undefined, 12);
+      expect(result.current.loadingRestore).toBe(true);
+      await waitFor(() => expect(result.current.loadingRestore).toBe(false));
+      expect(requests).toBe(status === 400 ? 1 : 8);
+    },
+  );
+
   it("switches an older page between conversation and trace without fetching it twice or losing tool output", async () => {
     let requests = 0;
     server.use(
@@ -240,6 +569,31 @@ describe("automatic chat history pagination", () => {
         endIndex: origin + 100,
       });
     });
+    expect(result.current.archivedRows[0].item).toBeDefined();
+    for (let i = 0; i < 3; i++) {
+      act(() =>
+        result.current.onRangeChanged({
+          startIndex: origin + 600,
+          endIndex: origin + 620,
+        }),
+      );
+      expect(result.current.archivedRows[0].item).toBeUndefined();
+      act(() =>
+        result.current.onRangeChanged({
+          startIndex: origin - 35,
+          endIndex: origin - 20,
+        }),
+      );
+      expect(result.current.archivedRows[0].item?.key).toBe(first.item?.key);
+      expect(result.current.archivedRows[0].height).toBe(123);
+      expect(requests).toEqual([300]);
+    }
+    act(() => {
+      result.current.onRangeChanged({
+        startIndex: origin + 2000,
+        endIndex: origin + 2020,
+      });
+    });
     await waitFor(() =>
       expect(result.current.archivedRows[0].item).toBeUndefined(),
     );
@@ -259,6 +613,51 @@ describe("automatic chat history pagination", () => {
     expect(result.current.archivedRows[0].key).toBe(first.key);
     expect(result.current.firstItemIndex).toBe(origin - 60);
     expect(requests).toEqual([300, 300]);
+  });
+
+  it("keeps the way back to the latest messages warm but drops it on a revision", async () => {
+    const requests: number[] = [];
+    server.use(
+      http.get("*/v1/chats/:chatId/history", ({ request }) => {
+        const query = new URL(request.url).searchParams;
+        const before = Number(query.get("before"));
+        requests.push(before);
+        return HttpResponse.json({
+          start: before - 60,
+          revision: query.get("revision"),
+          messages: Array.from({ length: 60 }, (_, i) =>
+            message(`old-${before - i}`),
+          ),
+        });
+      }),
+    );
+    const { result, store, chatId } = setup(600, 32);
+    for (const count of [60, 120, 180]) {
+      act(() => result.current.onStartReached());
+      await waitFor(() =>
+        expect(result.current.archivedRows).toHaveLength(count),
+      );
+    }
+    const origin = result.current.firstItemIndex;
+    act(() =>
+      result.current.onRangeChanged({
+        startIndex: origin + 16,
+        endIndex: origin + 20,
+      }),
+    );
+    expect(result.current.archivedRows.at(-1)?.item?.key).toBe("old-541");
+    act(() =>
+      result.current.onRangeChanged({
+        startIndex: origin + 137,
+        endIndex: origin + 155,
+      }),
+    );
+    expect(result.current.archivedRows[0].item).toBeDefined();
+    expect(requests).toEqual([600, 540, 480]);
+    expect(result.current.archivedRows.at(-1)?.item?.key).toBe("old-541");
+    changeRevision(store, chatId);
+    expect(result.current.archivedRows.at(-1)?.item).toBeUndefined();
+    await waitFor(() => expect(requests).toEqual([600, 540, 480, 600]));
   });
 
   it("keeps measured placeholders and reloads the visible revision before adjacent pages", async () => {

@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { waitFor, within } from "@testing-library/react";
+import { fireEvent, waitFor, within } from "@testing-library/react";
 import { ChatContent } from "./ChatContent";
 import { createDefaultChatState, render, screen } from "../../utils/test-utils";
 import type {
@@ -71,6 +71,16 @@ function renderTranscript(messages: ChatMessages, recovery?: RecoveryRecord) {
   );
 }
 
+function expandFailures() {
+  for (const badge of screen.getAllByTestId("tool-run-failed")) {
+    const group = badge.closest("section");
+    if (!group) throw new Error("Missing failure group");
+    const toggle = within(group).getByTestId("tool-run-toggle");
+    if (toggle.getAttribute("aria-expanded") === "false")
+      fireEvent.click(toggle);
+  }
+}
+
 function expectEachShownOnce(texts: string[]) {
   const shown = document.body.textContent ?? "";
   texts.forEach((text) => {
@@ -98,6 +108,9 @@ describe("ChatContent transcript error retry", () => {
       { role: "error", content: "Second tail failure", message_id: "e3" },
     ]);
 
+    expect(await screen.findByRole("button", { name: "Retry" })).toBeVisible();
+    expect(screen.getAllByTestId("error-message-card")).toHaveLength(1);
+    expandFailures();
     const cards = await screen.findAllByTestId("error-message-card");
     expect(cards).toHaveLength(3);
     expect(screen.getAllByRole("button", { name: "Retry" })).toHaveLength(1);
@@ -175,6 +188,8 @@ describe("ChatContent transcript error retry", () => {
       recovered,
     );
 
+    expect(await screen.findByRole("button", { name: "Retry" })).toBeVisible();
+    expandFailures();
     const cards = await screen.findAllByTestId("error-message-card");
     expect(cards).toHaveLength(2);
     expect(cards[0]).toHaveTextContent("response header timeout");
@@ -209,6 +224,10 @@ describe("ChatContent transcript error retry", () => {
       succeeded,
     );
 
+    expect(await screen.findByTestId("tool-run-failed")).toHaveTextContent(
+      "4 failed",
+    );
+    expandFailures();
     const card = await screen.findByTestId("error-message-card");
     expect(card).toHaveTextContent("First 429");
     expect(card).toHaveTextContent("Second 429");
@@ -278,6 +297,7 @@ describe("ChatContent transcript error retry", () => {
       "data-chat-scroll-anchor-key",
       "b1",
     );
+    expandFailures();
     const cards = screen.getAllByTestId("error-message-card");
     expect(cards.map((card) => card.textContent)).toEqual([
       expect.stringContaining("Earlier attempt"),
@@ -340,6 +360,7 @@ describe("ChatContent transcript error retry", () => {
       name: "Recovery status",
     });
     expect(panel).toHaveTextContent("Second cause");
+    expandFailures();
     expect(panel).not.toHaveTextContent("First cause");
     expectEachShownOnce(["First cause", "Second cause"]);
 
@@ -356,6 +377,7 @@ describe("ChatContent transcript error retry", () => {
       ],
       succeeded,
     );
+    expandFailures();
     const cards = await screen.findAllByTestId("error-message-card");
     expect(cards).toHaveLength(2);
     expect(
@@ -588,8 +610,9 @@ describe("ChatContent live recovery driven by chat events", () => {
     expect(anchorOf(panel)).toBe("e2");
     expect(panel).toHaveTextContent("Second 503");
     expect(panel).not.toHaveTextContent("First 429");
+    expandFailures();
     const earlier = screen.getByTestId("error-message-card");
-    expect(anchorOf(earlier)).toBe("e1");
+    expect(anchorOf(earlier)).toBe("run:e1");
     expect(within(earlier).getByTestId("error-repeat-count")).toHaveTextContent(
       "×2",
     );
@@ -621,8 +644,9 @@ describe("ChatContent live recovery driven by chat events", () => {
         screen.queryByRole("region", { name: "Recovery status" }),
       ).toBeNull(),
     );
+    expandFailures();
     const cards = screen.getAllByTestId("error-message-card");
-    expect(cards.map(anchorOf)).toEqual(["e1", "e2"]);
+    expect(cards.map(anchorOf)).toEqual(["run:e1", "run:e2"]);
     expect(
       within(cards[1]).getByTestId("error-recovery-status"),
     ).toHaveTextContent("Recovered after 3 retries");

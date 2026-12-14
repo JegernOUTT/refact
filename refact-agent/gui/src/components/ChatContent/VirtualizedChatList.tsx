@@ -36,6 +36,7 @@ const PASSIVE_SCROLL_GRACE_MS = 250;
 const ANCHOR_PREPARE_MAX_AGE_MS = 500;
 const MIN_MEASURED_LIST_HEIGHT = 1;
 const DEFAULT_ITEM_HEIGHT = 96;
+const COMPACT_HISTORY_ITEM_HEIGHT = 48;
 const VIRTUOSO_MIN_OVERSCAN_ITEM_COUNT = { top: 4, bottom: 6 };
 const IDLE_VIEWPORT_PADDING = { top: 400, bottom: 600 };
 const STREAMING_VIEWPORT_PADDING = { top: 400, bottom: 800 };
@@ -47,6 +48,16 @@ function transcriptFits(scroller: HTMLElement) {
   return (
     scroller.clientHeight > 0 && scroller.scrollHeight <= scroller.clientHeight
   );
+}
+
+type PixelWheel = { pending: number; remaining: number };
+
+function consumeWheelMotion(wheel: PixelWheel, moved: number) {
+  if (wheel.pending * moved <= 0) return 0;
+  const applied =
+    Math.sign(moved) * Math.min(Math.abs(moved), Math.abs(wheel.pending));
+  wheel.pending -= applied;
+  return applied;
 }
 
 function canScrollInWheelDirection(
@@ -98,6 +109,7 @@ export type VirtualizedChatListProps<T extends { key: string }> = {
   renderItem: (item: T) => React.ReactNode;
   estimateItemHeight?: (item: T) => number;
   initialScrollIndex?: number;
+  hasOlderHistory?: boolean;
   jump?: {
     index: number;
     nonce: number;
@@ -109,10 +121,13 @@ export type VirtualizedChatListProps<T extends { key: string }> = {
   firstItemIndex?: number;
   onRangeChanged?: (range: ListRange) => void;
   onStartReached?: () => void;
+  onHistoryEdge?: (atStart: boolean) => void;
   onItemMeasured?: (key: string, height: number) => void;
   footer?: React.ReactNode;
   header?: React.ReactNode;
   onFollowingChange?: (following: boolean) => void;
+  onLeave?: (wrapper: HTMLElement) => void;
+  onUserInput?: () => void;
   renderFollow?: (onFollow: () => void) => React.ReactNode;
   isStreaming?: boolean;
 };
@@ -122,15 +137,19 @@ export function VirtualizedChatList<T extends { key: string }>({
   renderItem,
   estimateItemHeight,
   initialScrollIndex,
+  hasOlderHistory = false,
   jump,
   firstItemIndex = 0,
   onRangeChanged,
   onStartReached,
+  onHistoryEdge,
   onItemMeasured,
   footer,
   header,
   renderFollow,
   onFollowingChange,
+  onLeave,
+  onUserInput,
   isStreaming = false,
 }: VirtualizedChatListProps<T>) {
   const virtuosoRef = useRef<VirtuosoHandle>(null);
@@ -163,6 +182,17 @@ export function VirtualizedChatList<T extends { key: string }>({
   const [firstPaintDone, setFirstPaintDone] = useState(items.length === 0);
   const heightEstimateCacheRef = useRef(new Map<string, number>());
   const scrollIntent = useRef<"up" | "down" | "pointer">();
+  const pixelWheel = useRef<PixelWheel>();
+  const callbacks = useRef({ onLeave, onUserInput });
+  useLayoutEffect(() => {
+    callbacks.current = { onLeave, onUserInput };
+  });
+  useLayoutEffect(() => {
+    const wrapper = wrapperRef.current;
+    return () => {
+      if (wrapper) callbacks.current.onLeave?.(wrapper);
+    };
+  }, []);
 
   const cancelRestore = useCallback(() => {
     cancelAnchorRestoreRef.current?.();
@@ -174,6 +204,7 @@ export function VirtualizedChatList<T extends { key: string }>({
     cancelReveal.current?.();
     cancelReveal.current = undefined;
     readingAnchor.current = null;
+    pixelWheel.current = undefined;
   }, []);
 
   const setFollowing = useCallback(
@@ -193,17 +224,52 @@ export function VirtualizedChatList<T extends { key: string }>({
   );
 
   const markUserInput = useCallback(
-    (intent: "up" | "down" | "pointer") => {
+    (intent: "up" | "down" | "pointer", pixels = 0) => {
       const scroller = scrollerRef.current;
-      if (following.current && scroller && transcriptFits(scroller)) return;
-      lastUserInputTsRef.current = performance.now();
+      callbacks.current.onUserInput?.();
+      if (!scroller || (following.current && transcriptFits(scroller))) return;
+      const now = performance.now();
+      const previous =
+        !explicitHold.current &&
+        intent === scrollIntent.current &&
+        now - lastUserInputTsRef.current < SCROLL_INTENT_MS
+          ? pixelWheel.current
+          : undefined;
+      const anchor = explicitHold.current ? null : readingAnchor.current;
+      lastUserInputTsRef.current = now;
       scrollIntent.current = intent;
       cancelRestore();
       explicitHold.current = false;
       if (intent === "up") setFollowing(false);
-      if (!following.current && scroller) {
-        readingAnchor.current = captureScrollAnchor(scroller, undefined, true);
+      if (following.current) return;
+
+      const top = scroller.scrollTop;
+      const moved = top - lastScrollTopRef.current;
+      if (pixels) {
+        // Chromium's passive wheel can see either side of the native motion.
+        // Count each notch once against the edge at the start of this burst,
+        // even as streaming or late measurements move the edge away.
+        const wheel = previous ?? {
+          pending: 0,
+          remaining:
+            scroller.scrollHeight -
+            scroller.clientHeight -
+            Math.min(top, lastScrollTopRef.current),
+        };
+        wheel.remaining -= pixels;
+        if (pixels > 0 && wheel.remaining <= 0) {
+          setFollowing(true);
+          return;
+        }
+        wheel.pending += pixels;
+        consumeWheelMotion(wheel, moved);
+        pixelWheel.current = wheel;
+        lastScrollTopRef.current = top;
       }
+      readingAnchor.current =
+        anchor && !moved
+          ? anchor
+          : captureScrollAnchor(scroller, undefined, true);
     },
     [cancelRestore, setFollowing],
   );
@@ -227,6 +293,9 @@ export function VirtualizedChatList<T extends { key: string }>({
   }, []);
 
   useLayoutEffect(() => cancelRestore, [cancelRestore]);
+  useLayoutEffect(() => {
+    onFollowingChange?.(following.current);
+  }, [onFollowingChange]);
 
   const handleAtBottomChange = useCallback(
     (bottom: boolean) => {
@@ -262,14 +331,31 @@ export function VirtualizedChatList<T extends { key: string }>({
     // is no longer a reading position to protect, even after a manual hold.
     if (
       !following.current &&
-      (!explicitHold.current || readingAnchor.current) &&
+      (!explicitHold.current ||
+        (readingAnchor.current &&
+          !jumpObserver.current &&
+          !cancelAnchorRestoreRef.current)) &&
       transcriptFits(scroller)
     )
       setFollowing(true);
     if (following.current) {
       scroller.scrollTop = scroller.scrollHeight;
     } else if (readingAnchor.current) {
-      restoreScrollAnchor(scroller, readingAnchor.current);
+      // A resize can run after the compositor moved but before `scroll`.
+      // Protect only outstanding wheel pixels, not Virtuoso's compensation.
+      const wheel = pixelWheel.current;
+      const applied =
+        wheel?.pending &&
+        !explicitHold.current &&
+        performance.now() - lastUserInputTsRef.current < SCROLL_INTENT_MS
+          ? consumeWheelMotion(
+              wheel,
+              scroller.scrollTop - lastScrollTopRef.current,
+            )
+          : 0;
+      restoreScrollAnchor(scroller, readingAnchor.current, applied);
+      if (applied)
+        readingAnchor.current = captureScrollAnchor(scroller, undefined, true);
     }
     lastScrollTopRef.current = scroller.scrollTop;
   }, [setFollowing]);
@@ -278,12 +364,44 @@ export function VirtualizedChatList<T extends { key: string }>({
     if (!hasMeasuredHeight) return;
     const scroller = scrollerRef.current;
     if (!scroller) return;
-    const observer = new ResizeObserver(maintainPosition);
-    observer.observe(scroller);
     const list = scroller.querySelector("[data-chat-virtualized-rows]");
+    const reportEdge = () => {
+      if (hasOlderHistory && firstPaintDone)
+        onHistoryEdge?.(scroller.clientHeight > 0 && scroller.scrollTop <= 1);
+    };
+    const observer = new ResizeObserver(() => {
+      maintainPosition();
+      reportEdge();
+      // Overscan can include the first row even when it is screens away.
+      if (
+        firstPaintDone &&
+        hasOlderHistory &&
+        following.current &&
+        transcriptFits(scroller) &&
+        (items.length === 0 ||
+          list?.firstElementChild?.getAttribute("data-item-index") ===
+            String(firstItemIndex))
+      )
+        onStartReached?.();
+    });
+    observer.observe(scroller);
     if (list) observer.observe(list);
-    return () => observer.disconnect();
-  }, [hasMeasuredHeight, maintainPosition]);
+    if (hasOlderHistory)
+      scroller.addEventListener("scroll", reportEdge, { passive: true });
+    return () => {
+      observer.disconnect();
+      scroller.removeEventListener("scroll", reportEdge);
+    };
+  }, [
+    hasMeasuredHeight,
+    maintainPosition,
+    firstItemIndex,
+    firstPaintDone,
+    hasOlderHistory,
+    items.length,
+    onHistoryEdge,
+    onStartReached,
+  ]);
 
   useLayoutEffect(() => {
     if (!hasMeasuredHeight || !showFollowButton) return;
@@ -370,8 +488,10 @@ export function VirtualizedChatList<T extends { key: string }>({
         key: item.key,
         topOffset: offset,
       };
-      maintainPosition();
-      if (!jump.onReady) return;
+      if (!jump.onReady) {
+        maintainPosition();
+        return;
+      }
       // A folded member may only exist after several asynchronous renders.
       const observer = new MutationObserver(() => {
         const target = row.querySelector<HTMLElement>(
@@ -381,7 +501,9 @@ export function VirtualizedChatList<T extends { key: string }>({
         const anchor = captureTriggerAnchor(scroller, target);
         if (!anchor) return;
         observer.disconnect();
+        jumpObserver.current = undefined;
         cancelAnchorRestoreRef.current?.();
+        cancelAnchorRestoreRef.current = null;
         readingAnchor.current = {
           ...anchor,
           topOffset: Number(target.dataset.trajectoryTarget) || 0,
@@ -393,6 +515,7 @@ export function VirtualizedChatList<T extends { key: string }>({
         subtree: true,
         attributeFilter: ["data-trajectory-target"],
       });
+      maintainPosition();
       const cancel = jump.onReady(row);
       if (cancel) cancelReveal.current = cancel;
     };
@@ -527,6 +650,8 @@ export function VirtualizedChatList<T extends { key: string }>({
           settleElement: options?.settleElement,
           onDone: () => {
             cancelAnchorRestoreRef.current = null;
+            if (!jumpObserver.current && transcriptFits(scroller))
+              setFollowing(true);
           },
         },
       );
@@ -571,18 +696,10 @@ export function VirtualizedChatList<T extends { key: string }>({
           !event.shiftKey &&
           !event.defaultPrevented
         ) {
-          markUserInput(event.deltaY < 0 ? "up" : "down");
-          // A delta can grow the reply between wheel and scroll. Recognize a
-          // pixel gesture that reaches the current edge before it moves away.
-          const scroller = event.currentTarget;
-          if (
-            !following.current &&
-            event.deltaY > 0 &&
-            event.deltaMode === 0 &&
-            scroller.scrollTop + scroller.clientHeight + event.deltaY >=
-              scroller.scrollHeight
-          )
-            setFollowing(true);
+          markUserInput(
+            event.deltaY < 0 ? "up" : "down",
+            event.deltaMode === 0 ? event.deltaY : 0,
+          );
         }
         onWheel?.(event);
       };
@@ -723,7 +840,14 @@ export function VirtualizedChatList<T extends { key: string }>({
             setFollowing(true);
           }
         }
-        if (!following.current && !explicitHold.current && delta !== 0) {
+        // A large passive wheel may have moved beyond all mounted rows.
+        // Capture after Virtuoso fills the window even if top is unchanged.
+        if (
+          !following.current &&
+          !explicitHold.current &&
+          (delta !== 0 || !readingAnchor.current)
+        ) {
+          if (pixelWheel.current) consumeWheelMotion(pixelWheel.current, delta);
           readingAnchor.current = captureScrollAnchor(
             scroller,
             undefined,
@@ -774,6 +898,31 @@ export function VirtualizedChatList<T extends { key: string }>({
       HTMLDivElement,
       React.HTMLAttributes<HTMLDivElement>
     >(function VirtuosoList({ children, style, ...props }, ref) {
+      // Virtuoso offsets a prepend until its queued scroll. A pinned list
+      // already accounts for it by aligning to the bottom.
+      const pendingPrepend =
+        typeof style?.marginTop === "number" && style.marginTop > 0;
+      const hidden = style?.visibility === "hidden";
+      const wasHidden = useRef(false);
+      useLayoutEffect(() => {
+        if (pendingPrepend && !following.current) {
+          const list = scrollerRef.current?.querySelector<HTMLElement>(
+            "[data-chat-virtualized-rows]",
+          );
+          if (!list) return;
+          list.style.transform = `translateY(-${list.style.marginTop})`;
+          const frame = requestAnimationFrame(() => {
+            list.style.transform = "";
+          });
+          return () => {
+            cancelAnimationFrame(frame);
+            list.style.transform = "";
+          };
+        }
+        if (!hidden && following.current) maintainPosition();
+        if (wasHidden.current && !hidden) setFirstPaintDone(true);
+        wasHidden.current = hidden;
+      }, [hidden, pendingPrepend, style?.paddingTop, style?.paddingBottom]);
       return (
         <Flex
           ref={ref}
@@ -782,7 +931,11 @@ export function VirtualizedChatList<T extends { key: string }>({
           className={styles.content}
           p="2"
           gap="1"
-          style={style}
+          style={
+            pendingPrepend && following.current
+              ? { ...style, marginTop: "auto" }
+              : style
+          }
           {...props}
         >
           {children}
@@ -790,7 +943,7 @@ export function VirtualizedChatList<T extends { key: string }>({
       );
     });
     return ListComponent;
-  }, []);
+  }, [maintainPosition]);
 
   // Slot content changes without replacing the component types (and their state).
   const slots = useMemo(() => ({ header, footer }), [header, footer]);
@@ -821,14 +974,19 @@ export function VirtualizedChatList<T extends { key: string }>({
 
   const handleItemsRendered = useCallback(
     (rendered: ListItem<T>[]) => {
-      if (rendered.length > 0) markFirstPaint();
+      if (rendered.length > 0 && !firstPaintDone) {
+        const list = scrollerRef.current?.querySelector<HTMLElement>(
+          "[data-chat-virtualized-rows]",
+        );
+        if (list?.style.visibility !== "hidden") markFirstPaint();
+      }
       if (onItemMeasured) {
         for (const { data, size } of rendered) {
           if (data) onItemMeasured(data.key, size);
         }
       }
     },
-    [markFirstPaint, onItemMeasured],
+    [firstPaintDone, markFirstPaint, onItemMeasured],
   );
 
   useLayoutEffect(() => {
@@ -868,9 +1026,10 @@ export function VirtualizedChatList<T extends { key: string }>({
           <Virtuoso<T, ChatListSlots>
             ref={virtuosoRef}
             data={items}
+            alignToBottom={hasOlderHistory}
             firstItemIndex={firstItemIndex}
             rangeChanged={onRangeChanged}
-            startReached={onStartReached}
+            startReached={hasOlderHistory ? undefined : onStartReached}
             computeItemKey={computeItemKey}
             itemContent={itemContent}
             components={components}
@@ -896,7 +1055,11 @@ export function VirtualizedChatList<T extends { key: string }>({
             }
             atBottomThreshold={20}
             increaseViewportBy={viewportPadding}
-            defaultItemHeight={DEFAULT_ITEM_HEIGHT}
+            defaultItemHeight={
+              hasOlderHistory
+                ? COMPACT_HISTORY_ITEM_HEIGHT
+                : DEFAULT_ITEM_HEIGHT
+            }
             minOverscanItemCount={VIRTUOSO_MIN_OVERSCAN_ITEM_COUNT}
             skipAnimationFrameInResizeObserver={true}
           />

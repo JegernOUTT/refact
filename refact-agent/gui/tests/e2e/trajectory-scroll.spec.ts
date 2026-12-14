@@ -21,6 +21,7 @@ async function open(page: Page, scenario = "") {
   await page.route("**/v1/**", async (route) => {
     const { pathname } = new URL(route.request().url());
     if (
+      pathname === "/v1/artifacts/resolve" ||
       pathname.startsWith("/v1/chats/scroll/history") ||
       pathname.startsWith("/v1/chats/scroll/messages/")
     )
@@ -175,6 +176,137 @@ test("small upward wheel steps are not undone by concurrent deltas at phone widt
   ).toBeAttached();
   await expect.poll(() => gap(page)).toBeLessThan(2);
   await expect(follow(page)).toBeHidden();
+});
+
+test("an unavailable artifact does not move the last reply on a late 404", async ({
+  page,
+}) => {
+  const pending = await open(page, "missing-artifact");
+  const resolve = await pending();
+  const card = page.getByTestId("artifact-card");
+  await expect(card).toHaveAttribute("data-state", "loading");
+  const hold = await monitor(page, row(page, "tail"));
+  await resolve.fulfill({ status: 404 });
+  await expect(card).toHaveAttribute("data-state", "error");
+  await expect(card.getByRole("button", { name: "Retry" })).toBeVisible();
+  await hold();
+  await expect.poll(() => gap(page)).toBeLessThan(2);
+});
+
+test("landing at the bottom during a pending prepend never offsets the last reply", async ({
+  page,
+}) => {
+  const pending = await open(page, "paged");
+  const list = scroller(page);
+  const tail = row(page, "tail");
+  const baseline = await tail.evaluate(
+    (el) => el.getBoundingClientRect().bottom,
+  );
+  await list.hover();
+  await page.mouse.wheel(0, -10000);
+  const batch = await pending();
+  await expect(row(page, "row-0")).toBeInViewport();
+  const samples = await list.evaluateHandle((el) => {
+    const list = el.querySelector<HTMLElement>("[data-chat-virtualized-rows]")!;
+    const frames: number[][] = [];
+    const take = () => {
+      const last = el.querySelector('[data-chat-scroll-anchor-key="tail"]');
+      frames.push([
+        el.scrollHeight - el.clientHeight - el.scrollTop,
+        last?.getBoundingClientRect().bottom ?? -1,
+        parseFloat(list.style.marginTop) || 0,
+      ]);
+      if (frames.length < 24) requestAnimationFrame(take);
+    };
+    const observer = new MutationObserver(() => {
+      if (!(parseFloat(list.style.marginTop) > 0)) return;
+      observer.disconnect();
+      // Land inside Virtuoso's two-frame prepend, before its queued scrollBy.
+      el.dispatchEvent(
+        new WheelEvent("wheel", { deltaY: 50000, bubbles: true }),
+      );
+      el.scrollTop = el.scrollHeight;
+      requestAnimationFrame(take);
+    });
+    observer.observe(list, { attributeFilter: ["style"] });
+    return frames;
+  });
+  await batch.fulfill({
+    json: {
+      start: 216,
+      revision: "qa",
+      messages: Array.from({ length: 48 }, (_, i) => ({
+        role: i % 2 ? "assistant" : "user",
+        message_id: `archive-${i}`,
+        content: `Message ${i}`.repeat((i % 3) + 1),
+      })),
+    },
+  });
+  await expect.poll(() => samples.evaluate((frames) => frames.length)).toBe(24);
+  const frames = await samples.jsonValue();
+  const first = frames.findIndex(([, bottom]) => bottom >= 0);
+  expect(first, JSON.stringify(frames)).toBeGreaterThanOrEqual(0);
+  const drift = frames
+    .slice(first)
+    .map(([gap, bottom]) =>
+      Math.max(Math.abs(gap), Math.abs(bottom - baseline)),
+    );
+  expect(Math.max(...drift), JSON.stringify({ baseline, frames })).toBeLessThan(
+    2,
+  );
+  await expect(follow(page)).toBeHidden();
+});
+
+test("fast wheel burst returns to the original edge while the live tail grows", async ({
+  page,
+}) => {
+  await open(page, "rewrite");
+  await scroller(page).hover();
+  await page.mouse.wheel(0, -900);
+  await expect.poll(() => gap(page)).toBe(900);
+  await expect(follow(page)).toBeVisible();
+  await page.mouse.wheel(0, 150);
+  await stream(page, 6);
+  await expect(
+    page.getByText("Batch 7 passed.", { exact: true }),
+  ).toBeAttached();
+  for (let i = 0; i < 5; i++) await page.mouse.wheel(0, 150);
+  await expect.poll(() => gap(page)).toBeLessThan(2);
+  await expect(follow(page)).toBeHidden();
+  const pin = await monitor(page);
+  await stream(page, 8);
+  await pin();
+});
+
+test("a fast wheel to the bottom stays pinned as delayed detail expands above", async ({
+  page,
+}) => {
+  const request = await open(page, "detail=49");
+  const detail = await request();
+  await scroller(page).hover();
+  await page.mouse.wheel(0, -600);
+  await expect.poll(() => gap(page)).toBe(600);
+  await page.mouse.wheel(0, 300);
+  await expect.poll(() => gap(page)).toBe(300);
+  await expect(follow(page)).toBeVisible();
+  const placeholder = row(page, "row-49");
+  await expect(placeholder).toContainText("Loading message");
+  await Promise.all([
+    page.mouse.wheel(0, 300),
+    detail.fulfill({
+      json: {
+        role: "assistant",
+        message_id: "row-49",
+        content: "Loaded detail.\n\n".repeat(15),
+      },
+    }),
+  ]);
+  await expect(placeholder).toContainText("Loaded detail.");
+  await expect.poll(() => gap(page)).toBeLessThan(2);
+  await expect(follow(page)).toBeHidden();
+  const pin = await monitor(page);
+  await stream(page, 8);
+  await pin();
 });
 
 for (const index of [49, 55]) {
@@ -375,8 +507,122 @@ test("a changed server revision reloads the visible archive in place without sho
   await expect(follow(page)).toBeVisible();
 });
 
-test("delayed history prepend, eviction and rehydration", async ({ page }) => {
+for (const reducedMotion of ["reduce", "no-preference"] as const)
+  test(`new tools fold with motion only while streaming (${reducedMotion})`, async ({
+    page,
+  }) => {
+    await page.emulateMedia({ reducedMotion });
+    await open(page, "paged");
+    await page.evaluate(() => {
+      const seen: string[] = [];
+      Object.assign(window, { folds: seen });
+      document.addEventListener("animationstart", (e) => {
+        if (
+          e.target instanceof Element &&
+          e.target.closest('[data-testid="tool-run-row"]') &&
+          e.animationName.includes("foldIn")
+        )
+          seen.push(e.animationName);
+      });
+    });
+    for (let n = 0; n < 3; n++) {
+      await page.evaluate(() => window.dispatchEvent(new Event("fold-tool")));
+      await expect(row(page, `work-${65 + n}`)).toBeInViewport();
+      await expect.poll(() => gap(page)).toBeLessThan(2);
+    }
+    const group = page.getByTestId("tool-run-group").last();
+    await expect(group.locator("[data-tool-run-count]")).toHaveText("2 calls");
+    await expect
+      .poll(() =>
+        page.evaluate(
+          () => (window as Window & { folds: string[] }).folds.length,
+        ),
+      )
+      .toBe(reducedMotion === "reduce" ? 0 : 2);
+  });
+
+test("a fast upward wheel holds the first visible item on every frame across compact prepends", async ({
+  page,
+}) => {
   const request = await open(page, "paged");
+  await scroller(page).hover();
+  await page.mouse.wheel(0, -10000);
+  const batch = await request();
+  const target = row(page, "row-0");
+  await expect(target).toBeInViewport();
+  const frames = await target.evaluateHandle((node) => {
+    const values: number[] = [];
+    let raf = 0;
+    const sample = () => {
+      values.push(node.isConnected ? node.getBoundingClientRect().top : NaN);
+      raf = requestAnimationFrame(sample);
+    };
+    sample();
+    return () => {
+      cancelAnimationFrame(raf);
+      return values;
+    };
+  });
+  await batch.fulfill({
+    json: {
+      start: 262,
+      revision: "qa",
+      messages: [
+        {
+          role: "event",
+          message_id: "first",
+          source: "agents.progress",
+          subkind: "system_notice",
+          content: "First",
+        },
+        {
+          role: "event",
+          message_id: "last",
+          source: "agents.progress",
+          subkind: "system_notice",
+          content: "Last",
+        },
+      ],
+    },
+  });
+  await expect(page.getByTestId("tool-run-toggle").first()).toBeAttached();
+  for (let n = 1; n <= 3; n++) {
+    const more = await request();
+    const before = Number(
+      new URL(more.request().url()).searchParams.get("before"),
+    );
+    await more.fulfill({
+      json: {
+        start: before - 2,
+        revision: "qa",
+        messages: [
+          {
+            role: "event",
+            message_id: `note-${n}`,
+            source: "agents.progress",
+            subkind: "system_notice",
+            content: "Note",
+          },
+          { role: "user", message_id: `request-${n}`, content: `Request ${n}` },
+        ],
+      },
+    });
+    await expect(
+      page.getByText(`Request ${n}`, { exact: true }),
+    ).toBeAttached();
+  }
+  const samples = await frames.evaluate(async (stop) => {
+    for (let n = 0; n < 8; n++) await new Promise(requestAnimationFrame);
+    return stop();
+  });
+  expect(
+    Math.max(...samples.map((v) => Math.abs(v - samples[0]))),
+    JSON.stringify(samples),
+  ).toBeLessThan(2);
+});
+
+test("delayed history prepend, eviction and rehydration", async ({ page }) => {
+  const request = await open(page, "paged&evict");
   const history = {
     start: 0,
     revision: "qa",
@@ -405,6 +651,19 @@ test("delayed history prepend, eviction and rehydration", async ({ page }) => {
   const reload = await home();
   const first = row(page, "history:264:0:archive-0");
   await expect(first.locator("[data-history-placeholder]")).toBeInViewport();
+  const placeholder = first.locator("[data-history-placeholder]");
+  await expect(placeholder).toHaveClass(/rf-shimmer/);
+  expect(
+    await placeholder.evaluate(
+      (el) => getComputedStyle(el, "::after").animationName,
+    ),
+  ).not.toBe("none");
+  await page.emulateMedia({ reducedMotion: "reduce" });
+  expect(
+    await placeholder.evaluate(
+      (el) => getComputedStyle(el, "::after").animationName,
+    ),
+  ).toBe("none");
   const restored = await monitor(page, first);
   await reload.fulfill({ json: history });
   await expect(first).toContainText("Archived 0.");

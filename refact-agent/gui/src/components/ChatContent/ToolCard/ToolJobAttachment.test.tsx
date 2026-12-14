@@ -105,7 +105,7 @@ function view(messages: ChatMessages, store = setUpStore()) {
 }
 
 describe("background results attached to original calls", () => {
-  it("pins a failed final delivery even when the original receipt succeeded", () => {
+  it("counts a failed final delivery in archived work even when the original receipt succeeded", () => {
     const failed = { ...completion(), tool_failed: true };
     const messages: ChatMessages = [
       ...initial.slice(0, 2),
@@ -128,7 +128,11 @@ describe("background results attached to original calls", () => {
       </ArchivedResults.Provider>,
     );
     expect(screen.getByTestId("tool-run-failed")).toHaveTextContent("1 failed");
-    expect(screen.getByTestId("tool-run-pinned")).toHaveTextContent("pin:call");
+    expect(screen.queryByTestId("tool-run-pinned")).toBeNull();
+    fireEvent.click(screen.getByTestId("tool-run-toggle"));
+    expect(screen.getByTestId("tool-run-members")).toHaveTextContent(
+      group.owners[0].owner.key,
+    );
   });
   it("attaches late multipart output once and keeps incremental builds equivalent", () => {
     const previous = buildDisplayItems(initial, false);

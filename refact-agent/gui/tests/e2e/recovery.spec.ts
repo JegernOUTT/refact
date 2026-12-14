@@ -35,6 +35,7 @@ for (const theme of ["dark", "light"]) {
         });
         if (scenario === "succeeded") {
           await expect(panel).toHaveCount(0);
+          await page.getByTestId("tool-run-failed").click();
           const recovered = page.getByRole("region", {
             name: "Request error",
             exact: true,
@@ -122,7 +123,9 @@ for (const theme of ["dark", "light"]) {
           ),
         ).toBe(true);
         const buttons = panel.getByRole("button");
-        const boxes = [];
+        const boxes = await buttons.evaluateAll((nodes) =>
+          nodes.map((el) => el.getBoundingClientRect().y),
+        );
         for (const button of await buttons.all()) {
           await expect(button).toHaveAccessibleName(/.+/);
           expect(await button.innerText()).toBe("");
@@ -130,13 +133,11 @@ for (const theme of ["dark", "light"]) {
           expect(box).not.toBeNull();
           expect(box!.width).toBeCloseTo(28, 0);
           expect(box!.height).toBeCloseTo(28, 0);
-          boxes.push(box!);
         }
         if (boxes.length)
-          expect(
-            Math.max(...boxes.map((box) => box.y)) -
-              Math.min(...boxes.map((box) => box.y)),
-          ).toBeLessThan(width === 240 ? 33 : 1);
+          expect(Math.max(...boxes) - Math.min(...boxes)).toBeLessThan(
+            width === 240 ? 33 : 1,
+          );
         if (scenario === "request-no-retry")
           await expect(buttons).toHaveCount(0);
         if (scenario === "privacy")
@@ -360,6 +361,7 @@ test("recovery stays unified inline, toggles close, sends collapse and success l
     .getByRole("combobox", { name: "Scenario" })
     .selectOption("succeeded");
   await expect(panel).toHaveCount(0);
+  await page.getByTestId("tool-run-failed").click();
   const recovered = page.getByRole("region", {
     name: "Request error",
     exact: true,

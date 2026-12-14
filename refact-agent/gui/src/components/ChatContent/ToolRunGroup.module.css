@@ -11,6 +11,23 @@
   composes: row from "./TranscriptItem/TranscriptItem.module.css";
 }
 
+@media (prefers-reduced-motion: no-preference) {
+  :global(html:not([data-reduced-motion="on"])) .folding {
+    animation: foldIn var(--rf-dur-med) var(--rf-ease-entrance);
+  }
+}
+
+@keyframes foldIn {
+  from {
+    opacity: var(--rf-motion-opacity-soft);
+    transform: translateY(var(--rf-space-1));
+  }
+  to {
+    opacity: 1;
+    transform: translateY(0);
+  }
+}
+
 .toggle {
   composes: toggle from "./TranscriptItem/TranscriptItem.module.css";
 }
@@ -59,6 +76,29 @@
 
 .panelGrid {
   composes: panelGrid from "./TranscriptItem/TranscriptItem.module.css";
+}
+
+.panelGrid[data-direct="true"],
+.panelGrid[data-direct="true"] > .panelShell {
+  transition: none;
+}
+
+@media (prefers-reduced-motion: no-preference) {
+  :global(html:not([data-reduced-motion="on"]))
+    .panelGrid[data-growing="true"] {
+    overflow: clip;
+    transition: none;
+    animation: grow var(--rf-dur-slow) var(--rf-ease-standard);
+  }
+}
+
+@keyframes grow {
+  from {
+    max-height: 0;
+  }
+  to {
+    max-height: 100vh;
+  }
 }
 
 .panelShell {
@@ -112,36 +152,29 @@
 }
 
 [data-element="ChatContent"] .summary {
-  white-space: normal;
-  overflow-wrap: anywhere;
-}
-
-.root[data-merged="true"] .summary {
   white-space: nowrap;
+  overflow: hidden;
   text-overflow: ellipsis;
 }
 
 .root [data-tool-run-count],
-.root [data-tool-run-details] {
-  color: var(--rf-color-muted);
-  font-size: var(--rf-transcript-meta-size);
+.root .duration {
+  color: var(--rf-color-fg);
+  font-weight: var(--rf-weight-medium);
   font-variant-numeric: tabular-nums;
 }
 
-.root [data-tool-run-count] {
-  margin-inline-start: var(--rf-space-2);
+.tools,
+.root [data-tool-run-details] {
+  color: var(--rf-color-muted);
 }
 
 .root [data-tool-run-details] {
   margin: 0;
+  font-size: var(--rf-transcript-meta-size);
+  font-variant-numeric: tabular-nums;
   padding: var(--rf-space-1) var(--rf-trajectory-action, 26px) var(--rf-space-1)
     calc(var(--rf-trajectory-indent, 20px) + var(--rf-trajectory-gutter, 32px));
-}
-
-@container trajectory (max-width: 500px) {
-  .root [data-tool-run-count] {
-    display: none;
-  }
 }
 
 .member {
