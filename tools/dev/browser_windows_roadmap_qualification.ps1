@@ -110,6 +110,37 @@ function Write-KnownFolderEvidence([string]$phase) {
     }
     $receipt | ConvertTo-Json -Depth 7 | Set-Content -Encoding utf8 (Join-Path $evidence ("known-folders-$phase.json"))
 }
+function Wait-PlainChromeDrain($receipt, $clock = [Diagnostics.Stopwatch]::StartNew()) {
+    $tracked = @{}
+    $owners = @{}
+    foreach ($d in $receipt.descendants) { $tracked[[int]$d.pid] = $d }
+    # Keep the original observation window for late profile owners, then wait only while children remain.
+    if ($receipt.root_exit_confirmed) { Start-Sleep -Milliseconds 2000 }
+    while ($true) {
+        $all = @(Get-CimInstance Win32_Process -Property ProcessId,ParentProcessId,CreationDate,Name,CommandLine -ErrorAction Stop)
+        if (-not $all.Count) { throw 'Empty process snapshot' }
+        $leftovers = @()
+        $associated = @()
+        foreach ($p in $all) {
+            $id = [int]$p.ProcessId
+            $matchesRoot = $p.CommandLine -and $p.CommandLine.Contains($receipt.root)
+            if (-not $matchesRoot -and -not $tracked.ContainsKey($id) -and -not $owners.ContainsKey($id)) { continue }
+            if (-not $p.CreationDate) { throw "Cannot inspect process identity $id" }
+            $createdAt = $p.CreationDate.ToUniversalTime().ToString('o')
+            if ($tracked[$id] -and $tracked[$id].created -eq $createdAt) { $leftovers += $tracked[$id] }
+            if ($matchesRoot) {
+                $owners[$id] = [ordered]@{ pid = $id; parent = [int]$p.ParentProcessId; created = $createdAt; name = $p.Name; command = $p.CommandLine }
+            }
+            if ($owners[$id] -and $owners[$id].created -eq $createdAt) { $associated += $owners[$id] }
+        }
+        $receipt.leftovers = $leftovers
+        $receipt.root_associated_alive = $associated
+        $receipt.drain_ms = $clock.ElapsedMilliseconds
+        $remaining = 10000L - $receipt.drain_ms
+        if (-not $receipt.root_exit_confirmed -or $remaining -le 0 -or (-not $leftovers.Count -and -not $associated.Count)) { return }
+        Start-Sleep -Milliseconds ([Math]::Min(250L, $remaining))
+    }
+}
 function Invoke-PlainChromeControl([string]$chromePath) {
     $root = Join-Path $env:RUNNER_TEMP ('browser-control-' + [guid]::NewGuid().ToString('N'))
     $script:controlRoot = $root
@@ -155,15 +186,9 @@ function Invoke-PlainChromeControl([string]$chromePath) {
                 if ($receipt.root_exit_confirmed) { $receipt.exit_code = $proc.ExitCode }
             } catch { $receipt.errors += "root cleanup: $_" }
         }
-        try {
-            Start-Sleep -Seconds 2
-            foreach ($d in $receipt.descendants) {
-                $p = Get-CimInstance Win32_Process -Filter "ProcessId = $($d.pid)" -ErrorAction Stop
-                if ($p -and $p.CreationDate -and $p.CreationDate.ToUniversalTime().ToString('o') -eq $d.created) { $receipt.leftovers += $d }
-            }
-            $receipt.root_associated_alive = @(Get-CimInstance Win32_Process -ErrorAction Stop | Where-Object { $_.CommandLine -and $_.CommandLine.Contains($root) } | ForEach-Object { [ordered]@{ pid = [int]$_.ProcessId; parent = [int]$_.ParentProcessId; name = $_.Name; command = $_.CommandLine } })
-        } catch { $receipt.errors += "leftover inspection: $_" }
-        if ($receipt.root_exit_confirmed -and $receipt.leftovers.Count -eq 0 -and $receipt.root_associated_alive.Count -eq 0) {
+        try { Wait-PlainChromeDrain $receipt }
+        catch { $receipt.errors += "leftover inspection: $_" }
+        if ($receipt.root_exit_confirmed -and $receipt.errors.Count -eq 0 -and $receipt.leftovers.Count -eq 0 -and $receipt.root_associated_alive.Count -eq 0) {
             try { Remove-Item -LiteralPath $root -Recurse -Force -ErrorAction Stop; $receipt.root_removed = $true } catch { $receipt.errors += "root removal: $_" }
         } else { $receipt.root_removed = $false }
         $receipt | ConvertTo-Json -Depth 6 | Set-Content -Encoding utf8 (Join-Path $evidence 'plain-control.json')
@@ -194,11 +219,12 @@ try {
     $dirty = @(git status --porcelain --untracked-files=no -- . ':!.cargo/config.toml')
     if ($dirty.Count -ne 0) { throw 'Tracked source is modified' }
     $pins = @('HEAD ' + $head)
-    $files = @(git ls-files -- refact-agent/engine tools/dev/browser_windows_roadmap_qualification.ps1 .github/workflows/agent_engine_check.yml)
+    $files = @(git ls-files -- refact-agent/engine tools/dev/browser_windows_roadmap_qualification.ps1 tools/dev/test_browser_windows_roadmap.ps1 .github/workflows/agent_engine_check.yml)
     foreach ($file in $files) {
         if (Test-Path -LiteralPath $file -PathType Leaf) { $pins += ((Get-FileHash -Algorithm SHA256 -LiteralPath $file).Hash + '  ' + $file) }
     }
     $pins | Set-Content -Encoding utf8 (Join-Path $evidence 'source-pins.txt')
+    & (Join-Path $PSScriptRoot 'test_browser_windows_roadmap.ps1')
     $chrome = @("${env:ProgramFiles}\Google\Chrome\Application\chrome.exe", "${env:ProgramFiles(x86)}\Google\Chrome\Application\chrome.exe") | Where-Object { Test-Path -LiteralPath $_ -PathType Leaf } | Select-Object -First 1
     if (-not $chrome) { throw 'Hosted Chrome executable not found' }
     $env:CHROME = $chrome
