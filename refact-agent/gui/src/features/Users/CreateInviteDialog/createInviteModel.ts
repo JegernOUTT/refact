@@ -112,8 +112,8 @@ export function inviteRequest(
     ...base,
     role: "user",
     access:
-      draft.access === "everything"
-        ? { mode: "everything" }
+      draft.access !== "selected"
+        ? { mode: draft.access }
         : { mode: "selected", keys: Array.from(draft.keys).sort() },
   };
 }
@@ -123,9 +123,10 @@ function plural(count: number, noun: string): string {
 }
 
 export function inviteAccessLabel(request: CreateInviteRequest): string {
-  if (request.role === "admin" || request.access.mode === "everything") {
+  if (request.role === "admin" || request.access.mode === "all_project") {
     return "Everything";
   }
+  if (request.access.mode === "everything") return "With a recorded creator";
   const chats = request.access.keys.filter(
     (key) => choiceKind(key) === "chat",
   ).length;

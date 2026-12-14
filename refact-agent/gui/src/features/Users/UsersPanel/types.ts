@@ -7,6 +7,7 @@ export type UsersViewer =
 
 export type AccessSummary =
   | { kind: "everything" }
+  | { kind: "all_project" }
   | { kind: "selected"; chats: number; tasks: number };
 
 export interface AccountCapabilities {

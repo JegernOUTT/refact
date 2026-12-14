@@ -1,9 +1,10 @@
 export type AccessKind = "chat" | "task";
 export type AccessKey = `chat:${string}` | `task:${string}`;
-export type AccessMode = "everything" | "selected";
+export type AccessMode = AccessGrant["mode"];
 
 export type AccessGrant =
   | { mode: "everything" }
+  | { mode: "all_project" }
   | { mode: "selected"; keys: readonly AccessKey[] };
 
 export interface AccessAccount {
@@ -102,8 +103,6 @@ export function saveRequest(
     projectId,
     accountId,
     grant:
-      mode === "everything"
-        ? { mode }
-        : { mode, keys: Array.from(keys).sort() },
+      mode !== "selected" ? { mode } : { mode, keys: Array.from(keys).sort() },
   };
 }

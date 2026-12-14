@@ -1,4 +1,5 @@
 import React, { useCallback, useMemo, useRef, useState } from "react";
+import { canSubscribe } from "../../services/refact/eventBus/account";
 import { SharingMarkers } from "../Sharing/NamedAccess/SharedWith";
 import { FilterBar } from "./components/FilterBar/FilterBar";
 import { StreamSection } from "./components/Stream";
@@ -86,7 +87,7 @@ export const Dashboard: React.FC = () => {
         <OfflineState />
       ) : (
         <div className={`${styles.page} rf-stagger`}>
-          <BuddyDashboardScene />
+          {canSubscribe("buddy.state") && <BuddyDashboardScene />}
           <FilterBar filter={filter} onFilterChange={setFilter} />
 
           {loadError ? (

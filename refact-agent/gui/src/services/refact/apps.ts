@@ -312,6 +312,29 @@ export const appsApi = createApi({
           : { data: response.data };
       },
     }),
+    getPublishedApp: builder.query<
+      string,
+      { appId: string; revision: string; viewId: string }
+    >({
+      keepUnusedDataFor: 0,
+      async queryFn({ appId, revision }, api, _options, baseQuery) {
+        const { data, error } = await baseQuery({
+          url: buildApiUrlFromState(
+            api.getState() as RootState,
+            `/v1/apps/${encodeURIComponent(appId)}/published`,
+            { revision },
+          ),
+          cache: "no-store",
+        });
+        if (error) return { error };
+        return isAppRecord(data) &&
+          data.app_id === appId &&
+          data.revision === revision &&
+          typeof data.html === "string"
+          ? { data: data.html }
+          : { error: invalidResponse };
+      },
+    }),
     getAppDocument: builder.query<
       AppDocument,
       {
@@ -345,7 +368,11 @@ export const appsApi = createApi({
     }),
   }),
 });
-export const { useGetAppDocumentQuery, useAppCommandMutation } = appsApi;
+export const {
+  useGetAppDocumentQuery,
+  useGetPublishedAppQuery,
+  useAppCommandMutation,
+} = appsApi;
 
 export function useAppsCatalog(ready: boolean) {
   const projection = useBusProjection<unknown>(

@@ -20,6 +20,7 @@ import {
   useGetReviewStackByChatQuery,
   type Review,
 } from "../../services/refact/review";
+import { canSubscribe } from "../../services/refact/eventBus/account";
 import { useBusConnection } from "../../services/refact/eventBus/store";
 import { useAppSelector } from "../../hooks";
 import {
@@ -181,13 +182,15 @@ export function ReviewChatSurface({
           id={chatSlotId}
           hidden={hasWorkspace && narrow && focusedSurface !== "chat"}
         >
-          {!hasWorkspace && mode === "review" && (
-            <p className={styles.orientation}>
-              Describe what to review (a branch, commit range or your current
-              changes) and the review canvas opens here once a candidate is
-              captured.
-            </p>
-          )}
+          {!hasWorkspace &&
+            mode === "review" &&
+            canSubscribe("review.status") && (
+              <p className={styles.orientation}>
+                Describe what to review (a branch, commit range or your current
+                changes) and the review canvas opens here once a candidate is
+                captured.
+              </p>
+            )}
           {children}
         </div>
         {resizable && (

@@ -64,6 +64,7 @@ import { Callout } from "../Callout";
 import { ComboBox } from "../ComboBox";
 import { UnifiedAttachmentsTray } from "./UnifiedAttachmentsTray";
 import { ChatSettingsDropdown } from "./ChatSettingsDropdown";
+import { canSubscribe } from "../../services/refact/eventBus/account";
 import { WorktreeControl } from "../../features/Worktrees";
 import { addCheckboxValuesToInput } from "./utils";
 import { stripUnfilledPlaceholders } from "../ComboBox/argumentPlaceholders";
@@ -1501,7 +1502,7 @@ export const ChatForm: React.FC<ChatFormProps> = ({
                   {
                     id: "worktree",
                     row: "bottom",
-                    hidden: isBuddyChat,
+                    hidden: isBuddyChat || !canSubscribe("workspace.worktrees"),
                     content: (
                       <WorktreeControl
                         disabled={isBuddyChat || Boolean(draft)}
@@ -1530,6 +1531,7 @@ export const ChatForm: React.FC<ChatFormProps> = ({
                   },
                   {
                     id: "quota",
+                    hidden: !canSubscribe("provider.quota"),
                     row: isComposerExpanded ? "top" : "bottom",
                     side: "right",
                     content: (
@@ -1563,7 +1565,10 @@ export const ChatForm: React.FC<ChatFormProps> = ({
                     id: "browser",
                     row: "bottom",
                     side: "right",
-                    hidden: !isComposerExpanded || isCompanionChat,
+                    hidden:
+                      !isComposerExpanded ||
+                      isCompanionChat ||
+                      !canSubscribe("browser.status"),
                     content: (
                       <BrowserToggleButton
                         chatId={chatId}

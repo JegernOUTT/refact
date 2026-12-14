@@ -162,11 +162,18 @@ function AccessSheetSession({
             <fieldset className={styles.fields} disabled={saving}>
               <legend className={styles.legend}>Can open</legend>
               <ModeOption
+                checked={mode === "all_project"}
+                description="All current and future chats and tasks in this project, including those from before multi-user mode."
+                name={radioName}
+                onSelect={() => setMode("all_project")}
+                title="Everything"
+              />
+              <ModeOption
                 checked={mode === "everything"}
                 description="All current and future chats and tasks with a recorded creator."
                 name={radioName}
                 onSelect={() => setMode("everything")}
-                title="Everything"
+                title="With a recorded creator"
               />
               <ModeOption
                 checked={mode === "selected"}
@@ -184,12 +191,12 @@ function AccessSheetSession({
                   onQueryChange={setQuery}
                   query={query}
                 />
-              ) : (
+              ) : mode === "everything" ? (
                 <Hint icon={Info}>
-                  To share items without a recorded creator with {account.name},
-                  choose Selected chats and tasks.
+                  Older chats and tasks without a recorded creator are excluded.
+                  Choose Everything to include them.
                 </Hint>
-              )}
+              ) : null}
               <Hint icon={Info}>
                 Chats and tasks {account.name} starts are always theirs.
                 Subagent chats follow their parent chat. Agents themselves can

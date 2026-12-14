@@ -727,7 +727,7 @@ const WorkspaceApp: React.FC<AppProps> = ({ style }: AppProps) => {
             />
           )}
           <ProcessCompletedToasts />
-          {showWorkspaceShell && <BuddyCompanion />}
+          {showWorkspaceShell && !isMember && <BuddyCompanion />}
           <MCPInteractionCenter />
           {isPointerDragHost(config.host) && <PointerDragGhost />}
         </>

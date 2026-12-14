@@ -53,6 +53,7 @@ const people = (granted = false) =>
     users: [
       { id: "member", username: "Member", granted, everything: false },
       { id: "all", username: "Everything", granted: true, everything: true },
+      { id: "old", username: "Legacy", granted: false, everything: true },
     ],
   });
 function scoped(child: React.ReactNode, session: WhoamiSession = owner) {
@@ -109,6 +110,10 @@ describe("Named access", () => {
       cache: "no-store",
     });
     expect(screen.getByRole("switch", { name: "Everything" })).toBeDisabled();
+    const legacy = screen.getByRole("switch", { name: "Legacy" });
+    expect(legacy).toBeDisabled();
+    expect(legacy).not.toBeChecked();
+    expect(screen.getAllByText("Managed in Users")).toHaveLength(2);
     expect(toggle).not.toBeChecked();
     await user.click(toggle);
     await waitFor(() =>
@@ -194,6 +199,7 @@ describe("Named access", () => {
               grant: { mode: "selected", keys: ["chat:root"] },
             },
             { accountId: "all", grant: { mode: "everything" } },
+            { accountId: "project", grant: { mode: "all_project" } },
           ],
         }),
       )
@@ -203,8 +209,9 @@ describe("Named access", () => {
     rerender(scoped(view, off));
     expect(network).not.toHaveBeenCalled();
     rerender(scoped(view));
-    expect(await screen.findByText("Shared with 1")).toBeVisible();
-    expect(screen.getAllByText(/Shared with/)).toHaveLength(1);
+    expect(await screen.findByText("Shared with 2")).toBeVisible();
+    expect(screen.getByText("Shared with 1")).toBeVisible();
+    expect(screen.getAllByText(/Shared with/)).toHaveLength(2);
     expect(network).toHaveBeenCalledTimes(1);
     expect(network.mock.calls[0][0]).toBe(`${root}users`);
     await usersApi(project, new AbortController().signal).saveAccess({

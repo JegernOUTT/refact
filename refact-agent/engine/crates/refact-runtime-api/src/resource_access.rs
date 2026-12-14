@@ -106,7 +106,9 @@ impl<'de> Deserialize<'de> for ResourceKey {
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(tag = "mode", rename_all = "snake_case", deny_unknown_fields)]
 pub enum Grant {
+    // Existing grants and outstanding invites excluded resources without a recorded creator.
     Everything {},
+    AllProject {},
     Selected { keys: BTreeSet<ResourceKey> },
 }
 
@@ -149,12 +151,16 @@ pub fn resource_access(
 }
 
 fn user_may_open(user: &AccountId, resource: &Resource, grant: Option<&Grant>) -> bool {
-    let listed = matches!(grant, Some(Grant::Selected { keys }) if keys.contains(&resource.key));
-    match &resource.created_by {
-        CreatedBy::Account(creator) => {
-            creator == user || listed || matches!(grant, Some(Grant::Everything {}))
-        }
-        CreatedBy::Unknown => listed,
+    if matches!(&resource.created_by, CreatedBy::Account(creator) if creator == user) {
+        return true;
+    }
+    match grant {
+        Some(Grant::AllProject {}) => true,
+        Some(Grant::Everything {}) => matches!(resource.created_by, CreatedBy::Account(_)),
+        Some(Grant::Selected {
+            keys,
+        }) => keys.contains(&resource.key),
+        None => false,
     }
 }
 
@@ -239,9 +245,10 @@ mod tests {
         SameIdOtherKind,
         SimilarIds,
         Everything,
+        AllProject,
     }
 
-    const GIVEN: [Given; 8] = [
+    const GIVEN: [Given; 9] = [
         Given::Nothing,
         Given::NoKeys,
         Given::ThisKey,
@@ -250,6 +257,7 @@ mod tests {
         Given::SameIdOtherKind,
         Given::SimilarIds,
         Given::Everything,
+        Given::AllProject,
     ];
 
     fn grant(given: Given, key: &ResourceKey) -> Option<Grant> {
@@ -268,6 +276,7 @@ mod tests {
                 same_kind(key, "RES-1"),
             ])),
             Given::Everything => Some(Grant::Everything {}),
+            Given::AllProject => Some(Grant::AllProject {}),
         }
     }
 
@@ -309,6 +318,9 @@ mod tests {
             (Legacy, SameIdOtherKind, Deny),
             (Legacy, SimilarIds, Deny),
             (Legacy, Everything, Deny),
+            (ByBob, AllProject, Allow),
+            (ByCarol, AllProject, Allow),
+            (Legacy, AllProject, Allow),
         ];
         let bob = account(BOB, AccountRole::User);
         for key in [chat("res-1"), task("res-1")] {
@@ -474,6 +486,7 @@ mod tests {
         let canonical = r#"{"mode":"selected","keys":["chat:a","chat:z","task:a","task:b"]}"#;
         let cases = [
             (Grant::Everything {}, r#"{"mode":"everything"}"#),
+            (Grant::AllProject {}, r#"{"mode":"all_project"}"#),
             (selected(&[]), r#"{"mode":"selected","keys":[]}"#),
             (
                 selected(&[task("b"), chat("z"), task("a"), chat("a")]),
@@ -506,6 +519,7 @@ mod tests {
             r#"{"mode":"selected","keys":"chat:a"}"#,
             r#"{"mode":"selected","keys":null}"#,
             r#"{"mode":"selected","keys":[],"extra":1}"#,
+            r#"{"mode":"all_project","keys":[]}"#,
             r#"{"mode":"everything","keys":[]}"#,
             r#"{"mode":"everything","keys":["chat:a"]}"#,
             r#"{"keys":["chat:a"]}"#,

@@ -7,6 +7,7 @@ import {
   useAppsCatalog,
   type AppCatalog,
 } from "../../services/refact/apps";
+import { canSubscribe } from "../../services/refact/eventBus/account";
 import { hasUsableEngineEndpoint } from "../../services/refact/apiUrl";
 import {
   subscribeToBus,
@@ -93,11 +94,12 @@ export function AppRail({ className }: { className?: string }) {
   const chatIds = useAppSelector(selectOpenThreadIds);
   const dock = useAppSelector(selectWorkspaceDock);
   const catalogOpen = dock.open && dock.section === "apps";
-  const { data } = useAppsCatalog(ready);
+  const listenForOpens = ready && canSubscribe("apps.views");
+  const { data } = useAppsCatalog(listenForOpens);
   return (
     <>
-      {ready && <AppOpenRequests catalog={data} />}
-      {ready &&
+      {listenForOpens && <AppOpenRequests catalog={data} />}
+      {listenForOpens &&
         chatIds.map((chatId) => (
           <AppOpenRequests key={chatId} chatId={chatId} catalog={data} />
         ))}

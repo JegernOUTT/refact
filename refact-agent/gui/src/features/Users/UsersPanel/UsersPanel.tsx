@@ -98,7 +98,8 @@ function plural(count: number, noun: string): string {
 
 function accessLabel(access: AccessSummary | null): string {
   if (access === null) return "Access unknown";
-  if (access.kind === "everything") return "Everything";
+  if (access.kind === "all_project") return "Everything";
+  if (access.kind === "everything") return "With a recorded creator";
   const parts: string[] = [];
   if (access.chats > 0) parts.push(plural(access.chats, "chat"));
   if (access.tasks > 0) parts.push(plural(access.tasks, "task"));
@@ -429,7 +430,7 @@ function InviteList({
       {invites.map((invite) => {
         const title = `${ROLE_LABEL[invite.role]} invite`;
         const meta = [
-          accessLabel(invite.access),
+          invite.role === "admin" ? "Everything" : accessLabel(invite.access),
           usesLabel(invite.uses),
           expiryLabel(invite.expiresAt),
         ].join(" · ");

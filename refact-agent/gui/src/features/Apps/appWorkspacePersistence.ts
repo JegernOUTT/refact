@@ -1,3 +1,7 @@
+import {
+  accountChanged,
+  canSubscribe,
+} from "../../services/refact/eventBus/account";
 import { createAction, type Middleware } from "@reduxjs/toolkit";
 import type { RootState, AppDispatch } from "../../app/store";
 import {
@@ -78,9 +82,9 @@ export const appWorkspacePersistenceMiddleware: Middleware = (api) => {
     string,
     ReturnType<typeof openRailApp> | ReturnType<typeof openRequestedApp>
   >();
-  const reset = () => {
+  const reset = (force = false) => {
     const nextScope = getEngineEndpointIdentity(getState().config);
-    if (nextScope === scope) return;
+    if (!force && nextScope === scope) return;
     for (const entry of entries.values())
       if (entry.timer) clearTimeout(entry.timer);
     scope = nextScope;
@@ -322,6 +326,7 @@ export const appWorkspacePersistenceMiddleware: Middleware = (api) => {
     }
   };
   const capture = (state: RootState) => {
+    if (!canSubscribe("apps.views")) return;
     for (const chatId of state.chat.open_thread_ids) {
       const entry = entryFor(chatId);
       if (!entry?.restored) continue;
@@ -380,6 +385,10 @@ export const appWorkspacePersistenceMiddleware: Middleware = (api) => {
     }
   };
   return (next) => (action) => {
+    if (accountChanged.match(action)) {
+      reset(true);
+      return next(action);
+    }
     reset();
     const before = getState();
     if (!restoring) capture(before);
@@ -422,7 +431,11 @@ export const appWorkspacePersistenceMiddleware: Middleware = (api) => {
       const focused =
         selectWorkspaceFocusedChatId(state) ??
         (surface ? state.apps.views[surface]?.chatId : undefined);
-      const owner = requested ? requested.chatId : focused;
+      const owner = canSubscribe("apps.views")
+        ? requested
+          ? requested.chatId
+          : focused
+        : null;
       const chatId =
         owner && state.chat.open_thread_ids.includes(owner) ? owner : null;
       // A bound tool request never becomes a standalone or another chat's view.

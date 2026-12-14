@@ -47,6 +47,7 @@ export const accountScopedTopics: ReadonlySet<Topic> = new Set<Topic>([
   "workspace.files",
   "workspace.git",
   "codeintel.status",
+  "apps.catalog",
 ]);
 
 // Mirror refact-runtime-api's topic_access; new topics are private by default.

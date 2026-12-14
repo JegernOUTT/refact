@@ -228,6 +228,7 @@ fn role_name(role: AccountRole) -> &'static str {
 fn access_summary(access: InviteAccessSummary) -> Value {
     match access {
         InviteAccessSummary::Everything => json!({"kind": "everything"}),
+        InviteAccessSummary::AllProject => json!({"kind": "all_project"}),
         InviteAccessSummary::Selected {
             chats,
             tasks,
@@ -238,6 +239,7 @@ fn access_summary(access: InviteAccessSummary) -> Value {
 fn grant_summary(grant: &Grant) -> Value {
     access_summary(match grant {
         Grant::Everything {} => InviteAccessSummary::Everything,
+        Grant::AllProject {} => InviteAccessSummary::AllProject,
         Grant::Selected {
             keys,
         } => {
@@ -403,13 +405,18 @@ async fn list_invites(Extension(identity): Extension<RequestIdentity>) -> Api<Js
 #[serde(tag = "mode", rename_all = "lowercase", deny_unknown_fields)]
 enum GrantInput {
     Everything {},
-    Selected { keys: Vec<ResourceKey> },
+    #[serde(rename = "all_project")]
+    AllProject {},
+    Selected {
+        keys: Vec<ResourceKey>,
+    },
 }
 
 impl GrantInput {
     fn validate(self) -> Api<Grant> {
         match self {
             Self::Everything {} => Ok(Grant::Everything {}),
+            Self::AllProject {} => Ok(Grant::AllProject {}),
             Self::Selected {
                 keys,
             } => {
@@ -466,6 +473,7 @@ async fn create_invite(
         } => {
             let access = match access.validate()? {
                 Grant::Everything {} => InviteAccess::Everything {},
+                Grant::AllProject {} => InviteAccess::AllProject {},
                 Grant::Selected {
                     keys,
                 } => {
@@ -589,7 +597,7 @@ async fn item_users(
             users.push(json!({
                 "id": id, "username": username,
                 "granted": item.allowed(&caller, Some(&row.grant)),
-                "everything": matches!(row.grant, Grant::Everything {}),
+                "everything": matches!(row.grant, Grant::Everything {} | Grant::AllProject {}),
             }));
         }
         Ok(Json(json!({"users": users})))

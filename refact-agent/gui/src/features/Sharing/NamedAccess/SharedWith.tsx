@@ -46,22 +46,22 @@ export function SharingMarkers({ children }: { children: ReactNode }) {
             choices.map((item) => [item.key, item.ownerAccountId]),
           );
           const everyone = new Set<string>();
+          let includingOlder = 0;
           for (const { grant, accountId } of grants) {
-            if (grant.mode === "everything") everyone.add(accountId);
-            else
+            if (grant.mode !== "selected") {
+              everyone.add(accountId);
+              if (grant.mode === "all_project") includingOlder++;
+            } else
               for (const key of grant.keys) {
                 if (owners.get(key) !== accountId)
                   counts.set(key, (counts.get(key) ?? 0) + 1);
               }
           }
           for (const [key, owner] of owners) {
-            if (!owner) continue;
-            counts.set(
-              key,
-              (counts.get(key) ?? 0) +
-                everyone.size -
-                Number(everyone.has(owner)),
-            );
+            const shared = owner
+              ? everyone.size - Number(everyone.has(owner))
+              : includingOlder;
+            counts.set(key, (counts.get(key) ?? 0) + shared);
           }
           setSnapshot({ identity, counts, version });
         },

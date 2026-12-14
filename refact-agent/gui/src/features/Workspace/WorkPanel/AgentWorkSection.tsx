@@ -9,6 +9,7 @@ import {
   Workflow,
 } from "lucide-react";
 import { Icon, IconButton, Menu, Tooltip } from "../../../components/ui";
+import { canSubscribe } from "../../../services/refact/eventBus/account";
 import { AgentsSection } from "../../AgentsPanel";
 import { AttentionPanel } from "../AttentionPanel/AttentionPanel";
 import { CausalTracePanel } from "../CausalTrace/CausalTracePanel";
@@ -36,6 +37,8 @@ export function AgentWorkSection({
   onAgentNavigate?: (id: string) => void;
 }) {
   const [view, setView] = useState("agents");
+  if (!canSubscribe("work.overview"))
+    return <AgentsSection chatId={chatId} onNavigate={onAgentNavigate} />;
   const selected = views.find((item) => item.value === view) ?? views[0];
   return (
     <div className={styles.section}>

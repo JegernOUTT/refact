@@ -112,6 +112,7 @@ describe("account-aware project subscriptions", () => {
     { topic: "workspace.git", variant: "status" },
     { topic: "codeintel.status", variant: "knowledge-graph" },
     { topic: "codeintel.status", variant: "overview" },
+    { topic: "apps.catalog" },
   ] as const;
   it.each(["user", "admin", "legacy"] as const)(
     "scopes lists, paging, workspace, and reset keys for %s",
@@ -131,7 +132,7 @@ describe("account-aware project subscriptions", () => {
         "provider.catalog",
         "provider.readiness",
         "daemon.workers",
-        "apps.catalog",
+        "apps.views",
         "exec.list",
         "exec.process",
       ];

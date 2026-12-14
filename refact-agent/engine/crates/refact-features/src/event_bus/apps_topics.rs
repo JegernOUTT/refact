@@ -27,14 +27,14 @@ struct ViewSelector {
 
 pub(crate) fn validate(key: &TopicKey) -> Result<(), ErrorCode> {
     let Scope::Project {
-        resource_id: None, ..
+        resource_id, ..
     } = &key.scope
     else {
         return Err(ErrorCode::InvalidScope);
     };
     match key.topic {
         Topic::AppsCatalog if chat_id(key).is_none() && variant(key).is_none() => Ok(()),
-        Topic::AppsViews => match variant(key) {
+        Topic::AppsViews if resource_id.is_none() => match variant(key) {
             None => Ok(()),
             Some(raw)
                 if decode_variant::<ViewSelector>(raw, "view").is_some_and(|selector| {
@@ -576,18 +576,23 @@ pub fn start(gcx: &Arc<GlobalContext>) {
             eager: |gcx| vec![scoped_key(gcx, Topic::AppsCatalog, None, None, None)],
             coalesce: Duration::from_millis(20),
             changes: CATALOG.subscribe(),
-            compute: Arc::new(|gcx, _| {
+            compute: Arc::new(|gcx, key| {
                 Box::pin(async move {
                     let app = AppState::from_gcx(gcx).await;
-                    match apps::runtime(&app, &apps::Caller::Host).await {
-                        Ok(runtime) => match apps::catalog(&runtime).await {
-                            Ok(value) => Projection::Snapshot(value),
-                            Err(error) => {
-                                tracing::warn!(%error, "app catalog projection failed");
-                                Projection::Unavailable
-                            }
-                        },
-                        Err(_) => Projection::Unavailable,
+                    let Ok(runtime) = apps::runtime(&app, &apps::Caller::Host).await else {
+                        return Projection::Unavailable;
+                    };
+                    let catalog = if keyed::resource_id(&key).is_some() {
+                        apps::published_catalog(&runtime.store).await
+                    } else {
+                        apps::catalog(&runtime).await
+                    };
+                    match catalog {
+                        Ok(value) => Projection::Snapshot(value),
+                        Err(error) => {
+                            tracing::warn!(%error, "app catalog projection failed");
+                            Projection::Unavailable
+                        }
                     }
                 })
             }),

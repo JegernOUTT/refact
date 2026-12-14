@@ -25,6 +25,7 @@ import { AppIcon } from "./AppIcon";
 import { useAppDispatch, useAppSelector } from "../../hooks";
 import { useInternalNavigation } from "../../hooks/useInternalNavigation";
 import styles from "./AppsCatalog.module.css";
+import { canSubscribe } from "../../services/refact/eventBus/account";
 import { hasUsableEngineEndpoint } from "../../services/refact/apiUrl";
 import { selectCurrentThreadId } from "../Chat/Thread";
 import { PublicLinkButton } from "../Sharing/PublicLinkDialog/PublicLinkButton";
@@ -336,6 +337,7 @@ export function AppsCatalog({
   onRetry,
   onOpen,
 }: Props) {
+  const manageApps = canSubscribe("apps.views");
   const [selection, setSelection] = useState<Selection>();
   const backRef = useRef<HTMLButtonElement>(null);
   const cancelRef = useRef<HTMLButtonElement>(null);
@@ -445,6 +447,8 @@ export function AppsCatalog({
             <div role="alert">
               Apps could not be loaded. <Button onClick={onRetry}>Retry</Button>
             </div>
+          ) : apps.length === 0 && !manageApps ? (
+            <p>No published apps yet.</p>
           ) : apps.length === 0 ? (
             <p>
               No apps yet. Ask your assistant to create a project app, then find
@@ -504,48 +508,52 @@ export function AppsCatalog({
                         }}
                       />
                     </Tooltip>
-                    <Tooltip content={`Details for ${app.manifest.name}`}>
-                      <IconButton
-                        ref={(node) => {
-                          const key = `${app.manifest.app_id}:details`;
-                          if (node) actionRefs.current.set(key, node);
-                          else actionRefs.current.delete(key);
-                        }}
-                        icon={Info}
-                        size="sm"
-                        aria-label={`Details for ${app.manifest.name}`}
-                        onClick={() =>
-                          setSelection({
-                            type: "details",
-                            app: structuredClone(app),
-                          })
-                        }
-                      />
-                    </Tooltip>
-                    {app.active_revision && (
-                      <PublicLinkButton
-                        target={{ kind: "app", id: app.manifest.app_id }}
-                      />
+                    {manageApps && (
+                      <>
+                        <Tooltip content={`Details for ${app.manifest.name}`}>
+                          <IconButton
+                            ref={(node) => {
+                              const key = `${app.manifest.app_id}:details`;
+                              if (node) actionRefs.current.set(key, node);
+                              else actionRefs.current.delete(key);
+                            }}
+                            icon={Info}
+                            size="sm"
+                            aria-label={`Details for ${app.manifest.name}`}
+                            onClick={() =>
+                              setSelection({
+                                type: "details",
+                                app: structuredClone(app),
+                              })
+                            }
+                          />
+                        </Tooltip>
+                        {app.active_revision && (
+                          <PublicLinkButton
+                            target={{ kind: "app", id: app.manifest.app_id }}
+                          />
+                        )}
+                        <Tooltip content={`Remove ${app.manifest.name}`}>
+                          <IconButton
+                            ref={(node) => {
+                              const key = `${app.manifest.app_id}:remove`;
+                              if (node) actionRefs.current.set(key, node);
+                              else actionRefs.current.delete(key);
+                            }}
+                            icon={Trash2}
+                            size="sm"
+                            variant="danger"
+                            aria-label={`Remove ${app.manifest.name}`}
+                            onClick={() =>
+                              setSelection({
+                                type: "remove",
+                                app: structuredClone(app),
+                              })
+                            }
+                          />
+                        </Tooltip>
+                      </>
                     )}
-                    <Tooltip content={`Remove ${app.manifest.name}`}>
-                      <IconButton
-                        ref={(node) => {
-                          const key = `${app.manifest.app_id}:remove`;
-                          if (node) actionRefs.current.set(key, node);
-                          else actionRefs.current.delete(key);
-                        }}
-                        icon={Trash2}
-                        size="sm"
-                        variant="danger"
-                        aria-label={`Remove ${app.manifest.name}`}
-                        onClick={() =>
-                          setSelection({
-                            type: "remove",
-                            app: structuredClone(app),
-                          })
-                        }
-                      />
-                    </Tooltip>
                   </div>
                 </li>
               ))}

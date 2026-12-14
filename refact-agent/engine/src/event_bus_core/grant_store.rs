@@ -40,6 +40,15 @@ pub(super) struct LockedGrants {
     _lock: File,
 }
 
+#[cfg(unix)]
+impl Drop for LockedGrants {
+    fn drop(&mut self) {
+        if let Err(error) = self._lock.unlock() {
+            tracing::warn!(%error, "failed to release the project grant lock");
+        }
+    }
+}
+
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Document {
@@ -295,3 +304,25 @@ impl fmt::Display for GrantStoreError {
 }
 
 impl std::error::Error for GrantStoreError {}
+
+#[cfg(all(test, unix))]
+#[test]
+fn grant_lock_releases_while_an_inherited_descriptor_is_still_open() {
+    let root = tempfile::tempdir().unwrap();
+    let project = GrantStore::new(root.path()).unwrap().project().unwrap();
+    let held = project.lock().unwrap();
+    let inherited = held._lock.try_clone().unwrap();
+    let next = open_regular(&held.folder, LOCK_NAME, true).unwrap();
+    let probe = open_regular(&held.folder, LOCK_NAME, true).unwrap();
+    assert!(matches!(
+        next.try_lock(),
+        Err(std::fs::TryLockError::WouldBlock)
+    ));
+    drop(held);
+    next.try_lock().unwrap();
+    drop(inherited);
+    assert!(matches!(
+        probe.try_lock(),
+        Err(std::fs::TryLockError::WouldBlock)
+    ));
+}

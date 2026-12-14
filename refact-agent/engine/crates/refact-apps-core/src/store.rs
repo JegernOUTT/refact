@@ -508,6 +508,34 @@ fn verified_revision_identity(dir: &Dir, revision: &str) -> AppResult<Uuid> {
         Ok(load_revision(dir, revision)?.manifest.app_id)
     }
 }
+fn active_apps(
+    root: &Dir,
+    include: impl Fn(&Uuid) -> bool,
+) -> AppResult<BTreeMap<Uuid, (String, String)>> {
+    let mut seen = BTreeSet::new();
+    let mut published = BTreeMap::new();
+    for entry in root.entries().map_err(err)? {
+        let slug = entry
+            .map_err(err)?
+            .file_name()
+            .to_string_lossy()
+            .into_owned();
+        if slug.starts_with('.') {
+            continue;
+        }
+        let Ok((id, active)) = identity_and_active(root, &slug) else {
+            continue;
+        };
+        if include(&id) {
+            if !seen.insert(id) {
+                published.remove(&id);
+            } else if let Some(revision) = active {
+                published.insert(id, (slug, revision));
+            }
+        }
+    }
+    Ok(published)
+}
 fn published_identity(root: &Dir, slug: &str) -> AppResult<Uuid> {
     let id = identity(root, slug)?;
     for entry in root.entries().map_err(err)? {
@@ -615,6 +643,38 @@ impl AppStore {
         self.transaction(move |root| listing_projected(root, &project))
             .await
     }
+    pub async fn published_by_id(&self, id: Uuid, expected: &str) -> AppResult<PublishedBundle> {
+        let expected = expected.to_owned();
+        self.transaction(move |root| {
+            let (slug, revision) = active_apps(root, |candidate| *candidate == id)?
+                .remove(&id)
+                .ok_or("app not published")?;
+            expect(&revision, &expected)?;
+            let bundle = load_revision(&child(root, &slug, false)?, &revision)?;
+            if bundle.manifest.app_id != id {
+                return Err("published identity mismatch".into());
+            }
+            Ok(bundle)
+        })
+        .await
+    }
+    pub async fn list_published_projected<T: Send + 'static>(
+        &self,
+        project: impl Fn(&PublishedBundle) -> Option<T> + Send + 'static,
+    ) -> AppResult<Vec<T>> {
+        self.transaction(move |root| {
+            let mut rows = Vec::new();
+            for (id, (slug, revision)) in active_apps(root, |_| true)? {
+                let bundle = load_revision(&child(root, &slug, false)?, &revision)?;
+                if bundle.manifest.app_id != id {
+                    return Err("published identity mismatch".into());
+                }
+                rows.extend(project(&bundle));
+            }
+            Ok(rows)
+        })
+        .await
+    }
     pub async fn get(&self, slug: &str) -> AppResult<AppRecord> {
         let slug = slug.to_owned();
         self.transaction(move |r| unique(r, &slug)).await
@@ -665,24 +725,10 @@ impl AppStore {
             return Ok(cut(&BTreeMap::new()));
         }
         self.transaction(move |root| {
-            let mut seen = BTreeSet::new();
-            let mut revisions = BTreeMap::new();
-            for entry in root.entries().map_err(err)? {
-                let slug = entry.map_err(err)?.file_name().to_string_lossy().into_owned();
-                if slug.starts_with('.') {
-                    continue;
-                }
-                let Ok((id, active)) = identity_and_active(root, &slug) else {
-                    continue;
-                };
-                if ids.contains(&id) {
-                    if !seen.insert(id) {
-                        revisions.remove(&id);
-                    } else if let Some(revision) = active {
-                        revisions.insert(id, revision);
-                    }
-                }
-            }
+            let revisions = active_apps(root, |id| ids.contains(id))?
+                .into_iter()
+                .map(|(id, (_, revision))| (id, revision))
+                .collect();
             Ok(cut(&revisions))
         })
         .await

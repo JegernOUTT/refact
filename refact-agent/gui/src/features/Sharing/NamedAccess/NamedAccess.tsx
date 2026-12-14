@@ -133,7 +133,7 @@ function ShareControl({
                     {user.username}
                   </span>
                   {user.everything && (
-                    <span className={styles.note}>Everything</span>
+                    <span className={styles.note}>Managed in Users</span>
                   )}
                   <Switch
                     aria-label={user.username}

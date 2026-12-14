@@ -132,6 +132,7 @@ export function useContentRouting(ready: boolean, restored: boolean) {
   );
   const [applying, setApplying] = useState(initialTarget);
   const [failure, setFailure] = useState<LinkFailure | null>(null);
+  const appliedScope = useRef<string>();
   const failedRevision = useRef<number | null>(null);
   const awaitingCapability = useRef<number | null>(null);
   const stopWaiting = useRef<(() => void) | null>(null);
@@ -199,7 +200,8 @@ export function useContentRouting(ready: boolean, restored: boolean) {
     (workspaceLoaded || workspaceWaitExpired) &&
     (initialTarget || restored);
   useEffect(() => {
-    if (!canApply) return;
+    if (!canApply || appliedScope.current === scope) return;
+    appliedScope.current = undefined;
     const lifecycle = { cancelled: false };
     const isCancelled = () => lifecycle.cancelled;
     suppress.current = true;
@@ -317,6 +319,7 @@ export function useContentRouting(ready: boolean, restored: boolean) {
           "",
           `${window.location.pathname}${canonical}`,
         );
+      if (opened) appliedScope.current = scope;
       lastWritten.current = canonical;
       finish();
     });

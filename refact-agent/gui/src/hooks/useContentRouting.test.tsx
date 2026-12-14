@@ -17,6 +17,8 @@ import {
 import { http, HttpResponse } from "msw";
 import { coreBusFixture } from "../__tests__/coreBusFixture";
 import { setUpStore } from "../app/store";
+import { createChatWithId } from "../features/Chat/Thread";
+import { setCurrentProjectInfo } from "../features/Chat/currentProject";
 import { change } from "../features/Pages/pagesSlice";
 import { updateConfig } from "../features/Config/configSlice";
 import {
@@ -116,6 +118,66 @@ describe("useContentRouting", () => {
     expect(store.getState().pages.at(-1)?.name).toBe("privacy settings");
     expect(window.location.hash).toBe("#/settings/privacy");
     expect(window.location.search).toBe("");
+  });
+  it("keeps a chat opened from Home when the workspace reconnects", async () => {
+    window.history.replaceState(null, "", "/#/settings/privacy");
+    const { result, store, rerender } = setup();
+    await waitFor(() =>
+      expect(store.getState().pages.at(-1)?.name).toBe("privacy settings"),
+    );
+    act(() => visit("#/dashboard"));
+    await waitFor(() =>
+      expect(store.getState().pages.at(-1)?.name).toBe("history"),
+    );
+    act(() => {
+      store.dispatch(createChatWithId({ id: "mine" }));
+      store.dispatch(change({ name: "chat" }));
+    });
+    await waitFor(() => expect(window.location.hash).toBe("#/chat/mine"));
+    rerender({ ready: false, restored: true });
+    rerender({ ready: true, restored: true });
+    await waitFor(() => expect(result.current.pending).toBe(false));
+    expect(store.getState().pages.at(-1)?.name).toBe("chat");
+    expect(window.location.hash).toBe("#/chat/mine");
+    act(() => visit("#/dashboard"));
+    await waitFor(() =>
+      expect(store.getState().pages.at(-1)?.name).toBe("history"),
+    );
+  });
+  it("settles routing when an in-flight project switch is reversed", async () => {
+    let release!: () => void;
+    const held = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    let requests = 0;
+    server.use(
+      http.get("*/v1/trajectories/linked", async () => {
+        if (++requests === 2) await held;
+        return HttpResponse.json({ id: "linked", title: "Linked" });
+      }),
+    );
+    window.history.replaceState(null, "", "/#/chat/linked");
+    const { store, result } = setup();
+    await waitFor(() => expect(result.current.pending).toBe(false));
+    expect(store.getState().chat.current_thread_id).toBe("linked");
+    const original = store.getState().current_project;
+    act(() => {
+      store.dispatch(change({ name: "history" }));
+      store.dispatch(setCurrentProjectInfo({ name: "other" }));
+    });
+    await waitFor(() => expect(requests).toBe(2));
+    expect(result.current.pending).toBe(true);
+    act(() => {
+      store.dispatch(setCurrentProjectInfo(original));
+      store.dispatch(change({ name: "chat" }));
+      release();
+    });
+    await waitFor(() => expect(result.current.pending).toBe(false));
+    expect(result.current.error).toBeNull();
+    act(() => {
+      store.dispatch(change({ name: "history" }));
+    });
+    await waitFor(() => expect(window.location.hash).toBe("#/dashboard"));
   });
   it("tracks focus, restores Back/Forward destinations and preserves unrelated tabs", async () => {
     const { result, store } = setup();

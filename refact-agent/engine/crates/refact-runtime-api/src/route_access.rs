@@ -53,7 +53,7 @@ pub const PROVIDER_MANAGEMENT_ROUTES: [(RouteMethod, &str); 29] = [
     (RouteMethod::Post, "/project-defaults"),
 ];
 
-pub const ROUTE_CLASSES: [(RouteMethod, &str, AccessClass); 463] = [
+pub const ROUTE_CLASSES: [(RouteMethod, &str, AccessClass); 464] = [
     (Post, "/access/check", Host),
     (Get, "/access/items/:key", AdminOnly),
     (Put, "/access/items/:key/users/:id", AdminOnly),
@@ -81,6 +81,7 @@ pub const ROUTE_CLASSES: [(RouteMethod, &str, AccessClass); 463] = [
     (Post, "/users/invites", AdminOnly),
     (Delete, "/users/invites/:id", AdminOnly),
     (Get, "/apps/:app_id/document", AdminOnly),
+    (Get, "/apps/:app_id/published", ReadOnly),
     (Post, "/apps/commands", AdminOnly),
     (Get, "/artifacts/resolve", Chat),
     (Post, "/ast-file-dump", ReadOnly),

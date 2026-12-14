@@ -38,6 +38,7 @@ pub struct UserInvite {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum InviteAccessSummary {
     Everything,
+    AllProject,
     Selected { chats: usize, tasks: usize },
 }
 

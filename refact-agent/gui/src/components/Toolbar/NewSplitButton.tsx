@@ -8,7 +8,7 @@ import styles from "./NewSplitButton.module.css";
 export type NewSplitButtonProps = {
   onCreateNewChat: () => void;
   onCreateNewTask: () => void;
-  onCreateNewReview: () => void;
+  onCreateNewReview?: () => void;
 };
 
 export const NewSplitButton: React.FC<NewSplitButtonProps> = ({
@@ -54,9 +54,11 @@ export const NewSplitButton: React.FC<NewSplitButtonProps> = ({
           <Menu.Item onSelect={onCreateNewTask}>
             <Icon icon={CheckSquare} size="sm" /> New Task
           </Menu.Item>
-          <Menu.Item onSelect={onCreateNewReview}>
-            <Icon icon={ClipboardCheck} size="sm" /> New Review
-          </Menu.Item>
+          {onCreateNewReview && (
+            <Menu.Item onSelect={onCreateNewReview}>
+              <Icon icon={ClipboardCheck} size="sm" /> New Review
+            </Menu.Item>
+          )}
         </Menu.Content>
       </Menu>
     </div>

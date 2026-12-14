@@ -69,7 +69,7 @@ const ROLE_OPTIONS: { value: UserRole; label: string }[] = [
 
 const ACCESS_OPTIONS: { value: AccessMode; label: string }[] = [
   { value: "selected", label: "Selected" },
-  { value: "everything", label: "Everything" },
+  { value: "all_project", label: "Everything" },
 ];
 
 const USES_OPTIONS: { value: string; uses: InviteUses; label: string }[] = [
@@ -265,11 +265,11 @@ function CreateInviteSession({
                     query={query}
                   />
                 ) : null}
-                {role === "user" && access === "everything" ? (
+                {role === "user" && access === "all_project" ? (
                   <Hint icon={Info}>
-                    All current and future chats and tasks with a recorded
-                    creator. Use Selected to share older items without a
-                    creator.
+                    All current and future chats and tasks in this project,
+                    including those from before multi-user mode. Members can
+                    post in any chat they can open.
                   </Hint>
                 ) : null}
                 <OptionRow id={`${labelId}-uses`} label="Link works">

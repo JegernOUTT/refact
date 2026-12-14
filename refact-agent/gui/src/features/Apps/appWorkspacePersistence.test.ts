@@ -1,4 +1,8 @@
 /* eslint-disable @typescript-eslint/no-non-null-assertion */
+import {
+  accountChanged,
+  setEventBusAccount,
+} from "../../services/refact/eventBus/account";
 import { configureStore, type UnknownAction } from "@reduxjs/toolkit";
 import { afterEach, beforeEach, describe, expect, test, vi } from "vitest";
 import {
@@ -104,10 +108,46 @@ function setup(open = true, snapshotReceived = true) {
   return store;
 }
 afterEach(() => {
+  setEventBusAccount(null);
   vi.restoreAllMocks();
   vi.useRealTimers();
 });
 describe("app workspace coordinator", () => {
+  test("member rail opens do not write shared layouts or wait for a draft chat", () => {
+    setEventBusAccount({ id: "bob", role: "user" });
+    const fetchMock = vi.spyOn(globalThis, "fetch");
+    const store = setup(true, false);
+    store.dispatch(openRailApp({ appId, name: "App" }));
+    const key = `app:standalone:${appId}`;
+    expect(store.getState().workspace.activeTabId).toBe(key);
+    expect(store.getState().apps.views[key]).toEqual({ appId, name: "App" });
+    store.dispatch(accountChanged());
+    expect(store.getState().apps.views).toEqual({});
+    expect(fetchMock).not.toHaveBeenCalled();
+  });
+  test("resizing an inherited App pane stays local for a member", async () => {
+    vi.useFakeTimers();
+    setEventBusAccount({ id: "bob", role: "user" });
+    const fetchMock = vi
+      .spyOn(globalThis, "fetch")
+      .mockResolvedValue(new Response());
+    const store = setup();
+    store.dispatch({ type: "test/snapshot", payload: remoteWorkspace(7) });
+    const root = store.getState().workspace.groups["chat:a"]!.root;
+    expect(collectTabIds(root)).toContain(`app:${bindingId}`);
+    store.dispatch(
+      resizeGroupSplit({
+        tabId: "chat:a",
+        splitId: root.id,
+        sizes: [0.6, 0.4],
+      }),
+    );
+    expect(store.getState().workspace.groups["chat:a"]!.root).toMatchObject({
+      sizes: [0.6, 0.4],
+    });
+    await vi.runAllTimersAsync();
+    expect(fetchMock).not.toHaveBeenCalled();
+  });
   test.each(["addition", "update", "detach"] as const)(
     "newer remote binding %s is not mistaken for a post-send local edit",
     async (change) => {

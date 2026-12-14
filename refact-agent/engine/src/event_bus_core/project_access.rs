@@ -156,6 +156,7 @@ impl<'a> ProjectAccess<'a> {
 fn starting_grant(access: &InviteAccess) -> Result<Grant, InviteError> {
     match access {
         InviteAccess::Everything {} => Ok(Grant::Everything {}),
+        InviteAccess::AllProject {} => Ok(Grant::AllProject {}),
         InviteAccess::Selected {
             keys,
         } => Ok(Grant::Selected {
@@ -223,7 +224,9 @@ impl NamedAccess<'_> {
                 return Err(ProjectAccessError::UnknownResource);
             }
             let mut keys = match current {
-                Some(Grant::Everything {}) => return Err(ProjectAccessError::RequiresReplacement),
+                Some(Grant::Everything {} | Grant::AllProject {}) => {
+                    return Err(ProjectAccessError::RequiresReplacement);
+                }
                 Some(Grant::Selected {
                     keys,
                 }) => keys.clone(),

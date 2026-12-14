@@ -38,7 +38,9 @@ impl Topic {
             | Self::Notifications
             | Self::AgentsStatus
             | Self::TasksList => AccessClass::OwnList,
-            Self::WorkspaceIndexing | Self::CodeintelStatus => AccessClass::ReadOnly,
+            Self::WorkspaceIndexing | Self::CodeintelStatus | Self::AppsCatalog => {
+                AccessClass::ReadOnly
+            }
             Self::WorkspaceRoots | Self::WorkspaceFiles | Self::WorkspaceGit => {
                 AccessClass::Workspace
             }
@@ -75,7 +77,6 @@ impl Topic {
             | Self::McpOauth
             | Self::McpInteractions
             | Self::IntegrationsCatalog
-            | Self::AppsCatalog
             | Self::AppsViews
             | Self::WorkOverview
             | Self::WorkCausal
@@ -186,7 +187,7 @@ mod tests {
         ("exec.list", ScopeKind::Project, AdminOnly),
         ("exec.process", ScopeKind::Resource, AdminOnly),
         ("python.workspace", ScopeKind::Project, Chat),
-        ("apps.catalog", ScopeKind::Project, AdminOnly),
+        ("apps.catalog", ScopeKind::Project, ReadOnly),
         ("apps.views", ScopeKind::Project, AdminOnly),
         ("work.overview", ScopeKind::Project, AdminOnly),
         ("work.causal", ScopeKind::Project, AdminOnly),
@@ -267,7 +268,6 @@ mod tests {
             "review.deliveries",
             "scheduler.cron",
             "mcp.interactions",
-            "apps.catalog",
             "apps.views",
             "buddy.approvals",
             "project.logs",
@@ -295,6 +295,7 @@ mod tests {
                 AdminOnly,
             ),
             ("codeintel.status", ReadOnly, "metrics.overview", AdminOnly),
+            ("apps.catalog", ReadOnly, "apps.views", AdminOnly),
             ("daemon.logs", AdminOnly, "daemon.update", Host),
         ] {
             assert_eq!(parse(inside).access_class(), inside_class, "{inside}");

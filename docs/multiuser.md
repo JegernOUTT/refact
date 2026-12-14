@@ -80,6 +80,7 @@ refused for users, so a route added later is closed until someone classifies it.
 | Model and mode catalogs, tool list, voice | Allowed |
 | A chat or task | Allowed only when they may open it ([Named access](#named-access)) |
 | Chat list, task list, activity and notification lists | Their own filtered copy |
+| Published project Apps | Open and interact in a sandbox. State stays in the current view. No drafts, saved host state, live sources, host actions, or App management. |
 | Knowledge and Code Intelligence | Read only |
 | File and Git panels | Allowed, except paths under `.refact/` |
 | Settings, providers, integrations, MCP, marketplaces, privacy, scheduler, raw trajectory files, Users, access | Refused |
@@ -257,14 +258,21 @@ they grant different things and are revoked differently.
 - One grant covers a whole chat tree: a subagent, branch or handoff follows its root
   chat, and planner and card-agent chats follow their task.
 - A user can always open what they started. Admins and the owner can open everything.
-- **Everything** covers current and future chats and tasks with a recorded creator.
-  For older items with no recorded creator, use **Selected chats and tasks** to share
-  them explicitly. Switching from Everything to Selected replaces the previous grant.
+- **Everything** covers current and future chats and tasks in this project, including
+  work from before multi-user mode. It never includes another project’s history.
+- Older **Everything** grants and unused invites are now labeled **With a recorded
+  creator**. They still exclude items without a recorded creator. To include those,
+  open **Users → Manage access**, select **Everything** and save. To share only
+  specific items, choose **Selected chats and tasks**. Saving replaces the old grant.
+- Publishing an App makes its interface available to all project members, even those
+  with an empty selection. Keep private data out of the published UI and its assets.
+  Members can interact with the App locally, but cannot read or update the host’s
+  saved state, use its connectors, or run privileged actions.
 - Removing a grant closes that chat or task in the person's open browser without a
   reload.
 - Everyone who can open a chat can post in it. There are no read-only members.
 - A grant, even "Everything", does not enable operations refused for that person's role.
-  An empty selection lets a member start new work without opening existing items.
+  An empty selection lets a member start new work without opening existing chats or tasks.
   Each project stores its named grants in `.refact/access.json`.
 
 ### Public links

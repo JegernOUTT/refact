@@ -197,7 +197,7 @@ const PROJECTS: ProjectFixture[] = [
     ],
     grants: {
       [CASEY.id]: { mode: "selected", keys: ["chat:atlas-release-notes"] },
-      [DEVON.id]: { mode: "everything" },
+      [DEVON.id]: { mode: "all_project" },
     },
     shared: {
       message: {
@@ -291,7 +291,7 @@ function resetCodeFor(hash: string): string | undefined {
 }
 
 function summarize(grant: AccessGrant): AccessSummary {
-  if (grant.mode === "everything") return { kind: "everything" };
+  if (grant.mode !== "selected") return { kind: grant.mode };
   const tasks = grant.keys.filter((key) => key.startsWith("task:")).length;
   return { kind: "selected", chats: grant.keys.length - tasks, tasks };
 }

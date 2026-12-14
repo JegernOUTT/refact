@@ -229,6 +229,75 @@ async fn shutdown_refuses_new_runtime_admission() {
     assert!(refused, "registry admitted a runtime after shutdown");
 }
 
+#[tokio::test]
+async fn member_apps_only_project_active_ui_and_never_draft_or_host_data() {
+    let root = tempfile::tempdir().unwrap();
+    let store = AppStore::open(root.path()).await.unwrap();
+    let mut draft = store.create("board", "Board").await.unwrap();
+    let id = draft.manifest.app_id;
+    let unpublished = store.create("other", "Private").await.unwrap();
+    assert!(
+        published_ui(&store, unpublished.manifest.app_id, &unpublished.revision)
+            .await
+            .is_err()
+    );
+    let manifest = json!({
+        "schema_version": 1, "app_id": id, "name": "Published", "icon": "sources/private.svg",
+        "permissions": [{"type": "chat_read"}],
+        "sources": [{"source_id": "private", "channel": "data", "driver": {"type":"manual"}}],
+        "actions": [{"action_id": "private", "channel": "data"}]
+    });
+    for (file, content) in [
+        (
+            "sources/private.svg",
+            r#"<svg viewBox="0 0 24 24"><circle cx="4" cy="4" r="2"/></svg>"#.into(),
+        ),
+        ("app.json", manifest.to_string()),
+        ("sources/private.js", "privateSource()".into()),
+        ("ui/app.js", "renderBoard()".into()),
+        (
+            "ui/index.html",
+            r#"<script src="app.js"></script><script src="../sources/private.js"></script>"#.into(),
+        ),
+    ] {
+        draft = store
+            .write_file("board", file, content.into_bytes(), &draft.revision)
+            .await
+            .unwrap();
+    }
+    let active = store.publish("board", &draft.revision).await.unwrap();
+    let mut changed = manifest;
+    changed["name"] = json!("Draft name");
+    let next = store
+        .write_file(
+            "board",
+            "app.json",
+            changed.to_string().into_bytes(),
+            &active.revision,
+        )
+        .await
+        .unwrap();
+    let catalog = published_catalog(&store).await.unwrap();
+    assert_eq!(catalog["diagnostics"], json!([]));
+    assert_eq!(catalog["apps"].as_array().unwrap().len(), 1);
+    let app = &catalog["apps"][0];
+    assert_eq!(app["manifest"]["name"], "Published");
+    assert_eq!(app["slug"], json!(id));
+    assert!(app["manifest"]["icon"].is_null());
+    assert!(app["icon_artwork"].is_null());
+    assert_eq!(app["revision"], active.revision);
+    for key in ["permissions", "sources", "actions"] {
+        assert_eq!(app["manifest"][key], json!([]));
+    }
+    assert!(app.get("files").is_none());
+    assert!(published_ui(&store, id, &next.revision).await.is_err());
+    let ui = published_ui(&store, id, &active.revision).await.unwrap();
+    assert!(ui.contains("renderBoard()"));
+    assert!(!ui.contains("privateSource()"));
+    store.publish("board", &next.revision).await.unwrap();
+    assert!(published_ui(&store, id, &active.revision).await.is_err());
+}
+
 #[cfg(unix)]
 #[tokio::test]
 async fn published_document_and_view_state_use_immutable_bundle_and_exact_credentials() {

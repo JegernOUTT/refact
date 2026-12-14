@@ -1729,6 +1729,7 @@ mod tests {
             Topic::WorkspaceFiles,
             Topic::WorkspaceGit,
             Topic::CodeintelStatus,
+            Topic::AppsCatalog,
         ] {
             let variant = match topic {
                 Topic::HistoryList => Some("aGlzdG9yeQ"),
@@ -1750,7 +1751,12 @@ mod tests {
             }
             allowed.push(key(Some(f.member.as_str())));
         }
-        for topic in [Topic::ProviderCatalog, Topic::WorkerHealth, Topic::ExecList] {
+        for topic in [
+            Topic::ProviderCatalog,
+            Topic::WorkerHealth,
+            Topic::ExecList,
+            Topic::AppsViews,
+        ] {
             assert_eq!(
                 post_as(
                     worker,

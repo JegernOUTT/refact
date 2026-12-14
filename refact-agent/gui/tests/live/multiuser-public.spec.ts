@@ -154,6 +154,8 @@ test("a live message follows the guarded Edit action, not the new reply or neigh
   await expect(viewer.getByText(question, { exact: true })).toBeVisible();
   await button(owner, "Done").click();
   await expect(messageLinkButton(owner)).toBeFocused();
+  await button(owner, "Close message actions").click();
+  await expect(messageLinkButton(owner)).toHaveCount(0);
   await owner
     .getByRole("tabpanel")
     .getByText(question, { exact: true })

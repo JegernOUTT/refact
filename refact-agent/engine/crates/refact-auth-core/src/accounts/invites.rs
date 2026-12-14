@@ -43,6 +43,7 @@ pub enum InviteExpiry {
 #[serde(tag = "mode", rename_all = "snake_case", deny_unknown_fields)]
 pub enum InviteAccess {
     Everything {},
+    AllProject {},
     Selected { keys: BTreeSet<String> },
 }
 
@@ -415,6 +416,7 @@ impl StoredInvite {
     pub(super) fn user_invite(&self) -> UserInvite {
         let access = match &self.access {
             None | Some(InviteAccess::Everything {}) => InviteAccessSummary::Everything,
+            Some(InviteAccess::AllProject {}) => InviteAccessSummary::AllProject,
             Some(InviteAccess::Selected {
                 keys,
             }) => {
@@ -504,7 +506,7 @@ fn is_project(project: &str) -> bool {
 
 fn is_access(access: &InviteAccess) -> bool {
     match access {
-        InviteAccess::Everything {} => true,
+        InviteAccess::Everything {} | InviteAccess::AllProject {} => true,
         InviteAccess::Selected {
             keys,
         } => keys.iter().all(|key| is_access_key(key)),

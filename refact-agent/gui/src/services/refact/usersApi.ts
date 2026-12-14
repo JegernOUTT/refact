@@ -39,6 +39,7 @@ const timestamp = count.max(8_640_000_000_000_000);
 const summary = z
   .discriminatedUnion("kind", [
     z.object({ kind: z.literal("everything") }),
+    z.object({ kind: z.literal("all_project") }),
     z.object({ kind: z.literal("selected"), chats: count, tasks: count }),
   ])
   .nullable();
@@ -73,6 +74,7 @@ const key = z.custom<AccessKey>(
 );
 const grant = z.discriminatedUnion("mode", [
   z.object({ mode: z.literal("everything") }).strict(),
+  z.object({ mode: z.literal("all_project") }).strict(),
   z
     .object({
       mode: z.literal("selected"),

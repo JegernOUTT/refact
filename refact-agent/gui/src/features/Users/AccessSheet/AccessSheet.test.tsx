@@ -146,16 +146,23 @@ describe("AccessSheet", () => {
     ).toBeInTheDocument();
   });
 
-  it("explains that Everything excludes items without a recorded creator", async () => {
+  it("preserves older grants that exclude items without a recorded creator", async () => {
     const { user } = setup({ grant: { mode: "everything" } });
 
     const everything = screen.getByRole("radio", { name: "Everything" });
-    expect(everything).toBeChecked();
+    expect(everything).not.toBeChecked();
     expect(everything).toHaveAccessibleDescription(
+      /including those from before multi-user mode/,
+    );
+    const recorded = screen.getByRole("radio", {
+      name: "With a recorded creator",
+    });
+    expect(recorded).toBeChecked();
+    expect(recorded).toHaveAccessibleDescription(
       "All current and future chats and tasks with a recorded creator.",
     );
     const warning = screen.getByText(
-      "To share items without a recorded creator with maria.k, choose Selected chats and tasks.",
+      "Older chats and tasks without a recorded creator are excluded. Choose Everything to include them.",
     );
     expect(warning.textContent).not.toMatch(/\d/);
     expect(screen.queryByRole("searchbox")).toBeNull();
@@ -166,7 +173,7 @@ describe("AccessSheet", () => {
     );
 
     expect(
-      screen.queryByText(/To share items without a recorded creator/),
+      screen.queryByText(/Older chats and tasks without a recorded creator/),
     ).toBeNull();
     expect(searchBox()).toBeInTheDocument();
     expect(screen.getByText("0 selected")).toBeInTheDocument();
@@ -364,7 +371,7 @@ describe("AccessSheet", () => {
     expect(onSave).toHaveBeenCalledWith({
       projectId: "proj-a",
       accountId: "acct-maria",
-      grant: { mode: "everything" },
+      grant: { mode: "all_project" },
     });
   });
 

@@ -283,6 +283,13 @@ async fn canonical_choices_and_snapshots_cover_disk_live_task_ancestry_and_revoc
     let everything = f.access().await;
     assert!(everything.allows_chat("child") && everything.allows_task(&task.id));
     assert!(!everything.allows_chat("legacy"));
+    f.grants
+        .replace(f.id(), Some(Grant::AllProject {}))
+        .unwrap();
+    let all = f.access().await;
+    assert!(all.allows_chat("legacy") && all.allows_chat("descendant"));
+    assert!(all.allows_chat("planner") && all.allows_task(&task.id));
+    assert!(!all.allows_chat("orphan") && !all.allows_chat("cycle"));
     f.grants.replace(f.id(), None).unwrap();
     assert_eq!(f.access().await, own);
 }

@@ -10,7 +10,7 @@ import { useThreadId } from "../../features/Chat/Thread";
 import { ChatQuoteContext } from "../ChatForm/ChatQuoteContext";
 import { Portal } from "../Portal";
 import { Icon, IconButton, Tooltip } from "../ui";
-import { copySelection } from "./selectionClipboard";
+import { copyPlainText } from "../../utils/copyPlainText";
 import styles from "./SelectionToolbar.module.css";
 
 function selectionIn(root: HTMLElement | null) {
@@ -198,7 +198,7 @@ export const SelectionToolbar: React.FC<{
     write.current = token;
     const current = () => write.current === token && isCurrent();
     setActive({ ...active, status: "copying" });
-    const ok = await copySelection(active.text, current);
+    const ok = await copyPlainText(active.text, current);
     if (!current()) return;
     setActive({
       ...active,

@@ -425,6 +425,60 @@ pub(crate) async fn catalog(runtime: &AppRuntime) -> Result<serde_json::Value, S
     Ok(result)
 }
 
+fn published_ui_path(path: &str) -> bool {
+    path.starts_with("ui/") || path.starts_with("assets/")
+}
+
+pub(crate) async fn published_catalog(store: &AppStore) -> Result<serde_json::Value, String> {
+    use serde_json::json;
+
+    let mut apps = store
+        .list_published_projected(|bundle| {
+            let manifest = &bundle.manifest;
+            if !published_ui_path(&manifest.entrypoint) {
+                return None;
+            }
+            let icon = manifest
+                .icon
+                .as_deref()
+                .filter(|path| path.starts_with("lucide:") || published_ui_path(path));
+            Some(json!({
+                "slug": manifest.app_id,
+                "manifest": {
+                    "schema_version": manifest.schema_version,
+                    "app_id": manifest.app_id,
+                    "name": manifest.name,
+                    "description": manifest.description,
+                    "icon": icon,
+                    "entrypoint": manifest.entrypoint,
+                    "sources": [], "actions": [], "permissions": [],
+                },
+                "icon_artwork": icon.and_then(|_| icon::project(bundle)),
+                "revision": bundle.revision,
+                "active_revision": bundle.revision,
+            }))
+        })
+        .await?;
+    apps.sort_by(|a, b| {
+        a["manifest"]["name"]
+            .as_str()
+            .cmp(&b["manifest"]["name"].as_str())
+    });
+    Ok(json!({"apps": apps, "diagnostics": []}))
+}
+
+pub(crate) async fn published_ui(
+    store: &AppStore,
+    id: uuid::Uuid,
+    revision: &str,
+) -> Result<String, String> {
+    let mut bundle = store.published_by_id(id, revision).await?;
+    bundle.files.retain(|path, _| published_ui_path(path));
+    tokio::task::spawn_blocking(move || document::inline(&bundle))
+        .await
+        .map_err(|error| error.to_string())?
+}
+
 pub(crate) async fn work_caller(
     app: &crate::app_state::AppState,
     caller: &Caller,

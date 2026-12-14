@@ -187,9 +187,15 @@ export async function join(owner: Page, guest: Page) {
 
 export async function send(page: Page, author: typeof admin, text: string) {
   await expect(
-    page.getByTitle(`Sending as ${author.username}`, { exact: true }),
+    page.getByRole("img", {
+      name: `Sending as ${author.username}`,
+      exact: true,
+    }),
   ).toBeVisible();
-  await page.getByTestId("chat-form-textarea").fill(text);
+  await page
+    .getByTestId("chat-form-textarea")
+    .filter({ visible: true })
+    .fill(text);
   const [response] = await Promise.all([
     page.waitForResponse((res) => {
       const req = res.request();

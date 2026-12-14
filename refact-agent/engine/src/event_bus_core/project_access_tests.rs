@@ -144,6 +144,11 @@ fn redemption_publishes_exact_grants_and_only_returns_live_sessions() {
             InviteRole::User(InviteAccess::Everything {}),
             Some(Grant::Everything {}),
         ),
+        (
+            "Faye",
+            InviteRole::User(InviteAccess::AllProject {}),
+            Some(Grant::AllProject {}),
+        ),
         ("Dan", user(&[]), Some(selected(&[]))),
         ("Erin", InviteRole::Admin, None),
     ];

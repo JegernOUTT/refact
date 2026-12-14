@@ -9,9 +9,10 @@ import {
   useBusProjection,
   useBusTopic,
 } from "../../services/refact/eventBus/store";
+import { canSubscribe } from "../../services/refact/eventBus/account";
 import { encodeVariant } from "../../services/refact/eventBus/variant";
 import { selectSnapshotReceivedById } from "../Chat/Thread/selectors";
-import { useEffect, useMemo, useRef, useState } from "react";
+import { useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { useStore } from "react-redux";
 import type { AppStore } from "../../app/store";
 import { useAppearance } from "../../hooks/useAppearance";
@@ -22,6 +23,7 @@ import {
   useAppCommandMutation,
   useAppsCatalog,
   useGetAppDocumentQuery,
+  useGetPublishedAppQuery,
 } from "../../services/refact/apps";
 import type {
   AppStateScope,
@@ -103,6 +105,9 @@ export function AppSurface(props: Props) {
       </div>
     );
   }
+  if (!canSubscribe("apps.views")) {
+    return <PublishedApp key={key} appId={appId} revision={revision} />;
+  }
   return (
     <AppSurfaceView
       key={key}
@@ -112,6 +117,103 @@ export function AppSurface(props: Props) {
     />
   );
 }
+
+function PublishedApp({
+  appId,
+  revision,
+}: {
+  appId: string;
+  revision: string;
+}) {
+  const [viewId] = useState(uuidv4);
+  const { currentData, isError, refetch } = useGetPublishedAppQuery({
+    appId,
+    revision,
+    viewId,
+  });
+  return (
+    <div className={styles.root} data-app-surface={appId}>
+      {isError ? (
+        <div role="alert" className={styles.feedback}>
+          <Text>This published app is unavailable.</Text>
+          <Button onClick={() => void refetch()}>Retry</Button>
+        </div>
+      ) : currentData === undefined ? (
+        <div role="status" className={styles.feedback}>
+          Loading app…
+        </div>
+      ) : (
+        <PublishedFrame appId={appId} html={currentData} />
+      )}
+    </div>
+  );
+}
+
+function PublishedFrame({ appId, html }: { appId: string; html: string }) {
+  const { appearance } = useAppearance();
+  const [channel] = useState(createAppChannel);
+  const frame = useRef<HTMLIFrameElement>(null);
+  const [source] = useState(() =>
+    buildAppDocument({
+      html,
+      channel,
+      generation: 1,
+      appearance,
+      title: appId,
+      themeTokens: readAppThemeTokens(null),
+    }),
+  );
+  const theme = useRef(appearance);
+  const [bridge] = useState(() => {
+    let current: { state: unknown; revision: number } = {
+      state: null,
+      revision: 0,
+    };
+    return new AppBridgeHost({
+      getFrame: () => frame.current,
+      channel,
+      generation: 1,
+      handlers: {
+        ready: () => ({
+          app_id: appId,
+          ...current,
+          appearance: theme.current,
+          tokens: readAppThemeTokens(frame.current),
+        }),
+        "state.get": () => current,
+        "state.set": ({ state }) => {
+          current = { state, revision: current.revision + 1 };
+          return current;
+        },
+      },
+    });
+  });
+  useLayoutEffect(() => bridge.attach(), [bridge]);
+  useEffect(() => {
+    theme.current = appearance;
+    bridge.notify("theme", {
+      appearance,
+      tokens: readAppThemeTokens(frame.current),
+    });
+  }, [appearance, bridge]);
+  return (
+    <>
+      <Text size="1">
+        Changes stay in this view. Host actions and live sources are
+        unavailable.
+      </Text>
+      <iframe
+        ref={frame}
+        title={appId}
+        className={styles.frame}
+        sandbox={APP_IFRAME_SANDBOX}
+        referrerPolicy="no-referrer"
+        srcDoc={source}
+      />
+    </>
+  );
+}
+
 function AppSurfaceView({
   appId,
   bindingId,

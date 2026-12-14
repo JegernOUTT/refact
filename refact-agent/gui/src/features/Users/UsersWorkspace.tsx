@@ -11,6 +11,7 @@ import {
   usersApi,
 } from "../../services/refact/usersApi";
 import type { UsersData, UsersProject } from "../../services/refact/usersApi";
+import { copyLink } from "../../utils/copyPlainText";
 import { ProjectPublicLinks } from "../Sharing/PublicLinkDialog/PublicLinks";
 import { AccessSheet } from "./AccessSheet";
 import { CreateInviteDialog } from "./CreateInviteDialog";
@@ -327,15 +328,14 @@ function WorkspaceSession({
       refresh();
     }
   };
-  const copyText = async (text: string) => {
-    if (
-      !controller ||
-      controller.signal.aborted ||
-      !isCurrentUsersProject({ projectId, mount })
-    )
-      throw new Error("Copy unavailable");
-    await navigator.clipboard.writeText(text);
-  };
+  const copyText = (text: string) =>
+    copyLink(
+      text,
+      () =>
+        !!controller &&
+        !controller.signal.aborted &&
+        isCurrentUsersProject({ projectId, mount }),
+    );
 
   return (
     <>
@@ -404,7 +404,7 @@ function WorkspaceSession({
           {...dialog.opening}
           account={dialog.account}
           link={dialog.link}
-          copyText={"clipboard" in navigator ? copyText : null}
+          copyText={copyText}
           onClose={close}
         />
       )}

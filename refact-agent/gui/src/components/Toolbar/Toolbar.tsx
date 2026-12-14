@@ -290,7 +290,9 @@ export const Toolbar = ({ activeTab }: ToolbarProps) => {
         <NewSplitButton
           onCreateNewChat={() => openNewChat()}
           onCreateNewTask={onCreateNewTask}
-          onCreateNewReview={onCreateNewReview}
+          onCreateNewReview={
+            manageProjectSettings ? onCreateNewReview : undefined
+          }
         />
       </div>
 

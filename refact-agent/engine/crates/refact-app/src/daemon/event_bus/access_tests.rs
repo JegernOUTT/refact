@@ -417,6 +417,7 @@ async fn only_own_projections_and_batched_item_grants_are_admitted() {
         Topic::WorkspaceFiles,
         Topic::WorkspaceGit,
         Topic::CodeintelStatus,
+        Topic::AppsCatalog,
     ];
     let own = |topic| key(topic, &project, None, Some(&account));
     let mut keys: Vec<_> = scoped.into_iter().map(own).collect();
@@ -488,6 +489,7 @@ async fn only_own_projections_and_batched_item_grants_are_admitted() {
         key(Topic::JobsStatus, &project, Some("denied"), Some("granted")),
         key(Topic::TaskBoard, &project, None, Some("granted")),
         worker_key(Topic::WorkerHealth, &project),
+        worker_key(Topic::AppsViews, &project),
         worker_key(Topic::BrowserStatus, &project),
         worker_key(Topic::WorkspaceRoots, "different"),
         local_key(Topic::DaemonLogs),
@@ -509,6 +511,7 @@ async fn only_own_projections_and_batched_item_grants_are_admitted() {
     );
     for key in [
         own(Topic::HistoryList),
+        own(Topic::AppsCatalog),
         worker_key(Topic::BrowserStatus, &project),
     ] {
         denied(&router, &control, &admin, &mut admin_feed, &admin_id, &key).await;

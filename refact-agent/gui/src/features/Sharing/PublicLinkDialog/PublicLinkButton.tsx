@@ -6,7 +6,11 @@ import {
   publicLinkApi,
   type PublicShareTarget,
 } from "../../../services/refact/publicShareApi";
-import type { UsersProject } from "../../../services/refact/usersApi";
+import {
+  isCurrentUsersProject,
+  type UsersProject,
+} from "../../../services/refact/usersApi";
+import { copyLink } from "../../../utils/copyPlainText";
 import { selectThreadById } from "../../Chat/Thread/selectors";
 import { selectHost } from "../../Config/configSlice";
 import {
@@ -118,10 +122,13 @@ function LinkControl({
           returnFocusTo={opening.trigger}
           authority={authority}
           createLink={(request) => api.create(target, request)}
-          copyText={
-            "clipboard" in navigator
-              ? (text) => navigator.clipboard.writeText(text)
-              : null
+          copyText={(text) =>
+            copyLink(
+              text,
+              () =>
+                !opening.controller.signal.aborted &&
+                isCurrentUsersProject(project),
+            )
           }
           revokeLink={(id) => api.revoke(id)}
           existingLinks={<PublicLinks project={project} target={target} />}

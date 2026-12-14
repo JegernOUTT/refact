@@ -1,6 +1,5 @@
-// Keep the original range (and focus) intact on failure. On HTTP or when
-// permissions are denied, copy just that range as plain text via the browser.
-export async function copySelection(text: string, isCurrent: () => boolean) {
+export async function copyPlainText(text: string, isCurrent: () => boolean) {
+  if (!isCurrent()) return false;
   try {
     if (
       typeof navigator.clipboard !== "undefined" &&
@@ -28,4 +27,9 @@ export async function copySelection(text: string, isCurrent: () => boolean) {
   } finally {
     document.removeEventListener("copy", onCopy);
   }
+}
+
+export async function copyLink(text: string, isCurrent: () => boolean) {
+  if (!(await copyPlainText(text, isCurrent)))
+    throw new Error("Copy unavailable");
 }

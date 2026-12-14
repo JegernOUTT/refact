@@ -330,7 +330,7 @@ describe("CreateInviteDialog", () => {
     expect(createInvite.mock.calls).toStrictEqual([[DEFAULT_REQUEST]]);
   });
 
-  it("describes the creator requirement for Everything and sends no picked keys", async () => {
+  it("includes older chats in Everything and sends no picked keys", async () => {
     const { user, createInvite } = setup();
 
     await user.click(checkbox(BILLING));
@@ -338,7 +338,7 @@ describe("CreateInviteDialog", () => {
 
     expect(
       screen.getByText(
-        "All current and future chats and tasks with a recorded creator. Use Selected to share older items without a creator.",
+        "All current and future chats and tasks in this project, including those from before multi-user mode. Members can post in any chat they can open.",
       ),
     ).toBeInTheDocument();
     expect(screen.queryByRole("checkbox")).toBeNull();
@@ -351,7 +351,7 @@ describe("CreateInviteDialog", () => {
 
     const ready = await readyDialog();
     expect(createInvite.mock.calls).toStrictEqual([
-      [{ ...DEFAULT_REQUEST, access: { mode: "everything" } }],
+      [{ ...DEFAULT_REQUEST, access: { mode: "all_project" } }],
     ]);
     expect(within(ready).getByText("Everything")).toBeInTheDocument();
   });

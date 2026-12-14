@@ -4,6 +4,7 @@ import {
   button,
   chooseMenu,
   credentials,
+  dialogLink,
   join,
   member,
   reply,
@@ -59,6 +60,81 @@ function watchReloads(page: Page) {
     );
 }
 
+test("Everything includes project chats from before setup, new chats and live changes to access", async ({
+  page: owner,
+  remote,
+  origin,
+}) => {
+  await owner.goto(origin);
+  await button(owner, "New Chat").click();
+  await owner.getByTestId("chat-form-textarea").fill(first);
+  const [created] = await Promise.all([
+    owner.waitForResponse(
+      (res) =>
+        res.request().method() === "POST" && res.url() === `${origin}/v1/chats`,
+    ),
+    button(owner, "Send message").click(),
+  ]);
+  expect(created.ok()).toBe(true);
+  const { chat_id: oldId } = (await created.json()) as { chat_id: string };
+  await expect(
+    owner.getByRole("tabpanel").getByText(reply, { exact: true }),
+  ).toBeVisible();
+  const message = await savedUserMessage(owner, oldId);
+  await chooseMenu(owner, "Users");
+  await button(owner, "Turn on multi-user mode…").click();
+  await credentials(owner, admin, "Turn on and sign in");
+  await workspace(owner, admin, "owner");
+  const newId = await startChat(owner, admin, second);
+  await chooseMenu(owner, "Users");
+  await button(owner, "Invite people").click();
+  await owner
+    .getByRole("dialog")
+    .getByText("Everything", { exact: true })
+    .click();
+  await expect(owner.getByRole("radio", { name: "Everything" })).toBeChecked();
+  await button(owner, "Create link").click();
+  const guest = await remote();
+  await guest.goto(await dialogLink(owner, "Invite link", "invite"));
+  await credentials(guest, member, "Create account and sign in");
+  await workspace(guest, member);
+  await button(owner, "Done").click();
+  await guest.goto(`${origin}/#/dashboard`);
+  const oldRow = guest.getByTestId(`stream-row-${oldId}`);
+  const newRow = guest.getByTestId(`stream-row-${newId}`);
+  await expect(newRow).toBeVisible();
+  await expect(oldRow).toBeVisible();
+  expect(await readStatus(guest, message)).toBe(200);
+  await guest.reload();
+  await expect(oldRow).toBeVisible();
+  await oldRow.getByRole("link").click();
+  await expect(
+    guest.getByRole("tabpanel").getByText(first, { exact: true }),
+  ).toBeVisible();
+  await guest.goto(`${origin}/#/dashboard`);
+  await expect(newRow).toBeVisible();
+  const noReloads = watchReloads(guest);
+  const manage = owner.getByRole("button", { name: /^Manage access for bob:/ });
+  const change = async (name: string) => {
+    await manage.click();
+    await owner.getByRole("dialog").getByText(name, { exact: true }).click();
+    await expect(owner.getByRole("radio", { name, exact: true })).toBeChecked();
+    await button(owner, "Save access").click();
+    await expect(button(owner, "Save access")).toHaveCount(0);
+  };
+  await change("Selected chats and tasks");
+  await expect(oldRow).toHaveCount(0);
+  await expect(newRow).toHaveCount(0);
+  expect(await readStatus(guest, message)).toBe(403);
+  await change("Everything");
+  await expect(oldRow).toBeVisible();
+  await expect(newRow).toBeVisible();
+  await button(owner, "Back").click();
+  const later = await startChat(owner, admin, "Plan the next meeting.");
+  await expect(guest.getByTestId(`stream-row-${later}`)).toBeVisible();
+  noReloads();
+});
+
 test("a new member creates and reopens their first chat without access to an admin's private chat", async ({
   owner,
   remote,
@@ -74,6 +150,19 @@ test("a new member creates and reopens their first chat without access to an adm
   await join(owner, guest);
   const privateId = await startChat(owner, admin, first);
   const ownId = await startChat(guest, member, second);
+  await expect(
+    guest.getByText(/Review unavailable|Stack unavailable/),
+  ).toHaveCount(0);
+  await expect(button(guest, "Browser")).toHaveCount(0);
+  await expect(
+    guest.getByRole("button", { name: /^Buddy|^Worktree scope:/ }),
+  ).toHaveCount(0);
+  await button(guest, "More new actions").click();
+  await expect(guest.getByRole("menuitem", { name: "New Task" })).toBeVisible();
+  await expect(guest.getByRole("menuitem", { name: "New Review" })).toHaveCount(
+    0,
+  );
+  await guest.keyboard.press("Escape");
   await expect(button(guest, "Share chat")).toHaveCount(0);
   await expect(button(guest, "Public link to this chat")).toHaveCount(0);
   await guest.goto(`${origin}/#/dashboard`);
@@ -84,12 +173,156 @@ test("a new member creates and reopens their first chat without access to an adm
   await expect(
     guest.getByRole("tabpanel").getByText(second, { exact: true }),
   ).toBeVisible();
+  await expect(guest).toHaveURL(`${origin}/#/chat/${ownId}`);
+  const noReloads = watchReloads(guest);
+  const [checked, restarted] = await Promise.all([
+    guest.waitForResponse(`${origin}/v1/auth/whoami`),
+    guest.waitForResponse(`${origin}/v1/event-bus`),
+    guest.evaluate(() => {
+      window.dispatchEvent(
+        new StorageEvent("storage", {
+          key: "refact:browser-session-changed",
+          newValue: "fixture-change",
+        }),
+      );
+    }),
+  ]);
+  expect(checked.status()).toBe(200);
+  expect(restarted.status()).toBe(200);
+  await expect(
+    guest.getByRole("tabpanel").getByText(second, { exact: true }),
+  ).toBeVisible();
+  await expect(guest).toHaveURL(`${origin}/#/chat/${ownId}`);
+  noReloads();
   await guest.reload();
   await expect(
     guest.getByRole("tabpanel").getByText(second, { exact: true }),
   ).toBeVisible();
   expect(management).toEqual([]);
 });
+
+for (const daemon of [false, true]) {
+  test.describe(daemon ? "daemon Apps" : "standalone Apps", () => {
+    test.use({ daemon });
+
+    test("Selected members run published Apps without drafts, host state or management commands", async ({
+      owner,
+      remote,
+      engine,
+    }) => {
+      const base = engine.origin + engine.mount;
+      const command = async (data: Record<string, string>) => {
+        const response = await owner.request.post(`${base}v1/apps/commands`, {
+          data,
+          maxRedirects: 0,
+        });
+        expect(response.status(), data.action).toBe(200);
+        return (await response.json()) as {
+          revision: string;
+          manifest: { app_id: string };
+        };
+      };
+      const app = await command({
+        action: "create",
+        slug: "agenda",
+        name: "Agenda",
+      });
+      const app_id = app.manifest.app_id;
+      await command({ action: "create", slug: "draft", name: "Unpublished" });
+      const guest = await remote();
+      await join(owner, guest);
+      await button(guest, "Apps").click();
+      const panel = guest.getByRole("region", { name: "Apps" });
+      await expect(panel).toBeVisible();
+      await expect(
+        panel.getByText(/No apps yet|No published apps/),
+      ).toBeVisible();
+      const change = (expected_revision: string, content: string) =>
+        command({
+          action: "write_file",
+          app_id,
+          expected_revision,
+          path: "ui/index.html",
+          content,
+        });
+      const edited = await change(
+        app.revision,
+        `<main>Agenda</main><button>Update</button>
+        <script>const sdk = window.refactApp;
+        sdk.ready().then(async () => {
+          const state = await sdk.getState();
+          const denied = await sdk.requestAction('update').then(() => false, e => e.code === 'unsupported');
+          if (state === null && denied) document.querySelector('main').textContent = 'Published meeting';
+        });
+        document.querySelector('button').onclick = async () => {
+          await sdk.setState({day:'Tuesday'});
+          document.querySelector('main').textContent = (await sdk.getState()).day;
+        };</script>`,
+      );
+      await command({
+        action: "publish",
+        app_id,
+        expected_revision: edited.revision,
+      });
+      await change(edited.revision, "<main>Unpublished changes</main>");
+      const open = button(guest, "Open Agenda");
+      await expect(open).toBeVisible();
+      await expect(panel.getByText("Unpublished")).toHaveCount(0);
+      await expect(
+        panel.getByRole("button", { name: /Remove|Details|Public link/ }),
+      ).toHaveCount(0);
+      const privileged: string[] = [];
+      guest.on("request", (request) => {
+        const path = new URL(request.url()).pathname;
+        if (/\/v1\/apps\/(commands|[^/]+\/document)$/.test(path))
+          privileged.push(path);
+      });
+      const [document] = await Promise.all([
+        guest.waitForResponse(
+          `${base}v1/apps/${app_id}/published?revision=${edited.revision}`,
+        ),
+        open.click(),
+      ]);
+      expect(document.status()).toBe(200);
+      const data = (await document.json()) as { html: string };
+      expect(Object.keys(data).sort()).toEqual(["app_id", "html", "revision"]);
+      expect(data.html).not.toContain("Unpublished changes");
+      const frame = guest.locator(`[data-app-surface="${app_id}"] iframe`);
+      await expect(frame).toHaveAttribute("sandbox", "allow-scripts");
+      const appPage = frame.contentFrame();
+      await expect(appPage.locator("main")).toHaveText("Published meeting");
+      await appPage.getByRole("button", { name: "Update" }).click();
+      await expect(appPage.locator("main")).toHaveText("Tuesday");
+      await button(guest, "Close Agenda").click();
+      await expect(frame).toHaveCount(0);
+      await open.click();
+      await expect(appPage.locator("main")).toHaveText("Published meeting");
+      expect(privileged).toEqual([]);
+      const anonymous = await remote();
+      await anonymous.goto(base);
+      expect(await readStatus(anonymous, document.url())).toBe(401);
+      const refused = await guest.evaluate(async (id) => {
+        const host = await fetch(`v1/apps/${id}/document`);
+        const remove = await fetch("v1/apps/commands", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({
+            action: "remove",
+            app_id: id,
+            expected_revision: "not-a-revision",
+          }),
+        });
+        return [host.status, remove.status];
+      }, app_id);
+      expect(refused).toEqual([403, 403]);
+      await chooseMenu(guest, "Sign out");
+      await expect(
+        guest.getByRole("heading", { name: "Sign in to Refact" }),
+      ).toBeVisible();
+      await expect(frame).toHaveCount(0);
+    });
+  });
+}
 
 test("granting a private chat enables a named live conversation; revocation closes it and denies REST reads", async ({
   owner,

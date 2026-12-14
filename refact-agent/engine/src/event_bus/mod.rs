@@ -46,7 +46,10 @@ pub fn account_scoped(topic: Topic) -> bool {
     topic.access_class() == refact_runtime_api::event_bus::topic_access::AccessClass::OwnList
         || matches!(
             topic,
-            Topic::WorkspaceFiles | Topic::WorkspaceGit | Topic::CodeintelStatus
+            Topic::WorkspaceFiles
+                | Topic::WorkspaceGit
+                | Topic::CodeintelStatus
+                | Topic::AppsCatalog
         )
 }
 

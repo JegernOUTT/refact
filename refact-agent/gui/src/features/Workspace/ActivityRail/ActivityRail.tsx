@@ -329,8 +329,12 @@ export function ActivityRail() {
         );
       })}
       <AppRail className={styles.button} />
-      <BrowserRail className={styles.button} />
-      <BuddyRailButton className={styles.bottomSlot} />
+      {canSubscribe("browser.status") && (
+        <BrowserRail className={styles.button} />
+      )}
+      {canSubscribe("buddy.state") && (
+        <BuddyRailButton className={styles.bottomSlot} />
+      )}
     </nav>
   );
 }

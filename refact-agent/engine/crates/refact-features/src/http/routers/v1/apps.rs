@@ -20,6 +20,30 @@ fn error(message: String) -> Error {
         Json(json!({"error":message})),
     )
 }
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct PublishedQuery {
+    revision: String,
+}
+
+pub async fn published(
+    axum::Extension(identity): axum::Extension<refact_lsp::http::multiuser::RequestIdentity>,
+    Path(id): Path<uuid::Uuid>,
+    Query(query): Query<PublishedQuery>,
+) -> Result<impl axum::response::IntoResponse, StatusCode> {
+    let root = identity.root.as_deref().ok_or(StatusCode::FORBIDDEN)?;
+    let store = refact_apps_core::AppStore::open(root)
+        .await
+        .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?;
+    let html = apps::published_ui(&store, id, &query.revision)
+        .await
+        .map_err(|_| StatusCode::NOT_FOUND)?;
+    Ok((
+        [(axum::http::header::CACHE_CONTROL, "private, no-store")],
+        Json(json!({"app_id": id, "revision": query.revision, "html": html})),
+    ))
+}
+
 #[derive(Default, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct DocumentQuery {

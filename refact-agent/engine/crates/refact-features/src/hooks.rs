@@ -171,6 +171,7 @@ pub(crate) fn routes(router: Router<AppState>, _app: &AppState) -> Router<AppSta
         .nest("/scheduler/credentials", automation_credentials::router())
         .route("/hooks/fire", post(hooks::handle_v1_hooks_fire))
         .route("/apps/:app_id/document", get(apps::document))
+        .route("/apps/:app_id/published", get(apps::published))
         .route(
             "/apps/commands",
             post(apps::commands).layer(axum::extract::DefaultBodyLimit::disable()),

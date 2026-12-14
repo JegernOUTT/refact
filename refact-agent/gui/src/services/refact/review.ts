@@ -6,6 +6,7 @@ import type { RootState } from "../../app/store";
 import { buildApiUrlFromState } from "./apiUrl";
 import { isObjectLike } from "../../utils/isObjectLike";
 import { useBusProjection } from "./eventBus/store";
+import { canSubscribe } from "./eventBus/account";
 
 /*
  * Wire types mirror `refact-review-core/src/types.rs` exactly (serde
@@ -1101,7 +1102,7 @@ function useReviewProjection<T>(
   validate: (value: unknown) => value is T,
   shape: string,
 ) {
-  const enabled = skip !== true && !!id;
+  const enabled = skip !== true && !!id && canSubscribe(topic);
   const interest = useMemo(
     () => (enabled ? { topic, resource_id: id, variant } : undefined),
     [enabled, topic, id, variant],
