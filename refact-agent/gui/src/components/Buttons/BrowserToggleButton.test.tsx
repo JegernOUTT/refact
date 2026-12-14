@@ -1,6 +1,6 @@
 import { http, HttpResponse } from "msw";
 import { act } from "react-dom/test-utils";
-import { describe, expect, it, vi } from "vitest";
+import { describe, expect, it, onTestFinished, vi } from "vitest";
 import {
   browserEventBus,
   browserStatusKey,
@@ -12,6 +12,7 @@ import {
   selectBrowserStatusProjection,
   selectProjectBrowserStatus,
 } from "../../features/Browser/browserViews";
+import { setEventBusAccount } from "../../services/refact/eventBus/account";
 import { requestBusTopicReset } from "../../services/refact/eventBus/store";
 import { server } from "../../utils/mockServer";
 import {
@@ -24,6 +25,7 @@ import {
 import {
   openTab,
   selectBrowserViewOwners,
+  selectVisibleSurfaceKeys,
   showBrowserTabForChat,
 } from "../../features/Workspace/workspaceSlice";
 import { BrowserToggleButton } from "./BrowserToggleButton";
@@ -193,18 +195,29 @@ describe("Composer browser toggle", () => {
     ).toHaveAccessibleDescription("Tab limit reached");
   });
 
-  it("creates a new tab for a chat without tabs and opens it", async () => {
-    const { store, chatId, requests } = setup(() => [
-      tab("tab-other", { last_chat: "someone-else", last_used_ms: 30 }),
-    ]);
-    fireEvent.click(screen.getByRole("button", { name: "Show browser" }));
-    await waitFor(() =>
-      expect(selectBrowserViewOwners(store.getState())).toEqual({
-        "tab-new": chatId,
-      }),
-    );
-    expect(requests).toEqual([{ op: "new", chat_id: chatId }]);
-  });
+  it.each(["host", "admin"])(
+    "creates and shows a new tab beside the current chat for the %s",
+    async (role) => {
+      if (role === "admin") {
+        setEventBusAccount({ id: "signed-in", role });
+        onTestFinished(() => setEventBusAccount(null));
+      }
+      const { store, chatId, requests } = setup(() => [
+        tab("tab-other", { last_chat: "someone-else", last_used_ms: 30 }),
+      ]);
+      fireEvent.click(screen.getByRole("button", { name: "Show browser" }));
+      await waitFor(() =>
+        expect(selectBrowserViewOwners(store.getState())).toEqual({
+          "tab-new": chatId,
+        }),
+      );
+      expect(requests).toEqual([{ op: "new", chat_id: chatId }]);
+      expect(selectVisibleSurfaceKeys(store.getState())).toEqual([
+        `chat:${chatId}`,
+        "browser:tab-new",
+      ]);
+    },
+  );
 
   it("offers to show the browser when the chat only has dead views and replaces them in one click", async () => {
     const { store, chatId, requests } = setup((chatId) => [

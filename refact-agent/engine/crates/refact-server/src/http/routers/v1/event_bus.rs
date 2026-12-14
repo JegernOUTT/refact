@@ -1712,6 +1712,52 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn project_browser_events_require_a_current_admin_session() {
+        let f = SignedIn::new().await;
+        let subscribe = |token: &str| {
+            f.worker.router.clone().oneshot(
+                browser(token)
+                    .method("POST")
+                    .uri("/browser/project/events/subscribe")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from("{}"))
+                    .unwrap(),
+            )
+        };
+        assert_eq!(
+            subscribe(&f.token).await.unwrap().status(),
+            StatusCode::FORBIDDEN
+        );
+        let live = subscribe(&f.admin).await.unwrap();
+        assert_eq!(live.status(), StatusCode::OK);
+        let first = tokio::time::timeout(Duration::from_secs(5), live.into_body().data())
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+        let (_, data) = std::str::from_utf8(&first)
+            .unwrap()
+            .split_once("data: ")
+            .unwrap();
+        let snapshot: Value = serde_json::from_str(data).unwrap();
+        assert_eq!(snapshot["type"], "snapshot");
+
+        let queued = subscribe(&f.admin).await.unwrap();
+        assert_eq!(queued.status(), StatusCode::OK);
+        f.accounts.sign_out(&f.admin).unwrap();
+        assert!(
+            tokio::time::timeout(Duration::from_secs(5), queued.into_body().data())
+                .await
+                .unwrap()
+                .is_none()
+        );
+        assert_eq!(
+            subscribe(&f.admin).await.unwrap().status(),
+            StatusCode::UNAUTHORIZED
+        );
+    }
+
+    #[tokio::test]
     async fn user_controls_require_project_membership_exact_account_keys_and_session() {
         let f = SignedIn::new().await;
         let worker = &f.worker;
@@ -1755,6 +1801,7 @@ mod tests {
             Topic::ProviderCatalog,
             Topic::WorkerHealth,
             Topic::ExecList,
+            Topic::BrowserStatus,
             Topic::AppsViews,
         ] {
             assert_eq!(
@@ -1789,10 +1836,7 @@ mod tests {
         );
         assert!(hub.current_keys(&id).is_empty());
         let (_stream, admin_id) = stream_as(worker, &f.admin).await;
-        for denied in [
-            event_bus::project_key(&worker.app.gcx, Topic::BrowserStatus),
-            f.key(Topic::HistoryList),
-        ] {
+        for denied in [f.key(Topic::BrowserSelection), f.key(Topic::HistoryList)] {
             assert_eq!(
                 post_as(
                     worker,
@@ -1805,16 +1849,20 @@ mod tests {
         }
         let shared = event_bus::project_key(&worker.app.gcx, Topic::HistoryList);
         let terminals = event_bus::project_key(&worker.app.gcx, Topic::ExecList);
+        let browser = event_bus::project_key(&worker.app.gcx, Topic::BrowserStatus);
         assert_eq!(
             post_as(
                 worker,
                 &f.admin,
-                json!({"connection_id":admin_id,"request_id":1,"replace":[shared, terminals]})
+                json!({"connection_id":admin_id,"request_id":1,"replace":[shared, terminals, browser]})
             )
             .await,
             StatusCode::OK
         );
-        assert_eq!(hub.current_keys(&admin_id), [shared, terminals].into());
+        assert_eq!(
+            hub.current_keys(&admin_id),
+            [shared, terminals, browser].into()
+        );
     }
 
     #[tokio::test]

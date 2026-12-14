@@ -7,11 +7,14 @@ use axum::body::Bytes;
 use axum::extract::{rejection::BytesRejection, State};
 use axum::http::{header, StatusCode};
 use axum::response::Response;
+use axum::Extension;
+use futures::StreamExt;
 use hyper::Body;
 use refact_browser::shell::events::{Envelope, Read, Resume, ShellEvent, ShellEvents};
 use serde::Deserialize;
 
 use crate::app_state::AppState;
+use crate::http::multiuser::RequestIdentity;
 use crate::integrations::browser_runtime::{
     project_browser::{find_project_runtime, ProjectBrowserScope},
     runtime_owner_record,
@@ -56,6 +59,7 @@ struct Subscribe {
 
 pub(super) async fn subscribe(
     State(app): State<AppState>,
+    Extension(identity): Extension<RequestIdentity>,
     bytes: Result<Bytes, BytesRejection>,
 ) -> Response {
     let bytes = match bytes {
@@ -63,12 +67,12 @@ pub(super) async fn subscribe(
         Err(e) => return super::error(e.status(), "invalid_request", e.body_text()),
     };
     match super::parse::<Subscribe>(bytes) {
-        Ok(body) => open(app, body.resume).await,
+        Ok(body) => open(app, body.resume, identity).await,
         Err(response) => response,
     }
 }
 
-pub(in crate::http::routers::v1) async fn open(app: AppState, resume: Option<Resume>) -> Response {
+async fn open(app: AppState, resume: Option<Resume>, identity: RequestIdentity) -> Response {
     if app.runtime.shutdown_flag.load(Ordering::Acquire) {
         return super::error(
             StatusCode::SERVICE_UNAVAILABLE,
@@ -148,6 +152,11 @@ pub(in crate::http::routers::v1) async fn open(app: AppState, resume: Option<Res
             yield wire(Envelope::new(None, 0, 1, Arc::new(ShellEvent::RuntimeChanged { new_runtime_id })));
         }
     };
+    let identity = Arc::new(identity);
+    let stream = stream.take_while(move |_| {
+        let identity = identity.clone();
+        async move { identity.revalidate().await }
+    });
     axum::http::Response::builder()
         .header(header::CONTENT_TYPE, "text/event-stream")
         .header(header::CACHE_CONTROL, "no-store")

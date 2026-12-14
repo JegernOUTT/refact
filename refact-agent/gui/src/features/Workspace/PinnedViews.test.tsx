@@ -1,6 +1,7 @@
 import { act } from "react-dom/test-utils";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { setUpStore } from "../../app/store";
+import { setEventBusAccount } from "../../services/refact/eventBus/account";
 import { fireEvent, render, screen } from "../../utils/test-utils";
 import {
   collectTabIds,
@@ -122,6 +123,7 @@ function setup(node = root) {
 }
 afterEach(() => {
   act(() => pointerDragController.cancel());
+  setEventBusAccount(null);
 });
 
 describe("linked view placement", () => {
@@ -351,6 +353,18 @@ describe("linked view placement", () => {
       leaf("browser", "browser:home"),
     );
   });
+  it.each(["admin", "user"] as const)(
+    "shows only permitted browser actions in the %s pin menu",
+    async (role) => {
+      setEventBusAccount({ id: "signed-in", role });
+      const { user } = setup(chat);
+      await user.click(screen.getByRole("button", { name: "Pin a view" }));
+      await screen.findByRole("menuitem", { name: "Stats" });
+      expect(
+        screen.queryByRole("menuitem", { name: "New browser tab" }) !== null,
+      ).toBe(role === "admin");
+    },
+  );
   it("disables pinning without loading browser actions until the first message", async () => {
     const store = setUpStore({ pages: [{ name: "chat" }] });
     store.dispatch(newOrdinaryChat());

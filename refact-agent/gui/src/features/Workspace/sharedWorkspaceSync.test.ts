@@ -29,7 +29,9 @@ import {
 } from "./sharedWorkspaceApi";
 import { createWorkspaceSync } from "./sharedWorkspaceSync";
 import {
+  selectVisibleSurfaceKeys,
   selectVisibleThreadIds,
+  showBrowserTabForChat,
   setDockWidth,
   splitPaneWithSurface,
   setActiveTab,
@@ -173,6 +175,59 @@ describe("shared workspaces", () => {
     },
   );
 
+  it("still saves the host's browser layout", async () => {
+    const api = service(entry());
+    const { store, sync } = client(api);
+    await sync.open("default", () => false);
+    store.dispatch(showBrowserTabForChat({ chatId: "alpha", tabId: "tab-a" }));
+    await sync.save();
+    expect(
+      api.data.get("default")?.layout.groups["chat:alpha"]?.root,
+    ).toMatchObject({
+      kind: "split",
+      children: [{ tabIds: ["chat:alpha"] }, { tabIds: ["browser:tab-a"] }],
+    });
+  });
+  it("keeps an admin's browser beside the chat without publishing it to a shared layout", async () => {
+    setEventBusAccount({ id: "alice", role: "admin" });
+    const team = entry("team", "Review", "beta");
+    const api = service(entry(), team);
+    const { store, sync } = client(api);
+    await sync.open("team", () => false);
+    store.dispatch(showBrowserTabForChat({ chatId: "beta", tabId: "tab-a" }));
+    await sync.save();
+    expect(api.save).not.toHaveBeenCalled();
+    store.dispatch(renameWorkspace({ id: "team", name: "Reviewed" }));
+    await sync.save();
+    expect(api.data.get("team")).toEqual({
+      ...team,
+      name: "Reviewed",
+      revision: 2,
+    });
+    const peer = entry("team", "Reviewed", "beta");
+    peer.layout.tabs.push("chat:other");
+    Object.assign(
+      peer.layout.groups,
+      entry("team", "Reviewed", "other").layout.groups,
+    );
+    api.data.set("team", { ...peer, revision: 3 });
+    await sync.refresh();
+    expect(store.getState().workspace.tabs).toEqual([
+      "chat:beta",
+      "chat:other",
+    ]);
+    expect(selectVisibleSurfaceKeys(store.getState())).toEqual([
+      "chat:beta",
+      "browser:tab-a",
+    ]);
+    api.data.set("team", {
+      ...entry("team", "Reviewed", "other"),
+      revision: 4,
+    });
+    await sync.refresh();
+    expect(store.getState().workspace.tabs).toEqual(["chat:other"]);
+    expect(selectVisibleSurfaceKeys(store.getState())).toEqual(["chat:other"]);
+  });
   it("keeps a member's published app local while the shared workspace changes", async () => {
     setEventBusAccount({ id: "alice", role: "user" });
     const api = service(entry(), entry("team", "Review", "beta"));

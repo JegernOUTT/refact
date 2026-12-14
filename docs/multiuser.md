@@ -41,7 +41,7 @@ that result.
 | Caller | How Refact recognises it | What it may do |
 | --- | --- | --- |
 | **Owner** | The host machine itself: a browser on the host at `localhost`, a VS Code or JetBrains panel, the daemon token, or the daemon's shared password. The owner never signs in. | Everything, including host-level operations: engine update, runtime selection, bind address and shutdown. |
-| **Admin** | A signed-in account with the admin role. | Project administration, terminal tabs, the Users page, roles, invites, reset links, named access and public links. Not host-level controls such as engine updates or shutdown. |
+| **Admin** | A signed-in account with the admin role. | Project administration, terminal tabs, the project browser, the Users page, roles, invites, reset links, named access and public links. Not host-level controls such as engine updates or shutdown. |
 | **User** | A signed-in account with the user role. | Only the [operations allowed for users](#what-a-user-cannot-reach), under the conditions listed there. For chats and tasks, they must also have started them or been granted access. |
 | **Public link visitor** | Anyone holding a public link. No sign-in and no account. | Read the one message, chat or published App the link points to. Nothing else. |
 
@@ -53,6 +53,11 @@ machine gives you admin rights, not host-level controls.
 In the browser, admins and the owner can open a terminal, read running process
 output, send input to interactive sessions and stop processes. Sharing a chat with
 an ordinary user does not share its terminal tabs.
+
+The **Browser** button opens the project browser beside the current chat. The
+owner and signed-in admins share its tabs, site sessions, history and downloads.
+For signed-in admins, the pane stays local to their view and is not added to
+shared layouts. Sharing a chat or publishing a link does not grant browser access.
 
 With the mode on, a request is resolved in this order, the same in both runtimes:
 
@@ -84,7 +89,7 @@ refused for users, so a route added later is closed until someone classifies it.
 | Knowledge and Code Intelligence | Read only |
 | File and Git panels | Allowed, except paths under `.refact/` |
 | Settings, providers, integrations, MCP, marketplaces, privacy, scheduler, raw trajectory files, Users, access | Refused |
-| Terminal and direct command execution | Refused |
+| Terminal, direct command execution and the project browser | Refused |
 
 Two chat commands that insert arbitrary messages, `deliver_messages` and
 `restore_messages`, are refused for users. The activity, attention, worktrees,

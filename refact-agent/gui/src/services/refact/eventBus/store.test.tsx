@@ -135,8 +135,10 @@ describe("account-aware project subscriptions", () => {
         "apps.views",
         "exec.list",
         "exec.process",
+        "browser.status",
+        "browser.frame",
       ];
-      const host = ["browser.status", "daemon.runtime"];
+      const host = ["browser.selection", "daemon.runtime"];
       for (const interest of lists)
         store.dispatch(subscribeToBus(interest, receive));
       store.dispatch(
@@ -146,7 +148,9 @@ describe("account-aware project subscriptions", () => {
         const interest =
           topic === "exec.process"
             ? { topic, chat_id: "a", resource_id: "session", variant: "raw" }
-            : { topic };
+            : topic === "browser.frame" || topic === "browser.selection"
+              ? { topic, resource_id: "resource" }
+              : { topic };
         store.dispatch(subscribeToBus(interest, other));
       }
       store.dispatch(subscribeToBus({ topic: "catalog.caps" }, other));

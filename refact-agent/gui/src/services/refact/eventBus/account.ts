@@ -79,8 +79,6 @@ const hostTopics: ReadonlySet<Topic> = new Set<Topic>([
   "daemon.update",
   "daemon.runtime",
   "daemon.settings",
-  "browser.status",
-  "browser.frame",
   "browser.selection",
 ]);
 

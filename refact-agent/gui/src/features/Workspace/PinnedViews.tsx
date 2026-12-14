@@ -16,6 +16,7 @@ import { Button, Icon, IconButton, Menu, Popover } from "../../components/ui";
 import { useAppDispatch, useAppSelector } from "../../hooks";
 import { hasUsableEngineEndpoint } from "../../services/refact/apiUrl";
 import { useAppsCatalog } from "../../services/refact/apps";
+import { canSubscribe } from "../../services/refact/eventBus/account";
 import { openRequestedApp } from "../Apps/appWorkspacePersistence";
 import {
   browserTabOwnerChatId,
@@ -147,31 +148,37 @@ function PinOptions({
           <Menu.Separator />
         </>
       )}
-      <Menu.Label>Browser</Menu.Label>
-      {hidden?.map((tab) => (
-        <Menu.Item
-          key={tab.tab_id}
-          disabled={browserFull}
-          onSelect={() =>
-            dispatch(openBrowserTabForChat({ chatId, tabId: tab.tab_id }))
-          }
-        >
-          <Icon icon={Globe} size="sm" />
-          <span className="rf-truncate">{browserTabTitle(tab)}</span>
-        </Menu.Item>
-      ))}
-      <Menu.Item
-        disabled={browserFull || browser.pending || !ready}
-        onSelect={(event) => {
-          event.preventDefault();
-          void browser.createTabForChat(chatId, status);
-        }}
-      >
-        <Icon icon={Plus} size="sm" />
-        {browser.pending ? "Opening…" : "New browser tab"}
-      </Menu.Item>
-      {browser.error && <Menu.Label role="alert">{browser.error}</Menu.Label>}
-      <Menu.Separator />
+      {canSubscribe("browser.status") && (
+        <>
+          <Menu.Label>Browser</Menu.Label>
+          {hidden?.map((tab) => (
+            <Menu.Item
+              key={tab.tab_id}
+              disabled={browserFull}
+              onSelect={() =>
+                dispatch(openBrowserTabForChat({ chatId, tabId: tab.tab_id }))
+              }
+            >
+              <Icon icon={Globe} size="sm" />
+              <span className="rf-truncate">{browserTabTitle(tab)}</span>
+            </Menu.Item>
+          ))}
+          <Menu.Item
+            disabled={browserFull || browser.pending || !ready}
+            onSelect={(event) => {
+              event.preventDefault();
+              void browser.createTabForChat(chatId, status);
+            }}
+          >
+            <Icon icon={Plus} size="sm" />
+            {browser.pending ? "Opening…" : "New browser tab"}
+          </Menu.Item>
+          {browser.error && (
+            <Menu.Label role="alert">{browser.error}</Menu.Label>
+          )}
+          <Menu.Separator />
+        </>
+      )}
       <Menu.Label>Apps</Menu.Label>
       {apps.map(({ appId, name, bindingId }) => (
         <Menu.Item

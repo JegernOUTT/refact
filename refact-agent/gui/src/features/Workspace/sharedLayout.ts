@@ -1,5 +1,8 @@
 import type { RootState } from "../../app/store";
-import { canSubscribe } from "../../services/refact/eventBus/account";
+import {
+  canSubscribe,
+  getEventBusAccount,
+} from "../../services/refact/eventBus/account";
 import { projectWorkspaceLayout } from "../../utils/chatUiPersistence";
 import {
   collectTabIds,
@@ -17,7 +20,11 @@ import {
 } from "./namedWorkspaces";
 import { sharedWorkspacesReceived } from "./sharedWorkspaceStatus";
 import { isAppSurface, isBrowserTabSurface, isChatSurface } from "./surfaceKey";
-import type { WorkspaceLayout } from "./workspaceSlice";
+import {
+  insertBrowserTabInWorkspace,
+  selectBrowserWindows,
+  type WorkspaceLayout,
+} from "./workspaceSlice";
 
 export type SharedLayout = Pick<
   WorkspaceLayout,
@@ -45,7 +52,9 @@ export const shareableSurface = (key: string) =>
   /^file:(?:\/|[a-zA-Z]:[\\/])/u.test(key);
 
 const sharedByCaller = (key: string) =>
-  shareableSurface(key) && (!isAppSurface(key) || canSubscribe("apps.views"));
+  shareableSurface(key) &&
+  (!isBrowserTabSurface(key) || getEventBusAccount() === null) &&
+  (!isAppSurface(key) || canSubscribe("apps.views"));
 
 export function portableWorkspace(
   { id, name, layout }: NamedWorkspace,
@@ -102,7 +111,9 @@ function withLocalTabs(
   local?: WorkspaceLayout,
 ): WorkspaceLayout {
   if (!local) return remote;
-  const keys = [...surfaces(local)].filter((key) => !sharedByCaller(key));
+  const keys = [...surfaces(local)].filter(
+    (key) => !sharedByCaller(key) && !isBrowserTabSurface(key),
+  );
   const active = local.activeTabId
     ? local.groups[local.activeTabId]
     : undefined;
@@ -125,6 +136,20 @@ function withLocalTabs(
       };
     if (selected !== undefined || !result.activeTabId)
       result.activeTabId = selected ?? keys[0];
+  }
+  if (getEventBusAccount()?.role === "admin") {
+    for (const { chatId, tabIds, activeTabId } of selectBrowserWindows({
+      workspace: local,
+    })) {
+      for (const tabId of tabIds) {
+        insertBrowserTabInWorkspace(result, {
+          chatId,
+          tabId,
+          activate: tabId === activeTabId,
+          automatic: true,
+        });
+      }
+    }
   }
   return result;
 }

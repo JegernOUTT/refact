@@ -491,13 +491,22 @@ async fn only_own_projections_and_batched_item_grants_are_admitted() {
         worker_key(Topic::WorkerHealth, &project),
         worker_key(Topic::AppsViews, &project),
         worker_key(Topic::BrowserStatus, &project),
+        key(Topic::BrowserFrame, &project, None, Some("tab-a")),
         worker_key(Topic::WorkspaceRoots, "different"),
         local_key(Topic::DaemonLogs),
     ] {
         denied(&router, &control, &member, &mut feed, &id, &key).await;
     }
     let (mut admin_feed, admin_id) = open(&router, &path, &admin).await;
-    let shared = json!({"connection_id":admin_id, "request_id":1, "replace":[worker_key(Topic::HistoryList, &project),worker_key(Topic::WorkerHealth, &project)]});
+    let shared = json!({
+        "connection_id": admin_id, "request_id": 1,
+        "replace": [
+            worker_key(Topic::HistoryList, &project),
+            worker_key(Topic::WorkerHealth, &project),
+            worker_key(Topic::BrowserStatus, &project),
+            key(Topic::BrowserFrame, &project, None, Some("tab-a")),
+        ]
+    });
     assert_eq!(
         send(&router, &control, &admin, shared).await.status(),
         StatusCode::OK
@@ -512,7 +521,7 @@ async fn only_own_projections_and_batched_item_grants_are_admitted() {
     for key in [
         own(Topic::HistoryList),
         own(Topic::AppsCatalog),
-        worker_key(Topic::BrowserStatus, &project),
+        key(Topic::BrowserSelection, &project, None, Some("granted")),
     ] {
         denied(&router, &control, &admin, &mut admin_feed, &admin_id, &key).await;
     }

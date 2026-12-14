@@ -49,6 +49,7 @@ fn router(app: AppState) -> Router {
             .route("/auth/enable", post(caller))
             .route("/shared/:code", get(public_caller))
             .route("/browser/project/viewer/release", post(caller))
+            .route("/browser/start", post(caller))
             .route("/auth/login", post(caller))
             .route("/tools", get(caller))
             .route("/users", get(caller))
@@ -138,15 +139,17 @@ async fn live_store_transitions_apply_on_the_next_request_and_retire_old_streams
     let who = json(admin_response).await;
     assert_eq!(who["caller"]["kind"], "account");
     assert_eq!(who["caller"]["account"]["username"], "Alina");
-    let terminal = router
-        .clone()
-        .oneshot(request(Method::POST, "/exec/spawn", Some(token)))
-        .await
-        .unwrap();
-    assert_eq!(terminal.status(), StatusCode::OK);
-    assert_eq!(json(terminal).await, who);
+    for path in ["/exec/spawn", "/browser/project/viewer/release"] {
+        let response = router
+            .clone()
+            .oneshot(request(Method::POST, path, Some(token)))
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK, "{path}");
+        assert_eq!(json(response).await, who);
+    }
     for (method, path) in [
-        (Method::POST, "/browser/project/viewer/release"),
+        (Method::POST, "/browser/start"),
         (Method::GET, "/not-registered"),
         (Method::POST, "/access/check"),
     ] {
@@ -256,6 +259,7 @@ async fn member_rights_are_rechecked_in_the_real_nested_router() {
         (Method::GET, "/code-intel/overview", StatusCode::OK),
         (Method::POST, "/knowledge/read-memory", DENIED),
         (Method::POST, "/exec/spawn", DENIED),
+        (Method::POST, "/browser/project/viewer/release", DENIED),
         (Method::GET, "/not-registered", DENIED),
     ] {
         let response = router

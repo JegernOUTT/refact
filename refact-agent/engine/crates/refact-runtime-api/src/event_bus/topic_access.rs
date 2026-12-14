@@ -98,14 +98,14 @@ impl Topic {
             | Self::BuddyOperator
             | Self::ExecList
             | Self::ExecProcess
+            | Self::BrowserStatus
+            | Self::BrowserFrame
             | Self::VoiceTranscript
             | Self::ProviderOauthAttempt
             | Self::ProjectLogs => AccessClass::AdminOnly,
             Self::DaemonUpdate
             | Self::DaemonRuntime
             | Self::DaemonSettings
-            | Self::BrowserStatus
-            | Self::BrowserFrame
             | Self::BrowserSelection => AccessClass::Host,
         }
     }
@@ -212,8 +212,8 @@ mod tests {
         ("buddy.operator", ScopeKind::Project, AdminOnly),
         ("voice.status", ScopeKind::Project, Open),
         ("voice.transcript", ScopeKind::Resource, AdminOnly),
-        ("browser.status", ScopeKind::Project, Host),
-        ("browser.frame", ScopeKind::Resource, Host),
+        ("browser.status", ScopeKind::Project, AdminOnly),
+        ("browser.frame", ScopeKind::Resource, AdminOnly),
         ("browser.selection", ScopeKind::Resource, Host),
         ("provider.oauth-attempt", ScopeKind::Resource, AdminOnly),
         ("project.logs", ScopeKind::Project, AdminOnly),
@@ -319,9 +319,7 @@ mod tests {
         assert_eq!(
             names_in(Host),
             BTreeSet::from([
-                "browser.frame",
                 "browser.selection",
-                "browser.status",
                 "daemon.runtime",
                 "daemon.settings",
                 "daemon.update",

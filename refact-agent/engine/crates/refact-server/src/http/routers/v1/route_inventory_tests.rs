@@ -356,6 +356,32 @@ async fn mounted_terminal_routes_allow_admins_but_not_members_with_grants() {
 }
 
 #[tokio::test]
+async fn project_browser_is_shared_with_admins_but_not_chat_grantees() {
+    let mounted = mounted_routes(engine_router().await).await;
+    assert!(mounted.contains(&pair(RouteMethod::Post, "/v1/browser/project/start")));
+    assert!(mounted.contains(&pair(RouteMethod::Post, "/v1/browser/project/tab")));
+    for (method, template) in &mounted {
+        if !template.starts_with("/v1/browser/project/") {
+            continue;
+        }
+        for (caller, expected) in [
+            (Caller::Owner, RoleDecision::Allow),
+            (account(AccountRole::Admin), RoleDecision::Allow),
+            (account(AccountRole::User), RoleDecision::Deny),
+            (Caller::Unauthenticated, RoleDecision::Deny),
+        ] {
+            for scope in [None, Some(ScopeEvidence::Chat(ItemDecision::Granted))] {
+                assert_eq!(
+                    decide(&caller, method, template, scope.as_ref()),
+                    expected,
+                    "{caller:?} {method} {template} {scope:?}"
+                );
+            }
+        }
+    }
+}
+
+#[tokio::test]
 async fn mounted_host_routes_are_owner_only() {
     let mounted = mounted_routes(engine_router().await).await;
     let scopes = [
@@ -379,7 +405,8 @@ async fn mounted_host_routes_are_owner_only() {
         pair(RouteMethod::Get, "/v1/graceful-shutdown"),
         pair(RouteMethod::Head, "/v1/graceful-shutdown"),
         pair(RouteMethod::Post, "/v1/graceful-shutdown"),
-        pair(RouteMethod::Post, "/v1/browser/project/start"),
+        pair(RouteMethod::Post, "/v1/browser/start"),
+        pair(RouteMethod::Post, "/v1/browser-settings/reveal-launch"),
         pair(RouteMethod::Post, "/v1/lsp-add-folder"),
         pair(RouteMethod::Post, "/v1/sync-files-extract-tar"),
         pair(RouteMethod::Post, "/v1/hooks/fire"),
