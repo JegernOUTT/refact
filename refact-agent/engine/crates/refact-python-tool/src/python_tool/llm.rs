@@ -481,6 +481,7 @@ impl super::dispatcher::NestedDispatcher {
         c.sink.call_finished(&record);
         super::dispatcher::NestedOutcome {
             pending_reads: Vec::new(),
+            browser_project: None,
             result,
             record,
             images: Vec::new(),

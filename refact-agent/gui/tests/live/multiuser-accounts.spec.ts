@@ -29,6 +29,11 @@ test("mode off keeps the existing workspace usable without a session", async ({
   origin,
 }) => {
   const page = await remote();
+  const catalogRequests: string[] = [];
+  page.on("request", (request) => {
+    const { pathname } = new URL(request.url());
+    if (pathname.startsWith("/v1/workspaces")) catalogRequests.push(pathname);
+  });
   const [session] = await Promise.all([
     page.waitForResponse(`${origin}/v1/auth/whoami`),
     page.goto(origin),
@@ -38,6 +43,7 @@ test("mode off keeps the existing workspace usable without a session", async ({
     mode: "off",
     caller: { kind: "owner", account: null },
     setupAllowed: true,
+    workspaceSyncAllowed: false,
   });
   await expect(button(page, "New Chat")).toBeVisible();
   const ordinary = await page.request.get(`${origin}/v1/trajectories/all`, {
@@ -45,6 +51,7 @@ test("mode off keeps the existing workspace usable without a session", async ({
   });
   expect(ordinary.status()).toBe(200);
   expect(ordinary.headers()["set-cookie"]).toBeUndefined();
+  expect(catalogRequests).toEqual([]);
   expect(
     (await page.context().cookies(origin)).map((cookie) => cookie.name),
   ).not.toContain("refact_session");

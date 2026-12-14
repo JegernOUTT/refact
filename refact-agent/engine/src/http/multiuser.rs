@@ -84,6 +84,18 @@ impl RequestIdentity {
         self.host_owner && self.caller == Caller::Owner
     }
 
+    pub fn check_workspace_identity(&self) -> Result<(), StatusCode> {
+        if self.caller == Caller::Unauthenticated
+            || (self.mode == MultiUserMode::Off && !self.is_host_owner())
+        {
+            return Err(StatusCode::UNAUTHORIZED);
+        }
+        if self.root.is_none() || self.project.is_none() {
+            return Err(DENIED);
+        }
+        Ok(())
+    }
+
     pub fn principal_id(&self) -> String {
         match &self.caller {
             Caller::Owner if self.mode == MultiUserMode::Off => "engine-operator".to_owned(),
@@ -482,14 +494,7 @@ async fn authorize(
     let verb = request.method();
     let auth = path.starts_with("/auth/");
     if matches!(path, "/workspaces" | "/workspaces/:workspace_id") {
-        if identity.caller == Caller::Unauthenticated
-            || (identity.mode == MultiUserMode::Off && !identity.is_host_owner())
-        {
-            return Err(StatusCode::UNAUTHORIZED);
-        }
-        if identity.root.is_none() || identity.project.is_none() {
-            return Err(DENIED);
-        }
+        identity.check_workspace_identity()?;
         let headers = request.headers();
         if !workspace_caller_matches(identity, headers) {
             return Err(DENIED);

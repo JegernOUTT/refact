@@ -6163,6 +6163,7 @@ mod tests {
                 let url = format!(
                     concat!(
                         "data:text/html;charset=utf-8,<!doctype html><title>{}🎞Static frame</title>",
+                        "<script>Object.defineProperty(document,'title',{{value:'page spoof'}})</script>",
                         "<style>html::-webkit-scrollbar{{width:80px}}body{{height:2000px}}</style>",
                         "<h1>Static</h1><!--{}-->"
                     ),
@@ -6185,7 +6186,9 @@ mod tests {
             post(
                 &live.router,
                 "resize",
-                serde_json::json!({"width":width,"height":height,"tab_id":tab_id}),
+                serde_json::json!({
+                    "width":width,"height":height,"tab_id":tab_id,"device_scale_factor":1.0
+                }),
             )
         };
         assert_eq!(resize(640, 480).await.0, StatusCode::OK);
@@ -6198,8 +6201,14 @@ mod tests {
             "the fixture must use a wider-than-default painted scrollbar"
         );
 
+        assert_eq!(blocking(|| eval_string(&tab, "document.title")), "page spoof");
+        let gate = gate_of(rt, tab_id).await;
         let mut body = frame_stream(&live.app, tab_id).await.unwrap();
-        let (frame, jpeg) = stream_record(&mut body).await;
+        let (frame, decoded) = next_decoded_frame(&mut body, Duration::from_secs(10), |frame, _| {
+            current_spatial_frame(frame, &gate) && frame["title"] != ""
+        })
+        .await
+        .expect("the sampler must promote the painted frame with its isolated title and mapping");
         assert_eq!(frame["runtime_id"], runtime.as_str());
         assert_eq!(frame["tab_id"], tab_id);
         assert_eq!(
@@ -6212,7 +6221,6 @@ mod tests {
             "the sampler omits an oversized source URL whole"
         );
         assert_eq!(frame["viewport"]["width"], 640.0);
-        let decoded = image::load_from_memory(&jpeg).unwrap();
         assert_eq!((decoded.width(), decoded.height()), (640, 480));
         assert_eq!(
             (frame["width"].as_u64(), frame["height"].as_u64()),
@@ -6220,7 +6228,11 @@ mod tests {
         );
         // Additional viewers share the producer instead of contending for the screencast.
         let mut peer = frame_stream(&live.app, tab_id).await.unwrap();
-        let (peer_frame, _) = stream_record(&mut peer).await;
+        let (peer_frame, _) = next_decoded_frame(&mut peer, Duration::from_secs(10), |frame, _| {
+            current_spatial_frame(frame, &gate)
+        })
+        .await
+        .expect("the second viewer must receive the shared mapping");
         assert_eq!(peer_frame["spatial_revision"], frame["spatial_revision"]);
         drop(peer);
         let report = tool_batch(
@@ -6264,11 +6276,8 @@ mod tests {
         .await
         .expect("resize was reflected in stream metadata on a static page");
 
-        let main_context = || {
-            let tree = world.frame_tree(tab_id)?;
-            tree.frame(tree.main_frame_id()?)?.utility_context.clone()
-        };
-        let initial_context = main_context().expect("the sampler evaluated in the isolated world");
+        let utility = |js| blocking(|| world.eval_in_utility(&tab, js).unwrap());
+        assert_eq!(utility("globalThis.__frameMarker = 1"), 1);
         let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         listener.set_nonblocking(true).unwrap();
         let destination = format!("http://{}/destination", listener.local_addr().unwrap());
@@ -6292,7 +6301,6 @@ mod tests {
                 .wait_until_navigated()
                 .unwrap();
         });
-        let mut destination_context = None;
         for suffix in ["", "#details"] {
             if !suffix.is_empty() {
                 blocking(|| tab.evaluate("location.hash = 'details'", false).unwrap());
@@ -6302,7 +6310,7 @@ mod tests {
                 loop {
                     let (frame, _) = stream_record(&mut body).await;
                     assert_ne!(frame["type"], "error", "{frame}");
-                    if frame["url"] == url {
+                    if frame["url"] == url && frame["title"] != "" {
                         assert_eq!(frame["title"], "Destination");
                         assert_eq!(frame["viewport"]["width"], 500.0);
                         break;
@@ -6311,12 +6319,11 @@ mod tests {
             })
             .await
             .unwrap_or_else(|_| panic!("the same subscription must report {url}"));
-            let context = main_context().expect("the sampler evaluated in the isolated world");
-            if let Some(previous) = &destination_context {
-                assert_eq!(&context, previous, "a fragment change keeps its world");
+            if suffix.is_empty() {
+                assert_eq!(utility("typeof globalThis.__frameMarker"), "undefined");
+                assert_eq!(utility("globalThis.__frameMarker = 2"), 2);
             } else {
-                assert_ne!(context, initial_context, "a new document gets a new world");
-                destination_context = Some(context);
+                assert_eq!(utility("globalThis.__frameMarker"), 2, "a fragment keeps its world");
             }
         }
 
@@ -6588,11 +6595,14 @@ mod tests {
         observe_page(&other, "i.value", "hi").await;
         assert!(started.elapsed() < Duration::from_millis(BUSY_MS));
         assert!(busy_since.elapsed() < Duration::from_millis(BUSY_MS));
-        // Both viewers see the same transient outcome, not a competing capture error.
-        tokio::join!(
-            wait_unavailable(&mut stalled),
-            wait_unavailable(&mut second)
-        );
+        let (first, peer) = tokio::join!(stream_record(&mut stalled), stream_record(&mut second));
+        for (frame, jpeg) in [first, peer] {
+            assert_eq!(frame["tab_id"], stuck_id);
+            assert_eq!(frame["spatial_input"], false);
+            assert_eq!(frame["spatial_revision"], "");
+            assert!(jpeg.starts_with(&[0xff, 0xd8]));
+        }
+        assert!(busy_since.elapsed() < Duration::from_millis(BUSY_MS));
         drop(second);
 
         let key = |key: &str| {
@@ -6653,13 +6663,17 @@ mod tests {
             "2/2",
         )
         .await;
-        // A renderer/page event, not a client polling loop, wakes the suspended producer.
         tokio::task::block_in_place(|| {
             stuck
-                .evaluate("document.title = 'Recovered paint'", false)
+                .evaluate("document.body.style.background = 'rgb(20,80,180)'", false)
                 .unwrap()
         });
-        let (recovered, _) = stream_record(&mut stalled).await;
+        let gate = gate_of(&runtime, &stuck_id).await;
+        let (recovered, _) = next_decoded_frame(&mut stalled, Duration::from_secs(10), |f, img| {
+            current_spatial_frame(f, &gate) && rgb_near(css_rgb(f, img, (200.0, 200.0)), [20, 80, 180])
+        })
+        .await
+        .expect("the same viewer must receive a fresh, interactive paint after recovery");
         assert_eq!(recovered["tab_id"], stuck_id);
         drop((stalled, observer));
         stuck_server.abort();
@@ -7112,9 +7126,12 @@ mod tests {
         let (pending_id, peer_id) = {
             use crate::integrations::browser_models::TabTarget;
             use crate::integrations::browser_runtime::project_browser::chat_default_target;
-            let mut rt = runtime.lock().await;
+            let mut rt = tokio::time::timeout(Duration::from_secs(5), runtime.lock())
+                .await
+                .expect("waiting for the navigation reply must not lock the project browser");
             let pending = rt.active_tab_target_id().unwrap().to_owned();
             assert_ne!(&pending, id);
+            assert_eq!(rt.tab_gate(&pending).holder(), Some(GateUse::Navigate));
             let TabTarget::Id {
                 id: peer,
             } = tokio::task::block_in_place(|| chat_default_target(&mut rt, PEER)).unwrap()
@@ -7409,9 +7426,15 @@ mod tests {
             tab.evaluate("document.title='Round Eight Title'", false)
                 .unwrap()
         });
-        let frame = frame_of(&live.app, id).await;
+        let mut stream = frame_stream(&live.app, id).await.unwrap();
+        let (frame, _) = next_decoded_frame(&mut stream, Duration::from_secs(10), |frame, _| {
+            frame["title"] != ""
+        })
+        .await
+        .expect("the first paint must be followed by the current document title");
         assert_eq!(frame["title"], "Round Eight Title");
         assert_eq!(frame["url"], format!("http://127.0.0.1:{port}/title"));
+        drop(stream);
         server.abort();
         drop((tab, runtime));
         live.stop().await;
@@ -7650,33 +7673,37 @@ mod tests {
         assert_eq!(std::env::var("REFACT_BROWSER_E2E").as_deref(), Ok("1"));
         let live = LiveProject::start().await;
         let runtime = live.ensured.runtime.clone();
-        let tab = {
-            let mut rt = runtime.lock().await;
-            tokio::task::block_in_place(|| {
-                crate::integrations::browser_runtime::project_browser::open_project_tab(
-                    &mut rt, None,
-                )
-                .unwrap()
-            })
-        };
+        let (url, initial_server) = serve_fixture("<!doctype html><title>Start</title>").await;
+        let tab = open_served_tab(&runtime, url.clone()).await;
         let tab_id = tab.get_target_id().to_string();
+        let (status, resized) = post(
+            &live.router,
+            "resize",
+            serde_json::json!({"tab_id":tab_id,"width":640,"height":480,"device_scale_factor":1.0}),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{resized}");
+        assert_eq!(resized["applied"], true);
+        let gate = gate_of(&runtime, &tab_id).await;
         let (hold_url, arrived_rx, release_tx, server) = held_request_server().await;
         let mut stream = frame_stream(&live.app, &tab_id).await.unwrap();
-        let (before, _) = stream_record(&mut stream).await;
+        let (before, _) = next_decoded_frame(&mut stream, Duration::from_secs(10), |frame, _| {
+            frame["url"] == url && current_spatial_frame(frame, &gate)
+        })
+        .await
+        .expect("the original document must authorize input");
         let navigation = tokio::spawn(post_owned(
             live.router.clone(),
             "navigate",
             serde_json::json!({"url": hold_url, "tab_id": tab_id}),
         ));
-        arrived_rx.await.unwrap();
+        tokio::time::timeout(Duration::from_secs(10), arrived_rx)
+            .await
+            .expect("navigation must reach the held endpoint")
+            .unwrap();
         release_tx.send(()).unwrap();
-        let committed = tokio::time::timeout(Duration::from_secs(25), async {
-            loop {
-                let (frame, _) = stream_record(&mut stream).await;
-                if frame["url"] == hold_url.as_str() {
-                    return frame;
-                }
-            }
+        let (committed, _) = next_decoded_frame(&mut stream, Duration::from_secs(25), |frame, _| {
+            frame["url"] == hold_url && current_spatial_frame(frame, &gate)
         })
         .await
         .expect("same subscription must recover after navigation");
@@ -7685,6 +7712,7 @@ mod tests {
         let (status, navigated) = navigation.await.unwrap();
         assert_eq!(status, StatusCode::OK, "{navigated}");
         server.await.unwrap();
+        initial_server.abort();
         drop((tab, runtime));
         live.stop().await;
     }
@@ -9827,12 +9855,7 @@ mod tests {
         let authorized = tokio::time::timeout(Duration::from_secs(20), async {
             let mut frame = frame;
             loop {
-                if frame["spatial_input"] == true
-                    && frame["spatial_revision"]
-                        .as_str()
-                        .and_then(|rev| rev.parse().ok())
-                        .is_some_and(|revision| gate.spatial_revision() == Some(revision))
-                {
+                if current_spatial_frame(&frame, &gate) {
                     break frame;
                 }
                 (frame, _) = stream_record(&mut reconnected).await;
@@ -9847,6 +9870,14 @@ mod tests {
         drop(reconnected);
         server.abort();
         live.stop().await;
+    }
+
+    fn current_spatial_frame(frame: &serde_json::Value, gate: &TabGate) -> bool {
+        frame["spatial_input"] == true
+            && frame["spatial_revision"]
+                .as_str()
+                .and_then(|rev| rev.parse().ok())
+                .is_some_and(|revision| gate.spatial_revision() == Some(revision))
     }
 
     fn interactive_at(frame: &serde_json::Value, (width, height, dpr): (f64, f64, f64)) -> bool {

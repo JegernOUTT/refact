@@ -124,6 +124,22 @@ afterEach(() => {
 });
 
 describe("readWhoami", () => {
+  it.each([true, false])(
+    "keeps verified workspace sync eligibility %s separate from setup",
+    async (workspaceSyncAllowed) => {
+      window.history.replaceState(null, "", "/");
+      const project = { projectId: "atlas", setupAllowed: true };
+      fetchMock.mockResolvedValueOnce(
+        jsonResponse({ ...MODE_OFF, ...project, workspaceSyncAllowed }),
+      );
+      await expect(readWhoami()).resolves.toStrictEqual({
+        ok: true,
+        session: { ...MODE_OFF, workspaceSyncAllowed },
+        project,
+      });
+    },
+  );
+
   it.each([
     ["/", "atlas", true],
     ["/p/atlas/", "atlas", false],
@@ -143,6 +159,22 @@ describe("readWhoami", () => {
       });
     },
   );
+
+  it("rejects a workspace sync grant for a signed-out caller", async () => {
+    window.history.replaceState(null, "", "/");
+    fetchMock.mockResolvedValueOnce(
+      jsonResponse({
+        ...SIGNED_OUT,
+        projectId: "atlas",
+        setupAllowed: false,
+        workspaceSyncAllowed: true,
+      }),
+    );
+    await expect(readWhoami()).resolves.toStrictEqual({
+      ok: false,
+      reason: "malformed",
+    });
+  });
 
   it("accepts the retained-account switch only for an eligible off-mode owner", async () => {
     const project = {
@@ -167,6 +199,9 @@ describe("readWhoami", () => {
   });
 
   it.each([
+    { workspaceSyncAllowed: true },
+    { projectId: null, setupAllowed: false, workspaceSyncAllowed: true },
+    { projectId: "atlas", setupAllowed: true, workspaceSyncAllowed: "true" },
     { resumeAllowed: true },
     { projectId: "atlas", setupAllowed: false, resumeAllowed: false },
     { projectId: "atlas", setupAllowed: false, resumeAllowed: "true" },

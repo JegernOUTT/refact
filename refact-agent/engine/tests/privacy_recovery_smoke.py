@@ -19,6 +19,7 @@ BLOCKED_BODY = "BLOCKED_ATTACHMENT_SENTINEL"
 ALLOWED_BODY = "ALLOWED_ATTACHMENT_SENTINEL"
 FIRST_REPLY = "provider-replied-after-local-denials"
 FOLLOWING_REPLY = "provider-replied-on-following-turn"
+COMMANDS = ("cmdline_smoke", "cmdline_policy", "cmdline_allowed")
 
 
 class Provider(StubProvider):
@@ -26,10 +27,13 @@ class Provider(StubProvider):
         payload = await request.json()
         self.calls.append(payload)
         if len(self.calls) == 1:
+            advertised = {tool["function"]["name"] for tool in payload["tools"]}
+            assert "python" in advertised and advertised.isdisjoint(COMMANDS), advertised
             calls = []
-            for idx, name in enumerate(("cmdline_smoke", "cmdline_policy", "cmdline_allowed")):
+            for idx, name in enumerate(COMMANDS):
+                args = {"code": f"await {name}()"}
                 calls.append({"index": idx, "id": f"fixture-{name}", "type": "function",
-                              "function": {"name": name, "arguments": "{}"}})
+                              "function": {"name": "python", "arguments": json.dumps(args)}})
             delta = {"role": "assistant", "tool_calls": calls}
             reason = "tool_calls"
         else:
@@ -85,7 +89,7 @@ async def smoke(binary, sha256, evidence):
                 chat = Chat(engine, client)
                 async with chat.subscribe():
                     await chat.next("snapshot")
-                    await chat.command("set_params_versioned", expected=200, patch={"model": MODEL, "mode": "AGENT", "code_mode_enabled": False})
+                    await chat.command("set_params_versioned", expected=200, patch={"model": MODEL, "mode": "AGENT"})
                     await chat.next("thread_updated", lambda event: event.get("model") == MODEL)
                     await chat.command("user_message", content="Use the allowed context and continue.",
                                        suppress_auto_enrichment=True, context_files=[
@@ -102,12 +106,26 @@ async def smoke(binary, sha256, evidence):
             assert len(provider.calls) == 3, len(provider.calls)
             wire = json.dumps(provider.calls)
             assert BLOCKED_NAME not in wire and BLOCKED_BODY not in wire
-            assert ALLOWED_BODY in json.dumps(provider.calls[0])
-            assert "privacy_restricted" in wire and "privacy_context_withheld" in wire
+            first = json.dumps(provider.calls[0]["messages"])
+            assert ALLOWED_BODY in first and "privacy_restricted" in first and "privacy_context_withheld" in first
+            results = {m["tool_call_id"]: m for m in snapshot["messages"] if m["role"] == "tool"}
             after_tools = {item.get("tool_call_id"): item.get("content", "")
                            for item in provider.calls[1]["messages"] if item.get("role") == "tool"}
-            assert "pre_tool_hook_denied" in after_tools["fixture-cmdline_smoke"], after_tools
-            assert "policy_denied" in after_tools["fixture-cmdline_policy"], after_tools
+            assert results.keys() == after_tools.keys() == {f"fixture-{name}" for name in COMMANDS}
+            # Nested denials are PermissionErrors with the hook reason or the matched deny rule.
+            for name, reason in (("cmdline_smoke", "hook-fixture-denial"), ("cmdline_policy", "python3*"),
+                                 ("cmdline_allowed", None)):
+                call_id = f"fixture-{name}"
+                result = results[call_id]
+                run = result["python"]
+                call, = run["calls"]
+                assert call["tool"] == name and result["tool_failed"] is (reason is not None)
+                if reason is None:
+                    assert run["status"] == "completed" and call["status"] == "ok"
+                else:
+                    assert run["status"] == "failed" and call["status"] == "denied"
+                    assert run["error"]["type"] == "PermissionError" and run["error"]["message"] == reason
+                    assert f"PermissionError: {reason}" in after_tools[call_id]
             assert "allowed-tool-result" in after_tools["fixture-cmdline_allowed"], after_tools
             assert not (workspace / "invoked").exists(), "hook-blocked tool executed"
             assert not (workspace / "policy-ran").exists(), "policy-blocked tool executed"

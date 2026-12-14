@@ -105,7 +105,10 @@ async fn legacy_owner_and_ide_compatibility_across_live_mode_changes() {
         let who = json_response(daemon.get(WHOAMI, &[("authorization", credential)]).await).await;
         assert_eq!(
             who,
-            json!({"mode":"off","caller":{"kind":"owner","account":null},"projectId":null,"setupAllowed":false})
+            json!({
+                "mode":"off", "caller":{"kind":"owner","account":null},
+                "projectId":null, "setupAllowed":false, "workspaceSyncAllowed":false,
+            })
         );
     }
     let account = daemon

@@ -169,6 +169,8 @@ async fn serve() -> TestResult {
         .with_graceful_shutdown(async {
             let mut byte = [0];
             let _ = tokio::io::stdin().read(&mut byte).await;
+            // As in the production server, end SSE streams before draining HTTP.
+            gcx.event_bus.close();
         })
         .await?;
     gcx.shutdown_flag

@@ -74,10 +74,12 @@ for lib in /lib /lib64; do
   if [ -d "$lib" ]; then set -- "$@" --ro-bind "$lib" "$lib"; fi
 done
 if [ -n "$gui" ]; then
-  mkdir -p "$scratch/gui" "$scratch/results"
+  mkdir -p "$scratch/gui/vitePlugins" "$scratch/results"
   # Copy only test/source inputs; never expose the checkout, user roots or sockets.
   cp -R "$gui/src" "$gui/tests" "$scratch/gui/"
   cp "$gui/package.json" "$gui/vite.config.ts" "$gui/playwright.operator.config.ts" "$scratch/gui/"
+  # Vite resolves build-only plugin imports even when starting the dev server.
+  cp "$gui/vitePlugins/bundledLicenses.ts" "$gui/vitePlugins/guiBuildId.ts" "$scratch/gui/vitePlugins/"
   set -- "$@" --ro-bind "$gui/node_modules" /scratch/gui/node_modules \
     --ro-bind "$browsers" /opt/b02-browsers \
     --setenv PLAYWRIGHT_BROWSERS_PATH /opt/b02-browsers \

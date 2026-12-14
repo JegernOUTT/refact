@@ -4414,7 +4414,11 @@ const ShowcaseSurface = () => {
 
   if (sharedLayouts)
     return provideSessionPermissions(
-      { mode: "off", caller: { kind: "owner", account: null } },
+      {
+        mode: "off",
+        caller: { kind: "owner", account: null },
+        workspaceSyncAllowed: true,
+      },
       <InnerApp />,
     );
   if (performanceRoute || layoutsRoute) return <InnerApp />;

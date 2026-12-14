@@ -843,6 +843,7 @@ impl ExecutePython for ToolPython {
         let mut result_text = String::new();
         let mut error = Value::Null;
         let mut images = std::collections::BTreeMap::new();
+        let mut last_chrome = (0, None);
         let mut captures = std::collections::BTreeMap::new();
         let mut renames = std::collections::BTreeMap::new();
         let mut reads = std::collections::BTreeSet::new();
@@ -956,6 +957,9 @@ impl ExecutePython for ToolPython {
                         match handle.await {
                             Ok(o) => {
                                 stop |= o.stop_run;
+                                if o.record.tool == "chrome" && o.record.seq > last_chrome.0 {
+                                    last_chrome = (o.record.seq, o.browser_project);
+                                }
                                 if let HostResult::Ok(envelope) = &o.result {
                                     images.extend(image_indexes(envelope).zip(o.images));
                                 }
@@ -1600,6 +1604,9 @@ impl ExecutePython for ToolPython {
             message.content = ChatContent::Multimodal(parts);
         }
         message.extra.insert("python".into(), extra);
+        if let ("completed", (_, Some(hint))) = (status, last_chrome) {
+            message.extra.insert("browser_project".into(), hint);
+        }
         #[cfg(test)]
         if let Some(error) = publish.err().or(summary_error) {
             message.extra.insert("sidecar_publication_error".into(), json!(error));

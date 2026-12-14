@@ -156,14 +156,16 @@ async fn concurrent_workspace_clients_cannot_overwrite_resurrect_or_cross_projec
     let server = Server::start(project_app(project.path()).await);
     let a = server.client(true);
     let b = server.client(true);
+    assert_eq!(a.get("auth/whoami").await["workspaceSyncAllowed"], true);
+    let remote = server.client(false);
+    let identity = remote.get("auth/whoami").await;
+    assert_eq!(identity["caller"]["kind"], "owner");
+    assert_eq!(identity["workspaceSyncAllowed"], false);
     assert_eq!(a.get("workspaces").await, json!({"workspaces":[]}));
     assert!(!project.path().join(".refact/workspaces.json").exists());
     let missing = a.save("missing", "Missing", 4, &[]).send().await.unwrap();
     assert_eq!(missing.status(), StatusCode::CONFLICT);
-    assert_eq!(
-        server.client(false).list().await.status(),
-        StatusCode::UNAUTHORIZED
-    );
+    assert_eq!(remote.list().await.status(), StatusCode::UNAUTHORIZED);
     let cross_origin = a
         .request(Method::GET, "workspaces")
         .header(header::ORIGIN, "http://foreign.test")
@@ -292,9 +294,11 @@ async fn workspace_visibility_and_mutations_follow_fresh_verified_accounts_and_r
     let mut admin = server.client(false);
     admin.account("auth/enable", "Admin").await;
     let who = admin.get("auth/whoami").await;
+    assert_eq!(who["workspaceSyncAllowed"], true);
     let admin_id = who["caller"]["account"]["id"].as_str().unwrap();
     let admin_fence = format!("on:admin:{admin_id}");
     let anonymous = server.client(false);
+    assert_eq!(anonymous.get("auth/whoami").await["workspaceSyncAllowed"], false);
     assert_eq!(
         anonymous
             .request(Method::GET, "workspaces?token=not-a-session")
@@ -338,6 +342,7 @@ async fn workspace_visibility_and_mutations_follow_fresh_verified_accounts_and_r
         )
         .await;
     let who = member.get("auth/whoami").await;
+    assert_eq!(who["workspaceSyncAllowed"], true);
     let member_id = who["caller"]["account"]["id"].as_str().unwrap();
     let member_fence = format!("on:user:{member_id}");
     assert_eq!(

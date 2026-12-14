@@ -42,7 +42,7 @@ import {
 } from "../../utils/test-utils";
 import { ChatForm } from "./ChatForm";
 import { Chat } from "../Chat/Chat";
-import { saveModeParams } from "../../utils/threadStorage";
+import { getDraftMessage, saveModeParams } from "../../utils/threadStorage";
 
 const PROVIDER = "gateway_work";
 const MISSING = `${PROVIDER}/vendor/model`;
@@ -410,7 +410,17 @@ test("an unavailable ordinary seed is rejected before Send, preserving input unt
   expect(posts[2]?.body.content).toContain(draft);
 });
 
-test.each(["none", "text", "checkbox", "snippet", "image", "pause"] as const)(
+test.each([
+  "none",
+  "text",
+  "checkbox",
+  "snippet",
+  "image",
+  "pause",
+  "readmitted",
+  "retyped after readmission",
+  "awaiting readmission",
+] as const)(
   "accepts the first Send after its transcript event (edited while pending: %s)",
   async (edit) => {
     const snippet = {
@@ -419,7 +429,11 @@ test.each(["none", "text", "checkbox", "snippet", "image", "pause"] as const)(
       path: "sample.ts",
       basename: "sample.ts",
     };
-    const unchanged = edit === "none" || edit === "pause";
+    const unchanged =
+      edit === "none" ||
+      edit === "pause" ||
+      edit === "readmitted" ||
+      edit === "awaiting readmission";
     const addsSnippet = edit === "checkbox" || edit === "snippet";
     const host = addsSnippet ? "vscode" : "web";
     const canonicalId = "1c9935e7-53d2-4ad2-99a1-568ad0180df3";
@@ -478,16 +492,16 @@ test.each(["none", "text", "checkbox", "snippet", "image", "pause"] as const)(
     if (edit === "image" || unchanged) {
       store.dispatch(addThreadImage({ id: draftId, image }));
     }
-    const { user } = render(
+    const surface = (
       <Chat
         host={host}
         tabbed={false}
         backFromChat={vi.fn()}
         unCalledTools={false}
         maybeSendToSidebar={undefined}
-      />,
-      { store },
+      />
     );
+    const { user, rerender } = render(surface, { store });
     const textarea = screen.getByTestId("chat-form-textarea");
     const send = screen.getByRole("button", { name: "Send message" });
     await user.type(textarea, draft);
@@ -530,6 +544,24 @@ test.each(["none", "text", "checkbox", "snippet", "image", "pause"] as const)(
       const message = await screen.findByTestId("chat-virtuoso-item");
       expect(within(message).getByText(draft)).toBeVisible();
       expect(textarea).toHaveValue(draft);
+      if (
+        edit === "readmitted" ||
+        edit === "retyped after readmission" ||
+        edit === "awaiting readmission"
+      ) {
+        rerender(<></>);
+        expect(getDraftMessage(draftId)).toBe(draft);
+        if (edit !== "awaiting readmission") {
+          rerender(surface);
+          const restored = screen.getByTestId("chat-form-textarea");
+          expect(restored).not.toBe(textarea);
+          expect(restored).toHaveValue(draft);
+          if (edit === "retyped after readmission") {
+            await user.clear(restored);
+            await user.type(restored, draft);
+          }
+        }
+      }
       if (edit === "pause") {
         act(() => {
           store.dispatch(
@@ -580,6 +612,8 @@ test.each(["none", "text", "checkbox", "snippet", "image", "pause"] as const)(
         store.getState().chat.threads[canonicalId]?.fresh_send_pending,
       ).toBeUndefined(),
     );
+    if (edit === "awaiting readmission") rerender(surface);
+    if (unchanged) expect(getDraftMessage(draftId)).toBe("");
     if (edit === "pause") {
       await waitFor(() =>
         expect(
@@ -607,7 +641,7 @@ test.each(["none", "text", "checkbox", "snippet", "image", "pause"] as const)(
       [],
     );
     expect(
-      within(screen.getByTestId("chat-virtuoso-item")).getByText(draft),
+      within(await screen.findByTestId("chat-virtuoso-item")).getByText(draft),
     ).toBeVisible();
   },
 );

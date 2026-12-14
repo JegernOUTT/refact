@@ -150,6 +150,13 @@ test("a new member creates and reopens their first chat without access to an adm
   await join(owner, guest);
   const privateId = await startChat(owner, admin, first);
   const ownId = await startChat(guest, member, second);
+  const panel = guest.getByRole("tabpanel");
+  const message = panel
+    .getByTestId("chat-virtuoso-item")
+    .getByText(second, { exact: true });
+  const composer = panel.getByTestId("chat-form-textarea");
+  await expect(message).toBeVisible();
+  await expect(composer).toHaveValue("");
   await expect(
     guest.getByText(/Review unavailable|Stack unavailable/),
   ).toHaveCount(0);
@@ -170,9 +177,8 @@ test("a new member creates and reopens their first chat without access to an adm
   await expect(row).toBeVisible();
   await expect(guest.getByTestId(`stream-row-${privateId}`)).toHaveCount(0);
   await row.getByRole("link").click();
-  await expect(
-    guest.getByRole("tabpanel").getByText(second, { exact: true }),
-  ).toBeVisible();
+  await expect(message).toBeVisible();
+  await expect(composer).toHaveValue("");
   await expect(guest).toHaveURL(`${origin}/#/chat/${ownId}`);
   const noReloads = watchReloads(guest);
   const [checked, restarted] = await Promise.all([
@@ -189,15 +195,13 @@ test("a new member creates and reopens their first chat without access to an adm
   ]);
   expect(checked.status()).toBe(200);
   expect(restarted.status()).toBe(200);
-  await expect(
-    guest.getByRole("tabpanel").getByText(second, { exact: true }),
-  ).toBeVisible();
+  await expect(message).toBeVisible();
+  await expect(composer).toHaveValue("");
   await expect(guest).toHaveURL(`${origin}/#/chat/${ownId}`);
   noReloads();
   await guest.reload();
-  await expect(
-    guest.getByRole("tabpanel").getByText(second, { exact: true }),
-  ).toBeVisible();
+  await expect(message).toBeVisible();
+  await expect(composer).toHaveValue("");
   expect(management).toEqual([]);
 });
 

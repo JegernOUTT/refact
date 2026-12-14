@@ -4,6 +4,7 @@ import { readFileSync, readlinkSync, existsSync } from "node:fs";
 // Fail closed: this config must never start a browser against a host service.
 if (
   process.env.B02_BROWSER !== "1" ||
+  process.env.REFACT_LSP_URL !== "http://127.0.0.1:39191" ||
   process.env.HOME !== "/scratch/home" ||
   !process.env.B02_HOST_NET ||
   readlinkSync("/proc/self/ns/net") === process.env.B02_HOST_NET ||
@@ -16,6 +17,12 @@ if (
 ) {
   throw new Error("B02 REFUSED: browser requires the whole-worker namespace");
 }
+
+// Playwright loads the production decision parser (and configSlice) in Node,
+// outside Vite's define transform. Use the same confined worker as the proxy.
+(globalThis as Record<string, unknown>).__REFACT_LSP_PORT__ = Number(
+  new URL(process.env.REFACT_LSP_URL).port,
+);
 
 export default defineConfig({
   testDir: "./tests/e2e",

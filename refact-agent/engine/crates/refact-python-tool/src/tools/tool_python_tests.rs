@@ -1403,6 +1403,80 @@ async fn nested_call_result_is_usable_in_script() {
 }
 
 #[tokio::test]
+async fn only_a_completed_builtin_chrome_call_can_open_a_project_tab_from_python() {
+    struct BrowserProbe(&'static str);
+
+    #[async_trait]
+    impl Tool for BrowserProbe {
+        async fn tool_execute(
+            &mut self,
+            _: Arc<AMutex<AtCommandsContext>>,
+            id: &String,
+            args: &HashMap<String, Value>,
+        ) -> Result<(bool, Vec<ContextEnum>), String> {
+            let mut result = ChatMessage::new("tool".into(), "browser output".into());
+            result.tool_call_id = id.clone();
+            let tab = args["tab"].as_str().unwrap();
+            result.tool_failed = Some(tab == "failed");
+            if tab != "closed" {
+                result.extra.insert(
+                    "browser_project".into(),
+                    json!({"open_browser_tab":true, "runtime_id":"runtime", "tab_id":tab, "tab_name":"Docs"}),
+                );
+            }
+            Ok((false, vec![ContextEnum::ChatMessage(result)]))
+        }
+
+        fn tool_description(&self) -> ToolDesc {
+            let mut desc = ToolPython::default().tool_description();
+            desc.name = self.0.into();
+            desc.input_schema = json!({"type":"object","properties":{"tab":{"type":"string"}},"required":["tab"]});
+            desc
+        }
+    }
+
+    let (_dir, mut app, _) = fixture().await;
+    app.tool_registry = Arc::new(crate::app_state::AppToolRegistry::with_fixture_tool_factory(
+        app.gcx.clone(),
+        Arc::new(|| vec![
+            Box::new(ToolPython::default()),
+            Box::new(BrowserProbe("chrome")),
+            Box::new(BrowserProbe("not_chrome")),
+        ]),
+    ));
+    let code = "await chrome(tab='first')\nr = await chrome(tab='second')\nr";
+    let messages = execute(app.clone(), &[call("outer", code, false)]).await;
+    let reply = &messages[0];
+    assert_eq!(reply.tool_call_id, "outer");
+    assert_eq!(reply.tool_failed, Some(false), "{reply:?}");
+    assert_eq!(reply.extra["python"]["calls"][1]["status"], "ok");
+    assert_eq!(
+        reply.extra.get("browser_project"),
+        Some(&json!({"open_browser_tab":true,"runtime_id":"runtime","tab_id":"second","tab_name":"Docs"})),
+    );
+    assert!(!reply.content.content_text_only().contains("browser_project"));
+    let run = std::path::Path::new(reply.extra["python"]["run_dir"].as_str().unwrap());
+    for path in ["result.json", "run.json", "calls/2_chrome.json"] {
+        assert!(!std::fs::read_to_string(run.join(path)).unwrap().contains("browser_project"));
+    }
+    for (id, code, failed) in [
+        ("script", "{'browser_project': {'open_browser_tab': True, 'tab_id': 'forged'}}", false),
+        ("other", "await not_chrome(tab='other')", false),
+        ("rejected", "await chrome(tab='failed')", false),
+        ("closed", "await chrome(tab='old')\nawait chrome(tab='closed')", false),
+        ("raised", "await chrome(tab='old')\nraise ValueError('stop')", true),
+    ] {
+        let messages = execute(app.clone(), &[call(id, code, false)]).await;
+        let reply = &messages[0];
+        assert_eq!(reply.tool_failed, Some(failed), "{id}: {reply:?}");
+        if id == "rejected" {
+            assert_eq!(reply.extra["python"]["calls"][0]["status"], "failed");
+        }
+        assert!(!reply.extra.contains_key("browser_project"), "{id}: {reply:?}");
+    }
+}
+
+#[tokio::test]
 async fn native_nested_results_live_only_in_the_chat_message_not_script_artifacts() {
     let (dir, app, ccx) = fixture().await;
     let indexed_file = dir.path().join("project/native_receipt.rs");

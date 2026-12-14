@@ -43,6 +43,9 @@ const browserCommands = new Set([
   "navigate",
   "input",
   "resize",
+  "events/subscribe",
+  "viewer/release",
+  "history/suggest",
 ]);
 
 const composer = (page: Page) => page.getByTestId("chat-form-textarea");
@@ -54,13 +57,24 @@ const workspaceTab = (page: Page, title: string) =>
   page.getByRole("tab", {
     name: new RegExp(`(^|\\s)${title.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}$`),
   });
+// Pinned browser views are named tabpanels; only chat tabs use the workspace strip.
+const browserPane = (page: Page, title: string) =>
+  page
+    .getByRole("tabpanel", { name: title, exact: true })
+    .filter({ has: browserView(page) });
+const browserAddress = (page: Page) =>
+  browserView(page).getByRole("combobox", { name: "Address", exact: true });
+async function switchBrowserTab(page: Page, title: string) {
+  await page.getByRole("button", { name: /^Switch tabs: / }).click();
+  await page.getByRole("menuitem", { name: title, exact: true }).click();
+  await expect(browserPane(page, title)).toBeVisible();
+}
 const leafSections = (page: Page) =>
   page.locator("section[data-workspace-leaf-id]");
 const railButton = (page: Page) =>
   page.locator('button[aria-controls="workspace-browser-panel"]');
 const dockPanel = (page: Page) => page.locator("#workspace-browser-panel");
 
-/** Every response the GUI page receives, plus the latest Browser frame per tab. */
 /** Local wall-clock time in the worker log format (HHMMSS.mmm). */
 const logClock = (at: number) => {
   const time = new Date(at);
@@ -75,6 +89,12 @@ type BrowserRequest = {
   tab_id: string | null;
   runtime_id: string | null;
   kind: string | null;
+  events?: {
+    phase: string;
+    button: string;
+    buttons: number;
+    click_count: number;
+  }[];
   started: string;
   ended: string | null;
   startAt: number;
@@ -85,6 +105,33 @@ type BrowserRequest = {
   failure: string | null;
 };
 
+// Pointer v2 can split a click across requests, or batch it with hover moves.
+// Count both button edges in wire order. Only successful idle hover is incidental.
+function inputEvents(inputs: BrowserRequest[]) {
+  return inputs.flatMap(({ kind, status, events }) => {
+    if (kind !== "pointer" || !events?.length) return [{ kind, status }];
+    return events.flatMap(({ phase, button, buttons, click_count }) => {
+      if (
+        phase === "move" &&
+        button === "none" &&
+        buttons === 0 &&
+        click_count === 0 &&
+        status === acceptedInputStatus
+      )
+        return [];
+      return [{ kind: `${button}:${phase}:${buttons}:${click_count}`, status }];
+    });
+  });
+}
+const accepted = (kind: string) => ({ kind, status: acceptedInputStatus });
+const click = [accepted("left:down:1:1"), accepted("left:up:0:1")];
+const loginInputs = (user: string) => [
+  ...click,
+  ...Array.from(user, () => accepted("text")),
+  ...click,
+];
+
+/** Every response the GUI page receives, plus the latest Browser frame per tab. */
 async function observe(page: Page) {
   const frames = new Map<string, BrowserFrame>();
   const frameLog: { tab_id: string; url: string; title: string; at: number }[] =
@@ -156,6 +203,7 @@ async function observe(page: Page) {
       tab_id?: string;
       runtime_id?: string;
       kind?: string;
+      events?: BrowserRequest["events"];
       op?: string;
     };
     const at = Date.now();
@@ -168,6 +216,7 @@ async function observe(page: Page) {
       tab_id: body.tab_id ?? null,
       runtime_id: body.runtime_id ?? null,
       kind: body.kind ?? body.op ?? null,
+      events: body.events,
       started: logClock(at),
       ended: null,
       startAt: at,
@@ -433,7 +482,8 @@ async function spatialFrame(
   url: string,
 ) {
   await page.mouse.move(0, 0);
-  await frameImage(page).hover();
+  // The image is pointer-events:none. Its holder owns pointer entry and hit testing.
+  await frameImage(page).locator("..").hover();
   await expect(browserView(page)).toHaveAttribute(
     "data-spatial-input",
     "true",
@@ -472,15 +522,18 @@ async function openChat(page: Page, title: string) {
   await expect(composer(page)).toBeVisible();
 }
 
-async function inPagePost(page: Page, path: string) {
-  return page.evaluate(async (url) => {
-    const response = await fetch(url, {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: "{}",
-    });
-    return { status: response.status, body: await response.text() };
-  }, path);
+async function inPagePost(page: Page, path: string, payload: object = {}) {
+  return page.evaluate(
+    async ({ url, body }) => {
+      const response = await fetch(url, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify(body),
+      });
+      return { status: response.status, body: await response.text() };
+    },
+    { url: path, body: payload },
+  );
 }
 
 type RouteFailure = Observer["failures"][number];
@@ -611,6 +664,14 @@ async function keepDiagnostics(
   }
 }
 
+/** Extract the real nested report from the Python output delivered to the provider. */
+function chromeReport(result: string | undefined): unknown {
+  const report = result?.match(/^fixture chrome: (.+)$/m);
+  if (!report)
+    throw new Error(`Model did not receive a Chrome report: ${result}`);
+  return JSON.parse(report[1]) as unknown;
+}
+
 /**
  * Sends a scripted message, waits until the model has seen the chrome tool result, then
  * requires the Browser view to have opened on its own. If it did not, the failure is
@@ -623,19 +684,25 @@ async function browseAndExpectAutoOpen(
   view: { title?: string; railText: string | RegExp },
 ) {
   const script = /fixture script ([a-z0-9-]+)/.exec(message)?.[1];
-  const finished = () =>
-    site.llmCalls.filter(
-      (call) => call.script === script && call.responded === "final",
-    ).length;
-  const before = finished();
+  const before = site.llmCalls.length;
+  const calls = () =>
+    site.llmCalls.slice(before).filter((call) => call.script === script);
   await sendMessage(page, message);
   await expect
-    .poll(finished, {
+    .poll(() => calls().some((call) => call.responded !== "tool_call"), {
       timeout: 90_000,
       message: "the model never received the chrome tool result",
     })
-    .toBeGreaterThan(before);
-  const shown = view.title ? workspaceTab(page, view.title) : browserView(page);
+    .toBe(true);
+  expect(calls().map((call) => call.responded)).toEqual(["tool_call", "final"]);
+  const [request, final] = calls();
+  expect(request.toolCallId).toBeTruthy();
+  expect(final.resultCallId).toBe(request.toolCallId);
+  expect(chromeReport(final.toolResult)).toMatchObject({
+    tool: "chrome",
+    ok: true,
+  });
+  const shown = view.title ? browserPane(page, view.title) : browserView(page);
   await expect
     .soft(shown, "the Browser view must auto-open after the chrome tool call")
     .toBeVisible({ timeout: 20_000 });
@@ -645,7 +712,7 @@ async function browseAndExpectAutoOpen(
 async function openFromRail(page: Page, text: string | RegExp) {
   await railButton(page).click();
   const item = dockPanel(page)
-    .getByRole("list", { name: "Browser tabs" })
+    .getByRole("list", { name: "Browser tabs not shown", exact: true })
     .locator("li")
     .filter({ hasText: text })
     .first();
@@ -793,7 +860,7 @@ test("standalone worker on 0.0.0.0 via a non-loopback host: chat-driven Browser 
         info.outputPath("wire-tool-messages.json"),
         JSON.stringify(toolMessages, null, 2),
       );
-      await expect(workspaceTab(page!, "Fixture login")).toBeVisible();
+      await expect(browserPane(page!, "Fixture login")).toBeVisible();
       tabA = await visibleBrowserTab(
         page!,
         net,
@@ -899,10 +966,7 @@ test("standalone worker on 0.0.0.0 via a non-loopback host: chat-driven Browser 
         elapsed,
         "click + type + submit must finish within 8 s: one 3 s renderer deadline for the frame showing the result, plus one 3 s input deadline, plus ~2 s for frame delivery and the local navigation",
       ).toBeLessThanOrEqual(8_000);
-      expect(inputs.filter((input) => input.kind === "click").length).toBe(2);
-      expect(inputs.filter((input) => input.kind === "text").length).toBe(
-        "alpha-user".length,
-      );
+      expect(inputEvents(inputs)).toEqual(loginInputs("alpha-user"));
       expect(
         inputs.filter((input) => input.status !== acceptedInputStatus),
         "every input is accepted",
@@ -926,9 +990,7 @@ test("standalone worker on 0.0.0.0 via a non-loopback host: chat-driven Browser 
     });
 
     await test.step("controlled pane animation and wheel show timely distinct painted frames", async () => {
-      const address = browserView(page!).getByRole("textbox", {
-        name: "Address",
-      });
+      const address = browserAddress(page!);
       await address.fill(`${site.origin}/cadence`);
       await address.press("Enter");
       await expect
@@ -1157,9 +1219,9 @@ test("standalone worker on 0.0.0.0 via a non-loopback host: chat-driven Browser 
       const activeStream = net.frameInterest(tabA);
       expect(activeStream).toBeDefined();
       await page!
-        .getByRole("button", { name: "Close Fixture login", exact: true })
+        .getByRole("button", { name: "Unpin Fixture login", exact: true })
         .click();
-      await expect(workspaceTab(page!, "Fixture login")).toHaveCount(0);
+      await expect(browserPane(page!, "Fixture login")).toHaveCount(0);
       await expect(browserView(page!)).toHaveCount(0);
       await expect
         .poll(() => activeStream?.endAt, { timeout: 15_000 })
@@ -1168,13 +1230,13 @@ test("standalone worker on 0.0.0.0 via a non-loopback host: chat-driven Browser 
       await expect(
         page!.getByText("Fixture model reply (plain).", { exact: true }),
       ).toBeVisible({ timeout: 60_000 });
-      await expect(workspaceTab(page!, "Fixture login")).toHaveCount(0);
+      await expect(browserPane(page!, "Fixture login")).toHaveCount(0);
       const before = site.visits.length;
       await browseAndExpectAutoOpen(page!, site, say.check, {
         title: "Fixture login",
         railText: "Fixture login",
       });
-      await expect(workspaceTab(page!, "Fixture login")).toBeVisible();
+      await expect(browserPane(page!, "Fixture login")).toBeVisible();
       const reopened = await visibleBrowserTab(
         page!,
         net,
@@ -1252,7 +1314,7 @@ test("standalone worker on 0.0.0.0 via a non-loopback host: chat-driven Browser 
         expect(visit("/signin")?.user).toBe("alpha-user");
         expect(visit("/check")?.cookie).toContain("fixture_login=alpha-user");
         expect(visit("/check")!.at).toBeLessThanOrEqual(final.at);
-        expect(JSON.parse(final.toolResult ?? "")).toMatchObject({
+        expect(chromeReport(final.toolResult)).toMatchObject({
           tool: "chrome",
           ok: true,
           url: `${site.origin}/check`,
@@ -1261,12 +1323,8 @@ test("standalone worker on 0.0.0.0 via a non-loopback host: chat-driven Browser 
         const inputs = () =>
           requests().filter((request) => request.route === "input");
         await expect
-          .poll(() => inputs().map((input) => [input.kind, input.status]))
-          .toEqual([
-            ["click", acceptedInputStatus],
-            ...Array.from("alpha-user", () => ["text", acceptedInputStatus]),
-            ["click", acceptedInputStatus],
-          ]);
+          .poll(() => inputEvents(inputs()))
+          .toEqual(loginInputs("alpha-user"));
         await expect
           .poll(() => net.frame(tabA)?.url)
           .toBe(`${site.origin}/check`);
@@ -1319,19 +1377,21 @@ test("standalone worker on 0.0.0.0 via a non-loopback host: chat-driven Browser 
       await railButton(page!).click();
       const panel = dockPanel(page!);
       await expect(panel).toBeVisible();
-      const items = panel
-        .getByRole("list", { name: "Browser tabs" })
-        .locator("li");
+      const items = panel.getByRole("listitem");
+      const chatWindow = panel.getByRole("region", {
+        name: "Window 1 · Alpha chat one",
+        exact: true,
+      });
+      const current = chatWindow.locator('li:has(button[aria-current="true"])');
       const statusTabs = () => net.status()?.tabs ?? [];
       await expect
         .poll(() => statusTabs().some((tab) => tab.tab_id === tabA))
         .toBe(true);
       const initial = statusTabs();
       await expect(items).toHaveCount(initial.length, { timeout: 20_000 });
-      const own = items.filter({ hasText: "Fixture login" });
-      await expect(own).toHaveCount(1);
-      await expect(own).toContainText("Alpha chat one");
-      await expect(own).toContainText("Open here");
+      await expect(items.filter({ hasText: "Fixture login" })).toHaveCount(1);
+      await expect(chatWindow.getByRole("heading")).toContainText("This chat");
+      await expect(current).toContainText("Fixture login");
       expect(initial.find((tab) => tab.tab_id === tabA)?.name).toBe(
         "Fixture login",
       );
@@ -1357,13 +1417,12 @@ test("standalone worker on 0.0.0.0 via a non-loopback host: chat-driven Browser 
       const index = withNew.findIndex((tab) => tab.tab_id === created);
       expect(index).toBeGreaterThanOrEqual(0);
       expect(withNew[index].opened_by_chat).toBe(chatOne);
-      await expect(items.nth(index)).toContainText("Alpha chat one");
+      await expect(current).toContainText("New tab");
       await picture(page!, info, "A06-new-tab-next-to-chat");
 
       closedAt.set(created, Date.now());
-      await items
-        .nth(index)
-        .getByRole("button", { name: /^Close tab: / })
+      await current
+        .getByRole("button", { name: "Close tab: New tab", exact: true })
         .click();
       await expect(items).toHaveCount(initial.length, { timeout: 30_000 });
       await expect(
@@ -1396,7 +1455,12 @@ test("standalone worker on 0.0.0.0 via a non-loopback host: chat-driven Browser 
           name: "This browser tab is closed",
         }),
       ).toBeVisible({ timeout: 30_000 });
-      await expect(items).toHaveCount(initial.length, { timeout: 30_000 });
+      await expect
+        .poll(() => statusTabs().map((tab) => tab.tab_id))
+        .not.toContain(doomed);
+      await expect(
+        panel.getByLabel(`${initial.length} browser tabs`),
+      ).toBeVisible();
       await picture(page!, info, "A07-closed-tab-view");
       await page!
         .getByRole("button", { name: "Close view", exact: true })
@@ -1404,6 +1468,7 @@ test("standalone worker on 0.0.0.0 via a non-loopback host: chat-driven Browser 
       await expect(
         page!.locator(`[data-browser-tab-id="${doomed}"]`),
       ).toHaveCount(0);
+      await expect(items).toHaveCount(initial.length, { timeout: 30_000 });
       await railButton(page!).click();
     });
 
@@ -1413,7 +1478,7 @@ test("standalone worker on 0.0.0.0 via a non-loopback host: chat-driven Browser 
         title: "Second chat page",
         railText: "Second chat page",
       });
-      await expect(workspaceTab(page!, "Second chat page")).toBeVisible();
+      await expect(browserPane(page!, "Second chat page")).toBeVisible();
       tabB = await visibleBrowserTab(
         page!,
         net,
@@ -1434,7 +1499,7 @@ test("standalone worker on 0.0.0.0 via a non-loopback host: chat-driven Browser 
       expect(b?.last_chat).toBe(chatTwo);
       expect(b?.name).toBe("Second chat page");
       await expect(
-        workspaceTab(page!, "Fixture login"),
+        browserPane(page!, "Fixture login"),
         "chat one's Browser view must not show in chat two's tab strip",
       ).toHaveCount(0);
       await picture(page!, info, "A08-second-chat-own-tab");
@@ -1447,9 +1512,9 @@ test("standalone worker on 0.0.0.0 via a non-loopback host: chat-driven Browser 
         { timeout: 20_000 },
       );
       await expectBrowserRightOfChat(page!);
-      await expect(workspaceTab(page!, "Fixture login")).toBeVisible();
+      await expect(browserPane(page!, "Fixture login")).toBeVisible();
       await expect(
-        workspaceTab(page!, "Second chat page"),
+        browserPane(page!, "Second chat page"),
         "chat two's Browser view must not show in chat one's tab strip",
       ).toHaveCount(0);
       await picture(page!, info, "A09-switch-back-to-chat-one");
@@ -1556,12 +1621,8 @@ test("standalone worker on 0.0.0.0 via a non-loopback host: chat-driven Browser 
         )
         .toBe(chatOne);
       const beforeAddress = site.visits.length;
-      await browserView(page!)
-        .getByRole("textbox", { name: "Address" })
-        .fill(`${site.origin}/check`);
-      await browserView(page!)
-        .getByRole("textbox", { name: "Address" })
-        .press("Enter");
+      await browserAddress(page!).fill(`${site.origin}/check`);
+      await browserAddress(page!).press("Enter");
       await expect
         .poll(() => net.frame(recovered)?.title, { timeout: 30_000 })
         .toBe("Signed in as alpha-user");
@@ -1761,7 +1822,7 @@ for (const authEnabled of [false, true]) {
         title: "Fixture login",
         railText: "Fixture login",
       });
-      await expect(workspaceTab(page, "Fixture login")).toBeVisible();
+      await expect(browserPane(page, "Fixture login")).toBeVisible();
       const tab = await visibleBrowserTab(
         page,
         net,
@@ -1795,17 +1856,17 @@ for (const authEnabled of [false, true]) {
         .poll(() => net.frame(tab)?.title, { timeout: 30_000 })
         .toBe("Signed in as daemon-user");
       await expect
-        .poll(
-          () =>
+        .poll(() =>
+          inputEvents(
             net.requests.filter(
               (request) =>
                 request.tab_id === tab &&
                 request.route === "input" &&
-                request.startAt >= started &&
-                request.status === acceptedInputStatus,
-            ).length,
+                request.startAt >= started,
+            ),
+          ),
         )
-        .toBeGreaterThanOrEqual("daemon-user".length + 2);
+        .toEqual(loginInputs("daemon-user"));
       const start = await inPagePost(page, `${base}${browserEndpoint}start`);
       expect(start.status).toBe(200);
       await expect.poll(() => net.status()?.running).toBe(true);
@@ -1916,9 +1977,7 @@ for (const scenario of ["schemeless", "invalid-draft"] as const) {
         opened.net,
         (frame) => frame.url === `${site.origin}/login`,
       );
-      const address = browserView(page).getByRole("textbox", {
-        name: "Address",
-      });
+      const address = browserAddress(page);
       if (scenario === "schemeless") {
         const local = `${site.origin.slice("http://".length)}/regression`;
         const visits = site.visits.length;
@@ -2039,17 +2098,17 @@ for (const kind of ["same", "cross"] as const) {
       await expect
         .poll(
           () =>
-            net.requests.some(
-              (request) =>
-                request.route === "input" &&
-                request.kind === "click" &&
-                request.tab_id === tab &&
-                request.startAt >= started &&
-                request.status === acceptedInputStatus,
+            inputEvents(
+              net.requests.filter(
+                (request) =>
+                  request.route === "input" &&
+                  request.tab_id === tab &&
+                  request.startAt >= started,
+              ),
             ),
           { timeout: 20_000 },
         )
-        .toBe(true);
+        .toEqual(click);
       await expect
         .poll(
           () =>
@@ -2173,10 +2232,11 @@ test("remote input receives keys and Chromium insertText Unicode", async ({
     const events = () =>
       JSON.parse(site.lastVisit("/input-trace")?.user ?? "[]") as InputEvent[];
     const sent = () =>
-      net.requests.flatMap(({ route, tab_id, kind, status }) =>
-        route === "input" && tab_id === tab ? [{ kind, status }] : [],
+      inputEvents(
+        net.requests.filter(
+          ({ route, tab_id }) => route === "input" && tab_id === tab,
+        ),
       );
-    const accepted = (kind: string) => ({ kind, status: acceptedInputStatus });
     await page.mouse.click(point.x, point.y);
     await expect
       .poll(
@@ -2221,14 +2281,9 @@ test("remote input receives keys and Chromium insertText Unicode", async ({
     ).toEqual(expect.arrayContaining(["ArrowLeft", "Backspace"]));
     {
       const initialAccepted = [
-        "click",
-        "text",
-        "text",
-        "text",
-        "key",
-        "key",
-        "text",
-      ].map(accepted);
+        ...click,
+        ...["text", "text", "text", "key", "key", "text"].map(accepted),
+      ];
       await expect.poll(sent, { timeout: 20_000 }).toEqual(initialAccepted);
       await expect.poll(events, { timeout: 20_000 }).toEqual(initialTrace);
 
@@ -2279,39 +2334,75 @@ test("remote input receives keys and Chromium insertText Unicode", async ({
       }
       await expect(paused).toBeHidden({ timeout: 20_000 });
       await expect(sink).toBeEditable({ timeout: 20_000 });
+      // Idle pages keep their layout proofs fresh. Stall only layout sampling,
+      // separately from the earlier key ACK stall, and replay a once-valid click.
+      const mapped = await spatialFrame(page, net, tab, url);
+      const since = site.visits.length;
       await sink.focus();
-      await page.keyboard.insertText("!");
+      const recoveredTrace = [
+        ...initialTrace,
+        { kind: "keydown", value: "Enter" },
+        { kind: "unblocked", value: true },
+        { kind: "keyup", value: "Enter" },
+        { kind: "input", value: "a漢🙂!c" },
+      ];
+      const beforeRecovery = [...beforePause, accepted("text")];
+      const afterRecovery = [
+        ...beforeRecovery,
+        { kind: "click", status: 409 },
+        accepted("text"),
+      ];
+      try {
+        await page.keyboard.insertText("!");
+        await expect.poll(sent, { timeout: 20_000 }).toEqual(beforeRecovery);
+        await expect.poll(events, { timeout: 20_000 }).toEqual(recoveredTrace);
+        await expect
+          .poll(() => site.lastVisit("/input-blocked", since))
+          .toBeDefined();
+        expect(connections()).toHaveLength(attempts);
+        expect(activeStream).toMatchObject({ status: 200, endAt: null });
+        expect(net.frameInterest(tab)).toBe(activeInterest);
+        expect(net.streamErrors).toEqual([]);
+        await expect
+          .poll(() => net.frame(tab)?.spatial_input, { timeout: 20_000 })
+          .toBe(false);
+        await expect(browserView(page)).toHaveAttribute(
+          "data-spatial-input",
+          "false",
+        );
+        await expect(image).toBeVisible();
+        await expect(sink).toBeEditable();
+        const stale = await inPagePost(page, `${browserEndpoint}input`, {
+          runtime_id: mapped.runtime_id,
+          tab_id: tab,
+          spatial_revision: mapped.spatial_revision,
+          kind: "click",
+          button: "left",
+          x: 100,
+          y: 170,
+        });
+        expect(stale.status).toBe(409);
+        expect(JSON.parse(stale.body)).toMatchObject({
+          code: "stale_frame",
+          detail: "stale browser frame; the input was not sent",
+        });
+        await expect(sink).toBeFocused();
+        await page.keyboard.insertText("?");
+        await expect.poll(sent).toEqual(afterRecovery);
+      } finally {
+        site.releaseInputBlock();
+      }
       await expect
-        .poll(sent, { timeout: 20_000 })
-        .toEqual([...beforePause, accepted("text")]);
-      await expect
-        .poll(events, { timeout: 20_000 })
+        .poll(events)
         .toEqual([
-          ...initialTrace,
-          { kind: "keydown", value: "Enter" },
-          { kind: "unblocked", value: true },
-          { kind: "keyup", value: "Enter" },
-          { kind: "input", value: "a漢🙂!c" },
+          ...recoveredTrace,
+          { kind: "layout-released", value: true },
+          { kind: "input", value: "a漢🙂!?c" },
         ]);
-      expect(connections()).toHaveLength(attempts);
-      expect(activeStream).toMatchObject({ status: 200, endAt: null });
-      expect(net.frameInterest(tab)).toBe(activeInterest);
-      expect(net.streamErrors).toEqual([]);
+      const remapped = await spatialFrame(page, net, tab, url);
+      expect(remapped.spatial_revision).not.toBe(mapped.spatial_revision);
+      expect(sent()).toEqual(afterRecovery);
     }
-    await expect
-      .poll(() => net.frame(tab)?.spatial_input, { timeout: 20_000 })
-      .toBe(false);
-    await expect(browserView(page)).toHaveAttribute(
-      "data-spatial-input",
-      "false",
-    );
-    await expect(image).toBeVisible();
-    await expect(sink).toBeEditable();
-    const beforeRecovery = sent();
-    await page.keyboard.insertText("?");
-    await expect.poll(sent).toEqual([...beforeRecovery, accepted("text")]);
-    await spatialFrame(page, net, tab, url);
-    expect(sent()).toEqual([...beforeRecovery, accepted("text")]);
     await picture(page, info, "input-unicode");
   } catch (error) {
     if (page && !page.isClosed()) await picture(page, info, "failure-input");
@@ -2423,7 +2514,7 @@ test("ten within-chat Browser tab round trips keep identity and advancing visibl
         })
         .toBe(0);
       await page
-        .getByRole("button", { name: "Close Cycle A", exact: true })
+        .getByRole("button", { name: "Unpin Cycle A", exact: true })
         .click();
       await expect(browserView(page)).toHaveCount(0);
       const closedTick = cycleStates().at(-1)?.ticks ?? 0;
@@ -2459,12 +2550,12 @@ test("ten within-chat Browser tab round trips keep identity and advancing visibl
     const b = await browserView(page).getAttribute("data-browser-tab-id");
     if (!b) throw new Error("Second Browser tab has no identity");
     await railButton(page).click();
-    const address = browserView(page).getByRole("textbox", { name: "Address" });
+    const address = browserAddress(page);
     await address.fill(urlB);
     await address.press("Enter");
     await expect.poll(() => net.frame(b)?.url, { timeout: 30_000 }).toBe(urlB);
-    const titleB = urlB.slice("http://".length);
-    await expect(workspaceTab(page, titleB)).toBeVisible({
+    const titleB = "Cycle B";
+    await expect(browserPane(page, titleB)).toBeVisible({
       timeout: 30_000,
     });
     {
@@ -2493,7 +2584,7 @@ test("ten within-chat Browser tab round trips keep identity and advancing visibl
       ).toEqual(
         asleep.map(() => ({ frames: slept.frames, visibility: "hidden" })),
       );
-      await workspaceTab(page, "Cycle A").click();
+      await switchBrowserTab(page, "Cycle A");
       await expect(browserView(page)).toHaveAttribute("data-browser-tab-id", a);
       await expect
         .poll(
@@ -2521,7 +2612,7 @@ test("ten within-chat Browser tab round trips keep identity and advancing visibl
         [b, titleB, urlB],
       ] as const) {
         const started = Date.now();
-        await workspaceTab(page, title).click();
+        await switchBrowserTab(page, title);
         const panes = browserView(page).filter({ visible: true });
         await expect(panes).toHaveCount(1);
         await expect(panes).toHaveAttribute("data-browser-tab-id", id, {

@@ -97,6 +97,7 @@ pub struct NestedDispatcher {
 
 pub struct NestedOutcome {
     pub(crate) pending_reads: Vec<crate::file_activity::ReadObservation>,
+    pub(crate) browser_project: Option<Value>,
     pub result: HostResult,
     pub record: PythonCallRecord,
     pub images: Vec<MultimodalElement>,
@@ -363,6 +364,7 @@ impl NestedDispatcher {
             Err(error) => Err(error),
         };
         let mut pending_reads = Vec::new();
+        let mut browser_project = None;
         let outcome = match (outcome, projection) {
             (Ok((messages, false)), Some(projection)) => {
                 match self
@@ -383,6 +385,26 @@ impl NestedDispatcher {
             }
             (Ok((mut messages, stopped)), _) => {
                 let built = build_envelope(&messages, &self.images);
+                if record.tool == "chrome"
+                    && !stopped
+                    && built.envelope["ok"] == true
+                    && self.config.tool_catalog.as_ref().is_some_and(|catalog| {
+                        catalog.index.tools.iter().any(|tool| {
+                            tool.name == "chrome"
+                                && matches!(tool.source.source_type, refact_tool_api::ToolSourceType::Builtin)
+                        })
+                    })
+                {
+                    browser_project = messages
+                        .iter_mut()
+                        .find(|m| {
+                            m.role == "tool"
+                                && m.tool_call_id == record.call_id
+                                && m.tool_failed == Some(false)
+                                && m.extra.get("_ui_only") != Some(&Value::Bool(true))
+                        })
+                        .and_then(|m| m.extra.remove("browser_project"));
+                }
                 for message in &mut messages {
                     pending_reads.append(&mut message.pending_reads);
                 }
@@ -473,6 +495,9 @@ impl NestedDispatcher {
         )
         .await;
         outcome.pending_reads = pending_reads;
+        if outcome.record.status == PythonCallStatus::Ok {
+            outcome.browser_project = browser_project;
+        }
         outcome
     }
 
@@ -595,6 +620,7 @@ impl NestedDispatcher {
         self.config.sink.call_finished(&record);
         NestedOutcome {
             pending_reads: Vec::new(),
+            browser_project: None,
             result,
             record,
             images,

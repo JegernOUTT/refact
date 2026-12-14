@@ -16,6 +16,7 @@ import secrets
 import signal
 import subprocess
 from types import SimpleNamespace
+from xml.etree import ElementTree
 
 import aiohttp
 import pytest
@@ -32,14 +33,23 @@ from test_planner_board_ownership import (
 class WorkerBarrier(PlannerProvider):
     def __init__(self, workspace):
         super().__init__(workspace)
-        self.worker_seen = asyncio.Event()
+        self.worker_seen = asyncio.Queue()
         self.release = asyncio.Event()
 
     async def completion(self, request):
-        tools = (await request.json()).get("tools", [])
-        if any(t["function"]["name"] == "agent_finish" for t in tools):
-            self.worker_seen.set()
+        payload = await request.json()
+        # Planners also advertise agent_finish. Only the worker gets the card dispatch.
+        for message in payload["messages"]:
+            content = message.get("content")
+            if message["role"] != "user" or not isinstance(content, str) or not content.startswith("<event "):
+                continue
+            event = ElementTree.fromstring(content)
+            if event.get("source") != "tool.task_spawn_agent":
+                continue
+            assert any(t["function"]["name"] == "agent_finish" for t in payload["tools"])
+            self.worker_seen.put_nowait(json.loads(event.findtext("payload")))
             await asyncio.wait_for(self.release.wait(), 90)
+            break
         return await super().completion(request)
 
 
@@ -187,10 +197,13 @@ async def test_deleted_owner_recovery_and_worker_custody(tmp_path):
                 ]:
                     result = await native_call(planner, provider, label, tool, **args)
                     assert not result.get("tool_failed"), result["content"]
-                await asyncio.wait_for(provider.worker_seen.wait(), 20)
+                dispatch = await asyncio.wait_for(provider.worker_seen.get(), 20)
                 card, = (await next_board(board, tid, at_least=initial["rev"] + 2))["cards"]
                 agent_id = card["agent_chat_id"]
                 assert card["column"] == "doing" and agent_id
+                assert (dispatch["task_id"], dispatch["planner_chat_id"]) == (tid, a)
+                assert dispatch["card_id"] == card["id"] == "T-1"
+                assert dispatch["agent_chat_id"] == agent_id
 
             await request(session, "POST", stop, body={})
             assert not owns_listener(first["pid"], first["http_port"])

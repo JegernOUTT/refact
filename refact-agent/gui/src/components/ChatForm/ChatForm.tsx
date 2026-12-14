@@ -65,7 +65,11 @@ import { Callout } from "../Callout";
 import { ComboBox } from "../ComboBox";
 import { UnifiedAttachmentsTray } from "./UnifiedAttachmentsTray";
 import { ChatSettingsDropdown } from "./ChatSettingsDropdown";
-import { canSubscribe } from "../../services/refact/eventBus/account";
+import {
+  canSubscribe,
+  getEventBusAccount,
+} from "../../services/refact/eventBus/account";
+import { clearDraftMessage, getDraftMessage } from "../../utils/threadStorage";
 import { WorktreeControl } from "../../features/Worktrees";
 import { addCheckboxValuesToInput } from "./utils";
 import { stripUnfilledPlaceholders } from "../ComboBox/argumentPlaceholders";
@@ -112,6 +116,7 @@ import {
   selectManualPreviewItemsById,
   removeManualPreviewItem,
   resetThreadImages,
+  resetThreadTextFiles,
   selectIsBuddyChat,
   selectIsCompanionChat,
   useThreadId,
@@ -146,6 +151,16 @@ const ComposerHelp: React.FC<ComposerHelpProps> = ({ children }) => (
 );
 
 const useAppStore = useStore.withTypes<AppStore>();
+
+type PendingFirstSend = {
+  owner: ReturnType<typeof getEventBusAccount>;
+  edited: boolean;
+  settle?: (value: string, senderId?: string) => void;
+};
+
+// A session check can unmount the entire workspace before the first receipt.
+// Only keep a handoff for that in-flight Send, never a cache of draft contents.
+const firstSends = new WeakMap<AppStore, Map<string, PendingFirstSend>>();
 
 type SendPolicy = "immediate" | "after_flow";
 
@@ -584,6 +599,32 @@ export const ChatForm: React.FC<ChatFormProps> = ({
   }, [uploadPrompt, promptCurrent]);
   const isMounted = useIsMounted();
   const submitInFlight = React.useRef(false);
+  const clientDraftId = useAppSelector(
+    (state) => selectRuntimeById(state, chatId)?.client_draft_id,
+  );
+  useLayoutEffect(() => {
+    if (!clientDraftId || submitInFlight.current) return;
+    const pending = firstSends.get(store)?.get(clientDraftId);
+    if (!pending || pending.owner !== getEventBusAccount()) return;
+    const settle = (value: string, senderId?: string) => {
+      const now = latestComposer.current;
+      if (
+        !now.editingHistory &&
+        now.senderId === senderId &&
+        now.chatId === chatId &&
+        now.value === value &&
+        !now.files.length &&
+        !now.includesSelectedSnippet &&
+        composerEdits.current === 0
+      )
+        now.clearInput();
+    };
+    pending.settle = settle;
+    return () => {
+      if (composerEdits.current !== 0) pending.edited = true;
+      if (pending.settle === settle) pending.settle = undefined;
+    };
+  }, [clientDraftId, chatId, store]);
   const handleSubmit = useCallback(
     (sendPolicy: SendPolicy = "after_flow", choice?: UploadChoice) => {
       if (
@@ -696,10 +737,18 @@ export const ChatForm: React.FC<ChatFormProps> = ({
         );
         if (composerWaitsForReceipt(Boolean(currentDraft), content, files)) {
           submitInFlight.current = true;
+          const owner = getEventBusAccount();
+          const handoff: PendingFirstSend = { owner, edited: false };
+          if (currentDraft) {
+            const sends =
+              firstSends.get(store) ?? new Map<string, PendingFirstSend>();
+            sends.set(chatId, handoff);
+            firstSends.set(store, sends);
+          }
           void Promise.resolve(result)
             .then(
               (accepted) => {
-                if (accepted !== true) return;
+                if (accepted !== true || owner !== getEventBusAccount()) return;
                 const state = store.getState();
                 const id = selectSubmittedChatId(state, capture.chatId);
                 if (!id || selectThreadImagesById(state, id) !== capture.images)
@@ -707,6 +756,27 @@ export const ChatForm: React.FC<ChatFormProps> = ({
                 const now = latestComposer.current;
                 if (capture.images.length) dispatch(resetThreadImages({ id }));
                 if (
+                  !isMounted() &&
+                  currentDraft &&
+                  selectRuntimeById(state, id)?.client_draft_id === chatId &&
+                  firstSends.get(store)?.get(chatId) === handoff &&
+                  !handoff.edited &&
+                  composerEdits.current === capturedEdits &&
+                  !now.editingHistory &&
+                  now.value === capture.value &&
+                  now.files === capture.files &&
+                  !capture.includesSelectedSnippet &&
+                  selectThreadTextFilesById(state, id) === capture.textFiles &&
+                  getDraftMessage(chatId) === capture.value
+                ) {
+                  if (handoff.settle) {
+                    handoff.settle(capture.value, capture.senderId);
+                  } else {
+                    clearDraftMessage(chatId);
+                    if (capture.textFiles.length)
+                      dispatch(resetThreadTextFiles({ id }));
+                  }
+                } else if (
                   isMounted() &&
                   !now.editingHistory &&
                   now.senderId === capture.senderId &&
@@ -727,6 +797,8 @@ export const ChatForm: React.FC<ChatFormProps> = ({
             )
             .finally(() => {
               submitInFlight.current = false;
+              const sends = firstSends.get(store);
+              if (sends?.get(chatId) === handoff) sends.delete(chatId);
             });
         } else clearInput();
       }

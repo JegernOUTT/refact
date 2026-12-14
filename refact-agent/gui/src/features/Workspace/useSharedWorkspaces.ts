@@ -29,7 +29,8 @@ export function useSharedWorkspaces(ready: boolean) {
   const project = useAppSelector(projectRoot);
   const mount = window.location.pathname;
   const caller =
-    !session || session.caller.kind === "unauthenticated"
+    session?.workspaceSyncAllowed !== true ||
+    session.caller.kind === "unauthenticated"
       ? null
       : session.mode === "off"
         ? "off:owner"

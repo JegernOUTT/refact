@@ -1,7 +1,7 @@
 import { chromium } from "@playwright/test";
 import { execFileSync, spawn, type ChildProcess } from "node:child_process";
 import { randomBytes, randomUUID } from "node:crypto";
-import { readFileSync, readlinkSync } from "node:fs";
+import { readFileSync, readlinkSync, statSync } from "node:fs";
 import { access, mkdir, readFile, utimes, writeFile } from "node:fs/promises";
 import { createServer, type IncomingMessage } from "node:http";
 import { createServer as createNetServer } from "node:net";
@@ -273,6 +273,10 @@ export type Fixture = ReturnType<typeof fixtureEnvironment>;
 export function fixtureEnvironment() {
   assertIsolated();
   const scratch = required("REFACT_PROJECT_BROWSER_SCRATCH");
+  const tmp = statSync("/tmp", { bigint: true });
+  const ownedTmp = statSync(join(scratch, "tmp"), { bigint: true });
+  if (tmp.dev !== ownedTmp.dev || tmp.ino !== ownedTmp.ino)
+    throw new Error("Fixture /tmp is not the isolated scratch mount");
   const home = required("HOME");
   if (home !== join(scratch, "home"))
     throw new Error("Fixture HOME is not isolated");
@@ -353,7 +357,11 @@ function toolMessageFields(messages: Record<string, unknown>[]) {
     }));
 }
 
-function readWireToolMessages(transport: BusTransport, chatId: string) {
+function readWireToolMessages(
+  transport: BusTransport,
+  instanceId: string,
+  chatId: string,
+) {
   const projectId = "local";
   const key: TopicKey = {
     topic: "chat.thread",
@@ -376,9 +384,12 @@ function readWireToolMessages(transport: BusTransport, chatId: string) {
                 const { identity } = frame.payload;
                 if (
                   identity.kind !== "worker" ||
-                  identity.project_id !== projectId
+                  identity.project_id !== projectId ||
+                  identity.instance_id !== instanceId
                 )
-                  return fail("HELLO did not identify the standalone project");
+                  return fail(
+                    "HELLO did not identify the launched standalone worker",
+                  );
                 sawHello = true;
               } else if (!sawHello) {
                 return fail("expected HELLO as the first frame");
@@ -485,7 +496,9 @@ export type Project = {
 };
 
 export async function createProjectRoot(fixture: Fixture, name: string) {
-  const root = join(fixture.scratch, name);
+  // run.sh bind-mounts the private scratch tmp here. Keep synthetic projects
+  // outside the checkout so their chats never inherit its ancestor AGENTS.md.
+  const root = join(fixture.env.TMPDIR, name);
   await mkdir(root);
   execFileSync("git", ["init", "--quiet"], { cwd: root, env: fixture.env });
   return root;
@@ -611,6 +624,7 @@ class OwnedProcess {
 
 /** The user's setup: one standalone worker for one project, no daemon. */
 export class Worker extends OwnedProcess {
+  private instanceId?: string;
   origin = "";
   port = 0;
 
@@ -643,7 +657,7 @@ export class Worker extends OwnedProcess {
       this.fixture.env,
     );
     this.origin = `http://${NON_LOOPBACK_HOST}:${this.port}`;
-    await Promise.race([
+    this.instanceId = await Promise.race([
       this.exitedEarly("Standalone worker"),
       poll(
         async () => {
@@ -652,7 +666,7 @@ export class Worker extends OwnedProcess {
               `${this.origin}/v1/event-bus`,
             );
             return identity.kind === "worker" && identity.project_id === "local"
-              ? true
+              ? identity.instance_id
               : undefined;
           } catch {
             return undefined;
@@ -665,14 +679,20 @@ export class Worker extends OwnedProcess {
   }
 
   wireToolMessages(chatId: string) {
-    const name = "REFACT_PROJECT_BROWSER_WORKER_TOKEN";
-    const token = process.env[name];
-    if (!token)
+    // An isolated standalone worker has no daemon bearer. Pin the witness to
+    // the live instance that answered readiness, not just a reusable port.
+    assertIsolated();
+    if (
+      !this.instanceId ||
+      this.child?.exitCode !== null ||
+      this.child.signalCode !== null
+    )
       throw new Error(
-        `Browser chat.thread witness requires an existing worker bearer in ${name}`,
+        "Browser chat.thread witness requires a live fixture worker",
       );
     return readWireToolMessages(
-      fetchBusTransport(`${this.origin}/v1/event-bus`, token),
+      fetchBusTransport(`${this.origin}/v1/event-bus`),
+      this.instanceId,
       chatId,
     );
   }
@@ -873,6 +893,7 @@ export type LlmCall = {
   users: string[];
   tools: number;
   hasChrome: boolean;
+  hasPython: boolean;
   at: number;
   /** Text of the tool result the model received on this turn, if any. */
   toolResult?: string;
@@ -901,7 +922,7 @@ function messageText(content: unknown): string {
 
 /** Only a whole typed user message selects a script, never context that quotes one. */
 const SCRIPT =
-  /^\s*(?:Please browse|Just answer, no browsing): fixture script ([a-z0-9-]+)\s*$/m;
+  /^\s*(?:Please browse|Just answer, no browsing): fixture script ([a-z0-9-]+)\s*$/;
 
 async function readBody(req: IncomingMessage) {
   const chunks: Buffer[] = [];
@@ -911,7 +932,7 @@ async function readBody(req: IncomingMessage) {
 
 /**
  * Local site plus an OpenAI-compatible streaming model. A user message that says
- * `fixture script <key>` makes the model call `chrome` once with the registered request;
+ * `fixture script <key>` calls `chrome` once through the model-facing `python` tool;
  * the next model turn after that tool call answers with a short final message.
  */
 export async function startSite() {
@@ -930,9 +951,8 @@ export async function startSite() {
       model?: string;
     };
     const messages = payload.messages ?? [];
-    const hasChrome = (payload.tools ?? []).some(
-      (tool) => tool.function?.name === "chrome",
-    );
+    const tools = (payload.tools ?? []).map((tool) => tool.function?.name);
+    const hasPython = tools.includes("python");
     let asked = -1;
     let script: string | null = null;
     for (const [index, message] of messages.entries()) {
@@ -955,8 +975,8 @@ export async function startSite() {
               (message.tool_calls?.length ?? 0) > 0),
         );
     const request = script ? scripts.get(script) : undefined;
-    const waitResult =
-      script === "waitlogin" && asked >= 0
+    const toolResult =
+      request && asked >= 0
         ? messages.slice(asked + 1).find((message) => message.role === "tool")
         : undefined;
     const seen = {
@@ -964,17 +984,18 @@ export async function startSite() {
       users: messages
         .filter((message) => message.role === "user")
         .map((message) => messageText(message.content).slice(0, 160)),
-      tools: payload.tools?.length ?? 0,
-      hasChrome,
+      tools: tools.length,
+      hasChrome: tools.includes("chrome"),
+      hasPython,
       at: Date.now(),
-      resultCallId: waitResult?.tool_call_id,
-      toolResult: waitResult
-        ? messageText(waitResult.content).slice(0, 20_000)
+      resultCallId: toolResult?.tool_call_id,
+      toolResult: toolResult
+        ? messageText(toolResult.content).slice(0, 20_000)
         : undefined,
     };
     let delta: Record<string, unknown>;
     let finish: string;
-    if (request && hasChrome && !answered) {
+    if (request && hasPython && !answered) {
       callCounter += 1;
       const id = `call_fixture_${callCounter}_${randomUUID().slice(0, 8)}`;
       llmCalls.push({
@@ -992,8 +1013,16 @@ export async function startSite() {
             id,
             type: "function",
             function: {
-              name: "chrome",
-              arguments: JSON.stringify({ request }),
+              name: "python",
+              arguments: JSON.stringify({
+                code: [
+                  `result = await chrome(request=json.loads(${JSON.stringify(
+                    JSON.stringify(request),
+                  )}))`,
+                  'assert result["ok"], result["text"]',
+                  'print("fixture chrome:", result["text"])',
+                ].join("\n"),
+              }),
             },
           },
         ],
@@ -1225,14 +1254,21 @@ export async function startSite() {
           traceInput
             ? `
         const worker = new Worker('/input-blocker.js');
-        const gate = new Int32Array(new SharedArrayBuffer(4));
-        field.addEventListener('keyup', e => report('keyup', e.key));
-        field.addEventListener('keydown', e => {
-          if (e.key !== 'Enter' || Atomics.load(gate, 0) !== 0) return;
+        function blockRenderer() {
+          const gate = new Int32Array(new SharedArrayBuffer(4));
           worker.postMessage(gate.buffer);
           const limit = performance.now() + 30_000;
           while (!Atomics.load(gate, 0) && performance.now() < limit) {}
-          report('unblocked', Atomics.load(gate, 0) === 1);
+          return Atomics.load(gate, 0) === 1;
+        }
+        field.addEventListener('keyup', e => report('keyup', e.key));
+        field.addEventListener('keydown', e => {
+          if (e.key === 'Enter') report('unblocked', blockRenderer());
+        });
+        field.addEventListener('input', e => {
+          // Only block layout sampling after the input handler has returned and
+          // the fixture has acknowledged its trace. No key is awaiting an ACK.
+          if (e.data === '!') reports.then(() => report('layout-released', blockRenderer()));
         });`
             : ""
         }
@@ -1359,6 +1395,8 @@ export function trajectory(id: string, title: string) {
     created_at: now,
     updated_at: now,
     model: FIXTURE_MODEL,
+    // New chats use the current contract; legacy ones run a reconstruction subchat first.
+    model_contract_version: 1,
     mode: "agent",
     tool_use: "agent",
     messages: [],

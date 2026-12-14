@@ -172,6 +172,14 @@ test("actual GUI effect, receipt, two native clients and restart with intelligen
   };
   observe(second);
   try {
+    // Chromium reports offline in the loopback-only namespace. Give the dev
+    // event bus an online hint; all requests still use the real Vite proxy.
+    for (const client of [page, second]) {
+      await client.addInitScript((scratchOrigin) => {
+        if (location.origin === scratchOrigin && !navigator.onLine)
+          Object.defineProperty(navigator, "onLine", { get: () => true });
+      }, origin);
+    }
     await openDesk(page);
     await second.goto("/tests/e2e/buddy-operator-live.html");
     const secondReport = second.getByRole("button", {
@@ -272,6 +280,47 @@ test("actual GUI effect, receipt, two native clients and restart with intelligen
         .toBe(true);
       expect(readFileSync(effect, "utf8")).toBe(bytes);
     };
+    const decisionControl = (client: Page, operation: "replace" | "reset") =>
+      client.waitForResponse((response) => {
+        const request = response.request();
+        if (
+          request.method() !== "POST" ||
+          new URL(response.url()).pathname !== "/v1/event-bus/control"
+        )
+          return false;
+        const control = request.postDataJSON() as ControlRequest;
+        return (
+          control[operation]?.some(
+            ({ topic }) => topic === "buddy.decisions",
+          ) === true
+        );
+      });
+    const refreshDecision = async (client: Page) => {
+      const [response] = await Promise.all([
+        decisionControl(client, "reset"),
+        decision(client)
+          .getByRole("button", { name: "Refresh decision status" })
+          .click(),
+      ]);
+      expect(response.ok()).toBe(true);
+      const control = response.request().postDataJSON() as ControlRequest;
+      expect(control.reset).toEqual([
+        {
+          topic: "buddy.decisions",
+          scope: { kind: "project", project_id: expect.any(String) },
+        },
+      ]);
+      await response.finished();
+    };
+    // Refresh while connected, then leave the second tab's clock paused across
+    // the restart. Reconnecting SSE would immediately invalidate its stale answer.
+    await refreshDecision(second);
+    await settleSecond(
+      decision(second).getByRole("button", {
+        name: "Submit response",
+        exact: true,
+      }),
+    );
     await restart(1);
     // This same browser context retains production execution tracking, not a fixture receipt.
     await openDesk(page);
@@ -284,28 +333,7 @@ test("actual GUI effect, receipt, two native clients and restart with intelligen
     ).toBeVisible();
     await expect(decision(page)).toContainText("Continue scratch work?");
     await chooseYes(decision(page));
-    const pendingRefresh = second.waitForResponse(
-      (response) =>
-        response.request().method() === "POST" &&
-        new URL(response.url()).pathname === "/v1/event-bus/control" &&
-        (response.request().postDataJSON() as ControlRequest).reset?.some(
-          ({ topic }) => topic === "buddy.decisions",
-        ) === true,
-    );
-    await decision(second)
-      .getByRole("button", { name: "Refresh decision status" })
-      .click();
-    const pendingResponse = await pendingRefresh;
-    expect(pendingResponse.ok()).toBe(true);
-    expect(
-      (pendingResponse.request().postDataJSON() as ControlRequest).reset,
-    ).toEqual([
-      {
-        topic: "buddy.decisions",
-        scope: { kind: "project", project_id: expect.any(String) },
-      },
-    ]);
-    await pendingResponse.finished();
+    await refreshDecision(page);
     const pending = await readDecisionSnapshot(({ questions }) =>
       questions.find(
         (row) =>
@@ -315,12 +343,6 @@ test("actual GUI effect, receipt, two native clients and restart with intelligen
       ),
     );
     expect(pending.question.status).toBe("pending");
-    await settleSecond(
-      decision(second).getByRole("button", {
-        name: "Submit response",
-        exact: true,
-      }),
-    );
     await expect(
       decision(second).getByRole("button", {
         name: "Submit response",
@@ -348,13 +370,13 @@ test("actual GUI effect, receipt, two native clients and restart with intelligen
       .getByRole("button", { name: "Submit response", exact: true })
       .click();
     expect((await stale).status()).toBe(409);
+    const reconnected = decisionControl(second, "replace");
     await second.clock.resume();
     await expect(decision(second).getByRole("alert")).toContainText(
       "The chat hasn't confirmed this answer",
     );
-    await decision(second)
-      .getByRole("button", { name: "Refresh decision status" })
-      .click();
+    expect((await reconnected).ok()).toBe(true);
+    await refreshDecision(second);
     await expect(
       decision(second).getByText("Answered — confirmed by the chat."),
     ).toBeVisible();
@@ -379,6 +401,7 @@ test("actual GUI effect, receipt, two native clients and restart with intelligen
     expect(resolved).toEqual([
       { ...questionIdentity, durable: true, status: "answered" },
     ]);
+    const restored = decisionControl(second, "replace");
     await restart(2);
     expect(await durableDecision()).toEqual(resolved);
     const staleAfterRestart = await secondContext.request.post(questionPath, {
@@ -390,9 +413,8 @@ test("actual GUI effect, receipt, two native clients and restart with intelligen
       },
     });
     expect(staleAfterRestart.status()).toBe(409);
-    await decision(second)
-      .getByRole("button", { name: "Refresh decision status" })
-      .click();
+    expect((await restored).ok()).toBe(true);
+    await refreshDecision(second);
     await expect(
       decision(second).getByText("Answered — confirmed by the chat."),
     ).toBeVisible();

@@ -193,7 +193,7 @@ async fn setup_reports_the_invalid_field_and_cannot_replace_existing_admin() {
         get_info(owner.clone(), "whoami").await,
         json!({
             "mode":"off", "caller":{"kind":"owner", "account":null},
-            "projectId":"demo", "setupAllowed":true,
+            "projectId":"demo", "setupAllowed":true, "workspaceSyncAllowed":true,
         })
     );
     for (form, message) in [
@@ -223,7 +223,7 @@ async fn setup_reports_the_invalid_field_and_cannot_replace_existing_admin() {
         json!({
             "mode":"on", "caller":{"kind":"owner", "account":{
                 "id":linked.id().as_str(), "role":"admin", "username":"Ada"
-            }}, "projectId":"demo", "setupAllowed":false,
+            }}, "projectId":"demo", "setupAllowed":false, "workspaceSyncAllowed":true,
         })
     );
 }
@@ -242,13 +242,14 @@ async fn whoami_uses_the_injected_snapshot_even_if_the_store_changes() {
         json!({
             "mode":"on", "caller":{"kind":"account", "account":{
                 "id":signed_in.account().id().as_str(), "role":"admin", "username":"Ada"
-            }}, "projectId":"demo", "setupAllowed":false,
+            }}, "projectId":"demo", "setupAllowed":false, "workspaceSyncAllowed":true,
         })
     );
     assert_eq!(
         get_info(anonymous.clone(), "whoami").await,
         json!({
             "mode":"on", "caller":{"kind":"unauthenticated"}, "projectId":null, "setupAllowed":false,
+            "workspaceSyncAllowed":false,
         })
     );
     anonymous.caller = Caller::Owner;
@@ -365,6 +366,7 @@ async fn remote_resume_requires_an_explicit_action_and_preserves_the_account() {
         json!({
             "mode":"off", "caller":{"kind":"owner", "account":null},
             "projectId":"demo", "setupAllowed":false, "resumeAllowed":true,
+            "workspaceSyncAllowed":false,
         })
     );
     let mut unavailable = browser.clone();

@@ -622,6 +622,7 @@ impl NestedDispatcher {
         c.sink.call_finished(&record);
         NestedOutcome {
             pending_reads: Vec::new(),
+            browser_project: None,
             result,
             record,
             images: Vec::new(),

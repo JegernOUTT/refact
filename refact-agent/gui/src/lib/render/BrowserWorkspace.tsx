@@ -183,6 +183,7 @@ export function BrowserWorkspace({
           if (caller.kind === "unauthenticated") return null;
           const identity = JSON.stringify([
             verified.project?.projectId,
+            verified.session.workspaceSyncAllowed === true,
             mode,
             caller.kind,
             caller.account?.id,

@@ -218,6 +218,42 @@ const queue = (chat_id: string, seq: string, queue_size = 1) => ({
 });
 
 describe("chat.thread adapter", () => {
+  it("does not request receipt topics for a restored chat before session admission", async () => {
+    vi.useFakeTimers();
+    const f = setup("existing");
+    const receipts = renderHook(() => useSubmissionReceiptSubscriptions(), {
+      wrapper: ({ children }: { children: ReactNode }) =>
+        createElement(ReduxProvider, { store: f.store }, children),
+    });
+    const id = "restored";
+    const topics = ["chat.settings", "chat.submission"].map((topic) => ({
+      ...busKey(id),
+      topic,
+    }));
+    try {
+      await f.settle();
+      syncAct(() => f.store.dispatch(createChatWithId({ id })));
+      await f.settle();
+      expect(f.store.getState().chat.current_thread_id).toBe(id);
+      for (const key of topics) {
+        expect(
+          f.bus.controls.flatMap(({ replace }) => replace ?? []),
+        ).not.toContainEqual(key);
+      }
+      syncAct(() => f.store.dispatch(registerVisibleChatMount({ chatId: id })));
+      await f.settle();
+      await f.send(chatSnapshot(id), "0");
+      expect(f.runtime(id)?.snapshot_received).toBe(true);
+      expect(f.bus.controls.at(-1)?.replace).toEqual(
+        expect.arrayContaining(topics),
+      );
+      expect(f.bus.streams).toHaveLength(1);
+    } finally {
+      receipts.unmount();
+      f.close();
+    }
+  });
+
   it("admits all six desired chat-scoped topics only after Open on the same stream", async () => {
     vi.useFakeTimers();
     const f = setup("existing");

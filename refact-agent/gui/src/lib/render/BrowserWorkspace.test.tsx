@@ -609,6 +609,10 @@ describe("workspace revalidation", () => {
       },
     ],
     [off, owner],
+    [
+      { ...off, workspaceSyncAllowed: true },
+      { ...off, workspaceSyncAllowed: false },
+    ],
   ])(
     "does not reuse the old store across identity changes: %j → %j",
     async (first, second) => {

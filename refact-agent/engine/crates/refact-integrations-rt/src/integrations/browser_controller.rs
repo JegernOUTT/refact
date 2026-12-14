@@ -7,7 +7,7 @@ use std::time::{Duration, Instant};
 
 use base64::Engine;
 use headless_chrome::Tab;
-use headless_chrome::browser::transport::{CommandTimeout, ConnectionClosed};
+use headless_chrome::browser::transport::{CommandTimeout, ConnectionClosed, PendingTargetCall};
 use headless_chrome::types::RemoteError;
 use headless_chrome::protocol::cdp::{DOM, Emulation, IO, Page, Runtime, types::Event};
 use serde_json::Value;
@@ -6428,8 +6428,9 @@ async fn execute_request_steps_before_deadline(
                                         &tab,
                                         settings.timing.default_wait_timeout_ms,
                                         || {
-                                            let response = send_page_navigation(&tab, url);
+                                            let pending = dispatch_page_navigation(&tab, url);
                                             drop(rt);
+                                            let response = pending.and_then(navigation_reply);
                                             drop(guard);
                                             response
                                                 .map(|target| {
@@ -11600,7 +11601,9 @@ fn trigger_page_navigation(
     url: &str,
 ) -> Result<NavigationWaitTarget, NavigationTriggerError> {
     refact_browser::tab_gate::with_tab_dispatch(tab.get_target_id(), || {
-        send_page_navigation(tab, url).map_err(|error| error.message)
+        dispatch_page_navigation(tab, url)
+            .and_then(navigation_reply)
+            .map_err(|error| error.message)
     })
     .map_err(NavigationTriggerError::Failed)
 }
@@ -11615,17 +11618,30 @@ fn page_navigate(url: &str) -> Page::Navigate {
     }
 }
 
-fn send_page_navigation(tab: &Tab, url: &str) -> Result<NavigationWaitTarget, PageNavigationError> {
-    let transport_error = |error: &(dyn std::error::Error + 'static), sent| PageNavigationError {
+fn navigation_transport_error(
+    error: &(dyn std::error::Error + 'static),
+    sent: bool,
+) -> PageNavigationError {
+    PageNavigationError {
         disposition: OpenTabNavigation::from_cdp_error(error, sent),
         message: format!("CDP Page.navigate failed: {error}"),
-    };
-    let pending = tab
-        .send_method(page_navigate(url))
-        .map_err(|error| transport_error(error.as_ref(), false))?;
+    }
+}
+
+fn dispatch_page_navigation(
+    tab: &Tab,
+    url: &str,
+) -> Result<PendingTargetCall<Page::Navigate>, PageNavigationError> {
+    tab.send_method(page_navigate(url))
+        .map_err(|error| navigation_transport_error(error.as_ref(), false))
+}
+
+fn navigation_reply(
+    pending: PendingTargetCall<Page::Navigate>,
+) -> Result<NavigationWaitTarget, PageNavigationError> {
     let response = pending
         .wait()
-        .map_err(|error| transport_error(error.as_ref(), true))?;
+        .map_err(|error| navigation_transport_error(error.as_ref(), true))?;
     navigation_target(response).map_err(|error| PageNavigationError {
         disposition: OpenTabNavigation::Rejected,
         message: match error {

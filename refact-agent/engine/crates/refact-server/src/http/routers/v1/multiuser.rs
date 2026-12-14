@@ -89,6 +89,7 @@ struct SessionInfo<'a> {
     #[serde(flatten)]
     session: WhoamiResponse,
     project_id: Option<&'a str>,
+    workspace_sync_allowed: bool,
     setup_allowed: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     resume_allowed: Option<bool>,
@@ -98,6 +99,7 @@ async fn whoami(Extension(identity): Extension<RequestIdentity>) -> Reply {
     Ok(Json(SessionInfo {
         session: identity.whoami().map_err(|_| UNAVAILABLE)?,
         project_id: identity.project.as_ref().map(ProjectId::as_str),
+        workspace_sync_allowed: identity.check_workspace_identity().is_ok(),
         setup_allowed: identity.setup_allowed,
         resume_allowed: identity.resume_allowed.then_some(true),
     })

@@ -113,6 +113,9 @@ test("source chat file card sends an absolute path through the shipping read con
     });
   });
   await page
+    .getByRole("button", { name: "1 entry", exact: true, expanded: false })
+    .click();
+  await page
     .getByRole("button", { name: "Context caps.rs:1-2 19 B", exact: true })
     .click();
   await page.getByRole("button", { name: "caps.rs:1-2", exact: true }).click();

@@ -279,7 +279,10 @@ function LocalTabButton({
   const cleanup = useRef<() => void>();
   useEffect(() => () => cleanup.current?.(), []);
   const drop = (key: SurfaceKey | null) => {
-    if (key && crossesPinnedGroup(store.getState().workspace, tabId, key)) {
+    if (
+      key &&
+      crossesPinnedGroup(store.getState().workspace, tabId, key, leaf.id)
+    ) {
       dispatch(reorderTabs({ sourceKey: key, targetKey: tabId }));
       return;
     }

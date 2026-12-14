@@ -29,6 +29,7 @@ import {
   browserStatusInterest,
   selectProjectBrowserStatus,
 } from "../Browser/browserViews";
+import { createChatWithId } from "../Chat/Thread";
 import { findLeaf } from "../ChatPanes/panesTree";
 import { setTabDragData } from "../ChatPanes/tabDrag";
 import { getInformationMessage } from "../Errors/informationSlice";
@@ -860,6 +861,40 @@ const two = shellTab("t2", { title: "Two" });
 const three = shellTab("t3", { title: "Three" });
 
 describe("browser tabs in the pane strip", () => {
+  it("reorders pinned tabs in their own window without switching tabs", async () => {
+    const { store, chatId } = await browserStrip([one, two]);
+    expect(windowTabs(store)).toEqual([["t1", "t2"]]);
+    const dataTransfer = transfer();
+    fireEvent.dragStart(screen.getByRole("tab", { name: /Two/ }), {
+      dataTransfer,
+    });
+    fireEvent.drop(screen.getByRole("tab", { name: /One/ }), { dataTransfer });
+
+    expect(selectBrowserWindows(store.getState())).toMatchObject([
+      { chatId, tabIds: ["t2", "t1"], activeTabId: "t1" },
+    ]);
+  });
+
+  it("does not move a pinned tab into another chat on drop", () => {
+    const store = setUpStore();
+    for (const chatId of ["source", "target"]) {
+      store.dispatch(createChatWithId({ id: chatId }));
+      store.dispatch(openTab(`chat:${chatId}`));
+      store.dispatch(showBrowserTabForChat({ chatId, tabId: chatId }));
+    }
+    render(<BrowserWindowStrip chatId="target" />, { store });
+    expect(selectBrowserViewOwners(store.getState())).toEqual({
+      source: "source",
+      target: "target",
+    });
+
+    const before = store.getState().workspace;
+    const dataTransfer = transfer();
+    setTabDragData(dataTransfer, "surface", "browser:source", "browser:source");
+    fireEvent.drop(screen.getByRole("tab"), { dataTransfer });
+    expect(store.getState().workspace).toEqual(before);
+  });
+
   it("shows favicon, loading, crash, agent and private markers", async () => {
     await browserStrip([
       shellTab("t1", {

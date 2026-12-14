@@ -7,14 +7,15 @@ export type WhoamiAccount = {
   role: "admin" | "user";
 };
 
-export type WhoamiSession =
+export type WhoamiSession = { workspaceSyncAllowed?: boolean } & (
   | { mode: "off"; caller: { kind: "owner"; account: null } }
   | { mode: "on"; caller: { kind: "unauthenticated" } }
   | {
       mode: "on";
       caller: { kind: "owner"; account: WhoamiAccount & { role: "admin" } };
     }
-  | { mode: "on"; caller: { kind: "account"; account: WhoamiAccount } };
+  | { mode: "on"; caller: { kind: "account"; account: WhoamiAccount } }
+);
 
 export type WhoamiFailure = "unavailable" | "malformed" | "cancelled";
 
@@ -116,7 +117,9 @@ async function requestWhoami(
   }
   const session = parseWhoami(value);
   if (!session || !isRecord(value)) return { ok: false, reason: "malformed" };
+  const workspaceSyncAllowed = own(value, "workspaceSyncAllowed");
   if (
+    workspaceSyncAllowed === undefined &&
     !hasOwn(value, "projectId") &&
     !hasOwn(value, "setupAllowed") &&
     !hasOwn(value, "resumeAllowed")
@@ -127,6 +130,10 @@ async function requestWhoami(
   const resumeAllowed = own(value, "resumeAllowed");
   if (
     typeof setupAllowed !== "boolean" ||
+    (workspaceSyncAllowed !== undefined &&
+      typeof workspaceSyncAllowed !== "boolean") ||
+    (workspaceSyncAllowed === true &&
+      (session.caller.kind === "unauthenticated" || projectId === null)) ||
     (resumeAllowed !== undefined && (resumeAllowed !== true || setupAllowed)) ||
     ((resumeAllowed ?? setupAllowed) &&
       (session.mode !== "off" || projectId === null)) ||
@@ -138,6 +145,8 @@ async function requestWhoami(
   const project: VerifiedWhoami["project"] = resumeAllowed
     ? { projectId, setupAllowed, resumeAllowed }
     : { projectId, setupAllowed };
+  if (workspaceSyncAllowed !== undefined)
+    session.workspaceSyncAllowed = workspaceSyncAllowed;
   return { ok: true, session, project };
 }
 

@@ -78,11 +78,19 @@ class LatencyProvider(StubProvider):
         if payload.get("stream") is not True or model not in (MODEL, MODEL.split("/", 1)[1]):
             raise web.HTTPBadRequest(text="expected streaming request for the owned stub model")
         messages = payload.get("messages", [])
-        latest_user = next((msg["content"] for msg in reversed(messages) if msg["role"] == "user"), None)
-        matches = re.findall(re.escape(PROMPT_PREFIX) + r"([0-9a-f]{32})(?![0-9a-f])", text_of(latest_user))
+        # Tool-availability notices also use the user role, even after the command.
+        # Never answer from a previous turn or a prompt embedded in other context.
+        matches = []
+        for msg in reversed(messages):
+            if msg["role"] == "assistant":
+                break
+            if msg["role"] == "user":
+                match = re.fullmatch(re.escape(PROMPT_PREFIX) + r"([0-9a-f]{32})", text_of(msg["content"]))
+                if match:
+                    matches.append((msg["content"], match[1]))
         if len(matches) != 1:
-            raise web.HTTPBadRequest(text="latest provider user message must contain one benchmark prompt")
-        nonce = matches[0]
+            raise web.HTTPBadRequest(text="current provider turn must contain exactly one benchmark prompt")
+        latest_user, nonce = matches[0]
         text = "ok " + nonce
         call.update(model=model, latest_user=latest_user, message_count=len(messages), output=text)
         response = web.StreamResponse(headers={"Content-Type": "text/event-stream"})
@@ -96,8 +104,22 @@ class LatencyProvider(StubProvider):
 
 
 async def timestamped_events(bus, chat_id):
+    previous = bus.last_record  # initial thread snapshot
     async for event in bus.chat_events(chat_id):
-        yield time.monotonic_ns(), event
+        seen_at = time.monotonic_ns()
+        frame = bus.last_record
+        require(frame["epoch"] == previous["epoch"] and int(frame["seq"]) == int(previous["seq"]) + 1,
+                "chat bus cursor changed during benchmark")
+        last_seq = int(previous["payload"]["seq"])
+        previous = frame
+        if frame["type"] == "snapshot":
+            # Replay rollover checkpoints the last delivered chat event. It advances
+            # the bus cursor, but must not replace or stand in for a measured event.
+            require(event["type"] == "snapshot" and int(event["seq"]) == last_seq,
+                    "unexpected chat SSE resnapshot during sample")
+            continue
+        require(int(event["seq"]) == last_seq + 1, "non-contiguous chat event sequence during sample")
+        yield seen_at, event
 
 
 async def request_json(client, method, url, expected, body=None):
@@ -204,6 +226,28 @@ def safe_port():
     return port
 
 
+async def wait_for_model(bus):
+    await bus.subscribe(("catalog.caps", None))
+    # The initial catalog snapshot can precede discovery. Stay on this subscription
+    # for the ready projection rather than issuing a Send against provisional caps.
+    while True:
+        frame = await bus.record()
+        payload = frame["payload"]
+        if frame["type"] == "snapshot":
+            caps = payload["sections"]["caps"]
+        elif frame["type"] == "delta" and payload.get("section") == "caps":
+            caps = payload["value"]
+        else:
+            continue
+        if caps is None:
+            continue
+        require(caps.get("status") != "unavailable", "catalog.caps is unavailable")
+        if MODEL.split("/", 1)[0] in caps.get("metadata", {}).get("pending_model_discovery", []):
+            continue
+        require(caps["chat_models"].get(MODEL, {}).get("enabled") is True, f"owned model not enabled: {MODEL}")
+        return
+
+
 async def measure(client, base, workspace, provider, args):
     chat_id = "instant-latency-" + uuid.uuid4().hex
     origin = base.removesuffix("/v1")
@@ -211,9 +255,7 @@ async def measure(client, base, workspace, provider, args):
     async with asyncio.timeout(args.timeout):
         await request_json(client, "POST", base + "/lsp-initialize", 200, {"project_roots": [workspace.as_uri()]})
         async with worker_bus(client, origin, timeout=args.timeout) as bus:
-            await bus.subscribe(("catalog.caps", None))
-            caps = (await bus.snapshot("catalog.caps"))["sections"]["caps"]
-            require(MODEL in caps["chat_models"], f"owned model missing in catalog.caps: {MODEL}")
+            await wait_for_model(bus)
         revision = await open_chat(client, origin, chat_id, seed={"model": MODEL, "mode": CHAT_MODE})
         # Title is metadata, not an ordinary setting, and prevents extra inference.
         configured = await request_json(client, "POST", commands_url, 200, {
