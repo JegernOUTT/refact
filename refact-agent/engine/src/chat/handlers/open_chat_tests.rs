@@ -152,7 +152,7 @@ async fn create(app: &AppState, body: Value) -> (StatusCode, Value) {
 #[tokio::test]
 async fn skill_activation_new_review_is_pinned_before_create_returns() {
     let (_workspace, app) = app_with_workspace().await;
-    seed_model(&app).await;
+    let model = seed_model(&app).await;
     let endpoint = "/v1/review-chats";
     let (status, _) = create_at(&app, endpoint, json!({
         "client_request_id": "forged-review-policy", "seed": {"mode": "task_planner"}
@@ -165,6 +165,155 @@ async fn skill_activation_new_review_is_pinned_before_create_returns() {
     let live = live.lock().await;
     assert_eq!(live.thread.primary_skill(), Some("builtin:workflow:refact-workflow-review"));
     assert!(live.thread.task_meta.is_none());
+    assert_eq!(live.thread.model, model);
+    assert_eq!(
+        live.thread.generation_baseline.as_ref().unwrap().model,
+        model
+    );
+}
+
+#[tokio::test]
+async fn new_review_opens_with_an_unavailable_default_and_accepts_a_model_choice() {
+    use crate::global_context::{publish_startup_local_chat_caps, tests::configure_local_test_models};
+    use refact_core::provider_types::ProviderDefaults;
+
+    let (workspace, app) = app_with_workspace().await;
+    configure_local_test_models(&app.gcx, "http://127.0.0.1:1/v1/chat/completions".into()).await;
+    let mut defaults = ProviderDefaults::default();
+    defaults.chat.model = Some("test/missing".into());
+    defaults.save(&app.gcx.config_dir).await.unwrap();
+    publish_startup_local_chat_caps(&app.gcx).await;
+
+    let (status, body) = create(&app, json!({"client_request_id": "ordinary-send"})).await;
+    assert_eq!(status, StatusCode::CONFLICT, "{body}");
+    assert_eq!(body["code"], "draft_model_unavailable");
+    assert!(body["error"].as_str().unwrap().contains("test/missing"));
+
+    let (status, body) = create_at(
+        &app,
+        "/v1/review-chats",
+        json!({"client_request_id": "open-review"}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["status"], "created");
+    assert_eq!(body["client_request_id"], "open-review");
+    let id = body["chat_id"].as_str().unwrap();
+    let session = app.chat.sessions.committed_session(id).unwrap();
+    {
+        let live = session.lock().await;
+        assert_eq!(live.work_project_root.as_deref(), Some(workspace.path()));
+        assert_eq!(live.thread.mode, "review");
+        assert_eq!(
+            live.thread.primary_skill(),
+            Some("builtin:workflow:refact-workflow-review")
+        );
+        assert!(live.thread.model.is_empty());
+        assert!(live.thread.generation_baseline.is_none());
+        assert!(live.thread.auto_compression_cap_pending);
+        assert!(live.messages.is_empty());
+        assert!(live.command_queue.is_empty());
+    }
+    wait_until_saved(&app, &body).await;
+    let (status, changed) = create_at(
+        &app,
+        &format!("/v1/chats/{id}/commands"),
+        json!({
+            "type": "set_params_versioned", "client_request_id": "choose-model",
+            "mutation": {
+                "expected_revision": body["settings_revision"],
+                "mutation_id": uuid::Uuid::new_v4(), "patch": {"model": "test/second"},
+            },
+        }),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{changed}");
+    let live = session.lock().await;
+    assert_eq!(live.thread.model, "test/second");
+    assert_eq!(
+        live.thread.generation_baseline.as_ref().unwrap().model,
+        "test/second"
+    );
+    assert_eq!(live.thread.mode, "review");
+}
+
+#[tokio::test]
+async fn new_review_does_not_bind_a_default_disabled_since_publication() {
+    use crate::global_context::{publish_startup_local_chat_caps, tests::configure_local_test_models};
+
+    let (_workspace, app) = app_with_workspace().await;
+    configure_local_test_models(&app.gcx, "http://127.0.0.1:1/v1/chat/completions".into()).await;
+    publish_startup_local_chat_caps(&app.gcx).await;
+    app.gcx
+        .providers
+        .write()
+        .await
+        .get_mut_for_model_selection("test")
+        .unwrap()
+        .set_model_enabled("first", false);
+    let (status, body) = create(&app, json!({
+        "client_request_id": "explicit-model", "seed": {"mode": "review", "model": "test/first"},
+    })).await;
+    assert_eq!(status, StatusCode::CONFLICT, "{body}");
+    assert_eq!(body["code"], "draft_model_unavailable");
+    let (status, body) = create_at(
+        &app,
+        "/v1/review-chats",
+        json!({"client_request_id": "open-review"}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let live = app
+        .chat
+        .sessions
+        .committed_session(body["chat_id"].as_str().unwrap())
+        .unwrap();
+    let live = live.lock().await;
+    assert!(live.thread.model.is_empty());
+    assert!(live.thread.generation_baseline.is_none());
+}
+
+#[tokio::test]
+async fn new_review_uses_a_default_that_becomes_available_before_first_send() {
+    use crate::chat::generation_test_support::workflow_test_provider;
+    use crate::global_context::tests::install_stamped_caps;
+
+    let (_workspace, app) = app_with_workspace().await;
+    install_stamped_caps(&app.gcx, Arc::new(Default::default()), 0).await;
+    let (status, body) = create_at(
+        &app,
+        "/v1/review-chats",
+        json!({"client_request_id": "no-default", "title": "Review before setup"}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let id = body["chat_id"].as_str().unwrap();
+    let session = app.chat.sessions.committed_session(id).unwrap();
+    assert!(session.lock().await.thread.model.is_empty());
+
+    let provider = AbortOnDropHandle::new(workflow_test_provider(&app, true).await);
+    let (status, sent) = create_at(
+        &app,
+        &format!("/v1/chats/{id}/commands"),
+        json!({
+            "type": "user_message", "client_request_id": "review-send",
+            "content": "Review the current changes", "suppress_auto_enrichment": true,
+        }),
+    )
+    .await;
+    assert_eq!(status, StatusCode::ACCEPTED, "{sent}");
+    let wire = tokio::time::timeout(std::time::Duration::from_secs(15), provider)
+        .await
+        .expect("first Review message reaches the newly configured provider")
+        .unwrap();
+    let request: Value = serde_json::from_str(&wire).unwrap();
+    assert_eq!(request["model"], "review-iteration");
+    assert!(wire.contains("Review the current changes"));
+    assert_eq!(
+        wire.matches("You run a code review beside a visual Review workspace")
+            .count(),
+        1
+    );
 }
 
 #[tokio::test]

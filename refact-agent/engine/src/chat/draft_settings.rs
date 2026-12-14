@@ -257,30 +257,44 @@ pub(super) fn confirmed_fields_equal(a: &ThreadParams, b: &ThreadParams) -> bool
 
 pub(super) fn seed_fresh_thread(
     thread: &mut ThreadParams,
-    caps: &Arc<CodeAssistantCaps>,
+    caps: &CodeAssistantCaps,
     modes: &crate::yaml_configs::customization_types::ProjectRegistry,
     patch: Option<&OrdinaryPatch>,
-) -> Result<(), DraftError> {
-    let selected = patch.and_then(OrdinaryPatch::model).unwrap_or(&caps.defaults.chat_default_model);
-    let model = resolve_model(caps, selected).ok_or_else(|| DraftError::Unavailable(selected.into()))?;
+    model: Option<&ChatModelRecord>,
+) -> Result<crate::yaml_configs::customization_types::ModeConfig, DraftError> {
     let mode = patch.and_then(OrdinaryPatch::mode).unwrap_or(&thread.mode);
-    let config = crate::yaml_configs::customization_registry::resolve_mode_for_model(modes, mode, Some(selected))
-        .ok_or(DraftError::Mode)?;
-    thread.model = selected.to_owned();
+    let config = crate::yaml_configs::customization_registry::resolve_mode_for_model(
+        modes,
+        mode,
+        model.map(|model| model.base.id.as_str()),
+    )
+    .ok_or(DraftError::Mode)?;
     thread.auto_enrichment_enabled = Some(true);
     thread.code_mode_enabled = Some(true);
     if let Some(value) = config.thread_defaults.include_project_info {
         thread.include_project_info = value;
     }
-    thread.auto_approve_editing_tools = config.thread_defaults.auto_approve_editing_tools.unwrap_or(false);
-    thread.auto_approve_dangerous_commands = config.thread_defaults.auto_approve_dangerous_commands.unwrap_or(false);
+    thread.auto_approve_editing_tools = config
+        .thread_defaults
+        .auto_approve_editing_tools
+        .unwrap_or(false);
+    thread.auto_approve_dangerous_commands = config
+        .thread_defaults
+        .auto_approve_dangerous_commands
+        .unwrap_or(false);
     if let Some(patch) = patch {
         apply_ordinary_patch(thread, patch);
     }
-    thread.generation_baseline = Some(capture_baseline(caps, thread, &model));
-    thread.resolve_pending_compression_cap(Some(effective_context_window(model.base.n_ctx, None)));
-    effective_sampling(caps, thread, &model)?;
-    Ok(())
+    if let Some(model) = model {
+        thread.model.clone_from(&model.base.id);
+        thread.generation_baseline = Some(capture_baseline(caps, thread, model));
+        thread.resolve_pending_compression_cap(Some(effective_context_window(
+            model.base.n_ctx,
+            None,
+        )));
+        effective_sampling(caps, thread, model)?;
+    }
+    Ok(config)
 }
 
 fn normalize_patch(request: &ResolveDraftSettingsRequest) -> Result<Option<OrdinaryPatch>, DraftError> {

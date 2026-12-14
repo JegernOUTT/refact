@@ -892,9 +892,9 @@ pub(super) async fn create_fresh_ordinary_chat(
     app: &AppState,
     seed: Option<&super::versioned_settings::OrdinaryPatch>,
     title: Option<String>,
-    review: bool,
+    open_review: bool,
 ) -> Result<(String, refact_chat_api::versioned_settings::SettingsRevision), FreshChatError> {
-    create_ordinary_chat(app, seed, title, None, review).await
+    create_ordinary_chat(app, seed, title, None, open_review).await
 }
 
 pub(super) async fn create_worker_recovery_chat(
@@ -910,7 +910,7 @@ async fn create_ordinary_chat(
     seed: Option<&super::versioned_settings::OrdinaryPatch>,
     title: Option<String>,
     recovery_history: Option<(std::path::PathBuf, Vec<ChatMessage>)>,
-    review: bool,
+    open_review: bool,
 ) -> Result<
     (
         String,
@@ -997,17 +997,39 @@ async fn create_ordinary_chat(
         let caps = published.for_project(&defaults);
         break (map, roots, modes, published, caps);
     };
+    let selected = seed
+        .and_then(|patch| patch.model())
+        .unwrap_or(&caps.defaults.chat_default_model);
+    let authority = &app.gcx.provider_dispatch_authority;
+    let pin = super::stream_core::PublishedProvider::published(selected, &published);
+    let unavailable = || {
+        FreshChatError::Invalid(super::draft_settings::DraftError::Unavailable(
+            selected.into(),
+        ))
+    };
+    let model = super::draft_settings::resolve_model(&caps, selected);
+    // Only New Review opens before Send, so it may leave the default unresolved like a planner.
+    let review_provider = open_review.then(|| authority.snapshot());
+    let model = match &review_provider {
+        Some(provider) => model.filter(|_| pin.matches(provider)),
+        None => Some(model.ok_or_else(unavailable)?),
+    };
     let mut candidate = ChatSession::new(String::new());
-    super::draft_settings::seed_fresh_thread(&mut candidate.thread, &caps, &modes.registry, seed)
-        .map_err(FreshChatError::Invalid)?;
-    if review && !modes.has_workspace {
-        return Err(FreshChatError::ReviewProjectRequired);
-    }
-    if review {
-        let config = crate::yaml_configs::customization_registry::resolve_mode_for_model(
-            &modes.registry, "review", Some(&candidate.thread.model),
-        ).expect("Review policy was resolved when seeding the thread");
-        if let Some(workflow) = crate::ext::skill_activation::StartupWorkflow::for_prompt("review", &config.prompt) {
+    let config = super::draft_settings::seed_fresh_thread(
+        &mut candidate.thread,
+        &caps,
+        &modes.registry,
+        seed,
+        model.as_deref(),
+    )
+    .map_err(FreshChatError::Invalid)?;
+    if candidate.thread.mode == "review" {
+        if !modes.has_workspace {
+            return Err(FreshChatError::ReviewProjectRequired);
+        }
+        if let Some(workflow) =
+            crate::ext::skill_activation::StartupWorkflow::for_prompt("review", &config.prompt)
+        {
             let pin = workflow.pin().map_err(FreshChatError::StorageUnavailable)?;
             candidate.thread.set_active_skills(vec![pin]);
         }
@@ -1052,13 +1074,9 @@ async fn create_ordinary_chat(
     let session = Arc::new(AMutex::new(candidate));
     let mut unpublished = session.try_lock().expect("fresh session is private");
     let result = 'commit: {
-        let authority = &app.gcx.provider_dispatch_authority;
-        let provider = authority.snapshot();
-        let model = &unpublished.thread.model;
-        // The selected model's own authority decides; edits to other models do not.
-        let pin = super::stream_core::PublishedProvider::published(model, &published);
-        if authority.is_closed() || !pin.matches(&provider) {
-            break 'commit Err(FreshChatError::Invalid(super::draft_settings::DraftError::Unavailable(model.clone())));
+        let provider = review_provider.unwrap_or_else(|| authority.snapshot());
+        if authority.is_closed() || (model.is_some() && !pin.matches(&provider)) {
+            break 'commit Err(unavailable());
         }
         let result = super::trajectories::bind_fresh_writer(
             app, &mut unpublished, Arc::downgrade(&session), &modes.storage_root, modes.has_workspace,

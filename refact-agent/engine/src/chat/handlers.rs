@@ -1107,8 +1107,8 @@ async fn create_chat(app: AppState, body_bytes: Bytes, workflow: Option<&str>) -
         }
         seed = Some(OrdinaryPatch::normalize(&fields).expect("valid internal workflow settings"));
     }
-    let new_review = seed.as_ref().and_then(OrdinaryPatch::mode) == Some("review");
-    match create_fresh_ordinary_chat(&app, seed.as_ref(), request.title, new_review).await {
+    let open_review = workflow == Some("review");
+    match create_fresh_ordinary_chat(&app, seed.as_ref(), request.title, open_review).await {
         Ok((chat_id, settings_revision)) => json_command_response(
             StatusCode::OK,
             serde_json::json!(CreateChatResponse {
