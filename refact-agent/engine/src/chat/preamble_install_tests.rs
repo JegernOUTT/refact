@@ -23,7 +23,7 @@ use super::preamble_hooks::{Hook, Installed, Point};
 // Shared with Buddy's preamble tests, which `refact-buddy` runs with a real Buddy.
 use super::preamble_buddy_fixture::{
     assert_base_system_prompt, assert_runtime_instruction, available_names, chat,
-    check_reconciliation_wire, finish, governing_system_prompt, provider, provider_with,
+    check_interrupted_chat_recovery, finish, governing_system_prompt, provider, provider_with,
     seed_project_memory, spawn_turn, text, transcript, two_projects, two_projects_cold_b,
     wire_context, without_availability, FOREIGN_PROMPT, PROJECT_MEMORY,
 };
@@ -218,23 +218,89 @@ fn tool_names(reasons: &[PauseReason]) -> Vec<&str> {
 // ---- P1: a turn's governing prompt follows its pinned settings ----
 
 #[tokio::test]
-async fn unknown_delivery_continues_with_a_distinct_tool_free_reply() {
-    check_reconciliation_wire(None).await;
+async fn interrupted_chat_with_retries_off_sends_no_follow_up() {
+    check_interrupted_chat_recovery(None).await;
 }
 
 #[tokio::test]
-async fn reconciliation_preflight_refusal_keeps_original_delivery_unknown() {
+async fn legacy_delivery_notices_stay_out_of_the_original_request_and_retry() {
+    use refact_chat_api::internal_roles::{event, EventSubkind::SystemNotice};
+    use refact_core::recovery::{RecoveryMode, RecoveryPolicyOverrides, RecoveryState};
+
     let (_temp, app, workspace) = fixture().await;
-    let mut live = new_session("reconcile-refusal", "ask", "test/model", false, Some(&workspace));
+    write_mode(&workspace, GOVERNED_MODE, GOVERNING_PROMPT, &[]);
+    publish(&app).await;
+    let (responses, rx) = tokio::sync::mpsc::unbounded_channel();
+    let mut provider = provider_with_responses(&app, "legacy-delivery", true, Some(rx)).await;
+    let mut live = new_session(
+        "legacy-delivery",
+        GOVERNED_MODE,
+        &provider.model_id,
+        false,
+        Some(&workspace),
+    );
+    live.thread.recovery_policy = Some(RecoveryPolicyOverrides {
+        mode: Some(RecoveryMode::Transient),
+        max_retries: Some(1),
+        delay_ms: Some(0),
+        total_timeout_ms: Some(60_000),
+    });
     live.add_message(ChatMessage::new("user".into(), "original action".into()));
-    let notice = live.finish_recoverable_reply(RecoveryCode::DeliveryUnknown, DeliveryState::PossiblyDelivered, "Unknown delivery").unwrap();
-    DELIVERY_RECONCILIATION_NOTICE.scope(Some(notice.clone()), async {
-        finish_preamble_recovery(&mut live, PREAMBLE_SCOPE_CHANGED.into());
-    }).await;
-    let status = live.recovery_status(&app.gcx);
-    assert_eq!(status.notice_id, Some(notice));
-    assert_eq!(status.delivery_state, DeliveryState::PossiblyDelivered);
-    assert!(!status.safe_retry);
+    live.add_message(event(
+        SystemNotice,
+        "chat.recovery",
+        json!({"code": "delivery_unknown"}),
+        "OLD-DELIVERY",
+    ));
+    live.add_message(event(
+        SystemNotice,
+        "chat.reconciliation",
+        json!({}),
+        "OLD-RECONCILIATION",
+    ));
+    live.add_message(event(
+        SystemNotice,
+        "chat.recovery",
+        json!({"code": "mode_unavailable"}),
+        "OTHER-NOTICE",
+    ));
+    live.add_message(ChatMessage::new(
+        "user".into(),
+        "explain delivery_unknown".into(),
+    ));
+    let caps = instant_settings::published_caps(&app.gcx).await.unwrap();
+    let mut pin = instant_settings::SendPin::admit(&live, "retry-send");
+    pin.refresh_before_preparation(&live, Ok(caps));
+    live.attach_send_dispatch(pin);
+    let session = register(&app, live).await;
+    responses.send(String::new()).unwrap();
+    responses.send(String::new()).unwrap();
+    drop(responses);
+    finish(spawn_turn(&app, &session).await).await;
+
+    let original = provider.requests.try_recv().expect("original request");
+    let retry = provider.requests.try_recv().expect("stream retry");
+    assert_eq!(provider.connections.load(Ordering::SeqCst), 2);
+    let wire = wire_context(&original, "user");
+    assert!(!wire.contains("OLD-DELIVERY"));
+    assert!(!wire.contains("OLD-RECONCILIATION"));
+    assert!(wire.contains("OTHER-NOTICE"));
+    assert!(wire.contains("original action"));
+    assert!(wire.contains("explain delivery_unknown"));
+    assert!(original["tools"]
+        .as_array()
+        .is_some_and(|tools| !tools.is_empty()));
+    assert_eq!(retry["tools"], original["tools"]);
+    assert_eq!(transcript(&retry), transcript(&original));
+    let live = session.lock().await;
+    let recovery = live
+        .runtime
+        .recovery
+        .as_ref()
+        .expect("missing stream error");
+    assert_eq!(recovery.state, RecoveryState::Exhausted);
+    assert_eq!(recovery.retries_used, 1);
+    assert!(recovery.latest_error.is_retryable);
 }
 
 async fn hold_first_send_at_publication<'a>(

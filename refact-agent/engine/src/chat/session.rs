@@ -6207,10 +6207,6 @@ impl ChatSession {
         }
         self.preserve_interrupted_recovery_output();
         let notice = self.add_recovery_notice(code, delivery, message);
-        if code == super::notifications::RecoveryCode::DeliveryUnknown && self.runtime.recovery.is_some() {
-            self.archive_recovery();
-            self.update_recovery(None);
-        }
         self.drop_turn_settings();
         self.set_runtime_state(SessionState::Idle, None);
         self.queue_notify.notify_one();
@@ -6863,7 +6859,7 @@ mod tests {
     use std::time::Instant;
 
     #[tokio::test]
-    async fn recovery_retry_is_revision_bound_and_never_replays_unknown_delivery() {
+    async fn recovery_retry_is_revision_bound_and_requires_known_unsent() {
         use crate::chat::notifications::{DeliveryState, RecoveryCode};
         let gcx = crate::global_context::tests::make_test_gcx().await;
         let mut session = ChatSession::new("recovery-cas".into());
@@ -6871,9 +6867,9 @@ mod tests {
         let original = session.messages[0].message_id.clone();
         session.start_stream().expect("original generation");
         session.finish_recoverable_reply(
-            RecoveryCode::DeliveryUnknown,
+            RecoveryCode::AuthorityChanged,
             DeliveryState::PossiblyDelivered,
-            "Provider response lost.",
+            "Configuration changed after dispatch.",
         );
         let status = session.recovery_status(&gcx);
         assert_eq!(status.delivery_state, DeliveryState::PossiblyDelivered);

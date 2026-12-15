@@ -1,5 +1,5 @@
 //! Buddy's preamble tests: how the turn preparation path renders a running Buddy's pulse and
-//! persona, and a companion chat's reconciliation reply. Buddy lives in `refact-buddy`, above this
+//! persona, and a companion chat's recovery policy. Buddy lives in `refact-buddy`, above this
 //! crate, so `refact-buddy`'s tests run these bodies with a real Buddy service through
 //! [`PreambleBuddy`]; core's own preamble tests (`preamble_install_tests.rs`) share the helpers.
 
@@ -215,30 +215,63 @@ pub(super) fn mode_context(request: &Value) -> String {
     messages[1].1.clone()
 }
 
-pub(super) async fn check_reconciliation_wire(companion_of: Option<&dyn PreambleBuddy>) {
+pub(super) async fn check_interrupted_chat_recovery(companion_of: Option<&dyn PreambleBuddy>) {
     let companion = companion_of.is_some();
     let (_temp, app, workspace) = fixture().await;
     write_mode(&workspace, GOVERNED_MODE, GOVERNING_PROMPT, &[]);
     publish(&app).await;
     let (responses, rx) = tokio::sync::mpsc::unbounded_channel();
-    let mut provider = provider_with_responses(&app, "reconciliation", true, Some(rx)).await;
+    let mut provider = provider_with_responses(&app, "interrupted-chat", true, Some(rx)).await;
     let session = if let Some(buddy) = companion_of {
-        let source = chat(&app, "reconciliation-source", GOVERNED_MODE, &provider.model_id, false, Some(&workspace)).await;
-        source.lock().await.add_message(ChatMessage::new("assistant".into(), "PRIVATE-SOURCE-EXCERPT".into()));
-        let id = buddy.companion(app.clone(), "reconciliation-source").await;
-        let session = crate::chat::get_or_create_session_with_trajectory(app.clone(), &app.chat.sessions, &id).await.unwrap();
+        let source = chat(
+            &app,
+            "interrupted-chat-source",
+            GOVERNED_MODE,
+            &provider.model_id,
+            false,
+            Some(&workspace),
+        )
+        .await;
+        source.lock().await.add_message(ChatMessage::new(
+            "assistant".into(),
+            "PRIVATE-SOURCE-EXCERPT".into(),
+        ));
+        let id = buddy
+            .companion(app.clone(), "interrupted-chat-source")
+            .await;
+        let session = crate::chat::get_or_create_session_with_trajectory(
+            app.clone(),
+            &app.chat.sessions,
+            &id,
+        )
+        .await
+        .unwrap();
         let mut live = session.lock().await;
         live.thread.model = provider.model_id.clone();
         live.add_message(ChatMessage::new("user".into(), "hello".into()));
         drop(live);
         session
     } else {
-        chat(&app, "reconciliation", GOVERNED_MODE, &provider.model_id, false, Some(&workspace)).await
+        chat(
+            &app,
+            "interrupted-chat",
+            GOVERNED_MODE,
+            &provider.model_id,
+            false,
+            Some(&workspace),
+        )
+        .await
     };
     {
         let caps = instant_settings::published_caps(&app.gcx).await.unwrap();
         let mut live = session.lock().await;
-        let mut pin = instant_settings::SendPin::admit(&live, "reconciliation-send");
+        live.thread.recovery_policy = Some(refact_core::recovery::RecoveryPolicyOverrides {
+            mode: Some(refact_core::recovery::RecoveryMode::Off),
+            max_retries: Some(2),
+            delay_ms: Some(0),
+            total_timeout_ms: Some(60_000),
+        });
+        let mut pin = instant_settings::SendPin::admit(&live, "interrupted-chat-send");
         pin.refresh_before_preparation(&live, Ok(caps));
         assert_eq!(pin.settings.model_id, live.thread.model);
         live.attach_send_dispatch(pin);
@@ -253,35 +286,29 @@ pub(super) async fn check_reconciliation_wire(companion_of: Option<&dyn Preamble
     if companion {
         assert!(original.to_string().contains("PRIVATE-SOURCE-EXCERPT"), "{original}");
     }
-    crate::python_tool::workspace::arm_save_fault(&workspace, "ready_timeout");
     responses.send(reply("data: {\"choices\":[]}\n\n")).unwrap();
-    let follow_up = provider.next_request("independent reconciliation reply").await;
-    let wire = follow_up.to_string();
-    assert!(!wire.contains("hello"), "reconciliation replayed the original prompt");
-    assert!(!wire.contains("PRIVATE-SOURCE-EXCERPT"), "{follow_up}");
-    let turns = transcript(&follow_up);
-    assert_eq!(turns.len(), 2, "the recovery reply must carry only governing instructions and the notice");
-    assert_eq!(turns[0].0, "system");
-    assert!(turns[1].1.contains("Do not replay the interrupted action"));
-    assert!(follow_up.get("tools").is_none_or(|tools| tools.as_array().is_some_and(Vec::is_empty)));
-    assert!(follow_up.get("previous_response_id").is_none());
-    responses.send(reply(concat!(
-        "data: {\"choices\":[{\"index\":0,\"delta\":{\"content\":\"Check existing results first.\",",
-        "\"tool_calls\":[{\"index\":0,\"id\":\"unexpected-call\",\"type\":\"function\",\"function\":{\"name\":\"cat\",\"arguments\":\"{}\"}}]},",
-        "\"finish_reason\":\"tool_calls\"}]}\n\n", "data: [DONE]\n\n",
-    ))).unwrap();
+    drop(responses);
     finish(turn).await;
     let live = session.lock().await;
-    assert_eq!(provider.connections.load(Ordering::SeqCst), 2);
-    assert!(live.runtime.error.is_none());
+    assert_eq!(provider.connections.load(Ordering::SeqCst), 1);
+    let recovery = live.runtime.recovery.as_ref().expect("missing recovery");
+    assert_eq!(
+        recovery.state,
+        refact_core::recovery::RecoveryState::NeedsAction
+    );
+    assert_eq!(recovery.retries_used, 0);
+    assert!(recovery.latest_error.is_retryable);
     assert!(!live.runtime.paused);
-    assert_eq!(live.messages.iter().filter(|message| message.extra.get("event")
-        .is_some_and(|event| event["payload"]["code"] == "delivery_unknown")).count(), 1);
-    let answer = live.messages.iter().find(|message| message.content.content_text_only() == "Check existing results first.").unwrap();
-    assert!(answer.tool_calls.is_none());
-    assert!(!answer.extra.contains_key(AVAILABILITY_SIGNATURE));
-    assert!(crate::python_tool::workspace::interrupted(&workspace, "ready_timeout"));
-    assert!(!live.messages.iter().any(|message| message.role == "tool"));
+    assert!(live.draft_message.is_none());
+    let error = live.messages.last().unwrap();
+    assert_eq!(error.role, "error");
+    assert_eq!(error.extra["recovery_operation_id"], recovery.operation_id);
+    assert!(refact_core::chat_types::is_never_model_visible(error));
+    assert!(!live
+        .messages
+        .iter()
+        .any(|m| matches!(m.role.as_str(), "assistant" | "tool")));
+    assert!(live.recovery_status(&app.gcx).notice_id.is_none());
 }
 
 /// A chat's governing prompt in `mode`. With `hold`, the Buddy service is busy from before the
@@ -318,9 +345,8 @@ async fn persona_prompt(
     mode_context(&request)
 }
 
-/// A companion's reconciliation reply never resends its source chat's context.
-pub async fn companion_reconciliation_does_not_resend_source_context(buddy: &dyn PreambleBuddy) {
-    check_reconciliation_wire(Some(buddy)).await;
+pub async fn companion_with_retries_off_sends_no_follow_up(buddy: &dyn PreambleBuddy) {
+    check_interrupted_chat_recovery(Some(buddy)).await;
 }
 
 pub async fn buddy_pulse_never_waits_for_an_index_writer(buddy: &dyn PreambleBuddy) {

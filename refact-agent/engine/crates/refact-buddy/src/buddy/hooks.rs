@@ -83,17 +83,8 @@ impl BuddyHooks for Hooks {
         thread: &ThreadParams,
         history: Vec<ChatMessage>,
         model_id: &str,
-        delivery_reconciliation: bool,
     ) -> Result<Vec<ChatMessage>, String> {
-        super::companion::prepare_context(
-            gcx,
-            chat_id,
-            thread,
-            history,
-            model_id,
-            delivery_reconciliation,
-        )
-        .await
+        super::companion::prepare_context(gcx, chat_id, thread, history, model_id).await
     }
 
     async fn begin_workflow(

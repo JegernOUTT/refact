@@ -186,9 +186,6 @@ impl LlmStreamError {
             })
         } else {
             match self.message.as_str() {
-                DELIVERY_UNKNOWN => return Some((RecoveryCode::DeliveryUnknown,
-                    if self.partial_output_emitted { DeliveryState::Delivered } else { DeliveryState::PossiblyDelivered },
-                    DELIVERY_UNKNOWN)),
                 PROVIDER_CHANGED | BEARER_SUPERSEDED | super::generation::PREAMBLE_SCOPE_CHANGED
                     | super::handlers::instant_settings::SETTINGS_DISPATCH_REFUSED => (
                         RecoveryCode::AuthorityChanged, "The reply could not start under the current configuration or authority.",
@@ -407,6 +404,8 @@ fn build_llm_http_request(
 }
 
 pub(crate) const DELIVERY_UNKNOWN: &str = "Provider delivery is unknown; generation interrupted";
+pub(super) const INCOMPLETE_STREAM: &str =
+    "LLM stream ended unexpectedly without completion signal";
 
 fn durable_prompt_handoff() -> bool {
     REQUEST_FENCE
@@ -3321,7 +3320,7 @@ async fn consume_llm_ndjson_frames<C: StreamCollector>(
                         // A final NDJSON record without a newline can emit the first delta here.
                         return Err(lost_prompt_response(
                             delivery_fenced && !*tracked.partial_output_emitted,
-                            "LLM stream ended unexpectedly without completion signal",
+                            INCOMPLETE_STREAM,
                         ));
                     }
                 }
@@ -5456,7 +5455,7 @@ async fn consume_llm_stream_response<C: StreamCollector>(
                         if !stream_done && !adapter_settings.eof_is_done {
                             if !should_finish_on_anthropic_stop_reason_eof(wire_format, &accumulators) {
                                 return Err(LlmStreamError::new(
-                                    lost_prompt_response(delivery_ambiguous, "LLM stream ended unexpectedly without completion signal"),
+                                    lost_prompt_response(delivery_ambiguous, INCOMPLETE_STREAM),
                                     *tracking_collector.partial_output_emitted,
                                 ));
                             }

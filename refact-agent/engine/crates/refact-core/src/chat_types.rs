@@ -24,9 +24,18 @@ pub fn is_never_model_visible_parts(role: &str, extra: &serde_json::Map<String, 
         || extra.get("_ui_only").and_then(Value::as_bool) == Some(true)
         || extra
             .get("event")
-            .and_then(|event| event.get("source"))
-            .and_then(Value::as_str)
-            == Some(KEYED_START_EVENT_SOURCE)
+            .is_some_and(|event| match event["source"].as_str() {
+                Some(KEYED_START_EVENT_SOURCE) => true,
+                Some("chat.reconciliation") => {
+                    role == "event" && event["subkind"] == "system_notice"
+                }
+                Some("chat.recovery") => {
+                    role == "event"
+                        && event["subkind"] == "system_notice"
+                        && event["payload"]["code"] == "delivery_unknown"
+                }
+                _ => false,
+            })
 }
 
 pub fn serialize_path<S: serde::Serializer>(

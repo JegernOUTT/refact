@@ -77,16 +77,9 @@ async fn queries_without_buddy_panic_outside_test_mode() {
         BUDDY_NOT_INSTALLED
     );
     assert_eq!(
-        buddy::companion_context(
-            gcx.clone(),
-            "chat",
-            &Default::default(),
-            vec![],
-            "model",
-            false
-        )
-        .await
-        .unwrap_err(),
+        buddy::companion_context(gcx.clone(), "chat", &Default::default(), vec![], "model")
+            .await
+            .unwrap_err(),
         BUDDY_NOT_INSTALLED
     );
 }

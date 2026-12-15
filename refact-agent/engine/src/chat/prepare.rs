@@ -272,7 +272,6 @@ pub struct ChatPrepareOptions {
     pub parallel_tool_calls: Option<bool>,
     pub cache_control: CacheControl,
     pub append_only_history: bool,
-    pub delivery_reconciliation: bool,
     pub frozen_request_prefix: Option<FrozenRequestPrefix>,
     pub code_mode_mcp_lazy: bool,
     pub code_mode_engine_restricted: bool,
@@ -307,7 +306,6 @@ impl Default for ChatPrepareOptions {
             parallel_tool_calls: None,
             cache_control: CacheControl::Off,
             append_only_history: false,
-            delivery_reconciliation: false,
             frozen_request_prefix: None,
             code_mode_mcp_lazy: false,
             code_mode_engine_restricted: false,
@@ -412,7 +410,6 @@ pub(super) async fn prepare_chat_passthrough_with_model(
             parallel_tool_calls: Some(false),
             cache_control: options.cache_control,
             append_only_history: options.append_only_history,
-            delivery_reconciliation: options.delivery_reconciliation,
             frozen_request_prefix: None,
             code_mode_mcp_lazy: false,
             code_mode_engine_restricted: false,
@@ -429,8 +426,11 @@ pub(super) async fn prepare_chat_passthrough_with_model(
     let tools = if companion { vec![] } else { tools };
     let messages = if companion {
         let mut messages = crate::wiring::buddy::companion_context(
-            gcx.clone(), &meta.chat_id, thread, messages, &model_record.base.id,
-            options.delivery_reconciliation,
+            gcx.clone(),
+            &meta.chat_id,
+            thread,
+            messages,
+            &model_record.base.id,
         )
         .await?;
         let tools = if supports_tools {
@@ -438,9 +438,7 @@ pub(super) async fn prepare_chat_passthrough_with_model(
         } else {
             HashSet::new()
         };
-        if !options.delivery_reconciliation {
-            messages.insert(1, super::prompts::tool_availability_notice(&tools));
-        }
+        messages.insert(1, super::prompts::tool_availability_notice(&tools));
         messages
     } else {
         messages

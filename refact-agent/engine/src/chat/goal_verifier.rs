@@ -1252,7 +1252,6 @@ pub async fn run_goal_verifier(
             &thread,
             messages,
             &model_rec.base.id,
-            false,
         )
         .await?;
         thread.buddy_meta = None;

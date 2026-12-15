@@ -54,9 +54,9 @@ async fn same_named_persona_snapshots_do_not_cross_project_cache() {
 }
 
 #[tokio::test]
-async fn companion_reconciliation_does_not_resend_source_context() {
+async fn companion_with_retries_off_sends_no_follow_up() {
     crate::install_for_tests();
-    fixture::companion_reconciliation_does_not_resend_source_context(&RealBuddy).await;
+    fixture::companion_with_retries_off_sends_no_follow_up(&RealBuddy).await;
 }
 
 #[tokio::test]

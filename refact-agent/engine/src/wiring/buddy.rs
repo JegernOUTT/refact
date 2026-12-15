@@ -199,7 +199,6 @@ pub trait BuddyHooks: Send + Sync + 'static {
         thread: &ThreadParams,
         history: Vec<ChatMessage>,
         model_id: &str,
-        delivery_reconciliation: bool,
     ) -> Result<Vec<ChatMessage>, String>;
 
     /// Begins recording workflow `workflow_id`; fails when its start cannot be recorded, and then
@@ -411,18 +410,10 @@ pub async fn companion_context(
     thread: &ThreadParams,
     history: Vec<ChatMessage>,
     model_id: &str,
-    delivery_reconciliation: bool,
 ) -> Result<Vec<ChatMessage>, String> {
     let hooks = hooks().ok_or(BUDDY_NOT_INSTALLED)?;
     hooks
-        .companion_context(
-            gcx,
-            chat_id,
-            thread,
-            history,
-            model_id,
-            delivery_reconciliation,
-        )
+        .companion_context(gcx, chat_id, thread, history, model_id)
         .await
 }
 
@@ -772,16 +763,9 @@ mod tests {
                 .is_none()
         );
         assert_eq!(
-            companion_context(
-                gcx.clone(),
-                "chat",
-                &ThreadParams::default(),
-                vec![],
-                "m",
-                false
-            )
-            .await
-            .unwrap_err(),
+            companion_context(gcx.clone(), "chat", &ThreadParams::default(), vec![], "m")
+                .await
+                .unwrap_err(),
             BUDDY_NOT_INSTALLED
         );
         let ran = wrap_workflow(

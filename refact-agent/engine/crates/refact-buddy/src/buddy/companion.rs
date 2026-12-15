@@ -350,26 +350,12 @@ pub async fn prepare_context(
     thread: &ThreadParams,
     history: Vec<ChatMessage>,
     model_id: &str,
-    delivery_reconciliation: bool,
 ) -> Result<Vec<ChatMessage>, String> {
     let root = project_root(gcx.clone()).await?;
     let source_id = validate_binding(chat_id, thread, &root.to_string_lossy())?;
     let source = source(gcx, &root, &source_id, Some(model_id)).await;
     if let Ok(source) = &source {
         validate_origin(thread, source)?;
-    }
-    if delivery_reconciliation {
-        let [head, notice] = history.as_slice() else {
-            return Err("Invalid companion reconciliation context".into());
-        };
-        if head.role != "system" || head.content.content_text_only() != crate::chat::prompts::BASE_SYSTEM_PROMPT
-            || notice.role != "event" || !notice.extra.get("event").is_some_and(|event| {
-                event["source"] == "chat.recovery" && event["payload"]["code"] == "delivery_unknown"
-            })
-        {
-            return Err("Invalid companion reconciliation notice".into());
-        }
-        return Ok(history);
     }
     // Only public conversation and completed Python exchanges may reach the model.
     let destination = crate::privacy::records::provider_destination(model_id).id;
@@ -433,7 +419,6 @@ mod tests {
                 ChatMessage::new("assistant".into(), "answer".into()),
             ],
             "test/model",
-            false,
         )
         .await
         .unwrap();

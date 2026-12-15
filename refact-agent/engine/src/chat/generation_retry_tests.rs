@@ -345,29 +345,34 @@ async fn prepared_goal_wake_cannot_start_an_edited_goal() {
 
 #[tokio::test]
 #[serial(coordination_metrics, runtime_settings)]
-async fn d10_scoped_http_incomplete_success_is_not_replayed() {
+async fn incomplete_chat_response_uses_transient_recovery() {
     for body in ["", "data: {\"choices\": []}\n\n"] {
-        // The second POST may reconcile, but must not replay the original action.
         let responses = vec![
             (200, None, body),
             (200, None, "data: {\"choices\":[{\"delta\":{\"content\":\"complete\"},\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n\n"),
         ];
-        let (count, error, messages, recovery) =
-            run_generation_with_admission(responses.clone(), true).await;
-        assert_eq!(count, 2, "expected the first POST and one reconciliation ({body:?})");
-        assert!(error.is_empty());
-        assert!(retry_statuses(&messages).is_empty());
-        assert!(recovery.is_none(), "unknown delivery must not hold the chat");
-        assert!(messages.iter().any(|message| message.extra.get("event").is_some_and(|event| {
-            event["source"] == "chat.recovery"
-                && event["payload"]["code"] == "delivery_unknown"
-                && event["payload"]["delivery_state"] == "possibly_delivered"
-        })));
-        assert!(messages.iter().any(|message| message.role == "assistant"
-            && message.content.content_text_only() == "complete"));
-        let (count, error, _, _) = run_generation(responses).await;
-        assert_eq!(count, 2, "the legacy unscoped attempt may retry ({body:?})");
-        assert!(error.is_empty(), "the unscoped retry should complete: {error}");
+        for scoped in [true, false] {
+            let (count, error, messages, recovery) =
+                run_generation_with_admission(responses.clone(), scoped).await;
+            assert_eq!(count, 2, "scoped={scoped}, body={body:?}");
+            assert!(error.is_empty(), "{error}");
+            let recovery = recovery.expect("incomplete response must use normal recovery");
+            assert_eq!(recovery.state, RecoveryState::Succeeded);
+            assert_eq!(recovery.retries_used, 1);
+            assert!(recovery.latest_error.is_retryable);
+            assert!(retry_statuses(&messages).is_empty());
+            assert!(!messages
+                .iter()
+                .any(|m| m.extra.get("event").is_some_and(|e| {
+                    matches!(
+                        e["source"].as_str(),
+                        Some("chat.recovery" | "chat.reconciliation")
+                    )
+                })));
+            assert!(messages
+                .iter()
+                .any(|m| m.role == "assistant" && m.content.content_text_only() == "complete"));
+        }
     }
 }
 
