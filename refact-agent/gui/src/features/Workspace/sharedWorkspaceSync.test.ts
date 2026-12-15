@@ -100,6 +100,12 @@ function client(api: WorkspaceApi, project = "alpha", seed = false) {
   return { store, sync };
 }
 
+async function poll(sync: ReturnType<typeof createWorkspaceSync>) {
+  const now = performance.now();
+  vi.spyOn(performance, "now").mockReturnValue(now + 5000);
+  await sync.refresh();
+}
+
 afterEach(() => {
   cleanups.splice(0).forEach((stop) => stop());
   setProjectStorageNamespace(undefined);
@@ -750,6 +756,111 @@ describe("shared workspaces", () => {
     await loading;
     expect(api.save).not.toHaveBeenCalled();
     expect(store.getState().workspace.catalog).toBeUndefined();
+  });
+  it("reconciles on the next poll and saves the latest edit after a temporary outage", async () => {
+    const api = service(entry(), entry("team", "Team", "beta"));
+    const { store, sync } = client(api);
+    await sync.refresh();
+    api.save.mockRejectedValueOnce(new WorkspaceRequestError(503));
+    store.dispatch(renameWorkspace({ id: "team", name: "First" }));
+    await sync.save();
+    expect(store.getState().workspaceSync.issue).toBe("save");
+    store.dispatch(renameWorkspace({ id: "team", name: "Latest" }));
+    await sync.save();
+    expect(api.save).toHaveBeenCalledTimes(1);
+
+    api.list.mockRejectedValueOnce(new TypeError("Failed to fetch"));
+    await poll(sync);
+    expect(store.getState().workspaceSync.issue).toBe("load");
+    expect(api.save).toHaveBeenCalledTimes(1);
+    const save = api.save.getMockImplementation();
+    if (!save) throw new Error("Missing save fixture");
+    const duringRetry = vi.fn();
+    api.save.mockImplementationOnce((...args) => {
+      duringRetry(store.getState().workspaceSync.issue);
+      return save(...args);
+    });
+    await poll(sync);
+    expect(duringRetry).toHaveBeenCalledWith("save");
+    expect(api.list).toHaveBeenLastCalledWith(undefined);
+    expect(api.save).toHaveBeenLastCalledWith(
+      expect.objectContaining({ name: "Latest" }),
+      1,
+      undefined,
+    );
+    expect(api.data.get("team")).toMatchObject({ name: "Latest", revision: 2 });
+    expect(store.getState().workspaceSync.issue).toBeUndefined();
+  });
+  it.each(["Mine", "Peer"])(
+    "checks a timed-out save against the server's %s revision before replaying it",
+    async (name) => {
+      const api = service(entry(), entry("team", "Team", "beta"));
+      const { store, sync } = client(api);
+      await sync.refresh();
+      store.dispatch(renameWorkspace({ id: "team", name: "Mine" }));
+      api.save.mockRejectedValueOnce(new DOMException("Timeout", "AbortError"));
+      await sync.save();
+      api.data.set("team", { ...entry("team", name, "beta"), revision: 2 });
+      await poll(sync);
+      expect(api.save).toHaveBeenCalledTimes(1);
+      expect(store.getState().workspaceSync.issue).toBe(
+        name === "Mine" ? undefined : "conflict",
+      );
+      expect(api.data.get("team")?.name).toBe(name);
+    },
+  );
+  it("backs off repeated write failures without clearing the warning or delaying manual retry", async () => {
+    const api = service(entry(), entry("team", "Team", "beta"));
+    const { store, sync } = client(api);
+    await sync.refresh();
+    const outage = new WorkspaceRequestError(503);
+    api.save
+      .mockRejectedValueOnce(outage)
+      .mockRejectedValueOnce(outage)
+      .mockRejectedValueOnce(outage);
+    store.dispatch(renameWorkspace({ id: "team", name: "Ready" }));
+    await sync.save();
+    const issues = new Set<string | undefined>();
+    const unsubscribe = store.subscribe(() =>
+      issues.add(store.getState().workspaceSync.issue),
+    );
+    await sync.refresh();
+    expect(api.list).toHaveBeenCalledTimes(1);
+    await poll(sync);
+    await poll(sync);
+    await poll(sync);
+    unsubscribe();
+    expect(issues).toEqual(new Set(["save"]));
+    expect(api.list).toHaveBeenCalledTimes(3);
+    expect(api.save).toHaveBeenCalledTimes(3);
+    await sync.recover(false);
+    expect(api.data.get("team")?.name).toBe("Ready");
+    expect(store.getState().workspaceSync.issue).toBeUndefined();
+  });
+  it("does not repeat a rejected write when the catalog is full", async () => {
+    const api = service(entry(), entry("team", "Team", "beta"));
+    const { store, sync } = client(api);
+    await sync.refresh();
+    api.save.mockRejectedValueOnce(new WorkspaceRequestError(507));
+    store.dispatch(renameWorkspace({ id: "team", name: "Ready" }));
+    await sync.save();
+    await poll(sync);
+    expect(api.save).toHaveBeenCalledTimes(1);
+    expect(store.getState().workspaceSync.issue).toBe("save");
+  });
+  it("never replays an edit when the session stops during recovery", async () => {
+    const api = service(entry(), entry("team", "Team", "beta"));
+    const { store, sync } = client(api);
+    await sync.refresh();
+    api.remove.mockRejectedValueOnce(new TypeError("Failed to fetch"));
+    store.dispatch(removeWorkspace("team"));
+    await sync.save();
+    const recovery = poll(sync);
+    expect(api.list).toHaveBeenCalledTimes(2);
+    sync.stop();
+    await recovery;
+    expect(api.remove).toHaveBeenCalledTimes(1);
+    expect(api.data.has("team")).toBe(true);
   });
   it("reports a failed save, refreshes before retry, and preserves an unrelated tab change", async () => {
     const api = service(entry(), entry("review", "Review", "beta"));

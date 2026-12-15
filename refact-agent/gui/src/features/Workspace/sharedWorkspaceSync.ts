@@ -24,6 +24,19 @@ import { workspaceSyncChanged } from "./sharedWorkspaceStatus";
 import { workspaceRecovery, type PendingEdit } from "./workspaceRecovery";
 
 const SETTLE_MS = 250;
+const INITIAL_RETRY_MS = 2000;
+const MAX_RETRY_MS = 60000;
+
+type SyncFailure = "load" | "save" | "denied";
+
+function transient(error: unknown) {
+  if (error instanceof WorkspaceRequestError)
+    return [408, 429, 500, 502, 503, 504].includes(error.status);
+  return (
+    error instanceof TypeError ||
+    (error instanceof DOMException && error.name === "AbortError")
+  );
+}
 
 function signature({ name, layout }: SharedWorkspace) {
   return JSON.stringify([
@@ -87,12 +100,21 @@ export function createWorkspaceSync(
   const cache = sharedWorkspaceCacheState();
   const { edits, detached, persist } = workspaceRecovery(scope);
   let discard: PendingEdit | undefined;
-  let failure: "load" | "save" | "denied" | undefined;
+  let failure: SyncFailure | undefined;
+  let failedWriteId: string | undefined;
+  let retryAt = 0;
+  let retryDelay = INITIAL_RETRY_MS;
   let timer: number | undefined;
   let running: Promise<void> | undefined;
   const alive = () => !stopped && current() && getState().workspaceSync.enabled;
   const blocked = () =>
     [...detached, ...edits.values()].find((edit) => edit.blocked);
+
+  function fail(issue: SyncFailure, error: unknown) {
+    failure = issue;
+    retryAt = transient(error) ? performance.now() + retryDelay : Infinity;
+    retryDelay = Math.min(retryDelay * 2, MAX_RETRY_MS);
+  }
 
   function detach(id: string, edit: PendingEdit) {
     edits.delete(id);
@@ -100,8 +122,10 @@ export function createWorkspaceSync(
   }
 
   function status() {
+    if (failedWriteId && !edits.has(failedWriteId)) failedWriteId = undefined;
     const rejected = blocked();
-    const issue = failure ?? rejected?.blocked;
+    const issue =
+      failure ?? rejected?.blocked ?? (failedWriteId ? "save" : undefined);
     const canSaveCopy = !!(started && !failure && rejected?.local);
     const volatile = !persist();
     const savedIds = [...confirmed.keys()].filter((id) => observed.has(id));
@@ -256,8 +280,10 @@ export function createWorkspaceSync(
     const hidden = copy && detached.has(copy);
     const edit = hidden ? copy : edits.get(id);
     const reason = rejection(error);
-    if (!edit || !reason) failure = "save";
-    else {
+    if (!edit || !reason) {
+      if (!copy) failedWriteId = id;
+      fail("save", error);
+    } else {
       edit.blocked = reason;
       if (reason === "denied" && !hidden) {
         detach(id, edit);
@@ -345,9 +371,9 @@ export function createWorkspaceSync(
         etag = undefined;
         unavailable = true;
         started = false;
-        failure = "denied";
+        fail("denied", error);
         install([], new Set());
-      } else failure = "load";
+      } else fail("load", error);
       status();
     }
   }
@@ -358,13 +384,15 @@ export function createWorkspaceSync(
     window.clearTimeout(timer);
     running = perform(refresh, saveAs).finally(() => {
       running = undefined;
+      if (!failure) retryDelay = INITIAL_RETRY_MS;
     });
     return running;
   }
   status();
   const stopWatching = store.subscribe(changed);
   return {
-    refresh: () => (failure ? Promise.resolve() : flush(true)),
+    refresh: () =>
+      failure && performance.now() < retryAt ? Promise.resolve() : flush(true),
     save: () => flush(),
     async recover(drop: boolean) {
       const edit = blocked();
