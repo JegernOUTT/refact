@@ -132,7 +132,7 @@ export function useBrowserFrameStream({
   const afterSpatialRevision = useRef<string>();
   const displayed = useRef<DisplayedBrowserFrame>();
   const [fresh, setFresh] = useState(false);
-  const [reconnecting, setReconnecting] = useState(false);
+  const [interruption, setInterruption] = useState<"frame" | "connection">();
   const overridePending = useRef(false);
   /** Input may be held for this frame's next token: no tool-viewport transition or refused proof is pending. */
   const readSpatialHoldable = useCallback(
@@ -168,7 +168,7 @@ export function useBrowserFrameStream({
 
   useLayoutEffect(() => {
     setFresh(false);
-    setReconnecting(false);
+    setInterruption(undefined);
     setOverrideFailure(undefined);
     setOverrideRetrying(false);
     if (!pane || !runtimeId || !projectId) return;
@@ -208,13 +208,17 @@ export function useBrowserFrameStream({
       setSpatialEpoch(++receiptEpoch.current);
     };
 
-    const invalidate = () => {
+    const invalidatePixels = () => {
       advanceSpatialFence();
       latest = undefined;
       heldFrame = undefined;
       lastProof = undefined;
-      onInvalidate();
       setFresh(false);
+    };
+    const invalidate = () => {
+      invalidatePixels();
+      setInterruption(undefined);
+      onInvalidate();
     };
     invalidateCurrent.current = invalidate;
     rejectCurrent.current = () => {
@@ -224,17 +228,11 @@ export function useBrowserFrameStream({
       advanceSpatialFence();
       rejectedEpoch.current = receiptEpoch.current;
     };
-    const disconnect = (cancel = true) => {
-      if (cancel) invalidate();
-      else {
-        advanceSpatialFence();
-        latest = undefined;
-        heldFrame = undefined;
-        lastProof = undefined;
-        setFresh(false);
-      }
+    const interrupt = (kind: "frame" | "connection") => {
+      invalidatePixels();
+      if (kind === "connection") onInvalidate();
       setError(undefined);
-      setReconnecting(true);
+      setInterruption((current) => (current === "connection" ? current : kind));
     };
     const streamLost = (state: RootState) =>
       state.eventBus.status !== "connected" || !ownsStream(state);
@@ -290,7 +288,7 @@ export function useBrowserFrameStream({
         afterSpatialRevision.current = undefined;
         setFresh(true);
         setError(undefined);
-        setReconnecting(false);
+        setInterruption(undefined);
       } catch {
         if (canPublish()) {
           const pending = takeLatest();
@@ -390,10 +388,10 @@ export function useBrowserFrameStream({
       const state = store.getState();
       const next = busInterrupted(state);
       const nowLost = streamLost(state);
-      if (next && !interrupted) {
-        disconnect(nowLost);
+      if ((next && !interrupted) || (nowLost && !lost)) {
+        interrupt(nowLost ? "connection" : "frame");
         interruptOverride();
-      } else if (nowLost && !lost) onInvalidate();
+      }
       lost = nowLost;
       interrupted = next;
       const expected = scopedOverride(state);
@@ -444,16 +442,15 @@ export function useBrowserFrameStream({
         return;
       if (wire.type === "unavailable") {
         const payload = wire.payload;
-        if (
-          payload &&
-          typeof payload === "object" &&
-          "code" in payload &&
-          payload.code === "not_found"
-        ) {
+        const code =
+          payload && typeof payload === "object" && "code" in payload
+            ? payload.code
+            : undefined;
+        if (code === "not_found") {
           gone = true;
           invalidate();
           onGone();
-        } else disconnect(false);
+        } else interrupt(code === "unavailable" ? "frame" : "connection");
         return;
       }
       if (wire.type !== "snapshot") return;
@@ -584,7 +581,8 @@ export function useBrowserFrameStream({
     overrideRetrying,
     retryToolViewport,
     fresh: fresh && busStatus === "connected" && !refreshing,
-    reconnecting,
+    frameInterrupted: interruption === "frame",
+    reconnecting: interruption === "connection",
     invalidateFrame,
     spatialInputEnabled: spatialInput === true && paintedEpoch === spatialEpoch,
     readSpatialEpoch,

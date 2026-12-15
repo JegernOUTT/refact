@@ -74,6 +74,7 @@ const MAX_PENDING_INPUTS = 32;
 const WHEEL_BUCKET_PX = 16;
 const MAX_WHEEL_DELTA = 10_000;
 const INPUT_HINT_MS = 2500;
+const FRAME_WAIT_NOTICE_MS = 350;
 const STALE_SPATIAL_INPUT = "stale browser frame; the input was not sent";
 const useAppStore = useStore.withTypes<AppStore>();
 
@@ -221,6 +222,7 @@ function statusNotice(
   resize: PaneResize | undefined,
   fresh: boolean,
   role: PaneRole,
+  quietFrameWait: boolean,
 ) {
   if (!visible) return NOTICES.hidden;
   if (reconnecting) return NOTICES.reconnecting;
@@ -229,12 +231,11 @@ function statusNotice(
   if (resize?.blocked === "tab_busy") return NOTICES.tabBusy;
   if (resize?.blocked === "busy") return NOTICES.busy;
   if (resize?.kind === "resize") return NOTICES.resizing;
-  if (!fresh)
-    return role === "claiming"
-      ? NOTICES.claiming
-      : resize?.kind === "reassert"
-        ? NOTICES.restoring
-        : NOTICES.waiting;
+  if (!fresh) {
+    if (role === "claiming") return NOTICES.claiming;
+    if (resize?.kind === "reassert") return NOTICES.restoring;
+    if (!quietFrameWait) return NOTICES.waiting;
+  }
   return undefined;
 }
 
@@ -405,6 +406,7 @@ export function useBrowserTabFrame(
     frame,
     error: streamError,
     fresh,
+    frameInterrupted,
     reconnecting,
     invalidateFrame,
     spatialInputEnabled,
@@ -428,22 +430,27 @@ export function useBrowserTabFrame(
   });
   const unavailable = current?.health?.state === "unavailable";
   const stalled = current?.health?.state === "stalled";
-  const frameInputHoldable =
+  const frameTargetReady =
     streamEnabled &&
     statusFresh &&
     !navigating &&
     Boolean(pane) &&
-    !unavailable &&
-    resize?.kind !== "resize" &&
-    frame?.spatial_input === true;
-  const frameInputEnabled =
-    streamEnabled &&
-    statusFresh &&
-    !navigating &&
-    Boolean(pane) &&
-    fresh &&
     !unavailable &&
     resize?.kind !== "resize";
+  const frameInputHoldable = frameTargetReady && frame?.spatial_input === true;
+  const frameInputEnabled = frameTargetReady && fresh;
+  const keepInputFocus =
+    frameTargetReady && role === "owner" && frameInterrupted;
+  const [showFrameWait, setShowFrameWait] = useState(false);
+  useLayoutEffect(() => {
+    setShowFrameWait(false);
+    if (!frameInterrupted) return;
+    const timer = window.setTimeout(
+      () => setShowFrameWait(true),
+      FRAME_WAIT_NOTICE_MS,
+    );
+    return () => window.clearTimeout(timer);
+  }, [frameInterrupted]);
   const spatialFrame = useRef({ readSpatialEpoch, frame });
   spatialFrame.current = { readSpatialEpoch, frame };
   useLayoutEffect(
@@ -1004,6 +1011,7 @@ export function useBrowserTabFrame(
       resize,
       fresh,
       role,
+      frameInterrupted && !showFrameWait,
     ),
     emptyNotice: emptyNotice({
       active,
@@ -1025,6 +1033,7 @@ export function useBrowserTabFrame(
     navigationSucceeded,
     markClosed,
     frameInputEnabled,
+    keepInputFocus,
     frameInputHoldable,
     spatialInputEnabled:
       spatialInputEnabled && shownFrame?.spatial_input !== false,

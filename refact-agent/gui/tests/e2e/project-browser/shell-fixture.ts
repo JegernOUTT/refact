@@ -188,7 +188,14 @@ function popup() {
   });
 }
 
-export const fixture = { emit, update, popup, requests };
+export const fixture = {
+  emit,
+  update,
+  popup,
+  requests,
+  publishFrame,
+  unavailableFrame: bus.unavailableFrame,
+};
 
 export function startShellFixtureBus(store: AppStore) {
   bus.status(status());

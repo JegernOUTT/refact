@@ -83,7 +83,6 @@ const BACKGROUND =
   "The live view is paused while this pane is in the background.";
 const NO_ROOM = "The browser view has no room to show the page.";
 const RESIZING = "Resizing the browser pane…";
-const RECONNECTING = "Reconnecting to browser…";
 
 type Size = { width: number; height: number; device_scale_factor: number };
 type ResizeBody = Size & {
@@ -1665,13 +1664,20 @@ describe("Project browser pane: causes without a painted frame", () => {
     expect(engine.frameControls()).toEqual([]);
   });
 
-  it("names a frame topic that is temporarily unavailable", async () => {
+  it("keeps waiting for the first frame when the frame topic is temporarily unavailable", async () => {
     const engine = paneEngine();
-    engine.render();
+    const { store } = engine.render();
     await waitFor(() => expect(engine.resizes).toHaveLength(1));
     await engine.waitForFrameInterest();
     engine.bus.unavailable(frameKey);
-    expect(await screen.findByText(RECONNECTING)).toBeInTheDocument();
+    await waitFor(() =>
+      expect(store.getState().eventBus.byKey[frameKeyId]?.error?.code).toBe(
+        "unavailable",
+      ),
+    );
+    expect(
+      await screen.findByText("Waiting for a browser frame…"),
+    ).toBeInTheDocument();
     expect(screen.queryByRole("alert")).not.toBeInTheDocument();
   });
 });

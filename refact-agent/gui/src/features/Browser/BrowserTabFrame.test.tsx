@@ -56,6 +56,7 @@ function setup({
   outcome = () => ({ status: "sent" }),
   clipboard = recordingClipboard(),
   commands = createShellCommandBus(),
+  keepInputFocus = false,
   onContextMenu,
   onClaim,
 }: {
@@ -63,6 +64,7 @@ function setup({
   outcome?: (request: BrowserInput) => Outcome;
   clipboard?: BrowserClipboardBridge;
   commands?: ReturnType<typeof createShellCommandBus>;
+  keepInputFocus?: boolean;
   onContextMenu?: (request: ShellContextMenuRequest) => boolean;
   onClaim?: () => void;
 } = {}) {
@@ -72,11 +74,12 @@ function setup({
     const result = outcome(request);
     return result === undefined ? undefined : Promise.resolve(result);
   };
-  const ui = (shown: DisplayedBrowserFrame) => (
+  const ui = (shown: DisplayedBrowserFrame, disabled = false) => (
     <div data-browser-shell="">
       <BrowserTabFrame
         frame={shown}
-        disabled={false}
+        disabled={disabled}
+        keepInputFocus={keepInputFocus}
         readSpatialEpoch={() => 0}
         onInput={onInput}
         onContextMenu={onContextMenu}
@@ -94,10 +97,10 @@ function setup({
     sink,
     image,
     frame,
-    show: (shown: DisplayedBrowserFrame) =>
+    show: (shown: DisplayedBrowserFrame, disabled = false) =>
       view.rerender(
         <ShellCommandsContext.Provider value={commands}>
-          {ui(shown)}
+          {ui(shown, disabled)}
         </ShellCommandsContext.Provider>,
       ),
   };
@@ -727,6 +730,30 @@ describe("BrowserTabFrame keys", () => {
     answer({ status: "sent", defaultPrevented: false });
     await settle();
     expect(ran).toEqual([]);
+  });
+
+  it("does not act on a declined page-first key from before a focused frame pause", async () => {
+    const commands = createShellCommandBus();
+    const find = vi.fn();
+    commands.register("find", find);
+    let answer: (outcome: BrowserInputOutcome) => void = () => undefined;
+    const { sink, frame, show } = setup({
+      commands,
+      keepInputFocus: true,
+      outcome: () =>
+        new Promise<BrowserInputOutcome>((resolve) => {
+          answer = resolve;
+        }),
+    });
+    act(() => sink.focus());
+    fireEvent.keyDown(sink, { key: "f", code: "KeyF", ctrlKey: true });
+    show(frame, true);
+    expect(sink).toHaveFocus();
+    show(frame);
+    answer({ status: "sent", defaultPrevented: false });
+    await settle();
+    expect(sink).toHaveFocus();
+    expect(find).not.toHaveBeenCalled();
   });
 
   it("hands Workspace shortcuts the page did not prevent back to the workspace, with their metadata", async () => {

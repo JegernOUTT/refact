@@ -416,21 +416,49 @@ describe("Project browser tab surface", () => {
 
   it("keeps the last frame while unavailable and resumes on the same topic", async () => {
     controlledFrames();
-    renderBrowser(<ProjectBrowserTabSurface tabId="tab-b" />);
+    const { store } = renderBrowser(<ProjectBrowserTabSurface tabId="tab-b" />);
     await waitForFrameInterest();
     bus.frame(browserFrame());
     const image = await screen.findByRole("img", { name: "Browser page" });
+    const sink = sinkByName();
+    const key = topicKeyId(frameKey);
+    const waiting = () =>
+      screen.queryByText("Waiting for a fresh browser frame…");
     const controls = bus.controls.length;
-    bus.unavailable(frameKey);
-    await screen.findByText("Reconnecting to browser…");
+    vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+    try {
+      await act(async () => {
+        await new Promise<void>((resolve) => {
+          const unsubscribe = store.subscribe(() => {
+            if (
+              store.getState().eventBus.byKey[key]?.error?.code !==
+              "unavailable"
+            )
+              return;
+            unsubscribe();
+            resolve();
+          });
+          bus.unavailable(frameKey);
+        });
+      });
+      expect(waiting()).not.toBeInTheDocument();
+      await act(() => vi.advanceTimersByTimeAsync(350));
+      expect(waiting()).toBeInTheDocument();
+    } finally {
+      vi.useRealTimers();
+    }
     expect(image).toBeVisible();
-    expect(sinkByName()).toBeDisabled();
+    expect(sink).toHaveAttribute("readonly");
     expect(screen.queryByRole("alert")).not.toBeInTheDocument();
     bus.frame(browserFrame({ url: "https://example.test/resumed" }));
-    await waitFor(() => expect(sinkByName()).toBeEnabled());
-    expect(screen.getByRole("combobox", { name: "Address" })).toHaveValue(
-      addressText("https://example.test/resumed"),
-    );
+    await waitFor(() => {
+      expect(sink).toBeEnabled();
+      expect(sink).not.toHaveAttribute("readonly");
+      expect(screen.getByRole("combobox", { name: "Address" })).toHaveValue(
+        addressText("https://example.test/resumed"),
+      );
+    });
+    expect(waiting()).not.toBeInTheDocument();
     expect(bus.controls).toHaveLength(controls);
     expect(bus.opens).toHaveLength(1);
   });
@@ -1433,6 +1461,12 @@ describe("Project browser live frame lifetime", () => {
     await waitForFrameInterest();
     bus.frame(browserFrame({ spatial_revision: "old" }));
     const image = await screen.findByRole("img", { name: "Browser page" });
+    const controls = bus.controls.length;
+    bus.gap(frameKey);
+    await waitFor(() =>
+      expect(bus.controls[controls]?.reset).toContainEqual(frameKey),
+    );
+    expect(sinkByName()).toHaveAttribute("readonly");
     bus.disconnect();
     await screen.findByText("Reconnecting to browser…");
     expect(image).toBeVisible();
@@ -1468,12 +1502,18 @@ describe("Project browser live frame lifetime", () => {
     await waitForFrameInterest();
     bus.frame(browserFrame({ spatial_revision: "old" }));
     const image = await screen.findByRole("img", { name: "Browser page" });
+    const sink = sinkByName();
+    act(() => sink.focus());
     const controls = bus.controls.length;
     bus.gap(frameKey);
     await waitFor(() =>
       expect(bus.controls[controls]?.reset).toContainEqual(frameKey),
     );
     expect(image).toBeVisible();
+    expect(sink).toHaveFocus();
+    expect(sink).toHaveAttribute("readonly");
+    fireEvent.keyDown(sink, { key: "Backspace" });
+    sendText("ignored while paused");
     clickInFrame();
     await nextPaint();
     await act(() => new Promise((resolve) => setTimeout(resolve, 60)));
@@ -1485,6 +1525,8 @@ describe("Project browser live frame lifetime", () => {
       spatial_revision: "new",
       events: pointerClick(400, 200),
     });
+    expect(sink).toHaveFocus();
+    expect(sink).not.toHaveAttribute("readonly");
     expect(
       screen.queryByText("The page changed; click again"),
     ).not.toBeInTheDocument();

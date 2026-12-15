@@ -276,6 +276,7 @@ export function ProjectBrowserTabSurface({ tabId }: { tabId: string }) {
             <BrowserTabFrame
               frame={view.frame}
               disabled={!view.frameInputEnabled}
+              keepInputFocus={view.keepInputFocus}
               holdable={view.frameInputHoldable}
               readSpatialHoldable={view.readSpatialHoldable}
               inputPaused={Boolean(view.inputStallReason)}

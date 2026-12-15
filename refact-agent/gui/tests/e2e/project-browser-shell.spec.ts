@@ -399,6 +399,52 @@ test("routes keyboard find, zoom, pointer and Copy image through the real frame 
     .toEqual(["image/png"]);
 });
 
+test("keeps keyboard focus when the browser frame briefly goes unavailable", async ({
+  page,
+}) => {
+  await open(page);
+  const surface = page.getByRole("region", { name: "Browser tab" });
+  const sink = surface.getByRole("textbox", { name: "Browser page input" });
+  const image = surface.getByRole("img", { name: "Browser page" });
+  const reconnecting = surface.getByText("Reconnecting to browser…");
+  const waiting = surface.getByText("Waiting for a fresh browser frame…");
+  await expect(surface).toHaveAttribute("data-spatial-input", "true");
+  await sink.focus();
+  await page.keyboard.insertText("before");
+  await expect.poll(() => wire(page, "input")).toHaveLength(1);
+
+  for (const text of ["after first refresh", "after second refresh"]) {
+    await page.evaluate(
+      (id) =>
+        (window as unknown as ShellWindow).shellFixture.unavailableFrame(id),
+      tabId,
+    );
+    await expect(surface).toHaveAttribute("data-spatial-input", "false");
+    await expect(sink).toBeFocused({ timeout: 2_000 });
+    await expect(sink).not.toBeEditable();
+    await expect(image).toBeVisible();
+    await expect(reconnecting).toBeHidden();
+    await expect(waiting).toBeVisible();
+    await page.keyboard.insertText("discard while paused");
+    await page.evaluate(
+      (id) => (window as unknown as ShellWindow).shellFixture.publishFrame(id),
+      tabId,
+    );
+    await expect(surface).toHaveAttribute("data-spatial-input", "true");
+    await expect(waiting).toBeHidden();
+    await expect(sink).toBeFocused();
+    await page.keyboard.insertText(text);
+  }
+
+  await expect
+    .poll(async () => (await wire(page, "input")).map(({ body }) => body))
+    .toEqual(
+      ["before", "after first refresh", "after second refresh"].map((text) =>
+        expect.objectContaining({ tab_id: tabId, kind: "text", text }),
+      ),
+    );
+});
+
 test("follows a scripted agent tab only while follow is enabled", async ({
   page,
 }) => {

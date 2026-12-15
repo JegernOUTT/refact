@@ -286,6 +286,7 @@ function createPointerInput(live: MutableRefObject<LiveFrame>) {
 export function BrowserTabFrame({
   frame,
   disabled,
+  keepInputFocus = false,
   holdable = false,
   readSpatialHoldable,
   inputPaused = false,
@@ -299,6 +300,7 @@ export function BrowserTabFrame({
 }: {
   frame: DisplayedBrowserFrame;
   disabled: boolean;
+  keepInputFocus?: boolean;
   holdable?: boolean;
   readSpatialHoldable?: () => boolean;
   inputPaused?: boolean;
@@ -312,6 +314,7 @@ export function BrowserTabFrame({
 }) {
   const keys = useBrowserKeyContext();
   const blocked = disabled || inputPaused;
+  const readOnly = inputPaused || (disabled && keepInputFocus);
   const spatialBlocked = blocked || !frame.spatial_input;
   const claim =
     (frame.display === "other_view" || frame.display === "claiming") &&
@@ -363,7 +366,8 @@ export function BrowserTabFrame({
   };
   useLayoutEffect(() => {
     if (blocked) clearDraft();
-  }, [blocked]);
+    if (disabled) focusSession.current += 1;
+  }, [blocked, disabled]);
   useLayoutEffect(() => {
     batcher.discardStale();
   }, [
@@ -496,7 +500,7 @@ export function BrowserTabFrame({
     if (!button || button === "right") return;
     if (!pointer.down(event.nativeEvent, button)) return;
     event.preventDefault();
-    sink.current?.focus({ preventScroll: true });
+    if (!disabled) sink.current?.focus({ preventScroll: true });
   };
 
   const contextMenu = (event: ReactMouseEvent<HTMLDivElement>) => {
@@ -504,7 +508,7 @@ export function BrowserTabFrame({
     if (claim) return;
     const point = pointer.position(event.clientX, event.clientY);
     if (!point) return;
-    sink.current?.focus({ preventScroll: true });
+    if (!disabled) sink.current?.focus({ preventScroll: true });
     batcher.flush();
     const modifiers = eventModifiers(event);
     if (
@@ -688,10 +692,11 @@ export function BrowserTabFrame({
         ref={sink}
         aria-label="Browser page input"
         aria-describedby={inputStatusId}
-        aria-disabled={inputPaused || undefined}
+        aria-disabled={readOnly || undefined}
         className={styles.inputSink}
-        disabled={disabled}
-        readOnly={inputPaused}
+        disabled={disabled && !keepInputFocus}
+        readOnly={readOnly}
+        tabIndex={disabled && keepInputFocus ? -1 : undefined}
         rows={1}
         autoCapitalize="off"
         autoComplete="off"

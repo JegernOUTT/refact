@@ -28,7 +28,11 @@ export function fakeEventBus(
     const bytes = encoder.encode(`data: ${JSON.stringify(frame)}\n\n`);
     for (const stream of streams) stream.enqueue(bytes);
   };
-  const publish = (key: TopicKey, payload: unknown) => {
+  const publish = (
+    key: TopicKey,
+    payload: unknown,
+    type: "snapshot" | "unavailable" = "snapshot",
+  ) => {
     const id = topicKeyId(key);
     if (!desired.has(id)) return;
     const seq = (sequences.get(id) ?? 0) + 1;
@@ -39,8 +43,11 @@ export function fakeEventBus(
       seq: String(seq),
       subscription_revision: revision,
     };
-    const frame = { v: 1, ...meta, type: "snapshot", payload };
-    if (encoder.encode(JSON.stringify(frame)).byteLength > MAX_RECORD_BYTES) {
+    const frame = { v: 1, ...meta, type, payload };
+    if (
+      type === "snapshot" &&
+      encoder.encode(JSON.stringify(frame)).byteLength > MAX_RECORD_BYTES
+    ) {
       for (const part of chunkSnapshot(payload, meta)) send(part);
     } else {
       send(frame);
@@ -155,6 +162,11 @@ export function fakeEventBus(
     status: (payload: unknown) => snapshot(statusKey, payload),
     frame: (tabId: string, payload: unknown) =>
       snapshot(frameKey(tabId), payload),
+    unavailableFrame(tabId: string) {
+      const key = frameKey(tabId);
+      snapshots.delete(topicKeyId(key));
+      publish(key, { code: "unavailable" }, "unavailable");
+    },
     watching: (tabId: string) => desired.has(topicKeyId(frameKey(tabId))),
   };
 }
