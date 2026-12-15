@@ -796,8 +796,9 @@ mod tests {
     use serial_test::serial;
 
     struct EnvGuard {
-        cache: Option<String>,
-        config: Option<String>,
+        daemon_dir: Option<std::ffi::OsString>,
+        cache: Option<std::ffi::OsString>,
+        config: Option<std::ffi::OsString>,
     }
 
     impl EnvGuard {
@@ -805,9 +806,11 @@ mod tests {
             // Core honours the daemon root overrides only in test mode.
             refact_lsp::test_mode::activate();
             let guard = Self {
-                cache: std::env::var("REFACT_DAEMON_CACHE_DIR").ok(),
-                config: std::env::var("REFACT_DAEMON_CONFIG_DIR").ok(),
+                daemon_dir: std::env::var_os(crate::daemon::paths::DAEMON_DIR_ENV),
+                cache: std::env::var_os("REFACT_DAEMON_CACHE_DIR"),
+                config: std::env::var_os("REFACT_DAEMON_CONFIG_DIR"),
             };
+            std::env::set_var(crate::daemon::paths::DAEMON_DIR_ENV, cache.join("daemon"));
             std::env::set_var("REFACT_DAEMON_CACHE_DIR", cache);
             std::env::set_var("REFACT_DAEMON_CONFIG_DIR", config);
             guard
@@ -816,17 +819,35 @@ mod tests {
 
     impl Drop for EnvGuard {
         fn drop(&mut self) {
-            if let Some(cache) = &self.cache {
-                std::env::set_var("REFACT_DAEMON_CACHE_DIR", cache);
-            } else {
-                std::env::remove_var("REFACT_DAEMON_CACHE_DIR");
-            }
-            if let Some(config) = &self.config {
-                std::env::set_var("REFACT_DAEMON_CONFIG_DIR", config);
-            } else {
-                std::env::remove_var("REFACT_DAEMON_CONFIG_DIR");
+            for (key, value) in [
+                (crate::daemon::paths::DAEMON_DIR_ENV, self.daemon_dir.take()),
+                ("REFACT_DAEMON_CACHE_DIR", self.cache.take()),
+                ("REFACT_DAEMON_CONFIG_DIR", self.config.take()),
+            ] {
+                match value {
+                    Some(value) => std::env::set_var(key, value),
+                    None => std::env::remove_var(key),
+                }
             }
         }
+    }
+
+    #[test]
+    #[serial(daemon)]
+    fn client_fixtures_isolate_and_restore_inherited_discovery() {
+        let parent = tempfile::tempdir().unwrap();
+        let child = tempfile::tempdir().unwrap();
+        let _parent = EnvGuard::set(parent.path(), parent.path());
+        let inherited = parent.path().join("outer-daemon");
+        std::env::set_var(crate::daemon::paths::DAEMON_DIR_ENV, &inherited);
+        {
+            let _child = EnvGuard::set(child.path(), child.path());
+            assert_eq!(
+                crate::daemon::paths::daemon_json_path(),
+                child.path().join("daemon/daemon.json")
+            );
+        }
+        assert_eq!(crate::daemon::paths::daemon_dir(), inherited);
     }
 
     #[test]
