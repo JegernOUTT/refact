@@ -70,6 +70,7 @@ const tokenState = { current: DARK_TOKENS };
 const useExecSessionMock = vi.fn(() => ({
   error: null,
   reconnecting: false,
+  writable: false,
 }));
 
 const CONFIG_STATE = {
@@ -170,6 +171,26 @@ describe("TerminalSession", () => {
       />,
     );
     const input = await view.findByLabelText("Find in terminal");
+    expect(input).toHaveFocus();
+    const terminal = FakeTerminal.instances[0];
+    expect(terminal.constructorOptions.disableStdin).toBe(true);
+    expect(terminal.options.disableStdin).toBe(true);
+    const calls = terminal.focus.mock.calls.length;
+    useExecSessionMock.mockReturnValueOnce({
+      error: null,
+      reconnecting: false,
+      writable: true,
+    });
+    view.rerender(
+      <TerminalSession
+        processId="proc-search"
+        chatId="chat-a"
+        searchRequest={1}
+        onStatusChange={vi.fn()}
+      />,
+    );
+    expect(terminal.options.disableStdin).toBe(false);
+    expect(terminal.focus).toHaveBeenCalledTimes(calls);
     expect(input).toHaveFocus();
     await view.user.keyboard("{Escape}");
     expect(view.queryByLabelText("Find in terminal")).toBeNull();

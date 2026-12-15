@@ -110,7 +110,11 @@ function Harness({
     onStatusChange,
     onResize,
   });
-  return <div data-reconnecting={state.reconnecting}>{state.error}</div>;
+  return (
+    <div data-reconnecting={state.reconnecting} data-writable={state.writable}>
+      {state.error}
+    </div>
+  );
 }
 
 const row = execRow("proc-1");
@@ -168,6 +172,43 @@ afterEach(() => {
 });
 
 describe("useExecSession", () => {
+  test("only a fresh process snapshot enables input and early keystrokes never replay", async () => {
+    installBus();
+    const stdin = vi.fn();
+    server.use(
+      http.post("*/v1/exec/proc-1/resize", () => HttpResponse.json({})),
+      http.post("*/v1/exec/proc-1/stdin", async ({ request }) => {
+        stdin(await request.json());
+        return HttpResponse.json({});
+      }),
+    );
+    const view = setup();
+    const panel = view.container.querySelector("[data-reconnecting]");
+    await waitFor(() => expect(processKey()).toBeDefined());
+    expect(panel).toHaveAttribute("data-writable", "false");
+    view.emitData("early");
+    bus.publish(processKey(), {
+      type: "snapshot",
+      payload: execSnapshot(row, "raw"),
+    });
+    await waitFor(() => expect(panel).toHaveAttribute("data-writable", "true"));
+    view.emitData("resumed");
+    await waitFor(() =>
+      expect(stdin).toHaveBeenCalledExactlyOnceWith({
+        chars: "resumed",
+        chat_id: "chat-a",
+      }),
+    );
+    bus.fail(processKey(), "unauthorized");
+    await view.findByText("Process output unavailable (unauthorized)");
+    expect(panel).toHaveAttribute("data-writable", "false");
+    await act(async () => {
+      view.emitData("revoked");
+      await Promise.resolve();
+    });
+    expect(stdin).toHaveBeenCalledOnce();
+  });
+
   test("renders snapshot and status, batches stdin, and syncs the PTY size only on changes", async () => {
     const stdin = vi.fn();
     const resize = vi.fn();
@@ -236,6 +277,10 @@ describe("useExecSession", () => {
       "\r\n\u001b[2m[process exited with code 2]\u001b[22m\r\n",
     );
     act(() => view.emitData("ignored"));
+    expect(view.container.querySelector("[data-reconnecting]")).toHaveAttribute(
+      "data-writable",
+      "false",
+    );
     expect(stdin).toHaveBeenCalledTimes(1);
     view.unmount();
     expect(view.disposeInput).toHaveBeenCalledOnce();
@@ -315,6 +360,10 @@ describe("useExecSession", () => {
       variant: "transcript",
     });
     expect(a.runtime.terminal.onData).not.toHaveBeenCalled();
+    expect(a.container.querySelector("[data-reconnecting]")).toHaveAttribute(
+      "data-writable",
+      "false",
+    );
   });
 
   test("a process topic denial does not invent an exit or allow queued input afterward", async () => {

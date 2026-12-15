@@ -131,7 +131,11 @@ for (const daemon of [false, true]) {
         page.keyboard.insertText("exit"),
       ]);
       expect(exit.status()).toBe(200);
-      await input.press("Enter");
+      const [reattached] = await Promise.all([
+        page.waitForResponse(`${base}v1/exec/${first.process_id}/resize`),
+        input.press("Enter"),
+      ]);
+      expect(reattached.status()).toBe(200);
       await expect(tabs).toHaveCount(1);
       await expect(host.getByRole("tab")).toHaveCount(1);
       await expect(panel.locator("[data-terminal-process-id]")).toHaveAttribute(
@@ -140,6 +144,7 @@ for (const daemon of [false, true]) {
       );
       await expect(search).toHaveCount(0);
       await expect(input).toBeFocused();
+      await expect(input).toBeEditable();
       const [resumed] = await Promise.all([
         page.waitForResponse(`${base}v1/exec/${first.process_id}/stdin`),
         page.keyboard.insertText("echo resumed"),

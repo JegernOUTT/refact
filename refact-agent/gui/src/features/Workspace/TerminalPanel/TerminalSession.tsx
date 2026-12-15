@@ -9,6 +9,7 @@ import { ChevronDown, ChevronUp, X } from "lucide-react";
 import {
   useCallback,
   useEffect,
+  useLayoutEffect,
   useMemo,
   useRef,
   useState,
@@ -198,7 +199,7 @@ export function TerminalSession({
       convertEol: readOnly,
       cursorBlink: !readOnly,
       cursorInactiveStyle: readOnly ? "none" : "outline",
-      disableStdin: readOnly,
+      disableStdin: true,
       fontFamily: fontFamilyRef.current,
       fontSize: fontSizeRef.current,
       lineHeight: TERMINAL_LINE_HEIGHT,
@@ -314,7 +315,7 @@ export function TerminalSession({
     (rows: number, cols: number) => onResize?.(processId, rows, cols),
     [onResize, processId],
   );
-  const { error, reconnecting } = useExecSession({
+  const { error, reconnecting, connecting, writable } = useExecSession({
     processId,
     chatId,
     runtime,
@@ -324,6 +325,10 @@ export function TerminalSession({
     onResize: handleResize,
     interactive: !readOnly,
   });
+
+  useLayoutEffect(() => {
+    if (runtime) runtime.terminal.options.disableStdin = !writable;
+  }, [runtime, writable]);
 
   return (
     <div className={styles.session} data-terminal-process-id={processId}>
@@ -363,8 +368,10 @@ export function TerminalSession({
           />
         </div>
       ) : null}
-      {reconnecting ? (
-        <div className={styles.connectionNotice}>Reconnecting terminal…</div>
+      {!error && (reconnecting || connecting) ? (
+        <div className={styles.connectionNotice} role="status">
+          {reconnecting ? "Reconnecting terminal…" : "Connecting terminal…"}
+        </div>
       ) : null}
       {error ? (
         <div className={styles.errorNotice} role="alert">

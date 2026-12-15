@@ -96,9 +96,18 @@ export function useExecSession({
       admitted: false,
       scheduleResize: undefined as (() => void) | undefined,
       status: "running" as ExecStatus,
+      canSend() {
+        return (
+          this.interactive &&
+          this.admitted &&
+          !this.closed &&
+          !isTerminalStatus(this.status)
+        );
+      },
     }),
     [apiKey, chatId, connection, interactive, processId, runtime],
   );
+  const [writableSession, setWritableSession] = useState<typeof session>();
   const [error, setError] = useState<{
     session: typeof session;
     message: string;
@@ -106,6 +115,7 @@ export function useExecSession({
   const reportError = (message: string | null) => {
     session.closed = message !== null;
     session.admitted = message === null;
+    if (message !== null) setWritableSession(undefined);
     setError(message === null ? null : { session, message });
   };
   useExecProcessTopic(
@@ -127,6 +137,7 @@ export function useExecSession({
       },
       onStatus({ status, exit_code, ended_at_ms }) {
         session.status = status;
+        setWritableSession(session.canSend() ? session : undefined);
         const finished = isTerminalStatus(status);
         if (finished && !session.exitNoticeWritten) {
           session.exitNoticeWritten = true;
@@ -157,11 +168,7 @@ export function useExecSession({
     const resizeQueue = { pending: false };
     let resizeScheduled = false;
     let resizing = false;
-    const canSend = () =>
-      !disposed &&
-      session.admitted &&
-      !session.closed &&
-      !isTerminalStatus(session.status);
+    const canSend = () => !disposed && session.canSend();
     const commandError = (cause: unknown) => {
       if (disposed) return;
       if (
@@ -169,6 +176,7 @@ export function useExecSession({
         [401, 403, 404].includes(cause.status)
       ) {
         session.closed = true;
+        setWritableSession(undefined);
       }
       setError({
         session,
@@ -209,11 +217,7 @@ export function useExecSession({
       const { rows, cols } = terminal;
       if (rows <= 0 || cols <= 0) return;
       onResizeRef.current?.(rows, cols);
-      if (
-        !interactive ||
-        !canSend() ||
-        (syncedSize?.rows === rows && syncedSize.cols === cols)
-      )
+      if (!canSend() || (syncedSize?.rows === rows && syncedSize.cols === cols))
         return;
       resizing = true;
       try {
@@ -249,6 +253,8 @@ export function useExecSession({
   }, [apiKey, chatId, connection, interactive, processId, runtime, session]);
 
   return {
+    writable: writableSession === session,
+    connecting: interactive && !session.admitted && !session.closed,
     error:
       (error?.session === session ? error.message : null) ??
       busError?.message ??
