@@ -94,14 +94,18 @@ const chatTab = (page: Page) => page.getByRole("tab", { name: "Chat" });
 const transcriptOf = (page: Page, chatId: string) =>
   page.getByText(transcript[chatId], { exact: true });
 
+async function openPlanner(page: Page, mock: Mock) {
+  await page.goto(`/tests/e2e/linked-navigation.html?task=${taskId}`);
+  await expect(chatTab(page)).toHaveAttribute("aria-selected", "true");
+  await expect.poll(() => mock.subscribed).toContain(plannerA);
+  await expect(transcriptOf(page, plannerA)).toBeVisible();
+}
+
 test("task planner and subagent links open the Chat tab with the SSE snapshot transcript via metadata preflight only", async ({
   page,
 }) => {
   const mock = await mockEngine(page);
-  await page.goto(`/tests/e2e/linked-navigation.html?task=${taskId}`);
-
-  await expect(chatTab(page)).toHaveAttribute("aria-selected", "true");
-  await expect(transcriptOf(page, plannerA)).toBeVisible();
+  await openPlanner(page, mock);
 
   await openFromSwitcher(page, `Open chat ${titles[plannerB]}`);
   await expect(transcriptOf(page, plannerB)).toBeVisible();
@@ -137,8 +141,7 @@ test("a hung metadata preflight surfaces a timeout error and the next click stil
 }) => {
   const mock = await mockEngine(page);
   mock.holdMetadata.add(plannerB);
-  await page.goto(`/tests/e2e/linked-navigation.html?task=${taskId}`);
-  await expect(transcriptOf(page, plannerA)).toBeVisible();
+  await openPlanner(page, mock);
 
   const now = new Date();
   await page.clock.install({ time: now });

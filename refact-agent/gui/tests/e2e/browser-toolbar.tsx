@@ -162,6 +162,7 @@ async function publishFrame() {
     spatial_revision: `fixture-${seq}`,
     viewport: pane,
   });
+  performance.mark("fixture-browser-frame-published");
 }
 
 const bus = fakeEventBus(status.project_id, {

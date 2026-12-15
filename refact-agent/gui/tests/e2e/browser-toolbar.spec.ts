@@ -438,6 +438,11 @@ test.describe("browser surface without its stylesheet at device scale 1.8", () =
   }) => {
     await page.setViewportSize({ width: 1000, height: 700 });
     await page.goto("/tests/e2e/browser-toolbar.html?width=600&frames=1");
+    await page.waitForFunction(
+      () =>
+        performance.getEntriesByName("fixture-browser-frame-published").length >
+        0,
+    );
     const frame = page.getByRole("img", { name: "Browser page" });
     await expect(frame).toBeVisible();
     const natural = await frame.evaluate((image) => [

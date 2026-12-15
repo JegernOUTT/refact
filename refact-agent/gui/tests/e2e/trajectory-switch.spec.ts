@@ -337,11 +337,12 @@ for (const width of [390, 960]) {
     const live = await startStream(page);
     const count = () => live.evaluate((run) => run.count());
     await expect(list.getByText("Update 2.", { exact: true })).toBeAttached();
+    const steps = 7;
     const wheel = async (delta: number) => {
       const index = async () =>
         Number((await firstVisible(list))?.key?.slice(4));
       const before = await index();
-      for (let i = 0; i < 7; i++) await page.mouse.wheel(0, delta);
+      for (let i = 0; i < steps; i++) await page.mouse.wheel(0, delta);
       await expect
         .poll(async () => Math.sign((await index()) - before))
         .toBe(Math.sign(delta));
@@ -427,7 +428,26 @@ for (const width of [390, 960]) {
       await expect(page.getByTestId("trajectory-follow")).toBeVisible();
       await hover();
       await wheel(500);
-      await wheel(-600);
+      const reverse = -600;
+      const delivered = await list.evaluateHandle((el, distance) => {
+        if (!(el instanceof HTMLElement)) throw new Error("Missing scroller");
+        let remaining = distance;
+        const onWheel = (event: WheelEvent) => {
+          if (event.deltaY >= 0) return;
+          remaining += event.deltaY;
+          if (remaining <= 0) el.removeEventListener("wheel", onWheel);
+        };
+        el.addEventListener("wheel", onWheel, { passive: true });
+        return () => remaining;
+      }, -reverse * steps);
+      await wheel(reverse);
+      await expect.poll(() => delivered.evaluate((read) => read())).toBe(0);
+      await delivered.dispose();
+      // Wheel delivery can precede the compositor scroll and row measurement.
+      await page.evaluate(async () => {
+        await new Promise(requestAnimationFrame);
+        await new Promise(requestAnimationFrame);
+      });
     }
     await list.press("End");
     const atEnd = await count();
