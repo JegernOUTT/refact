@@ -1,4 +1,3 @@
-import { useState } from "react";
 import { ChatAuthor } from "../../../components/ChatContent/ChatAuthor";
 import { Button } from "../../../components/ui";
 import { useAppSelector } from "../../../hooks/useAppSelector";
@@ -8,7 +7,8 @@ import { usePendingSubmissions } from "./usePendingSubmissions";
 import styles from "./PendingSubmissionList.module.css";
 
 export function PendingSubmissionList({ chatId }: { chatId: string }) {
-  const { submissions, dismiss } = usePendingSubmissions(chatId);
+  const { submissions, dismiss, dismissed, dismissWarning } =
+    usePendingSubmissions(chatId);
   const copy = useCopyToClipboard();
   const rejection = useAppSelector((state) => {
     const receipts = selectRuntimeById(state, chatId)?.submission_receipts;
@@ -19,10 +19,9 @@ export function PendingSubmissionList({ chatId }: { chatId: string }) {
         .find((receipt) => receipt.state === "rejected")
     );
   });
-  const [dismissed, setDismissed] = useState<string>();
   const engineFailure =
     rejection &&
-    rejection.requestId !== dismissed &&
+    !dismissed.includes(rejection.requestId) &&
     !submissions.some((item) => item.requestId === rejection.requestId)
       ? rejection
       : undefined;
@@ -68,7 +67,7 @@ export function PendingSubmissionList({ chatId }: { chatId: string }) {
             <Button
               size="sm"
               type="button"
-              onClick={() => setDismissed(engineFailure.requestId)}
+              onClick={() => dismissWarning(engineFailure.requestId)}
             >
               Dismiss
             </Button>
@@ -101,7 +100,7 @@ export function PendingSubmissionList({ chatId }: { chatId: string }) {
               size="sm"
               type="button"
               onClick={() => {
-                if (item.requestId) setDismissed(item.requestId);
+                if (item.requestId) dismissWarning(item.requestId);
                 dismiss(item.id);
               }}
             >

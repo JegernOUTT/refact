@@ -563,6 +563,86 @@ describe("ordinary composer Send", () => {
     },
   );
 
+  test("remembers dismissed rejections by chat and request across remounts and replay", () => {
+    const chat = createDefaultChatState();
+    const chatId = chat.current_thread_id;
+    const store = setUpStore({ chat });
+    const receipt = {
+      requestId: "first",
+      state: "rejected" as const,
+      reason: "Send was interrupted",
+    };
+    const view = (id: string) => (
+      <Provider store={store}>
+        <PendingSubmissionList key={id} chatId={id} />
+      </Provider>
+    );
+    store.dispatch(createChatWithId({ id: "other" }));
+    for (const id of [chatId, "other"]) {
+      store.dispatch(
+        observeSubmissionReceipt({
+          chatId: id,
+          incarnation: INCARNATION,
+          sequence: 1,
+          receipt,
+        }),
+      );
+    }
+    const { rerender } = render(view(chatId));
+    expect(screen.getByText(receipt.reason)).toBeVisible();
+    fireEvent.click(screen.getByRole("button", { name: "Dismiss" }));
+    expect(screen.queryByText(receipt.reason)).not.toBeInTheDocument();
+
+    rerender(view("other"));
+    expect(screen.getByText(receipt.reason)).toBeVisible();
+    store.dispatch(observeSubmissionSnapshot({ chatId, receipts: [receipt] }));
+    rerender(view(chatId));
+    expect(screen.queryByText(receipt.reason)).not.toBeInTheDocument();
+
+    act(() => {
+      store.dispatch(
+        observeSubmissionSnapshot({
+          chatId,
+          receipts: [receipt, { ...receipt, requestId: "second" }],
+        }),
+      );
+    });
+    expect(screen.getByText(receipt.reason)).toBeVisible();
+    fireEvent.click(screen.getByRole("button", { name: "Dismiss" }));
+    expect(screen.queryByText(receipt.reason)).not.toBeInTheDocument();
+  });
+
+  test("dismissing a local failure does not bring back a dismissed engine rejection", () => {
+    const { store, chatId } = setup();
+    const rejected = (requestId: string) =>
+      observeSubmissionSnapshot({
+        chatId,
+        receipts: [
+          { requestId, state: "rejected", reason: "Send was interrupted" },
+        ],
+      });
+    act(() => {
+      store.dispatch(rejected("first"));
+    });
+    fireEvent.click(screen.getByRole("button", { name: "Dismiss" }));
+    act(() => {
+      const pending = pendingSubmissionScope(store, chatId).begin({
+        text: TEXT,
+        attachmentCount: 0,
+      });
+      pending.sending("second");
+      pending.fail("Not accepted", false);
+      pending.release();
+    });
+    expect(screen.getByText("Message not sent")).toBeVisible();
+    fireEvent.click(screen.getByRole("button", { name: "Dismiss" }));
+    expect(screen.queryByRole("status")).not.toBeInTheDocument();
+    act(() => {
+      store.dispatch(rejected("second"));
+    });
+    expect(screen.queryByRole("status")).not.toBeInTheDocument();
+  });
+
   test("hands off to the authoritative queue and never restarts the pending timer", async () => {
     vi.useFakeTimers();
     const chat = setup();

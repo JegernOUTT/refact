@@ -51,6 +51,7 @@ export function pendingSubmissionStore(getState: () => RootState): AppStore {
 
 const registries = new WeakMap<AppStore, Map<string, Scope>>();
 const MAX_TRACKED_CHATS = 24;
+const MAX_DISMISSED_WARNINGS = 256;
 const EMPTY_ACTIVE_CHATS: readonly string[] = [];
 const activeChatStores = new WeakMap<
   AppStore,
@@ -149,6 +150,7 @@ function createScope(
   );
   const listeners = new Set<() => void>();
   let snapshot = archived;
+  let dismissed: readonly string[] = [];
   let unsubscribe: (() => void) | undefined;
   let lastMessages: ReturnType<typeof selectMessagesById> | undefined;
   let visibleClientMessageIds = new Set<string>();
@@ -331,6 +333,12 @@ function createScope(
       return snapshot;
     },
     getSnapshot: () => snapshot,
+    getDismissed: () => dismissed,
+    dismissWarning: (requestId: string) => {
+      if (!isCurrentConnection() || dismissed.includes(requestId)) return;
+      dismissed = [...dismissed, requestId].slice(-MAX_DISMISSED_WARNINGS);
+      for (const listener of listeners) listener();
+    },
     subscribe: (listener: () => void) => {
       listeners.add(listener);
       return () => {

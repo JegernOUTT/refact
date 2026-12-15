@@ -26,13 +26,15 @@ export function usePendingSubmissions(chatId: string) {
     (state) => selectPendingSubmissionIdentity(state, chatId),
     shallowEqual,
   );
-  const { dismiss, subscribe, getSnapshot } = pendingSubmissionScope(
-    store,
-    chatId,
-    identity,
-  );
-  const submissions = useSyncExternalStore(subscribe, getSnapshot);
-  return { submissions, dismiss };
+  const scope = pendingSubmissionScope(store, chatId, identity);
+  const submissions = useSyncExternalStore(scope.subscribe, scope.getSnapshot);
+  const dismissed = useSyncExternalStore(scope.subscribe, scope.getDismissed);
+  return {
+    submissions,
+    dismiss: scope.dismiss,
+    dismissed,
+    dismissWarning: scope.dismissWarning,
+  };
 }
 
 export function useSubmissionReceiptSubscriptions() {
