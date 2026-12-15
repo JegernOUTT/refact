@@ -44,6 +44,10 @@ const FIRST_PAINT_TIMEOUT_MS = 3000;
 const FOLLOW_BUTTON_DISTANCE_THRESHOLD_PX = 200;
 const PIN_TO_BOTTOM_TOLERANCE_PX = 20;
 
+function measureHeight(row: HTMLElement) {
+  return Math.round(row.getBoundingClientRect().height);
+}
+
 function transcriptFits(scroller: HTMLElement) {
   return (
     scroller.clientHeight > 0 && scroller.scrollHeight <= scroller.clientHeight
@@ -415,7 +419,11 @@ export function VirtualizedChatList<T extends { key: string }>({
     });
     const changes = new MutationObserver((records) => {
       const anchor = readingAnchor.current;
-      if (anchor && reconcileProseAnchor(anchor, records)) maintainPosition();
+      if (
+        anchor &&
+        (reconcileProseAnchor(anchor, records) || explicitHold.current)
+      )
+        maintainPosition();
       for (const record of records) {
         if (record.target !== list) continue;
         for (const node of record.removedNodes)
@@ -549,15 +557,6 @@ export function VirtualizedChatList<T extends { key: string }>({
         "data-chat-scroll-anchor-key",
       ],
     });
-    const mounted = findItemByKey(scroller, item.key);
-    if (!mounted || mounted.querySelector("[data-history-placeholder]")) {
-      virtuosoRef.current?.scrollToIndex({
-        index: jump.index,
-        align: "start",
-        offset: -offset,
-        behavior: "auto",
-      });
-    }
   }, [
     cancelRestore,
     hasMeasuredHeight,
@@ -566,6 +565,33 @@ export function VirtualizedChatList<T extends { key: string }>({
     maintainPosition,
     setFollowing,
   ]);
+
+  // Only seek if the initial window missed the target. An index seek would
+  // retry the old position on every streaming resize, even after user input.
+  const jumpIndex = jump?.index;
+  const jumpKey = jumpIndex === undefined ? undefined : items[jumpIndex]?.key;
+  useLayoutEffect(() => {
+    const scroller = scrollerRef.current;
+    if (
+      !firstPaintDone ||
+      !hasMeasuredHeight ||
+      !waitingForRow.current ||
+      !scroller ||
+      jumpIndex === undefined ||
+      jumpKey === undefined
+    )
+      return;
+    const mounted = findItemByKey(scroller, jumpKey);
+    if (!mounted || mounted.querySelector("[data-history-placeholder]")) {
+      virtuosoRef.current?.scrollIntoView({
+        index: jumpIndex,
+        calculateViewLocation: ({ itemTop }) => {
+          scroller.scrollTop = itemTop;
+          return null;
+        },
+      });
+    }
+  }, [firstPaintDone, hasMeasuredHeight, jumpIndex, jumpKey, jump?.nonce]);
 
   // Keep a single owner of bottom pinning. Virtuoso's followOutput can
   // retry a queued last-index scroll after the user has moved into history.
@@ -919,7 +945,8 @@ export function VirtualizedChatList<T extends { key: string }>({
             list.style.transform = "";
           };
         }
-        if (!hidden && following.current) maintainPosition();
+        if (!hidden && (following.current || explicitHold.current))
+          maintainPosition();
         if (wasHidden.current && !hidden) setFirstPaintDone(true);
         wasHidden.current = hidden;
       }, [hidden, pendingPrepend, style?.paddingTop, style?.paddingBottom]);
@@ -955,6 +982,19 @@ export function VirtualizedChatList<T extends { key: string }>({
   const viewportPadding = isStreaming
     ? STREAMING_VIEWPORT_PADDING
     : IDLE_VIEWPORT_PADDING;
+
+  // Virtuoso retries its hidden initial seek on every size change. Measure
+  // each mounted row once until it hands off to live scroll anchoring.
+  const initialHeight = useMemo(() => {
+    const heights = new WeakMap<HTMLElement, number>();
+    return (row: HTMLElement) => {
+      const known = heights.get(row);
+      if (known !== undefined) return known;
+      const height = measureHeight(row);
+      heights.set(row, height);
+      return height;
+    };
+  }, []);
 
   const heightEstimates = useMemo(() => {
     if (!estimateItemHeight) return undefined;
@@ -1044,11 +1084,7 @@ export function VirtualizedChatList<T extends { key: string }>({
             totalListHeightChanged={maintainPosition}
             initialTopMostItemIndex={
               jump && !jump.latest && items[jump.index]
-                ? {
-                    index: jump.index,
-                    align: "start",
-                    offset: -(jump.offset ?? 0),
-                  }
+                ? { index: jump.index, align: "start" }
                 : initialScrollIndex !== undefined
                   ? { index: initialScrollIndex, align: "end" }
                   : undefined
@@ -1060,6 +1096,7 @@ export function VirtualizedChatList<T extends { key: string }>({
                 ? COMPACT_HISTORY_ITEM_HEIGHT
                 : DEFAULT_ITEM_HEIGHT
             }
+            itemSize={firstPaintDone ? measureHeight : initialHeight}
             minOverscanItemCount={VIRTUOSO_MIN_OVERSCAN_ITEM_COUNT}
             skipAnimationFrameInResizeObserver={true}
           />
