@@ -895,6 +895,23 @@ describe("browser tabs in the pane strip", () => {
     expect(store.getState().workspace).toEqual(before);
   });
 
+  it.each(["browser:source", "app:source"])(
+    "ignores a drop of %s missing from the workspace",
+    (source) => {
+      const store = setUpStore();
+      store.dispatch(createChatWithId({ id: "target" }));
+      store.dispatch(openTab("chat:target"));
+      store.dispatch(showBrowserTabForChat({ chatId: "target", tabId: "t1" }));
+      render(<BrowserWindowStrip chatId="target" />, { store });
+
+      const before = store.getState().workspace;
+      const dataTransfer = transfer();
+      setTabDragData(dataTransfer, "surface", source, source);
+      fireEvent.drop(screen.getByRole("tab"), { dataTransfer });
+      expect(store.getState().workspace).toEqual(before);
+    },
+  );
+
   it("shows favicon, loading, crash, agent and private markers", async () => {
     await browserStrip([
       shellTab("t1", {

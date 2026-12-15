@@ -205,6 +205,43 @@ describe("single native pane preview", () => {
     expect(store.getState().workspace).toBe(before);
   });
 
+  it("moves a native preview between sibling panes when dragleave is lost", async () => {
+    const { store } = setup();
+    await act(async () => {
+      store.dispatch(
+        splitTab({
+          tabId: "chat:a",
+          dir: "row",
+          surfaceKey: "file:/other.txt",
+        }),
+      );
+      await Promise.resolve();
+    });
+    const panes = screen.getAllByRole("region", { name: /^Workspace pane / });
+    expect(panes).toHaveLength(2);
+    const [first, second] = panes;
+    for (const pane of panes) {
+      expect(pane).toHaveAttribute("data-workspace-leaf-id");
+      const controls = pane.querySelector<HTMLElement>("[data-pane-controls]");
+      if (controls) controls.style.opacity = "0";
+    }
+    first.getBoundingClientRect = () =>
+      ({ ...bounds, right: 400, bottom: 300 }) as DOMRect;
+    second.getBoundingClientRect = () =>
+      ({ ...bounds, left: 400, right: 800, bottom: 300 }) as DOMRect;
+    const before = store.getState().workspace;
+    const payload = transfer();
+    fireEvent.dragStart(screen.getByText("Drag B"), { dataTransfer: payload });
+    native(first, 390, 150, payload);
+    expect(preview()).toHaveAttribute("data-drop-target", "right");
+    native(second, 600, 290, payload);
+    expect(preview()).toHaveAttribute("data-drop-target", "bottom");
+    expect(second).toContainElement(preview());
+    native(document.body, 900, 350);
+    expect(preview()).not.toBeInTheDocument();
+    expect(store.getState().workspace).toBe(before);
+  });
+
   it("switches one preview across edges and center without changing workspace before drop", () => {
     const { pane, store } = setup();
     const before = store.getState().workspace;

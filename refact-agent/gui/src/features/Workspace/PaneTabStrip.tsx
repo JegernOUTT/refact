@@ -55,7 +55,8 @@ import { useBrowserTabCommands } from "../Browser/shell/useBrowserTabCommands";
 import { useTabDisplay, type TabDisplayInfo } from "./tabDisplay";
 import { TabHoverDetails } from "./TabHoverDetails";
 import { useTabMotion } from "./useTabMotion";
-import type { LeafPane } from "../ChatPanes/panesTree";
+import { isPinnedView } from "./pinnedViews";
+import { findLeafByTab, type LeafPane } from "../ChatPanes/panesTree";
 import { beginPointerDragGesture } from "../ChatPanes/pointerDrag";
 import {
   hasSplittableTabDrag,
@@ -279,10 +280,13 @@ function LocalTabButton({
   const cleanup = useRef<() => void>();
   useEffect(() => () => cleanup.current?.(), []);
   const drop = (key: SurfaceKey | null) => {
-    if (
-      key &&
-      crossesPinnedGroup(store.getState().workspace, tabId, key, leaf.id)
-    ) {
+    const workspace = store.getState().workspace;
+    if (key && isPinnedView(key)) {
+      // A drop can reposition an existing pin, never create one.
+      const group = workspace.groups[tabId];
+      if (!group || !findLeafByTab(group.root, key)) return;
+    }
+    if (key && crossesPinnedGroup(workspace, tabId, key, leaf.id)) {
       dispatch(reorderTabs({ sourceKey: key, targetKey: tabId }));
       return;
     }

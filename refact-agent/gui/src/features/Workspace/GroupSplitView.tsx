@@ -330,6 +330,15 @@ function LeafView({
         document.body.setAttribute("data-rf-native-tab-drag", "true");
       }
     };
+    const clearOutside = (event: globalThis.DragEvent) => {
+      if (
+        !(
+          event.target instanceof Node &&
+          paneRef.current?.contains(event.target)
+        )
+      )
+        setNativeTarget(null);
+    };
     const rememberPoint = (event: PointerEvent) => {
       pointerPoint.current = { x: event.clientX, y: event.clientY };
     };
@@ -337,6 +346,7 @@ function LeafView({
       if (event.key === "Escape") clear();
     };
     window.addEventListener("dragstart", start, true);
+    window.addEventListener("dragover", clearOutside, true);
     window.addEventListener("dragend", clear, true);
     window.addEventListener("drop", clear, true);
     window.addEventListener("blur", clear);
@@ -344,6 +354,7 @@ function LeafView({
     window.addEventListener("pointerup", rememberPoint, true);
     return () => {
       window.removeEventListener("dragstart", start, true);
+      window.removeEventListener("dragover", clearOutside, true);
       window.removeEventListener("dragend", clear, true);
       window.removeEventListener("drop", clear, true);
       window.removeEventListener("blur", clear);
