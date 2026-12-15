@@ -27,10 +27,12 @@ import {
 } from "../features/Chat/Thread/actions";
 import { pendingSubmissionScope } from "../features/Chat/PendingSubmission/state";
 import { setCurrentProjectInfo } from "../features/Chat/currentProject";
+import { sharedWorkspacesReceived } from "../features/Workspace/sharedWorkspaceStatus";
 import { setEventBusAccount } from "../services/refact/eventBus/account";
 import type { Topic } from "../services/refact/eventBus/protocol";
 import { useSubmissionReceiptSubscriptions } from "../features/Chat/PendingSubmission/usePendingSubmissions";
 import {
+  selectOpenThreadIds,
   selectRuntimeById,
   selectSubscriptionFailureById,
   selectThreadConfirmationById,
@@ -1208,6 +1210,42 @@ describe("direct worker replacement", () => {
 });
 
 describe("chat.thread adapter", () => {
+  it("does not reopen an evicted member chat when a snapshot beats unmount", async () => {
+    vi.useFakeTimers();
+    setEventBusAccount({ id: "member", role: "user" });
+    const f = setup("withdrawn", "sibling");
+    try {
+      await f.settle();
+      await f.send(chatSnapshot("withdrawn"), "0");
+      expect(f.runtime("withdrawn")?.snapshot_received).toBe(true);
+      syncAct(() => {
+        f.store.dispatch(
+          sharedWorkspacesReceived({
+            workspace: f.store.getState().workspace,
+            chats: [],
+            removed: ["withdrawn"],
+            clearRemovedChats: true,
+            closedResource: { kind: "chat", id: "withdrawn", denied: false },
+          }),
+        );
+      });
+      expect(f.runtime("withdrawn")).toBeNull();
+      expect(selectVisibleChatMountIds(f.store.getState())).toContain(
+        "withdrawn",
+      );
+      await f.send(chatSnapshot("withdrawn", "1"), "1");
+      await f.send(chatSnapshot("sibling"), "0");
+      expect(f.runtime("sibling")?.snapshot_received).toBe(true);
+      expect(f.runtime("withdrawn")).toBeNull();
+      expect(selectOpenThreadIds(f.store.getState())).not.toContain(
+        "withdrawn",
+      );
+    } finally {
+      f.close();
+      setEventBusAccount(null);
+    }
+  });
+
   it("opens a cold chat stub before admitting its first interests without probing for a 404", async () => {
     vi.useFakeTimers();
     const f = setup("live");

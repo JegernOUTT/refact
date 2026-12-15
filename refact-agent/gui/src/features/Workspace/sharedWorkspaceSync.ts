@@ -1,10 +1,13 @@
 import { nanoid } from "@reduxjs/toolkit";
-import type { AppStore } from "../../app/store";
+import type { AppStore, RootState } from "../../app/store";
+import { getEventBusAccount } from "../../services/refact/eventBus/account";
+import { selectBusAccessDenied } from "../../services/refact/eventBus/store";
 import {
   markSharedWorkspaceMigrationComplete,
   sharedWorkspaceCacheState,
 } from "../../utils/chatUiPersistence";
 import { isRestoringAppWorkspace } from "../Apps/appWorkspacePersistence";
+import { revokePendingSubmissionAuthority } from "../Chat/PendingSubmission/state";
 import { newOrdinaryChat } from "../Chat/Thread/actions";
 import { resolveProjectRoot } from "../Chat/currentProject";
 import { push } from "../Pages/pagesSlice";
@@ -24,7 +27,13 @@ import {
   type SharedWorkspace,
 } from "./sharedLayout";
 import { WorkspaceRequestError, type WorkspaceApi } from "./sharedWorkspaceApi";
-import { workspaceSyncChanged } from "./sharedWorkspaceStatus";
+import {
+  dismissClosedResource,
+  resourceInterest,
+  workspaceSyncChanged,
+  type ClosedResource,
+} from "./sharedWorkspaceStatus";
+import { selectFocusedWorkspaceSurfaceKey } from "./workspaceSlice";
 import { workspaceRecovery, type PendingEdit } from "./workspaceRecovery";
 
 const SETTLE_MS = 250;
@@ -78,6 +87,31 @@ function rejection(error: unknown) {
     return "denied" as const;
 }
 
+function closedSelection(
+  state: RootState,
+  withdrawn: readonly (SharedWorkspace | null)[],
+): ClosedResource | undefined {
+  if (selectActiveWorkspaceId(state) !== DEFAULT_WORKSPACE_ID) return;
+  const key = selectFocusedWorkspaceSurfaceKey(state);
+  if (!key || !withdrawn.some((item) => item && surfaces(item.layout).has(key)))
+    return;
+  const page = state.pages.at(-1);
+  if (
+    page?.name !== "chat" &&
+    !(page?.name === "task workspace" && key === `task:${page.taskId}`)
+  )
+    return;
+  const kind = key.startsWith("chat:")
+    ? "chat"
+    : key.startsWith("task:")
+      ? "task"
+      : undefined;
+  if (!kind) return;
+  const id = key.slice(kind.length + 1);
+  const denied = selectBusAccessDenied(state, resourceInterest({ kind, id }));
+  return { kind, id, denied };
+}
+
 export function createWorkspaceSync(
   store: AppStore,
   api: WorkspaceApi,
@@ -118,6 +152,7 @@ export function createWorkspaceSync(
     if (edits.get(edit.local.id) === edit) edits.delete(edit.local.id);
     else detached.delete(edit);
   }
+  let emptyDefault: PendingEdit | undefined;
   let discard: PendingEdit | undefined;
   let failure: SyncFailure | undefined;
   let failedWriteId: string | undefined;
@@ -146,7 +181,7 @@ export function createWorkspaceSync(
     const issue =
       failure ?? rejected?.blocked ?? (failedWriteId ? "save" : undefined);
     const canSaveCopy = !!(started && !failure && rejected?.local);
-    const volatile = !persist();
+    const volatile = !persist(emptyDefault);
     const savedIds = [...confirmed.keys()].filter((id) => observed.has(id));
     const before = getState().workspaceSync;
     if (
@@ -169,6 +204,7 @@ export function createWorkspaceSync(
         canSaveCopy,
         volatile,
         defaultUnavailable: unavailable || undefined,
+        closedResource: started ? before.closedResource : undefined,
       }),
     );
   }
@@ -203,12 +239,34 @@ export function createWorkspaceSync(
     records: SharedWorkspace[],
     keep: ReadonlySet<string>,
     previous = confirmed,
+    withdrawn?: readonly (SharedWorkspace | null)[],
   ) {
     applying = true;
     try {
-      dispatch(receiveCatalog(getState(), records, keep, root, previous));
+      const before = getState();
+      const received = receiveCatalog(before, records, keep, root, previous);
+      if (started && getEventBusAccount()?.role === "user") {
+        const closed = before.workspaceSync.closedResource;
+        const saved = confirmed.get(DEFAULT_WORKSPACE_ID);
+        if (withdrawn) {
+          received.payload.closedResource = closedSelection(before, withdrawn);
+          received.payload.clearRemovedChats = true;
+          for (const id of received.payload.removed)
+            revokePendingSubmissionAuthority(store, id);
+        } else if (
+          closed &&
+          !(saved && surfaces(saved.layout).has(`${closed.kind}:${closed.id}`))
+        ) {
+          received.payload.closedResource = closed;
+        }
+      }
+      dispatch(received);
       const state = getState();
-      if (!state.workspace.tabs.length && state.pages.at(-1)?.name === "chat")
+      if (
+        !state.workspaceSync.closedResource &&
+        !state.workspace.tabs.length &&
+        state.pages.at(-1)?.name === "chat"
+      )
         dispatch(newOrdinaryChat());
       lastState = getState().workspace;
       observed = locals(
@@ -254,12 +312,17 @@ export function createWorkspaceSync(
     unavailable = restricted;
     if (unavailable && wasLocal) keep.add(DEFAULT_WORKSPACE_ID);
     for (const [id, local] of observed) {
+      if (remote.has(id) || edits.has(id)) continue;
+      const initializeEmpty =
+        first && id === DEFAULT_WORKSPACE_ID && !local.layout.tabs.length;
       const canImport =
         id === DEFAULT_WORKSPACE_ID
-          ? wasLocal && !unavailable
+          ? !unavailable && (wasLocal || initializeEmpty)
           : first && !cache.imported;
-      if (canImport && !remote.has(id) && !edits.has(id))
-        edits.set(id, { base: null, local });
+      if (!canImport) continue;
+      const edit = { base: null, local };
+      if (initializeEmpty) emptyDefault = edit;
+      edits.set(id, edit);
     }
     if (discard) detached.delete(discard);
     const display = new Map<string, SharedWorkspace>(remote);
@@ -267,7 +330,11 @@ export function createWorkspaceSync(
       const saved = remote.get(id);
       const { local, base } = edit;
       keep.delete(id);
-      if (edit === discard || matches(local, saved)) {
+      if (
+        edit === discard ||
+        (edit === emptyDefault && saved !== undefined) ||
+        matches(local, saved)
+      ) {
         edits.delete(id);
         continue;
       }
@@ -289,9 +356,16 @@ export function createWorkspaceSync(
       });
     discard = undefined;
     const previous = confirmed;
+    const withdrawn =
+      restricted && !first ? previous.get(DEFAULT_WORKSPACE_ID) : undefined;
     confirmed = remote;
     started = true;
-    install([...display.values()], keep, previous);
+    install(
+      [...display.values()],
+      keep,
+      previous,
+      withdrawn ? [withdrawn] : undefined,
+    );
     status();
     if (!cache.imported || cache.localDefault !== unavailable) {
       markSharedWorkspaceMigrationComplete(unavailable);
@@ -300,9 +374,14 @@ export function createWorkspaceSync(
     }
   }
 
-  function rejectWrite(id: string, error: unknown, copy?: PendingEdit) {
-    const hidden = copy && detached.has(copy);
-    const edit = hidden ? copy : edits.get(id);
+  function rejectWrite(
+    id: string,
+    error: unknown,
+    attempted: PendingEdit,
+    copy = false,
+  ) {
+    const hidden = copy && detached.has(attempted);
+    const edit = hidden ? attempted : edits.get(id);
     const reason = rejection(error);
     if (!edit || !reason) {
       if (!copy) failedWriteId = id;
@@ -315,7 +394,14 @@ export function createWorkspaceSync(
         if (id === DEFAULT_WORKSPACE_ID) unavailable = true;
         const keep = new Set(observed.keys());
         keep.delete(id);
-        install([], keep);
+        const withdrawn =
+          !copy &&
+          id === DEFAULT_WORKSPACE_ID &&
+          error instanceof WorkspaceRequestError &&
+          error.status === 403
+            ? [attempted.base, attempted.local]
+            : undefined;
+        install([], keep, confirmed, withdrawn);
       }
     }
     status();
@@ -341,7 +427,7 @@ export function createWorkspaceSync(
         else if (base) await api.remove(id, base.revision, base.projection);
       } catch (error) {
         if (!alive()) return;
-        if (!rejectWrite(id, error)) return;
+        if (!rejectWrite(id, error, edit)) return;
         await read();
         continue;
       }
@@ -372,7 +458,7 @@ export function createWorkspaceSync(
     try {
       saved = await api.save({ ...local, id: nanoid(), name }, 0);
     } catch (error) {
-      if (alive()) rejectWrite(local.id, error, edit);
+      if (alive()) rejectWrite(local.id, error, edit, true);
       return;
     }
     if (!alive()) return;
@@ -460,6 +546,8 @@ export function createWorkspaceSync(
       stopped = true;
       window.clearTimeout(timer);
       stopWatching();
+      if (getState().workspaceSync.closedResource)
+        dispatch(dismissClosedResource());
     },
   };
 }

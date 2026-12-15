@@ -65,14 +65,15 @@ export function workspaceRecovery(scope: string) {
         throw error;
     }
   }
-  function persist() {
-    if (!namespace) return edits.size === 0 && detached.size === 0;
+  function persist(initializer?: PendingEdit) {
+    const pending = [...edits].filter(([, edit]) => edit !== initializer);
+    if (!namespace) return pending.length === 0 && detached.size === 0;
     try {
-      if (edits.size || detached.size)
+      if (pending.length || detached.size)
         sessionStorage.setItem(
           key,
           JSON.stringify([
-            ...[...edits].map(([id, edit]) =>
+            ...pending.map(([id, edit]) =>
               id === DEFAULT_WORKSPACE_ID ? { ...edit, personal: true } : edit,
             ),
             ...[...detached].map((edit) => ({ ...edit, detached: true })),

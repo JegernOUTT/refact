@@ -3,7 +3,11 @@ import { useAppWorkspaceRestore } from "../Apps/useAppWorkspaceRestore";
 import classNames from "classnames";
 import { type DragEvent, useCallback, useEffect, useState } from "react";
 
+import { EmptyState } from "../../components/ui";
 import { useAppDispatch, useAppSelector } from "../../hooks";
+import { useBusTopic } from "../../services/refact/eventBus/store";
+import { LockedResource } from "../Sharing/NamedAccess/LockedResource";
+import { resourceInterest } from "./sharedWorkspaceStatus";
 import {
   selectCurrentThreadId,
   selectOpenThreadIds,
@@ -40,6 +44,25 @@ import {
 import styles from "./WorkspaceView.module.css";
 
 export function WorkspaceView() {
+  const closed = useAppSelector((state) => state.workspaceSync.closedResource);
+  useBusTopic(
+    closed && !closed.denied ? resourceInterest(closed) : undefined,
+    () => undefined,
+  );
+  if (closed?.denied) return <LockedResource kind={closed.kind} />;
+  if (closed)
+    return (
+      <EmptyState
+        role="status"
+        title="This workspace is unavailable"
+        description="Choose another workspace or reopen the item from the dashboard."
+        variant="full"
+      />
+    );
+  return <WorkspaceContents />;
+}
+
+function WorkspaceContents() {
   useAppWorkspaceRestore();
   const dispatch = useAppDispatch();
   const [unsplitDragActive, setUnsplitDragActive] = useState(false);

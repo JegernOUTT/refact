@@ -1057,6 +1057,8 @@ export const chatReducer = createReducer(initialState, (builder) => {
   });
   builder.addCase(sharedWorkspacesReceived, (state, { payload }) => {
     const removed = new Set(payload.removed);
+    if (payload.clearRemovedChats)
+      for (const id of removed) Reflect.deleteProperty(state.threads, id);
     const open = new Set(
       state.open_thread_ids.filter((id) => !removed.has(id)),
     );

@@ -1,9 +1,30 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
-import { waitFor } from "@testing-library/react";
+import { act as rawAct, waitFor } from "@testing-library/react";
+import type { act as ReactAct } from "react-dom/test-utils";
+import {
+  busKey,
+  chatSnapshot,
+  mockChatBus,
+  PROJECT,
+} from "../../__tests__/chatBusFixture";
+import { setEventBusAccount } from "../../services/refact/eventBus/account";
+import {
+  selectBusAccessDenied,
+  startEventBus,
+  stopEventBus,
+  subscribeToBus,
+} from "../../services/refact/eventBus/store";
+import type { WorkspaceApi } from "./sharedWorkspaceApi";
+import { createWorkspaceSync } from "./sharedWorkspaceSync";
 
 import { type AppStore, setUpStore } from "../../app/store";
 import { fireEvent, render, screen, within } from "../../utils/test-utils";
-import { createChatWithId, switchToThread } from "../Chat/Thread";
+import {
+  applyChatEvent,
+  createChatWithId,
+  newOrdinaryChat,
+  switchToThread,
+} from "../Chat/Thread";
 import {
   collectLeafIds,
   collectTabIds,
@@ -177,6 +198,7 @@ function expectSurface(key: SurfaceKey) {
   expect(element).toBeInTheDocument();
 }
 
+const act = rawAct as typeof ReactAct;
 const originalMatchMedia = window.matchMedia;
 
 function mockNarrow(narrow: boolean) {
@@ -205,6 +227,157 @@ describe("WorkspaceView", () => {
       value: originalMatchMedia,
     });
   });
+
+  it.each([
+    ["chat", "catalog first"],
+    ["chat", "bus first"],
+    ["task", "catalog first"],
+    ["task", "bus first"],
+    ["task", "mounted handoff"],
+  ] as const)(
+    "keeps a withdrawn %s redacted (%s) until the user navigates away",
+    async (kind, order) => {
+      setEventBusAccount({ id: "member", role: "user" });
+      const bus = mockChatBus();
+      const store = setUpStore({
+        pages: [{ name: "chat" }],
+        config: {
+          host: "web",
+          lspPort: 0,
+          lspUrl: "http://fixture.test",
+          themeProps: {},
+        },
+      });
+      const id = "focused";
+      const surface = `${kind}:${id}`;
+      const key =
+        kind === "chat"
+          ? busKey(id)
+          : ({
+              topic: "task.detail",
+              scope: { kind: "project", project_id: PROJECT, resource_id: id },
+            } as const);
+      const saved = {
+        id: "default",
+        name: "Default",
+        revision: 1,
+        layout: { tabs: [surface], activeTabId: surface, groups: {} },
+      };
+      const api = {
+        list: vi
+          .fn<WorkspaceApi["list"]>()
+          .mockResolvedValueOnce({ workspaces: [saved] })
+          .mockResolvedValue({ workspaces: [], defaultUnavailable: true }),
+        save: vi.fn<WorkspaceApi["save"]>(),
+        remove: vi.fn<WorkspaceApi["remove"]>(),
+      };
+      const sync = createWorkspaceSync(store, api, () => true);
+      const interest =
+        kind === "chat"
+          ? { topic: key.topic, chat_id: id }
+          : { topic: key.topic, resource_id: id };
+      const release = store.dispatch(subscribeToBus(interest, () => undefined));
+      const deny = () =>
+        bus.emit({
+          v: 1,
+          topic: "_bus",
+          type: "topic_error",
+          payload: { ...key, code: "revoked" },
+        });
+      const lock = `This ${kind} is not shared with you`;
+      store.dispatch(startEventBus());
+      try {
+        await sync.refresh();
+        await waitFor(() =>
+          expect(bus.controls.at(-1)?.replace).toContainEqual(key),
+        );
+        if (kind === "chat") {
+          store.dispatch(
+            applyChatEvent({
+              ...chatSnapshot(id),
+              messages: [
+                { role: "user", content: "Private message", message_id: "m1" },
+              ],
+            }),
+          );
+        }
+        if (order === "bus first") {
+          deny();
+          await waitFor(() =>
+            expect(selectBusAccessDenied(store.getState(), interest)).toBe(
+              true,
+            ),
+          );
+        }
+        const mounted = order === "mounted handoff";
+        if (!mounted) {
+          await sync.refresh();
+          release();
+          expect(selectBusAccessDenied(store.getState(), interest)).toBe(false);
+          if (order === "catalog first")
+            await waitFor(() =>
+              expect(bus.controls.at(-1)?.replace).toEqual([]),
+            );
+        }
+        const view = render(<WorkspaceView />, { store });
+        try {
+          if (mounted) {
+            release();
+            bus.emit({
+              ...key,
+              v: 1,
+              type: "snapshot",
+              epoch: "task",
+              seq: "1",
+              subscription_revision: bus.streams[0].revision,
+              payload: { meta: { id, name: "Private task" } },
+            });
+            expect(await screen.findByTestId("task-workspace")).toBeVisible();
+            await act(async () => {
+              await sync.refresh();
+            });
+            expect(
+              screen.getByText("This workspace is unavailable"),
+            ).toBeVisible();
+            expect(screen.queryByText(lock)).toBeNull();
+            await waitFor(() =>
+              expect(bus.controls.at(-1)?.reset).toContainEqual(key),
+            );
+            deny();
+          }
+          expect(screen.queryByText("Private message")).toBeNull();
+          expect(screen.queryByTestId("chat-form-textarea")).toBeNull();
+          expect(screen.queryByTestId("task-workspace")).toBeNull();
+          if (order === "catalog first") {
+            await waitFor(() =>
+              expect(bus.controls.at(-1)?.replace).toContainEqual(key),
+            );
+            expect(screen.queryByText(lock)).toBeNull();
+            deny();
+          }
+          expect(await screen.findByText(lock)).toBeVisible();
+          await sync.refresh();
+          expect(screen.getByText(lock)).toBeVisible();
+          expect(screen.queryByTestId("chat-form-textarea")).toBeNull();
+          expect(api.save).not.toHaveBeenCalled();
+          act(() => {
+            store.dispatch(newOrdinaryChat());
+          });
+          expect(screen.queryByText(lock)).toBeNull();
+          expect(await screen.findByTestId("chat-form-textarea")).toHaveValue(
+            "",
+          );
+        } finally {
+          view.unmount();
+        }
+      } finally {
+        sync.stop();
+        store.dispatch(stopEventBus());
+        vi.unstubAllGlobals();
+        setEventBusAccount(null);
+      }
+    },
+  );
 
   it("keeps the activity rail mounted for IDE hosts without forced panels", () => {
     const store = createWorkspaceStore();

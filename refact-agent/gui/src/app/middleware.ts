@@ -131,7 +131,10 @@ import {
   toggleWorkspaceZoom,
   workspaceHasSurface,
 } from "../features/Workspace/namedWorkspaces";
-import { sharedWorkspacesReceived } from "../features/Workspace/sharedWorkspaceStatus";
+import {
+  dismissClosedResource,
+  sharedWorkspacesReceived,
+} from "../features/Workspace/sharedWorkspaceStatus";
 import { cronFireReceived } from "../features/Scheduler";
 import {
   processCompletionsRecovered,
@@ -558,6 +561,24 @@ startListening({
     }
 
     persistOpenChatTabs(listenerApi.getState());
+  },
+});
+
+startListening({
+  predicate: (action, state, before) =>
+    !!state.workspaceSync.closedResource &&
+    (state.pages !== before.pages ||
+      selectActiveWorkspaceId(state) !== selectActiveWorkspaceId(before) ||
+      isAnyOf(
+        openWorkspaceTab,
+        setWorkspaceActiveTab,
+        setWorkspacePaneActive,
+        openSurfaceInNewTab,
+        switchWorkspace,
+        hydrateWorkspace,
+      )(action)),
+  effect: (_, api) => {
+    api.dispatch(dismissClosedResource());
   },
 });
 

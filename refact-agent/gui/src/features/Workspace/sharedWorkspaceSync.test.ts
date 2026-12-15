@@ -7,9 +7,19 @@ import {
 } from "../../services/refact/eventBus/account";
 import {
   getProjectStorageNamespace,
+  loadPersistedChatTabs,
+  loadPersistedWorkspace,
   setProjectStorageNamespace,
 } from "../../utils/chatUiPersistence";
-import { openLocalWorkspace } from "../../utils/contentRoutes";
+import {
+  openLocalWorkspace,
+  selectContentRoute,
+} from "../../utils/contentRoutes";
+import { push } from "../Pages/pagesSlice";
+import {
+  beginPendingSubmission,
+  pendingSubmissionScope,
+} from "../Chat/PendingSubmission/state";
 import { openRailApp } from "../Apps/appsSlice";
 import {
   applyChatEvent,
@@ -17,8 +27,13 @@ import {
   newOrdinaryChat,
 } from "../Chat/Thread";
 import {
+  adoptFreshChat,
+  replaceDraftSettings,
+} from "../Chat/Thread/draftSettings";
+import {
   selectCurrentThreadId,
   selectOpenThreadIds,
+  selectRuntimeById,
 } from "../Chat/Thread/selectors";
 import { setCurrentProjectInfo } from "../Chat/currentProject";
 import { openFileInFilesPanel } from "./FilesPanel/filesPanelSlice";
@@ -155,6 +170,98 @@ describe("shared workspaces", () => {
     expect(api.data.get(copy.payload.id)?.revision).toBe(2);
     expect(api.data.get("default")).toEqual(entry());
   });
+
+  it.each(["save", "refresh"] as const)(
+    "keeps the first adopted chat when the first admin opens the owner’s empty Default before %s",
+    async (action) => {
+      const singleUser = client(service());
+      await singleUser.sync.refresh();
+      singleUser.sync.stop();
+      setProjectStorageNamespace(undefined);
+
+      const api = service();
+      const { store, sync } = client(api);
+      await sync.refresh();
+      const admin = client(api, "independent-cache");
+      await admin.sync.refresh();
+      admin.sync.stop();
+      expect(api.data.get("default")?.layout.tabs).toEqual([]);
+      store.dispatch(openLocalWorkspace("default"));
+      const draftId = selectCurrentThreadId(store.getState());
+      expect(draftId).toMatch(/^draft:/);
+      store.dispatch(
+        replaceDraftSettings({
+          chatId: draftId,
+          draft: { seed: {}, creating: "create" },
+        }),
+      );
+      store.dispatch(
+        adoptFreshChat({
+          draftId,
+          chatId: "first",
+          creationId: "create",
+          revision: "1",
+        }),
+      );
+      expect(selectCurrentThreadId(store.getState())).toBe("first");
+      await sync[action]();
+      expect(selectFocusedWorkspaceSurfaceKey(store.getState())).toBe(
+        "chat:first",
+      );
+      expect(selectOpenThreadIds(store.getState())).toEqual(["first"]);
+      expect(api.data.get("default")).toMatchObject({
+        revision: 2,
+        layout: { tabs: ["chat:first"] },
+      });
+      expect(api.save.mock.calls.map(([, revision]) => revision)).toEqual([
+        0, 1,
+      ]);
+      expect(store.getState().workspaceSync.issue).toBeUndefined();
+      expect(workspaceRecovery("/").detached.size).toBe(0);
+    },
+  );
+
+  it("yields an empty Default initialization to a peer without offering a blank conflict copy", async () => {
+    const api = service();
+    api.save.mockImplementationOnce(() => {
+      api.data.set("default", entry());
+      return Promise.reject(new WorkspaceRequestError(409));
+    });
+    const { store, sync } = client(api);
+    await sync.refresh();
+    await sync.refresh();
+    expect(api.save).toHaveBeenCalledTimes(1);
+    expect(api.data.get("default")).toEqual(entry());
+    expect(selectVisibleThreadIds(store.getState())).toEqual(["alpha"]);
+    expect(store.getState().workspaceSync.issue).toBeUndefined();
+    expect(workspaceRecovery("/").detached.size).toBe(0);
+  });
+
+  it.each([false, true])(
+    "only recovers real edits when a peer wins after a failed Default initialization (edited: %s)",
+    async (edited) => {
+      const api = service();
+      api.save.mockRejectedValueOnce(new WorkspaceRequestError(503));
+      const a = client(api);
+      await a.sync.refresh();
+      expect(a.store.getState().workspaceSync.issue).toBe("save");
+      if (edited) a.store.dispatch(createChatWithId({ id: "mine" }));
+      a.sync.stop();
+      api.data.set("default", entry());
+      setProjectStorageNamespace(undefined);
+      const b = client(api);
+      await b.sync.refresh();
+      expect(selectVisibleThreadIds(b.store.getState())).toEqual(["alpha"]);
+      expect(api.save).toHaveBeenCalledTimes(1);
+      expect(b.store.getState().workspaceSync.issue).toBe(
+        edited ? "conflict" : undefined,
+      );
+      const copies = [...workspaceRecovery("/").detached];
+      expect(copies.map((edit) => edit.local?.layout.tabs)).toEqual(
+        edited ? [["chat:mine"]] : [],
+      );
+    },
+  );
 
   it("keeps drafts and artifacts without seeding personal Default from a shared cache", async () => {
     const api = service(entry());
@@ -1323,6 +1430,281 @@ describe("shared workspaces", () => {
     expect(selectVisibleThreadIds(store.getState())).toEqual(["remote"]);
     expect(store.getState().workspaceSync.issue).toBeUndefined();
   });
+  it.each(["chat", "task"] as const)(
+    "keeps the focused %s closed on a live Default loss without guessing which grant was revoked",
+    async (kind) => {
+      setEventBusAccount({ id: "alice", role: "user" });
+      const saved = entry();
+      const key = `${kind}:focused`;
+      const root = saved.layout.groups["chat:alpha"]?.root;
+      if (root?.kind !== "leaf") throw new Error("Missing chat pane");
+      root.tabIds.push(key);
+      root.activeTabId = key;
+      const api = service(saved);
+      const { store, sync } = client(api);
+      await sync.refresh();
+      store.dispatch(openLocalWorkspace("default"));
+      expect(selectFocusedWorkspaceSurfaceKey(store.getState())).toBe(key);
+      const snapshot = chatSnapshot("alpha");
+      store.dispatch(applyChatEvent(snapshot));
+      expect(
+        selectRuntimeById(store.getState(), "alpha")?.snapshot_received,
+      ).toBe(true);
+      api.list.mockResolvedValueOnce({
+        workspaces: [],
+        defaultUnavailable: true,
+      });
+      await sync.refresh();
+      expect(selectOpenThreadIds(store.getState())).toEqual([]);
+      expect(selectVisibleSurfaceKeys(store.getState())).toEqual([]);
+      expect(selectRuntimeById(store.getState(), "alpha")).toBeNull();
+      expect(store.getState().workspaceSync.closedResource).toEqual({
+        kind,
+        id: "focused",
+        denied: false,
+      });
+      expect(selectContentRoute(store.getState())).toEqual({
+        type: kind,
+        id: "focused",
+      });
+      expect(JSON.stringify(loadPersistedWorkspace())).not.toContain(key);
+      expect(loadPersistedChatTabs().openThreadIds).toEqual([]);
+      api.list.mockResolvedValueOnce({
+        workspaces: [entry("team", "Team", "other")],
+        defaultUnavailable: true,
+      });
+      await sync.refresh();
+      expect(store.getState().workspaceSync.closedResource?.id).toBe("focused");
+      expect(selectVisibleSurfaceKeys(store.getState())).toEqual([]);
+      expect(api.save).not.toHaveBeenCalled();
+      await sync.refresh();
+      expect(store.getState().workspaceSync.closedResource).toBeUndefined();
+      expect(selectFocusedWorkspaceSurfaceKey(store.getState())).toBe(key);
+      expect(
+        selectRuntimeById(store.getState(), "alpha")?.snapshot_received,
+      ).toBe(false);
+    },
+  );
+
+  it.each(["draft", "dashboard", "account", "workspace"])(
+    "releases a withdrawn Default view on explicit navigation to %s",
+    async (target) => {
+      setEventBusAccount({ id: "alice", role: "user" });
+      const team = entry("team", "Team", "beta");
+      const api = service(entry(), team);
+      const { store, sync } = client(api);
+      await sync.refresh();
+      store.dispatch(openLocalWorkspace("default"));
+      store.dispatch(newOrdinaryChat());
+      const draft = selectCurrentThreadId(store.getState());
+      store.dispatch(setActiveTab("chat:alpha"));
+      api.list.mockResolvedValue({
+        workspaces: [team],
+        defaultUnavailable: true,
+      });
+      await sync.refresh();
+      expect(store.getState().workspaceSync.closedResource?.id).toBe("alpha");
+      expect(selectOpenThreadIds(store.getState())).toContain(draft);
+      if (target === "draft") store.dispatch(setActiveTab(`chat:${draft}`));
+      if (target === "dashboard") store.dispatch(push({ name: "history" }));
+      if (target === "account") store.dispatch(accountChanged());
+      if (target === "workspace") store.dispatch(switchWorkspace("team"));
+      expect(store.getState().workspaceSync.closedResource).toBeUndefined();
+      await sync.refresh();
+      expect(store.getState().workspaceSync.closedResource).toBeUndefined();
+      expect(api.save).not.toHaveBeenCalled();
+    },
+  );
+
+  it("does not mistake the prior readable Default for a regrant of a rejected new tab", async () => {
+    setEventBusAccount({ id: "alice", role: "user" });
+    const api = service({
+      ...entry(),
+      layout: { tabs: [], groups: {}, activeTabId: null },
+    });
+    const { store, sync } = client(api);
+    await sync.refresh();
+    store.dispatch(openLocalWorkspace("default"));
+    store.dispatch(createChatWithId({ id: "new-tab" }));
+    api.save.mockRejectedValueOnce(new WorkspaceRequestError(403));
+    await sync.save();
+    expect(store.getState().workspaceSync.issue).toBe("denied");
+    expect(store.getState().workspaceSync.closedResource).toEqual({
+      kind: "chat",
+      id: "new-tab",
+      denied: false,
+    });
+    expect(selectOpenThreadIds(store.getState())).not.toContain("new-tab");
+    const copy = [...workspaceRecovery("/").detached];
+    expect(copy).toHaveLength(1);
+    expect(copy[0].local?.layout.tabs).toEqual(["chat:new-tab"]);
+    api.data.set("default", {
+      ...entry("default", "Default", "new-tab"),
+      revision: 2,
+    });
+    await sync.refresh();
+    expect(store.getState().workspaceSync.closedResource).toBeUndefined();
+    expect(selectOpenThreadIds(store.getState())).toContain("new-tab");
+    expect(api.save).toHaveBeenCalledTimes(1);
+  });
+
+  it("rechecks a reopened saved tab when removing it was denied", async () => {
+    setEventBusAccount({ id: "alice", role: "user" });
+    const saved = entry();
+    const root = saved.layout.groups["chat:alpha"]?.root;
+    if (root?.kind !== "leaf") throw new Error("Missing chat pane");
+    root.tabIds.push("chat:beta");
+    const api = service(saved);
+    const { store, sync } = client(api);
+    await sync.refresh();
+    store.dispatch(openLocalWorkspace("default"));
+    store.dispatch(
+      closePaneTab({
+        tabId: "chat:alpha",
+        leafId: "n0",
+        surfaceKey: "chat:beta",
+      }),
+    );
+    api.save.mockRejectedValueOnce(new WorkspaceRequestError(403));
+    api.list.mockResolvedValueOnce({
+      workspaces: [],
+      defaultUnavailable: true,
+    });
+    const pending = sync.save();
+    expect(api.save).toHaveBeenCalledTimes(1);
+    expect(JSON.stringify(api.save.mock.calls[0][0])).not.toContain(
+      "chat:beta",
+    );
+    store.dispatch(createChatWithId({ id: "beta" }));
+    expect(selectFocusedWorkspaceSurfaceKey(store.getState())).toBe(
+      "chat:beta",
+    );
+    await pending;
+    expect(store.getState().workspaceSync.closedResource).toEqual({
+      kind: "chat",
+      id: "beta",
+      denied: false,
+    });
+    expect(selectOpenThreadIds(store.getState())).toEqual([]);
+    expect(store.getState().workspaceSync.issue).toBe("denied");
+  });
+
+  it("retires a pending Send on withdrawal but keeps its text for re-admission", async () => {
+    setEventBusAccount({ id: "alice", role: "user" });
+    const api = service(entry());
+    const { store, sync } = client(api);
+    await sync.refresh();
+    store.dispatch(openLocalWorkspace("default"));
+    const pending = beginPendingSubmission(store, "alpha", {
+      text: "my unsent text",
+      attachmentCount: 0,
+    });
+    pending.sending("request");
+    api.list.mockResolvedValueOnce({
+      workspaces: [],
+      defaultUnavailable: true,
+    });
+    await sync.refresh();
+    expect(pending.isCurrentConnection()).toBe(false);
+    pending.accepted();
+    pending.release();
+    await sync.refresh();
+    expect(pendingSubmissionScope(store, "alpha").getSnapshot()).toMatchObject([
+      { text: "my unsent text", phase: "unknown" },
+    ]);
+    expect(api.save).not.toHaveBeenCalled();
+  });
+
+  it("does not attribute an earlier rejected PUT to a later selection", async () => {
+    setEventBusAccount({ id: "alice", role: "user" });
+    const api = service(entry());
+    const { store, sync } = client(api);
+    await sync.refresh();
+    store.dispatch(openLocalWorkspace("default"));
+    store.dispatch(createChatWithId({ id: "sending" }));
+    api.save.mockRejectedValueOnce(new WorkspaceRequestError(403));
+    api.list.mockRejectedValueOnce(new WorkspaceRequestError(503));
+    const pending = sync.save();
+    store.dispatch(createChatWithId({ id: "later" }));
+    await pending;
+    expect(store.getState().workspaceSync.closedResource).toBeUndefined();
+    expect(api.save).toHaveBeenCalledTimes(1);
+    expect(JSON.stringify([...workspaceRecovery("/").detached])).toContain(
+      "chat:later",
+    );
+  });
+
+  it.each([403, 413])(
+    "evicts a denied in-flight Default without claiming an item denial (HTTP %i)",
+    async (status) => {
+      setEventBusAccount({ id: "alice", role: "user" });
+      const api = service(entry());
+      const { store, sync } = client(api);
+      await sync.refresh();
+      store.dispatch(openLocalWorkspace("default"));
+      store.dispatch(createChatWithId({ id: "next" }));
+      let reject!: (error: WorkspaceRequestError) => void;
+      api.save.mockImplementationOnce(
+        () =>
+          new Promise((_, fail) => {
+            reject = fail;
+          }),
+      );
+      const saving = sync.save();
+      expect(api.save).toHaveBeenCalledTimes(1);
+      api.list.mockRejectedValueOnce(new WorkspaceRequestError(503));
+      reject(new WorkspaceRequestError(status));
+      await saving;
+      expect(store.getState().workspaceSync.issue).toBe("load");
+      expect(selectOpenThreadIds(store.getState())).not.toContain("next");
+      expect(store.getState().workspaceSync.closedResource).toEqual(
+        status === 403
+          ? { kind: "chat", id: "next", denied: false }
+          : undefined,
+      );
+      api.list.mockResolvedValueOnce({
+        workspaces: [],
+        defaultUnavailable: true,
+      });
+      await sync.recover(false);
+      expect(store.getState().workspaceSync.issue).toBe("denied");
+      expect(store.getState().workspaceSync.closedResource?.id).toBe(
+        status === 403 ? "next" : undefined,
+      );
+      store.dispatch(newOrdinaryChat());
+      expect(store.getState().workspaceSync.closedResource).toBeUndefined();
+      expect(selectCurrentThreadId(store.getState())).toMatch(/^draft:/);
+      expect(api.save).toHaveBeenCalledTimes(1);
+    },
+  );
+
+  it.each(["cold", "background", "named", "project", "local draft", "peer"])(
+    "does not invent a lock on %s loss",
+    async (reason) => {
+      setEventBusAccount({ id: "alice", role: "user" });
+      const team = entry("team", "Team", "beta");
+      const api = service(entry(), team);
+      const { store, sync } = client(api);
+      if (reason !== "cold") await sync.refresh();
+      if (reason !== "background")
+        store.dispatch(
+          openLocalWorkspace(reason === "named" ? "team" : "default"),
+        );
+      if (reason === "local draft") store.dispatch(newOrdinaryChat());
+      if (reason === "project")
+        api.list.mockRejectedValueOnce(new WorkspaceRequestError(403));
+      else
+        api.list.mockResolvedValueOnce({
+          workspaces: [],
+          defaultUnavailable: reason !== "peer",
+        });
+      await sync.refresh();
+      expect(store.getState().workspaceSync.closedResource).toBeUndefined();
+      expect(selectOpenThreadIds(store.getState())).not.toContain("alpha");
+      expect(api.save).not.toHaveBeenCalled();
+    },
+  );
+
   it("clears a previously shared Default on a cold access loss, but keeps a private local Default on later starts", async () => {
     const api = service(entry());
     const a = client(api, "restricted");

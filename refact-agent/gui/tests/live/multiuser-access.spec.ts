@@ -328,6 +328,58 @@ for (const daemon of [false, true]) {
   });
 }
 
+async function openSavedResource(
+  guest: Page,
+  key: string,
+  open: () => Promise<void>,
+) {
+  const url = new URL("v1/workspaces/default", guest.url()).href;
+  const [saved] = await Promise.all([
+    guest.waitForResponse(
+      (response) =>
+        response.url() === url &&
+        response.request().method() === "PUT" &&
+        response.request().postData()?.includes(JSON.stringify(key)) === true,
+    ),
+    open(),
+  ]);
+  expect(saved.status()).toBe(200);
+  await expect(guest.locator(`[data-surface-key="${key}"]`)).toBeVisible();
+}
+
+async function revokeSavedResource(
+  owner: Page,
+  guest: Page,
+  kind: "chat" | "task",
+  id: string,
+) {
+  const url = new URL("v1/workspaces", guest.url()).href;
+  const [hidden] = await Promise.all([
+    guest.waitForResponse(async (response) => {
+      if (
+        response.url() !== url ||
+        response.request().method() !== "GET" ||
+        response.status() !== 200
+      )
+        return false;
+      const catalog = (await response.json()) as {
+        defaultUnavailable?: boolean;
+      };
+      return catalog.defaultUnavailable === true;
+    }),
+    share(owner, guest, kind, id, false).then(() =>
+      guest.evaluate(() => window.dispatchEvent(new Event("focus"))),
+    ),
+  ]);
+  const { workspaces } = (await hidden.json()) as {
+    workspaces: { id: string }[];
+  };
+  expect(workspaces.map((row) => row.id)).not.toContain("default");
+  await expect(guest.locator(`[data-surface-key="${kind}:${id}"]`)).toHaveCount(
+    0,
+  );
+}
+
 test("granting a private chat enables a named live conversation; revocation closes it and denies REST reads", async ({
   owner,
   remote,
@@ -356,7 +408,9 @@ test("granting a private chat enables a named live conversation; revocation clos
   await share(owner, guest, "chat", id, true);
   await expect(row).toBeVisible();
   expect(await readStatus(guest, message)).toBe(200);
-  await row.getByRole("link").click();
+  await openSavedResource(guest, `chat:${id}`, () =>
+    row.getByRole("link").click(),
+  );
   const panel = guest.getByRole("tabpanel");
   await expect(panel.getByText(first, { exact: true })).toBeVisible();
   await expect(
@@ -392,7 +446,7 @@ test("granting a private chat enables a named live conversation; revocation clos
     panel.getByText("Confirmed for Tuesday.", { exact: true }),
   ).toBeVisible();
   await expect(panel.getByText(reply, { exact: true })).toHaveCount(3);
-  await share(owner, guest, "chat", id, false);
+  await revokeSavedResource(owner, guest, "chat", id);
   await expect(guest.getByText(locked)).toBeVisible();
   await expect(guest.getByTestId("chat-form-textarea")).toHaveCount(0);
   await expect(guest.getByText(second, { exact: true })).toHaveCount(0);
@@ -430,10 +484,12 @@ test("a named task grant adds the board to the member's list and revocation lock
   await expect(row).toHaveCount(0);
   const noReloads = watchReloads(guest);
   await share(owner, guest, "task", id, true);
-  await row.getByRole("link").click();
+  await openSavedResource(guest, `task:${id}`, () =>
+    row.getByRole("link").click(),
+  );
   await expect(button(guest, "Create card")).toBeVisible();
   await expect(button(guest, "Share task")).toHaveCount(0);
-  await share(owner, guest, "task", id, false);
+  await revokeSavedResource(owner, guest, "task", id);
   await expect(
     guest.getByText("This task is not shared with you"),
   ).toBeVisible();

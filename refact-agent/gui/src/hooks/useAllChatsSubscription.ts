@@ -612,7 +612,11 @@ export function useAllChatsSubscription() {
         subscribeToBus(
           interest,
           (frame) => {
-            if (!sameSettingsConnection(settingsState, store.getState()))
+            const state = store.getState();
+            if (
+              !sameSettingsConnection(settingsState, state) ||
+              (runtime !== null && selectRuntimeById(state, chatId) === null)
+            )
               return;
             if (frame.type === "unavailable") {
               const { code } = frame.payload as { code: string };

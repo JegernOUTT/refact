@@ -160,6 +160,8 @@ export function selectContentRoute(state: RootState): ContentRoute | null {
   if (page.name === "task workspace")
     return { type: "task", id: page.taskId, cardId: page.cardId };
   if (page.name === "chat") {
+    const closed = state.workspaceSync.closedResource;
+    if (closed) return { type: closed.kind, id: closed.id };
     const surface = selectFocusedWorkspaceSurfaceKey(state);
     if (surface?.startsWith("chat:")) return contentRouteForSurface(surface);
     if (surface?.startsWith("task:")) {
