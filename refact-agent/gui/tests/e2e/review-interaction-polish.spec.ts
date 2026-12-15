@@ -192,7 +192,9 @@ test("synthetic canonical human comment, agent rich reply and reply composer", a
     )
     .toBe(2);
   await expect(
-    intro.getByText("Synthetic posted block question", { exact: true }),
+    intro
+      .getByRole("paragraph")
+      .and(intro.getByText("Synthetic posted block question", { exact: true })),
   ).toBeVisible();
   expect(
     (await page.evaluate(() => window.__reviewFixture?.comments()))?.[1],
