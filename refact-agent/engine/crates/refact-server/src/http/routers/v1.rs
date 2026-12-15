@@ -202,10 +202,10 @@ use crate::http::routers::v1::knowledge_enrichment::handle_v1_memory_enrichment_
 /// Every route whose handler lives in this crate. `crate::install()` registers it with core's v1
 /// router (`refact_lsp::wiring::http`), which adds the route sets core keeps (chat, trajectories,
 /// tool jobs, providers and the route modules of other subsystems) and the shared layers.
-pub(crate) fn routes(router: Router<AppState>, _app_state: &AppState) -> Router<AppState> {
+pub(crate) fn routes(router: Router<AppState>, app_state: &AppState) -> Router<AppState> {
     router
         .merge(core_routes())
-        .merge(multiuser::router())
+        .merge(multiuser::router().layer(axum::Extension(app_state.clone())))
         .merge(account_management::router())
         .merge(public_links::router())
         .merge(coordination_routes())

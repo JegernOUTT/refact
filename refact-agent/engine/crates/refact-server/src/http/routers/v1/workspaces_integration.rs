@@ -653,6 +653,20 @@ async fn workspace_visibility_and_mutations_follow_fresh_verified_accounts_and_r
         json!({"workspaces":[local], "defaultUnavailable":true})
     );
     assert_eq!(member.remove("shared", 2).await, StatusCode::FORBIDDEN);
+    assert_eq!(member.get("auth/whoami").await["workspaceSyncAllowed"], true);
+
+    let grants = refact_lsp::event_bus_core::grant_store::GrantStore::new(project.path()).unwrap();
+    let account = refact_runtime_api::caller::AccountId::new(member_id).unwrap();
+    grants.replace(&account, None).unwrap();
+    assert_eq!(member.list().await.status(), StatusCode::FORBIDDEN);
+    let revoked = member.get("auth/whoami").await;
+    assert_eq!(revoked["caller"]["account"]["id"], member_id);
+    assert_eq!(revoked["workspaceSyncAllowed"], false);
+    std::fs::write(project.path().join(".refact/access.json"), b"broken").unwrap();
+    assert_eq!(
+        member.request(Method::GET, "auth/whoami").send().await.unwrap().status(),
+        StatusCode::SERVICE_UNAVAILABLE
+    );
 }
 
 #[tokio::test]

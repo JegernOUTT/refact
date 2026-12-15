@@ -1,4 +1,7 @@
+import { Profiler, StrictMode } from "react";
+import { createRoot } from "react-dom/client";
 import type { act as DomAct } from "react-dom/test-utils";
+import { Provider } from "react-redux";
 import {
   act as rtlAct,
   fireEvent,
@@ -8,19 +11,39 @@ import {
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { store } from "../../app/store";
 import { useVerifiedSession } from "../../features/Auth/AuthGate/authPermissions";
-import type { Config } from "../../features/Config/configSlice";
+import { setCurrentProjectInfo } from "../../features/Chat/currentProject";
+import { createChatWithId } from "../../features/Chat/Thread";
+import { selectOpenThreadIds } from "../../features/Chat/Thread/selectors";
+import { updateConfig, type Config } from "../../features/Config/configSlice";
 import { useAccountNavigation } from "../../features/Users/AccountNavigation";
-import { getEventBusAccount } from "../../services/refact/eventBus/account";
+import {
+  createWorkspace,
+  selectNamedWorkspaces,
+} from "../../features/Workspace/namedWorkspaces";
+import { useSharedWorkspaces } from "../../features/Workspace/useSharedWorkspaces";
+import {
+  accountChanged,
+  getEventBusAccount,
+} from "../../services/refact/eventBus/account";
 import {
   eventBusSlice,
   stopEventBus,
 } from "../../services/refact/eventBus/store";
+import {
+  getProjectStorageNamespace,
+  loadPersistedActiveTab,
+  loadPersistedChatTabs,
+  savePersistedActiveTab,
+  sharedWorkspaceCacheState,
+} from "../../utils/chatUiPersistence";
+import { BrowserWorkspace } from "./BrowserWorkspace";
 import { renderApp } from "./RenderApp";
 
 const act = rtlAct as typeof DomAct;
 const app = vi.fn();
 vi.mock("../../features/Workspace/WorkspaceSurfaceRoutes", () => ({
   WorkspaceSurfaceRoutes: function Probe() {
+    useSharedWorkspaces(true);
     const session = useVerifiedSession();
     const { users } = useAccountNavigation("web");
     app(session, getEventBusAccount(), store.getState().eventBus.status);
@@ -64,6 +87,7 @@ vi.mock("../../features/DaemonDashboard", () => ({
 const origin = window.location.origin;
 const path = "/p/atlas/";
 const whoami = `${origin}${path}v1/auth/whoami`;
+const workspaces = `${origin}${path}v1/workspaces`;
 const busUrl = "/v1/event-bus";
 const dashboardBus = "/daemon/v1/event-bus";
 const dashboard = {
@@ -163,6 +187,24 @@ beforeEach(() => {
     }
     if (url === whoami || url === `${origin}/v1/auth/whoami`)
       return replyWhoami ? replyWhoami() : Promise.resolve(json(info));
+    if (url === workspaces)
+      return Promise.resolve(
+        json({
+          workspaces: [
+            { id: "default", name: "Default", chat: "alpha" },
+            { id: "team", name: "Team", chat: "beta" },
+          ].map(({ id, name, chat }) => ({
+            id,
+            name,
+            revision: 1,
+            layout: {
+              tabs: [`chat:${chat}`],
+              activeTabId: `chat:${chat}`,
+              groups: {},
+            },
+          })),
+        }),
+      );
     if (url === `${origin}/p/other/v1/auth/whoami`)
       return Promise.resolve(json({ ...user, ...project, projectId: "other" }));
     if (url === `${origin}${path}v1/auth/invite/test`)
@@ -191,6 +233,41 @@ afterEach(() => {
 });
 
 describe("browser workspace boot", () => {
+  it("opens one bus when React yields between layout and StrictMode effect replay", async () => {
+    window.history.replaceState(null, "", path);
+    store.dispatch(updateConfig(web));
+    info = { ...user, ...project };
+    // Exhaust React's frame budget on commit, so a layout microtask runs
+    // before React can flush passive effects and replay the mount.
+    let now = performance.now();
+    vi.spyOn(performance, "now").mockImplementation(() => now);
+    act(() => {
+      root = createRoot(host);
+      root.render(
+        <StrictMode>
+          <Provider store={store}>
+            <Profiler
+              id="verification"
+              onRender={() => {
+                now += 16;
+              }}
+            >
+              <BrowserWorkspace mount={path} dashboard={false}>
+                <h1>{workspace}</h1>
+              </BrowserWorkspace>
+            </Profiler>
+          </Provider>
+        </StrictMode>,
+      );
+    });
+    await screen.findByText(workspace);
+    expect(bus).toHaveBeenCalledOnce();
+    expect(
+      fetchMock.mock.calls.find(([url]) => url === busUrl)?.[1]?.signal
+        ?.aborted,
+    ).toBe(false);
+  });
+
   it("opens exactly one scoped SSE after verification, before the first workspace render", async () => {
     vi.stubGlobal("postIntellijMessage", vi.fn());
     vi.stubGlobal("__REFACT_MESSAGE_LISTENER__", true);
@@ -391,6 +468,89 @@ describe("daemon dashboard boot", () => {
     expect(screen.queryByText("Dashboard")).toBeNull();
     expect(bus).toHaveBeenCalledOnce();
   });
+});
+
+describe("browser workspace cache", () => {
+  const projectInfo = { name: "atlas", projectRoot: "/repo/atlas" };
+  const names = () =>
+    selectNamedWorkspaces(store.getState()).map(({ name }) => name);
+  const catalogCalls = () =>
+    fetchMock.mock.calls.filter(
+      ([url]) => typeof url === "string" && url.startsWith(workspaces),
+    );
+
+  function closeDocument() {
+    act(() => root?.unmount());
+    root = undefined;
+    store.dispatch(accountChanged());
+    store.dispatch(setCurrentProjectInfo({ name: "", projectRoot: null }));
+  }
+
+  afterEach(() => {
+    closeDocument();
+    localStorage.clear();
+  });
+
+  it.each([
+    { kind: "off-mode owner", session: off },
+    { kind: "signed-in member", session: user },
+  ])(
+    "isolates a cold local-only $kind from the same caller's synced layouts and tabs",
+    async ({ session }) => {
+      async function openDocument(workspaceSyncAllowed: boolean) {
+        info = { ...session, ...project, workspaceSyncAllowed };
+        start();
+        await screen.findByText(workspace);
+        act(() => {
+          store.dispatch(setCurrentProjectInfo(projectInfo));
+        });
+      }
+
+      await openDocument(true);
+      await waitFor(() => expect(names()).toEqual(["Default", "Team"]));
+      expect(catalogCalls()).toHaveLength(1);
+      expect(loadPersistedChatTabs().openThreadIds).toEqual(["alpha", "beta"]);
+      expect(sharedWorkspaceCacheState().imported).toBe(true);
+      savePersistedActiveTab({ type: "chat", id: "alpha" });
+      const account = getEventBusAccount();
+      const synced = getProjectStorageNamespace();
+      expect(synced).not.toBeNull();
+      closeDocument();
+
+      const reads = vi.spyOn(localStorage, "getItem");
+      const writes = vi.spyOn(localStorage, "setItem");
+      await openDocument(false);
+      expect(getEventBusAccount()).toEqual(account);
+      expect(names()).toEqual(["Default"]);
+      expect(store.getState().workspace.tabs).toEqual([]);
+      expect(selectOpenThreadIds(store.getState())).toEqual([]);
+      expect(loadPersistedActiveTab()).toBeNull();
+      expect(sharedWorkspaceCacheState().imported).toBe(false);
+      expect(store.getState().workspaceSync.enabled).toBe(false);
+      act(() => {
+        store.dispatch(createWorkspace({ name: "Personal" }));
+        store.dispatch(createChatWithId({ id: "local-chat" }));
+      });
+      savePersistedActiveTab({ type: "chat", id: "local-chat" });
+      closeDocument();
+
+      await openDocument(false);
+      expect(names()).toEqual(["Default", "Personal"]);
+      expect(store.getState().workspace.tabs).toEqual(["chat:local-chat"]);
+      expect(selectOpenThreadIds(store.getState())).toEqual(["local-chat"]);
+      expect(loadPersistedActiveTab()).toEqual({
+        type: "chat",
+        id: "local-chat",
+      });
+      fireEvent(window, new Event("pagehide"));
+      closeDocument();
+      expect(catalogCalls()).toHaveLength(1);
+      const accesses = [...reads.mock.calls, ...writes.mock.calls];
+      expect(
+        accesses.filter(([key]) => key.startsWith(`refact:project:${synced}:`)),
+      ).toEqual([]);
+    },
+  );
 });
 
 describe("workspace revalidation", () => {
@@ -609,6 +769,14 @@ describe("workspace revalidation", () => {
       },
     ],
     [off, owner],
+    [
+      { ...user, workspaceSyncAllowed: true },
+      { ...user, workspaceSyncAllowed: false },
+    ],
+    [
+      { ...user, workspaceSyncAllowed: false },
+      { ...user, workspaceSyncAllowed: true },
+    ],
     [
       { ...off, workspaceSyncAllowed: true },
       { ...off, workspaceSyncAllowed: false },

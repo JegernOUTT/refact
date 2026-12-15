@@ -1,4 +1,10 @@
-import { useLayoutEffect, useRef, useState, type ReactNode } from "react";
+import {
+  useEffect,
+  useLayoutEffect,
+  useRef,
+  useState,
+  type ReactNode,
+} from "react";
 import { store } from "../../app/store";
 import { ScrollArea } from "../../components/ScrollArea";
 import { Button, ErrorState, LoadingState } from "../../components/ui";
@@ -21,6 +27,7 @@ import {
   startEventBus,
   stopEventBus,
 } from "../../services/refact/eventBus/store";
+import { setLocalOnlyWorkspaceIdentity } from "../../utils/chatUiPersistence";
 
 function pauseBus() {
   if (store.getState().eventBus.status !== "idle") {
@@ -111,6 +118,7 @@ function VerifiedWorkspace({
 }) {
   const [started, setStarted] = useState(false);
   const activated = useRef(false);
+  const pendingStart = useRef<() => void>();
   const { caller } = verified.session;
   const accountId = caller.kind === "account" ? caller.account.id : undefined;
   const role = caller.kind === "account" ? caller.account.role : undefined;
@@ -135,22 +143,46 @@ function VerifiedWorkspace({
 
   useLayoutEffect(() => {
     if (busPaused) return;
-    let cancelled = false;
-    // StrictMode replays mount effects. Only open the surviving connection.
-    queueMicrotask(() => {
-      if (cancelled || window.location.pathname !== mount) return;
+    pendingStart.current = () => {
+      if (window.location.pathname !== mount) return;
       if (activated.current && store.getState().eventBus.status !== "idle")
         return;
       activated.current = true;
+      setLocalOnlyWorkspaceIdentity(
+        !dashboard && verified.session.workspaceSyncAllowed !== true
+          ? identity
+          : null,
+      );
       setEventBusAccount(accountId && role ? { id: accountId, role } : null);
       store.dispatch(startEventBus());
       onStarted(identity);
       setStarted(true);
-    });
-    return () => {
-      cancelled = true;
     };
-  }, [accountId, busPaused, identity, mount, onStarted, role, verified]);
+    return () => {
+      pendingStart.current = undefined;
+    };
+  }, [
+    accountId,
+    busPaused,
+    dashboard,
+    identity,
+    mount,
+    onStarted,
+    role,
+    verified,
+  ]);
+
+  // React can yield after layout, before StrictMode replays the mount. Queue
+  // the open from the passive flush, but cancel synchronously in layout above.
+  useEffect(() => {
+    const start = pendingStart.current;
+    if (!start) return;
+    queueMicrotask(() => {
+      if (pendingStart.current !== start) return;
+      pendingStart.current = undefined;
+      start();
+    });
+  });
 
   if (!started) return null;
   return provideUsersNavigation(
@@ -170,6 +202,8 @@ export function BrowserWorkspace({
 }) {
   const [bound, setBound] = useState<string>();
   const [invalidated, setInvalidated] = useState(false);
+  // Keep the document scoped during sign-in, public views and reload teardown.
+  useLayoutEffect(() => () => setLocalOnlyWorkspaceIdentity(null), []);
   return (
     <PublicShareRoutes>
       <AuthGate

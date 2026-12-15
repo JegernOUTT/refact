@@ -59,6 +59,7 @@ const PROJECT_STORAGE_NAMESPACE_SESSION_KEY =
 
 let projectStorageNamespace: string | null = null;
 let projectStorageNamespaceTrusted = false;
+let localOnlyWorkspacePrefix = "";
 
 const LEGACY_TAB_LIMIT = 30;
 const LEGACY_SURFACE_LIMIT = 900;
@@ -198,15 +199,33 @@ function writeSessionProjectStorageNamespace(value: string | null): void {
   }
 }
 
+// A forwarded off-mode browser and the host have the same (null) bus account.
+// Scope the whole project cache, including tab metadata and migration sources.
+export function setLocalOnlyWorkspaceIdentity(identity: string | null): void {
+  const prefix =
+    identity === null ? "" : `local-only:${encodeURIComponent(identity)}:`;
+  if (prefix === localOnlyWorkspacePrefix) return;
+  localOnlyWorkspacePrefix = prefix;
+  setProjectStorageNamespace(undefined);
+}
+
+function scopedNamespace(namespace: string): string {
+  return accountKey(localOnlyWorkspacePrefix + namespace);
+}
+
+function projectStoragePrefix(namespace: string): string {
+  return `refact:project:${scopedNamespace(namespace)}:`;
+}
+
 function trustedProjectScopedStorageKey(baseKey: string): string | null {
   if (!projectStorageNamespaceTrusted || !projectStorageNamespace) return null;
-  return `refact:project:${accountKey(projectStorageNamespace)}:${baseKey}`;
+  return projectStoragePrefix(projectStorageNamespace) + baseKey;
 }
 
 export function getProjectStorageNamespace(): string | null {
   const namespace =
     projectStorageNamespace ?? readSessionProjectStorageNamespace();
-  return namespace ? accountKey(namespace) : null;
+  return namespace ? scopedNamespace(namespace) : null;
 }
 
 export function isProjectStorageNamespaceTrusted(): boolean {
@@ -230,7 +249,7 @@ function migrateProjectStorageNamespace(
 ): void {
   const storage = getStorage();
   if (!storage) return;
-  const prefix = `refact:project:${namespace}:`;
+  const prefix = projectStoragePrefix(namespace);
 
   try {
     const keys = Array.from({ length: storage.length }, (_, index) =>
@@ -239,7 +258,7 @@ function migrateProjectStorageNamespace(
     if (keys.some((key) => key.startsWith(prefix))) return;
 
     for (const legacyNamespace of legacyNamespaces) {
-      const legacyPrefix = `refact:project:${legacyNamespace}:`;
+      const legacyPrefix = projectStoragePrefix(legacyNamespace);
       const legacyKeys = keys.filter((key) => key.startsWith(legacyPrefix));
       if (legacyKeys.length === 0) continue;
       for (const key of legacyKeys) {

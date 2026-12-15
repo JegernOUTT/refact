@@ -95,11 +95,29 @@ struct SessionInfo<'a> {
     resume_allowed: Option<bool>,
 }
 
-async fn whoami(Extension(identity): Extension<RequestIdentity>) -> Reply {
+async fn whoami(
+    Extension(identity): Extension<RequestIdentity>,
+    app: Option<Extension<crate::app_state::AppState>>,
+) -> Reply {
+    let workspace_sync_allowed = match &identity.caller {
+        _ if identity.check_workspace_identity().is_err() => false,
+        Caller::Account(account)
+            if account.role == refact_runtime_api::caller::AccountRole::User =>
+        {
+            let Extension(app) = app.ok_or(UNAVAILABLE)?;
+            let root = identity.root.as_deref().ok_or(UNAVAILABLE)?;
+            match refact_lsp::http::resource_guard::member(&app, &identity.caller, root).await {
+                Ok(()) => true,
+                Err(StatusCode::FORBIDDEN) => false,
+                Err(_) => return Err(UNAVAILABLE),
+            }
+        }
+        _ => true,
+    };
     Ok(Json(SessionInfo {
         session: identity.whoami().map_err(|_| UNAVAILABLE)?,
         project_id: identity.project.as_ref().map(ProjectId::as_str),
-        workspace_sync_allowed: identity.check_workspace_identity().is_ok(),
+        workspace_sync_allowed,
         setup_allowed: identity.setup_allowed,
         resume_allowed: identity.resume_allowed.then_some(true),
     })

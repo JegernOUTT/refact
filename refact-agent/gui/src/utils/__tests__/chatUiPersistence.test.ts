@@ -17,6 +17,7 @@ import {
 } from "../chatUiPersistence";
 import {
   getProjectStorageNamespace,
+  setLocalOnlyWorkspaceIdentity,
   setProjectStorageNamespace,
   setProjectStorageNamespaceFromProjectInfo,
 } from "../chatUiPersistence";
@@ -140,6 +141,54 @@ describe("chatUiPersistence", () => {
     empty();
     setEventBusAccount(null);
     expect(loadPersistedChatTabs().tabs[0]).toMatchObject(tab);
+  });
+
+  it("migrates legacy roots only within the same local-only or IDE/host cache", () => {
+    onTestFinished(() => setLocalOnlyWorkspaceIdentity(null));
+    const legacy = { workspaceRoots: ["/repo"] };
+    const current = { ...legacy, projectRoot: "/repo" };
+    const save = (id: string, host: "jetbrains" | "web") => {
+      savePersistedChatTabs({
+        openThreadIds: [id],
+        currentThreadId: id,
+        tabs: [{ id }],
+      });
+      savePersistedWorkspace(
+        {
+          tabs: [`chat:${id}`],
+          activeTabId: `chat:${id}`,
+          groups: {},
+          drawer: { open: true, height: host === "web" ? 320 : 360 },
+        },
+        host,
+      );
+    };
+    setProjectStorageNamespaceFromProjectInfo(legacy);
+    save("host", "jetbrains");
+
+    setLocalOnlyWorkspaceIdentity("forwarded");
+    setProjectStorageNamespaceFromProjectInfo(current);
+    expect(loadPersistedChatTabs().tabs).toEqual([]);
+    expect(loadPersistedWorkspace().tabs).toEqual([]);
+    setProjectStorageNamespaceFromProjectInfo(legacy);
+    save("local", "web");
+    setProjectStorageNamespaceFromProjectInfo(current);
+    expect(loadPersistedWorkspace().tabs).toEqual(["chat:local"]);
+    expect(loadPersistedWorkspace().drawer).toEqual({
+      open: true,
+      height: 320,
+    });
+    setProjectStorageNamespaceFromProjectInfo({ projectRoot: "/other" });
+    expect(loadPersistedChatTabs().tabs).toEqual([]);
+
+    setLocalOnlyWorkspaceIdentity(null);
+    setProjectStorageNamespaceFromProjectInfo(current);
+    expect(loadPersistedWorkspace("jetbrains").tabs).toEqual(["chat:host"]);
+    expect(loadPersistedWorkspace("jetbrains").drawer).toEqual({
+      open: true,
+      height: 360,
+    });
+    expect(loadPersistedChatTabs().openThreadIds).toEqual(["host"]);
   });
 
   it("scopes chat UI state by project namespace", () => {
