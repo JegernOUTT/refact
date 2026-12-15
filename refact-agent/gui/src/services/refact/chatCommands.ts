@@ -436,7 +436,8 @@ async function postChatCommand(
   apiKey: string | undefined,
   command:
     | ChatCommandBase
-    | { type: "open_chat"; seed?: OrdinarySettingsPatch },
+    | { type: "open_chat"; seed?: OrdinarySettingsPatch }
+    | { type: "open_chat"; resume_worker: string },
   priority?: boolean,
   clientRequestId = uuidv4(),
   signal?: AbortSignal,
@@ -633,6 +634,32 @@ export async function openChatSession(
     id,
     signal,
   );
+  return readOpenReceipt(response, id);
+}
+
+export async function resumeChatSession(
+  chatId: string,
+  connection: PortOrConnection,
+  apiKey: string | undefined,
+  worker: string,
+  signal: AbortSignal,
+) {
+  const id = uuidv4();
+  const response = await postChatCommand(
+    chatId,
+    connection,
+    apiKey,
+    { type: "open_chat", resume_worker: worker },
+    undefined,
+    id,
+    signal,
+  );
+  const opened = await readOpenReceipt(response, id);
+  if (opened.status !== "existing")
+    throw new Error("The engine did not confirm an existing chat.");
+}
+
+async function readOpenReceipt(response: Response, id: string) {
   const payload = await readCommandReceipt(response);
   if (
     response.status !== 200 ||
@@ -647,7 +674,7 @@ export async function openChatSession(
   return {
     status: payload.status,
     revision: payload.settings_revision,
-  };
+  } as const;
 }
 
 export async function updateVersionedChatSettings(

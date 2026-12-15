@@ -3,6 +3,7 @@ import { act as rtlAct, renderHook } from "@testing-library/react";
 import { Provider } from "react-redux";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import {
+  busKey,
   mockChatBus,
   PROJECT,
   chatSnapshot,
@@ -16,6 +17,7 @@ import {
 import { applyChatEvent, createChatWithId } from "./actions";
 import { selectRuntimeById } from "./selectors";
 import {
+  confirmSettingsReceipt,
   ordinarySettingsPatch,
   stageOrdinarySettings,
 } from "./versionedSettings";
@@ -94,6 +96,99 @@ describe("versioned settings", () => {
     );
     f.snapshot(R1, "1");
     expect(f.runtime()?.settings_intent?.failure).toBeUndefined();
+  });
+
+  it("ignores untrusted thread receipts and accepts a matching replay only at its revision", () => {
+    const f = setup();
+    const post = vi.fn(() => new Promise<Response>(() => undefined));
+    vi.stubGlobal("fetch", post);
+    stageOrdinarySettings(f.store, chatId, { temperature: 0.6 });
+    const active = f.runtime()?.settings_intent?.active;
+    if (!active) throw new Error("Missing settings operation");
+    const event = {
+      ...receipt(active.id),
+      kind: "settings_applied",
+      status: "replayed",
+      changed: false,
+    };
+    const payload = {
+      type: "send_event",
+      chat_id: chatId,
+      seq: "2",
+      topic: "chat.settings",
+      incarnation: R0.split(".")[0],
+      send_seq: 1,
+      event,
+    };
+    const frame = {
+      ...busKey(chatId),
+      v: 1,
+      epoch: "thread-epoch",
+      seq: "2",
+      subscription_revision: 1,
+      type: "delta",
+      payload,
+    } as const;
+    confirmSettingsReceipt(f.store, chatId, frame);
+    expect(f.runtime()?.settings_intent?.active).toEqual(active);
+    // A dedicated receipt can beat the thread, but a single mutation cannot skip a revision.
+    const jumped = `${payload.incarnation}.0000000000000002`;
+    confirmSettingsReceipt(f.store, chatId, {
+      ...frame,
+      topic: "chat.settings",
+      payload: {
+        ...payload,
+        event: { ...event, result_revision: jumped, current_revision: jumped },
+      },
+    });
+    expect(f.runtime()?.settings_intent?.active).toEqual(active);
+    f.snapshot(R1, "1");
+    const intent = f.runtime()?.settings_intent;
+    expect(intent?.active).toEqual(active);
+    for (const invalid of [
+      { ...frame, type: "snapshot" },
+      { ...frame, ...busKey("other") },
+      ...[
+        { chat_id: "other" },
+        { type: "ack" },
+        { topic: "chat.submission" },
+        { incarnation: "f".repeat(32) },
+        { send_seq: 0 },
+        { event: { ...event, mutation_id: "other" } },
+        { event: { ...event, status: "rejected" } },
+        { event: { ...event, current_revision: R0 } },
+        { event: { ...event, result_revision: R0, current_revision: R0 } },
+        { event: { ...event, changed: true } },
+      ].map((overrides) => ({
+        ...frame,
+        payload: { ...payload, ...overrides },
+      })),
+    ] as const) {
+      confirmSettingsReceipt(f.store, chatId, invalid);
+      expect(f.runtime()?.settings_intent).toBe(intent);
+    }
+    confirmSettingsReceipt(f.store, chatId, frame);
+    expect(f.runtime()?.settings_intent?.active).toBeUndefined();
+    expect(f.runtime()?.settings_intent?.failure).toBeUndefined();
+    expect(post).toHaveBeenCalledOnce();
+
+    // A successful no-op needs no thread_updated and keeps the same revision.
+    stageOrdinarySettings(f.store, chatId, { temperature: 0.6 });
+    const next = f.runtime()?.settings_intent?.active;
+    if (!next) throw new Error("Missing second settings operation");
+    confirmSettingsReceipt(f.store, chatId, {
+      ...frame,
+      seq: "3",
+      payload: {
+        ...payload,
+        seq: "3",
+        send_seq: 2,
+        event: { ...event, status: "applied", mutation_id: next.id },
+      },
+    });
+    expect(f.runtime()?.settings_intent?.active).toBeUndefined();
+    expect(f.runtime()?.settings_intent?.failure).toBeUndefined();
+    expect(post).toHaveBeenCalledTimes(2);
   });
 
   it("confirms a settings mutation via the real chat.settings subscription", async () => {

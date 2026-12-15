@@ -1,6 +1,14 @@
 import { http, HttpResponse } from "msw";
 import { act } from "react-dom/test-utils";
-import { afterEach, beforeEach, describe, expect, test, vi } from "vitest";
+import {
+  afterEach,
+  beforeEach,
+  describe,
+  expect,
+  onTestFinished,
+  test,
+  vi,
+} from "vitest";
 
 import { STUB_CAPS_RESPONSE } from "../../__fixtures__/caps";
 import { catalogEventBus } from "../../__fixtures__/catalogEventBus";
@@ -35,6 +43,7 @@ import {
 } from "../../utils/mockServer";
 import {
   createDefaultChatState,
+  fireEvent,
   render,
   screen,
   waitFor,
@@ -42,7 +51,16 @@ import {
 } from "../../utils/test-utils";
 import { ChatForm } from "./ChatForm";
 import { Chat } from "../Chat/Chat";
-import { getDraftMessage, saveModeParams } from "../../utils/threadStorage";
+import {
+  getProjectStorageNamespace,
+  setProjectStorageNamespace,
+} from "../../utils/chatUiPersistence";
+import {
+  clearDraftMessage,
+  getDraftMessage,
+  saveDraftMessage,
+  saveModeParams,
+} from "../../utils/threadStorage";
 
 const PROVIDER = "gateway_work";
 const MISSING = `${PROVIDER}/vendor/model`;
@@ -372,22 +390,32 @@ test("an unavailable ordinary seed is rejected before Send, preserving input unt
   store.dispatch(newOrdinaryChat({ model: MISSING }));
   const draftId = store.getState().chat.current_thread_id;
   store.dispatch(addThreadTextFile({ id: draftId, file: textFile }));
-  const { user } = render(
+  saveDraftMessage(draftId, "previous draft");
+  const surface = (
     <ChatForm
       onSubmit={(content) =>
         submitChatMessage(store, { chatId: draftId, content })
       }
-    />,
-    { store },
+    />
   );
+  const { user, rerender } = render(surface, { store });
   const textarea = screen.getByTestId("chat-form-textarea");
-  await user.type(textarea, draft);
+  expect(textarea).toHaveValue("previous draft");
   const send = screen.getByRole("button", { name: "Send message" });
   await waitFor(() => expect(send).toBeEnabled());
   expect(posts).toEqual([]);
-  await user.click(send);
+  // A different tab clears the old draft before this edit. Submit without
+  // giving the typing debounce a chance to persist the replacement first.
+  clearDraftMessage(draftId);
+  fireEvent.change(textarea, { target: { value: draft } });
+  expect(getDraftMessage(draftId)).toBe("");
+  fireEvent.click(send);
   await screen.findByText(`The chat model '${MISSING}' is unavailable.`);
   expect(textarea).toHaveValue(draft);
+  rerender(<></>);
+  rerender(surface);
+  expect(screen.getByTestId("chat-form-textarea")).toHaveValue(draft);
+  expect(getDraftMessage(draftId)).toBe(draft);
   expect(store.getState().chat.threads[draftId]?.attached_text_files).toEqual([
     textFile,
   ]);
@@ -396,7 +424,7 @@ test("an unavailable ordinary seed is rejected before Send, preserving input unt
     store.dispatch(setChatModel({ chatId: draftId, model: READY }));
   });
   expect(posts).toHaveLength(1);
-  await user.click(send);
+  await user.click(screen.getByRole("button", { name: "Send message" }));
   await waitFor(() => expect(posts).toHaveLength(3));
   expect(posts[1]).toMatchObject({
     path: "/v1/chats",
@@ -420,6 +448,10 @@ test.each([
   "readmitted",
   "retyped after readmission",
   "awaiting readmission",
+  "other tab while mounted",
+  "other tab then readmission then receipt",
+  "other tab then receipt then readmission",
+  "different project",
 ] as const)(
   "accepts the first Send after its transcript event (edited while pending: %s)",
   async (edit) => {
@@ -434,6 +466,16 @@ test.each([
       edit === "pause" ||
       edit === "readmitted" ||
       edit === "awaiting readmission";
+    const remountAfterReceipt =
+      edit === "awaiting readmission" ||
+      edit === "different project" ||
+      edit === "other tab then receipt then readmission";
+    const otherTab = edit.startsWith("other tab");
+    if (edit === "different project") {
+      const previous = getProjectStorageNamespace();
+      onTestFinished(() => setProjectStorageNamespace(previous ?? undefined));
+      setProjectStorageNamespace("project-a");
+    }
     const addsSnippet = edit === "checkbox" || edit === "snippet";
     const host = addsSnippet ? "vscode" : "web";
     const canonicalId = "1c9935e7-53d2-4ad2-99a1-568ad0180df3";
@@ -547,11 +589,16 @@ test.each([
       if (
         edit === "readmitted" ||
         edit === "retyped after readmission" ||
-        edit === "awaiting readmission"
+        edit === "other tab then readmission then receipt" ||
+        remountAfterReceipt
       ) {
         rerender(<></>);
         expect(getDraftMessage(draftId)).toBe(draft);
-        if (edit !== "awaiting readmission") {
+        // A second tab persists identical text without editing this composer.
+        if (otherTab) saveDraftMessage(draftId, draft);
+        if (edit === "different project")
+          setProjectStorageNamespace("project-b");
+        if (!remountAfterReceipt) {
           rerender(surface);
           const restored = screen.getByTestId("chat-form-textarea");
           expect(restored).not.toBe(textarea);
@@ -561,6 +608,8 @@ test.each([
             await user.type(restored, draft);
           }
         }
+      } else if (otherTab) {
+        saveDraftMessage(draftId, draft);
       }
       if (edit === "pause") {
         act(() => {
@@ -612,8 +661,13 @@ test.each([
         store.getState().chat.threads[canonicalId]?.fresh_send_pending,
       ).toBeUndefined(),
     );
-    if (edit === "awaiting readmission") rerender(surface);
+    if (edit === "different project") {
+      expect(getDraftMessage(draftId)).toBe(draft);
+      setProjectStorageNamespace("project-a");
+    }
+    if (remountAfterReceipt) rerender(surface);
     if (unchanged) expect(getDraftMessage(draftId)).toBe("");
+    if (otherTab) expect(getDraftMessage(draftId)).toBe(draft);
     if (edit === "pause") {
       await waitFor(() =>
         expect(

@@ -7,6 +7,7 @@ import { Chat } from "../../src/components/Chat/Chat";
 import { Theme } from "../../src/components/Theme";
 import { AbortControllerProvider } from "../../src/contexts/AbortControllers";
 import { createChatWithId } from "../../src/features/Chat/Thread";
+import { updateChatMetaById } from "../../src/features/History/historySlice";
 import {
   selectCommandAckByThreadAndId,
   selectMessagesById,
@@ -42,6 +43,8 @@ const fresh = params.get("fresh") === "true";
 store.dispatch(
   createChatWithId({ id: chatId, model: "gpt-4o", locallyCreated: fresh }),
 );
+if (!fresh)
+  store.dispatch(updateChatMetaById({ id: chatId, session_state: "idle" }));
 
 const readChat = (requestId: string | null = null) => {
   const state = store.getState();

@@ -69,7 +69,11 @@ import {
   canSubscribe,
   getEventBusAccount,
 } from "../../services/refact/eventBus/account";
-import { clearDraftMessage, getDraftMessage } from "../../utils/threadStorage";
+import { getProjectStorageNamespace } from "../../utils/chatUiPersistence";
+import {
+  clearDraftMessage,
+  type DraftSnapshot,
+} from "../../utils/threadStorage";
 import { WorktreeControl } from "../../features/Worktrees";
 import { addCheckboxValuesToInput } from "./utils";
 import { stripUnfilledPlaceholders } from "../ComboBox/argumentPlaceholders";
@@ -154,8 +158,9 @@ const useAppStore = useStore.withTypes<AppStore>();
 
 type PendingFirstSend = {
   owner: ReturnType<typeof getEventBusAccount>;
+  project: string | null;
   edited: boolean;
-  settle?: (value: string, senderId?: string) => void;
+  settle?: (draft: DraftSnapshot, senderId?: string) => void;
 };
 
 // A session check can unmount the entire workspace before the first receipt.
@@ -245,13 +250,17 @@ export const ChatForm: React.FC<ChatFormProps> = ({
   const { isMultimodalitySupportedForCurrentModel, draft } = caps;
   const hasDraftConnection = useAppSelector(draftConnectionUsable);
   const freshSendPending = useAppSelector(
-    (state) => state.chat.threads[chatId]?.fresh_send_pending,
+    (state) => selectRuntimeById(state, chatId)?.fresh_send_pending,
   );
   const freshSendUnknown = useAppSelector(
-    (state) => state.chat.threads[chatId]?.fresh_send_unknown,
+    (state) => selectRuntimeById(state, chatId)?.fresh_send_unknown,
+  );
+  const resuming = useAppSelector(
+    (state) => selectRuntimeById(state, chatId)?.worker_resume_pending,
   );
   const draftSendBlocked = Boolean(
-    Boolean(freshSendUnknown) ||
+    Boolean(resuming) ||
+      Boolean(freshSendUnknown) ||
       Boolean(freshSendPending) ||
       (draft &&
         (!hasDraftConnection || Boolean(draft.creating) || draft.unknown)),
@@ -411,8 +420,14 @@ export const ChatForm: React.FC<ChatFormProps> = ({
     setLineSelectionInteracted,
   } = useCheckboxes();
 
-  const [value, setValue, isSendImmediately, setIsSendImmediately, clearDraft] =
-    useInputValue(() => unCheckAll());
+  const [
+    value,
+    setValue,
+    isSendImmediately,
+    setIsSendImmediately,
+    clearDraft,
+    captureDraft,
+  ] = useInputValue(() => unCheckAll());
 
   const composerEdits = React.useRef(0);
   const pastedCaret = React.useRef<number>();
@@ -513,23 +528,26 @@ export const ChatForm: React.FC<ChatFormProps> = ({
     },
     [onToggleCheckbox],
   );
-  const clearInput = useCallback(() => {
-    setLineSelectionInteracted(false);
-    if (outcomeKey) setSupersededOutcome(outcomeKey);
-    argumentPlaceholdersRef.current = [];
-    clearDraft();
-    setInputResetKey((k) => k + 1);
-    unCheckAll();
-    attachedFiles.removeAll();
-    resetAllTextFiles();
-  }, [
-    setLineSelectionInteracted,
-    outcomeKey,
-    clearDraft,
-    unCheckAll,
-    attachedFiles,
-    resetAllTextFiles,
-  ]);
+  const clearInput = useCallback(
+    (expected?: DraftSnapshot) => {
+      if (!clearDraft(expected)) return;
+      setLineSelectionInteracted(false);
+      if (outcomeKey) setSupersededOutcome(outcomeKey);
+      argumentPlaceholdersRef.current = [];
+      setInputResetKey((k) => k + 1);
+      unCheckAll();
+      attachedFiles.removeAll();
+      resetAllTextFiles();
+    },
+    [
+      setLineSelectionInteracted,
+      outcomeKey,
+      clearDraft,
+      unCheckAll,
+      attachedFiles,
+      resetAllTextFiles,
+    ],
+  );
   const selectedLines = checkboxes.selected_lines;
   const composer = {
     chatId,
@@ -605,19 +623,24 @@ export const ChatForm: React.FC<ChatFormProps> = ({
   useLayoutEffect(() => {
     if (!clientDraftId || submitInFlight.current) return;
     const pending = firstSends.get(store)?.get(clientDraftId);
-    if (!pending || pending.owner !== getEventBusAccount()) return;
-    const settle = (value: string, senderId?: string) => {
+    if (
+      !pending ||
+      pending.owner !== getEventBusAccount() ||
+      pending.project !== getProjectStorageNamespace()
+    )
+      return;
+    const settle = (draft: DraftSnapshot, senderId?: string) => {
       const now = latestComposer.current;
       if (
         !now.editingHistory &&
         now.senderId === senderId &&
         now.chatId === chatId &&
-        now.value === value &&
+        now.value === draft.content &&
         !now.files.length &&
         !now.includesSelectedSnippet &&
         composerEdits.current === 0
       )
-        now.clearInput();
+        now.clearInput(draft);
     };
     pending.settle = settle;
     return () => {
@@ -648,11 +671,12 @@ export const ChatForm: React.FC<ChatFormProps> = ({
       }
       if (draftImagesNotSupported) return;
       const currentState = store.getState();
-      const currentDraft = selectRuntimeById(currentState, chatId)
-        ?.draft_settings;
+      const runtime = selectRuntimeById(currentState, chatId);
+      const currentDraft = runtime?.draft_settings;
       if (
-        Boolean(currentState.chat.threads[chatId]?.fresh_send_pending) ||
-        Boolean(currentState.chat.threads[chatId]?.fresh_send_unknown) ||
+        Boolean(runtime?.worker_resume_pending) ||
+        Boolean(runtime?.fresh_send_pending) ||
+        Boolean(runtime?.fresh_send_unknown) ||
         (currentDraft &&
           (!draftConnectionUsable(currentState) ||
             Boolean(currentDraft.creating) ||
@@ -727,6 +751,9 @@ export const ChatForm: React.FC<ChatFormProps> = ({
             : valueIncludingChecks;
         const capture = latestComposer.current;
         const capturedEdits = composerEdits.current;
+        const owner = getEventBusAccount();
+        const project = currentDraft ? getProjectStorageNamespace() : null;
+        const sentDraft = currentDraft ? captureDraft() : undefined;
         const result = runWithArmedAppContexts(
           chatId,
           appContextPlan.included,
@@ -737,8 +764,7 @@ export const ChatForm: React.FC<ChatFormProps> = ({
         );
         if (composerWaitsForReceipt(Boolean(currentDraft), content, files)) {
           submitInFlight.current = true;
-          const owner = getEventBusAccount();
-          const handoff: PendingFirstSend = { owner, edited: false };
+          const handoff: PendingFirstSend = { owner, project, edited: false };
           if (currentDraft) {
             const sends =
               firstSends.get(store) ?? new Map<string, PendingFirstSend>();
@@ -748,7 +774,12 @@ export const ChatForm: React.FC<ChatFormProps> = ({
           void Promise.resolve(result)
             .then(
               (accepted) => {
-                if (accepted !== true || owner !== getEventBusAccount()) return;
+                if (
+                  accepted !== true ||
+                  owner !== getEventBusAccount() ||
+                  (sentDraft && project !== getProjectStorageNamespace())
+                )
+                  return;
                 const state = store.getState();
                 const id = selectSubmittedChatId(state, capture.chatId);
                 if (!id || selectThreadImagesById(state, id) !== capture.images)
@@ -757,7 +788,7 @@ export const ChatForm: React.FC<ChatFormProps> = ({
                 if (capture.images.length) dispatch(resetThreadImages({ id }));
                 if (
                   !isMounted() &&
-                  currentDraft &&
+                  sentDraft &&
                   selectRuntimeById(state, id)?.client_draft_id === chatId &&
                   firstSends.get(store)?.get(chatId) === handoff &&
                   !handoff.edited &&
@@ -767,14 +798,15 @@ export const ChatForm: React.FC<ChatFormProps> = ({
                   now.files === capture.files &&
                   !capture.includesSelectedSnippet &&
                   selectThreadTextFilesById(state, id) === capture.textFiles &&
-                  getDraftMessage(chatId) === capture.value
+                  sentDraft.content === capture.value
                 ) {
                   if (handoff.settle) {
-                    handoff.settle(capture.value, capture.senderId);
-                  } else {
-                    clearDraftMessage(chatId);
-                    if (capture.textFiles.length)
-                      dispatch(resetThreadTextFiles({ id }));
+                    handoff.settle(sentDraft, capture.senderId);
+                  } else if (
+                    clearDraftMessage(chatId, sentDraft) &&
+                    capture.textFiles.length
+                  ) {
+                    dispatch(resetThreadTextFiles({ id }));
                   }
                 } else if (
                   isMounted() &&
@@ -791,12 +823,13 @@ export const ChatForm: React.FC<ChatFormProps> = ({
                     now.selectedSnippet === capture.selectedSnippet) &&
                   now.files === capture.files
                 )
-                  now.clearInput();
+                  now.clearInput(sentDraft);
               },
               () => undefined,
             )
             .finally(() => {
               submitInFlight.current = false;
+              handoff.settle = undefined;
               const sends = firstSends.get(store);
               if (sends?.get(chatId) === handoff) sends.delete(chatId);
             });
@@ -824,6 +857,7 @@ export const ChatForm: React.FC<ChatFormProps> = ({
       attachedFiles,
       checkboxes,
       onSubmit,
+      captureDraft,
       clearInput,
     ],
   );

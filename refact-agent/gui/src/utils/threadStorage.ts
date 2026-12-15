@@ -1,3 +1,4 @@
+import { v4 as uuidv4 } from "uuid";
 import {
   isChatOnlyEffort,
   type LspChatMode,
@@ -32,15 +33,22 @@ export interface PersistedThreadParams extends PersistedModeParams {
   mode?: LspChatMode;
 }
 
-type DraftMessagesStorage = Partial<
-  Record<
-    string,
-    {
-      content: string;
-      timestamp: number;
-    }
-  >
->;
+type StoredDraft = {
+  content: string;
+  timestamp: number;
+  generation?: string;
+};
+type DraftMessagesStorage = Partial<Record<string, StoredDraft>>;
+
+// Entries written before generations were added still have a timestamp.
+function draftGeneration(draft?: StoredDraft) {
+  return draft?.generation ?? draft?.timestamp ?? null;
+}
+
+export type DraftSnapshot = {
+  content: string;
+  generation: ReturnType<typeof draftGeneration>;
+};
 
 function getModeKey(mode: LspChatMode): string {
   return accountKey(`${MODE_PARAMS_KEY_PREFIX}${mode}`);
@@ -95,14 +103,20 @@ export function saveLastThreadParams(
   saveModeParams(mode, modeParams);
 }
 
+function readDraftMessages(owner = getEventBusAccount()) {
+  try {
+    return localStorage.getItem(accountKey(DRAFT_MESSAGES_KEY, owner));
+  } catch {
+    return null;
+  }
+}
+
 function loadDraftMessagesStorage(
-  owner = getEventBusAccount(),
+  stored = readDraftMessages(),
 ): DraftMessagesStorage {
   try {
-    if (typeof localStorage === "undefined") return {};
-    const stored = localStorage.getItem(accountKey(DRAFT_MESSAGES_KEY, owner));
     if (!stored) return {};
-    return JSON.parse(stored) as DraftMessagesStorage;
+    return (JSON.parse(stored) as DraftMessagesStorage | null) ?? {};
   } catch {
     return {};
   }
@@ -111,16 +125,16 @@ function loadDraftMessagesStorage(
 function saveDraftMessagesStorage(
   storage: DraftMessagesStorage,
   owner = getEventBusAccount(),
-): void {
+): boolean {
   try {
-    if (typeof localStorage === "undefined") return;
+    if (typeof localStorage === "undefined") return false;
     const entries = Object.entries(storage).filter(
-      (entry): entry is [string, { content: string; timestamp: number }] =>
-        entry[1] !== undefined,
+      (entry): entry is [string, StoredDraft] => entry[1] !== undefined,
     );
     if (entries.length > MAX_DRAFT_MESSAGES) {
-      const sorted = entries.sort((a, b) => b[1].timestamp - a[1].timestamp);
-      const pruned = Object.fromEntries(sorted.slice(0, MAX_DRAFT_MESSAGES));
+      // A just-inserted draft must survive a tie at the eviction cutoff.
+      const sorted = entries.sort((a, b) => a[1].timestamp - b[1].timestamp);
+      const pruned = Object.fromEntries(sorted.slice(-MAX_DRAFT_MESSAGES));
       localStorage.setItem(
         accountKey(DRAFT_MESSAGES_KEY, owner),
         JSON.stringify(pruned),
@@ -131,49 +145,79 @@ function saveDraftMessagesStorage(
         JSON.stringify(storage),
       );
     }
+    return true;
   } catch {
-    // Silent fail
+    return false;
   }
+}
+
+// Only the pending debounce holds this observation. Defer parsing until the
+// actual write, and compare just this draft if another thread changed too.
+export function prepareDraftSave(threadId: string, content: string) {
+  const owner = getEventBusAccount();
+  const observed = readDraftMessages(owner);
+  return () => saveDraftMessage(threadId, content, owner, observed);
 }
 
 export function saveDraftMessage(
   threadId: string,
   content: string,
   owner = getEventBusAccount(),
-): void {
+  observed?: string | null,
+): string | null {
   try {
-    if (!threadId) return;
-    const storage = loadDraftMessagesStorage(owner);
+    if (!threadId) return null;
+    const current = readDraftMessages(owner);
+    const storage = loadDraftMessagesStorage(current);
+    if (
+      observed !== undefined &&
+      observed !== current &&
+      storage[threadId] !== undefined &&
+      draftGeneration(loadDraftMessagesStorage(observed)[threadId]) !==
+        draftGeneration(storage[threadId])
+    )
+      return null;
     if (!content.trim()) {
       const { [threadId]: _, ...rest } = storage;
       saveDraftMessagesStorage(rest, owner);
-    } else {
-      storage[threadId] = { content, timestamp: Date.now() };
-      saveDraftMessagesStorage(storage, owner);
+      return null;
     }
+    const generation = uuidv4();
+    storage[threadId] = { content, timestamp: Date.now(), generation };
+    return saveDraftMessagesStorage(storage, owner) ? generation : null;
   } catch {
-    // Silent fail
+    return null;
   }
+}
+
+export function getDraftSnapshot(threadId: string): DraftSnapshot {
+  const draft = threadId ? loadDraftMessagesStorage()[threadId] : undefined;
+  return { content: draft?.content ?? "", generation: draftGeneration(draft) };
 }
 
 export function getDraftMessage(threadId: string): string {
-  try {
-    if (!threadId) return "";
-    const storage = loadDraftMessagesStorage();
-    return storage[threadId]?.content ?? "";
-  } catch {
-    return "";
-  }
+  return getDraftSnapshot(threadId).content;
 }
 
-export function clearDraftMessage(threadId: string): void {
+export function clearDraftMessage(
+  threadId: string,
+  expected?: DraftSnapshot,
+): boolean {
   try {
-    if (!threadId) return;
+    if (!threadId) return false;
     const storage = loadDraftMessagesStorage();
+    const stored = storage[threadId];
+    if (
+      expected &&
+      (draftGeneration(stored) !== expected.generation ||
+        (stored && stored.content !== expected.content))
+    )
+      return false;
+    if (!stored) return true;
     const { [threadId]: _, ...rest } = storage;
-    saveDraftMessagesStorage(rest);
+    return saveDraftMessagesStorage(rest);
   } catch {
-    // Silent fail
+    return false;
   }
 }
 

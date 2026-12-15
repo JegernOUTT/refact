@@ -79,6 +79,18 @@ pub struct OpenChatRequest {
     pub client_request_id: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub seed: Option<serde_json::Value>,
+    #[serde(
+        default,
+        deserialize_with = "resume_worker_id",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub resume_worker: Option<String>,
+}
+
+fn resume_worker_id<'de, D: serde::Deserializer<'de>>(
+    deserializer: D,
+) -> Result<Option<String>, D::Error> {
+    String::deserialize(deserializer).map(Some)
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]

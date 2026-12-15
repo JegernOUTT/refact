@@ -1,6 +1,5 @@
 import { confirmSettingsReceipt } from "../Thread/versionedSettings";
 import { selectCurrentRuntime } from "../Thread/selectors";
-import { isSettingsRevision } from "../../../services/refact/chatCommands";
 import { subscribeToBus } from "../../../services/refact/eventBus/store";
 import {
   decodeSubmissionReceipt,
@@ -147,41 +146,8 @@ export function useSubmissionReceiptSubscriptions() {
       );
       const stopSettings = store.dispatch(
         subscribeToBus({ topic: "chat.settings", chat_id: chatId }, (frame) => {
-          const payload = frame.payload;
-          if (frame.type === "unavailable") {
-            revoke(payload);
-            return;
-          }
-          if (
-            !payload ||
-            typeof payload !== "object" ||
-            !("chat_id" in payload) ||
-            payload.chat_id !== chatId ||
-            !("event" in payload)
-          )
-            return;
-          const event = payload.event;
-          if (
-            !event ||
-            typeof event !== "object" ||
-            !("kind" in event) ||
-            event.kind !== "settings_applied" ||
-            !("mutation_id" in event) ||
-            typeof event.mutation_id !== "string" ||
-            !("status" in event) ||
-            (event.status !== "applied" && event.status !== "replayed") ||
-            !("result_revision" in event) ||
-            !isSettingsRevision(event.result_revision) ||
-            !("current_revision" in event) ||
-            !isSettingsRevision(event.current_revision)
-          )
-            return;
-          confirmSettingsReceipt(store, chatId, {
-            mutation_id: event.mutation_id,
-            status: event.status,
-            result_revision: event.result_revision,
-            current_revision: event.current_revision,
-          });
+          if (frame.type === "unavailable") revoke(frame.payload);
+          else confirmSettingsReceipt(store, chatId, frame);
         }),
       );
       subscriptions.current.set(chatId, () => {

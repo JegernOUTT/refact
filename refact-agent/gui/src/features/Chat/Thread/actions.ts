@@ -5,7 +5,10 @@ import {
   type DraftAttachment,
   type UploadChoice,
 } from "../../../utils/attachmentFiles";
-import { captureChatOpenReset } from "../../../services/refact/eventBus/store";
+import {
+  captureChatOpenReset,
+  holdChatAdds,
+} from "../../../services/refact/eventBus/store";
 import { createAction, createAsyncThunk } from "@reduxjs/toolkit";
 import { v4 as uuidv4 } from "uuid";
 import {
@@ -199,6 +202,9 @@ export function openChatForSubscription(
     (current.isCurrent?.() ?? !resetOpenedTopics)
   )
     return current.result;
+  const hold = store.dispatch(
+    holdChatAdds(chatId, () => sameSettingsConnection(state, store.getState())),
+  );
   const request = openChatSession(
     chatId,
     selectConfig(state),
@@ -214,11 +220,12 @@ export function openChatForSubscription(
       return opened;
     })
     .finally(() => {
+      hold?.release();
       if (tracked.get(chatId)?.result === request) tracked.delete(chatId);
     });
   requests.set(chatId, {
     state,
-    isCurrent: resetOpenedTopics?.isCurrent,
+    isCurrent: hold?.isCurrent,
     result: request,
   });
   return request;
@@ -317,7 +324,11 @@ export async function submitChatMessage(
 ) {
   const state = store.getState();
   const runtime = selectRuntimeById(state, input.chatId);
-  if (Boolean(runtime?.fresh_send_pending) || runtime?.fresh_send_unknown)
+  if (
+    Boolean(runtime?.worker_resume_pending) ||
+    Boolean(runtime?.fresh_send_pending) ||
+    runtime?.fresh_send_unknown
+  )
     return false;
   if (isLocalDraftChatId(input.chatId) && !runtime?.draft_settings)
     return false;

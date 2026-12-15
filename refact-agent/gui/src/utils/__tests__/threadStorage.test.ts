@@ -7,6 +7,7 @@ import {
   getModeParams,
   saveDraftMessage,
   getDraftMessage,
+  getDraftSnapshot,
   clearDraftMessage,
   clearAllDraftMessages,
   pruneStaleDraftMessages,
@@ -115,6 +116,18 @@ describe("threadStorage", () => {
   });
 
   describe("draft messages", () => {
+    it("can settle a legacy draft without tagging or changing any other saved draft", () => {
+      const key = "refact_draft_messages";
+      const legacy = { content: "same text", timestamp: Date.now() };
+      const original = JSON.stringify({ submitted: legacy, other: legacy });
+      localStorage.setItem(key, original);
+      const submitted = getDraftSnapshot("submitted");
+      expect(submitted.content).toBe(legacy.content);
+      expect(localStorage.getItem(key)).toBe(original);
+      expect(clearDraftMessage("submitted", submitted)).toBe(true);
+      expect(localStorage.getItem(key)).toBe(JSON.stringify({ other: legacy }));
+    });
+
     it("should save and retrieve draft message", () => {
       const threadId = "thread-123";
       const content = "Hello, world!";

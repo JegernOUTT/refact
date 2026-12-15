@@ -53,6 +53,7 @@ export const sseWire = (frame: BusFrame) =>
 export { chunkSnapshot } from "./snapshotChunkFixture";
 
 export function mockChatBus() {
+  let worker = "worker-fixture";
   const streams: {
     sink: ReadableStreamDefaultController<Uint8Array>;
     revision: number;
@@ -136,7 +137,7 @@ export function mockChatBus() {
                 connection_id: `00000000-0000-4000-8000-${id}`,
                 identity: {
                   kind: "worker",
-                  instance_id: "worker-fixture",
+                  instance_id: worker,
                   project_id: PROJECT,
                 },
                 heartbeat_interval_ms: 15000,
@@ -202,6 +203,9 @@ export function mockChatBus() {
     emit,
     chat,
     meta,
-    end: () => current().sink.close(),
+    end: (nextWorker = worker) => {
+      worker = nextWorker;
+      current().sink.close();
+    },
   };
 }

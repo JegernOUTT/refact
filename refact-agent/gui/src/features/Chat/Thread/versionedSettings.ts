@@ -5,12 +5,15 @@ import {
   applyValidatedChatSettings,
   ChatCommandHttpError,
   ChatSettingsConflictError,
+  isSettingsRevision,
   revisionPrecedes,
   updateVersionedChatSettings,
   type OrdinarySettingsPatch,
   type SettingsMutation,
-  type SettingsMutationResult,
 } from "../../../services/refact/chatCommands";
+import type { ProjectionFrame } from "../../../services/refact/eventBus/protocol";
+import { captureChatOpenReset } from "../../../services/refact/eventBus/store";
+import { isRecord } from "../../../utils/isRecord";
 import {
   openChatForSubscription,
   replaceChatSettingsIntent,
@@ -173,13 +176,14 @@ export function flushChatSettings(store: SettingsStore, chatId: string) {
   const base = intent.receipt?.revision ?? rt.settings_revision;
   if (!base) {
     if (rt.locally_created && !rt.snapshot_received) {
+      const owner = store.dispatch(captureChatOpenReset(chatId));
+      if (owner?.resuming) return;
       const opened = openChatForSubscription(store, chatId);
       void opened.catch((error: unknown) => {
         const current = selectRuntimeById(store.getState(), chatId)
           ?.settings_intent;
         if (
-          !current ||
-          Boolean(current.failure) ||
+          current !== intent ||
           !sameSettingsConnection(state, store.getState())
         )
           return;
@@ -339,24 +343,75 @@ function completeSettingsOperation(
 export function confirmSettingsReceipt(
   store: SettingsStore,
   chatId: string,
-  result: SettingsMutationResult,
+  frame: ProjectionFrame,
 ) {
-  const intent = selectRuntimeById(store.getState(), chatId)?.settings_intent;
+  const { payload } = frame;
+  if (
+    frame.type !== "delta" ||
+    (frame.topic !== "chat.thread" && frame.topic !== "chat.settings") ||
+    frame.scope.kind !== "project" ||
+    frame.scope.chat_id !== chatId ||
+    !isRecord(payload) ||
+    payload.chat_id !== chatId ||
+    !isRecord(payload.event)
+  )
+    return;
+  const event = payload.event;
+  if (
+    event.kind !== "settings_applied" ||
+    (event.status !== "applied" && event.status !== "replayed") ||
+    !isSettingsRevision(event.result_revision) ||
+    event.result_revision !== event.current_revision
+  )
+    return;
+  const rt = selectRuntimeById(store.getState(), chatId);
+  const intent = rt?.settings_intent;
   const operation = intent?.active ?? intent?.unresolved;
   if (
     !intent ||
     operation?.kind !== "ordinary" ||
-    operation.id !== result.mutation_id ||
-    result.result_revision !== result.current_revision
+    operation.id !== event.mutation_id
   )
     return;
-  completeSettingsOperation(
-    store,
-    chatId,
-    intent,
-    operation,
-    result.result_revision,
-  );
+  const base = operation.mutation.expected_revision;
+  const revision = event.result_revision;
+  // The settings CAS preserves the base for a no-op or advances exactly once.
+  // revisionPrecedes also checks both token formats and the incarnation.
+  if (
+    revision !== base &&
+    (!revisionPrecedes(base, revision) ||
+      BigInt(`0x${revision.split(".")[1]}`) !==
+        BigInt(`0x${base.split(".")[1]}`) + 1n)
+  )
+    return;
+
+  // Only the dedicated lane can deliver a bare receipt or beat thread_updated.
+  // On the sequenced thread the applied revision must already be authoritative.
+  if (frame.topic === "chat.thread" && rt.settings_revision !== revision)
+    return;
+  const bareReceipt =
+    frame.topic === "chat.settings" &&
+    !(
+      "type" in payload ||
+      "topic" in payload ||
+      "incarnation" in payload ||
+      "send_seq" in payload
+    );
+  if (!bareReceipt) {
+    const incarnation = /^([0-9a-f]{32})\.[0-9a-f]{16}$/.exec(base)?.[1];
+    if (
+      !incarnation ||
+      payload.type !== "send_event" ||
+      payload.topic !== "chat.settings" ||
+      payload.incarnation !== incarnation ||
+      typeof payload.send_seq !== "number" ||
+      !Number.isSafeInteger(payload.send_seq) ||
+      payload.send_seq <= 0 ||
+      event.changed !== (event.status === "applied" && revision !== base)
+    )
+      return;
+  }
+  completeSettingsOperation(store, chatId, intent, operation, revision);
 }
 
 export function preserveVisibleOrdinaryIntent(rt: ChatThreadRuntime) {

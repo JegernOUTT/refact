@@ -595,7 +595,7 @@ export const historySlice = createSlice({
         createdAt: now,
         last_user_message_id: "",
         updatedAt: now,
-        session_state: session_state ?? "idle",
+        session_state,
         message_count: 0,
         parent_id,
         link_type,

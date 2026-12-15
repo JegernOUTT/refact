@@ -2,7 +2,11 @@ import { useEffect, useRef, useCallback, useState } from "react";
 import { shallowEqual, useStore } from "react-redux";
 import { v4 as uuidv4 } from "uuid";
 import type { AppStore } from "../app/store";
-import { sameSettingsConnection } from "../features/Chat/Thread/versionedSettings";
+import {
+  confirmSettingsReceipt,
+  sameSettingsConnection,
+} from "../features/Chat/Thread/versionedSettings";
+import { isLocalDraftChatId } from "../features/Chat/Thread/draftSettings";
 import { revokePendingSubmissionAuthority } from "../features/Chat/PendingSubmission/state";
 import { useAppDispatch } from "./useAppDispatch";
 import { useAppSelector } from "./useAppSelector";
@@ -100,7 +104,7 @@ export function pickDesiredChatSubscriptions({
   const ordered: string[] = [];
   const seen = new Set<string>();
   const push = (id: string | null | undefined) => {
-    if (!id || seen.has(id)) return;
+    if (!id || isLocalDraftChatId(id) || seen.has(id)) return;
     seen.add(id);
     ordered.push(id);
   };
@@ -544,10 +548,12 @@ export function useAllChatsSubscription() {
       };
       const open = () => {
         if (opening || denied) return;
+        const owner = dispatch(captureChatOpenReset(chatId));
+        if (owner?.resuming) return;
         attemptedOpen = true;
         openFailed = false;
         opening = true;
-        const isCurrent = dispatch(captureChatOpenReset(chatId))?.isCurrent;
+        const isCurrent = owner?.isCurrent;
         openCurrent = isCurrent;
         loseAuthority();
         dispatch(clearThreadSubscriptionFailure({ id: chatId }));
@@ -603,145 +609,165 @@ export function useAllChatsSubscription() {
       loseAuthority();
       dispatch(clearThreadSubscriptionFailure({ id: chatId }));
       const stop = dispatch(
-        subscribeToBus(interest, (frame) => {
-          if (!sameSettingsConnection(settingsState, store.getState())) return;
-          if (frame.type === "unavailable") {
-            const { code } = frame.payload as { code: string };
-            if (code === "revoked" || code === "unauthorized") {
-              denied = true;
-              notFound = false;
-              retryCurrent = undefined;
-              revokePendingSubmissionAuthority(store, chatId);
-              unavailable(code);
+        subscribeToBus(
+          interest,
+          (frame) => {
+            if (!sameSettingsConnection(settingsState, store.getState()))
               return;
-            }
-            if (denied) return;
-            notFound = code === "not_found";
-            const current = selectRuntimeById(store.getState(), chatId);
-            if (
-              notFound &&
-              (!attemptedOpen || openCurrent?.() === false) &&
-              !current?.locally_created &&
-              !current?.fresh_settings_revision &&
-              (getChatById(store.getState(), chatId) !== null ||
-                !current?.settings_revision)
-            ) {
-              if (opening)
-                retryCurrent = dispatch(captureChatOpenReset(chatId))
-                  ?.isCurrent;
-              else open();
-            } else if (!opening || !notFound || lastSeq !== null) {
-              unavailable(code);
-            }
-            return;
-          }
-          const decoded = decodeChatThreadEvent(
-            frame.payload,
-            chatId,
-            frame.type,
-          );
-          if (!decoded) {
-            reset();
-            return;
-          }
-          let { envelope } = decoded;
-          const seq = BigInt(envelope.seq);
-          if (envelope.type === "snapshot") {
-            denied = false;
-            awaitingReset = false;
-            notFound = false;
-            attemptedOpen = false;
-            openFailed = false;
-            openCurrent = undefined;
-            retryCurrent = undefined;
-            epoch = frame.epoch;
-            lastSeq = seq;
-            discardPending(chatId);
-            dispatch(clearThreadSubscriptionFailure({ id: chatId }));
-            dispatch(beginChatSettingsStream({ chatId, streamId: uuidv4() }));
-          } else {
-            if (awaitingReset) return;
-            if (
-              lastSeq === null ||
-              epoch !== frame.epoch ||
-              seq > lastSeq + 1n
-            ) {
-              reset();
-              return;
-            }
-            if (seq <= lastSeq) return;
-            lastSeq = seq;
-          }
-
-          const now = Date.now();
-          const lastDispatch = lastActivityDispatchRef.current.get(chatId) ?? 0;
-          if (now - lastDispatch >= ACTIVITY_THROTTLE_MS) {
-            lastActivityDispatchRef.current.set(chatId, now);
-            dispatch(sseEventReceived({ chatId }));
-          }
-
-          if (
-            envelope.type === "background_agent_updated" ||
-            envelope.type === "snapshot"
-          ) {
-            const { source, rosterAllowed } = dispatch(
-              captureAgentRosterConnection(),
-            );
-            if (!decoded.rosterValid)
-              dispatch(
-                rejectAgentRosterStream(
-                  source,
-                  new Error("Invalid agent roster schema"),
-                ),
-              );
-            const allowed = decoded.rosterValid && rosterAllowed;
-            if (envelope.type === "background_agent_updated") {
-              if (allowed) {
-                clearSubchatFlushForChat(chatId);
-                flushPendingSubchatUpdateForChat(chatId);
-                flushPendingStreamDeltaForChat(chatId);
-                enqueueRef.current.enqueueBackgroundAgentUpdate(
-                  chatId,
-                  envelope,
-                  source,
-                );
+            if (frame.type === "unavailable") {
+              const { code } = frame.payload as { code: string };
+              if (code === "revoked" || code === "unauthorized") {
+                denied = true;
+                notFound = false;
+                retryCurrent = undefined;
+                revokePendingSubmissionAuthority(store, chatId);
+                unavailable(code);
+                return;
+              }
+              if (denied) return;
+              notFound = code === "not_found";
+              const current = selectRuntimeById(store.getState(), chatId);
+              if (
+                notFound &&
+                (!attemptedOpen || openCurrent?.() === false) &&
+                !current?.locally_created &&
+                !current?.fresh_settings_revision &&
+                (getChatById(store.getState(), chatId) !== null ||
+                  !current?.settings_revision)
+              ) {
+                if (opening)
+                  retryCurrent = dispatch(captureChatOpenReset(chatId))
+                    ?.isCurrent;
+                else open();
+              } else if (!opening || !notFound || lastSeq !== null) {
+                unavailable(code);
               }
               return;
             }
-            if (
-              !allowed ||
-              !dispatch(receiveAgentRosterEvent(source, envelope))
-            )
-              envelope = { ...envelope, background_agents: [] };
-          }
-          if (envelope.type === "stream_delta") {
-            clearBackgroundAgentFlushForChat(chatId);
-            flushPendingBackgroundAgentUpdatesForChat(chatId);
-            clearSubchatFlushForChat(chatId);
-            flushPendingSubchatUpdateForChat(chatId);
-            enqueueRef.current.enqueueStreamDelta(chatId, envelope);
-          } else if (envelope.type === "subchat_update") {
-            clearBackgroundAgentFlushForChat(chatId);
-            flushPendingBackgroundAgentUpdatesForChat(chatId);
-            flushPendingStreamDeltaForChat(chatId);
-            enqueueRef.current.enqueueSubchatUpdate(chatId, envelope);
-          } else {
-            flushPending(chatId);
-            if (envelope.type === "stream_finished") {
-              streamedBytesRef.current.delete(chatId);
-              visibleStreamMessageRef.current.delete(chatId);
-              answerStreamMessageRef.current.delete(chatId);
+            const decoded = decodeChatThreadEvent(
+              frame.payload,
+              chatId,
+              frame.type,
+            );
+            if (!decoded) {
+              reset();
+              return;
             }
+            let { envelope } = decoded;
+            const seq = BigInt(envelope.seq);
+            if (envelope.type === "snapshot") {
+              denied = false;
+              awaitingReset = false;
+              notFound = false;
+              attemptedOpen = false;
+              openFailed = false;
+              openCurrent = undefined;
+              retryCurrent = undefined;
+              epoch = frame.epoch;
+              lastSeq = seq;
+              discardPending(chatId);
+              dispatch(clearThreadSubscriptionFailure({ id: chatId }));
+              dispatch(beginChatSettingsStream({ chatId, streamId: uuidv4() }));
+            } else {
+              if (awaitingReset) return;
+              if (
+                lastSeq === null ||
+                epoch !== frame.epoch ||
+                seq > lastSeq + 1n
+              ) {
+                reset();
+                return;
+              }
+              if (seq <= lastSeq) return;
+              lastSeq = seq;
+              // The first snapshot can flush a queued edit before chat.settings
+              // subscribes. Its checkpoint has no mutation ID; the thread delta does.
+              confirmSettingsReceipt(store, chatId, frame);
+            }
+
+            const now = Date.now();
+            const lastDispatch =
+              lastActivityDispatchRef.current.get(chatId) ?? 0;
+            if (now - lastDispatch >= ACTIVITY_THROTTLE_MS) {
+              lastActivityDispatchRef.current.set(chatId, now);
+              dispatch(sseEventReceived({ chatId }));
+            }
+
             if (
-              envelope.type === "process_completed" &&
-              envelope.mode !== "foreground"
-            )
-              dispatch(processCompleted(envelope));
-            if (envelope.type === "snapshot")
-              dispatch(setSseStatus({ chatId, status: "connected" }));
-            dispatch(applyChatEvent(envelope));
-          }
-        }),
+              envelope.type === "background_agent_updated" ||
+              envelope.type === "snapshot"
+            ) {
+              const { source, rosterAllowed } = dispatch(
+                captureAgentRosterConnection(),
+              );
+              if (!decoded.rosterValid)
+                dispatch(
+                  rejectAgentRosterStream(
+                    source,
+                    new Error("Invalid agent roster schema"),
+                  ),
+                );
+              const allowed = decoded.rosterValid && rosterAllowed;
+              if (envelope.type === "background_agent_updated") {
+                if (allowed) {
+                  clearSubchatFlushForChat(chatId);
+                  flushPendingSubchatUpdateForChat(chatId);
+                  flushPendingStreamDeltaForChat(chatId);
+                  enqueueRef.current.enqueueBackgroundAgentUpdate(
+                    chatId,
+                    envelope,
+                    source,
+                  );
+                }
+                return;
+              }
+              if (
+                !allowed ||
+                !dispatch(receiveAgentRosterEvent(source, envelope))
+              )
+                envelope = { ...envelope, background_agents: [] };
+            }
+            if (envelope.type === "stream_delta") {
+              clearBackgroundAgentFlushForChat(chatId);
+              flushPendingBackgroundAgentUpdatesForChat(chatId);
+              clearSubchatFlushForChat(chatId);
+              flushPendingSubchatUpdateForChat(chatId);
+              enqueueRef.current.enqueueStreamDelta(chatId, envelope);
+            } else if (envelope.type === "subchat_update") {
+              clearBackgroundAgentFlushForChat(chatId);
+              flushPendingBackgroundAgentUpdatesForChat(chatId);
+              flushPendingStreamDeltaForChat(chatId);
+              enqueueRef.current.enqueueSubchatUpdate(chatId, envelope);
+            } else {
+              flushPending(chatId);
+              if (envelope.type === "stream_finished") {
+                streamedBytesRef.current.delete(chatId);
+                visibleStreamMessageRef.current.delete(chatId);
+                answerStreamMessageRef.current.delete(chatId);
+              }
+              if (
+                envelope.type === "process_completed" &&
+                envelope.mode !== "foreground"
+              )
+                dispatch(processCompleted(envelope));
+              if (envelope.type === "snapshot")
+                dispatch(setSseStatus({ chatId, status: "connected" }));
+              dispatch(applyChatEvent(envelope));
+            }
+          },
+          (error) => {
+            awaitingReset = false;
+            notFound = false;
+            openFailed = false;
+            retryCurrent = undefined;
+            if (error?.status === 403) {
+              denied = true;
+              revokePendingSubmissionAuthority(store, chatId);
+            }
+            if (error) unavailable(error.code ?? "open_failed", error.message);
+            else loseAuthority();
+          },
+        ),
       );
       let wasLive = Boolean(history?.session_state);
       let wasInHistory = Boolean(history);

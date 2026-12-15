@@ -3172,8 +3172,34 @@ async fn handle_open_chat(
     if app.runtime.shutdown_flag.load(Ordering::Acquire) {
         return Ok(engine_stopping_response());
     }
-    let opened = match open_chat_session(app.clone(), &chat_id, seed).await {
+    let result = if let Some(worker) = command.resume_worker {
+        if seed.is_some() {
+            return Ok(command_error_response(
+                StatusCode::BAD_REQUEST,
+                "invalid_command",
+                "A worker resume cannot seed a chat.".into(),
+            ));
+        }
+        if worker != app.gcx.event_bus_instance_id {
+            return Ok(command_error_response(
+                StatusCode::CONFLICT,
+                "worker_changed",
+                "The worker changed before the chat was reopened.".into(),
+            ));
+        }
+        super::session_runtime::resume_existing_chat(app.clone(), &chat_id).await
+    } else {
+        open_chat_session(app.clone(), &chat_id, seed).await
+    };
+    let opened = match result {
         Ok(opened) => opened,
+        Err(SessionOpenError::NotFound) => {
+            return Ok(command_error_response(
+                StatusCode::NOT_FOUND,
+                "chat_not_found",
+                "Chat not found.".into(),
+            ));
+        }
         Err(SessionOpenError::SeedConflict {
             reason,
             revision,

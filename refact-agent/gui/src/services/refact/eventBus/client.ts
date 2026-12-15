@@ -32,6 +32,7 @@ type Observer = {
   topicError: (id: string, error: BusError) => void;
   invalidate: (id?: string) => void;
   refreshing?: (id: string) => void;
+  deferInterest?: (key: TopicKey, committed: boolean) => boolean;
 };
 type Pending = {
   request: ControlRequest;
@@ -630,7 +631,11 @@ export class EventBusClient {
     }
     this.fresh.clear();
     const ids = new Map(
-      [...this.desired].filter(([id]) => !this.blocked.has(id)),
+      [...this.desired].filter(
+        ([id, key]) =>
+          !this.blocked.has(id) &&
+          !this.observer.deferInterest?.(key, this.committed.has(id)),
+      ),
     );
     const replace =
       !this.admitted ||

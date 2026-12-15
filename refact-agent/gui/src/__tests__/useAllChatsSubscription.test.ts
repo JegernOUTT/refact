@@ -22,9 +22,12 @@ import {
   openChatForSubscription,
   requestSseRefresh,
   restoreChat,
+  retryFreshSend,
   submitChatMessage,
 } from "../features/Chat/Thread/actions";
 import { pendingSubmissionScope } from "../features/Chat/PendingSubmission/state";
+import { setCurrentProjectInfo } from "../features/Chat/currentProject";
+import { setEventBusAccount } from "../services/refact/eventBus/account";
 import type { Topic } from "../services/refact/eventBus/protocol";
 import { useSubmissionReceiptSubscriptions } from "../features/Chat/PendingSubmission/usePendingSubmissions";
 import {
@@ -34,6 +37,7 @@ import {
 } from "../features/Chat/Thread/selectors";
 import {
   requestBusTopicReset,
+  selectBusProjection,
   startEventBus,
   stopEventBus,
   subscribeToBus,
@@ -54,6 +58,7 @@ import { pythonApproval } from "./pythonFixtures";
 import {
   getChatById,
   hydrateHistoryFromMeta,
+  updateChatMetaById,
 } from "../features/History/historySlice";
 
 const ReduxProvider = Provider as unknown as (props: {
@@ -117,6 +122,14 @@ describe("pickDesiredChatSubscriptions", () => {
     });
 
     expect(result).toEqual(["chat-2", "chat-5", "chat-7"]);
+  });
+
+  it("excludes stale local draft mounts even after the runtime is rekeyed", () => {
+    expect(
+      pickDesiredChatSubscriptions({
+        visibleThreadIds: ["draft:old", "canonical"],
+      }),
+    ).toEqual(["canonical"]);
   });
 
   it("does not keep chat subscriptions while the page is hidden", () => {
@@ -217,7 +230,1051 @@ const queue = (chat_id: string, seq: string, queue_size = 1) => ({
   queued_items: [],
 });
 
+const restartRoots = {
+  topic: "workspace.roots",
+  scope: { kind: "project", project_id: PROJECT },
+} as const;
+
+async function restartFixture(...ids: string[]) {
+  vi.useFakeTimers();
+  const f = setup(...ids);
+  const root = "/work/project";
+  const incarnation = "12345678123442348223123456789abc";
+  const revision = `${incarnation}.0000000000000000`;
+  const calls: {
+    id: string;
+    command: {
+      type: string;
+      client_request_id: string;
+      resume_worker?: string;
+    };
+    reply: (
+      result?: number | "created" | "existing" | "wrong request" | "queued",
+    ) => void;
+    signal?: AbortSignal | null;
+  }[] = [];
+  const original = f.bus.fetchMock.getMockImplementation();
+  if (!original) throw new Error("Missing mock fetch");
+  f.bus.fetchMock.mockImplementation((input, init) => {
+    const id = /\/chats\/([^/]+)\/commands$/.exec(String(input))?.[1];
+    if (!id) return original(input, init);
+    const command = JSON.parse(
+      String(init?.body),
+    ) as (typeof calls)[number]["command"];
+    return new Promise<Response>((resolve) => {
+      calls.push({
+        id,
+        command,
+        signal: init?.signal,
+        reply: (result = "existing") =>
+          resolve(
+            typeof result === "number"
+              ? new Response(null, { status: result })
+              : Response.json(
+                  {
+                    status: result === "wrong request" ? "existing" : result,
+                    client_request_id:
+                      result === "wrong request"
+                        ? "other"
+                        : command.client_request_id,
+                    settings_revision: revision,
+                    incarnation,
+                  },
+                  { status: result === "queued" ? 202 : 200 },
+                ),
+          ),
+      });
+    });
+  });
+  const roots = async (folders = [root], seq = "0") => {
+    f.bus.emit({
+      v: 1,
+      ...f.bus.meta("a", seq, "roots"),
+      ...restartRoots,
+      type: "snapshot",
+      payload: { project_root: folders[0], workspace_roots: folders },
+    });
+    await f.settle();
+  };
+  syncAct(() => {
+    f.store.dispatch(
+      setCurrentProjectInfo({
+        name: "project",
+        projectRoot: root,
+        workspaceRoots: [root],
+      }),
+    );
+    f.store.dispatch(subscribeToBus({ topic: "workspace.roots" }, vi.fn()));
+    f.store.dispatch(subscribeToBus({ topic: "history.list" }, vi.fn()));
+  });
+  await f.settle();
+  await roots();
+  for (const chat_id of ids) {
+    await f.send(
+      {
+        ...chatSnapshot(chat_id, "21"),
+        settings_revision: revision,
+        engine_instance_id: "not-the-bus-id",
+      },
+      "0",
+    );
+  }
+  expect(calls).toHaveLength(0);
+  const restart = async (worker = "worker-new") => {
+    const from = f.bus.controls.length;
+    f.bus.end(worker);
+    await asyncAct(async () => {
+      await vi.advanceTimersByTimeAsync(1000);
+    });
+    expect(f.store.getState().eventBus.identity?.instance_id).toBe(worker);
+    return () =>
+      f.bus.controls
+        .slice(from)
+        .flatMap(({ replace, reset }) => [...(replace ?? []), ...(reset ?? [])])
+        .filter(({ scope }) => scope.kind === "project" && scope.chat_id);
+  };
+  return { ...f, calls, roots, root, revision, restart };
+}
+
+describe("direct worker replacement", () => {
+  it("reports settings Open failure across a transport reconnect to the same worker", async () => {
+    const f = await restartFixture();
+    const chatId = "same-worker";
+    try {
+      syncAct(() => {
+        f.store.dispatch(
+          createChatWithId({ id: chatId, locallyCreated: true }),
+        );
+        f.store.dispatch(registerVisibleChatMount({ chatId }));
+        f.store.dispatch(setChatModel({ chatId, model: "pending/model" }));
+      });
+      await f.settle();
+      expect(f.calls[0].command.type).toBe("open_chat");
+      f.bus.end();
+      await f.settle();
+      expect(f.store.getState().eventBus.status).toBe("reconnecting");
+      f.calls[0].reply(503);
+      await f.settle();
+      expect(f.runtime(chatId)?.settings_intent?.failure?.detail).toMatch(
+        /503/,
+      );
+      await asyncAct(async () => {
+        await vi.advanceTimersByTimeAsync(500);
+      });
+      expect(f.store.getState().eventBus.status).toBe("connected");
+      expect(f.runtime(chatId)?.settings_intent?.failure?.detail).toMatch(
+        /503/,
+      );
+      expect(f.calls).toHaveLength(1);
+      expect(f.bus.controls.at(-1)?.replace).not.toContainEqual(busKey(chatId));
+    } finally {
+      f.close();
+    }
+  });
+
+  it("does not replay a retained resource across a roots gap before chat readmission", async () => {
+    const f = await restartFixture("a");
+    const job = {
+      topic: "jobs.status",
+      chat_id: "a",
+      resource_id: "job",
+    } as const;
+    const status = { job_id: "job", status: "running" };
+    const cached = () => selectBusProjection(f.store.getState(), job);
+    try {
+      const first = vi.fn();
+      f.store.dispatch(subscribeToBus(job, first));
+      await f.settle();
+      await f.restart();
+      await f.roots();
+      f.calls[0].reply();
+      await f.settle();
+      const emit = (seq: string) =>
+        f.bus.emit({
+          v: 1,
+          ...f.bus.meta("a", seq, "job"),
+          topic: job.topic,
+          scope: { ...busKey("a").scope, resource_id: job.resource_id },
+          type: "snapshot",
+          payload: status,
+        });
+      emit("0");
+      await f.settle();
+      expect(first).toHaveBeenCalledOnce();
+      expect(cached()).toEqual(status);
+      f.bus.emit({
+        v: 1,
+        ...f.bus.meta("a", "1", "roots"),
+        ...restartRoots,
+        type: "gap",
+        payload: { reason: "source_lag" },
+      });
+      await f.settle();
+      const remount = vi.fn();
+      f.store.dispatch(subscribeToBus(job, remount));
+      await f.settle();
+      expect(remount).not.toHaveBeenCalled();
+      expect(cached()).toBeUndefined();
+      await f.roots([f.root], "2");
+      expect(f.bus.controls.at(-1)?.replace).toContainEqual({
+        topic: job.topic,
+        scope: { ...busKey("a").scope, resource_id: job.resource_id },
+      });
+      emit("0");
+      await f.settle();
+      expect(remount).toHaveBeenCalledOnce();
+      expect(cached()).toEqual(status);
+    } finally {
+      f.close();
+    }
+  });
+
+  it("reacquires a first snapshot interrupted by a roots gap after admission", async () => {
+    const f = await restartFixture("a");
+    try {
+      const keys = await f.restart();
+      await f.roots();
+      f.calls[0].reply();
+      await f.settle();
+      expect(keys()).toEqual([busKey("a")]);
+      f.bus.emit({
+        v: 1,
+        ...f.bus.meta("a", "1", "roots"),
+        ...restartRoots,
+        type: "gap",
+        payload: { reason: "source_lag" },
+      });
+      await f.settle();
+      await f.send(chatSnapshot("a", "8"), "0", "lost");
+      expect(f.runtime("a")?.sse_status_authoritative).toBe(false);
+      await f.roots([f.root], "2");
+      expect(keys()).toEqual([busKey("a"), busKey("a")]);
+      expect(f.calls).toHaveLength(1);
+      await f.send(chatSnapshot("a", "9"), "0", "recovered");
+      expect(f.runtime("a")?.last_applied_seq).toBe("9");
+      expect(f.runtime("a")?.sse_status_authoritative).toBe(true);
+    } finally {
+      f.close();
+    }
+  });
+
+  it("does not submit into the old chat ID before a replacement worker restores the thread", async () => {
+    const f = await restartFixture("a");
+    const attempt = async () => {
+      const sent = submitChatMessage(f.store, {
+        chatId: "a",
+        content: "not yet",
+      });
+      await f.settle();
+      expect(
+        f.calls.some(({ command }) => command.type === "user_message"),
+      ).toBe(false);
+      await expect(sent).resolves.toBe(false);
+    };
+    try {
+      await f.restart();
+      await attempt();
+      await f.roots();
+      await attempt();
+      f.calls[0].reply();
+      await f.settle();
+      await attempt();
+      await f.send(chatSnapshot("a"), "0", "restored");
+      const sent = submitChatMessage(f.store, {
+        chatId: "a",
+        content: "intentional",
+      });
+      await f.settle();
+      expect(f.calls[1].command).toMatchObject({
+        type: "user_message",
+        content: "intentional",
+      });
+      f.calls[1].reply("queued");
+      await expect(sent).resolves.toBe(true);
+    } finally {
+      f.close();
+    }
+  });
+
+  it.each(["gap", "secondary root", "reconnect"])(
+    "checks root authority again when a delayed replace can be sent after %s",
+    async (loss) => {
+      const f = await restartFixture("a", "b");
+      try {
+        const keys = await f.restart();
+        await f.roots();
+        const blocked = deferred();
+        f.bus.rejectAdmission("b", "not_found", blocked.promise);
+        f.calls.find(({ id }) => id === "b")?.reply();
+        await f.settle();
+        f.calls.find(({ id }) => id === "a")?.reply();
+        await f.settle();
+        expect(keys()).toEqual([busKey("b")]);
+        if (loss === "gap") {
+          f.bus.emit({
+            v: 1,
+            ...f.bus.meta("a", "1", "roots"),
+            ...restartRoots,
+            type: "gap",
+            payload: { reason: "source_lag" },
+          });
+        } else if (loss === "secondary root") {
+          await f.roots([f.root, "/foreign"], "1");
+        } else await f.restart();
+        await f.settle();
+        if (loss !== "reconnect") blocked.resolve();
+        await f.settle();
+        expect(keys()).not.toContainEqual(busKey("a"));
+        if (loss === "secondary root") {
+          expect(
+            selectSubscriptionFailureById(f.store.getState(), "a"),
+          ).toBeTruthy();
+          return;
+        }
+        await f.roots([f.root], "2");
+        expect(keys()).toContainEqual(busKey("a"));
+        expect(f.calls.filter(({ id }) => id === "a")).toHaveLength(1);
+        await f.send(chatSnapshot("a"), "0", "after-roots");
+        expect(f.runtime("a")?.sse_status_authoritative).toBe(true);
+      } finally {
+        f.close();
+      }
+    },
+  );
+
+  it("handles initial root rejection before any control ACK and resumes only on explicit Retry", async () => {
+    const f = await restartFixture("a");
+    try {
+      f.bus.rejectAdmission("", "not_found");
+      const keys = await f.restart();
+      expect(f.bus.streams.at(-1)?.revision).toBe(1);
+      expect(
+        selectSubscriptionFailureById(f.store.getState(), "a"),
+      ).toBeTruthy();
+      expect(keys()).toEqual([]);
+      syncAct(() => f.store.dispatch(requestSseRefresh({ chatId: "a" })));
+      await f.settle();
+      expect(f.bus.controls.at(-1)?.replace).toContainEqual(restartRoots);
+      expect(f.calls).toHaveLength(0);
+      await f.roots();
+      expect(f.calls[0].command.resume_worker).toBe("worker-new");
+      f.calls[0].reply();
+      await f.settle();
+      expect(keys()).toEqual([busKey("a")]);
+    } finally {
+      f.close();
+    }
+  });
+
+  it("retains the new worker's queued settings when an old settings Open fails", async () => {
+    const f = await restartFixture();
+    const chatId = "setting";
+    try {
+      syncAct(() => {
+        f.store.dispatch(
+          createChatWithId({ id: chatId, locallyCreated: true }),
+        );
+        f.store.dispatch(registerVisibleChatMount({ chatId }));
+        f.store.dispatch(setChatModel({ chatId, model: "old/edit" }));
+      });
+      await f.settle();
+      expect(f.calls[0].command.type).toBe("open_chat");
+      const keys = await f.restart();
+      syncAct(() =>
+        f.store.dispatch(setChatModel({ chatId, model: "new/edit" })),
+      );
+      f.calls[0].reply(503);
+      await f.settle();
+      expect(f.runtime(chatId)?.settings_intent?.ordinary).toMatchObject({
+        model: "new/edit",
+      });
+      expect(f.calls).toHaveLength(1);
+      await f.roots();
+      expect(f.calls[1].command.resume_worker).toBe("worker-new");
+      f.calls[1].reply();
+      await f.settle();
+      expect(keys()).toEqual([busKey(chatId)]);
+      await f.send(
+        { ...chatSnapshot(chatId), settings_revision: f.revision },
+        "0",
+        "worker-current",
+      );
+      expect(f.calls[2].command).toMatchObject({
+        type: "set_params_versioned",
+        mutation: {
+          expected_revision: f.revision,
+          patch: { model: "new/edit" },
+        },
+      });
+    } finally {
+      f.close();
+    }
+  });
+
+  it("retires a lost first Send without replay or blocking a separate explicit message after recovery", async () => {
+    const f = await restartFixture();
+    const chatId = "b72af69a-5064-4864-b75e-aead53b18ce8";
+    try {
+      syncAct(() => f.store.dispatch(newOrdinaryChat()));
+      const draftId = f.store.getState().chat.current_thread_id;
+      f.bus.fetchMock.mockImplementationOnce((input, init) => {
+        expect(String(input)).toMatch(/\/v1\/chats$/);
+        const { client_request_id } = JSON.parse(String(init?.body)) as {
+          client_request_id: string;
+        };
+        return Promise.resolve(
+          Response.json({
+            status: "created",
+            chat_id: chatId,
+            client_request_id,
+            settings_revision: f.revision,
+          }),
+        );
+      });
+      const first = submitChatMessage(f.store, {
+        chatId: draftId,
+        content: "first",
+      });
+      await f.settle();
+      expect(f.calls[0].command.type).toBe("user_message");
+      f.calls[0].reply(503);
+      await expect(first).rejects.toMatchObject({ status: 503 });
+      syncAct(() => f.store.dispatch(registerVisibleChatMount({ chatId })));
+      await f.settle();
+      expect(f.runtime(chatId)?.fresh_send_unknown).toBe(true);
+      const keys = await f.restart();
+      await f.roots();
+      expect(f.calls[1].command.resume_worker).toBe("worker-new");
+      f.calls[1].reply();
+      await f.settle();
+      expect(keys()).toEqual([busKey(chatId)]);
+      await f.send(
+        {
+          ...chatSnapshot(chatId),
+          settings_revision:
+            "78945678123442348223123456789abc.0000000000000000",
+        },
+        "0",
+        "worker-current",
+      );
+      await expect(retryFreshSend(f.store, chatId)).resolves.toBe(false);
+      expect(f.calls).toHaveLength(2);
+      expect(f.runtime(chatId)?.fresh_send_unknown).toBeFalsy();
+      expect(
+        pendingSubmissionScope(f.store, chatId).getSnapshot(),
+      ).toMatchObject([{ text: "first", phase: "unknown" }]);
+      const second = submitChatMessage(f.store, {
+        chatId,
+        content: "separate",
+      });
+      await f.settle();
+      expect(f.calls[2].command).toMatchObject({
+        type: "user_message",
+        content: "separate",
+      });
+      f.calls[2].reply("queued");
+      await expect(second).resolves.toBe(true);
+    } finally {
+      f.close();
+    }
+  });
+
+  it("waits for a fresh workspace cut on explicit Retry after a roots failure", async () => {
+    const f = await restartFixture("a");
+    try {
+      const keys = await f.restart();
+      f.bus.emit({
+        v: 1,
+        ...f.bus.meta("a", "0", "roots"),
+        ...restartRoots,
+        type: "unavailable",
+        payload: { code: "unavailable" },
+      });
+      await f.settle();
+      expect(
+        selectSubscriptionFailureById(f.store.getState(), "a"),
+      ).toBeTruthy();
+      syncAct(() => f.store.dispatch(requestSseRefresh({ chatId: "a" })));
+      await f.settle();
+      expect(f.bus.controls.at(-1)?.reset).toEqual([restartRoots]);
+      expect(f.calls).toHaveLength(0);
+      await f.roots([f.root], "1");
+      expect(f.calls.map(({ command }) => command.resume_worker)).toEqual([
+        "worker-new",
+      ]);
+      f.calls[0].reply();
+      await f.settle();
+      expect(keys()).toEqual([busKey("a")]);
+    } finally {
+      f.close();
+    }
+  });
+
+  it("does not reuse root authority while the replacement stream is disconnected", async () => {
+    const f = await restartFixture("a");
+    try {
+      const keys = await f.restart();
+      await f.roots();
+      f.bus.end();
+      await f.settle();
+      expect(f.calls[0].signal?.aborted).toBe(true);
+      syncAct(() =>
+        f.store.dispatch(subscribeToBus({ topic: "workspace.git" }, vi.fn())),
+      );
+      await f.settle();
+      expect(f.calls).toHaveLength(1);
+      await asyncAct(async () => {
+        await vi.advanceTimersByTimeAsync(1000);
+      });
+      expect(keys()).toEqual([]);
+      expect(f.calls).toHaveLength(1);
+      await f.roots();
+      expect(f.calls[1].command.resume_worker).toBe("worker-new");
+      f.calls[0].reply();
+      await f.settle();
+      expect(keys()).toEqual([]);
+      f.calls[1].reply();
+      await f.settle();
+      expect(keys()).toEqual([busKey("a")]);
+    } finally {
+      f.close();
+    }
+  });
+
+  it("keeps a member locked after a refused worker resume", async () => {
+    setEventBusAccount({ id: "member", role: "user" });
+    const f = await restartFixture("a");
+    try {
+      const keys = await f.restart();
+      await f.roots();
+      f.calls[0].reply(403);
+      await f.settle();
+      expect(f.runtime("a")?.thread.title).toBe("Private chat");
+      expect(getChatById(f.store.getState(), "a")).toBeNull();
+      syncAct(() => f.store.dispatch(requestSseRefresh({ chatId: "a" })));
+      await f.settle();
+      expect(keys()).toEqual([]);
+      expect(f.calls).toHaveLength(1);
+    } finally {
+      f.close();
+      setEventBusAccount(null);
+    }
+  });
+
+  it("does not expose a chat whose first subscription was still awaiting an ACK", async () => {
+    const f = await restartFixture();
+    try {
+      const wait = deferred();
+      f.bus.rejectAdmission("unconfirmed", "not_found", wait.promise);
+      syncAct(() => {
+        f.store.dispatch(createChatWithId({ id: "unconfirmed" }));
+        f.store.dispatch(
+          updateChatMetaById({ id: "unconfirmed", session_state: "idle" }),
+        );
+        f.store.dispatch(registerVisibleChatMount({ chatId: "unconfirmed" }));
+      });
+      await f.settle();
+      expect(f.bus.controls.at(-1)?.replace).toContainEqual(
+        busKey("unconfirmed"),
+      );
+      expect(f.calls).toHaveLength(0);
+      const keys = await f.restart();
+      expect(keys()).toEqual([]);
+      await f.roots(["/elsewhere"]);
+      expect(keys()).toEqual([]);
+      expect(f.calls).toHaveLength(0);
+    } finally {
+      f.close();
+    }
+  });
+
+  it("does not release chat IDs with a stale receipt after a root gap", async () => {
+    const f = await restartFixture("a");
+    try {
+      const keys = await f.restart();
+      await f.roots();
+      expect(f.calls).toHaveLength(1);
+      f.bus.emit({
+        v: 1,
+        ...f.bus.meta("a", "1", "roots"),
+        ...restartRoots,
+        type: "gap",
+        payload: { reason: "source_lag" },
+      });
+      await f.settle();
+      f.calls[0].reply();
+      await f.settle();
+      expect(keys()).toEqual([]);
+      await f.roots(["/elsewhere"], "2");
+      expect(keys()).toEqual([]);
+      expect(f.calls).toHaveLength(1);
+    } finally {
+      f.close();
+    }
+  });
+
+  it("retires an unconfirmed settings mutation so a new snapshot can authorize the next edit", async () => {
+    const f = await restartFixture("a");
+    try {
+      syncAct(() =>
+        f.store.dispatch(setChatModel({ chatId: "a", model: "old/edit" })),
+      );
+      await f.settle();
+      expect(f.calls[0].command.type).toBe("set_params_versioned");
+      await f.restart();
+      await f.roots();
+      f.calls[1].reply();
+      await f.settle();
+      const revision = "78945678123442348223123456789abc.0000000000000000";
+      await f.send(
+        { ...chatSnapshot("a"), settings_revision: revision },
+        "0",
+        "fresh",
+      );
+      expect(f.calls).toHaveLength(2);
+      syncAct(() =>
+        f.store.dispatch(setChatModel({ chatId: "a", model: "new/edit" })),
+      );
+      await f.settle();
+      expect(f.calls[2]?.command).toMatchObject({
+        type: "set_params_versioned",
+        mutation: { expected_revision: revision, patch: { model: "new/edit" } },
+      });
+      const active = f.runtime("a")?.settings_intent?.active;
+      f.calls[0].reply(409);
+      await f.settle();
+      expect(f.runtime("a")?.settings_intent?.active).toEqual(active);
+    } finally {
+      f.close();
+    }
+  });
+
+  it("keeps Retry existing-only when admission loses the restored session", async () => {
+    const f = await restartFixture("a");
+    try {
+      const keys = await f.restart();
+      await f.roots();
+      f.bus.rejectAdmission("a");
+      f.calls[0].reply();
+      await f.settle();
+      expect(
+        selectSubscriptionFailureById(f.store.getState(), "a"),
+      ).toBeTruthy();
+      expect(keys()).toEqual([busKey("a")]);
+      syncAct(() => f.store.dispatch(requestSseRefresh({ chatId: "a" })));
+      await f.settle();
+      expect(f.calls.map(({ command }) => command.resume_worker)).toEqual([
+        "worker-new",
+        "worker-new",
+      ]);
+      f.calls[1].reply();
+      await f.settle();
+      expect(keys()).toEqual([busKey("a"), busKey("a")]);
+      await f.send(chatSnapshot("a"), "0", "after-retry");
+      expect(f.runtime("a")?.sse_status_authoritative).toBe(true);
+    } finally {
+      f.close();
+    }
+  });
+
+  it("does not carry a receipt to a third worker if the second worker never acknowledged the replace", async () => {
+    const f = await restartFixture("a");
+    try {
+      const secondKeys = await f.restart();
+      await f.roots();
+      const blocked = deferred();
+      f.bus.rejectAdmission("a", "not_found", blocked.promise);
+      f.calls[0].reply();
+      await f.settle();
+      expect(secondKeys()).toEqual([busKey("a")]);
+      expect(f.bus.streams.at(-1)?.revision).toBe(1);
+      const thirdKeys = await f.restart("worker-third");
+      expect(thirdKeys()).toEqual([]);
+      await f.roots();
+      expect(f.calls[1].command.resume_worker).toBe("worker-third");
+      f.calls[1].reply();
+      await f.settle();
+      expect(thirdKeys()).toEqual([busKey("a")]);
+    } finally {
+      f.close();
+    }
+  });
+
+  it("does not turn a missing tool job into a chat denial before the thread snapshot", async () => {
+    const f = await restartFixture("a");
+    const job = {
+      topic: "jobs.status",
+      chat_id: "a",
+      resource_id: "old-job",
+    } as const;
+    const observer = vi.fn();
+    try {
+      f.store.dispatch(subscribeToBus(job, observer));
+      await f.settle();
+      await f.restart();
+      await f.roots();
+      f.calls[0].reply();
+      await f.settle();
+      const key = {
+        topic: job.topic,
+        scope: { ...busKey("a").scope, resource_id: job.resource_id },
+      };
+      expect(f.bus.controls.at(-1)?.replace).toContainEqual(key);
+      f.bus.emit({
+        v: 1,
+        topic: "_bus",
+        type: "topic_error",
+        payload: { ...key, code: "not_found" },
+      });
+      await f.settle();
+      expect(observer).toHaveBeenCalledWith(
+        expect.objectContaining({ type: "unavailable" }),
+      );
+      expect(
+        selectSubscriptionFailureById(f.store.getState(), "a"),
+      ).toBeFalsy();
+      expect(f.bus.controls.at(-1)?.replace).toContainEqual(busKey("a"));
+      await f.send(chatSnapshot("a"), "0", "after-job");
+      expect(f.runtime("a")?.sse_status_authoritative).toBe(true);
+      expect(f.calls).toHaveLength(1);
+    } finally {
+      f.close();
+    }
+  });
+
+  it("queues edits for an admitted local chat replaced before its first snapshot", async () => {
+    const f = await restartFixture();
+    const chatId = "local";
+    try {
+      syncAct(() => {
+        f.store.dispatch(
+          createChatWithId({ id: chatId, locallyCreated: true }),
+        );
+        f.store.dispatch(registerVisibleChatMount({ chatId }));
+      });
+      const opened = openChatForSubscription(f.store, chatId);
+      f.calls[0].reply("created");
+      await opened;
+      await f.settle();
+      expect(f.bus.controls.at(-1)?.replace).toContainEqual(busKey(chatId));
+      const keys = await f.restart();
+      syncAct(() =>
+        f.store.dispatch(setChatModel({ chatId, model: "new/model" })),
+      );
+      await f.settle();
+      expect(f.calls).toHaveLength(1);
+      await f.roots();
+      expect(f.calls[1].command.resume_worker).toBe("worker-new");
+      expect(keys()).toEqual([]);
+      f.calls[1].reply();
+      await f.settle();
+      expect(keys()).toEqual([busKey(chatId)]);
+      expect(f.calls).toHaveLength(2);
+      await f.send(
+        { ...chatSnapshot(chatId), settings_revision: f.revision },
+        "0",
+        "after-open",
+      );
+      expect(f.calls[2].command).toMatchObject({
+        type: "set_params_versioned",
+        mutation: {
+          expected_revision: f.revision,
+          patch: { model: "new/model" },
+        },
+      });
+    } finally {
+      f.close();
+    }
+  });
+
+  it("keeps an interrupted user message unconfirmed without sending it again", async () => {
+    const f = await restartFixture("a");
+    try {
+      const send = submitChatMessage(f.store, { chatId: "a", content: "once" });
+      await f.settle();
+      expect(f.calls[0].command.type).toBe("user_message");
+      await f.restart();
+      await f.roots();
+      f.calls[1].reply();
+      await f.settle();
+      await f.send(
+        { ...chatSnapshot("a"), settings_revision: f.revision },
+        "0",
+        "resumed",
+      );
+      f.calls[0].reply("queued");
+      await expect(send).resolves.toBe(false);
+      expect(f.calls.map(({ command }) => command.type)).toEqual([
+        "user_message",
+        "open_chat",
+      ]);
+      expect(pendingSubmissionScope(f.store, "a").getSnapshot()).toMatchObject([
+        {
+          text: "once",
+          phase: "unknown",
+          detail: expect.stringMatching(/restarted/) as unknown,
+        },
+      ]);
+    } finally {
+      f.close();
+    }
+  });
+
+  it("holds all chat keys before hello sync and admits only each confirmed existing chat", async () => {
+    const f = await restartFixture("a", "b");
+    const topics = [
+      "chat.settings",
+      "chat.submission",
+      "chat.persistence",
+      "chat.skills",
+      "exec.list",
+      "python.workspace",
+    ] as const;
+    try {
+      syncAct(() => {
+        for (const topic of topics)
+          f.store.dispatch(subscribeToBus({ topic, chat_id: "a" }, vi.fn()));
+        f.store.dispatch(
+          createChatWithId({ id: "unsent", locallyCreated: true }),
+        );
+        f.store.dispatch(registerVisibleChatMount({ chatId: "unsent" }));
+      });
+      await f.settle();
+      const keys = [
+        busKey("a"),
+        ...topics.map((topic) => ({ ...busKey("a"), topic })),
+      ];
+      expect(f.bus.controls.at(-1)?.replace).toEqual(
+        expect.arrayContaining(keys),
+      );
+      const chatKeys = await f.restart();
+      expect(chatKeys()).toEqual([]);
+      expect(f.bus.controls.at(-1)?.replace).toEqual(
+        expect.arrayContaining([
+          restartRoots,
+          { ...restartRoots, topic: "history.list" },
+        ]),
+      );
+      expect(f.calls).toHaveLength(0);
+      expect(f.runtime("a")?.sse_status_authoritative).toBe(false);
+      await f.roots();
+      expect(f.calls.map(({ id }) => id).sort()).toEqual(["a", "b"]);
+      for (const { command } of f.calls)
+        expect(command).toEqual({
+          type: "open_chat",
+          client_request_id: expect.any(String) as unknown,
+          resume_worker: "worker-new",
+        });
+      expect(chatKeys()).toEqual([]);
+      f.calls.find(({ id }) => id === "b")?.reply();
+      await f.settle();
+      expect(chatKeys()).toEqual([busKey("b")]);
+      await f.send(chatSnapshot("b", "1"), "0", "new-b");
+      expect(f.runtime("b")?.last_applied_seq).toBe("1");
+      f.calls.find(({ id }) => id === "a")?.reply();
+      await f.settle();
+      expect(f.bus.controls.at(-1)?.replace).toEqual(
+        expect.arrayContaining(keys),
+      );
+      expect(chatKeys()).not.toContainEqual(busKey("unsent"));
+      await f.send(chatSnapshot("a", "2"), "0", "new-a");
+      expect(f.runtime("a")?.sse_status_authoritative).toBe(true);
+      await f.restart();
+      expect(f.bus.controls.at(-1)?.replace).toEqual(
+        expect.arrayContaining(keys),
+      );
+      expect(f.calls).toHaveLength(2);
+    } finally {
+      f.close();
+    }
+  });
+
+  it.each([404, 409, "created", "wrong request"] as const)(
+    "never falls back to creation on %s; Retry remains existing-only",
+    async (failure) => {
+      const f = await restartFixture("a");
+      try {
+        const keys = await f.restart();
+        await f.roots();
+        expect(f.calls).toHaveLength(1);
+        f.calls[0].reply(failure);
+        await f.settle();
+        expect(
+          selectSubscriptionFailureById(f.store.getState(), "a"),
+        ).toBeTruthy();
+        expect(keys()).toEqual([]);
+        syncAct(() => f.store.dispatch(requestSseRefresh({ chatId: "a" })));
+        await f.settle();
+        expect(f.calls.map(({ command }) => command.resume_worker)).toEqual([
+          "worker-new",
+          "worker-new",
+        ]);
+        f.calls[1].reply();
+        await f.settle();
+        expect(keys()).toEqual([busKey("a")]);
+        await f.send(chatSnapshot("a"), "0", "fresh");
+        expect(
+          selectSubscriptionFailureById(f.store.getState(), "a"),
+        ).toBeFalsy();
+      } finally {
+        f.close();
+      }
+    },
+  );
+
+  it.each(["different root", "different secondary root", "unavailable"])(
+    "keeps old chat identifiers off a worker with %s",
+    async (scope) => {
+      const f = await restartFixture("a");
+      try {
+        const keys = await f.restart();
+        if (scope === "unavailable") {
+          f.bus.emit({
+            v: 1,
+            ...f.bus.meta("a", "0"),
+            ...restartRoots,
+            type: "unavailable",
+            payload: { code: "unavailable" },
+          });
+          await f.settle();
+        } else
+          await f.roots(
+            scope === "different root" ? ["/foreign"] : [f.root, "/foreign"],
+          );
+        expect(f.calls).toHaveLength(0);
+        expect(keys()).toEqual([]);
+        expect(
+          selectSubscriptionFailureById(f.store.getState(), "a"),
+        ).toBeTruthy();
+      } finally {
+        f.close();
+      }
+    },
+  );
+
+  it.each([
+    "unmount",
+    "stop",
+    "new hello",
+    "revoked",
+    "root change",
+    "account change",
+  ])("rejects a late receipt after %s", async (event) => {
+    const f = await restartFixture("a");
+    try {
+      const keys = await f.restart();
+      await f.roots();
+      expect(f.calls).toHaveLength(1);
+      if (event === "new hello") await f.restart("newer");
+      else if (event === "revoked")
+        f.bus.emit({
+          v: 1,
+          topic: "_bus",
+          type: "topic_error",
+          payload: { ...busKey("a"), code: "revoked" },
+        });
+      else
+        syncAct(() => {
+          if (event === "unmount")
+            f.store.dispatch(unregisterVisibleChatMount({ chatId: "a" }));
+          if (event === "stop") f.store.dispatch(stopEventBus());
+          if (event === "root change")
+            f.store.dispatch(
+              setCurrentProjectInfo({
+                name: "other",
+                workspaceRoots: ["/other"],
+              }),
+            );
+          if (event === "account change")
+            setEventBusAccount({ id: "other", role: "user" });
+        });
+      await f.settle();
+      f.calls[0].reply();
+      await f.settle();
+      expect(keys()).toEqual([]);
+      expect(f.calls).toHaveLength(1);
+      if (event === "new hello") {
+        await f.roots();
+        expect(f.calls[1].command.resume_worker).toBe("newer");
+        f.calls[1].reply();
+        await f.settle();
+        expect(keys()).toEqual([busKey("a")]);
+      }
+    } finally {
+      f.close();
+      setEventBusAccount(null);
+    }
+  });
+});
+
 describe("chat.thread adapter", () => {
+  it("opens a cold chat stub before admitting its first interests without probing for a 404", async () => {
+    vi.useFakeTimers();
+    const f = setup("live");
+    const chatId = "unlisted";
+    const reply = deferred();
+    const original = f.bus.fetchMock.getMockImplementation();
+    if (!original) throw new Error("Missing mock fetch");
+    const open = vi.fn(async (init?: RequestInit) => {
+      const body = JSON.parse(String(init?.body)) as {
+        type: string;
+        client_request_id: string;
+      };
+      expect(body.type).toBe("open_chat");
+      await reply.promise;
+      const incarnation = "12345678123442348223123456789abc";
+      return Response.json({
+        status: "existing",
+        client_request_id: body.client_request_id,
+        settings_revision: `${incarnation}.0000000000000000`,
+        incarnation,
+      });
+    });
+    f.bus.fetchMock.mockImplementation((input, init) =>
+      String(input).endsWith(`/v1/chats/${chatId}/commands`)
+        ? open(init)
+        : original(input, init),
+    );
+    try {
+      await f.settle();
+      const topics = ["exec.list", "chat.persistence"] as const;
+      syncAct(() => {
+        f.store.dispatch(createChatWithId({ id: "live", activate: false }));
+        f.store.dispatch(createChatWithId({ id: chatId }));
+        for (const topic of topics)
+          f.store.dispatch(subscribeToBus({ topic, chat_id: chatId }, vi.fn()));
+        f.store.dispatch(registerVisibleChatMount({ chatId }));
+      });
+      await f.settle();
+      expect(f.bus.controls.map(({ replace }) => replace)).toEqual([
+        [busKey("live")],
+      ]);
+      expect(open).toHaveBeenCalledOnce();
+      expect(getChatById(f.store.getState(), chatId)).toMatchObject({
+        id: chatId,
+        session_state: undefined,
+      });
+      expect(getChatById(f.store.getState(), "live")?.session_state).toBe(
+        "idle",
+      );
+      reply.resolve();
+      await f.settle();
+      expect(f.bus.controls).toHaveLength(2);
+      expect(f.bus.controls.at(-1)?.replace).toEqual(
+        expect.arrayContaining([
+          busKey("live"),
+          busKey(chatId),
+          ...topics.map((topic) => ({ ...busKey(chatId), topic })),
+        ]),
+      );
+      await f.send(chatSnapshot(chatId), "0");
+      expect(f.runtime(chatId)?.snapshot_received).toBe(true);
+      expect(open).toHaveBeenCalledOnce();
+    } finally {
+      f.close();
+    }
+  });
+
   it("does not request receipt topics for a restored chat before session admission", async () => {
     vi.useFakeTimers();
     const f = setup("existing");
@@ -230,24 +1287,185 @@ describe("chat.thread adapter", () => {
       ...busKey(id),
       topic,
     }));
+    const incarnation = "12345678123442348223123456789abc";
+    const revision = `${incarnation}.0000000000000000`;
+    const reply = deferred();
+    const original = f.bus.fetchMock.getMockImplementation();
+    if (!original) throw new Error("Missing mock fetch");
+    const open = vi.fn(async (init?: RequestInit) => {
+      const body = JSON.parse(String(init?.body)) as {
+        type: string;
+        client_request_id: string;
+      };
+      expect(body.type).toBe("open_chat");
+      await reply.promise;
+      return Response.json({
+        status: "existing",
+        client_request_id: body.client_request_id,
+        settings_revision: revision,
+        incarnation,
+      });
+    });
+    f.bus.fetchMock.mockImplementation((input, init) =>
+      String(input).endsWith(`/v1/chats/${id}/commands`)
+        ? open(init)
+        : original(input, init),
+    );
     try {
       await f.settle();
-      syncAct(() => f.store.dispatch(createChatWithId({ id })));
+      syncAct(() => {
+        f.store.dispatch(createChatWithId({ id }));
+        f.store.dispatch(updateChatMetaById({ id, session_state: "idle" }));
+      });
       await f.settle();
       expect(f.store.getState().chat.current_thread_id).toBe(id);
-      for (const key of topics) {
-        expect(
-          f.bus.controls.flatMap(({ replace }) => replace ?? []),
-        ).not.toContainEqual(key);
-      }
+      f.bus.rejectAdmission(id);
       syncAct(() => f.store.dispatch(registerVisibleChatMount({ chatId: id })));
       await f.settle();
-      await f.send(chatSnapshot(id), "0");
+      expect(open).toHaveBeenCalledOnce();
+      for (const key of topics) {
+        expect(
+          f.bus.controls.flatMap(({ replace = [], reset = [] }) => [
+            ...replace,
+            ...reset,
+          ]),
+        ).not.toContainEqual(key);
+      }
+      reply.resolve();
+      await f.settle();
+      await f.send({ ...chatSnapshot(id), settings_revision: revision }, "0");
+      expect(open).toHaveBeenCalledOnce();
       expect(f.runtime(id)?.snapshot_received).toBe(true);
       expect(f.bus.controls.at(-1)?.replace).toEqual(
         expect.arrayContaining(topics),
       );
       expect(f.bus.streams).toHaveLength(1);
+    } finally {
+      receipts.unmount();
+      f.close();
+    }
+  });
+
+  it("confirms a pre-snapshot settings edit on chat.thread when the POST stalls", async () => {
+    vi.useFakeTimers();
+    const f = setup();
+    const receipts = renderHook(() => useSubmissionReceiptSubscriptions(), {
+      wrapper: ({ children }: { children: ReactNode }) =>
+        createElement(ReduxProvider, { store: f.store }, children),
+    });
+    const chatId = "restored-live";
+    const incarnation = "12345678123442348223123456789abc";
+    const base = `${incarnation}.0000000000000000`;
+    const revision = `${incarnation}.0000000000000001`;
+    const settings = { ...busKey(chatId), topic: "chat.settings" } as const;
+    const original = f.bus.fetchMock.getMockImplementation();
+    if (!original) throw new Error("Missing mock fetch");
+    const posts: unknown[] = [];
+    f.bus.fetchMock.mockImplementation((input, init) => {
+      if (String(input).endsWith(`/v1/chats/${chatId}/commands`)) {
+        posts.push(JSON.parse(String(init?.body)));
+        return new Promise<Response>(() => undefined);
+      }
+      return original(input, init);
+    });
+    const setModel = (model: string) =>
+      syncAct(() => f.store.dispatch(setChatModel({ chatId, model })));
+    try {
+      syncAct(() => {
+        f.store.dispatch(createChatWithId({ id: chatId }));
+        f.store.dispatch(
+          updateChatMetaById({ id: chatId, session_state: "idle" }),
+        );
+        f.store.dispatch(registerVisibleChatMount({ chatId }));
+      });
+      await f.settle();
+      setModel("chosen/model");
+      expect(posts).toHaveLength(0);
+      expect(f.bus.controls.at(-1)?.replace).toContainEqual(busKey(chatId));
+      expect(f.bus.controls.at(-1)?.replace).not.toContainEqual(settings);
+      const snapshot = chatSnapshot(chatId);
+      await f.send({ ...snapshot, settings_revision: base }, "0");
+      expect(f.bus.controls.at(-1)?.replace).toContainEqual(settings);
+      const active = f.runtime(chatId)?.settings_intent?.active;
+      if (active?.kind !== "ordinary") throw new Error("Missing settings edit");
+      expect(posts).toMatchObject([
+        {
+          type: "set_params_versioned",
+          mutation: {
+            mutation_id: active.id,
+            expected_revision: base,
+            patch: { model: "chosen/model" },
+          },
+        },
+      ]);
+      setModel("next/model");
+      await f.send(
+        {
+          type: "thread_updated",
+          chat_id: chatId,
+          seq: "1",
+          model: "chosen/model",
+          settings_revision: revision,
+        },
+        "1",
+      );
+      // The settings lane's initial checkpoint includes the revision, not the mutation.
+      f.bus.emit({
+        ...f.bus.meta(chatId, "0"),
+        ...settings,
+        v: 1,
+        type: "snapshot",
+        payload: {
+          type: "snapshot",
+          chat_id: chatId,
+          seq: "2",
+          thread: { ...snapshot.thread, model: "chosen/model" },
+          settings_revision: revision,
+        },
+      });
+      await f.settle();
+      expect(posts).toHaveLength(1);
+      const receipt = {
+        type: "send_event",
+        topic: "chat.settings",
+        chat_id: chatId,
+        seq: "2",
+        incarnation,
+        send_seq: 1,
+        event: {
+          kind: "settings_applied",
+          status: "applied",
+          mutation_id: active.id,
+          result_revision: revision,
+          current_revision: revision,
+          changed: true,
+        },
+      };
+      // A new outer cursor cannot make a duplicate inner sequence authoritative.
+      await f.send({ ...receipt, seq: "1" }, "2");
+      expect(posts).toHaveLength(1);
+      await f.send(receipt, "3");
+      expect(posts).toHaveLength(2);
+      expect(posts[1]).toMatchObject({
+        type: "set_params_versioned",
+        mutation: {
+          expected_revision: revision,
+          patch: { model: "next/model" },
+        },
+      });
+      const next = f.runtime(chatId)?.settings_intent?.active;
+      expect(next).toBeDefined();
+      expect(next?.id).not.toBe(active.id);
+      f.bus.emit({
+        ...f.bus.meta(chatId, "1"),
+        ...settings,
+        v: 1,
+        type: "delta",
+        payload: receipt,
+      });
+      await f.settle();
+      expect(f.runtime(chatId)?.settings_intent?.active).toEqual(next);
+      expect(posts).toHaveLength(2);
     } finally {
       receipts.unmount();
       f.close();
@@ -859,6 +2077,15 @@ describe("chat.thread adapter", () => {
         outcome === "unauthorized" ? "unauthorized" : "not_found",
         initialReply.promise,
       );
+      const stopEarlyInterest = f.store.dispatch(
+        subscribeToBus(
+          { topic: "chat.thread", chat_id: chatId },
+          () => undefined,
+        ),
+      );
+      await f.settle();
+      expect(f.bus.controls.at(-1)?.replace).toEqual([busKey(chatId)]);
+      expect(open).not.toHaveBeenCalled();
       syncAct(() => {
         f.store.dispatch(
           hydrateHistoryFromMeta([
@@ -884,6 +2111,7 @@ describe("chat.thread adapter", () => {
         f.store.dispatch(registerVisibleChatMount({ chatId }));
       });
       await f.settle();
+      stopEarlyInterest();
       const attempts = () =>
         f.bus.controls.filter(
           ({ replace }) =>

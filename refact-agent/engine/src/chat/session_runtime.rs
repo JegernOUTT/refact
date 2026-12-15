@@ -625,6 +625,7 @@ async fn begin_board_operation_inner(
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum SessionOpenError {
     Closed,
+    NotFound,
     Busy,
     DraftStale,
     DraftModesUnreadable(String),
@@ -652,6 +653,7 @@ impl SessionOpenError {
 
     pub fn status_code(&self) -> axum::http::StatusCode {
         match self {
+            Self::NotFound => axum::http::StatusCode::NOT_FOUND,
             Self::Closed | Self::Busy | Self::GoalCustodyUnavailable => {
                 axum::http::StatusCode::SERVICE_UNAVAILABLE
             }
@@ -677,6 +679,7 @@ impl SessionOpenError {
 impl std::fmt::Display for SessionOpenError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
+            Self::NotFound => f.write_str("chat not found"),
             Self::Closed => f.write_str("chat is closing or the engine is shutting down; retry"),
             Self::Busy => f.write_str("chat lifecycle change in progress; retry"),
             Self::WorkerReplaced => f.write_str("this task worker was replaced by another attempt"),
@@ -814,6 +817,14 @@ pub(super) async fn open_chat_session(
     .await
 }
 
+pub(super) async fn resume_existing_chat(
+    app: AppState,
+    chat_id: &str,
+) -> Result<OpenedSession, SessionOpenError> {
+    let sessions = app.chat.sessions.clone();
+    Box::pin(get_or_create_session(app, &sessions, chat_id, SessionOpen::Resume)).await
+}
+
 pub(super) async fn open_draft_send_session(
     app: AppState,
     chat_id: &str,
@@ -844,7 +855,7 @@ async fn get_or_create_session(
     let existing = sessions.committed_session(chat_id);
     if let Some(session) = existing {
         if !session_restoring(sessions, &session) && !session.lock().await.closed {
-            if matches!(request, SessionOpen::ClientOpen(_)) {
+            if matches!(request, SessionOpen::ClientOpen(_) | SessionOpen::Resume) {
                 let live = session.lock().await;
                 if live.closed || !sessions.is_committed_owner(chat_id, &session) {
                     return Err(SessionOpenError::Busy);
@@ -1175,6 +1186,7 @@ enum SessionOpen<'a> {
     Send,
     Draft(super::draft_settings::DraftAdmission),
     ClientOpen(Option<super::versioned_settings::OrdinaryPatch>),
+    Resume,
     Pinned(&'a super::trajectories::TrajectoryDiskPin),
     FreshWithParams(&'a serde_json::Value),
     Worker(refact_runtime_api::CreateSessionRequest),
@@ -1491,6 +1503,16 @@ async fn lock_worker_restore(
         })
 }
 
+async fn check_unreserved_chat(app: &AppState, chat_id: &str) -> Result<(), SessionOpenError> {
+    if app.agents.find_agent_id_by_child_chat_id(chat_id).await.is_some()
+        || crate::tasks::storage::worker_chat_reserved(app.gcx.clone(), chat_id)
+            .await.map_err(|error| SessionOpenError::failed(chat_id, error))?
+    {
+        return Err(SessionOpenError::WorkerIdentityInvalid);
+    }
+    Ok(())
+}
+
 async fn get_or_create_session_under_transition(
     app: AppState,
     sessions: &SessionsMap,
@@ -1502,10 +1524,11 @@ async fn get_or_create_session_under_transition(
         return Err(SessionOpenError::Busy);
     }
     let gcx = app.gcx.clone();
+    let resume = matches!(request, SessionOpen::Resume);
     let client_open = matches!(request, SessionOpen::ClientOpen(_));
     let send_open = matches!(request, SessionOpen::Send);
     let (expected, fresh_params, seed, draft, worker) = match request {
-        SessionOpen::Ordinary | SessionOpen::Send => (None, None, None, None, None),
+        SessionOpen::Ordinary | SessionOpen::Send | SessionOpen::Resume => (None, None, None, None, None),
         SessionOpen::ClientOpen(seed) => (None, None, seed, None, None),
         SessionOpen::Pinned(pin) => (Some(pin), None, None, None, None),
         SessionOpen::FreshWithParams(params) => (None, Some(params), None, None, None),
@@ -1844,6 +1867,9 @@ async fn get_or_create_session_under_transition(
             session.increment_version();
         }
         (session, false, transition_repair_patch)
+    } else if resume {
+        check_unreserved_chat(&app, chat_id).await?;
+        return Err(SessionOpenError::NotFound);
     } else {
         let mut s = ChatSession::new(chat_id.to_string());
         #[cfg(test)]
@@ -2077,6 +2103,9 @@ async fn get_or_create_session_under_transition(
         } else {
             sessions.write().await
         };
+        if restored_from_disk && reserved_for_delete(sessions, chat_id) {
+            return Err(SessionOpenError::Busy);
+        }
         // Published with the candidate when it becomes the owner; ignored otherwise.
         sessions_write.scope_owner(chat_id, staged_candidate, candidate_scope);
         if let Some((previous, _, _)) = stopped_worker.as_ref() {
@@ -2198,12 +2227,8 @@ async fn get_or_create_session_under_transition(
                     SessionOpenError::Busy
                 });
             }
-            if !worker_open
-                && (app.agents.find_agent_id_by_child_chat_id(chat_id).await.is_some()
-                    || crate::tasks::storage::worker_chat_reserved(gcx.clone(), chat_id)
-                        .await.map_err(|error| SessionOpenError::failed(chat_id, error))?)
-            {
-                return Err(SessionOpenError::WorkerIdentityInvalid);
+            if !worker_open {
+                check_unreserved_chat(&app, chat_id).await?;
             }
             insert(WorkerRestoreAuthority::Current).await
         })
@@ -3287,13 +3312,18 @@ mod tests {
         let board_path = root.join(".refact/tasks/task-1/board.yaml");
         let board_before = tokio::fs::read(&board_path).await.unwrap();
         for id in [current, retired] {
+            let resume = serde_json::to_vec(&serde_json::json!({
+                "type": "open_chat", "client_request_id": "missing-resume",
+                "resume_worker": app.gcx.event_bus_instance_id,
+            })).unwrap();
             for payload in [
+                resume.as_slice(),
                 br#"{"type":"open_chat","client_request_id":"missing-open"}"#.as_slice(),
                 br#"{"type":"user_message","client_request_id":"missing-send","content":"do not run"}"#.as_slice(),
             ] {
                 let response = crate::chat::handle_v1_chat_command_http(
                     axum::extract::State(app.clone()), axum::extract::Path(id.into()),
-                    axum::http::HeaderMap::new(), axum::body::Bytes::from_static(payload),
+                    axum::http::HeaderMap::new(), axum::body::Bytes::copy_from_slice(payload),
                 ).await.unwrap();
                 assert_eq!(response.status(), axum::http::StatusCode::FORBIDDEN);
                 let body = hyper::body::to_bytes(response.into_body()).await.unwrap();
@@ -3329,6 +3359,40 @@ mod tests {
         assert!(app.chat.sessions.committed_session(id).is_none());
         assert!(!app.chat.sessions.3.has_chat_binding(id));
         assert_eq!(tokio::fs::read(path).await.unwrap(), bytes);
+    }
+
+    #[tokio::test]
+    async fn reconnect_open_does_not_publish_a_session_reserved_for_deletion_during_restore() {
+        let workspace = tempfile::tempdir().unwrap();
+        let (app, _config) = test_app_with_workspace(workspace.path()).await;
+        let id = "resume-delete-race";
+        let mut session = ChatSession::new(id.into());
+        session.thread.is_title_generated = true;
+        session.add_message(ChatMessage::new("user".into(), "preserve".into()));
+        let snapshot = super::super::trajectories::trajectory_snapshot_from_session(&session);
+        super::super::trajectories::save_trajectory_snapshot(app.gcx.clone(), snapshot).await.unwrap();
+        let entered = Arc::new(tokio::sync::Notify::new());
+        let release = Arc::new(tokio::sync::Notify::new());
+        let open = WORKER_RESTORE_BEFORE_PUBLISH.scope(
+            (entered.clone(), release.clone()), resume_existing_chat(app.clone(), id),
+        );
+        let reserve = async {
+            entered.notified().await;
+            let reservation = reserve_for_delete(&app.chat.sessions, id).unwrap();
+            assert!(app.chat.sessions.read().await.get(id).is_none());
+            release.notify_one();
+            reservation
+        };
+        let (opened, reservation) = tokio::time::timeout(std::time::Duration::from_secs(10), async {
+            tokio::join!(open, reserve)
+        }).await.unwrap();
+        assert!(matches!(opened, Err(SessionOpenError::Busy)));
+        assert!(app.chat.sessions.committed_session(id).is_none());
+        assert!(!app.chat.sessions.3.has_chat_binding(id));
+        drop(reservation);
+        let reopened = resume_existing_chat(app, id).await.unwrap();
+        assert!(!reopened.created);
+        assert_eq!(reopened.session.lock().await.messages[0].content.content_text_only(), "preserve");
     }
 
     #[tokio::test]

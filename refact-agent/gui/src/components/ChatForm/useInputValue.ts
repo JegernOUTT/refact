@@ -16,7 +16,8 @@ export function useInputValue(
   React.Dispatch<React.SetStateAction<string>>,
   boolean,
   React.Dispatch<React.SetStateAction<boolean>>,
-  () => void,
+  ReturnType<typeof useDraftMessage>["clearDraft"],
+  ReturnType<typeof useDraftMessage>["captureDraft"],
 ] {
   const [isSendImmediately, setIsSendImmediately] =
     React.useState<boolean>(false);
@@ -44,7 +45,7 @@ export function useInputValue(
     [setUpIfNotReady, uncheckCheckboxes],
   );
 
-  const { value, setValue, clearDraft } = useDraftMessage(
+  const { value, setValue, clearDraft, captureDraft } = useDraftMessage(
     handleQueuedMessageEdit,
   );
 
@@ -116,5 +117,12 @@ export function useInputValue(
     return () => window.removeEventListener("message", handleEvent);
   }, [handleEvent, isBuddyChat]);
 
-  return [value, setValue, isSendImmediately, setIsSendImmediately, clearDraft];
+  return [
+    value,
+    setValue,
+    isSendImmediately,
+    setIsSendImmediately,
+    clearDraft,
+    captureDraft,
+  ];
 }

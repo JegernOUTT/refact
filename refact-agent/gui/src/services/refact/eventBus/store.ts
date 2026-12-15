@@ -18,8 +18,13 @@ import {
   agentRosterConsumerReleased,
 } from "../../../features/AgentsPanel/agentsPanelSlice";
 import { reducer as configReducer } from "../../../features/Config/configSlice";
+import {
+  selectAllThreads,
+  selectRuntimeById,
+} from "../../../features/Chat/Thread/selectors";
 import { isRecord } from "../../../utils/isRecord";
 import { buildApiUrl, hasUsableEngineEndpoint } from "../apiUrl";
+import { ChatCommandHttpError, resumeChatSession } from "../chatCommands";
 import {
   cacheBusProjection,
   EventBusClient,
@@ -74,6 +79,9 @@ export const startEventBus = createAction(
   (nativeProjectId?: string) => ({ payload: nativeProjectId }),
 );
 export const stopEventBus = createAction("eventBus/stop");
+export const workerChatsInvalidated = createAction<string[]>(
+  "eventBus/workerChatsInvalidated",
+);
 export const requestBusTopicReset = createAction<ProjectInterest>(
   "eventBus/requestReset",
 );
@@ -165,6 +173,8 @@ type Callback = (frame: ProjectionFrame) => void;
 type Subscriber = {
   interest: ProjectInterest;
   onFrame: Callback;
+  onWorkerReset?: (error?: BusError) => void;
+  resumeError?: BusError;
   id?: string;
   rootsFailureReported?: boolean;
 };
@@ -265,13 +275,43 @@ function isLoopbackDaemonRoute(config: RootState["config"], endpoint?: string) {
   );
 }
 
+type ChatResume = {
+  project: string;
+  roots?: string;
+  workspace?: string;
+  request?: AbortController;
+  error?: BusError;
+  admitted?: boolean;
+};
+
+function rootsIdentity(root: string, folders: string[]) {
+  return JSON.stringify([root, folders]);
+}
+
+function reduxRootsIdentity(state: RootState) {
+  const folders = state.current_project.workspaceRoots;
+  return (
+    folders &&
+    rootsIdentity(
+      reduxRoot(state),
+      [...new Set(folders.map(normalizeRoot))].filter(Boolean).sort(),
+    )
+  );
+}
+
 class BusCoordinator {
   private client?: EventBusClient;
   private endpoint?: string;
   private configuredKey?: string | null;
   private configuredMode?: "web" | "ide";
   private localDaemon = false;
-  private rootSource?: { identity: Identity; root: string; epoch?: number };
+  private rootSource?: {
+    identity: Identity;
+    root: string;
+    roots: string;
+    epoch?: number;
+  };
+  private readonly resumes = new Map<string, ChatResume>();
   private directWorkspace = false;
   private ownsRosterRoots = false;
   private expectedRosterRoot?: string;
@@ -283,6 +323,10 @@ class BusCoordinator {
   private identity?: Identity;
   private chatOpenIdentity?: Identity;
   private openedChats = new Set<string>();
+  private openingChats = new Map<
+    string,
+    { current: () => boolean; connection?: () => boolean }
+  >();
   private receivers = new Set<Subscriber>();
   private byKey = new Map<string, Set<Subscriber>>();
   private desiredRootsId?: string;
@@ -293,9 +337,12 @@ class BusCoordinator {
 
   constructor(
     private readonly dispatch: Dispatch,
-    private readonly getState: () => Omit<RootState, "agentsPanel"> &
-      Partial<Pick<RootState, "agentsPanel">>,
+    private readonly getState: () => RootState,
   ) {}
+
+  private get agentsPanel(): RootState["agentsPanel"] | undefined {
+    return this.getState().agentsPanel;
+  }
 
   private get rosterRootBlocked() {
     const source = this.rootSource;
@@ -333,7 +380,10 @@ class BusCoordinator {
     this.expectedRosterRoot = undefined;
     this.rosterRootFailed = false;
     this.chatOpenIdentity = undefined;
+    this.cancelResumes();
+    this.resumes.clear();
     this.openedChats.clear();
+    this.openingChats.clear();
     const epoch = this.disconnect();
     if (epoch === this.epoch) this.dispatch(statusChanged({ status: "idle" }));
   }
@@ -407,6 +457,8 @@ class BusCoordinator {
       this.rootSource = undefined;
       this.expectedRosterRoot = undefined;
       this.chatOpenIdentity = undefined;
+      this.cancelResumes();
+      this.resumes.clear();
       this.openedChats.clear();
     }
     this.directWorkspace = directWorkspace;
@@ -427,8 +479,20 @@ class BusCoordinator {
       return;
     }
     this.client = new EventBusClient(transport, {
+      deferInterest: ({ scope }, committed) =>
+        scope.kind === "project" &&
+        scope.chat_id !== undefined &&
+        (this.awaitingResume(scope.chat_id) ||
+          (!committed &&
+            scope.project_id === this.identity?.project_id &&
+            this.isOpening(scope.chat_id))),
       status: (status, error) => {
         if (epoch !== this.epoch) return;
+        if (status === "reconnecting" || status === "failed")
+          this.cancelResumes();
+        if (status === "connecting")
+          for (const hold of this.openingChats.values())
+            hold.connection ??= this.client?.pinConnection();
         if (
           directWorkspace &&
           status === "reconnecting" &&
@@ -451,6 +515,7 @@ class BusCoordinator {
               requireFreshChat: getEventBusAccount()?.role === "user",
             }),
           );
+        if (status === "connected" && this.resumes.size) this.schedule();
       },
       hello: (identity) => {
         if (epoch !== this.epoch) return;
@@ -467,6 +532,17 @@ class BusCoordinator {
           identity.kind === "daemon" && projectRoute && !identity.project_id
             ? { ...identity, project_id: projectRoute }
             : identity;
+        const previous = this.chatOpenIdentity;
+        if (
+          directWorkspace &&
+          previous?.kind === "worker" &&
+          identity.kind === "worker" &&
+          (previous.instance_id !== identity.instance_id ||
+            previous.project_id !== identity.project_id)
+        ) {
+          this.holdReplacedWorkerChats(previous.project_id);
+          if (epoch !== this.epoch) return;
+        }
         if (
           this.chatOpenIdentity &&
           (this.chatOpenIdentity.kind !== this.identity.kind ||
@@ -525,7 +601,12 @@ class BusCoordinator {
                 this.configure({ root, from: "snapshot" });
                 return;
               }
-              this.rootSource = { identity, root, epoch };
+              this.rootSource = {
+                identity,
+                root,
+                roots: rootsIdentity(root, admittedRoots.workspaceRoots),
+                epoch,
+              };
               this.expectedRosterRoot = undefined;
             }
           } else if (frame.type === "unavailable") {
@@ -533,9 +614,28 @@ class BusCoordinator {
             if (epoch !== this.epoch) return;
           }
         }
+        if (frame.scope.kind === "project" && frame.scope.chat_id) {
+          const chatId = frame.scope.chat_id;
+          if (this.awaitingResume(chatId)) {
+            this.client?.forget(id);
+            return;
+          }
+        }
         for (const sub of this.byKey.get(id) ?? []) {
           sub.onFrame(frame);
           if (epoch !== this.epoch) return;
+        }
+        if (
+          frame.topic === "chat.thread" &&
+          frame.type === "snapshot" &&
+          frame.scope.kind === "project" &&
+          frame.scope.chat_id &&
+          this.resumes.has(frame.scope.chat_id) &&
+          selectRuntimeById(this.getState(), frame.scope.chat_id)
+            ?.sse_status_authoritative
+        ) {
+          this.resumes.delete(frame.scope.chat_id);
+          this.schedule();
         }
         if (
           getEventBusAccount()?.role === "user" &&
@@ -590,14 +690,35 @@ class BusCoordinator {
         }
       },
       refreshing: (id) => {
-        if (epoch === this.epoch)
-          this.retain(id, { ...this.retained.get(id), refreshing: true });
+        if (epoch !== this.epoch) return;
+        if (
+          this.directWorkspace &&
+          id === this.desiredRootsId &&
+          this.rootSource
+        ) {
+          this.rootSource = { ...this.rootSource, epoch: undefined };
+          this.cancelResumes();
+          if (this.resumes.size) this.schedule();
+        }
+        this.retain(id, { ...this.retained.get(id), refreshing: true });
       },
       topicError: (id, error) => {
         if (epoch !== this.epoch) return;
+        const interest = this.byKey.get(id)?.values().next().value?.interest;
+        const resume =
+          interest?.topic === "chat.thread" &&
+          interest.chat_id &&
+          this.resumes.get(interest.chat_id);
+        if (resume && (error.status === 403 || error.status === 404)) {
+          resume.request?.abort();
+          resume.request = undefined;
+          resume.admitted = false;
+          resume.error =
+            error.status === 403 ? error : { ...error, code: "open_failed" };
+          this.schedule();
+        }
         this.retain(id, { error });
         if (getEventBusAccount()?.role === "user" && error.status === 403) {
-          const interest = this.byKey.get(id)?.values().next().value?.interest;
           if (interest?.topic === "chat.thread" && interest.chat_id)
             this.dispatch(chatAccessDenied({ id: interest.chat_id }));
           if (interest?.topic === "task.detail" && interest.resource_id)
@@ -638,6 +759,177 @@ class BusCoordinator {
     });
     this.client.start();
   }
+  private matchesResume(resume: ChatResume) {
+    const state = this.getState();
+    const scope = reduxRootsIdentity(state);
+    return (
+      this.identity?.kind === "worker" &&
+      this.identity.project_id === resume.project &&
+      !this.rosterRootBlocked &&
+      this.rootSource?.roots === resume.roots &&
+      resume.roots !== undefined &&
+      state.config.currentWorkspaceName === resume.workspace &&
+      (scope === undefined || scope === resume.roots)
+    );
+  }
+  private awaitingResume(chatId: string) {
+    const resume = this.resumes.get(chatId);
+    return !!resume && (!resume.admitted || !this.matchesResume(resume));
+  }
+  private forgetResumingFrames(chatId?: string) {
+    if (!this.resumes.size) return;
+    const epoch = this.epoch;
+    for (const [id, { frame }] of this.retained) {
+      const scope = frame?.scope;
+      if (
+        scope?.kind !== "project" ||
+        !scope.chat_id ||
+        !this.resumes.has(scope.chat_id)
+      )
+        continue;
+      if (chatId !== undefined && chatId !== scope.chat_id) continue;
+      this.retained.delete(id);
+      this.client?.forget(id);
+      this.dispatch(topicInvalidated(id));
+      if (this.epoch !== epoch) return;
+    }
+  }
+  private cancelResumes() {
+    for (const resume of this.resumes.values()) {
+      resume.request?.abort();
+      resume.request = undefined;
+    }
+    this.forgetResumingFrames();
+  }
+  private holdReplacedWorkerChats(project: string) {
+    this.cancelResumes();
+    const state = this.getState();
+    const roots = this.rootSource?.roots ?? reduxRootsIdentity(state);
+    const ids = new Set([...this.openedChats, ...this.openingChats.keys()]);
+    for (const [id, runtime] of Object.entries(selectAllThreads(state))) {
+      if (
+        runtime &&
+        (runtime.snapshot_received || runtime.fresh_settings_revision)
+      )
+        ids.add(id);
+    }
+    for (const { interest } of this.receivers) {
+      const id = interest.chat_id;
+      if (
+        id &&
+        (interest.project_id ?? project) === project &&
+        !this.unopenedLocalChat(id)
+      )
+        ids.add(id);
+    }
+    for (const resume of this.resumes.values()) resume.admitted = false;
+    for (const id of ids) {
+      if (!this.resumes.has(id))
+        this.resumes.set(id, {
+          project,
+          roots,
+          workspace: state.config.currentWorkspaceName,
+        });
+    }
+    this.dispatch(workerChatsInvalidated([...this.resumes.keys()]));
+    for (const sub of this.receivers) {
+      if (sub.interest.chat_id && this.resumes.has(sub.interest.chat_id))
+        sub.onWorkerReset?.();
+    }
+  }
+  private resumeChats() {
+    const identity = this.identity;
+    const client = this.client;
+    if (
+      !client ||
+      identity?.kind !== "worker" ||
+      !this.directWorkspace ||
+      !this.resumes.size ||
+      this.getState().eventBus.status !== "connected"
+    )
+      return;
+    for (const sub of this.receivers) {
+      const chatId = sub.interest.chat_id;
+      if (!chatId || !sub.onWorkerReset || !sub.id) continue;
+      const resume = this.resumes.get(chatId);
+      if (!resume) continue;
+      const key = resolveKey(sub.interest, identity);
+      if (!key) continue;
+      const fail = (error: BusError) => {
+        resume.request?.abort();
+        resume.request = undefined;
+        resume.admitted = false;
+        resume.error = error;
+        if (sub.resumeError === error || !sub.id) return;
+        sub.resumeError = error;
+        this.forgetResumingFrames(chatId);
+        if (this.identity !== identity || !this.receivers.has(sub)) return;
+        this.retain(sub.id, { error });
+        if (error.status === 403 && getEventBusAccount()?.role === "user")
+          this.dispatch(chatAccessDenied({ id: chatId }));
+        if (this.receivers.has(sub) && this.identity === identity)
+          sub.onWorkerReset?.(error);
+      };
+      if (resume.error) {
+        fail(resume.error);
+        continue;
+      }
+      const source = this.rootSource;
+      if (!this.rosterRootFailed && source?.epoch !== this.epoch) continue;
+      if (!this.matchesResume(resume)) {
+        fail({
+          code: "invalid_scope",
+          message:
+            "Could not confirm the chat workspace after the engine restarted.",
+        });
+        continue;
+      }
+      if (resume.request !== undefined || resume.admitted) continue;
+      const request = new AbortController();
+      resume.request = request;
+      const pinned = client.pinConnection();
+      const current = () =>
+        !request.signal.aborted &&
+        resume.request === request &&
+        this.resumes.get(chatId) === resume &&
+        this.client === client &&
+        pinned() &&
+        this.identity === identity &&
+        this.receivers.has(sub) &&
+        this.matchesResume(resume);
+      const { config } = this.getState();
+      void resumeChatSession(
+        chatId,
+        config,
+        config.apiKey ?? undefined,
+        identity.instance_id,
+        request.signal,
+      ).then(
+        () => {
+          if (!current()) return;
+          resume.request = undefined;
+          resume.admitted = true;
+          client.reset(key, true);
+          this.schedule();
+        },
+        (error: unknown) => {
+          if (!current()) return;
+          const status =
+            error instanceof ChatCommandHttpError ? error.status : undefined;
+          const denied = status === 403 || status === 401;
+          fail({
+            code: denied ? "unauthorized" : "open_failed",
+            status: denied ? 403 : status,
+            message: denied
+              ? "Chat access was denied."
+              : error instanceof Error
+                ? error.message
+                : "Could not reopen chat.",
+          });
+        },
+      );
+    }
+  }
   private hasOtherRootAuthority(rootsId: string) {
     if (this.ownsRosterRoots) return true;
     for (const id of this.byKey.keys()) if (id !== rootsId) return true;
@@ -648,6 +940,8 @@ class BusCoordinator {
     if (epoch !== this.epoch || !this.directWorkspace || this.rosterRootFailed)
       return;
     this.rosterRootFailed = true;
+    this.cancelResumes();
+    if (epoch !== this.epoch) return;
     const source = this.rootSource;
     if (source) {
       this.rootSource = { ...source, epoch: undefined };
@@ -671,6 +965,7 @@ class BusCoordinator {
   }
   private disconnect() {
     const epoch = ++this.epoch;
+    this.cancelResumes();
     const client = this.client;
     this.client = undefined;
     this.identity = undefined;
@@ -703,11 +998,15 @@ class BusCoordinator {
       }
     }
   }
-  subscribe(interest: ProjectInterest, onFrame: Callback): () => void {
+  subscribe(
+    interest: ProjectInterest,
+    onFrame: Callback,
+    onWorkerReset?: (error?: BusError) => void,
+  ): () => void {
     const key = resolveKey(interest, this.identity);
     const id =
       key && !this.waitingForChatOpen(key) ? topicKeyId(key) : undefined;
-    const entry: Subscriber = { interest, onFrame, id };
+    const entry: Subscriber = { interest, onFrame, id, onWorkerReset };
     this.receivers.add(entry);
     if (id !== undefined) {
       let listeners = this.byKey.get(id);
@@ -719,6 +1018,11 @@ class BusCoordinator {
     this.schedule();
     return () => {
       this.receivers.delete(entry);
+      if (entry.onWorkerReset && interest.chat_id) {
+        const resume = this.resumes.get(interest.chat_id);
+        resume?.request?.abort();
+        if (resume) resume.request = undefined;
+      }
       if (entry.id !== undefined) {
         const listeners = this.byKey.get(entry.id);
         listeners?.delete(entry);
@@ -738,6 +1042,24 @@ class BusCoordinator {
   reset(interest: ProjectInterest) {
     const key = resolveKey(interest, this.identity);
     if (!key) return;
+    if (interest.chat_id && this.awaitingResume(interest.chat_id)) {
+      const resume = this.resumes.get(interest.chat_id);
+      if (
+        resume &&
+        interest.topic === "chat.thread" &&
+        resume.error &&
+        resume.error.status !== 403
+      ) {
+        resume.error = undefined;
+        const roots = resolveKey(rootsInterest, this.identity);
+        if (roots && this.rosterRootFailed) {
+          this.rosterRootFailed = false;
+          this.client?.reset(roots);
+        }
+        this.schedule();
+      }
+      return;
+    }
     if (interest.topic === "agents.status" && this.rosterRootBlocked) {
       const roots = resolveKey(rootsInterest, this.identity);
       if (
@@ -775,7 +1097,7 @@ class BusCoordinator {
     const reset = () => {
       const current = this.identity;
       if (!isCurrent()) return;
-      if (this.getState().chat.threads[chatId]?.locally_created) {
+      if (selectRuntimeById(this.getState(), chatId)?.locally_created) {
         this.openedChats.add(chatId);
         this.schedule();
       }
@@ -792,17 +1114,40 @@ class BusCoordinator {
       }
       for (const key of desired.values()) client.reset(key, true);
     };
-    return { isCurrent, reset };
+    return { isCurrent, reset, resuming: this.resumes.has(chatId) };
+  }
+  private isOpening(chatId: string) {
+    const hold = this.openingChats.get(chatId);
+    return !!hold && (hold.connection?.() ?? true) && hold.current();
+  }
+  holdChatAdds(chatId: string, current: () => boolean) {
+    const pending = { current, connection: this.client?.pinConnection() };
+    this.openingChats.set(chatId, pending);
+    return {
+      isCurrent: () =>
+        this.openingChats.get(chatId) === pending && this.isOpening(chatId),
+      release: () => {
+        if (this.openingChats.get(chatId) !== pending) return;
+        this.openingChats.delete(chatId);
+        this.schedule();
+      },
+    };
   }
   private waitingForChatOpen(key: TopicKey) {
     if (key.scope.kind !== "project" || !key.scope.chat_id) return false;
     const { chat_id, project_id } = key.scope;
-    const runtime = this.getState().chat.threads[chat_id];
     return (
       project_id === this.identity?.project_id &&
+      !this.resumes.has(chat_id) &&
+      this.unopenedLocalChat(chat_id)
+    );
+  }
+  private unopenedLocalChat(chatId: string) {
+    const runtime = selectRuntimeById(this.getState(), chatId);
+    return (
       runtime?.locally_created === true &&
       !runtime.snapshot_received &&
-      !this.openedChats.has(chat_id)
+      !this.openedChats.has(chatId)
     );
   }
   private schedule() {
@@ -827,13 +1172,21 @@ class BusCoordinator {
       this.directWorkspace &&
       Boolean(roots) &&
       subscribers.some(({ key }) => key?.topic === "agents.status");
-    if (roots && this.ownsRosterRoots) desired.set(topicKeyId(roots), roots);
+    const ownsRoots =
+      this.ownsRosterRoots ||
+      subscribers.some(
+        ({ sub }) =>
+          sub.onWorkerReset &&
+          sub.interest.chat_id &&
+          this.resumes.has(sub.interest.chat_id),
+      );
+    if (roots && ownsRoots) desired.set(topicKeyId(roots), roots);
     const rootsId = roots && topicKeyId(roots);
     if (
       this.directWorkspace &&
       rootsId !== undefined &&
       this.desiredRootsId === rootsId &&
-      !this.ownsRosterRoots &&
+      !ownsRoots &&
       !subscribers.some(({ key }) => key && topicKeyId(key) === rootsId)
     ) {
       if (this.rootSource)
@@ -844,8 +1197,7 @@ class BusCoordinator {
         this.dispatch(topicInvalidated(rootsId));
       if (epoch !== this.epoch) return;
     }
-    const denied =
-      this.ownsRosterRoots && this.getState().agentsPanel?.denied === true;
+    const denied = this.ownsRosterRoots && this.agentsPanel?.denied === true;
     const blockRosters = this.rosterRootBlocked || denied;
     for (const { sub, key } of subscribers) {
       sub.id = undefined;
@@ -893,11 +1245,12 @@ class BusCoordinator {
     }
     this.overflow = overflow;
     this.client?.replace(accepted);
+    if (epoch === this.epoch) this.resumeChats();
     if (
       epoch === this.epoch &&
       this.directWorkspace &&
       !this.ownsRosterRoots &&
-      this.getState().agentsPanel?.rosterSnapshotHold === "reconnect"
+      this.agentsPanel?.rosterSnapshotHold === "reconnect"
     )
       this.dispatch(agentRosterConsumerReleased());
     for (const sub of failedRosters) {
@@ -945,12 +1298,27 @@ export const eventBusMiddleware: Middleware<object, RootState> = ({
 export function subscribeToBus(
   interest: ProjectInterest,
   onFrame: Callback,
+  onWorkerReset?: (error?: BusError) => void,
 ): ThunkAction<() => void, RootState, unknown, UnknownAction> {
   return (_dispatch, getState) =>
     interest.chat_id?.startsWith("draft:")
       ? () => undefined
-      : coordinators.get(getState)?.subscribe(interest, onFrame) ??
-        (() => undefined);
+      : coordinators
+          .get(getState)
+          ?.subscribe(interest, onFrame, onWorkerReset) ?? (() => undefined);
+}
+
+export function holdChatAdds(
+  chatId: string,
+  current: () => boolean,
+): ThunkAction<
+  ReturnType<BusCoordinator["holdChatAdds"]> | undefined,
+  RootState,
+  unknown,
+  UnknownAction
+> {
+  return (_dispatch, getState) =>
+    coordinators.get(getState)?.holdChatAdds(chatId, current);
 }
 
 export function captureChatOpenReset(

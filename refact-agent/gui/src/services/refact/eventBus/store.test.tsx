@@ -9,6 +9,7 @@ import {
 import { setEventBusAccount } from "./account";
 import {
   createChatWithId,
+  openChatForSubscription,
   selectRuntimeById,
 } from "../../../features/Chat/Thread";
 import { openTask } from "../../../features/Tasks/tasksSlice";
@@ -376,6 +377,151 @@ describe("account-aware project subscriptions", () => {
 });
 
 describe("event bus store", () => {
+  it.each([
+    "before start",
+    "before hello",
+    "connected",
+    "Open failure",
+    "prestart reconnect",
+  ])(
+    "holds new restored-chat interests while opening without blocking other chats: %s",
+    async (order) => {
+      const { bus, store, settle } = setup();
+      const chatId = "restored";
+      const incarnation = "12345678123442348223123456789abc";
+      const original = bus.fetchMock.getMockImplementation();
+      if (!original) throw new Error("Missing mock fetch");
+      let release: () => void = () => {
+        throw new Error("Open did not start");
+      };
+      const open = vi.fn((init?: RequestInit) => {
+        const body = JSON.parse(String(init?.body)) as {
+          type: string;
+          client_request_id: string;
+        };
+        expect(body.type).toBe("open_chat");
+        return new Promise<Response>((resolve) => {
+          release = () =>
+            resolve(
+              order === "Open failure"
+                ? new Response(null, { status: 503 })
+                : Response.json({
+                    status: "existing",
+                    client_request_id: body.client_request_id,
+                    settings_revision: `${incarnation}.0000000000000000`,
+                    incarnation,
+                  }),
+            );
+        });
+      });
+      bus.fetchMock.mockImplementation((input, init) =>
+        String(input).endsWith(`/v1/chats/${chatId}/commands`)
+          ? open(init)
+          : original(input, init),
+      );
+      const topics = ["exec.list", "chat.persistence", "chat.thread"] as const;
+      const other = busKey("other");
+      const receive = vi.fn();
+      const prestart =
+        order === "before start" || order === "prestart reconnect";
+      if (!prestart) store.dispatch(startEventBus());
+      try {
+        if (order === "connected" || order === "Open failure") await settle();
+        store.dispatch(createChatWithId({ id: chatId }));
+        for (const topic of topics)
+          store.dispatch(subscribeToBus({ topic, chat_id: chatId }, receive));
+        const opened = openChatForSubscription(store, chatId);
+        expect(openChatForSubscription(store, chatId)).toBe(opened);
+        if (prestart) store.dispatch(startEventBus());
+        store.dispatch(
+          subscribeToBus({ topic: "chat.thread", chat_id: "other" }, receive),
+        );
+        await settle();
+        expect(openChatForSubscription(store, chatId)).toBe(opened);
+        expect(open).toHaveBeenCalledOnce();
+        expect(bus.controls.at(-1)?.replace).toEqual([other]);
+        expect(
+          bus.controls.flatMap(({ replace = [], reset = [] }) => [
+            ...replace,
+            ...reset,
+          ]),
+        ).toEqual([other]);
+        bus.chat({ type: "snapshot", chat_id: "other" }, "1");
+        await settle();
+        expect(receive).toHaveBeenCalledOnce();
+        const expected = [
+          ...topics.map((topic) => ({ ...busKey(chatId), topic })),
+          other,
+        ];
+        if (order === "prestart reconnect") {
+          bus.end();
+          await vi.advanceTimersByTimeAsync(500);
+          expect(bus.streams).toHaveLength(2);
+          expect(bus.controls.at(-1)?.replace).toEqual(expected);
+        }
+        const controls = bus.controls.length;
+        release();
+        if (order === "Open failure")
+          await expect(opened).rejects.toMatchObject({ status: 503 });
+        else await opened;
+        await settle();
+        expect(bus.controls.at(-1)?.replace).toEqual(expected);
+        if (order === "prestart reconnect")
+          expect(bus.controls).toHaveLength(controls);
+        else expect(bus.streams).toHaveLength(1);
+        bus.chat({ type: "snapshot", chat_id: chatId }, "1");
+        await settle();
+        expect(receive).toHaveBeenCalledTimes(2);
+      } finally {
+        store.dispatch(stopEventBus());
+      }
+    },
+  );
+
+  it("does not let an unsubscribed prestart Open hold a replacement connection", async () => {
+    const { bus, store, settle } = setup();
+    const chatId = "restored";
+    const releases: (() => void)[] = [];
+    const delayOpen = () =>
+      new Promise<Response>((resolve) => {
+        releases.push(() => resolve(new Response(null, { status: 503 })));
+      });
+    bus.fetchMock.mockImplementationOnce(delayOpen);
+    const first = openChatForSubscription(store, chatId);
+    store.dispatch(
+      subscribeToBus({ topic: "chat.thread", chat_id: "other" }, vi.fn()),
+    );
+    store.dispatch(startEventBus());
+    try {
+      await settle();
+      expect(bus.controls.at(-1)?.replace).toEqual([busKey("other")]);
+      bus.end();
+      await vi.advanceTimersByTimeAsync(500);
+      expect(bus.streams).toHaveLength(2);
+      expect(bus.controls).toHaveLength(2);
+      expect(bus.controls.at(-1)?.replace).toEqual([busKey("other")]);
+      store.dispatch(
+        subscribeToBus({ topic: "chat.thread", chat_id: chatId }, vi.fn()),
+      );
+      await settle();
+      expect(bus.controls.at(-1)?.replace).toEqual([
+        busKey("other"),
+        busKey(chatId),
+      ]);
+      bus.fetchMock.mockImplementationOnce(delayOpen);
+      const second = openChatForSubscription(store, chatId);
+      expect(second).not.toBe(first);
+      expect(releases).toHaveLength(2);
+      releases[0]();
+      await expect(first).rejects.toMatchObject({ status: 503 });
+      expect(openChatForSubscription(store, chatId)).toBe(second);
+      releases[1]();
+      await expect(second).rejects.toMatchObject({ status: 503 });
+    } finally {
+      store.dispatch(stopEventBus());
+    }
+  });
+
   it("unsubscribes without a reset and resubscribes the live topic without its cursor", async () => {
     const { bus, store, settle } = setup();
     const interest = { topic: "chat.thread", chat_id: "a" };

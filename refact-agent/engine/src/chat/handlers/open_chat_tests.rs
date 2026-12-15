@@ -25,6 +25,61 @@ async fn thread_admission(app: &AppState, chat_id: &str) -> Admission {
 }
 
 #[tokio::test]
+async fn reconnect_open_requires_the_current_worker_and_an_existing_chat() {
+    let (_workspace, app) = app_with_workspace().await;
+    let id = uuid::Uuid::new_v4().to_string();
+    let uri = format!("/v1/chats/{id}/commands");
+    let request = json!({
+        "type": "open_chat", "client_request_id": "resume",
+        "resume_worker": app.gcx.event_bus_instance_id,
+    });
+    for seed in [None, Some(json!({"mode": "agent"}))] {
+        let mut malformed = request.clone();
+        malformed["resume_worker"] = Value::Null;
+        if let Some(seed) = seed {
+            malformed["seed"] = seed;
+        }
+        assert_eq!(create_at(&app, &uri, malformed).await.0, StatusCode::BAD_REQUEST);
+        assert!(app.chat.sessions.committed_session(&id).is_none());
+        assert_eq!(thread_admission(&app, &id).await, Admission::Hidden);
+    }
+    let mut stale = request.clone();
+    stale["resume_worker"] = json!("previous-worker");
+    let (status, error) = create_at(&app, &uri, stale.clone()).await;
+    assert_eq!(status, StatusCode::CONFLICT, "{error}");
+    assert_eq!(error["code"], "worker_changed");
+    let (status, error) = create_at(&app, &uri, request.clone()).await;
+    assert_eq!(status, StatusCode::NOT_FOUND, "{error}");
+    assert_eq!(error["code"], "chat_not_found");
+    let mut seeded = request.clone();
+    seeded["seed"] = json!({"mode": "agent"});
+    assert_eq!(create_at(&app, &uri, seeded).await.0, StatusCode::BAD_REQUEST);
+    assert!(app.chat.sessions.committed_session(&id).is_none());
+    assert_eq!(thread_admission(&app, &id).await, Admission::Hidden);
+    let thread = ThreadParams {
+        id: id.clone(),
+        title: "Persisted".into(),
+        ..Default::default()
+    };
+    let messages = [ChatMessage::new("user".into(), "original".into())];
+    crate::chat::trajectories::save_trajectory_as(app.gcx.clone(), &thread, &messages).await;
+    assert_eq!(create_at(&app, &uri, stale).await.0, StatusCode::CONFLICT);
+    assert!(app.chat.sessions.committed_session(&id).is_none());
+    let (status, receipt) = create_at(&app, &uri, request.clone()).await;
+    assert_eq!(status, StatusCode::OK, "{receipt}");
+    assert_eq!(receipt["status"], "existing");
+    assert_eq!(receipt["client_request_id"], "resume");
+    assert_eq!(thread_admission(&app, &id).await, Admission::Visible);
+    let session = app.chat.sessions.committed_session(&id).unwrap();
+    assert_eq!(create_at(&app, &uri, request).await.1, receipt);
+    assert!(Arc::ptr_eq(&session, &app.chat.sessions.committed_session(&id).unwrap()));
+    let session = session.lock().await;
+    assert_eq!(session.messages.len(), 1);
+    assert_eq!(session.messages[0].content.content_text_only(), "original");
+    assert_eq!(receipt["settings_revision"], json!(session.settings_revision()));
+}
+
+#[tokio::test]
 async fn open_chat_restores_a_chat_that_exists_only_on_disk() {
     let (_workspace, app) = app_with_workspace().await;
     let chat_id = uuid::Uuid::new_v4().to_string();

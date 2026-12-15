@@ -5,6 +5,7 @@ import {
 } from "../../../services/refact/eventBus/account";
 import {
   eventBusSlice,
+  workerChatsInvalidated,
   requestBusTopicReset,
   stopEventBus,
 } from "../../../services/refact/eventBus/store";
@@ -2021,6 +2022,26 @@ export const chatReducer = createReducer(initialState, (builder) => {
       state.threads[runtime.thread.id] = locked;
     }
     refreshThreadMetadata(state);
+  });
+  builder.addCase(workerChatsInvalidated, (state, { payload }) => {
+    for (const id of payload) {
+      const rt = getRuntime(state, id);
+      if (!rt) continue;
+      clearApprovalAuthority(rt);
+      rt.sse_status_authoritative = false;
+      rt.settings_stream_id = undefined;
+      rt.settings_baseline = undefined;
+      rt.settings_revision = undefined;
+      rt.settings_intent = undefined;
+      rt.fresh_settings_revision = undefined;
+      rt.fresh_send_unknown = undefined;
+      rt.fresh_send_pending = undefined;
+      rt.worker_resume_pending = true;
+      rt.send_immediately = false;
+      rt.submission_incarnation = undefined;
+      rt.submission_sequence = undefined;
+      rt.submission_receipts = undefined;
+    }
   });
   builder.addCase(stopEventBus, (state) => {
     for (const rt of Object.values(state.threads))

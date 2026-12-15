@@ -1,16 +1,16 @@
 import { useState, useEffect, useCallback, useRef } from "react";
-import { useThreadId } from "../features/Chat/Thread";
+import { selectRuntimeById, useThreadId } from "../features/Chat/Thread";
 import { useAppSelector } from "./useAppSelector";
 import {
-  saveDraftMessage,
-  getDraftMessage,
+  prepareDraftSave,
+  getDraftSnapshot,
   clearDraftMessage,
+  type DraftSnapshot,
 } from "../utils/threadStorage";
 import {
   QUEUED_MESSAGE_EDIT_EVENT,
   type QueuedMessageEditDetail,
 } from "../utils/queuedMessageEdit";
-import { getEventBusAccount } from "../services/refact/eventBus/account";
 import { useDebounceCallback } from "usehooks-ts";
 
 export function useDraftMessage(
@@ -18,28 +18,37 @@ export function useDraftMessage(
 ) {
   const chatId = useThreadId();
   const draftId =
-    useAppSelector((state) => state.chat.threads[chatId]?.client_draft_id) ??
-    chatId;
-  const [value, setValueInternal] = useState<string>(() => {
-    if (chatId) {
-      return getDraftMessage(draftId);
-    }
-    return "";
-  });
+    useAppSelector(
+      (state) => selectRuntimeById(state, chatId)?.client_draft_id,
+    ) ?? chatId;
+  const generation = useRef<DraftSnapshot["generation"]>(null);
+  const pendingEdit = useRef(false);
+  const loadDraft = useCallback(() => {
+    const stored = getDraftSnapshot(draftId);
+    pendingEdit.current = false;
+    generation.current = stored.generation;
+    return stored.content;
+  }, [draftId]);
+  const [value, setValueInternal] = useState(loadDraft);
   const prevChatIdRef = useRef<string>(draftId);
   const isInitialMount = useRef<boolean>(true);
   const valueRef = useRef<string>(value);
   const onQueuedMessageEditRef = useRef(onQueuedMessageEdit);
 
   useEffect(() => {
-    valueRef.current = value;
-  }, [value]);
-
-  useEffect(() => {
     onQueuedMessageEditRef.current = onQueuedMessageEdit;
   }, [onQueuedMessageEdit]);
 
-  const debouncedSave = useDebounceCallback(saveDraftMessage, 500);
+  const save = useCallback((commit: ReturnType<typeof prepareDraftSave>) => {
+    pendingEdit.current = false;
+    generation.current = commit();
+  }, []);
+  const debouncedSave = useDebounceCallback(save, 500);
+
+  const captureDraft = useCallback((): DraftSnapshot => {
+    debouncedSave.flush();
+    return { content: valueRef.current, generation: generation.current };
+  }, [debouncedSave]);
 
   useEffect(() => {
     return () => {
@@ -56,12 +65,12 @@ export function useDraftMessage(
     if (draftId && draftId !== prevChatIdRef.current) {
       debouncedSave.flush();
 
-      const draft = getDraftMessage(draftId);
+      const draft = loadDraft();
       valueRef.current = draft;
       setValueInternal(draft);
       prevChatIdRef.current = draftId;
     }
-  }, [draftId, debouncedSave]);
+  }, [draftId, debouncedSave, loadDraft]);
 
   useEffect(() => {
     if (!chatId) return;
@@ -73,6 +82,8 @@ export function useDraftMessage(
         value: previous,
         apply: (next) => {
           debouncedSave.cancel();
+          pendingEdit.current = false;
+          generation.current = getDraftSnapshot(draftId).generation;
           valueRef.current = next;
           setValueInternal(next);
           onQueuedMessageEditRef.current?.(previous);
@@ -85,31 +96,42 @@ export function useDraftMessage(
         QUEUED_MESSAGE_EDIT_EVENT,
         handleQueuedMessageEdit,
       );
-  }, [chatId, debouncedSave]);
+  }, [chatId, draftId, debouncedSave]);
 
   const setValue = useCallback(
     (newValue: string | ((prev: string) => string)) => {
-      const owner = getEventBusAccount();
-      setValueInternal((prev) => {
-        const next = typeof newValue === "function" ? newValue(prev) : newValue;
-        valueRef.current = next;
-        if (draftId) {
-          debouncedSave(draftId, next, owner);
-        }
-        return next;
-      });
+      const next =
+        typeof newValue === "function" ? newValue(valueRef.current) : newValue;
+      valueRef.current = next;
+      setValueInternal(next);
+      if (draftId) {
+        pendingEdit.current = true;
+        debouncedSave(prepareDraftSave(draftId, next));
+      }
     },
     [draftId, debouncedSave],
   );
 
-  const clearDraft = useCallback(() => {
-    if (draftId) {
+  const clearDraft = useCallback(
+    (expected?: DraftSnapshot) => {
+      if (!draftId) return false;
+      if (
+        expected &&
+        (pendingEdit.current ||
+          expected.generation !== generation.current ||
+          expected.content !== valueRef.current)
+      )
+        return false;
+      if (!clearDraftMessage(draftId, expected) && expected) return false;
       debouncedSave.cancel();
-      clearDraftMessage(draftId);
+      pendingEdit.current = false;
+      generation.current = null;
       valueRef.current = "";
       setValueInternal("");
-    }
-  }, [draftId, debouncedSave]);
+      return true;
+    },
+    [draftId, debouncedSave],
+  );
 
-  return { value, setValue, clearDraft };
+  return { value, setValue, clearDraft, captureDraft };
 }
