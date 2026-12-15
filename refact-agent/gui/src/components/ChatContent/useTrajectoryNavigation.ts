@@ -394,6 +394,7 @@ export function useTrajectoryNavigation(
       jump: {
         index: match.index,
         nonce,
+        restoring: !active,
         offset: key ? 0 : position.offset,
         onCancel: clear,
         onReady: (el: HTMLElement) => {

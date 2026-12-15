@@ -6,10 +6,12 @@ const skeletonWidths = ["85%", "70%", "90%", "60%"];
 
 export type ChatLoadingProps = {
   overlay?: boolean;
+  onScrollIntent?: () => void;
 };
 
 export const ChatLoading: React.FC<ChatLoadingProps> = ({
   overlay = false,
+  onScrollIntent,
 }) => {
   return (
     <Container
@@ -17,6 +19,16 @@ export const ChatLoading: React.FC<ChatLoadingProps> = ({
       aria-busy="true"
       aria-label="Loading chat"
       data-testid="chat-loading"
+      onWheel={(event) => {
+        if (
+          event.deltaY &&
+          !event.ctrlKey &&
+          !event.shiftKey &&
+          !event.defaultPrevented
+        )
+          onScrollIntent?.();
+      }}
+      onTouchMove={onScrollIntent}
     >
       <Flex
         direction="column"

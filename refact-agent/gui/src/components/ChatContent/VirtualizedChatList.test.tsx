@@ -544,6 +544,163 @@ describe("VirtualizedChatList", () => {
     );
   });
 
+  test("keeps a returning transcript covered until its measured row reaches the saved pixel", async () => {
+    const ready = vi.fn();
+    const defer = globalThis as Record<string, unknown>;
+    defer.__VIRTUOSO_DEFER_PAINT__ = true;
+    function ReturningList({ loaded }: { loaded: boolean }) {
+      const [restoring, setRestoring] = useState(true);
+      const finish = () => setRestoring(false);
+      return (
+        <VirtualizedChatList
+          items={items}
+          renderItem={(item) =>
+            item.key === "k-1" && !loaded ? (
+              <div data-history-placeholder="" />
+            ) : (
+              item.text
+            )
+          }
+          jump={
+            restoring
+              ? {
+                  restoring: true,
+                  index: 1,
+                  nonce: 0,
+                  offset: -198,
+                  onCancel: finish,
+                  onReady: (row) => {
+                    ready(row.getBoundingClientRect().top);
+                    finish();
+                    return undefined;
+                  },
+                }
+              : undefined
+          }
+        />
+      );
+    }
+    try {
+      const { rerender } = render(<ReturningList loaded={false} />);
+      const { scroller, rows } = layoutRows();
+      scroller.scrollTop = 275;
+      const target = rows[1];
+      target.dataset.knownSize = "120";
+      Object.defineProperty(target, "offsetHeight", { value: 300 });
+      rerender(<ReturningList loaded />);
+      act(
+        () =>
+          getVirtuosoCalls()
+            .at(-1)
+            ?.itemsRendered?.([{ index: 1 }]),
+      );
+      expect(getVirtuosoCalls().at(-1)?.itemsRendered).toBeUndefined();
+      await act(async () => {
+        await Promise.resolve();
+      });
+      const top = scroller.getBoundingClientRect().top;
+      expect(target.getBoundingClientRect().top - top).toBe(25);
+      expect(ready).not.toHaveBeenCalled();
+      expect(screen.getByTestId("chat-loading")).toBeInTheDocument();
+      target.dataset.knownSize = "300";
+      await waitFor(() =>
+        expect(ready).toHaveBeenCalledExactlyOnceWith(top - 198),
+      );
+      expect(screen.queryByTestId("chat-loading")).not.toBeInTheDocument();
+      expect(target.getBoundingClientRect().top - top).toBe(-198);
+    } finally {
+      delete defer.__VIRTUOSO_DEFER_PAINT__;
+    }
+  });
+
+  test.each(["wheel", "touch"])(
+    "%s on the overlay cancels an outstanding bookmark",
+    async (gesture) => {
+      const ready = vi.fn();
+      const cancelled = vi.fn();
+      function ReturningList() {
+        const [pending, setPending] = useState(true);
+        return (
+          <VirtualizedChatList
+            items={items}
+            renderItem={() => <div data-history-placeholder="" />}
+            jump={
+              pending
+                ? {
+                    restoring: true,
+                    index: 1,
+                    nonce: 0,
+                    offset: -198,
+                    onReady: ready,
+                    onCancel: () => {
+                      cancelled();
+                      setPending(false);
+                    },
+                  }
+                : undefined
+            }
+          />
+        );
+      }
+      render(<ReturningList />);
+      const { rows, scroller } = layoutRows();
+      const overlay = screen.getByTestId("chat-loading");
+      for (const modifier of [{ ctrlKey: true }, { shiftKey: true }]) {
+        const wheel = new WheelEvent("wheel", { bubbles: true, deltaY: -60 });
+        fireEvent(overlay, Object.assign(wheel, modifier));
+      }
+      fireEvent.wheel(overlay, { deltaX: 10 });
+      expect(cancelled).not.toHaveBeenCalled();
+      if (gesture === "wheel") fireEvent.wheel(overlay, { deltaY: -60 });
+      else fireEvent.touchMove(overlay);
+      expect(cancelled).toHaveBeenCalledOnce();
+      expect(screen.queryByTestId("chat-loading")).not.toBeInTheDocument();
+      await act(async () => {
+        rows[1].querySelector("[data-history-placeholder]")?.remove();
+        await new Promise((resolve) => setTimeout(resolve, 0));
+      });
+      expect(ready).not.toHaveBeenCalled();
+      expect(scroller.scrollTop).toBe(340);
+    },
+  );
+
+  test("a stuck bookmark cannot extend the initial overlay deadline as the stream grows", () => {
+    vi.useFakeTimers();
+    const defer = globalThis as Record<string, unknown>;
+    defer.__VIRTUOSO_DEFER_PAINT__ = true;
+    try {
+      const list = (data: Item[]) => (
+        <VirtualizedChatList
+          items={data}
+          renderItem={() => <div data-history-placeholder="" />}
+          jump={{ restoring: true, index: 1, nonce: 0 }}
+        />
+      );
+      const { rerender } = render(list(items));
+      act(() => {
+        vi.advanceTimersByTime(2000);
+      });
+      act(
+        () =>
+          getVirtuosoCalls()
+            .at(-1)
+            ?.itemsRendered?.([{ index: 1 }]),
+      );
+      rerender(list([...items, { key: "later", text: "later" }]));
+      act(() => {
+        vi.advanceTimersByTime(999);
+      });
+      expect(screen.getByTestId("chat-loading")).toBeInTheDocument();
+      act(() => {
+        vi.advanceTimersByTime(1);
+      });
+      expect(screen.queryByTestId("chat-loading")).not.toBeInTheDocument();
+    } finally {
+      delete defer.__VIRTUOSO_DEFER_PAINT__;
+      vi.useRealTimers();
+    }
+  });
+
   test("keeps the loading overlay until Virtuoso paints, with a timeout fallback", () => {
     vi.useFakeTimers();
     (globalThis as Record<string, unknown>).__VIRTUOSO_DEFER_PAINT__ = true;

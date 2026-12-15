@@ -119,6 +119,7 @@ export type VirtualizedChatListProps<T extends { key: string }> = {
     index: number;
     nonce: number;
     latest?: boolean;
+    restoring?: boolean;
     offset?: number;
     onReady?: (row: HTMLElement) => undefined | (() => void);
     onCancel?: () => void;
@@ -185,7 +186,12 @@ export function VirtualizedChatList<T extends { key: string }>({
     "initial" | "hidden" | "visible"
   >("initial");
   const hasMeasuredHeight = visibility === "visible";
-  const [firstPaintDone, setFirstPaintDone] = useState(items.length === 0);
+  const empty = items.length === 0;
+  const [firstPaintDone, setFirstPaintDone] = useState(empty);
+  const [paintExpired, setPaintExpired] = useState(false);
+  // Resume live measurement before uncovering a still-unaligned bookmark.
+  const showLoading =
+    !empty && !paintExpired && (!firstPaintDone || jump?.restoring === true);
   const heightEstimateCacheRef = useRef(new Map<string, number>());
   const scrollIntent = useRef<"up" | "down" | "pointer">();
   const pixelWheel = useRef<PixelWheel>();
@@ -1032,14 +1038,17 @@ export function VirtualizedChatList<T extends { key: string }>({
   );
 
   useLayoutEffect(() => {
-    if (firstPaintDone) return;
-    if (items.length === 0) {
+    if (empty) {
       markFirstPaint();
       return;
     }
-    const timeoutId = window.setTimeout(markFirstPaint, FIRST_PAINT_TIMEOUT_MS);
+    if (!showLoading) return;
+    const timeoutId = window.setTimeout(() => {
+      setPaintExpired(true);
+      markFirstPaint();
+    }, FIRST_PAINT_TIMEOUT_MS);
     return () => window.clearTimeout(timeoutId);
-  }, [firstPaintDone, items.length, markFirstPaint]);
+  }, [empty, showLoading, markFirstPaint]);
 
   const scrollAnchorValue = useMemo(
     () => ({ preserveScrollAnchor, prepareScrollAnchor }),
@@ -1103,7 +1112,14 @@ export function VirtualizedChatList<T extends { key: string }>({
             skipAnimationFrameInResizeObserver={true}
           />
         )}
-        {!firstPaintDone && <ChatLoading overlay />}
+        {showLoading && (
+          <ChatLoading
+            overlay
+            onScrollIntent={
+              jump?.restoring ? () => markUserInput("pointer") : undefined
+            }
+          />
+        )}
         {showFollowButton &&
           (renderFollow ? (
             renderFollow(handleFollowClick)
