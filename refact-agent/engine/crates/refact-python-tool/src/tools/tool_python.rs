@@ -946,6 +946,7 @@ impl ExecutePython for ToolPython {
                     .all(|id| ready.contains(id) || pending.get(id).is_none_or(|h| h.is_finished()))
                 {
                     let mut answers = vec![];
+                    let mut chrome_answer = None;
                     let mut stop = false;
                     let mut reads = Vec::new();
                     for id in suspended.take().unwrap() {
@@ -958,7 +959,8 @@ impl ExecutePython for ToolPython {
                             Ok(o) => {
                                 stop |= o.stop_run;
                                 if o.record.tool == "chrome" && o.record.seq > last_chrome.0 {
-                                    last_chrome = (o.record.seq, o.browser_project);
+                                    last_chrome = (o.record.seq, None);
+                                    chrome_answer = Some((answers.len(), o.browser_project));
                                 }
                                 if let HostResult::Ok(envelope) = &o.result {
                                     images.extend(image_indexes(envelope).zip(o.images));
@@ -995,6 +997,9 @@ impl ExecutePython for ToolPython {
                                 },
                             };
                         }
+                    }
+                    if let Some((index, hint)) = chrome_answer {
+                        last_chrome.1 = delivered_chrome_hint(&answers[index].1, hint);
                     }
                     reads.retain(|(index, _)| {
                         matches!(&answers[*index].1, HostResult::Ok(value) if value.get("artifact").is_none())
@@ -1605,7 +1610,9 @@ impl ExecutePython for ToolPython {
         }
         message.extra.insert("python".into(), extra);
         if let ("completed", (_, Some(hint))) = (status, last_chrome) {
-            message.extra.insert("browser_project".into(), hint);
+            if live_project_tab(&hint) {
+                message.extra.insert("browser_project".into(), hint);
+            }
         }
         #[cfg(test)]
         if let Some(error) = publish.err().or(summary_error) {
@@ -1709,6 +1716,29 @@ fn image_indexes(envelope: &Value) -> impl Iterator<Item = u64> + '_ {
         .filter_map(|reference| reference["index"].as_u64())
 }
 
+fn delivered_chrome_hint(result: &HostResult, hint: Option<Value>) -> Option<Value> {
+    hint.filter(|_| matches!(result, HostResult::Ok(value) if value["ok"] == true))
+}
+
+fn live_project_tab(hint: &Value) -> bool {
+    use crate::integrations::browser_runtime::{project_browser, runtime_owner_record};
+    let (Some(runtime), Some(tab)) = (hint["runtime_id"].as_str(), hint["tab_id"].as_str()) else {
+        return false;
+    };
+    if hint["open_browser_tab"] != true {
+        return false;
+    }
+    #[cfg(test)]
+    if let Ok(live) = LIVE_BROWSER_TAB.try_with(|live| live.load(Ordering::Acquire)) {
+        return runtime == "runtime" && live;
+    }
+    runtime_owner_record(runtime).is_some_and(|owner| {
+        owner.attached_chat_id().as_deref().is_some_and(project_browser::is_project_owner_id)
+            && owner.has_tab(tab)
+            && owner.is_current_generation()
+    })
+}
+
 fn unknown_call_result(id: u32) -> HostResult {
     HostResult::Err {
         exc_type: "RuntimeError".into(),
@@ -1716,7 +1746,10 @@ fn unknown_call_result(id: u32) -> HostResult {
     }
 }
 #[cfg(test)]
-tokio::task_local! { static FAIL_AFTER_FEED: bool; }
+tokio::task_local! {
+    static FAIL_AFTER_FEED: bool;
+    static LIVE_BROWSER_TAB: Arc<AtomicBool>;
+}
 fn is_write(op: &str) -> bool {
     let op = op.to_ascii_lowercase();
     [

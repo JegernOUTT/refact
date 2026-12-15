@@ -147,11 +147,27 @@ impl StreamGuard {
     }
 }
 
+#[derive(Default, PartialEq)]
+enum FrameState {
+    #[default]
+    Streaming,
+    Withdrawn,
+    Unavailable,
+}
+
 #[derive(Default)]
 struct FrameSlot {
     latest: Option<(Arc<StreamGuard>, FrameStamp, BrowserFramePayload)>,
     stopped: bool,
-    unavailable: bool,
+    state: FrameState,
+}
+
+impl FrameSlot {
+    fn withdraw(&mut self, hub: &Hub, key: &TopicKey) {
+        self.latest = None;
+        self.state = FrameState::Withdrawn;
+        hub.checkpoint_unavailable(Partition::Project, key.clone());
+    }
 }
 
 #[derive(Clone, Default)]
@@ -222,6 +238,24 @@ impl FrameKeyState {
         slot.latest = None;
     }
 
+    async fn wait_for_retry(
+        &self,
+        hub: &Hub,
+        key: &TopicKey,
+        changes: &mut watch::Receiver<u64>,
+        failure: StreamFailure,
+    ) -> bool {
+        changes.borrow_and_update();
+        let withdrawn = mark_unavailable(&self.slot, hub, key);
+        if withdrawn && failure == StreamFailure::Unavailable {
+            return true;
+        }
+        tokio::select! {
+            changed = changes.changed() => changed.is_ok(),
+            _ = self.retry.notified() => true,
+        }
+    }
+
     /// Serves a subscriber waiting for a fresh cut of this key from the newest published frame,
     /// or asks an unavailable producer to try the tab again.
     pub(crate) fn checkpoint(&self, hub: &Hub, key: &TopicKey) {
@@ -233,30 +267,31 @@ impl FrameKeyState {
             if replace_frame(hub, key, guard, *stamp, latest, false).unwrap_or(false) {
                 return;
             }
-            slot.latest = None;
-            slot.unavailable = true;
-            hub.invalidate(Partition::Project, key.clone(), GapReason::SourceLag);
+            slot.withdraw(hub, key);
         }
-        if slot.unavailable {
+        if slot.state != FrameState::Streaming {
             hub.finish_remote_checkpoint(&Partition::Project, key);
-            self.retry.notify_one();
+            if slot.state == FrameState::Unavailable {
+                self.retry.notify_one();
+            }
         }
     }
 }
 
 type SharedFrameSlot = Arc<Mutex<FrameSlot>>;
 
-fn mark_unavailable(slot: &SharedFrameSlot, hub: &Hub, key: &TopicKey) {
+fn mark_unavailable(slot: &SharedFrameSlot, hub: &Hub, key: &TopicKey) -> bool {
     let mut slot = slot.lock().unwrap_or_else(|error| error.into_inner());
     if slot.stopped {
-        return;
+        return false;
     }
-    if !slot.unavailable {
-        slot.unavailable = true;
+    let previous = std::mem::replace(&mut slot.state, FrameState::Unavailable);
+    if previous == FrameState::Streaming {
         slot.latest = None;
         hub.invalidate(Partition::Project, key.clone(), GapReason::SourceLag);
     }
     hub.finish_remote_checkpoint(&Partition::Project, key);
+    previous == FrameState::Withdrawn
 }
 
 fn forget_stale_frame(slot: &SharedFrameSlot, hub: &Hub, key: &TopicKey) {
@@ -264,10 +299,7 @@ fn forget_stale_frame(slot: &SharedFrameSlot, hub: &Hub, key: &TopicKey) {
     if slot.latest.as_ref().is_some_and(|(guard, stamp, _)| {
         guard.check().is_err() || !guard.identity.is_current_revision(stamp.revision)
     }) {
-        slot.latest = None;
-        slot.unavailable = true;
-        hub.invalidate(Partition::Project, key.clone(), GapReason::SourceLag);
-        hub.finish_remote_checkpoint(&Partition::Project, key);
+        slot.withdraw(hub, key);
     }
 }
 
@@ -318,7 +350,7 @@ fn publish_frame(
         return Ok(false);
     }
     slot.latest = Some((guard.clone(), stamp, payload));
-    slot.unavailable = false;
+    slot.state = FrameState::Streaming;
     Ok(true)
 }
 
@@ -465,11 +497,11 @@ pub(crate) async fn produce(
             | StreamFailure::CaptureUnresolved
             | StreamFailure::ScopeChanged => {
                 reopen = false;
-                changes.borrow_and_update();
-                mark_unavailable(slot, &hub, &key);
                 tokio::select! {
-                    changed = changes.changed() => if changed.is_err() { return FrameEnd::Stopped; },
-                    _ = state.retry.notified() => {},
+                    biased;
+                    retry = state.wait_for_retry(&hub, &key, &mut changes, failure) => {
+                        if !retry { return FrameEnd::Stopped; }
+                    }
                     _ = workspace.recv(), if follows_workspace => {}
                 }
             }
@@ -561,7 +593,9 @@ async fn open(
             ))
         },
         changes,
-        |_| mark_unavailable(slot, hub, key),
+        |_| {
+            mark_unavailable(slot, hub, key);
+        },
     )
     .await?;
     stream.keep_visibility(visibility);
@@ -665,7 +699,6 @@ async fn stream(
     loop {
         if pane_due {
             if let Err(failure) = guard.check() {
-                mark_unavailable(slot, hub, key);
                 return failure;
             }
             tokio::select! {
@@ -890,6 +923,47 @@ mod tests {
     use super::*;
     use refact_browser::project_frame_stream::Viewport;
     use std::cell::Cell;
+
+    #[tokio::test(start_paused = true)]
+    async fn withdrawn_frame_reopens_once_on_watchdog_failure_without_external_demand() {
+        use refact_runtime_api::event_bus::{Scope, Topic};
+
+        let hub = Hub::new();
+        let key = TopicKey {
+            topic: Topic::BrowserFrame,
+            scope: Scope::Project {
+                project_id: "project".into(),
+                chat_id: None,
+                resource_id: Some("live-tab".into()),
+                variant: None,
+            },
+        };
+        let state = FrameKeyState::default();
+        let (release, mut changes) = watch::channel(0u64);
+        let withdraw = || {
+            hub.replace(Partition::Project, key.clone(), &"last frame").unwrap();
+            state.slot.lock().unwrap().withdraw(&hub, &key);
+            release.send_modify(|v| *v += 1);
+        };
+        withdraw();
+        let withdrawn = hub.cursor(&Partition::Project, &key).unwrap();
+        let again = state.wait_for_retry(&hub, &key, &mut changes, StreamFailure::Unavailable);
+        assert!(tokio::time::timeout(Duration::from_secs(1), again)
+            .await.expect("no external wake follows the watchdog"));
+        assert_eq!(hub.cursor(&Partition::Project, &key), Some(withdrawn));
+        for failure in [StreamFailure::Unavailable, StreamFailure::CaptureUnresolved] {
+            if failure == StreamFailure::CaptureUnresolved {
+                withdraw();
+            }
+            let retry = state.wait_for_retry(&hub, &key, &mut changes, failure);
+            tokio::pin!(retry);
+            assert!(futures::poll!(&mut retry).is_pending());
+            tokio::time::advance(Duration::from_secs(600)).await;
+            assert!(futures::poll!(&mut retry).is_pending());
+            release.send_modify(|v| *v += 1);
+            assert!(retry.await);
+        }
+    }
 
     #[tokio::test(start_paused = true)]
     async fn viewer_admission_waits_for_a_release_signal_not_a_timer() {

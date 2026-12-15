@@ -64,8 +64,12 @@ const browserPane = (page: Page, title: string) =>
     .filter({ has: browserView(page) });
 const browserAddress = (page: Page) =>
   browserView(page).getByRole("combobox", { name: "Address", exact: true });
+const browserTabSwitcher = (page: Page) =>
+  leafSections(page)
+    .filter({ has: browserView(page) })
+    .getByRole("button", { name: /^Switch tabs: / });
 async function switchBrowserTab(page: Page, title: string) {
-  await page.getByRole("button", { name: /^Switch tabs: / }).click();
+  await browserTabSwitcher(page).click();
   await page.getByRole("menuitem", { name: title, exact: true }).click();
   await expect(browserPane(page, title)).toBeVisible();
 }
@@ -89,6 +93,12 @@ type BrowserRequest = {
   tab_id: string | null;
   runtime_id: string | null;
   kind: string | null;
+  topics?: string[];
+  reset?: {
+    topic: string;
+    scope: { resource_id?: string; chat_id?: string };
+  }[];
+  request_id?: number;
   events?: {
     phase: string;
     button: string;
@@ -138,6 +148,8 @@ async function observe(page: Page) {
     [];
   let status: BrowserStatus | undefined;
   let statusSnapshots = 0;
+  const diagnostics: Extract<BrowserBusObservation, { type: "diagnostic" }>[] =
+    [];
   const streamErrors: Extract<
     BrowserBusObservation,
     { type: "error" }
@@ -157,6 +169,8 @@ async function observe(page: Page) {
       } else if (record.type === "status") {
         statusSnapshots++;
         if (!record.status.busy) status = record.status;
+      } else if (record.type === "diagnostic") {
+        diagnostics.push(record);
       } else if (record.type === "error") {
         streamErrors.push(record.error);
       } else {
@@ -204,6 +218,9 @@ async function observe(page: Page) {
       runtime_id?: string;
       kind?: string;
       events?: BrowserRequest["events"];
+      replace?: { topic: string }[];
+      reset?: BrowserRequest["reset"];
+      request_id?: number;
       op?: string;
     };
     const at = Date.now();
@@ -217,6 +234,9 @@ async function observe(page: Page) {
       runtime_id: body.runtime_id ?? null,
       kind: body.kind ?? body.op ?? null,
       events: body.events,
+      topics: body.replace?.map(({ topic }) => topic),
+      reset: body.reset,
+      request_id: body.request_id,
       started: logClock(at),
       ended: null,
       startAt: at,
@@ -293,6 +313,7 @@ async function observe(page: Page) {
   return {
     frame: (tabId: string) => frames.get(tabId),
     frameLog,
+    diagnostics,
     status: () => status,
     statusSnapshots: () => statusSnapshots,
     interests,
@@ -322,12 +343,9 @@ function invalidBusAttempts(
   return requests.filter((request) => {
     if (request.route !== "event-bus" && request.route !== "event-bus/control")
       return false;
+    if (request.status !== null && request.status !== 200) return true;
     if (request.status === 200 && request.failure === null) return false;
-    if (
-      request.failure === "net::ERR_ABORTED" &&
-      (request.status === 200 || request.status === null)
-    )
-      return false;
+    if (request.failure === "net::ERR_ABORTED") return false;
     return !(
       restart &&
       request.startAt >= restart.at &&
@@ -358,10 +376,18 @@ test("event bus audit checks each attempt and worker restart boundaries", () => 
     failure,
   });
   const ok = attempt(200);
-  for (const status of [201, 204, 409, 500]) {
+  for (const status of [201, 204, 404, 409, 500]) {
     const bad = attempt(status, "net::ERR_ABORTED");
     expect(invalidBusAttempts([bad, ok])).toEqual([bad]);
   }
+  const control = {
+    ...attempt(404, "net::ERR_ABORTED"),
+    route: "event-bus/control",
+  };
+  const restarted = { at: 10, ready: 12 };
+  expect(invalidBusAttempts([control, ok], restarted)).toEqual([control]);
+  const reset = { ...control, failure: "net::ERR_CONNECTION_RESET" };
+  expect(invalidBusAttempts([reset, ok], restarted)).toEqual([reset]);
   expect(invalidBusAttempts([attempt(null, "net::ERR_ABORTED"), ok])).toEqual(
     [],
   );
@@ -461,7 +487,9 @@ async function framePoint(
   x: number,
   y: number,
 ) {
-  const rect = await image.boundingBox();
+  // Every paint replaces the image node. Its stable pointer holder has the
+  // same bounds and stays attached while an animated raster is swapped.
+  const rect = await image.locator("..").boundingBox();
   if (!rect) throw new Error("Browser frame has no bounds");
   const scale = Math.min(rect.width / state.width, rect.height / state.height);
   const width = state.width * scale;
@@ -596,6 +624,7 @@ async function writeRouteEvidence(info: TestInfo, observers: Observer[]) {
       {
         timeline,
         recentFrames: observers.map((net) => net.frameLog),
+        diagnostics: observers.map((net) => net.diagnostics),
         streamErrors: observers.flatMap((net) => net.streamErrors),
         failures: observers.flatMap((net) =>
           net.failures.map((failure) => ({
@@ -698,15 +727,14 @@ async function browseAndExpectAutoOpen(
   const [request, final] = calls();
   expect(request.toolCallId).toBeTruthy();
   expect(final.resultCallId).toBe(request.toolCallId);
-  expect(chromeReport(final.toolResult)).toMatchObject({
-    tool: "chrome",
-    ok: true,
-  });
+  const report = chromeReport(final.toolResult);
+  expect(report).toMatchObject({ tool: "chrome", ok: true });
   const shown = view.title ? browserPane(page, view.title) : browserView(page);
   await expect
     .soft(shown, "the Browser view must auto-open after the chrome tool call")
     .toBeVisible({ timeout: 20_000 });
   if (!(await shown.isVisible())) await openFromRail(page, view.railText);
+  return report;
 }
 
 async function openFromRail(page: Page, text: string | RegExp) {
@@ -1428,9 +1456,13 @@ test("standalone worker on 0.0.0.0 via a non-loopback host: chat-driven Browser 
       await expect(
         page!.locator(`[data-browser-tab-id="${created}"]`),
       ).toHaveCount(0);
-      const after = statusTabs().map((tab) => tab.tab_id);
-      expect(after).not.toContain(created);
-      expect(after).toContain(tabA);
+      await expect
+        .poll(() =>
+          statusTabs()
+            .map((tab) => tab.tab_id)
+            .sort(),
+        )
+        .toEqual(initial.map((tab) => tab.tab_id).sort());
 
       await panel.getByRole("button", { name: "New tab", exact: true }).click();
       await expect(items).toHaveCount(initial.length + 1, { timeout: 30_000 });
@@ -1444,27 +1476,32 @@ test("standalone worker on 0.0.0.0 via a non-loopback host: chat-driven Browser 
       );
       if (!doomed || doomed === created)
         throw new Error("Second new tab view has no fresh tab id");
+      // Close a live tab, not one whose initial frame interest is still in flight.
+      await expect.poll(() => net.frameInterest(doomed)).toBeDefined();
+      await expect
+        .poll(() => net.frame(doomed), { timeout: 30_000 })
+        .toBeDefined();
       closedTabs.add(doomed);
       closedAt.set(doomed, Date.now());
       await alpha.request(`${browserEndpoint}tab`, {
         op: "close",
         tab_id: doomed,
       });
-      await expect(
-        browserView(page!).getByRole("heading", {
-          name: "This browser tab is closed",
-        }),
-      ).toBeVisible({ timeout: 30_000 });
+      // A live shell receives tab_closed and immediately prunes the view. The
+      // unavailable-runtime case below still exercises the closed-view UI.
+      await expect(browserView(page!)).toHaveAttribute(
+        "data-browser-tab-id",
+        tabA,
+        { timeout: 30_000 },
+      );
+      await expect(current).toContainText("Fixture login");
       await expect
         .poll(() => statusTabs().map((tab) => tab.tab_id))
         .not.toContain(doomed);
       await expect(
         panel.getByLabel(`${initial.length} browser tabs`),
       ).toBeVisible();
-      await picture(page!, info, "A07-closed-tab-view");
-      await page!
-        .getByRole("button", { name: "Close view", exact: true })
-        .click();
+      await picture(page!, info, "A07-external-close-returns-to-login");
       await expect(
         page!.locator(`[data-browser-tab-id="${doomed}"]`),
       ).toHaveCount(0);
@@ -1502,6 +1539,9 @@ test("standalone worker on 0.0.0.0 via a non-loopback host: chat-driven Browser 
         browserPane(page!, "Fixture login"),
         "chat one's Browser view must not show in chat two's tab strip",
       ).toHaveCount(0);
+      // Only the active tab has a panel. A leaked inactive tab would still
+      // make this chat's single-browser leaf offer the tab switcher.
+      await expect(browserTabSwitcher(page!)).toHaveCount(0);
       await picture(page!, info, "A08-second-chat-own-tab");
       const previousSecondImage = await frameImage(page!).getAttribute("src");
 
@@ -1517,6 +1557,7 @@ test("standalone worker on 0.0.0.0 via a non-loopback host: chat-driven Browser 
         browserPane(page!, "Second chat page"),
         "chat two's Browser view must not show in chat one's tab strip",
       ).toHaveCount(0);
+      await expect(browserTabSwitcher(page!)).toHaveCount(0);
       await picture(page!, info, "A09-switch-back-to-chat-one");
       const previousSecondInterest = net.interests.findLast(
         (entry) => entry.tab_id === tabB,
@@ -1569,6 +1610,7 @@ test("standalone worker on 0.0.0.0 via a non-loopback host: chat-driven Browser 
         at: restartReady,
         local: logClock(restartReady),
       });
+      const beforeRestore = net.requests.length;
       await page!.goto(`${alpha.origin}/?chat=${chatOne}`);
       await expect(composer(page!)).toBeVisible({ timeout: 30_000 });
       const stale = page!.locator(`[data-browser-tab-id="${tabA}"]`);
@@ -1601,6 +1643,31 @@ test("standalone worker on 0.0.0.0 via a non-loopback host: chat-driven Browser 
       ).toHaveCount(0);
       await picture(page!, info, "A10a-restart-stale-view-closed");
 
+      // Both views are stale after this worker restart. Dismiss chat two's
+      // view without launching Chrome or disturbing chat one's recovery.
+      await openChat(page!, "Alpha chat two");
+      const staleSecond = page!.locator(`[data-browser-tab-id="${tabB}"]`);
+      await expect(
+        staleSecond.getByRole("heading", {
+          name: "This browser tab is closed",
+        }),
+      ).toBeVisible();
+      await staleSecond
+        .getByRole("button", { name: "Close view", exact: true })
+        .click();
+      await expect(staleSecond).toHaveCount(0);
+      await expect(browserView(page!)).toHaveCount(0);
+      expect(net.status()?.running).toBe(false);
+      await openChat(page!, "Alpha chat one");
+      await expect(stale).toBeVisible();
+      expect(
+        net.requests
+          .slice(beforeRestore)
+          .filter(
+            ({ route, kind }) =>
+              route === "start" || (route === "tab" && kind === "new"),
+          ),
+      ).toEqual([]);
       await stale
         .getByRole("button", { name: "Open browser for this chat" })
         .click();
@@ -1634,9 +1701,10 @@ test("standalone worker on 0.0.0.0 via a non-loopback host: chat-driven Browser 
       await picture(page!, info, "A10b-recovered-signed-in");
 
       const before = site.visits.length;
-      await browseAndExpectAutoOpen(page!, site, say.check, {
+      const report = await browseAndExpectAutoOpen(page!, site, say.check, {
         railText: /\/check/,
       });
+      expect(report).toMatchObject({ tab_id: recovered });
       const fresh = await visibleBrowserTab(
         page!,
         net,
@@ -2389,19 +2457,33 @@ test("remote input receives keys and Chromium insertText Unicode", async ({
         await expect(sink).toBeFocused();
         await page.keyboard.insertText("?");
         await expect.poll(sent).toEqual(afterRecovery);
+        // The GUI must not forward a hit on the repaint button while the
+        // image is display-only, even though keyboard input is still live.
+        await expect(browserView(page)).toHaveAttribute(
+          "data-spatial-input",
+          "false",
+        );
+        const repaint = await framePoint(image, mapped, 100, 170);
+        await page.mouse.click(repaint.x, repaint.y);
+        expect(sent()).toEqual(afterRecovery);
       } finally {
         site.releaseInputBlock();
       }
-      await expect
-        .poll(events)
-        .toEqual([
-          ...recoveredTrace,
-          { kind: "layout-released", value: true },
-          { kind: "input", value: "a漢🙂!?c" },
-        ]);
+      const releasedTrace = [
+        ...recoveredTrace,
+        { kind: "layout-released", value: true },
+        { kind: "input", value: "a漢🙂!?c" },
+      ];
+      await expect.poll(events).toEqual(releasedTrace);
       const remapped = await spatialFrame(page, net, tab, url);
       expect(remapped.spatial_revision).not.toBe(mapped.spatial_revision);
       expect(sent()).toEqual(afterRecovery);
+      await sink.focus();
+      await page.keyboard.insertText("z");
+      await expect
+        .poll(events)
+        .toEqual([...releasedTrace, { kind: "input", value: "a漢🙂!?zc" }]);
+      await expect.poll(sent).toEqual([...afterRecovery, accepted("text")]);
     }
     await picture(page, info, "input-unicode");
   } catch (error) {

@@ -1246,7 +1246,9 @@ impl Hub {
             };
             state.remove(&lane);
             let mut topic = TopicState::new(next, None);
-            topic.gap_reason = Some(GapReason::RetentionBoundary);
+            if lane.1.topic != Topic::BrowserFrame {
+                topic.gap_reason = Some(GapReason::RetentionBoundary);
+            }
             state.topics.insert(lane.clone(), topic);
         }
         state.release_waiting_snapshot(&lane);
@@ -2111,6 +2113,12 @@ impl Subscription {
             seq: Seq(0),
         };
         let current = state.map_or(&absent, |s| &s.cursor);
+        // Withdrawing a frame is not a replay gap: the target may already be gone.
+        if self.lane.1.topic == Topic::BrowserFrame
+            && state.is_none_or(|s| s.snapshot.is_none() && s.gap_reason.is_none())
+        {
+            self.cursor = None;
+        }
         if let Some(cursor) = &self.cursor {
             if cursor == current && self.chunk.is_none() {
                 return None;
@@ -3827,6 +3835,44 @@ mod tests {
 
     async fn idle(conn: &mut Connection, wait: Duration) -> bool {
         tokio::time::timeout(wait, conn.next()).await.is_err()
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn withdrawn_frame_is_unavailable_without_a_reset_and_recovers_on_the_same_interest() {
+        let hub = Arc::new(Hub::new());
+        let frame = frame_key("retired");
+        let sibling = frame_key("live");
+        let p = principal("viewer");
+        let (mut conn, id) = open(&hub, &p).await;
+        hub.commit_with_fresh_snapshots(
+            &p,
+            credited(&id, 1, vec![(frame.clone(), Some(1)), (sibling.clone(), Some(1))]),
+            |_| Ok(Partition::Project),
+            |_| true,
+        ).unwrap();
+        ack(&mut conn, 1).await;
+        hub.replace(Partition::Project, frame.clone(), &json!("old")).unwrap();
+        let old = next(&mut conn).await;
+        assert_eq!(old.payload, json!("old"));
+        hub.checkpoint_unavailable(Partition::Project, frame.clone());
+        let loss = next(&mut conn).await;
+        assert_eq!(loss.data_type, DataType::Unavailable);
+        assert_eq!(loss.scope, frame.scope);
+        assert_eq!(loss.payload["code"], "unavailable");
+        hub.replace(Partition::Project, sibling.clone(), &json!("independent")).unwrap();
+        let other = next(&mut conn).await;
+        assert_eq!(other.scope, sibling.scope);
+        assert_eq!(other.payload, json!("independent"));
+        hub.ack(&p, &frame_ack(&id, &frame, old.seq)).unwrap();
+        hub.replace(Partition::Project, frame.clone(), &json!("fresh")).unwrap();
+        let fresh = next(&mut conn).await;
+        assert_eq!(fresh.data_type, DataType::Snapshot);
+        assert_eq!(fresh.payload, json!("fresh"));
+        assert!(fresh.seq > old.seq);
+        hub.forget(Partition::Project, &frame);
+        let closed = next(&mut conn).await;
+        assert_eq!(closed.data_type, DataType::Unavailable);
+        assert_eq!(closed.scope, frame.scope);
     }
 
     #[tokio::test(start_paused = true)]

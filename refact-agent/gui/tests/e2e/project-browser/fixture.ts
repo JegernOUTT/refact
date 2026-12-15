@@ -56,6 +56,15 @@ type BrowserBusError = {
 };
 export type BrowserBusObservation =
   | { type: "hello" }
+  | {
+      type: "diagnostic";
+      topic: string;
+      at: number;
+      code: string;
+      request_id?: number;
+      resource_id?: string;
+      chat_id?: string;
+    }
   | { type: "frame"; frame: BrowserFrame }
   | { type: "status"; status: BrowserStatus }
   | { type: "error"; error: BrowserBusError };
@@ -141,21 +150,40 @@ export function installBrowserBusObserver() {
       };
       const read = async (record: Wire) => {
         if (record.type === "hello") await report({ type: "hello" });
+        if (record.type === "gap" && record.topic === "browser.frame")
+          await report({
+            type: "diagnostic",
+            topic: record.topic,
+            at: Date.now(),
+            code: (record.payload as { reason: string }).reason,
+            resource_id: record.scope?.resource_id,
+          });
         if (record.type === "topic_error") {
           const error = record.payload as {
             topic: string;
-            scope?: Wire["scope"];
+            scope?: Wire["scope"] & { chat_id?: string };
             code: string;
+            request_id?: number;
           };
+          const at = Date.now();
           if (error.topic === "browser.frame")
             await report({
               type: "error",
               error: {
                 tab_id: error.scope?.resource_id ?? "",
                 code: error.code,
-                at: Date.now(),
+                at,
               },
             });
+          await report({
+            type: "diagnostic",
+            topic: error.topic,
+            at,
+            code: error.code,
+            resource_id: error.scope?.resource_id,
+            chat_id: error.scope?.chat_id,
+            request_id: error.request_id,
+          });
         }
         if (
           record.topic !== "browser.status" &&

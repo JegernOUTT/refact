@@ -1402,9 +1402,21 @@ async fn nested_call_result_is_usable_in_script() {
     assert_eq!(m[0].extra["python"]["calls_total"], 1);
 }
 
+#[test]
+fn failed_shared_frame_delivery_suppresses_the_selected_chrome_hint() {
+    let hint = Some(json!({"open_browser_tab":true,"runtime_id":"rt","tab_id":"selected"}));
+    let spilled = HostResult::Ok(json!({"ok":true,"artifact":{"path":"result.json"}}));
+    assert_eq!(delivered_chrome_hint(&spilled, hint.clone()), hint);
+    let failed = HostResult::Err {
+        exc_type: "RuntimeError".into(),
+        message: "Cannot store complete nested result".into(),
+    };
+    assert_eq!(delivered_chrome_hint(&failed, hint), None);
+}
+
 #[tokio::test]
 async fn only_a_completed_builtin_chrome_call_can_open_a_project_tab_from_python() {
-    struct BrowserProbe(&'static str);
+    struct BrowserProbe(&'static str, Arc<AtomicBool>);
 
     #[async_trait]
     impl Tool for BrowserProbe {
@@ -1417,6 +1429,9 @@ async fn only_a_completed_builtin_chrome_call_can_open_a_project_tab_from_python
             let mut result = ChatMessage::new("tool".into(), "browser output".into());
             result.tool_call_id = id.clone();
             let tab = args["tab"].as_str().unwrap();
+            if self.0 == "not_chrome" && tab == "close" {
+                self.1.store(false, Ordering::Release);
+            }
             result.tool_failed = Some(tab == "failed");
             if tab != "closed" {
                 result.extra.insert(
@@ -1435,18 +1450,33 @@ async fn only_a_completed_builtin_chrome_call_can_open_a_project_tab_from_python
         }
     }
 
-    let (_dir, mut app, _) = fixture().await;
+    let (_dir, mut app, ccx) = fixture().await;
+    let live = Arc::new(AtomicBool::new(true));
+    let observed = live.clone();
     app.tool_registry = Arc::new(crate::app_state::AppToolRegistry::with_fixture_tool_factory(
         app.gcx.clone(),
-        Arc::new(|| vec![
+        Arc::new(move || vec![
             Box::new(ToolPython::default()),
-            Box::new(BrowserProbe("chrome")),
-            Box::new(BrowserProbe("not_chrome")),
+            Box::new(BrowserProbe("chrome", observed.clone())),
+            Box::new(BrowserProbe("not_chrome", observed.clone())),
         ]),
     ));
     let code = "await chrome(tab='first')\nr = await chrome(tab='second')\nr";
-    let messages = execute(app.clone(), &[call("outer", code, false)]).await;
-    let reply = &messages[0];
+    ccx.lock().await.app = app.clone();
+    let outer = |id: &str, code: &str| {
+        let args = HashMap::from([("code".to_owned(), json!(code))]);
+        let ccx = ccx.clone();
+        let id = id.to_string();
+        let live = live.clone();
+        async move {
+            let (_, messages) = LIVE_BROWSER_TAB.scope(live, ToolPython::default().tool_execute(ccx, &id, &args)).await.unwrap();
+            let ContextEnum::ChatMessage(reply) = messages.into_iter().next().unwrap() else {
+                panic!("expected Python reply");
+            };
+            reply
+        }
+    };
+    let reply = outer("outer", code).await;
     assert_eq!(reply.tool_call_id, "outer");
     assert_eq!(reply.tool_failed, Some(false), "{reply:?}");
     assert_eq!(reply.extra["python"]["calls"][1]["status"], "ok");
@@ -1466,13 +1496,97 @@ async fn only_a_completed_builtin_chrome_call_can_open_a_project_tab_from_python
         ("closed", "await chrome(tab='old')\nawait chrome(tab='closed')", false),
         ("raised", "await chrome(tab='old')\nraise ValueError('stop')", true),
     ] {
-        let messages = execute(app.clone(), &[call(id, code, false)]).await;
-        let reply = &messages[0];
+        let reply = outer(id, code).await;
         assert_eq!(reply.tool_failed, Some(failed), "{id}: {reply:?}");
         if id == "rejected" {
             assert_eq!(reply.extra["python"]["calls"][0]["status"], "failed");
         }
         assert!(!reply.extra.contains_key("browser_project"), "{id}: {reply:?}");
+    }
+    let stale = outer("retired", "await chrome(tab='second')\nawait not_chrome(tab='close')").await;
+    assert_eq!(stale.tool_failed, Some(false), "{stale:?}");
+    assert_eq!(stale.extra["python"]["calls"][0]["status"], "ok");
+    assert!(!live.load(Ordering::Acquire));
+    assert!(!stale.extra.contains_key("browser_project"));
+
+    let missing = execute(app, &[call("unregistered", code, false)]).await;
+    assert_eq!(missing[0].tool_failed, Some(false));
+    assert!(!missing[0].extra.contains_key("browser_project"));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "requires REFACT_BROWSER_E2E=1 and Chrome"]
+async fn python_chrome_hint_follows_the_live_tab_through_an_unrelated_await() {
+    use crate::integrations::browser_runtime::{project_browser, BrowserLaunchOptions};
+    use refact_tools::tools::tool_chrome::ToolChrome;
+
+    assert_eq!(std::env::var("REFACT_BROWSER_E2E").as_deref(), Ok("1"));
+    let (dir, mut app, _) = fixture().await;
+    let entered = Arc::new(tokio::sync::Notify::new());
+    let release = Arc::new(tokio::sync::Notify::new());
+    let (started, resume) = (entered.clone(), release.clone());
+    app.tool_registry = Arc::new(crate::app_state::AppToolRegistry::with_fixture_tool_factory(
+        app.gcx.clone(),
+        Arc::new(move || vec![
+            Box::new(ToolPython::default()),
+            Box::new(ToolChrome::default()),
+            Box::new(GateProbe { entered: started.clone(), release: resume.clone() }),
+        ]),
+    ));
+    let scope = project_browser::ProjectBrowserScope::from_source_root(&dir.path().join("project")).unwrap();
+    let browser = project_browser::ensure_project_runtime(
+        &app, &scope, BrowserLaunchOptions::headless(true),
+        std::time::Instant::now() + project_browser::PROJECT_ENSURE_TIMEOUT,
+    ).await.unwrap();
+    let runtime = browser.runtime.clone();
+    let run = async {
+        for action in ["keep", "close", "retire"] {
+            let tab = {
+                let mut rt = runtime.lock().await;
+                tokio::task::block_in_place(|| project_browser::open_project_tab(&mut rt, Some("python-test")).unwrap())
+            };
+            let tab_id = tab.get_target_id().clone();
+            let code = format!("r = await chrome(request={{'target': {{'type': 'id', 'id': '{tab_id}'}}, 'page_context': 'none', 'steps': [{{'action': 'page_content'}}]}})\nassert r['ok'], r['text']\nawait gate_probe()");
+            let calls = [call(action, &code, false)];
+            let execution = execute(app.clone(), &calls);
+            tokio::pin!(execution);
+            tokio::select! {
+                _ = entered.notified() => {},
+                early = &mut execution => panic!("did not reach the second tool: {early:?}"),
+            }
+            let owner = runtime.lock().await.ownership.clone();
+            assert!(owner.has_tab(&tab_id) && owner.is_current_generation());
+            if action == "close" {
+                assert!(tokio::task::block_in_place(|| tab.close(false).unwrap()));
+                runtime.lock().await.select_tab_after_close(&tab_id);
+                assert!(!owner.has_tab(&tab_id));
+            } else if action == "retire" {
+                assert!(project_browser::stop_project_runtime(&app, &scope).await);
+                assert!(!owner.is_current_generation());
+            }
+            release.notify_one();
+            let replies = execution.await;
+            let reply = &replies[0];
+            assert_eq!(reply.tool_call_id, action);
+            assert_eq!(reply.tool_failed, Some(false), "{reply:?}");
+            assert_eq!(reply.extra["python"]["calls"][1]["status"], "ok");
+            if action == "keep" {
+                let hint = &reply.extra["browser_project"];
+                assert_eq!(hint["open_browser_tab"], true);
+                assert_eq!(hint["runtime_id"], browser.runtime_id);
+                assert_eq!(hint["tab_id"], tab_id);
+            } else {
+                assert!(!reply.extra.contains_key("browser_project"), "{action}");
+            }
+        }
+    };
+    use futures::FutureExt;
+    let outcome = std::panic::AssertUnwindSafe(run).catch_unwind().await;
+    release.notify_waiters();
+    drop((browser, runtime));
+    project_browser::stop_project_runtime(&app, &scope).await;
+    if let Err(panic) = outcome {
+        std::panic::resume_unwind(panic);
     }
 }
 
