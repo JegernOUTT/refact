@@ -263,6 +263,7 @@ export function createWorkspaceSync(
       dispatch(received);
       const state = getState();
       if (
+        started &&
         !state.workspaceSync.closedResource &&
         !state.workspace.tabs.length &&
         state.pages.at(-1)?.name === "chat"
@@ -482,8 +483,11 @@ export function createWorkspaceSync(
         unavailable = true;
         started = false;
         fail("denied", error);
+        status();
         install([], new Set());
-      } else fail("load", error);
+        return;
+      }
+      fail("load", error);
       status();
     }
   }

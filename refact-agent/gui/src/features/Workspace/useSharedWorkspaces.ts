@@ -88,8 +88,10 @@ export function useSharedWorkspaces(ready: boolean) {
   return {
     pending:
       !!scope &&
-      (loaded !== scope || (!status.ready && status.issue === "load")),
-    issue: scope ? status.issue : undefined,
+      (loaded !== scope ||
+        (!status.ready &&
+          (status.issue === "load" || status.issue === "denied"))),
+    issue: scope && loaded === scope ? status.issue : undefined,
     volatile: status.volatile,
     canSaveCopy: status.canSaveCopy,
     saveCopy: () => void sync.current?.saveCopy(),

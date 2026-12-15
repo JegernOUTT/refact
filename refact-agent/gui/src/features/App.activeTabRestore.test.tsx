@@ -1,5 +1,6 @@
 import { http, HttpResponse } from "msw";
-import { act } from "react-dom/test-utils";
+import { act as rtlAct } from "@testing-library/react";
+import type { act as DomAct } from "react-dom/test-utils";
 import { afterEach, describe, expect, it, vi } from "vitest";
 
 import { appBus, taskMeta } from "../__tests__/appBusFixture";
@@ -7,6 +8,10 @@ import { setUpStore } from "../app/store";
 import type { TaskMeta } from "../services/refact/tasks";
 import { setBackendStatus } from "./Connection";
 import { InnerApp } from "./App";
+import { setEventBusAccount } from "../services/refact/eventBus/account";
+import { openLocalWorkspace } from "../utils/contentRoutes";
+import { renameWorkspace } from "./Workspace/namedWorkspaces";
+import { provideSessionPermissions } from "./Auth/AuthGate/authPermissions";
 import { selectFocusedWorkspaceSurfaceKey } from "./Workspace/workspaceSlice";
 import { makeSurfaceKey } from "./Workspace/surfaceKey";
 import {
@@ -18,7 +23,7 @@ import {
   setProjectStorageNamespace,
   setProjectStorageNamespaceFromProjectInfo,
 } from "../utils/chatUiPersistence";
-import { render, screen, waitFor } from "../utils/test-utils";
+import { fireEvent, render, screen, waitFor } from "../utils/test-utils";
 import {
   chatLinks,
   chatSessionAbort,
@@ -28,6 +33,8 @@ import {
   noCompletions,
   server,
 } from "../utils/mockServer";
+
+const act = rtlAct as typeof DomAct;
 
 vi.mock("./Tasks/TaskWorkspace", async () => {
   const React = await vi.importActual<typeof import("react")>("react");
@@ -212,6 +219,132 @@ afterEach(() => {
 });
 
 describe("App active tab restore", () => {
+  it.each([401, 403])(
+    "keeps the active address and blocks the composer on a catalog %i until readmission",
+    async (status) => {
+      window.history.replaceState(null, "", "/");
+      const account = { id: "a1", role: "admin", username: "alice" } as const;
+      setEventBusAccount(account);
+      const callers: (string | null)[] = [];
+      let denied = false;
+      const id = "private-chat";
+      const tab = `chat:${id}`;
+      const team = {
+        id: "team",
+        name: "Review",
+        revision: 1,
+        layout: { tabs: [], groups: {}, activeTabId: null },
+      };
+      const writes: unknown[] = [];
+      const setItem = sessionStorage.setItem.bind(sessionStorage);
+      const storage = vi
+        .spyOn(sessionStorage, "setItem")
+        .mockImplementation((key, value) => {
+          if (status === 403 && key.startsWith("refact:workspace-edits:"))
+            throw new DOMException("Quota exceeded", "QuotaExceededError");
+          setItem(key, value);
+        });
+      server.use(
+        ...appHandlers,
+        http.get("*/v1/workspaces", ({ request }) => {
+          callers.push(request.headers.get("x-refact-workspace-caller"));
+          return denied
+            ? new HttpResponse(null, { status })
+            : HttpResponse.json({
+                workspaces: [
+                  {
+                    id: "default",
+                    name: "Default",
+                    revision: 1,
+                    layout: { tabs: [tab], activeTabId: tab, groups: {} },
+                  },
+                  team,
+                ],
+              });
+        }),
+        http.put("*/v1/workspaces/team", async ({ request }) => {
+          writes.push(await request.json());
+          return HttpResponse.json({ ...team, name: "Edited", revision: 2 });
+        }),
+      );
+      const store = setUpStore({
+        config: {
+          host: "web",
+          engineServed: true,
+          surface: "workspace",
+          lspPort: 0,
+          themeProps: {},
+        },
+        pages: [{ name: "history" }],
+      });
+      store.dispatch(setBackendStatus({ status: "online" }));
+      appBus().start(store);
+      const view = render(
+        provideSessionPermissions(
+          {
+            mode: "on",
+            caller: { kind: "account", account },
+            workspaceSyncAllowed: true,
+          },
+          <InnerApp />,
+        ),
+        { store },
+      );
+      try {
+        await waitFor(() =>
+          expect(store.getState().workspaceSync.ready).toBe(true),
+        );
+        act(() => {
+          store.dispatch(openLocalWorkspace("default"));
+        });
+        await waitFor(() => expect(window.location.hash).toBe(`#/chat/${id}`));
+        expect(await screen.findByTestId("chat-form-textarea")).toBeVisible();
+        denied = true;
+        act(() => {
+          store.dispatch(renameWorkspace({ id: "team", name: "Edited" }));
+          fireEvent.focus(window);
+        });
+        await waitFor(() =>
+          expect(store.getState().workspaceSync.issue).toBe("denied"),
+        );
+        expect(store.getState().workspaceSync.ready).toBe(false);
+        expect(store.getState().workspace.tabs).toEqual([]);
+        expect(window.location.hash).toBe(`#/chat/${id}`);
+        expect(screen.queryByTestId("chat-form-textarea")).toBeNull();
+        expect(screen.queryByRole("button", { name: "New Chat" })).toBeNull();
+        expect(screen.getByText("Workspace access denied")).toBeVisible();
+        expect(writes).toEqual([]);
+        const warning = screen.queryByText(
+          "Reloading this tab will lose unsaved edits.",
+        );
+        if (status === 403) {
+          expect(store.getState().workspaceSync.volatile).toBe(true);
+          expect(warning).toBeVisible();
+        } else expect(warning).toBeNull();
+        const retry = screen.getByRole("button", { name: "Retry sync" });
+        denied = false;
+        await view.user.click(retry);
+        await waitFor(() =>
+          expect(store.getState().workspaceSync.ready).toBe(true),
+        );
+        expect(await screen.findByTestId("chat-form-textarea")).toBeVisible();
+        expect(selectFocusedWorkspaceSurfaceKey(store.getState())).toBe(tab);
+        expect(window.location.hash).toBe(`#/chat/${id}`);
+        await waitFor(() =>
+          expect(writes).toEqual([
+            { name: "Edited", revision: 1, layout: team.layout },
+          ]),
+        );
+        expect(callers).toEqual(Array<string>(3).fill("on:admin:a1"));
+      } finally {
+        storage.mockRestore();
+        view.unmount();
+        setEventBusAccount(null);
+        window.history.replaceState(null, "", "/");
+      }
+    },
+  );
+
   it("resets active-tab restore refs when the project namespace changes", async () => {
     server.use(...appHandlers);
     const namespaceA = saveProjectAState();

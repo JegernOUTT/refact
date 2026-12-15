@@ -649,9 +649,18 @@ const WorkspaceApp: React.FC<AppProps> = ({ style }: AppProps) => {
       {restrictedStartup ? (
         restrictedStartup
       ) : shared.pending ? (
-        shared.issue === "load" ? (
+        shared.issue === "load" || shared.issue === "denied" ? (
           <ErrorState
-            title="Couldn’t load shared workspaces"
+            title={
+              shared.issue === "denied"
+                ? "Workspace access denied"
+                : "Couldn’t load shared workspaces"
+            }
+            description={
+              shared.volatile
+                ? "Reloading this tab will lose unsaved edits."
+                : undefined
+            }
             retry={
               <Button onClick={() => shared.recover(false)}>Retry sync</Button>
             }
