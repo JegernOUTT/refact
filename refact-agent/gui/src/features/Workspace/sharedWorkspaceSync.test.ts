@@ -1,4 +1,5 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
+import { chatSnapshot } from "../../__tests__/chatBusFixture";
 import { setUpStore } from "../../app/store";
 import {
   accountChanged,
@@ -6,7 +7,11 @@ import {
 } from "../../services/refact/eventBus/account";
 import { setProjectStorageNamespace } from "../../utils/chatUiPersistence";
 import { openRailApp } from "../Apps/appsSlice";
-import { createChatWithId, newOrdinaryChat } from "../Chat/Thread";
+import {
+  applyChatEvent,
+  createChatWithId,
+  newOrdinaryChat,
+} from "../Chat/Thread";
 import { setCurrentProjectInfo } from "../Chat/currentProject";
 import {
   createWorkspace,
@@ -29,6 +34,7 @@ import {
 } from "./sharedWorkspaceApi";
 import { createWorkspaceSync } from "./sharedWorkspaceSync";
 import {
+  closePaneTab,
   selectVisibleSurfaceKeys,
   selectVisibleThreadIds,
   showBrowserTabForChat,
@@ -180,6 +186,197 @@ describe("shared workspaces", () => {
       ).toMatchObject({ activeTabId: "chat:first" });
     },
   );
+
+  const bindingId = "22222222-2222-4222-8222-222222222222";
+  const appId = "11111111-1111-4111-8111-111111111111";
+  const appKey = `app:${bindingId}`;
+  function appSnapshot(pinned = true) {
+    const snapshot = chatSnapshot("alpha");
+    const chat = { kind: "leaf", tabs: [{ kind: "chat", ref: "self" }] };
+    snapshot.thread.app_workspace = {
+      schema_version: 1,
+      revision: 7,
+      bindings: [
+        { binding_id: bindingId, app_id: appId, params: {}, state: {} },
+      ],
+      layout: pinned
+        ? {
+            kind: "split",
+            direction: "horizontal",
+            sizes: [0.7, 0.3],
+            children: [
+              chat,
+              { kind: "leaf", tabs: [{ kind: "app", binding_id: bindingId }] },
+            ],
+          }
+        : chat,
+    };
+    return applyChatEvent(snapshot);
+  }
+
+  it.each(["catalog", "chat"])(
+    "restores the pinned app on refresh when the %s loads first",
+    async (first) => {
+      const api = service(entry());
+      const { store, sync } = client(api);
+      if (first === "chat") {
+        store.dispatch(createChatWithId({ id: "alpha" }));
+        store.dispatch(appSnapshot());
+      }
+      await sync.open("default", () => false);
+      if (first === "catalog") store.dispatch(appSnapshot());
+      expect(store.getState().apps.views[appKey]).toMatchObject({
+        chatId: "alpha",
+        appId,
+        bindingId,
+      });
+      expect(selectVisibleSurfaceKeys(store.getState())).toEqual([
+        "chat:alpha",
+        appKey,
+      ]);
+      expect(
+        store.getState().workspace.groups["chat:alpha"]?.root,
+      ).toMatchObject({ sizes: [0.7, 0.3] });
+      store.dispatch(setDockWidth(456));
+      await sync.save();
+      expect(api.save).not.toHaveBeenCalled();
+    },
+  );
+
+  it.each(["unpinned", "workspace copy", "member"])(
+    "does not infer a pin from a binding alone: %s",
+    async (kind) => {
+      if (kind === "member") setEventBusAccount({ id: "alice", role: "user" });
+      const api =
+        kind === "workspace copy"
+          ? service(entry(), entry("team", "Team"))
+          : service(entry());
+      const { store, sync } = client(api);
+      await sync.open("default", () => false);
+      store.dispatch(appSnapshot(kind !== "unpinned"));
+      expect(store.getState().apps.views[appKey]?.chatId).toBe("alpha");
+      expect(selectVisibleSurfaceKeys(store.getState())).toEqual([
+        "chat:alpha",
+      ]);
+      await sync.save();
+      expect(api.save).not.toHaveBeenCalled();
+    },
+  );
+
+  it.each(["remote before", "remote after", "local before"])(
+    "honors an unpin (%s the first chat snapshot)",
+    async (timing) => {
+      const saved = entry();
+      const group = saved.layout.groups["chat:alpha"];
+      if (!group) throw new Error("Missing chat pane");
+      group.root = {
+        kind: "split",
+        id: "n2",
+        dir: "col",
+        sizes: [0.4, 0.6],
+        children: [
+          { kind: "leaf", id: "n1", tabIds: [appKey], activeTabId: appKey },
+          group.root,
+        ],
+      };
+      const api = service(saved);
+      const { store, sync } = client(api);
+      await sync.open("default", () => false);
+      if (timing === "remote after") store.dispatch(appSnapshot());
+      expect(store.getState().workspace.groups["chat:alpha"]).toEqual(group);
+      if (timing === "local before") {
+        store.dispatch(
+          closePaneTab({
+            tabId: "chat:alpha",
+            leafId: "n1",
+            surfaceKey: appKey,
+          }),
+        );
+        await sync.save();
+        expect(api.save).toHaveBeenCalledTimes(1);
+        api.save.mockClear();
+      } else {
+        api.data.set("default", { ...entry(), revision: 2 });
+        await sync.refresh();
+      }
+      store.dispatch(appSnapshot());
+      expect(selectVisibleSurfaceKeys(store.getState())).toEqual([
+        "chat:alpha",
+      ]);
+      await sync.save();
+      expect(api.save).not.toHaveBeenCalled();
+    },
+  );
+
+  it("keeps recovered app panes when a peer renames the workspace", async () => {
+    const api = service(
+      entry("default", "Default", "beta"),
+      entry("team", "Team"),
+    );
+    const { store, sync } = client(api);
+    await sync.open("team", () => false);
+    store.dispatch(appSnapshot());
+    expect(selectVisibleSurfaceKeys(store.getState())).toEqual([
+      "chat:alpha",
+      appKey,
+    ]);
+    api.data.set("team", { ...entry("team", "Renamed"), revision: 2 });
+    await sync.refresh();
+    expect(store.getState().workspace.catalog?.activeName).toBe("Renamed");
+    expect(selectVisibleSurfaceKeys(store.getState())).toEqual([
+      "chat:alpha",
+      appKey,
+    ]);
+    expect(api.save).not.toHaveBeenCalled();
+
+    store.dispatch(renameWorkspace({ id: "team", name: "Reviewed" }));
+    await sync.save();
+    expect(api.data.get("team")?.layout.groups["chat:alpha"]?.root.kind).toBe(
+      "split",
+    );
+    api.data.set("team", { ...entry("team", "Reviewed"), revision: 4 });
+    await sync.refresh();
+    expect(selectVisibleSurfaceKeys(store.getState())).toEqual(["chat:alpha"]);
+    expect(api.save).toHaveBeenCalledTimes(1);
+  });
+
+  it("keeps a neighboring split visible when recovering a pin from a tabbed chat", async () => {
+    const saved = entry();
+    const group = saved.layout.groups["chat:alpha"];
+    if (group?.root.kind !== "leaf") throw new Error("Missing chat pane");
+    group.root.tabIds.push("chat:beta");
+    group.root = {
+      kind: "split",
+      id: "n2",
+      dir: "col",
+      sizes: [0.6, 0.4],
+      children: [
+        group.root,
+        {
+          kind: "leaf",
+          id: "n1",
+          tabIds: ["chat:gamma"],
+          activeTabId: "chat:gamma",
+        },
+      ],
+    };
+    const api = service(saved);
+    const { store, sync } = client(api);
+    await sync.open("default", () => false);
+    store.dispatch(appSnapshot());
+    expect(selectVisibleSurfaceKeys(store.getState())).toEqual([
+      "chat:alpha",
+      appKey,
+      "chat:gamma",
+    ]);
+    expect(store.getState().workspace.groups["chat:alpha"]?.root).toMatchObject(
+      { dir: "col", sizes: [0.6, 0.4] },
+    );
+    await sync.save();
+    expect(api.save).not.toHaveBeenCalled();
+    store.dispatch(setActiveTab("chat:beta"));
+    expect(selectVisibleSurfaceKeys(store.getState())).toEqual(["chat:beta"]);
+  });
 
   it("still saves the host's browser layout", async () => {
     const api = service(entry());

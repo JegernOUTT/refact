@@ -20,6 +20,7 @@ export const sharedWorkspacesReceived = createAction<{
   workspace: WorkspaceState;
   chats: { id: string; title?: string }[];
   removed: string[];
+  catalogAppKeys?: { id: string; keys: string[] }[];
 }>("sharedWorkspaces/received");
 export const workspaceSyncChanged = createAction<WorkspaceSyncStatus>(
   "sharedWorkspaces/status",

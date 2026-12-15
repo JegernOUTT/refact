@@ -122,13 +122,19 @@ const projectLayout = (root: PaneNode, chatId: string, entry: Entry) =>
     new Set(entry.desired.bindings.map((binding) => binding.binding_id)),
   );
 
+type StoreReader = { getState: () => RootState };
+const restoring = new WeakSet<StoreReader["getState"]>();
+export const isRestoringAppWorkspace = (store: StoreReader) =>
+  restoring.has(store.getState);
+
 /** One latest-desired queue per store, endpoint and trajectory. Acks never restore UI. */
 export const appWorkspacePersistenceMiddleware: Middleware = (api) => {
   const dispatch = api.dispatch as AppDispatch;
-  const getState = () => api.getState() as RootState;
+  const reader: StoreReader = api;
+  const getState = reader.getState;
   let scope = "";
   let entries = new Map<string, Entry>();
-  let restoring = false;
+  const catalogApps = new Map<string, Set<string>>();
   const pendingOpens = new Map<
     string,
     {
@@ -146,6 +152,7 @@ export const appWorkspacePersistenceMiddleware: Middleware = (api) => {
       if (entry.timer) clearTimeout(entry.timer);
     scope = nextScope;
     entries = new Map();
+    catalogApps.clear();
     pendingOpens.clear();
   };
   const reconcile = (
@@ -413,7 +420,7 @@ export const appWorkspacePersistenceMiddleware: Middleware = (api) => {
     const workspaceId = selectActiveWorkspaceId(state);
     if (entry.restoredIn === workspaceId || !selectChatRoots(state).has(chatId))
       return;
-    restoring = true;
+    restoring.add(getState);
     try {
       for (const binding of entry.desired.bindings)
         dispatch(
@@ -431,18 +438,33 @@ export const appWorkspacePersistenceMiddleware: Middleware = (api) => {
         workspaceHasSurface(layout, `chat:${chatId}`),
       );
       // A portable layout is a one-time restore, not a template for every copy.
+      const managed = catalogApps.get(workspaceId);
+      const missingOnly =
+        "workspaceSync" in state &&
+        state.workspaceSync.enabled &&
+        (!state.workspaceSync.ready ||
+          managed !== undefined ||
+          state.workspaceSync.savedIds.includes(workspaceId));
       if (
         !shared &&
-        !(
-          "workspaceSync" in state &&
-          state.workspaceSync.savedIds.includes(workspaceId)
-        ) &&
-        entry.restoreLayout
+        entry.restoreLayout &&
+        (!missingOnly || canSubscribe("apps.views"))
       ) {
         const root = appLayoutToPane(entry.desired.layout, chatId);
         let leaf = root;
         while (leaf.kind === "split") leaf = leaf.children[0];
-        dispatch(restoreAppWorkspace({ chatId, root, focusedLeafId: leaf.id }));
+        if (
+          !missingOnly ||
+          !collectTabIds(root).some((key) => managed?.has(key))
+        )
+          dispatch(
+            restoreAppWorkspace({
+              chatId,
+              root,
+              focusedLeafId: leaf.id,
+              missingOnly,
+            }),
+          );
       }
       const local = selectChatRoots(getState()).get(chatId);
       const layout = local && projectLayout(local, chatId, entry);
@@ -450,7 +472,7 @@ export const appWorkspacePersistenceMiddleware: Middleware = (api) => {
       entry.restoreLayout = false;
       entry.restoredIn = workspaceId;
     } finally {
-      restoring = false;
+      restoring.delete(getState);
     }
   };
   return (next) => (action) => {
@@ -460,12 +482,27 @@ export const appWorkspacePersistenceMiddleware: Middleware = (api) => {
     }
     reset();
     const before = getState();
+    if (
+      sharedWorkspacesReceived.match(action) &&
+      action.payload.catalogAppKeys
+    ) {
+      // Once the catalog has placed an app, a missing pane means it was unpinned.
+      if (!before.workspaceSync.ready) catalogApps.clear();
+      const live = new Set(action.payload.catalogAppKeys.map(({ id }) => id));
+      for (const id of catalogApps.keys())
+        if (!live.has(id)) catalogApps.delete(id);
+      for (const { id, keys } of action.payload.catalogAppKeys) {
+        const seen = catalogApps.get(id) ?? new Set<string>();
+        for (const key of keys) seen.add(key);
+        catalogApps.set(id, seen);
+      }
+    }
     if (switchToThread.match(action)) {
       for (const [chatId, entry] of entries) void save(chatId, entry);
     }
     const result = next(action);
     reset();
-    if (restoring) return result;
+    if (restoring.has(getState)) return result;
     const state = getState();
     const workspaceId = selectActiveWorkspaceId(state);
     const switched =
@@ -504,11 +541,13 @@ export const appWorkspacePersistenceMiddleware: Middleware = (api) => {
       before.config !== state.config
     ) {
       const roots = selectChatRoots(state);
+      const loadingCatalog = sharedWorkspacesReceived.match(action);
       for (const chatId of state.chat.open_thread_ids) {
         if (!roots.has(chatId) && !entries.has(chatId)) continue;
         const entry = entryFor(chatId);
         if (!entry) continue;
         if (!roots.has(chatId) || switched) entry.restoredIn = undefined;
+        if (loadingCatalog) entry.restoreLayout = true;
         if (
           roots.has(chatId) &&
           selectRuntimeById(state, chatId)?.snapshot_received

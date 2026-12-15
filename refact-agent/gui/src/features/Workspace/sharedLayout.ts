@@ -158,6 +158,7 @@ export function receiveCatalog(
   state: RootState,
   records: SharedWorkspace[],
   keepLocal: ReadonlySet<string>,
+  previousCatalog: ReadonlyMap<string, SavedWorkspace>,
 ) {
   const local = selectNamedWorkspaces(state);
   const byId = new Map(local.map((entry) => [entry.id, entry]));
@@ -225,6 +226,12 @@ export function receiveCatalog(
     workspace.zoomedSurface = zoom;
   return sharedWorkspacesReceived({
     workspace,
+    catalogAppKeys: records.map(({ id, layout }) => {
+      const previous = previousCatalog.get(id);
+      const keys = surfaces(layout);
+      if (previous) for (const key of surfaces(previous.layout)) keys.add(key);
+      return { id, keys: [...keys].filter(isAppSurface) };
+    }),
     chats: [...after].map((id) => ({
       id,
       title: Object.prototype.hasOwnProperty.call(state.history.chats, id)

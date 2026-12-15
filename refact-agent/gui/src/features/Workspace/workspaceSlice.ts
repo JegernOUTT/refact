@@ -2103,11 +2103,12 @@ export const workspaceSlice = createSlice({
         chatId: string;
         root: PaneNode;
         focusedLeafId: string;
+        missingOnly?: boolean;
       }>,
     ) => {
       const key = `chat:${action.payload.chatId}`;
-      const owner = findGroupWithSurface(state, key);
-      const scope = owner && scopeForSurface(owner[1].root, key);
+      let owner = findGroupWithSurface(state, key);
+      let scope = owner && scopeForSurface(owner[1].root, key);
       const restored = collectTabIds(action.payload.root);
       if (
         !restored.includes(key) ||
@@ -2127,8 +2128,38 @@ export const workspaceSlice = createSlice({
         !state.activeTabId ||
         focusedWorkspaceChatId(state) === action.payload.chatId;
       if (state.catalog && !owner && !state.tabs.includes(key)) return;
+      if (action.payload.missingOnly) {
+        if (!restored.some(isAppSurface)) return;
+        if (scope && collectTabIds(scope.root).some(isAppSurface)) return;
+        if (owner && !scope && owner[1].root.kind === "split") {
+          const [tabId, group] = owner;
+          const leaf = findLeafByTab(group.root, key);
+          if (leaf?.activeTabId === key) {
+            const peers = leaf.tabIds.filter(
+              (tab) => tab !== key && isChatSurface(tab),
+            );
+            if (!peers.length) return;
+            const anchor = {
+              ...leaf,
+              tabIds: leaf.tabIds.filter(
+                (tab) => tab === key || !isChatSurface(tab),
+              ),
+            };
+            const root = replacePaneNode(group.root, leaf.id, anchor);
+            writeGroup(state, tabId, { ...group, root }, false);
+            state.tabs.push(peers[0]);
+            state.groups[peers[0]] = {
+              root: createLeaf(leaf.id, peers),
+              focusedLeafId: leaf.id,
+            };
+            owner = findGroupWithSurface(state, key);
+            scope = owner && scopeForSurface(owner[1].root, key);
+          }
+        }
+      }
       if (
         state.catalog &&
+        owner &&
         scope &&
         (owner[0] === key || owner[1].root !== scope.root)
       ) {
@@ -2140,7 +2171,11 @@ export const workspaceSlice = createSlice({
         )
           return;
       }
-      if (owner && scope && owner[1].root !== scope.root) {
+      if (
+        owner &&
+        scope &&
+        (owner[1].root !== scope.root || action.payload.missingOnly)
+      ) {
         state.groups[owner[0]] = restoreScopedApps(
           owner[1],
           scope.root,

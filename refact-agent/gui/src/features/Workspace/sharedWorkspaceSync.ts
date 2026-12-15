@@ -4,6 +4,7 @@ import {
   markSharedWorkspaceMigrationComplete,
   sharedWorkspaceCacheState,
 } from "../../utils/chatUiPersistence";
+import { isRestoringAppWorkspace } from "../Apps/appWorkspacePersistence";
 import { newOrdinaryChat } from "../Chat/Thread/actions";
 import { push } from "../Pages/pagesSlice";
 import {
@@ -159,6 +160,10 @@ export function createWorkspaceSync(
     if (applying || lastState === state || !alive() || !started) return;
     lastState = state;
     const next = locals(observed);
+    if (isRestoringAppWorkspace(store)) {
+      observed = next;
+      return;
+    }
     let edited = false;
     for (const id of new Set([...next.keys(), ...observed.keys()])) {
       if (id === DEFAULT_WORKSPACE_ID && unavailable) continue;
@@ -176,10 +181,14 @@ export function createWorkspaceSync(
     timer = window.setTimeout(() => void flush(), SETTLE_MS);
   }
 
-  function install(records: SharedWorkspace[], keep: ReadonlySet<string>) {
+  function install(
+    records: SharedWorkspace[],
+    keep: ReadonlySet<string>,
+    previous = confirmed,
+  ) {
     applying = true;
     try {
-      dispatch(receiveCatalog(getState(), records, keep));
+      dispatch(receiveCatalog(getState(), records, keep, previous));
       const state = getState();
       if (!state.workspace.tabs.length && state.pages.at(-1)?.name === "chat")
         dispatch(newOrdinaryChat());
@@ -265,9 +274,10 @@ export function createWorkspaceSync(
       if (matches(observed.get(id), local)) keep.add(id);
     }
     discard = undefined;
+    const previous = confirmed;
     confirmed = remote;
     started = true;
-    install([...display.values()], keep);
+    install([...display.values()], keep, previous);
     status();
     if (!cache.imported || cache.localDefault !== unavailable) {
       markSharedWorkspaceMigrationComplete(unavailable);
