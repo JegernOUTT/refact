@@ -1233,6 +1233,7 @@ export const ChatContent: React.FC<ChatContentProps> = ({
                     jump={reveal?.jump}
                     items={chatListItems}
                     hasOlderHistory={hasOlderHistory}
+                    alignToBottom={historyWindow.hasUnloadedOlder}
                     firstItemIndex={historyWindow.firstItemIndex}
                     onRangeChanged={historyWindow.onRangeChanged}
                     onStartReached={historyWindow.onStartReached}

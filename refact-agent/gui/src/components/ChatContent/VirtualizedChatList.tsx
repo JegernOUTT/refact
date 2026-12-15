@@ -114,6 +114,7 @@ export type VirtualizedChatListProps<T extends { key: string }> = {
   estimateItemHeight?: (item: T) => number;
   initialScrollIndex?: number;
   hasOlderHistory?: boolean;
+  alignToBottom?: boolean;
   jump?: {
     index: number;
     nonce: number;
@@ -142,6 +143,7 @@ export function VirtualizedChatList<T extends { key: string }>({
   estimateItemHeight,
   initialScrollIndex,
   hasOlderHistory = false,
+  alignToBottom = false,
   jump,
   firstItemIndex = 0,
   onRangeChanged,
@@ -1066,7 +1068,7 @@ export function VirtualizedChatList<T extends { key: string }>({
           <Virtuoso<T, ChatListSlots>
             ref={virtuosoRef}
             data={items}
-            alignToBottom={hasOlderHistory}
+            alignToBottom={alignToBottom}
             firstItemIndex={firstItemIndex}
             rangeChanged={onRangeChanged}
             startReached={hasOlderHistory ? undefined : onStartReached}

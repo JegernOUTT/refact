@@ -11,6 +11,7 @@ import {
 } from "./useChatScrollAnchor";
 
 type VirtuosoCall = {
+  alignToBottom?: boolean;
   atBottomStateChange?: (atBottom: boolean) => void;
   totalListHeightChanged?: (height: number) => void;
   increaseViewportBy?: { top: number; bottom: number };
@@ -444,6 +445,23 @@ describe("VirtualizedChatList", () => {
     props?.startReached?.(99);
     expect(onRangeChanged).toHaveBeenCalledWith(range);
     expect(onStartReached).toHaveBeenCalledOnce();
+  });
+
+  test("bottom-aligns only on request, not for every windowed history", () => {
+    const list = (alignToBottom?: boolean) => (
+      <VirtualizedChatList
+        items={items}
+        renderItem={(item) => item.text}
+        hasOlderHistory
+        alignToBottom={alignToBottom}
+      />
+    );
+    const { rerender } = render(list(true));
+    expect(getVirtuosoCalls().at(-1)?.alignToBottom).toBe(true);
+    rerender(list(false));
+    expect(getVirtuosoCalls().at(-1)?.alignToBottom).toBe(false);
+    rerender(list());
+    expect(getVirtuosoCalls().at(-1)?.alignToBottom).toBe(false);
   });
 
   test("updates header and footer content without losing local state", async () => {

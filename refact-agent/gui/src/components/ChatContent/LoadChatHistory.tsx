@@ -736,6 +736,7 @@ export function useChatHistoryWindow(
     archivedRows: projection.rows,
     joined: projection.joined,
     partial: before > 0 || pages.some((page) => page.status !== "loaded"),
+    hasUnloadedOlder: before > 0,
     firstItemIndex,
     onRangeChanged,
     onStartReached,

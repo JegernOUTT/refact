@@ -503,6 +503,7 @@ describe("automatic chat history pagination", () => {
       }),
     );
     const { result, store, chatId } = setup(2);
+    expect(result.current.hasUnloadedOlder).toBe(true);
     act(() => {
       store.dispatch(
         applyChatEvent({
@@ -515,6 +516,7 @@ describe("automatic chat history pagination", () => {
       );
     });
     await waitFor(() => expect(result.current.archivedRows).toHaveLength(2));
+    expect(result.current.hasUnloadedOlder).toBe(false);
     expect(requests).toEqual(["2", "1"]);
     expect(result.current.archivedRows.map((row) => row.item?.key)).toEqual([
       "old-1",
