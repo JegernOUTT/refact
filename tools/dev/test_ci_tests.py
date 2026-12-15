@@ -1517,6 +1517,24 @@ class InventoryTests(unittest.TestCase):
             self.assertFalse(local.exists())
             self.assertEqual(sentinel.read_text(), 'unchanged')
 
+    def test_gui_job_covers_the_full_browser_run_and_report_upload(self):
+        import yaml
+        gui = yaml.safe_load((ci.ROOT / '.github/workflows/tests.yml').read_text())['jobs']['gui']
+        entry = next(e for e in ci.load_inventory()['entries'] if e['id'] == 'gui-playwright')
+        self.assertEqual(entry['lane'], 'gui')
+        self.assertTrue(entry['required'])
+        self.assertEqual(entry['command'], ['npx', '--no-install', 'playwright', 'test', '--reporter=list'])
+        expired = Mock(side_effect=subprocess.TimeoutExpired(entry['command'], 5400))
+        self.assertEqual(ci.execute(entry, expired)['status'], 'BLOCKED')
+        browser_seconds = expired.call_args.kwargs['timeout']
+        self.assertEqual(browser_seconds, 90 * 60)
+        self.assertGreaterEqual(gui['timeout-minutes'] * 60, browser_seconds + 60 * 60)
+        for code, output, expected in [(0, '741 passed', 'PASS'), (0, '740 passed 1 skipped', 'FAIL'),
+                                       (1, '740 passed 1 failed', 'FAIL'), (0, '', 'FAIL')]:
+            with self.subTest(output=output), contextlib.redirect_stdout(io.StringIO()):
+                result = subprocess.CompletedProcess(entry['command'], code, output)
+                self.assertEqual(ci.execute(entry, Mock(return_value=result))['status'], expected)
+
     def test_gui_runner_matches_locked_playwright_supported_platform(self):
         import yaml
         workflow = yaml.safe_load((ci.ROOT / '.github/workflows/tests.yml').read_text())

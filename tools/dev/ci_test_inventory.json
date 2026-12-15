@@ -157,6 +157,7 @@
     {
       "id": "gui-playwright",
       "lane": "gui",
+      "timeout": 5400,
       "cwd": "refact-agent/gui",
       "command": [
         "npx",
