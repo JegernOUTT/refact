@@ -366,8 +366,8 @@ fn input_binding(
     paths.dedup();
     let mut remaining = MAX_INPUT_BYTES;
     let mut inputs = BTreeMap::new();
-    let privacy = crate::privacy::committed_legacy_settings(gcx)
-        .map_err(|_| CacheReason::InputMismatch)?;
+    let privacy =
+        crate::privacy::committed_legacy_settings(gcx).map_err(|_| CacheReason::InputMismatch)?;
     for path in paths {
         crate::privacy::check_file_privacy(
             privacy.clone(),
@@ -552,7 +552,10 @@ async fn prepare_with_purpose(
     let context = service.cache_execution_context(&meta).await;
     let chat = ccx.lock().await.chat_id.clone();
     let mode = crate::exec::command_policy::chat_mode_for_exec(gcx.clone(), &chat).await;
-    let writable = matches!(mode.as_deref(), Some("agent" | "task_agent" | "task_planner"));
+    let writable = matches!(
+        mode.as_deref(),
+        Some("agent" | "task_agent" | "task_planner")
+    );
     let checked_meta = meta.clone();
     let checkout_binding = tokio::task::spawn_blocking(move || checkout_binding(&checked_meta))
         .await

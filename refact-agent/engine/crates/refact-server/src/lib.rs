@@ -33,10 +33,10 @@ pub(crate) use refact_lsp::{
     agentic, agents, app_state, at_commands, background_tasks, call_validation, caps, chat,
     client_state, codegraph, constants, coordination, custom_error, daemon_auth, daemon_link,
     event_bus_core, exec, ext, file_activity, file_filter, file_index, files_blocklist,
-    files_correction, files_in_workspace, git, host, indexing_utils, knowledge,
-    knowledge_graph, llm, memories, nicer_logs, postprocessing, privacy, providers,
-    python_tool, runtime_settings, scratchpads, settings_files, stats, tasks, tokens, tool_jobs,
-    tools, version, voice, web_search_settings, wiring, workspace_roots, worktrees, yaml_configs,
+    files_correction, files_in_workspace, git, host, indexing_utils, knowledge, knowledge_graph,
+    llm, memories, nicer_logs, postprocessing, privacy, providers, python_tool, runtime_settings,
+    scratchpads, settings_files, stats, tasks, tokens, tool_jobs, tools, version, voice,
+    web_search_settings, wiring, workspace_roots, worktrees, yaml_configs,
 };
 #[cfg(test)]
 pub(crate) use refact_lsp::{attention, test_paths, test_tmp};
@@ -195,10 +195,14 @@ pub async fn run_foreground_workspace() -> Result<(), String> {
     wiring::require_installed()?;
     let root = std::env::current_dir().map_err(|e| format!("read current directory: {e}"))?;
     let home = home::home_dir().ok_or("cannot identify the current user home directory")?;
-    let root = crate::privacy::resolve_submitted_workspace_root(&home.join(".cache/refact"), &root)?;
-    let mut cmdline = global_context::CommandLine::from_iter_safe(["refact-lsp"])
-        .map_err(|e| e.to_string())?;
-    cmdline.workspace_folder = root.to_str().ok_or("workspace path is not UTF-8")?.to_owned();
+    let root =
+        crate::privacy::resolve_submitted_workspace_root(&home.join(".cache/refact"), &root)?;
+    let mut cmdline =
+        global_context::CommandLine::from_iter_safe(["refact-lsp"]).map_err(|e| e.to_string())?;
+    cmdline.workspace_folder = root
+        .to_str()
+        .ok_or("workspace path is not UTF-8")?
+        .to_owned();
     cmdline.daemon_auth_token = None;
     cmdline.mcp_oauth_callback_url = None;
     run_engine(cmdline, true).await
@@ -212,7 +216,10 @@ pub async fn run_with_cmdline(cmdline: global_context::CommandLine) {
 }
 
 /// Runs the engine until it shuts down; refuses to start unless every subsystem is installed.
-pub async fn run_engine(cmdline: global_context::CommandLine, foreground_workspace: bool) -> Result<(), String> {
+pub async fn run_engine(
+    cmdline: global_context::CommandLine,
+    foreground_workspace: bool,
+) -> Result<(), String> {
     // Before anything touches the user's directories: an engine without its Python tool
     // runtime, its builtin tools, its integrations runtime, review, apps and the scheduler, Buddy
     // or this server must not start.
@@ -332,7 +339,9 @@ pub async fn run_engine(cmdline: global_context::CommandLine, foreground_workspa
         cache_dir.clone(),
         config_dir.clone(),
         cmdline.clone(),
-    ).await {
+    )
+    .await
+    {
         Ok(context) => context,
         Err(error) => {
             tracing::error!(%error, "Refusing to start");
@@ -401,7 +410,11 @@ async fn serve_engine(
     let mut http_handle = None;
     if should_start_http {
         refact_lsp::event_bus::start(&gcx).await;
-        http_handle = Some(http::start_server(gcx.clone(), ask_shutdown_receiver, foreground_workspace));
+        http_handle = Some(http::start_server(
+            gcx.clone(),
+            ask_shutdown_receiver,
+            foreground_workspace,
+        ));
     }
     if should_start_lsp {
         if http_handle.is_none() {
@@ -426,7 +439,8 @@ async fn serve_engine(
     gcx.tool_jobs.scopes.begin_shutdown();
     if let Err(error) = wiring::features::shutdown_review_readiness(gcx.clone()).await {
         tracing::warn!("review readiness shutdown failed: {error}");
-        shutdown_result = shutdown_result.and(Err(format!("review readiness shutdown failed: {error}")));
+        shutdown_result =
+            shutdown_result.and(Err(format!("review readiness shutdown failed: {error}")));
     }
     gcx.tool_jobs.shutdown().await;
     chat::verifier::shutdown_card_verifiers(gcx.clone()).await;
@@ -434,18 +448,24 @@ async fn serve_engine(
         chat::close_all_chat_sessions(crate::app_state::AppState::from_gcx(gcx.clone()).await).await
     {
         tracing::error!("chat shutdown could not establish tool effect quiescence: {error}");
-        shutdown_result = shutdown_result.and(Err(format!("chat shutdown could not establish tool effect quiescence: {error}")));
+        shutdown_result = shutdown_result.and(Err(format!(
+            "chat shutdown could not establish tool effect quiescence: {error}"
+        )));
     }
     if let Err(error) = gcx.trajectory_index_coordinator.flush_all().await {
         tracing::warn!("trajectory index coordinator shutdown flush failed: {error}");
-        shutdown_result = shutdown_result.and(Err(format!("trajectory index coordinator shutdown flush failed: {error}")));
+        shutdown_result = shutdown_result.and(Err(format!(
+            "trajectory index coordinator shutdown flush failed: {error}"
+        )));
     }
     gcx.goal_report_archives.shutdown().await;
     background_tasks.abort().await;
     let app = crate::app_state::AppState::from_gcx(gcx.clone()).await;
     if let Err(error) = wiring::integrations::shutdown_browsers(&app).await {
         tracing::error!("named browser shutdown cleanup unconfirmed: {error}");
-        shutdown_result = shutdown_result.and(Err(format!("named browser shutdown cleanup unconfirmed: {error}")));
+        shutdown_result = shutdown_result.and(Err(format!(
+            "named browser shutdown cleanup unconfirmed: {error}"
+        )));
     }
     gcx.git_operations_abort_flag
         .store(true, std::sync::atomic::Ordering::SeqCst);
@@ -496,7 +516,10 @@ mod shutdown_deadline {
                 async move { with_shutdown_deadline(&shutdown, timeout, finished).await }
             });
             tokio::time::sleep(timeout * 2).await;
-            assert!(!lifecycle.is_finished(), "running engines must not time out");
+            assert!(
+                !lifecycle.is_finished(),
+                "running engines must not time out"
+            );
             shutdown.cancel();
             tokio::time::sleep(timeout / 2).await;
             done.send("drained").unwrap();
@@ -506,7 +529,10 @@ mod shutdown_deadline {
         #[cfg(target_os = "linux")]
         #[tokio::test]
         async fn orphaned_pty_output_bounds_shutdown_without_settling_the_lease() {
-            use crate::exec::{types::ExecLifecycleGuard, ExecEnvPolicy, ExecRegistry, ExecSpawnRequest, ExecStatus};
+            use crate::exec::{
+                types::ExecLifecycleGuard, ExecEnvPolicy, ExecRegistry, ExecSpawnRequest,
+                ExecStatus,
+            };
             use crate::tool_jobs::{ExecutionLease, ScopeCoordinator, ScopeKey};
             use std::sync::{atomic::AtomicBool, Arc, Mutex};
 
@@ -526,10 +552,15 @@ mod shutdown_deadline {
             let ready = temp.path().join("ready");
             let release = temp.path().join("release");
             let scopes = Arc::new(ScopeCoordinator::default());
-            let lease = scopes.acquire(&[ScopeKey::Chat {
-                project: temp.path().to_path_buf(),
-                chat_id: "pty-test".into(),
-            }], Arc::new(AtomicBool::new(false))).unwrap();
+            let lease = scopes
+                .acquire(
+                    &[ScopeKey::Chat {
+                        project: temp.path().to_path_buf(),
+                        chat_id: "pty-test".into(),
+                    }],
+                    Arc::new(AtomicBool::new(false)),
+                )
+                .unwrap();
             let guard = Arc::new(Guard(Mutex::new(Some(lease))));
             let registry = ExecRegistry::new();
             let mut request = ExecSpawnRequest::background("PTY holder")
@@ -541,7 +572,13 @@ mod shutdown_deadline {
                 .with_env_policy(ExecEnvPolicy::Exact)
                 .with_tty(true);
             request.execution_guard = Some(guard.clone());
-            let id = registry.spawn(request).await.unwrap().snapshot.meta.process_id;
+            let id = registry
+                .spawn(request)
+                .await
+                .unwrap()
+                .snapshot
+                .meta
+                .process_id;
             let probe = tokio::time::timeout(Duration::from_secs(5), async {
                 while !ready.is_file() {
                     tokio::time::sleep(Duration::from_millis(10)).await;
@@ -550,19 +587,28 @@ mod shutdown_deadline {
                 let shutdown = CancellationToken::new();
                 shutdown.cancel();
                 let result = with_shutdown_deadline(
-                    &shutdown, Duration::from_millis(100), scopes.drain_shutdown(),
-                ).await;
+                    &shutdown,
+                    Duration::from_millis(100),
+                    scopes.drain_shutdown(),
+                )
+                .await;
                 (status, result, guard.0.lock().unwrap().is_some())
-            }).await;
+            })
+            .await;
             std::fs::write(release, "exit").unwrap();
             tokio::time::timeout(Duration::from_secs(3), scopes.drain_shutdown())
-                .await.expect("real PTY EOF releases the lease").unwrap();
+                .await
+                .expect("real PTY EOF releases the lease")
+                .unwrap();
             registry.cleanup_shutdown(Duration::from_secs(1)).await;
 
             let (status, result, kept_lease) = probe.expect("PTY shutdown probe must finish");
             assert_eq!(status, ExecStatus::Killed);
             assert!(result.unwrap_err().contains("cleanup unconfirmed"));
-            assert!(kept_lease, "an unresolved execution must not be reported as settled");
+            assert!(
+                kept_lease,
+                "an unresolved execution must not be reported as settled"
+            );
         }
     }
 }

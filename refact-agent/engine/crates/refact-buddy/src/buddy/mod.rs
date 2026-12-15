@@ -71,7 +71,9 @@ pub fn install() {
 }
 
 #[doc(hidden)]
-pub async fn start_event_bus_for_operator_worker(gcx: &std::sync::Arc<crate::global_context::GlobalContext>) {
+pub async fn start_event_bus_for_operator_worker(
+    gcx: &std::sync::Arc<crate::global_context::GlobalContext>,
+) {
     crate::event_bus::start(gcx).await;
 }
 
@@ -79,11 +81,11 @@ pub async fn start_event_bus_for_operator_worker(gcx: &std::sync::Arc<crate::glo
 mod multi_root_tests;
 #[cfg(test)]
 mod operator_integration_tests;
-#[cfg(any(test, feature = "test-support"))]
-pub mod test_fixture;
 #[cfg(test)]
 mod preamble_tests;
 #[cfg(test)]
 mod process_approval_tests;
+#[cfg(any(test, feature = "test-support"))]
+pub mod test_fixture;
 #[cfg(test)]
 mod tests;

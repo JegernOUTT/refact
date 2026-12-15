@@ -135,7 +135,10 @@ pub fn recent_visible<'a>(
     root: &'a str,
     engine: &'a str,
 ) -> impl Iterator<Item = DecisionReceipt> + 'a {
-    session.native_decision_receipts.iter().rev()
+    session
+        .native_decision_receipts
+        .iter()
+        .rev()
         .filter_map(|raw| serde_json::from_value::<DecisionReceipt>(raw.clone()).ok())
         .filter(move |receipt| receipt.project_root == root && receipt.chat_id == session.chat_id)
         .map(move |receipt| visible(session, receipt, engine))

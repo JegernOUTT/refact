@@ -335,7 +335,6 @@ pub async fn append_workflow_entry_with_failure(
     true
 }
 
-
 /// Whether `id` can name a Buddy workflow (moved from `buddy::actor`).
 pub fn validate_workflow_id(id: &str) -> bool {
     !id.is_empty()
@@ -506,7 +505,9 @@ fn cap_text(text: &str, max_chars: usize) -> String {
         return refact_core::string_utils::safe_truncate(TRUNCATED_MARKER, max_chars).to_string();
     }
     let keep = max_chars - TRUNCATED_MARKER.len();
-    let prefix = refact_core::string_utils::safe_truncate(text, keep).trim_end().to_string();
+    let prefix = refact_core::string_utils::safe_truncate(text, keep)
+        .trim_end()
+        .to_string();
     format!("{}{}", prefix, TRUNCATED_MARKER)
 }
 

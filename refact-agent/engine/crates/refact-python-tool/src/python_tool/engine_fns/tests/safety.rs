@@ -131,11 +131,18 @@ async fn two_settings_changes_in_a_gather_are_both_on_disk() {
 #[tokio::test]
 async fn dangerous_command_auto_approval_does_not_block_engine_changes() {
     let (_dir, app, _) = fixture().await;
-    session(&app).await.lock().await.thread.auto_approve_dangerous_commands = true;
+    session(&app)
+        .await
+        .lock()
+        .await
+        .thread
+        .auto_approve_dangerous_commands = true;
     let task = spawn(&app, "(await engine('testing.touch', n=1))['ok']");
     let request = next_request(&app, &task).await;
     assert_eq!(request.tool_name, "engine.testing.touch");
-    decide(&app, &request.request_id, Decision::AllowOnce).await.unwrap();
+    decide(&app, &request.request_id, Decision::AllowOnce)
+        .await
+        .unwrap();
     assert_eq!(result(&finish(task).await), true);
 }
 

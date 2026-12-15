@@ -181,7 +181,12 @@ pub(crate) mod tests {
                 commit()
             }
             Some(Fence::Workspace) => {
-                let _held = app.gcx.documents_state.workspace_folders.try_lock().unwrap();
+                let _held = app
+                    .gcx
+                    .documents_state
+                    .workspace_folders
+                    .try_lock()
+                    .unwrap();
                 commit()
             }
             None => commit(),
@@ -205,10 +210,14 @@ pub(crate) mod tests {
         }
     }
 
-    pub(super) fn metadata_observation() -> impl Drop { MetadataObservation }
+    pub(super) fn metadata_observation() -> impl Drop {
+        MetadataObservation
+    }
 
     pub(super) fn metadata_boundary() {
-        if let Some(hook) = METADATA_BOUNDARY.with(|slot| slot.borrow_mut().take()) { hook(); }
+        if let Some(hook) = METADATA_BOUNDARY.with(|slot| slot.borrow_mut().take()) {
+            hook();
+        }
     }
 
     pub(super) fn before_metadata_lock() {
@@ -457,10 +466,18 @@ pub(crate) mod tests {
         }
         crate::client_state::refresh::publish_startup_modes(&gcx).await;
         crate::yaml_configs::customization_registry::get_project_registry_for_root(
-            gcx.clone(), Some(root.clone()), false,
-        ).await.unwrap();
+            gcx.clone(),
+            Some(root.clone()),
+            false,
+        )
+        .await
+        .unwrap();
         let scope = crate::yaml_configs::mode_scope::ModeScope::Project(root);
-        assert!(crate::yaml_configs::mode_scope::committed_registry(&gcx, &scope).await.is_some());
+        assert!(
+            crate::yaml_configs::mode_scope::committed_registry(&gcx, &scope)
+                .await
+                .is_some()
+        );
         AppState::from_gcx(gcx).await
     }
 
@@ -531,13 +548,22 @@ pub(crate) mod tests {
         let scope_keys = if scoped == Some(true) {
             let worktree = root.join("worktree");
             std::fs::create_dir(&worktree).unwrap();
-            session.thread.worktree = Some(serde_json::from_value(serde_json::json!({
-                "id": "fixture", "kind": "git", "root": worktree,
-                "source_workspace_root": root, "repo_root": root,
-            })).unwrap());
-            vec![crate::tool_jobs::ScopeKey::Worktree { project: root.clone(), root: worktree }]
+            session.thread.worktree = Some(
+                serde_json::from_value(serde_json::json!({
+                    "id": "fixture", "kind": "git", "root": worktree,
+                    "source_workspace_root": root, "repo_root": root,
+                }))
+                .unwrap(),
+            );
+            vec![crate::tool_jobs::ScopeKey::Worktree {
+                project: root.clone(),
+                root: worktree,
+            }]
         } else if scoped == Some(false) {
-            vec![crate::tool_jobs::ScopeKey::Worktree { project: root.clone(), root: root.clone() }]
+            vec![crate::tool_jobs::ScopeKey::Worktree {
+                project: root.clone(),
+                root: root.clone(),
+            }]
         } else {
             vec![]
         };
@@ -1103,19 +1129,39 @@ pub(crate) mod tests {
         assert_eq!(pin.binding.project_root.as_deref(), Some(b.as_path()));
         assert!(pin.owner.ptr_eq(&Arc::downgrade(&session)));
         let mut previous = pin.publication;
-        assert_eq!(app.gcx.committed_registries.publication(&b_scope), Some(previous));
+        assert_eq!(
+            app.gcx.committed_registries.publication(&b_scope),
+            Some(previous)
+        );
         let thread = session.lock().await.thread.clone();
-        let check = |owner, job| CatalogRevision::audit(&app, owner, &thread, "model", "cat", Some(job));
-        assert!(check(&session, &receipt.binding).await.1.is_some(), "A's publication must not revoke B");
+        let check =
+            |owner, job| CatalogRevision::audit(&app, owner, &thread, "model", "cat", Some(job));
+        assert!(
+            check(&session, &receipt.binding).await.1.is_some(),
+            "A's publication must not revoke B"
+        );
         let mode_file = b.join(".refact/modes/agent.yaml");
         std::fs::create_dir_all(mode_file.parent().unwrap()).unwrap();
         for (tools, present) in [("[cat]", true), ("[]", false)] {
-            std::fs::write(&mode_file, format!("schema_version: 1\nid: agent\ntools: {tools}\n")).unwrap();
-            crate::yaml_configs::customization_registry::invalidate_all_registry_caches(app.gcx.clone()).await;
+            std::fs::write(
+                &mode_file,
+                format!("schema_version: 1\nid: agent\ntools: {tools}\n"),
+            )
+            .unwrap();
+            crate::yaml_configs::customization_registry::invalidate_all_registry_caches(
+                app.gcx.clone(),
+            )
+            .await;
             crate::yaml_configs::customization_registry::get_project_registry_for_root(
-                app.gcx.clone(), Some(b.clone()), true,
-            ).await.unwrap();
-            crate::yaml_configs::mode_scope::committed_registry(&app.gcx, &b_scope).await.unwrap();
+                app.gcx.clone(),
+                Some(b.clone()),
+                true,
+            )
+            .await
+            .unwrap();
+            crate::yaml_configs::mode_scope::committed_registry(&app.gcx, &b_scope)
+                .await
+                .unwrap();
             let published = app.gcx.committed_registries.publication(&b_scope).unwrap();
             assert!(published > previous, "B policy was not republished");
             previous = published;
@@ -1125,10 +1171,20 @@ pub(crate) mod tests {
         replacement.thread = thread.clone();
         replacement.work_project_root = Some(b);
         let replacement = Arc::new(tokio::sync::Mutex::new(replacement));
-        app.chat.sessions.write().await.insert(thread.id.clone(), replacement.clone());
+        app.chat
+            .sessions
+            .write()
+            .await
+            .insert(thread.id.clone(), replacement.clone());
         assert!(check(&replacement, &receipt.binding).await.1.is_none());
-        let unbound = Arc::new(tokio::sync::Mutex::new(super::super::types::ChatSession::new(thread.id.clone())));
-        app.chat.sessions.write().await.insert(thread.id.clone(), unbound.clone());
+        let unbound = Arc::new(tokio::sync::Mutex::new(
+            super::super::types::ChatSession::new(thread.id.clone()),
+        ));
+        app.chat
+            .sessions
+            .write()
+            .await
+            .insert(thread.id.clone(), unbound.clone());
         assert!(check(&unbound, &receipt.binding).await.1.is_none());
     }
 
@@ -1207,7 +1263,10 @@ pub(crate) mod tests {
             // This is the shipping startup entry point. No submit, explicit
             // ensure_bridge, or manual landing call occurs during recovery.
             super::super::session_runtime::start_session_cleanup_task(app.clone());
-            app.runtime.tool_jobs.wait_background_ack_for_test(chat, &receipt.job_id).await;
+            app.runtime
+                .tool_jobs
+                .wait_background_ack_for_test(chat, &receipt.job_id)
+                .await;
             assert!(app.runtime.tool_jobs.background_terminals().is_empty());
             let locked = restored.lock().await;
             assert_eq!(locked.messages.len(), 3);
@@ -1251,7 +1310,9 @@ pub(crate) mod tests {
             {
                 let mut live = session.lock().await;
                 live.pending_deliveries.clear();
-                assert!(!live.queue_processor_running.load(std::sync::atomic::Ordering::SeqCst));
+                assert!(!live
+                    .queue_processor_running
+                    .load(std::sync::atomic::Ordering::SeqCst));
             }
             let gcx = app.gcx.clone();
             let mut change = true;
@@ -1281,8 +1342,11 @@ pub(crate) mod tests {
             watch(async {
                 loop {
                     let live = session.lock().await;
-                    let queue_started = live.queue_processor_counters.processor_starts
-                        .load(std::sync::atomic::Ordering::Relaxed) != 0;
+                    let queue_started = live
+                        .queue_processor_counters
+                        .processor_starts
+                        .load(std::sync::atomic::Ordering::Relaxed)
+                        != 0;
                     if queue_started && live.delivery_wake_sources.is_empty() {
                         break;
                     }
@@ -1292,12 +1356,20 @@ pub(crate) mod tests {
                     drop(live);
                     changed.await;
                 }
-            }).await.expect("idle bridge must dispatch the automatic continuation");
+            })
+            .await
+            .expect("idle bridge must dispatch the automatic continuation");
             let live = session.lock().await;
             assert!(live.pending_deliveries.is_empty(), "{chat}");
-            assert_eq!(live.messages.iter().filter(|message| {
-                message.content.content_text_only() == "native race result"
-            }).count(), 1);
+            assert_eq!(
+                live.messages
+                    .iter()
+                    .filter(|message| {
+                        message.content.content_text_only() == "native race result"
+                    })
+                    .count(),
+                1
+            );
             assert_eq!(app.runtime.tool_jobs.delivery_ack_count(), 1);
             drop(live);
             app.runtime.tool_jobs.shutdown().await;
@@ -1331,8 +1403,12 @@ pub(crate) mod tests {
         let snapshot = checked_snapshot(&app, chat, &receipt.job_id)
             .await
             .expect("unrelated customization invalidation must not hide a retained result");
-        assert_eq!(snapshot.snapshot.result.unwrap().messages[0].content.content_text_only(),
-            "native race result");
+        assert_eq!(
+            snapshot.snapshot.result.unwrap().messages[0]
+                .content
+                .content_text_only(),
+            "native race result"
+        );
         reload.close();
         app.runtime.tool_jobs.shutdown().await;
     }
@@ -1352,51 +1428,93 @@ pub(crate) mod tests {
         caps.defaults.chat_default_model = "default/model".into();
         crate::global_context::tests::install_stamped_caps(&app.gcx, Arc::new(caps), 0).await;
         let privacy_path = app.gcx.config_dir.join("privacy.yaml");
-        let policy = |servers| format!(
+        let policy = |servers| {
+            format!(
             "tool_access:\n  providers:\n    default: {{mcp: [{servers}]}}\n    explicit: {{mcp: [fixture]}}\n    receipt: {{mcp: [other]}}\n"
-        );
+        )
+        };
         std::fs::write(&privacy_path, policy("fixture")).unwrap();
-        crate::privacy::reload_privacy(app.gcx.clone()).await.unwrap();
+        crate::privacy::reload_privacy(app.gcx.clone())
+            .await
+            .unwrap();
         let mut live = super::super::types::ChatSession::new(chat.into());
         live.thread.mode = "agent".into();
         live.thread.model = "explicit/model".into();
         live.work_project_root = Some(temp.path().join("workspace"));
         let session = Arc::new(tokio::sync::Mutex::new(live));
-        app.chat.sessions.write().await.insert(chat.into(), session.clone());
-        let receipt = app.runtime.tool_jobs.submit_background(
-            crate::tool_jobs::JobBinding {
-                scoped_authorization: None,
-                scope_keys: vec![],
-                chat_id: chat.into(),
-                tool_call_id: "call".into(),
-                tool_name: "mcp_fixture_read".into(),
-                model: "receipt/model".into(),
-                turn_id: "turn".into(),
-            },
-            |_| async {
-                (JobStatus::Succeeded, crate::tool_jobs::JobResult {
-                    had_corrections: false,
-                    messages: vec![ChatMessage::new("tool".into(), "MCP result".into())],
-                    context_files: vec![],
-                })
-            },
-        ).await.unwrap();
-        app.runtime.tool_jobs.wait_terminal(chat, &receipt.job_id).await.unwrap();
-        assert!(checked_snapshot(&app, chat, &receipt.job_id).await.unwrap().result.is_some());
+        app.chat
+            .sessions
+            .write()
+            .await
+            .insert(chat.into(), session.clone());
+        let receipt = app
+            .runtime
+            .tool_jobs
+            .submit_background(
+                crate::tool_jobs::JobBinding {
+                    scoped_authorization: None,
+                    scope_keys: vec![],
+                    chat_id: chat.into(),
+                    tool_call_id: "call".into(),
+                    tool_name: "mcp_fixture_read".into(),
+                    model: "receipt/model".into(),
+                    turn_id: "turn".into(),
+                },
+                |_| async {
+                    (
+                        JobStatus::Succeeded,
+                        crate::tool_jobs::JobResult {
+                            had_corrections: false,
+                            messages: vec![ChatMessage::new("tool".into(), "MCP result".into())],
+                            context_files: vec![],
+                        },
+                    )
+                },
+            )
+            .await
+            .unwrap();
+        app.runtime
+            .tool_jobs
+            .wait_terminal(chat, &receipt.job_id)
+            .await
+            .unwrap();
+        assert!(checked_snapshot(&app, chat, &receipt.job_id)
+            .await
+            .unwrap()
+            .result
+            .is_some());
         session.lock().await.thread.model.clear();
-        assert!(checked_snapshot(&app, chat, &receipt.job_id).await.unwrap().result.is_some());
+        assert!(checked_snapshot(&app, chat, &receipt.job_id)
+            .await
+            .unwrap()
+            .result
+            .is_some());
         std::fs::write(&privacy_path, policy("other")).unwrap();
-        crate::privacy::reload_privacy(app.gcx.clone()).await.unwrap();
+        crate::privacy::reload_privacy(app.gcx.clone())
+            .await
+            .unwrap();
         assert!(checked_snapshot(&app, chat, &receipt.job_id).await.is_err());
         session.lock().await.thread.model = "explicit/model".into();
-        assert!(checked_snapshot(&app, chat, &receipt.job_id).await.unwrap().result.is_some());
+        assert!(checked_snapshot(&app, chat, &receipt.job_id)
+            .await
+            .unwrap()
+            .result
+            .is_some());
         // Hold the publication window: install the policy but leave the catalog key unchanged.
         let saved = app.gcx.privacy_policy_load.read().unwrap().clone();
         let mut revoked = (*saved.policy).clone();
-        revoked.tool_access.providers.get_mut("explicit").unwrap().mcp.clear();
+        revoked
+            .tool_access
+            .providers
+            .get_mut("explicit")
+            .unwrap()
+            .mcp
+            .clear();
         app.gcx.privacy_policy_load.write().unwrap().policy = Arc::new(revoked);
-        assert!(checked_snapshot(&app, chat, &receipt.job_id).await.is_err(),
-            "the installed policy must win over a cached tool allowance");
+        assert!(
+            checked_snapshot(&app, chat, &receipt.job_id).await.is_err(),
+            "the installed policy must win over a cached tool allowance"
+        );
         *app.gcx.privacy_policy_load.write().unwrap() = saved;
         app.gcx.tool_catalog_generations.advance_privacy();
         let gcx = app.gcx.clone();
@@ -1404,11 +1522,19 @@ pub(crate) mod tests {
         BEFORE_INSPECTION_COMMIT.with(|hook| {
             *hook.borrow_mut() = Some(Box::new(move || publish_agent_tools_at_boundary(&gcx, &[])));
         });
-        assert!(checked_snapshot(&app, chat, &receipt.job_id).await.unwrap().result.is_some(),
-            "user-facing execution still offers MCP with empty tools and allow_mcp");
+        assert!(
+            checked_snapshot(&app, chat, &receipt.job_id)
+                .await
+                .unwrap()
+                .result
+                .is_some(),
+            "user-facing execution still offers MCP with empty tools and allow_mcp"
+        );
         session.lock().await.thread.link_type = Some("agent".into());
-        assert!(checked_snapshot(&app, chat, &receipt.job_id).await.is_err(),
-            "Policy intent must still deny MCP when the tool list is empty");
+        assert!(
+            checked_snapshot(&app, chat, &receipt.job_id).await.is_err(),
+            "Policy intent must still deny MCP when the tool list is empty"
+        );
         app.runtime.tool_jobs.shutdown().await;
     }
 
@@ -1417,12 +1543,25 @@ pub(crate) mod tests {
         let chat = "provider-revision-drift";
         let (_temp, app, _, receipt) = policy_fixture(chat).await;
         set_result_provider(&app, "http://127.0.0.1:1").await;
-        let caps = app.gcx.published_chat_caps.load_full().unwrap().caps.clone();
+        let caps = app
+            .gcx
+            .published_chat_caps
+            .load_full()
+            .unwrap()
+            .caps
+            .clone();
         crate::global_context::tests::install_stamped_caps(&app.gcx, caps, 0).await;
-        assert!(checked_snapshot(&app, chat, &receipt.job_id).await.unwrap().result.is_some());
+        assert!(checked_snapshot(&app, chat, &receipt.job_id)
+            .await
+            .unwrap()
+            .result
+            .is_some());
         set_result_provider(&app, "http://127.0.0.1:2").await;
-        assert!(checked_snapshot(&app, chat, &receipt.job_id).await
-            .expect("provider revision drift must yield a pending observation").result.is_none());
+        assert!(checked_snapshot(&app, chat, &receipt.job_id)
+            .await
+            .expect("provider revision drift must yield a pending observation")
+            .result
+            .is_none());
         app.runtime.tool_jobs.shutdown().await;
     }
 
@@ -1487,7 +1626,11 @@ pub(crate) mod tests {
             2,
             "the re-audit must also withhold output"
         );
-        assert!(app.runtime.tool_jobs.background_terminal_ref("saved-mode-landing", &receipt.job_id).is_some());
+        assert!(app
+            .runtime
+            .tool_jobs
+            .background_terminal_ref("saved-mode-landing", &receipt.job_id)
+            .is_some());
         app.runtime.tool_jobs.shutdown().await;
     }
 
@@ -1503,7 +1646,10 @@ pub(crate) mod tests {
             }));
         });
         let observation = checked_snapshot(&app, chat, &receipt.job_id).await;
-        assert!(observation.is_err(), "a real saved revocation must deny inspection");
+        assert!(
+            observation.is_err(),
+            "a real saved revocation must deny inspection"
+        );
         app.runtime.tool_jobs.shutdown().await;
     }
 
@@ -1518,7 +1664,13 @@ pub(crate) mod tests {
             let mut live = session.lock().await;
             live.pending_deliveries.clear();
         }
-        let caps = app.gcx.published_chat_caps.load_full().unwrap().caps.clone();
+        let caps = app
+            .gcx
+            .published_chat_caps
+            .load_full()
+            .unwrap()
+            .caps
+            .clone();
         let _reset = HookReset;
         let idle = Arc::new(tokio::sync::Notify::new());
         BRIDGE_SCAN_DONE.with(|slot| *slot.borrow_mut() = Some(idle.clone()));
@@ -1534,7 +1686,10 @@ pub(crate) mod tests {
         assert_eq!(app.runtime.tool_jobs.delivery_ack_count(), 0);
         assert_eq!(session.lock().await.pending_deliveries.len(), 1);
         crate::global_context::tests::install_stamped_caps(&app.gcx, caps, 0).await;
-        app.runtime.tool_jobs.wait_background_ack_for_test(chat, &receipt.job_id).await;
+        app.runtime
+            .tool_jobs
+            .wait_background_ack_for_test(chat, &receipt.job_id)
+            .await;
         assert_eq!(app.runtime.tool_jobs.delivery_ack_count(), 1);
         app.runtime.tool_jobs.shutdown().await;
     }
@@ -1560,17 +1715,29 @@ pub(crate) mod tests {
         }
         assert_eq!(app.runtime.tool_jobs.delivery_ack_count(), 0);
         drop(guard);
-        app.runtime.tool_jobs.wait_background_ack_for_test(chat, &receipt.job_id).await;
+        app.runtime
+            .tool_jobs
+            .wait_background_ack_for_test(chat, &receipt.job_id)
+            .await;
         watch(async {
             loop {
                 let live = session.lock().await;
-                if live.queue_processor_counters.processor_starts
-                    .load(std::sync::atomic::Ordering::Relaxed) > 0
+                if live
+                    .queue_processor_counters
+                    .processor_starts
+                    .load(std::sync::atomic::Ordering::Relaxed)
+                    > 0
                     && live.delivery_wake_sources.is_empty()
                 {
-                    assert_eq!(live.messages.iter().filter(|message| {
-                        message.content.content_text_only() == "native race result"
-                    }).count(), 1);
+                    assert_eq!(
+                        live.messages
+                            .iter()
+                            .filter(|message| {
+                                message.content.content_text_only() == "native race result"
+                            })
+                            .count(),
+                        1
+                    );
                     break;
                 }
                 let wake = live.queue_notify.clone().notified_owned();
@@ -1579,7 +1746,9 @@ pub(crate) mod tests {
                 drop(live);
                 wake.await;
             }
-        }).await.expect("unlock must dispatch the continuation without a publication");
+        })
+        .await
+        .expect("unlock must dispatch the continuation without a publication");
         assert_eq!(app.runtime.tool_jobs.delivery_ack_count(), 1);
         app.runtime.tool_jobs.shutdown().await;
     }
@@ -1590,17 +1759,34 @@ pub(crate) mod tests {
         let (_temp, app, _, _) = policy_fixture(chat).await;
         let (started, started_rx) = tokio::sync::oneshot::channel();
         let (finish, finish_rx) = tokio::sync::oneshot::channel();
-        let receipt = app.runtime.tool_jobs.submit_background(crate::tool_jobs::JobBinding {
-            scoped_authorization: None,
-            scope_keys: vec![], chat_id: chat.into(), tool_call_id: "running".into(),
-            tool_name: "cat".into(), model: "model".into(), turn_id: "turn".into(),
-        }, |_| async move {
-            started.send(()).unwrap();
-            let _ = finish_rx.await;
-            (JobStatus::Succeeded, crate::tool_jobs::JobResult {
-                had_corrections: false, messages: vec![], context_files: vec![],
-            })
-        }).await.unwrap();
+        let receipt = app
+            .runtime
+            .tool_jobs
+            .submit_background(
+                crate::tool_jobs::JobBinding {
+                    scoped_authorization: None,
+                    scope_keys: vec![],
+                    chat_id: chat.into(),
+                    tool_call_id: "running".into(),
+                    tool_name: "cat".into(),
+                    model: "model".into(),
+                    turn_id: "turn".into(),
+                },
+                |_| async move {
+                    started.send(()).unwrap();
+                    let _ = finish_rx.await;
+                    (
+                        JobStatus::Succeeded,
+                        crate::tool_jobs::JobResult {
+                            had_corrections: false,
+                            messages: vec![],
+                            context_files: vec![],
+                        },
+                    )
+                },
+            )
+            .await
+            .unwrap();
         started_rx.await.unwrap();
         let jobs = app.runtime.tool_jobs.clone();
         let job = receipt.job_id.clone();
@@ -1611,7 +1797,8 @@ pub(crate) mod tests {
             }));
         });
         let observation = checked_snapshot(&app, chat, &receipt.job_id)
-            .await.expect("a revision transition must not fail authorized inspection");
+            .await
+            .expect("a revision transition must not fail authorized inspection");
         assert!(observation.result.is_none());
         assert_eq!(observation.receipt.job_id, receipt.job_id);
         assert_eq!(observation.status, JobStatus::CancelRequested);
@@ -1627,7 +1814,8 @@ pub(crate) mod tests {
         std::fs::create_dir(&root).unwrap();
         *app.gcx.documents_state.workspace_folders.lock().unwrap() = vec![root];
         let observation = checked_snapshot(&app, chat, &receipt.job_id)
-            .await.expect("caps publication drift must not fail authorized inspection");
+            .await
+            .expect("caps publication drift must not fail authorized inspection");
         assert!(observation.result.is_none());
         assert_eq!(observation.receipt.job_id, receipt.job_id);
         app.runtime.tool_jobs.shutdown().await;
@@ -1635,20 +1823,33 @@ pub(crate) mod tests {
 
     #[tokio::test(flavor = "current_thread")]
     async fn deferred_round3_result_route_returns_pending_then_payload() {
-        use axum::{body::Body, http::{Request, StatusCode}};
+        use axum::{
+            body::Body,
+            http::{Request, StatusCode},
+        };
         use tower::ServiceExt;
         let chat = "result-route-pending";
         let (_temp, app, _, receipt) = policy_fixture(chat).await;
         let router = crate::http::routers::v1::tool_jobs::router().with_state(app.clone());
         let uri = format!("/chats/{chat}/tool-jobs/{}/result", receipt.job_id);
-        let get = || router.clone().oneshot(Request::builder().uri(uri.as_str()).body(Body::empty()).unwrap());
+        let get = || {
+            router.clone().oneshot(
+                Request::builder()
+                    .uri(uri.as_str())
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+        };
         let old = app.gcx.published_chat_caps.swap(None).unwrap();
         let response = get().await.unwrap();
         assert_eq!(response.status(), StatusCode::ACCEPTED);
         let body = hyper::body::to_bytes(response.into_body()).await.unwrap();
         let json: serde_json::Value = serde_json::from_slice(&body).unwrap();
         assert!(json["result"].is_null());
-        assert!(json["result_unavailable_reason"].as_str().unwrap().contains("not available yet"));
+        assert!(json["result_unavailable_reason"]
+            .as_str()
+            .unwrap()
+            .contains("not available yet"));
         app.gcx.published_chat_caps.store(Some(old));
         let response = get().await.unwrap();
         assert_eq!(response.status(), StatusCode::OK);
@@ -1669,28 +1870,54 @@ pub(crate) mod tests {
         live.thread.mode = "agent".into();
         live.thread.model = "model".into();
         live.work_project_root = Some(temp.path().join("workspace"));
-        let receipt = app.runtime.tool_jobs.submit_background(crate::tool_jobs::JobBinding {
-            scoped_authorization: None,
-            scope_keys: vec![], chat_id: chat.into(), tool_call_id: "call".into(),
-            tool_name: "mcp_fixture_read".into(), model: "model".into(), turn_id: "turn".into(),
-        }, |_| async {
-            (JobStatus::Succeeded, crate::tool_jobs::JobResult {
-                had_corrections: false,
-                messages: vec![ChatMessage::new("tool".into(), "MCP result".into())],
-                context_files: vec![],
-            })
-        }).await.unwrap();
-        app.runtime.tool_jobs.wait_terminal(chat, &receipt.job_id).await.unwrap();
+        let receipt = app
+            .runtime
+            .tool_jobs
+            .submit_background(
+                crate::tool_jobs::JobBinding {
+                    scoped_authorization: None,
+                    scope_keys: vec![],
+                    chat_id: chat.into(),
+                    tool_call_id: "call".into(),
+                    tool_name: "mcp_fixture_read".into(),
+                    model: "model".into(),
+                    turn_id: "turn".into(),
+                },
+                |_| async {
+                    (
+                        JobStatus::Succeeded,
+                        crate::tool_jobs::JobResult {
+                            had_corrections: false,
+                            messages: vec![ChatMessage::new("tool".into(), "MCP result".into())],
+                            context_files: vec![],
+                        },
+                    )
+                },
+            )
+            .await
+            .unwrap();
+        app.runtime
+            .tool_jobs
+            .wait_terminal(chat, &receipt.job_id)
+            .await
+            .unwrap();
         add_call_and_receipt(&mut live, &receipt);
         let session = Arc::new(tokio::sync::Mutex::new(live));
-        app.chat.sessions.write().await.insert(chat.into(), session.clone());
+        app.chat
+            .sessions
+            .write()
+            .await
+            .insert(chat.into(), session.clone());
         let _reset = HookReset;
         bridge_scan(&app).await;
         assert_eq!(session.lock().await.pending_deliveries.len(), 1);
         assert_eq!(app.runtime.tool_jobs.delivery_ack_count(), 0);
         set_job_mcp_fixture(&app.gcx, true).await;
         app.gcx.tool_catalog_generations.advance_integrations();
-        app.runtime.tool_jobs.wait_background_ack_for_test(chat, &receipt.job_id).await;
+        app.runtime
+            .tool_jobs
+            .wait_background_ack_for_test(chat, &receipt.job_id)
+            .await;
         assert_eq!(app.runtime.tool_jobs.delivery_ack_count(), 1);
         assert!(session.lock().await.pending_deliveries.is_empty());
         app.runtime.tool_jobs.shutdown().await;
@@ -1708,7 +1935,10 @@ pub(crate) mod tests {
         app.gcx.privacy_policy_load.write().unwrap().policy = Arc::new(denying);
         crate::privacy::publish_test_filename_inputs(&app.gcx);
         let destination = crate::privacy::records::provider_destination("model");
-        assert!(matches!(check_paths(&app.gcx, &destination, [path.as_path()]), Err(PathCheckError::Denied(_))));
+        assert!(matches!(
+            check_paths(&app.gcx, &destination, [path.as_path()]),
+            Err(PathCheckError::Denied(_))
+        ));
         let gcx = app.gcx.clone();
         let _reset = HookReset;
         let published = Arc::new(std::sync::atomic::AtomicBool::new(false));
@@ -1729,24 +1959,42 @@ pub(crate) mod tests {
 
     #[tokio::test(flavor = "current_thread")]
     async fn deferred_followup_held_fence_matrix() {
-        use axum::{body::Body, http::{Request, StatusCode}};
+        use axum::{
+            body::Body,
+            http::{Request, StatusCode},
+        };
         use tower::ServiceExt;
 
         for fence in [
-            Fence::Customization, Fence::Caps, Fence::Policy,
-            Fence::Classification, Fence::Registry, Fence::Workspace,
+            Fence::Customization,
+            Fence::Caps,
+            Fence::Policy,
+            Fence::Classification,
+            Fence::Registry,
+            Fence::Workspace,
         ] {
             let chat = format!("held-result-fence-{fence:?}");
-            let (_temp, app, session, receipt) = policy_fixture_with_scope(&chat, true, Some(true)).await;
+            let (_temp, app, session, receipt) =
+                policy_fixture_with_scope(&chat, true, Some(true)).await;
             let router = crate::http::routers::v1::tool_jobs::router().with_state(app.clone());
             let uri = format!("/chats/{chat}/tool-jobs/{}/result", receipt.job_id);
-            let get = || router.clone().oneshot(
-                Request::builder().uri(uri.as_str()).body(Body::empty()).unwrap(),
-            );
+            let get = || {
+                router.clone().oneshot(
+                    Request::builder()
+                        .uri(uri.as_str())
+                        .body(Body::empty())
+                        .unwrap(),
+                )
+            };
             let _reset = HookReset;
             HELD_FENCE.with(|slot| slot.set(Some(fence)));
-            let observation = checked_snapshot(&app, &chat, &receipt.job_id).await.unwrap();
-            assert!(observation.result.is_none(), "held {fence:?} leaked native output");
+            let observation = checked_snapshot(&app, &chat, &receipt.job_id)
+                .await
+                .unwrap();
+            assert!(
+                observation.result.is_none(),
+                "held {fence:?} leaked native output"
+            );
             assert_eq!(observation.receipt.job_id, receipt.job_id);
             let response = get().await.unwrap();
             assert_eq!(response.status(), StatusCode::ACCEPTED, "held {fence:?}");
@@ -1764,7 +2012,11 @@ pub(crate) mod tests {
                 );
                 assert_eq!(live.pending_deliveries.len(), 1, "held {fence:?}");
             }
-            assert_eq!(app.runtime.tool_jobs.delivery_ack_count(), 0, "held {fence:?}");
+            assert_eq!(
+                app.runtime.tool_jobs.delivery_ack_count(),
+                0,
+                "held {fence:?}"
+            );
             HELD_FENCE.with(|slot| slot.set(None));
 
             let response = get().await.unwrap();
@@ -1774,12 +2026,23 @@ pub(crate) mod tests {
             assert_eq!(json["result"]["context_files"].as_array().unwrap().len(), 1);
             land_deferred_jobs(&app, &session).await;
             land_deferred_jobs(&app, &session).await;
-            assert_eq!(app.runtime.tool_jobs.delivery_ack_count(), 1, "released {fence:?}");
+            assert_eq!(
+                app.runtime.tool_jobs.delivery_ack_count(),
+                1,
+                "released {fence:?}"
+            );
             let live = session.lock().await;
             assert!(live.pending_deliveries.is_empty(), "released {fence:?}");
-            assert_eq!(live.messages.iter().filter(|message| {
-                message.content.content_text_only() == "native race result"
-            }).count(), 1, "released {fence:?}");
+            assert_eq!(
+                live.messages
+                    .iter()
+                    .filter(|message| {
+                        message.content.content_text_only() == "native race result"
+                    })
+                    .count(),
+                1,
+                "released {fence:?}"
+            );
             drop(live);
             app.runtime.tool_jobs.shutdown().await;
         }
@@ -1792,7 +2055,10 @@ pub(crate) mod tests {
         let (_temp, app, session, old) = policy_fixture(chat).await;
         let runtime = &app.runtime.tool_jobs;
         let old = runtime.get(chat, &old.job_id).unwrap();
-        runtime.ack_delivered(chat, &old.receipt.job_id, old.revision).await.unwrap();
+        runtime
+            .ack_delivered(chat, &old.receipt.job_id, old.revision)
+            .await
+            .unwrap();
         session.lock().await.pending_deliveries.clear();
         crate::tools::tools_list::tests::install_proxy_job_fixture(&app.gcx).await;
         app.gcx.tool_catalog_generations.advance_integrations();
@@ -1800,44 +2066,93 @@ pub(crate) mod tests {
         for target in ["mcp_alpha_0", "mcp_beta_1"] {
             let ccx = Arc::new(tokio::sync::Mutex::new(
                 crate::at_commands::at_commands::AtCommandsContext::new_from_app(
-                    app.clone(), 4096, 1, false, vec![], chat.into(), None,
-                    "model".into(), None, None,
-                ).await,
+                    app.clone(),
+                    4096,
+                    1,
+                    false,
+                    vec![],
+                    chat.into(),
+                    None,
+                    "model".into(),
+                    None,
+                    None,
+                )
+                .await,
             ));
-            let receipt = runtime.submit_background(crate::tool_jobs::JobBinding {
-                scoped_authorization: None,
-                scope_keys: vec![], chat_id: chat.into(), tool_call_id: target.into(),
-                tool_name: "mcp_call".into(), model: "model".into(), turn_id: "turn".into(),
-            }, |_| async move {
-                let args = std::collections::HashMap::from([
-                    ("tool_name".into(), serde_json::json!(target)),
-                    ("args".into(), serde_json::json!({})),
-                ]);
-                let (_, output) = crate::tools::tool_mcp_call::ToolMcpCall {}
-                    .tool_execute(ccx, &target.into(), &args).await.unwrap();
-                let messages = output.into_iter().filter_map(|item| match item {
-                    crate::call_validation::ContextEnum::ChatMessage(message) => Some(message),
-                    _ => None,
-                }).collect();
-                (JobStatus::Succeeded, crate::tool_jobs::JobResult {
-                    had_corrections: false, messages, context_files: vec![],
-                })
-            }).await.unwrap();
+            let receipt = runtime
+                .submit_background(
+                    crate::tool_jobs::JobBinding {
+                        scoped_authorization: None,
+                        scope_keys: vec![],
+                        chat_id: chat.into(),
+                        tool_call_id: target.into(),
+                        tool_name: "mcp_call".into(),
+                        model: "model".into(),
+                        turn_id: "turn".into(),
+                    },
+                    |_| async move {
+                        let args = std::collections::HashMap::from([
+                            ("tool_name".into(), serde_json::json!(target)),
+                            ("args".into(), serde_json::json!({})),
+                        ]);
+                        let (_, output) = crate::tools::tool_mcp_call::ToolMcpCall {}
+                            .tool_execute(ccx, &target.into(), &args)
+                            .await
+                            .unwrap();
+                        let messages = output
+                            .into_iter()
+                            .filter_map(|item| match item {
+                                crate::call_validation::ContextEnum::ChatMessage(message) => {
+                                    Some(message)
+                                }
+                                _ => None,
+                            })
+                            .collect();
+                        (
+                            JobStatus::Succeeded,
+                            crate::tool_jobs::JobResult {
+                                had_corrections: false,
+                                messages,
+                                context_files: vec![],
+                            },
+                        )
+                    },
+                )
+                .await
+                .unwrap();
             runtime.wait_terminal(chat, &receipt.job_id).await.unwrap();
-            assert!(checked_snapshot(&app, chat, &receipt.job_id).await.unwrap().result.is_some());
+            assert!(checked_snapshot(&app, chat, &receipt.job_id)
+                .await
+                .unwrap()
+                .result
+                .is_some());
             add_call_and_receipt(&mut *session.lock().await, &receipt);
             receipts.push(receipt);
         }
         let policy = app.gcx.config_dir.join("privacy.yaml");
-        std::fs::write(&policy, "tool_access:\n  providers:\n    model: {mcp: [beta]}\n").unwrap();
-        crate::privacy::reload_privacy(app.gcx.clone()).await.unwrap();
+        std::fs::write(
+            &policy,
+            "tool_access:\n  providers:\n    model: {mcp: [beta]}\n",
+        )
+        .unwrap();
+        crate::privacy::reload_privacy(app.gcx.clone())
+            .await
+            .unwrap();
         let alpha = checked_snapshot(&app, chat, &receipts[0].job_id).await;
-        assert!(alpha.map_or(true, |observation| observation.result.is_none()),
-            "revoked proxy target must not be returned");
-        assert!(checked_snapshot(&app, chat, &receipts[1].job_id).await.unwrap().result.is_some());
+        assert!(
+            alpha.map_or(true, |observation| observation.result.is_none()),
+            "revoked proxy target must not be returned"
+        );
+        assert!(checked_snapshot(&app, chat, &receipts[1].job_id)
+            .await
+            .unwrap()
+            .result
+            .is_some());
         let _reset = HookReset;
         ensure_bridge(&app);
-        runtime.wait_background_ack_for_test(chat, &receipts[1].job_id).await;
+        runtime
+            .wait_background_ack_for_test(chat, &receipts[1].job_id)
+            .await;
         // A transient refusal can end alpha's first attempt before its guard and schedule a
         // retry while the bridge is idle, so wait for alpha's own guard visit, not for idle.
         watch(async {
@@ -1853,11 +2168,23 @@ pub(crate) mod tests {
             0,
             "alpha is withheld at its guard"
         );
-        assert!(runtime.background_terminal_ref(chat, &receipts[0].job_id).is_some());
-        assert!(runtime.background_terminal_ref(chat, &receipts[1].job_id).is_none());
-        std::fs::write(&policy, "tool_access:\n  providers:\n    model: {mcp: [alpha, beta]}\n").unwrap();
-        crate::privacy::reload_privacy(app.gcx.clone()).await.unwrap();
-        runtime.wait_background_ack_for_test(chat, &receipts[0].job_id).await;
+        assert!(runtime
+            .background_terminal_ref(chat, &receipts[0].job_id)
+            .is_some());
+        assert!(runtime
+            .background_terminal_ref(chat, &receipts[1].job_id)
+            .is_none());
+        std::fs::write(
+            &policy,
+            "tool_access:\n  providers:\n    model: {mcp: [alpha, beta]}\n",
+        )
+        .unwrap();
+        crate::privacy::reload_privacy(app.gcx.clone())
+            .await
+            .unwrap();
+        runtime
+            .wait_background_ack_for_test(chat, &receipts[0].job_id)
+            .await;
         runtime.shutdown().await;
     }
 
@@ -1868,17 +2195,28 @@ pub(crate) mod tests {
         let _reset = HookReset;
         app.gcx.published_chat_caps.store(None);
         let gcx = app.gcx.clone();
-        METADATA_BOUNDARY.with(|slot| *slot.borrow_mut() = Some(Box::new(move || {
-            gcx.documents_state.workspace_folders.lock().unwrap().clear();
-        })));
-        assert!(checked_snapshot(&app, chat, &receipt.job_id).await.is_err(),
-            "detached scope must not produce metadata");
+        METADATA_BOUNDARY.with(|slot| {
+            *slot.borrow_mut() = Some(Box::new(move || {
+                gcx.documents_state
+                    .workspace_folders
+                    .lock()
+                    .unwrap()
+                    .clear();
+            }))
+        });
+        assert!(
+            checked_snapshot(&app, chat, &receipt.job_id).await.is_err(),
+            "detached scope must not produce metadata"
+        );
         app.runtime.tool_jobs.shutdown().await;
     }
 
     #[tokio::test(flavor = "current_thread")]
     async fn deferred_round4_released_result_is_not_http_pending() {
-        use axum::{body::Body, http::{Request, StatusCode}};
+        use axum::{
+            body::Body,
+            http::{Request, StatusCode},
+        };
         use tower::ServiceExt;
         let chat = "released-result-not-pending";
         let (_temp, app, _, receipt) = policy_fixture(chat).await;
@@ -1887,9 +2225,15 @@ pub(crate) mod tests {
         HELD_FENCE.with(|slot| slot.set(Some(Fence::Policy)));
         let router = crate::http::routers::v1::tool_jobs::router().with_state(app.clone());
         let uri = format!("/chats/{chat}/tool-jobs/{}/result", receipt.job_id);
-        let response = router.oneshot(Request::builder().uri(uri).body(Body::empty()).unwrap())
-            .await.unwrap();
-        assert_eq!(response.status(), StatusCode::NOT_FOUND, "released results are definitive");
+        let response = router
+            .oneshot(Request::builder().uri(uri).body(Body::empty()).unwrap())
+            .await
+            .unwrap();
+        assert_eq!(
+            response.status(),
+            StatusCode::NOT_FOUND,
+            "released results are definitive"
+        );
         app.runtime.tool_jobs.shutdown().await;
     }
 
@@ -1898,13 +2242,19 @@ pub(crate) mod tests {
         let mut caps = (*app.gcx.published_chat_caps.load_full().unwrap().caps).clone();
         let model = Arc::make_mut(caps.chat_models.get_mut("model").unwrap());
         model.base.name = "deferred-job-loopback-fixture".into();
-        model.base.endpoint = format!("http://{}/v1/chat/completions", listener.local_addr().unwrap());
+        model.base.endpoint = format!(
+            "http://{}/v1/chat/completions",
+            listener.local_addr().unwrap()
+        );
         model.base.wire_format = crate::llm::WireFormat::OpenaiChatCompletions;
         model.base.tokenizer = "fake".into();
         model.base.n_ctx = 131_072;
         crate::global_context::tests::install_stamped_caps(
-            &app.gcx, Arc::new(caps), std::time::UNIX_EPOCH.elapsed().unwrap().as_secs(),
-        ).await;
+            &app.gcx,
+            Arc::new(caps),
+            std::time::UNIX_EPOCH.elapsed().unwrap().as_secs(),
+        )
+        .await;
         listener
     }
 
@@ -1953,15 +2303,22 @@ pub(crate) mod tests {
         // Force the first audit to lose its fence; only the bridge may start this turn.
         let gcx = app.gcx.clone();
         let mut change = true;
-        LANDING_HOOK.with(|slot| *slot.borrow_mut() = Some(Box::new(move |stage, _| {
-            if stage == "before_guard" && std::mem::take(&mut change) {
-                crate::privacy::classification_cache::invalidate(&gcx);
-            }
-        })));
+        LANDING_HOOK.with(|slot| {
+            *slot.borrow_mut() = Some(Box::new(move |stage, _| {
+                if stage == "before_guard" && std::mem::take(&mut change) {
+                    crate::privacy::classification_cache::invalidate(&gcx);
+                }
+            }))
+        });
         ensure_bridge(&app);
         let request = read_loopback_continuation(listener).await;
-        assert!(request["messages"].to_string().contains("native race result"));
-        app.runtime.tool_jobs.wait_background_ack_for_test(chat, &receipt.job_id).await;
+        assert!(request["messages"]
+            .to_string()
+            .contains("native race result"));
+        app.runtime
+            .tool_jobs
+            .wait_background_ack_for_test(chat, &receipt.job_id)
+            .await;
         assert_eq!(app.runtime.tool_jobs.delivery_ack_count(), 1);
         app.runtime.tool_jobs.shutdown().await;
     }
@@ -1970,18 +2327,25 @@ pub(crate) mod tests {
     async fn deferred_round5_metadata_worker_does_not_hold_session() {
         use axum::extract::{Path, State};
         let chat = "metadata-worker-unlocked";
-        let (_temp, app, session, receipt) = policy_fixture_with_scope(chat, false, Some(false)).await;
+        let (_temp, app, session, receipt) =
+            policy_fixture_with_scope(chat, false, Some(false)).await;
         let _reset = HookReset;
         // Exercise real Send admission, but stop the processor from changing
         // the destination while the earlier observation is parked.
-        session.lock().await.queue_processor_running.store(true, std::sync::atomic::Ordering::SeqCst);
+        session
+            .lock()
+            .await
+            .queue_processor_running
+            .store(true, std::sync::atomic::Ordering::SeqCst);
         let caps = app.gcx.published_chat_caps.swap(None).unwrap();
         let (entered, entered_rx) = tokio::sync::oneshot::channel();
         let (release, release_rx) = std::sync::mpsc::channel();
-        METADATA_WORKER.with(|slot| *slot.borrow_mut() = Some(Box::new(move || {
-            entered.send(()).unwrap();
-            release_rx.recv_timeout(GATE_SELF_RELEASE).unwrap();
-        })));
+        METADATA_WORKER.with(|slot| {
+            *slot.borrow_mut() = Some(Box::new(move || {
+                entered.send(()).unwrap();
+                release_rx.recv_timeout(GATE_SELF_RELEASE).unwrap();
+            }))
+        });
         let inspect = checked_snapshot(&app, chat, &receipt.job_id);
         tokio::pin!(inspect);
         tokio::select! {
@@ -2008,8 +2372,16 @@ pub(crate) mod tests {
         .expect("send must not wait for the metadata worker")
         .unwrap();
         assert_eq!(response.status(), axum::http::StatusCode::ACCEPTED);
-        assert_eq!(session.lock().await.command_queue.front().unwrap().client_request_id,
-            "unlocked-metadata");
+        assert_eq!(
+            session
+                .lock()
+                .await
+                .command_queue
+                .front()
+                .unwrap()
+                .client_request_id,
+            "unlocked-metadata"
+        );
         release.send(()).unwrap();
         assert!(inspect.await.unwrap().pending);
         app.runtime.tool_jobs.shutdown().await;
@@ -2017,7 +2389,10 @@ pub(crate) mod tests {
 
     #[tokio::test(flavor = "current_thread")]
     async fn deferred_round5_workspace_boundary_collision_is_http_pending() {
-        use axum::{body::Body, http::{Request, StatusCode}};
+        use axum::{
+            body::Body,
+            http::{Request, StatusCode},
+        };
         use std::cell::RefCell;
         use std::rc::Rc;
         use tower::ServiceExt;
@@ -2038,19 +2413,39 @@ pub(crate) mod tests {
         // Release after checked_snapshot returns but before HTTP reauthorization reads roots.
         let release = Rc::new(RefCell::new(Some(release)));
         let release_at_return = release.clone();
-        AFTER_METADATA_OBSERVATION.with(|slot| *slot.borrow_mut() = Some(Box::new(move || {
-            release_at_return.borrow_mut().take().unwrap().send(()).unwrap();
-        })));
-        METADATA_BOUNDARY.with(|slot| *slot.borrow_mut() = Some(Box::new(move || {
-            acquire.send(()).unwrap();
-            acquired_rx.recv_timeout(WATCHDOG).unwrap();
-        })));
+        AFTER_METADATA_OBSERVATION.with(|slot| {
+            *slot.borrow_mut() = Some(Box::new(move || {
+                release_at_return
+                    .borrow_mut()
+                    .take()
+                    .unwrap()
+                    .send(())
+                    .unwrap();
+            }))
+        });
+        METADATA_BOUNDARY.with(|slot| {
+            *slot.borrow_mut() = Some(Box::new(move || {
+                acquire.send(()).unwrap();
+                acquired_rx.recv_timeout(WATCHDOG).unwrap();
+            }))
+        });
         let router = crate::http::routers::v1::tool_jobs::router().with_state(app.clone());
         let uri = format!("/chats/{chat}/tool-jobs/{}/result", receipt.job_id);
-        let get = || router.clone().oneshot(Request::builder().uri(uri.as_str()).body(Body::empty()).unwrap());
+        let get = || {
+            router.clone().oneshot(
+                Request::builder()
+                    .uri(uri.as_str())
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+        };
         let response = get().await.unwrap();
         worker.join().unwrap();
-        assert_eq!(response.status(), StatusCode::ACCEPTED, "scope contention must not become 404");
+        assert_eq!(
+            response.status(),
+            StatusCode::ACCEPTED,
+            "scope contention must not become 404"
+        );
         app.gcx.published_chat_caps.store(Some(caps));
         assert_eq!(get().await.unwrap().status(), StatusCode::OK);
         app.runtime.tool_jobs.shutdown().await;
@@ -2068,61 +2463,115 @@ pub(crate) mod tests {
 
     async fn check_undispatched_proxy_settlement(cancel: bool) {
         use crate::tools::tools_description::Tool;
-        let chat = if cancel { "queued-proxy-cancel" } else { "proxy-lookup-failure" };
+        let chat = if cancel {
+            "queued-proxy-cancel"
+        } else {
+            "proxy-lookup-failure"
+        };
         let (_temp, app, session, old) = policy_fixture(chat).await;
         let runtime = &app.runtime.tool_jobs;
         let old = runtime.get(chat, &old.job_id).unwrap();
-        runtime.ack_delivered(chat, &old.receipt.job_id, old.revision).await.unwrap();
+        runtime
+            .ack_delivered(chat, &old.receipt.job_id, old.revision)
+            .await
+            .unwrap();
         let ccx = Arc::new(tokio::sync::Mutex::new(
             crate::at_commands::at_commands::AtCommandsContext::new_from_app(
-                app.clone(), 4096, 1, false, vec![], chat.into(), None,
-                "model".into(), None, None,
-            ).await,
+                app.clone(),
+                4096,
+                1,
+                false,
+                vec![],
+                chat.into(),
+                None,
+                "model".into(),
+                None,
+                None,
+            )
+            .await,
         ));
         crate::tools::tools_list::tests::install_proxy_job_fixture(&app.gcx).await;
         app.gcx.tool_catalog_generations.advance_integrations();
         let (waiting, waiting_rx) = tokio::sync::oneshot::channel();
         let (dispatch, dispatch_rx) = tokio::sync::oneshot::channel();
-        let receipt = runtime.submit_background(crate::tool_jobs::JobBinding {
-            scoped_authorization: None,
-            scope_keys: vec![], chat_id: chat.into(), tool_call_id: "proxy-call".into(),
-            tool_name: "mcp_call".into(), model: "model".into(), turn_id: "turn".into(),
-        }, |abort| async move {
-            waiting.send(()).unwrap();
-            dispatch_rx.await.unwrap();
-            let status = if abort.load(std::sync::atomic::Ordering::Acquire) {
-                JobStatus::Cancelled
-            } else {
-                let args = std::collections::HashMap::from([
-                    ("tool_name".into(), serde_json::json!("mcp_missing_target")),
-                    ("args".into(), serde_json::json!({})),
-                ]);
-                let error = crate::tools::tool_mcp_call::ToolMcpCall {}
-                    .tool_execute(ccx, &"proxy-call".into(), &args).await.unwrap_err();
-                assert!(error.contains("MCP tool 'mcp_missing_target' not found"), "{error}");
-                JobStatus::Failed
-            };
-            (status, crate::tool_jobs::JobResult {
-                had_corrections: false,
-                messages: vec![ChatMessage::new("tool".into(), "PRIVATE INTERNAL ERROR".into())],
-                context_files: vec![],
-            })
-        }).await.unwrap();
+        let receipt = runtime
+            .submit_background(
+                crate::tool_jobs::JobBinding {
+                    scoped_authorization: None,
+                    scope_keys: vec![],
+                    chat_id: chat.into(),
+                    tool_call_id: "proxy-call".into(),
+                    tool_name: "mcp_call".into(),
+                    model: "model".into(),
+                    turn_id: "turn".into(),
+                },
+                |abort| async move {
+                    waiting.send(()).unwrap();
+                    dispatch_rx.await.unwrap();
+                    let status = if abort.load(std::sync::atomic::Ordering::Acquire) {
+                        JobStatus::Cancelled
+                    } else {
+                        let args = std::collections::HashMap::from([
+                            ("tool_name".into(), serde_json::json!("mcp_missing_target")),
+                            ("args".into(), serde_json::json!({})),
+                        ]);
+                        let error = crate::tools::tool_mcp_call::ToolMcpCall {}
+                            .tool_execute(ccx, &"proxy-call".into(), &args)
+                            .await
+                            .unwrap_err();
+                        assert!(
+                            error.contains("MCP tool 'mcp_missing_target' not found"),
+                            "{error}"
+                        );
+                        JobStatus::Failed
+                    };
+                    (
+                        status,
+                        crate::tool_jobs::JobResult {
+                            had_corrections: false,
+                            messages: vec![ChatMessage::new(
+                                "tool".into(),
+                                "PRIVATE INTERNAL ERROR".into(),
+                            )],
+                            context_files: vec![],
+                        },
+                    )
+                },
+            )
+            .await
+            .unwrap();
         waiting_rx.await.unwrap();
         if cancel {
-            assert_eq!(runtime.cancel(chat, &receipt.job_id), Some(JobStatus::CancelRequested));
+            assert_eq!(
+                runtime.cancel(chat, &receipt.job_id),
+                Some(JobStatus::CancelRequested)
+            );
         }
         dispatch.send(()).unwrap();
         let terminal = runtime.wait_terminal(chat, &receipt.job_id).await.unwrap();
-        assert_eq!(terminal.status, if cancel { JobStatus::Cancelled } else { JobStatus::Failed });
-        let observation = checked_snapshot(&app, chat, &receipt.job_id).await
+        assert_eq!(
+            terminal.status,
+            if cancel {
+                JobStatus::Cancelled
+            } else {
+                JobStatus::Failed
+            }
+        );
+        let observation = checked_snapshot(&app, chat, &receipt.job_id)
+            .await
             .expect("undispatched proxy must be inspectable as a source-free terminal notice");
         let result = observation.snapshot.result.unwrap();
         assert!(result.context_files.is_empty());
         assert_eq!(result.messages.len(), 1);
-        assert!(!result.messages[0].content.content_text_only().contains("PRIVATE INTERNAL ERROR"));
+        assert!(!result.messages[0]
+            .content
+            .content_text_only()
+            .contains("PRIVATE INTERNAL ERROR"));
         let notice = result.messages[0].content.content_text_only();
-        assert_eq!(notice, "Background MCP call ended before dispatch. It was not retried.");
+        assert_eq!(
+            notice,
+            "Background MCP call ended before dispatch. It was not retried."
+        );
         let listener = install_loopback_model(&app).await;
         install_continuation_history(&session, &receipt).await;
         // Removing proxy exposure must not strand a notice with no native data.
@@ -2133,14 +2582,32 @@ pub(crate) mod tests {
         let wire_messages = request["messages"].to_string();
         assert_eq!(wire_messages.matches(&notice).count(), 1);
         assert!(!wire_messages.contains("PRIVATE INTERNAL ERROR"));
-        runtime.wait_background_ack_for_test(chat, &receipt.job_id).await;
+        runtime
+            .wait_background_ack_for_test(chat, &receipt.job_id)
+            .await;
         signal_bridge_destination(&app, chat).await;
         let live = session.lock().await;
         assert!(live.pending_deliveries.is_empty());
-        assert_eq!(live.messages.iter().filter(|m| m.extra.get("tool_job_result")
-            .is_some_and(|meta| meta["job_id"] == receipt.job_id.as_str())).count(), 1);
-        assert_eq!(runtime.delivery_ack_count(), 2, "one ACK for this job and one for the fixture");
-        assert_eq!(runtime.jobs_for_chat(chat), 2, "the tool invocation must not be replayed");
+        assert_eq!(
+            live.messages
+                .iter()
+                .filter(|m| m
+                    .extra
+                    .get("tool_job_result")
+                    .is_some_and(|meta| meta["job_id"] == receipt.job_id.as_str()))
+                .count(),
+            1
+        );
+        assert_eq!(
+            runtime.delivery_ack_count(),
+            2,
+            "one ACK for this job and one for the fixture"
+        );
+        assert_eq!(
+            runtime.jobs_for_chat(chat),
+            2,
+            "the tool invocation must not be replayed"
+        );
         drop(live);
         runtime.shutdown().await;
     }
@@ -2151,24 +2618,45 @@ pub(crate) mod tests {
         let (_temp, app, session, old) = policy_fixture(chat).await;
         let runtime = &app.runtime.tool_jobs;
         let old = runtime.get(chat, &old.job_id).unwrap();
-        runtime.ack_delivered(chat, &old.receipt.job_id, old.revision).await.unwrap();
+        runtime
+            .ack_delivered(chat, &old.receipt.job_id, old.revision)
+            .await
+            .unwrap();
         crate::tools::tools_list::tests::install_proxy_job_fixture(&app.gcx).await;
         app.gcx.tool_catalog_generations.advance_integrations();
-        let receipt = runtime.submit_background(crate::tool_jobs::JobBinding {
-            scoped_authorization: None,
-            scope_keys: vec![], chat_id: chat.into(), tool_call_id: "proxy-call".into(),
-            tool_name: "mcp_call".into(), model: "model".into(), turn_id: "turn".into(),
-        }, |_| async {
-            crate::tool_jobs::mark_mcp_job_dispatched(None);
-            (JobStatus::Failed, crate::tool_jobs::JobResult {
-                had_corrections: false,
-                messages: vec![ChatMessage::new("tool".into(), "PRIVATE INTERNAL ERROR".into())],
-                context_files: vec![],
-            })
-        }).await.unwrap();
+        let receipt = runtime
+            .submit_background(
+                crate::tool_jobs::JobBinding {
+                    scoped_authorization: None,
+                    scope_keys: vec![],
+                    chat_id: chat.into(),
+                    tool_call_id: "proxy-call".into(),
+                    tool_name: "mcp_call".into(),
+                    model: "model".into(),
+                    turn_id: "turn".into(),
+                },
+                |_| async {
+                    crate::tool_jobs::mark_mcp_job_dispatched(None);
+                    (
+                        JobStatus::Failed,
+                        crate::tool_jobs::JobResult {
+                            had_corrections: false,
+                            messages: vec![ChatMessage::new(
+                                "tool".into(),
+                                "PRIVATE INTERNAL ERROR".into(),
+                            )],
+                            context_files: vec![],
+                        },
+                    )
+                },
+            )
+            .await
+            .unwrap();
         let terminal = runtime.wait_terminal(chat, &receipt.job_id).await.unwrap();
-        assert!(matches!(runtime.mcp_dispatch(chat, &receipt.job_id, terminal.revision),
-            Some(crate::tool_jobs::McpJobDispatch::Dispatched(None))));
+        assert!(matches!(
+            runtime.mcp_dispatch(chat, &receipt.job_id, terminal.revision),
+            Some(crate::tool_jobs::McpJobDispatch::Dispatched(None))
+        ));
         assert!(checked_snapshot(&app, chat, &receipt.job_id).await.is_err());
         {
             let mut live = session.lock().await;
@@ -2178,7 +2666,9 @@ pub(crate) mod tests {
         let _reset = HookReset;
         bridge_scan(&app).await;
         assert_eq!(runtime.delivery_ack_count(), 1);
-        assert!(runtime.background_terminal_ref(chat, &receipt.job_id).is_some());
+        assert!(runtime
+            .background_terminal_ref(chat, &receipt.job_id)
+            .is_some());
         assert_eq!(session.lock().await.messages.len(), 4);
         runtime.shutdown().await;
     }
@@ -2640,9 +3130,7 @@ pub(crate) mod tests {
         METADATA_WORKER.with(|slot| {
             *slot.borrow_mut() = Some(Box::new(move || {
                 worker_entered.send(()).unwrap();
-                worker_release_rx
-                    .recv_timeout(GATE_SELF_RELEASE)
-                    .unwrap();
+                worker_release_rx.recv_timeout(GATE_SELF_RELEASE).unwrap();
             }))
         });
         let (entered, entered_rx) = tokio::sync::oneshot::channel();
@@ -3038,7 +3526,9 @@ pub(crate) mod tests {
         ),
         )
         .unwrap();
-        crate::privacy::reload_privacy(app.gcx.clone()).await.unwrap();
+        crate::privacy::reload_privacy(app.gcx.clone())
+            .await
+            .unwrap();
         session.lock().await.thread.model = "a/model".into();
         (temp, app, session, receipt)
     }
@@ -3734,17 +4224,24 @@ pub(crate) mod tests {
     }
 
     async fn legacy_call_id_bridge_case(idless: bool) {
-        let chat = if idless { "legacy-idless-turn" } else { "legacy-replacement-turn" };
+        let chat = if idless {
+            "legacy-idless-turn"
+        } else {
+            "legacy-replacement-turn"
+        };
         let (_temp, app, session) = fresh_call_fixture(chat).await;
         let runtime = &app.runtime.tool_jobs;
         let call_id = "reused-legacy-call";
         let mut binding = cat_binding(chat, call_id);
         binding.turn_id = call_id.into();
         let (release, released) = tokio::sync::oneshot::channel::<()>();
-        let receipt = runtime.submit_background(binding, |_| async move {
-            released.await.unwrap();
-            (JobStatus::Succeeded, tool_output("legacy native output"))
-        }).await.unwrap();
+        let receipt = runtime
+            .submit_background(binding, |_| async move {
+                released.await.unwrap();
+                (JobStatus::Succeeded, tool_output("legacy native output"))
+            })
+            .await
+            .unwrap();
         {
             let mut live = session.lock().await;
             let index = live.messages.len();
@@ -3759,9 +4256,13 @@ pub(crate) mod tests {
             }
             live.add_message(answer);
             let reference = refact_core::chat_types::DeferredJobRef {
-                job_id: receipt.job_id.clone(), revision: 0, chat_id: chat.into(),
-                tool_call_id: call_id.into(), tool_name: "cat".into(),
-                model: "model".into(), turn_id: call_id.into(),
+                job_id: receipt.job_id.clone(),
+                revision: 0,
+                chat_id: chat.into(),
+                tool_call_id: call_id.into(),
+                tool_name: "cat".into(),
+                model: "model".into(),
+                turn_id: call_id.into(),
             };
             assert_eq!(originating_turn(&live, &reference), idless.then_some(index));
         }
@@ -3776,7 +4277,10 @@ pub(crate) mod tests {
         } else {
             assert!(landed.is_empty());
             let id = format!("tool_job:{}:{}", receipt.job_id, terminal.revision);
-            assert_eq!(live.delivery_status(&id), super::super::types::DeliveryStatus::Superseded);
+            assert_eq!(
+                live.delivery_status(&id),
+                super::super::types::DeliveryStatus::Superseded
+            );
         }
         assert!(live.pending_deliveries.is_empty());
         drop(live);
@@ -3933,7 +4437,10 @@ pub(crate) mod tests {
 
         let _reset = HookReset;
         ensure_bridge(&app);
-        app.runtime.tool_jobs.wait_background_ack_for_test(chat, &receipt.job_id).await;
+        app.runtime
+            .tool_jobs
+            .wait_background_ack_for_test(chat, &receipt.job_id)
+            .await;
         drop(writer);
 
         let live = session.lock().await;
@@ -3944,7 +4451,10 @@ pub(crate) mod tests {
             "native race result"
         );
         drop(live);
-        app.runtime.tool_jobs.wait_background_ack_for_test(chat, &receipt.job_id).await;
+        app.runtime
+            .tool_jobs
+            .wait_background_ack_for_test(chat, &receipt.job_id)
+            .await;
         app.runtime.tool_jobs.shutdown().await;
     }
 
@@ -4027,7 +4537,11 @@ pub(crate) mod tests {
         }));
         // Establish the race we mean to test: the worker is already parked
         // before Send can open a draft and legitimately defer a new audit.
-        app.runtime.tool_jobs.delivery_destinations.send(chat.into()).unwrap();
+        app.runtime
+            .tool_jobs
+            .delivery_destinations
+            .send(chat.into())
+            .unwrap();
         watch(gate.entered.notified())
             .await
             .expect("deferred result must reach its real audit");
@@ -4131,8 +4645,15 @@ pub(crate) mod tests {
 
         signal_bridge_destination(&app, "unrelated-destination").await;
         assert_eq!(session.lock().await.pending_deliveries.len(), 1);
-        app.runtime.tool_jobs.delivery_destinations.send(chat.into()).unwrap();
-        app.runtime.tool_jobs.wait_background_ack_for_test(chat, &receipt.job_id).await;
+        app.runtime
+            .tool_jobs
+            .delivery_destinations
+            .send(chat.into())
+            .unwrap();
+        app.runtime
+            .tool_jobs
+            .wait_background_ack_for_test(chat, &receipt.job_id)
+            .await;
         {
             let live = session.lock().await;
             assert!(
@@ -4177,7 +4698,12 @@ pub(crate) mod tests {
 
         let chat = "job-drop-owner-replaced";
         let (_temp, app, original, receipt) = policy_fixture(chat).await;
-        let revision = app.runtime.tool_jobs.get(chat, &receipt.job_id).unwrap().revision;
+        let revision = app
+            .runtime
+            .tool_jobs
+            .get(chat, &receipt.job_id)
+            .unwrap()
+            .revision;
         let id = format!("tool_job:{}:{revision}", receipt.job_id);
         let mut replacement = ChatSession::new(chat.into());
         {
@@ -4262,11 +4788,16 @@ pub(crate) mod tests {
         let writer = app.gcx.caps_state.write().await;
         let result = watch(checked_snapshot(&app, chat, &receipt.job_id)).await;
         drop(writer);
-        let snapshot = result.expect("native inspection waited for caps bookkeeping").unwrap();
+        let snapshot = result
+            .expect("native inspection waited for caps bookkeeping")
+            .unwrap();
         assert_eq!(snapshot.receipt.job_id, receipt.job_id);
         let messages = snapshot.snapshot.result.unwrap().messages;
         assert_eq!(messages.len(), 1);
-        assert_eq!(messages[0].content.content_text_only(), "native race result");
+        assert_eq!(
+            messages[0].content.content_text_only(),
+            "native race result"
+        );
         app.runtime.tool_jobs.shutdown().await;
     }
 
@@ -4287,7 +4818,10 @@ pub(crate) mod tests {
                 "native race result"
             );
         }
-        app.runtime.tool_jobs.wait_background_ack_for_test(chat, &receipt.job_id).await;
+        app.runtime
+            .tool_jobs
+            .wait_background_ack_for_test(chat, &receipt.job_id)
+            .await;
         app.runtime.tool_jobs.shutdown().await;
     }
 
@@ -4383,7 +4917,10 @@ pub(crate) mod tests {
         for _ in 0..512 {
             destinations.send("unrelated-destination".into()).unwrap();
         }
-        assert!(matches!(witness.try_recv(), Err(tokio::sync::broadcast::error::TryRecvError::Lagged(_))));
+        assert!(matches!(
+            witness.try_recv(),
+            Err(tokio::sync::broadcast::error::TryRecvError::Lagged(_))
+        ));
         let recovered = watch(done.notified()).await;
         drop(writer);
         recovered.expect("lag recovery must not wait for the global session-map writer");
@@ -4401,7 +4938,11 @@ pub(crate) mod tests {
     async fn bridge_queue_preserves_chat_order_and_requeues_it_behind_ready_chats() {
         let chat = "serial-destination";
         let (_temp, app, _session, receipt) = policy_fixture(chat).await;
-        let terminal = app.runtime.tool_jobs.background_terminal_ref(chat, &receipt.job_id).unwrap();
+        let terminal = app
+            .runtime
+            .tool_jobs
+            .background_terminal_ref(chat, &receipt.job_id)
+            .unwrap();
         let mut queue = BridgeQueue::default();
         queue.push(chat, BridgeWork::Recover);
         assert!(matches!(queue.pop(), Some((id, BridgeWork::Recover)) if id == chat));
@@ -4412,8 +4953,10 @@ pub(crate) mod tests {
         queue.push("unrelated-1", BridgeWork::Recover);
         queue.finish(chat.into());
         assert!(matches!(queue.pop(), Some((id, BridgeWork::Recover)) if id == "unrelated-1"));
-        assert!(matches!(queue.pop(), Some((id, BridgeWork::Terminal { job_id, .. }))
-            if id == chat && job_id == receipt.job_id));
+        assert!(
+            matches!(queue.pop(), Some((id, BridgeWork::Terminal { job_id, .. }))
+            if id == chat && job_id == receipt.job_id)
+        );
         queue.push("unrelated-2", BridgeWork::Recover);
         queue.finish(chat.into());
         assert!(matches!(queue.pop(), Some((id, BridgeWork::Recover)) if id == "unrelated-2"));
@@ -4430,11 +4973,21 @@ pub(crate) mod tests {
     async fn bridge_compaction_preserves_live_work_and_active_chat_ownership() {
         let chat = "compacted-destination";
         let (_temp, app, _session, receipt) = policy_fixture(chat).await;
-        let terminal = app.runtime.tool_jobs.background_terminal_ref(chat, &receipt.job_id).unwrap();
+        let terminal = app
+            .runtime
+            .tool_jobs
+            .background_terminal_ref(chat, &receipt.job_id)
+            .unwrap();
         let mut queue = BridgeQueue::default();
         queue.push(chat, BridgeWork::Recover);
         assert!(matches!(queue.pop(), Some((id, BridgeWork::Recover)) if id == chat));
-        queue.push(chat, BridgeWork::Terminal { job_id: "evicted".into(), revision: 1 });
+        queue.push(
+            chat,
+            BridgeWork::Terminal {
+                job_id: "evicted".into(),
+                revision: 1,
+            },
+        );
         queue.push(chat, BridgeWork::Recover);
         queue.extend([terminal.clone(), terminal]);
         queue.push(chat, BridgeWork::Recover);
@@ -4447,8 +5000,10 @@ pub(crate) mod tests {
         queue.finish(chat.into());
         assert!(matches!(queue.pop(), Some((id, BridgeWork::Recover)) if id == chat));
         queue.finish(chat.into());
-        assert!(matches!(queue.pop(), Some((id, BridgeWork::Terminal { job_id, .. }))
-            if id == chat && job_id == receipt.job_id));
+        assert!(
+            matches!(queue.pop(), Some((id, BridgeWork::Terminal { job_id, .. }))
+            if id == chat && job_id == receipt.job_id)
+        );
         queue.finish(chat.into());
         assert!(matches!(queue.pop(), Some((id, BridgeWork::Recover)) if id == chat));
         queue.finish(chat.into());
@@ -4477,26 +5032,48 @@ pub(crate) mod tests {
         let blocked = Arc::new(tokio::sync::Mutex::new(
             super::super::types::ChatSession::new(blocked_id.into()),
         ));
-        app.chat.sessions.write().await.insert(blocked_id.into(), blocked.clone());
+        app.chat
+            .sessions
+            .write()
+            .await
+            .insert(blocked_id.into(), blocked.clone());
         for call in 0..retained {
-            let job = app.runtime.tool_jobs.submit_background(
-                crate::tool_jobs::JobBinding {
-                    scoped_authorization: None,
-                    chat_id: blocked_id.into(),
-                    tool_call_id: call.to_string(),
-                    ..receipt.binding.clone()
-                },
-                |_| async {
-                    (JobStatus::Succeeded, crate::tool_jobs::JobResult {
-                        had_corrections: false,
-                        messages: vec![],
-                        context_files: vec![],
-                    })
-                },
-            ).await.unwrap();
-            app.runtime.tool_jobs.wait_terminal(blocked_id, &job.job_id).await.unwrap();
+            let job = app
+                .runtime
+                .tool_jobs
+                .submit_background(
+                    crate::tool_jobs::JobBinding {
+                        scoped_authorization: None,
+                        chat_id: blocked_id.into(),
+                        tool_call_id: call.to_string(),
+                        ..receipt.binding.clone()
+                    },
+                    |_| async {
+                        (
+                            JobStatus::Succeeded,
+                            crate::tool_jobs::JobResult {
+                                had_corrections: false,
+                                messages: vec![],
+                                context_files: vec![],
+                            },
+                        )
+                    },
+                )
+                .await
+                .unwrap();
+            app.runtime
+                .tool_jobs
+                .wait_terminal(blocked_id, &job.job_id)
+                .await
+                .unwrap();
         }
-        assert_eq!(app.runtime.tool_jobs.background_terminal_refs_for_chat(blocked_id).len(), retained);
+        assert_eq!(
+            app.runtime
+                .tool_jobs
+                .background_terminal_refs_for_chat(blocked_id)
+                .len(),
+            retained
+        );
         if retained == 0 {
             bridge_scan(&app).await;
         }
@@ -4942,7 +5519,13 @@ pub(crate) mod tests {
             let (_temp, app, session, receipt) = policy_race_fixture(&chat).await;
             if change == "provider" {
                 set_result_provider(&app, "http://127.0.0.1:1").await;
-                let caps = app.gcx.published_chat_caps.load_full().unwrap().caps.clone();
+                let caps = app
+                    .gcx
+                    .published_chat_caps
+                    .load_full()
+                    .unwrap()
+                    .caps
+                    .clone();
                 crate::global_context::tests::install_stamped_caps(&app.gcx, caps, 0).await;
                 let initial = checked_snapshot(&app, &chat, &receipt.job_id)
                     .await
@@ -4987,14 +5570,23 @@ pub(crate) mod tests {
                             vec!["tree".into()];
                     }
                     "caps" => {
-                        let mut updated = (*app.gcx.published_chat_caps.load_full().unwrap().caps).clone();
+                        let mut updated =
+                            (*app.gcx.published_chat_caps.load_full().unwrap().caps).clone();
                         updated.chat_models.remove("model").unwrap();
-                        crate::global_context::tests::install_stamped_caps(&app.gcx, Arc::new(updated), 0).await;
+                        crate::global_context::tests::install_stamped_caps(
+                            &app.gcx,
+                            Arc::new(updated),
+                            0,
+                        )
+                        .await;
                     }
                     "provider" => {
                         let published = app.gcx.published_chat_caps.load_full().unwrap();
                         set_result_provider(&app, "http://127.0.0.1:2").await;
-                        assert!(Arc::ptr_eq(&app.gcx.published_chat_caps.load_full().unwrap(), &published));
+                        assert!(Arc::ptr_eq(
+                            &app.gcx.published_chat_caps.load_full().unwrap(),
+                            &published
+                        ));
                     }
                     "session-map" => {
                         let replacement = super::super::types::ChatSession::new(chat.clone());
@@ -5061,7 +5653,10 @@ pub(crate) mod tests {
                 if change == "caps" {
                     assert!(observed.is_err());
                 } else {
-                    assert!(observed.expect("provider revision drift is pending").result.is_none());
+                    assert!(observed
+                        .expect("provider revision drift is pending")
+                        .result
+                        .is_none());
                 }
                 land_deferred_jobs(&app, &session).await;
                 assert_eq!(session.lock().await.messages.len(), 2);
@@ -5592,9 +6187,15 @@ pub(crate) mod tests {
     async fn refusal_only_publication_before_final_guard_retains_reference() {
         let (temp, app, session, receipt) = policy_race_fixture("refusal-before-guard").await;
         let history = serde_json::to_value(&session.lock().await.messages).unwrap();
-        assert_eq!(history.as_array().unwrap().len(), 2, "the original call and receipt");
+        assert_eq!(
+            history.as_array().unwrap().len(),
+            2,
+            "the original call and receipt"
+        );
         let root = temp.path().join("workspace");
-        crate::privacy::reload_privacy(app.gcx.clone()).await.unwrap();
+        crate::privacy::reload_privacy(app.gcx.clone())
+            .await
+            .unwrap();
         let policy = app.gcx.privacy_policy_load.read().unwrap().policy.clone();
         let gcx = app.gcx.clone();
         let reached = Arc::new(std::sync::atomic::AtomicBool::new(false));
@@ -5626,7 +6227,10 @@ pub(crate) mod tests {
         });
         land_deferred_jobs(&app, &session).await;
         assert!(reached.load(std::sync::atomic::Ordering::SeqCst));
-        assert!(Arc::ptr_eq(&app.gcx.privacy_policy_load.read().unwrap().policy, &policy));
+        assert!(Arc::ptr_eq(
+            &app.gcx.privacy_policy_load.read().unwrap().policy,
+            &policy
+        ));
         assert!(matches!(
             crate::privacy::filename_filter::check_paths(
                 &app.gcx,
@@ -5659,16 +6263,18 @@ pub(crate) mod tests {
 
     #[test]
     fn refusal_notices_state_their_cause() {
-        use crate::privacy::filename_filter::{
-            UNREADABLE_RULES_REFUSAL, UNVERIFIED_CHECKOUT_REFUSAL,
-        };
+        use crate::privacy::filename_filter::{UNREADABLE_RULES_REFUSAL, UNVERIFIED_CHECKOUT_REFUSAL};
         let cause = |error| super::privacy_refusal_cause(&error);
         let denied = cause(PathCheckError::Denied("rule".into()));
         assert!(denied.contains("blocked by filename privacy"));
-        assert!(cause(PathCheckError::Refused(format!("{UNREADABLE_RULES_REFUSAL} (p: e)")))
-            .contains("privacy rules could not be read"));
-        assert!(cause(PathCheckError::Refused(format!("{UNVERIFIED_CHECKOUT_REFUSAL} (p)")))
-            .contains("not verified"));
+        assert!(cause(PathCheckError::Refused(format!(
+            "{UNREADABLE_RULES_REFUSAL} (p: e)"
+        )))
+        .contains("privacy rules could not be read"));
+        assert!(cause(PathCheckError::Refused(format!(
+            "{UNVERIFIED_CHECKOUT_REFUSAL} (p)"
+        )))
+        .contains("not verified"));
     }
 
     #[tokio::test]
@@ -5873,8 +6479,13 @@ pub async fn checked_snapshot(
     chat_id: &str,
     job_id: &str,
 ) -> Result<ObservedJob, String> {
-    let snapshot = Arc::new(app.runtime.tool_jobs.get_result(chat_id, job_id)
-        .await?.ok_or("tool job not found")?);
+    let snapshot = Arc::new(
+        app.runtime
+            .tool_jobs
+            .get_result(chat_id, job_id)
+            .await?
+            .ok_or("tool job not found")?,
+    );
     let session_arc = open_session(app, chat_id).ok_or("chat unavailable")?;
     let (thread, owner) = {
         let session = session_arc.lock().await;
@@ -5888,7 +6499,14 @@ pub async fn checked_snapshot(
     };
     let agent_id = app.agents.find_agent_id_by_child_chat_id(chat_id).await;
     let audit = |snapshot| {
-        audit_checked_snapshot(app, &session_arc, &owner, &thread, snapshot, agent_id.as_deref())
+        audit_checked_snapshot(
+            app,
+            &session_arc,
+            &owner,
+            &thread,
+            snapshot,
+            agent_id.as_deref(),
+        )
     };
     match audit(Arc::clone(&snapshot)).await {
         Ok(checked) => Ok(checked),
@@ -5901,22 +6519,36 @@ pub async fn checked_snapshot(
                     return Err("job destination changed".into());
                 }
                 let scope_roots = if thread.worktree.is_none()
-                    && snapshot.receipt.binding.scope_keys.iter().any(|key| {
-                        matches!(key, crate::tool_jobs::ScopeKey::Worktree { .. })
-                    }) {
+                    && snapshot
+                        .receipt
+                        .binding
+                        .scope_keys
+                        .iter()
+                        .any(|key| matches!(key, crate::tool_jobs::ScopeKey::Worktree { .. }))
+                {
                     let gcx = app.gcx.clone();
                     let thread = thread.clone();
                     let snapshot = Arc::clone(&snapshot);
                     #[cfg(test)]
                     let worker = tests::metadata_worker();
-                    Some(tokio::task::spawn_blocking(move || {
-                        #[cfg(test)]
-                        if let Some(worker) = worker { worker(); }
-                        let roots = gcx.documents_state.workspace_folders.lock()
-                            .map_err(|_| "job execution scope unavailable")?.clone();
-                        check_execution_scope(&thread, &snapshot.receipt.binding, &roots)?;
-                        Ok::<_, String>(roots)
-                    }).await.map_err(|_| "job execution scope unavailable")??)
+                    Some(
+                        tokio::task::spawn_blocking(move || {
+                            #[cfg(test)]
+                            if let Some(worker) = worker {
+                                worker();
+                            }
+                            let roots = gcx
+                                .documents_state
+                                .workspace_folders
+                                .lock()
+                                .map_err(|_| "job execution scope unavailable")?
+                                .clone();
+                            check_execution_scope(&thread, &snapshot.receipt.binding, &roots)?;
+                            Ok::<_, String>(roots)
+                        })
+                        .await
+                        .map_err(|_| "job execution scope unavailable")??,
+                    )
                 } else {
                     check_execution_scope(&thread, &snapshot.receipt.binding, &[])?;
                     None
@@ -5924,7 +6556,8 @@ pub async fn checked_snapshot(
                 #[cfg(test)]
                 tests::before_metadata_lock();
                 let (_owner_guard, session) = lock_current_session(app, chat_id, &session_arc)
-                    .await.ok_or("chat unavailable")?;
+                    .await
+                    .ok_or("chat unavailable")?;
                 #[cfg(test)]
                 let _observation = tests::metadata_observation();
                 #[cfg(test)]
@@ -5976,7 +6609,10 @@ impl ObservedJob {
         if pending {
             snapshot.result_unavailable_reason = Some("tool job has not finished".into());
         }
-        Self { snapshot, pending }
+        Self {
+            snapshot,
+            pending,
+        }
     }
 
     fn pending(mut snapshot: JobSnapshot, reason: &str) -> Self {
@@ -5985,7 +6621,10 @@ impl ObservedJob {
             return Self::settled(snapshot);
         }
         snapshot.result_unavailable_reason = Some(format!("result not available yet: {reason}"));
-        Self { snapshot, pending: true }
+        Self {
+            snapshot,
+            pending: true,
+        }
     }
 }
 
@@ -5993,7 +6632,9 @@ impl ObservedJob {
 impl std::ops::Deref for ObservedJob {
     type Target = JobSnapshot;
 
-    fn deref(&self) -> &JobSnapshot { &self.snapshot }
+    fn deref(&self) -> &JobSnapshot {
+        &self.snapshot
+    }
 }
 
 enum InspectionError {
@@ -6013,21 +6654,31 @@ impl From<&str> for InspectionError {
     }
 }
 
-fn current_job_metadata(app: &AppState, chat_id: &str, snapshot: &JobSnapshot) -> Option<ObservedJob> {
-    app.runtime.tool_jobs.list(Some(chat_id)).into_iter().find_map(|(current, available)| {
-        (current.receipt.job_id == snapshot.receipt.job_id
-            && current.receipt.binding == snapshot.receipt.binding)
-            .then_some((current, available))
-    }).map(|(mut current, available)| {
-        if current.revision == snapshot.revision && available == snapshot.result.is_some()
-            && current.result_released == snapshot.result_released
-        {
-            current.result = snapshot.result.clone();
-        } else if available {
-            return ObservedJob::pending(current, "job revision changed");
-        }
-        ObservedJob::settled(current)
-    })
+fn current_job_metadata(
+    app: &AppState,
+    chat_id: &str,
+    snapshot: &JobSnapshot,
+) -> Option<ObservedJob> {
+    app.runtime
+        .tool_jobs
+        .list(Some(chat_id))
+        .into_iter()
+        .find_map(|(current, available)| {
+            (current.receipt.job_id == snapshot.receipt.job_id
+                && current.receipt.binding == snapshot.receipt.binding)
+                .then_some((current, available))
+        })
+        .map(|(mut current, available)| {
+            if current.revision == snapshot.revision
+                && available == snapshot.result.is_some()
+                && current.result_released == snapshot.result_released
+            {
+                current.result = snapshot.result.clone();
+            } else if available {
+                return ObservedJob::pending(current, "job revision changed");
+            }
+            ObservedJob::settled(current)
+        })
 }
 
 async fn audit_checked_snapshot(
@@ -6043,17 +6694,37 @@ async fn audit_checked_snapshot(
         .await
         .map_err(InspectionError::Changed)?;
     let published = app.gcx.published_chat_caps.load_full();
-    let wants_destination = snapshot.result.is_some() || thread.model.is_empty() && published.is_some();
+    let wants_destination =
+        snapshot.result.is_some() || thread.model.is_empty() && published.is_some();
     let destination = if wants_destination {
-        Some(ResultDestination::resolve(app, &thread.model, &stamp, effective_root)?)
+        Some(ResultDestination::resolve(
+            app,
+            &thread.model,
+            &stamp,
+            effective_root,
+        )?)
     } else {
         None
     };
-    let model = destination.as_ref().map_or(thread.model.as_str(), |dest| dest.model.id.as_str());
+    let model = destination
+        .as_ref()
+        .map_or(thread.model.as_str(), |dest| dest.model.id.as_str());
     let tool = &snapshot.receipt.binding.tool_name;
-    let (catalog, descriptor) = CatalogRevision::audit(app, session_arc, thread, model, tool, Some(&snapshot.receipt.binding)).await;
+    let (catalog, descriptor) = CatalogRevision::audit(
+        app,
+        session_arc,
+        thread,
+        model,
+        tool,
+        Some(&snapshot.receipt.binding),
+    )
+    .await;
     let (proxy, undispatched_notice) = if tool == "mcp_call" && snapshot.result.is_some() {
-        match app.runtime.tool_jobs.mcp_dispatch(chat_id, &snapshot.receipt.job_id, snapshot.revision) {
+        match app.runtime.tool_jobs.mcp_dispatch(
+            chat_id,
+            &snapshot.receipt.job_id,
+            snapshot.revision,
+        ) {
             Some(crate::tool_jobs::McpJobDispatch::Dispatched(Some(target))) => {
                 let current = current_mcp_target(app, &target).await;
                 (Some((target, current)), false)
@@ -6079,19 +6750,32 @@ async fn audit_checked_snapshot(
         if let Some(worker) = worker {
             worker();
         }
-        check_execution_scope(&audit_thread, &audit_snapshot.receipt.binding, stamp.workspaces())?;
+        check_execution_scope(
+            &audit_thread,
+            &audit_snapshot.receipt.binding,
+            stamp.workspaces(),
+        )?;
         let path_check = match (&audit_snapshot.result, audit_model) {
             (Some(result), Some(model)) => audit_native_result(&gcx, result, &model),
             _ => Ok(()),
         };
         stamp.finish_audit(&gcx).map_err(InspectionError::Changed)?;
         Ok::<_, InspectionError>((stamp, path_check))
-    }).await.map_err(|_| "job clearance unavailable")??;
-    if app.agents.find_agent_id_by_child_chat_id(chat_id).await.as_deref() != agent_id {
+    })
+    .await
+    .map_err(|_| "job clearance unavailable")??;
+    if app
+        .agents
+        .find_agent_id_by_child_chat_id(chat_id)
+        .await
+        .as_deref()
+        != agent_id
+    {
         return Err("job destination changed".into());
     }
     let (_owner_guard, session) = lock_current_session(app, chat_id, session_arc)
-        .await.ok_or("chat unavailable")?;
+        .await
+        .ok_or("chat unavailable")?;
     #[cfg(test)]
     tests::before_inspection_commit();
     let validate = |config: Option<&crate::subchat::SubchatConfig>| {
@@ -6101,20 +6785,29 @@ async fn audit_checked_snapshot(
         if agent_id.is_some() && !config_allows(config, tool) {
             return Err("job authority changed".into());
         }
-        let _customization = app.gcx.project_registry_cache.try_read()
-            .map_err(|_| InspectionError::Changed("customization publication is busy".into()))?;
+        let _customization =
+            app.gcx.project_registry_cache.try_read().map_err(|_| {
+                InspectionError::Changed("customization publication is busy".into())
+            })?;
         if !catalog.matches_for_landing(app, &session) {
-            return Err(InspectionError::Changed("result authority changed during audit".into()));
+            return Err(InspectionError::Changed(
+                "result authority changed during audit".into(),
+            ));
         }
-        let _publication = catalog.pin_publication(app)
-            .ok_or_else(|| InspectionError::Changed("mode policy publication changed during audit".into()))?;
-        let _destination = destination.as_ref().map(|destination| destination.try_pin(app))
+        let _publication = catalog.pin_publication(app).ok_or_else(|| {
+            InspectionError::Changed("mode policy publication changed during audit".into())
+        })?;
+        let _destination = destination
+            .as_ref()
+            .map(|destination| destination.try_pin(app))
             .transpose()?;
         let _privacy = stamp.try_commit_scope(&app.gcx).ok_or_else(|| {
             InspectionError::Changed("privacy or execution scope changed during audit".into())
         })?;
         if !undispatched_notice
-            && !descriptor.as_ref().is_some_and(|desc| result_tool_allowed(&stamp, model, desc))
+            && !descriptor
+                .as_ref()
+                .is_some_and(|desc| result_tool_allowed(&stamp, model, desc))
         {
             return Err("tool result withheld by current tool authority".into());
         }
@@ -6125,7 +6818,9 @@ async fn audit_checked_snapshot(
         }
         path_check.map_err(|error| match error {
             PathCheckError::Denied(message) | PathCheckError::Refused(message) => message.into(),
-            PathCheckError::Unavailable(_) => InspectionError::Changed("filename clearance unavailable".into()),
+            PathCheckError::Unavailable(_) => {
+                InspectionError::Changed("filename clearance unavailable".into())
+            }
         })?;
         current_job_metadata(app, chat_id, &snapshot).ok_or_else(|| "tool job not found".into())
     };
@@ -6315,25 +7010,45 @@ pub(super) async fn capture_scoped_job_authorization(
     let owner = app.chat.sessions.committed_session(chat)?;
     let binding = {
         let (_registered, live) = lock_current_session(app, chat, &owner).await?;
-        if live.closed || destination_thread(&live).mode != mode { return None; }
+        if live.closed || destination_thread(&live).mode != mode {
+            return None;
+        }
         ScopeBinding::of(&live)
     };
-    if !binding.is_bound() { return None; }
+    if !binding.is_bound() {
+        return None;
+    }
     let scope = binding.resolve(&app.gcx);
-    if catalog.mode_scope.as_ref().map(ModeScope::from_catalog).as_ref() != Some(&scope) {
+    if catalog
+        .mode_scope
+        .as_ref()
+        .map(ModeScope::from_catalog)
+        .as_ref()
+        != Some(&scope)
+    {
         return None;
     }
     let publication = app.gcx.committed_registries.publication(&scope)?;
     let (_registered, live) = lock_current_session(app, chat, &owner).await?;
-    if live.closed || destination_thread(&live).mode != mode || ScopeBinding::of(&live) != binding { return None; }
+    if live.closed || destination_thread(&live).mode != mode || ScopeBinding::of(&live) != binding {
+        return None;
+    }
     Some(crate::tool_jobs::ScopedJobAuthorization {
-        owner: Arc::downgrade(&owner), binding, scope, publication, mode: mode.to_owned(),
+        owner: Arc::downgrade(&owner),
+        binding,
+        scope,
+        publication,
+        mode: mode.to_owned(),
     })
 }
 
 struct CatalogRevision {
     generations: [u64; 7],
-    scoped: Option<(crate::yaml_configs::mode_scope::ScopeBinding, crate::yaml_configs::mode_scope::ModeScope, u64)>,
+    scoped: Option<(
+        crate::yaml_configs::mode_scope::ScopeBinding,
+        crate::yaml_configs::mode_scope::ModeScope,
+        u64,
+    )>,
 }
 
 impl CatalogRevision {
@@ -6354,14 +7069,20 @@ impl CatalogRevision {
 
     fn matches_for_landing(&self, app: &AppState, session: &super::types::ChatSession) -> bool {
         use crate::yaml_configs::mode_scope::ScopeBinding;
-        self.generations == Self::generations(app) && self.scoped.as_ref().is_none_or(|(binding, _, _)| {
-            ScopeBinding::of(session) == *binding
-        })
+        self.generations == Self::generations(app)
+            && self
+                .scoped
+                .as_ref()
+                .is_none_or(|(binding, _, _)| ScopeBinding::of(session) == *binding)
     }
 
     fn pin_publication<'a>(&self, app: &'a AppState) -> Option<Option<impl Drop + 'a>> {
         match &self.scoped {
-            Some((_, scope, publication)) => app.gcx.committed_registries.pin_publication(scope, *publication).map(Some),
+            Some((_, scope, publication)) => app
+                .gcx
+                .committed_registries
+                .pin_publication(scope, *publication)
+                .map(Some),
             None => Some(None),
         }
     }
@@ -6375,9 +7096,13 @@ impl CatalogRevision {
         job: Option<&crate::tool_jobs::JobBinding>,
     ) -> (Self, Option<refact_tool_api::ToolDesc>) {
         use crate::yaml_configs::mode_scope::ScopeBinding;
-        let mut revision = Self { generations: Self::generations(app), scoped: None };
+        let mut revision = Self {
+            generations: Self::generations(app),
+            scoped: None,
+        };
         let binding = {
-            let Some((_registered, live)) = lock_current_session(app, &thread.id, owner).await else {
+            let Some((_registered, live)) = lock_current_session(app, &thread.id, owner).await
+            else {
                 return (revision, None);
             };
             if live.closed || destination_thread(&live).mode != thread.mode {
@@ -6385,12 +7110,17 @@ impl CatalogRevision {
             }
             ScopeBinding::of(&live)
         };
-        if !binding.is_bound() { return (revision, None); }
+        if !binding.is_bound() {
+            return (revision, None);
+        }
         let scope = binding.resolve(&app.gcx);
         if let Some(job) = job {
             if let Some(pin) = &job.scoped_authorization {
-                if !pin.owner.ptr_eq(&Arc::downgrade(owner)) || pin.binding != binding
-                    || pin.scope != scope || pin.mode != thread.mode || job.model != model
+                if !pin.owner.ptr_eq(&Arc::downgrade(owner))
+                    || pin.binding != binding
+                    || pin.scope != scope
+                    || pin.mode != thread.mode
+                    || job.model != model
                 {
                     return (revision, None);
                 }
@@ -6407,25 +7137,39 @@ impl CatalogRevision {
         let intent = super::generation::tool_catalog_intent_for_thread(app, thread).await;
         let descriptor = super::handlers::instant_settings::with_cache_only_caps(
             app.tool_registry.current_tool_descriptor_in_scope(
-                &thread.mode, Some(model), intent, &scope.to_catalog(), publication, name,
+                &thread.mode,
+                Some(model),
+                intent,
+                &scope.to_catalog(),
+                publication,
+                name,
             ),
-        ).await;
+        )
+        .await;
         (revision, descriptor)
     }
 }
 
-fn result_tool_allowed(stamp: &ClearanceStamp, model: &str, desc: &refact_tool_api::ToolDesc) -> bool {
+fn result_tool_allowed(
+    stamp: &ClearanceStamp,
+    model: &str,
+    desc: &refact_tool_api::ToolDesc,
+) -> bool {
     use crate::tools::tools_list::{mcp_tool_allowed, provider_of_model};
     let policy = stamp.policy();
-    policy.tool_access.providers.is_empty() || mcp_tool_allowed(policy, provider_of_model(model), desc)
+    policy.tool_access.providers.is_empty()
+        || mcp_tool_allowed(policy, provider_of_model(model), desc)
 }
 
 async fn current_mcp_target(app: &AppState, target: &crate::tool_jobs::McpJobTarget) -> bool {
     super::handlers::instant_settings::with_cache_only_caps(
         crate::tools::tools_list::get_integration_mcp_tool_by_name(app.gcx.clone(), &target.tool),
-    ).await.is_some_and(|tool| {
+    )
+    .await
+    .is_some_and(|tool| {
         let desc = tool.tool_description();
-        desc.name == target.tool && desc.source.config_path == target.config_path
+        desc.name == target.tool
+            && desc.source.config_path == target.config_path
             && tool.config().unwrap_or_default().enabled
     })
 }
@@ -6438,14 +7182,14 @@ fn mcp_target_allowed(
     target: &crate::tool_jobs::McpJobTarget,
 ) -> bool {
     use crate::tools::tools_list::provider_of_model;
-    let server = crate::wiring::integrations::config::server_name_from_config_path(
-        &target.config_path,
-    );
+    let server =
+        crate::wiring::integrations::config::server_name_from_config_path(&target.config_path);
     let policy = &stamp.policy().tool_access;
     let provider_allowed = |provider: &str| {
         policy.providers.is_empty() || !provider.is_empty() && policy.mcp_allowed(provider, &server)
     };
-    provider_allowed(&target.provider) && provider_allowed(provider_of_model(model))
+    provider_allowed(&target.provider)
+        && provider_allowed(provider_of_model(model))
         && (owner.allows(&target.tool) || owner.allows("mcp_call"))
         && config.is_none_or(|config| config_allows(Some(config), &target.tool))
 }
@@ -6468,7 +7212,10 @@ const MAX_BRIDGE_CONTENTION_BACKOFF: u8 = 7;
 
 #[derive(Clone, PartialEq, Eq, Hash)]
 enum BridgeWork {
-    Terminal { job_id: String, revision: u64 },
+    Terminal {
+        job_id: String,
+        revision: u64,
+    },
     Recover,
     /// Re-audit every pending envelope of the chat: a publication or a destination wake.
     Reconcile,
@@ -6516,10 +7263,13 @@ impl BridgeQueue {
 
     fn extend(&mut self, terminals: impl IntoIterator<Item = crate::tool_jobs::TerminalRef>) {
         for terminal in terminals {
-            self.push(&terminal.receipt.binding.chat_id, BridgeWork::Terminal {
-                job_id: terminal.receipt.job_id,
-                revision: terminal.revision,
-            });
+            self.push(
+                &terminal.receipt.binding.chat_id,
+                BridgeWork::Terminal {
+                    job_id: terminal.receipt.job_id,
+                    revision: terminal.revision,
+                },
+            );
         }
     }
 
@@ -6541,16 +7291,35 @@ impl BridgeQueue {
 
     fn compact(&mut self, app: &AppState) {
         self.added_since_compaction = 0;
-        if self.pending.values().map(|chat| chat.work.len()).sum::<usize>() < BRIDGE_COMPACT_INTERVAL {
+        if self
+            .pending
+            .values()
+            .map(|chat| chat.work.len())
+            .sum::<usize>()
+            < BRIDGE_COMPACT_INTERVAL
+        {
             return;
         }
-        let chats: std::collections::HashSet<_> = app.chat.sessions.committed_session_candidates().into_iter().collect();
-        let terminals: std::collections::HashMap<_, _> = app.runtime.tool_jobs.background_terminal_refs()
-            .into_iter().map(|terminal| (terminal.receipt.job_id, terminal.revision)).collect();
+        let chats: std::collections::HashSet<_> = app
+            .chat
+            .sessions
+            .committed_session_candidates()
+            .into_iter()
+            .collect();
+        let terminals: std::collections::HashMap<_, _> = app
+            .runtime
+            .tool_jobs
+            .background_terminal_refs()
+            .into_iter()
+            .map(|terminal| (terminal.receipt.job_id, terminal.revision))
+            .collect();
         for (chat, waiting) in &mut self.pending {
             let mut previous_recovery = false;
             waiting.work.retain(|work| match work {
-                BridgeWork::Terminal { job_id, revision } => {
+                BridgeWork::Terminal {
+                    job_id,
+                    revision,
+                } => {
                     if terminals.get(job_id) == Some(revision) {
                         previous_recovery = false;
                         true
@@ -7017,21 +7786,26 @@ async fn release_bridge_wake(
     let Some((_owner, live)) = lock_current_session(app, chat, session).await else {
         return false;
     };
-    let settled = delivery_id.is_some_and(|id| {
-        live.delivered_delivery_ids.contains(id) || dropped_delivery(&live, id)
-    });
-    let wake = !live.closed && !live.delivery_wake_sources.is_empty() && matches!(
-        live.runtime.state,
-        super::types::SessionState::Idle
-            | super::types::SessionState::Completed
-            | super::types::SessionState::WaitingUserInput
-    );
+    let settled = delivery_id
+        .is_some_and(|id| live.delivered_delivery_ids.contains(id) || dropped_delivery(&live, id));
+    let wake = !live.closed
+        && !live.delivery_wake_sources.is_empty()
+        && matches!(
+            live.runtime.state,
+            super::types::SessionState::Idle
+                | super::types::SessionState::Completed
+                | super::types::SessionState::WaitingUserInput
+        );
     let running = live.queue_processor_running.clone();
     let notify = live.queue_notify.clone();
     drop(live);
     drop(_owner);
     if wake && !running.swap(true, std::sync::atomic::Ordering::SeqCst) {
-        tokio::spawn(super::queue::process_command_queue(app.clone(), session.clone(), running));
+        tokio::spawn(super::queue::process_command_queue(
+            app.clone(),
+            session.clone(),
+            running,
+        ));
     } else if wake {
         notify.notify_one();
     }
@@ -7561,8 +8335,14 @@ async fn land_deferred_job_into(
         }
     };
     let (catalog, descriptor) = CatalogRevision::audit(
-        app, session_arc, &thread, &destination.model.id, &reference.tool_name, binding.as_ref(),
-    ).await;
+        app,
+        session_arc,
+        &thread,
+        &destination.model.id,
+        &reference.tool_name,
+        binding.as_ref(),
+    )
+    .await;
     let (proxy, undispatched_notice) = if reference.tool_name == "mcp_call" && !released {
         match app.runtime.tool_jobs.mcp_dispatch(
             &reference.chat_id,

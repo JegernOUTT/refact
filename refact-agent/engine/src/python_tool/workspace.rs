@@ -32,7 +32,10 @@ fn legacy_fault_pending(dir: &Path) -> bool {
         });
     }
     #[cfg(not(any(test, feature = "test-support")))]
-    { let _ = dir; false }
+    {
+        let _ = dir;
+        false
+    }
 }
 
 const LEGACY_GENERATION: &str = "state.monty";
@@ -355,7 +358,9 @@ impl PythonWorkspace {
         else {
             return Ok(None);
         };
-        Self::for_trajectory(app, chat_id, path, policy).await.map(Some)
+        Self::for_trajectory(app, chat_id, path, policy)
+            .await
+            .map(Some)
     }
 
     pub(crate) fn for_bus_chat(
@@ -404,7 +409,10 @@ impl PythonWorkspace {
     }
 
     async fn for_trajectory(
-        app: &AppState, chat_id: &str, path: PathBuf, policy: ProjectSettingsRead<'_>,
+        app: &AppState,
+        chat_id: &str,
+        path: PathBuf,
+        policy: ProjectSettingsRead<'_>,
     ) -> Result<Self, String> {
         let mut workspace = Self::from_trajectory(
             &path,
@@ -583,12 +591,7 @@ impl PythonWorkspace {
             .key()
             .await
             .map_err(|e| Check::Unavailable(format!("its signing key is unavailable: {e}")))?;
-        if !snapshot::verify(
-            &key,
-            &meta.sha256,
-            &self.chat_id,
-            &meta.hmac,
-        ) {
+        if !snapshot::verify(&key, &meta.sha256, &self.chat_id, &meta.hmac) {
             return Err(invalid("Python state authentication failed"));
         }
         if !is_generation_name(&meta.generation) {
@@ -691,12 +694,18 @@ impl PythonWorkspace {
         state: NewState,
         max_state_bytes: u64,
     ) -> Result<PersistOutcome, String> {
-        self.record_snapshot_when(state, max_state_bytes, &|| true).await
+        self.record_snapshot_when(state, max_state_bytes, &|| true)
+            .await
     }
 
     pub(crate) async fn write_capture(&self, path: &Path, bytes: &[u8]) -> Result<(), String> {
         use tokio::io::AsyncWriteExt;
-        let mut file = fs::OpenOptions::new().write(true).create_new(true).open(path).await.map_err(|e| e.to_string())?;
+        let mut file = fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(path)
+            .await
+            .map_err(|e| e.to_string())?;
         file.write_all(bytes).await.map_err(|e| e.to_string())?;
         file.sync_all().await.map_err(|e| e.to_string())
     }
@@ -742,11 +751,7 @@ impl PythonWorkspace {
                 .unwrap_or_default()
                 .as_millis() as u64,
             bytes: state.bytes,
-            hmac: snapshot::sign(
-                &key,
-                &state.sha256,
-                &self.chat_id,
-            ),
+            hmac: snapshot::sign(&key, &state.sha256, &self.chat_id),
             sha256: state.sha256,
             last_run_id: state.last_run_id,
             variables: state.variables,
@@ -754,7 +759,9 @@ impl PythonWorkspace {
             variables_total: state.variables_total,
             variables_unknown: state.variables_unknown,
         };
-        if !self.publish_manifest(&meta, current).await? { return Ok(PersistOutcome::default()); }
+        if !self.publish_manifest(&meta, current).await? {
+            return Ok(PersistOutcome::default());
+        }
         if interrupted(&self.dir, "published") {
             return Err("interrupted".into());
         }
@@ -779,9 +786,21 @@ impl PythonWorkspace {
     }
     /// The manifest is written under a name of its own, made durable, then renamed over the
     /// current one; a pending manifest of another attempt is never written over.
-    async fn publish_manifest(&self, meta: &StateMeta, current: &(impl Fn() -> bool + Sync)) -> Result<bool, String> {
-        let extension = if cfg!(any(test, feature = "test-support")) && legacy_fault_pending(&self.dir) { "new" } else { "staging" };
-        let pending = self.dir.join(format!("{MANIFEST}.{}.{extension}", uuid::Uuid::new_v4().simple()));
+    async fn publish_manifest(
+        &self,
+        meta: &StateMeta,
+        current: &(impl Fn() -> bool + Sync),
+    ) -> Result<bool, String> {
+        let extension =
+            if cfg!(any(test, feature = "test-support")) && legacy_fault_pending(&self.dir) {
+                "new"
+            } else {
+                "staging"
+            };
+        let pending = self.dir.join(format!(
+            "{MANIFEST}.{}.{extension}",
+            uuid::Uuid::new_v4().simple()
+        ));
         let data = serde_json::to_vec_pretty(meta).map_err(|e| e.to_string())?;
         if interrupted(&self.dir, "manifest_write_cut") {
             let _ = fs::write(&pending, &data[..data.len() / 2]).await;
@@ -841,7 +860,9 @@ impl PythonWorkspace {
                 .is_some_and(|age| age > UNKNOWN_FILE_GRACE);
             if (name.starts_with("state.monty.") && name.ends_with(".tmp"))
                 || name.starts_with("state.tmp.")
-                || (old && (is_pending_manifest_name(name) || (name.starts_with("state.json.") && name.ends_with(".staging"))))
+                || (old
+                    && (is_pending_manifest_name(name)
+                        || (name.starts_with("state.json.") && name.ends_with(".staging"))))
             {
                 remove_file(&entry.path()).await?;
             } else if is_generation_name(name) && !keep.contains(&name) {
@@ -1002,11 +1023,15 @@ impl PythonWorkspace {
             outcome.variables_not_copied = Some("this chat already has saved Python state".into());
             return Ok(outcome);
         }
-        outcome.artifacts_skipped = copy_tree(&self.artifacts_dir(), &dst.artifacts_dir(), |_, meta| {
-            busy_since.is_some_and(|since| meta.modified().map_or(true, |modified| {
-                modified + std::time::Duration::from_secs(2) >= since
-            }))
-        }).await?;
+        outcome.artifacts_skipped =
+            copy_tree(&self.artifacts_dir(), &dst.artifacts_dir(), |_, meta| {
+                busy_since.is_some_and(|since| {
+                    meta.modified().map_or(true, |modified| {
+                        modified + std::time::Duration::from_secs(2) >= since
+                    })
+                })
+            })
+            .await?;
         match pinned {
             Ok(None) => {}
             Ok(Some((meta, data))) => {
@@ -1091,10 +1116,16 @@ async fn verify_digest(pinned: &PinnedState) -> Result<(), Check> {
 /// Replaces the manifest in one rename. Where the platform cannot replace atomically, the
 /// complete pending manifest stays until the rename, so the next start can finish it.
 async fn install_manifest(pending: &Path, manifest: &Path) -> Result<(), String> {
-    install_manifest_when(pending, manifest, &|| true).await.map(|_| ())
+    install_manifest_when(pending, manifest, &|| true)
+        .await
+        .map(|_| ())
 }
 
-async fn install_manifest_when(pending: &Path, manifest: &Path, current: &(impl Fn() -> bool + Sync)) -> Result<bool, String> {
+async fn install_manifest_when(
+    pending: &Path,
+    manifest: &Path,
+    current: &(impl Fn() -> bool + Sync),
+) -> Result<bool, String> {
     if manifest
         .parent()
         .is_some_and(|dir| interrupted(dir, "install"))
@@ -1102,11 +1133,18 @@ async fn install_manifest_when(pending: &Path, manifest: &Path, current: &(impl 
         return Err("Cannot publish Python state metadata: injected failure".into());
     }
     let installed = crate::chat::trajectory_archive::with_trajectory_mutation_lock(async {
-        if !current() { return Ok(false); }
-        fs::rename(pending, manifest).await.map_err(|e| format!("Cannot publish Python state metadata: {e}"))?;
+        if !current() {
+            return Ok(false);
+        }
+        fs::rename(pending, manifest)
+            .await
+            .map_err(|e| format!("Cannot publish Python state metadata: {e}"))?;
         Ok::<_, String>(true)
-    }).await?;
-    if !installed { return Ok(false); }
+    })
+    .await?;
+    if !installed {
+        return Ok(false);
+    }
     if let Some(dir) = manifest.parent() {
         if let Err(e) = sync_dir(dir).await {
             tracing::warn!("Python state metadata may not be durable yet: {e}");
@@ -1293,7 +1331,11 @@ pub(crate) async fn delete_for_trajectory_guarded(
         .file_stem()
         .and_then(|s| s.to_str())
         .ok_or("Invalid trajectory path")?;
-    let dir = path.parent().ok_or("Invalid trajectory parent")?.join("python").join(id);
+    let dir = path
+        .parent()
+        .ok_or("Invalid trajectory parent")?
+        .join("python")
+        .join(id);
     tokio::task::spawn_blocking(move || {
         let _guard = guard;
         match std::fs::remove_dir_all(dir) {
@@ -1681,19 +1723,23 @@ pub async fn write_terminal_run_json(run_dir: &Path, data: &[u8]) -> Result<(), 
     {
         let staging_path = path.clone();
         let data = data.to_vec();
-        let staging = tokio::task::spawn_blocking(move || stage_terminal_run_windows(&staging_path, &data))
-            .await.map_err(|error| format!("staging the terminal run: {error}"))??;
+        let staging =
+            tokio::task::spawn_blocking(move || stage_terminal_run_windows(&staging_path, &data))
+                .await
+                .map_err(|error| format!("staging the terminal run: {error}"))??;
         #[cfg(test)]
         pause_point(run_dir, "terminal_run_staged").await;
 
         crate::chat::trajectory_archive::with_trajectory_mutation_lock(async move {
             let _backing = crate::chat::trajectories::lock_trajectory_backing(&path)
-                .await.map_err(|error| format!("publishing the staging file: {error}"))?;
+                .await
+                .map_err(|error| format!("publishing the staging file: {error}"))?;
             // No await or detached worker from this point through the rename and the
             // caller disarming FailedRunGuard. This write-through rename can block on
             // filesystem I/O, but bulk writes and content flush happen before the locks.
             publish_terminal_run_windows(&staging.file, &path)
-        }).await
+        })
+        .await
     }
 }
 
@@ -1713,21 +1759,32 @@ fn stage_terminal_run_windows(path: &Path, data: &[u8]) -> Result<TerminalRunSta
     };
 
     let dir = path.parent().ok_or("Missing run directory")?;
-    let (file, tmp) = tempfile::Builder::new().prefix("run.tmp.").make_in(dir, |tmp| {
-        std::fs::OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .access_mode(GENERIC_WRITE | DELETE)
-            .attributes(FILE_ATTRIBUTE_NORMAL)
-            // NTFS flushes rename metadata when the rename handle uses write-through.
-            .custom_flags(FILE_FLAG_WRITE_THROUGH)
-            .open(tmp)
-    })
+    let (file, tmp) = tempfile::Builder::new()
+        .prefix("run.tmp.")
+        .make_in(dir, |tmp| {
+            std::fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .access_mode(GENERIC_WRITE | DELETE)
+                .attributes(FILE_ATTRIBUTE_NORMAL)
+                // NTFS flushes rename metadata when the rename handle uses write-through.
+                .custom_flags(FILE_FLAG_WRITE_THROUGH)
+                .open(tmp)
+        })
         .map(tempfile::NamedTempFile::into_parts)
         .map_err(|error| format!("opening the staging file: {error}"))?;
-    let mut staging = TerminalRunStaging { file, _path: tmp };
-    staging.file.write_all(data).map_err(|error| format!("writing the staging file: {error}"))?;
-    staging.file.sync_all().map_err(|error| format!("syncing the staging file: {error}"))?;
+    let mut staging = TerminalRunStaging {
+        file,
+        _path: tmp,
+    };
+    staging
+        .file
+        .write_all(data)
+        .map_err(|error| format!("writing the staging file: {error}"))?;
+    staging
+        .file
+        .sync_all()
+        .map_err(|error| format!("syncing the staging file: {error}"))?;
     Ok(staging)
 }
 
@@ -1735,7 +1792,10 @@ fn stage_terminal_run_windows(path: &Path, data: &[u8]) -> Result<TerminalRunSta
 fn publish_terminal_run_windows(file: &std::fs::File, path: &Path) -> Result<(), String> {
     match std::fs::symlink_metadata(path) {
         Ok(metadata) if !metadata.is_file() || super::run_output::is_reparse_point(&metadata) => {
-            return Err(format!("Destination is not a regular file: {}", path.display()));
+            return Err(format!(
+                "Destination is not a regular file: {}",
+                path.display()
+            ));
         }
         Ok(_) => {}
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
@@ -1747,7 +1807,10 @@ fn publish_terminal_run_windows(file: &std::fs::File, path: &Path) -> Result<(),
 
 #[cfg(windows)]
 fn rename_terminal_run_windows(file: &std::fs::File, path: &Path) -> std::io::Result<()> {
-    use std::{io, mem, os::windows::{ffi::OsStrExt, io::AsRawHandle}};
+    use std::{
+        io, mem,
+        os::windows::{ffi::OsStrExt, io::AsRawHandle},
+    };
     use windows_sys::Win32::Storage::FileSystem::{
         FILE_RENAME_INFO, FileRenameInfoEx, SetFileInformationByHandle,
     };
@@ -1772,9 +1835,15 @@ fn rename_terminal_run_windows(file: &std::fs::File, path: &Path) -> std::io::Re
         (*info).Anonymous.Flags = REPLACE_IF_EXISTS | POSIX_SEMANTICS;
         (*info).FileNameLength = name_len;
         name.as_ptr().copy_to_nonoverlapping(
-            buffer.as_mut_ptr().cast::<u8>().add(offset).cast::<u16>(), name.len(),
+            buffer.as_mut_ptr().cast::<u8>().add(offset).cast::<u16>(),
+            name.len(),
         );
-        SetFileInformationByHandle(file.as_raw_handle(), FileRenameInfoEx, info.cast(), buffer_size)
+        SetFileInformationByHandle(
+            file.as_raw_handle(),
+            FileRenameInfoEx,
+            info.cast(),
+            buffer_size,
+        )
     };
     if renamed == 0 {
         return Err(io::Error::last_os_error());

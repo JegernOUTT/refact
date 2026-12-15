@@ -21,8 +21,8 @@ use refact_context_api::PathsAccess;
 use crate::call_validation::{ChatContent, ChatMessage};
 use crate::global_context::GlobalContext;
 use crate::subchat::{
-    run_subchat, resolve_subchat_config_with_explicit_params,
-    resolve_subchat_model, ExplicitSubchatSpec, TraceParent, AUXILIARY_TEXT_STEPS,
+    run_subchat, resolve_subchat_config_with_explicit_params, resolve_subchat_model,
+    ExplicitSubchatSpec, TraceParent, AUXILIARY_TEXT_STEPS,
 };
 use crate::yaml_configs::mode_scope::{committed_subagent_config, ModeScope};
 
@@ -90,7 +90,10 @@ fn check_cancelled(request: &ReconstructionRequest<'_>) -> Result<(), String> {
         .abort_flag
         .as_ref()
         .is_some_and(|f| f.load(Ordering::Acquire))
-        || request.abort_token.as_ref().is_some_and(|token| token.is_cancelled())
+        || request
+            .abort_token
+            .as_ref()
+            .is_some_and(|token| token.is_cancelled())
     {
         Err("Context reconstruction cancelled".into())
     } else {
@@ -162,12 +165,9 @@ fn capsule_free_history(messages: &[ChatMessage]) -> std::borrow::Cow<'_, [ChatM
 
 /// The current request and plan/goal controls stay whole, even on retries.
 fn analysis_entries(metadata: &ConversationMetadata) -> Vec<AnalysisEntry<'_>> {
-    let latest_user = metadata
-        .annotated_messages
-        .iter()
-        .rposition(|(_, m)| {
-            m.role == "user" && !refact_chat_api::diagnostics::is_never_model_visible(m)
-        });
+    let latest_user = metadata.annotated_messages.iter().rposition(|(_, m)| {
+        m.role == "user" && !refact_chat_api::diagnostics::is_never_model_visible(m)
+    });
     metadata
         .annotated_messages
         .iter()
@@ -322,7 +322,8 @@ async fn analyze_reconstruction(
         .user_template
         .as_ref()
         .ok_or_else(|| "Missing reconstruction prompt".to_owned())?;
-    let params = crate::subchat::load_subchat_params_in_scope(gcx.clone(), SUBAGENT_ID, &scope).await?;
+    let params =
+        crate::subchat::load_subchat_params_in_scope(gcx.clone(), SUBAGENT_ID, &scope).await?;
     let caps = crate::global_context::try_load_caps_quickly_if_not_present(gcx.clone(), 0)
         .await
         .map_err(|e| e.to_string())?;
@@ -368,7 +369,10 @@ async fn analyze_reconstruction(
             hints
         )
     };
-    let edit_paths: Vec<_> = entries.iter().flat_map(|entry| analysis_edit_paths(entry.message)).collect();
+    let edit_paths: Vec<_> = entries
+        .iter()
+        .flat_map(|entry| analysis_edit_paths(entry.message))
+        .collect();
     let paths: Arc<[PathBuf]> = metadata
         .context_files
         .iter()
@@ -378,7 +382,9 @@ async fn analyze_reconstruction(
         .chain(edit_paths.iter().map(PathBuf::as_path))
         .chain(entries.iter().flat_map(|entry| {
             crate::privacy::filename_filter::context_file_paths(std::slice::from_ref(entry.message))
-                .chain(crate::agents::launch_spec::launch_source_paths(entry.message))
+                .chain(crate::agents::launch_spec::launch_source_paths(
+                    entry.message,
+                ))
         }))
         .collect::<std::collections::HashSet<_>>()
         .into_iter()
@@ -487,9 +493,13 @@ async fn analyze_with_model(
         check_cancelled(request)?;
         let sent_len = prompt.len();
         let analysis = ChatMessage::new("user".into(), prompt);
-        let send = crate::chat::stream_core::RECONSTRUCTION_DELIVERY_FENCE
-            .scope((), crate::chat::stream_core::FLATTENED_CONTEXT_PATHS
-                .scope(paths.clone(), run_subchat(gcx.clone(), vec![analysis], config.clone())));
+        let send = crate::chat::stream_core::RECONSTRUCTION_DELIVERY_FENCE.scope(
+            (),
+            crate::chat::stream_core::FLATTENED_CONTEXT_PATHS.scope(
+                paths.clone(),
+                run_subchat(gcx.clone(), vec![analysis], config.clone()),
+            ),
+        );
         let response = if let Some(dispatch) = crate::chat::stream_core::reconstruction_dispatch() {
             dispatch.with_candidate(&gcx, &model_rec.base, send).await?
         } else {
@@ -667,7 +677,10 @@ async fn reconstruct_context_inner(
         }
         *paths = safe;
     }
-    let mandatory: Vec<_> = live_agents.into_iter().chain(carried_skills.iter().cloned()).collect();
+    let mandatory: Vec<_> = live_agents
+        .into_iter()
+        .chain(carried_skills.iter().cloned())
+        .collect();
     // The analyzer sees the pending turn. Do not also render its selected source
     // excerpts when the continuation carries those same messages verbatim.
     let mut assembly_source = None;
@@ -685,7 +698,9 @@ async fn reconstruct_context_inner(
             }
         }
         let not_carried = |reference: &String| {
-            reference.trim_start_matches("MSG_ID:").parse::<usize>()
+            reference
+                .trim_start_matches("MSG_ID:")
+                .parse::<usize>()
                 .map_or(true, |index| !carried_indices.contains(&index))
         };
         decisions.messages_to_preserve.retain(not_carried);
@@ -963,18 +978,32 @@ mod tests {
             ..Default::default()
         };
         let diff = text_message("diff", &serde_json::to_string(&[chunk]).unwrap());
-        assert_eq!(analysis_edit_paths(&diff), vec![
-            PathBuf::from("old-private.txt"), PathBuf::from("new-name.txt"),
-        ]);
+        assert_eq!(
+            analysis_edit_paths(&diff),
+            vec![
+                PathBuf::from("old-private.txt"),
+                PathBuf::from("new-name.txt"),
+            ]
+        );
 
         let mut tool = text_message("tool", "edited file");
-        tool.extra.insert("edit_result".into(), serde_json::json!({"version": 1, "model_content": "excerpt"}));
-        tool.extra.insert(refact_tool_api::tool_output::TOOL_OUTPUT_EXTRA_KEY.into(), serde_json::json!({
-            "files": [{"path": "new-name.txt", "renamed_from": "old-private.txt"}],
-        }));
-        assert_eq!(analysis_edit_paths(&tool), vec![
-            PathBuf::from("new-name.txt"), PathBuf::from("old-private.txt"),
-        ]);
+        tool.extra.insert(
+            "edit_result".into(),
+            serde_json::json!({"version": 1, "model_content": "excerpt"}),
+        );
+        tool.extra.insert(
+            refact_tool_api::tool_output::TOOL_OUTPUT_EXTRA_KEY.into(),
+            serde_json::json!({
+                "files": [{"path": "new-name.txt", "renamed_from": "old-private.txt"}],
+            }),
+        );
+        assert_eq!(
+            analysis_edit_paths(&tool),
+            vec![
+                PathBuf::from("new-name.txt"),
+                PathBuf::from("old-private.txt"),
+            ]
+        );
     }
 
     #[test]

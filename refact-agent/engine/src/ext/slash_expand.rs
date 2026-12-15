@@ -190,7 +190,9 @@ pub async fn expand_slash_command(
         return Ok(None);
     }
     if let Some((id, arguments)) = remote_slash_parts(raw_input) {
-        return expand_mcp_skill_command(&app, chat_id, scope, id, arguments).await.map(Some);
+        return expand_mcp_skill_command(&app, chat_id, scope, id, arguments)
+            .await
+            .map(Some);
     }
     let ext_dirs = get_ext_dirs(app.clone()).await;
     let generation = app
@@ -245,16 +247,28 @@ pub(crate) fn remote_slash_parts(input: &str) -> Option<(&str, &str)> {
 }
 
 async fn expand_mcp_skill_command(
-    app: &AppState, chat_id: &str, scope: Option<&ExecutionScope>, id: &str, arguments: &str,
+    app: &AppState,
+    chat_id: &str,
+    scope: Option<&ExecutionScope>,
+    id: &str,
+    arguments: &str,
 ) -> Result<ExpandedCommand, String> {
-    let session = app.chat.sessions.committed_session(chat_id).ok_or("No live chat for MCP skill approval")?;
+    let session = app
+        .chat
+        .sessions
+        .committed_session(chat_id)
+        .ok_or("No live chat for MCP skill approval")?;
     let (model, mode) = {
         let live = session.lock().await;
-        if live.closed || !crate::wiring::integrations::mcp_skills::eligible(&live.thread)
+        if live.closed
+            || !crate::wiring::integrations::mcp_skills::eligible(&live.thread)
             || ExecutionScope::from_thread(&live.thread).as_ref() != scope
             || live.thread.browser_meta.is_some()
         {
-            return Err("MCP skills require a direct, eligible chat without attached browser context".into());
+            return Err(
+                "MCP skills require a direct, eligible chat without attached browser context"
+                    .into(),
+            );
         }
         let effective = live.effective_thread();
         (effective.model, effective.mode)
@@ -262,18 +276,25 @@ async fn expand_mcp_skill_command(
     if !crate::wiring::integrations::mcp_skills::mode_allowed(app, &mode, &model).await {
         return Err("This chat mode does not allow MCP skills".into());
     }
-    let activation = crate::ext::skill_activation::activate_remote(app, &model, scope, id, arguments).await?;
+    let activation =
+        crate::ext::skill_activation::activate_remote(app, &model, scope, id, arguments).await?;
     {
         let live = session.lock().await;
-        if live.closed || !crate::wiring::integrations::mcp_skills::eligible(&live.thread)
+        if live.closed
+            || !crate::wiring::integrations::mcp_skills::eligible(&live.thread)
             || ExecutionScope::from_thread(&live.thread).as_ref() != scope
-            || live.effective_thread().model != model || live.effective_thread().mode != mode
+            || live.effective_thread().model != model
+            || live.effective_thread().mode != mode
         {
             return Err("MCP skill activation scope changed".into());
         }
     }
     Ok(ExpandedCommand {
-        expanded_text: if arguments.is_empty() { format!("Follow the instructions from the {id} MCP skill.") } else { arguments.into() },
+        expanded_text: if arguments.is_empty() {
+            format!("Follow the instructions from the {id} MCP skill.")
+        } else {
+            arguments.into()
+        },
         model_override: None,
         allowed_tools: vec![],
         source_command: id.into(),

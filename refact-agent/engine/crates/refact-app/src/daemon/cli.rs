@@ -57,8 +57,13 @@ pub enum CliCommand {
     UpdateEngine {
         source: UpdateSource,
     },
-    Background { json: bool },
-    SetHost { host: std::net::IpAddr, json: bool },
+    Background {
+        json: bool,
+    },
+    SetHost {
+        host: std::net::IpAddr,
+        json: bool,
+    },
     Ps {
         json: bool,
     },
@@ -189,7 +194,9 @@ pub struct CliOptions {
 impl CliOptions {
     fn json_output(&self) -> bool {
         match &self.command {
-            CliCommand::UpdateEngine { .. } => false,
+            CliCommand::UpdateEngine {
+                ..
+            } => false,
             CliCommand::Runtime {
                 json, ..
             }
@@ -199,8 +206,12 @@ impl CliOptions {
             | CliCommand::UpdateCheck {
                 json, ..
             } => *json,
-            CliCommand::Background { json }
-            | CliCommand::SetHost { json, .. }
+            CliCommand::Background {
+                json,
+            }
+            | CliCommand::SetHost {
+                json, ..
+            }
             | CliCommand::Ps {
                 json,
             }
@@ -317,11 +328,22 @@ pub fn parse_cli_args(args: &[std::ffi::OsString]) -> Result<CliOptions, String>
     }
     let subcommand = args.remove(0);
     let options = match subcommand.as_str() {
-        "--background" => CliOptions { command: CliCommand::Background { json: take_flag(&mut args, "--json")? } },
+        "--background" => CliOptions {
+            command: CliCommand::Background {
+                json: take_flag(&mut args, "--json")?,
+            },
+        },
         "--set-host" => {
             let json = take_flag(&mut args, "--json")?;
-            let host = take_one(&mut args, "HTTP bind address")?.parse().map_err(|_| "--set-host requires an IPv4 or IPv6 address")?;
-            CliOptions { command: CliCommand::SetHost { host, json } }
+            let host = take_one(&mut args, "HTTP bind address")?
+                .parse()
+                .map_err(|_| "--set-host requires an IPv4 or IPv6 address")?;
+            CliOptions {
+                command: CliCommand::SetHost {
+                    host,
+                    json,
+                },
+            }
         }
         "ps" => CliOptions {
             command: CliCommand::Ps {
@@ -382,15 +404,29 @@ fn parse_update_check(args: &mut Vec<String>) -> Result<CliOptions, String> {
     let source = UpdateSource::try_from(take_one(args, "version or local build path")?)?;
     if !check {
         if target != UpdateTarget::Engine {
-            return Err("daemon and all currently require --check; component installation is not available".into());
+            return Err(
+                "daemon and all currently require --check; component installation is not available"
+                    .into(),
+            );
         }
         if json {
-            return Err("engine installation requires interactive approval; use --check for JSON output".into());
+            return Err(
+                "engine installation requires interactive approval; use --check for JSON output"
+                    .into(),
+            );
         }
-        return Ok(CliOptions { command: CliCommand::UpdateEngine { source } });
+        return Ok(CliOptions {
+            command: CliCommand::UpdateEngine {
+                source,
+            },
+        });
     }
     Ok(CliOptions {
-        command: CliCommand::UpdateCheck { target, source, json },
+        command: CliCommand::UpdateCheck {
+            target,
+            source,
+            json,
+        },
     })
 }
 
@@ -816,15 +852,29 @@ async fn run_inner(options: CliOptions, out: &mut dyn Write) -> Result<i32, CliE
             command,
             json,
         } => accounts::run(command, json, out).await,
-        CliCommand::UpdateEngine { source } => run_engine_update(source, out).await,
-        CliCommand::UpdateCheck { target, source, json: json_output } => {
-            let candidate = update_preview::inspect(source).await.map_err(CliError::runtime)?;
+        CliCommand::UpdateEngine {
+            source,
+        } => run_engine_update(source, out).await,
+        CliCommand::UpdateCheck {
+            target,
+            source,
+            json: json_output,
+        } => {
+            let candidate = update_preview::inspect(source)
+                .await
+                .map_err(CliError::runtime)?;
             let available = candidate.host_available();
             if !json_output {
-                writeln!(out, "Update preflight only; no download, installation, or restart.")
-                    .map_err(write_error)?;
+                writeln!(
+                    out,
+                    "Update preflight only; no download, installation, or restart."
+                )
+                .map_err(write_error)?;
             }
-            print_json(out, &json!({"target": target, "host_available": available, "candidate": candidate}))?;
+            print_json(
+                out,
+                &json!({"target": target, "host_available": available, "candidate": candidate}),
+            )?;
             Ok(if available { 0 } else { 1 })
         }
         CliCommand::Runtime {
@@ -834,8 +884,13 @@ async fn run_inner(options: CliOptions, out: &mut dyn Write) -> Result<i32, CliE
             let daemon = existing_daemon().await?;
             run_runtime(&daemon, command, json, out).await
         }
-        CliCommand::Background { json } => run_background(json, out).await,
-        CliCommand::SetHost { host, json } => run_set_host(host, json, out).await,
+        CliCommand::Background {
+            json,
+        } => run_background(json, out).await,
+        CliCommand::SetHost {
+            host,
+            json,
+        } => run_set_host(host, json, out).await,
         CliCommand::Doctor {
             json,
         } => {
@@ -878,7 +933,8 @@ async fn run_inner(options: CliOptions, out: &mut dyn Write) -> Result<i32, CliE
             json,
         } => {
             let daemon = ensure_daemon().await?;
-            let mut snapshots = daemon_snapshots(&daemon, &[Topic::DaemonIdentity, Topic::DaemonWorkers]).await?;
+            let mut snapshots =
+                daemon_snapshots(&daemon, &[Topic::DaemonIdentity, Topic::DaemonWorkers]).await?;
             let (status, workers) = take_daemon_status(&mut snapshots)?;
             if json {
                 print_json(
@@ -998,53 +1054,108 @@ async fn run_runtime(
 async fn run_engine_update(source: UpdateSource, out: &mut dyn Write) -> Result<i32, CliError> {
     use std::io::IsTerminal;
     if !io::stdin().is_terminal() || !io::stdout().is_terminal() {
-        return Err(CliError::runtime("engine installation requires an interactive terminal; use --check for preflight"));
+        return Err(CliError::runtime(
+            "engine installation requires an interactive terminal; use --check for preflight",
+        ));
     }
     let source = match source {
         UpdateSource::Version(version) => version,
-        UpdateSource::Local(path) => std::path::absolute(path).map_err(|e| CliError::runtime(e.to_string()))?
-            .into_os_string().into_string().map_err(|_| CliError::runtime("local build path is not UTF-8"))?,
+        UpdateSource::Local(path) => std::path::absolute(path)
+            .map_err(|e| CliError::runtime(e.to_string()))?
+            .into_os_string()
+            .into_string()
+            .map_err(|_| CliError::runtime("local build path is not UTF-8"))?,
     };
     let daemon = existing_daemon().await?;
     let base = runtime_loopback_url(&daemon)?;
-    let config = crate::daemon::config::load().await.map_err(|_| CliError::runtime("cannot load daemon authentication configuration"))?;
+    let config = crate::daemon::config::load()
+        .await
+        .map_err(|_| CliError::runtime("cannot load daemon authentication configuration"))?;
     let credentials = runtime_credentials(&config.auth).map_err(|_| CliError::runtime("engine installation requires configured daemon username and password; use --check for offline preflight"))?;
     let report = engine_post(&base, "prepare", &json!({"source": source}), credentials).await?;
     print_json(out, &report.get("candidate"))?;
-    let approval = report.get("approval").and_then(Value::as_str).ok_or_else(|| {
-        CliError::runtime(report.get("blocked").and_then(Value::as_str).unwrap_or("engine installation could not be approved"))
-    })?;
-    writeln!(out, "The daemon binary will not change. Managed workers must be stopped first.").map_err(write_error)?;
+    let approval = report
+        .get("approval")
+        .and_then(Value::as_str)
+        .ok_or_else(|| {
+            CliError::runtime(
+                report
+                    .get("blocked")
+                    .and_then(Value::as_str)
+                    .unwrap_or("engine installation could not be approved"),
+            )
+        })?;
+    writeln!(
+        out,
+        "The daemon binary will not change. Managed workers must be stopped first."
+    )
+    .map_err(write_error)?;
     write!(out, "Download if needed and install this engine? [y/N] ").map_err(write_error)?;
     out.flush().map_err(write_error)?;
     let mut answer = String::new();
-    io::stdin().read_line(&mut answer).map_err(|e| CliError::runtime(e.to_string()))?;
+    io::stdin()
+        .read_line(&mut answer)
+        .map_err(|e| CliError::runtime(e.to_string()))?;
     if !matches!(answer.trim().to_ascii_lowercase().as_str(), "y" | "yes") {
         writeln!(out, "Cancelled; no engine was installed.").map_err(write_error)?;
         return Ok(0);
     }
-    let response = engine_post(&base, "confirm", &json!({"approval": approval}), credentials).await?;
+    let response = engine_post(
+        &base,
+        "confirm",
+        &json!({"approval": approval}),
+        credentials,
+    )
+    .await?;
     print_json(out, &response)?;
     Ok(0)
 }
 
-async fn engine_post(base: &str, action: &str, body: &Value, credentials: (&str, &str)) -> Result<Value, CliError> {
-    let client = reqwest::Client::builder().no_proxy().redirect(reqwest::redirect::Policy::none())
-        .connect_timeout(Duration::from_secs(2)).timeout(Duration::from_secs(180)).build()
+async fn engine_post(
+    base: &str,
+    action: &str,
+    body: &Value,
+    credentials: (&str, &str),
+) -> Result<Value, CliError> {
+    let client = reqwest::Client::builder()
+        .no_proxy()
+        .redirect(reqwest::redirect::Policy::none())
+        .connect_timeout(Duration::from_secs(2))
+        .timeout(Duration::from_secs(180))
+        .build()
         .map_err(|_| CliError::runtime("could not build engine update HTTP client"))?;
-    let request = client.post(format!("{base}/daemon/v1/update/engine/{action}"))
-        .basic_auth(credentials.0, Some(credentials.1)).json(body);
-    let mut response = request.send().await.map_err(|_| CliError::runtime("engine update response unavailable; inspect the daemon before retry"))?;
+    let request = client
+        .post(format!("{base}/daemon/v1/update/engine/{action}"))
+        .basic_auth(credentials.0, Some(credentials.1))
+        .json(body);
+    let mut response = request.send().await.map_err(|_| {
+        CliError::runtime("engine update response unavailable; inspect the daemon before retry")
+    })?;
     let status = response.status();
     let mut bytes = Vec::new();
-    while let Some(chunk) = response.chunk().await.map_err(|_| CliError::runtime("engine update response interrupted"))? {
-        if chunk.len() > (64 * 1024usize).saturating_sub(bytes.len()) { return Err(CliError::runtime("engine update response too large")); }
+    while let Some(chunk) = response
+        .chunk()
+        .await
+        .map_err(|_| CliError::runtime("engine update response interrupted"))?
+    {
+        if chunk.len() > (64 * 1024usize).saturating_sub(bytes.len()) {
+            return Err(CliError::runtime("engine update response too large"));
+        }
         bytes.extend_from_slice(&chunk);
     }
-    let value: Value = serde_json::from_slice(&bytes).map_err(|_| CliError::runtime(format!("engine update returned HTTP {status} without JSON")))?;
+    let value: Value = serde_json::from_slice(&bytes).map_err(|_| {
+        CliError::runtime(format!("engine update returned HTTP {status} without JSON"))
+    })?;
     if !status.is_success() {
-        let detail = value.get("error").and_then(Value::as_str).unwrap_or("engine update failed");
-        let safe: String = detail.chars().filter(|c| !c.is_control()).take(400).collect();
+        let detail = value
+            .get("error")
+            .and_then(Value::as_str)
+            .unwrap_or("engine update failed");
+        let safe: String = detail
+            .chars()
+            .filter(|c| !c.is_control())
+            .take(400)
+            .collect();
         return Err(CliError::runtime(format!("HTTP {status}: {safe}")));
     }
     Ok(value)
@@ -1241,16 +1352,30 @@ async fn run_projects(
 }
 
 async fn run_background(json_output: bool, out: &mut dyn Write) -> Result<i32, CliError> {
-    let root = std::env::current_dir().map_err(|e| CliError::runtime(format!("read current directory: {e}")))?;
+    let root = std::env::current_dir()
+        .map_err(|e| CliError::runtime(format!("read current directory: {e}")))?;
     let daemon = ensure_daemon().await?;
     let project = open_project(&daemon, &root).await?;
-    let project_id = project.get("project_id").and_then(Value::as_str)
+    let project_id = project
+        .get("project_id")
+        .and_then(Value::as_str)
         .ok_or_else(|| CliError::runtime("daemon project open response missing project_id"))?;
-    let url = project_ui_url(&super::chat_client::daemon_base_url(&daemon), project_id, daemon.auth_token.as_deref());
+    let url = project_ui_url(
+        &super::chat_client::daemon_base_url(&daemon),
+        project_id,
+        daemon.auth_token.as_deref(),
+    );
     if json_output {
-        print_json(out, &json!({"background": true, "project_id": project_id, "url": url}))?;
+        print_json(
+            out,
+            &json!({"background": true, "project_id": project_id, "url": url}),
+        )?;
     } else {
-        writeln!(out, "Refact is running in the background (managed by the daemon).\nUI: {url}").map_err(write_error)?;
+        writeln!(
+            out,
+            "Refact is running in the background (managed by the daemon).\nUI: {url}"
+        )
+        .map_err(write_error)?;
     }
     out.flush().map_err(write_error)?;
     Ok(0)
@@ -1259,8 +1384,9 @@ async fn run_background(json_output: bool, out: &mut dyn Write) -> Result<i32, C
 async fn open_project(daemon: &DaemonInfo, path: &Path) -> Result<Value, CliError> {
     // This path is relative to the CLI process, not the daemon. Validate its spelling before
     // passing the canonical path across that process boundary.
-    let root = refact_lsp::privacy::resolve_submitted_workspace_root(&super::paths::cache_root(), path)
-        .map_err(CliError::runtime)?;
+    let root =
+        refact_lsp::privacy::resolve_submitted_workspace_root(&super::paths::cache_root(), path)
+            .map_err(CliError::runtime)?;
     let root = require_existing_dir(path, root)?;
     client::post_json(daemon, "/daemon/v1/projects/open", &json!({"root": root}))
         .await
@@ -1545,13 +1671,23 @@ async fn run_logs(
         } else {
             (Topic::DaemonLogs, Scope::Daemon)
         };
-        let url = format!("{}/daemon/v1/event-bus", crate::daemon::chat_client::daemon_base_url(&daemon));
+        let url = format!(
+            "{}/daemon/v1/event-bus",
+            crate::daemon::chat_client::daemon_base_url(&daemon)
+        );
         let mut feed = crate::daemon::chat_client::subscribe_bus(
             event_follow_client(),
             &url,
             daemon.auth_token.as_deref(),
-            vec![Interest { topic, scope, cursor: None, credits: None }],
-        ).await.map_err(bus_error)?;
+            vec![Interest {
+                topic,
+                scope,
+                cursor: None,
+                credits: None,
+            }],
+        )
+        .await
+        .map_err(bus_error)?;
         let mut chunk = None;
         let mut previous = Vec::<String>::new();
         loop {
@@ -1559,14 +1695,26 @@ async fn run_logs(
                 _ = tokio::signal::ctrl_c() => return Ok(0),
                 next = feed.next() => next,
             };
-            let record = record.ok_or_else(|| CliError::runtime("log feed closed"))?.map_err(bus_error)?;
-            let Some(payload) = crate::daemon::chat_client::unpack(&mut chunk, record).map_err(bus_error)? else { continue; };
-            let rows: Vec<String> = serde_json::from_value(payload["lines"].clone()).map_err(|e| CliError::runtime(format!("invalid daemon log payload: {e}")))?;
-            let overlap = (0..=previous.len().min(rows.len())).rev().find(|&n| previous.ends_with(&rows[..n])).unwrap_or(0);
+            let record = record
+                .ok_or_else(|| CliError::runtime("log feed closed"))?
+                .map_err(bus_error)?;
+            let Some(payload) =
+                crate::daemon::chat_client::unpack(&mut chunk, record).map_err(bus_error)?
+            else {
+                continue;
+            };
+            let rows: Vec<String> = serde_json::from_value(payload["lines"].clone())
+                .map_err(|e| CliError::runtime(format!("invalid daemon log payload: {e}")))?;
+            let overlap = (0..=previous.len().min(rows.len()))
+                .rev()
+                .find(|&n| previous.ends_with(&rows[..n]))
+                .unwrap_or(0);
             if overlap == 0 && !previous.is_empty() {
                 writeln!(out, "[log retention boundary]").map_err(write_error)?;
             }
-            for line in &rows[overlap..] { writeln!(out, "{line}").map_err(write_error)?; }
+            for line in &rows[overlap..] {
+                writeln!(out, "{line}").map_err(write_error)?;
+            }
             out.flush().map_err(write_error)?;
             previous = rows;
         }
@@ -1578,13 +1726,23 @@ async fn run_logs(
         let id = resolve_target(&projects, target.as_deref().unwrap_or_default())?;
         format!("/daemon/v1/logs?project_id={id}&tail=200")
     };
-    let text = client::get_text(&daemon, &path).await.map_err(client_error)?;
-    if json_output { print_json(out, &json!({"log": text}))?; }
-    else { write!(out, "{text}").map_err(write_error)?; }
+    let text = client::get_text(&daemon, &path)
+        .await
+        .map_err(client_error)?;
+    if json_output {
+        print_json(out, &json!({"log": text}))?;
+    } else {
+        write!(out, "{text}").map_err(write_error)?;
+    }
     Ok(0)
 }
 
-async fn run_events(kind: Option<String>, follow: bool, json_output: bool, out: &mut dyn Write) -> Result<i32, CliError> {
+async fn run_events(
+    kind: Option<String>,
+    follow: bool,
+    json_output: bool,
+    out: &mut dyn Write,
+) -> Result<i32, CliError> {
     let daemon = ensure_daemon().await?;
     let mut feed = daemon_feed(&daemon, &[Topic::DaemonEvents]).await?;
     let mut chunk = None;
@@ -1594,20 +1752,45 @@ async fn run_events(kind: Option<String>, follow: bool, json_output: bool, out: 
             _ = tokio::signal::ctrl_c(), if follow => return Ok(0),
             next = feed.next() => next,
         };
-        let record = record.ok_or_else(|| CliError::runtime("daemon event feed closed"))?.map_err(bus_error)?;
-        let Some(payload) = crate::daemon::chat_client::unpack(&mut chunk, record).map_err(bus_error)? else { continue; };
-        let objects = payload.as_array().ok_or_else(|| CliError::runtime("invalid daemon events payload"))?;
+        let record = record
+            .ok_or_else(|| CliError::runtime("daemon event feed closed"))?
+            .map_err(bus_error)?;
+        let Some(payload) =
+            crate::daemon::chat_client::unpack(&mut chunk, record).map_err(bus_error)?
+        else {
+            continue;
+        };
+        let objects = payload
+            .as_array()
+            .ok_or_else(|| CliError::runtime("invalid daemon events payload"))?;
         let mut events = Vec::new();
         for mut row in objects.iter().cloned() {
-            if let Some(seq) = row["seq"].as_str().and_then(|value| value.parse::<u64>().ok()) { row["seq"] = json!(seq); }
-            let event: DaemonEvent = serde_json::from_value(row).map_err(|e| CliError::runtime(format!("invalid daemon event: {e}")))?;
-            if last.is_some_and(|seq| seq >= event.seq) { continue; }
+            if let Some(seq) = row["seq"]
+                .as_str()
+                .and_then(|value| value.parse::<u64>().ok())
+            {
+                row["seq"] = json!(seq);
+            }
+            let event: DaemonEvent = serde_json::from_value(row)
+                .map_err(|e| CliError::runtime(format!("invalid daemon event: {e}")))?;
+            if last.is_some_and(|seq| seq >= event.seq) {
+                continue;
+            }
             last = Some(event.seq);
-            if kind.as_ref().is_none_or(|kind| *kind == event.kind) { events.push(event); }
+            if kind.as_ref().is_none_or(|kind| *kind == event.kind) {
+                events.push(event);
+            }
         }
-        if json_output && !follow { print_json(out, &events)?; }
-        else { for event in &events { write_event(out, event, json_output)?; } }
-        if !follow { return Ok(0); }
+        if json_output && !follow {
+            print_json(out, &events)?;
+        } else {
+            for event in &events {
+                write_event(out, event, json_output)?;
+            }
+        }
+        if !follow {
+            return Ok(0);
+        }
         out.flush().map_err(write_error)?;
     }
 }
@@ -1616,10 +1799,40 @@ fn bus_error(error: crate::daemon::chat_client::ChatClientError) -> CliError {
     CliError::runtime(format!("daemon event bus: {error}"))
 }
 
-async fn daemon_feed(daemon: &DaemonInfo, topics: &[Topic]) -> Result<futures::stream::BoxStream<'static, Result<refact_runtime_api::event_bus::DataEnvelope, crate::daemon::chat_client::ChatClientError>>, CliError> {
-    let url = format!("{}/daemon/v1/event-bus", crate::daemon::chat_client::daemon_base_url(daemon));
-    let interests = topics.iter().map(|&topic| Interest { topic, scope: Scope::Daemon, cursor: None, credits: None }).collect();
-    crate::daemon::chat_client::subscribe_bus(event_follow_client(), &url, daemon.auth_token.as_deref(), interests).await.map_err(bus_error)
+async fn daemon_feed(
+    daemon: &DaemonInfo,
+    topics: &[Topic],
+) -> Result<
+    futures::stream::BoxStream<
+        'static,
+        Result<
+            refact_runtime_api::event_bus::DataEnvelope,
+            crate::daemon::chat_client::ChatClientError,
+        >,
+    >,
+    CliError,
+> {
+    let url = format!(
+        "{}/daemon/v1/event-bus",
+        crate::daemon::chat_client::daemon_base_url(daemon)
+    );
+    let interests = topics
+        .iter()
+        .map(|&topic| Interest {
+            topic,
+            scope: Scope::Daemon,
+            cursor: None,
+            credits: None,
+        })
+        .collect();
+    crate::daemon::chat_client::subscribe_bus(
+        event_follow_client(),
+        &url,
+        daemon.auth_token.as_deref(),
+        interests,
+    )
+    .await
+    .map_err(bus_error)
 }
 
 async fn project_bus_snapshot(
@@ -1627,7 +1840,10 @@ async fn project_bus_snapshot(
     project_id: &str,
     topic: Topic,
 ) -> Result<Value, CliError> {
-    let url = format!("{}/daemon/v1/event-bus", crate::daemon::chat_client::daemon_base_url(daemon));
+    let url = format!(
+        "{}/daemon/v1/event-bus",
+        crate::daemon::chat_client::daemon_base_url(daemon)
+    );
     let interests = vec![Interest {
         topic,
         scope: Scope::Project {
@@ -1640,22 +1856,35 @@ async fn project_bus_snapshot(
         credits: None,
     }];
     let mut feed = crate::daemon::chat_client::subscribe_bus(
-        event_follow_client(), &url, daemon.auth_token.as_deref(), interests,
-    ).await.map_err(bus_error)?;
+        event_follow_client(),
+        &url,
+        daemon.auth_token.as_deref(),
+        interests,
+    )
+    .await
+    .map_err(bus_error)?;
     let mut chunks = Default::default();
     tokio::time::timeout(Duration::from_secs(10), async {
         while let Some(record) = feed.next().await {
-            if let Some(value) = crate::daemon::chat_client::unpack(&mut chunks, record.map_err(bus_error)?)
-                .map_err(bus_error)?
+            if let Some(value) =
+                crate::daemon::chat_client::unpack(&mut chunks, record.map_err(bus_error)?)
+                    .map_err(bus_error)?
             {
                 return Ok(value);
             }
         }
-        Err(CliError::runtime("project event bus closed before initial state"))
-    }).await.map_err(|_| CliError::runtime("project event bus snapshot timed out"))?
+        Err(CliError::runtime(
+            "project event bus closed before initial state",
+        ))
+    })
+    .await
+    .map_err(|_| CliError::runtime("project event bus snapshot timed out"))?
 }
 
-async fn daemon_snapshots(daemon: &DaemonInfo, topics: &[Topic]) -> Result<std::collections::BTreeMap<Topic, Value>, CliError> {
+async fn daemon_snapshots(
+    daemon: &DaemonInfo,
+    topics: &[Topic],
+) -> Result<std::collections::BTreeMap<Topic, Value>, CliError> {
     let mut feed = daemon_feed(daemon, topics).await?;
     let mut chunks = std::collections::BTreeMap::new();
     let mut values = std::collections::BTreeMap::new();
@@ -1663,18 +1892,31 @@ async fn daemon_snapshots(daemon: &DaemonInfo, topics: &[Topic]) -> Result<std::
         while let Some(record) = feed.next().await {
             let record = record.map_err(bus_error)?;
             let topic = record.topic;
-            if let Some(payload) = crate::daemon::chat_client::unpack(chunks.entry(topic).or_default(), record).map_err(bus_error)? {
+            if let Some(payload) =
+                crate::daemon::chat_client::unpack(chunks.entry(topic).or_default(), record)
+                    .map_err(bus_error)?
+            {
                 values.insert(topic, payload);
             }
-            if topics.iter().all(|topic| values.contains_key(topic)) { return Ok(values); }
+            if topics.iter().all(|topic| values.contains_key(topic)) {
+                return Ok(values);
+            }
         }
-        Err(CliError::runtime("daemon event bus closed before initial state"))
-    }).await.map_err(|_| CliError::runtime("daemon event bus snapshot timed out"))?
+        Err(CliError::runtime(
+            "daemon event bus closed before initial state",
+        ))
+    })
+    .await
+    .map_err(|_| CliError::runtime("daemon event bus snapshot timed out"))?
 }
 
-async fn daemon_snapshot<T: serde::de::DeserializeOwned>(daemon: &DaemonInfo, topic: Topic) -> Result<T, CliError> {
+async fn daemon_snapshot<T: serde::de::DeserializeOwned>(
+    daemon: &DaemonInfo,
+    topic: Topic,
+) -> Result<T, CliError> {
     let mut snapshots = daemon_snapshots(daemon, &[topic]).await?;
-    serde_json::from_value(snapshots.remove(&topic).expect("required daemon snapshot")).map_err(|e| CliError::runtime(format!("invalid {} snapshot: {e}", topic.name())))
+    serde_json::from_value(snapshots.remove(&topic).expect("required daemon snapshot"))
+        .map_err(|e| CliError::runtime(format!("invalid {} snapshot: {e}", topic.name())))
 }
 
 async fn daemon_status(info: &DaemonInfo) -> Result<(DaemonStatus, Vec<WorkerRow>), CliError> {
@@ -1682,11 +1924,27 @@ async fn daemon_status(info: &DaemonInfo) -> Result<(DaemonStatus, Vec<WorkerRow
     take_daemon_status(&mut states)
 }
 
-fn take_daemon_status(states: &mut std::collections::BTreeMap<Topic, Value>) -> Result<(DaemonStatus, Vec<WorkerRow>), CliError> {
-    let mut status: DaemonStatus = serde_json::from_value(states.remove(&Topic::DaemonIdentity).expect("required identity")).map_err(|e| CliError::runtime(e.to_string()))?;
-    let workers: Vec<WorkerRow> = serde_json::from_value(states.remove(&Topic::DaemonWorkers).expect("required workers")).map_err(|e| CliError::runtime(e.to_string()))?;
-    status.workers = workers.iter().filter(|w| !matches!(w.state, WorkerState::Stopped)).count() as u64;
-    status.uptime_secs = crate::daemon::state::now_ms().saturating_sub(status.started_at_ms) / 1_000;
+fn take_daemon_status(
+    states: &mut std::collections::BTreeMap<Topic, Value>,
+) -> Result<(DaemonStatus, Vec<WorkerRow>), CliError> {
+    let mut status: DaemonStatus = serde_json::from_value(
+        states
+            .remove(&Topic::DaemonIdentity)
+            .expect("required identity"),
+    )
+    .map_err(|e| CliError::runtime(e.to_string()))?;
+    let workers: Vec<WorkerRow> = serde_json::from_value(
+        states
+            .remove(&Topic::DaemonWorkers)
+            .expect("required workers"),
+    )
+    .map_err(|e| CliError::runtime(e.to_string()))?;
+    status.workers = workers
+        .iter()
+        .filter(|w| !matches!(w.state, WorkerState::Stopped))
+        .count() as u64;
+    status.uptime_secs =
+        crate::daemon::state::now_ms().saturating_sub(status.started_at_ms) / 1_000;
     Ok((status, workers))
 }
 
@@ -1702,17 +1960,27 @@ fn event_follow_client() -> &'static reqwest::Client {
     })
 }
 
-async fn run_set_host(host: std::net::IpAddr, json_output: bool, out: &mut dyn Write) -> Result<i32, CliError> {
+async fn run_set_host(
+    host: std::net::IpAddr,
+    json_output: bool,
+    out: &mut dyn Write,
+) -> Result<i32, CliError> {
     let daemon = ensure_daemon().await?;
     let (_, workers) = daemon_status(&daemon).await?;
     let response: Value = client::post_json(&daemon, "/daemon/v1/host", &json!({"host": host}))
-        .await.map_err(client_error)?;
-    let restarting = response.get("restarting").and_then(Value::as_bool)
+        .await
+        .map_err(client_error)?;
+    let restarting = response
+        .get("restarting")
+        .and_then(Value::as_bool)
         .ok_or_else(|| CliError::runtime("daemon did not report whether it is restarting"))?;
     let current = if restarting {
         let deadline = tokio::time::Instant::now() + Duration::from_secs(35);
         loop {
-            if let Some(info) = client::read_daemon_json().await.map_err(|e| CliError::runtime(e.to_string()))? {
+            if let Some(info) = client::read_daemon_json()
+                .await
+                .map_err(|e| CliError::runtime(e.to_string()))?
+            {
                 if (info.pid != daemon.pid || info.started_at_ms != daemon.started_at_ms)
                     && info.bind.parse::<std::net::IpAddr>().ok() == Some(host)
                     && client::ping_daemon(&info).await.is_alive()
@@ -1725,10 +1993,15 @@ async fn run_set_host(host: std::net::IpAddr, json_output: bool, out: &mut dyn W
             }
             tokio::time::sleep(Duration::from_millis(200)).await;
         }
-    } else { daemon };
+    } else {
+        daemon
+    };
     let mut failures = Vec::new();
     if restarting {
-        for worker in workers.iter().filter(|row| matches!(row.state, WorkerState::Starting | WorkerState::Ready)) {
+        for worker in workers
+            .iter()
+            .filter(|row| matches!(row.state, WorkerState::Starting | WorkerState::Ready))
+        {
             if let Err(error) = open_project(&current, &worker.root).await {
                 failures.push(format!("{}: {}", worker.slug, error.message));
             }
@@ -1739,28 +2012,59 @@ async fn run_set_host(host: std::net::IpAddr, json_output: bool, out: &mut dyn W
     Ok(if failures.is_empty() { 0 } else { 1 })
 }
 
-fn write_status_report(out: &mut dyn Write, info: &DaemonInfo, status: &DaemonStatus, rows: &[WorkerRow], json_output: bool, failures: &[String]) -> Result<(), CliError> {
+fn write_status_report(
+    out: &mut dyn Write,
+    info: &DaemonInfo,
+    status: &DaemonStatus,
+    rows: &[WorkerRow],
+    json_output: bool,
+    failures: &[String],
+) -> Result<(), CliError> {
     let base = super::chat_client::daemon_base_url(info);
     let mdns = (!info.urls.mdns.is_empty()).then_some(info.urls.mdns.as_str());
-    let selected = super::engine_update::selected(&super::paths::daemon_dir()).map_err(CliError::runtime)?;
-    let selected_version = selected.as_ref().map(|(_, selection)| selection.version.as_str());
+    let selected =
+        super::engine_update::selected(&super::paths::daemon_dir()).map_err(CliError::runtime)?;
+    let selected_version = selected
+        .as_ref()
+        .map(|(_, selection)| selection.version.as_str());
     let engine_urls = rows.iter().filter(|row| row.http_port.is_some()).map(|row| {
         json!({"project_id": row.project_id, "bind": "127.0.0.1", "port": row.http_port,
             "ui": project_ui_url(&base, &row.project_id, None),
             "mdns_ui": mdns.map(|url| project_ui_url(url.trim_end_matches('/'), &row.project_id, None))})
     }).collect::<Vec<_>>();
     if json_output {
-        return print_json(out, &json!({"reachable":true,"status":status,"bind":info.bind,"ui":format!("{base}/"),
-            "mdns":mdns,"engine_version":selected_version.unwrap_or(&info.version),"workers":rows,"engine_hosts":engine_urls,"restart_errors":failures}));
+        return print_json(
+            out,
+            &json!({"reachable":true,"status":status,"bind":info.bind,"ui":format!("{base}/"),
+            "mdns":mdns,"engine_version":selected_version.unwrap_or(&info.version),"workers":rows,"engine_hosts":engine_urls,"restart_errors":failures}),
+        );
     }
     write_ps(out, status, rows)?;
-    writeln!(out, "HTTP bind: {}\nUI: {base}/\nEngine selection: {}", info.bind, selected_version.unwrap_or(&info.version)).map_err(write_error)?;
-    if let Some(mdns) = mdns { writeln!(out, "mDNS: {mdns}").map_err(write_error)?; }
-    else { writeln!(out, "mDNS: unavailable").map_err(write_error)?; }
-    for row in rows.iter().filter(|row| row.http_port.is_some()) {
-        writeln!(out, "{}: worker 127.0.0.1:{}; UI {}", row.slug, row.http_port.unwrap_or_default(), project_ui_url(&base, &row.project_id, None)).map_err(write_error)?;
+    writeln!(
+        out,
+        "HTTP bind: {}\nUI: {base}/\nEngine selection: {}",
+        info.bind,
+        selected_version.unwrap_or(&info.version)
+    )
+    .map_err(write_error)?;
+    if let Some(mdns) = mdns {
+        writeln!(out, "mDNS: {mdns}").map_err(write_error)?;
+    } else {
+        writeln!(out, "mDNS: unavailable").map_err(write_error)?;
     }
-    for failure in failures { writeln!(out, "Restart failed: {failure}").map_err(write_error)?; }
+    for row in rows.iter().filter(|row| row.http_port.is_some()) {
+        writeln!(
+            out,
+            "{}: worker 127.0.0.1:{}; UI {}",
+            row.slug,
+            row.http_port.unwrap_or_default(),
+            project_ui_url(&base, &row.project_id, None)
+        )
+        .map_err(write_error)?;
+    }
+    for failure in failures {
+        writeln!(out, "Restart failed: {failure}").map_err(write_error)?;
+    }
     Ok(())
 }
 
@@ -2050,7 +2354,9 @@ fn binary_path_check() -> DoctorCheck {
 }
 
 fn workers_responsive(workers: &[WorkerRow]) -> bool {
-    workers.iter().all(|worker| !matches!(worker.state, WorkerState::Ready) || worker.http_port.is_some())
+    workers
+        .iter()
+        .all(|worker| !matches!(worker.state, WorkerState::Ready) || worker.http_port.is_some())
 }
 
 fn check(name: impl Into<String>, ok: bool, message: impl Into<String>) -> DoctorCheck {
@@ -2952,7 +3258,11 @@ mod tests {
     #[test]
     fn ui_url_with_auth_encodes_bootstrap_token() {
         assert_eq!(
-            project_ui_url("http://127.0.0.1:8488", "project-id", Some("secret token&more")),
+            project_ui_url(
+                "http://127.0.0.1:8488",
+                "project-id",
+                Some("secret token&more")
+            ),
             "http://127.0.0.1:8488/p/project-id/?daemon_token=secret+token%26more"
         );
     }
@@ -3206,7 +3516,8 @@ mod tests {
                 backoff: std::env::var("REFACT_DAEMON_SUPERVISOR_BACKOFF_MS").ok(),
                 crash: std::env::var("FAKE_WORKER_CRASH").ok(),
             };
-            let script = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../..")
+            let script = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+                .join("../..")
                 .join("tests")
                 .join("fake_worker.py");
             std::env::set_var(crate::daemon::paths::DAEMON_DIR_ENV, cache.join("daemon"));
@@ -3284,9 +3595,7 @@ mod tests {
             port: 0,
             ..crate::daemon::config::DaemonConfig::default()
         };
-        let task = tokio::spawn(async move {
-            crate::daemon::run_test_daemon(config, paths).await
-        });
+        let task = tokio::spawn(async move { crate::daemon::run_test_daemon(config, paths).await });
         let daemon_json = cache_dir.path().join("daemon").join("daemon.json");
         let info = wait_for_daemon_info(&daemon_json).await;
         wait_for_daemon_ready(&info).await;
@@ -3566,9 +3875,7 @@ mod tests {
             },
             ..crate::daemon::config::DaemonConfig::default()
         };
-        let task = tokio::spawn(async move {
-            crate::daemon::run_test_daemon(config, paths).await
-        });
+        let task = tokio::spawn(async move { crate::daemon::run_test_daemon(config, paths).await });
         let daemon_json = cache_dir.path().join("daemon").join("daemon.json");
         let info = wait_for_daemon_info(&daemon_json).await;
         assert_eq!(info.auth_token.as_deref(), Some("secret"));

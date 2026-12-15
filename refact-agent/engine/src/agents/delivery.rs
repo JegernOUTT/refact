@@ -61,7 +61,11 @@ fn partition_authorized(
     })
 }
 
-async fn record_rejected_deliveries(app: &AppState, agent_id: &str, rejected: Vec<PendingDelivery>) {
+async fn record_rejected_deliveries(
+    app: &AppState,
+    agent_id: &str,
+    rejected: Vec<PendingDelivery>,
+) {
     for delivery in rejected {
         if let Err(error) = app
             .agents
@@ -97,12 +101,13 @@ pub(crate) async fn apply_authorized_for_session<R>(
     apply: impl FnOnce(Vec<PendingDelivery>) -> Result<R, String>,
 ) -> Result<R, String> {
     if let Some(id) = incarnation {
-        let (result, rejected) = app.agents.apply_session_deliveries(
-            agent_id, idle, finish, id, |deliveries| {
+        let (result, rejected) = app
+            .agents
+            .apply_session_deliveries(agent_id, idle, finish, id, |deliveries| {
                 let (authorized, rejected) = partition_authorized(app, agent_id, deliveries);
                 Ok((apply(authorized)?, rejected))
-            },
-        ).await?;
+            })
+            .await?;
         record_rejected_deliveries(app, agent_id, rejected).await;
         Ok(result)
     } else {
@@ -137,32 +142,43 @@ pub(crate) async fn route_to_expected_runner(
     delivery: PendingDelivery,
 ) -> Option<Result<DeliveryOutcome, String>> {
     let Some(runner) = runner else {
-        return live_runner(app, chat_id).await.map(|_| Err("parent runner changed before delivery acceptance".into()));
+        return live_runner(app, chat_id)
+            .await
+            .map(|_| Err("parent runner changed before delivery acceptance".into()));
     };
-    Some(async {
-        validate_runner_delivery(&delivery)?;
-        let (incarnation, closed) = {
-            let state = session.lock().await;
-            if state.closed || !app.chat.sessions.is_committed_owner(chat_id, session) {
-                return Err("chat lifecycle changed".into());
+    Some(
+        async {
+            validate_runner_delivery(&delivery)?;
+            let (incarnation, closed) = {
+                let state = session.lock().await;
+                if state.closed || !app.chat.sessions.is_committed_owner(chat_id, session) {
+                    return Err("chat lifecycle changed".into());
+                }
+                (state.delivery_save_id, state.closed_flag.clone())
+            };
+            #[cfg(test)]
+            if let Ok((entered, release)) = BEFORE_BOUND_RUNNER_ENQUEUE.try_with(Clone::clone) {
+                entered.notify_one();
+                release.notified().await;
             }
-            (state.delivery_save_id, state.closed_flag.clone())
-        };
-        #[cfg(test)]
-        if let Ok((entered, release)) = BEFORE_BOUND_RUNNER_ENQUEUE.try_with(Clone::clone) {
-            entered.notify_one();
-            release.notified().await;
+            let (agent_id, outcome) = app
+                .agents
+                .enqueue_delivery_for_parent(chat_id, runner, incarnation, delivery, || {
+                    app.chat
+                        .sessions
+                        .owner_guard(chat_id)
+                        .filter(|owner| {
+                            owner.is_owner(session)
+                                && !closed.load(std::sync::atomic::Ordering::Relaxed)
+                        })
+                        .ok_or_else(|| "chat lifecycle changed".into())
+                })
+                .await?;
+            publish_accepted_runner_delivery(app, &agent_id).await;
+            Ok(outcome)
         }
-        let (agent_id, outcome) = app.agents.enqueue_delivery_for_parent(
-            chat_id, runner, incarnation, delivery, || {
-                app.chat.sessions.owner_guard(chat_id)
-                    .filter(|owner| owner.is_owner(session) && !closed.load(std::sync::atomic::Ordering::Relaxed))
-                    .ok_or_else(|| "chat lifecycle changed".into())
-            },
-        ).await?;
-        publish_accepted_runner_delivery(app, &agent_id).await;
-        Ok(outcome)
-    }.await)
+        .await,
+    )
 }
 
 pub async fn deliver_to_agent(
@@ -273,11 +289,16 @@ pub async fn publish_runner_queue(app: &AppState, agent_id: &str) {
         if app.agents.revision() == revision {
             let incarnation = state.delivery_save_id;
             let generation = record.run_generation;
-            let deliveries = record.pending_deliveries.into_iter().filter(|delivery| {
-                delivery.runner_recipient.is_none_or(|recipient| {
-                    recipient.incarnation == incarnation && recipient.run_generation == generation
+            let deliveries = record
+                .pending_deliveries
+                .into_iter()
+                .filter(|delivery| {
+                    delivery.runner_recipient.is_none_or(|recipient| {
+                        recipient.incarnation == incarnation
+                            && recipient.run_generation == generation
+                    })
                 })
-            }).collect();
+                .collect();
             state.set_runner_pending_deliveries(deliveries);
             return;
         }

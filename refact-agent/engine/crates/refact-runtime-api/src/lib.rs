@@ -347,8 +347,14 @@ pub trait ToolRegistry: Send + Sync {
         model_id: Option<&str>,
         mode_scope: &CatalogModeScope,
     ) -> std::sync::Arc<ToolCatalogSnapshot> {
-        self.acquire_tool_catalog_in_scope(mode, model_id, None, ToolCatalogIntent::Policy, Some(mode_scope))
-            .await
+        self.acquire_tool_catalog_in_scope(
+            mode,
+            model_id,
+            None,
+            ToolCatalogIntent::Policy,
+            Some(mode_scope),
+        )
+        .await
     }
     async fn acquire_turn_tool_pool(
         &self,
@@ -550,7 +556,10 @@ pub trait ChatSessionFacade: Send + Sync {
     }
     async fn session_state(&self, chat_id: &str) -> Result<Option<SessionState>, String>;
     async fn wait_for_session_not_running(&self, chat_id: &str) -> Result<(), String> {
-        if matches!(self.session_state(chat_id).await?, Some(SessionState::Generating | SessionState::ExecutingTools)) {
+        if matches!(
+            self.session_state(chat_id).await?,
+            Some(SessionState::Generating | SessionState::ExecutingTools)
+        ) {
             return Err("Live session state subscription is unavailable".into());
         }
         Ok(())

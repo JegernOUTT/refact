@@ -66,9 +66,7 @@ pub async fn bound_privacy_paths(
     };
     let mut records = Vec::new();
     for (app_id, binding_id) in bindings {
-        for record in
-            known_privacy_paths(runtime, app_id, Some(binding_id)).await?
-        {
+        for record in known_privacy_paths(runtime, app_id, Some(binding_id)).await? {
             if !records.contains(&record) {
                 records.push(record);
             }
@@ -99,8 +97,7 @@ pub async fn stage(
     if runtime.store.published(&record.slug).await?.revision != view.revision {
         return Err("app revision changed; reload the view".into());
     }
-    let records =
-        known_privacy_paths(runtime, view.app_id, Some(binding_id)).await?;
+    let records = known_privacy_paths(runtime, view.app_id, Some(binding_id)).await?;
     let label = sanitize_label(label);
     let captured_at = chrono::Utc::now().to_rfc3339();
     let preview: String = text.chars().take(PREVIEW_CHARS).collect();
@@ -157,10 +154,9 @@ mod tests {
             .await
             .unwrap();
         let binding = Uuid::new_v4();
-        let records =
-            known_privacy_paths(&runtime, record.manifest.app_id, Some(binding))
-                .await
-                .unwrap();
+        let records = known_privacy_paths(&runtime, record.manifest.app_id, Some(binding))
+            .await
+            .unwrap();
         let suffix = format!(".local/state/binding-{binding}.json");
         assert!(
             records.iter().any(|record| record.ends_with(&suffix)),

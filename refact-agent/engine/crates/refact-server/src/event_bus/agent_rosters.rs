@@ -22,10 +22,11 @@ struct Access {
 }
 
 fn visible(binding: &ChatBinding, roots: &[PathBuf]) -> bool {
-    !binding.closed && match &binding.root {
-        Some(root) => roots.contains(root),
-        None => roots.is_empty() && !binding.task,
-    }
+    !binding.closed
+        && match &binding.root {
+            Some(root) => roots.contains(root),
+            None => roots.is_empty() && !binding.task,
+        }
 }
 
 pub(crate) fn start(app: AppState) {
@@ -36,19 +37,30 @@ pub(crate) fn start(app: AppState) {
         if key.topic != Topic::AgentsStatus {
             return true;
         }
-        let Scope::Project { chat_id: Some(id), .. } = &key.scope else {
+        let Scope::Project {
+            chat_id: Some(id), ..
+        } = &key.scope
+        else {
             return true;
         };
-        let Some(gcx) = gcx.upgrade() else { return false };
+        let Some(gcx) = gcx.upgrade() else {
+            return false;
+        };
         allowed(&gcx, &guard_access, id)
     });
-    app.gcx.event_bus.keep_producer(tokio::spawn(run(app.clone(), access)));
+    app.gcx
+        .event_bus
+        .keep_producer(tokio::spawn(run(app.clone(), access)));
 }
 
 fn allowed(gcx: &GlobalContext, access: &RwLock<Access>, id: &str) -> bool {
     let access = access.read();
-    let Some((binding, root_id, root)) = access.chats.get(id) else { return false };
-    let Ok(raw_roots) = gcx.documents_state.workspace_folders.lock() else { return false };
+    let Some((binding, root_id, root)) = access.chats.get(id) else {
+        return false;
+    };
+    let Ok(raw_roots) = gcx.documents_state.workspace_folders.lock() else {
+        return false;
+    };
     let activity = &gcx.chat_sessions.1.activity;
     access.raw_roots.as_slice() == raw_roots.as_slice()
         && activity.binding(id).as_ref() == Some(binding)
@@ -56,7 +68,9 @@ fn allowed(gcx: &GlobalContext, access: &RwLock<Access>, id: &str) -> bool {
 }
 
 fn root_for<'a>(records: &'a [BackgroundAgent], id: &'a str) -> &'a str {
-    records.iter().find(|record| record.child_chat_id.as_deref() == Some(id))
+    records
+        .iter()
+        .find(|record| record.child_chat_id.as_deref() == Some(id))
         .and_then(|record| record.parent_root_chat_id.as_deref())
         .unwrap_or(id)
 }
@@ -69,7 +83,11 @@ async fn run(app: AppState, access: Arc<RwLock<Access>>) {
     let mut revisions = app.agents.subscribe_revisions();
     let mut workspace = app.chat.workspace_changed_tx.subscribe();
     let mut shutdown = hub.shutdown_receiver();
-    let _ = hub.replace(Partition::Project, project_key(gcx, Topic::AgentsStatus), &serde_json::json!({"count": null}));
+    let _ = hub.replace(
+        Partition::Project,
+        project_key(gcx, Topic::AgentsStatus),
+        &serde_json::json!({"count": null}),
+    );
     let mut previous = BTreeSet::new();
     while !gcx.shutdown_flag.load(Ordering::Acquire) && !*shutdown.borrow() {
         let raw = crate::files_correction::get_raw_project_dirs(gcx.clone()).await;
@@ -81,14 +99,24 @@ async fn run(app: AppState, access: Arc<RwLock<Access>>) {
             let root_id = root_for(&records, id);
             let root = bindings.get(root_id);
             if visible(binding, &roots) {
-                if let Some(root) = root.filter(|root| visible(root, &roots) && root.root == binding.root) {
-                    scoped.insert(id.clone(), (binding.clone(), root_id.to_string(), root.clone()));
+                if let Some(root) =
+                    root.filter(|root| visible(root, &roots) && root.root == binding.root)
+                {
+                    scoped.insert(
+                        id.clone(),
+                        (binding.clone(), root_id.to_string(), root.clone()),
+                    );
                 }
             }
-            if scoped.len() == MAX_SCOPES { break; }
+            if scoped.len() == MAX_SCOPES {
+                break;
+            }
         }
         let desired = scoped.keys().cloned().collect::<BTreeSet<_>>();
-        *access.write() = Access { raw_roots: raw, chats: scoped.clone() };
+        *access.write() = Access {
+            raw_roots: raw,
+            chats: scoped.clone(),
+        };
         for id in previous.difference(&desired) {
             hub.revoke_key(&chat_key(gcx, Topic::AgentsStatus, id));
         }
@@ -102,7 +130,11 @@ async fn run(app: AppState, access: Arc<RwLock<Access>>) {
             });
             let key = chat_key(gcx, Topic::AgentsStatus, &id);
             if hub.replace(Partition::Project, key.clone(), rows).is_err() {
-                hub.invalidate(Partition::Project, key.clone(), refact_runtime_api::event_bus::GapReason::RetentionBoundary);
+                hub.invalidate(
+                    Partition::Project,
+                    key.clone(),
+                    refact_runtime_api::event_bus::GapReason::RetentionBoundary,
+                );
                 hub.topic_error(&key, ErrorCode::Unavailable);
             }
         }

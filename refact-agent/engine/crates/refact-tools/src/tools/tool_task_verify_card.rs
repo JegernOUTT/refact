@@ -268,9 +268,13 @@ mod tests {
         .await
         .unwrap();
         crate::chat::verifier::test_support::init_repo(temp.path());
-        let ccx =
-            crate::chat::verifier::test_support::register_candidate(gcx.clone(), "task-1", "T-1", "model")
-                .await;
+        let ccx = crate::chat::verifier::test_support::register_candidate(
+            gcx.clone(),
+            "task-1",
+            "T-1",
+            "model",
+        )
+        .await;
         let accepted_board = storage::load_board(gcx.clone(), "task-1").await.unwrap();
         let candidate_path = accepted_board
             .get_card("T-1")
@@ -380,9 +384,13 @@ mod tests {
         .await
         .unwrap();
         crate::chat::verifier::test_support::init_repo(temp.path());
-        let ccx =
-            crate::chat::verifier::test_support::register_candidate(gcx.clone(), "task-1", "T-1", "model")
-                .await;
+        let ccx = crate::chat::verifier::test_support::register_candidate(
+            gcx.clone(),
+            "task-1",
+            "T-1",
+            "model",
+        )
+        .await;
         ToolTaskVerifyCard::new()
             .tool_execute(
                 ccx,

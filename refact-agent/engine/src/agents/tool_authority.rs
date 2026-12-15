@@ -121,7 +121,8 @@ pub async fn current_ceiling(
     child_mode: &str,
 ) -> Result<ToolsPolicy, String> {
     let parent = app.chat.sessions.read().await.get(parent_id).cloned();
-    let (mode, parent_model, command_tools, parent_thread, binding) = if let Some(parent) = &parent {
+    let (mode, parent_model, command_tools, parent_thread, binding) = if let Some(parent) = &parent
+    {
         let parent = parent.lock().await;
         if parent.closed {
             return Err("parent tool authority is unavailable".into());
@@ -134,22 +135,35 @@ pub async fn current_ceiling(
             Some(ScopeBinding::of(&parent)),
         )
     } else {
-        (child_mode.to_string(), model.to_string(), Vec::new(), None, None)
+        (
+            child_mode.to_string(),
+            model.to_string(),
+            Vec::new(),
+            None,
+            None,
+        )
     };
-    let scope = binding.map_or_else(|| ModeScope::for_new_chat(&app.gcx), |b| b.resolve(&app.gcx));
+    let scope = binding.map_or_else(
+        || ModeScope::for_new_chat(&app.gcx),
+        |b| b.resolve(&app.gcx),
+    );
     let mut names: BTreeSet<String> = get_tools_for_mode_in_scope(
-        app.gcx.clone(), &scope, &mode, Some(model), ToolCatalogIntent::Policy,
+        app.gcx.clone(),
+        &scope,
+        &mode,
+        Some(model),
+        ToolCatalogIntent::Policy,
     )
-        .await
-        .into_iter()
-        .map(|tool| tool.tool_description())
-        .filter(|tool| {
-            parent_thread.as_ref().is_none_or(|thread| {
-                crate::python_tool::catalog_binding::family_allows(thread, tool)
-            })
-        })
-        .map(|tool| tool.name)
-        .collect();
+    .await
+    .into_iter()
+    .map(|tool| tool.tool_description())
+    .filter(|tool| {
+        parent_thread
+            .as_ref()
+            .is_none_or(|thread| crate::python_tool::catalog_binding::family_allows(thread, tool))
+    })
+    .map(|tool| tool.name)
+    .collect();
     if let Some(parent) = &parent {
         let parent = parent.lock().await;
         names.retain(|name| parent.skill_allows_tool(name));
@@ -157,12 +171,16 @@ pub async fn current_ceiling(
     let mut ceiling = ToolsPolicy::from_option(Some(names.into_iter().collect()));
     if !parent_model.is_empty() && parent_model != model {
         let parent_names = get_tools_for_mode_in_scope(
-            app.gcx.clone(), &scope, &mode, Some(&parent_model), ToolCatalogIntent::Policy,
+            app.gcx.clone(),
+            &scope,
+            &mode,
+            Some(&parent_model),
+            ToolCatalogIntent::Policy,
         )
-            .await
-            .into_iter()
-            .map(|tool| tool.tool_description().name)
-            .collect();
+        .await
+        .into_iter()
+        .map(|tool| tool.tool_description().name)
+        .collect();
         ceiling = intersect(&ceiling, &ToolsPolicy::from_option(Some(parent_names)));
     }
     if !command_tools.is_empty() {
@@ -257,7 +275,9 @@ pub async fn ensure_skill_tool(app: &AppState, chat_id: &str, name: &str) -> Res
     }
     if let Some(session) = app.chat.sessions.committed_session(chat_id) {
         if !session.lock().await.skill_allows_tool(name) {
-            return Err(format!("Tool '{name}' is outside active skill restrictions"));
+            return Err(format!(
+                "Tool '{name}' is outside active skill restrictions"
+            ));
         }
     }
     Ok(())
@@ -345,7 +365,8 @@ mod tests {
     #[tokio::test]
     async fn child_grant_uses_the_bound_parent_project_not_the_fresh_chat_project() {
         use crate::yaml_configs::customization_registry::tests::commit_project_registry;
-        let (gcx, app, parent, a) = crate::agents::test_fixtures::app_with_parent_session("bound-grant").await;
+        let (gcx, app, parent, a) =
+            crate::agents::test_fixtures::app_with_parent_session("bound-grant").await;
         let b = tempfile::tempdir().unwrap();
         let a = dunce::canonicalize(a.path()).unwrap();
         let b_root = dunce::canonicalize(b.path()).unwrap();
@@ -353,9 +374,13 @@ mod tests {
         for (root, tool) in [(&a, "cat"), (&b_root, "tree")] {
             let dir = root.join(".refact/modes");
             std::fs::create_dir_all(&dir).unwrap();
-            std::fs::write(dir.join("local.yaml"), format!(
-                "schema_version: 1\nid: local\ntitle: Local\nprompt: Local\ntools: [{tool}]\n"
-            )).unwrap();
+            std::fs::write(
+                dir.join("local.yaml"),
+                format!(
+                    "schema_version: 1\nid: local\ntitle: Local\nprompt: Local\ntools: [{tool}]\n"
+                ),
+            )
+            .unwrap();
             commit_project_registry(&gcx, root).await;
         }
         crate::client_state::refresh::publish_current_modes_for_test(&gcx).await;
@@ -365,7 +390,9 @@ mod tests {
             live.work_project_root = Some(b_root);
             live.thread.mode = "local".into();
         }
-        let grant = child_launch_ceiling(&app, "bound-grant", "model", "local").await.unwrap();
+        let grant = child_launch_ceiling(&app, "bound-grant", "model", "local")
+            .await
+            .unwrap();
         assert!(grant.allows_tool("tree"));
         assert!(!grant.allows_tool("cat"));
     }

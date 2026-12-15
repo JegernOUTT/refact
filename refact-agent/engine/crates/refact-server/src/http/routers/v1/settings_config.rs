@@ -249,7 +249,6 @@ pub fn normalize_config(
     Ok(config)
 }
 
-
 fn indexing_response(
     scope: &str,
     path: &Path,
@@ -349,9 +348,7 @@ pub async fn handle_v1_indexing_settings_post(
 }
 
 /// `skills.auto_trigger` of the first project; `index_only` when no project or file exists.
-pub async fn skills_auto_trigger(
-    app: &AppState,
-) -> Result<SkillsAutoTriggerSetting, String> {
+pub async fn skills_auto_trigger(app: &AppState) -> Result<SkillsAutoTriggerSetting, String> {
     let Some(root) = crate::files_correction::get_project_dirs(app.gcx.clone())
         .await
         .into_iter()
@@ -371,7 +368,9 @@ pub async fn save_skills_auto_trigger(app: &AppState, value: &str) -> Result<(),
         serde_json::from_value(serde_json::json!({ "auto_trigger": value }))
             .map_err(|e| e.to_string())?;
     let path = skills_path(app).await.map_err(|e| e.message)?;
-    write_skills_auto_trigger(&path, &settings).await.map_err(|e| e.message)?;
+    write_skills_auto_trigger(&path, &settings)
+        .await
+        .map_err(|e| e.message)?;
     crate::event_bus::metadata::changed(&app.gcx);
     Ok(())
 }
@@ -383,15 +382,21 @@ async fn skills_path(app: &AppState) -> Result<PathBuf, ScratchError> {
         .join("skills.yaml"))
 }
 
-async fn write_skills_auto_trigger(path: &Path, settings: &SkillsSettings) -> Result<(), ScratchError> {
+async fn write_skills_auto_trigger(
+    path: &Path,
+    settings: &SkillsSettings,
+) -> Result<(), ScratchError> {
     let mut document: serde_yaml::Mapping = match tokio::fs::read_to_string(path).await {
         Ok(raw) => serde_yaml::from_str(&raw)
             .map_err(|e| bad_request(format!("invalid skills YAML in {}: {e}", path.display())))?,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => Default::default(),
         Err(e) => return Err(server_error(format!("cannot read {}: {e}", path.display()))),
     };
-    document.insert("auto_trigger".into(), serde_yaml::to_value(&settings.auto_trigger)
-        .map_err(|e| server_error(format!("cannot serialize skills settings: {e}")))?);
+    document.insert(
+        "auto_trigger".into(),
+        serde_yaml::to_value(&settings.auto_trigger)
+            .map_err(|e| server_error(format!("cannot serialize skills settings: {e}")))?,
+    );
     let yaml = serde_yaml::to_string(&document)
         .map_err(|e| server_error(format!("cannot serialize skills settings: {e}")))?;
     atomic_write(path, &yaml).await
@@ -650,9 +655,7 @@ pub async fn handle_v1_trajectory_settings_post(
         })?
         .into_config();
     crate::runtime_settings::validate(&settings).map_err(bad_request)?;
-    let _engine_changes = crate::python_tool::ENGINE_CHANGE_LOCK
-        .lock()
-        .await;
+    let _engine_changes = crate::python_tool::ENGINE_CHANGE_LOCK.lock().await;
     let path = persist_trajectory_settings(&app, &settings).await?;
     Ok(trajectory_settings_response(path, settings))
 }
@@ -769,9 +772,7 @@ pub async fn handle_v1_coordination_settings_post(
     let scope = requested_scope(&query)?;
     let body: serde_json::Value = serde_json::from_slice(&body)
         .map_err(|error| bad_request(format!("invalid coordination settings: {error}")))?;
-    let _engine_changes = crate::python_tool::ENGINE_CHANGE_LOCK
-        .lock()
-        .await;
+    let _engine_changes = crate::python_tool::ENGINE_CHANGE_LOCK.lock().await;
     let config = body.get("config").unwrap_or(&body).clone();
     let global_path = crate::runtime_settings::settings_path(&app.paths.config_dir);
     let mut global_settings = crate::runtime_settings::load_from_path(&global_path)
@@ -817,7 +818,6 @@ pub async fn persist_project_coordination(
     let yaml = serde_yaml::to_string(overrides).map_err(|error| server_error(error.to_string()))?;
     atomic_write(&path, &yaml).await
 }
-
 
 #[cfg(test)]
 mod tests {

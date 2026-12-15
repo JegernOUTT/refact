@@ -75,9 +75,7 @@ pub enum ProjectSettingsRead<'a> {
 }
 
 impl<'a> ProjectSettingsRead<'a> {
-    pub fn for_python_turn(
-        owner: Option<&'a crate::chat::recovery::SettingsNoticeOwner>,
-    ) -> Self {
+    pub fn for_python_turn(owner: Option<&'a crate::chat::recovery::SettingsNoticeOwner>) -> Self {
         owner.map_or(Self::Strict, Self::PythonTurn)
     }
 

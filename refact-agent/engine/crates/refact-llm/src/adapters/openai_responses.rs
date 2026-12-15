@@ -103,7 +103,8 @@ impl LlmWireAdapter for OpenAiResponsesAdapter {
         let supports_openai_include_extensions =
             supports_openai_include_extensions(&settings.endpoint);
 
-        let is_opencode = crate::provider_quirks::is_opencode_responses_endpoint(&settings.endpoint);
+        let is_opencode =
+            crate::provider_quirks::is_opencode_responses_endpoint(&settings.endpoint);
         let supports_response_storage = !is_chatgpt_backend && !is_opencode;
         body["store"] = json!(supports_response_storage);
 
@@ -133,11 +134,14 @@ impl LlmWireAdapter for OpenAiResponsesAdapter {
                     input = json!([]);
                 }
                 if let Some(items) = input.as_array_mut() {
-                    items.insert(0, json!({
-                        "type": "message",
-                        "role": "developer",
-                        "content": [{"type": "input_text", "text": text}],
-                    }));
+                    items.insert(
+                        0,
+                        json!({
+                            "type": "message",
+                            "role": "developer",
+                            "content": [{"type": "input_text", "text": text}],
+                        }),
+                    );
                 }
             }
         }
@@ -1733,9 +1737,7 @@ mod tests {
         req.params.temperature = Some(0.5);
         req.params.top_p = Some(0.9);
 
-        let http = adapter
-            .build_http(&req, &default_settings())
-            .unwrap();
+        let http = adapter.build_http(&req, &default_settings()).unwrap();
 
         assert!(
             http.body.get("max_output_tokens").is_some(),
@@ -2196,9 +2198,7 @@ mod tests {
         )
         .with_reasoning(crate::params::ReasoningIntent::Medium);
 
-        let http = adapter
-            .build_http(&req, &default_settings())
-            .unwrap();
+        let http = adapter.build_http(&req, &default_settings()).unwrap();
 
         // Should include reasoning.encrypted_content for multi-turn support
         let include = http.body["include"].as_array().unwrap();

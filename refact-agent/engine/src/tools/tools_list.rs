@@ -195,7 +195,9 @@ pub fn provider_of_model(model_id: &str) -> &str {
         .map_or(model_id, |(provider, _)| provider)
 }
 
-pub async fn tool_access_policy(gcx: Arc<GlobalContext>) -> Result<Arc<refact_privacy::PrivacyPolicy>, String> {
+pub async fn tool_access_policy(
+    gcx: Arc<GlobalContext>,
+) -> Result<Arc<refact_privacy::PrivacyPolicy>, String> {
     crate::privacy::filename_filter::policy(&gcx)
 }
 
@@ -214,9 +216,8 @@ pub fn mcp_tool_allowed(
     if provider.is_empty() {
         return false;
     }
-    let server = crate::wiring::integrations::config::server_name_from_config_path(
-        &desc.source.config_path,
-    );
+    let server =
+        crate::wiring::integrations::config::server_name_from_config_path(&desc.source.config_path);
     policy.tool_access.mcp_allowed(provider, &server)
 }
 
@@ -225,7 +226,9 @@ pub async fn mcp_config_allowed_for_model(
     model_id: &str,
     config_path: &str,
 ) -> bool {
-    let Ok(policy) = tool_access_policy(gcx).await else { return false };
+    let Ok(policy) = tool_access_policy(gcx).await else {
+        return false;
+    };
     if policy.tool_access.providers.is_empty() {
         return true;
     }
@@ -376,7 +379,8 @@ fn builtin_tool_groups(
     availability: &ToolAvailability,
     gated_tools: Option<&mut HashMap<String, ToolGating>>,
 ) -> Vec<ToolGroup> {
-    let config_path = gcx.config_dir
+    let config_path = gcx
+        .config_dir
         .join("builtin_tools.yaml")
         .to_string_lossy()
         .to_string();
@@ -887,11 +891,7 @@ pub(crate) mod tests {
                 }
                 extras.sort();
                 expected.extend(extras);
-                assert_eq!(
-                    actual, expected,
-                    "{}: codegraph={codegraph_on}",
-                    mode.id
-                );
+                assert_eq!(actual, expected, "{}: codegraph={codegraph_on}", mode.id);
             }
         }
     }
@@ -1239,21 +1239,33 @@ pub(crate) mod tests {
 
     #[async_trait::async_trait]
     impl IntegrationTrait for ProxyJobFixture {
-        fn integr_schema(&self) -> &str { "type: object" }
-        async fn integr_settings_apply(&mut self, _: Arc<GlobalContext>, _: String,
-            _: &serde_json::Value) -> Result<(), serde_json::Error> { Ok(()) }
-        fn integr_settings_as_json(&self) -> serde_json::Value { serde_json::json!({}) }
+        fn integr_schema(&self) -> &str {
+            "type: object"
+        }
+        async fn integr_settings_apply(
+            &mut self,
+            _: Arc<GlobalContext>,
+            _: String,
+            _: &serde_json::Value,
+        ) -> Result<(), serde_json::Error> {
+            Ok(())
+        }
+        fn integr_settings_as_json(&self) -> serde_json::Value {
+            serde_json::json!({})
+        }
         fn integr_common(&self) -> crate::wiring::integrations::integr_abstract::IntegrationCommon {
             Default::default()
         }
         async fn integr_tools(&self, _: &str) -> Vec<Box<dyn Tool + Send>> {
-            (0..=MCP_LAZY_THRESHOLD + 1).map(|i| {
-                let server = if i == 0 { "alpha" } else { "beta" };
-                Box::new(AuthorityTestTool {
-                    desc: mcp_desc(&format!("mcp_{server}.yaml"), &format!("mcp_{server}_{i}")),
-                    executions: Arc::new(AtomicUsize::new(0)),
-                }) as Box<dyn Tool + Send>
-            }).collect()
+            (0..=MCP_LAZY_THRESHOLD + 1)
+                .map(|i| {
+                    let server = if i == 0 { "alpha" } else { "beta" };
+                    Box::new(AuthorityTestTool {
+                        desc: mcp_desc(&format!("mcp_{server}.yaml"), &format!("mcp_{server}_{i}")),
+                        executions: Arc::new(AtomicUsize::new(0)),
+                    }) as Box<dyn Tool + Send>
+                })
+                .collect()
         }
     }
 
@@ -1336,11 +1348,14 @@ pub(crate) mod tests {
     }
 
     pub(crate) async fn install_proxy_job_fixture(gcx: &GlobalContext) {
-        test_integration_factory().lock().await.insert(gcx.config_dir.clone(), Arc::new(|_| {
-            let mut integrations = LoadedIntegrations::new();
-            integrations.insert("mcp_proxy_fixture".into(), Box::new(ProxyJobFixture));
-            (integrations, vec![])
-        }));
+        test_integration_factory().lock().await.insert(
+            gcx.config_dir.clone(),
+            Arc::new(|_| {
+                let mut integrations = LoadedIntegrations::new();
+                integrations.insert("mcp_proxy_fixture".into(), Box::new(ProxyJobFixture));
+                (integrations, vec![])
+            }),
+        );
     }
 
     pub(crate) async fn install_job_mcp_fixture(gcx: &Arc<GlobalContext>) {
@@ -1986,7 +2001,9 @@ pub(crate) async fn filter_tool_catalog_for_chat_with(
     let mut filtered = (*catalog).clone();
     filter_chat_tools(&mut filtered.index.tools, has_parent);
     if drop_progress {
-        filtered.policy.retain(|tool| tool.name != "progress_report");
+        filtered
+            .policy
+            .retain(|tool| tool.name != "progress_report");
     }
     let names = filtered
         .index
@@ -2000,7 +2017,8 @@ pub(crate) async fn filter_tool_catalog_for_chat_with(
             refact_runtime_api::CatalogModeScope::Global => None,
             refact_runtime_api::CatalogModeScope::Project(root) => Some(root.as_path()),
         }),
-    ).await;
+    )
+    .await;
     options.engine &= !hide_engine;
     let description = format!(
         "{}{}",
@@ -2020,10 +2038,7 @@ pub(crate) async fn filter_tool_catalog_for_chat_with(
     Arc::new(filtered)
 }
 
-pub async fn provider_model_supports_tools(
-    app: &crate::app_state::AppState,
-    model: &str,
-) -> bool {
+pub async fn provider_model_supports_tools(app: &crate::app_state::AppState, model: &str) -> bool {
     let caps = app.model.caps.read().await.caps.clone();
     caps.and_then(|caps| crate::caps::resolve_chat_model(caps, model).ok())
         .is_none_or(|record| record.supports_tools)
@@ -2048,7 +2063,9 @@ fn provider_mode_scope(
     thread: &refact_chat_api::ThreadParams,
 ) -> Option<crate::yaml_configs::mode_scope::ModeScope> {
     crate::yaml_configs::mode_scope::provider_scope_binding(&app.gcx, thread)
-        .ok().flatten().map(|binding| binding.resolve(&app.gcx))
+        .ok()
+        .flatten()
+        .map(|binding| binding.resolve(&app.gcx))
 }
 
 /// The chat's catalog in its verified mode scope, resolved without waiting. A live chat whose
@@ -2126,7 +2143,10 @@ pub async fn project_provider_tools<'a>(
         allows("python"),
     )
     .await;
-    (std::borrow::Cow::Borrowed(provider_tool_descriptions(supports_tools)), status)
+    (
+        std::borrow::Cow::Borrowed(provider_tool_descriptions(supports_tools)),
+        status,
+    )
 }
 
 pub(crate) fn code_mode_python_authority(
@@ -2153,9 +2173,7 @@ pub fn same_provider_thread(
     left: &refact_chat_api::ThreadParams,
     right: &refact_chat_api::ThreadParams,
 ) -> bool {
-    left.mode == right.mode
-        && left.model == right.model
-        && left.worktree == right.worktree
+    left.mode == right.mode && left.model == right.model && left.worktree == right.worktree
 }
 
 pub(crate) async fn code_mode_status(
@@ -2169,14 +2187,20 @@ pub(crate) async fn code_mode_status(
         Some("This model doesn't support tool calls.")
     } else {
         let root = crate::yaml_configs::mode_scope::provider_scope_binding(&app.gcx, thread)
-            .ok().flatten().and_then(|binding| match binding.worktree.as_ref() {
+            .ok()
+            .flatten()
+            .and_then(|binding| match binding.worktree.as_ref() {
                 Some(worktree) => {
                     let scope = crate::worktrees::scope::ExecutionScope::from_worktree(worktree);
-                    scope.ensure_active_root().ok().map(|()| scope.effective_root().to_owned())
+                    scope
+                        .ensure_active_root()
+                        .ok()
+                        .map(|()| scope.effective_root().to_owned())
                 }
                 None => binding.resolve(&app.gcx).root().map(Path::to_path_buf),
             });
-        root.is_none().then_some("Python requires an active project.")
+        root.is_none()
+            .then_some("Python requires an active project.")
     };
     let registry = &app.python_tool.registry;
     Some(code_mode_status_for_availability(
@@ -2229,7 +2253,10 @@ pub(crate) async fn provider_tool_ceiling_with(
     chat_id: &str,
     allowed_tools: Vec<String>,
 ) -> (Vec<String>, Option<crate::subchat::ToolsPolicy>) {
-    (allowed_tools, provider_child_tool_ceiling(app, chat_id).await)
+    (
+        allowed_tools,
+        provider_child_tool_ceiling(app, chat_id).await,
+    )
 }
 
 pub(crate) async fn provider_child_tool_ceiling(
@@ -2250,7 +2277,10 @@ pub(crate) type ProviderToolCeiling = (Vec<String>, Option<crate::subchat::Tools
 
 pub(crate) fn provider_tools_restricted(authority: &ProviderToolCeiling) -> bool {
     !authority.0.is_empty()
-        || authority.1.as_ref().is_some_and(|policy| !matches!(policy, crate::subchat::ToolsPolicy::All))
+        || authority
+            .1
+            .as_ref()
+            .is_some_and(|policy| !matches!(policy, crate::subchat::ToolsPolicy::All))
 }
 
 pub fn provider_tool_allowed(
@@ -2259,14 +2289,14 @@ pub fn provider_tool_allowed(
 ) -> bool {
     name == refact_python_catalog::PYTHON_TOOL_NAME
         || (authority.0.is_empty()
-        || authority.0.iter().any(|allowed| {
-            crate::agents::tool_authority::canonical(allowed)
-                == crate::agents::tool_authority::canonical(name)
-        }))
-        && authority
-            .1
-            .as_ref()
-            .is_none_or(|ceiling| ceiling.allows_tool(name))
+            || authority.0.iter().any(|allowed| {
+                crate::agents::tool_authority::canonical(allowed)
+                    == crate::agents::tool_authority::canonical(name)
+            }))
+            && authority
+                .1
+                .as_ref()
+                .is_none_or(|ceiling| ceiling.allows_tool(name))
 }
 
 #[cfg(test)]
@@ -2345,7 +2375,10 @@ mod code_mode_tests {
         assert!(!lazy);
         assert!(provider_tool_allowed(&authority, "cat"));
         assert!(!provider_tool_allowed(&authority, "mcp_call"));
-        assert!(provider_tool_allowed(&(vec!["cat".into()], Some(crate::subchat::ToolsPolicy::None)), "python"));
+        assert!(provider_tool_allowed(
+            &(vec!["cat".into()], Some(crate::subchat::ToolsPolicy::None)),
+            "python"
+        ));
     }
 
     #[tokio::test]
@@ -2353,8 +2386,19 @@ mod code_mode_tests {
         let gcx = crate::global_context::tests::make_test_gcx().await;
         let app = crate::app_state::AppState::from_gcx(gcx).await;
         let names = [
-            "python", "ask_questions", "set_goal", "update_goal", "get_goal", "validate_goal",
-            "tool_job", "wait", "worktree_create", "worktree_merge", "review_open", "activate_skill", "agent_finish",
+            "python",
+            "ask_questions",
+            "set_goal",
+            "update_goal",
+            "get_goal",
+            "validate_goal",
+            "tool_job",
+            "wait",
+            "worktree_create",
+            "worktree_merge",
+            "review_open",
+            "activate_skill",
+            "agent_finish",
         ];
         let thread = refact_chat_api::ThreadParams::default();
         let first = [tool("cat"), tool("python"), tool("mcp_call")];
@@ -2362,11 +2406,27 @@ mod code_mode_tests {
         let (normal, _) = project_provider_tools(&app, &thread, true, &first, |_| true).await;
         let (restricted, _) = project_provider_tools(&app, &thread, true, &second, |_| false).await;
         let serialize = |tools: &[ToolDesc]| {
-            serde_json::to_vec(&tools.iter().cloned().map(|tool| tool.into_openai_style(false)).collect::<Vec<_>>()).unwrap()
+            serde_json::to_vec(
+                &tools
+                    .iter()
+                    .cloned()
+                    .map(|tool| tool.into_openai_style(false))
+                    .collect::<Vec<_>>(),
+            )
+            .unwrap()
         };
-        assert_eq!(normal.iter().map(|tool| tool.name.as_str()).collect::<Vec<_>>(), names);
+        assert_eq!(
+            normal
+                .iter()
+                .map(|tool| tool.name.as_str())
+                .collect::<Vec<_>>(),
+            names
+        );
         assert_eq!(serialize(&normal), serialize(&restricted));
-        assert_eq!(serialize(&normal), serde_json::to_vec(&provider_tool_specs(true)).unwrap());
+        assert_eq!(
+            serialize(&normal),
+            serde_json::to_vec(&provider_tool_specs(true)).unwrap()
+        );
         assert!(normal[0].description.contains("help(name)"));
     }
 
@@ -2377,15 +2437,40 @@ mod code_mode_tests {
         let gcx = crate::global_context::tests::make_test_gcx().await;
         let modes = root.join(".refact/modes");
         std::fs::create_dir_all(&modes).unwrap();
-        std::fs::write(modes.join("empty-custom.yaml"), "schema_version: 1\nid: empty-custom\ntools: []\n").unwrap();
+        std::fs::write(
+            modes.join("empty-custom.yaml"),
+            "schema_version: 1\nid: empty-custom\ntools: []\n",
+        )
+        .unwrap();
         *gcx.documents_state.workspace_folders.lock().unwrap() = vec![root.clone()];
         crate::client_state::refresh::publish_current_modes_for_test(&gcx).await;
         let scope = crate::yaml_configs::mode_scope::ModeScope::Project(root);
         let names = |tools: Vec<Box<dyn Tool + Send>>| {
-            tools.into_iter().map(|tool| tool.tool_description().name).collect::<Vec<_>>()
+            tools
+                .into_iter()
+                .map(|tool| tool.tool_description().name)
+                .collect::<Vec<_>>()
         };
-        let policy = names(get_tools_for_mode_in_scope(gcx.clone(), &scope, "empty-custom", None, ToolCatalogIntent::Policy).await);
-        let child = names(get_tools_for_mode_in_scope(gcx, &scope, "empty-custom", None, ToolCatalogIntent::OrdinarySubagent).await);
+        let policy = names(
+            get_tools_for_mode_in_scope(
+                gcx.clone(),
+                &scope,
+                "empty-custom",
+                None,
+                ToolCatalogIntent::Policy,
+            )
+            .await,
+        );
+        let child = names(
+            get_tools_for_mode_in_scope(
+                gcx,
+                &scope,
+                "empty-custom",
+                None,
+                ToolCatalogIntent::OrdinarySubagent,
+            )
+            .await,
+        );
         assert_eq!(policy, ["python"]);
         assert_eq!(child, crate::agents::tool_authority::SUBAGENT_FORCE_TOOLS);
     }
@@ -2475,17 +2560,41 @@ mod code_mode_tests {
     #[test]
     fn code_mode_status_reports_missing_grant_project_and_worker() {
         for (has_python, allows_python, unavailable, worker, expected) in [
-            (false, true, None, None, "This mode doesn't include the python tool."),
-            (true, true, Some("Python requires an active project."), None, "Python requires an active project."),
-            (true, false, None, None, "This chat's tool allowlist doesn't include python."),
-            (true, true, None, Some("ready failed".into()), "Python worker failed to start: ready failed"),
+            (
+                false,
+                true,
+                None,
+                None,
+                "This mode doesn't include the python tool.",
+            ),
+            (
+                true,
+                true,
+                Some("Python requires an active project."),
+                None,
+                "Python requires an active project.",
+            ),
+            (
+                true,
+                false,
+                None,
+                None,
+                "This chat's tool allowlist doesn't include python.",
+            ),
+            (
+                true,
+                true,
+                None,
+                Some("ready failed".into()),
+                "Python worker failed to start: ready failed",
+            ),
         ] {
-            let status = code_mode_status_for_availability(has_python, allows_python, unavailable, worker);
+            let status =
+                code_mode_status_for_availability(has_python, allows_python, unavailable, worker);
             assert!(!status.active);
             assert_eq!(status.reason.as_deref(), Some(expected));
         }
     }
-
 }
 
 fn select_and_order_mode_tools(
@@ -2549,7 +2658,8 @@ impl StatelessRecoveryTools {
             codegraph_on: gcx.codegraph.try_lock().is_ok_and(|graph| graph.is_some()),
             is_there_a_thinking_model: gcx.caps_state.try_read().is_ok_and(|state| {
                 state.caps.as_ref().is_some_and(|caps| {
-                    caps.chat_models.contains_key(&caps.defaults.chat_thinking_model)
+                    caps.chat_models
+                        .contains_key(&caps.defaults.chat_thinking_model)
                 })
             }),
             allow_knowledge: true,
@@ -2566,9 +2676,14 @@ impl StatelessRecoveryTools {
             })
             // Minimal, chat-scoped job diagnostics for a mode we cannot authorize yet.
             .unwrap_or_else(|| vec!["tool_job".into()]);
-        let mut recovery = Self { availability, names };
+        let mut recovery = Self {
+            availability,
+            names,
+        };
         // Pin the actual enabled/available builtins, not just the mode's declared names.
-        recovery.names = recovery.instantiate(gcx).iter()
+        recovery.names = recovery
+            .instantiate(gcx)
+            .iter()
             .map(|tool| tool.tool_description().name)
             .collect();
         recovery
@@ -2577,9 +2692,12 @@ impl StatelessRecoveryTools {
     pub(crate) fn instantiate(&self, gcx: &GlobalContext) -> Vec<Box<dyn Tool + Send>> {
         let builtins = builtin_tool_groups(gcx, &self.availability, None)
             .into_iter()
-            .flat_map(|group| group.tools.into_iter().map(move |tool| {
-                (group.category, tool.tool_description(), tool)
-            }))
+            .flat_map(|group| {
+                group
+                    .tools
+                    .into_iter()
+                    .map(move |tool| (group.category, tool.tool_description(), tool))
+            })
             .collect();
         select_and_order_mode_tools(builtins, &self.names, false, false, false, None)
     }
@@ -2818,36 +2936,22 @@ mod native_search_policy_tests {
         let tools = crate::subchat::subchat_tool_catalog(gcx.clone()).await;
         assert!(tools.iter().any(|tool| tool.name == "web_search"));
         let wire = crate::llm::WireFormat::AnthropicMessages;
-        assert!(
-            !native_web_search_for_request(gcx.clone(), "agent", true, wire, &tools)
-                .await
-        );
+        assert!(!native_web_search_for_request(gcx.clone(), "agent", true, wire, &tools).await);
         crate::web_search_settings::save_web_search_settings(
             gcx.clone(),
             serde_json::json!({"prefer_builtin_over_native": false}),
         )
         .await
         .unwrap();
-        assert!(
-            native_web_search_for_request(gcx.clone(), "agent", true, wire, &tools).await
-        );
-        assert!(
-            !native_web_search_for_request(gcx.clone(), "agent", true, wire, &[]).await
-        );
+        assert!(native_web_search_for_request(gcx.clone(), "agent", true, wire, &tools).await);
+        assert!(!native_web_search_for_request(gcx.clone(), "agent", true, wire, &[]).await);
         let without_search = tools
             .iter()
             .filter(|tool| tool.name != "web_search")
             .cloned()
             .collect::<Vec<_>>();
         assert!(
-            !native_web_search_for_request(
-                gcx.clone(),
-                "agent",
-                true,
-                wire,
-                &without_search
-            )
-            .await
+            !native_web_search_for_request(gcx.clone(), "agent", true, wire, &without_search).await
         );
         let mut external = tools
             .iter()
@@ -2856,14 +2960,10 @@ mod native_search_policy_tests {
             .clone();
         external.source.source_type = ToolSourceType::Integration;
         assert!(
-            !native_web_search_for_request(gcx.clone(), "agent", true, wire, &[external])
-                .await
+            !native_web_search_for_request(gcx.clone(), "agent", true, wire, &[external]).await
         );
 
-        assert!(
-            !native_web_search_for_request(gcx.clone(), "NO_TOOLS", true, wire, &tools)
-                .await
-        );
+        assert!(!native_web_search_for_request(gcx.clone(), "NO_TOOLS", true, wire, &tools).await);
         assert!(
             !native_web_search_for_request(
                 gcx.clone(),

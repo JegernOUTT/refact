@@ -142,7 +142,9 @@ impl RejectedWorkspaceRoot {
                  unavailable.",
                 self.root.display()
             ),
-            WorkspaceRootRejection::InvalidPrivacyRoot { error } => format!("Refact: {error}"),
+            WorkspaceRootRejection::InvalidPrivacyRoot {
+                error,
+            } => format!("Refact: {error}"),
         }
     }
 }
@@ -273,7 +275,9 @@ impl LspBackend {
                 Ok(path) => accepted.push(path),
                 Err(error) => rejected.push(RejectedWorkspaceRoot {
                     root,
-                    reason: WorkspaceRootRejection::InvalidPrivacyRoot { error },
+                    reason: WorkspaceRootRejection::InvalidPrivacyRoot {
+                        error,
+                    },
                 }),
             }
         }
@@ -313,10 +317,16 @@ impl LspBackend {
             return Ok(());
         }
         let mut listening = self.gcx.http_listening.subscribe();
-        let became_ready = tokio::time::timeout(Duration::from_secs(3), listening.wait_for(|ready| *ready)).await.is_ok_and(|result| result.is_ok());
-        if became_ready { Ok(()) } else { Err(internal_error("HTTP listener did not become ready")) }
+        let became_ready =
+            tokio::time::timeout(Duration::from_secs(3), listening.wait_for(|ready| *ready))
+                .await
+                .is_ok_and(|result| result.is_ok());
+        if became_ready {
+            Ok(())
+        } else {
+            Err(internal_error("HTTP listener did not become ready"))
+        }
     }
-
 }
 
 #[tower_lsp::async_trait]
@@ -364,12 +374,20 @@ impl LanguageServer for LspBackend {
             }
             *replaced.lock().unwrap() = std::mem::replace(current, folders.clone());
             true
-        }).await.map_err(|error| {
+        })
+        .await
+        .map_err(|error| {
             release_added_workspace_leases(&self.gcx, &lease_outcome.newly_acquired);
             tower_lsp::jsonrpc::Error::invalid_params(error)
         })?;
-        let dropped = if changed { replaced.into_inner().unwrap() } else { Vec::new() }
-            .into_iter().filter(|root| !folders.contains(root)).collect::<Vec<_>>();
+        let dropped = if changed {
+            replaced.into_inner().unwrap()
+        } else {
+            Vec::new()
+        }
+        .into_iter()
+        .filter(|root| !folders.contains(root))
+        .collect::<Vec<_>>();
         release_workspace_leases(&self.gcx, &dropped);
         drop(lease_change);
 
@@ -540,13 +558,20 @@ impl LanguageServer for LspBackend {
         let added = lease_outcome.accepted;
         let changed = match crate::privacy::change_workspace_roots(&self.gcx, |folders| {
             apply_workspace_root_changes(folders, &added, &removed)
-        }).await {
+        })
+        .await
+        {
             Ok(changed) => changed,
             Err(error) => {
                 release_added_workspace_leases(&self.gcx, &lease_outcome.newly_acquired);
                 drop(lease_change);
                 tracing::warn!(%error, "Workspace folders unchanged");
-                self.client.show_message(MessageType::WARNING, format!("Workspace folders unchanged: {error}")).await;
+                self.client
+                    .show_message(
+                        MessageType::WARNING,
+                        format!("Workspace folders unchanged: {error}"),
+                    )
+                    .await;
                 return;
             }
         };
@@ -954,35 +979,76 @@ mod tests {
         let gcx = make_lease_test_gcx(false).await;
         let ordinary = gcx.cache_dir.join("ordinary-project");
         std::fs::create_dir_all(ordinary.join(".refact")).unwrap();
-        std::fs::write(ordinary.join(".refact/privacy.yaml"), "blocked: [secret.txt]\n").unwrap();
+        std::fs::write(
+            ordinary.join(".refact/privacy.yaml"),
+            "blocked: [secret.txt]\n",
+        )
+        .unwrap();
         let alias = gcx.cache_dir.join("worktrees/0123456789abcdef/linked");
         crate::privacy::scope_refusal_tests::link_workspace_dir(&ordinary, &alias);
         let alias_uri = Url::from_directory_path(&alias).unwrap();
-        let folder = WorkspaceFolder { uri: alias_uri.clone(), name: "linked".into() };
+        let folder = WorkspaceFolder {
+            uri: alias_uri.clone(),
+            name: "linked".into(),
+        };
         let (service, mut socket) = LspService::new(|client| LspBackend {
-            gcx: gcx.clone(), client, transport: LspTransport::Stdio,
+            gcx: gcx.clone(),
+            client,
+            transport: LspTransport::Stdio,
         });
-        let notifications = tokio::spawn(async move {
-            while socket.next().await.is_some() {}
-        });
+        let notifications = tokio::spawn(async move { while socket.next().await.is_some() {} });
         let backend = service.inner();
 
         #[allow(deprecated)]
         let variants = [
-            InitializeParams { workspace_folders: Some(vec![folder.clone()]), ..Default::default() },
-            InitializeParams { root_uri: Some(alias_uri), ..Default::default() },
-            InitializeParams { root_path: Some(alias.to_string_lossy().into_owned()), ..Default::default() },
+            InitializeParams {
+                workspace_folders: Some(vec![folder.clone()]),
+                ..Default::default()
+            },
+            InitializeParams {
+                root_uri: Some(alias_uri),
+                ..Default::default()
+            },
+            InitializeParams {
+                root_path: Some(alias.to_string_lossy().into_owned()),
+                ..Default::default()
+            },
         ];
         for params in variants {
             backend.initialize(params).await.unwrap();
-            assert!(gcx.documents_state.workspace_folders.lock().unwrap().is_empty());
-            assert!(gcx.privacy_policy_load.read().unwrap().project_paths.is_empty());
+            assert!(gcx
+                .documents_state
+                .workspace_folders
+                .lock()
+                .unwrap()
+                .is_empty());
+            assert!(gcx
+                .privacy_policy_load
+                .read()
+                .unwrap()
+                .project_paths
+                .is_empty());
         }
-        backend.did_change_workspace_folders(DidChangeWorkspaceFoldersParams {
-            event: WorkspaceFoldersChangeEvent { added: vec![folder], removed: vec![] },
-        }).await;
-        assert!(gcx.documents_state.workspace_folders.lock().unwrap().is_empty());
-        assert!(gcx.privacy_policy_load.read().unwrap().project_paths.is_empty());
+        backend
+            .did_change_workspace_folders(DidChangeWorkspaceFoldersParams {
+                event: WorkspaceFoldersChangeEvent {
+                    added: vec![folder],
+                    removed: vec![],
+                },
+            })
+            .await;
+        assert!(gcx
+            .documents_state
+            .workspace_folders
+            .lock()
+            .unwrap()
+            .is_empty());
+        assert!(gcx
+            .privacy_policy_load
+            .read()
+            .unwrap()
+            .project_paths
+            .is_empty());
         notifications.abort();
     }
 

@@ -26,9 +26,10 @@ pub(crate) async fn mix_config_messages(
     let all_integrations =
         crate::integrations::setting_up_integrations::integrations_all(gcx.clone(), false).await;
     for ig in all_integrations.integrations {
-        let in_scope = ig.project_path.is_empty() || scope.root().is_some_and(|root| {
-            canonical_path(&ig.project_path) == root
-        });
+        let in_scope = ig.project_path.is_empty()
+            || scope
+                .root()
+                .is_some_and(|root| canonical_path(&ig.project_path) == root);
         if !in_scope || !ig.integr_config_exists {
             continue;
         }
@@ -59,9 +60,14 @@ pub(crate) async fn mix_config_messages(
 
     let global_config_dir = gcx.config_dir.clone();
     let current_config_path = canonical_path(&chat_meta.current_config_file);
-    let scoped_root = scope.root().filter(|root| !current_config_path.starts_with(&global_config_dir)
-        && (chat_meta.current_config_file.is_empty() || current_config_path.starts_with(root)));
-    let config_dirs: Vec<_> = scoped_root.iter().map(|root| root.join(".refact")).collect();
+    let scoped_root = scope.root().filter(|root| {
+        !current_config_path.starts_with(&global_config_dir)
+            && (chat_meta.current_config_file.is_empty() || current_config_path.starts_with(root))
+    });
+    let config_dirs: Vec<_> = scoped_root
+        .iter()
+        .map(|root| root.join(".refact"))
+        .collect();
     let mut variables_yaml_instruction = String::new();
     for dir in config_dirs
         .iter()

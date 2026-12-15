@@ -75,10 +75,7 @@ impl AppWorkspaceMutationLease {
             let mut session = self.session.lock().await;
             apply_set_app_workspace_locked(&mut session, expected_revision, workspace)?
         };
-        maybe_save_trajectory_background(
-            app,
-            self.session.clone(),
-        );
+        maybe_save_trajectory_background(app, self.session.clone());
         Ok(stored)
     }
 }

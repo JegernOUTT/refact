@@ -186,9 +186,19 @@ pub(super) async fn bus_snapshot(events: &EventBus, limit: usize) -> Vec<BusEven
                 }
             }
             if event.kind == "cron_wake" {
-                if let Some(task_id) = event.payload.get("task_id").and_then(Value::as_str).filter(|id| {
-                    !id.is_empty() && id.len() <= 128 && id.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_'))
-                }) {
+                if let Some(task_id) =
+                    event
+                        .payload
+                        .get("task_id")
+                        .and_then(Value::as_str)
+                        .filter(|id| {
+                            !id.is_empty()
+                                && id.len() <= 128
+                                && id
+                                    .bytes()
+                                    .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_'))
+                        })
+                {
                     payload.insert("task_id".into(), Value::String(task_id.into()));
                 }
             }

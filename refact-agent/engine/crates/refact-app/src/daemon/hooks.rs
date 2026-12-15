@@ -337,7 +337,8 @@ mod tests {
             {
                 return None;
             }
-            let script = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../..")
+            let script = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+                .join("../..")
                 .join("tests")
                 .join("fake_worker.py");
             let keys = vec![(

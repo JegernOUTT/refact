@@ -393,7 +393,10 @@ pub async fn within_budget<T>(
 ) -> Option<T> {
     let (budget, cancellation) = {
         let session = session_arc.lock().await;
-        (session.recovery_budget.clone(), session.execution_cancellation.clone())
+        (
+            session.recovery_budget.clone(),
+            session.execution_cancellation.clone(),
+        )
     };
     let Some(budget) = budget else {
         return Some(future.await);
@@ -574,10 +577,7 @@ pub async fn handle_failure(
             run_id,
         )
     };
-    super::trajectories::maybe_save_trajectory_background(
-        app.clone(),
-        session_arc.clone(),
-    );
+    super::trajectories::maybe_save_trajectory_background(app.clone(), session_arc.clone());
     drop(operation);
     wait_for_retry(session_arc, budget, notify, retry_notify, next_at, run_id).await
 }
@@ -834,7 +834,10 @@ mod tests {
         let error = super::super::generation::stream_privacy_error(PathCheckError::Refused(
             format!("{UNVERIFIED_CHECKOUT_REFUSAL} (fixture)"),
         ));
-        assert!(!error.permits_automatic_retry(), "generation lost the scoped refusal: {error}");
+        assert!(
+            !error.permits_automatic_retry(),
+            "generation lost the scoped refusal: {error}"
+        );
         assert!(!handle_failure(&app, &session, &error).await);
         let session = session.lock().await;
         let record = session.runtime.recovery.as_ref().unwrap();

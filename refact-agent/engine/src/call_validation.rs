@@ -7,8 +7,8 @@ use crate::llm::params::CacheControl;
 use crate::worktrees::types::WorktreeMeta;
 
 pub use refact_core::chat_types::{
-    ContextEnum, ContextFile, ChatContent, ChatMessage, ChatToolCall, ChatToolFunction,
-    ChatUsage, MeteringUsd, MultimodalElement, OutputFilter, PostprocessSettings, ReasoningEffort,
+    ContextEnum, ContextFile, ChatContent, ChatMessage, ChatToolCall, ChatToolFunction, ChatUsage,
+    MeteringUsd, MultimodalElement, OutputFilter, PostprocessSettings, ReasoningEffort,
     SamplingParameters, SearchResult, deserialize_path, format_search_results, serialize_path,
     normalize_mode_id, canonical_mode_id,
 };

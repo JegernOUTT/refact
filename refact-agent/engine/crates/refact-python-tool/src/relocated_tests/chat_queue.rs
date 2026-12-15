@@ -62,9 +62,8 @@ async fn python_goal_snooze_ends_only_successful_goal_wake_turns() {
         });
         let now = chrono::Utc::now().timestamp_millis().max(0) as u64;
         let until = if valid_pause { now + 300_000 } else { 0 };
-        let mut code = format!(
-            "await pause(target={{'kind': 'goal'}}, until_ms={until}, push='when_idle')"
-        );
+        let mut code =
+            format!("await pause(target={{'kind': 'goal'}}, until_ms={until}, push='when_idle')");
         if nested_failure {
             code.push_str("\nawait pause(target={'kind': 'goal'}, until_ms=0)");
         }
@@ -111,7 +110,11 @@ async fn python_goal_snooze_ends_only_successful_goal_wake_turns() {
             .unwrap();
         tokio::time::timeout(
             std::time::Duration::from_secs(20),
-            crate::chat::queue::command_handlers::handle_queue_command(app, session.clone(), request),
+            crate::chat::queue::command_handlers::handle_queue_command(
+                app,
+                session.clone(),
+                request,
+            ),
         )
         .await
         .expect("the turn should finish");

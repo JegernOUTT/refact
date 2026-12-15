@@ -125,7 +125,6 @@ async fn knowledge_graph_bounds_nodes_masks_content() {
         .contains("sk-abcdefghijklmnopqrstuvwxyz0123"));
     assert_eq!(out[2]["nodes"].as_array().unwrap().len(), 1);
     assert_eq!(out[2]["truncated"], true);
-
 }
 
 #[tokio::test]

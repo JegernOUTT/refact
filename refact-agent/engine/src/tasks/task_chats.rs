@@ -51,7 +51,11 @@ pub async fn handle_create_linked_chat(
     create_task_chat(&app, &task_id, "agent").await
 }
 
-async fn create_task_chat(app: &AppState, task_id: &str, mode: &str) -> Result<Json<Value>, (StatusCode, String)> {
+async fn create_task_chat(
+    app: &AppState,
+    task_id: &str,
+    mode: &str,
+) -> Result<Json<Value>, (StatusCode, String)> {
     let gcx = app.gcx.clone();
     storage::load_task_meta(gcx.clone(), task_id)
         .await

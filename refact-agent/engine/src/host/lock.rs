@@ -622,7 +622,9 @@ mod tests {
                 child.0.wait()
             ),
             // Dropping the child kills and reaps it.
-            Err(_) => panic!("watchdog: the child did not report the workspace lease within {WATCHDOG:?}"),
+            Err(_) => {
+                panic!("watchdog: the child did not report the workspace lease within {WATCHDOG:?}")
+            }
         }
         assert!(probe_workspace_lease_in(locks_dir.path(), root.path()).is_some());
         assert!(

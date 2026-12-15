@@ -295,7 +295,11 @@ async fn queue_ticks(
         sessions.get(&chat_id).cloned()
     };
     if let Some(session) = session {
-        session.lock().await.queue_post_tool_delivery(delivery).map(|_| ())
+        session
+            .lock()
+            .await
+            .queue_post_tool_delivery(delivery)
+            .map(|_| ())
     } else {
         Err(format!("sleep tick target chat '{chat_id}' is unavailable"))
     }
@@ -504,8 +508,7 @@ mod tests {
 
     #[tokio::test(start_paused = true)]
     async fn ticks_follow_exact_deadlines_and_exclude_end() {
-        let outcome =
-            sleep_with_ticks(15_000, Some(5_000), Default::default()).await;
+        let outcome = sleep_with_ticks(15_000, Some(5_000), Default::default()).await;
         assert_eq!(outcome.slept_ms, 15_000);
         assert_eq!(outcome.ticks.len(), 2);
         assert_eq!(

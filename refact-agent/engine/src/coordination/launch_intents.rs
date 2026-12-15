@@ -72,7 +72,11 @@ impl GoalRunOwner {
         let (intent, authority) =
             LaunchIntent::claim_reclaiming_stranded(leases, run, revision, controller).await?;
         mark.keep();
-        Ok(Self { intent: Some(intent), authority, commits: Arc::default() })
+        Ok(Self {
+            intent: Some(intent),
+            authority,
+            commits: Arc::default(),
+        })
     }
 
     pub(crate) fn authority(&self) -> Arc<GoalRunAuthority> {
@@ -176,9 +180,12 @@ pub(crate) async fn hold_interrupted_goal_attempt<'a>(
         return Ok(None);
     }
     let live = LiveRunMark::mark(run)?;
-    let holder =
-        acquire_stranded_goal_lease(leases, &run_lease_key(run), "settle interrupted goal attempt")
-            .await?;
+    let holder = acquire_stranded_goal_lease(
+        leases,
+        &run_lease_key(run),
+        "settle interrupted goal attempt",
+    )
+    .await?;
     Ok(Some(InterruptedGoalAttempt {
         leases,
         protocol,
@@ -383,9 +390,12 @@ impl LaunchIntent {
                 "expected a goal run",
             )));
         }
-        let holder =
-            acquire_stranded_goal_lease(&leases, &run_lease_key(&run), "claim a stranded goal attempt")
-                .await?;
+        let holder = acquire_stranded_goal_lease(
+            &leases,
+            &run_lease_key(&run),
+            "claim a stranded goal attempt",
+        )
+        .await?;
         Self::claim_with_lease(leases, run, revision, controller, holder).await
     }
 
@@ -402,7 +412,15 @@ impl LaunchIntent {
             .persist_and_claim_goal_run(renewal.holder(), &run, revision, controller)
             .await
         {
-            Ok((permit, current)) => Ok((Self { protocol, renewal, run, current }, permit)),
+            Ok((permit, current)) => Ok((
+                Self {
+                    protocol,
+                    renewal,
+                    run,
+                    current,
+                },
+                permit,
+            )),
             Err(error) => {
                 if let Err(release) = renewal.shutdown().await {
                     tracing::warn!(%run, %release, "could not release refused goal claim");
@@ -561,26 +579,56 @@ mod tests {
         let project = project_id();
         let settings = CoordinationSettings::default();
         let open = || async {
-            Arc::new(CoordinationStore::open_on_filesystem(&path, &settings, FilesystemKind::Local)
-                .await.unwrap())
+            Arc::new(
+                CoordinationStore::open_on_filesystem(&path, &settings, FilesystemKind::Local)
+                    .await
+                    .unwrap(),
+            )
         };
         let first = open().await;
         let peer = open().await;
         let access = first.authorize(ProjectKey::new(&project));
         let key = WorkKey::goal("durable-launch");
-        let goal = first.import_goal_work(&access, &key, "controller", json!({"stage": "ready"}))
-            .await.unwrap();
+        let goal = first
+            .import_goal_work(&access, &key, "controller", json!({"stage": "ready"}))
+            .await
+            .unwrap();
         let first_run = key.run(1);
         let wrong = LaunchIntent::claim_for_goal(
-            manager(peer.clone(), &project, &settings), first_run.clone(), goal.revision, "foreign",
-        ).await;
-        assert!(matches!(wrong, Err(LaunchIntentError::GoalClaim(GoalWorkError::Stale { .. }))));
-        assert!(first.get_run_intent(&access, &first_run).await.unwrap().is_none());
-        assert!(first.get_lease(&access, &first_run.lease_key()).await.unwrap().is_none());
+            manager(peer.clone(), &project, &settings),
+            first_run.clone(),
+            goal.revision,
+            "foreign",
+        )
+        .await;
+        assert!(matches!(
+            wrong,
+            Err(LaunchIntentError::GoalClaim(GoalWorkError::Stale { .. }))
+        ));
+        assert!(first
+            .get_run_intent(&access, &first_run)
+            .await
+            .unwrap()
+            .is_none());
+        assert!(first
+            .get_lease(&access, &first_run.lease_key())
+            .await
+            .unwrap()
+            .is_none());
 
         let (left, right) = tokio::join!(
-            LaunchIntent::claim_for_goal(manager(first.clone(), &project, &settings), first_run.clone(), goal.revision, "controller"),
-            LaunchIntent::claim_for_goal(manager(peer, &project, &settings), first_run.clone(), goal.revision, "controller"),
+            LaunchIntent::claim_for_goal(
+                manager(first.clone(), &project, &settings),
+                first_run.clone(),
+                goal.revision,
+                "controller"
+            ),
+            LaunchIntent::claim_for_goal(
+                manager(peer, &project, &settings),
+                first_run.clone(),
+                goal.revision,
+                "controller"
+            ),
         );
         let mut winner = match (left, right) {
             (Ok((winner, _)), Err(LaunchIntentError::Lease(LeaseError::Held(_))))
@@ -588,30 +636,66 @@ mod tests {
             _ => panic!("exactly one contender must own the goal attempt"),
         };
         assert_eq!(winner.state(), IntentState::Persisted);
-        assert_eq!(intent_record(&first, &project, &first_run).await.state, IntentState::Persisted);
+        assert_eq!(
+            intent_record(&first, &project, &first_run).await.state,
+            IntentState::Persisted
+        );
         winner.dispatched(now_ms()).await.unwrap();
 
         let reopened = open().await;
         let reopened_access = reopened.authorize(ProjectKey::new(&project));
         let successor = key.run(2);
         let leases = manager(reopened.clone(), &project, &settings);
-        let result = LaunchIntent::claim_for_goal(leases.clone(), successor.clone(), goal.revision, "controller").await;
+        let result = LaunchIntent::claim_for_goal(
+            leases.clone(),
+            successor.clone(),
+            goal.revision,
+            "controller",
+        )
+        .await;
         assert!(matches!(result,
             Err(LaunchIntentError::GoalClaim(GoalWorkError::PreviousRunUnsettled(run))) if run == first_run
         ));
-        assert!(reopened.get_run_intent(&reopened_access, &successor).await.unwrap().is_none());
-        assert!(reopened.get_lease(&reopened_access, &successor.lease_key()).await.unwrap().is_none());
-        assert_eq!(intent_record(&reopened, &project, &first_run).await.state, IntentState::Dispatched);
+        assert!(reopened
+            .get_run_intent(&reopened_access, &successor)
+            .await
+            .unwrap()
+            .is_none());
+        assert!(reopened
+            .get_lease(&reopened_access, &successor.lease_key())
+            .await
+            .unwrap()
+            .is_none());
+        assert_eq!(
+            intent_record(&reopened, &project, &first_run).await.state,
+            IntentState::Dispatched
+        );
 
         winner.terminal(now_ms()).await.unwrap();
-        assert_eq!(reopened.prune_settled_run_intents(&reopened_access, i64::MAX).await.unwrap(), 1);
-        let (mut next, _) = LaunchIntent::claim_for_goal(
-            leases, successor.clone(), goal.revision, "controller",
-        ).await.unwrap();
+        assert_eq!(
+            reopened
+                .prune_settled_run_intents(&reopened_access, i64::MAX)
+                .await
+                .unwrap(),
+            1
+        );
+        let (mut next, _) =
+            LaunchIntent::claim_for_goal(leases, successor.clone(), goal.revision, "controller")
+                .await
+                .unwrap();
         assert_eq!(next.run(), &successor);
         assert_eq!(next.state(), IntentState::Persisted);
-        let claimed = refact_work_core::store::goals::GoalWork { last_attempt: 2, ..goal.clone() };
-        assert_eq!(reopened.get_goal_work(&reopened_access, &key).await.unwrap(), Some(claimed));
+        let claimed = refact_work_core::store::goals::GoalWork {
+            last_attempt: 2,
+            ..goal.clone()
+        };
+        assert_eq!(
+            reopened
+                .get_goal_work(&reopened_access, &key)
+                .await
+                .unwrap(),
+            Some(claimed)
+        );
 
         // Release the lease without a terminal transition to simulate an interrupted launch.
         assert!(next.renewal.shutdown().await.unwrap());
@@ -620,20 +704,36 @@ mod tests {
         use super::super::reconcile::{
             InspectionReason, LaunchEvidence, ReconcileTrigger, Reconciler, ReconcilerSetup,
         };
-        let reconciler = Reconciler::new(fresh.clone(), &ReconcilerSetup {
-            project: ProjectKey::new(&project),
-            instance_id: "restart".into(),
-            settings: settings.clone(),
-            evidence: Arc::new(|_| LaunchEvidence::unknown()),
-            start: Arc::new(|run, _| Box::pin(async move { panic!("unexpected replay: {run}") })),
-        }).unwrap();
-        let report = reconciler.reconcile(ReconcileTrigger::Startup, now_ms()).await;
+        let reconciler = Reconciler::new(
+            fresh.clone(),
+            &ReconcilerSetup {
+                project: ProjectKey::new(&project),
+                instance_id: "restart".into(),
+                settings: settings.clone(),
+                evidence: Arc::new(|_| LaunchEvidence::unknown()),
+                start: Arc::new(|run, _| {
+                    Box::pin(async move { panic!("unexpected replay: {run}") })
+                }),
+            },
+        )
+        .unwrap();
+        let report = reconciler
+            .reconcile(ReconcileTrigger::Startup, now_ms())
+            .await;
         assert!(report.failed.is_empty(), "{report:?}");
         assert!(report.started.is_empty(), "{report:?}");
-        let [inspection] = report.needs_inspection.as_slice() else { panic!("{report:?}") };
+        let [inspection] = report.needs_inspection.as_slice() else {
+            panic!("{report:?}")
+        };
         assert_eq!(inspection.run, successor);
-        assert_eq!(inspection.reason, InspectionReason::NoAuthorizedResumePolicy);
-        assert_eq!(intent_record(&fresh, &project, &successor).await.state, IntentState::Persisted);
+        assert_eq!(
+            inspection.reason,
+            InspectionReason::NoAuthorizedResumePolicy
+        );
+        assert_eq!(
+            intent_record(&fresh, &project, &successor).await.state,
+            IntentState::Persisted
+        );
     }
 
     #[tokio::test]
@@ -651,29 +751,56 @@ mod tests {
         let leases = manager(store.clone(), &project, &settings);
         let run = key.run(1);
         // A claim cancelled after acquiring the lease and before recording the attempt.
-        let stranded = leases.acquire(&run_lease_key(&run), now_ms()).await.unwrap();
-        assert!(matches!(
-            LaunchIntent::claim_for_goal(leases.clone(), run.clone(), goal.revision, "controller").await,
-            Err(LaunchIntentError::Lease(LeaseError::Held(_)))
-        ), "an ordinary claim never seizes a held lease");
-        let mut owner = GoalRunOwner::claim(leases.clone(), run.clone(), goal.revision, "controller")
+        let stranded = leases
+            .acquire(&run_lease_key(&run), now_ms())
             .await
-            .expect("the stranded lease of this engine is reclaimed");
+            .unwrap();
+        assert!(
+            matches!(
+                LaunchIntent::claim_for_goal(
+                    leases.clone(),
+                    run.clone(),
+                    goal.revision,
+                    "controller"
+                )
+                .await,
+                Err(LaunchIntentError::Lease(LeaseError::Held(_)))
+            ),
+            "an ordinary claim never seizes a held lease"
+        );
+        let mut owner =
+            GoalRunOwner::claim(leases.clone(), run.clone(), goal.revision, "controller")
+                .await
+                .expect("the stranded lease of this engine is reclaimed");
         assert_ne!(
-            store.get_lease(&access, &run_lease_key(&run)).await.unwrap().unwrap().owner_token,
+            store
+                .get_lease(&access, &run_lease_key(&run))
+                .await
+                .unwrap()
+                .unwrap()
+                .owner_token,
             stranded.owner_token
         );
-        assert!(matches!(
-            GoalRunOwner::claim(leases.clone(), run.clone(), goal.revision, "controller").await,
-            Err(LaunchIntentError::GoalClaim(GoalWorkError::Invalid(_)))
-        ), "a live owner in this engine is never reclaimed");
+        assert!(
+            matches!(
+                GoalRunOwner::claim(leases.clone(), run.clone(), goal.revision, "controller").await,
+                Err(LaunchIntentError::GoalClaim(GoalWorkError::Invalid(_)))
+            ),
+            "a live owner in this engine is never reclaimed"
+        );
         owner.settle().await.unwrap();
         assert!(!live_goal_runs().contains(&run));
     }
 
     async fn claimed_goal_attempt(
         name: &str,
-    ) -> (Arc<CoordinationStore>, String, Arc<LeaseManager>, RunKey, GoalRunOwner) {
+    ) -> (
+        Arc<CoordinationStore>,
+        String,
+        Arc<LeaseManager>,
+        RunKey,
+        GoalRunOwner,
+    ) {
         use serde_json::json;
         let settings = settings();
         let store = store(&settings).await;
@@ -686,16 +813,18 @@ mod tests {
             .unwrap();
         let leases = manager(store.clone(), &project, &settings);
         let run = key.run(1);
-        let mut owner = GoalRunOwner::claim(leases.clone(), run.clone(), goal.revision, "controller")
-            .await
-            .unwrap();
+        let mut owner =
+            GoalRunOwner::claim(leases.clone(), run.clone(), goal.revision, "controller")
+                .await
+                .unwrap();
         owner.acknowledge_for_execution().await.unwrap();
         (store, project, leases, run, owner)
     }
 
     #[tokio::test]
     async fn a_cancelled_settlement_keeps_no_live_mark() {
-        let (_store, _project, _leases, run, mut owner) = claimed_goal_attempt("cancelled-settle").await;
+        let (_store, _project, _leases, run, mut owner) =
+            claimed_goal_attempt("cancelled-settle").await;
         assert!(live_goal_runs().contains(&run));
         {
             let mut settling = Box::pin(owner.settle());
@@ -728,8 +857,14 @@ mod tests {
             .settle()
             .await
             .unwrap();
-        assert_eq!(intent_record(&store, &project, &run).await.state, IntentState::Terminal);
-        assert!(hold_interrupted_goal_attempt(&leases, &run).await.unwrap().is_none());
+        assert_eq!(
+            intent_record(&store, &project, &run).await.state,
+            IntentState::Terminal
+        );
+        assert!(hold_interrupted_goal_attempt(&leases, &run)
+            .await
+            .unwrap()
+            .is_none());
     }
 
     #[tokio::test]

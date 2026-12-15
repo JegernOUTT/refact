@@ -722,8 +722,8 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn cap_stop_completion_push_queues_bounded_partial_once_and_preserves_notice_without_it(
-    ) {
+    async fn cap_stop_completion_push_queues_bounded_partial_once_and_preserves_notice_without_it()
+    {
         for scenario in ["present", "absent"] {
             let workspace = tempfile::tempdir().unwrap();
             let config = tempfile::tempdir().unwrap();
@@ -790,12 +790,10 @@ mod tests {
                 crate::chat::trajectories::save_trajectory_as(
                     gcx.clone(),
                     &child.thread,
-                    &[
-                        crate::call_validation::ChatMessage::new(
-                            "assistant".into(),
-                            finding.clone(),
-                        ),
-                    ],
+                    &[crate::call_validation::ChatMessage::new(
+                        "assistant".into(),
+                        finding.clone(),
+                    )],
                 )
                 .await;
             }

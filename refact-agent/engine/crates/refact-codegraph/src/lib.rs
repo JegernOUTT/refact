@@ -763,7 +763,8 @@ impl CodeGraphService {
     }
 
     fn notify_generation_change(&self) {
-        self.generation_changes.send_modify(|generation| *generation = generation.wrapping_add(1));
+        self.generation_changes
+            .send_modify(|generation| *generation = generation.wrapping_add(1));
     }
 
     fn bump_graph_generation(&self) {
@@ -1411,10 +1412,7 @@ mod tests {
     #[test]
     fn enqueue_files_if_absent_preserves_existing_read_mapping() {
         let service = CodeGraphService::open_in_memory().unwrap();
-        let mapped = QueuedPath::new(
-            "src/a.rs".to_string(),
-            "worktree/src/a.rs".to_string(),
-        );
+        let mapped = QueuedPath::new("src/a.rs".to_string(), "worktree/src/a.rs".to_string());
         service.enqueue_paths_with_read_paths(std::slice::from_ref(&mapped));
 
         service.enqueue_files_if_absent(&["src/a.rs".to_string(), "src/b.rs".to_string()]);
@@ -1494,7 +1492,10 @@ mod tests {
     #[tokio::test]
     async fn wait_for_index_work_wakes_after_removing_indexed_path_without_enqueue() {
         let service = CodeGraphService::open_in_memory().unwrap();
-        service.index_file("src/broken.rs", "fn broken( { ; ) } !!!\n", "rust").await.unwrap();
+        service
+            .index_file("src/broken.rs", "fn broken( { ; ) } !!!\n", "rust")
+            .await
+            .unwrap();
         assert_eq!(service.parse_failure_count().await.unwrap(), 1);
         let work = service.wait_for_index_work();
         tokio::pin!(work);
@@ -2005,7 +2006,10 @@ mod tests {
         assert!(error.contains(DB_CORRUPT_ERROR), "{error}");
         assert!(!service.is_available());
 
-        assert_eq!(service.recover_database().await, DatabaseRecovery::Recovered);
+        assert_eq!(
+            service.recover_database().await,
+            DatabaseRecovery::Recovered
+        );
         assert!(service.is_available());
         assert_eq!(service.queue_len(), 1);
         assert_eq!(service.counts().await.unwrap().files, 0);
@@ -2033,7 +2037,10 @@ mod tests {
 
         Store::remove_sqlite_files(&db_path).unwrap();
         drop(Store::open(&db_path).unwrap());
-        assert_eq!(service.recover_database().await, DatabaseRecovery::Recovered);
+        assert_eq!(
+            service.recover_database().await,
+            DatabaseRecovery::Recovered
+        );
         assert!(service.is_available());
 
         service

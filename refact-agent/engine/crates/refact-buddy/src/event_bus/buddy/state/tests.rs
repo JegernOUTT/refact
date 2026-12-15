@@ -141,7 +141,13 @@ async fn editorial_text_never_enters_snapshot_delta_resume_or_gap_recovery() {
     ordinary.dedupe_key = None;
     ordinary.speech_intent = None;
     ordinary.controls.clear();
-    gcx.buddy.service().lock().await.as_mut().unwrap().active_speech = Some(ordinary.clone());
+    gcx.buddy
+        .service()
+        .lock()
+        .await
+        .as_mut()
+        .unwrap()
+        .active_speech = Some(ordinary.clone());
     tx.send(BuddyEvent::SpeechUpdated {
         speech: ordinary,
     })
@@ -210,8 +216,16 @@ async fn cached_snapshot_batch_and_draft_redaction() {
         })
     );
     assert_eq!(
-        storage.as_object().unwrap().keys().collect::<std::collections::BTreeSet<_>>(),
-        wire_storage.as_object().unwrap().keys().collect::<std::collections::BTreeSet<_>>()
+        storage
+            .as_object()
+            .unwrap()
+            .keys()
+            .collect::<std::collections::BTreeSet<_>>(),
+        wire_storage
+            .as_object()
+            .unwrap()
+            .keys()
+            .collect::<std::collections::BTreeSet<_>>()
     );
     assert_eq!(snapshot, fixture["snapshot"]);
     let tx = gcx.buddy_events_tx.as_ref().unwrap();
@@ -252,7 +266,15 @@ async fn cached_snapshot_batch_and_draft_redaction() {
     sample_draft["created_at"] = json!("2026-01-01T00:00:00Z");
     sample_draft["expires_at"] = json!("2026-01-01T02:00:00Z");
     assert_eq!(normalized_delta, fixture["delta"]);
-    gcx.buddy.service().lock().await.as_mut().unwrap().state.identity.name = "silent mutation".into();
+    gcx.buddy
+        .service()
+        .lock()
+        .await
+        .as_mut()
+        .unwrap()
+        .state
+        .identity
+        .name = "silent mutation".into();
     let mut subscriber = subscribe(&gcx).await;
     let cached = get(&mut subscriber, DataType::Snapshot).await;
     assert_eq!(cached.payload["revision"], 2);

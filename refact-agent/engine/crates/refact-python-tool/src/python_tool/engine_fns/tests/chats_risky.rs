@@ -90,7 +90,10 @@ pub(super) fn hold_queue(s: &mut ChatSession) {
         .store(true, std::sync::atomic::Ordering::SeqCst);
 }
 
-pub(super) async fn approve(app: &AppState, code: &str) -> (refact_chat_api::PythonEngineRequest, Value) {
+pub(super) async fn approve(
+    app: &AppState,
+    code: &str,
+) -> (refact_chat_api::PythonEngineRequest, Value) {
     let (preview, message) = planned(app, code, true).await;
     (preview, result(&message))
 }
@@ -108,7 +111,10 @@ where
         app,
         &format!("try:\n    r = {code}\n    out = [r['ok'], r.get('error')]\nexcept Exception as e:\n    out = [False, type(e).__name__ + ': ' + str(e)]\nout"),
     );
-    tokio::time::timeout(BUDGET, preview).await.expect("no change preview").unwrap();
+    tokio::time::timeout(BUDGET, preview)
+        .await
+        .expect("no change preview")
+        .unwrap();
     moved.await;
     resume.send(()).unwrap();
     result(&finish(task).await)
@@ -321,10 +327,6 @@ async fn chats_set_auto_approve_moved_target_is_refused() {
 }
 
 // ---------------------------------------------------------------- chats.clear_privacy_records
-
-
-
-
 
 // ---------------------------------------------------------------- chats.retry_from / edit / remove
 

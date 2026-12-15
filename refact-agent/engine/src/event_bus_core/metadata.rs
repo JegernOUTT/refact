@@ -18,7 +18,9 @@ pub fn changed(gcx: &GlobalContext) {
 }
 
 pub fn privacy_matches_changed(gcx: &GlobalContext) {
-    gcx.client_state_refresh.privacy_matches_changed.notify_one();
+    gcx.client_state_refresh
+        .privacy_matches_changed
+        .notify_one();
 }
 
 pub fn config_filename(path: &Path) -> bool {

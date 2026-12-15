@@ -802,7 +802,10 @@ impl Supervisor {
             .cleanup_shutdown(Duration::from_secs(5))
             .await;
         let _native_drained = self.native_lifecycle.lock().await;
-        tracing::info!("stop all workers: native exec cleaned up in {:?}", stage.elapsed());
+        tracing::info!(
+            "stop all workers: native exec cleaned up in {:?}",
+            stage.elapsed()
+        );
         self.abort_proxy_restart_tasks().await;
         let ids: Vec<String> = self.workers.read().await.keys().cloned().collect();
         tracing::info!("stop all workers: stopping {} worker(s)", ids.len());
@@ -826,7 +829,10 @@ impl Supervisor {
             .await;
         let stage = std::time::Instant::now();
         self.drain_child_reap_tasks().await;
-        tracing::info!("stop all workers: child reap tasks drained in {:?}", stage.elapsed());
+        tracing::info!(
+            "stop all workers: child reap tasks drained in {:?}",
+            stage.elapsed()
+        );
     }
 
     fn forward_token(&self, nonce: &str) -> String {
@@ -1672,13 +1678,7 @@ impl Supervisor {
         let daemon_port = *self.daemon_port.read().await;
         let daemon_host = super::chat_client::connect_host(&self.daemon_bind.read());
         let daemon_endpoint = format!("http://{daemon_host}:{daemon_port}");
-        command.args(worker_args(
-            spec,
-            ports,
-            nonce,
-            &daemon_endpoint,
-            log_path,
-        ));
+        command.args(worker_args(spec, ports, nonce, &daemon_endpoint, log_path));
         command.env(event_bus::BROKER_SECRET_ENV, broker_secret);
         command.env(super::proxy::WORKER_FORWARD_ENV, self.forward_token(nonce));
         if let Some(token) = &self.daemon_auth_token {
@@ -2040,7 +2040,11 @@ impl Supervisor {
         };
         let (http_port, had_child, pid) = {
             let record = slot.record.lock().await;
-            (record.info.http_port, record.child.is_some(), record.info.pid)
+            (
+                record.info.http_port,
+                record.child.is_some(),
+                record.info.pid,
+            )
         };
         let mut exit = if had_child {
             GenerationExit::Timeout
@@ -2645,7 +2649,8 @@ mod tests {
             {
                 return None;
             }
-            let script = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../..")
+            let script = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+                .join("../..")
                 .join("tests")
                 .join("fake_worker.py");
             let keys = vec![
@@ -3477,7 +3482,9 @@ mod tests {
                 }),
         );
         let python = std::env::var("PYTHON3").unwrap_or_else(|_| "python3".to_string());
-        let script = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../..").join("tests/fake_worker.py");
+        let script = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("../..")
+            .join("tests/fake_worker.py");
         let wrapper = format!(
             "import runpy, sys, threading\nscript = sys.argv.pop(1)\n\
             if sys.argv[sys.argv.index('--http-port') + 1] == '{foreign_port}':\n    threading.Event().wait()\n\

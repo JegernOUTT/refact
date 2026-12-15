@@ -156,7 +156,8 @@ async fn sources_of_a_project_with_unknown_rules_are_not_exported() {
             "created_at_ms":1, "repository":repository, "origin":"local",
             "policy":{"staged":false,"working":false,"untracked":false},
             "files":[{"path":"source.rs"}]
-        }])).unwrap();
+        }]))
+        .unwrap();
         let anchor = json!({"position":{"candidate_id":"c","path":"source.rs","side":"head","start_line":1,"end_line":1,"content_hash":"digest","context_before":[],"context_after":[]},"status":"current","history":[]});
         let step: TourStep = serde_json::from_value(json!({"id":"step","current":{"version":1,"candidate_id":"c","title":"topic","body":"SOURCE_PAYLOAD","anchors":[],"blocks":[{"id":"code","revision":1,"content":{"kind":"code","anchor":anchor}}]},"history":[]})).unwrap();
         case.review.tour.push(step);
@@ -199,7 +200,8 @@ async fn candidate_manifests_of_a_project_with_unknown_rules_are_not_exported() 
             "created_at_ms":1, "repository":repository, "origin":"local",
             "policy":{"staged":false,"working":false,"untracked":false},
             "files":[{"path":"manifest-only.rs"}]
-        }])).unwrap();
+        }]))
+        .unwrap();
         let result = check_current_source_privacy(&app, &case);
         if refused {
             let error = result.unwrap_err();
@@ -207,7 +209,10 @@ async fn candidate_manifests_of_a_project_with_unknown_rules_are_not_exported() 
             assert!(!error.contains("manifest-only.rs"));
         } else {
             result.unwrap();
-            assert!(format_snapshot(&case).unwrap().markdown.contains("manifest-only.rs"));
+            assert!(format_snapshot(&case)
+                .unwrap()
+                .markdown
+                .contains("manifest-only.rs"));
         }
     }
 }

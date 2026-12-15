@@ -2,9 +2,9 @@
 mod bridge;
 mod discovery;
 mod runner;
-mod workspace_search;
 #[cfg(all(test, unix))]
 mod tests;
+mod workspace_search;
 
 // The grants and per-run binding are core's; dispatch, discovery and the runner are here.
 pub(crate) use refact_lsp::python_tool::skill_tools::{
@@ -135,7 +135,9 @@ async fn check_visibility(
     id: &str,
 ) -> Result<(), SkillToolError> {
     if !thread.allow_skills_tools {
-        return Err(SkillToolError::Denied("skill tools are disabled for this chat".into()));
+        return Err(SkillToolError::Denied(
+            "skill tools are disabled for this chat".into(),
+        ));
     }
     let c = &bridge.config;
     crate::agents::tool_authority::ensure_skill_tool(&c.app, &c.chat_id, id)

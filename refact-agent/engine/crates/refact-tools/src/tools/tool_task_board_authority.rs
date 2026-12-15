@@ -657,11 +657,9 @@ mod tests {
                 target
             );
             assert!(!state.is_pending_wake_up());
-            assert!(
-                !state
-                    .queue_processor_running
-                    .load(std::sync::atomic::Ordering::Relaxed)
-            );
+            assert!(!state
+                .queue_processor_running
+                .load(std::sync::atomic::Ordering::Relaxed));
         }
         let transferred = run_authority(
             &app,
@@ -700,11 +698,9 @@ mod tests {
                 })
             }));
             assert!(!state.is_pending_wake_up());
-            assert!(
-                !state
-                    .queue_processor_running
-                    .load(std::sync::atomic::Ordering::Relaxed)
-            );
+            assert!(!state
+                .queue_processor_running
+                .load(std::sync::atomic::Ordering::Relaxed));
         }
     }
 
@@ -761,7 +757,9 @@ mod tests {
         assert!(denials.is_empty(), "{denials:?}");
         use crate::chat::tools::ForcedAsk;
         assert_eq!(
-            asks.iter().map(|ask| (ask.tool_call_id.as_str(), ask.rule.as_str())).collect::<Vec<_>>(),
+            asks.iter()
+                .map(|ask| (ask.tool_call_id.as_str(), ask.rule.as_str()))
+                .collect::<Vec<_>>(),
             [
                 ("claim", ForcedAsk::BoardOwnership.rule()),
                 ("transfer", ForcedAsk::BoardOwnership.rule()),

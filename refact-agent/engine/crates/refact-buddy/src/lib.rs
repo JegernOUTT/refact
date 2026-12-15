@@ -11,8 +11,8 @@
 // The moved code keeps its `crate::...` paths into core through these re-exports.
 pub(crate) use refact_lsp::{
     agents, app_state, at_commands, call_validation, caps, chat, coordination, custom_error,
-    daemon_auth, event_bus_core, exec, ext, file_activity, file_filter, files_correction, git, host,
-    knowledge_graph, knowledge_index, llm, memories, privacy, providers, runtime_settings,
+    daemon_auth, event_bus_core, exec, ext, file_activity, file_filter, files_correction, git,
+    host, knowledge_graph, knowledge_index, llm, memories, privacy, providers, runtime_settings,
     settings_files, stats, subchat, supervision, tasks, version, wiring, worktrees, yaml_configs,
 };
 // Used only by tests.

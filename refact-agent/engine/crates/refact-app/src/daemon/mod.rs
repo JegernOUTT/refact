@@ -18,6 +18,7 @@ pub mod config;
 pub mod console;
 pub mod cron_clock;
 pub mod doctor;
+mod engine_update;
 pub(crate) mod event_bus;
 pub mod events;
 pub mod fs_browse;
@@ -36,7 +37,6 @@ pub mod supervisor;
 #[cfg(test)]
 mod test_support;
 pub(crate) mod update_preview;
-mod engine_update;
 pub mod web;
 
 #[cfg(not(test))]
@@ -183,16 +183,21 @@ pub(crate) async fn run_daemon_entry_with_paths(
                     );
                     return 1;
                 }
-                match client::retire_older_daemon(&paths.daemon_json_path, refact_lsp::version::VERSION)
-                    .await
+                match client::retire_older_daemon(
+                    &paths.daemon_json_path,
+                    refact_lsp::version::VERSION,
+                )
+                .await
                 {
                     Ok(Some(retired)) => {
                         println!(
                             "replacing older daemon {} (pid {}, port {})",
                             retired.version, retired.pid, retired.port
                         );
-                        takeover =
-                            Some((std::time::Instant::now() + DAEMON_TAKEOVER_LOCK_WAIT, retired));
+                        takeover = Some((
+                            std::time::Instant::now() + DAEMON_TAKEOVER_LOCK_WAIT,
+                            retired,
+                        ));
                         continue;
                     }
                     Ok(None) => {}
@@ -251,7 +256,9 @@ pub(crate) async fn run_daemon_entry_with_paths(
         accounts,
         actual_addr.ip(),
     );
-    state.supervisor.set_daemon_bind(actual_addr.ip().to_string());
+    state
+        .supervisor
+        .set_daemon_bind(actual_addr.ip().to_string());
     state.load_projects(paths.projects_json_path.clone()).await;
     let mut shutdown_rx = state.shutdown_receiver();
     let server = match server::prepare(listener, state.clone(), actual_addr.port()) {
@@ -262,9 +269,12 @@ pub(crate) async fn run_daemon_entry_with_paths(
         }
     };
     let mut server_task = tokio::spawn(server);
-    let mdns_advertisement = mdns::MdnsAdvertisement::start(&config, actual_addr.ip(), actual_addr.port());
+    let mdns_advertisement =
+        mdns::MdnsAdvertisement::start(&config, actual_addr.ip(), actual_addr.port());
     let mut info = state.daemon_info(actual_addr.port(), actual_addr.ip().to_string());
-    if mdns_advertisement.is_none() { info.urls.mdns.clear(); }
+    if mdns_advertisement.is_none() {
+        info.urls.mdns.clear();
+    }
     if let Err(error) = state::write_daemon_info_atomic(&paths.daemon_json_path, &info).await {
         eprintln!("{error}");
         state.request_shutdown("daemon discovery write failed".to_string());
@@ -426,7 +436,10 @@ pub(crate) async fn run_daemon_entry_with_paths(
         update_task.abort();
         let _ = update_task.await;
     }
-    tracing::info!("daemon shutdown: background tasks stopped in {:?}", stage.elapsed());
+    tracing::info!(
+        "daemon shutdown: background tasks stopped in {:?}",
+        stage.elapsed()
+    );
     if !workers_stopped {
         tracing::info!("daemon shutdown: stopping workers");
         let stage = std::time::Instant::now();
@@ -444,7 +457,9 @@ pub(crate) async fn run_daemon_entry_with_paths(
     if let Err(error) = state::remove_daemon_info(&paths.daemon_json_path).await {
         tracing::warn!("{error}");
     }
-    tracing::info!("daemon shutdown: done (exit code {exit_code}); the process exits once its runtime drops");
+    tracing::info!(
+        "daemon shutdown: done (exit code {exit_code}); the process exits once its runtime drops"
+    );
     exit_code
 }
 
@@ -633,14 +648,20 @@ mod tests {
             ..config::DaemonConfig::default()
         };
         let task_paths = paths.clone();
-        let task = tokio::spawn(async move {
-            run_test_daemon(config, task_paths).await
-        });
+        let task = tokio::spawn(async move { run_test_daemon(config, task_paths).await });
         let info = wait_for_info(&paths.daemon_json_path).await;
         let client = reqwest::Client::new();
         let url = format!("http://127.0.0.1:{}/daemon/v1/event-bus", info.port);
-        let hello = chat_client::bus_hello(&client, &url, info.auth_token.as_deref()).await.unwrap();
-        assert!(matches!(hello.identity, refact_runtime_api::event_bus::Identity::Daemon { project_id: None, .. }));
+        let hello = chat_client::bus_hello(&client, &url, info.auth_token.as_deref())
+            .await
+            .unwrap();
+        assert!(matches!(
+            hello.identity,
+            refact_runtime_api::event_bus::Identity::Daemon {
+                project_id: None,
+                ..
+            }
+        ));
         let response = client
             .post(format!("http://127.0.0.1:{}/daemon/v1/shutdown", info.port))
             .json(&serde_json::json!({"reason": "test"}))
@@ -661,11 +682,15 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let paths = RuntimePaths::in_dir(dir.path());
         let task_paths = paths.clone();
-        let task = tokio::spawn(async move { run_test_daemon(loopback_config(), task_paths).await });
+        let task =
+            tokio::spawn(async move { run_test_daemon(loopback_config(), task_paths).await });
         let info = wait_for_info(&paths.daemon_json_path).await;
         let client = reqwest::Client::new();
         let mut bus = client
-            .get(format!("http://127.0.0.1:{}/daemon/v1/event-bus", info.port))
+            .get(format!(
+                "http://127.0.0.1:{}/daemon/v1/event-bus",
+                info.port
+            ))
             .header(reqwest::header::ACCEPT, "text/event-stream");
         if let Some(token) = info.auth_token.as_deref() {
             bus = bus.bearer_auth(token);
@@ -673,7 +698,10 @@ mod tests {
         let mut bus = bus.send().await.unwrap();
         assert!(bus.status().is_success());
         let hello = bus.chunk().await.unwrap().expect("event-bus hello");
-        assert!(String::from_utf8_lossy(&hello).contains("hello"), "{hello:?}");
+        assert!(
+            String::from_utf8_lossy(&hello).contains("hello"),
+            "{hello:?}"
+        );
         // Connected before the shutdown request's connection, so the server accepts it first.
         let silent = tokio::net::TcpStream::connect(("127.0.0.1", info.port))
             .await
@@ -914,9 +942,8 @@ mod tests {
         write_pre_bus_daemon_json(&paths.daemon_json_path, 4242, older_port, "0.0.1");
 
         let task_paths = paths.clone();
-        let task = tokio::spawn(async move {
-            run_test_daemon(loopback_config(), task_paths).await
-        });
+        let task =
+            tokio::spawn(async move { run_test_daemon(loopback_config(), task_paths).await });
         let info = tokio::time::timeout(Duration::from_secs(10), async {
             loop {
                 if let Ok(Some(info)) = state::read_daemon_info(&paths.daemon_json_path).await {
@@ -1105,9 +1132,8 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let paths = RuntimePaths::in_dir(dir.path());
         let task_paths = paths.clone();
-        let task = tokio::spawn(async move {
-            run_test_daemon(loopback_config(), task_paths).await
-        });
+        let task =
+            tokio::spawn(async move { run_test_daemon(loopback_config(), task_paths).await });
         let info = wait_for_info(&paths.daemon_json_path).await;
         let client = reqwest::Client::new();
         let shutdown = |only_if_older_than: &str| {
@@ -1148,9 +1174,8 @@ mod tests {
         write_pre_bus_daemon_json(&paths.daemon_json_path, 4242, port, "0.0.1");
 
         let task_paths = paths.clone();
-        let task = tokio::spawn(async move {
-            run_test_daemon(loopback_config(), task_paths).await
-        });
+        let task =
+            tokio::spawn(async move { run_test_daemon(loopback_config(), task_paths).await });
         let info = tokio::time::timeout(Duration::from_secs(10), async {
             loop {
                 if let Ok(Some(info)) = state::read_daemon_info(&paths.daemon_json_path).await {

@@ -13,7 +13,10 @@ pub enum CommandSource {
     InstalledPlugin(String),
     GlobalAgents,
     ProjectAgents(PathBuf),
-    AdditionalSkills { path: PathBuf, project: Option<PathBuf> },
+    AdditionalSkills {
+        path: PathBuf,
+        project: Option<PathBuf>,
+    },
 }
 
 #[derive(Debug, Clone)]

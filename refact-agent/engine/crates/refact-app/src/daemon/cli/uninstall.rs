@@ -723,29 +723,52 @@ async fn verified_status(socket: SocketAddr, info: &DaemonInfo) -> Result<Daemon
     use futures::StreamExt;
     use refact_runtime_api::event_bus::{Interest, Scope, Topic};
 
-    let http = reqwest::Client::builder().no_proxy().redirect(reqwest::redirect::Policy::none())
-        .retry(reqwest::retry::never()).build().map_err(|_| "cannot build local daemon event bus client")?;
+    let http = reqwest::Client::builder()
+        .no_proxy()
+        .redirect(reqwest::redirect::Policy::none())
+        .retry(reqwest::retry::never())
+        .build()
+        .map_err(|_| "cannot build local daemon event bus client")?;
     let url = format!("http://{socket}/daemon/v1/event-bus");
     tokio::time::timeout(Duration::from_secs(5), async {
-        let mut feed = crate::daemon::chat_client::subscribe_bus(&http, &url, info.auth_token.as_deref(), vec![Interest {
-            topic: Topic::DaemonIdentity, scope: Scope::Daemon, cursor: None,
-            credits: None,
-        }]).await.map_err(|_| "cannot open authenticated daemon event bus")?;
+        let mut feed = crate::daemon::chat_client::subscribe_bus(
+            &http,
+            &url,
+            info.auth_token.as_deref(),
+            vec![Interest {
+                topic: Topic::DaemonIdentity,
+                scope: Scope::Daemon,
+                cursor: None,
+                credits: None,
+            }],
+        )
+        .await
+        .map_err(|_| "cannot open authenticated daemon event bus")?;
         let mut chunks = None;
         while let Some(frame) = feed.next().await {
             let frame = frame.map_err(|_| "cannot read daemon identity frame")?;
-            if frame.topic != Topic::DaemonIdentity || frame.scope != Scope::Daemon { continue; }
-            if let Some(payload) = crate::daemon::chat_client::unpack(&mut chunks, frame).map_err(|_| "cannot decode daemon identity frame")? {
-                if payload.get("launch_nonce").and_then(serde_json::Value::as_str) != info.launch_nonce.as_deref() {
+            if frame.topic != Topic::DaemonIdentity || frame.scope != Scope::Daemon {
+                continue;
+            }
+            if let Some(payload) = crate::daemon::chat_client::unpack(&mut chunks, frame)
+                .map_err(|_| "cannot decode daemon identity frame")?
+            {
+                if payload
+                    .get("launch_nonce")
+                    .and_then(serde_json::Value::as_str)
+                    != info.launch_nonce.as_deref()
+                {
                     return Err("daemon launch nonce does not match".to_owned());
                 }
-                return serde_json::from_value(payload).map_err(|_| "cannot decode daemon identity payload".to_owned());
+                return serde_json::from_value(payload)
+                    .map_err(|_| "cannot decode daemon identity payload".to_owned());
             }
         }
         Err("daemon event bus closed before identity".to_owned())
-    }).await.map_err(|_| "daemon identity deadline expired".to_owned())?
+    })
+    .await
+    .map_err(|_| "daemon identity deadline expired".to_owned())?
 }
-
 
 fn verify_lock_owner(lock: &File, pid: u32) -> Result<(), String> {
     let m = lock

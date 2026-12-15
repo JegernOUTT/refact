@@ -19,6 +19,10 @@ pub use refact_buddy::tools::{
 pub(crate) mod builtin_tools;
 
 pub mod design_tools;
+#[cfg(test)]
+mod output_contracts;
+#[cfg(test)]
+mod peer_authority_boundary_tests;
 pub mod subagent_phases;
 #[cfg(test)]
 mod tests_schema;
@@ -30,9 +34,12 @@ mod tool_agent_steer;
 mod tool_ast_definition;
 mod tool_card_comment;
 pub mod tool_causal_trace;
+#[cfg(test)]
+mod tool_causal_trace_tests;
 pub mod tool_chrome;
 mod tool_clean_background_processes;
 mod tool_contrast_audit;
+mod tool_create_knowledge;
 mod tool_design_system;
 pub(crate) mod tool_disagreement;
 mod tool_fact_ledger;
@@ -46,25 +53,7 @@ mod tool_process_write_stdin;
 pub(crate) mod tool_regex_search;
 mod tool_search_trajectories;
 mod tool_set_trajectory_label;
-pub mod tool_team;
 mod tool_subagent;
-mod tool_trajectory_context;
-pub(crate) mod tool_tree;
-mod tool_ui_probe;
-mod tool_visual_diff;
-mod tool_web;
-mod tool_web_search;
-#[cfg(test)]
-mod peer_authority_boundary_tests;
-#[cfg(test)]
-mod tool_causal_trace_tests;
-#[cfg(test)]
-mod tool_team_role_grant_root_tests;
-#[cfg(test)]
-mod tool_team_role_grant_tests;
-#[cfg(test)]
-mod tool_team_tests;
-mod tool_create_knowledge;
 mod tool_task_batch;
 mod tool_task_board;
 #[cfg(test)]
@@ -75,8 +64,19 @@ mod tool_task_init;
 mod tool_task_mark_card;
 mod tool_task_overview;
 mod tool_task_verify_card;
+pub mod tool_team;
 #[cfg(test)]
-mod output_contracts;
+mod tool_team_role_grant_root_tests;
+#[cfg(test)]
+mod tool_team_role_grant_tests;
+#[cfg(test)]
+mod tool_team_tests;
+mod tool_trajectory_context;
+pub(crate) mod tool_tree;
+mod tool_ui_probe;
+mod tool_visual_diff;
+mod tool_web;
+mod tool_web_search;
 
 // Tests moved out of core modules because they exercise tools that live in this crate.
 #[cfg(test)]

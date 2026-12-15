@@ -199,11 +199,10 @@ pub(crate) fn generic_builtin_tool_groups(config_path: String) -> Vec<ToolGroup>
 
     let system_tools = builtin_system_tools(config_path.clone());
 
-    let deep_analysis_tools: Vec<Box<dyn Tool + Send>> = vec![
-        Box::new(crate::tools::tool_subagent::ToolSubagent {
+    let deep_analysis_tools: Vec<Box<dyn Tool + Send>> =
+        vec![Box::new(crate::tools::tool_subagent::ToolSubagent {
             config_path: config_path.clone(),
-        }),
-    ];
+        })];
 
     let knowledge_tools: Vec<Box<dyn Tool + Send>> = vec![
         Box::new(crate::tools::tool_activate_skill::ToolActivateSkill {
@@ -718,9 +717,7 @@ mod tests {
             "Strategic Planning",
             "Strategic planning tools",
             "builtin",
-            &[
-                "subagent",
-            ],
+            &["subagent"],
         ),
         (
             "Knowledge",
@@ -880,10 +877,7 @@ mod tests {
             "Worktrees",
             "Worktree lifecycle tools",
             "builtin",
-            &[
-                "worktree_create",
-                "worktree_merge",
-            ],
+            &["worktree_create", "worktree_merge"],
         ),
         (
             "Review",
@@ -982,7 +976,9 @@ mod tests {
                 let index = plain
                     .iter()
                     .position(|tool| tool.tool_description().name == *name)
-                    .unwrap_or_else(|| panic!("the mirror describes {name}, which the factory lacks"));
+                    .unwrap_or_else(|| {
+                        panic!("the mirror describes {name}, which the factory lacks")
+                    });
                 let (tool, located_tool) = (&plain[index], &with_path[index]);
                 let desc = located_tool.tool_description();
                 let config = located_tool.config();
@@ -1009,7 +1005,8 @@ mod tests {
         }
 
         let text = std::fs::read_to_string(FIXTURE).unwrap();
-        let fixture: serde_json::Map<String, serde_json::Value> = serde_json::from_str(&text).unwrap();
+        let fixture: serde_json::Map<String, serde_json::Value> =
+            serde_json::from_str(&text).unwrap();
         let mut recorded: Vec<&str> = fixture.keys().map(String::as_str).collect();
         recorded.sort_unstable();
         let mut expected = described.clone();
@@ -1093,8 +1090,11 @@ mod tests {
                 })
             })
             .collect();
-        let system: Vec<serde_json::Value> =
-            provider.system_tools(config_path.to_string()).iter().map(tool).collect();
+        let system: Vec<serde_json::Value> = provider
+            .system_tools(config_path.to_string())
+            .iter()
+            .map(tool)
+            .collect();
         let mut snapshot = serde_json::json!({"system_tools": system, "groups": groups});
         normalize_today(&mut snapshot);
         snapshot
@@ -1169,21 +1169,28 @@ mod tests {
             (Value::Object(left), Value::Object(right)) => {
                 let keys: std::collections::BTreeSet<&String> =
                     left.keys().chain(right.keys()).collect();
-                keys.into_iter().find_map(|key| match (left.get(key), right.get(key)) {
-                    (Some(left), Some(right)) => {
-                        first_difference(&format!("{path}.{key}"), left, right)
-                    }
-                    (Some(left), None) => {
-                        Some(format!("{path}.{key}: only the mirror has it ({})", shown(left)))
-                    }
-                    (None, Some(right)) => {
-                        Some(format!("{path}.{key}: only the factory has it ({})", shown(right)))
-                    }
-                    (None, None) => None,
-                })
+                keys.into_iter()
+                    .find_map(|key| match (left.get(key), right.get(key)) {
+                        (Some(left), Some(right)) => {
+                            first_difference(&format!("{path}.{key}"), left, right)
+                        }
+                        (Some(left), None) => Some(format!(
+                            "{path}.{key}: only the mirror has it ({})",
+                            shown(left)
+                        )),
+                        (None, Some(right)) => Some(format!(
+                            "{path}.{key}: only the factory has it ({})",
+                            shown(right)
+                        )),
+                        (None, None) => None,
+                    })
             }
             _ => (mirror != factory).then(|| {
-                format!("{path}: the mirror has {}, the factory {}", shown(mirror), shown(factory))
+                format!(
+                    "{path}: the mirror has {}, the factory {}",
+                    shown(mirror),
+                    shown(factory)
+                )
             }),
         }
     }
@@ -1210,15 +1217,26 @@ mod tests {
     fn first_difference_reports_keys_present_on_one_side() {
         let mirror = serde_json::json!({"desc": {"name": "t", "default": null}});
         let factory = serde_json::json!({"desc": {"name": "t"}});
-        let difference = first_difference("catalog", &mirror, &factory).expect("absent vs null differs");
-        assert!(difference.contains("catalog.desc.default: only the mirror has it"), "{difference}");
-        let difference = first_difference("catalog", &factory, &mirror).expect("null vs absent differs");
-        assert!(difference.contains("only the factory has it"), "{difference}");
+        let difference =
+            first_difference("catalog", &mirror, &factory).expect("absent vs null differs");
+        assert!(
+            difference.contains("catalog.desc.default: only the mirror has it"),
+            "{difference}"
+        );
+        let difference =
+            first_difference("catalog", &factory, &mirror).expect("null vs absent differs");
+        assert!(
+            difference.contains("only the factory has it"),
+            "{difference}"
+        );
         assert_eq!(first_difference("catalog", &mirror, &mirror), None);
     }
 
     fn names(tools: &[Box<dyn Tool + Send>]) -> Vec<String> {
-        tools.iter().map(|tool| tool.tool_description().name).collect()
+        tools
+            .iter()
+            .map(|tool| tool.tool_description().name)
+            .collect()
     }
 
     /// The installed catalog is the one core built before the tools moved to this crate: the same
@@ -1228,10 +1246,15 @@ mod tests {
     #[test]
     fn installed_builtin_catalog_matches_the_pre_split_catalog() {
         crate::install();
-        let provider = refact_lsp::wiring::tools::provider().expect("install() registers the builtin tools");
+        let provider =
+            refact_lsp::wiring::tools::provider().expect("install() registers the builtin tools");
         assert!(refact_lsp::wiring::tools::require_installed().is_ok());
         for config_path in ["", "/tmp/split-snapshot/builtin_tools.yaml"] {
-            assert_eq!(names(&provider.system_tools(config_path.to_string())), SYSTEM, "{config_path}");
+            assert_eq!(
+                names(&provider.system_tools(config_path.to_string())),
+                SYSTEM,
+                "{config_path}"
+            );
             let groups = provider.builtin_tool_groups(config_path.to_string());
             let actual: Vec<(String, String, String, Vec<String>)> = groups
                 .iter()
@@ -1239,7 +1262,11 @@ mod tests {
                     (
                         group.name.clone(),
                         group.description.clone(),
-                        serde_json::to_value(group.category).unwrap().as_str().unwrap().to_string(),
+                        serde_json::to_value(group.category)
+                            .unwrap()
+                            .as_str()
+                            .unwrap()
+                            .to_string(),
                         names(&group.tools),
                     )
                 })
@@ -1256,7 +1283,8 @@ mod tests {
                 })
                 .collect();
             assert_eq!(actual, expected, "{config_path}");
-            let tools: Vec<&Box<dyn Tool + Send>> = groups.iter().flat_map(|group| &group.tools).collect();
+            let tools: Vec<&Box<dyn Tool + Send>> =
+                groups.iter().flat_map(|group| &group.tools).collect();
             let depends_on: Vec<(String, Vec<String>)> = tools
                 .iter()
                 .filter(|tool| !tool.tool_depends_on().is_empty())
@@ -1264,7 +1292,12 @@ mod tests {
                 .collect();
             let expected_depends_on: Vec<(String, Vec<String>)> = DEPENDS_ON
                 .iter()
-                .map(|(name, needs)| (name.to_string(), needs.iter().map(|need| need.to_string()).collect()))
+                .map(|(name, needs)| {
+                    (
+                        name.to_string(),
+                        needs.iter().map(|need| need.to_string()).collect(),
+                    )
+                })
                 .collect();
             assert_eq!(depends_on, expected_depends_on, "{config_path}");
             let mut with_config_path: Vec<String> = Vec::new();

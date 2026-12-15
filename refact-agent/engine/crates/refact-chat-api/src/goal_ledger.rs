@@ -249,7 +249,9 @@ pub fn reduce_goal_ledger(entries: &[GoalLedgerEntry]) -> Option<GoalLedgerState
 
 fn apply_op(state: &mut GoalLedgerState, op: &GoalLedgerOp, at_ms: u64) {
     match op {
-        GoalLedgerOp::WorkProgressPublished { progress } => {
+        GoalLedgerOp::WorkProgressPublished {
+            progress,
+        } => {
             state.work_progress = Some(progress.clone());
         }
         GoalLedgerOp::Installed {
@@ -434,7 +436,9 @@ pub fn seed_transferred_goal_ledger(
         entries.push(GoalLedgerEntry {
             seq: entries.len() as u64 + 1,
             at_ms,
-            op: GoalLedgerOp::WorkProgressPublished { progress: progress.clone() },
+            op: GoalLedgerOp::WorkProgressPublished {
+                progress: progress.clone(),
+            },
         });
     }
     entries
@@ -484,24 +488,51 @@ mod tests {
                 "at_ms": 2000, "chat_id": "owner", "tool_call_id": "tool-1",
                 "goal_content_revision": 4, "result": "Updated the first caller"
             }
-        })).unwrap();
-        let entries = vec![installed(1), entry(2, 2000, GoalLedgerOp::WorkProgressPublished {
-            progress,
-        })];
+        }))
+        .unwrap();
+        let entries = vec![
+            installed(1),
+            entry(
+                2,
+                2000,
+                GoalLedgerOp::WorkProgressPublished {
+                    progress,
+                },
+            ),
+        ];
         let bytes = serde_json::to_vec(&entries).unwrap();
         let restored: Vec<GoalLedgerEntry> = serde_json::from_slice(&bytes).unwrap();
         let state = reduce_goal_ledger(&restored).unwrap();
         assert_eq!(state.status, GoalStatus::Active);
         assert_eq!(state.progress, GoalProgress::default());
         assert!(!status_changed_since(&restored, 1));
-        assert_eq!(crate::goal_progress::history(&restored, 1), vec![&entries[1]]);
-        let mut snapshot = GoalSnapshot { version: 1, ..Default::default() };
+        assert_eq!(
+            crate::goal_progress::history(&restored, 1),
+            vec![&entries[1]]
+        );
+        let mut snapshot = GoalSnapshot {
+            version: 1,
+            ..Default::default()
+        };
         state.apply_to_snapshot(&mut snapshot);
         let progress = snapshot.work_progress.as_ref().unwrap();
-        assert_eq!(progress.position.stage.as_ref().unwrap().label, "Migrating callers");
-        assert_eq!(progress.last_meaningful_progress.as_ref().unwrap().goal_content_revision, 4);
+        assert_eq!(
+            progress.position.stage.as_ref().unwrap().label,
+            "Migrating callers"
+        );
+        assert_eq!(
+            progress
+                .last_meaningful_progress
+                .as_ref()
+                .unwrap()
+                .goal_content_revision,
+            4
+        );
         let transferred = seed_transferred_goal_ledger(&snapshot, "owner", 3000);
-        assert_eq!(reduce_goal_ledger(&transferred).unwrap().work_progress, snapshot.work_progress);
+        assert_eq!(
+            reduce_goal_ledger(&transferred).unwrap().work_progress,
+            snapshot.work_progress
+        );
     }
 
     #[test]

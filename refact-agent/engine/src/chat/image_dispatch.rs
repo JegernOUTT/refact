@@ -273,7 +273,9 @@ where
         })
         .as_ref()
         .map_err(|_| "Unable to initialize the image file upload client".to_owned())?;
-    let uploaded = kind.upload(client, headers, mime, bytes.to_vec(), authorize).await?;
+    let uploaded = kind
+        .upload(client, headers, mime, bytes.to_vec(), authorize)
+        .await?;
     let value = FileReference {
         reference: uploaded.reference,
         expires_at_unix: uploaded.expires_at_unix,
@@ -399,7 +401,11 @@ where
             .headers
             .get_all("anthropic-beta")
             .iter()
-            .map(|header| header.to_str().map_err(|_| "Invalid Anthropic beta header".to_owned()))
+            .map(|header| {
+                header
+                    .to_str()
+                    .map_err(|_| "Invalid Anthropic beta header".to_owned())
+            })
             .collect::<Result<Vec<_>, _>>()?
             .join(",");
         if !enabled
@@ -481,10 +487,7 @@ mod tests {
             assert!(path.as_os_str().encode_wide().count() > 260);
         }
         let bytes = STANDARD.decode(PNG).unwrap();
-        assert_eq!(
-            tokio::fs::read(&path).await.unwrap(),
-            bytes,
-        );
+        assert_eq!(tokio::fs::read(&path).await.unwrap(), bytes,);
         let different_bytes = vec![0; bytes.len()];
         tokio::fs::write(&path, &different_bytes).await.unwrap();
         assert_eq!(

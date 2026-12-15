@@ -71,9 +71,11 @@ impl CacheEntry {
         can_reuse: impl Fn(&str, Instant) -> bool,
         while_refreshing: bool,
     ) -> Option<String> {
-        let refreshing =
-            while_refreshing && self.scheduled_refresh.load(Ordering::Acquire) > 0;
-        let committed = self.committed.lock().unwrap_or_else(|poison| poison.into_inner());
+        let refreshing = while_refreshing && self.scheduled_refresh.load(Ordering::Acquire) > 0;
+        let committed = self
+            .committed
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner());
         committed
             .as_ref()
             .filter(|(value, created)| refreshing || can_reuse(value, *created))
@@ -81,13 +83,18 @@ impl CacheEntry {
     }
 
     fn committed_at(&self) -> Option<Instant> {
-        let committed = self.committed.lock().unwrap_or_else(|poison| poison.into_inner());
+        let committed = self
+            .committed
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner());
         committed.as_ref().map(|(_, created)| *created)
     }
 
     fn commit(&self, value: String, created: Instant) {
-        *self.committed.lock().unwrap_or_else(|poison| poison.into_inner()) =
-            Some((value, created));
+        *self
+            .committed
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner()) = Some((value, created));
     }
 }
 
@@ -186,8 +193,14 @@ where
 {
     spec.validate()
         .map_err(CheckedCredentialError::Credential)?;
-    resolve_with_checks(provider_id, spec, |value, _| value != rejected_value, false, check)
-        .await
+    resolve_with_checks(
+        provider_id,
+        spec,
+        |value, _| value != rejected_value,
+        false,
+        check,
+    )
+    .await
 }
 
 /// Marks a scheduled refresh as pending or in flight for as long as it lives.
@@ -706,7 +719,9 @@ mod tests {
             .unwrap()
             .unwrap();
         assert_eq!(
-            refresh_after_rejection(provider_id, &spec, "token-1").await.unwrap(),
+            refresh_after_rejection(provider_id, &spec, "token-1")
+                .await
+                .unwrap(),
             "token-2"
         );
         let count = std::fs::read_to_string(dir.path().join("count")).unwrap();
@@ -743,7 +758,9 @@ mod tests {
             .unwrap()
             .unwrap();
         assert_eq!(
-            resolve(provider_id, &shell_spec("printf replacement"), false).await.unwrap(),
+            resolve(provider_id, &shell_spec("printf replacement"), false)
+                .await
+                .unwrap(),
             "replacement"
         );
         tokio::task::spawn_blocking(move || std::fs::write(gate, b"\n"))
@@ -753,7 +770,10 @@ mod tests {
         drop(replaced.flight.lock().await);
         let count = std::fs::read_to_string(dir.path().join("count")).unwrap();
         assert_eq!(count.trim(), "2");
-        assert_eq!(replaced.reusable(|_, _| true, false).as_deref(), Some("token-1"));
+        assert_eq!(
+            replaced.reusable(|_, _| true, false).as_deref(),
+            Some("token-1")
+        );
         drop(hold);
         inhibitor.await.unwrap();
     }
@@ -791,8 +811,12 @@ mod tests {
         } = &mut spec;
         *cwd = Some(dir.path().to_str().unwrap().to_owned());
         let provider_id = "scheduled-flight-parked";
-        let (parked, release) = (Arc::new(tokio::sync::Notify::new()), Arc::new(tokio::sync::Notify::new()));
-        *PARKED_REFRESH.lock().unwrap() = Some((provider_id.to_owned(), parked.clone(), release.clone()));
+        let (parked, release) = (
+            Arc::new(tokio::sync::Notify::new()),
+            Arc::new(tokio::sync::Notify::new()),
+        );
+        *PARKED_REFRESH.lock().unwrap() =
+            Some((provider_id.to_owned(), parked.clone(), release.clone()));
         assert_eq!(resolve(provider_id, &spec, false).await.unwrap(), "token-1");
 
         tokio::time::advance(Duration::from_millis(spec.refresh_interval_ms())).await;
@@ -808,7 +832,9 @@ mod tests {
 
         release.notify_one();
         assert_eq!(
-            refresh_after_rejection(provider_id, &spec, "token-1").await.unwrap(),
+            refresh_after_rejection(provider_id, &spec, "token-1")
+                .await
+                .unwrap(),
             "token-2"
         );
         PARKED_REFRESH.lock().unwrap().take();

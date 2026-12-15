@@ -104,8 +104,10 @@ pub(super) fn spawn_input_token_count_task(
         }
         let result = match cloud_tokenizer_kind {
             CloudTokenizerKind::Anthropic => {
-                try_count_input_tokens(&gcx, &client, &req, &model_rec, scoped, &abort, published, governance)
-                    .await
+                try_count_input_tokens(
+                    &gcx, &client, &req, &model_rec, scoped, &abort, published, governance,
+                )
+                .await
             }
         };
         if let Some(started_at) = started_at {
@@ -330,7 +332,9 @@ async fn check_count_handoff(
     let refused = || SETTINGS_DISPATCH_REFUSED.to_owned();
     let owner = match (scope, governance) {
         (Some(scope), governance) => {
-            if governance.is_some_and(|request| !request.owner.ptr_eq(&Arc::downgrade(&scope.session))) {
+            if governance
+                .is_some_and(|request| !request.owner.ptr_eq(&Arc::downgrade(&scope.session)))
+            {
                 return Err(refused().into());
             }
             scope.session.clone()
@@ -362,7 +366,9 @@ async fn check_count_handoff(
             }
         }
     };
-    let _registered_owner = gcx.chat_sessions.owner_guard(&live.chat_id)
+    let _registered_owner = gcx
+        .chat_sessions
+        .owner_guard(&live.chat_id)
         .filter(|registered| registered.is_owner(&owner))
         .ok_or_else(refused)?;
     let Some(scope) = scope else {
@@ -468,7 +474,17 @@ async fn try_count_input_tokens(
         }
         Ok(())
     };
-    match send_cloud_count_request(client, &parts, gcx, scope.as_ref(), governance.as_ref(), abort, check).await {
+    match send_cloud_count_request(
+        client,
+        &parts,
+        gcx,
+        scope.as_ref(),
+        governance.as_ref(),
+        abort,
+        check,
+    )
+    .await
+    {
         Ok(input_tokens) => Some(CloudInputTokenCount {
             usage: ChatUsage {
                 prompt_tokens: input_tokens,
@@ -535,7 +551,10 @@ mod tests {
         let request = build_cloud_count_request(&reqwest::Client::new(), &parts).unwrap();
         let authorization = &request.headers()[reqwest::header::AUTHORIZATION];
         assert_eq!(authorization, "Bearer count-secret");
-        assert!(authorization.is_sensitive(), "the adapter's bearer went out as an ordinary header");
+        assert!(
+            authorization.is_sensitive(),
+            "the adapter's bearer went out as an ordinary header"
+        );
     }
 
     #[tokio::test]
@@ -564,12 +583,16 @@ mod tests {
                 body: serde_json::json!({"messages": []}),
             };
             let mut live = ChatSession::new(format!("count-admission-{changed}"));
-            live.messages.push(ChatMessage::new("system".into(), "original head".into()));
+            live.messages
+                .push(ChatMessage::new("system".into(), "original head".into()));
             let pin = ProviderGovernance::capture(&live).resolve(&gcx);
             let id = live.chat_id.clone();
             let session = Arc::new(tokio::sync::Mutex::new(live));
             gcx.chat_sessions.write().await.insert(id, session.clone());
-            let governance = GovernedRequest { pin, owner: Arc::downgrade(&session) };
+            let governance = GovernedRequest {
+                pin,
+                owner: Arc::downgrade(&session),
+            };
             let live_provider = Arc::new(AtomicBool::new(true));
             let before_final_handoff = {
                 let (live_provider, session) = (live_provider.clone(), session.clone());
@@ -579,14 +602,24 @@ mod tests {
                         if changed == "provider" {
                             live_provider.store(false, Ordering::Release);
                         } else if changed == "head" {
-                            session.lock().await.messages[0].content = crate::call_validation::ChatContent::SimpleText("changed head".into());
+                            session.lock().await.messages[0].content =
+                                crate::call_validation::ChatContent::SimpleText(
+                                    "changed head".into(),
+                                );
                         }
-                    }.boxed()
+                    }
+                    .boxed()
                 })
             };
             let server = tokio::spawn(async move {
-                if let Ok(Ok((mut socket, _))) = tokio::time::timeout(Duration::from_millis(250), listener.accept()).await {
-                    let (head, _) = crate::chat::generation_retry_fixture::read_provider_request_parts(&mut socket).await;
+                if let Ok(Ok((mut socket, _))) =
+                    tokio::time::timeout(Duration::from_millis(250), listener.accept()).await
+                {
+                    let (head, _) =
+                        crate::chat::generation_retry_fixture::read_provider_request_parts(
+                            &mut socket,
+                        )
+                        .await;
                     assert!(head.starts_with(b"POST /count_tokens HTTP/1.1\r\n"));
                     socket.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 18\r\nConnection: close\r\n\r\n{\"input_tokens\":5}").await.unwrap();
                     true
@@ -596,10 +629,26 @@ mod tests {
             });
             let client = reqwest::Client::builder().no_proxy().build().unwrap();
             let abort = AtomicBool::new(false);
-            let result = COUNT_SCOPE_RESOLVED.scope(before_final_handoff, send_cloud_count_request(
-                &client, &parts, &gcx, None, Some(&governance), &abort,
-                |_, _| if live_provider.load(Ordering::Acquire) { Ok(()) } else { Err("revoked provider custody".to_owned().into()) },
-            )).await;
+            let result = COUNT_SCOPE_RESOLVED
+                .scope(
+                    before_final_handoff,
+                    send_cloud_count_request(
+                        &client,
+                        &parts,
+                        &gcx,
+                        None,
+                        Some(&governance),
+                        &abort,
+                        |_, _| {
+                            if live_provider.load(Ordering::Acquire) {
+                                Ok(())
+                            } else {
+                                Err("revoked provider custody".to_owned().into())
+                            }
+                        },
+                    ),
+                )
+                .await;
             if changed == "provider" {
                 assert_eq!(result.unwrap_err(), "revoked provider custody");
             } else {

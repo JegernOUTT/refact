@@ -99,6 +99,10 @@ async fn preflight_mode(
         }
     }
     let destination = crate::privacy::records::provider_destination(&model);
-    crate::privacy::filename_filter::check_paths(&app.gcx, &destination, paths.iter().map(|p| p.as_path()))
-        .map_err(|error| error.to_string())
+    crate::privacy::filename_filter::check_paths(
+        &app.gcx,
+        &destination,
+        paths.iter().map(|p| p.as_path()),
+    )
+    .map_err(|error| error.to_string())
 }

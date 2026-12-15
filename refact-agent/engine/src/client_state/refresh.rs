@@ -73,14 +73,18 @@ impl ScopePublications {
         // This check orders the in-memory commit before later publications; it does not pin them.
         let caps = gcx.published_chat_caps.load();
         if caps.as_ref().is_some_and(|current| {
-            self.caps.as_ref().is_none_or(|prior| !Arc::ptr_eq(prior, current))
+            self.caps
+                .as_ref()
+                .is_none_or(|prior| !Arc::ptr_eq(prior, current))
                 && current.effective_project_root() != root
         }) {
             return false;
         }
         let modes = gcx.client_state_refresh.fresh_chat_modes.read();
         let newer_modes = modes.as_ref().filter(|current| {
-            self.modes.as_ref().is_none_or(|prior| !Arc::ptr_eq(prior, current))
+            self.modes
+                .as_ref()
+                .is_none_or(|prior| !Arc::ptr_eq(prior, current))
         });
         if newer_modes.is_some_and(|current| current.effective_project_root.as_deref() != root) {
             return false;
@@ -151,7 +155,10 @@ impl MetadataRefresh {
 
     #[cfg(any(test, feature = "test-support"))]
     pub fn fresh_chat_modes(&self) -> Option<Result<Arc<FreshChatModes>, String>> {
-        self.fresh_chat_modes.read().as_ref().map(|entry| entry.modes.clone())
+        self.fresh_chat_modes
+            .read()
+            .as_ref()
+            .map(|entry| entry.modes.clone())
     }
 
     pub(crate) fn fresh_chat_modes_for_root(
@@ -159,25 +166,33 @@ impl MetadataRefresh {
         root: Option<&PathBuf>,
     ) -> Option<Result<Arc<FreshChatModes>, String>> {
         let generation = self.modes.generation.read();
-        self.fresh_chat_modes.read().as_ref()
-            .filter(|entry| entry.effective_project_root.as_ref() == root
-                && (entry.modes.is_ok() || entry.generation == *generation))
+        self.fresh_chat_modes
+            .read()
+            .as_ref()
+            .filter(|entry| {
+                entry.effective_project_root.as_ref() == root
+                    && (entry.modes.is_ok() || entry.generation == *generation)
+            })
             .map(|entry| entry.modes.clone())
     }
 
-    pub fn committed_chat_modes(
-        &self,
-        root: Option<&PathBuf>,
-    ) -> Option<Arc<FreshChatModes>> {
+    pub fn committed_chat_modes(&self, root: Option<&PathBuf>) -> Option<Arc<FreshChatModes>> {
         self.committed_project_modes(root).or_else(|| {
-            self.shipped_chat_modes.read().as_ref()
+            self.shipped_chat_modes
+                .read()
+                .as_ref()
                 .filter(|entry| entry.effective_project_root.as_ref() == root)
                 .cloned()
         })
     }
 
-    pub(crate) fn committed_project_modes(&self, root: Option<&PathBuf>) -> Option<Arc<FreshChatModes>> {
-        self.fresh_chat_modes.read().as_ref()
+    pub(crate) fn committed_project_modes(
+        &self,
+        root: Option<&PathBuf>,
+    ) -> Option<Arc<FreshChatModes>> {
+        self.fresh_chat_modes
+            .read()
+            .as_ref()
             .filter(|entry| entry.effective_project_root.as_ref() == root)
             .and_then(|entry| entry.modes.as_ref().ok().cloned())
     }
@@ -202,7 +217,11 @@ impl MetadataRefresh {
         root: Option<PathBuf>,
         storage_root: PathBuf,
     ) -> Arc<FreshChatModes> {
-        self.modes_snapshot(root, storage_root, crate::yaml_configs::customization_registry::shipped_modes())
+        self.modes_snapshot(
+            root,
+            storage_root,
+            crate::yaml_configs::customization_registry::shipped_modes(),
+        )
     }
 
     pub(crate) fn modes_snapshot(
@@ -223,7 +242,9 @@ impl MetadataRefresh {
     #[cfg(test)]
     pub(crate) fn modes_refresh_error(&self, root: Option<&PathBuf>) -> Option<String> {
         let generation = self.modes.current();
-        self.modes_refresh_failure.read().as_ref()
+        self.modes_refresh_failure
+            .read()
+            .as_ref()
             .filter(|(scope, attempted, _)| scope.as_ref() == root && *attempted == generation)
             .map(|(_, _, error)| error.clone())
     }
@@ -239,8 +260,13 @@ impl MetadataRefresh {
 
     pub(crate) fn request_caps_refresh(&self, max_age_seconds: u64) {
         let mut requested = self.requested_caps_age.lock();
-        let max_age_seconds = if max_age_seconds == 0 { CAPS_BACKGROUND_RELOAD } else { max_age_seconds };
-        *requested = Some(requested.map_or(max_age_seconds, |previous| previous.min(max_age_seconds)));
+        let max_age_seconds = if max_age_seconds == 0 {
+            CAPS_BACKGROUND_RELOAD
+        } else {
+            max_age_seconds
+        };
+        *requested =
+            Some(requested.map_or(max_age_seconds, |previous| previous.min(max_age_seconds)));
         self.legacy_caps.update();
     }
 
@@ -283,7 +309,8 @@ impl MetadataRefresh {
         let mut caps = self.caps.generation.write();
         *modes = modes.wrapping_add(1);
         *caps = caps.wrapping_add(1);
-        self.full_discovery_generation.store(*caps, Ordering::Relaxed);
+        self.full_discovery_generation
+            .store(*caps, Ordering::Relaxed);
         self.caps_revisions.send_replace(());
         gcx.client_state.reset_workspace_with(|| {
             use crate::event_bus_core::hub::Partition;
@@ -379,8 +406,7 @@ async fn refresh_caps(gcx: &Arc<GlobalContext>) {
     let full = async {
         let _ = crate::global_context::refresh_caps_if_needed(gcx, 0).await;
         let interval = Duration::from_secs(CAPS_RELOAD_BACKOFF);
-        let mut retry =
-            tokio::time::interval_at(tokio::time::Instant::now() + interval, interval);
+        let mut retry = tokio::time::interval_at(tokio::time::Instant::now() + interval, interval);
         retry.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
         loop {
             tokio::select! {
@@ -503,13 +529,20 @@ async fn refresh_local_caps(
         drop(reader);
         let mut writer = gcx.providers.write().await;
         let committed = commit_local_refresh(
-            refresh, file_generation, generation, defaults_changed,
+            refresh,
+            file_generation,
+            generation,
+            defaults_changed,
             || writer.reconcile_disk(observed, observed_revision, &revisions),
         );
         (tokio::sync::RwLockWriteGuard::downgrade(writer), committed)
     } else {
         let committed = commit_local_refresh(
-            refresh, file_generation, generation, defaults_changed, || Some(false),
+            refresh,
+            file_generation,
+            generation,
+            defaults_changed,
+            || Some(false),
         );
         (reader, committed)
     };
@@ -541,7 +574,12 @@ async fn refresh_local_caps(
     .await;
     let projected = result.map(|(caps, pending, global_defaults, project_defaults)| {
         let metadata = CapsMetadata::from_caps(&caps).with_pending_model_discovery(pending);
-        (caps, global_defaults, project_defaults, SectionUpdate::Caps(metadata))
+        (
+            caps,
+            global_defaults,
+            project_defaults,
+            SectionUpdate::Caps(metadata),
+        )
     });
     #[cfg(test)]
     if let Ok((entered, release)) = tests::LOCAL_PROJECTION_GATE.try_with(Clone::clone) {
@@ -609,7 +647,10 @@ pub async fn publish_startup_modes(gcx: &Arc<GlobalContext>) {
 pub use publish_startup_modes as publish_current_modes_for_test;
 
 /// Changes after this probe are observed by the next operation or publication.
-pub(crate) fn effective_fresh_chat_root(gcx: &GlobalContext, folders: &[PathBuf]) -> Option<PathBuf> {
+pub(crate) fn effective_fresh_chat_root(
+    gcx: &GlobalContext,
+    folders: &[PathBuf],
+) -> Option<PathBuf> {
     crate::files_correction::project_dirs_for_unscoped_paths(&gcx.cache_dir, folders)
         .into_iter()
         .next()
@@ -625,7 +666,10 @@ pub(crate) async fn activate_fresh_chat_modes(
     raw_folders: &[PathBuf],
 ) -> Option<Result<Arc<FreshChatModes>, FreshChatModesError>> {
     let tag = |root, modes: Result<_, _>| {
-        modes.map_err(|detail| FreshChatModesError { effective_project_root: root, detail })
+        modes.map_err(|detail| FreshChatModesError {
+            effective_project_root: root,
+            detail,
+        })
     };
     let refresh = &gcx.client_state_refresh;
     let root = effective_fresh_chat_root(gcx, raw_folders);
@@ -682,7 +726,10 @@ async fn load_fresh_chat_modes(
         .map(|root| dunce::simplified(&root).to_path_buf())?;
     Ok(FreshChatModes {
         registry: Arc::new(registry),
-        policy_id: gcx.client_state_refresh.next_modes_policy.fetch_add(1, Ordering::Relaxed),
+        policy_id: gcx
+            .client_state_refresh
+            .next_modes_policy
+            .fetch_add(1, Ordering::Relaxed),
         storage_root,
         has_workspace: workspace.is_some(),
         effective_project_root: workspace,
@@ -690,13 +737,18 @@ async fn load_fresh_chat_modes(
 }
 
 async fn publish_modes(gcx: &Arc<GlobalContext>, generation: u64) {
-    let folders = gcx.documents_state.workspace_folders.lock().unwrap().clone();
+    let folders = gcx
+        .documents_state
+        .workspace_folders
+        .lock()
+        .unwrap()
+        .clone();
     let root = effective_fresh_chat_root(gcx, &folders);
     let loaded = load_fresh_chat_modes(gcx, &folders).await;
     #[cfg(test)]
-    if let Ok((entered, release)) = MODE_PUBLICATION_GATE.try_with(|gate| {
-        (gate.0.clone(), gate.1.clone())
-    }) {
+    if let Ok((entered, release)) =
+        MODE_PUBLICATION_GATE.try_with(|gate| (gate.0.clone(), gate.1.clone()))
+    {
         entered.send(()).unwrap();
         release.cancelled().await;
     }
@@ -712,7 +764,9 @@ fn commit_modes(
     activation: bool,
 ) -> Option<Result<Arc<FreshChatModes>, String>> {
     if effective_fresh_chat_root(gcx, captured_folders).as_ref() != root
-        || loaded.as_ref().is_ok_and(|modes| modes.effective_project_root.as_ref() != root)
+        || loaded
+            .as_ref()
+            .is_ok_and(|modes| modes.effective_project_root.as_ref() != root)
     {
         return None;
     }
@@ -725,7 +779,10 @@ fn commit_modes(
     let refresh = &gcx.client_state_refresh;
     let current = refresh.modes.generation.read();
     let _publication = refresh.modes_publication.lock();
-    let previous = refresh.fresh_chat_modes.read().as_ref()
+    let previous = refresh
+        .fresh_chat_modes
+        .read()
+        .as_ref()
         .filter(|entry| entry.effective_project_root.as_ref() == root)
         .and_then(|entry| entry.modes.as_ref().ok().cloned());
     if (activation || *current != generation) && previous.is_some() {
@@ -744,7 +801,8 @@ fn commit_modes(
         Err(error) => {
             tracing::warn!("Could not refresh project chat modes for {root:?}: {error}");
             let detail = error.to_string();
-            *refresh.modes_refresh_failure.write() = Some((root.cloned(), generation, detail.clone()));
+            *refresh.modes_refresh_failure.write() =
+                Some((root.cloned(), generation, detail.clone()));
             if let Some(previous) = previous {
                 // Restore the retained projection after a workspace reset without advancing its policy.
                 let metadata = ModesMetadata::from_modes(previous.registry.modes.values());
@@ -754,9 +812,10 @@ fn commit_modes(
             Err(detail)
         }
     };
-    let metadata = modes.as_ref().ok().map(|modes| {
-        ModesMetadata::from_modes(modes.registry.modes.values())
-    });
+    let metadata = modes
+        .as_ref()
+        .ok()
+        .map(|modes| ModesMetadata::from_modes(modes.registry.modes.values()));
     *refresh.fresh_chat_modes.write() = Some(Arc::new(CommittedModes {
         generation,
         effective_project_root: root.cloned(),
@@ -893,26 +952,39 @@ pub(crate) mod tests {
         models: Vec<refact_core::provider_types::AvailableModel>,
     ) -> CodeAssistantCaps {
         let registry = gcx.providers.read().await;
-        let provider = registry.get(provider_id).expect("discovered provider is registered");
+        let provider = registry
+            .get(provider_id)
+            .expect("discovered provider is registered");
         let epoch = crate::global_context::dispatch_auth_epoch(&registry, provider_id);
         let mut caps = CodeAssistantCaps::default();
         for model in &models {
             let id = format!("{provider_id}/{}", model.id);
-            let record =
-                crate::caps::project_committed_model(provider, epoch, &caps.model_caps, &id, &model.id, Some(model))
-                    .expect("a discovered model projects under its provider");
+            let record = crate::caps::project_committed_model(
+                provider,
+                epoch,
+                &caps.model_caps,
+                &id,
+                &model.id,
+                Some(model),
+            )
+            .expect("a discovered model projects under its provider");
             caps.chat_models.insert(id, record);
         }
         let discovered = crate::caps::discovered_model_metadata(provider, epoch, models);
-        caps.discovered_models.insert(provider_id.to_owned(), Arc::new(discovered));
+        caps.discovered_models
+            .insert(provider_id.to_owned(), Arc::new(discovered));
         caps
     }
 
     /// Remembers `caps` as discovered by a full rebuild against the committed providers.
-    pub(crate) async fn remember_test_discovery(gcx: &Arc<GlobalContext>, caps: CodeAssistantCaps) -> u64 {
+    pub(crate) async fn remember_test_discovery(
+        gcx: &Arc<GlobalContext>,
+        caps: CodeAssistantCaps,
+    ) -> u64 {
         let registry = gcx.providers.read().await;
         let stamps = crate::global_context::discovery_stamps(&registry);
-        gcx.client_state_refresh.remember_discovery(Arc::new(caps), stamps)
+        gcx.client_state_refresh
+            .remember_discovery(Arc::new(caps), stamps)
     }
 
     pub(crate) fn discovered_model(id: &str) -> refact_core::provider_types::AvailableModel {
@@ -940,14 +1012,20 @@ pub(crate) mod tests {
         let publication = ScopePublications::capture(&gcx);
 
         set_folders(&changed);
-        assert!(!publication.scope_is_current(&gcx, Some(&root), &probed, &changed),
-            "a raw folder change without a newer matching publication must be refused");
+        assert!(
+            !publication.scope_is_current(&gcx, Some(&root), &probed, &changed),
+            "a raw folder change without a newer matching publication must be refused"
+        );
         publish_current_modes_for_test(&gcx).await;
-        assert!(publication.scope_is_current(&gcx, Some(&root), &probed, &changed),
-            "a newer same-root publication can confirm changed folders");
+        assert!(
+            publication.scope_is_current(&gcx, Some(&root), &probed, &changed),
+            "a newer same-root publication can confirm changed folders"
+        );
         set_folders(&probed);
-        assert!(publication.scope_is_current(&gcx, Some(&root), &probed, &probed),
-            "a newer same-root publication must not invalidate a restored folder list");
+        assert!(
+            publication.scope_is_current(&gcx, Some(&root), &probed, &probed),
+            "a newer same-root publication must not invalidate a restored folder list"
+        );
     }
 
     #[tokio::test]
@@ -971,19 +1049,25 @@ pub(crate) mod tests {
         let changed = &probed[1..];
         set_folders(changed);
         publish_current_modes_for_test(&gcx).await;
-        assert!(!publication.scope_is_current(&gcx, Some(&root), &probed, changed),
-            "matching publication folders cannot override a different modes root");
+        assert!(
+            !publication.scope_is_current(&gcx, Some(&root), &probed, changed),
+            "matching publication folders cannot override a different modes root"
+        );
         set_folders(&probed);
-        assert!(!publication.scope_is_current(&gcx, Some(&root), &probed, &probed),
-            "a different modes root must override matching probe folders");
+        assert!(
+            !publication.scope_is_current(&gcx, Some(&root), &probed, &probed),
+            "a different modes root must override matching probe folders"
+        );
 
         publish_current_modes_for_test(&gcx).await;
         assert!(publication.scope_is_current(&gcx, Some(&root), &probed, &probed));
         set_folders(changed);
         install_stamped_caps(&gcx, caps, 0).await;
         set_folders(&probed);
-        assert!(!publication.scope_is_current(&gcx, Some(&root), &probed, &probed),
-            "a different caps root must override matching probe and modes folders");
+        assert!(
+            !publication.scope_is_current(&gcx, Some(&root), &probed, &probed),
+            "a different caps root must override matching probe and modes folders"
+        );
     }
 
     #[tokio::test]
@@ -992,7 +1076,14 @@ pub(crate) mod tests {
         let refresh = &gcx.client_state_refresh;
         let generation = refresh.modes.current();
         refresh.modes_changed();
-        let result = commit_modes(&gcx, &[], None, generation, Err(std::io::Error::other("cold load")), true);
+        let result = commit_modes(
+            &gcx,
+            &[],
+            None,
+            generation,
+            Err(std::io::Error::other("cold load")),
+            true,
+        );
         assert_eq!(result.unwrap().err().as_deref(), Some("cold load"));
         assert!(refresh.fresh_chat_modes().is_none());
     }
@@ -1002,8 +1093,22 @@ pub(crate) mod tests {
         let gcx = crate::global_context::tests::make_test_gcx().await;
         let refresh = &gcx.client_state_refresh;
         let generation = refresh.modes.current();
-        commit_modes(&gcx, &[], None, generation, Err(std::io::Error::other("cold load")), true);
-        assert_eq!(refresh.fresh_chat_modes_for_root(None).unwrap().err().as_deref(), Some("cold load"));
+        commit_modes(
+            &gcx,
+            &[],
+            None,
+            generation,
+            Err(std::io::Error::other("cold load")),
+            true,
+        );
+        assert_eq!(
+            refresh
+                .fresh_chat_modes_for_root(None)
+                .unwrap()
+                .err()
+                .as_deref(),
+            Some("cold load")
+        );
         refresh.modes_changed();
         assert!(refresh.fresh_chat_modes().is_some());
         assert!(refresh.fresh_chat_modes_for_root(None).is_none());
@@ -1017,7 +1122,14 @@ pub(crate) mod tests {
         let loaded = load_fresh_chat_modes(&gcx, &[]).await;
         assert!(loaded.is_ok());
         refresh.modes_changed();
-        commit_modes(&gcx, &[], None, generation, Err(std::io::Error::other("stale load")), false);
+        commit_modes(
+            &gcx,
+            &[],
+            None,
+            generation,
+            Err(std::io::Error::other("stale load")),
+            false,
+        );
         assert!(refresh.fresh_chat_modes_for_root(None).is_none());
         commit_modes(&gcx, &[], None, generation, loaded, true);
         assert!(refresh.fresh_chat_modes_for_root(None).unwrap().is_ok());
@@ -1158,34 +1270,66 @@ pub(crate) mod tests {
     #[tokio::test]
     async fn defaults_only_refresh_does_not_take_a_provider_write_lock() {
         let dir = tempfile::tempdir().unwrap();
-        let gcx = make_test_gcx_with_dirs(dir.path().join("cache"), dir.path().join("config")).await;
+        let gcx =
+            make_test_gcx_with_dirs(dir.path().join("cache"), dir.path().join("config")).await;
         let provider_dir = gcx.config_dir.join("providers.d");
         std::fs::create_dir_all(&provider_dir).unwrap();
-        replace_yaml(&provider_dir.join("local.yaml"), "base_provider: vllm\nendpoint: http://127.0.0.1:1\n");
+        replace_yaml(
+            &provider_dir.join("local.yaml"),
+            "base_provider: vllm\nendpoint: http://127.0.0.1:1\n",
+        );
         let refresh = &gcx.client_state_refresh;
         let mut defaults = Some(ProviderDefaults::default());
         let mut dirty = false;
         let timeout = Duration::from_secs(5);
-        assert!(matches!(tokio::time::timeout(timeout, refresh_local_caps(
-            &gcx, refresh.provider_files.current(), &mut defaults, &mut dirty,
-        )).await.unwrap(), LocalRefresh::Applied));
+        assert!(matches!(
+            tokio::time::timeout(
+                timeout,
+                refresh_local_caps(
+                    &gcx,
+                    refresh.provider_files.current(),
+                    &mut defaults,
+                    &mut dirty,
+                )
+            )
+            .await
+            .unwrap(),
+            LocalRefresh::Applied
+        ));
         let live_provider = gcx.providers.read().await;
         let revision = live_provider.instance_revisions()["local"];
         let before = refresh.caps_generation();
 
         for change_defaults in [false, true] {
             if change_defaults {
-                replace_yaml(&provider_dir.join("defaults.yaml"), "chat:\n  model: local/example\n");
+                replace_yaml(
+                    &provider_dir.join("defaults.yaml"),
+                    "chat:\n  model: local/example\n",
+                );
             }
             refresh.provider_files_changed();
-            let result = tokio::time::timeout(timeout, refresh_local_caps(
-                &gcx, refresh.provider_files.current(), &mut defaults, &mut dirty,
-            )).await.expect("a read-only provider scan must not require the registry writer");
+            let result = tokio::time::timeout(
+                timeout,
+                refresh_local_caps(
+                    &gcx,
+                    refresh.provider_files.current(),
+                    &mut defaults,
+                    &mut dirty,
+                ),
+            )
+            .await
+            .expect("a read-only provider scan must not require the registry writer");
             assert!(matches!(result, LocalRefresh::Applied));
-            assert_eq!(refresh.caps_generation(), before + u64::from(change_defaults));
+            assert_eq!(
+                refresh.caps_generation(),
+                before + u64::from(change_defaults)
+            );
             assert_eq!(live_provider.instance_revisions()["local"], revision);
         }
-        assert_eq!(defaults.unwrap().chat.model.as_deref(), Some("local/example"));
+        assert_eq!(
+            defaults.unwrap().chat.model.as_deref(),
+            Some("local/example")
+        );
     }
 
     #[tokio::test]
@@ -1214,19 +1358,35 @@ pub(crate) mod tests {
             let generation = gcx.client_state_refresh.provider_files.current();
             refresh_local_caps(gcx, generation, defaults, dirty).await
         }
-        assert!(matches!(local(&gcx, &mut defaults, &mut dirty).await, LocalRefresh::Applied));
+        assert!(matches!(
+            local(&gcx, &mut defaults, &mut dirty).await,
+            LocalRefresh::Applied
+        ));
         crate::global_context::publish_startup_local_chat_caps(&gcx).await;
-        let published = || gcx.published_chat_caps.load_full().expect("published chat caps");
+        let published = || {
+            gcx.published_chat_caps
+                .load_full()
+                .expect("published chat caps")
+        };
         let committed = || {
-            gcx.provider_dispatch_authority.snapshot().instance("custom").caps_revision
+            gcx.provider_dispatch_authority
+                .snapshot()
+                .instance("custom")
+                .caps_revision
         };
         assert!(committed().is_some());
-        assert_eq!(published().provider_revisions.get("custom").copied(), committed());
+        assert_eq!(
+            published().provider_revisions.get("custom").copied(),
+            committed()
+        );
 
         // No full caps rebuild runs here, as when discovery is blocked or failing.
         replace_yaml(&provider_dir.join("custom.yaml"), &provider("second-key"));
         refresh.provider_files_changed();
-        assert!(matches!(local(&gcx, &mut defaults, &mut dirty).await, LocalRefresh::Applied));
+        assert!(matches!(
+            local(&gcx, &mut defaults, &mut dirty).await,
+            LocalRefresh::Applied
+        ));
         let current = published();
         assert_eq!(
             current.provider_revisions.get("custom").copied(),
@@ -1239,10 +1399,19 @@ pub(crate) mod tests {
 
         // Settings edits through the API commit the registry before any file event.
         drop(gcx.providers.write().await.get_mut("custom").unwrap());
-        assert_ne!(current.provider_revisions.get("custom").copied(), committed());
+        assert_ne!(
+            current.provider_revisions.get("custom").copied(),
+            committed()
+        );
         refresh.provider_files_changed();
-        assert!(matches!(local(&gcx, &mut defaults, &mut dirty).await, LocalRefresh::Applied));
-        assert_eq!(published().provider_revisions.get("custom").copied(), committed());
+        assert!(matches!(
+            local(&gcx, &mut defaults, &mut dirty).await,
+            LocalRefresh::Applied
+        ));
+        assert_eq!(
+            published().provider_revisions.get("custom").copied(),
+            committed()
+        );
     }
 
     #[tokio::test]
@@ -1268,7 +1437,10 @@ pub(crate) mod tests {
             .await
             .expect("local publication must not wait for discovery");
         assert!(matches!(applied, LocalRefresh::Applied));
-        let published = gcx.published_chat_caps.load_full().expect("published chat caps");
+        let published = gcx
+            .published_chat_caps
+            .load_full()
+            .expect("published chat caps");
         assert!(published.caps.chat_models.contains_key("custom/model"));
     }
 
@@ -1279,7 +1451,9 @@ pub(crate) mod tests {
             make_test_gcx_with_dirs(dir.path().join("cache"), dir.path().join("config")).await;
         let mut provider = refact_providers::create_provider("openai").unwrap();
         let yaml = "api_key: fixture-key\nenabled: true\nenabled_models: [discovered]\n";
-        provider.provider_settings_apply(serde_yaml::from_str(yaml).unwrap()).unwrap();
+        provider
+            .provider_settings_apply(serde_yaml::from_str(yaml).unwrap())
+            .unwrap();
         gcx.providers.write().await.add(provider);
         // The local projection is taken before discovery found the model, then held.
         let (entered, mut entry) = tokio::sync::mpsc::unbounded_channel();
@@ -1291,10 +1465,16 @@ pub(crate) mod tests {
                 republish_local_caps(&gcx).await
             })
         });
-        entry.recv().await.expect("the local projection must be held");
+        entry
+            .recv()
+            .await
+            .expect("the local projection must be held");
         // A full rebuild for the same generation completes meanwhile.
-        let discovered = discovered_caps(&gcx, "openai", vec![discovered_model("discovered")]).await;
-        crate::global_context::tests::publish_test_rebuild(&gcx, discovered).await.unwrap();
+        let discovered =
+            discovered_caps(&gcx, "openai", vec![discovered_model("discovered")]).await;
+        crate::global_context::tests::publish_test_rebuild(&gcx, discovered)
+            .await
+            .unwrap();
         let rebuilt = gcx.published_chat_caps.load_full().unwrap();
         assert!(rebuilt.caps.chat_models.contains_key("openai/discovered"));
         release.cancel();
@@ -1304,7 +1484,10 @@ pub(crate) mod tests {
             published.caps.chat_models.contains_key("openai/discovered"),
             "an older local projection replaced the full rebuild",
         );
-        assert!(Arc::ptr_eq(&published.caps, gcx.caps_state.read().await.caps.as_ref().unwrap()));
+        assert!(Arc::ptr_eq(
+            &published.caps,
+            gcx.caps_state.read().await.caps.as_ref().unwrap()
+        ));
         // The next local projection starts from the newer discovery and keeps its models.
         assert!(republish_local_caps(&gcx).await);
         let published = gcx.published_chat_caps.load_full().unwrap();
@@ -1318,7 +1501,9 @@ pub(crate) mod tests {
             make_test_gcx_with_dirs(dir.path().join("cache"), dir.path().join("config")).await;
         let mut provider = refact_providers::create_provider("openai").unwrap();
         let yaml = "api_key: fixture-key\nenabled: true\nenabled_models: [discovered, other]\n";
-        provider.provider_settings_apply(serde_yaml::from_str(yaml).unwrap()).unwrap();
+        provider
+            .provider_settings_apply(serde_yaml::from_str(yaml).unwrap())
+            .unwrap();
         gcx.providers.write().await.add(provider);
         let models = ["discovered", "other"].map(discovered_model).to_vec();
         let discovered = discovered_caps(&gcx, "openai", models).await;
@@ -1333,9 +1518,19 @@ pub(crate) mod tests {
             let generation = gcx.client_state_refresh.provider_files.current();
             refresh_local_caps(gcx, generation, defaults, dirty).await
         }
-        let published = || gcx.published_chat_caps.load_full().expect("published chat caps");
-        assert!(matches!(local(&gcx, &mut defaults, &mut dirty).await, LocalRefresh::Applied));
-        assert!(published().caps.chat_models.contains_key("openai/discovered"));
+        let published = || {
+            gcx.published_chat_caps
+                .load_full()
+                .expect("published chat caps")
+        };
+        assert!(matches!(
+            local(&gcx, &mut defaults, &mut dirty).await,
+            LocalRefresh::Applied
+        ));
+        assert!(published()
+            .caps
+            .chat_models
+            .contains_key("openai/discovered"));
 
         let select = |model: &'static str, enabled: bool| {
             let gcx = gcx.clone();
@@ -1346,17 +1541,28 @@ pub(crate) mod tests {
             }
         };
         select("other", false).await;
-        assert!(matches!(local(&gcx, &mut defaults, &mut dirty).await, LocalRefresh::Applied));
+        assert!(matches!(
+            local(&gcx, &mut defaults, &mut dirty).await,
+            LocalRefresh::Applied
+        ));
         let current = published();
         assert!(current.caps.chat_models.contains_key("openai/discovered"));
         assert!(!current.caps.chat_models.contains_key("openai/other"));
         assert!(crate::chat::stream_core::committed_model_available(
-            &gcx, &current, &current.caps.chat_models["openai/discovered"].base,
+            &gcx,
+            &current,
+            &current.caps.chat_models["openai/discovered"].base,
         ));
 
         select("discovered", false).await;
-        assert!(matches!(local(&gcx, &mut defaults, &mut dirty).await, LocalRefresh::Applied));
-        assert!(!published().caps.chat_models.contains_key("openai/discovered"));
+        assert!(matches!(
+            local(&gcx, &mut defaults, &mut dirty).await,
+            LocalRefresh::Applied
+        ));
+        assert!(!published()
+            .caps
+            .chat_models
+            .contains_key("openai/discovered"));
     }
 
     #[tokio::test]
@@ -1451,7 +1657,9 @@ pub(crate) mod tests {
         let runtime = caps_guard.caps.as_ref().unwrap();
         assert!(
             !runtime.chat_models.contains_key("local-custom/edited")
-                || gcx.client_state_refresh.discovery()
+                || gcx
+                    .client_state_refresh
+                    .discovery()
                     .is_some_and(|discovery| Arc::ptr_eq(&discovery.caps, runtime)),
             "display caps must not become runtime authority"
         );

@@ -62,12 +62,30 @@ pub fn make_v1_router(app_state: AppState) -> Router<AppState> {
 fn chat_routes() -> Router<AppState> {
     Router::new()
         .route("/chats", post(crate::chat::handle_v1_create_chat))
-        .route("/review-chats", post(crate::chat::handle_v1_create_review_chat))
-        .route("/setup-chats/:target", post(crate::chat::handle_v1_create_setup_chat))
-        .route("/chats/:chat_id/commands", post(handle_v1_chat_command_http))
-        .route("/chats/:chat_id/history", get(crate::chat::ui_history::get_history))
-        .route("/chats/:chat_id/history/message", get(crate::chat::ui_history::get_history_message))
-        .route("/chats/:chat_id/messages/:message_id", get(crate::chat::ui_history::get_message))
+        .route(
+            "/review-chats",
+            post(crate::chat::handle_v1_create_review_chat),
+        )
+        .route(
+            "/setup-chats/:target",
+            post(crate::chat::handle_v1_create_setup_chat),
+        )
+        .route(
+            "/chats/:chat_id/commands",
+            post(handle_v1_chat_command_http),
+        )
+        .route(
+            "/chats/:chat_id/history",
+            get(crate::chat::ui_history::get_history),
+        )
+        .route(
+            "/chats/:chat_id/history/message",
+            get(crate::chat::ui_history::get_history_message),
+        )
+        .route(
+            "/chats/:chat_id/messages/:message_id",
+            get(crate::chat::ui_history::get_message),
+        )
         .route(
             "/chats/:chat_id/app-workspace",
             post(crate::chat::handle_v1_chat_app_workspace)
@@ -207,4 +225,3 @@ fn browser_settings_routes() -> Router<AppState> {
             post(browser_settings::handle_v1_browser_settings_reveal_launch),
         )
 }
-

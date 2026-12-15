@@ -175,7 +175,10 @@ fn status_data(ctx: &EngineCtx, i: Inspection) -> Value {
             safe_actions.push("providers.set");
         }
     }
-    let native_code = i.native.code.and_then(|code| serde_json::to_value(code).ok());
+    let native_code = i
+        .native
+        .code
+        .and_then(|code| serde_json::to_value(code).ok());
     let delivery_state = serde_json::to_value(i.native.delivery_state)
         .unwrap_or_else(|_| json!("possibly_delivered"));
     json!({"chat_id":ctx.chat_id,"publications":p,

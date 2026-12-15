@@ -126,5 +126,7 @@ async fn emit_background_agent_update_to_session(
     }
     let agent = crate::agents::types::BackgroundAgentSummary::from(record);
     session.upsert_background_agent(agent.clone());
-    session.emit(ChatEvent::BackgroundAgentUpdated { agent });
+    session.emit(ChatEvent::BackgroundAgentUpdated {
+        agent,
+    });
 }

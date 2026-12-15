@@ -243,14 +243,18 @@ pub(crate) fn project_configs_projection(
                 label: c.label.clone(),
             })
             .collect(),
-        errors: if include_errors { registry
-            .errors
-            .iter()
-            .map(|e| RegistryErrorResponse {
-                file_path: e.file_path.clone(),
-                error: e.error.clone(),
-            })
-            .collect() } else { Vec::new() },
+        errors: if include_errors {
+            registry
+                .errors
+                .iter()
+                .map(|e| RegistryErrorResponse {
+                    file_path: e.file_path.clone(),
+                    error: e.error.clone(),
+                })
+                .collect()
+        } else {
+            Vec::new()
+        },
     };
 
     projection.modes.sort_by(|a, b| a.id.cmp(&b.id));

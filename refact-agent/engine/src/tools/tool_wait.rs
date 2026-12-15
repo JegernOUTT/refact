@@ -109,8 +109,7 @@ impl Tool for ToolWait {
                     }
                     operation.insert("wake_up_after_secs".into(), json!(ms / 1000));
                 }
-                crate::wiring::agents::execute_task_agents_wait(ccx, tool_call_id, &operation)
-                    .await
+                crate::wiring::agents::execute_task_agents_wait(ccx, tool_call_id, &operation).await
             }
             _ => unreachable!(),
         }?;

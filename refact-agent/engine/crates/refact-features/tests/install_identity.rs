@@ -169,7 +169,10 @@ fn installing_hooks_of_another_type_panics_and_keeps_the_first() {
     // The routes moved out of `make_v1_router` are registered once.
     let registered = refact_lsp::wiring::http::registered();
     assert_eq!(
-        registered.iter().filter(|name| **name == "refact-features").count(),
+        registered
+            .iter()
+            .filter(|name| **name == "refact-features")
+            .count(),
         1,
         "{registered:?}"
     );

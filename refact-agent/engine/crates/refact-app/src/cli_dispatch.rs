@@ -72,9 +72,9 @@ where
         return Ok(RefactCliCommand::Foreground);
     };
     match subcommand.to_string_lossy().as_ref() {
-        "--build-info" if args.len() == 2 => {
-            Ok(RefactCliCommand::Help(refact_lsp::version::build_info_json()))
-        }
+        "--build-info" if args.len() == 2 => Ok(RefactCliCommand::Help(
+            refact_lsp::version::build_info_json(),
+        )),
         "worker" => parse_worker(args),
         "daemon" => parse_daemon(&args),
         "run" => parse_run(&args),
@@ -213,9 +213,11 @@ fn parse_self_update(args: &[OsString]) -> Result<RefactCliCommand, CliDispatchE
     if contains_help(args.iter().skip(2)) {
         return Ok(RefactCliCommand::Help(self_update_help_text()));
     }
-    refact_lsp::self_update::parse_self_update_args(&args.iter().skip(2).cloned().collect::<Vec<_>>())
-        .map(RefactCliCommand::SelfUpdate)
-        .map_err(usage_error)
+    refact_lsp::self_update::parse_self_update_args(
+        &args.iter().skip(2).cloned().collect::<Vec<_>>(),
+    )
+    .map(RefactCliCommand::SelfUpdate)
+    .map_err(usage_error)
 }
 
 fn parse_control(args: &[OsString]) -> Result<RefactCliCommand, CliDispatchError> {
@@ -293,22 +295,45 @@ mod tests {
         use crate::daemon::update_preview::{UpdateSource, UpdateTarget};
 
         let result = parse_from([
-            "refact", "update", "all", "v8.7.1-main-298-86d0dde2", "--check", "--json",
-        ]).unwrap();
-        let RefactCliCommand::Control(options) = result else { panic!("expected control command") };
-        assert_eq!(options.command, CliCommand::UpdateCheck {
-            target: UpdateTarget::All,
-            source: UpdateSource::Version("8.7.1-main-298-86d0dde2".to_string()),
-            json: true,
-        });
+            "refact",
+            "update",
+            "all",
+            "v8.7.1-main-298-86d0dde2",
+            "--check",
+            "--json",
+        ])
+        .unwrap();
+        let RefactCliCommand::Control(options) = result else {
+            panic!("expected control command")
+        };
+        assert_eq!(
+            options.command,
+            CliCommand::UpdateCheck {
+                target: UpdateTarget::All,
+                source: UpdateSource::Version("8.7.1-main-298-86d0dde2".to_string()),
+                json: true,
+            }
+        );
 
-        let result = parse_from(["refact", "update", "engine", "./target/refact-lsp", "--check"]).unwrap();
-        let RefactCliCommand::Control(options) = result else { panic!("expected control command") };
-        assert_eq!(options.command, CliCommand::UpdateCheck {
-            target: UpdateTarget::Engine,
-            source: UpdateSource::Local("./target/refact-lsp".into()),
-            json: false,
-        });
+        let result = parse_from([
+            "refact",
+            "update",
+            "engine",
+            "./target/refact-lsp",
+            "--check",
+        ])
+        .unwrap();
+        let RefactCliCommand::Control(options) = result else {
+            panic!("expected control command")
+        };
+        assert_eq!(
+            options.command,
+            CliCommand::UpdateCheck {
+                target: UpdateTarget::Engine,
+                source: UpdateSource::Local("./target/refact-lsp".into()),
+                json: false,
+            }
+        );
 
         for args in [
             vec!["refact", "update", "daemon", "8.9.0", "--json"],

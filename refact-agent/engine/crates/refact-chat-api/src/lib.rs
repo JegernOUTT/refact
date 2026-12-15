@@ -2236,7 +2236,9 @@ impl CommandRequest {
             ),
             ChatCommand::Regenerate {} => ("regenerate".to_string(), String::new(), String::new()),
             ChatCommand::StartCompressionContinuation {} => (
-                "start_compression_continuation".to_string(), String::new(), String::new(),
+                "start_compression_continuation".to_string(),
+                String::new(),
+                String::new(),
             ),
             ChatCommand::RestoreMessages {
                 messages,
@@ -2380,12 +2382,16 @@ mod tests {
         assert_eq!(wire["active_skill"], "first");
         assert_eq!(wire["active_skills"][0]["origin"], "slash");
         wire["active_skills"] = json!([]);
-        assert!(serde_json::from_value::<ThreadParams>(wire).unwrap().primary_skill().is_none());
+        assert!(serde_json::from_value::<ThreadParams>(wire)
+            .unwrap()
+            .primary_skill()
+            .is_none());
     }
 
     #[test]
     fn retry_from_index_guard_is_optional_on_the_wire() {
-        let legacy = json!({"type":"retry_from_index", "index":2, "content":"edit", "attachments":[]});
+        let legacy =
+            json!({"type":"retry_from_index", "index":2, "content":"edit", "attachments":[]});
         let mut guarded = legacy.clone();
         guarded["expected_message_id"] = json!("message-123");
         guarded["expected_settings_revision"] = json!("opaque-revision");
@@ -2950,11 +2956,17 @@ mod tests {
     fn thread_admission_scope_is_internal_and_defaults_to_none_on_the_wire() {
         let mut thread = ThreadParams::default();
         let mut wire = serde_json::to_value(&thread).unwrap();
-        assert!(serde_json::from_value::<ThreadParams>(wire.clone()).unwrap().admission_scope.is_none());
+        assert!(serde_json::from_value::<ThreadParams>(wire.clone())
+            .unwrap()
+            .admission_scope
+            .is_none());
         thread.admission_scope = Some(AdmissionScope::Global);
         assert_eq!(serde_json::to_value(&thread).unwrap(), wire);
         wire["admission_scope"] = json!({"kind": "project", "root": "/untrusted"});
-        assert!(serde_json::from_value::<ThreadParams>(wire).unwrap().admission_scope.is_none());
+        assert!(serde_json::from_value::<ThreadParams>(wire)
+            .unwrap()
+            .admission_scope
+            .is_none());
     }
 
     const OWNER: &str = "0123456789abcdef0123456789abcdef";
@@ -3202,14 +3214,23 @@ mod tests {
     fn goal_control_requires_a_complete_work_pin_when_present() {
         let legacy = json!({"type": "goal_control", "action": "stop"});
         let decoded: ChatCommand = serde_json::from_value(legacy.clone()).unwrap();
-        assert!(matches!(decoded, ChatCommand::GoalControl { work: None, .. }));
+        assert!(matches!(
+            decoded,
+            ChatCommand::GoalControl {
+                work: None,
+                ..
+            }
+        ));
         assert_eq!(serde_json::to_value(decoded).unwrap(), legacy);
 
         let mut durable = legacy.clone();
-        durable["work"] = json!({"work_id": "goal:origin:base", "custody_revision": 2, "state_revision": 3});
+        durable["work"] =
+            json!({"work_id": "goal:origin:base", "custody_revision": 2, "state_revision": 3});
         let decoded: ChatCommand = serde_json::from_value(durable.clone()).unwrap();
-        assert!(matches!(&decoded, ChatCommand::GoalControl { work: Some(pin), .. }
-            if pin.work_id == "goal:origin:base" && pin.custody_revision == 2 && pin.state_revision == 3));
+        assert!(
+            matches!(&decoded, ChatCommand::GoalControl { work: Some(pin), .. }
+            if pin.work_id == "goal:origin:base" && pin.custody_revision == 2 && pin.state_revision == 3)
+        );
         assert_eq!(serde_json::to_value(decoded).unwrap(), durable);
 
         for malformed in [json!(null), json!({"work_id": "goal:origin:base"})] {

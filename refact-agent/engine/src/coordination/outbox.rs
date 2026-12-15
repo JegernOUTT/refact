@@ -19,7 +19,6 @@ use crate::chat::types::{DeliveryStatus, PendingDelivery};
 /// can never collide with a project identity hash.
 pub const UNSCOPED_PROJECT: &str = "no-project";
 
-
 /// Distinct durability failures retained for reporting; a store that keeps
 /// failing must not grow this without bound.
 const MAX_DEGRADED_WARNINGS: usize = 32;
@@ -37,7 +36,10 @@ tokio::task_local! {
 
 pub(crate) fn schedule_observation(job: impl std::future::Future<Output = ()> + Send + 'static) {
     static CAPACITY: OnceLock<Arc<tokio::sync::Semaphore>> = OnceLock::new();
-    let permit = CAPACITY.get_or_init(|| Arc::new(tokio::sync::Semaphore::new(128))).clone().try_acquire_owned();
+    let permit = CAPACITY
+        .get_or_init(|| Arc::new(tokio::sync::Semaphore::new(128)))
+        .clone()
+        .try_acquire_owned();
     let Ok(permit) = permit else {
         tracing::warn!("Delivery audit queue is full; in-memory delivery is unchanged");
         return;
@@ -222,10 +224,19 @@ impl DeliveryOutbox {
     }
 
     pub async fn recover(&self) -> Result<OutboxRecovery, StoreError> {
-        let (unadmitted, needs_inspection) = self.store
-            .list_outbox_messages_in_states(&self.access, &[DeliveryState::InFlight, DeliveryState::Pending])
-            .await?.into_iter().partition(awaiting_admission);
-        Ok(OutboxRecovery { needs_inspection, unadmitted })
+        let (unadmitted, needs_inspection) = self
+            .store
+            .list_outbox_messages_in_states(
+                &self.access,
+                &[DeliveryState::InFlight, DeliveryState::Pending],
+            )
+            .await?
+            .into_iter()
+            .partition(awaiting_admission);
+        Ok(OutboxRecovery {
+            needs_inspection,
+            unadmitted,
+        })
     }
 
     /// Delete settled messages older than the retention window. A message with
@@ -465,13 +476,19 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("coordination.sqlite");
         let outbox = open(&path, "alpha").await;
-        outbox.persist_accepted("chat-1", &delivery("accepted")).await.unwrap();
+        outbox
+            .persist_accepted("chat-1", &delivery("accepted"))
+            .await
+            .unwrap();
         let outbox = reopen(outbox, &path, "alpha").await;
         report_recovered_deliveries(&outbox).await;
         let recovery = outbox.recover().await.unwrap();
         assert_eq!(recovery.needs_inspection.len(), 1);
         assert_eq!(recovery.needs_inspection[0].recipient, "chat-1");
-        assert_eq!(outbox.status_of("accepted").await.unwrap(), Some(DeliveryState::Pending));
+        assert_eq!(
+            outbox.status_of("accepted").await.unwrap(),
+            Some(DeliveryState::Pending)
+        );
     }
 
     #[tokio::test]
@@ -493,7 +510,6 @@ mod tests {
         );
         assert_eq!(session.messages.len(), 1);
 
-
         let mut restarted = ChatSession::new_with_trajectory(
             "chat-1".to_string(),
             session.messages.clone(),
@@ -505,9 +521,7 @@ mod tests {
         );
         restarted.restore_pending_deliveries(Vec::new());
         assert_eq!(
-            restarted
-                .enqueue_delivery(envelope)
-                .unwrap(),
+            restarted.enqueue_delivery(envelope).unwrap(),
             DeliveryOutcome::Duplicate,
             "a redelivered message must be inserted once logically"
         );
@@ -625,5 +639,4 @@ mod tests {
         assert_eq!(beta_recovery.needs_inspection[0].message_id, "beta-only");
         assert_eq!(beta.status_of("alpha-only").await.unwrap(), None);
     }
-
 }

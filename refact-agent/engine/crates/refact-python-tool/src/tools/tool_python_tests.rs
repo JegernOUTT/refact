@@ -39,24 +39,35 @@ async fn durable_python_progress_never_reaches_a_stopped_or_replacement_session(
 
     let (_dir, app, _ccx) = fixture().await;
     let session = app.chat.sessions.read().await["python-test"].clone();
-    session.lock().await.runtime.python_runs.push(PythonRunSnapshot {
-        tool_call_id: "call".into(), run_id: "run".into(),
-        status: PythonRunLiveStatus::Running, started_at_ms: 1,
-        calls: vec![], stdout_tail: String::new(), displays: vec![],
-    });
+    session
+        .lock()
+        .await
+        .runtime
+        .python_runs
+        .push(PythonRunSnapshot {
+            tool_call_id: "call".into(),
+            run_id: "run".into(),
+            status: PythonRunLiveStatus::Running,
+            started_at_ms: 1,
+            calls: vec![],
+            stdout_tail: String::new(),
+            displays: vec![],
+        });
     let settings = CoordinationSettings::default();
     let store = Arc::new(CoordinationStore::open_in_memory(&settings).await.unwrap());
     let access = store.authorize(ProjectKey::new("python-progress"));
     let key = WorkKey::goal("python-progress");
-    let goal = store.import_goal_work(
-        &access, &key, "python-test", json!({"status":"active"}),
-    ).await.unwrap();
+    let goal = store
+        .import_goal_work(&access, &key, "python-test", json!({"status":"active"}))
+        .await
+        .unwrap();
     let leases = Arc::new(
         LeaseManager::new(store.clone(), access.clone(), "python-engine", &settings).unwrap(),
     );
-    let (mut intent, authority) = LaunchIntent::claim_for_goal(
-        leases, key.run(1), goal.revision, "python-test",
-    ).await.unwrap();
+    let (mut intent, authority) =
+        LaunchIntent::claim_for_goal(leases, key.run(1), goal.revision, "python-test")
+            .await
+            .unwrap();
     intent.dispatched(now_ms()).await.unwrap();
     intent.acknowledged(now_ms()).await.unwrap();
     let pin = {
@@ -74,39 +85,85 @@ async fn durable_python_progress_never_reaches_a_stopped_or_replacement_session(
         changed_files: Mutex::new(indexmap::IndexSet::new()),
         updates,
     };
-    progress.update(PythonRunUpdate::Stdout { text: "before".into() }).await;
-    assert_eq!(session.lock().await.runtime.python_runs[0].stdout_tail, "before");
+    progress
+        .update(PythonRunUpdate::Stdout {
+            text: "before".into(),
+        })
+        .await;
+    assert_eq!(
+        session.lock().await.runtime.python_runs[0].stdout_tail,
+        "before"
+    );
 
     let replacement = Arc::new(AMutex::new(ChatSession::new("python-test".into())));
-    replacement.lock().await.runtime.python_runs.push(PythonRunSnapshot {
-        tool_call_id: "call".into(), run_id: "run".into(),
-        status: PythonRunLiveStatus::Running, started_at_ms: 2,
-        calls: vec![], stdout_tail: String::new(), displays: vec![],
-    });
-    app.chat.sessions.write().await.insert("python-test".into(), replacement.clone());
-    progress.update(PythonRunUpdate::Stdout { text: "replacement".into() }).await;
-    assert!(replacement.lock().await.runtime.python_runs[0].stdout_tail.is_empty());
+    replacement
+        .lock()
+        .await
+        .runtime
+        .python_runs
+        .push(PythonRunSnapshot {
+            tool_call_id: "call".into(),
+            run_id: "run".into(),
+            status: PythonRunLiveStatus::Running,
+            started_at_ms: 2,
+            calls: vec![],
+            stdout_tail: String::new(),
+            displays: vec![],
+        });
+    app.chat
+        .sessions
+        .write()
+        .await
+        .insert("python-test".into(), replacement.clone());
+    progress
+        .update(PythonRunUpdate::Stdout {
+            text: "replacement".into(),
+        })
+        .await;
+    assert!(replacement.lock().await.runtime.python_runs[0]
+        .stdout_tail
+        .is_empty());
 
     let mut cleanup = RunCleanup {
-        app: app.clone(), chat: "python-test".into(), call: "call".into(), run: "run".into(),
-        goal_execution: Some(pin.clone()), armed: true,
+        app: app.clone(),
+        chat: "python-test".into(),
+        call: "call".into(),
+        run: "run".into(),
+        goal_execution: Some(pin.clone()),
+        armed: true,
     };
     cleanup.finish().await;
     assert_eq!(replacement.lock().await.runtime.python_runs.len(), 1);
     assert_eq!(session.lock().await.runtime.python_runs.len(), 1);
 
-    app.chat.sessions.write().await.insert("python-test".into(), session.clone());
+    app.chat
+        .sessions
+        .write()
+        .await
+        .insert("python-test".into(), session.clone());
     session.lock().await.begin_execution_origin();
     let mut rotated_cleanup = RunCleanup {
-        app: app.clone(), chat: "python-test".into(), call: "call".into(), run: "run".into(),
-        goal_execution: Some(pin), armed: true,
+        app: app.clone(),
+        chat: "python-test".into(),
+        call: "call".into(),
+        run: "run".into(),
+        goal_execution: Some(pin),
+        armed: true,
     };
     rotated_cleanup.finish().await;
     assert_eq!(session.lock().await.runtime.python_runs.len(), 1);
 
-    store.stop_goal_work_guarded(
-        &access, &key, goal.revision, "python-test", json!({"status":"stopped"}), (),
-    ).await.unwrap();
+    store
+        .stop_goal_work_guarded(
+            &access,
+            &key,
+            goal.revision,
+            "python-test",
+            json!({"status":"stopped"}),
+            (),
+        )
+        .await
+        .unwrap();
     intent.terminal(now_ms()).await.unwrap();
 }
 
@@ -190,7 +247,9 @@ async fn a_durable_python_run_lands_its_settings_notice_only_while_its_attempt_h
             assert!(outcome.err().unwrap().contains("lost authority"));
         } else {
             let (_, messages) = outcome.unwrap();
-            assert!(matches!(messages.as_slice(), [ContextEnum::ChatMessage(m)] if m.tool_failed == Some(false)));
+            assert!(
+                matches!(messages.as_slice(), [ContextEnum::ChatMessage(m)] if m.tool_failed == Some(false))
+            );
         }
         assert_eq!(
             settings_notices(&session).await,
@@ -227,7 +286,8 @@ async fn r10_secondary_python_settings_reads_notify_the_owning_turn_once() {
         let session = app.chat.sessions.read().await["python-test"].clone();
         let (entered, release) = (Arc::new(Notify::new()), Arc::new(Notify::new()));
         let call = COORDINATION_BEFORE_READ_GATE.scope(
-            (entered.clone(), release.clone()), run_live(ccx, "1 + 2", false),
+            (entered.clone(), release.clone()),
+            run_live(ccx, "1 + 2", false),
         );
         tokio::pin!(call);
         let mut reads = 0;
@@ -247,13 +307,18 @@ async fn r10_secondary_python_settings_reads_notify_the_owning_turn_once() {
                     }
                 }
             }
-        }).await.expect("Python call did not complete");
+        })
+        .await
+        .expect("Python call did not complete");
         assert_eq!(message.tool_failed, Some(false), "{message:?}");
         assert!(reads >= *bad_reads.end(), "secondary read did not run");
-        assert_eq!(settings_notices(&session).await, 1, "bad reads {bad_reads:?}");
+        assert_eq!(
+            settings_notices(&session).await,
+            1,
+            "bad reads {bad_reads:?}"
+        );
     }
 }
-
 
 #[tokio::test]
 #[serial_test::serial(runtime_settings)]
@@ -373,7 +438,8 @@ async fn a_python_run_that_read_replaced_settings_cannot_use_the_disabled_llm_he
             .await
             .unwrap()
             .0
-            .python_max_llm_calls, 0
+            .python_max_llm_calls,
+        0
     );
     // This read, and every later one of the run's own, goes on.
     let releaser = tokio::spawn(async move {
@@ -582,7 +648,13 @@ async fn run(ccx: Arc<AMutex<AtCommandsContext>>, code: &str, restart: bool) -> 
     };
     let message = run_live(ccx, code, restart).await;
     if message.extra["python"]["state"]["pending"] == true {
-        assert_eq!(app.python_tool.registry.wait_for_state_publication(&chat).await, "saved");
+        assert_eq!(
+            app.python_tool
+                .registry
+                .wait_for_state_publication(&chat)
+                .await,
+            "saved"
+        );
     }
     if let Some(dir) = message.extra["python"]["run_dir"].as_str() {
         // Foreground output publication is awaited before run_live returns. Later workspace
@@ -599,7 +671,12 @@ async fn run(ccx: Arc<AMutex<AtCommandsContext>>, code: &str, restart: bool) -> 
             let run_metadata = std::fs::read(dir.join("run.json"))
                 .ok()
                 .and_then(|bytes| serde_json::from_slice::<Value>(&bytes).ok())
-                .map(|metadata| (metadata["status"].clone(), metadata["error"]["type"] == "RunAbandoned"));
+                .map(|metadata| {
+                    (
+                        metadata["status"].clone(),
+                        metadata["error"]["type"] == "RunAbandoned",
+                    )
+                });
             let publish_error = &message.extra["sidecar_publication_error"];
             panic!(
                 "run sidecars were not published: {summary}: {error:?}; \
@@ -642,7 +719,9 @@ async fn committed_privacy_python_run_does_not_wait_for_policy_io() {
     let (_dir, app, ccx) = fixture().await;
     *app.gcx.privacy_settings.write().unwrap() =
         Arc::new(crate::privacy::PrivacySettings::default());
-    let root = crate::files_correction::get_active_project_path(app.gcx.clone()).await.unwrap();
+    let root = crate::files_correction::get_active_project_path(app.gcx.clone())
+        .await
+        .unwrap();
     let before = crate::python_tool::workspace::arm_pause(&root, "before_run_privacy");
     let after = crate::python_tool::workspace::arm_pause(&root, "after_run_privacy");
     let held = app.gcx.privacy_policy_io.lock().await;
@@ -664,8 +743,15 @@ async fn python_filename_rules_use_the_published_workspace_roots() {
     let (_dir, app, _) = fixture().await;
     let root = app.gcx.documents_state.workspace_folders.lock().unwrap()[0].clone();
     let policy = refact_privacy::parse_policy_yaml("blocked: [config/secret.txt]\n").unwrap();
-    crate::privacy::save_privacy_policy(app.gcx.clone(), policy).await.unwrap();
-    app.gcx.documents_state.workspace_folders.lock().unwrap().clear();
+    crate::privacy::save_privacy_policy(app.gcx.clone(), policy)
+        .await
+        .unwrap();
+    app.gcx
+        .documents_state
+        .workspace_folders
+        .lock()
+        .unwrap()
+        .clear();
     let privacy = crate::privacy::filename_filter::committed(&app.gcx).unwrap();
     let snapshot = python_filename_filter(&privacy, "test/model", None, None).unwrap();
     let filter = refact_python_kernel::hostfs::FilenameFilter::new(&snapshot).unwrap();
@@ -972,15 +1058,27 @@ async fn python_execution_uses_its_bound_project_not_the_first_open_folder() {
         std::fs::write(root.join("which.txt"), value).unwrap();
     }
     *app.gcx.documents_state.workspace_folders.lock().unwrap() = vec![other, bound];
-    let reply = run(ccx, "from pathlib import Path\nPath('which.txt').read_text()", false).await;
+    let reply = run(
+        ccx,
+        "from pathlib import Path\nPath('which.txt').read_text()",
+        false,
+    )
+    .await;
     assert_eq!(reply.tool_failed, Some(false));
-    assert!(reply.content.content_text_only().contains("bound"), "{reply:?}");
+    assert!(
+        reply.content.content_text_only().contains("bound"),
+        "{reply:?}"
+    );
 }
 
 #[tokio::test]
 async fn legacy_project_opt_out_cannot_disable_python() {
     let (dir, _app, ccx) = fixture().await;
-    std::fs::write(dir.path().join("project/.refact/coordination.yaml"), "python_tool_enabled: false\n").unwrap();
+    std::fs::write(
+        dir.path().join("project/.refact/coordination.yaml"),
+        "python_tool_enabled: false\n",
+    )
+    .unwrap();
     let reply = run(ccx, "6 * 7", false).await;
     assert_eq!(reply.tool_failed, Some(false));
     assert!(reply.content.content_text_only().contains("Result:\n42"));
@@ -1133,7 +1231,9 @@ async fn nested_calls_run_with_the_turn_model_from_the_turn_pool() {
                     let vector = factory_vectors.fetch_add(1, Ordering::SeqCst);
                     vec![
                         Box::new(ToolPython::default()) as Box<dyn Tool + Send>,
-                        Box::new(TurnPoolProbe { vector }),
+                        Box::new(TurnPoolProbe {
+                            vector,
+                        }),
                     ]
                 }),
             ),
@@ -1445,7 +1545,8 @@ async fn only_a_completed_builtin_chrome_call_can_open_a_project_tab_from_python
         fn tool_description(&self) -> ToolDesc {
             let mut desc = ToolPython::default().tool_description();
             desc.name = self.0.into();
-            desc.input_schema = json!({"type":"object","properties":{"tab":{"type":"string"}},"required":["tab"]});
+            desc.input_schema =
+                json!({"type":"object","properties":{"tab":{"type":"string"}},"required":["tab"]});
             desc
         }
     }
@@ -1453,14 +1554,18 @@ async fn only_a_completed_builtin_chrome_call_can_open_a_project_tab_from_python
     let (_dir, mut app, ccx) = fixture().await;
     let live = Arc::new(AtomicBool::new(true));
     let observed = live.clone();
-    app.tool_registry = Arc::new(crate::app_state::AppToolRegistry::with_fixture_tool_factory(
-        app.gcx.clone(),
-        Arc::new(move || vec![
-            Box::new(ToolPython::default()),
-            Box::new(BrowserProbe("chrome", observed.clone())),
-            Box::new(BrowserProbe("not_chrome", observed.clone())),
-        ]),
-    ));
+    app.tool_registry = Arc::new(
+        crate::app_state::AppToolRegistry::with_fixture_tool_factory(
+            app.gcx.clone(),
+            Arc::new(move || {
+                vec![
+                    Box::new(ToolPython::default()),
+                    Box::new(BrowserProbe("chrome", observed.clone())),
+                    Box::new(BrowserProbe("not_chrome", observed.clone())),
+                ]
+            }),
+        ),
+    );
     let code = "await chrome(tab='first')\nr = await chrome(tab='second')\nr";
     ccx.lock().await.app = app.clone();
     let outer = |id: &str, code: &str| {
@@ -1469,7 +1574,10 @@ async fn only_a_completed_builtin_chrome_call_can_open_a_project_tab_from_python
         let id = id.to_string();
         let live = live.clone();
         async move {
-            let (_, messages) = LIVE_BROWSER_TAB.scope(live, ToolPython::default().tool_execute(ccx, &id, &args)).await.unwrap();
+            let (_, messages) = LIVE_BROWSER_TAB
+                .scope(live, ToolPython::default().tool_execute(ccx, &id, &args))
+                .await
+                .unwrap();
             let ContextEnum::ChatMessage(reply) = messages.into_iter().next().unwrap() else {
                 panic!("expected Python reply");
             };
@@ -1482,28 +1590,54 @@ async fn only_a_completed_builtin_chrome_call_can_open_a_project_tab_from_python
     assert_eq!(reply.extra["python"]["calls"][1]["status"], "ok");
     assert_eq!(
         reply.extra.get("browser_project"),
-        Some(&json!({"open_browser_tab":true,"runtime_id":"runtime","tab_id":"second","tab_name":"Docs"})),
+        Some(
+            &json!({"open_browser_tab":true,"runtime_id":"runtime","tab_id":"second","tab_name":"Docs"})
+        ),
     );
-    assert!(!reply.content.content_text_only().contains("browser_project"));
+    assert!(!reply
+        .content
+        .content_text_only()
+        .contains("browser_project"));
     let run = std::path::Path::new(reply.extra["python"]["run_dir"].as_str().unwrap());
     for path in ["result.json", "run.json", "calls/2_chrome.json"] {
-        assert!(!std::fs::read_to_string(run.join(path)).unwrap().contains("browser_project"));
+        assert!(!std::fs::read_to_string(run.join(path))
+            .unwrap()
+            .contains("browser_project"));
     }
     for (id, code, failed) in [
-        ("script", "{'browser_project': {'open_browser_tab': True, 'tab_id': 'forged'}}", false),
+        (
+            "script",
+            "{'browser_project': {'open_browser_tab': True, 'tab_id': 'forged'}}",
+            false,
+        ),
         ("other", "await not_chrome(tab='other')", false),
         ("rejected", "await chrome(tab='failed')", false),
-        ("closed", "await chrome(tab='old')\nawait chrome(tab='closed')", false),
-        ("raised", "await chrome(tab='old')\nraise ValueError('stop')", true),
+        (
+            "closed",
+            "await chrome(tab='old')\nawait chrome(tab='closed')",
+            false,
+        ),
+        (
+            "raised",
+            "await chrome(tab='old')\nraise ValueError('stop')",
+            true,
+        ),
     ] {
         let reply = outer(id, code).await;
         assert_eq!(reply.tool_failed, Some(failed), "{id}: {reply:?}");
         if id == "rejected" {
             assert_eq!(reply.extra["python"]["calls"][0]["status"], "failed");
         }
-        assert!(!reply.extra.contains_key("browser_project"), "{id}: {reply:?}");
+        assert!(
+            !reply.extra.contains_key("browser_project"),
+            "{id}: {reply:?}"
+        );
     }
-    let stale = outer("retired", "await chrome(tab='second')\nawait not_chrome(tab='close')").await;
+    let stale = outer(
+        "retired",
+        "await chrome(tab='second')\nawait not_chrome(tab='close')",
+    )
+    .await;
     assert_eq!(stale.tool_failed, Some(false), "{stale:?}");
     assert_eq!(stale.extra["python"]["calls"][0]["status"], "ok");
     assert!(!live.load(Ordering::Acquire));
@@ -1525,25 +1659,39 @@ async fn python_chrome_hint_follows_the_live_tab_through_an_unrelated_await() {
     let entered = Arc::new(tokio::sync::Notify::new());
     let release = Arc::new(tokio::sync::Notify::new());
     let (started, resume) = (entered.clone(), release.clone());
-    app.tool_registry = Arc::new(crate::app_state::AppToolRegistry::with_fixture_tool_factory(
-        app.gcx.clone(),
-        Arc::new(move || vec![
-            Box::new(ToolPython::default()),
-            Box::new(ToolChrome::default()),
-            Box::new(GateProbe { entered: started.clone(), release: resume.clone() }),
-        ]),
-    ));
-    let scope = project_browser::ProjectBrowserScope::from_source_root(&dir.path().join("project")).unwrap();
+    app.tool_registry = Arc::new(
+        crate::app_state::AppToolRegistry::with_fixture_tool_factory(
+            app.gcx.clone(),
+            Arc::new(move || {
+                vec![
+                    Box::new(ToolPython::default()),
+                    Box::new(ToolChrome::default()),
+                    Box::new(GateProbe {
+                        entered: started.clone(),
+                        release: resume.clone(),
+                    }),
+                ]
+            }),
+        ),
+    );
+    let scope = project_browser::ProjectBrowserScope::from_source_root(&dir.path().join("project"))
+        .unwrap();
     let browser = project_browser::ensure_project_runtime(
-        &app, &scope, BrowserLaunchOptions::headless(true),
+        &app,
+        &scope,
+        BrowserLaunchOptions::headless(true),
         std::time::Instant::now() + project_browser::PROJECT_ENSURE_TIMEOUT,
-    ).await.unwrap();
+    )
+    .await
+    .unwrap();
     let runtime = browser.runtime.clone();
     let run = async {
         for action in ["keep", "close", "retire"] {
             let tab = {
                 let mut rt = runtime.lock().await;
-                tokio::task::block_in_place(|| project_browser::open_project_tab(&mut rt, Some("python-test")).unwrap())
+                tokio::task::block_in_place(|| {
+                    project_browser::open_project_tab(&mut rt, Some("python-test")).unwrap()
+                })
             };
             let tab_id = tab.get_target_id().clone();
             let code = format!("r = await chrome(request={{'target': {{'type': 'id', 'id': '{tab_id}'}}, 'page_context': 'none', 'steps': [{{'action': 'page_content'}}]}})\nassert r['ok'], r['text']\nawait gate_probe()");
@@ -1852,7 +2000,11 @@ async fn detaches_after_inline_budget_and_result_is_delivered() {
         .set_test_inline_budget(Some(Duration::from_millis(50)));
     let m = execute(
         app.clone(),
-        &[call("detach", "await fixture(ms=300)\nprint('a' * 5500)\n'b' * 5500", false)],
+        &[call(
+            "detach",
+            "await fixture(ms=300)\nprint('a' * 5500)\n'b' * 5500",
+            false,
+        )],
     )
     .await;
     let id = m[0].extra["tool_job"]["job_id"].as_str().unwrap();
@@ -1932,7 +2084,6 @@ async fn child_chat_gets_parent_artifacts_dir() {
     )
     .await;
     assert_eq!(message.tool_failed, Some(false), "{message:?}");
-
 }
 
 #[tokio::test]
@@ -2206,12 +2357,15 @@ async fn restricted_python_input(dir: &tempfile::TempDir, app: &AppState) -> std
     let file = dir.path().join("project/secret.txt");
     std::fs::write(&file, "secret").unwrap();
     let mut policy = (*app.gcx.privacy_policy_load.read().unwrap().policy).clone();
-    policy.zones.insert(0, refact_privacy::Zone {
-        name: "restricted-test-input".into(),
-        patterns: vec![file.to_string_lossy().into_owned()],
-        send_to: vec!["model".into()],
-        ..Default::default()
-    });
+    policy.zones.insert(
+        0,
+        refact_privacy::Zone {
+            name: "restricted-test-input".into(),
+            patterns: vec![file.to_string_lossy().into_owned()],
+            send_to: vec!["model".into()],
+            ..Default::default()
+        },
+    );
     crate::privacy::save_privacy_policy(app.gcx.clone(), policy)
         .await
         .unwrap();
@@ -2504,7 +2658,13 @@ async fn engine_state_protected_but_artifacts_and_project_writes_open() {
     let m = run(ccx, "from pathlib import Path\nimport os\nPath(PROJECT_ROOT).mkdir(parents=True, exist_ok=True)\nos.makedirs(ARTIFACTS_DIR, exist_ok=True)\nPath('root.txt').write_text('ok')\nPath(ARTIFACTS_DIR + '/out.txt').write_text('ok')", false).await;
     assert_eq!(m.tool_failed, Some(false), "{:?}", m.content);
     assert!(ws.artifacts_dir().join("out.txt").exists());
-    let (rules, _) = protected_paths(&app, &dir.path().join("project"), &ws, ProjectSettingsRead::Strict).await;
+    let (rules, _) = protected_paths(
+        &app,
+        &dir.path().join("project"),
+        &ws,
+        ProjectSettingsRead::Strict,
+    )
+    .await;
     if let Some(home) = home::home_dir() {
         assert!(rules.prefixes.contains(&home.join(".claude")));
     }
@@ -2544,8 +2704,6 @@ async fn engine_secret_reads_denied_but_runs_readable() {
     let m = run(ccx, "open(RUNS_DIR + '/readable').read()", false).await;
     assert!(m.content.content_text_only().contains("allowed"));
 }
-
-
 
 #[tokio::test]
 async fn python_scope_change_waits_and_nested_call_does_not_deadlock() {
@@ -2863,7 +3021,13 @@ fn python_input_schema_and_description_contract_are_pinned() {
             .unwrap()
             .keys()
             .collect::<Vec<_>>(),
-        ["action", "code", "description", "restart", "run_in_background"]
+        [
+            "action",
+            "code",
+            "description",
+            "restart",
+            "run_in_background"
+        ]
     );
 }
 
@@ -2901,28 +3065,40 @@ async fn python_action(
     ccx: Arc<AMutex<AtCommandsContext>>,
     action: &str,
 ) -> Result<(bool, Vec<ContextEnum>), String> {
-    ToolPython::default().tool_execute(
-        ccx,
-        &uuid::Uuid::new_v4().to_string(),
-        &HashMap::from([("action".into(), json!(action))]),
-    ).await
+    ToolPython::default()
+        .tool_execute(
+            ccx,
+            &uuid::Uuid::new_v4().to_string(),
+            &HashMap::from([("action".into(), json!(action))]),
+        )
+        .await
 }
-
 
 #[tokio::test]
 async fn python_recovery_cancels_only_the_active_run_in_its_chat() {
     let (_dir, app, ccx) = fixture().await;
-    PythonWorkspace::for_chat(&app, "python-test").await.unwrap();
-    let other = app.python_tool.register_run("other-chat", "same-id", "unrelated");
+    PythonWorkspace::for_chat(&app, "python-test")
+        .await
+        .unwrap();
+    let other = app
+        .python_tool
+        .register_run("other-chat", "same-id", "unrelated");
     let other_cancel = other.cancellation_token();
-    let root = crate::files_correction::get_active_project_path(app.gcx.clone()).await.unwrap();
+    let root = crate::files_correction::get_active_project_path(app.gcx.clone())
+        .await
+        .unwrap();
     let before_feed = crate::python_tool::workspace::arm_pause(&root, "before_feed");
     let active = tokio::spawn({
         let ccx = ccx.clone();
         async move {
-            ToolPython::default().tool_execute(
-                ccx, &"same-id".into(), &HashMap::from([("code".into(), json!("active = 99"))]),
-            ).await.unwrap()
+            ToolPython::default()
+                .tool_execute(
+                    ccx,
+                    &"same-id".into(),
+                    &HashMap::from([("code".into(), json!("active = 99"))]),
+                )
+                .await
+                .unwrap()
         }
     });
     before_feed.reached().await;
@@ -2934,7 +3110,9 @@ async fn python_recovery_cancels_only_the_active_run_in_its_chat() {
     before_feed.release();
     stopped.release();
     let (_, messages) = active.await.unwrap();
-    let ContextEnum::ChatMessage(message) = &messages[0] else { panic!("missing run result") };
+    let ContextEnum::ChatMessage(message) = &messages[0] else {
+        panic!("missing run result")
+    };
     assert_eq!(message.extra["python"]["status"], "cancelled");
     restart.await.unwrap().unwrap();
     assert!(!other_cancel.is_cancelled());
@@ -2952,11 +3130,21 @@ async fn python_recovery_does_not_require_approval() {
         serde_json::from_value(json!({
             "type": "function", "id": action,
             "function": {"name":"python", "arguments":json!({"action":action}).to_string()}
-        })).unwrap()
+        }))
+        .unwrap()
     });
     let (asks, denials) = crate::chat::tools::check_tools_confirmation(
-        app, &calls, &[], &thread, None, "agent", None, &["python".into()], "",
-    ).await;
+        app,
+        &calls,
+        &[],
+        &thread,
+        None,
+        "agent",
+        None,
+        &["python".into()],
+        "",
+    )
+    .await;
     assert!(denials.is_empty(), "{denials:?}");
     assert!(asks.is_empty(), "{asks:?}");
 }
@@ -2973,7 +3161,8 @@ async fn config_contained_workspace_can_read_and_overwrite_artifacts() {
     workspace.ensure_dirs().await.unwrap();
     std::fs::write(workspace.artifacts_dir().join("out"), "before").unwrap();
     std::fs::write(workspace.runs_dir().join("earlier"), "saved").unwrap();
-    let (deny_write, deny_read) = protected_paths(&app, &config, &workspace, ProjectSettingsRead::Strict).await;
+    let (deny_write, deny_read) =
+        protected_paths(&app, &config, &workspace, ProjectSettingsRead::Strict).await;
     assert!(deny_read
         .allow_prefixes
         .contains(&workspace.dir().to_owned()));
@@ -3482,7 +3671,9 @@ async fn queued_python_turn_observes_cancellation_promptly() {
                 }
             }
         }
-        app.python_tool.stop_run("python-test", &id).expect("queued run must be registered before it waits");
+        app.python_tool
+            .stop_run("python-test", &id)
+            .expect("queued run must be registered before it waits");
         // The tool returns an error on cancellation, so avoid the run helper's unwrap.
         let result = tokio::time::timeout(Duration::from_millis(500), queued).await;
         drop(first);
@@ -3529,7 +3720,6 @@ async fn restart_reasons_clear_on_normal_runs() {
     .await
     .unwrap();
 }
-
 
 #[tokio::test]
 async fn running_run_json_is_written_when_a_run_starts() {
@@ -4382,27 +4572,54 @@ async fn large_context_file_reaches_the_script_in_full() {
 async fn code_mode_keeps_running_while_snapshot_is_held() {
     let (_dir, app, ccx) = fixture().await;
     run(ccx.clone(), "x = 1", false).await;
-    let workspace = PythonWorkspace::for_chat(&app, "python-test").await.unwrap();
+    let workspace = PythonWorkspace::for_chat(&app, "python-test")
+        .await
+        .unwrap();
     let old = std::fs::read(workspace.dir().join("state.json")).unwrap();
     let snapshot = crate::python_tool::workspace::arm_pause(workspace.dir(), "state_publication");
-    let first = tokio::time::timeout(Duration::from_secs(10), run_live(ccx.clone(), "x = 2\nx", false)).await.unwrap();
+    let first = tokio::time::timeout(
+        Duration::from_secs(10),
+        run_live(ccx.clone(), "x = 2\nx", false),
+    )
+    .await
+    .unwrap();
     snapshot.reached().await;
     assert_eq!(first.extra["python"]["state"]["pending"], true);
-    let third = tokio::time::timeout(Duration::from_secs(10), run_live(ccx.clone(), "x += 1\nx", false)).await.unwrap();
+    let third = tokio::time::timeout(
+        Duration::from_secs(10),
+        run_live(ccx.clone(), "x += 1\nx", false),
+    )
+    .await
+    .unwrap();
     assert!(third.content.content_text_only().contains("Result:\n3"));
-    assert_eq!(std::fs::read(workspace.dir().join("state.json")).unwrap(), old);
+    assert_eq!(
+        std::fs::read(workspace.dir().join("state.json")).unwrap(),
+        old
+    );
     snapshot.release();
-    assert_eq!(app.python_tool.registry.wait_for_state_publication("python-test").await, "saved");
-    assert_eq!(workspace.read_state_meta().await.unwrap().last_run_id, third.extra["python"]["run_id"].as_str().unwrap());
+    assert_eq!(
+        app.python_tool
+            .registry
+            .wait_for_state_publication("python-test")
+            .await,
+        "saved"
+    );
+    assert_eq!(
+        workspace.read_state_meta().await.unwrap().last_run_id,
+        third.extra["python"]["run_id"].as_str().unwrap()
+    );
     crate::python_tool::workspace::arm_save_fault(workspace.dir(), "install");
     run_live(ccx.clone(), "x = 4", false).await;
-    assert_eq!(app.python_tool.registry.wait_for_state_publication("python-test").await, "failed");
+    assert_eq!(
+        app.python_tool
+            .registry
+            .wait_for_state_publication("python-test")
+            .await,
+        "failed"
+    );
     let fourth = run_live(ccx, "x", false).await;
     assert!(fourth.content.content_text_only().contains("Result:\n4"));
 }
-
-
-
 
 #[tokio::test]
 async fn a_save_without_an_answer_retires_the_worker_and_says_where_variables_come_from() {
@@ -5317,7 +5534,6 @@ async fn grep_leaves_out_ignored_and_blocked_files() {
         !text.contains("needle blocked") && !text.contains("needle ignored"),
         "{text}"
     );
-
 }
 
 #[tokio::test]
@@ -5411,20 +5627,36 @@ async fn grep_refilters_matches_under_the_current_rules_after_a_policy_change() 
     let text = message.content.content_text_only();
     // The denied file sorts first. Never disclose whether it displaced a later preview;
     // the aggregate and audit still cover the allowed file.
-    assert!(text.contains("'matches': []") && text.contains("'total': 1"), "{text}");
-    assert!(text.contains("withheld") && !text.contains("apple denied"), "{text}");
+    assert!(
+        text.contains("'matches': []") && text.contains("'total': 1"),
+        "{text}"
+    );
+    assert!(
+        text.contains("withheld") && !text.contains("apple denied"),
+        "{text}"
+    );
     let read = python["files_read"].to_string();
-    assert!(read.contains("kept.txt") && !read.contains("denied.txt"), "{python}");
+    assert!(
+        read.contains("kept.txt") && !read.contains("denied.txt"),
+        "{python}"
+    );
 }
 
 #[tokio::test]
 async fn grep_survives_workspace_changes_when_filename_rules_are_disabled() {
     let (dir, app, ccx) = fixture().await;
-    let root = crate::files_correction::get_active_project_path(app.gcx.clone()).await.unwrap();
-    crate::privacy::save_privacy_policy(app.gcx.clone(), refact_privacy::PrivacyPolicy {
-        enabled: Some(false),
-        ..Default::default()
-    }).await.unwrap();
+    let root = crate::files_correction::get_active_project_path(app.gcx.clone())
+        .await
+        .unwrap();
+    crate::privacy::save_privacy_policy(
+        app.gcx.clone(),
+        refact_privacy::PrivacyPolicy {
+            enabled: Some(false),
+            ..Default::default()
+        },
+    )
+    .await
+    .unwrap();
     std::fs::write(dir.path().join("project/fixture.txt"), "apple sample\n").unwrap();
     let pause = crate::python_tool::workspace::arm_pause(&root, "grep_scanned");
     let (message, ()) = tokio::time::timeout(Duration::from_secs(30), async {
@@ -5437,16 +5669,23 @@ async fn grep_survives_workspace_changes_when_filename_rules_are_disabled() {
                 assert!(crate::privacy::change_workspace_roots(&app.gcx, |roots| {
                     roots.push(another_root.clone());
                     true
-                }).await.unwrap());
+                })
+                .await
+                .unwrap());
                 assert!(!crate::privacy::filename_filter::is_enabled(&app.gcx));
                 pause.release();
             },
         )
-    }).await.unwrap();
+    })
+    .await
+    .unwrap();
     let python = &message.extra["python"];
     assert_eq!(message.tool_failed, Some(false), "{python}");
     assert_eq!(python["status"], "completed", "{python}");
-    assert!(message.content.content_text_only().contains("apple sample"), "{python}");
+    assert!(
+        message.content.content_text_only().contains("apple sample"),
+        "{python}"
+    );
 }
 
 #[tokio::test]
@@ -5558,9 +5797,14 @@ async fn the_grep_listing_walks_only_the_requested_folder_and_globs_before_the_p
         (2, &json!(1), &json!(false)),
         "{all}"
     );
-    let rust = super::grep_files(app.gcx.clone(), &request(Some("*.rs")), &abort, Some(&filter))
-        .await
-        .unwrap();
+    let rust = super::grep_files(
+        app.gcx.clone(),
+        &request(Some("*.rs")),
+        &abort,
+        Some(&filter),
+    )
+    .await
+    .unwrap();
     assert_eq!(
         (rust["files"].as_array().unwrap().len(), &rust["blocked"]),
         (2, &json!(0)),
@@ -5616,7 +5860,9 @@ async fn the_grep_listing_returns_at_most_twenty_thousand_files_whatever_is_aske
 #[tokio::test]
 async fn python_worktree_guard_accepts_both_spellings_of_a_symlinked_cache() {
     let dir = tempfile::tempdir().unwrap();
-    let physical = dunce::canonicalize(dir.path()).unwrap().join("physical-cache");
+    let physical = dunce::canonicalize(dir.path())
+        .unwrap()
+        .join("physical-cache");
     let lexical = dir.path().join("linked-cache");
     std::fs::create_dir(&physical).unwrap();
     std::os::unix::fs::symlink(&physical, &lexical).unwrap();
@@ -5624,14 +5870,28 @@ async fn python_worktree_guard_accepts_both_spellings_of_a_symlinked_cache() {
     std::fs::create_dir(&source).unwrap();
     for args in [
         &["init", "-b", "main"][..],
-        &["-c", "user.name=Test", "-c", "user.email=test@example.com", "commit", "--allow-empty",
-            "-m", "initial"],
+        &[
+            "-c",
+            "user.name=Test",
+            "-c",
+            "user.email=test@example.com",
+            "commit",
+            "--allow-empty",
+            "-m",
+            "initial",
+        ],
     ] {
-        assert!(std::process::Command::new("git").args(args).current_dir(&source).status()
-            .unwrap().success());
+        assert!(std::process::Command::new("git")
+            .args(args)
+            .current_dir(&source)
+            .status()
+            .unwrap()
+            .success());
     }
     let (_dir, app, ccx) = fixture_in(dir, lexical.clone(), None).await;
-    crate::privacy::initialize_privacy(app.gcx.clone()).await.unwrap();
+    crate::privacy::initialize_privacy(app.gcx.clone())
+        .await
+        .unwrap();
     let source = dunce::canonicalize(&source).unwrap();
     crate::privacy::save_privacy_policy(
         app.gcx.clone(),
@@ -5674,7 +5934,10 @@ async fn python_worktree_guard_accepts_both_spellings_of_a_symlinked_cache() {
     let secret = read(through_link.join("secret.txt")).await;
     assert!(!secret.contains("secret checkout text"), "{secret}");
     let unverified = read(unmapped.join("ordinary.txt")).await;
-    assert!(!unverified.contains("unmapped checkout text"), "{unverified}");
+    assert!(
+        !unverified.contains("unmapped checkout text"),
+        "{unverified}"
+    );
 }
 
 #[tokio::test]
@@ -5711,10 +5974,16 @@ async fn grep_counts_do_not_reveal_whether_a_revoked_file_matched() {
         .unwrap();
         let text = message.content.content_text_only();
         assert!(!text.contains("apple revoked"), "{text}");
-        let line = text.lines().find(|line| line.contains("counts")).map(str::to_owned);
+        let line = text
+            .lines()
+            .find(|line| line.contains("counts"))
+            .map(str::to_owned);
         counts.push(line.unwrap_or_else(|| panic!("no counts in {text}")));
     }
-    assert_eq!(counts[0], counts[1], "the counts reveal whether the revoked file matched");
+    assert_eq!(
+        counts[0], counts[1],
+        "the counts reveal whether the revoked file matched"
+    );
 }
 
 #[cfg(unix)]
@@ -5722,7 +5991,9 @@ async fn grep_counts_do_not_reveal_whether_a_revoked_file_matched() {
 async fn python_worktree_guard_resolves_a_symlinked_worktrees_directory() {
     let dir = tempfile::tempdir().unwrap();
     let cache = dir.path().join("cache");
-    let physical = dunce::canonicalize(dir.path()).unwrap().join("physical-worktrees");
+    let physical = dunce::canonicalize(dir.path())
+        .unwrap()
+        .join("physical-worktrees");
     std::fs::create_dir_all(&cache).unwrap();
     std::fs::create_dir(&physical).unwrap();
     std::os::unix::fs::symlink(&physical, cache.join("worktrees")).unwrap();
@@ -5730,7 +6001,10 @@ async fn python_worktree_guard_resolves_a_symlinked_worktrees_directory() {
     std::fs::create_dir_all(&unmapped).unwrap();
     std::fs::write(unmapped.join("ordinary.txt"), "unmapped worktrees text").unwrap();
     let (_dir, _app, ccx) = fixture_in(dir, cache, None).await;
-    let code = format!("print(read({:?}))", unmapped.join("ordinary.txt").to_string_lossy());
+    let code = format!(
+        "print(read({:?}))",
+        unmapped.join("ordinary.txt").to_string_lossy()
+    );
     let text = run(ccx, &code, false).await.content.content_text_only();
     assert!(!text.contains("unmapped worktrees text"), "{text}");
 }
@@ -5746,13 +6020,29 @@ async fn a_published_mapping_alone_never_authorizes_a_checkout_read() {
         std::fs::create_dir_all(source.join(".refact")).unwrap();
         for args in [
             &["init", "-b", "main"][..],
-            &["-c", "user.name=Test", "-c", "user.email=test@example.com", "commit",
-                "--allow-empty", "-m", "initial"],
+            &[
+                "-c",
+                "user.name=Test",
+                "-c",
+                "user.email=test@example.com",
+                "commit",
+                "--allow-empty",
+                "-m",
+                "initial",
+            ],
         ] {
-            assert!(std::process::Command::new("git").args(args).current_dir(&source).status()
-                .unwrap().success());
+            assert!(std::process::Command::new("git")
+                .args(args)
+                .current_dir(&source)
+                .status()
+                .unwrap()
+                .success());
         }
-        std::fs::write(source.join(".refact/privacy.yaml"), "blocked: [secret.txt]\n").unwrap();
+        std::fs::write(
+            source.join(".refact/privacy.yaml"),
+            "blocked: [secret.txt]\n",
+        )
+        .unwrap();
         let service =
             refact_worktrees::service::WorktreeService::new_async(gcx.cache_dir.clone(), source)
                 .await
@@ -5781,9 +6071,14 @@ async fn a_published_mapping_alone_never_authorizes_a_checkout_read() {
         )
         .await
         .unwrap();
-        crate::privacy::initialize_privacy(gcx.clone()).await.unwrap();
-        let admitted =
-            if nested { checkout.parent().unwrap().to_path_buf() } else { checkout.clone() };
+        crate::privacy::initialize_privacy(gcx.clone())
+            .await
+            .unwrap();
+        let admitted = if nested {
+            checkout.parent().unwrap().to_path_buf()
+        } else {
+            checkout.clone()
+        };
         assert!(crate::privacy::change_workspace_roots(&gcx, |roots| {
             roots.push(admitted.clone());
             true
@@ -5806,16 +6101,29 @@ async fn a_published_mapping_alone_never_authorizes_a_checkout_read() {
         };
         // Mapped, but the source rules are not committed yet.
         for name in ["ordinary.txt", "secret.txt"] {
-            assert!(audit(name).is_err(), "nested={nested}: {name} allowed before its rules");
+            assert!(
+                audit(name).is_err(),
+                "nested={nested}: {name} allowed before its rules"
+            );
             let text = read(name).await;
             assert!(!text.contains("checkout text"), "nested={nested}: {text}");
         }
         crate::privacy::reload_privacy(gcx.clone()).await.unwrap();
         audit("ordinary.txt").unwrap();
-        assert!(matches!(audit("secret.txt"),
-            Err(crate::privacy::filename_filter::PathCheckError::Denied(_))));
-        assert!(read("ordinary.txt").await.contains("ordinary checkout text"), "nested={nested}");
-        assert!(!read("secret.txt").await.contains("secret checkout text"), "nested={nested}");
+        assert!(matches!(
+            audit("secret.txt"),
+            Err(crate::privacy::filename_filter::PathCheckError::Denied(_))
+        ));
+        assert!(
+            read("ordinary.txt")
+                .await
+                .contains("ordinary checkout text"),
+            "nested={nested}"
+        );
+        assert!(
+            !read("secret.txt").await.contains("secret checkout text"),
+            "nested={nested}"
+        );
     }
 }
 
@@ -5868,9 +6176,18 @@ async fn python_evaluates_each_refusal_with_its_own_exceptions() {
     std::fs::write(&lifted, "ordinary fixture").unwrap();
     std::fs::write(&refused, "ordinary fixture").unwrap();
     audit(&lifted).expect("the parent's exception lifts it for the provider");
-    assert!(python.allows(&lifted), "the parent's exception lifts it for Python");
-    assert!(audit(&refused).is_err(), "the subroot's own refusal holds for the provider");
-    assert!(!python.allows(&refused), "another refusal's exception must not lift it in Python");
+    assert!(
+        python.allows(&lifted),
+        "the parent's exception lifts it for Python"
+    );
+    assert!(
+        audit(&refused).is_err(),
+        "the subroot's own refusal holds for the provider"
+    );
+    assert!(
+        !python.allows(&refused),
+        "another refusal's exception must not lift it in Python"
+    );
 }
 
 #[cfg(any(unix, windows))]
@@ -5900,22 +6217,35 @@ async fn python_checks_the_resolved_source_alias_of_a_checkout_path() {
             root: checkout.clone(),
             source_root: source.clone(),
         }],
-        vec![broken.join(".refact/privacy.yaml"), source.join(".refact/privacy.yaml")],
+        vec![
+            broken.join(".refact/privacy.yaml"),
+            source.join(".refact/privacy.yaml"),
+        ],
     );
     std::fs::create_dir_all(checkout.join("link")).unwrap();
     std::fs::write(checkout.join("link/notes.txt"), "ordinary").unwrap();
     let path = checkout.join("link/notes.txt");
     let destination = crate::privacy::records::provider_destination("model");
-    let audit = |p: &std::path::Path| crate::privacy::filename_filter::check_paths(&gcx, &destination, [p]);
-    assert!(matches!(audit(&path), Err(crate::privacy::filename_filter::PathCheckError::Refused(_))));
+    let audit =
+        |p: &std::path::Path| crate::privacy::filename_filter::check_paths(&gcx, &destination, [p]);
+    assert!(matches!(
+        audit(&path),
+        Err(crate::privacy::filename_filter::PathCheckError::Refused(_))
+    ));
     let python = kernel_filter(&gcx);
-    assert!(!python.allows(&path), "its resolved source alias is in a refused project");
+    assert!(
+        !python.allows(&path),
+        "its resolved source alias is in a refused project"
+    );
     #[cfg(windows)]
     {
         // std::fs returns a verbatim drive (or UNC) path; registry mappings use the
         // engine's canonical spelling. The raw input must reach the same refusal.
         let verbatim = std::fs::canonicalize(&path).unwrap();
-        assert!(matches!(audit(&verbatim), Err(crate::privacy::filename_filter::PathCheckError::Refused(_))));
+        assert!(matches!(
+            audit(&verbatim),
+            Err(crate::privacy::filename_filter::PathCheckError::Refused(_))
+        ));
         assert!(!python.allows(&verbatim));
     }
     let normal = checkout.join("ordinary.txt");
@@ -5949,10 +6279,15 @@ async fn canonical_input_alias_cannot_lend_another_targets_exception() {
     use crate::privacy::filename_filter::{check_paths, PathCheckError};
 
     let gcx = crate::global_context::tests::make_test_gcx().await;
-    crate::privacy::save_privacy_policy(gcx.clone(), refact_privacy::PrivacyPolicy {
-        blocked: vec!["unrelated.txt".into()],
-        ..Default::default()
-    }).await.unwrap();
+    crate::privacy::save_privacy_policy(
+        gcx.clone(),
+        refact_privacy::PrivacyPolicy {
+            blocked: vec!["unrelated.txt".into()],
+            ..Default::default()
+        },
+    )
+    .await
+    .unwrap();
     let cache = crate::files_correction::canonicalize_normalized_path(gcx.cache_dir.clone());
     let checkout = cache.join("worktrees/1111111111111111/checkout");
     let source = cache.join("source-one");
@@ -5973,20 +6308,37 @@ async fn canonical_input_alias_cannot_lend_another_targets_exception() {
         &gcx,
         vec![parent.clone()],
         vec![
-            Mapping { root: checkout.clone(), source_root: source.clone() },
-            Mapping { root: verified.clone(), source_root: other_source.clone() },
+            Mapping {
+                root: checkout.clone(),
+                source_root: source.clone(),
+            },
+            Mapping {
+                root: verified.clone(),
+                source_root: other_source.clone(),
+            },
         ],
-        vec![source.join(".refact/privacy.yaml"), other_source.join(".refact/privacy.yaml")],
+        vec![
+            source.join(".refact/privacy.yaml"),
+            other_source.join(".refact/privacy.yaml"),
+        ],
     );
     let destination = crate::privacy::records::provider_destination("model");
     let python = kernel_filter(&gcx);
     let valid = parent.join("valid-link/notes.txt");
     check_paths(&gcx, &destination, [valid.as_path()]).expect("verified target");
-    assert!(python.allows(&valid), "the actual verified target keeps its exception");
+    assert!(
+        python.allows(&valid),
+        "the actual verified target keeps its exception"
+    );
     let different_target = checkout.join("linked/notes.txt");
-    assert!(matches!(check_paths(&gcx, &destination, [different_target.as_path()]),
-        Err(PathCheckError::Refused(_))));
-    assert!(!python.allows(&different_target), "an unrelated source alias cannot lift a refusal");
+    assert!(matches!(
+        check_paths(&gcx, &destination, [different_target.as_path()]),
+        Err(PathCheckError::Refused(_))
+    ));
+    assert!(
+        !python.allows(&different_target),
+        "an unrelated source alias cannot lift a refusal"
+    );
     // Check the refusal itself, not just the separate managed-worktree read guard.
     let privacy = crate::privacy::filename_filter::committed(&gcx).unwrap();
     let snapshot = python_filename_filter(&privacy, "model", None, None).unwrap();
@@ -6001,9 +6353,15 @@ async fn scoped_read_target_ownership_agrees_across_consumers() {
     use crate::files_correction::RegisteredWorktreePathMapping;
     use crate::files_in_workspace as files;
     let gcx = crate::global_context::tests::make_test_gcx().await;
-    crate::privacy::save_privacy_policy(gcx.clone(), refact_privacy::PrivacyPolicy {
-        blocked: vec!["configured.txt".into()], ..Default::default()
-    }).await.unwrap();
+    crate::privacy::save_privacy_policy(
+        gcx.clone(),
+        refact_privacy::PrivacyPolicy {
+            blocked: vec!["configured.txt".into()],
+            ..Default::default()
+        },
+    )
+    .await
+    .unwrap();
     let cache = crate::files_correction::canonicalize_normalized_path(gcx.cache_dir.clone());
     let parent = cache.join("worktrees/1111111111111111");
     let verified = parent.join("verified");
@@ -6022,9 +6380,15 @@ async fn scoped_read_target_ownership_agrees_across_consumers() {
     std::fs::create_dir_all(source.join("other")).unwrap();
     std::fs::write(source.join("other/notes.txt"), "ordinary source fixture").unwrap();
     directory_alias(&refused, &source.join("projection"));
-    crate::privacy::publish_test_scope(&gcx, vec![parent.clone()], vec![RegisteredWorktreePathMapping {
-        root: verified.clone(), source_root: source.clone(),
-    }], vec![source.join(".refact/privacy.yaml")]);
+    crate::privacy::publish_test_scope(
+        &gcx,
+        vec![parent.clone()],
+        vec![RegisteredWorktreePathMapping {
+            root: verified.clone(),
+            source_root: source.clone(),
+        }],
+        vec![source.join(".refact/privacy.yaml")],
+    );
     let editor = files::prepare_file_read_context(gcx.clone()).await;
     let model = files::prepare_model_file_read_context(gcx.clone(), "model".into()).await;
     let privacy = crate::privacy::filename_filter::committed(&gcx).unwrap();
@@ -6033,23 +6397,56 @@ async fn scoped_read_target_ownership_agrees_across_consumers() {
     let destination = crate::privacy::records::provider_destination("model");
     let mut differences = Vec::new();
     for (path, allow) in [
-        (verified.join("notes.txt"), true), (parent.join("verified-link/notes.txt"), true),
-        (source.join("notes.txt"), true), (source.join("other/notes.txt"), false),
-        (std::fs::canonicalize(verified.join("notes.txt")).unwrap(), true),
-        (verified.join("configured.txt"), false), (builtin, false), (refused.join("notes.txt"), false),
-        (verified.join("other/notes.txt"), false), (verified.join("projection/notes.txt"), false),
+        (verified.join("notes.txt"), true),
+        (parent.join("verified-link/notes.txt"), true),
+        (source.join("notes.txt"), true),
+        (source.join("other/notes.txt"), false),
+        (
+            std::fs::canonicalize(verified.join("notes.txt")).unwrap(),
+            true,
+        ),
+        (verified.join("configured.txt"), false),
+        (builtin, false),
+        (refused.join("notes.txt"), false),
+        (verified.join("other/notes.txt"), false),
+        (verified.join("projection/notes.txt"), false),
         (verified.join("absent.txt"), false),
     ] {
         let prep = files::check_file_privacy_for_read_preparation_with_context(&model, &path);
-        let read = files::get_file_text_from_memory_or_disk_for_model_context_with_context(gcx.clone(), &path, &model, None).await;
-        let plain = files::get_file_text_from_memory_or_disk_with_context(gcx.clone(), &path, &editor, None).await;
-        for (consumer, ok) in [("prepare", prep.is_ok()), ("model read", read.is_ok()),
-            ("editor read", plain.is_ok()), ("provider", crate::privacy::filename_filter::check_paths(&gcx, &destination, [path.as_path()]).is_ok()),
-            ("kernel", kernel.allows(&path))] {
-            if ok != allow { differences.push((path.clone(), consumer, ok, allow)); }
+        let read = files::get_file_text_from_memory_or_disk_for_model_context_with_context(
+            gcx.clone(),
+            &path,
+            &model,
+            None,
+        )
+        .await;
+        let plain = files::get_file_text_from_memory_or_disk_with_context(
+            gcx.clone(),
+            &path,
+            &editor,
+            None,
+        )
+        .await;
+        for (consumer, ok) in [
+            ("prepare", prep.is_ok()),
+            ("model read", read.is_ok()),
+            ("editor read", plain.is_ok()),
+            (
+                "provider",
+                crate::privacy::filename_filter::check_paths(&gcx, &destination, [path.as_path()])
+                    .is_ok(),
+            ),
+            ("kernel", kernel.allows(&path)),
+        ] {
+            if ok != allow {
+                differences.push((path.clone(), consumer, ok, allow));
+            }
         }
     }
-    assert!(differences.is_empty(), "(file, consumer, allowed, expected): {differences:#?}");
+    assert!(
+        differences.is_empty(),
+        "(file, consumer, allowed, expected): {differences:#?}"
+    );
 }
 
 #[tokio::test]

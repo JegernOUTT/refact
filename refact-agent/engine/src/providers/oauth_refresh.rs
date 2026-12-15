@@ -50,29 +50,55 @@ struct OAuthRefreshCandidate<T> {
     oauth_tokens: T,
 }
 
-fn next_oauth_refresh_delay(expiries: impl Iterator<Item = i64>, now_ms: i64, after_attempt: bool) -> Option<std::time::Duration> {
-    expiries.map(|expires_at| {
-        let until_refresh = if expires_at == 0 { 0 } else { expires_at.saturating_sub(REFRESH_BEFORE_EXPIRY_MS).saturating_sub(now_ms) };
-        if until_refresh <= 0 && after_attempt {
-            REFRESH_RETRY_DELAY
-        } else {
-            std::time::Duration::from_millis(until_refresh.max(0) as u64)
-        }
-    }).min()
+fn next_oauth_refresh_delay(
+    expiries: impl Iterator<Item = i64>,
+    now_ms: i64,
+    after_attempt: bool,
+) -> Option<std::time::Duration> {
+    expiries
+        .map(|expires_at| {
+            let until_refresh = if expires_at == 0 {
+                0
+            } else {
+                expires_at
+                    .saturating_sub(REFRESH_BEFORE_EXPIRY_MS)
+                    .saturating_sub(now_ms)
+            };
+            if until_refresh <= 0 && after_attempt {
+                REFRESH_RETRY_DELAY
+            } else {
+                std::time::Duration::from_millis(until_refresh.max(0) as u64)
+            }
+        })
+        .min()
 }
 
 fn refreshable_expiry(instance_id: &str, provider: &dyn ProviderTrait) -> Option<i64> {
     let any = provider.as_any();
-    let (refresh, expires) = if let Some(claude) = any.downcast_ref::<crate::providers::claude_code::ClaudeCodeProvider>() {
-        if !claude.supports_oauth() { return None; }
+    let (refresh, expires) = if let Some(claude) =
+        any.downcast_ref::<crate::providers::claude_code::ClaudeCodeProvider>()
+    {
+        if !claude.supports_oauth() {
+            return None;
+        }
         let tokens = claude.active_oauth_tokens();
         (&tokens.refresh_token, tokens.expires_at)
-    } else if let Some(codex) = any.downcast_ref::<crate::providers::openai_codex::OpenAICodexProvider>() {
-        (&codex.oauth_tokens.refresh_token, codex.oauth_tokens.expires_at)
+    } else if let Some(codex) =
+        any.downcast_ref::<crate::providers::openai_codex::OpenAICodexProvider>()
+    {
+        (
+            &codex.oauth_tokens.refresh_token,
+            codex.oauth_tokens.expires_at,
+        )
     } else if let Some(xai) = any.downcast_ref::<crate::providers::xai_oauth::XAIOAuthProvider>() {
         (&xai.oauth_tokens.refresh_token, xai.oauth_tokens.expires_at)
-    } else if let Some(google) = any.downcast_ref::<crate::providers::google_antigravity::GoogleAntigravityProvider>() {
-        (&google.oauth_tokens.refresh_token, google.oauth_tokens.expires_at)
+    } else if let Some(google) =
+        any.downcast_ref::<crate::providers::google_antigravity::GoogleAntigravityProvider>()
+    {
+        (
+            &google.oauth_tokens.refresh_token,
+            google.oauth_tokens.expires_at,
+        )
     } else {
         return None;
     };
@@ -90,7 +116,9 @@ pub async fn oauth_token_refresh_background_task(gcx: Arc<GlobalContext>) {
                 after_attempt = false;
             }
             next_oauth_refresh_delay(
-                registry.iter().filter_map(|(id, provider)| refreshable_expiry(id, provider)),
+                registry
+                    .iter()
+                    .filter_map(|(id, provider)| refreshable_expiry(id, provider)),
                 chrono::Utc::now().timestamp_millis(),
                 after_attempt,
             )
@@ -281,7 +309,9 @@ fn resolve_oauth_model(
     resolve_oauth_model_in(model, snapshot, model_pinned)
 }
 
-fn resolve_oauth_model_in<S: std::ops::Deref<Target = refact_providers::ProviderDispatchSnapshot>>(
+fn resolve_oauth_model_in<
+    S: std::ops::Deref<Target = refact_providers::ProviderDispatchSnapshot>,
+>(
     model: &BaseModelRecord,
     snapshot: impl FnOnce() -> Option<S>,
     model_pinned: bool,
@@ -1520,12 +1550,13 @@ async fn save_claude_code_refreshed_tokens_checked(
             Ok(Some(serde_yaml::Value::Mapping(yaml_map)))
         },
         |registry, same_identity| {
-            let Some(mut entry) = registry.get_mut_for_oauth_rotation(provider_name, same_identity) else {
+            let Some(mut entry) = registry.get_mut_for_oauth_rotation(provider_name, same_identity)
+            else {
                 return false;
             };
             entry
-                        .as_any_mut()
-                        .downcast_mut::<crate::providers::claude_code::ClaudeCodeProvider>()
+                .as_any_mut()
+                .downcast_mut::<crate::providers::claude_code::ClaudeCodeProvider>()
                 .filter(|provider| {
                     provider.oauth_mode().as_ref() == Some(mode)
                         && claude_tokens_match(
@@ -2492,12 +2523,13 @@ async fn save_google_antigravity_refreshed_tokens_checked(
             Ok(Some(serde_yaml::Value::Mapping(yaml_map)))
         },
         |registry, same_identity| {
-            let Some(mut entry) = registry.get_mut_for_oauth_rotation(provider_name, same_identity) else {
+            let Some(mut entry) = registry.get_mut_for_oauth_rotation(provider_name, same_identity)
+            else {
                 return false;
             };
-            entry.as_any_mut().downcast_mut::<
-                        crate::providers::google_antigravity::GoogleAntigravityProvider,
-                    >()
+            entry
+                .as_any_mut()
+                .downcast_mut::<crate::providers::google_antigravity::GoogleAntigravityProvider>()
                 .filter(|provider| &provider.oauth_tokens == expected_tokens)
                 .map(|provider| {
                     provider.apply_oauth_refresh_tokens(access_token, refresh_token, expires_at);
@@ -2601,12 +2633,13 @@ async fn save_xai_refreshed_tokens_checked(
             Ok(Some(serde_yaml::Value::Mapping(yaml_map)))
         },
         |registry, same_identity| {
-            let Some(mut entry) = registry.get_mut_for_oauth_rotation(provider_name, same_identity) else {
+            let Some(mut entry) = registry.get_mut_for_oauth_rotation(provider_name, same_identity)
+            else {
                 return false;
             };
             entry
-                        .as_any_mut()
-                        .downcast_mut::<crate::providers::xai_oauth::XAIOAuthProvider>()
+                .as_any_mut()
+                .downcast_mut::<crate::providers::xai_oauth::XAIOAuthProvider>()
                 .filter(|provider| &provider.oauth_tokens == expected_tokens)
                 .map(|provider| {
                     provider.apply_oauth_refresh_tokens(access_token, refresh_token, expires_at);
@@ -2727,12 +2760,13 @@ async fn save_refreshed_tokens_checked(
             Ok(Some(serde_yaml::Value::Mapping(yaml_map)))
         },
         |registry, same_identity| {
-            let Some(mut entry) = registry.get_mut_for_oauth_rotation(provider_name, same_identity) else {
+            let Some(mut entry) = registry.get_mut_for_oauth_rotation(provider_name, same_identity)
+            else {
                 return false;
             };
             entry
-                        .as_any_mut()
-                        .downcast_mut::<crate::providers::openai_codex::OpenAICodexProvider>()
+                .as_any_mut()
+                .downcast_mut::<crate::providers::openai_codex::OpenAICodexProvider>()
                 .filter(|provider| &provider.oauth_tokens == expected_tokens)
                 .map(|provider| {
                     provider.apply_oauth_refresh_tokens(access_token, refresh_token, expires_at);
@@ -2783,8 +2817,11 @@ mod tests {
 
         {
             let mut edit = registry.get_mut_for_oauth_rotation(id, true).unwrap();
-            edit.as_any_mut().downcast_mut::<OpenAICodexProvider>().unwrap()
-                .oauth_tokens.access_token = "rotated-fixture".into();
+            edit.as_any_mut()
+                .downcast_mut::<OpenAICodexProvider>()
+                .unwrap()
+                .oauth_tokens
+                .access_token = "rotated-fixture".into();
             let during = prepare().unwrap().unwrap();
             assert_eq!(during.model.api_key, "committed-fixture");
             assert_eq!(during.instance_revision, first.instance_revision);
@@ -2800,27 +2837,56 @@ mod tests {
         assert!(rotated.ensure_current(&gcx).now_or_never().unwrap().is_ok());
 
         rotated.expires_at = 1;
-        assert!(rotated.ensure_current(&gcx).now_or_never().unwrap().is_err());
+        assert!(rotated
+            .ensure_current(&gcx)
+            .now_or_never()
+            .unwrap()
+            .is_err());
         let current = prepare().unwrap().unwrap();
-        registry.get_mut(id).unwrap().set_model_enabled("fixture", false);
+        registry
+            .get_mut(id)
+            .unwrap()
+            .set_model_enabled("fixture", false);
         assert_eq!(registry.auth_epoch(id), Some(epoch));
-        assert!(current.ensure_current(&gcx).now_or_never().unwrap().is_err());
-        assert!(prepare().is_err(), "old model pins the previous destination");
+        assert!(current
+            .ensure_current(&gcx)
+            .now_or_never()
+            .unwrap()
+            .is_err());
+        assert!(
+            prepare().is_err(),
+            "old model pins the previous destination"
+        );
 
         let mut updated_model = model.clone();
         updated_model.provider_caps_revision = registry.instance_caps_revision(id);
         let current = prepare_oauth_dispatch_receipt(&gcx, &updated_model)
-            .now_or_never().unwrap().unwrap().unwrap();
+            .now_or_never()
+            .unwrap()
+            .unwrap()
+            .unwrap();
         {
             let mut edit = registry.get_mut_for_oauth_rotation(id, false).unwrap();
-            edit.as_any_mut().downcast_mut::<OpenAICodexProvider>().unwrap()
-                .oauth_tokens.access_token = "different-identity-fixture".into();
+            edit.as_any_mut()
+                .downcast_mut::<OpenAICodexProvider>()
+                .unwrap()
+                .oauth_tokens
+                .access_token = "different-identity-fixture".into();
         }
         assert_ne!(registry.auth_epoch(id), Some(epoch));
-        assert!(current.ensure_current(&gcx).now_or_never().unwrap().is_err());
+        assert!(current
+            .ensure_current(&gcx)
+            .now_or_never()
+            .unwrap()
+            .is_err());
         updated_model.provider_caps_revision = registry.instance_caps_revision(id);
-        assert!(prepare_oauth_dispatch_receipt(&gcx, &updated_model)
-            .now_or_never().unwrap().is_err(), "stale authority cannot use the replacement bearer");
+        assert!(
+            prepare_oauth_dispatch_receipt(&gcx, &updated_model)
+                .now_or_never()
+                .unwrap()
+                .is_err(),
+            "stale authority cannot use the replacement bearer"
+        );
     }
 
     #[test]
@@ -2829,11 +2895,26 @@ mod tests {
         use std::time::Duration;
         let now = 1_000_000;
         let future = now + REFRESH_BEFORE_EXPIRY_MS + 7_000;
-        assert_eq!(next_oauth_refresh_delay(std::iter::empty(), now, false), None);
-        assert_eq!(next_oauth_refresh_delay([future + 4_000, future].into_iter(), now, false), Some(Duration::from_secs(7)));
-        assert_eq!(next_oauth_refresh_delay([0, future].into_iter(), now, false), Some(Duration::ZERO));
-        assert_eq!(next_oauth_refresh_delay([0, future].into_iter(), now, true), Some(Duration::from_secs(7)));
-        assert_eq!(next_oauth_refresh_delay([0].into_iter(), now, true), Some(REFRESH_RETRY_DELAY));
+        assert_eq!(
+            next_oauth_refresh_delay(std::iter::empty(), now, false),
+            None
+        );
+        assert_eq!(
+            next_oauth_refresh_delay([future + 4_000, future].into_iter(), now, false),
+            Some(Duration::from_secs(7))
+        );
+        assert_eq!(
+            next_oauth_refresh_delay([0, future].into_iter(), now, false),
+            Some(Duration::ZERO)
+        );
+        assert_eq!(
+            next_oauth_refresh_delay([0, future].into_iter(), now, true),
+            Some(Duration::from_secs(7))
+        );
+        assert_eq!(
+            next_oauth_refresh_delay([0].into_iter(), now, true),
+            Some(REFRESH_RETRY_DELAY)
+        );
     }
 
     #[tokio::test]

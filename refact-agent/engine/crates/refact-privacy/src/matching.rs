@@ -242,13 +242,21 @@ fn canonical_pattern_aliases(pattern: &str) -> Vec<String> {
 impl PrivacyPolicy {
     pub fn compile(&self) -> Result<CompiledPolicy, PolicyError> {
         let user_rules_disabled = self.enabled == Some(false);
-        let user_zones = if user_rules_disabled { &[][..] } else { self.zones.as_slice() };
+        let user_zones = if user_rules_disabled {
+            &[][..]
+        } else {
+            self.zones.as_slice()
+        };
         let mut zones = Vec::with_capacity(user_zones.len() + 2);
         let mut blocked = compile_patterns(&crate::builtin::deny_patterns())?
             .into_iter()
             .map(|pattern| PrefixedPattern::new(pattern).requiring(crate::builtin::PROFILES_DIR))
             .collect::<Vec<_>>();
-        let user_blocked = if user_rules_disabled { &[][..] } else { self.blocked.as_slice() };
+        let user_blocked = if user_rules_disabled {
+            &[][..]
+        } else {
+            self.blocked.as_slice()
+        };
         blocked.extend(compile_zone_patterns(user_blocked)?);
         zones.push(CompiledZone {
             zone: Zone {
@@ -555,9 +563,7 @@ fn effective_zone(zones: &[(usize, &Zone)]) -> Option<Zone> {
         });
     let name = zones
         .iter()
-        .filter(|(_, zone)| {
-            same_destinations(&zone.send_to, &send_to)
-        })
+        .filter(|(_, zone)| same_destinations(&zone.send_to, &send_to))
         .min_by_key(|(index, _)| *index)
         .map(|(_, zone)| zone.name.clone())
         .unwrap_or_else(|| {
@@ -778,16 +784,8 @@ mod tests {
                     let mut zones = vec![
                         zone("duplicate", &["early.txt"], &["a", "b"]),
                         zone("normal", &normal_patterns, &["*"]),
-                        zone(
-                            "other",
-                            &["other.txt"],
-                            &["b"],
-                        ),
-                        zone(
-                            "duplicate",
-                            &["late.txt", "café.txt"],
-                            &["b"],
-                        ),
+                        zone("other", &["other.txt"], &["b"]),
+                        zone("duplicate", &["late.txt", "café.txt"], &["b"]),
                     ];
                     if reversed {
                         zones.reverse();
@@ -1172,11 +1170,7 @@ mod tests {
             let compiled = policy(vec![
                 zone("first", &["first/*"], &["a", "b"]),
                 zone("normal", &normal_patterns, &["*"]),
-                zone(
-                    "second",
-                    &["second/*", "café.txt"],
-                    &["b", "c"],
-                ),
+                zone("second", &["second/*", "café.txt"], &["b", "c"]),
                 zone("duplicate", &["x.txt"], &["a"]),
                 zone("duplicate", &["never"], &[]),
             ])
@@ -1279,11 +1273,7 @@ mod tests {
     #[test]
     fn later_duplicate_name_keeps_matched_zone_and_first_name_order() {
         let compiled = policy(vec![
-            zone(
-                "duplicate",
-                &["early.txt"],
-                &["a", "b"],
-            ),
+            zone("duplicate", &["early.txt"], &["a", "b"]),
             zone("other", &["other.txt"], &["b"]),
             zone("duplicate", &["late.txt"], &["b"]),
         ])
@@ -2053,13 +2043,9 @@ mod tests {
         std::os::unix::fs::symlink(&real, &spelling).unwrap();
         std::os::unix::fs::symlink(&secret, &indirect).unwrap();
         let pattern = spelling.join("Secret.txt").to_string_lossy().into_owned();
-        let compiled = policy(vec![zone(
-            "guarded",
-            &[&pattern],
-            &[],
-        )])
-        .compile()
-        .unwrap();
+        let compiled = policy(vec![zone("guarded", &[&pattern], &[])])
+            .compile()
+            .unwrap();
 
         for path in [&indirect, &secret, &spelling.join("Secret.txt")] {
             let zone = compiled.zone_for_path(path);

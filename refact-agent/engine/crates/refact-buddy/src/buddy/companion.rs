@@ -58,7 +58,12 @@ struct Source {
     created_at: String,
 }
 
-async fn source(gcx: Arc<GlobalContext>, root: &PathBuf, id: &str, model_id: Option<&str>) -> Result<Source, String> {
+async fn source(
+    gcx: Arc<GlobalContext>,
+    root: &PathBuf,
+    id: &str,
+    model_id: Option<&str>,
+) -> Result<Source, String> {
     crate::chat::trajectories::validate_trajectory_id(id).map_err(|e| e.message)?;
     let live = gcx.chat_sessions.read().await.get(id).cloned();
     let result = if let Some(live) = live {
@@ -298,13 +303,16 @@ fn public_companion_history(
     history: Vec<ChatMessage>,
     destination: &refact_privacy::DestinationId,
 ) -> Vec<ChatMessage> {
-    let mut history = history.into_iter().filter(|message| {
-        matches!(message.role.as_str(), "user" | "assistant" | "tool")
-            && !refact_core::chat_types::is_never_model_visible(message)
-            && !message.extra.contains_key("privacy_shell")
-            && !message.extra.contains_key("compression")
-            && crate::coordination::capsule::sendable_to(message, destination)
-    }).peekable();
+    let mut history = history
+        .into_iter()
+        .filter(|message| {
+            matches!(message.role.as_str(), "user" | "assistant" | "tool")
+                && !refact_core::chat_types::is_never_model_visible(message)
+                && !message.extra.contains_key("privacy_shell")
+                && !message.extra.contains_key("compression")
+                && crate::coordination::capsule::sendable_to(message, destination)
+        })
+        .peekable();
     let mut public = Vec::new();
     while let Some(message) = history.next() {
         if !matches!(message.role.as_str(), "user" | "assistant") {
@@ -317,10 +325,15 @@ fn public_companion_history(
             let mut results = Vec::new();
             while history.peek().is_some_and(|message| message.role == "tool") {
                 let result = history.next().unwrap();
-                if python_calls.clone().any(|call| call.id == result.tool_call_id)
-                    && !results.iter().any(|seen: &ChatMessage| seen.tool_call_id == result.tool_call_id)
+                if python_calls
+                    .clone()
+                    .any(|call| call.id == result.tool_call_id)
+                    && !results
+                        .iter()
+                        .any(|seen: &ChatMessage| seen.tool_call_id == result.tool_call_id)
                 {
-                    let mut clean = ChatMessage::new("tool".into(), result.content.content_text_only());
+                    let mut clean =
+                        ChatMessage::new("tool".into(), result.content.content_text_only());
                     clean.tool_call_id = result.tool_call_id;
                     clean.tool_failed = result.tool_failed;
                     results.push(clean);
@@ -328,7 +341,10 @@ fn public_companion_history(
             }
             let calls: Vec<_> = python_calls
                 .filter(|call| results.iter().any(|result| result.tool_call_id == call.id))
-                .map(|call| ChatToolCall { extra_content: None, ..call.clone() })
+                .map(|call| ChatToolCall {
+                    extra_content: None,
+                    ..call.clone()
+                })
                 .collect();
             if !calls.is_empty() {
                 clean.tool_calls = Some(calls);
@@ -424,9 +440,15 @@ mod tests {
         .unwrap();
         assert_eq!(messages.len(), 5);
         assert_eq!(messages[0].role, "system");
-        assert_eq!(messages[0].content.content_text_only(), crate::chat::prompts::BASE_SYSTEM_PROMPT);
+        assert_eq!(
+            messages[0].content.content_text_only(),
+            crate::chat::prompts::BASE_SYSTEM_PROMPT
+        );
         assert_eq!(messages[1].role, "cd_instruction");
-        assert!(messages[1].content.content_text_only().contains("read-only companion"));
+        assert!(messages[1]
+            .content
+            .content_text_only()
+            .contains("read-only companion"));
         assert_eq!(messages[3].content.content_text_only(), "question");
         assert_eq!(messages[4].content.content_text_only(), "answer");
         assert!(!serde_json::to_string(&messages)
@@ -438,9 +460,12 @@ mod tests {
 
     #[test]
     fn companion_retains_only_completed_visible_python_exchanges() {
-        let call = |id, name| serde_json::from_value(serde_json::json!({
-            "id": id, "type": "function", "function": {"name": name, "arguments": "{}"}
-        })).unwrap();
+        let call = |id, name| {
+            serde_json::from_value(serde_json::json!({
+                "id": id, "type": "function", "function": {"name": name, "arguments": "{}"}
+            }))
+            .unwrap()
+        };
         let result = |id: &str, text| ChatMessage {
             tool_call_id: id.into(),
             tool_failed: Some(true),
@@ -448,19 +473,24 @@ mod tests {
         };
         let mut assistant = ChatMessage::new("assistant".into(), "".into());
         assistant.tool_calls = Some(vec![
-            call("python-ok", "python"), call("python-open", "python"),
-            call("old-host", "shell"), call("hidden", "python"),
+            call("python-ok", "python"),
+            call("python-open", "python"),
+            call("old-host", "shell"),
+            call("hidden", "python"),
         ]);
         let mut hidden_result = result("hidden", "HIDDEN_RESULT".into());
         hidden_result.extra.insert("_ui_only".into(), true.into());
-        let output = public_companion_history(vec![
-            assistant,
-            ChatMessage::new("error".into(), "HIDDEN_NOTICE".into()),
-            result("python-ok", "Python reported an error".into()),
-            result("old-host", "OLD_HOST_OUTPUT".into()),
-            hidden_result,
-            ChatMessage::new("user".into(), "Continue?".into()),
-        ], &crate::privacy::records::provider_destination("test/model").id);
+        let output = public_companion_history(
+            vec![
+                assistant,
+                ChatMessage::new("error".into(), "HIDDEN_NOTICE".into()),
+                result("python-ok", "Python reported an error".into()),
+                result("old-host", "OLD_HOST_OUTPUT".into()),
+                hidden_result,
+                ChatMessage::new("user".into(), "Continue?".into()),
+            ],
+            &crate::privacy::records::provider_destination("test/model").id,
+        );
 
         assert_eq!(output.len(), 3);
         let calls = output[0].tool_calls.as_ref().unwrap();
@@ -468,7 +498,10 @@ mod tests {
         assert_eq!(calls[0].id, "python-ok");
         assert_eq!(output[1].tool_call_id, "python-ok");
         assert_eq!(output[1].tool_failed, Some(true));
-        assert_eq!(output[1].content.content_text_only(), "Python reported an error");
+        assert_eq!(
+            output[1].content.content_text_only(),
+            "Python reported an error"
+        );
         assert_eq!(output[2].role, "user");
     }
 
@@ -603,6 +636,5 @@ mod tests {
         assert!(wire.contains("evidence-id"));
         assert!(!wire.contains("HIDDEN_"));
         assert!(!wire.contains("WITHHELD_"));
-
     }
 }

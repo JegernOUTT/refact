@@ -158,10 +158,10 @@ pub async fn handle_v1_git_commit(
                     "commit_oid": oid_str,
                 }));
                 let buddy_title = format!("Committed: {}", pname);
-                crate::app_state::AppState::from_gcx(gcx.clone()).await
+                crate::app_state::AppState::from_gcx(gcx.clone())
+                    .await
                     .buddy_event_sink
-                    .apply_mutation(
-                    refact_buddy_core::types::BuddyMutation {
+                    .apply_mutation(refact_buddy_core::types::BuddyMutation {
                         runtime_event: Some(refact_buddy_core::types::make_runtime_event(
                             "git_commit",
                             &buddy_title,
@@ -182,9 +182,8 @@ pub async fn handle_v1_git_commit(
                             failure_summary: None,
                         }),
                         mood: Some("proud".to_string()),
-                    },
-                )
-                .await;
+                    })
+                    .await;
             }
         }
     }

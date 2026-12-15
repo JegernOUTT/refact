@@ -466,7 +466,10 @@ mod tests {
         assert!(woken.try_recv().is_err());
         drop(lease.close());
         woken.recv_timeout(BOUND).unwrap();
-        assert_eq!(waiting.poll(&mut cx), Poll::Ready(Err(LeaseError::Poisoned)));
+        assert_eq!(
+            waiting.poll(&mut cx),
+            Poll::Ready(Err(LeaseError::Poisoned))
+        );
     }
 
     #[test]

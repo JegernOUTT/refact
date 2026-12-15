@@ -171,7 +171,15 @@ fn spawn_process_subscription(
     cancellation: CancellationToken,
 ) -> JoinHandle<()> {
     tokio::spawn(async move {
-        run_process_subscription(gcx, exec_registry, process_id, chat_id, config, cancellation).await;
+        run_process_subscription(
+            gcx,
+            exec_registry,
+            process_id,
+            chat_id,
+            config,
+            cancellation,
+        )
+        .await;
     })
 }
 
@@ -208,8 +216,15 @@ async fn run_process_subscription(
         }
         state.finalize_ready_summary(Instant::now());
         if state.has_events() || state.pending_delivery.is_some() {
-            let flushing = flush_events(&app, &chat_id, &process_id, push,
-                &mut state.events, &mut state.pending_delivery, cancellation.clone());
+            let flushing = flush_events(
+                &app,
+                &chat_id,
+                &process_id,
+                push,
+                &mut state.events,
+                &mut state.pending_delivery,
+                cancellation.clone(),
+            );
             let flushed = tokio::select! {
                 biased;
                 _ = cancellation.cancelled() => return,
@@ -232,7 +247,10 @@ async fn run_process_subscription(
         if input_finished {
             return;
         }
-        let summary_at = state.active_summary.as_ref().map(|summary| summary.started_at + RATE_LIMIT_WINDOW);
+        let summary_at = state
+            .active_summary
+            .as_ref()
+            .map(|summary| summary.started_at + RATE_LIMIT_WINDOW);
         let summary_deadline = async {
             match summary_at {
                 Some(at) => tokio::time::sleep_until(at).await,
@@ -546,7 +564,6 @@ async fn flush_events(
             }
             Err(error) => {
                 tracing::warn!(%chat_id, %process_id, "subscription delivery retained: {error}");
-
             }
         }
     }

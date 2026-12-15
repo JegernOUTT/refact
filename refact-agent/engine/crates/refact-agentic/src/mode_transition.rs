@@ -578,10 +578,15 @@ pub async fn assemble_reconstruction_with_mandatory(
         decisions.handoff_message
     );
     let continuation_symbols = text_symbols(&continuation);
-    if enforce_symbol_budget && mandatory_symbols.saturating_add(continuation_symbols) > budget.total_symbols {
+    if enforce_symbol_budget
+        && mandatory_symbols.saturating_add(continuation_symbols) > budget.total_symbols
+    {
         return Err("Mandatory controls and continuation exceed reconstruction budget".into());
     }
-    let available = budget.total_symbols.saturating_sub(mandatory_symbols).saturating_sub(continuation_symbols);
+    let available = budget
+        .total_symbols
+        .saturating_sub(mandatory_symbols)
+        .saturating_sub(continuation_symbols);
     let narrative_budget = TransitionContextBudget {
         total_symbols: available,
         files_symbols: budget.files_symbols.min(available / 2),
@@ -1147,7 +1152,9 @@ fn synthesized_goal_content(messages: &[ChatMessage], base: &ChatMessage) -> Str
     let base = base.content.content_text_only();
     let notes = messages
         .iter()
-        .filter(|message| is_goal_delta_event(message) && !refact_chat_api::goal_role::is_task_delta(message))
+        .filter(|message| {
+            is_goal_delta_event(message) && !refact_chat_api::goal_role::is_task_delta(message)
+        })
         .map(|message| message.content.content_text_only())
         .collect::<Vec<_>>();
     if notes.is_empty() {
@@ -2148,7 +2155,10 @@ mod tests {
             )
         };
         let error = rebuild(true).await.unwrap_err();
-        assert_eq!(error, "Mandatory controls and continuation exceed reconstruction budget");
+        assert_eq!(
+            error,
+            "Mandatory controls and continuation exceed reconstruction budget"
+        );
         let rebuilt = rebuild(false).await.unwrap();
         assert_eq!(rebuilt.len(), 2);
         assert!(rebuilt[0].content.content_text_only().contains(&summary));
@@ -2212,7 +2222,14 @@ mod tests {
         .unwrap();
         assert_eq!(
             rebuilt.iter().map(|m| m.role.as_str()).collect::<Vec<_>>(),
-            ["user", "user", "event", "plan", "context_file", "context_file"]
+            [
+                "user",
+                "user",
+                "event",
+                "plan",
+                "context_file",
+                "context_file"
+            ]
         );
         let transcript = rebuilt[0].content.content_text_only();
         let request = transcript.find("Original request").unwrap();
@@ -2220,7 +2237,10 @@ mod tests {
         let result = transcript.find("Tool: `knowledge`").unwrap();
         assert!(request < call && call < result);
         assert!(transcript.contains(&format!("Found {memory}")));
-        assert!(rebuilt[1].content.content_text_only().contains("Run verification"));
+        assert!(rebuilt[1]
+            .content
+            .content_text_only()
+            .contains("Run verification"));
         assert_eq!(rebuilt[2].extra, snapshot.extra);
         assert_eq!(rebuilt[3].content.content_text_only(), "Exact plan");
         for (message, (path, content)) in rebuilt[4..]

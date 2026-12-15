@@ -75,18 +75,33 @@ struct RecentQuestionView {
     status: Option<PendingQuestionStatus>,
 }
 
-pub(crate) async fn loaded_sessions(app: &AppState) -> Vec<(String, std::sync::Arc<tokio::sync::Mutex<crate::chat::types::ChatSession>>)> {
-    let mut rows: Vec<_> = app.chat.sessions.read().await.iter()
-        .map(|(id, session)| (id.clone(), session.clone())).collect();
+pub(crate) async fn loaded_sessions(
+    app: &AppState,
+) -> Vec<(
+    String,
+    std::sync::Arc<tokio::sync::Mutex<crate::chat::types::ChatSession>>,
+)> {
+    let mut rows: Vec<_> = app
+        .chat
+        .sessions
+        .read()
+        .await
+        .iter()
+        .map(|(id, session)| (id.clone(), session.clone()))
+        .collect();
     rows.sort_by(|a, b| a.0.cmp(&b.0));
     rows
 }
 
 pub(crate) fn fits_budget(row: &impl Serialize, used: &mut usize) -> bool {
     const MAX_ROWS_BYTES: usize = 192 * 1024;
-    let Ok(encoded) = serde_json::to_vec(row) else { return false };
+    let Ok(encoded) = serde_json::to_vec(row) else {
+        return false;
+    };
     let next = *used + encoded.len() + 1;
-    if next > MAX_ROWS_BYTES { return false; }
+    if next > MAX_ROWS_BYTES {
+        return false;
+    }
     *used = next;
     true
 }
@@ -95,7 +110,11 @@ pub(crate) fn fits_budget(row: &impl Serialize, used: &mut usize) -> bool {
 /// question sets with a shared 192 KiB encoded row budget.
 pub(crate) async fn build_decisions(app: &AppState, root: &str) -> NativeDecisionSnapshot {
     let mut snapshot = NativeDecisionSnapshot {
-        status: if root.is_empty() { "unavailable" } else { "ready" },
+        status: if root.is_empty() {
+            "unavailable"
+        } else {
+            "ready"
+        },
         project_root: root.into(),
         coverage: "loaded_native_sessions",
         truncated: false,
@@ -103,20 +122,35 @@ pub(crate) async fn build_decisions(app: &AppState, root: &str) -> NativeDecisio
         recent: Vec::new(),
         commit_notices: Vec::new(),
     };
-    if root.is_empty() { return snapshot; }
+    if root.is_empty() {
+        return snapshot;
+    }
     let filter = crate::buddy::attribution::BuddyRootFilter::new(
-        app.gcx.clone(), std::path::Path::new(root),
-    ).await;
+        app.gcx.clone(),
+        std::path::Path::new(root),
+    )
+    .await;
     let mut scanned = 0;
     let mut bytes = 0;
     let mut recent = std::collections::BTreeMap::new();
     for (chat_id, session) in loaded_sessions(app).await {
-        let session = match next_native_row(app, &filter, &chat_id, &session, scanned, 200,
-            std::time::Duration::from_millis(100)).await
+        let session = match next_native_row(
+            app,
+            &filter,
+            &chat_id,
+            &session,
+            scanned,
+            200,
+            std::time::Duration::from_millis(100),
+        )
+        .await
         {
             Ok(NativeRow::Take(session)) => session,
             Ok(NativeRow::Skip) => continue,
-            Ok(NativeRow::More) => { snapshot.truncated = true; break; }
+            Ok(NativeRow::More) => {
+                snapshot.truncated = true;
+                break;
+            }
             Err(()) => {
                 snapshot.status = "busy";
                 snapshot.questions.clear();
@@ -124,8 +158,12 @@ pub(crate) async fn build_decisions(app: &AppState, root: &str) -> NativeDecisio
             }
         };
         scanned += 1;
-        if session.trajectory_dirty && snapshot.commit_notices.len() < 100 &&
-            (session.pending_questions.iter().any(|q| q.status != PendingQuestionStatus::Pending)
+        if session.trajectory_dirty
+            && snapshot.commit_notices.len() < 100
+            && (session
+                .pending_questions
+                .iter()
+                .any(|q| q.status != PendingQuestionStatus::Pending)
                 || !session.native_decision_receipts.is_empty())
         {
             let mut notice = Box::pin(session.trajectory_commit_notify.clone().notified_owned());
@@ -135,7 +173,9 @@ pub(crate) async fn build_decisions(app: &AppState, root: &str) -> NativeDecisio
         for question in &session.pending_questions {
             if question.status == PendingQuestionStatus::Pending {
                 let row = NativeQuestionView {
-                    project_root: root.into(), chat_id: chat_id.clone(), question: question.clone(),
+                    project_root: root.into(),
+                    chat_id: chat_id.clone(),
+                    question: question.clone(),
                 };
                 if snapshot.questions.len() == 100 || !fits_budget(&row, &mut bytes) {
                     snapshot.truncated = true;
@@ -144,24 +184,45 @@ pub(crate) async fn build_decisions(app: &AppState, root: &str) -> NativeDecisio
                 }
                 continue;
             }
-            let key = (question.asked_at_ms, chat_id.clone(), question.tool_call_id.clone());
+            let key = (
+                question.asked_at_ms,
+                chat_id.clone(),
+                question.tool_call_id.clone(),
+            );
             if recent.len() == 64 {
                 snapshot.truncated = true;
-                if recent.first_key_value().is_some_and(|(oldest, _)| *oldest >= key) { continue; }
+                if recent
+                    .first_key_value()
+                    .is_some_and(|(oldest, _)| *oldest >= key)
+                {
+                    continue;
+                }
                 recent.pop_first();
             }
             let durable = !session.trajectory_dirty;
-            recent.insert(key, RecentQuestionView {
-                project_root: root.into(), chat_id: chat_id.clone(),
-                tool_call_id: question.tool_call_id.clone(), asked_at_ms: question.asked_at_ms,
-                durable,
-                resolution_id: if durable { question.resolution_id.clone() } else { None },
-                status: durable.then(|| question.status.clone()),
-            });
+            recent.insert(
+                key,
+                RecentQuestionView {
+                    project_root: root.into(),
+                    chat_id: chat_id.clone(),
+                    tool_call_id: question.tool_call_id.clone(),
+                    asked_at_ms: question.asked_at_ms,
+                    durable,
+                    resolution_id: if durable {
+                        question.resolution_id.clone()
+                    } else {
+                        None
+                    },
+                    status: durable.then(|| question.status.clone()),
+                },
+            );
         }
     }
     for (_, row) in recent.into_iter().rev() {
-        if !fits_budget(&row, &mut bytes) { snapshot.truncated = true; break; }
+        if !fits_budget(&row, &mut bytes) {
+            snapshot.truncated = true;
+            break;
+        }
         snapshot.recent.push(row);
     }
     snapshot
@@ -326,7 +387,10 @@ pub async fn handle_question_answer(
 }
 
 #[cfg(test)]
-pub(crate) async fn native_snapshot(app: &AppState, topic: refact_runtime_api::event_bus::Topic) -> serde_json::Value {
+pub(crate) async fn native_snapshot(
+    app: &AppState,
+    topic: refact_runtime_api::event_bus::Topic,
+) -> serde_json::Value {
     use crate::event_bus::buddy::common::test_support::Probe;
     // A diagnostic bound far above what a loaded machine needs: a live connection that never
     // sends the snapshot fails here (closing the probe) instead of hanging the test.
@@ -339,7 +403,9 @@ pub(crate) async fn native_snapshot(app: &AppState, topic: refact_runtime_api::e
         // machine takes (a closed connection fails the probe at once).
         loop {
             let record = probe.next_data().await;
-            if record.data_type == refact_runtime_api::event_bus::DataType::Snapshot { return record.payload; }
+            if record.data_type == refact_runtime_api::event_bus::DataType::Snapshot {
+                return record.payload;
+            }
         }
     };
     tokio::time::timeout(WATCHDOG, snapshot)
@@ -421,27 +487,46 @@ mod tests {
 
         use refact_runtime_api::event_bus::Topic;
         let projection = native_snapshot(&app, Topic::BuddyDecisions).await;
-        assert_eq!(projection["project_root"], buddy_root.to_string_lossy().as_ref());
+        assert_eq!(
+            projection["project_root"],
+            buddy_root.to_string_lossy().as_ref()
+        );
         assert_eq!(projection["questions"].as_array().unwrap().len(), 1);
         assert_eq!(projection["questions"][0]["chat_id"], "buddy-chat");
-        assert_eq!(projection["questions"][0]["project_root"], projection["project_root"]);
+        assert_eq!(
+            projection["questions"][0]["project_root"],
+            projection["project_root"]
+        );
         let work = native_snapshot(&app, Topic::BuddyWork).await;
         assert_eq!(work["project_root"], projection["project_root"]);
         assert_eq!(work["sessions"].as_array().unwrap().len(), 1);
         assert_eq!(work["sessions"][0]["chat_id"], "buddy-chat");
         for project_root in [extra.as_path(), buddy_root.as_path()] {
-            let err = handle_question_answer(State(app.clone()),
+            let err = handle_question_answer(
+                State(app.clone()),
                 Path(("extra-chat".into(), "extra-chat-question".into())),
                 axum::Json(DecisionAnswerRequest {
-                    project_root: project_root.to_string_lossy().into_owned(), asked_at_ms: 1,
-                    client_request_id: "test".into(), answers: Vec::new(), response: None,
-                })).await.unwrap_err();
+                    project_root: project_root.to_string_lossy().into_owned(),
+                    asked_at_ms: 1,
+                    client_request_id: "test".into(),
+                    answers: Vec::new(),
+                    response: None,
+                }),
+            )
+            .await
+            .unwrap_err();
             assert_eq!(err.status_code, StatusCode::CONFLICT);
         }
         *gcx.documents_state.workspace_folders.lock().unwrap() = vec![extra.clone()];
-        assert_eq!(decision_root(&app).await.unwrap_err().status_code, StatusCode::SERVICE_UNAVAILABLE);
+        assert_eq!(
+            decision_root(&app).await.unwrap_err().status_code,
+            StatusCode::SERVICE_UNAVAILABLE
+        );
         *gcx.documents_state.workspace_folders.lock().unwrap() = vec![];
-        assert_eq!(decision_root(&app).await.unwrap_err().status_code, StatusCode::SERVICE_UNAVAILABLE);
+        assert_eq!(
+            decision_root(&app).await.unwrap_err().status_code,
+            StatusCode::SERVICE_UNAVAILABLE
+        );
     }
 
     #[tokio::test]
@@ -496,24 +581,42 @@ mod tests {
         use crate::event_bus::buddy::common::test_support::Probe;
         use refact_runtime_api::event_bus::Topic;
         let dir = tempfile::tempdir().unwrap();
-        let gcx = crate::global_context::tests::make_test_gcx_with_dirs(dir.path().join("cache"), dir.path().join("config")).await;
+        let gcx = crate::global_context::tests::make_test_gcx_with_dirs(
+            dir.path().join("cache"),
+            dir.path().join("config"),
+        )
+        .await;
         *gcx.documents_state.workspace_folders.lock().unwrap() = vec![dir.path().to_path_buf()];
         let app = AppState::from_gcx(gcx.clone()).await;
         let mut chat = ChatSession::new("buddy-decision".into());
         chat.work_project_root = Some(dir.path().to_path_buf());
         chat.thread.mode = "buddy".into();
         chat.thread.buddy_meta = Some(refact_chat_api::BuddyThreadMeta {
-            is_buddy_chat: true, buddy_chat_kind: "investigation".into(), workflow_id: None,
-            source_chat_id: None, source_project: None, source_created_at: None,
+            is_buddy_chat: true,
+            buddy_chat_kind: "investigation".into(),
+            workflow_id: None,
+            source_chat_id: None,
+            source_project: None,
+            source_created_at: None,
         });
         let chat = Arc::new(Mutex::new(chat));
-        app.chat.sessions.write().await.insert("buddy-decision".into(), chat.clone());
+        app.chat
+            .sessions
+            .write()
+            .await
+            .insert("buddy-decision".into(), chat.clone());
         let initial = native_snapshot(&app, Topic::BuddyDecisions).await;
         assert_eq!(initial["questions"], serde_json::json!([]));
         let mut probe = Probe::open(&gcx, "buddy-save").await;
-        probe.subscribe(&gcx, &[Topic::BuddyDecisions]).await.unwrap();
+        probe
+            .subscribe(&gcx, &[Topic::BuddyDecisions])
+            .await
+            .unwrap();
         assert_eq!(probe.next_data().await.payload, initial);
-        chat.lock().await.register_pending_questions(pending_question("new-question")).unwrap();
+        chat.lock()
+            .await
+            .register_pending_questions(pending_question("new-question"))
+            .unwrap();
         let next = std::time::Duration::from_secs(5);
         let pending = probe.next_data_within(next).await.unwrap().payload;
         assert_eq!(pending["questions"][0]["question"]["status"], "pending");
@@ -523,7 +626,11 @@ mod tests {
         assert_eq!(before["recent"][0]["status"], serde_json::Value::Null);
         let mut trajectory = app.chat.trajectory_events_tx.subscribe();
         crate::chat::trajectories::wait_live_writer_for_test(&app, &chat).await;
-        let after = probe.next_data_within(next).await.expect("Buddy commit must wake the native producer").payload;
+        let after = probe
+            .next_data_within(next)
+            .await
+            .expect("Buddy commit must wake the native producer")
+            .payload;
         assert_eq!(after["recent"][0]["durable"], true);
         assert_eq!(after["recent"][0]["status"], "cancelled");
         assert!(trajectory.try_recv().is_err());
@@ -573,18 +680,33 @@ mod tests {
         use refact_runtime_api::event_bus::Topic;
         use crate::event_bus::buddy::common::test_support::Probe;
         let mut probe = Probe::open(&app.gcx, "durable-test").await;
-        probe.subscribe(&app.gcx, &[Topic::BuddyDecisions]).await.unwrap();
+        probe
+            .subscribe(&app.gcx, &[Topic::BuddyDecisions])
+            .await
+            .unwrap();
         let projection = native_snapshot(&app, Topic::BuddyDecisions).await;
-        let next = |record: refact_runtime_api::event_bus::DataEnvelope| record.payload["status"] == "ready";
+        let next = |record: refact_runtime_api::event_bus::DataEnvelope| {
+            record.payload["status"] == "ready"
+        };
         let first = tokio::time::timeout(std::time::Duration::from_secs(5), async {
-            loop { let frame = probe.next_data().await; if next(frame.clone()) { break frame.payload; } }
-        }).await.unwrap();
+            loop {
+                let frame = probe.next_data().await;
+                if next(frame.clone()) {
+                    break frame.payload;
+                }
+            }
+        })
+        .await
+        .unwrap();
         assert_eq!(first, projection);
         let project_root = projection["project_root"].as_str().unwrap().to_owned();
         assert_eq!(projection["coverage"], "loaded_native_sessions");
         assert_eq!(projection["questions"].as_array().unwrap().len(), 1);
         assert_eq!(projection["questions"][0]["chat_id"], "native-chat");
-        assert_eq!(projection["questions"][0]["question"]["tool_call_id"], "native-question");
+        assert_eq!(
+            projection["questions"][0]["question"]["tool_call_id"],
+            "native-question"
+        );
         let invalid = handle_question_answer(
             State(app.clone()),
             Path(("native-chat".into(), "native-question".into())),
@@ -691,7 +813,11 @@ mod tests {
                 "request".into(),
             )
             .unwrap();
-        let before = probe.next_data_within(std::time::Duration::from_secs(5)).await.expect("question answer emits a projection").payload;
+        let before = probe
+            .next_data_within(std::time::Duration::from_secs(5))
+            .await
+            .expect("question answer emits a projection")
+            .payload;
         assert!(before["questions"].as_array().unwrap().is_empty());
         assert_eq!(before["recent"][0]["durable"], false);
         assert!(before["recent"][0]["status"].is_null());
@@ -700,11 +826,17 @@ mod tests {
             Some(&serde_json::Value::Null)
         );
         crate::chat::trajectories::wait_live_writer_for_test(&app, &session).await;
-        let after = probe.next_data_within(std::time::Duration::from_secs(5)).await
-            .expect("the real durable save must wake the snapshot producer").payload;
+        let after = probe
+            .next_data_within(std::time::Duration::from_secs(5))
+            .await
+            .expect("the real durable save must wake the snapshot producer")
+            .payload;
         assert!(after["questions"].as_array().unwrap().is_empty());
         assert_eq!(after["recent"][0]["durable"], true);
         assert_eq!(after["recent"][0]["status"], "answered");
-        assert_eq!(after["recent"][0]["resolution_id"].as_str(), Some("request"));
+        assert_eq!(
+            after["recent"][0]["resolution_id"].as_str(),
+            Some("request")
+        );
     }
 }

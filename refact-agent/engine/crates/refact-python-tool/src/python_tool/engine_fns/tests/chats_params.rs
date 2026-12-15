@@ -110,8 +110,7 @@ async fn another_tree_gets_a_risky_card_that_names_its_tree_project_and_worktree
         &app,
         "await engine('chats.set_params', chat_id='zone-d1', mode='agent')",
     )
-    .await
-    ;
+    .await;
     assert_eq!(engine.class, Class::Risky);
     let warning = engine.warning.clone().unwrap();
     assert!(
@@ -158,8 +157,7 @@ async fn another_tree_gets_a_risky_card_that_names_its_tree_project_and_worktree
         &app,
         "await engine('chats.set_params', chat_id='zone-d1', mode='debug')",
     )
-    .await
-    ;
+    .await;
     assert_eq!(engine.class, Class::Risky);
     assert!(engine
         .warning
@@ -170,8 +168,7 @@ async fn another_tree_gets_a_risky_card_that_names_its_tree_project_and_worktree
         &app,
         "await engine('chats.set_auto_approve', chat_id='zone-d1', dangerous_commands=True)",
     )
-    .await
-    ;
+    .await;
     assert_eq!(engine.class, Class::Risky);
     assert_eq!(engine.title, "change automatic approvals in another chat");
     assert!(engine
@@ -196,8 +193,7 @@ async fn another_tree_gets_a_risky_card_that_names_its_tree_project_and_worktree
         &app,
         "await engine('chats.set_params', chat_id='zone-d1', temperature=0.4)",
     )
-    .await
-    ;
+    .await;
     assert_eq!(engine.class, Class::Change);
     assert!(engine.warning.is_none());
     assert!(engine.items.iter().all(|i| i.label != "tree"));
@@ -207,8 +203,7 @@ async fn another_tree_gets_a_risky_card_that_names_its_tree_project_and_worktree
         &app,
         "await engine('chats.set_params', chat_id='zone-d1-own', mode='debug')",
     )
-    .await
-    ;
+    .await;
     assert_eq!(engine.class, Class::Risky);
     let warning = engine.warning.unwrap();
     assert!(
@@ -230,8 +225,7 @@ async fn another_tree_gets_a_risky_card_that_names_its_tree_project_and_worktree
         &app,
         "await engine('chats.set_auto_approve', chat_id='zone-d1', editing_tools=False)",
     )
-    .await
-    ;
+    .await;
     assert_eq!(
         engine.class,
         Class::Change,
@@ -300,7 +294,10 @@ async fn set_params_applies_to_busy_targets_after_their_current_turn() {
         )
         .await;
         assert_eq!(out["ok"], true, "{id}: {out}");
-        assert_eq!(out["data"]["takes_effect"], "after_current_turn", "{id}: {out}");
+        assert_eq!(
+            out["data"]["takes_effect"], "after_current_turn",
+            "{id}: {out}"
+        );
         let s = target.lock().await;
         assert_eq!(s.command_queue.len(), queued_before + 1, "{id}");
         assert_eq!(
@@ -473,8 +470,7 @@ async fn a_mode_switch_card_lists_the_rules_permissions_and_tools_that_change() 
         &app,
         "await engine('chats.set_params', chat_id='zone-mr', mode='agent')",
     )
-    .await
-    ;
+    .await;
     assert_eq!(
         shown(&engine, "permission allow_integrations"),
         (Some(json!(false)), Some(json!(true)))

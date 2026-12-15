@@ -175,7 +175,11 @@ impl RecoveryBudget {
             return;
         }
         let _gate = self.deadline_gate.lock().unwrap_or_else(|e| e.into_inner());
-        if self.deadline.set(Instant::now() + Duration::from_millis(self.policy.total_timeout_ms)).is_ok() {
+        if self
+            .deadline
+            .set(Instant::now() + Duration::from_millis(self.policy.total_timeout_ms))
+            .is_ok()
+        {
             self.revision.send_replace(());
         }
     }

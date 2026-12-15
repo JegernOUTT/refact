@@ -24,10 +24,7 @@ pub fn encode_variant(kind: &str, params: &impl Serialize) -> Option<String> {
     (variant.len() <= MAX_VARIANT_BYTES).then_some(variant)
 }
 
-pub fn decode_variant<T: DeserializeOwned + Serialize>(
-    variant: &str,
-    kind: &str,
-) -> Option<T> {
+pub fn decode_variant<T: DeserializeOwned + Serialize>(variant: &str, kind: &str) -> Option<T> {
     let encoded = variant.strip_prefix(kind)?.strip_prefix('-')?;
     let params: T = serde_json::from_slice(&URL_SAFE_NO_PAD.decode(encoded).ok()?).ok()?;
     (encode_variant(kind, &params)?.as_str() == variant).then_some(params)

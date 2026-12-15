@@ -237,8 +237,14 @@ pub(super) fn token_expiry(access_token: &str, expires_in: i64) -> i64 {
 
 pub async fn cancel_pending_callback(session_id: &str, provider: &str) {
     let mut sessions = PENDING_SESSIONS.lock().await;
-    if sessions.get(session_id).is_some_and(|session| session.provider_instance_id == provider) {
-        if let Some(listener) = sessions.remove(session_id).and_then(|session| session.callback_listener) {
+    if sessions
+        .get(session_id)
+        .is_some_and(|session| session.provider_instance_id == provider)
+    {
+        if let Some(listener) = sessions
+            .remove(session_id)
+            .and_then(|session| session.callback_listener)
+        {
             listener.abort();
         }
     }

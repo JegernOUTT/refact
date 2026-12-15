@@ -220,28 +220,42 @@ pub async fn persist_transition(
     let destination_dir = if pin.continuation && snapshot.task_meta.is_none() {
         let project = if pin.first_reply && project.is_none() {
             match snapshot.admission_scope.as_ref() {
-                Some(refact_chat_api::AdmissionScope::Project { root }) => Some(root.clone()),
+                Some(refact_chat_api::AdmissionScope::Project {
+                    root,
+                }) => Some(root.clone()),
                 Some(refact_chat_api::AdmissionScope::Global) => {
                     // An explicitly global child must not be adopted by the first open workspace.
                     return crate::chat::trajectories::save_new_continuation_snapshot(
-                        gcx.clone(), snapshot.clone(),
+                        gcx.clone(),
+                        snapshot.clone(),
                         Some(&crate::chat::trajectories::get_global_trajectories_dir(gcx).await),
-                    ).await.map_err(Into::into);
+                    )
+                    .await
+                    .map_err(Into::into);
                 }
                 None => None,
             }
         } else {
             project
         };
-        crate::chat::trajectories::continuation_destination_dir(gcx.clone(), project.as_deref(), &source_id).await?
+        crate::chat::trajectories::continuation_destination_dir(
+            gcx.clone(),
+            project.as_deref(),
+            &source_id,
+        )
+        .await?
     } else {
         None
     };
     if planner.is_none() && !transfer.transferred() {
         if pin.first_reply || destination_dir.is_some() {
             return crate::chat::trajectories::save_new_continuation_snapshot(
-                gcx, snapshot.clone(), destination_dir.as_deref(),
-            ).await.map_err(Into::into);
+                gcx,
+                snapshot.clone(),
+                destination_dir.as_deref(),
+            )
+            .await
+            .map_err(Into::into);
         }
         return save_trajectory_snapshot(gcx, snapshot.clone())
             .await
@@ -381,14 +395,19 @@ pub async fn persist_transition(
             })?;
     }
     destination.version += 1;
-    activate_transition(gcx, destination, &destination_pin, destination_dir.as_deref())
-        .await
-        .map_err(|error| {
-            TransitionCommitError::Failed(format!(
-                "Destination {} activation requires recovery: {error}",
-                snapshot.chat_id
-            ))
-        })
+    activate_transition(
+        gcx,
+        destination,
+        &destination_pin,
+        destination_dir.as_deref(),
+    )
+    .await
+    .map_err(|error| {
+        TransitionCommitError::Failed(format!(
+            "Destination {} activation requires recovery: {error}",
+            snapshot.chat_id
+        ))
+    })
 }
 
 #[cfg(test)]

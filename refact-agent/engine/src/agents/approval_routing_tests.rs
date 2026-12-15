@@ -453,23 +453,30 @@ async fn start_parent_runner(fixture: &Fixture) -> String {
     use crate::agents::types::{BgAgentKind, CreateAgentRequest};
 
     let app = &fixture.app;
-    let (runner, _, _) = app.agents.create(CreateAgentRequest {
-        parent_chat_id: "grandparent".into(),
-        parent_root_chat_id: Some("grandparent".into()),
-        parent_tool_call_id: None,
-        kind: BgAgentKind::Subagent,
-        config_name: "test".into(),
-        title: "parent runner".into(),
-        prompt: "test".into(),
-        target_files: vec![],
-        model: "test/model".into(),
-        model_type: None,
-        goal_summary: None,
-        plan_present: false,
-        worktree_id: None,
-        worktree_branch: None,
-    }).await.unwrap();
-    app.agents.mark_running(&runner.agent_id, "parent".into()).await.unwrap();
+    let (runner, _, _) = app
+        .agents
+        .create(CreateAgentRequest {
+            parent_chat_id: "grandparent".into(),
+            parent_root_chat_id: Some("grandparent".into()),
+            parent_tool_call_id: None,
+            kind: BgAgentKind::Subagent,
+            config_name: "test".into(),
+            title: "parent runner".into(),
+            prompt: "test".into(),
+            target_files: vec![],
+            model: "test/model".into(),
+            model_type: None,
+            goal_summary: None,
+            plan_present: false,
+            worktree_id: None,
+            worktree_branch: None,
+        })
+        .await
+        .unwrap();
+    app.agents
+        .mark_running(&runner.agent_id, "parent".into())
+        .await
+        .unwrap();
     runner.agent_id
 }
 
@@ -481,11 +488,22 @@ async fn approval_notice_stays_in_the_live_parent_runner_queue() {
     let parent = parent(&fixture, true).await;
     let app = &fixture.app;
     let runner_id = start_parent_runner(&fixture).await;
-    app.agents.enqueue_delivery(&runner_id, PendingDelivery::with_id(
-        "older-runner-message",
-        vec![crate::call_validation::ChatMessage::new("user".into(), "older".into())],
-        PushMode::Append, "test", false,
-    )).await.unwrap();
+    app.agents
+        .enqueue_delivery(
+            &runner_id,
+            PendingDelivery::with_id(
+                "older-runner-message",
+                vec![crate::call_validation::ChatMessage::new(
+                    "user".into(),
+                    "older".into(),
+                )],
+                PushMode::Append,
+                "test",
+                false,
+            ),
+        )
+        .await
+        .unwrap();
 
     let call = fixture.call("shell");
     let mut approval = Box::pin(request(app, &fixture.ccx, &call, "needs approval"));
@@ -495,15 +513,18 @@ async fn approval_notice_stays_in_the_live_parent_runner_queue() {
             assert!(futures::poll!(approval.as_mut()).is_pending());
             let session = parent.lock().await;
             if session.runner_pending_deliveries.len() == 2 {
-                assert!(!session.messages.iter().any(|message| {
-                    message.content.content_text_only().contains(&pending.id)
-                }));
+                assert!(!session
+                    .messages
+                    .iter()
+                    .any(|message| { message.content.content_text_only().contains(&pending.id) }));
                 break;
             }
             drop(session);
             tokio::task::yield_now().await;
         }
-    }).await.expect("approval must reach the live runner queue");
+    })
+    .await
+    .expect("approval must reach the live runner queue");
 
     let mut state = parent.lock().await;
     assert_eq!(state.pending_deliveries_for_snapshot().len(), 1);
@@ -522,22 +543,55 @@ async fn approval_notice_stays_in_the_live_parent_runner_queue() {
     let notice_id = notice.id.clone();
     state.set_runtime_state(crate::chat::types::SessionState::Idle, None);
     let lease = state
-        .claim_runner("parent-delivery".into(), app.agents.abort_flag(&runner_id).await.unwrap())
+        .claim_runner(
+            "parent-delivery".into(),
+            app.agents.abort_flag(&runner_id).await.unwrap(),
+        )
         .unwrap();
     let mut messages = Vec::new();
     assert!(crate::subchat::append_authorized_runner_batch(
-        app, &runner_id, "parent", Some(&lease), Some((&parent, &state)), true, true, &mut messages,
-    ).await.unwrap());
-    let ids = messages.iter().filter_map(refact_core::chat_types::delivery_id_of_message)
+        app,
+        &runner_id,
+        "parent",
+        Some(&lease),
+        Some((&parent, &state)),
+        true,
+        true,
+        &mut messages,
+    )
+    .await
+    .unwrap());
+    let ids = messages
+        .iter()
+        .filter_map(refact_core::chat_types::delivery_id_of_message)
         .collect::<Vec<_>>();
     assert_eq!(ids, vec!["older-runner-message", notice_id.as_str()]);
-    assert!(messages[1].content.content_text_only().contains(&pending.id));
+    assert!(messages[1]
+        .content
+        .content_text_only()
+        .contains(&pending.id));
     assert!(!crate::subchat::append_authorized_runner_batch(
-        app, &runner_id, "parent", Some(&lease), Some((&parent, &state)), true, false, &mut messages,
-    ).await.unwrap());
+        app,
+        &runner_id,
+        "parent",
+        Some(&lease),
+        Some((&parent, &state)),
+        true,
+        false,
+        &mut messages,
+    )
+    .await
+    .unwrap());
     assert_eq!(messages.len(), 2);
     drop(state);
-    app.agent_approvals.decide("parent", pending.run_generation, &pending.id, false, now_ms())
+    app.agent_approvals
+        .decide(
+            "parent",
+            pending.run_generation,
+            &pending.id,
+            false,
+            now_ms(),
+        )
         .unwrap();
     assert!(!approval.await.unwrap());
 }
@@ -565,17 +619,35 @@ async fn replacement_after_runner_preflight_does_not_accept_the_approval() {
             result = &mut approval => panic!("approval ended before enqueue: {result:?}"),
             _ = entered.notified() => {},
         }
-    }).await.unwrap();
+    })
+    .await
+    .unwrap();
     assert!(app.agents.pending_deliveries(&runner).await.is_empty());
     let replacement = Arc::new(Mutex::new(ChatSession::new("parent".into())));
-    app.chat.sessions.write().await.insert("parent".into(), replacement.clone());
+    app.chat
+        .sessions
+        .write()
+        .await
+        .insert("parent".into(), replacement.clone());
     release.notify_one();
-    assert_eq!(timeout(Duration::from_secs(10), approval).await.unwrap().unwrap_err(),
-        "chat lifecycle changed");
+    assert_eq!(
+        timeout(Duration::from_secs(10), approval)
+            .await
+            .unwrap()
+            .unwrap_err(),
+        "chat lifecycle changed"
+    );
     assert!(app.agents.pending_deliveries(&runner).await.is_empty());
     assert!(original.lock().await.runner_pending_deliveries.is_empty());
-    assert!(replacement.lock().await.runner_pending_deliveries.is_empty());
-    assert_eq!(app.agent_approvals.wait_now(&pending.id, now_ms()), Ok(ApprovalDecision::Cancelled));
+    assert!(replacement
+        .lock()
+        .await
+        .runner_pending_deliveries
+        .is_empty());
+    assert_eq!(
+        app.agent_approvals.wait_now(&pending.id, now_ms()),
+        Ok(ApprovalDecision::Cancelled)
+    );
 }
 
 #[tokio::test]
@@ -611,9 +683,19 @@ async fn runner_approval_queue_update_does_not_expose_notice_to_replacement_pare
     assert!(original.lock().await.runner_pending_deliveries.is_empty());
     let replacement = Arc::new(Mutex::new(ChatSession::new("parent".into())));
     let replacement_incarnation = replacement.lock().await.delivery_save_id;
-    app.chat.sessions.write().await.insert("parent".into(), replacement.clone());
+    app.chat
+        .sessions
+        .write()
+        .await
+        .insert("parent".into(), replacement.clone());
     app.agent_approvals
-        .decide("parent", pending.run_generation, &pending.id, false, now_ms())
+        .decide(
+            "parent",
+            pending.run_generation,
+            &pending.id,
+            false,
+            now_ms(),
+        )
         .unwrap();
     release.notify_one();
     let _ = timeout(Duration::from_secs(10), approval)
@@ -621,21 +703,44 @@ async fn runner_approval_queue_update_does_not_expose_notice_to_replacement_pare
         .expect("approval should settle after the queue publication gate opens");
 
     assert!(
-        replacement.lock().await.runner_pending_deliveries.iter().all(|delivery| delivery.id != queued[0].id),
+        replacement
+            .lock()
+            .await
+            .runner_pending_deliveries
+            .iter()
+            .all(|delivery| delivery.id != queued[0].id),
         "replacement parent observed the previous owner's queued approval",
     );
     crate::agents::delivery::publish_runner_queue(app, &runner_id).await;
     assert!(
-        replacement.lock().await.runner_pending_deliveries.iter().all(|delivery| delivery.id != queued[0].id),
+        replacement
+            .lock()
+            .await
+            .runner_pending_deliveries
+            .iter()
+            .all(|delivery| delivery.id != queued[0].id),
         "an independent queue refresh exposed the stale approval",
     );
-    let deliveries = app.agents.apply_session_deliveries(&runner_id, true, false, replacement_incarnation, Ok)
-        .await.unwrap();
+    let deliveries = app
+        .agents
+        .apply_session_deliveries(&runner_id, true, false, replacement_incarnation, Ok)
+        .await
+        .unwrap();
     assert!(deliveries.is_empty());
-    let ended = app.agents.mark_failed(&runner_id, "parent run stopped".into()).await.unwrap();
-    app.agents.reopen(&runner_id, "grandparent", ended.change_seq, false).await.unwrap();
+    let ended = app
+        .agents
+        .mark_failed(&runner_id, "parent run stopped".into())
+        .await
+        .unwrap();
+    app.agents
+        .reopen(&runner_id, "grandparent", ended.change_seq, false)
+        .await
+        .unwrap();
     assert!(app.agents.pending_deliveries(&runner_id).await.is_empty());
-    assert_eq!(app.agents.delivery_status(&runner_id, &queued[0].id).await, refact_chat_api::DeliveryStatus::Failed);
+    assert_eq!(
+        app.agents.delivery_status(&runner_id, &queued[0].id).await,
+        refact_chat_api::DeliveryStatus::Failed
+    );
 }
 
 #[tokio::test]
@@ -690,9 +795,10 @@ async fn replacement_parent_does_not_receive_the_old_approval_notice() {
     assert!(result.is_err(), "{result:?}");
     for session in [original, replacement] {
         let session = session.lock().await;
-        assert!(!session.messages.iter().any(|message| {
-            message.content.content_text_only().contains(&pending.id)
-        }));
+        assert!(!session
+            .messages
+            .iter()
+            .any(|message| { message.content.content_text_only().contains(&pending.id) }));
         assert!(session.pending_deliveries_for_snapshot().is_empty());
     }
     assert_eq!(
@@ -719,22 +825,45 @@ async fn parent_replaced_at_approval_settlement_cannot_grant_the_old_request() {
     ));
     let pending = ready(&fixture, &mut future, &parent).await;
     let ledger = &fixture.app.agent_approvals;
-    ledger.decide("parent", pending.run_generation, &pending.id, true, now_ms()).unwrap();
+    ledger
+        .decide(
+            "parent",
+            pending.run_generation,
+            &pending.id,
+            true,
+            now_ms(),
+        )
+        .unwrap();
 
     tokio::time::timeout(std::time::Duration::from_secs(10), async {
         tokio::select! {
             result = &mut future => panic!("approval settled before the test barrier: {result:?}"),
             _ = entered.notified() => {},
         }
-    }).await.expect("decision must reach settlement");
+    })
+    .await
+    .expect("decision must reach settlement");
     let replacement = Arc::new(Mutex::new(ChatSession::new("parent".into())));
-    fixture.app.chat.sessions.write().await.insert("parent".into(), replacement);
+    fixture
+        .app
+        .chat
+        .sessions
+        .write()
+        .await
+        .insert("parent".into(), replacement);
     release.notify_one();
 
-    assert_eq!(future.await.unwrap_err(), "parent session changed before recording approval");
+    assert_eq!(
+        future.await.unwrap_err(),
+        "parent session changed before recording approval"
+    );
     assert!(fixture.ccx.lock().await.approved_executions.is_empty());
-    assert!(ledger.consume(&pending.id, &call.id, &pending.args, now_ms()).is_ok(),
-        "refusal must leave the ledger entry unconsumed");
+    assert!(
+        ledger
+            .consume(&pending.id, &call.id, &pending.args, now_ms())
+            .is_ok(),
+        "refusal must leave the ledger entry unconsumed"
+    );
 }
 
 #[tokio::test]

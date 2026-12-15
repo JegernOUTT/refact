@@ -198,12 +198,22 @@ pub(crate) fn extract_release_binary(bytes: &[u8], target: &str) -> ContractResu
         let mut archive = zip::ZipArchive::new(Cursor::new(bytes)).map_err(|e| e.to_string())?;
         require(archive.len() == 1, "zip must contain exactly one member")?;
         let size = archive.by_index(0).map_err(|e| e.to_string())?.size();
-        require(size > 0 && size <= limit, "release executable exceeds size limit")?;
+        require(
+            size > 0 && size <= limit,
+            "release executable exceeds size limit",
+        )?;
         read_zip(bytes, "refact.exe", size)
     } else {
         let mut archive = tar::Archive::new(flate2::bufread::GzDecoder::new(Cursor::new(bytes)));
-        let size = io(io(archive.entries())?.raw(true).next().ok_or("runtime member missing")?)?.size();
-        require(size > 0 && size <= limit, "release executable exceeds size limit")?;
+        let size = io(io(archive.entries())?
+            .raw(true)
+            .next()
+            .ok_or("runtime member missing")?)?
+        .size();
+        require(
+            size > 0 && size <= limit,
+            "release executable exceeds size limit",
+        )?;
         read_tar(bytes, "refact", size)
     }
 }

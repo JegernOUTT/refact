@@ -17,5 +17,4 @@ pub struct CapsState {
     pub loaded_project_root: Option<Option<PathBuf>>,
 }
 
-impl CapsState {
-}
+impl CapsState {}

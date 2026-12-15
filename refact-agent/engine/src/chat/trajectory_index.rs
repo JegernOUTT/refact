@@ -5415,15 +5415,13 @@ mod tests {
             .unwrap();
         let checked = entry_for_path(dir, &path).await;
         let edited = trajectory_text("one", "Edited right after the check", "agent");
-        assert!(
-            coordinator
-                .upsert_if(dir, checked, || {
-                    std::fs::write(&path, &edited).unwrap();
-                    true
-                })
-                .await
-                .unwrap()
-        );
+        assert!(coordinator
+            .upsert_if(dir, checked, || {
+                std::fs::write(&path, &edited).unwrap();
+                true
+            })
+            .await
+            .unwrap());
         let hits = scope.snapshot().cache_hits;
         coordinator
             .list_metadata_entries_shared(dir, None)
@@ -5830,7 +5828,11 @@ mod tests {
             .unwrap();
         assert_eq!(snapshot.entries.len(), 2);
         assert_eq!(
-            snapshot.entries.iter().filter(|entry| entry.displayable_chat).count(),
+            snapshot
+                .entries
+                .iter()
+                .filter(|entry| entry.displayable_chat)
+                .count(),
             1
         );
         let exact_size = serde_json::to_vec(snapshot.as_ref()).unwrap().len();

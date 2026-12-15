@@ -123,14 +123,16 @@ fn scoped_agents(scope_chat_id: &str, all: &[BackgroundAgent]) -> Vec<ScopedAgen
 fn agent_state(agent: &ScopedAgent) -> Value {
     let record = &agent.record;
     let questions = pending_questions(record)
-        .map(|question| json!({
-            "question_id": question.id,
-            "kind": question.kind,
-            "asked_at": question.asked_at,
-            "expires_at": question.expires_at,
-            "text": question.text,
-            "options": question.options,
-        }))
+        .map(|question| {
+            json!({
+                "question_id": question.id,
+                "kind": question.kind,
+                "asked_at": question.asked_at,
+                "expires_at": question.expires_at,
+                "text": question.text,
+                "options": question.options,
+            })
+        })
         .collect::<Vec<_>>();
     let terminal_undelivered = record.status.is_terminal() && !completion_delivered(record);
     json!({
@@ -346,8 +348,7 @@ mod tests {
     #[test]
     fn scope_includes_own_live_children_and_descendants_only() {
         let all = fleet();
-        let snapshot =
-            LiveAgentsSnapshot::build("parent-chat", "t0".into(), &all).unwrap();
+        let snapshot = LiveAgentsSnapshot::build("parent-chat", "t0".into(), &all).unwrap();
         let ids = snapshot.agent_ids();
         assert_eq!(ids, vec![all[0].agent_id.as_str(), "bgagent-grand"]);
         let payload = snapshot.payload();
@@ -364,8 +365,7 @@ mod tests {
     fn terminal_child_with_undelivered_completion_is_kept() {
         let mut all = fleet();
         all[2].completion_message_id = Some("pending".into());
-        let snapshot =
-            LiveAgentsSnapshot::build("parent-chat", "t0".into(), &all).unwrap();
+        let snapshot = LiveAgentsSnapshot::build("parent-chat", "t0".into(), &all).unwrap();
         assert!(snapshot.agent_ids().contains(&"bgagent-done"));
         let done = snapshot.payload()["agents"]
             .as_array()
@@ -397,7 +397,6 @@ mod tests {
         assert!(is_live_agents_snapshot(&message));
         assert!(refact_core::active_context::validate_reconstruction_payload(&[message]).is_ok());
     }
-
 
     #[test]
     fn later_capture_wins_and_dropped_agents_stay_marked_stale() {

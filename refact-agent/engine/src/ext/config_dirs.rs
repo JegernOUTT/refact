@@ -53,7 +53,10 @@ pub async fn get_skill_roots(
     get_skill_roots_for_projects(&app, projects).await
 }
 
-pub(crate) async fn get_skill_roots_for_projects(app: &AppState, projects: Vec<std::path::PathBuf>) -> crate::ext::skills::SkillRoots {
+pub(crate) async fn get_skill_roots_for_projects(
+    app: &AppState,
+    projects: Vec<std::path::PathBuf>,
+) -> crate::ext::skills::SkillRoots {
     use crate::ext::skills::{SkillRoot, SkillRoots};
 
     let config = &app.paths.config_dir;

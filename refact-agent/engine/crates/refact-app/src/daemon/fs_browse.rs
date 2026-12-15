@@ -145,7 +145,10 @@ mod tests {
         refact_lsp::privacy::scope_refusal_tests::link_workspace_dir(&ordinary, &alias);
 
         let error = browse_requested(&cache, Some(&alias), None, MAX_DIR_ENTRIES).unwrap_err();
-        assert!(error.contains("resolves outside the managed worktrees directory"), "{error}");
+        assert!(
+            error.contains("resolves outside the managed worktrees directory"),
+            "{error}"
+        );
     }
 
     #[tokio::test]

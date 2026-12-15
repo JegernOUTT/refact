@@ -19,7 +19,10 @@ pub(crate) const CHANGED: &str = "source configuration changed during credential
 pub(crate) enum Approved {
     /// A project collector: its driver, and the security digest of the approved definition, which
     /// its compiled policy carries (`owner_definition_digest`).
-    Definition { driver: SourceDriver, digest: String },
+    Definition {
+        driver: SourceDriver,
+        digest: String,
+    },
     /// An app's source: the published revision approved, which its app's sources must be
     /// configured with, that revision's definition of the source, and the digest of the source's
     /// compiled configuration the approval was made for (the definition with the policy the host
@@ -35,8 +38,12 @@ pub(crate) enum Approved {
 impl Approved {
     fn driver(&self) -> &SourceDriver {
         match self {
-            Approved::Definition { driver, .. } => driver,
-            Approved::Published { definition, .. } => &definition.driver,
+            Approved::Definition {
+                driver, ..
+            } => driver,
+            Approved::Published {
+                definition, ..
+            } => &definition.driver,
         }
     }
 
@@ -46,7 +53,10 @@ impl Approved {
             serde_json::to_value(left).ok() == serde_json::to_value(right).ok()
         }
         match self {
-            Approved::Definition { driver, digest } => {
+            Approved::Definition {
+                driver,
+                digest,
+            } => {
                 same(&configured.definition.driver, driver)
                     && configured.policy.owner_definition_digest.as_deref() == Some(digest.as_str())
             }
@@ -322,7 +332,14 @@ pub(crate) mod tests {
     type StepHold = (
         PathBuf,
         Step,
-        Arc<Mutex<Option<(tokio::sync::oneshot::Sender<()>, tokio::sync::oneshot::Receiver<()>)>>>,
+        Arc<
+            Mutex<
+                Option<(
+                    tokio::sync::oneshot::Sender<()>,
+                    tokio::sync::oneshot::Receiver<()>,
+                )>,
+            >,
+        >,
     );
 
     static HOOKS: Mutex<Vec<(u64, Hook)>> = Mutex::new(Vec::new());
@@ -346,8 +363,13 @@ pub(crate) mod tests {
     fn install<T: 'static>(list: &'static Mutex<Vec<(u64, T)>>, hook: T) -> Installed<T> {
         static NEXT: AtomicU64 = AtomicU64::new(0);
         let id = NEXT.fetch_add(1, Ordering::Relaxed);
-        list.lock().unwrap_or_else(|e| e.into_inner()).push((id, hook));
-        Installed { id, list }
+        list.lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .push((id, hook));
+        Installed {
+            id,
+            list,
+        }
     }
 
     fn installed<T: Clone>(list: &Mutex<Vec<(u64, T)>>) -> Vec<T> {
@@ -472,7 +494,9 @@ pub(crate) mod tests {
     }
 
     /// `task`'s outcome, within the watchdog.
-    pub(crate) async fn joined<T>(task: tokio::task::JoinHandle<T>) -> Result<T, tokio::task::JoinError> {
+    pub(crate) async fn joined<T>(
+        task: tokio::task::JoinHandle<T>,
+    ) -> Result<T, tokio::task::JoinError> {
         tokio::time::timeout(WATCHDOG, task)
             .await
             .expect("watchdog: the task never finished")
@@ -663,8 +687,11 @@ pub(crate) mod tests {
         /// An approval of revision `r1`'s source as configured when the approval is asked for, as
         /// an admitted approval operation of its own.
         async fn approval(&self, grant: FinalGrant) -> tokio::task::JoinHandle<Result<(), String>> {
-            let (root, sources, approvals) =
-                (self.root.clone(), self.sources.clone(), self.approvals.clone());
+            let (root, sources, approvals) = (
+                self.root.clone(),
+                self.sources.clone(),
+                self.approvals.clone(),
+            );
             let approved = Approved::Published {
                 revision: "r1".into(),
                 definition: self.definition.clone(),
@@ -701,16 +728,20 @@ pub(crate) mod tests {
         approvals.next(Point::WaitingForSource).await;
         approvals.next(Point::Approving).await;
         approvals.next(Point::Authorized).await;
-        assert!(fixture.authorized_for(&approved), "the binding was not authorized");
+        assert!(
+            fixture.authorized_for(&approved),
+            "the binding was not authorized"
+        );
         caller.abort();
         assert!(matches!(joined(caller).await, Err(error) if error.is_cancelled()));
         fixture.change().await;
         approvals.release();
         approvals.next(Point::Granting).await;
         approvals.next(Point::Revoking).await;
-        eventually("the binding authorized for the old configuration stayed", || {
-            !fixture.authorized_for(&approved)
-        })
+        eventually(
+            "the binding authorized for the old configuration stayed",
+            || !fixture.authorized_for(&approved),
+        )
         .await;
     }
 
@@ -726,7 +757,10 @@ pub(crate) mod tests {
         approvals.next(Point::WaitingForSource).await;
         approvals.next(Point::Approving).await;
         approvals.next(Point::Authorized).await;
-        assert!(fixture.authorized_for(&approved), "the binding was not authorized");
+        assert!(
+            fixture.authorized_for(&approved),
+            "the binding was not authorized"
+        );
         fixture.sources.unconfigure("app").await.unwrap();
         approvals.release();
         assert_eq!(
@@ -747,8 +781,7 @@ pub(crate) mod tests {
     async fn an_older_approval_cannot_revoke_a_newer_one() {
         let fixture = Fixture::new().await;
         let approved = fixture.digest().await;
-        let mut approvals =
-            Approvals::watch(&fixture.root, &[Point::Authorized, Point::Revoking]);
+        let mut approvals = Approvals::watch(&fixture.root, &[Point::Authorized, Point::Revoking]);
         let older = fixture.approval(FinalGrant::Bindings).await;
         approvals.next(Point::WaitingForSource).await;
         approvals.next(Point::Approving).await;
@@ -789,7 +822,10 @@ pub(crate) mod tests {
         let mut granting = HeldStep::at(&fixture.root, Step::Grant);
         let caller = fixture.approval(FinalGrant::Source).await;
         granting.held().await;
-        assert!(fixture.authorized_for(&approved), "the binding was not authorized");
+        assert!(
+            fixture.authorized_for(&approved),
+            "the binding was not authorized"
+        );
         fixture.sources.unconfigure("app").await.unwrap();
         granting.release();
         assert_eq!(
@@ -813,7 +849,10 @@ pub(crate) mod tests {
         let mut granting = HeldStep::at(&fixture.root, Step::Grant);
         let caller = fixture.approval(endpoint(ORIGIN)).await;
         granting.held().await;
-        assert!(fixture.authorized_for(&approved), "the binding was not authorized");
+        assert!(
+            fixture.authorized_for(&approved),
+            "the binding was not authorized"
+        );
         fixture.replace_at_the_same_origin().await;
         let replacement = fixture.digest().await;
         assert_ne!(replacement, approved);
@@ -822,7 +861,10 @@ pub(crate) mod tests {
             joined(caller).await.unwrap(),
             Err("source config digest changed".to_string())
         );
-        let (granted, endpoint) = fixture.grants().await.expect("the replacement is configured");
+        let (granted, endpoint) = fixture
+            .grants()
+            .await
+            .expect("the replacement is configured");
         assert!(
             endpoint.is_none() && !granted,
             "the replacement got the grant approved for the configuration it replaced"
@@ -857,7 +899,10 @@ pub(crate) mod tests {
             "the republished source got the binding approved for r1"
         );
         let (granted, _) = fixture.grants().await.expect("the source is configured");
-        assert!(!granted, "the republished source was granted on r1's approval");
+        assert!(
+            !granted,
+            "the republished source was granted on r1's approval"
+        );
     }
 
     /// An approval whose last step fails revokes only the bindings it wrote itself: the binding an
@@ -867,8 +912,16 @@ pub(crate) mod tests {
     async fn a_failed_last_step_revokes_only_what_its_approval_wrote() {
         let fixture = Fixture::new().await;
         let approved = fixture.digest().await;
-        assert_eq!(joined(fixture.approval(FinalGrant::Source).await).await.unwrap(), Ok(()));
-        assert!(fixture.authorized_for(&approved), "the binding was not authorized");
+        assert_eq!(
+            joined(fixture.approval(FinalGrant::Source).await)
+                .await
+                .unwrap(),
+            Ok(())
+        );
+        assert!(
+            fixture.authorized_for(&approved),
+            "the binding was not authorized"
+        );
         // A later approval finds that binding written; its endpoint grant (another origin) fails.
         let refused = fixture.approval(endpoint("https://other.example")).await;
         assert_eq!(
@@ -879,6 +932,9 @@ pub(crate) mod tests {
             fixture.authorized_for(&approved),
             "the refused approval revoked the binding an earlier approval wrote"
         );
-        assert_eq!(fixture.grants().await.map(|(granted, _)| granted), Some(true));
+        assert_eq!(
+            fixture.grants().await.map(|(granted, _)| granted),
+            Some(true)
+        );
     }
 }

@@ -264,8 +264,7 @@ async fn related_memory_references(
         if crate::privacy::filename_filter::check_path(&gcx, model, path).is_err() {
             continue;
         }
-        let Some(target) = workspace_relative_path(path, roots)
-        else {
+        let Some(target) = workspace_relative_path(path, roots) else {
             continue;
         };
         let mut reference = ToolEnrichmentReference::new(ToolEnrichmentKind::Path, target);
@@ -341,7 +340,9 @@ async fn symbol_def_via_codegraph(
         let mut context_files = Vec::new();
         let mut visible_defs = Vec::new();
         for res in defs.iter() {
-            if crate::privacy::filename_filter::check_path(&gcx, model, Path::new(&res.cpath)).is_err() {
+            if crate::privacy::filename_filter::check_path(&gcx, model, Path::new(&res.cpath))
+                .is_err()
+            {
                 continue;
             }
             let context_file = ContextFile {
@@ -384,7 +385,9 @@ async fn symbol_def_via_codegraph(
             references.add_symbol(symbol, "suppressed", "search_symbol_definition");
             corrections = true;
             if crate::privacy::filename_filter::is_enabled(&gcx) {
-                all_messages.push(format!("For symbol `{symbol}`: no definitions available in this scope."));
+                all_messages.push(format!(
+                    "For symbol `{symbol}`: no definitions available in this scope."
+                ));
                 continue;
             }
             all_messages.push(format!(
@@ -424,7 +427,8 @@ async fn symbol_def_via_codegraph(
             all_messages.push("⚠️ Aborted before type hierarchy was computed.".to_string());
             break;
         }
-        let hierarchy_sections = type_hierarchy_sections(&service, &visible_defs, &abort_flag).await?;
+        let hierarchy_sections =
+            type_hierarchy_sections(&service, &visible_defs, &abort_flag).await?;
         if !hierarchy_sections.is_empty() {
             tool_message.push_str("Inheritance:\n");
             tool_message.push_str(&hierarchy_sections.join("\n\n"));
@@ -659,9 +663,8 @@ mod tests {
     #[test]
     fn lookup_error_keeps_the_complete_sanitized_cause() {
         let tail = "λ".repeat(2000);
-        let message = definition_lookup_error(format!(
-            "database disk image is malformed\n\x1b{tail}"
-        ));
+        let message =
+            definition_lookup_error(format!("database disk image is malformed\n\x1b{tail}"));
         assert!(message.contains(&tail));
         assert!(!message.contains('\x1b'));
         assert!(!message.contains('\n'));
@@ -727,7 +730,15 @@ mod tests {
     async fn scope_gcx(blocked: Vec<String>) -> Arc<crate::global_context::GlobalContext> {
         let gcx = crate::global_context::tests::make_test_gcx().await;
         {
-            crate::privacy::save_privacy_policy(gcx.clone(), refact_privacy::PrivacyPolicy { blocked, ..Default::default() }).await.unwrap();
+            crate::privacy::save_privacy_policy(
+                gcx.clone(),
+                refact_privacy::PrivacyPolicy {
+                    blocked,
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap();
         }
         gcx
     }

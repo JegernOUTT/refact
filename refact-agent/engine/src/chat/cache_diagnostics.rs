@@ -203,10 +203,16 @@ pub(super) fn prepare_sent_history(
         checkpoint,
         omits_tool_declarations: head[3].is_null() || head[3].as_array().is_some_and(Vec::is_empty),
         disables_tool_choice: match wire {
-            WireFormat::OpenaiChatCompletions | WireFormat::OpenaiResponses =>
-                request.get("tool_choice").and_then(Value::as_str) == Some("none"),
-            WireFormat::AnthropicMessages =>
-                request.get("tool_choice").and_then(|choice| choice.get("type")).and_then(Value::as_str) == Some("none"),
+            WireFormat::OpenaiChatCompletions | WireFormat::OpenaiResponses => {
+                request.get("tool_choice").and_then(Value::as_str) == Some("none")
+            }
+            WireFormat::AnthropicMessages => {
+                request
+                    .get("tool_choice")
+                    .and_then(|choice| choice.get("type"))
+                    .and_then(Value::as_str)
+                    == Some("none")
+            }
             WireFormat::GoogleCloudCode | WireFormat::OllamaNative => false,
         },
     })
@@ -260,25 +266,44 @@ mod tests {
         use refact_llm::adapter::{get_adapter, AdapterSettings};
         use refact_llm::canonical::LlmRequest;
         let settings = AdapterSettings {
-            api_key: String::new(), auth_token: String::new(),
+            api_key: String::new(),
+            auth_token: String::new(),
             endpoint: "https://example.invalid/v1/chat/completions".into(),
-            extra_headers: Default::default(), model_name: "test-model".into(),
-            supports_tools: true, supports_reasoning: false, reasoning_type: None,
-            supports_temperature: true, supports_max_completion_tokens: false,
-            eof_is_done: false, native_web_search_enabled: false, supports_cache_control: false,
+            extra_headers: Default::default(),
+            model_name: "test-model".into(),
+            supports_tools: true,
+            supports_reasoning: false,
+            reasoning_type: None,
+            supports_temperature: true,
+            supports_max_completion_tokens: false,
+            eof_is_done: false,
+            native_web_search_enabled: false,
+            supports_cache_control: false,
         };
-        for wire in [WireFormat::OpenaiChatCompletions, WireFormat::OpenaiResponses, WireFormat::AnthropicMessages] {
-            let mut request = LlmRequest::new("test-model".into(), vec![
-                ChatMessage::new("system".into(), "stable instructions".into()),
-                ChatMessage::new("user".into(), "first request".into()),
-            ]);
+        for wire in [
+            WireFormat::OpenaiChatCompletions,
+            WireFormat::OpenaiResponses,
+            WireFormat::AnthropicMessages,
+        ] {
+            let mut request = LlmRequest::new(
+                "test-model".into(),
+                vec![
+                    ChatMessage::new("system".into(), "stable instructions".into()),
+                    ChatMessage::new("user".into(), "first request".into()),
+                ],
+            );
             request.append_only_history = true;
             let mut previous: Option<SentProviderHistory> = None;
             for index in [Some("skill one"), Some("skill two"), None, None] {
-                if let Some(update) = crate::ext::skill_activation::next_skill_update(&request.messages, &[], index) {
+                if let Some(update) =
+                    crate::ext::skill_activation::next_skill_update(&request.messages, &[], index)
+                {
                     request.messages.push(update);
                 }
-                let body = get_adapter(wire).build_http(&request, &settings).unwrap().body;
+                let body = get_adapter(wire)
+                    .build_http(&request, &settings)
+                    .unwrap()
+                    .body;
                 let checkpoint = check_sent_history("route".into(), &body, wire).unwrap();
                 if let Some(previous) = previous {
                     let mut prefix = body.clone();
@@ -294,8 +319,12 @@ mod tests {
                     );
                 }
                 previous = Some(checkpoint);
-                request.messages.push(ChatMessage::new("assistant".into(), "reply".into()));
-                request.messages.push(ChatMessage::new("user".into(), "continue".into()));
+                request
+                    .messages
+                    .push(ChatMessage::new("assistant".into(), "reply".into()));
+                request
+                    .messages
+                    .push(ChatMessage::new("user".into(), "continue".into()));
             }
         }
     }

@@ -239,8 +239,12 @@ pub async fn logout_gateway(config_path: &str) -> Result<bool, String> {
     let Some((active, _)) = active_binding(config_path).await? else {
         return Ok(false);
     };
-    let owner = active.gcx.upgrade().ok_or("LiteLLM provider is no longer active")?;
-    crate::integrations::mcp::mcp_auth::clear_private_tokens(&owner.config_dir, config_path).await?;
+    let owner = active
+        .gcx
+        .upgrade()
+        .ok_or("LiteLLM provider is no longer active")?;
+    crate::integrations::mcp::mcp_auth::clear_private_tokens(&owner.config_dir, config_path)
+        .await?;
     if let Some(binding) = bindings()
         .lock()
         .map_err(|_| "MCP binding unavailable".to_string())?
@@ -255,9 +259,16 @@ pub async fn logout_gateway(config_path: &str) -> Result<bool, String> {
     Ok(true)
 }
 
-pub(crate) async fn load_gateway_tokens(config_path: &str) -> Result<Option<crate::integrations::mcp::mcp_auth::MCPOAuthTokens>, String> {
-    let Some((binding, _)) = active_binding(config_path).await? else { return Ok(None) };
-    let owner = binding.gcx.upgrade().ok_or("LiteLLM provider is no longer active")?;
+pub(crate) async fn load_gateway_tokens(
+    config_path: &str,
+) -> Result<Option<crate::integrations::mcp::mcp_auth::MCPOAuthTokens>, String> {
+    let Some((binding, _)) = active_binding(config_path).await? else {
+        return Ok(None);
+    };
+    let owner = binding
+        .gcx
+        .upgrade()
+        .ok_or("LiteLLM provider is no longer active")?;
     crate::integrations::mcp::mcp_auth::load_private_tokens(&owner.config_dir, config_path).await
 }
 
@@ -298,15 +309,20 @@ pub async fn persist_gateway_tokens(
     let Some((binding, _)) = active_binding(config_path).await? else {
         return Err("Managed LiteLLM connection is no longer active".into());
     };
-    if auth_identity(&binding) != expected_identity
-        || binding.url != expected_url
-    {
+    if auth_identity(&binding) != expected_identity || binding.url != expected_url {
         return Err("LiteLLM identity or resource changed during authentication".into());
     }
-    crate::integrations::mcp::mcp_auth::gateway_oauth::validate_token_binding(tokens, &binding.url)?;
-    let owner = binding.gcx.upgrade().ok_or("LiteLLM provider is no longer active")?;
+    crate::integrations::mcp::mcp_auth::gateway_oauth::validate_token_binding(
+        tokens,
+        &binding.url,
+    )?;
+    let owner = binding
+        .gcx
+        .upgrade()
+        .ok_or("LiteLLM provider is no longer active")?;
     crate::integrations::mcp::mcp_auth::clear_tokens_from_config(config_path).await?;
-    crate::integrations::mcp::mcp_auth::save_private_tokens(&owner.config_dir, config_path, tokens).await
+    crate::integrations::mcp::mcp_auth::save_private_tokens(&owner.config_dir, config_path, tokens)
+        .await
 }
 
 pub async fn gateway_headers(
@@ -1240,11 +1256,19 @@ mod tests {
                 .is_err()
         );
         tokens.bound_url = Some(expected_url.into());
-        assert!(persist_gateway_tokens(&file, &identity, expected_url, &tokens)
-            .await.unwrap_err().contains("no issuer binding"));
+        assert!(
+            persist_gateway_tokens(&file, &identity, expected_url, &tokens)
+                .await
+                .unwrap_err()
+                .contains("no issuer binding")
+        );
         tokens.bound_issuer = Some("https://gateway.example/proxy/Other".into());
-        assert!(persist_gateway_tokens(&file, &identity, expected_url, &tokens)
-            .await.unwrap_err().contains("not on the approved gateway"));
+        assert!(
+            persist_gateway_tokens(&file, &identity, expected_url, &tokens)
+                .await
+                .unwrap_err()
+                .contains("not on the approved gateway")
+        );
         tokens.bound_issuer = Some("https://gateway.example/proxy".into());
         persist_gateway_tokens(&file, &identity, expected_url, &tokens)
             .await
@@ -1294,8 +1318,12 @@ mod tests {
         // This fixture is deliberately written via the private store, not managed persistence.
         for expires_at in [0, 1] {
             tokens.expires_at = expires_at;
-            save_private_tokens(&gcx.config_dir, &file, &tokens).await.unwrap();
-            let error = gateway_oauth::current_gateway_access_token(&file, &url).await.unwrap_err();
+            save_private_tokens(&gcx.config_dir, &file, &tokens)
+                .await
+                .unwrap();
+            let error = gateway_oauth::current_gateway_access_token(&file, &url)
+                .await
+                .unwrap_err();
             assert!(error.contains("no issuer binding; sign in again"));
             assert!(!error.contains("old-client-secret"));
         }
@@ -1316,25 +1344,59 @@ mod tests {
         let identity = gateway_identity(&file).await.unwrap().unwrap();
         let url = format!("{base}/proxy/Slack/mcp");
         let mut tokens = sample_tokens(&url);
-        tokens.expires_at = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH)
-            .unwrap().as_millis() as i64 + 180_000;
+        tokens.expires_at = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_millis() as i64
+            + 180_000;
         tokens.client_secret = Some("private-client-secret".into());
-        persist_gateway_tokens(&file, &identity, &url, &tokens).await.unwrap();
-        assert_eq!(gateway_oauth::current_gateway_access_token(&file, &url).await.unwrap_err(),
-            "Stored managed OAuth issuer no longer matches the authorization server; sign in again");
-        assert!(seen.lock().unwrap().iter().all(|(path, _)| path != "/proxy/token"));
-        assert_eq!(load_private_tokens(&gcx.config_dir, &file).await.unwrap(), Some(tokens.clone()));
+        persist_gateway_tokens(&file, &identity, &url, &tokens)
+            .await
+            .unwrap();
+        assert_eq!(
+            gateway_oauth::current_gateway_access_token(&file, &url)
+                .await
+                .unwrap_err(),
+            "Stored managed OAuth issuer no longer matches the authorization server; sign in again"
+        );
+        assert!(seen
+            .lock()
+            .unwrap()
+            .iter()
+            .all(|(path, _)| path != "/proxy/token"));
+        assert_eq!(
+            load_private_tokens(&gcx.config_dir, &file).await.unwrap(),
+            Some(tokens.clone())
+        );
 
         tokens.bound_issuer = Some(format!("{base}/proxy/mcp"));
-        persist_gateway_tokens(&file, &identity, &url, &tokens).await.unwrap();
-        assert_eq!(gateway_oauth::current_gateway_access_token(&file, &url).await.unwrap().as_deref(), Some("refreshed-access"));
-        let refreshed = load_private_tokens(&gcx.config_dir, &file).await.unwrap().unwrap();
+        persist_gateway_tokens(&file, &identity, &url, &tokens)
+            .await
+            .unwrap();
+        assert_eq!(
+            gateway_oauth::current_gateway_access_token(&file, &url)
+                .await
+                .unwrap()
+                .as_deref(),
+            Some("refreshed-access")
+        );
+        let refreshed = load_private_tokens(&gcx.config_dir, &file)
+            .await
+            .unwrap()
+            .unwrap();
         assert_eq!(refreshed.bound_issuer, tokens.bound_issuer);
         assert_eq!(refreshed.bound_url, tokens.bound_url);
         assert_eq!(refreshed.refresh_token, tokens.refresh_token);
         assert_eq!(refreshed.client_secret, tokens.client_secret);
-        assert_eq!(seen.lock().unwrap().iter().filter(|(path, key)|
-            path == "/proxy/token" && key.as_deref() == Some("Bearer private-provider-key")).count(), 1);
+        assert_eq!(
+            seen.lock()
+                .unwrap()
+                .iter()
+                .filter(|(path, key)| path == "/proxy/token"
+                    && key.as_deref() == Some("Bearer private-provider-key"))
+                .count(),
+            1
+        );
         stop(&gcx, &file, true).await;
     }
 

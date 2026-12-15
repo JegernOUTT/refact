@@ -242,14 +242,24 @@ fn start_with(gcx: &Arc<GlobalContext>, signals: CronSignals) {
     start_producer(
         gcx,
         |key| key.topic == Topic::SchedulerAutomation,
-        |gcx| vec![crate::event_bus_core::project_key(gcx, Topic::SchedulerAutomation)],
+        |gcx| {
+            vec![crate::event_bus_core::project_key(
+                gcx,
+                Topic::SchedulerAutomation,
+            )]
+        },
         120,
         signals.automation.subscribe(),
     );
     start_producer(
         gcx,
         |key| key.topic == Topic::SchedulerCron,
-        |gcx| vec![crate::event_bus_core::project_key(gcx, Topic::SchedulerCron)],
+        |gcx| {
+            vec![crate::event_bus_core::project_key(
+                gcx,
+                Topic::SchedulerCron,
+            )]
+        },
         50,
         signals.cron.subscribe(),
     );

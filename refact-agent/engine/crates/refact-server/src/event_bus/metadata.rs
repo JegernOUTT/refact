@@ -162,7 +162,13 @@ async fn refresh_metadata(gcx: &Arc<GlobalContext>, generation: u64, workspace: 
             replace(gcx, generation, workspace, Topic::$topic, Some(&$value));
         };
         ($topic:ident, ? $value:expr) => {
-            replace(gcx, generation, workspace, Topic::$topic, $value.ok().as_ref());
+            replace(
+                gcx,
+                generation,
+                workspace,
+                Topic::$topic,
+                $value.ok().as_ref(),
+            );
         };
     }
     publish!(SetupStatus, setup_status::setup_status(gcx.clone()).await);
@@ -223,7 +229,13 @@ async fn refresh_metadata(gcx: &Arc<GlobalContext>, generation: u64, workspace: 
     publish!(SettingsBrowser, browser);
     publish!(SettingsWebSearch, search.event_projection());
     let privacy_policy = privacy::privacy_policy_projection(&app, true).await;
-    replace(gcx, generation, workspace, Topic::SettingsPrivacyPolicy, privacy_policy.as_ref());
+    replace(
+        gcx,
+        generation,
+        workspace,
+        Topic::SettingsPrivacyPolicy,
+        privacy_policy.as_ref(),
+    );
     publish!(
         SettingsPrivacyStatus,
         privacy::privacy_status_projection(&app)

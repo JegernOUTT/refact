@@ -256,7 +256,10 @@ fn noop_preview<'a>(
 
 fn content<'a>(_: &'a EngineCtx, _: &'a Value) -> BoxFuture<'a, Result<EngineOutput, EngineError>> {
     Box::pin(async move {
-        Ok(EngineOutput::new(json!({"content":"zone text"}), "one file"))
+        Ok(EngineOutput::new(
+            json!({"content":"zone text"}),
+            "one file",
+        ))
     })
 }
 

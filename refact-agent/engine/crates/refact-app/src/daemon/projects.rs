@@ -306,7 +306,8 @@ fn make_slug<'a>(root: &Path, existing: impl Iterator<Item = &'a str>) -> String
 }
 
 fn canonicalize_root(cache_dir: &Path, root_str: &str) -> Result<PathBuf, String> {
-    let path = refact_lsp::privacy::resolve_submitted_workspace_root(cache_dir, Path::new(root_str))?;
+    let path =
+        refact_lsp::privacy::resolve_submitted_workspace_root(cache_dir, Path::new(root_str))?;
     if !path.exists() {
         return Err(format!("path does not exist: {root_str}"));
     }
@@ -601,7 +602,8 @@ mod tests {
             {
                 return None;
             }
-            let script = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../..")
+            let script = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+                .join("../..")
                 .join("tests")
                 .join("fake_worker.py");
             let keys = vec![
@@ -680,9 +682,14 @@ mod tests {
         refact_lsp::privacy::scope_refusal_tests::link_workspace_dir(&ordinary, &alias);
 
         let error = canonicalize_root(&cache, alias.to_str().unwrap()).unwrap_err();
-        assert!(error.contains("resolves outside the managed worktrees directory"), "{error}");
-        assert_eq!(canonicalize_root(&cache, ordinary.to_str().unwrap()).unwrap(),
-            dunce::canonicalize(&ordinary).unwrap());
+        assert!(
+            error.contains("resolves outside the managed worktrees directory"),
+            "{error}"
+        );
+        assert_eq!(
+            canonicalize_root(&cache, ordinary.to_str().unwrap()).unwrap(),
+            dunce::canonicalize(&ordinary).unwrap()
+        );
     }
 
     #[tokio::test]
@@ -905,7 +912,8 @@ mod tests {
         std::env::set_var(cache_key, dir.path().join("cache"));
         let proj = dir.path().join("myproject");
         std::fs::create_dir(&proj).unwrap();
-        let canonical_root = canonicalize_root(&super::super::paths::cache_root(), proj.to_str().unwrap()).unwrap();
+        let canonical_root =
+            canonicalize_root(&super::super::paths::cache_root(), proj.to_str().unwrap()).unwrap();
         let token = crate::daemon::auth::generate_token();
         let mut config = DaemonConfig {
             bind: "127.0.0.1".into(),

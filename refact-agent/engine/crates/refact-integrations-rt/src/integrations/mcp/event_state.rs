@@ -163,7 +163,9 @@ struct OAuthFlow {
 }
 
 pub(crate) fn authorize_operator(app: &AppState, headers: &HeaderMap) -> Result<(), ScratchError> {
-    if headers.contains_key("x-refact-observation") || crate::daemon_auth::authorize(app, headers).is_err() {
+    if headers.contains_key("x-refact-observation")
+        || crate::daemon_auth::authorize(app, headers).is_err()
+    {
         return Err(ScratchError::new(
             StatusCode::FORBIDDEN,
             "MCP operator authorization required".into(),
@@ -288,7 +290,10 @@ impl OAuthConfig {
             Some("bearer") => "bearer",
             _ => "none",
         };
-        Self { auth_type, ..Self::default() }
+        Self {
+            auth_type,
+            ..Self::default()
+        }
     }
 
     fn with_tokens(mut self, path: &str, value: &Value, tokens: Option<&MCPOAuthTokens>) -> Self {
@@ -370,9 +375,15 @@ pub async fn refresh_configured_oauth(
     rows: Vec<(&str, &Value)>,
 ) -> bool {
     let mut configured = BTreeMap::new();
-    for (path, value) in rows.into_iter().filter(|(path, value)| {
-        path.len() <= MAX_PATH_BYTES && value.is_object() && value.get("operator_tools").is_none()
-    }).take(MAX_SERVERS) {
+    for (path, value) in rows
+        .into_iter()
+        .filter(|(path, value)| {
+            path.len() <= MAX_PATH_BYTES
+                && value.is_object()
+                && value.get("operator_tools").is_none()
+        })
+        .take(MAX_SERVERS)
+    {
         let config = OAuthConfig::from_config(value);
         let tokens = if config.auth_type == "oauth2_pkce" {
             match super::mcp_auth::load_private_tokens(&gcx.config_dir, path).await {
@@ -382,8 +393,13 @@ pub async fn refresh_configured_oauth(
                     None
                 }
             }
-        } else { None };
-        configured.insert(path.to_owned(), config.with_tokens(path, value, tokens.as_ref()));
+        } else {
+            None
+        };
+        configured.insert(
+            path.to_owned(),
+            config.with_tokens(path, value, tokens.as_ref()),
+        );
     }
     apply_configured_oauth(gcx, expected_revision, configured)
 }
@@ -444,7 +460,9 @@ pub(super) async fn configure_native(gcx: &GlobalContext, path: &str, value: &Va
                 config
             }
         }
-    } else { config };
+    } else {
+        config
+    };
     let mut state = gcx.mcp_events().projections.lock();
     if !state.path_is_admitted(gcx, path) {
         return;
@@ -708,9 +726,12 @@ pub(crate) fn start(gcx: &Arc<GlobalContext>) {
         !matches!(
             key.topic,
             Topic::McpStatus | Topic::McpOauth | Topic::McpInteractions
-        ) || authority
-            .upgrade()
-            .is_some_and(|gcx| gcx.mcp_events().projections.lock().allows_delivery(&gcx, key))
+        ) || authority.upgrade().is_some_and(|gcx| {
+            gcx.mcp_events()
+                .projections
+                .lock()
+                .allows_delivery(&gcx, key)
+        })
     });
     let weak = Arc::downgrade(gcx);
     let changed = gcx.mcp_events().deadline_changed.clone();
@@ -826,7 +847,10 @@ pub(crate) fn forget_oauth_flow(gcx: &GlobalContext, id: &str) {
 }
 
 pub(crate) fn forget_oauth_flows_for_config(gcx: &GlobalContext, path: &str) {
-    gcx.mcp_events().flows.lock().retain(|_, flow| flow.config_path != path);
+    gcx.mcp_events()
+        .flows
+        .lock()
+        .retain(|_, flow| flow.config_path != path);
 }
 
 #[cfg(any(test, feature = "test-support"))]
@@ -834,7 +858,13 @@ pub fn admit_test_mcp_paths(gcx: &GlobalContext, paths: &[&str]) {
     assert!(apply_configured_oauth(
         gcx,
         configured_oauth_revision(gcx),
-        paths.iter().map(|path| ((*path).to_string(), OAuthConfig::from_config(&serde_json::json!({})))).collect(),
+        paths
+            .iter()
+            .map(|path| (
+                (*path).to_string(),
+                OAuthConfig::from_config(&serde_json::json!({}))
+            ))
+            .collect(),
     ));
 }
 
@@ -898,13 +928,24 @@ mod tests {
             "url": "opaque-url", "headers": {"Authorization":"secret-header"},
             "auth_type": "oauth2_pkce"
         });
-        super::super::mcp_auth::save_private_tokens(&gcx.config_dir, path, &MCPOAuthTokens {
-            access_token: "secret-token".into(), expires_at: token_expiry,
-            scopes: vec!["opaque-scope".into()], bound_url: Some("opaque-url".into()),
-            bound_issuer: Some("https://issuer.example".into()),
-            ..Default::default()
-        }).await.unwrap();
-        assert!(refresh_configured_oauth(&gcx, configured_oauth_revision(&gcx), vec![(path, &config)]).await);
+        super::super::mcp_auth::save_private_tokens(
+            &gcx.config_dir,
+            path,
+            &MCPOAuthTokens {
+                access_token: "secret-token".into(),
+                expires_at: token_expiry,
+                scopes: vec!["opaque-scope".into()],
+                bound_url: Some("opaque-url".into()),
+                bound_issuer: Some("https://issuer.example".into()),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+        assert!(
+            refresh_configured_oauth(&gcx, configured_oauth_revision(&gcx), vec![(path, &config)])
+                .await
+        );
         let mut session = SessionMCP::native(path, config);
         session.attach_event_owner(&gcx);
         assert!(session.set_status(
@@ -962,14 +1003,25 @@ mod tests {
         std::fs::write(&path, "url: right\nauth_type: oauth2_pkce\n").unwrap();
         let path = path.to_str().unwrap();
         let config = json!({"url":"right", "auth_type":"oauth2_pkce"});
-        let mut tokens = MCPOAuthTokens { access_token: "secret".into(), bound_url: Some("wrong".into()), ..Default::default() };
-        super::super::mcp_auth::save_private_tokens(&gcx.config_dir, path, &tokens).await.unwrap();
+        let mut tokens = MCPOAuthTokens {
+            access_token: "secret".into(),
+            bound_url: Some("wrong".into()),
+            ..Default::default()
+        };
+        super::super::mcp_auth::save_private_tokens(&gcx.config_dir, path, &tokens)
+            .await
+            .unwrap();
         assert!(refresh_configured_oauth(&gcx, scan, vec![(path, &config)]).await);
-        assert_eq!(snapshot(&gcx, oauth_key(&gcx, path)).await["authenticated"], false);
+        assert_eq!(
+            snapshot(&gcx, oauth_key(&gcx, path)).await["authenticated"],
+            false
+        );
         oauth_token_changed(&gcx, path, None);
         tokens.bound_url = Some("right".into());
         tokens.bound_issuer = Some("https://issuer.example".into());
-        super::super::mcp_auth::save_private_tokens(&gcx.config_dir, path, &tokens).await.unwrap();
+        super::super::mcp_auth::save_private_tokens(&gcx.config_dir, path, &tokens)
+            .await
+            .unwrap();
         assert!(!refresh_configured_oauth(&gcx, stale, vec![(path, &config)]).await);
         assert_eq!(
             snapshot(&gcx, oauth_key(&gcx, path)).await["authenticated"],
@@ -981,11 +1033,10 @@ mod tests {
         let gcx = crate::global_context::tests::make_test_gcx().await;
         let path = "/nonexistent/mcp_http_removed.yaml";
         let config = json!({"auth_type":"oauth2_pkce"});
-        assert!(refresh_configured_oauth(
-            &gcx,
-            configured_oauth_revision(&gcx),
-            vec![(path, &config)]
-        ).await);
+        assert!(
+            refresh_configured_oauth(&gcx, configured_oauth_revision(&gcx), vec![(path, &config)])
+                .await
+        );
         let mut session = SessionMCP::native(path, config);
         session.attach_event_owner(&gcx);
         let (_, receiver) = create_mcp_interaction(
@@ -1010,11 +1061,7 @@ mod tests {
             .iter()
             .map(|key| gcx.event_bus.cursor(&Partition::Project, key).unwrap())
             .collect::<Vec<_>>();
-        assert!(refresh_configured_oauth(
-            &gcx,
-            configured_oauth_revision(&gcx),
-            vec![]
-        ).await);
+        assert!(refresh_configured_oauth(&gcx, configured_oauth_revision(&gcx), vec![]).await);
         for (key, previous) in keys[..2].iter().zip(before) {
             assert_ne!(
                 gcx.event_bus

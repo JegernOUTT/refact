@@ -251,7 +251,9 @@ impl WorkflowActionFamily {
                 "project_customization_file",
             )),
             WorkflowActionFamily::IsolatedCandidateAssessment
-            | WorkflowActionFamily::SavedEvidenceOnly { .. } => None,
+            | WorkflowActionFamily::SavedEvidenceOnly {
+                ..
+            } => None,
         }
     }
 
@@ -265,7 +267,9 @@ impl WorkflowActionFamily {
                 Some("project_customization_file:customization_file_apply")
             }
             WorkflowActionFamily::IsolatedCandidateAssessment
-            | WorkflowActionFamily::SavedEvidenceOnly { .. } => None,
+            | WorkflowActionFamily::SavedEvidenceOnly {
+                ..
+            } => None,
         }
     }
 }
@@ -332,7 +336,9 @@ const fn contract_action_ids(family: WorkflowActionFamily) -> &'static [&'static
             "project_customization_file:customization_file_apply",
         ],
         WorkflowActionFamily::IsolatedCandidateAssessment
-        | WorkflowActionFamily::SavedEvidenceOnly { .. } => &[CHECK_SAVED_EVIDENCE_ACTION_ID],
+        | WorkflowActionFamily::SavedEvidenceOnly {
+            ..
+        } => &[CHECK_SAVED_EVIDENCE_ACTION_ID],
     }
 }
 

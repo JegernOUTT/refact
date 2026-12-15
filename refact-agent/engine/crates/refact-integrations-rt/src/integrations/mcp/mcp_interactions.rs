@@ -71,9 +71,7 @@ pub struct InteractionReceiver {
 }
 
 impl InteractionReceiver {
-    pub async fn receive(
-        mut self,
-    ) -> Result<MCPInteractionResponse, oneshot::error::RecvError> {
+    pub async fn receive(mut self) -> Result<MCPInteractionResponse, oneshot::error::RecvError> {
         (&mut self.rx).await
     }
 }

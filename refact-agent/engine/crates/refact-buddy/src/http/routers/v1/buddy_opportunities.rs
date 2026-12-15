@@ -267,7 +267,10 @@ pub async fn handle_v1_buddy_action_undo(
             VerdictOutcome::Undo,
         );
     }
-    let _ = app.buddy.buddy_events_tx.send(crate::buddy::events::BuddyEvent::ReceiptsChanged);
+    let _ = app
+        .buddy
+        .buddy_events_tx
+        .send(crate::buddy::events::BuddyEvent::ReceiptsChanged);
     Ok(axum::Json(serde_json::json!({ "receipt": receipt })))
 }
 
@@ -632,7 +635,10 @@ pub(crate) async fn dispatch_action(
                     )
                     .await
                     .map_err(|e| ScratchError::new(StatusCode::FORBIDDEN, e))?;
-                    let _ = app.buddy.buddy_events_tx.send(crate::buddy::events::BuddyEvent::ReceiptsChanged);
+                    let _ = app
+                        .buddy
+                        .buddy_events_tx
+                        .send(crate::buddy::events::BuddyEvent::ReceiptsChanged);
                     Ok(ActionOutcome {
                         result: serde_json::json!({
                             "kind": "config_patch_applied",

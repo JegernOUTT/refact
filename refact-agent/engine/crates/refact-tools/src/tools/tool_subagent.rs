@@ -671,7 +671,8 @@ impl Tool for ToolSubagent {
                     text.push_str(&crate::coordination::decomposition::render(&advice));
                 }
             }
-            if let (Some(scope), ContextEnum::ChatMessage(message)) = (&launch_scope, &mut preview) {
+            if let (Some(scope), ContextEnum::ChatMessage(message)) = (&launch_scope, &mut preview)
+            {
                 message.extra.insert(
                     "launch_limits".into(),
                     json!({
@@ -1148,7 +1149,9 @@ fn parse_tools(args: &HashMap<String, Value>) -> Result<Option<Vec<String>>, Str
             })
             .collect::<Result<Vec<_>, String>>()
             .map(Some),
-        Some(_) => Err("argument `tools` must be an array of tool names or a comma-separated string".into()),
+        Some(_) => Err(
+            "argument `tools` must be an array of tool names or a comma-separated string".into(),
+        ),
     }
 }
 
@@ -1839,7 +1842,10 @@ mod tests {
 
     #[test]
     fn inherited_startup_context_copies_only_allowlisted_context_before_conversation() {
-        let mut messages = vec![ChatMessage::new("system".into(), "PARENT-ONLY SYSTEM".into())];
+        let mut messages = vec![ChatMessage::new(
+            "system".into(),
+            "PARENT-ONLY SYSTEM".into(),
+        )];
         for marker in [
             "project_context",
             "memories_context",
@@ -1878,7 +1884,10 @@ mod tests {
         }
         for reads in [json!(["cat", "tree"]), json!("cat, tree")] {
             input.insert("tools".into(), reads);
-            assert_eq!(parse_subagent_args(&input).unwrap().tools, Some(vec!["cat".into(), "tree".into()]));
+            assert_eq!(
+                parse_subagent_args(&input).unwrap().tools,
+                Some(vec!["cat".into(), "tree".into()])
+            );
         }
         for invalid in [json!([" "]), json!([false]), json!({})] {
             input.insert("tools".into(), invalid);
@@ -2604,13 +2613,19 @@ mod tests {
         parent.lock().await.active_command.allowed_tools = vec!["cat".into()];
         let mut minimum = SUBAGENT_FORCE_TOOLS.to_vec();
         minimum.sort_unstable();
-        for (tools, inherit) in [(None, true), (Some(json!([])), false), (Some(json!("")), false)] {
+        for (tools, inherit) in [
+            (None, true),
+            (Some(json!([])), false),
+            (Some(json!("")), false),
+        ] {
             let mut request = args();
             request.insert("action".into(), json!("preview"));
             if let Some(tools) = tools {
                 request.insert("tools".into(), tools);
             }
-            let result = run_subagent(&app, &ccx, "tool-grant-preview", request).await.unwrap();
+            let result = run_subagent(&app, &ccx, "tool-grant-preview", request)
+                .await
+                .unwrap();
             let mut expected = minimum.clone();
             if inherit {
                 expected.push("cat");
@@ -2668,7 +2683,10 @@ mod tests {
         assert_eq!(effective["autonomous_no_confirm"], json!(true));
         assert_eq!(effective["auto_approve_editing_tools"], json!(false));
         assert_eq!(effective["prompt_source"], json!("shared_base"));
-        assert_eq!(effective["prompt_chars"], json!(crate::chat::prompts::BASE_SYSTEM_PROMPT.chars().count()));
+        assert_eq!(
+            effective["prompt_chars"],
+            json!(crate::chat::prompts::BASE_SYSTEM_PROMPT.chars().count())
+        );
         assert_eq!(effective["child_toolset"], json!(SUBAGENT_FORCE_TOOLS));
         assert!(!result[0]
             .content
@@ -3546,10 +3564,15 @@ mod tests {
             if change_scope {
                 parent.lock().await.work_project_root = Some(foreign.path().into());
             } else {
-                crate::privacy::save_privacy_policy(app.gcx.clone(), refact_privacy::PrivacyPolicy {
-                    blocked: vec!["context.txt".into()],
-                    ..Default::default()
-                }).await.unwrap();
+                crate::privacy::save_privacy_policy(
+                    app.gcx.clone(),
+                    refact_privacy::PrivacyPolicy {
+                        blocked: vec!["context.txt".into()],
+                        ..Default::default()
+                    },
+                )
+                .await
+                .unwrap();
             }
             drop(blocker);
             let stopped = app
@@ -3563,7 +3586,6 @@ mod tests {
             assert!(stopped.worktree_id.is_none());
         }
     }
-
 
     #[test]
     fn goal_string_and_object_parse() {

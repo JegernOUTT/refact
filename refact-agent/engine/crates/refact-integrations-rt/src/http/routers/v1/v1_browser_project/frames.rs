@@ -941,7 +941,8 @@ mod tests {
         let state = FrameKeyState::default();
         let (release, mut changes) = watch::channel(0u64);
         let withdraw = || {
-            hub.replace(Partition::Project, key.clone(), &"last frame").unwrap();
+            hub.replace(Partition::Project, key.clone(), &"last frame")
+                .unwrap();
             state.slot.lock().unwrap().withdraw(&hub, &key);
             release.send_modify(|v| *v += 1);
         };
@@ -949,7 +950,8 @@ mod tests {
         let withdrawn = hub.cursor(&Partition::Project, &key).unwrap();
         let again = state.wait_for_retry(&hub, &key, &mut changes, StreamFailure::Unavailable);
         assert!(tokio::time::timeout(Duration::from_secs(1), again)
-            .await.expect("no external wake follows the watchdog"));
+            .await
+            .expect("no external wake follows the watchdog"));
         assert_eq!(hub.cursor(&Partition::Project, &key), Some(withdrawn));
         for failure in [StreamFailure::Unavailable, StreamFailure::CaptureUnresolved] {
             if failure == StreamFailure::CaptureUnresolved {

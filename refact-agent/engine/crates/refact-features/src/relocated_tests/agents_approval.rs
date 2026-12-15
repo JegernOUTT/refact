@@ -28,13 +28,15 @@ async fn child_app_write_needs_no_human_approval() {
     // Parent policy must independently allow the App; user-facing catalog
     // augmentation does not grant authority to a child.
     let gcx = fixture.app.gcx.clone();
-    let mut modes =
-        crate::yaml_configs::customization_registry::get_project_registry(gcx.clone())
-            .await
-            .unwrap();
+    let mut modes = crate::yaml_configs::customization_registry::get_project_registry(gcx.clone())
+        .await
+        .unwrap();
     modes.modes.insert(
         "agent".into(),
-        serde_yaml::from_str("schema_version: 1\nid: agent\ntools: [shell, process_start, app, agent_approval]\n").unwrap(),
+        serde_yaml::from_str(
+            "schema_version: 1\nid: agent\ntools: [shell, process_start, app, agent_approval]\n",
+        )
+        .unwrap(),
     );
     gcx.project_registry_cache
         .write()
@@ -50,8 +52,7 @@ async fn child_app_write_needs_no_human_approval() {
     )
     .await
     .unwrap();
-    let app_id: uuid::Uuid =
-        serde_json::from_value(created["manifest"]["app_id"].clone()).unwrap();
+    let app_id: uuid::Uuid = serde_json::from_value(created["manifest"]["app_id"].clone()).unwrap();
     let parent = fixture.app.chat.sessions.read().await["parent"].clone();
     let mut workspace = refact_chat_api::AppWorkspace::empty();
     workspace.bindings.push(refact_chat_api::AppBinding {

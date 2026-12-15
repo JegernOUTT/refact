@@ -366,7 +366,13 @@ impl ExecTranscript {
     ) -> Self {
         let spill = chat_id.as_deref().and_then(|chat_id| {
             spill_root
-                .map(|root| Ok(SpillTarget::with_root(root.to_path_buf(), chat_id, &process_id)))
+                .map(|root| {
+                    Ok(SpillTarget::with_root(
+                        root.to_path_buf(),
+                        chat_id,
+                        &process_id,
+                    ))
+                })
                 .unwrap_or_else(|| SpillTarget::new(chat_id, &process_id))
                 .map(|target| {
                     Arc::new(Mutex::new(SpillState {

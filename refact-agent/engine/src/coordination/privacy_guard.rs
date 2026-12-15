@@ -26,14 +26,19 @@ where
     I: IntoIterator,
     I::Item: AsRef<Path>,
 {
-    let mut clearance = ScopedClearance { gcx, model, stamp: None };
-    let result = items.into_iter().filter_map(|item| {
-        match clearance.allows(paths(&item)) {
+    let mut clearance = ScopedClearance {
+        gcx,
+        model,
+        stamp: None,
+    };
+    let result = items
+        .into_iter()
+        .filter_map(|item| match clearance.allows(paths(&item)) {
             Ok(true) => Some(Ok(item)),
             Ok(false) => None,
             Err(error) => Some(Err(error)),
-        }
-    }).collect();
+        })
+        .collect();
     clearance.finish()?;
     result
 }
@@ -53,7 +58,10 @@ pub(super) struct ScopedClearance<'a> {
 }
 
 impl ScopedClearance<'_> {
-    fn allows(&mut self, paths: impl IntoIterator<Item = impl AsRef<Path>>) -> Result<bool, WorkError> {
+    fn allows(
+        &mut self,
+        paths: impl IntoIterator<Item = impl AsRef<Path>>,
+    ) -> Result<bool, WorkError> {
         let paths: Vec<_> = paths.into_iter().collect();
         if paths.is_empty() {
             return Ok(true);
@@ -64,7 +72,11 @@ impl ScopedClearance<'_> {
         if self.stamp.is_none() {
             self.stamp = Some(privacy_key(self.gcx).map_err(|_| WorkError::policy_unavailable())?);
         }
-        match check_paths(self.gcx, &provider_destination(&model.id), paths.iter().map(AsRef::as_ref)) {
+        match check_paths(
+            self.gcx,
+            &provider_destination(&model.id),
+            paths.iter().map(AsRef::as_ref),
+        ) {
             Ok(()) => Ok(true),
             Err(PathCheckError::Denied(_) | PathCheckError::Refused(_)) => Ok(false),
             Err(PathCheckError::Unavailable(_)) => Err(WorkError::policy_unavailable()),
@@ -89,14 +101,18 @@ impl ScopedClearance<'_> {
                 if path.is_absolute() {
                     path
                 } else {
-                    row.root.path.as_ref().map_or(path.clone(), |root| Path::new(root).join(path))
+                    row.root
+                        .path
+                        .as_ref()
+                        .map_or(path.clone(), |root| Path::new(root).join(path))
                 }
             });
             if self.allows(paths)? {
                 row.current_tool = row.current_tool.and_then(|tool| {
                     let name = tool.split([':', '(', ' ']).next().unwrap_or("").trim();
-                    (!name.is_empty() && name.chars().all(|c| c.is_ascii_alphanumeric() || c == '_'))
-                        .then(|| name.to_string())
+                    (!name.is_empty()
+                        && name.chars().all(|c| c.is_ascii_alphanumeric() || c == '_'))
+                    .then(|| name.to_string())
                 });
                 visible.push(row);
             }
@@ -104,7 +120,10 @@ impl ScopedClearance<'_> {
         Ok(visible)
     }
 
-    pub(super) fn clear_roots(&mut self, roots: Vec<WorkRootRef>) -> Result<Vec<WorkRootRef>, WorkError> {
+    pub(super) fn clear_roots(
+        &mut self,
+        roots: Vec<WorkRootRef>,
+    ) -> Result<Vec<WorkRootRef>, WorkError> {
         let mut visible = Vec::new();
         for root in roots {
             if self.allows(root.path.iter().chain(&root.source_path).map(Path::new))? {
@@ -116,7 +135,11 @@ impl ScopedClearance<'_> {
 }
 
 #[cfg(test)]
-pub(crate) fn clear_rows(gcx: &Arc<GlobalContext>, rows: Vec<WorkRow>, model: &BaseModelRecord) -> Result<Vec<WorkRow>, WorkError> {
+pub(crate) fn clear_rows(
+    gcx: &Arc<GlobalContext>,
+    rows: Vec<WorkRow>,
+    model: &BaseModelRecord,
+) -> Result<Vec<WorkRow>, WorkError> {
     with_clearance(gcx, model, |clearance| clearance.clear_rows(rows))
 }
 
@@ -125,7 +148,11 @@ pub(super) fn with_clearance<T>(
     model: &BaseModelRecord,
     work: impl FnOnce(&mut ScopedClearance<'_>) -> Result<T, WorkError>,
 ) -> Result<T, WorkError> {
-    let mut clearance = ScopedClearance { gcx, model: Some(model), stamp: None };
+    let mut clearance = ScopedClearance {
+        gcx,
+        model: Some(model),
+        stamp: None,
+    };
     let result = work(&mut clearance);
     clearance.finish()?;
     result
@@ -213,7 +240,9 @@ mod tests {
         .unwrap_err();
         assert_eq!(error.code, "policy_unavailable");
         assert_eq!(
-            with_clearance(&gcx, &model, |clearance| clearance.clear_rows(vec![row()])).unwrap().len(),
+            with_clearance(&gcx, &model, |clearance| clearance.clear_rows(vec![row()]))
+                .unwrap()
+                .len(),
             1
         );
     }
@@ -252,5 +281,4 @@ mod tests {
             assert_eq!(error.code, "policy_unavailable");
         }
     }
-
 }

@@ -225,9 +225,7 @@ pub async fn start_full_soak_background_tasks(
     let mut bg = BackgroundTasksHolder::with_gcx(
         gcx.clone(),
         vec![
-            tokio::spawn(crate::client_state::refresh::run(
-                gcx.clone(),
-            )),
+            tokio::spawn(crate::client_state::refresh::run(gcx.clone())),
             tokio::spawn(crate::files_in_workspace::files_in_workspace_init_task(
                 gcx.clone(),
             )),
@@ -277,7 +275,9 @@ pub async fn start_full_soak_background_tasks(
             }),
         ],
     );
-    bg.extend(crate::wiring::integrations::spawn_session_reaper(gcx.clone()));
+    bg.extend(crate::wiring::integrations::spawn_session_reaper(
+        gcx.clone(),
+    ));
     if let Some(presence) =
         crate::coordination::presence::start_background_presence(&presence_app).await
     {
@@ -322,9 +322,7 @@ pub async fn start_background_tasks(gcx: Arc<GlobalContext>) -> BackgroundTasksH
     let mut bg = BackgroundTasksHolder::with_gcx(
         gcx.clone(),
         vec![
-            tokio::spawn(crate::client_state::refresh::run(
-                gcx.clone(),
-            )),
+            tokio::spawn(crate::client_state::refresh::run(gcx.clone())),
             tokio::spawn(crate::files_in_workspace::files_in_workspace_init_task(
                 gcx.clone(),
             )),
@@ -340,9 +338,7 @@ pub async fn start_background_tasks(gcx: Arc<GlobalContext>) -> BackgroundTasksH
                 gcx.clone(),
                 cache_maintenance_app,
             )),
-            tokio::spawn(crate::wiring::buddy::trajectory_memos_task(
-                gcx.clone(),
-            )),
+            tokio::spawn(crate::wiring::buddy::trajectory_memos_task(gcx.clone())),
             crate::chat::notifications::spawn_notification_subscriber(gcx.clone()),
             tokio::spawn(crate::chat::start_agent_monitor(app_state)),
             tokio::spawn(crate::chat::start_goal_monitor(goal_monitor_app)),
@@ -400,7 +396,9 @@ pub async fn start_background_tasks(gcx: Arc<GlobalContext>) -> BackgroundTasksH
             }),
         ],
     );
-    bg.extend(crate::wiring::integrations::spawn_session_reaper(gcx.clone()));
+    bg.extend(crate::wiring::integrations::spawn_session_reaper(
+        gcx.clone(),
+    ));
     bg.extend(crate::wiring::integrations::spawn_browser_monitors(gcx.clone()).await);
     if let Some(presence) =
         crate::coordination::presence::start_background_presence(&presence_app).await
@@ -418,7 +416,9 @@ pub async fn start_background_tasks(gcx: Arc<GlobalContext>) -> BackgroundTasksH
             gcx.clone(),
         )));
     }
-    bg.push_back(tokio::spawn(crate::privacy::refresh_policy_in_background(gcx.clone())));
+    bg.push_back(tokio::spawn(crate::privacy::refresh_policy_in_background(
+        gcx.clone(),
+    )));
     let files_jsonl_path = gcx.clone().cmdline.files_jsonl_path.clone();
     if !files_jsonl_path.is_empty() {
         bg.extend(vec![tokio::spawn(

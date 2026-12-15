@@ -88,10 +88,18 @@ impl<'a> EvaluationInput<'a> {
                     index,
                 });
             }
-            if case.output_contains.as_ref().is_some_and(|s| !bounded_text(s, 512))
-                || case.workflow_mode.as_ref().is_some_and(|s| !valid_case_id(s))
+            if case
+                .output_contains
+                .as_ref()
+                .is_some_and(|s| !bounded_text(s, 512))
+                || case
+                    .workflow_mode
+                    .as_ref()
+                    .is_some_and(|s| !valid_case_id(s))
             {
-                return Err(InvalidInput::FixtureOption { index });
+                return Err(InvalidInput::FixtureOption {
+                    index,
+                });
             }
             prompt_bytes += case.prompt.len();
             if prompt_bytes > MAX_TOTAL_PROMPT_BYTES {
@@ -378,7 +386,8 @@ fn build_report<E>(
         for (index, case) in input.cases.iter().enumerate() {
             let observation = observe(variant, skill, index, case)?;
             let output_passed = case.output_contains.as_ref().and(observation.output_passed);
-            let case_passed = observation.triggered == case.should_trigger && output_passed != Some(false);
+            let case_passed =
+                observation.triggered == case.should_trigger && output_passed != Some(false);
             passed += usize::from(case_passed);
             if let Some(measured) = observation.metrics {
                 metrics.add(measured);

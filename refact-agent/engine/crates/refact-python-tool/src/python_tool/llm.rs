@@ -348,7 +348,9 @@ impl CallMeter<'_> {
         self.record.tokens_in = Some(self.record.tokens_in.unwrap_or(0) + input);
         self.record.tokens_out = Some(self.record.tokens_out.unwrap_or(0) + output);
         self.budget.input_tokens.fetch_add(input, Ordering::AcqRel);
-        self.budget.output_tokens.fetch_add(output, Ordering::AcqRel);
+        self.budget
+            .output_tokens
+            .fetch_add(output, Ordering::AcqRel);
         output as usize
     }
 
@@ -421,7 +423,13 @@ impl super::dispatcher::NestedDispatcher {
         let mut log = json!({"seq":seq,"call_id":record.call_id,"tool":"llm"});
         let inflight = UsageSink::default();
         let outcome = self
-            .llm_inner(kwargs, too_large.as_deref(), &mut record, &mut log, &inflight)
+            .llm_inner(
+                kwargs,
+                too_large.as_deref(),
+                &mut record,
+                &mut log,
+                &inflight,
+            )
             .await;
         let (input, output) = take_partial(&inflight);
         if input + output > 0 {
@@ -578,7 +586,11 @@ impl super::dispatcher::NestedDispatcher {
         let mut prompt = args.prompt.clone();
         let timeout = call_timeout(&c.chat_id);
         let deadline = tokio::time::Instant::now() + timeout;
-        let mut meter = CallMeter { inflight, budget: &budget, record };
+        let mut meter = CallMeter {
+            inflight,
+            budget: &budget,
+            record,
+        };
         let mut answers = Vec::new();
         let mut outcome: Result<(String, Option<Value>), String> = Err(String::new());
         for attempt in 0..2 {
@@ -644,7 +656,10 @@ impl super::dispatcher::NestedDispatcher {
                 }
             }
         }
-        let tokens = (record.tokens_in.unwrap_or(0), record.tokens_out.unwrap_or(0));
+        let tokens = (
+            record.tokens_in.unwrap_or(0),
+            record.tokens_out.unwrap_or(0),
+        );
         let usage = json!({"input_tokens":tokens.0,"output_tokens":tokens.1});
         log["answers"] = json!(answers);
         log["usage"] = usage.clone();
@@ -696,7 +711,11 @@ impl super::dispatcher::NestedDispatcher {
         };
         let id = slot(requested.unwrap_or("light"));
         crate::caps::resolve_chat_model(caps, &id).map_err(|e| {
-            Failure::Raise("RuntimeError", format!("llm(): model `{id}` is not available: {e}"), false)
+            Failure::Raise(
+                "RuntimeError",
+                format!("llm(): model `{id}` is not available: {e}"),
+                false,
+            )
         })
     }
 
@@ -728,7 +747,11 @@ impl super::dispatcher::NestedDispatcher {
                     context.subchat_scope.clone(),
                 )
             };
-            let n_ctx = if model.base.n_ctx > 0 { model.base.n_ctx } else { 128_000 };
+            let n_ctx = if model.base.n_ctx > 0 {
+                model.base.n_ctx
+            } else {
+                128_000
+            };
             let subchat_scope = subchat_scope.unwrap_or_else(|| {
                 use crate::yaml_configs::mode_scope::ModeScope;
                 match &execution_scope {
@@ -740,8 +763,12 @@ impl super::dispatcher::NestedDispatcher {
                 id: stream_id.clone(),
                 root_chat_id: Some(root.clone()),
                 task_meta: task_meta.clone(),
-                worktree: execution_scope.as_ref().map(|scope| scope.worktree().clone()),
-                link_type: Some(crate::chat::trajectories::internal_trace_link_type("python_llm")),
+                worktree: execution_scope
+                    .as_ref()
+                    .map(|scope| scope.worktree().clone()),
+                link_type: Some(crate::chat::trajectories::internal_trace_link_type(
+                    "python_llm",
+                )),
                 admission_scope: Some(subchat_scope.to_admission()),
                 ..Default::default()
             };
@@ -762,7 +789,10 @@ impl super::dispatcher::NestedDispatcher {
         };
         let mut messages = Vec::new();
         if let Some(task_context) = task_context.filter(|s| !s.trim().is_empty()) {
-            messages.push(ChatMessage::new("cd_instruction".into(), task_context.into()));
+            messages.push(ChatMessage::new(
+                "cd_instruction".into(),
+                task_context.into(),
+            ));
         }
         messages.push(user_message(prompt));
         let result = async {
@@ -794,7 +824,10 @@ impl super::dispatcher::NestedDispatcher {
                 };
                 let no_answer = || Failure::Soft("model returned no answer".into());
                 messages = choices.into_iter().next().ok_or_else(no_answer)?;
-                let reply = messages.last().filter(|m| m.role == "assistant").ok_or_else(no_answer)?;
+                let reply = messages
+                    .last()
+                    .filter(|m| m.role == "assistant")
+                    .ok_or_else(no_answer)?;
                 // Account for each completed turn before tool dispatch or another stream. Stop
                 // can then record the interrupted stream's partial usage separately.
                 let turn_output = meter.finish_turn(reply.usage.as_ref());
@@ -806,11 +839,24 @@ impl super::dispatcher::NestedDispatcher {
                 }
                 remaining_output = remaining_output.saturating_sub(turn_output);
                 if remaining_output == 0 || meter.exhausted() {
-                    return Err(Failure::Soft("llm token budget exhausted before the final answer".into()));
+                    return Err(Failure::Soft(
+                        "llm token budget exhausted before the final answer".into(),
+                    ));
                 }
                 let tools = crate::subchat::execute_pending_tool_calls(
-                    ccx.clone(), &model.base.id, "agent", messages, &ToolsPolicy::None,
-                    step, AUXILIARY_TEXT_STEPS, true, None, false, false, false, None,
+                    ccx.clone(),
+                    &model.base.id,
+                    "agent",
+                    messages,
+                    &ToolsPolicy::None,
+                    step,
+                    AUXILIARY_TEXT_STEPS,
+                    true,
+                    None,
+                    false,
+                    false,
+                    false,
+                    None,
                 );
                 tokio::pin!(tools);
                 // A dropped submit future detaches the foreground job. Cancel its owner and
@@ -829,7 +875,10 @@ impl super::dispatcher::NestedDispatcher {
                     result = &mut tools => (result, None),
                 };
                 // This detached id never points at the calling chat's worker or state.
-                let retired = crate::python_tool::workspace::PythonWorkspace::delete_for_chat(&c.app, &stream_id).await;
+                let retired = crate::python_tool::workspace::PythonWorkspace::delete_for_chat(
+                    &c.app, &stream_id,
+                )
+                .await;
                 if let Some(failure) = interrupted {
                     if let Err(error) = retired {
                         tracing::warn!(%error, "cannot retire interrupted llm() Python workspace");
@@ -839,9 +888,13 @@ impl super::dispatcher::NestedDispatcher {
                 retired.map_err(soft_error)?;
                 messages = tool_result.map_err(soft_error)?;
             }
-            Err(Failure::Soft("model returned tool calls instead of a final answer".into()))
+            Err(Failure::Soft(
+                "model returned tool calls instead of a final answer".into(),
+            ))
         };
-        let result = crate::chat::trajectories::SUBCHAT_TRACE_THREAD.scope(Some(trace), result).await;
+        let result = crate::chat::trajectories::SUBCHAT_TRACE_THREAD
+            .scope(Some(trace), result)
+            .await;
         crate::chat::stream_core::clear_unbound_openai_codex_websocket_session(&stream_id).await;
         result
     }

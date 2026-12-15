@@ -111,8 +111,7 @@ async fn cascade_deletes_the_subtree_children_first_and_lists_every_chat() {
         &app,
         "await engine('chats.delete', chat_id='zone-dc', cascade=True)",
     )
-    .await
-    ;
+    .await;
     let labels: Vec<&str> = engine.items.iter().map(|i| i.label.as_str()).collect();
     assert_eq!(
         labels,

@@ -21,7 +21,10 @@ fn tempfile_windows_path(path: &std::path::Path) -> std::io::Result<std::path::P
         return Ok(path.to_owned());
     }
     let invalid = || {
-        std::io::Error::new(std::io::ErrorKind::InvalidInput, "Invalid image artifact path")
+        std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "Invalid image artifact path",
+        )
     };
     if !path.is_absolute() {
         return Err(invalid());
@@ -45,11 +48,21 @@ fn tempfile_windows_path(path: &std::path::Path) -> std::io::Result<std::path::P
             return Err(invalid());
         };
         let name = name.to_string_lossy();
-        let stem = name.split('.').next().unwrap_or_default().trim_end_matches(' ');
+        let stem = name
+            .split('.')
+            .next()
+            .unwrap_or_default()
+            .trim_end_matches(' ');
         let stem = stem.to_ascii_uppercase();
-        let reserved = matches!(stem.as_str(), "CON" | "PRN" | "AUX" | "NUL" | "CONIN$" | "CONOUT$")
-            || stem.strip_prefix("COM").or_else(|| stem.strip_prefix("LPT"))
-                .is_some_and(|suffix| matches!(suffix.as_bytes(), [b'0'..=b'9']) || matches!(suffix, "¹" | "²" | "³"));
+        let reserved = matches!(
+            stem.as_str(),
+            "CON" | "PRN" | "AUX" | "NUL" | "CONIN$" | "CONOUT$"
+        ) || stem
+            .strip_prefix("COM")
+            .or_else(|| stem.strip_prefix("LPT"))
+            .is_some_and(|suffix| {
+                matches!(suffix.as_bytes(), [b'0'..=b'9']) || matches!(suffix, "¹" | "²" | "³")
+            });
         if name.ends_with([' ', '.'])
             || name.contains([':', '<', '>', '"', '/', '\\', '|', '?', '*'])
             || name.chars().any(|c| c <= '\u{1f}')
@@ -73,10 +86,15 @@ fn long_artifact_paths_distinguish_unicode_spaces_from_dos_device_names() {
     std::fs::create_dir_all(&root).unwrap();
     let file = root.join("CON\u{2003}.png");
     std::fs::write(&file, b"image").unwrap();
-    assert_eq!(std::fs::read(tempfile_windows_path(&file).unwrap()).unwrap(), b"image");
+    assert_eq!(
+        std::fs::read(tempfile_windows_path(&file).unwrap()).unwrap(),
+        b"image"
+    );
     for reserved in ["CON.png", "CON .png"] {
         assert_eq!(
-            tempfile_windows_path(&root.join(reserved)).unwrap_err().kind(),
+            tempfile_windows_path(&root.join(reserved))
+                .unwrap_err()
+                .kind(),
             std::io::ErrorKind::InvalidInput
         );
     }

@@ -170,9 +170,9 @@ pub struct AuthServerMetadata {
 
 impl AuthServerMetadata {
     fn issuer(&self) -> Result<&str, String> {
-        self.issuer
-            .as_deref()
-            .ok_or_else(|| "Managed authorization server metadata is missing its issuer".to_string())
+        self.issuer.as_deref().ok_or_else(|| {
+            "Managed authorization server metadata is missing its issuer".to_string()
+        })
     }
 }
 
@@ -356,7 +356,9 @@ pub async fn discover(
         if let Some(mut metadata) = metadata {
             let claimed = metadata.issuer()?;
             if parse_issuer(claimed)? != issuer
-                || advertised_issuer.as_deref().is_some_and(|advertised| advertised != claimed)
+                || advertised_issuer
+                    .as_deref()
+                    .is_some_and(|advertised| advertised != claimed)
             {
                 return Err(
                     "Managed authorization server metadata issuer does not match the discovered issuer"
@@ -584,7 +586,14 @@ async fn exchange_code(
         params.push(("client_secret", secret.to_string()));
     }
     let body = token_request(sender, req.token_endpoint, &params, "Token exchange").await?;
-    let mut tokens = into_tokens(body, req.client_id, "", req.scopes, req.resource, req.issuer);
+    let mut tokens = into_tokens(
+        body,
+        req.client_id,
+        "",
+        req.scopes,
+        req.resource,
+        req.issuer,
+    );
     tokens.client_secret = req.client_secret.map(str::to_string);
     Ok(tokens)
 }
@@ -602,16 +611,23 @@ pub(crate) fn validate_token_binding<'a>(
     let issuer = tokens.bound_issuer.as_deref().ok_or_else(|| {
         "Stored managed OAuth session has no issuer binding; sign in again".to_string()
     })?;
-    let parsed_issuer = parse_issuer(issuer)
-        .map_err(|_| "Stored managed OAuth session has an invalid issuer; sign in again".to_string())?;
+    let parsed_issuer = parse_issuer(issuer).map_err(|_| {
+        "Stored managed OAuth session has an invalid issuer; sign in again".to_string()
+    })?;
     if parsed_issuer.origin() != resource.origin() || !issuer_in_scope(&resource, &parsed_issuer) {
-        return Err("Stored managed OAuth issuer is not on the approved gateway; sign in again".to_string());
+        return Err(
+            "Stored managed OAuth issuer is not on the approved gateway; sign in again".to_string(),
+        );
     }
     Ok(issuer)
 }
 
-pub(crate) async fn validate_restored_issuer(config_path: &str, mcp_url: &str) -> Result<(), String> {
-    let Some(tokens) = crate::providers::litellm_mcp::load_gateway_tokens(config_path).await? else {
+pub(crate) async fn validate_restored_issuer(
+    config_path: &str,
+    mcp_url: &str,
+) -> Result<(), String> {
+    let Some(tokens) = crate::providers::litellm_mcp::load_gateway_tokens(config_path).await?
+    else {
         return Ok(());
     };
     let sender = ScopedSender::new(mcp_url, registry_resolver(config_path))?;
@@ -628,7 +644,10 @@ async fn discover_bound(
     let resource = url::Url::parse(mcp_url).map_err(|_| "Invalid gateway MCP URL".to_string())?;
     let metadata = discover(sender, &resource).await?;
     if metadata.issuer()? != issuer {
-        return Err("Stored managed OAuth issuer no longer matches the authorization server; sign in again".to_string());
+        return Err(
+            "Stored managed OAuth issuer no longer matches the authorization server; sign in again"
+                .to_string(),
+        );
     }
     Ok(metadata)
 }
@@ -1195,9 +1214,14 @@ mod tests {
             assert_eq!(query["scope"], "openid offline");
             assert_eq!(query["code_challenge_method"], "S256");
             let issuer = format!("{}{prefix}/mcp", gw.base);
-            let (tokens, _) = complete_flow_with(&session, "code", Some(&issuer), Some(resolver_for("gw-secret")))
-                .await
-                .unwrap();
+            let (tokens, _) = complete_flow_with(
+                &session,
+                "code",
+                Some(&issuer),
+                Some(resolver_for("gw-secret")),
+            )
+            .await
+            .unwrap();
             assert_eq!(tokens.access_token, "gateway-access");
             assert_eq!(tokens.bound_url.as_deref(), Some(mcp_url.as_str()));
             assert_eq!(tokens.bound_issuer.as_deref(), Some(issuer.as_str()));
@@ -1386,31 +1410,62 @@ mod tests {
                 return (status, metadata.to_string());
             }
             (status, body)
-        }).await;
+        })
+        .await;
         let resource = format!("{}/srv/mcp", gw.base);
         let wrong_issuer = format!("{}/mcp", gw.base);
         for (issuer, expected) in [
             (None, "OAuth authorization response is missing its issuer"),
-            (Some(wrong_issuer.as_str()), "OAuth authorization response issuer does not match the authorization server"),
-            (Some(""), "OAuth authorization response issuer does not match the authorization server"),
+            (
+                Some(wrong_issuer.as_str()),
+                "OAuth authorization response issuer does not match the authorization server",
+            ),
+            (
+                Some(""),
+                "OAuth authorization response issuer does not match the authorization server",
+            ),
         ] {
             let (id, auth_url) = start_flow_with(
-                "/tmp/managed-required-issuer.yaml", "identity", &resource, &[],
-                "http://127.0.0.1:1/callback", resolver_for("gw-secret"),
-            ).await.unwrap();
-            let state = url::Url::parse(&auth_url).unwrap().query_pairs().find(|(name, _)| name == "state").unwrap().1.into_owned();
+                "/tmp/managed-required-issuer.yaml",
+                "identity",
+                &resource,
+                &[],
+                "http://127.0.0.1:1/callback",
+                resolver_for("gw-secret"),
+            )
+            .await
+            .unwrap();
+            let state = url::Url::parse(&auth_url)
+                .unwrap()
+                .query_pairs()
+                .find(|(name, _)| name == "state")
+                .unwrap()
+                .1
+                .into_owned();
             let error = complete_flow_with(&id, "code", issuer, Some(resolver_for("gw-secret")))
-                .await.unwrap_err();
+                .await
+                .unwrap_err();
             assert_eq!(error, expected);
             assert!(!has_session(&id).await);
             assert!(find_session_by_state(&state).await.is_none());
         }
-        assert!(!gw.seen.lock().unwrap().iter().any(|(path, _)| path == "/srv/token"));
+        assert!(!gw
+            .seen
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|(path, _)| path == "/srv/token"));
         let redirect = "http://127.0.0.1:1/callback";
         let (id, auth_url) = start_flow_with(
-            "/tmp/managed-required-issuer.yaml", "identity", &resource, &[],
-            redirect, resolver_for("gw-secret"),
-        ).await.unwrap();
+            "/tmp/managed-required-issuer.yaml",
+            "identity",
+            &resource,
+            &[],
+            redirect,
+            resolver_for("gw-secret"),
+        )
+        .await
+        .unwrap();
         let state = url::Url::parse(&auth_url)
             .unwrap()
             .query_pairs()
@@ -1442,7 +1497,15 @@ mod tests {
             .await
             .is_err());
         assert_eq!(tokens.bound_issuer.as_deref(), Some(gw.base.as_str()));
-        assert_eq!(gw.seen.lock().unwrap().iter().filter(|(path, _)| path == "/srv/token").count(), 1);
+        assert_eq!(
+            gw.seen
+                .lock()
+                .unwrap()
+                .iter()
+                .filter(|(path, _)| path == "/srv/token")
+                .count(),
+            1
+        );
     }
 
     #[tokio::test]
@@ -1454,8 +1517,10 @@ mod tests {
         }).await;
         let resource = url::Url::parse(&format!("{}/srv/mcp", gw.base)).unwrap();
         let sender = ScopedSender::new(resource.as_str(), resolver_for("gw-secret")).unwrap();
-        assert_eq!(discover(&sender, &resource).await.unwrap_err(),
-            "Managed authorization server metadata issuer does not match the discovered issuer");
+        assert_eq!(
+            discover(&sender, &resource).await.unwrap_err(),
+            "Managed authorization server metadata issuer does not match the discovered issuer"
+        );
         assert_eq!(gw.seen.lock().unwrap().len(), 2);
 
         let gw = serve(|base, path| match path {
@@ -1464,8 +1529,10 @@ mod tests {
         }).await;
         let resource = url::Url::parse(&format!("{}/srv/mcp", gw.base)).unwrap();
         let sender = ScopedSender::new(resource.as_str(), resolver_for("gw-secret")).unwrap();
-        assert_eq!(discover(&sender, &resource).await.unwrap_err(),
-            "Managed authorization server metadata is missing its issuer");
+        assert_eq!(
+            discover(&sender, &resource).await.unwrap_err(),
+            "Managed authorization server metadata is missing its issuer"
+        );
     }
 
     #[tokio::test]

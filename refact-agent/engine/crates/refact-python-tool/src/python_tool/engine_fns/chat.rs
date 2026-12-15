@@ -542,7 +542,11 @@ fn queue<'a>(
             let (commands, deliveries) = items.split_at_mut(s.command_queue.len());
             for (row, request) in commands.iter_mut().zip(&s.command_queue) {
                 match &request.command {
-                    ChatCommand::UserMessage { content, context_files, .. } => {
+                    ChatCommand::UserMessage {
+                        content,
+                        context_files,
+                        ..
+                    } => {
                         if let Some(text) = queued_text(content) {
                             row.preview = if context_files.is_empty() {
                                 text.to_owned()
@@ -551,19 +555,26 @@ fn queue<'a>(
                             };
                         }
                     }
-                    ChatCommand::RetryFromIndex { content, index, .. } => {
+                    ChatCommand::RetryFromIndex {
+                        content,
+                        index,
+                        ..
+                    } => {
                         if let Some(text) = queued_text(content) {
                             row.preview = format!("@{index}: {text}");
                         }
                     }
-                    ChatCommand::DeliverMessages { delivery } => row.preview = delivery.preview_text(),
+                    ChatCommand::DeliverMessages {
+                        delivery,
+                    } => row.preview = delivery.preview_text(),
                     _ => {}
                 }
             }
-            for (row, delivery) in deliveries
-                .iter_mut()
-                .zip(s.pending_deliveries.iter().chain(&s.runner_pending_deliveries))
-            {
+            for (row, delivery) in deliveries.iter_mut().zip(
+                s.pending_deliveries
+                    .iter()
+                    .chain(&s.runner_pending_deliveries),
+            ) {
                 row.preview = delivery.preview_text();
             }
             items
@@ -1430,7 +1441,11 @@ pub(super) async fn queue_built_as(
     if keyed {
         // The marker outlives the in-memory request set, so replaying the key after the chat is
         // reopened is still recognised as the same start.
-        session.add_message(crate::chat::keyed_start_marker(&request_id, "turn", &ctx.chat_id));
+        session.add_message(crate::chat::keyed_start_marker(
+            &request_id,
+            "turn",
+            &ctx.chat_id,
+        ));
     }
     session.emit(refact_chat_api::ChatEvent::Ack {
         client_request_id: request_id.clone(),
@@ -2128,7 +2143,6 @@ fn set_auto_approve<'a>(
     })
 }
 
-
 fn send_follow_up_preview<'a>(
     ctx: &'a EngineCtx,
     args: &'a Value,
@@ -2356,9 +2370,12 @@ fn patch_this_preview<'a>(
         let s = session.lock().await;
         let pin = TurnPin::of(&s, &ctx.outer_tool_call_id)?;
         turn_refusal(&s.messages, pin.tail, &ops)?;
-        let outcome =
-            plan_history_patch(&s.messages[..pin.tail], &ops, &patch_env(&s.thread, &|_| Ok(())))
-                .map_err(super::chats::patch_refusal)?;
+        let outcome = plan_history_patch(
+            &s.messages[..pin.tail],
+            &ops,
+            &patch_env(&s.thread, &|_| Ok(())),
+        )
+        .map_err(super::chats::patch_refusal)?;
         let plan = match outcome {
             PatchOutcome::NothingToChange => {
                 return Ok(Preview {

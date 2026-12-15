@@ -110,7 +110,9 @@ pub async fn build_exec_request(
     } else {
         request
     };
-    Ok(ExecRequestPolicy { request })
+    Ok(ExecRequestPolicy {
+        request,
+    })
 }
 
 fn policy_input_error(message: &str) -> ExecPolicyError {

@@ -262,7 +262,10 @@ impl AutomationCredentialStore {
                 authorization(
                     context,
                     binding,
-                    binding.expected_identity_revision.as_deref().unwrap_or_default(),
+                    binding
+                        .expected_identity_revision
+                        .as_deref()
+                        .unwrap_or_default(),
                 )
             })
             .collect::<Result<Vec<_>, _>>()?;
@@ -1162,7 +1165,10 @@ mod tests {
         let added = store
             .authorize_bindings(&context(), &[a.clone(), b.clone()])
             .unwrap();
-        assert_eq!(store.resolve(&context(), &b).unwrap(), "fixture-second-value");
+        assert_eq!(
+            store.resolve(&context(), &b).unwrap(),
+            "fixture-second-value"
+        );
         store.revoke_added(&added).unwrap();
         assert!(store.resolve(&context(), &b).is_err());
         assert_eq!(

@@ -1,7 +1,11 @@
 //! Test-only production AppState/router worker and HTTP acceptance controller.
 //! Both run inside the shell launcher's default-deny OS network namespace.
 use refact_buddy::buddy::slot::BuddySlotExt;
-use std::{path::{Path, PathBuf}, sync::Arc, time::Duration};
+use std::{
+    path::{Path, PathBuf},
+    sync::Arc,
+    time::Duration,
+};
 
 use refact_buddy_core::operator_types::{ProjectIdentity, WorkerIdentity};
 use refact_buddy::buddy::{actor::BuddyService, outcome_runtime::OutcomeRuntime};
@@ -96,7 +100,8 @@ async fn serve() -> TestResult {
     cmd.daemon_auth_token = Some(TOKEN.into());
     let cache = PathBuf::from("/scratch/cache");
     let config = PathBuf::from("/scratch/config");
-    refact_lsp::yaml_configs::create_configs::yaml_configs_for_startup(&config, &cache, &cmd).await?;
+    refact_lsp::yaml_configs::create_configs::yaml_configs_for_startup(&config, &cache, &cmd)
+        .await?;
     // A production-mode context (test mode stays inactive) with every install a binary makes.
     refact_app::install_runtimes();
     let (gcx, _shutdown_receiver) = create_global_context(cache, config, cmd).await?;
@@ -151,13 +156,22 @@ async fn serve() -> TestResult {
             response_protocol_version: refact_chat_api::QUESTION_RESPONSE_PROTOCOL_VERSION,
             response: None,
         })?;
-        let mut snapshot = refact_chat_history::trajectory_snapshot::TrajectorySnapshot::from_thread_parts(
-            session.chat_id.clone(), &session.thread, session.messages.clone(), session.created_at.clone(), session.trajectory_version,
-        );
+        let mut snapshot =
+            refact_chat_history::trajectory_snapshot::TrajectorySnapshot::from_thread_parts(
+                session.chat_id.clone(),
+                &session.thread,
+                session.messages.clone(),
+                session.created_at.clone(),
+                session.trajectory_version,
+            );
         snapshot.pending_questions = session.pending_questions.clone();
         refact_lsp::chat::trajectories::save_trajectory_snapshot(app.gcx.clone(), snapshot).await?;
         let session = Arc::new(tokio::sync::Mutex::new(session));
-        app.chat.sessions.write().await.insert("b02-native".into(), session);
+        app.chat
+            .sessions
+            .write()
+            .await
+            .insert("b02-native".into(), session);
     }
     refact_buddy::buddy::start_event_bus_for_operator_worker(&app.gcx).await;
     let router = refact_lsp::http::routers::make_refact_http_server(app);
@@ -227,18 +241,27 @@ async fn get(client: &reqwest::Client, path: &str) -> TestResult<Value> {
 async fn decisions_bus(client: &reqwest::Client) -> TestResult<TestBus> {
     use refact_runtime_api::event_bus::{Scope, Topic};
     let mut bus = TestBus::connect(client, format!("{BASE}/event-bus"), TOKEN).await?;
-    let refact_runtime_api::event_bus::Identity::Worker { project_id: project, .. } = &bus.hello.identity else {
+    let refact_runtime_api::event_bus::Identity::Worker {
+        project_id: project,
+        ..
+    } = &bus.hello.identity
+    else {
         return Err("expected worker event-bus identity".into());
     };
     let project = project.clone();
-    bus.replace(&[(Topic::BuddyDecisions, Scope::project(project))]).await?;
+    bus.replace(&[(Topic::BuddyDecisions, Scope::project(project))])
+        .await?;
     Ok(bus)
 }
 
 async fn decisions(client: &reqwest::Client) -> TestResult<Value> {
     let mut bus = decisions_bus(client).await?;
-    let (_, mut snapshot) = tokio::time::timeout(Duration::from_secs(10), bus.next_snapshot()).await??;
-    snapshot.as_object_mut().ok_or("expected decision snapshot")?.remove("revision");
+    let (_, mut snapshot) =
+        tokio::time::timeout(Duration::from_secs(10), bus.next_snapshot()).await??;
+    snapshot
+        .as_object_mut()
+        .ok_or("expected decision snapshot")?
+        .remove("revision");
     Ok(snapshot)
 }
 
@@ -247,11 +270,18 @@ async fn durable_question(client: &reqwest::Client) -> TestResult<Value> {
     tokio::time::timeout(Duration::from_secs(10), async {
         loop {
             let (_, snapshot) = bus.next_snapshot().await?;
-            if let Some(row) = snapshot["recent"].as_array().and_then(|rows| rows.iter().find(|row| row["chat_id"] == "b02-native" && row["tool_call_id"] == "b02-question" && row["durable"] == true)) {
+            if let Some(row) = snapshot["recent"].as_array().and_then(|rows| {
+                rows.iter().find(|row| {
+                    row["chat_id"] == "b02-native"
+                        && row["tool_call_id"] == "b02-question"
+                        && row["durable"] == true
+                })
+            }) {
                 return Ok(row.clone());
             }
         }
-    }).await?
+    })
+    .await?
 }
 
 async fn wait_for_listener(child: &mut tokio::process::Child, marker: &str) -> TestResult {
@@ -531,10 +561,7 @@ async fn controller() -> TestResult {
             .len(),
         1
     );
-    assert_eq!(
-        decisions(&second_client).await?,
-        before
-    );
+    assert_eq!(decisions(&second_client).await?, before);
     stop(worker).await?;
     let worker = start(&client).await?;
     assert_eq!(
@@ -565,16 +592,10 @@ async fn controller() -> TestResult {
         .send()
         .await?;
     assert_eq!(stale.status(), reqwest::StatusCode::CONFLICT);
-    assert_eq!(
-        durable_question(&second_client).await?,
-        resolved
-    );
+    assert_eq!(durable_question(&second_client).await?, resolved);
     stop(worker).await?;
     let worker = start(&client).await?;
-    assert_eq!(
-        durable_question(&second_client).await?,
-        resolved
-    );
+    assert_eq!(durable_question(&second_client).await?, resolved);
     let stale = second_client
         .post(format!("{BASE}{QUESTION}"))
         .bearer_auth(TOKEN)

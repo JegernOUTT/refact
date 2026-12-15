@@ -55,10 +55,15 @@ async fn service_rejects_foreign_children_and_checks_taxonomy_database_filename(
         .await
         .is_err());
     let path = Store::path(dir.path());
-    crate::privacy::save_privacy_policy(app.gcx.clone(), refact_privacy::PrivacyPolicy {
-        blocked: vec![path.to_string_lossy().to_string()],
-        ..Default::default()
-    }).await.unwrap();
+    crate::privacy::save_privacy_policy(
+        app.gcx.clone(),
+        refact_privacy::PrivacyPolicy {
+            blocked: vec![path.to_string_lossy().to_string()],
+            ..Default::default()
+        },
+    )
+    .await
+    .unwrap();
     assert!(
         super::service::taxonomy(&app, &caller, TaxonomyKind::Topics, 200, None)
             .await
@@ -127,9 +132,7 @@ fn cancelled_apply_rolls_back_revision_request_and_taxonomy() {
         }],
     );
     assert!(store
-        .apply_guarded(&req, Authority::User, || Err(Error::conflict(
-            "cancelled"
-        )))
+        .apply_guarded(&req, Authority::User, || Err(Error::conflict("cancelled")))
         .is_err());
     assert_eq!(store.revision().unwrap(), 0);
     assert!(store
@@ -522,7 +525,10 @@ fn a_journal_observed_while_another_connection_deletes_it_is_not_refused() {
     // A journal with a second link is still refused.
     std::fs::hard_link(&journal, dir.path().join("alias")).unwrap();
     let observed = std::fs::symlink_metadata(&journal);
-    assert_eq!(safe_observed(&journal, false, observed).unwrap_err().code, "scope_denied");
+    assert_eq!(
+        safe_observed(&journal, false, observed).unwrap_err().code,
+        "scope_denied"
+    );
 }
 
 /// A connection in journal_mode=DELETE creates its rollback journal at the start of each write
@@ -540,7 +546,8 @@ fn opening_the_store_while_another_connection_commits_is_not_refused() {
         let stop = stop.clone();
         move || {
             let conn = rusqlite::Connection::open(&path).unwrap();
-            conn.busy_timeout(std::time::Duration::from_secs(5)).unwrap();
+            conn.busy_timeout(std::time::Duration::from_secs(5))
+                .unwrap();
             conn.execute_batch(
                 "PRAGMA journal_mode=DELETE; PRAGMA synchronous=OFF;
                 CREATE TABLE IF NOT EXISTS churn (id INTEGER PRIMARY KEY, body TEXT NOT NULL);",
@@ -573,6 +580,10 @@ fn opening_the_store_while_another_connection_commits_is_not_refused() {
     };
     stop.store(true, Ordering::Relaxed);
     let commits = writer.join().unwrap();
-    assert_eq!(refused.map(|error| error.code), None, "after {opens} opens and {commits} commits");
+    assert_eq!(
+        refused.map(|error| error.code),
+        None,
+        "after {opens} opens and {commits} commits"
+    );
     assert!(opens > 0 && commits > 0, "{opens} opens, {commits} commits");
 }

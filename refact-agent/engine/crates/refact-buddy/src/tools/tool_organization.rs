@@ -50,11 +50,7 @@ impl Tool for ToolOrganization {
         }
         let (app, chat_id, model) = {
             let c = ccx.lock().await;
-            (
-                c.app.clone(),
-                c.chat_id.clone(),
-                c.current_model.clone(),
-            )
+            (c.app.clone(), c.chat_id.clone(), c.current_model.clone())
         };
         let caller = scope::model_caller(&app, &chat_id, &model)
             .await

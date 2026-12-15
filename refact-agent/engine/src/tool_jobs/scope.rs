@@ -212,7 +212,7 @@ impl ScopeCoordinator {
                 return Err(ScopeChangeError::Cancelled);
             }
             match self.acquire_with_cancellation(keys, cancel.clone(), Some(cancellation.clone())) {
-                Err(ScopeChangeError::Busy) => {},
+                Err(ScopeChangeError::Busy) => {}
                 result => return result,
             }
         }
@@ -628,8 +628,11 @@ mod tests {
         assert!(futures::poll!(&mut fence).is_pending());
         tokio::time::advance(DRAIN).await;
         let mut waiters = std::array::from_fn::<_, 2, _>(|_| {
-            let mut waiter =
-                Box::pin(coordinator.acquire_wait(&keys, Arc::new(AtomicBool::new(false)), Default::default()));
+            let mut waiter = Box::pin(coordinator.acquire_wait(
+                &keys,
+                Arc::new(AtomicBool::new(false)),
+                Default::default(),
+            ));
             let wakes = Arc::new(WakeCount::default());
             let waker = Waker::from(wakes.clone());
             assert!(
@@ -781,13 +784,19 @@ mod tests {
         let coordinator = Arc::new(ScopeCoordinator::default());
         let keys = [key()];
         let guard = coordinator.begin_scope_change(&keys).await.unwrap();
-        let mut dropped =
-            Box::pin(coordinator.acquire_wait(&keys, Arc::new(AtomicBool::new(false)), Default::default()));
+        let mut dropped = Box::pin(coordinator.acquire_wait(
+            &keys,
+            Arc::new(AtomicBool::new(false)),
+            Default::default(),
+        ));
         assert!(futures::poll!(&mut dropped).is_pending());
         drop(dropped);
         assert!(coordinator.state.lock().unwrap().jobs.is_empty());
-        let mut waiting =
-            Box::pin(coordinator.acquire_wait(&keys, Arc::new(AtomicBool::new(false)), Default::default()));
+        let mut waiting = Box::pin(coordinator.acquire_wait(
+            &keys,
+            Arc::new(AtomicBool::new(false)),
+            Default::default(),
+        ));
         assert!(futures::poll!(&mut waiting).is_pending());
         drop(guard);
         let lease = waiting.await.unwrap();
@@ -801,8 +810,11 @@ mod tests {
         let coordinator = Arc::new(ScopeCoordinator::default());
         let keys = [key()];
         let _guard = coordinator.begin_scope_change(&keys).await.unwrap();
-        let mut waiting =
-            Box::pin(coordinator.acquire_wait(&keys, Arc::new(AtomicBool::new(false)), Default::default()));
+        let mut waiting = Box::pin(coordinator.acquire_wait(
+            &keys,
+            Arc::new(AtomicBool::new(false)),
+            Default::default(),
+        ));
         assert!(futures::poll!(&mut waiting).is_pending());
         coordinator.begin_shutdown_requested("test shutdown");
         assert!(matches!(waiting.await, Err(ScopeChangeError::Closed)));
@@ -836,7 +848,8 @@ mod tests {
         let _guard = coordinator.begin_scope_change(&keys).await.unwrap();
         let abort = Arc::new(AtomicBool::new(false));
         let cancellation = tokio_util::sync::CancellationToken::new();
-        let mut waiting = Box::pin(coordinator.acquire_wait(&keys, abort.clone(), cancellation.clone()));
+        let mut waiting =
+            Box::pin(coordinator.acquire_wait(&keys, abort.clone(), cancellation.clone()));
         assert!(futures::poll!(&mut waiting).is_pending());
         abort.store(true, Ordering::Release);
         cancellation.cancel();
@@ -961,7 +974,11 @@ mod python_fence_tests {
         assert!(futures::poll!(&mut fence).is_pending());
         let nested = tokio::time::timeout(
             std::time::Duration::from_secs(1),
-            coordinator.acquire_wait(&[python], Arc::new(AtomicBool::new(false)), Default::default()),
+            coordinator.acquire_wait(
+                &[python],
+                Arc::new(AtomicBool::new(false)),
+                Default::default(),
+            ),
         )
         .await
         .unwrap()

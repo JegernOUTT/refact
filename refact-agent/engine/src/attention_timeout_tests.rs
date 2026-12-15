@@ -148,14 +148,19 @@ async fn an_expired_low_priority_question_is_answered_with_its_default_once() {
             let live = session.lock().await;
             if live.pending_questions[0].status == PendingQuestionStatus::Answered
                 && live.messages.iter().any(|message| {
-                    message.extra.get(refact_chat_api::CLIENT_MESSAGE_ID_EXTRA_KEY)
-                        .and_then(serde_json::Value::as_str) == Some(resolution.as_str())
+                    message
+                        .extra
+                        .get(refact_chat_api::CLIENT_MESSAGE_ID_EXTRA_KEY)
+                        .and_then(serde_json::Value::as_str)
+                        == Some(resolution.as_str())
                 })
             {
                 break;
             }
         }
-    }).await.expect("default answer continuation did not settle");
+    })
+    .await
+    .expect("default answer continuation did not settle");
 
     let session = session.lock().await;
     let set = &session.pending_questions[0];
@@ -166,10 +171,21 @@ async fn an_expired_low_priority_question_is_answered_with_its_default_once() {
         Some(format!("attention-timeout:{question_id}").as_str())
     );
     assert_eq!(set.asked_at_ms, asked_at_ms);
-    assert_eq!(session.messages.iter().filter(|message| {
-        message.role == "user" && message.extra.get(refact_chat_api::CLIENT_MESSAGE_ID_EXTRA_KEY)
-            .and_then(serde_json::Value::as_str) == Some(resolution.as_str())
-    }).count(), 1);
+    assert_eq!(
+        session
+            .messages
+            .iter()
+            .filter(|message| {
+                message.role == "user"
+                    && message
+                        .extra
+                        .get(refact_chat_api::CLIENT_MESSAGE_ID_EXTRA_KEY)
+                        .and_then(serde_json::Value::as_str)
+                        == Some(resolution.as_str())
+            })
+            .count(),
+        1
+    );
     assert!(session.messages.iter().any(|message| {
         message.role == "event"
             && message.content.content_text_only()

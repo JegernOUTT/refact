@@ -1738,7 +1738,10 @@ mod tests {
     #[tokio::test]
     async fn released_claim_is_free_while_a_duplicate_descriptor_is_open() {
         let workspace = tempfile::tempdir().unwrap();
-        let path = workspace.path().join(TRAJECTORIES_FOLDER).join("claimed.json");
+        let path = workspace
+            .path()
+            .join(TRAJECTORIES_FOLDER)
+            .join("claimed.json");
         let claim = try_claim_extraction(&path).await.unwrap().unwrap();
         // What a child that another thread forks holds until its exec closes the descriptor.
         let inherited = claim._file.try_clone().unwrap();

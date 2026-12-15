@@ -19,15 +19,12 @@ use crate::integrations::integr_abstract::{IntegrationCommon, IntegrationConfirm
 use crate::privacy::destinations::mcp_destination;
 use crate::privacy::filename_filter::committed;
 use super::session_mcp::{
-    McpClientSlot, MCP_MRTR_MAX_ROUNDS, MCPConnectionStatus, add_log_entry, mcp_session_wait_startup_bounded,
-    redact_sensitive_json,
+    McpClientSlot, MCP_MRTR_MAX_ROUNDS, MCPConnectionStatus, add_log_entry,
+    mcp_session_wait_startup_bounded, redact_sensitive_json,
 };
 
 /// MCP structuredContent is already the server's output contract payload.
-pub fn attach_structured_content(
-    message: &mut ChatMessage,
-    content: Option<serde_json::Value>,
-) {
+pub fn attach_structured_content(message: &mut ChatMessage, content: Option<serde_json::Value>) {
     if let Some(content) = content {
         message.extra.insert(
             refact_tool_api::tool_output::TOOL_OUTPUT_EXTRA_KEY.into(),
@@ -67,7 +64,10 @@ fn explicit_argument_paths<'a>(
 ) {
     match value {
         serde_json::Value::String(value)
-            if matches!(schema["format"].as_str(), Some("path" | "file-path" | "filename")) =>
+            if matches!(
+                schema["format"].as_str(),
+                Some("path" | "file-path" | "filename")
+            ) =>
         {
             paths.push(Path::new(value));
         }
@@ -227,13 +227,13 @@ impl Tool for ToolMCP {
                 .await
                 .buddy_event_sink
                 .report_error_with_model(
-                "mcp_no_session",
-                &msg,
-                Some("mcp/tool_mcp.rs"),
-                None,
-                None,
-            )
-            .await;
+                    "mcp_no_session",
+                    &msg,
+                    Some("mcp/tool_mcp.rs"),
+                    None,
+                    None,
+                )
+                .await;
             return Err(format!("No session for {:?}", session_key));
         }
         let session = session_maybe.unwrap();
@@ -278,14 +278,8 @@ impl Tool for ToolMCP {
                 crate::app_state::AppState::from_gcx(gcx.clone())
                     .await
                     .buddy_event_sink
-                    .report_error_with_model(
-                    kind,
-                    &msg,
-                    Some("mcp/tool_mcp.rs"),
-                    None,
-                    None,
-                )
-                .await;
+                    .report_error_with_model(kind, &msg, Some("mcp/tool_mcp.rs"), None, None)
+                    .await;
                 return Err(msg);
             }
         }
@@ -338,13 +332,13 @@ impl Tool for ToolMCP {
                     .await
                     .buddy_event_sink
                     .report_error_with_model(
-                    "mcp_client_unavailable",
-                    &msg,
-                    Some("mcp/tool_mcp.rs"),
-                    None,
-                    None,
-                )
-                .await;
+                        "mcp_client_unavailable",
+                        &msg,
+                        Some("mcp/tool_mcp.rs"),
+                        None,
+                        None,
+                    )
+                    .await;
                 return Err(msg);
             }
         };
@@ -355,15 +349,23 @@ impl Tool for ToolMCP {
         let server_name = super::mcp_interactions::server_name_from_config_path(&self.config_path);
         let privacy = committed(&gcx).map_err(|error| format!("Request not sent: {error}"))?;
         // The same rules the catalog uses: unknown project rules refuse every MCP call.
-        let access = privacy.access_policy().map_err(|error| format!("Request not sent: {error}"))?;
-        if !bypass && !access.tool_access.providers.is_empty()
-            && (current_model.is_empty() || !access.tool_access.mcp_allowed(
-                crate::tools::tools_list::provider_of_model(&current_model), &server_name,
-            ))
+        let access = privacy
+            .access_policy()
+            .map_err(|error| format!("Request not sent: {error}"))?;
+        if !bypass
+            && !access.tool_access.providers.is_empty()
+            && (current_model.is_empty()
+                || !access.tool_access.mcp_allowed(
+                    crate::tools::tools_list::provider_of_model(&current_model),
+                    &server_name,
+                ))
         {
-            return Err("Request not sent: MCP access is restricted by the committed privacy policy".into());
+            return Err(
+                "Request not sent: MCP access is restricted by the committed privacy policy".into(),
+            );
         }
-        privacy.audit(&gcx, &mcp_destination(&server_name), explicit_paths)
+        privacy
+            .audit(&gcx, &mcp_destination(&server_name), explicit_paths)
             .map_err(|error| format!("Request not sent: {error}"))?;
         let mut call_params = CallToolRequestParams::new(self.mcp_tool.name.clone());
         if let serde_json::Value::Object(arguments) = json_args {
@@ -397,13 +399,13 @@ impl Tool for ToolMCP {
                             .await
                             .buddy_event_sink
                             .report_error_with_model(
-                            "mcp_tool_error",
-                            &error_msg,
-                            Some("mcp/tool_mcp.rs"),
-                            None,
-                            None,
-                        )
-                        .await;
+                                "mcp_tool_error",
+                                &error_msg,
+                                Some("mcp/tool_mcp.rs"),
+                                None,
+                                None,
+                            )
+                            .await;
                     }
                     return Err(error_msg);
                 }
@@ -536,13 +538,13 @@ impl Tool for ToolMCP {
                         .await
                         .buddy_event_sink
                         .report_error_with_model(
-                        "mcp_tool_error",
-                        &error_msg,
-                        Some("mcp/tool_mcp.rs"),
-                        None,
-                        None,
-                    )
-                    .await;
+                            "mcp_tool_error",
+                            &error_msg,
+                            Some("mcp/tool_mcp.rs"),
+                            None,
+                            None,
+                        )
+                        .await;
                 }
                 return Err(error_msg);
             }
@@ -742,8 +744,7 @@ mod tests {
             (false, "MCP protocol error", 0),
             (false, "Filename privacy rules could not be loaded", 1),
             (false, "Project privacy rules in", 2),
-        ]
-        {
+        ] {
             let gcx = crate::global_context::tests::make_test_gcx().await;
 
             let mut tool = make_tool_mcp(json!({"type": "object"}));
@@ -809,19 +810,25 @@ mod tests {
             *tool.mcp_client.lock().await = Some(Arc::new(client));
             if revoke_policy == 1 {
                 tokio::fs::write(gcx.config_dir.join("privacy.yaml"), "privacy_rules: [")
-                    .await.unwrap();
+                    .await
+                    .unwrap();
                 crate::privacy::reload_privacy(gcx.clone()).await.unwrap();
             }
             if revoke_policy == 2 {
                 // A root with a cold broken policy, added after the tool was resolved.
                 let broken = gcx.cache_dir.join("broken-project");
-                tokio::fs::create_dir_all(broken.join(".refact")).await.unwrap();
+                tokio::fs::create_dir_all(broken.join(".refact"))
+                    .await
+                    .unwrap();
                 tokio::fs::write(broken.join(".refact/privacy.yaml"), "privacy_rules: [")
-                    .await.unwrap();
+                    .await
+                    .unwrap();
                 assert!(crate::privacy::change_workspace_roots(&gcx, |roots| {
                     roots.push(broken.clone());
                     true
-                }).await.unwrap());
+                })
+                .await
+                .unwrap());
             }
             let ccx = AtCommandsContext::new_with_abort(
                 crate::app_state::AppState::from_gcx(gcx.clone()).await,
@@ -873,7 +880,9 @@ mod tests {
                 assert_eq!(recorded.metrics.successful_calls, 0);
                 assert_eq!(recorded.metrics.reconnect_count, 0);
             }
-            let client = Arc::try_unwrap(tool.mcp_client.lock().await.take().unwrap()).ok().unwrap();
+            let client = Arc::try_unwrap(tool.mcp_client.lock().await.take().unwrap())
+                .ok()
+                .unwrap();
             let _ = timeout(Duration::from_secs(2), client.cancel())
                 .await
                 .unwrap();
@@ -1050,5 +1059,4 @@ mod tests {
         );
         abort.abort();
     }
-
 }

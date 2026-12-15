@@ -92,7 +92,8 @@ impl ImageFiles {
         F: Fn() -> Fut,
         Fut: std::future::Future<Output = Result<(), LlmStreamError>>,
     {
-        let filename = image_filename(mime).ok_or_else(|| "unsupported image upload MIME type".to_owned())?;
+        let filename =
+            image_filename(mime).ok_or_else(|| "unsupported image upload MIME type".to_owned())?;
         if bytes.is_empty() {
             return Err("empty image upload".to_owned().into());
         }
@@ -102,11 +103,20 @@ impl ImageFiles {
             .as_secs();
         let response = match self {
             Self::OpenAi | Self::Anthropic => {
-                send(self.multipart_request(client, headers, mime, filename, bytes)?, authorize).await?
+                send(
+                    self.multipart_request(client, headers, mime, filename, bytes)?,
+                    authorize,
+                )
+                .await?
             }
             Self::Gemini => {
                 let start = gemini_start(client, headers, mime, filename, bytes.len())?;
-                send_gemini(start, |session| gemini_finalize(client, session, bytes), authorize).await?
+                send_gemini(
+                    start,
+                    |session| gemini_finalize(client, session, bytes),
+                    authorize,
+                )
+                .await?
             }
         };
         let body = response
@@ -383,10 +393,7 @@ where
     if response.status().is_success() {
         Ok(response)
     } else {
-        Err(format!(
-            "image upload returned HTTP {}",
-            response.status().as_u16()
-        ).into())
+        Err(format!("image upload returned HTTP {}", response.status().as_u16()).into())
     }
 }
 
@@ -489,7 +496,12 @@ mod tests {
             server_current.store(false, Ordering::Release);
             socket.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\nConnection: close\r\nx-goog-upload-url: https://generativelanguage.googleapis.com/upload/v1beta/files?upload_id=fixture\r\n\r\n").await.unwrap();
             drop(socket);
-            assert!(tokio::time::timeout(std::time::Duration::from_millis(100), listener.accept()).await.is_err(), "finalize or retry connected");
+            assert!(
+                tokio::time::timeout(std::time::Duration::from_millis(100), listener.accept())
+                    .await
+                    .is_err(),
+                "finalize or retry connected"
+            );
         });
         let client = Client::builder().no_proxy().build().unwrap();
         let checks = AtomicUsize::new(0);
@@ -507,10 +519,14 @@ mod tests {
             client.post(start_url),
             |session| {
                 assert_eq!(session.query(), Some("upload_id=fixture"));
-                client.post(final_url).body("image body must not be uploaded")
+                client
+                    .post(final_url)
+                    .body("image body must not be uploaded")
             },
             &authorize,
-        ).await.unwrap_err();
+        )
+        .await
+        .unwrap_err();
         assert_eq!(
             error.message,
             super::super::generation::PREAMBLE_SCOPE_CHANGED

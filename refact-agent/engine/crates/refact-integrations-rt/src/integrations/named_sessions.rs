@@ -732,9 +732,7 @@ pub(super) async fn maintain_named_sessions(app: &crate::app_state::AppState, sh
     reconcile_quarantines(&reg, &Arc::downgrade(&app.gcx));
 }
 
-pub async fn shutdown_named_sessions(
-    app: &crate::app_state::AppState,
-) -> Result<(), String> {
+pub async fn shutdown_named_sessions(app: &crate::app_state::AppState) -> Result<(), String> {
     app.gcx
         .shutdown_flag
         .store(true, std::sync::atomic::Ordering::Relaxed);

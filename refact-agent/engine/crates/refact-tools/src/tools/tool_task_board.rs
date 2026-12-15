@@ -2120,8 +2120,7 @@ mod tests {
                 "t0".into(),
             )
             .unwrap();
-        let provenance =
-            crate::coordination::board_rows::write_provenance(&board, None);
+        let provenance = crate::coordination::board_rows::write_provenance(&board, None);
         let mut value = serde_yaml::to_value(&board).unwrap();
         value.as_mapping_mut().unwrap().insert(
             "work_provenance".into(),
@@ -2193,14 +2192,19 @@ mod tests {
         assert!(visible.contains("Claimable"));
         assert!(visible.contains("T-1"));
         let original_policy = crate::privacy::filename_filter::policy(&gcx).unwrap();
-        crate::privacy::save_privacy_policy(gcx.clone(), refact_privacy::PrivacyPolicy {
-            zones: vec![refact_privacy::Zone {
-                name: "guarded".into(),
-                patterns: vec![board_path.to_string_lossy().into_owned()],
-                send_to: vec![],
-            }],
-            ..Default::default()
-        }).await.unwrap();
+        crate::privacy::save_privacy_policy(
+            gcx.clone(),
+            refact_privacy::PrivacyPolicy {
+                zones: vec![refact_privacy::Zone {
+                    name: "guarded".into(),
+                    patterns: vec![board_path.to_string_lossy().into_owned()],
+                    send_to: vec![],
+                }],
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
         let hidden = tool_text(
             ToolTaskBoardDiscover::new()
                 .tool_execute(observer.clone(), &"hidden".into(), &HashMap::new())
@@ -2228,7 +2232,9 @@ mod tests {
                 .reason,
             "private free-text reason"
         );
-        crate::privacy::save_privacy_policy(gcx.clone(), original_policy.as_ref().clone()).await.unwrap();
+        crate::privacy::save_privacy_policy(gcx.clone(), original_policy.as_ref().clone())
+            .await
+            .unwrap();
         observer.lock().await.current_model = "unknown/model".into();
         assert!(ToolTaskBoardDiscover::new()
             .tool_execute(observer.clone(), &"unknown".into(), &HashMap::new())

@@ -340,7 +340,8 @@ mod tests {
         ready.unwrap().unwrap();
         assert!(joined.unwrap().unwrap_err().is_cancelled());
         assert_ne!(owner.get().unwrap().strong_count(), 0);
-        let independent = try_with_trajectory_mutation_lock::<()>(|| panic!("mutation callback ran"));
+        let independent =
+            try_with_trajectory_mutation_lock::<()>(|| panic!("mutation callback ran"));
         assert!(independent.is_none());
         assert_eq!(std::fs::read(&dest).unwrap(), b"previous snapshot");
         assert_eq!(std::fs::read(&tmp).unwrap(), b"replacement snapshot");
@@ -385,8 +386,8 @@ mod tests {
         .unwrap_err();
         assert!(error.starts_with("Failed to rename:"));
         timeout(bound, with_trajectory_mutation_lock(async {}))
-        .await
-        .unwrap();
+            .await
+            .unwrap();
         assert_eq!(std::fs::read(&retained).unwrap(), b"previous contents");
         assert_eq!(std::fs::read(&tmp).unwrap(), b"replacement snapshot");
     }
@@ -479,9 +480,15 @@ mod tests {
         let root = dunce::canonicalize(dir.path()).unwrap();
         std::fs::create_dir(root.join("sub")).unwrap();
         let relative = Path::new("trajectories");
-        assert_eq!(checked_path(&root, relative).unwrap(), root.join("trajectories"));
+        assert_eq!(
+            checked_path(&root, relative).unwrap(),
+            root.join("trajectories")
+        );
         let canonical = std::fs::canonicalize(&root).unwrap();
-        assert_eq!(checked_path(&canonical, relative).unwrap(), canonical.join("trajectories"));
+        assert_eq!(
+            checked_path(&canonical, relative).unwrap(),
+            canonical.join("trajectories")
+        );
         assert_eq!(
             checked_path(&root.join("sub").join(".."), relative).unwrap_err(),
             "archive root must be canonical"
@@ -506,10 +513,19 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let plain = dunce::canonicalize(dir.path()).unwrap();
         let verbatim = std::fs::canonicalize(dir.path()).unwrap();
-        assert!(verbatim.to_string_lossy().starts_with(r"\\?\"), "{verbatim:?}");
+        assert!(
+            verbatim.to_string_lossy().starts_with(r"\\?\"),
+            "{verbatim:?}"
+        );
         assert!(!plain.to_string_lossy().starts_with(r"\\?\"), "{plain:?}");
         let relative = Path::new("trajectories");
-        assert_eq!(checked_path(&plain, relative).unwrap(), plain.join("trajectories"));
-        assert_eq!(checked_path(&verbatim, relative).unwrap(), verbatim.join("trajectories"));
+        assert_eq!(
+            checked_path(&plain, relative).unwrap(),
+            plain.join("trajectories")
+        );
+        assert_eq!(
+            checked_path(&verbatim, relative).unwrap(),
+            verbatim.join("trajectories")
+        );
     }
 }

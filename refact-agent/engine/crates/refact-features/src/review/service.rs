@@ -466,12 +466,7 @@ pub(crate) async fn activate_owned(
     mutation: Mutation,
 ) -> Result<Review> {
     with_store(root, move |store| {
-        store.mutate_and_set_active(
-            &owner,
-            &review_id,
-            expected_active.as_deref(),
-            mutation,
-        )
+        store.mutate_and_set_active(&owner, &review_id, expected_active.as_deref(), mutation)
     })
     .await
 }
@@ -567,7 +562,14 @@ pub async fn resolve_review(
     found.ok_or_else(|| "review not found".into())
 }
 pub(super) async fn chat_model(app: &AppState, chat: &str) -> std::result::Result<String, String> {
-    let session = app.chat.sessions.read().await.get(chat).cloned().ok_or("Review chat unavailable")?;
+    let session = app
+        .chat
+        .sessions
+        .read()
+        .await
+        .get(chat)
+        .cloned()
+        .ok_or("Review chat unavailable")?;
     let model = session.lock().await.thread.model.clone();
     Ok(model)
 }
@@ -711,7 +713,8 @@ async fn add_comment(
 
     if actor.kind == ActorKind::Agent && !paths.is_empty() {
         let model = chat_model(&app, &owner).await.map_err(Error::Invalid)?;
-        super::context::check_paths(&app, &model, paths.iter().map(PathBuf::as_path)).map_err(Error::Invalid)?;
+        super::context::check_paths(&app, &model, paths.iter().map(PathBuf::as_path))
+            .map_err(Error::Invalid)?;
     }
     if actor.kind == ActorKind::Agent && actor.id != owner {
         let review = load_owned(root.clone(), owner.clone(), review_id.clone()).await?;

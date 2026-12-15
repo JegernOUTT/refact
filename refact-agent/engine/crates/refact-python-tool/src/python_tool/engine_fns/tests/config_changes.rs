@@ -274,16 +274,20 @@ async fn fresh_chat_remains_available_after_unrelated_python_save() {
     std::fs::write(
         config.join("modes/zone-mode.yaml"),
         "schema_version: 1\nid: zone-mode\ntitle: Original mode\n",
-    ).unwrap();
+    )
+    .unwrap();
     std::fs::write(
         config.join("subagents/zone-agent.yaml"),
         "schema_version: 1\nid: zone-agent\ntitle: Original agent\n",
-    ).unwrap();
+    )
+    .unwrap();
     crate::yaml_configs::customization_registry::invalidate_customization_caches(&app.gcx, true);
     refresh::publish_current_modes_for_test(&app.gcx).await;
     let subagent_title = || async {
         crate::yaml_configs::customization_registry::get_subagent_config(
-            app.gcx.clone(), "zone-agent", None,
+            app.gcx.clone(),
+            "zone-agent",
+            None,
         )
         .await
         .unwrap()
@@ -326,7 +330,10 @@ async fn fresh_chat_remains_available_after_unrelated_python_save() {
         .unwrap()
         .unwrap();
     assert_eq!(modes.registry.modes["zone-mode"].title, "Updated mode");
-    assert_eq!(create("after-mode-publication").await.status(), StatusCode::OK);
+    assert_eq!(
+        create("after-mode-publication").await.status(),
+        StatusCode::OK
+    );
 }
 
 #[tokio::test]
@@ -356,7 +363,11 @@ async fn modes_project_info_and_skills_trigger() {
         .any(|i| i.label == "prompt size"));
     let saved = std::fs::read_to_string(project(&dir).join(".refact/skills.yaml")).unwrap();
     assert!(saved.contains("inject_full"), "{saved}");
-    let readback = run(&app, "(await engine('modes.skills'))['data']['auto_trigger']").await;
+    let readback = run(
+        &app,
+        "(await engine('modes.skills'))['data']['auto_trigger']",
+    )
+    .await;
     assert_eq!(result(&readback), "inject_full");
     let same = result(
         &run(

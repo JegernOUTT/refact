@@ -136,7 +136,12 @@ pub enum TypedCommand {
 pub fn is_typed_command_type(kind: &str) -> bool {
     matches!(
         kind,
-        "user_message" | "set_params_versioned" | "open_chat" | "resolve_draft_settings" | "adopt_goal_work" | "read_goal_work"
+        "user_message"
+            | "set_params_versioned"
+            | "open_chat"
+            | "resolve_draft_settings"
+            | "adopt_goal_work"
+            | "read_goal_work"
     )
 }
 

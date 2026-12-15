@@ -317,7 +317,11 @@ pub fn anchor_in(
 
 pub fn check_paths(target: &Target, paths: &[String]) -> Outcome<()> {
     let paths = origin_paths(target, paths);
-    super::context::check_paths(&target.app, &target.model, paths.iter().map(PathBuf::as_path))
+    super::context::check_paths(
+        &target.app,
+        &target.model,
+        paths.iter().map(PathBuf::as_path),
+    )
 }
 
 pub fn origin_paths(target: &Target, paths: &[String]) -> Vec<PathBuf> {
@@ -334,11 +338,7 @@ pub fn origin_paths(target: &Target, paths: &[String]) -> Vec<PathBuf> {
 }
 
 /// Applies one owner-authored operation. A concurrent writer is retried, never reported.
-pub(super) async fn mutate(
-    target: &Target,
-    key: String,
-    build: Build,
-) -> Outcome<Review> {
+pub(super) async fn mutate(target: &Target, key: String, build: Build) -> Outcome<Review> {
     for _ in 0..8 {
         let id = target.review.id.clone();
         let owner = target.chat.clone();

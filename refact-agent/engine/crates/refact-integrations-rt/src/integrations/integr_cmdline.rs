@@ -484,20 +484,19 @@ impl Tool for ToolCmdline {
         };
         let short_description =
             cmdline_short_description(&self.name, &self.cfg.description, &command);
-        let (tool_output, snapshot, duration) =
-            execute_blocking_command(
-                gcx.clone(),
-                &command,
-                &self.cfg,
-                &workdir,
-                &env_variables,
-                project_dirs,
-                &exec_registry,
-                owner,
-                abort_flag,
-                short_description,
-            )
-            .await?;
+        let (tool_output, snapshot, duration) = execute_blocking_command(
+            gcx.clone(),
+            &command,
+            &self.cfg,
+            &workdir,
+            &env_variables,
+            project_dirs,
+            &exec_registry,
+            owner,
+            abort_flag,
+            short_description,
+        )
+        .await?;
 
         let extra = exec_extra(&snapshot, duration);
 
@@ -807,10 +806,7 @@ mod tests {
 
     #[test]
     fn cmdline_terminal_failure_statuses_remain_failed() {
-        for status in [
-            ExecStatus::Killed,
-            ExecStatus::TimedOut,
-        ] {
+        for status in [ExecStatus::Killed, ExecStatus::TimedOut] {
             assert_eq!(tool_failed_for_status(&status), Some(true));
         }
     }

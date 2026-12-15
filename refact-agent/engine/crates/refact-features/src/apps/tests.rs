@@ -38,8 +38,11 @@ pub(crate) async fn subscribe(app: &crate::app_state::AppState, keys: Vec<TopicK
                 reset: None,
             },
             |key| {
-                refact_lsp::event_bus::validate_project_key(key, crate::event_bus_core::project_id(&app.gcx))
-                    .map(|_| Partition::Project)
+                refact_lsp::event_bus::validate_project_key(
+                    key,
+                    crate::event_bus_core::project_id(&app.gcx),
+                )
+                .map(|_| Partition::Project)
             },
             |_| true,
         )
@@ -222,7 +225,9 @@ async fn shutdown_refuses_new_runtime_admission() {
     gcx.shutdown_flag
         .store(true, std::sync::atomic::Ordering::SeqCst);
     crate::apps::runtimes(&gcx).shutdown().await;
-    let result = crate::apps::runtimes(&gcx).get(second.path().into(), gcx.clone()).await;
+    let result = crate::apps::runtimes(&gcx)
+        .get(second.path().into(), gcx.clone())
+        .await;
     let refused = matches!(&result, Err(error) if error.contains("shut"));
     crate::apps::runtimes(&gcx).shutdown().await;
     drop(host);
@@ -691,15 +696,20 @@ async fn registered_worktree_uses_project_catalog_and_binding() {
         model: Some("test/model".into()),
     };
     preflight_tool_records(&app, &tool).await.unwrap();
-    crate::privacy::save_privacy_policy(app.gcx.clone(), refact_privacy::PrivacyPolicy {
-    zones: vec![refact_privacy::Zone {
-        name: "private-app".into(),
-        patterns: vec![format!("{}/**", source.join(".refact/apps").display())],
-        send_to: vec!["other".into()],
-        ..Default::default()
-    }],
-    ..Default::default()
-    }).await.unwrap();
+    crate::privacy::save_privacy_policy(
+        app.gcx.clone(),
+        refact_privacy::PrivacyPolicy {
+            zones: vec![refact_privacy::Zone {
+                name: "private-app".into(),
+                patterns: vec![format!("{}/**", source.join(".refact/apps").display())],
+                send_to: vec!["other".into()],
+                ..Default::default()
+            }],
+            ..Default::default()
+        },
+    )
+    .await
+    .unwrap();
     assert!(
         execute(&app, tool, Command::List {}).await.is_err(),
         "private source project catalog reached model"
@@ -888,7 +898,10 @@ async fn apps_bus_projects_catalog_store_mutation_and_stream_renewal_is_not_requ
     assert_eq!(delta["data"]["method"], "open");
     let mut mounted_later = subscribe(
         &app,
-        vec![crate::event_bus_core::project_key(&app.gcx, Topic::AppsViews)],
+        vec![crate::event_bus_core::project_key(
+            &app.gcx,
+            Topic::AppsViews,
+        )],
     )
     .await;
     let fresh = next_apps_snapshot(
@@ -975,106 +988,203 @@ async fn apps_bus_retained_sources_follow_current_authorization() {
     let app = crate::app_state::AppState::from_gcx(gcx).await;
     let runtime = runtime(&app, &Caller::Host).await.unwrap();
     let mut created = runtime.store.create("fixture", "Fixture").await.unwrap();
-    created.manifest.sources.push(refact_apps_core::SourceDefinition {
-        source_id: "reading".into(),
-        channel: "display".into(),
-        driver: refact_apps_core::SourceDriver::Manual,
-        permissions: vec![],
-    });
-    let draft = runtime.store.write_file(
-        "fixture",
-        "app.json",
-        serde_json::to_vec(&created.manifest).unwrap(),
-        &created.revision,
-    ).await.unwrap();
+    created
+        .manifest
+        .sources
+        .push(refact_apps_core::SourceDefinition {
+            source_id: "reading".into(),
+            channel: "display".into(),
+            driver: refact_apps_core::SourceDriver::Manual,
+            permissions: vec![],
+        });
+    let draft = runtime
+        .store
+        .write_file(
+            "fixture",
+            "app.json",
+            serde_json::to_vec(&created.manifest).unwrap(),
+            &created.revision,
+        )
+        .await
+        .unwrap();
     let id = draft.manifest.app_id;
     let app_id = id.to_string();
-    execute(&app, Caller::Host, Command::Publish {
-        app_id: id,
-        expected_revision: draft.revision,
-    }).await.unwrap();
+    execute(
+        &app,
+        Caller::Host,
+        Command::Publish {
+            app_id: id,
+            expected_revision: draft.revision,
+        },
+    )
+    .await
+    .unwrap();
 
     let source = "reading";
     let automation = &runtime.automation;
     automation.set_grant(&app_id, source, true).await.unwrap();
     event_bus::apps_topics::start(&app.gcx);
     let (mut stream, view_id, _) = subscribe_view(&app, None, id, None).await;
-    execute(&app, Caller::Host, Command::ViewRegister {
-        view_id,
-        app_id: id,
-        chat_id: None,
-        binding_id: None,
-    }).await.unwrap();
-    next_apps_snapshot("authorized view has demand", &mut stream, Topic::AppsViews, |frame| {
-        frame["sources"][0]["status"] == "running"
-    }).await;
+    execute(
+        &app,
+        Caller::Host,
+        Command::ViewRegister {
+            view_id,
+            app_id: id,
+            chat_id: None,
+            binding_id: None,
+        },
+    )
+    .await
+    .unwrap();
+    next_apps_snapshot(
+        "authorized view has demand",
+        &mut stream,
+        Topic::AppsViews,
+        |frame| frame["sources"][0]["status"] == "running",
+    )
+    .await;
 
     let live = json!({"fixture_reading": 41});
     let fresh = json!({"fixture_reading": 42});
     let has_journal_value = |frame: &serde_json::Value, value: &serde_json::Value| {
-        frame["events"].as_array().unwrap().iter().any(|event| {
-            event["kind"] == "source" && event["data"]["data"] == *value
-        })
+        frame["events"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|event| event["kind"] == "source" && event["data"]["data"] == *value)
     };
     let contains_value = |frame: &serde_json::Value, value: &serde_json::Value| {
-        (frame["sources"][0]["data"] == *value, has_journal_value(frame, value))
+        (
+            frame["sources"][0]["data"] == *value,
+            has_journal_value(frame, value),
+        )
     };
-    automation.publish(&app_id, source, live.clone()).await.unwrap();
-    next_apps_snapshot("authorized observation", &mut stream, Topic::AppsViews, |frame| {
-        contains_value(frame, &live) == (true, true)
-    }).await;
+    automation
+        .publish(&app_id, source, live.clone())
+        .await
+        .unwrap();
+    next_apps_snapshot(
+        "authorized observation",
+        &mut stream,
+        Topic::AppsViews,
+        |frame| contains_value(frame, &live) == (true, true),
+    )
+    .await;
 
     // Markers are emitted only after the transition has returned. No timed
     // absence or scheduler timing assumptions in the negative assertions.
     let mark = |name| {
-        runtime.events.emit("app_event", json!({"app_id": id, "fixture": name}));
+        runtime
+            .events
+            .emit("app_event", json!({"app_id": id, "fixture": name}));
         name
     };
-    let marked = |name| move |frame: &serde_json::Value| {
-        frame["events"].as_array().unwrap().iter().any(|event| {
-            event["kind"] == "app_event" && event["data"]["fixture"] == name
-        })
+    let marked = |name| {
+        move |frame: &serde_json::Value| {
+            frame["events"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|event| event["kind"] == "app_event" && event["data"]["fixture"] == name)
+        }
     };
 
     automation.pause(&app_id, source, true).await.unwrap();
-    let paused = next_apps_snapshot("paused source", &mut stream, Topic::AppsViews,
-        marked(mark("paused"))).await;
-    assert_eq!(contains_value(&paused, &live), (true, true), "pause is not revocation");
+    let paused = next_apps_snapshot(
+        "paused source",
+        &mut stream,
+        Topic::AppsViews,
+        marked(mark("paused")),
+    )
+    .await;
+    assert_eq!(
+        contains_value(&paused, &live),
+        (true, true),
+        "pause is not revocation"
+    );
     automation.pause(&app_id, source, false).await.unwrap();
     let consumer = format!("view:{view_id}");
-    automation.set_demand(&app_id, source, &consumer, false).await.unwrap();
-    let idle = next_apps_snapshot("idle source", &mut stream, Topic::AppsViews,
-        marked(mark("idle"))).await;
+    automation
+        .set_demand(&app_id, source, &consumer, false)
+        .await
+        .unwrap();
+    let idle = next_apps_snapshot(
+        "idle source",
+        &mut stream,
+        Topic::AppsViews,
+        marked(mark("idle")),
+    )
+    .await;
     assert_eq!(idle["sources"][0]["status"], "passive");
-    assert_eq!(contains_value(&idle, &live), (true, true), "lost demand is not revocation");
-    automation.set_demand(&app_id, source, &consumer, true).await.unwrap();
+    assert_eq!(
+        contains_value(&idle, &live),
+        (true, true),
+        "lost demand is not revocation"
+    );
+    automation
+        .set_demand(&app_id, source, &consumer, true)
+        .await
+        .unwrap();
 
     automation.set_grant(&app_id, source, false).await.unwrap();
-    let revoked = next_apps_snapshot("revoked source", &mut stream, Topic::AppsViews,
-        marked(mark("revoked"))).await;
-    assert_eq!(automation.snapshot(&app_id).await[0].data, Some(live.clone()));
-    automation.set_grant(&app_id, source, true).await.unwrap();
-    let regranted = next_apps_snapshot("regranted without new data", &mut stream, Topic::AppsViews,
-        marked(mark("regranted"))).await;
+    let revoked = next_apps_snapshot(
+        "revoked source",
+        &mut stream,
+        Topic::AppsViews,
+        marked(mark("revoked")),
+    )
+    .await;
     assert_eq!(
-        (contains_value(&revoked, &live), contains_value(&regranted, &live)),
+        automation.snapshot(&app_id).await[0].data,
+        Some(live.clone())
+    );
+    automation.set_grant(&app_id, source, true).await.unwrap();
+    let regranted = next_apps_snapshot(
+        "regranted without new data",
+        &mut stream,
+        Topic::AppsViews,
+        marked(mark("regranted")),
+    )
+    .await;
+    assert_eq!(
+        (
+            contains_value(&revoked, &live),
+            contains_value(&regranted, &live)
+        ),
         ((false, false), (false, false)),
         "revocation and regrant must not project old snapshot or journal data"
     );
-    automation.publish(&app_id, source, fresh.clone()).await.unwrap();
+    automation
+        .publish(&app_id, source, fresh.clone())
+        .await
+        .unwrap();
     let current = next_apps_snapshot("new observation", &mut stream, Topic::AppsViews, |frame| {
         contains_value(frame, &fresh) == (true, true)
-    }).await;
+    })
+    .await;
     assert_eq!(contains_value(&current, &live), (false, false));
 
     use refact_scheduler_core::sources::SourcePolicy;
-    automation.set_policy(&app_id, source, SourcePolicy {
-        stale_after_ms: 8_000,
-        ..Default::default()
-    }).await.unwrap();
+    automation
+        .set_policy(
+            &app_id,
+            source,
+            SourcePolicy {
+                stale_after_ms: 8_000,
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
     automation.set_grant(&app_id, source, true).await.unwrap();
-    let replaced = next_apps_snapshot("replaced source policy", &mut stream, Topic::AppsViews,
-        marked(mark("replaced"))).await;
+    let replaced = next_apps_snapshot(
+        "replaced source policy",
+        &mut stream,
+        Topic::AppsViews,
+        marked(mark("replaced")),
+    )
+    .await;
     assert_eq!(contains_value(&replaced, &fresh), (false, false));
     crate::apps::runtimes(&app.gcx).shutdown().await;
 }
@@ -1122,12 +1232,10 @@ async fn app_runtime_opens_its_databases_off_the_async_worker() {
             let _ = release.send(());
         }
     });
-    let runtime = tokio::time::timeout(
-        WATCHDOG,
-        crate::apps::runtimes(&gcx).get(root, gcx.clone()),
-    )
-    .await
-    .expect("watchdog: the app runtime never started");
+    let runtime =
+        tokio::time::timeout(WATCHDOG, crate::apps::runtimes(&gcx).get(root, gcx.clone()))
+            .await
+            .expect("watchdog: the app runtime never started");
     assert!(runtime.is_ok(), "{:?}", runtime.err());
     assert_eq!(
         *waited.lock().unwrap(),
@@ -1216,7 +1324,10 @@ async fn a_cancelled_start_publishes_by_itself_and_keeps_grants_and_the_validato
         )
         .await
         .unwrap();
-    service.set_grant("probe-app", "secure", true).await.unwrap();
+    service
+        .set_grant("probe-app", "secure", true)
+        .await
+        .unwrap();
     drop(service);
 
     // The only caller goes away; the start goes on and publishes with nobody waiting for it.
@@ -1348,7 +1459,10 @@ async fn a_panicking_start_settles_its_waiters_and_shutdown() {
                 .poll(&mut Context::from_waker(&waker))
         }
     };
-    assert!(poll_shutdown().is_pending(), "the shutdown did not wait for the start");
+    assert!(
+        poll_shutdown().is_pending(),
+        "the shutdown did not wait for the start"
+    );
     // The waiter that settles the panic lets the shutdown poll again first: it finds the outcome
     // being settled, and must be woken once it is.
     let settled = Arc::new(tokio::sync::Notify::new());
@@ -1383,7 +1497,11 @@ async fn a_panicking_start_settles_its_waiters_and_shutdown() {
         let message = panic
             .downcast_ref::<String>()
             .cloned()
-            .or_else(|| panic.downcast_ref::<&str>().map(|message| message.to_string()))
+            .or_else(|| {
+                panic
+                    .downcast_ref::<&str>()
+                    .map(|message| message.to_string())
+            })
             .unwrap_or_default();
         assert!(message.contains(TOKEN), "{message}");
     }

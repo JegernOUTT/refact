@@ -617,5 +617,6 @@ pub fn filter_filename_candidates<T>(
     model: &str,
     path: impl Fn(&T) -> &Path,
 ) {
-    files.retain(|file| crate::privacy::filename_filter::check_path(gcx, model, path(file)).is_ok());
+    files
+        .retain(|file| crate::privacy::filename_filter::check_path(gcx, model, path(file)).is_ok());
 }

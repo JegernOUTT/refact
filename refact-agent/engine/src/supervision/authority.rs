@@ -175,11 +175,7 @@ impl NativeSpawnGuard {
     /// an engineering worker cannot start without one. A read-only worker gets
     /// a scope with no targets, which rejects every edit. The scope lives only
     /// in the process-local registry, so revocation or expiry removes it.
-    pub fn bind_edit_scope(
-        &self,
-        child: &str,
-        worktree_root: Option<&Path>,
-    ) -> Result<(), String> {
+    pub fn bind_edit_scope(&self, child: &str, worktree_root: Option<&Path>) -> Result<(), String> {
         let (chat_ids, previous_scope) = {
             let registry = live()
                 .read()
@@ -962,10 +958,7 @@ impl NativeSteeringCapability {
         })
     }
 
-    pub fn into_native_note(
-        self,
-        control_id: String,
-    ) -> crate::agents::registry::NativeNote {
+    pub fn into_native_note(self, control_id: String) -> crate::agents::registry::NativeNote {
         let note_id = self.note_id.clone();
         crate::agents::registry::NativeNote::new(control_id, note_id, move |chat, model| {
             self.consume(chat, model)
@@ -1132,7 +1125,8 @@ pub fn validate_chat_command(
             ..
         } => {}
         refact_chat_api::ChatCommand::GoalControl {
-            action, work: None,
+            action,
+            work: None,
         } if action == "pause" || action == "stop" => {}
         _ => return Err("command is not supported by supervision".into()),
     }

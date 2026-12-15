@@ -462,18 +462,27 @@ fn discover_provider(
         #[cfg(test)]
         let fixture = DISCOVERY_FIXTURE
             .try_with(|(fixture, timeout)| {
-                fixture.get(provider.name()).cloned().map(|answer| (answer, *timeout))
+                fixture
+                    .get(provider.name())
+                    .cloned()
+                    .map(|answer| (answer, *timeout))
             })
             .ok()
             .flatten();
         #[cfg(not(test))]
         let fixture: Option<(Option<Vec<AvailableModel>>, Duration)> = None;
-        let limit = fixture.as_ref().map_or(PROVIDER_MODEL_DISCOVERY_TIMEOUT, |(_, limit)| *limit);
+        let limit = fixture
+            .as_ref()
+            .map_or(PROVIDER_MODEL_DISCOVERY_TIMEOUT, |(_, limit)| *limit);
         let fetch = async {
             match fixture {
                 Some((Some(models), _)) => models,
                 Some((None, _)) => std::future::pending().await,
-                None => provider.fetch_available_models(&http_client, &model_caps).await,
+                None => {
+                    provider
+                        .fetch_available_models(&http_client, &model_caps)
+                        .await
+                }
             }
         };
         let (models, timed_out) = match tokio::time::timeout(limit, fetch).await {
@@ -575,7 +584,9 @@ async fn populate_chat_models_from_providers(
         for (id, provider) in registry.iter() {
             let unchanged = reuse.is_some_and(|(_, revisions)| {
                 // A model-selection edit changes the inventory but not every model's send pin.
-                revisions.get(id).is_some_and(|revision| registry.instance_revisions().get(id) == Some(revision))
+                revisions
+                    .get(id)
+                    .is_some_and(|revision| registry.instance_revisions().get(id) == Some(revision))
             });
             providers.push((id.to_owned(), unchanged));
             if unchanged {
@@ -594,8 +605,14 @@ async fn populate_chat_models_from_providers(
         (providers, snapshot, auth_epochs)
     };
     let mut discovered: HashMap<_, _> = discover_provider_models(
-        providers_snapshot, gcx.http_client.clone(), caps.model_caps.clone(),
-    ).await.into_iter().map(|provider| (provider.provider.name().to_owned(), provider)).collect();
+        providers_snapshot,
+        gcx.http_client.clone(),
+        caps.model_caps.clone(),
+    )
+    .await
+    .into_iter()
+    .map(|provider| (provider.provider.name().to_owned(), provider))
+    .collect();
     let previous = gcx.client_state_refresh.discovery();
     let mut previous_models: HashMap<&str, Vec<_>> = HashMap::new();
     if let Some((previous, _)) = reuse {
@@ -631,11 +648,16 @@ async fn populate_chat_models_from_providers(
             // Discovery that did not answer withdraws nothing: what the last discovery found
             // stays while the provider's identity, account and each model's authority are
             // unchanged, as for local projections.
-            let reused = previous.as_ref().filter(|_| provider.timed_out).and_then(|previous| {
-                previous.reusable_models(provider.provider.as_ref(), auth_epoch)
-            });
+            let reused = previous
+                .as_ref()
+                .filter(|_| provider.timed_out)
+                .and_then(|previous| {
+                    previous.reusable_models(provider.provider.as_ref(), auth_epoch)
+                });
             if let Some(reused) = reused {
-                provider.models.retain(|model| reused.iter().all(|kept| kept.id != model.id));
+                provider
+                    .models
+                    .retain(|model| reused.iter().all(|kept| kept.id != model.id));
                 provider.models.splice(0..0, reused);
             }
             if let Some(epoch) = auth_epoch {
@@ -649,7 +671,8 @@ async fn populate_chat_models_from_providers(
                 auth_epoch,
                 provider.models.clone(),
             );
-            caps.discovered_models.insert(provider.provider.name().to_owned(), Arc::new(models));
+            caps.discovered_models
+                .insert(provider.provider.name().to_owned(), Arc::new(models));
             add_discovered_chat_models(caps, std::iter::once(provider));
         }
     }
@@ -662,12 +685,23 @@ pub(crate) fn discovered_model_metadata(
 ) -> DiscoveredModels {
     let model_authorities = refact_providers::SettingsAuthority::new(provider)
         .map(|settings| {
-            models.iter().filter(|model| model.enabled).map(|model| {
-                (model.id.clone(), settings.model(provider, &model.id).digest())
-            }).collect()
+            models
+                .iter()
+                .filter(|model| model.enabled)
+                .map(|model| {
+                    (
+                        model.id.clone(),
+                        settings.model(provider, &model.id).digest(),
+                    )
+                })
+                .collect()
         })
         .unwrap_or_default();
-    DiscoveredModels { auth_epoch, models, model_authorities }
+    DiscoveredModels {
+        auth_epoch,
+        models,
+        model_authorities,
+    }
 }
 
 fn add_discovered_chat_models(
@@ -911,10 +945,12 @@ pub(crate) async fn load_caps(
         .into_iter()
         .next();
 
-    let user_defaults = ProviderDefaults::load(&config_dir).await.unwrap_or_else(|error| {
-        warn!("Failed to load user defaults from providers.d/defaults.yaml: {error}");
-        ProviderDefaults::default()
-    });
+    let user_defaults = ProviderDefaults::load(&config_dir)
+        .await
+        .unwrap_or_else(|error| {
+            warn!("Failed to load user defaults from providers.d/defaults.yaml: {error}");
+            ProviderDefaults::default()
+        });
     let global_defaults = RootNeutralDefaults::new(&caps, user_defaults, false);
     let project = ProjectDefaults::load(project_root).await;
     global_defaults.apply(&mut caps, &project.overrides);
@@ -931,7 +967,10 @@ pub(crate) struct ProjectDefaults {
 impl ProjectDefaults {
     pub(crate) async fn load(root: Option<std::path::PathBuf>) -> Self {
         let overrides = load_project_defaults(root.as_deref()).await;
-        Self { root, overrides }
+        Self {
+            root,
+            overrides,
+        }
     }
 }
 
@@ -948,7 +987,11 @@ impl RootNeutralDefaults {
         user: ProviderDefaults,
         discovery_pending: bool,
     ) -> Self {
-        Self { models: caps.defaults.clone(), user, discovery_pending }
+        Self {
+            models: caps.defaults.clone(),
+            user,
+            discovery_pending,
+        }
     }
 
     pub(crate) fn apply(&self, caps: &mut CodeAssistantCaps, project: &ProjectModelDefaults) {
@@ -962,12 +1005,19 @@ impl RootNeutralDefaults {
             for (resolved, configured) in [
                 (&mut caps.defaults.chat_default_model, &user.chat),
                 (&mut caps.defaults.chat_model_2, &user.chat_model_2),
-                (&mut caps.defaults.task_planner_agent_model, &user.task_planner_agent_model),
+                (
+                    &mut caps.defaults.task_planner_agent_model,
+                    &user.task_planner_agent_model,
+                ),
                 (&mut caps.defaults.chat_light_model, &user.chat_light),
                 (&mut caps.defaults.chat_thinking_model, &user.chat_thinking),
                 (&mut caps.defaults.chat_buddy_model, &user.chat_buddy),
             ] {
-                if configured.model.as_ref().is_some_and(|model| !model.contains('/')) {
+                if configured
+                    .model
+                    .as_ref()
+                    .is_some_and(|model| !model.contains('/'))
+                {
                     resolved.clear();
                 }
             }
@@ -1078,10 +1128,21 @@ fn apply_model_defaults(caps: &mut CodeAssistantCaps, user_defaults: ProviderDef
 
 pub(crate) async fn project_local_caps(
     gcx: Arc<GlobalContext>,
-    providers: Vec<(Box<dyn crate::providers::traits::ProviderTrait>, Option<u64>)>,
+    providers: Vec<(
+        Box<dyn crate::providers::traits::ProviderTrait>,
+        Option<u64>,
+    )>,
     discovery: Option<Arc<crate::global_context::Discovery>>,
     defaults: ProviderDefaults,
-) -> Result<(CodeAssistantCaps, Vec<String>, RootNeutralDefaults, ProjectDefaults), String> {
+) -> Result<
+    (
+        CodeAssistantCaps,
+        Vec<String>,
+        RootNeutralDefaults,
+        ProjectDefaults,
+    ),
+    String,
+> {
     use refact_core::provider_types::ModelSource;
 
     let mut caps = CodeAssistantCaps::default();
@@ -1109,11 +1170,14 @@ pub(crate) async fn project_local_caps(
                 epoch.to_string(),
             );
         }
-        let reused = discovery.as_ref().and_then(|discovery| {
-            discovery.reusable_models(provider.as_ref(), auth_epoch)
-        });
+        let reused = discovery
+            .as_ref()
+            .and_then(|discovery| discovery.reusable_models(provider.as_ref(), auth_epoch));
         if reused.is_none()
-            && matches!(provider.model_source(), ModelSource::Api | ModelSource::Local)
+            && matches!(
+                provider.model_source(),
+                ModelSource::Api | ModelSource::Local
+            )
         {
             pending.push(provider.name().to_owned());
         }
@@ -1121,14 +1185,17 @@ pub(crate) async fn project_local_caps(
             .get_available_models_from_caps(&caps.model_caps)
             .into_iter()
             .filter(|model| {
-                reused.as_ref().is_none_or(|reused| reused.iter().all(|kept| kept.id != model.id))
+                reused
+                    .as_ref()
+                    .is_none_or(|reused| reused.iter().all(|kept| kept.id != model.id))
             })
             .collect();
         if let Some(reused) = reused {
             // Only discovered metadata is reused: runtime, endpoint and headers come from
             // the committed provider.
             let metadata = discovered_model_metadata(provider.as_ref(), auth_epoch, reused.clone());
-            caps.discovered_models.insert(provider.name().to_owned(), Arc::new(metadata));
+            caps.discovered_models
+                .insert(provider.name().to_owned(), Arc::new(metadata));
             local.push(DiscoveredProvider {
                 index: local.len(),
                 provider: provider.clone_box(),
@@ -1175,14 +1242,20 @@ pub(crate) fn project_committed_model(
     provider_model: &str,
     discovered: Option<&AvailableModel>,
 ) -> Option<Arc<ChatModelRecord>> {
-    let mut runtime = provider.build_runtime().ok().filter(|runtime| runtime.enabled)?;
+    let mut runtime = provider
+        .build_runtime()
+        .ok()
+        .filter(|runtime| runtime.enabled)?;
     if let Some(epoch) = auth_epoch {
         runtime.extra_headers.insert(
             crate::providers::oauth_refresh::OAUTH_AUTH_EPOCH_HEADER.to_owned(),
             epoch.to_string(),
         );
     }
-    let mut caps = CodeAssistantCaps { model_caps: model_caps.clone(), ..Default::default() };
+    let mut caps = CodeAssistantCaps {
+        model_caps: model_caps.clone(),
+        ..Default::default()
+    };
     let mut projected = Vec::new();
     if let Some(model) = discovered.filter(|model| model.id == provider_model) {
         projected.push(DiscoveredProvider {
@@ -1667,7 +1740,10 @@ mod tests {
         let initial = full_refresh.await;
         assert!(initial.chat_models.contains_key("unrelated/first"));
         let unrelated_inventory = &initial.discovered_models["unrelated"];
-        assert!(unrelated_inventory.models.iter().any(|m| m.id == "first" && m.enabled));
+        assert!(unrelated_inventory
+            .models
+            .iter()
+            .any(|m| m.id == "first" && m.enabled));
         assert!(initial.chat_models.contains_key("custom/test-model"));
 
         for (settings, expected_endpoint) in [
@@ -1688,7 +1764,10 @@ mod tests {
             };
             assert!(starts.try_recv().is_err());
             assert!(caps.chat_models.contains_key("unrelated/first"));
-            assert!(Arc::ptr_eq(&caps.discovered_models["unrelated"], unrelated_inventory));
+            assert!(Arc::ptr_eq(
+                &caps.discovered_models["unrelated"],
+                unrelated_inventory
+            ));
             assert_eq!(
                 caps.chat_models
                     .get("custom/test-model")
@@ -1719,7 +1798,10 @@ mod tests {
         let (started, mut starts) = mpsc::unbounded_channel();
         let counter = Arc::new(AtomicUsize::new(0));
         let mut provider = discovery_provider("refresh-fixture", &started, &counter, &counter);
-        provider.inner.custom_models.insert("first".into(), Default::default());
+        provider
+            .inner
+            .custom_models
+            .insert("first".into(), Default::default());
         let releases = provider.release.clone();
         gcx.providers.write().await.add(Box::new(provider));
         let timeout = Duration::from_secs(10);
@@ -1729,14 +1811,30 @@ mod tests {
             }))
         };
         let first = start(gcx.clone());
-        assert_eq!(tokio::time::timeout(timeout, starts.recv()).await.unwrap().unwrap(), "refresh-fixture");
+        assert_eq!(
+            tokio::time::timeout(timeout, starts.recv())
+                .await
+                .unwrap()
+                .unwrap(),
+            "refresh-fixture"
+        );
         releases.notify_one();
-        let old = tokio::time::timeout(timeout, first).await.unwrap().unwrap().unwrap();
+        let old = tokio::time::timeout(timeout, first)
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
         assert!(old.chat_models.contains_key("refresh-fixture/first"));
 
         crate::providers::http::invalidate_caps(gcx.clone()).await;
         let superseded = start(gcx.clone());
-        assert_eq!(tokio::time::timeout(timeout, starts.recv()).await.unwrap().unwrap(), "refresh-fixture");
+        assert_eq!(
+            tokio::time::timeout(timeout, starts.recv())
+                .await
+                .unwrap()
+                .unwrap(),
+            "refresh-fixture"
+        );
         let still_old = tokio::time::timeout(
             timeout,
             crate::global_context::try_load_caps_quickly_if_not_present(gcx.clone(), 0),
@@ -1745,20 +1843,43 @@ mod tests {
         .unwrap()
         .unwrap();
         assert!(Arc::ptr_eq(&old, &still_old));
-        assert!(Arc::ptr_eq(&old, &crate::chat::test_published_caps(&gcx).await.unwrap()));
+        assert!(Arc::ptr_eq(
+            &old,
+            &crate::chat::test_published_caps(&gcx).await.unwrap()
+        ));
 
         crate::providers::http::invalidate_caps(gcx.clone()).await;
         releases.notify_one();
-        let error = tokio::time::timeout(timeout, superseded).await.unwrap().unwrap().unwrap_err();
+        let error = tokio::time::timeout(timeout, superseded)
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap_err();
         assert_eq!(error.status_code, hyper::StatusCode::SERVICE_UNAVAILABLE);
-        assert!(Arc::ptr_eq(&old, &crate::chat::test_published_caps(&gcx).await.unwrap()));
+        assert!(Arc::ptr_eq(
+            &old,
+            &crate::chat::test_published_caps(&gcx).await.unwrap()
+        ));
 
         let latest = start(gcx.clone());
-        assert_eq!(tokio::time::timeout(timeout, starts.recv()).await.unwrap().unwrap(), "refresh-fixture");
+        assert_eq!(
+            tokio::time::timeout(timeout, starts.recv())
+                .await
+                .unwrap()
+                .unwrap(),
+            "refresh-fixture"
+        );
         releases.notify_one();
-        let latest = tokio::time::timeout(timeout, latest).await.unwrap().unwrap().unwrap();
+        let latest = tokio::time::timeout(timeout, latest)
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
         assert!(!Arc::ptr_eq(&old, &latest));
-        assert!(Arc::ptr_eq(&latest, &crate::chat::test_published_caps(&gcx).await.unwrap()));
+        assert!(Arc::ptr_eq(
+            &latest,
+            &crate::chat::test_published_caps(&gcx).await.unwrap()
+        ));
     }
 
     #[tokio::test]

@@ -478,9 +478,7 @@ async fn resolve_entry_with_clock(
             {
                 return None;
             }
-            let size = serde_json::to_vec(&(&fresh, &work))
-                .ok()?
-                .len();
+            let size = serde_json::to_vec(&(&fresh, &work)).ok()?.len();
             if let Some(cached_at) = clock.now_ns().filter(|_| size <= CACHE_BYTES) {
                 let mut cache = evidence_cache();
                 while cache
@@ -666,7 +664,8 @@ mod tests {
 
     #[tokio::test]
     async fn lazy_evidence_is_hash_fenced_even_after_cache_hit() {
-        let (dir, _gcx, roots, entry) = fixture(vec![json!({"role":"tool", "content":"private"})]).await;
+        let (dir, _gcx, roots, entry) =
+            fixture(vec![json!({"role":"tool", "content":"private"})]).await;
         #[derive(Clone)]
         struct FixtureClock {
             now: i128,
@@ -751,7 +750,8 @@ mod tests {
 
     #[tokio::test]
     async fn ordered_resolution_matches_sequential_fallback_limit() {
-        let (dir, _gcx, roots, _) = fixture(vec![json!({"role":"tool", "content":"private"})]).await;
+        let (dir, _gcx, roots, _) =
+            fixture(vec![json!({"role":"tool", "content":"private"})]).await;
         let original: serde_json::Value =
             serde_json::from_slice(&std::fs::read(dir.path().join("lazy.json")).unwrap()).unwrap();
         let mut entries = Vec::new();
@@ -859,5 +859,4 @@ mod tests {
         assert_eq!(work.measured_tokens, None);
         assert_eq!(work.source_revision, 9);
     }
-
 }

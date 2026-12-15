@@ -238,7 +238,9 @@ pub fn is_task_delta(message: &ChatMessage) -> bool {
 pub fn current_goal_tasks(messages: &[ChatMessage]) -> Option<Vec<crate::GoalTask>> {
     let view = MessageGoals(messages);
     let base = current_base_goal(&view)?;
-    let index = messages.iter().position(|message| std::ptr::eq(message, base))?;
+    let index = messages
+        .iter()
+        .position(|message| std::ptr::eq(message, base))?;
     let value = messages[index + 1..]
         .iter()
         .rev()

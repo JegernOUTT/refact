@@ -75,7 +75,10 @@ mod tests {
     async fn collector_outbox_reaches_only_granted_app_topic_without_model() {
         let temp = crate::test_paths::tempdir();
         let gcx = crate::global_context::tests::make_test_gcx().await;
-        let host = crate::apps::runtimes(&gcx).get(temp.path().into(), gcx.clone()).await.unwrap();
+        let host = crate::apps::runtimes(&gcx)
+            .get(temp.path().into(), gcx.clone())
+            .await
+            .unwrap();
         host.automation
             .configure(
                 "dashboard",
@@ -170,7 +173,10 @@ mod tests {
     async fn pending_collector_payload_cannot_be_retargeted_by_reapproval() {
         let temp = crate::test_paths::tempdir();
         let gcx = crate::global_context::tests::make_test_gcx().await;
-        let host = crate::apps::runtimes(&gcx).get(temp.path().into(), gcx.clone()).await.unwrap();
+        let host = crate::apps::runtimes(&gcx)
+            .get(temp.path().into(), gcx.clone())
+            .await
+            .unwrap();
         // Both exact-topic consumers exist and are eligible before the old event
         // is produced; absence of delivery must not be a missing-subscriber oracle.
         host.automation
@@ -313,7 +319,10 @@ mod tests {
     async fn transform_outbox_projects_fields_into_same_app_broker() {
         let temp = crate::test_paths::tempdir();
         let gcx = crate::global_context::tests::make_test_gcx().await;
-        let host = crate::apps::runtimes(&gcx).get(temp.path().into(), gcx.clone()).await.unwrap();
+        let host = crate::apps::runtimes(&gcx)
+            .get(temp.path().into(), gcx.clone())
+            .await
+            .unwrap();
         host.automation
             .configure(
                 "dashboard",

@@ -357,7 +357,10 @@ mod manage_mcp_tests {
     use std::time::Duration;
 
     use crate::global_context::GlobalContext;
-    use crate::integrations::mcp::{integr_mcp_common, session_mcp::{MCPConnectionStatus, SessionMCP}};
+    use crate::integrations::mcp::{
+        integr_mcp_common,
+        session_mcp::{MCPConnectionStatus, SessionMCP},
+    };
     use crate::integrations::setting_up_integrations::IntegrationRecord;
 
     async fn fixture() -> (
@@ -540,10 +543,15 @@ mod manage_mcp_tests {
         .unwrap_err();
         assert_eq!(error, "MCP server is already connecting or reconnecting");
         {
-            let mut policy = crate::privacy::filename_filter::policy(&gcx).unwrap().as_ref().clone();
+            let mut policy = crate::privacy::filename_filter::policy(&gcx)
+                .unwrap()
+                .as_ref()
+                .clone();
             policy.tool_access =
                 serde_json::from_value(json!({"providers":{"provider":{"mcp":[]}}})).unwrap();
-            crate::privacy::save_privacy_policy(gcx.clone(), policy).await.unwrap();
+            crate::privacy::save_privacy_policy(gcx.clone(), policy)
+                .await
+                .unwrap();
         }
         assert_eq!(
             execute(ccx.clone(), Request::List).await.unwrap(),
@@ -568,9 +576,14 @@ mod manage_mcp_tests {
         .is_err());
         assert!(allowed(gcx.clone(), "provider/model", &key).await.is_err());
         {
-            let mut policy = crate::privacy::filename_filter::policy(&gcx).unwrap().as_ref().clone();
+            let mut policy = crate::privacy::filename_filter::policy(&gcx)
+                .unwrap()
+                .as_ref()
+                .clone();
             policy.tool_access = Default::default();
-            crate::privacy::save_privacy_policy(gcx.clone(), policy).await.unwrap();
+            crate::privacy::save_privacy_policy(gcx.clone(), policy)
+                .await
+                .unwrap();
         }
         let outside = dir.path().join("mcp_http_outside.yaml");
         std::fs::write(&outside, "{}").unwrap();
@@ -673,16 +686,25 @@ mod manage_mcp_tests {
     #[tokio::test(start_paused = true)]
     async fn native_mcp_wait_is_released_by_connector_state() {
         let (dir, gcx, _ccx) = fixture().await;
-        let path = dir.path().join(".refact/integrations.d/mcp_http_pending.yaml");
+        let path = dir
+            .path()
+            .join(".refact/integrations.d/mcp_http_pending.yaml");
         std::fs::create_dir_all(path.parent().unwrap()).unwrap();
         std::fs::write(&path, "url: http://127.0.0.1:9/mcp\n").unwrap();
         let key = path.to_string_lossy().into_owned();
         let record = IntegrationRecord {
-            integr_name: "mcp_http_pending".into(), integr_config_path: key.clone(),
-            integr_config_exists: true, on_your_laptop: true, ..Default::default()
+            integr_name: "mcp_http_pending".into(),
+            integr_config_path: key.clone(),
+            integr_config_exists: true,
+            on_your_laptop: true,
+            ..Default::default()
         };
-        let session = Arc::new(Mutex::new(Box::new(SessionMCP::native(&key, Value::Null)) as Box<dyn crate::integrations::sessions::IntegrationSession>));
-        gcx.integration_sessions.lock().await.insert(key, session.clone());
+        let session = Arc::new(Mutex::new(Box::new(SessionMCP::native(&key, Value::Null))
+            as Box<dyn crate::integrations::sessions::IntegrationSession>));
+        gcx.integration_sessions
+            .lock()
+            .await
+            .insert(key, session.clone());
         let waiting = wait_for_server(gcx, &record, 60, tokio_util::sync::CancellationToken::new());
         tokio::pin!(waiting);
         let started = tokio::time::Instant::now();
@@ -690,7 +712,11 @@ mod manage_mcp_tests {
         {
             let mut locked = session.lock().await;
             let mcp = locked.as_any_mut().downcast_mut::<SessionMCP>().unwrap();
-            assert!(mcp.set_status(mcp.lifecycle_epoch, Some(MCPConnectionStatus::Connected), None));
+            assert!(mcp.set_status(
+                mcp.lifecycle_epoch,
+                Some(MCPConnectionStatus::Connected),
+                None
+            ));
         }
         assert_eq!(waiting.await.unwrap()["status"], "connected");
         assert_eq!(tokio::time::Instant::now(), started);

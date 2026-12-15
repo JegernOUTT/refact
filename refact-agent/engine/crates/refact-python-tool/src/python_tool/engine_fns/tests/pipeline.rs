@@ -363,7 +363,6 @@ async fn timeout_and_failure_return_ok_false_and_outputs_are_masked() {
     );
 }
 
-
 async fn set_mode_rule(app: &AppState, pattern: &str, action: &str) {
     let gcx = app.gcx.clone();
     let mut registry =

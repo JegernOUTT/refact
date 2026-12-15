@@ -123,7 +123,11 @@ impl WorkBoardIndex {
     }
 
     fn existing_project(&self, root: &Path) -> Option<Arc<Project>> {
-        self.projects.lock().unwrap_or_else(|e| e.into_inner()).get(root).cloned()
+        self.projects
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(root)
+            .cloned()
     }
 
     pub(crate) fn revision(&self, root: &Path) -> (u64, u64) {
@@ -138,8 +142,14 @@ impl WorkBoardIndex {
             return Some(root.into());
         }
         let id = task_dir.file_name()?;
-        let roots = self.projects.lock().unwrap_or_else(|e| e.into_inner())
-            .keys().filter(|root| task_dir.starts_with(root)).cloned().collect::<Vec<_>>();
+        let roots = self
+            .projects
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .keys()
+            .filter(|root| task_dir.starts_with(root))
+            .cloned()
+            .collect::<Vec<_>>();
         for root in roots {
             let logical = root.join(".refact/tasks").join(id);
             if tokio::fs::canonicalize(logical)
@@ -167,14 +177,21 @@ impl WorkBoardIndex {
         let cap = crate::file_activity::settings().max_work_history_rows;
         let mut state = project.state.lock().unwrap_or_else(|e| e.into_inner());
         if state.pending_writes.len() >= cap {
-            state.pending_writes.retain(|(_, token)| token.strong_count() != 0);
+            state
+                .pending_writes
+                .retain(|(_, token)| token.strong_count() != 0);
         }
         if state.pending_writes.len() >= cap {
             return None;
         }
         let absent = Arc::new(AtomicBool::new(false));
-        state.pending_writes.push((task.into_owned(), Arc::downgrade(&absent)));
-        Some(InventoryWriteReceipt { generation: state.reload_generation, absent })
+        state
+            .pending_writes
+            .push((task.into_owned(), Arc::downgrade(&absent)));
+        Some(InventoryWriteReceipt {
+            generation: state.reload_generation,
+            absent,
+        })
     }
 
     #[cfg(test)]
@@ -262,7 +279,10 @@ impl WorkBoardIndex {
 
     pub fn mark_membership_for_reload(&self, root: &Path) {
         if let Some(project) = self.existing_project(root) {
-            let mut state = project.state.lock().unwrap_or_else(|error| error.into_inner());
+            let mut state = project
+                .state
+                .lock()
+                .unwrap_or_else(|error| error.into_inner());
             state.reload_generation = state.reload_generation.wrapping_add(1);
             state.membership_generation = state.reload_generation;
             state.membership_pending = true;
@@ -277,7 +297,10 @@ impl WorkBoardIndex {
     fn reload(&self, root: &Path, task_dir: Option<&Path>, evict: bool) {
         if let Some(project) = self.existing_project(root) {
             let settings = crate::file_activity::settings();
-            let mut state = project.state.lock().unwrap_or_else(|error| error.into_inner());
+            let mut state = project
+                .state
+                .lock()
+                .unwrap_or_else(|error| error.into_inner());
             if let Some(task_dir) = task_dir.filter(|_| evict) {
                 state.evict_task(task_dir);
             }
@@ -356,11 +379,20 @@ impl WorkBoardIndex {
             if needed {
                 let scoped = state.initialized && !state.is_unavailable() && !retry;
                 let skip = scoped.then(|| {
-                    state.members.iter().filter(|id| !state.task_reloads.contains_key(*id))
-                        .cloned().collect()
+                    state
+                        .members
+                        .iter()
+                        .filter(|id| !state.task_reloads.contains_key(*id))
+                        .cloned()
+                        .collect()
                 });
                 state.unavailable = false;
-                Some((state.reload_generation, state.full_reload_generation, state.epoch, skip))
+                Some((
+                    state.reload_generation,
+                    state.full_reload_generation,
+                    state.epoch,
+                    skip,
+                ))
             } else {
                 None
             }
@@ -446,8 +478,10 @@ impl State {
             self.task_fences.len() < settings.max_work_history_rows
                 || self.task_fences.contains_key(task.as_ref())
         }) {
-            self.task_fences.insert(task.clone().into_owned(), self.reload_generation);
-            self.task_reloads.insert(task.into_owned(), self.reload_generation);
+            self.task_fences
+                .insert(task.clone().into_owned(), self.reload_generation);
+            self.task_reloads
+                .insert(task.into_owned(), self.reload_generation);
         } else {
             self.entries.clear();
             self.task_reloads.clear();
@@ -471,8 +505,8 @@ impl State {
         let advanced = self.reload_generation.wrapping_sub(generation);
         let marked_during_load =
             |last: u64| (1..=advanced).contains(&last.wrapping_sub(generation));
-        let membership_raced = self.membership_pending
-            && marked_during_load(self.membership_generation);
+        let membership_raced =
+            self.membership_pending && marked_during_load(self.membership_generation);
         let (members, loaded) = scan.map_or_else(Default::default, |scan| (scan.ids, scan.rows));
         let accept_membership = self.membership_pending && !membership_raced && failure.is_none();
         let mut recheck = Vec::new();
@@ -481,7 +515,10 @@ impl State {
                 return true;
             }
             let id = task_key(path);
-            let mark = id.as_ref().and_then(|id| self.task_reloads.get(id.as_ref())).copied();
+            let mark = id
+                .as_ref()
+                .and_then(|id| self.task_reloads.get(id.as_ref()))
+                .copied();
             let present = id.as_ref().is_some_and(|id| members.contains(id.as_ref()));
             if accept_membership && !present {
                 if entry.epoch > epoch {
@@ -489,25 +526,33 @@ impl State {
                 }
                 return false;
             }
-            let skipped = id.as_ref().is_some_and(|id| {
-                skip.is_some_and(|skip| skip.contains(id.as_ref()))
-            });
+            let skipped = id
+                .as_ref()
+                .is_some_and(|id| skip.is_some_and(|skip| skip.contains(id.as_ref())));
             entry.epoch > epoch
                 || (failure.is_none() && present && mark.is_some_and(marked_during_load))
-                || (mark.is_none() && entry.epoch > 0 && !entry.failed
+                || (mark.is_none()
+                    && entry.epoch > 0
+                    && !entry.failed
                     && (!self.membership_pending || present))
                 || (failure.is_none() && present && skipped)
         });
         if !membership_raced {
             if accept_membership {
                 self.pending_writes.retain(|(task, token)| {
-                    let Some(absent) = token.upgrade() else { return false };
+                    let Some(absent) = token.upgrade() else {
+                        return false;
+                    };
                     if !members.contains(task) {
                         absent.store(true, Ordering::Relaxed);
                     }
                     true
                 });
-                let removed = self.members.difference(&members).cloned().collect::<Vec<_>>();
+                let removed = self
+                    .members
+                    .difference(&members)
+                    .cloned()
+                    .collect::<Vec<_>>();
                 if !removed.is_empty() {
                     self.reload_generation = self.reload_generation.wrapping_add(1);
                     for id in removed {
@@ -525,17 +570,22 @@ impl State {
             self.members = members;
             self.membership_pending = false;
         }
-        self.task_reloads.retain(|_, last| membership_raced || marked_during_load(*last));
+        self.task_reloads
+            .retain(|_, last| membership_raced || marked_during_load(*last));
         // An invalidated membership scan cannot add, remove or refresh any rows.
         let loaded = if membership_raced {
             vec![]
         } else {
-            loaded.into_iter().filter(|(path, _)| !self.task_reload_pending(path)).collect()
+            loaded
+                .into_iter()
+                .filter(|(path, _)| !self.task_reload_pending(path))
+                .collect()
         };
         self.bootstrap(loaded, failure.is_some(), settings);
         self.record_failure(failure, board_now());
         self.initialized = true;
-        self.entries.retain(|_, entry| entry.failed || !entry.rows.is_empty());
+        self.entries
+            .retain(|_, entry| entry.failed || !entry.rows.is_empty());
         // A writer may have recreated the source after enumeration. Reload it rather
         // than serving a verified publication unsupported by this membership scan.
         for path in recheck {
@@ -571,10 +621,13 @@ impl State {
             return BoardIndexHealth {
                 coverage: "partial",
                 unavailable: !self.initialized || hard_failure || self.entries.is_empty(),
-                reason: self.failure.as_ref().filter(|_| self.initialized).map_or(
-                    Some(BoardIndexFailure::ReloadPending),
-                    |failure| Some(failure.reason),
-                ),
+                reason: self
+                    .failure
+                    .as_ref()
+                    .filter(|_| self.initialized)
+                    .map_or(Some(BoardIndexFailure::ReloadPending), |failure| {
+                        Some(failure.reason)
+                    }),
                 retry: "next_read",
                 retry_after_ms: None,
             };
@@ -681,8 +734,9 @@ impl State {
             self.unavailable = true;
             return;
         }
-        let bytes = super::bounds::serialized_size(&(&path, &rows), settings.max_work_history_bytes)
-            .unwrap_or(usize::MAX);
+        let bytes =
+            super::bounds::serialized_size(&(&path, &rows), settings.max_work_history_bytes)
+                .unwrap_or(usize::MAX);
         self.entries.insert(
             path.clone(),
             Entry {
@@ -750,11 +804,16 @@ mod tests {
 
     #[tokio::test]
     async fn reload_during_bootstrap_does_not_resurrect_stale_rows() {
-        let root = tempfile::tempdir_in(dunce::canonicalize(std::env::temp_dir()).unwrap()).unwrap();
+        let root =
+            tempfile::tempdir_in(dunce::canonicalize(std::env::temp_dir()).unwrap()).unwrap();
         let path = root.path().join(".refact/tasks/task-a");
         tokio::fs::create_dir_all(&path).await.unwrap();
-        tokio::fs::write(path.join("board.yaml"), serde_yaml::to_string(&board()).unwrap())
-            .await.unwrap();
+        tokio::fs::write(
+            path.join("board.yaml"),
+            serde_yaml::to_string(&board()).unwrap(),
+        )
+        .await
+        .unwrap();
         let index = Arc::new(WorkBoardIndex::default());
         let hook_index = index.clone();
         let hook_root = root.path().to_path_buf();
@@ -762,11 +821,19 @@ mod tests {
         let mut replacement = board();
         replacement.cards[0].title = "Replacement title".into();
         let replacement = serde_yaml::to_string(&replacement).unwrap();
-        let (rows, unavailable) = AFTER_BOOTSTRAP_LOAD.scope(Box::new(move || {
-            std::fs::write(hook_path.join("board.yaml"), &replacement).unwrap();
-            hook_index.mark_for_reload(&hook_root, Some(&hook_path));
-        }), index.rows(root.path())).await;
-        assert!(unavailable && rows.is_empty(), "discard the invalidated bootstrap result");
+        let (rows, unavailable) = AFTER_BOOTSTRAP_LOAD
+            .scope(
+                Box::new(move || {
+                    std::fs::write(hook_path.join("board.yaml"), &replacement).unwrap();
+                    hook_index.mark_for_reload(&hook_root, Some(&hook_path));
+                }),
+                index.rows(root.path()),
+            )
+            .await;
+        assert!(
+            unavailable && rows.is_empty(),
+            "discard the invalidated bootstrap result"
+        );
         let (rows, unavailable) = index.rows(root.path()).await;
         assert!(!unavailable);
         assert_eq!(rows.len(), 1);
@@ -834,7 +901,9 @@ mod tests {
         let (rows, unavailable) = index.rows(root.path()).await;
         assert!(!unavailable);
         assert_eq!(rows.len(), 2);
-        assert!(rows.iter().all(|row| row.title.as_deref() == Some("Replacement")));
+        assert!(rows
+            .iter()
+            .all(|row| row.title.as_deref() == Some("Replacement")));
     }
 
     #[tokio::test]
@@ -901,7 +970,11 @@ mod tests {
             tempfile::tempdir_in(dunce::canonicalize(std::env::temp_dir()).unwrap()).unwrap();
         let path = root.path().join(".refact/tasks/task-a");
         std::fs::create_dir_all(&path).unwrap();
-        std::fs::write(path.join("board.yaml"), serde_yaml::to_string(&board()).unwrap()).unwrap();
+        std::fs::write(
+            path.join("board.yaml"),
+            serde_yaml::to_string(&board()).unwrap(),
+        )
+        .unwrap();
         let index = Arc::new(WorkBoardIndex::default());
         assert_eq!(index.rows(root.path()).await.0.len(), 1);
         index.mark_for_reload(root.path(), Some(&path));
@@ -921,24 +994,35 @@ mod tests {
 
     #[tokio::test]
     async fn rejecting_a_write_after_an_unrelated_reload_still_reloads_its_task() {
-        let root = tempfile::tempdir_in(dunce::canonicalize(std::env::temp_dir()).unwrap()).unwrap();
+        let root =
+            tempfile::tempdir_in(dunce::canonicalize(std::env::temp_dir()).unwrap()).unwrap();
         let task = root.path().join(".refact/tasks/task-a");
         let path = task.join("board.yaml");
         let index = WorkBoardIndex::default();
         tokio::fs::create_dir_all(&task).await.unwrap();
         let mut board = board();
         board.cards[0].title = "Old title".into();
-        tokio::fs::write(&path, serde_yaml::to_string(&board).unwrap()).await.unwrap();
+        tokio::fs::write(&path, serde_yaml::to_string(&board).unwrap())
+            .await
+            .unwrap();
         let provenance = BoardProvenance::default();
         index.publish(&task, Some((&board, &provenance)));
-        assert_eq!(index.rows(root.path()).await.0[0].title.as_deref(), Some("Old title"));
+        assert_eq!(
+            index.rows(root.path()).await.0[0].title.as_deref(),
+            Some("Old title")
+        );
 
         let generation = index.write_generation(&task);
         assert!(generation.is_some());
         board.cards[0].title = "New title".into();
-        tokio::fs::write(&path, serde_yaml::to_string(&board).unwrap()).await.unwrap();
+        tokio::fs::write(&path, serde_yaml::to_string(&board).unwrap())
+            .await
+            .unwrap();
         index.mark_for_reload(root.path(), Some(&task.with_file_name("task-b")));
-        assert_eq!(index.rows(root.path()).await.0[0].title.as_deref(), Some("Old title"));
+        assert_eq!(
+            index.rows(root.path()).await.0[0].title.as_deref(),
+            Some("Old title")
+        );
 
         index.publish_verified_write(&task, &board, &provenance, generation);
         let (rows, unavailable) = index.rows(root.path()).await;
@@ -964,13 +1048,19 @@ mod tests {
         index.mark_for_reload(root.path(), Some(&b));
         board.cards[0].title = "Verified title".into();
         index.publish_verified_write(&a, &board, &provenance, receipt);
-        assert_eq!(index.rows(root.path()).await.0[0].title.as_deref(), Some("Verified title"));
+        assert_eq!(
+            index.rows(root.path()).await.0[0].title.as_deref(),
+            Some("Verified title")
+        );
 
         let receipt = index.write_generation(&a);
         index.mark_for_reload(root.path(), Some(&a));
         assert_eq!(index.rows(root.path()).await.0.len(), 1);
         index.publish_verified_write(&a, &board, &provenance, receipt);
-        assert_ne!(index.rows(root.path()).await.0[0].title.as_deref(), Some("Verified title"));
+        assert_ne!(
+            index.rows(root.path()).await.0[0].title.as_deref(),
+            Some("Verified title")
+        );
     }
 
     #[tokio::test]
@@ -980,7 +1070,11 @@ mod tests {
         let task = root.path().join(".refact/tasks/task-a");
         std::fs::create_dir_all(&task).unwrap();
         let mut board = board();
-        std::fs::write(task.join("board.yaml"), serde_yaml::to_string(&board).unwrap()).unwrap();
+        std::fs::write(
+            task.join("board.yaml"),
+            serde_yaml::to_string(&board).unwrap(),
+        )
+        .unwrap();
         let index = WorkBoardIndex::default();
         assert_eq!(index.rows(root.path()).await.0.len(), 1);
         let receipt = index.write_generation(&task);
@@ -989,18 +1083,24 @@ mod tests {
         index.publish_verified_write(&task, &board, &BoardProvenance::default(), receipt);
         let (rows, degraded) = index.rows(root.path()).await;
         assert!(!degraded);
-        assert_eq!(rows[0].title.as_deref(), Some("Verified despite membership mark"));
+        assert_eq!(
+            rows[0].title.as_deref(),
+            Some("Verified despite membership mark")
+        );
     }
 
     #[tokio::test]
     async fn cold_write_does_not_claim_inventory_capacity_and_reloads_a_concurrent_view() {
-        let root = tempfile::tempdir_in(dunce::canonicalize(std::env::temp_dir()).unwrap()).unwrap();
+        let root =
+            tempfile::tempdir_in(dunce::canonicalize(std::env::temp_dir()).unwrap()).unwrap();
         let task = root.path().join(".refact/tasks/task-a");
         let path = task.join("board.yaml");
         let index = WorkBoardIndex::default();
         tokio::fs::create_dir_all(&task).await.unwrap();
         let mut board = board();
-        tokio::fs::write(&path, serde_yaml::to_string(&board).unwrap()).await.unwrap();
+        tokio::fs::write(&path, serde_yaml::to_string(&board).unwrap())
+            .await
+            .unwrap();
         let generation = index.write_generation(&task);
         assert!(generation.is_none());
         assert!(index.projects.lock().unwrap().is_empty());
@@ -1010,7 +1110,9 @@ mod tests {
         let local = board.clone();
         assert_eq!(index.rows(root.path()).await.0.len(), 1);
         board.cards[0].title = "Replacement title".into();
-        tokio::fs::write(&path, serde_yaml::to_string(&board).unwrap()).await.unwrap();
+        tokio::fs::write(&path, serde_yaml::to_string(&board).unwrap())
+            .await
+            .unwrap();
         index.publish_verified_write(&task, &local, &BoardProvenance::default(), generation);
         let (rows, unavailable) = index.rows(root.path()).await;
         assert!(!unavailable);

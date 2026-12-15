@@ -456,10 +456,7 @@ pub async fn prepare_work_context(
 
 /// Whether a model-visible message may go to `destination`: any message but a work capsule, and
 /// a capsule only when it was cleared for exactly that destination.
-pub fn sendable_to(
-    message: &ChatMessage,
-    destination: &refact_privacy::DestinationId,
-) -> bool {
+pub fn sendable_to(message: &ChatMessage, destination: &refact_privacy::DestinationId) -> bool {
     !message.extra.contains_key(CAPSULE_MARKER_KEY)
         || cleared_destination(message).as_ref() == Some(destination)
 }

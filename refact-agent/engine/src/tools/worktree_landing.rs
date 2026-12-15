@@ -148,13 +148,23 @@ where
         };
         let checked = match required {
             Some(required) => Some(
-                Box::pin(prepare_checked_landing(&service, worktree_id, &target, &request, required))
-                    .await
-                    .map_err(landing_error)?,
+                Box::pin(prepare_checked_landing(
+                    &service,
+                    worktree_id,
+                    &target,
+                    &request,
+                    required,
+                ))
+                .await
+                .map_err(landing_error)?,
             ),
             None => None,
         };
-        let service = service.acquire_merge_permit().await?.for_merge_target(&target).await?;
+        let service = service
+            .acquire_merge_permit()
+            .await?
+            .for_merge_target(&target)
+            .await?;
         service.checkpoint_merge_phase().await?;
         let delete_requested = request.delete_after_merge;
         let request = MergeWorktreeRequest {
@@ -164,14 +174,20 @@ where
         let (mut response, integrated) = match checked {
             Some(checked) => {
                 let (response, integrated) = Box::pin(apply_checked_landing(
-                    &service, worktree_id, &target, request, checked,
+                    &service,
+                    worktree_id,
+                    &target,
+                    request,
+                    checked,
                 ))
                 .await
                 .map_err(landing_error)?;
                 (response, Some(integrated))
             }
             None => {
-                refuse_unchecked_on_protected(&service, &target).await.map_err(landing_error)?;
+                refuse_unchecked_on_protected(&service, &target)
+                    .await
+                    .map_err(landing_error)?;
                 (service.merge_worktree(worktree_id, request).await?, None)
             }
         };

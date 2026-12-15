@@ -9,8 +9,8 @@ use tokio::sync::Mutex as AMutex;
 
 use crate::exec::ExecRegistry;
 use crate::exec::command_policy::{
-    build_exec_request, CommandKind,
-    prepare_managed_cache, CommandPolicyInput, ExecSource, ManagedCacheDecision,
+    build_exec_request, CommandKind, prepare_managed_cache, CommandPolicyInput, ExecSource,
+    ManagedCacheDecision,
 };
 
 use crate::at_commands::at_commands::AtCommandsContext;
@@ -45,7 +45,6 @@ const PROCESS_TRANSCRIPT_MAX_BYTES: usize = 2 * 1024 * 1024;
 const TOOL_PTY_ROWS: u16 = 32;
 const TOOL_PTY_COLS: u16 = 120;
 const TTY_DESCRIPTION: &str = "If true, run the command attached to a pseudo-terminal (PTY). Enables interactive stdin via process_write_stdin and merges stdout+stderr into a single combined stream. Defeats some pipe-only output buffering. Defaults to true, except on Windows, where a pty cannot currently deliver output and pipes are used instead.";
-
 
 #[cfg(any(test, feature = "test-support"))]
 tokio::task_local! {
@@ -144,10 +143,7 @@ enum ShellServiceOutput {
     Kill(ProcessKillOutput),
 }
 
-pub fn attach_output(
-    extra: &mut serde_json::Map<String, Value>,
-    output: impl serde::Serialize,
-) {
+pub fn attach_output(extra: &mut serde_json::Map<String, Value>, output: impl serde::Serialize) {
     extra.insert(
         refact_tool_api::tool_output::TOOL_OUTPUT_EXTRA_KEY.into(),
         serde_json::to_value(output).expect("serializable tool output"),
@@ -237,19 +233,14 @@ pub(crate) async fn approval_request_without_cache(
 > {
     let (gcx, scope) = {
         let context = ccx.lock().await;
-        (
-            context.app.gcx.clone(),
-            context.execution_scope.clone(),
-        )
+        (context.app.gcx.clone(), context.execution_scope.clone())
     };
     let checkout = command_checkout::resolve(ccx, args).await?;
     let parsed = parse_start_args(gcx.clone(), args, scope.as_ref(), checkout.as_ref()).await?;
     let mut errors = Vec::new();
-    let env = crate::wiring::integrations::config::get_vars_for_replacements(
-        gcx.clone(),
-        &mut errors,
-    )
-    .await;
+    let env =
+        crate::wiring::integrations::config::get_vars_for_replacements(gcx.clone(), &mut errors)
+            .await;
     let policy = build_exec_request(
         gcx,
         CommandPolicyInput {
@@ -320,12 +311,11 @@ impl Tool for ToolProcessStart {
         )
         .await?;
         let mut error_log = Vec::new();
-        let env_variables =
-            crate::wiring::integrations::config::get_vars_for_replacements(
-                gcx.clone(),
-                &mut error_log,
-            )
-            .await;
+        let env_variables = crate::wiring::integrations::config::get_vars_for_replacements(
+            gcx.clone(),
+            &mut error_log,
+        )
+        .await;
         let workdir = parsed.workdir.as_deref();
         let workspace = if let Some(checkout) = &checkout {
             Some(checkout.root().to_path_buf())
@@ -1714,7 +1704,9 @@ fn exit_code(status: &ExecStatus) -> Option<i32> {
         } => *exit_code,
         ExecStatus::Starting
         | ExecStatus::Running
-        | ExecStatus::Failed { .. }
+        | ExecStatus::Failed {
+            ..
+        }
         | ExecStatus::Killed
         | ExecStatus::TimedOut => None,
     }
@@ -1722,8 +1714,16 @@ fn exit_code(status: &ExecStatus) -> Option<i32> {
 
 fn tool_failed_for_status(status: &ExecStatus) -> Option<bool> {
     match status {
-        ExecStatus::Failed { .. } | ExecStatus::Killed | ExecStatus::TimedOut => Some(true),
-        ExecStatus::Starting | ExecStatus::Running | ExecStatus::Exited { .. } => None,
+        ExecStatus::Failed {
+            ..
+        }
+        | ExecStatus::Killed
+        | ExecStatus::TimedOut => Some(true),
+        ExecStatus::Starting
+        | ExecStatus::Running
+        | ExecStatus::Exited {
+            ..
+        } => None,
     }
 }
 
@@ -2356,7 +2356,10 @@ pub mod checkout_fixture {
             ])
         }
 
-        pub(super) async fn change_board(&self, change: impl FnOnce(&mut crate::tasks::types::TaskBoard)) {
+        pub(super) async fn change_board(
+            &self,
+            change: impl FnOnce(&mut crate::tasks::types::TaskBoard),
+        ) {
             let path = self.source.join(".refact/tasks/task/board.yaml");
             let mut board = serde_yaml::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
             change(&mut board);
@@ -2592,7 +2595,9 @@ pub mod checkout_fixture {
         }
     }
 
-    pub async fn command_checkout_process_confirmation_approval_and_spawn_preserve_child_cwd(buddy: &dyn NativeApprovals) {
+    pub async fn command_checkout_process_confirmation_approval_and_spawn_preserve_child_cwd(
+        buddy: &dyn NativeApprovals,
+    ) {
         let fixture = CheckoutFixture::new().await;
         let mut args = fixture.command_args();
         if cfg!(target_os = "linux") {

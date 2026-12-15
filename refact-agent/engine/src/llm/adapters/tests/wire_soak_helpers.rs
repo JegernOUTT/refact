@@ -27,10 +27,7 @@ pub fn lower_body(
     settings: AdapterSettings,
 ) -> Value {
     let req = LlmRequest::new(settings.model_name.clone(), messages);
-    adapter
-        .build_http(&req, &settings)
-        .unwrap()
-        .body
+    adapter.build_http(&req, &settings).unwrap().body
 }
 
 pub fn chronological_plan_messages() -> Vec<ChatMessage> {

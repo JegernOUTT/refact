@@ -137,11 +137,11 @@ async fn set_title_renames_even_a_busy_chat_and_deny_leaves_it() {
         &app,
         "await engine('chats.set_title', chat_id='zone-title', title='zone renamed')",
     );
-    let request = tokio::time::timeout(BUDGET, preview).await.unwrap().unwrap();
-    assert_eq!(
-        request.items[0].new,
-        Some(json!("zone renamed"))
-    );
+    let request = tokio::time::timeout(BUDGET, preview)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(request.items[0].new, Some(json!("zone renamed")));
     drop(resume);
     finish(task).await;
     assert!(target.lock().await.command_queue.is_empty());
@@ -212,7 +212,6 @@ async fn send_delivers_and_is_risky_for_autonomous_chats() {
         .any(|m| m.content.content_text_only() == "zone hello"));
 }
 
-
 #[tokio::test]
 async fn abort_stops_a_busy_chat_and_is_nothing_for_an_idle_one() {
     let (_dir, app, _) = fixture().await;
@@ -235,10 +234,7 @@ async fn abort_stops_a_busy_chat_and_is_nothing_for_an_idle_one() {
         "(await engine('chats.abort', chat_id='zone-abort-busy'))['data']",
     )
     .await;
-    assert_eq!(
-        request.items[0].old,
-        Some(json!("generating"))
-    );
+    assert_eq!(request.items[0].old, Some(json!("generating")));
     assert_eq!(result(&m)["aborted"], true);
     assert!(busy
         .lock()

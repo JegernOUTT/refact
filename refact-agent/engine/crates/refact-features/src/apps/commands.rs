@@ -326,7 +326,12 @@ pub async fn execute(app: &AppState, caller: Caller, command: Command) -> Result
                 .into_iter()
                 .filter(|event| event.data["app_id"].as_str() == Some(&app_id.to_string()))
                 .collect::<Vec<_>>();
-            return Ok(super::protocol::diagnostics(record, sources, views, serial(events)?));
+            return Ok(super::protocol::diagnostics(
+                record,
+                sources,
+                views,
+                serial(events)?,
+            ));
         }
         Command::ContextStage {
             view_id,

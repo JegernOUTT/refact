@@ -561,11 +561,20 @@ pub(crate) fn committed_registry(
     gcx: &GlobalContext,
     modes: &crate::client_state::refresh::FreshChatModes,
 ) -> Option<ProjectRegistry> {
-    let scope = modes.effective_project_root.as_ref().unwrap_or(&gcx.config_dir);
+    let scope = modes
+        .effective_project_root
+        .as_ref()
+        .unwrap_or(&gcx.config_dir);
     let cache = gcx.project_registry_cache.read().ok()?;
-    let mut registry = cache.cache.get(scope).map(|entry| entry.registry.clone()).unwrap_or_default();
+    let mut registry = cache
+        .cache
+        .get(scope)
+        .map(|entry| entry.registry.clone())
+        .unwrap_or_default();
     registry.modes.clone_from(&modes.registry.modes);
-    registry.mode_overrides.clone_from(&modes.registry.mode_overrides);
+    registry
+        .mode_overrides
+        .clone_from(&modes.registry.mode_overrides);
     Some(registry)
 }
 
@@ -574,9 +583,9 @@ tokio::task_local! {
 }
 
 pub async fn get_project_registry(gcx: Arc<GlobalContext>) -> Option<ProjectRegistry> {
-    if let Ok(Some(registry)) = COMMITTED_ANCILLARY.try_with(|(owner, registry)| {
-        Arc::ptr_eq(owner, &gcx).then(|| registry.clone())
-    }) {
+    if let Ok(Some(registry)) = COMMITTED_ANCILLARY
+        .try_with(|(owner, registry)| Arc::ptr_eq(owner, &gcx).then(|| registry.clone()))
+    {
         return Some(registry);
     }
     if let Some(modes) = committed_modes_in_scope(&gcx) {
@@ -622,15 +631,19 @@ fn read_modes_dir(
 
 pub(crate) fn shipped_modes() -> Arc<ProjectRegistry> {
     static SHIPPED: std::sync::OnceLock<Arc<ProjectRegistry>> = std::sync::OnceLock::new();
-    SHIPPED.get_or_init(|| {
-        let mut registry = ProjectRegistry::default();
-        for (filename, content) in crate::yaml_configs::project_configs_bootstrap::embedded_defaults("modes") {
-            let config = serde_yaml::from_str(&content)
-                .unwrap_or_else(|error| panic!("invalid shipped mode {filename}: {error}"));
-            insert_mode(&mut registry, Path::new(&filename), config);
-        }
-        Arc::new(registry)
-    }).clone()
+    SHIPPED
+        .get_or_init(|| {
+            let mut registry = ProjectRegistry::default();
+            for (filename, content) in
+                crate::yaml_configs::project_configs_bootstrap::embedded_defaults("modes")
+            {
+                let config = serde_yaml::from_str(&content)
+                    .unwrap_or_else(|error| panic!("invalid shipped mode {filename}: {error}"));
+                insert_mode(&mut registry, Path::new(&filename), config);
+            }
+            Arc::new(registry)
+        })
+        .clone()
 }
 
 pub(crate) async fn load_unscoped_modes(
@@ -646,14 +659,21 @@ pub(crate) async fn load_unscoped_modes(
     let config_dir = gcx.config_dir.clone();
     tokio::task::spawn_blocking(move || {
         let mut global = read_modes_dir(&config_dir.join("modes"))?;
-        for (filename, content) in crate::yaml_configs::project_configs_bootstrap::embedded_defaults("modes") {
+        for (filename, content) in
+            crate::yaml_configs::project_configs_bootstrap::embedded_defaults("modes")
+        {
             global.entry(filename).or_insert(Ok(content));
         }
         let parse = |files: std::collections::BTreeMap<String, std::io::Result<String>>, local| {
             let mut registry = ProjectRegistry::default();
             for (filename, content) in files {
-                let Ok(content) = content else { continue; };
-                if local && get_default_checksum("modes", &filename).is_some_and(|checksum| checksum == compute_checksum(&content)) {
+                let Ok(content) = content else {
+                    continue;
+                };
+                if local
+                    && get_default_checksum("modes", &filename)
+                        .is_some_and(|checksum| checksum == compute_checksum(&content))
+                {
                     continue;
                 }
                 if let Ok(config) = serde_yaml::from_str(&content) {
@@ -667,7 +687,9 @@ pub(crate) async fn load_unscoped_modes(
             None => ProjectRegistry::default(),
         };
         Ok((merge_registries(parse(global, false), local), project_root))
-    }).await.map_err(std::io::Error::other)?
+    })
+    .await
+    .map_err(std::io::Error::other)?
 }
 
 async fn add_missing_shipped_defaults(config_dir: &Path, global: &mut ProjectRegistry) {
@@ -809,8 +831,10 @@ pub(crate) async fn with_committed_modes<F: std::future::Future>(
 pub(crate) fn committed_modes_in_scope(
     gcx: &Arc<GlobalContext>,
 ) -> Option<Arc<crate::client_state::refresh::FreshChatModes>> {
-    COMMITTED_MODES.try_with(|(owner, modes)| Arc::ptr_eq(owner, gcx).then(|| modes.clone()))
-        .ok().flatten()
+    COMMITTED_MODES
+        .try_with(|(owner, modes)| Arc::ptr_eq(owner, gcx).then(|| modes.clone()))
+        .ok()
+        .flatten()
         .or_else(|| crate::chat::provider_committed_modes(gcx))
 }
 

@@ -100,15 +100,16 @@ mod tests {
         policy.blocked = vec![file.to_string_lossy().into_owned()];
         let compiled = policy.compile().unwrap();
         for mapping in &mappings {
-            let candidates =
-                record_path_candidates_with_workspaces(&gcx, &mapping.root.join("file.txt"), &mappings, &[]);
+            let candidates = record_path_candidates_with_workspaces(
+                &gcx,
+                &mapping.root.join("file.txt"),
+                &mappings,
+                &[],
+            );
             assert!(candidates.contains(&file));
             assert_eq!(
                 compiled
-                    .strictest_zone_for_paths_with_roots(
-                        &candidates,
-                        &roots
-                    )
+                    .strictest_zone_for_paths_with_roots(&candidates, &roots)
                     .name,
                 "blocked"
             );

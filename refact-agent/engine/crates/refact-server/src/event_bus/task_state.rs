@@ -169,8 +169,7 @@ pub(crate) fn forget_chat(gcx: &GlobalContext, id: &str) {
     gcx.python_tool.task_bus.0.write().python_owners.remove(id);
     for (chat_id, job_id) in gcx.tool_jobs.bus_job_ids() {
         if chat_id == id {
-            gcx.event_bus
-                .revoke_key(&job_key(gcx, id, &job_id));
+            gcx.event_bus.revoke_key(&job_key(gcx, id, &job_id));
         }
     }
 }
@@ -651,8 +650,7 @@ async fn project(app: AppState) {
                         .revoke_key(&chat_key(gcx, Topic::PythonWorkspace, &id));
                 }
                 for (chat, id) in std::mem::take(&mut job_ids) {
-                    gcx.event_bus
-                        .revoke_key(&job_key(gcx, &chat, &id));
+                    gcx.event_bus.revoke_key(&job_key(gcx, &chat, &id));
                 }
                 memory_revisions.clear();
                 listed.clear();
@@ -739,8 +737,7 @@ async fn project(app: AppState) {
                 .take(MAX_JOB_KEYS)
                 .collect();
             for (chat, id) in job_ids.difference(&next) {
-                gcx.event_bus
-                    .revoke_key(&job_key(gcx, chat, id));
+                gcx.event_bus.revoke_key(&job_key(gcx, chat, id));
             }
             job_ids.retain(|pair| next.contains(pair));
             gcx.python_tool.task_bus.0.write().job_keys = job_ids.clone();

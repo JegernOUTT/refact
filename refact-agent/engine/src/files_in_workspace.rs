@@ -395,7 +395,8 @@ pub async fn get_file_text_from_memory_or_disk_for_model_context(
 }
 
 pub struct FileReadContext {
-    filename_snapshot: Result<Option<Arc<crate::privacy::filename_filter::FilenameSnapshot>>, String>,
+    filename_snapshot:
+        Result<Option<Arc<crate::privacy::filename_filter::FilenameSnapshot>>, String>,
     privacy_matcher: LegacyPrivacyMatcher,
     worktree_mappings: crate::files_correction::WorktreePathMappings,
     filename_filter_model: Option<String>,
@@ -408,18 +409,28 @@ impl FileReadContext {
         if let Some(snapshot) = self.filename_snapshot.as_ref().map_err(Clone::clone)? {
             snapshot.check_refusals(path)?;
         }
-        self.privacy_matcher.check(path, &FilePrivacyLevel::AllowToSendAnywhere)?;
+        self.privacy_matcher
+            .check(path, &FilePrivacyLevel::AllowToSendAnywhere)?;
         for alias in registered_alias_paths(path, &self.worktree_mappings) {
-            self.privacy_matcher.check(&alias, &FilePrivacyLevel::AllowToSendAnywhere)?;
+            self.privacy_matcher
+                .check(&alias, &FilePrivacyLevel::AllowToSendAnywhere)?;
         }
         Ok(())
     }
 
-    pub(crate) fn check_filename(&self, gcx: &Arc<GlobalContext>, path: &Path) -> Result<(), String> {
+    pub(crate) fn check_filename(
+        &self,
+        gcx: &Arc<GlobalContext>,
+        path: &Path,
+    ) -> Result<(), String> {
         let snapshot = self.filename_snapshot.as_ref().map_err(Clone::clone)?;
         if let Some(snapshot) = snapshot {
             if let Some(model) = &self.filename_filter_model {
-                snapshot.audit(gcx, &crate::privacy::records::provider_destination(model), [path])?;
+                snapshot.audit(
+                    gcx,
+                    &crate::privacy::records::provider_destination(model),
+                    [path],
+                )?;
             } else {
                 snapshot.check_refusals(path)?;
             }
@@ -435,7 +446,9 @@ pub(crate) fn registered_alias_paths(
     let canonical = crate::files_correction::canonicalize_normalized_path(path.to_path_buf());
     refact_files::path_utils::registered_alias_paths(
         &canonical,
-        mappings.iter().map(|m| (m.root.as_path(), m.source_root.as_path())),
+        mappings
+            .iter()
+            .map(|m| (m.root.as_path(), m.source_root.as_path())),
     )
 }
 
@@ -458,7 +471,11 @@ pub(crate) fn check_file_privacy_with_context(
     read_context: &FileReadContext,
     path: &Path,
 ) -> Result<(), String> {
-    if let Some(snapshot) = read_context.filename_snapshot.as_ref().map_err(Clone::clone)? {
+    if let Some(snapshot) = read_context
+        .filename_snapshot
+        .as_ref()
+        .map_err(Clone::clone)?
+    {
         snapshot.check_refusals(path)?;
     }
     read_context.privacy_matcher.check_read_builtins(path)?;
@@ -474,7 +491,11 @@ pub fn check_file_privacy_for_read_preparation_with_context(
     read_context: &FileReadContext,
     path: &Path,
 ) -> Result<(), String> {
-    if let Some(snapshot) = read_context.filename_snapshot.as_ref().map_err(Clone::clone)? {
+    if let Some(snapshot) = read_context
+        .filename_snapshot
+        .as_ref()
+        .map_err(Clone::clone)?
+    {
         snapshot.check_refusals(path)?;
     }
     read_context.privacy_matcher.check_read_builtins(path)?;
@@ -486,9 +507,7 @@ pub fn check_file_privacy_for_read_preparation_with_context(
     Ok(())
 }
 
-pub async fn prepare_file_read_context(
-    global_context: Arc<GlobalContext>,
-) -> FileReadContext {
+pub async fn prepare_file_read_context(global_context: Arc<GlobalContext>) -> FileReadContext {
     let filename_snapshot = crate::privacy::filename_filter::committed(&global_context);
     let privacy_settings = filename_snapshot.as_ref().map_or_else(
         |_| Arc::default(),
@@ -496,13 +515,12 @@ pub async fn prepare_file_read_context(
         // This context always checks the structured refusals, including before editor reads.
         |snapshot| Arc::new(crate::privacy::legacy_settings(&snapshot.policy, 0)),
     );
-    let user_read_rules_disabled = filename_snapshot.as_ref().is_ok_and(|snapshot| {
-        snapshot.policy.enabled == Some(false)
-    });
-    let worktree_mappings = filename_snapshot.as_ref().map_or_else(
-        |_| Arc::default(),
-        |snapshot| snapshot.mappings().clone(),
-    );
+    let user_read_rules_disabled = filename_snapshot
+        .as_ref()
+        .is_ok_and(|snapshot| snapshot.policy.enabled == Some(false));
+    let worktree_mappings = filename_snapshot
+        .as_ref()
+        .map_or_else(|_| Arc::default(), |snapshot| snapshot.mappings().clone());
     FileReadContext {
         privacy_matcher: LegacyPrivacyMatcher::for_read_context(
             &privacy_settings,
@@ -569,7 +587,9 @@ async fn get_file_text_from_memory_or_disk_with_context_impl(
         &read_context.worktree_mappings,
     )
     .unwrap_or_else(|| requested_path.clone());
-    read_context.privacy_matcher.check_read_builtins(file_path)?;
+    read_context
+        .privacy_matcher
+        .check_read_builtins(file_path)?;
     if for_model_context {
         check_file_privacy_for_read_preparation_with_context(read_context, &requested_path)?;
     } else if read_context.filename_filter_model.is_some() {
@@ -592,13 +612,19 @@ async fn get_file_text_from_memory_or_disk_with_context_impl(
             if mapped_path != requested_path {
                 doc_map.get(&mapped_path).cloned().filter(|_| {
                     let governed = if for_model_context {
-                        check_file_privacy_for_read_preparation_with_context(read_context, &mapped_path)
+                        check_file_privacy_for_read_preparation_with_context(
+                            read_context,
+                            &mapped_path,
+                        )
                     } else if read_context.filename_filter_model.is_some() {
                         check_file_privacy_with_context(read_context, &mapped_path)
                     } else {
                         read_context.check_legacy_read(&mapped_path)
                     };
-                    governed.is_ok() && read_context.check_filename(&global_context, &mapped_path).is_ok()
+                    governed.is_ok()
+                        && read_context
+                            .check_filename(&global_context, &mapped_path)
+                            .is_ok()
                 })
             } else {
                 None
@@ -873,13 +899,11 @@ fn make_watcher_event_callback(
     tx: mpsc::Sender<Event>,
     dropped_events: Arc<AtomicU64>,
 ) -> impl Fn(notify::Result<Event>) + Send + 'static {
-    move |res| {
-        match res {
-            Ok(event) => enqueue_watcher_event(&tx, &dropped_events, event),
-            Err(error) => {
-                dropped_events.fetch_add(1, Ordering::Relaxed);
-                tracing::warn!(%error, "File watcher lost events; scheduling recovery");
-            }
+    move |res| match res {
+        Ok(event) => enqueue_watcher_event(&tx, &dropped_events, event),
+        Err(error) => {
+            dropped_events.fetch_add(1, Ordering::Relaxed);
+            tracing::warn!(%error, "File watcher lost events; scheduling recovery");
         }
     }
 }
@@ -1048,7 +1072,10 @@ async fn register_watch_plan(
     plan: impl Fn() -> Vec<WatchRegistration> + Send + Sync + 'static,
 ) -> Vec<WatchRegistration> {
     let mut watcher = watcher_lock.write().await;
-    reconcile_watch_plan(Arc::new(plan), |paths| add_watch_registrations(&mut watcher, paths)).await
+    reconcile_watch_plan(Arc::new(plan), |paths| {
+        add_watch_registrations(&mut watcher, paths)
+    })
+    .await
 }
 
 async fn reconcile_watch_plan<F>(
@@ -1365,10 +1392,17 @@ fn global_config_event(root: &Path, event: &Event) -> u8 {
         return 0;
     }
     event.paths.iter().fold(0, |flags, path| {
-        let Ok(relative) = path.strip_prefix(root) else { return flags; };
+        let Ok(relative) = path.strip_prefix(root) else {
+            return flags;
+        };
         let mut parts = relative.components();
-        let Some(Component::Normal(dir)) = parts.next() else { return flags; };
-        if matches!(dir.to_str(), Some("hooks.yaml" | "settings.json" | "settings.local.json")) {
+        let Some(Component::Normal(dir)) = parts.next() else {
+            return flags;
+        };
+        if matches!(
+            dir.to_str(),
+            Some("hooks.yaml" | "settings.json" | "settings.local.json")
+        ) {
             return flags | GLOBAL_HOOK_METADATA;
         }
         if crate::event_bus_core::metadata::config_filename(Path::new(dir)) {
@@ -1385,13 +1419,24 @@ fn global_config_event(root: &Path, event: &Event) -> u8 {
             (None, None) if structural => flags | yaml | directory,
             (Some(Component::Normal(name)), None) => {
                 let path = Path::new(name);
-                let recognized = path.extension().is_some_and(|ext| ext == "yaml" || ext == "yml")
+                let recognized = path
+                    .extension()
+                    .is_some_and(|ext| ext == "yaml" || ext == "yml")
                     && name.to_str().is_some_and(|name| !name.starts_with('.'))
-                    && (yaml == GLOBAL_MODE_YAML || name == "defaults.yaml"
-                        || path.file_stem().and_then(|stem| stem.to_str()).is_some_and(|id| {
-                            refact_providers::identity::validate_provider_instance_id(id).is_ok()
-                        }));
-                if recognized { flags | yaml } else { flags }
+                    && (yaml == GLOBAL_MODE_YAML
+                        || name == "defaults.yaml"
+                        || path
+                            .file_stem()
+                            .and_then(|stem| stem.to_str())
+                            .is_some_and(|id| {
+                                refact_providers::identity::validate_provider_instance_id(id)
+                                    .is_ok()
+                            }));
+                if recognized {
+                    flags | yaml
+                } else {
+                    flags
+                }
             }
             _ => flags,
         }
@@ -1442,7 +1487,9 @@ fn start_global_config_watcher(gcx: &Arc<GlobalContext>) {
     if !fs::symlink_metadata(&gcx.config_dir).is_ok_and(|metadata| metadata.is_dir()) {
         return;
     }
-    let Ok(root) = fs::canonicalize(&gcx.config_dir) else { return; };
+    let Ok(root) = fs::canonicalize(&gcx.config_dir) else {
+        return;
+    };
     let pending = Arc::new(AtomicU8::new(GLOBAL_MODE_YAML));
     let ready = Arc::new(Notify::new());
     ready.notify_one();
@@ -1471,52 +1518,61 @@ fn start_global_config_watcher(gcx: &Arc<GlobalContext>) {
     watch_global_config_dir(&mut watcher, &mode_dir);
     let shutdown = gcx.shutdown_flag.clone();
     let gcx = Arc::downgrade(gcx);
-    *task = Some(tokio_util::task::AbortOnDropHandle::new(tokio::spawn(async move {
-        let mut last_notified = None;
-        let mut retry_modes_at = None;
-        let shut_down = wait_for_shutdown_flag(shutdown.clone());
-        tokio::pin!(shut_down);
-        loop {
-            let retry = tokio::select! {
-                _ = &mut shut_down => return,
-                _ = ready.notified() => 0,
-                _ = async {
-                    match retry_modes_at {
-                        Some(at) => tokio::time::sleep_until(at).await,
-                        None => std::future::pending().await,
+    *task = Some(tokio_util::task::AbortOnDropHandle::new(tokio::spawn(
+        async move {
+            let mut last_notified = None;
+            let mut retry_modes_at = None;
+            let shut_down = wait_for_shutdown_flag(shutdown.clone());
+            tokio::pin!(shut_down);
+            loop {
+                let retry = tokio::select! {
+                    _ = &mut shut_down => return,
+                    _ = ready.notified() => 0,
+                    _ = async {
+                        match retry_modes_at {
+                            Some(at) => tokio::time::sleep_until(at).await,
+                            None => std::future::pending().await,
+                        }
+                    } => GLOBAL_MODE_YAML,
+                };
+                tokio::select! {
+                    _ = &mut shut_down => return,
+                    _ = tokio::time::sleep(Duration::from_millis(40)) => {},
+                }
+                let flags = retry | pending.swap(0, Ordering::AcqRel);
+                if shutdown.load(Ordering::Acquire) {
+                    return;
+                }
+                for (directory, path) in [
+                    (GLOBAL_PROVIDER_DIR, &provider_dir),
+                    (GLOBAL_MODE_DIR, &mode_dir),
+                ] {
+                    if flags & directory != 0 {
+                        let _ = watcher.unwatch(path);
+                        watch_global_config_dir(&mut watcher, path);
                     }
-                } => GLOBAL_MODE_YAML,
-            };
-            tokio::select! {
-                _ = &mut shut_down => return,
-                _ = tokio::time::sleep(Duration::from_millis(40)) => {},
-            }
-            let flags = retry | pending.swap(0, Ordering::AcqRel);
-            if shutdown.load(Ordering::Acquire) {
-                return;
-            }
-            for (directory, path) in [(GLOBAL_PROVIDER_DIR, &provider_dir), (GLOBAL_MODE_DIR, &mode_dir)] {
-                if flags & directory != 0 {
-                    let _ = watcher.unwatch(path);
-                    watch_global_config_dir(&mut watcher, path);
+                }
+                let Some(gcx) = gcx.upgrade() else {
+                    return;
+                };
+                if flags & GLOBAL_HOOK_METADATA != 0 {
+                    gcx.prompt_hook_metadata.changed();
+                }
+                if flags & GLOBAL_PROVIDER_YAML != 0 {
+                    gcx.client_state_refresh.provider_files_changed();
+                }
+                if flags & (GLOBAL_BUS_SETTINGS | GLOBAL_PROVIDER_YAML) != 0 {
+                    crate::event_bus_core::metadata::changed(&gcx);
+                }
+                if flags & GLOBAL_MODE_YAML != 0 {
+                    reconcile_global_modes(&gcx, &root, &mut last_notified).await;
+                    retry_modes_at = last_notified
+                        .is_none()
+                        .then(|| tokio::time::Instant::now() + WATCHER_RECOVERY_INTERVAL);
                 }
             }
-            let Some(gcx) = gcx.upgrade() else { return; };
-            if flags & GLOBAL_HOOK_METADATA != 0 {
-                gcx.prompt_hook_metadata.changed();
-            }
-            if flags & GLOBAL_PROVIDER_YAML != 0 {
-                gcx.client_state_refresh.provider_files_changed();
-            }
-            if flags & (GLOBAL_BUS_SETTINGS | GLOBAL_PROVIDER_YAML) != 0 {
-                crate::event_bus_core::metadata::changed(&gcx);
-            }
-            if flags & GLOBAL_MODE_YAML != 0 {
-                reconcile_global_modes(&gcx, &root, &mut last_notified).await;
-                retry_modes_at = last_notified.is_none().then(|| tokio::time::Instant::now() + WATCHER_RECOVERY_INTERVAL);
-            }
-        }
-    })));
+        },
+    )));
 }
 
 pub async fn watcher_init(gcx: Arc<GlobalContext>) {
@@ -2637,7 +2693,8 @@ pub async fn on_workspaces_init(gcx: Arc<GlobalContext>) -> i32 {
     crate::chat::start_trajectory_watcher(gcx.clone());
 
     crate::wiring::integrations::litellm_reconcile_all(gcx.clone()).await;
-    let _ = crate::wiring::integrations::load_integrations(gcx.clone(), &["**/mcp_*".to_string()]).await;
+    let _ = crate::wiring::integrations::load_integrations(gcx.clone(), &["**/mcp_*".to_string()])
+        .await;
 
     files_enqueued
 }
@@ -2785,17 +2842,28 @@ pub fn notify_workspace_changed(gcx: &GlobalContext) {
 }
 
 pub async fn add_folder(gcx: Arc<GlobalContext>, fpath: &PathBuf) {
-    let canonical_path = match crate::privacy::resolve_submitted_workspace_root(&gcx.cache_dir, fpath) {
-        Ok(path) => path,
-        Err(error) => { tracing::warn!(%error, "Workspace folder was not added"); return; }
-    };
+    let canonical_path =
+        match crate::privacy::resolve_submitted_workspace_root(&gcx.cache_dir, fpath) {
+            Ok(path) => path,
+            Err(error) => {
+                tracing::warn!(%error, "Workspace folder was not added");
+                return;
+            }
+        };
     let was_added = match crate::privacy::change_workspace_roots(&gcx, |folders| {
-        if folders.contains(&canonical_path) { return false; }
+        if folders.contains(&canonical_path) {
+            return false;
+        }
         folders.push(canonical_path.clone());
         true
-    }).await {
+    })
+    .await
+    {
         Ok(changed) => changed,
-        Err(error) => { tracing::warn!(%error, "Workspace folder was not added"); return; }
+        Err(error) => {
+            tracing::warn!(%error, "Workspace folder was not added");
+            return;
+        }
     };
     if was_added {
         gcx.enrichment_generation.fetch_add(1, Ordering::SeqCst);
@@ -3543,10 +3611,20 @@ pub async fn file_watcher_event(event: Event, gcx_weak: Weak<GlobalContext>) {
             Some(gcx) => gcx,
             None => return,
         };
-        if matches!(event.kind, EventKind::Create(_) | EventKind::Remove(_) | EventKind::Modify(ModifyKind::Name(_))) {
+        if matches!(
+            event.kind,
+            EventKind::Create(_) | EventKind::Remove(_) | EventKind::Modify(ModifyKind::Name(_))
+        ) {
             gcx.preamble_cache.invalidate_files();
         }
-        if event.paths.iter().any(|path| matches!(path.file_name().and_then(|name| name.to_str()), Some("hooks.yaml" | "settings.json" | "settings.local.json" | ".claude" | ".refact"))) {
+        if event.paths.iter().any(|path| {
+            matches!(
+                path.file_name().and_then(|name| name.to_str()),
+                Some(
+                    "hooks.yaml" | "settings.json" | "settings.local.json" | ".claude" | ".refact"
+                )
+            )
+        }) {
             gcx.prompt_hook_metadata.changed();
         }
         // Inventory receives all names, including extensionless files and empty folders,
@@ -4051,10 +4129,17 @@ mod tests {
                 blocked: settings.privacy_rules.blocked.clone(),
                 ..Default::default()
             };
-            if !settings.privacy_rules.only_send_to_servers_I_control.is_empty() {
+            if !settings
+                .privacy_rules
+                .only_send_to_servers_I_control
+                .is_empty()
+            {
                 policy.zones.push(refact_privacy::Zone {
                     name: "controlled".into(),
-                    patterns: settings.privacy_rules.only_send_to_servers_I_control.clone(),
+                    patterns: settings
+                        .privacy_rules
+                        .only_send_to_servers_I_control
+                        .clone(),
                     send_to: vec!["trusted".into()],
                 });
             }
@@ -4148,7 +4233,10 @@ mod tests {
             loaded_ts: 0,
         });
         let before_publish = prepare_file_read_context(gcx.clone()).await;
-        assert_eq!(check_file_privacy_with_context(&before_publish, &file), Ok(()));
+        assert_eq!(
+            check_file_privacy_with_context(&before_publish, &file),
+            Ok(())
+        );
         crate::privacy::reload_privacy(gcx.clone()).await.unwrap();
         let blocked = prepare_file_read_context(gcx).await;
         assert_eq!(

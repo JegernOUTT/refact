@@ -23,7 +23,11 @@ pub fn sanitize_name(s: &str) -> String {
 }
 
 pub fn server_name_from_session(session: &SessionMCP) -> String {
-    if let Some(info) = session.server_info.as_ref().and_then(|info| info.server_info.as_ref()) {
+    if let Some(info) = session
+        .server_info
+        .as_ref()
+        .and_then(|info| info.server_info.as_ref())
+    {
         let name = sanitize_name(&info.name);
         if !name.is_empty() {
             return name;
@@ -228,7 +232,11 @@ pub async fn execute_mcp_prompt(
         rmcp::model::GetPromptRequestParams::new(parsed.prompt_name)
     };
 
-    let client = client_arc.lock().await.clone().ok_or("MCP client disconnected")?;
+    let client = client_arc
+        .lock()
+        .await
+        .clone()
+        .ok_or("MCP client disconnected")?;
 
     let result = match timeout(
         Duration::from_secs(request_timeout),
@@ -253,8 +261,12 @@ fn format_prompt_result(result: rmcp::model::GetPromptResult) -> String {
             ContentBlock::Image(_) => "[image]".to_owned(),
             ContentBlock::Audio(_) => "[audio]".to_owned(),
             ContentBlock::Resource(resource) => match &resource.resource {
-                ResourceContents::TextResourceContents { text, .. } => text.clone(),
-                ResourceContents::BlobResourceContents { .. } => "[blob resource]".to_owned(),
+                ResourceContents::TextResourceContents {
+                    text, ..
+                } => text.clone(),
+                ResourceContents::BlobResourceContents {
+                    ..
+                } => "[blob resource]".to_owned(),
                 _ => "[unsupported resource]".to_owned(),
             },
             ContentBlock::ResourceLink(_) => "[resource link]".to_owned(),

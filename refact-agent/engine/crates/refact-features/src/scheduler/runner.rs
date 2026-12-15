@@ -1452,9 +1452,7 @@ pub async fn spawn_from_active_project(gcx: SharedGlobalContext) -> Vec<JoinHand
 
 // The session store and the runner wake-up live in refact-scheduler-core so that core code
 // (chat activity, hooks) can read them without depending on the scheduler runtime.
-pub use refact_scheduler_core::store::{
-    notify_runner_change, runner_change_notify, session_cron_store,
-};
+pub use refact_scheduler_core::store::{notify_runner_change, runner_change_notify, session_cron_store};
 
 pub fn spawn_if_enabled(
     store: Arc<dyn CronStore>,
@@ -2268,13 +2266,16 @@ mod tests {
                 // with the clock stopped its deadline cannot have passed, so a run that is over
                 // ended without it.
                 poll_until("the child did not start", || {
-                    let started = std::fs::read_to_string(&attempts).unwrap_or_default() == "attempt\n";
+                    let started =
+                        std::fs::read_to_string(&attempts).unwrap_or_default() == "attempt\n";
                     let finished = running.is_finished();
                     async move { (started || finished).then_some(()) }
                 })
                 .await?;
                 if running.is_finished() {
-                    return Err("runner completed before its child's attempt was observed".to_string());
+                    return Err(
+                        "runner completed before its child's attempt was observed".to_string()
+                    );
                 }
                 // Its monitor arms the configured deadline on the stopped clock.
                 let process = poll_until("the command did not register", &owned_process).await?;
@@ -2317,17 +2318,21 @@ mod tests {
                         fired.saturating_duration_since(armed_from)
                     ));
                 }
-                if running.is_finished() || !matches!(status, Some(crate::exec::ExecStatus::Running)) {
-                    return Err(format!("the run ended before its configured deadline: {status:?}"));
+                if running.is_finished()
+                    || !matches!(status, Some(crate::exec::ExecStatus::Running))
+                {
+                    return Err(format!(
+                        "the run ended before its configured deadline: {status:?}"
+                    ));
                 }
                 // ...and once the clock crosses it, the configured timeout ends it.
                 tokio::time::advance(Duration::from_secs(2)).await;
                 poll_until("the crossed deadline did not time the command out", || {
                     let owned_process = owned_process();
                     async move {
-                        owned_process
-                            .await
-                            .filter(|process| matches!(process.status, crate::exec::ExecStatus::TimedOut))
+                        owned_process.await.filter(|process| {
+                            matches!(process.status, crate::exec::ExecStatus::TimedOut)
+                        })
                     }
                 })
                 .await?;
@@ -2335,7 +2340,9 @@ mod tests {
                 paused = false;
                 let result = tokio::time::timeout(WATCHDOG, &mut running)
                     .await
-                    .map_err(|_| format!("watchdog: the timed-out run did not end within {WATCHDOG:?}"))?;
+                    .map_err(|_| {
+                        format!("watchdog: the timed-out run did not end within {WATCHDOG:?}")
+                    })?;
                 joined = true;
                 result.map_err(|error| format!("runner task: {error}"))
             }
@@ -2770,7 +2777,9 @@ mod tests {
         let mut runner = CronRunner::new(store.clone(), gcx.clone());
 
         let audit = Arc::new(tokio::sync::Notify::new());
-        outbox::AUDIT_COMPLETED.scope(audit.clone(), runner.fire_due_tasks(now)).await;
+        outbox::AUDIT_COMPLETED
+            .scope(audit.clone(), runner.fire_due_tasks(now))
+            .await;
 
         let stored = store.get("cron_no_outbox").await.unwrap();
         assert_eq!(stored.last_status.as_deref(), Some("fired"));
@@ -2784,7 +2793,9 @@ mod tests {
                 && message.content.content_text_only() == "scheduled prompt"));
         }
 
-        tokio::time::timeout(std::time::Duration::from_secs(10), audit.notified()).await.expect("delivery audit did not finish");
+        tokio::time::timeout(std::time::Duration::from_secs(10), audit.notified())
+            .await
+            .expect("delivery audit did not finish");
         let reported = outbox::durability_warnings();
         assert!(
             reported
@@ -2807,17 +2818,25 @@ mod tests {
         let mut runner = CronRunner::new(store.clone(), gcx.clone());
 
         let audit = Arc::new(tokio::sync::Notify::new());
-        outbox::AUDIT_COMPLETED.scope(audit.clone(), runner.fire_due_tasks(now)).await;
+        outbox::AUDIT_COMPLETED
+            .scope(audit.clone(), runner.fire_due_tasks(now))
+            .await;
 
         let stored = store.get("cron_outbox_persist").await.unwrap();
         assert_eq!(stored.last_status.as_deref(), Some("fired"));
-        tokio::time::timeout(std::time::Duration::from_secs(10), audit.notified()).await.expect("delivery audit did not finish");
+        tokio::time::timeout(std::time::Duration::from_secs(10), audit.notified())
+            .await
+            .expect("delivery audit did not finish");
         let active = session(&gcx).await;
         let (source, delivery_id) = {
             let live = active.lock().await;
             let notice = event_message(&live, "cron_fire", "cron_outbox_persist");
-            (crate::coordination::scope::session_source_root(&live),
-             refact_core::chat_types::delivery_id_of_message(notice).unwrap().to_owned())
+            (
+                crate::coordination::scope::session_source_root(&live),
+                refact_core::chat_types::delivery_id_of_message(notice)
+                    .unwrap()
+                    .to_owned(),
+            )
         };
         let app = AppState::from_gcx(gcx).await;
         let project = outbox::project_key_for_root(&app, source).await;
@@ -2825,10 +2844,7 @@ mod tests {
             .await
             .expect("a usable store must yield an outbox");
         assert_eq!(
-            outbox
-                .status_of(&delivery_id)
-                .await
-                .unwrap(),
+            outbox.status_of(&delivery_id).await.unwrap(),
             Some(DeliveryState::Delivered),
             "a fired scheduled turn stays durable when the store is available"
         );

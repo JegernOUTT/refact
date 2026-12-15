@@ -12,7 +12,9 @@ pub(super) fn private_request(path: &str) -> bool {
     if path.starts_with("/auth/") || path.starts_with("/shared/") || path.starts_with("/shares") {
         return true;
     }
-    let Some(path) = path.strip_prefix("/chats/") else { return false };
+    let Some(path) = path.strip_prefix("/chats/") else {
+        return false;
+    };
     if path.split('/').nth(1) == Some("attachments") {
         return true;
     }

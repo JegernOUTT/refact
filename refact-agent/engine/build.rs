@@ -32,10 +32,7 @@ fn main() {
     ] {
         println!("cargo:rerun-if-env-changed={name}");
     }
-    for path in [
-        "build_support",
-        "assets/chat/index.html",
-    ] {
+    for path in ["build_support", "assets/chat/index.html"] {
         println!("cargo:rerun-if-changed={path}");
     }
     let skip_gui_build = env::var("REFACT_SKIP_GUI_BUILD").ok().as_deref() == Some("1");

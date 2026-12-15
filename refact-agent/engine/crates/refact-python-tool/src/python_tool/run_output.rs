@@ -28,9 +28,11 @@ pub(crate) fn reported_read_path(path: String) -> String {
                     .and_then(|name| name.split('.').next())
                     .unwrap_or_default();
                 let stem = stem.trim_end_matches(' ');
-                ["CONIN$", "CONOUT$", "COM¹", "COM²", "COM³", "LPT¹", "LPT²", "LPT³"]
-                    .iter()
-                    .any(|device| stem.eq_ignore_ascii_case(device))
+                [
+                    "CONIN$", "CONOUT$", "COM¹", "COM²", "COM³", "LPT¹", "LPT²", "LPT³",
+                ]
+                .iter()
+                .any(|device| stem.eq_ignore_ascii_case(device))
             });
             if !has_device_name {
                 return plain.to_string_lossy().into_owned();
@@ -113,7 +115,8 @@ pub async fn written_files_budget(
     run_dir: &Path,
     budget: usize,
 ) -> Result<Vec<Value>, String> {
-    let (files, spilled) = collect_written_files(writes, captures, renames, budget, |_| true).await?;
+    let (files, spilled) =
+        collect_written_files(writes, captures, renames, budget, |_| true).await?;
     for (name, bytes) in spilled {
         super::workspace::atomic_write(&run_dir.join(name), &bytes).await?;
     }

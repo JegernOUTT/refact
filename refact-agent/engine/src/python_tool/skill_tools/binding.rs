@@ -8,8 +8,7 @@ use std::{
 use refact_chat_api::{ActiveSkill, ThreadParams};
 use refact_python_catalog::{
     PYTHON_TOOL_NAME, SKILL_DIAGNOSE, SKILL_ENABLE, SKILL_INSPECT, SKILL_INSTALL, SKILL_SEARCH,
-    SKILL_UPDATE,
-    SKILL_TOOL_CALL, SKILL_TOOL_SEARCH,
+    SKILL_UPDATE, SKILL_TOOL_CALL, SKILL_TOOL_SEARCH,
 };
 use refact_runtime_api::ToolCatalogSnapshot;
 use tokio::sync::Mutex;
@@ -179,7 +178,11 @@ pub fn identity(
         chat_id: chat.into(),
         checkout,
         skill_id: match activation.temporary_snapshot {
-            Some(snapshot) => format!("temporary-{}:{}", snapshot.simple(), activation.pin.id.strip_prefix("temporary:")?),
+            Some(snapshot) => format!(
+                "temporary-{}:{}",
+                snapshot.simple(),
+                activation.pin.id.strip_prefix("temporary:")?
+            ),
             None => activation.pin.id.clone(),
         },
         canonical_root: activation.companion_dir.clone()?,
@@ -194,7 +197,10 @@ impl RunSkillTools {
         };
         let owner = Some(Arc::downgrade(&session));
         if !thread.allow_skills_tools {
-            return Self { packs: Vec::new(), session: owner };
+            return Self {
+                packs: Vec::new(),
+                session: owner,
+            };
         }
         let candidates: Vec<_> = {
             let live = session.lock().await;
@@ -216,12 +222,21 @@ impl RunSkillTools {
         };
         let mut packs = Vec::new();
         for (pin, active) in candidates {
-            let grant = if pin.id.starts_with(crate::ext::temporary_skills::SKILL_PREFIX) {
+            let grant = if pin
+                .id
+                .starts_with(crate::ext::temporary_skills::SKILL_PREFIX)
+            {
                 crate::ext::temporary_skills::tool_grant(&*session.lock().await, &pin, &active)
             } else {
-                authority.app.python_tool.skill_tool_grants.for_active(&active)
+                authority
+                    .app
+                    .python_tool
+                    .skill_tool_grants
+                    .for_active(&active)
             };
-            let Some((grant, lifetime)) = grant else { continue; };
+            let Some((grant, lifetime)) = grant else {
+                continue;
+            };
             let Ok(resolved) =
                 skill_activation::resolve_chat_pin(authority.app, &session, &pin).await
             else {

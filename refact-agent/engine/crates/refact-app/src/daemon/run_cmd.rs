@@ -458,9 +458,12 @@ async fn drive_chat(
     io: &mut dyn RunIo,
 ) -> Result<RunJsonSummary, RunFailure> {
     let chat_id = with_setup_deadline(deadline, options.timeout_secs, "create chat", async {
-        client.create_fresh_chat(&request_id("create-chat"), settings_patch(options))
-            .await.map_err(map_client_error)
-    }).await?;
+        client
+            .create_fresh_chat(&request_id("create-chat"), settings_patch(options))
+            .await
+            .map_err(map_client_error)
+    })
+    .await?;
     let mut stream = with_setup_deadline(deadline, options.timeout_secs, "subscribe", async {
         client.subscribe(&chat_id).await.map_err(map_client_error)
     })
@@ -1054,7 +1057,8 @@ mod tests {
             {
                 return None;
             }
-            let worker = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../..")
+            let worker = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+                .join("../..")
                 .join("tests")
                 .join("fake_worker.py");
             let keys = vec![
@@ -1106,9 +1110,8 @@ mod tests {
             ..DaemonConfig::default()
         };
         let task_paths = paths.clone();
-        let task = tokio::spawn(async move {
-            crate::daemon::run_test_daemon(config, task_paths).await
-        });
+        let task =
+            tokio::spawn(async move { crate::daemon::run_test_daemon(config, task_paths).await });
         let info = wait_for_info(&paths.daemon_json_path).await;
         (info, task, paths)
     }
@@ -1173,11 +1176,20 @@ mod tests {
 
     #[test]
     fn read_only_and_legacy_explore_do_not_select_agent() {
-        for args in [&["--read-only", "hello"][..], &["--mode", "explore", "hello"][..]] {
+        for args in [
+            &["--read-only", "hello"][..],
+            &["--mode", "explore", "hello"][..],
+        ] {
             let args: Vec<_> = args.iter().copied().map(OsString::from).collect();
-            assert_eq!(settings_patch(&parse_run_args(&args).unwrap())["mode"], "explore");
+            assert_eq!(
+                settings_patch(&parse_run_args(&args).unwrap())["mode"],
+                "explore"
+            );
         }
-        assert_eq!(settings_patch(&parse_run_args(&["hello".into()]).unwrap()), json!({}));
+        assert_eq!(
+            settings_patch(&parse_run_args(&["hello".into()]).unwrap()),
+            json!({})
+        );
     }
 
     #[test]

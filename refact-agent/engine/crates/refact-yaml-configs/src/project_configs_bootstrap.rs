@@ -456,7 +456,9 @@ pub fn embedded_default(kind: &str, filename: &str) -> Option<String> {
     let yaml = std::str::from_utf8(file.data.as_ref()).ok()?;
     let mut content = yaml.to_owned();
     if kind == "modes" {
-        let mode = filename.strip_suffix(".yaml").or_else(|| filename.strip_suffix(".yml"))?;
+        let mode = filename
+            .strip_suffix(".yaml")
+            .or_else(|| filename.strip_suffix(".yml"))?;
         let workflow = refact_skills::builtin::workflow_instructions(mode)
             .unwrap_or_else(|| panic!("shipped mode {mode} needs a workflow pack"));
         expand_workflow_slot(&mut content, "prompt", "prompt", workflow.prompt);

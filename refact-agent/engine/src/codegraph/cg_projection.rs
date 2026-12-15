@@ -94,7 +94,11 @@ impl IndexingProjection {
     ) {
         let key = MeasurementGeneration::new(workspace, service);
         if !self.owns_measurements(workspace)
-            || (!force && self.stats.as_ref().is_some_and(|(previous, _)| *previous == key))
+            || (!force
+                && self
+                    .stats
+                    .as_ref()
+                    .is_some_and(|(previous, _)| *previous == key))
         {
             return;
         }
@@ -126,7 +130,10 @@ impl IndexingProjection {
         idle_phase: Phase,
     ) {
         let key = MeasurementGeneration::new(workspace, service);
-        let measurement = self.stats.as_ref().filter(|(generation, _)| *generation == key);
+        let measurement = self
+            .stats
+            .as_ref()
+            .filter(|(generation, _)| *generation == key);
         let phase = if idle_phase == Phase::Error
             || measurement.is_some_and(|(_, stats)| stats.is_none())
             || !service.is_available()

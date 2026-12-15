@@ -303,8 +303,15 @@ impl Tool for ToolCat {
             if cards.is_empty() {
                 cards = idx_guard.related_for_related_files(&filenames_present, 8);
             }
-            cards.retain(|card| crate::tools::tool_task_memory::memory_tags_visible_to_reader(&card.tags, &memory_reader));
-            filter_filename_candidates(&mut cards, &gcx, &current_model, |card| card.file_path.as_path());
+            cards.retain(|card| {
+                crate::tools::tool_task_memory::memory_tags_visible_to_reader(
+                    &card.tags,
+                    &memory_reader,
+                )
+            });
+            filter_filename_candidates(&mut cards, &gcx, &current_model, |card| {
+                card.file_path.as_path()
+            });
             cards.truncate(5);
             format_related_memories_section(&cards, &memory_reader)
         };
@@ -650,7 +657,9 @@ async fn paths_and_symbols_to_cat_with_path_ranges(
                 Ok(Some(resolved)) => {
                     if resolved.path.is_file() {
                         if let Err(error) = crate::privacy::filename_filter::check_path(
-                            &gcx, &current_model, &resolved.path,
+                            &gcx,
+                            &current_model,
+                            &resolved.path,
                         ) {
                             not_found_messages.push(error);
                             continue;
@@ -669,9 +678,15 @@ async fn paths_and_symbols_to_cat_with_path_ranges(
                         {
                             Ok(mut listing) => {
                                 filter_filename_candidates(
-                                    &mut listing.files, &gcx, &current_model, PathBuf::as_path,
+                                    &mut listing.files,
+                                    &gcx,
+                                    &current_model,
+                                    PathBuf::as_path,
                                 );
-                                admit_directory(expanded_files_count + listing.files.len(), listing.truncated)?;
+                                admit_directory(
+                                    expanded_files_count + listing.files.len(),
+                                    listing.truncated,
+                                )?;
                                 for file in listing.files {
                                     let file_str = file.to_string_lossy().to_string();
                                     push_cat_resolved_file(
@@ -770,7 +785,10 @@ async fn paths_and_symbols_to_cat_with_path_ranges(
                 Some(&abort_flag),
             )?;
             filter_filename_candidates(&mut listing.files, &gcx, &current_model, PathBuf::as_path);
-            admit_directory(expanded_files_count + listing.files.len(), listing.truncated)?;
+            admit_directory(
+                expanded_files_count + listing.files.len(),
+                listing.truncated,
+            )?;
             for file in listing.files {
                 let file_str = file.to_string_lossy().to_string();
                 push_cat_resolved_file(
@@ -923,14 +941,18 @@ async fn paths_and_symbols_to_cat_with_path_ranges(
             filenames_present.push(p.clone());
             image_counter += 1;
             if image_counter > CAT_MAX_IMAGES_CNT {
-                return Err(format!("Too many images for one cat call (limit: {CAT_MAX_IMAGES_CNT})"));
+                return Err(format!(
+                    "Too many images for one cat call (limit: {CAT_MAX_IMAGES_CNT})"
+                ));
             }
             match load_image(
                 p,
                 &f_type,
                 &image_policy,
                 !crate::privacy::filename_filter::is_enabled(&gcx),
-            ).await {
+            )
+            .await
+            {
                 Ok(mm) => {
                     output.images.push(CatImageOutput {
                         path: p.clone(),
@@ -1065,7 +1087,15 @@ mod tests {
         let gcx = crate::global_context::tests::make_test_gcx().await;
         *gcx.documents_state.workspace_folders.lock().unwrap() =
             vec![canonical_path(root.to_string_lossy())];
-        crate::privacy::save_privacy_policy(gcx.clone(), refact_privacy::PrivacyPolicy { blocked, ..Default::default() }).await.unwrap();
+        crate::privacy::save_privacy_policy(
+            gcx.clone(),
+            refact_privacy::PrivacyPolicy {
+                blocked,
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
         Arc::new(AMutex::new(
             AtCommandsContext::new_from_app(
                 AppState::from_gcx(gcx).await,

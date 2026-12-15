@@ -133,10 +133,7 @@ pub async fn settle_goal_wait(
         if should_resume {
             resume_goal_wait_execution(&app, chat_id).await;
         }
-        maybe_save_trajectory_background(
-            app,
-            session_arc,
-        );
+        maybe_save_trajectory_background(app, session_arc);
     }
     settled
 }

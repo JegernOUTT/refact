@@ -78,7 +78,8 @@ fn path_permitted(gcx: &Arc<GlobalContext>, path: &str, model: &BaseModelRecord)
         gcx,
         &crate::privacy::records::provider_destination(&model.id),
         [std::path::Path::new(path)],
-    ).is_ok()
+    )
+    .is_ok()
 }
 
 pub async fn parent_destination(app: &AppState, parent_chat_id: &str) -> Option<BaseModelRecord> {
@@ -242,7 +243,11 @@ mod tests {
         let mut parent = crate::chat::types::ChatSession::new(chat_id.into());
         parent.thread.model = model.clone();
         let parent = Arc::new(tokio::sync::Mutex::new(parent));
-        app.chat.sessions.write().await.insert(chat_id.into(), parent.clone());
+        app.chat
+            .sessions
+            .write()
+            .await
+            .insert(chat_id.into(), parent.clone());
 
         let _sessions = app.chat.sessions.write().await;
         let _providers = gcx.providers.write().await;
@@ -257,10 +262,16 @@ mod tests {
         };
         assert_eq!(destination().await.unwrap().id, model);
         parent.lock().await.thread.model = "missing-provider/missing-model".into();
-        assert!(destination().await.is_none(), "never use another provider's model");
+        assert!(
+            destination().await.is_none(),
+            "never use another provider's model"
+        );
         parent.lock().await.thread.model = model;
         parent.lock().await.close_event_channel();
-        assert!(destination().await.is_none(), "a closed parent has no destination");
+        assert!(
+            destination().await.is_none(),
+            "a closed parent has no destination"
+        );
     }
 
     #[tokio::test]
@@ -272,10 +283,15 @@ mod tests {
         let blocked = workspace.path().join("secret.env");
         std::fs::write(&allowed, "fn retry() {}\n").unwrap();
         std::fs::write(&blocked, "SECRET=1\n").unwrap();
-        crate::privacy::save_privacy_policy(gcx.clone(), refact_privacy::PrivacyPolicy {
-            blocked: vec!["*.env".into()],
-            ..Default::default()
-        }).await.unwrap();
+        crate::privacy::save_privacy_policy(
+            gcx.clone(),
+            refact_privacy::PrivacyPolicy {
+                blocked: vec!["*.env".into()],
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
         let model = BaseModelRecord {
             id: "allowed/model".to_string(),
             ..Default::default()

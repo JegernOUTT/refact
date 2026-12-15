@@ -104,8 +104,7 @@ pub fn test_card() -> BoardCard {
     }
 }
 
-pub async fn setup_repo_task(
-) -> (Arc<GlobalContext>, tempfile::TempDir, std::path::PathBuf) {
+pub async fn setup_repo_task() -> (Arc<GlobalContext>, tempfile::TempDir, std::path::PathBuf) {
     let temp = tempfile::tempdir().unwrap();
     let source = temp.path().join("repo");
     std::fs::create_dir_all(&source).unwrap();

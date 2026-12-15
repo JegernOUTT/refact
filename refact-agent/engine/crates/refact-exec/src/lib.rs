@@ -19,7 +19,6 @@ pub use types::{
     default_tty, generate_short_description, sanitize_short_description, ExecAuditMeta,
     ExecEnvPolicy, ExecLifecycleGuard, ExecMode, ExecOutputChunk, ExecOutputLimits,
     ExecOutputStream, ExecOwnerMeta, ExecProcessFilter, ExecProcessId, ExecProcessMeta,
-    ExecProcessSnapshot, ExecReadResult, ExecReadinessProbe,
-    ExecServiceLookup, ExecSpawnRequest, ExecStatus, ExecStatusKind, ExecWriteStdinResult,
-    PushMode,
+    ExecProcessSnapshot, ExecReadResult, ExecReadinessProbe, ExecServiceLookup, ExecSpawnRequest,
+    ExecStatus, ExecStatusKind, ExecWriteStdinResult, PushMode,
 };

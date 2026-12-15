@@ -22,10 +22,7 @@ struct Caller<'a> {
     forward_token: Option<&'a str>,
 }
 
-pub(crate) fn check_request(
-    app: &AppState,
-    parts: &Parts,
-) -> Result<(), Response> {
+pub(crate) fn check_request(app: &AppState, parts: &Parts) -> Result<(), Response> {
     check(
         app,
         &parts.headers,

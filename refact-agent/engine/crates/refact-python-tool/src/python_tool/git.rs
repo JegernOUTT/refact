@@ -192,7 +192,8 @@ impl NestedDispatcher {
         let read_context = crate::files_in_workspace::prepare_file_read_context(gcx.clone()).await;
         let settings = crate::privacy::load_privacy_if_needed(gcx.clone()).await;
         let privacy = crate::privacy::LegacyPrivacyMatcher::new(&settings);
-        let snapshot = Arc::new(crate::privacy::classification_cache::snapshot(gcx).map_err(privacy_error)?);
+        let snapshot =
+            Arc::new(crate::privacy::classification_cache::snapshot(gcx).map_err(privacy_error)?);
         let written = WrittenRules::new(&c.deny_read, &c.project_root);
         let hostfs =
             refact_python_kernel::hostfs::HostFs::new(refact_python_kernel::hostfs::HostFsConfig {

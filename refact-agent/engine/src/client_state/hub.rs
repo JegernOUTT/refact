@@ -370,7 +370,9 @@ impl ClientStateHub {
             let _ = *changed.borrow_and_update();
             let phase = self.state.lock().indexing_seed;
             match phase {
-                None | Some((IndexingState::TurnedOff, _)) => return Err("CodeGraph is not running"),
+                None | Some((IndexingState::TurnedOff, _)) => {
+                    return Err("CodeGraph is not running")
+                }
                 Some((IndexingState::Error, _)) => return Err("CodeGraph indexing failed"),
                 Some((IndexingState::Working, 0)) => {
                     let service = tokio::select! {
@@ -462,9 +464,9 @@ impl ClientStateHub {
             seq: 0,
         };
         state.indexing_files = None;
-        state.indexing_graph = state.indexing_seed.map(|(phase, queued)| {
-            IndexingMetadata::workspace_seed(phase, queued)
-        });
+        state.indexing_graph = state
+            .indexing_seed
+            .map(|(phase, queued)| IndexingMetadata::workspace_seed(phase, queued));
         state.sections = Sections {
             indexing: state.indexing_graph.as_ref().and_then(indexing_payload),
             ..Sections::default()
@@ -472,7 +474,8 @@ impl ClientStateHub {
         state.replay.clear();
         state.replay_bytes = 0;
         self.changed.send_replace(state.cursor);
-        self.workspace_changed.send_replace(state.workspace_generation);
+        self.workspace_changed
+            .send_replace(state.workspace_generation);
     }
 
     fn replace(&self, section: Section, value: Option<Payload>) {

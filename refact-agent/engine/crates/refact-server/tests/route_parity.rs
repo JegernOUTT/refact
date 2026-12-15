@@ -69,7 +69,13 @@ async fn the_installed_router_serves_the_route_table_of_the_engine_before_the_sp
         .lines()
         .filter(|line| !line.is_empty() && !line.starts_with('#'))
         .collect();
-    assert!(expected.iter().filter(|line| line.contains("\trouted\t")).count() >= 435);
+    assert!(
+        expected
+            .iter()
+            .filter(|line| line.contains("\trouted\t"))
+            .count()
+            >= 435
+    );
     let mut mismatches = Vec::new();
     for line in &expected {
         let path = line.split('\t').next().unwrap();
@@ -78,5 +84,10 @@ async fn the_installed_router_serves_the_route_table_of_the_engine_before_the_sp
             mismatches.push(format!("expected {line:?}, got {actual:?}"));
         }
     }
-    assert!(mismatches.is_empty(), "{} route(s) differ:\n{}", mismatches.len(), mismatches.join("\n"));
+    assert!(
+        mismatches.is_empty(),
+        "{} route(s) differ:\n{}",
+        mismatches.len(),
+        mismatches.join("\n")
+    );
 }

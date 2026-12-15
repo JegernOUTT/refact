@@ -89,7 +89,12 @@ async fn skill_activation_builtin_review_precedes_first_provider_request() {
         "fixture Review mode is not committed for {scope:?}"
     );
     let request = run_workflow_first_iteration(&app, &session, provider).await;
-    assert_eq!(request.matches("You run a code review beside a visual Review workspace").count(), 1);
+    assert_eq!(
+        request
+            .matches("You run a code review beside a visual Review workspace")
+            .count(),
+        1
+    );
     assert!(!request.contains("# Review workflow"));
     assert!(!request.contains("FAKE WORKFLOW"));
     assert!(request.contains("builtin:capability:refact-python-code-mode"));
@@ -317,9 +322,8 @@ async fn review_context_real_binding_gathers_and_prepare_preserves_positions() {
     assert!(ccx.lock().await.at_commands.contains_key("@file"));
     let persisted = serde_json::to_value(&session.lock().await.messages).unwrap();
     let mut with_file = messages.clone();
-    with_file[user_index].content = crate::call_validation::ChatContent::SimpleText(
-        "Review the change @file tracked".into(),
-    );
+    with_file[user_index].content =
+        crate::call_validation::ChatContent::SimpleText("Review the change @file tracked".into());
     let expected_events = serde_json::to_value(&with_file[initial_len..]).unwrap();
     let mut file_meta = meta.clone();
     file_meta.request_attempt_id = "prepare-context-at-file".into();

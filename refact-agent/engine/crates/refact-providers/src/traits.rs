@@ -282,7 +282,9 @@ fn model_caps_key_has_provider_alias(key: &str, provider_aliases: &[String]) -> 
 pub(crate) fn selection_entry_names(entry: &str, model_id: &str, aliases: &[String]) -> bool {
     entry == model_id
         || aliases.iter().any(|alias| {
-            entry.strip_prefix(alias.as_str()).and_then(|rest| rest.strip_prefix('/'))
+            entry
+                .strip_prefix(alias.as_str())
+                .and_then(|rest| rest.strip_prefix('/'))
                 == Some(model_id)
         })
 }

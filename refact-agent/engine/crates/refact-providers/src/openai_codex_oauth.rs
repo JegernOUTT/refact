@@ -337,8 +337,14 @@ pub async fn clear_pending_sessions_for_test() {
 
 pub async fn cancel_pending_callback(session_id: &str, provider: &str) {
     let mut sessions = PENDING_SESSIONS.lock().await;
-    if sessions.get(session_id).is_some_and(|session| session.provider_instance_id == provider) {
-        if let Some(listener) = sessions.remove(session_id).and_then(|session| session.callback_listener) {
+    if sessions
+        .get(session_id)
+        .is_some_and(|session| session.provider_instance_id == provider)
+    {
+        if let Some(listener) = sessions
+            .remove(session_id)
+            .and_then(|session| session.callback_listener)
+        {
             listener.abort();
         }
     }
@@ -399,7 +405,9 @@ async fn exchange_code_with_session(
     session: PkceSession,
     code: &str,
 ) -> Result<(OAuthTokens, String), String> {
-    let tokens = exchange_authorization_code(http_client, code, &session.redirect_uri, &session.verifier).await?;
+    let tokens =
+        exchange_authorization_code(http_client, code, &session.redirect_uri, &session.verifier)
+            .await?;
     Ok((tokens, session.provider_instance_id))
 }
 

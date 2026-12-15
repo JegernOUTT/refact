@@ -7,10 +7,9 @@ use crate::supervision::authority::test_fixtures::spawn_fixture;
 #[tokio::test]
 async fn revoked_spawn_never_creates_registry_record_or_provider_work() {
     let (guard, request) = spawn_fixture();
-    let app = crate::app_state::AppState::from_gcx(
-        crate::global_context::tests::make_test_gcx().await,
-    )
-    .await;
+    let app =
+        crate::app_state::AppState::from_gcx(crate::global_context::tests::make_test_gcx().await)
+            .await;
     invalidate(guard.mandate_id()).unwrap();
     assert!(
         crate::agents::spawn::spawn_background_agent(app.clone(), request)

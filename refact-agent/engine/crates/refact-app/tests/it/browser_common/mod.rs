@@ -1,4 +1,3 @@
-
 use std::ffi::OsString;
 use std::path::{Component, Path as FsPath, PathBuf};
 use std::time::Duration;
@@ -15,7 +14,9 @@ use serde::Deserialize;
 use serde_json::json;
 
 pub fn fixture_root() -> PathBuf {
-    PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../..").join("tests/browser_fixtures")
+    PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("../..")
+        .join("tests/browser_fixtures")
 }
 
 pub fn find_executable(name: &FsPath, path: Option<&OsString>) -> Option<PathBuf> {

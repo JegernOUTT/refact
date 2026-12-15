@@ -10,7 +10,10 @@ use uuid::Uuid;
 use crate::app_state::AppState;
 use crate::call_validation::{ReasoningEffort, SamplingParameters};
 use crate::caps::{ChatModelRecord, CodeAssistantCaps};
-use super::prepare::{effective_context_window, model_type_defaults_for_thread, normalize_sampling, sampling_parameters_for_thread};
+use super::prepare::{
+    effective_context_window, model_type_defaults_for_thread, normalize_sampling,
+    sampling_parameters_for_thread,
+};
 use super::versioned_settings::{OrdinaryPatch, PatchError, apply_ordinary_patch};
 
 const RECEIPT_LIMIT: usize = 1024;
@@ -58,7 +61,8 @@ impl DraftReceipt {
         &self,
         authority: &refact_providers::ProviderDispatchAuthority,
     ) -> bool {
-        self.provider_pin(&self.thread.model).account_current(authority)
+        self.provider_pin(&self.thread.model)
+            .account_current(authority)
     }
 }
 
@@ -77,13 +81,23 @@ impl DraftReceipts {
             return epoch;
         }
         let epoch = Arc::new(());
-        state.resolving.insert(chat_id.to_owned(), Arc::downgrade(&epoch));
+        state
+            .resolving
+            .insert(chat_id.to_owned(), Arc::downgrade(&epoch));
         epoch
     }
 
-    fn issue(&self, epoch: &Arc<()>, mut receipt: DraftReceipt) -> Result<Arc<DraftReceipt>, DraftError> {
+    fn issue(
+        &self,
+        epoch: &Arc<()>,
+        mut receipt: DraftReceipt,
+    ) -> Result<Arc<DraftReceipt>, DraftError> {
         let mut state = self.0.lock().unwrap();
-        if !state.resolving.get(&receipt.chat_id).is_some_and(|current| Weak::ptr_eq(current, &Arc::downgrade(epoch))) {
+        if !state
+            .resolving
+            .get(&receipt.chat_id)
+            .is_some_and(|current| Weak::ptr_eq(current, &Arc::downgrade(epoch)))
+        {
             return Err(DraftError::Stale);
         }
         let rows = &mut state.rows;
@@ -100,16 +114,28 @@ impl DraftReceipts {
 
     pub(super) fn get(&self, chat_id: &str, token: &str) -> Result<Arc<DraftReceipt>, DraftError> {
         let token = Uuid::parse_str(token).map_err(|_| DraftError::Stale)?;
-        self.0.lock().unwrap().rows.iter().rev().find_map(|(at, receipt)| {
-            (receipt.token == token && receipt.chat_id == chat_id && at.elapsed() < RECEIPT_TTL)
-                .then(|| receipt.clone())
-        }).ok_or(DraftError::Stale)
+        self.0
+            .lock()
+            .unwrap()
+            .rows
+            .iter()
+            .rev()
+            .find_map(|(at, receipt)| {
+                (receipt.token == token && receipt.chat_id == chat_id && at.elapsed() < RECEIPT_TTL)
+                    .then(|| receipt.clone())
+            })
+            .ok_or(DraftError::Stale)
     }
 
     pub(super) fn is_live(&self, chat_id: &str, receipt: &Arc<DraftReceipt>) -> bool {
-        receipt.chat_id == chat_id && self.0.lock().unwrap().rows.iter().any(|(at, current)| {
-            Arc::ptr_eq(current, receipt) && at.elapsed() < RECEIPT_TTL
-        })
+        receipt.chat_id == chat_id
+            && self
+                .0
+                .lock()
+                .unwrap()
+                .rows
+                .iter()
+                .any(|(at, current)| Arc::ptr_eq(current, receipt) && at.elapsed() < RECEIPT_TTL)
     }
 
     pub(super) fn retire(&self, chat_id: &str) {
@@ -152,8 +178,14 @@ impl DraftError {
 }
 
 pub(crate) fn ordinary_thread(thread: &ThreadParams) -> bool {
-    thread.task_meta.is_none() && thread.buddy_meta.is_none() && thread.parent_id.is_none()
-        && thread.link_type.is_none() && thread.root_chat_id.as_ref().is_none_or(|root| root == &thread.id)
+    thread.task_meta.is_none()
+        && thread.buddy_meta.is_none()
+        && thread.parent_id.is_none()
+        && thread.link_type.is_none()
+        && thread
+            .root_chat_id
+            .as_ref()
+            .is_none_or(|root| root == &thread.id)
 }
 
 pub(super) fn clear_generation_overrides(thread: &mut ThreadParams) {
@@ -165,22 +197,38 @@ pub(super) fn clear_generation_overrides(thread: &mut ThreadParams) {
     thread.thinking_budget = None;
 }
 
-pub(super) fn capture_baseline(caps: &CodeAssistantCaps, thread: &ThreadParams, model: &ChatModelRecord) -> GenerationBaseline {
-    let defaults = model_type_defaults_for_thread(&caps.user_defaults, &caps.defaults, thread, &model.base.id);
+pub(super) fn capture_baseline(
+    caps: &CodeAssistantCaps,
+    thread: &ThreadParams,
+    model: &ChatModelRecord,
+) -> GenerationBaseline {
+    let defaults =
+        model_type_defaults_for_thread(&caps.user_defaults, &caps.defaults, thread, &model.base.id);
     let mut sampling = SamplingParameters {
         max_new_tokens: defaults.max_new_tokens.unwrap_or_default(),
         temperature: defaults.temperature.or(model.default_temperature),
         top_p: defaults.top_p,
         frequency_penalty: model.default_frequency_penalty,
-        reasoning_effort: defaults.reasoning_effort.as_deref().and_then(ReasoningEffort::from_str_opt),
+        reasoning_effort: defaults
+            .reasoning_effort
+            .as_deref()
+            .and_then(ReasoningEffort::from_str_opt),
         thinking_budget: defaults.thinking_budget,
         ..Default::default()
     };
-    normalize_sampling(&mut sampling, model, effective_context_window(model.base.n_ctx, thread.context_tokens_cap), true);
+    normalize_sampling(
+        &mut sampling,
+        model,
+        effective_context_window(model.base.n_ctx, thread.context_tokens_cap),
+        true,
+    );
     GenerationBaseline {
         model: model.base.id.clone(),
         boost_reasoning: defaults.boost_reasoning.unwrap_or(false),
-        reasoning_effort: sampling.reasoning_effort.as_ref().map(ReasoningEffort::to_string),
+        reasoning_effort: sampling
+            .reasoning_effort
+            .as_ref()
+            .map(ReasoningEffort::to_string),
         thinking_budget: sampling.thinking_budget,
         max_tokens: sampling.max_new_tokens,
         temperature: sampling.temperature,
@@ -216,13 +264,18 @@ pub(super) fn capabilities(model: &ChatModelRecord) -> Value {
     })
 }
 
-pub(super) fn resolve_model(caps: &Arc<CodeAssistantCaps>, id: &str) -> Option<Arc<ChatModelRecord>> {
+pub(super) fn resolve_model(
+    caps: &Arc<CodeAssistantCaps>,
+    id: &str,
+) -> Option<Arc<ChatModelRecord>> {
     // Unlike the legacy resolver, neither an empty ID nor a fine-tune alias
     // may select a different record than the one being confirmed.
     if id.is_empty() || !caps.chat_models.contains_key(id) {
         return None;
     }
-    crate::caps::resolve_chat_model(caps.clone(), id).ok().filter(|model| model.base.enabled && model.base.id == id)
+    crate::caps::resolve_chat_model(caps.clone(), id)
+        .ok()
+        .filter(|model| model.base.enabled && model.base.id == id)
 }
 
 pub(super) fn effective_sampling(
@@ -233,24 +286,34 @@ pub(super) fn effective_sampling(
     super::codex_modes::validate(thread, model).map_err(DraftError::ReasoningMode)?;
     let context = effective_context_window(model.base.n_ctx, thread.context_tokens_cap);
     let full_context = effective_context_window(model.base.n_ctx, None);
-    let output_limit = model.max_output_tokens.filter(|&n| n > 0).unwrap_or(context).min(context);
+    let output_limit = model
+        .max_output_tokens
+        .filter(|&n| n > 0)
+        .unwrap_or(context)
+        .min(context);
     let invalid = thread.context_tokens_cap.is_some_and(|n| n > full_context)
         || thread.auto_compression_cap.is_some_and(|n| n > context)
         || thread.max_tokens.is_some_and(|n| n > output_limit)
-        || thread.thinking_budget.is_some_and(|n| n > output_limit || model.max_thinking_tokens.is_some_and(|limit| n > limit));
+        || thread.thinking_budget.is_some_and(|n| {
+            n > output_limit || model.max_thinking_tokens.is_some_and(|limit| n > limit)
+        });
     if invalid {
         return Err(DraftError::Limits);
     }
-    let mut sampling = sampling_parameters_for_thread(&caps.user_defaults, &caps.defaults, thread, &model.base.id);
+    let mut sampling =
+        sampling_parameters_for_thread(&caps.user_defaults, &caps.defaults, thread, &model.base.id);
     normalize_sampling(&mut sampling, model, context, true);
-    if sampling.thinking_budget.is_some_and(|n| n > sampling.max_new_tokens || model.max_thinking_tokens.is_some_and(|limit| n > limit)) {
+    if sampling.thinking_budget.is_some_and(|n| {
+        n > sampling.max_new_tokens || model.max_thinking_tokens.is_some_and(|limit| n > limit)
+    }) {
         return Err(DraftError::Limits);
     }
     Ok(sampling)
 }
 
 pub(super) fn confirmed_fields_equal(a: &ThreadParams, b: &ThreadParams) -> bool {
-    super::handlers::instant_settings::PinnedOrdinary::capture(a) == super::handlers::instant_settings::PinnedOrdinary::capture(b)
+    super::handlers::instant_settings::PinnedOrdinary::capture(a)
+        == super::handlers::instant_settings::PinnedOrdinary::capture(b)
         && a.auto_compression_cap == b.auto_compression_cap
         && a.auto_compression_cap_pending == b.auto_compression_cap_pending
 }
@@ -297,7 +360,9 @@ pub(super) fn seed_fresh_thread(
     Ok(config)
 }
 
-fn normalize_patch(request: &ResolveDraftSettingsRequest) -> Result<Option<OrdinaryPatch>, DraftError> {
+fn normalize_patch(
+    request: &ResolveDraftSettingsRequest,
+) -> Result<Option<OrdinaryPatch>, DraftError> {
     let mut fields = match request.patch.as_ref() {
         None => serde_json::Map::new(),
         Some(Value::Object(fields)) => fields.clone(),
@@ -306,12 +371,21 @@ fn normalize_patch(request: &ResolveDraftSettingsRequest) -> Result<Option<Ordin
     for (name, value) in [("mode", &request.mode), ("model", &request.model)] {
         if let Some(value) = value {
             let value = json!(value);
-            if fields.insert(name.to_owned(), value.clone()).is_some_and(|old| old != value) {
+            if fields
+                .insert(name.to_owned(), value.clone())
+                .is_some_and(|old| old != value)
+            {
                 return Err(DraftError::Patch(PatchError::InvalidValue));
             }
         }
     }
-    if fields.is_empty() { Ok(None) } else { OrdinaryPatch::normalize(&Value::Object(fields)).map(Some).map_err(DraftError::Patch) }
+    if fields.is_empty() {
+        Ok(None)
+    } else {
+        OrdinaryPatch::normalize(&Value::Object(fields))
+            .map(Some)
+            .map_err(DraftError::Patch)
+    }
 }
 
 pub(super) async fn resolve(
@@ -322,19 +396,33 @@ pub(super) async fn resolve(
     let patch = normalize_patch(&request)?;
     let epoch = app.gcx.draft_settings.begin_resolution(chat_id);
     if app.chat.sessions.read().await.contains_key(chat_id)
-        || super::trajectories::find_trajectory_or_buddy_path(app.gcx.clone(), chat_id).await.is_some()
+        || super::trajectories::find_trajectory_or_buddy_path(app.gcx.clone(), chat_id)
+            .await
+            .is_some()
     {
         return Err(DraftError::Stale);
     }
-    let previous = request.draft_settings_token.as_deref()
-        .map(|token| app.gcx.draft_settings.get(chat_id, token)).transpose()?;
-    use crate::client_state::refresh::{
-        activate_fresh_chat_modes,
-    };
+    let previous = request
+        .draft_settings_token
+        .as_deref()
+        .map(|token| app.gcx.draft_settings.get(chat_id, token))
+        .transpose()?;
+    use crate::client_state::refresh::{activate_fresh_chat_modes};
 
-    let published = app.gcx.published_chat_caps.load_full().ok_or(DraftError::Discovering)?;
-    let folders = app.gcx.documents_state.workspace_folders.lock().unwrap().clone();
-    let modes = activate_fresh_chat_modes(&app.gcx, &folders).await
+    let published = app
+        .gcx
+        .published_chat_caps
+        .load_full()
+        .ok_or(DraftError::Discovering)?;
+    let folders = app
+        .gcx
+        .documents_state
+        .workspace_folders
+        .lock()
+        .unwrap()
+        .clone();
+    let modes = activate_fresh_chat_modes(&app.gcx, &folders)
+        .await
         .ok_or(DraftError::Stale)?
         .map_err(|error| {
             if previous.as_ref().is_some_and(|receipt| {
@@ -345,24 +433,36 @@ pub(super) async fn resolve(
                 DraftError::ModesUnreadable(error.detail)
             }
         })?;
-    if previous.as_ref().is_some_and(|receipt| {
-        receipt.effective_project_root != modes.effective_project_root
-    }) {
+    if previous
+        .as_ref()
+        .is_some_and(|receipt| receipt.effective_project_root != modes.effective_project_root)
+    {
         return Err(DraftError::Stale);
     }
     #[cfg(test)]
     crate::client_state::refresh::before_scope_commit("issue-defaults").await;
-    let defaults = published.project_defaults_for(modes.effective_project_root.as_deref()).await;
+    let defaults = published
+        .project_defaults_for(modes.effective_project_root.as_deref())
+        .await;
     let caps = &published.for_project(&defaults);
-    let mut thread = previous.as_ref().map_or_else(|| ThreadParams {
-        id: chat_id.to_owned(),
-        auto_enrichment_enabled: Some(true),
-        ..Default::default()
-    }, |receipt| receipt.thread.clone());
+    let mut thread = previous.as_ref().map_or_else(
+        || ThreadParams {
+            id: chat_id.to_owned(),
+            auto_enrichment_enabled: Some(true),
+            ..Default::default()
+        },
+        |receipt| receipt.thread.clone(),
+    );
     // Draft settings are live, not historical metadata. The legacy flag cannot opt out.
     thread.code_mode_enabled = Some(true);
-    let selected = patch.as_ref().and_then(OrdinaryPatch::model)
-        .or_else(|| previous.as_ref().map(|receipt| receipt.thread.model.as_str()))
+    let selected = patch
+        .as_ref()
+        .and_then(OrdinaryPatch::model)
+        .or_else(|| {
+            previous
+                .as_ref()
+                .map(|receipt| receipt.thread.model.as_str())
+        })
         .unwrap_or(&caps.defaults.chat_default_model);
     let model = match resolve_model(caps, selected) {
         Some(model) => model,
@@ -371,21 +471,33 @@ pub(super) async fn resolve(
     let selected = selected.to_owned();
     // The account the selected model's caps were projected under: an OAuth record carries
     // its auth epoch, while a static credential is part of the model's own authority.
-    let pin = super::stream_core::PublishedProvider::published(&selected, &published)
-        .with_account(crate::providers::oauth_refresh::model_oauth_auth_epoch(&model.base));
+    let pin = super::stream_core::PublishedProvider::published(&selected, &published).with_account(
+        crate::providers::oauth_refresh::model_oauth_auth_epoch(&model.base),
+    );
     let signature = capabilities(&model);
     let model_changed = thread.model != selected;
-    if !model_changed && previous.as_ref().is_some_and(|previous| previous.capabilities != signature) {
+    if !model_changed
+        && previous
+            .as_ref()
+            .is_some_and(|previous| previous.capabilities != signature)
+    {
         return Err(DraftError::Stale);
     }
     if model_changed {
         clear_generation_overrides(&mut thread);
     }
     thread.model = selected.clone();
-    let mode = patch.as_ref().and_then(OrdinaryPatch::mode).unwrap_or(&thread.mode).to_owned();
+    let mode = patch
+        .as_ref()
+        .and_then(OrdinaryPatch::mode)
+        .unwrap_or(&thread.mode)
+        .to_owned();
     let config = crate::yaml_configs::customization_registry::resolve_mode_for_model(
-        &modes.registry, &mode, Some(&selected),
-    ).ok_or(DraftError::Mode)?;
+        &modes.registry,
+        &mode,
+        Some(&selected),
+    )
+    .ok_or(DraftError::Mode)?;
     if previous.is_none() || thread.mode != mode {
         if let Some(value) = config.thread_defaults.include_project_info {
             thread.include_project_info = value;
@@ -406,19 +518,24 @@ pub(super) async fn resolve(
     #[cfg(test)]
     crate::client_state::refresh::before_scope_commit("issue").await;
     let receipt = super::trajectory_archive::with_trajectory_mutation_lock(async {
-        if super::trajectories::find_trajectory_or_buddy_path(app.gcx.clone(), chat_id).await.is_some() {
+        if super::trajectories::find_trajectory_or_buddy_path(app.gcx.clone(), chat_id)
+            .await
+            .is_some()
+        {
             return Err(DraftError::Stale);
         }
         let sessions = app.chat.sessions.read().await;
-        if sessions.contains_key(chat_id) || super::session_runtime::reserved_for_delete(&app.chat.sessions, chat_id) {
+        if sessions.contains_key(chat_id)
+            || super::session_runtime::reserved_for_delete(&app.chat.sessions, chat_id)
+        {
             return Err(DraftError::Stale);
         }
         // Hold the sessions read guard across issuance; guarded insertion retires under the write guard.
-        let (roots, _registry) = workspace.try_pin_workspace(&app.gcx).ok_or(DraftError::Stale)?;
+        let (roots, _registry) = workspace
+            .try_pin_workspace(&app.gcx)
+            .ok_or(DraftError::Stale)?;
         if effective != modes.effective_project_root
-            || !publication.scope_is_current(
-                &app.gcx, effective.as_deref(), &folders, &roots,
-            )
+            || !publication.scope_is_current(&app.gcx, effective.as_deref(), &folders, &roots)
         {
             return Err(DraftError::Stale);
         }
@@ -430,18 +547,22 @@ pub(super) async fn resolve(
         if pin.verify_published(authority).is_err() {
             return Err(DraftError::Unavailable(selected.clone()));
         }
-        app.gcx.draft_settings.issue(&epoch, DraftReceipt {
-            chat_id: chat_id.to_owned(),
-            thread,
-            capabilities: signature,
-            caps: caps.clone(),
-            published: published.clone(),
-            auth_epoch: pin.account(),
-            effective_project_root: modes.effective_project_root.clone(),
-            discovery_roots,
-            token: Uuid::nil(),
-        })
-    }).await?;
+        app.gcx.draft_settings.issue(
+            &epoch,
+            DraftReceipt {
+                chat_id: chat_id.to_owned(),
+                thread,
+                capabilities: signature,
+                caps: caps.clone(),
+                published: published.clone(),
+                auth_epoch: pin.account(),
+                effective_project_root: modes.effective_project_root.clone(),
+                discovery_roots,
+                token: Uuid::nil(),
+            },
+        )
+    })
+    .await?;
     let thread = &receipt.thread;
     Ok(json!({
         "status": "resolved",

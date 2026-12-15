@@ -362,7 +362,9 @@ pub fn clear_for_model(
     model: Option<&BaseModelRecord>,
     records: Vec<DecompositionOutcomeRecord>,
 ) -> Result<Vec<DecompositionOutcomeRecord>, WorkError> {
-    super::privacy_guard::filter_paths(gcx, model, records, |record| record.paths.iter().map(PathBuf::from).collect::<Vec<_>>())
+    super::privacy_guard::filter_paths(gcx, model, records, |record| {
+        record.paths.iter().map(PathBuf::from).collect::<Vec<_>>()
+    })
 }
 
 fn run_window(record: &BackgroundAgent) -> (i64, i64) {
@@ -515,14 +517,19 @@ mod tests {
         let guarded = dir.path().join("guarded.rs");
         std::fs::write(&guarded, "secret").unwrap();
         let gcx = crate::global_context::tests::make_test_gcx().await;
-        crate::privacy::save_privacy_policy(gcx.clone(), refact_privacy::PrivacyPolicy {
-        zones: vec![refact_privacy::Zone {
-            name: "guarded".into(),
-            patterns: vec![guarded.to_string_lossy().into_owned()],
-            send_to: vec!["trusted".into()],
-        }],
-        ..Default::default()
-        }).await.unwrap();
+        crate::privacy::save_privacy_policy(
+            gcx.clone(),
+            refact_privacy::PrivacyPolicy {
+                zones: vec![refact_privacy::Zone {
+                    name: "guarded".into(),
+                    patterns: vec![guarded.to_string_lossy().into_owned()],
+                    send_to: vec!["trusted".into()],
+                }],
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
         let ledger = ledger().await;
         let mut guarded_run = outcome("guarded-run", 3, 10_000, 9_000);
         guarded_run.paths = vec![guarded.to_string_lossy().into_owned()];

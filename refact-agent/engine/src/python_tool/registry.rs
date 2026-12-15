@@ -9,7 +9,9 @@ use refact_python_kernel::client::{
     running_image_program, ClientEvent, ClientOptions, KernelClient, RunningImageError,
     WorkerCommand,
 };
-use refact_python_kernel::protocol::{KernelCommand, KernelEvent, VariableSize, MAX_CAPTURE_BYTES, SNAPSHOT_CHUNK_BYTES};
+use refact_python_kernel::protocol::{
+    KernelCommand, KernelEvent, VariableSize, MAX_CAPTURE_BYTES, SNAPSHOT_CHUNK_BYTES,
+};
 use tokio::sync::{mpsc, oneshot, Mutex as AsyncMutex, OwnedMutexGuard};
 use tokio::task::JoinHandle;
 
@@ -237,7 +239,9 @@ impl KernelRegistry {
                 }
                 changed.await;
             }
-        }).await.unwrap()
+        })
+        .await
+        .unwrap()
     }
     pub fn worker_start_failure(&self) -> Option<String> {
         self.0.worker_start_failure.lock().unwrap().clone()
@@ -299,7 +303,14 @@ impl KernelRegistry {
         let _ = signal.try_send(());
     }
     async fn recycle_idle(&self) {
-        let slots: Vec<_> = self.0.slots.lock().unwrap().iter().map(|(id, slot)| (id.clone(), slot.clone())).collect();
+        let slots: Vec<_> = self
+            .0
+            .slots
+            .lock()
+            .unwrap()
+            .iter()
+            .map(|(id, slot)| (id.clone(), slot.clone()))
+            .collect();
         let mut idle = Vec::new();
         for (id, slot) in &slots {
             let q = slot.queue.lock().unwrap();
@@ -332,7 +343,8 @@ impl KernelRegistry {
             {
                 let q = slot.queue.lock().unwrap();
                 let publication = slot.state_publication.lock().unwrap();
-                if !slot.is_idle_worker(&q) || q.used != used
+                if !slot.is_idle_worker(&q)
+                    || q.used != used
                     || publication.running
                     || publication.failed
                 {
@@ -476,24 +488,40 @@ impl KernelRegistry {
                 let _ = tx.send(Ok(()));
             } else if recovery {
                 let index = q.waiting.iter().take_while(|turn| turn.recovery).count();
-                q.waiting.insert(index, QueuedTurn { id, call: tool_call_id.into(), recovery, ready: tx });
+                q.waiting.insert(
+                    index,
+                    QueuedTurn {
+                        id,
+                        call: tool_call_id.into(),
+                        recovery,
+                        ready: tx,
+                    },
+                );
             } else if let Some(busy) = &q.background {
                 let _ = tx.send(Err(busy.clone()));
             } else {
-                q.waiting.push_back(QueuedTurn { id, call: tool_call_id.into(), recovery, ready: tx });
+                q.waiting.push_back(QueuedTurn {
+                    id,
+                    call: tool_call_id.into(),
+                    recovery,
+                    ready: tx,
+                });
             }
             (id, interrupted_call)
         };
-        (TurnTicket {
-            registry: self.clone(),
-            slot,
-            chat_id: chat_id.into(),
-            tool_call_id: tool_call_id.into(),
-            id,
-            rx: Some(rx),
-            transferred: false,
-            recovery,
-        }, interrupted_call)
+        (
+            TurnTicket {
+                registry: self.clone(),
+                slot,
+                chat_id: chat_id.into(),
+                tool_call_id: tool_call_id.into(),
+                id,
+                rx: Some(rx),
+                transferred: false,
+                recovery,
+            },
+            interrupted_call,
+        )
     }
     pub async fn reset_reason(&self, chat_id: &str) -> Option<String> {
         let slot = self.0.slots.lock().unwrap().get(chat_id).cloned()?;
@@ -702,7 +730,13 @@ impl Drop for SessionLease {
 }
 impl SessionLease {
     pub fn recovery_waiting(&self) -> bool {
-        self.slot.queue.lock().unwrap().waiting.front().is_some_and(|turn| turn.recovery)
+        self.slot
+            .queue
+            .lock()
+            .unwrap()
+            .waiting
+            .front()
+            .is_some_and(|turn| turn.recovery)
     }
 
     pub async fn stop_worker_for_recovery(&mut self) -> Result<(), String> {
@@ -782,7 +816,8 @@ impl SessionLease {
         restart: bool,
         root: PathBuf,
     ) -> Result<SessionStart, String> {
-        self.ensure_ready_with_policy(app, restart, root, ProjectSettingsRead::Strict).await
+        self.ensure_ready_with_policy(app, restart, root, ProjectSettingsRead::Strict)
+            .await
     }
 
     pub async fn ensure_ready_with_policy(
@@ -820,7 +855,8 @@ impl SessionLease {
         s.max_state_bytes = settings.python_max_state_bytes;
         if restart {
             self.slot.invalidate_publication();
-            crate::chat::trajectory_archive::with_trajectory_mutation_lock(workspace.clear_state()).await?;
+            crate::chat::trajectory_archive::with_trajectory_mutation_lock(workspace.clear_state())
+                .await?;
             s.forget_generation();
             s.dirty = false;
         }
@@ -899,14 +935,20 @@ impl SessionLease {
         if let Some(state) = state {
             session.oversize_capture = None;
             let mut publication = self.slot.state_publication.lock().unwrap();
-            if self.slot.deleted.load(Ordering::Acquire) || self.slot.state_epoch.load(Ordering::Acquire) != state.epoch {
+            if self.slot.deleted.load(Ordering::Acquire)
+                || self.slot.state_epoch.load(Ordering::Acquire) != state.epoch
+            {
                 return Err("Python workspace was replaced".into());
             }
             publication.latest = Some(state.generation);
             publication.pending = Some(state);
             if !publication.running {
                 publication.running = true;
-                tokio::spawn(publish_states(self.registry.clone(), self.slot.clone(), self.chat_id.clone()));
+                tokio::spawn(publish_states(
+                    self.registry.clone(),
+                    self.slot.clone(),
+                    self.chat_id.clone(),
+                ));
             }
             session.dirty = false;
         }
@@ -1455,27 +1497,55 @@ async fn capture_state(
 ) -> Result<(Option<CapturedState>, PersistOutcome), String> {
     use base64::{engine::general_purpose::STANDARD, Engine as _};
     use sha2::{Digest, Sha256};
-    let workspace = s.workspace.clone().ok_or("Python workspace not initialized")?;
+    let workspace = s
+        .workspace
+        .clone()
+        .ok_or("Python workspace not initialized")?;
     let client = s.client.as_mut().ok_or("Python worker not initialized")?;
     let max_bytes = s.max_state_bytes.min(MAX_CAPTURE_BYTES);
-    client.send(KernelCommand::CaptureSnapshot { generation, max_bytes }).await.map_err(|e| e.to_string())?;
-    let wait = snapshot_timeout([s.last_bytes, client.rss_bytes()].into_iter().flatten().max());
+    client
+        .send(KernelCommand::CaptureSnapshot {
+            generation,
+            max_bytes,
+        })
+        .await
+        .map_err(|e| e.to_string())?;
+    let wait = snapshot_timeout(
+        [s.last_bytes, client.rss_bytes()]
+            .into_iter()
+            .flatten()
+            .max(),
+    );
     let capture = async {
         let mut data = Vec::new();
         loop {
             match reply(client, wait).await? {
-                KernelEvent::SnapshotChunk { generation: reply, data: chunk } if reply == generation => {
+                KernelEvent::SnapshotChunk {
+                    generation: reply,
+                    data: chunk,
+                } if reply == generation => {
                     if chunk.len() > SNAPSHOT_CHUNK_BYTES.div_ceil(3) * 4 {
                         return Err("Python capture chunk exceeds the frame limit".into());
                     }
-                    let bytes = STANDARD.decode(chunk).map_err(|_| "Invalid Python capture encoding")?;
-                    if bytes.len() > SNAPSHOT_CHUNK_BYTES || (data.len() + bytes.len()) as u64 > max_bytes {
+                    let bytes = STANDARD
+                        .decode(chunk)
+                        .map_err(|_| "Invalid Python capture encoding")?;
+                    if bytes.len() > SNAPSHOT_CHUNK_BYTES
+                        || (data.len() + bytes.len()) as u64 > max_bytes
+                    {
                         return Err("Python capture exceeds the state limit".into());
                     }
                     data.extend(bytes);
                 }
-                KernelEvent::CaptureDone { generation: reply, bytes, sha256, error } if reply == generation => {
-                    if let Some(error) = error { return Err(error); }
+                KernelEvent::CaptureDone {
+                    generation: reply,
+                    bytes,
+                    sha256,
+                    error,
+                } if reply == generation => {
+                    if let Some(error) = error {
+                        return Err(error);
+                    }
                     return Ok::<_, String>((data, bytes, sha256));
                 }
                 _ => return Err("Unexpected Python snapshot capture reply".into()),
@@ -1483,39 +1553,92 @@ async fn capture_state(
         }
     };
     let (data, bytes, digest) = if interrupted(workspace.dir(), "snapshot_timeout") {
-        return Err(format!("Python worker gave no answer within {} s", wait.as_secs()));
+        return Err(format!(
+            "Python worker gave no answer within {} s",
+            wait.as_secs()
+        ));
     } else {
-        tokio::time::timeout(wait, capture).await.map_err(|_| format!("Python worker gave no answer within {} s", wait.as_secs()))??
+        tokio::time::timeout(wait, capture)
+            .await
+            .map_err(|_| format!("Python worker gave no answer within {} s", wait.as_secs()))??
     };
     if bytes > max_bytes && digest.is_none() && data.is_empty() {
         s.oversize_capture = Some(bytes);
-        return Ok((None, PersistOutcome { bytes, not_saved: Some(format!("not saved ({}); variables stay in memory", over_limit(bytes, max_bytes))), ..Default::default() }));
+        return Ok((
+            None,
+            PersistOutcome {
+                bytes,
+                not_saved: Some(format!(
+                    "not saved ({}); variables stay in memory",
+                    over_limit(bytes, max_bytes)
+                )),
+                ..Default::default()
+            },
+        ));
     }
     let digest = digest.ok_or("Python capture reply has no digest")?;
     if bytes != data.len() as u64 || hex::encode(Sha256::digest(&data)) != digest {
         return Err("Python snapshot capture is incomplete".into());
     }
-    client.send(KernelCommand::Inspect).await.map_err(|e| e.to_string())?;
-    let KernelEvent::Variables { items, truncated, total, unknown, largest, unmeasured, .. } = event(client).await? else {
+    client
+        .send(KernelCommand::Inspect)
+        .await
+        .map_err(|e| e.to_string())?;
+    let KernelEvent::Variables {
+        items,
+        truncated,
+        total,
+        unknown,
+        largest,
+        unmeasured,
+        ..
+    } = event(client).await?
+    else {
         return Err("Unexpected Python variable inspection reply".into());
     };
-    let due = bytes >= LARGE_STATE_BYTES && s.noted_bytes.is_none_or(|last| bytes as f64 >= last as f64 * 1.5);
+    let due = bytes >= LARGE_STATE_BYTES
+        && s.noted_bytes
+            .is_none_or(|last| bytes as f64 >= last as f64 * 1.5);
     s.last_bytes = Some(bytes);
-    if due { s.noted_bytes = Some(bytes); } else if bytes < LARGE_STATE_BYTES { s.noted_bytes = None; }
-    Ok((Some(CapturedState {
-        generation, epoch, data,
-        state: NewState {
-            generation: workspace.new_generation_path(), sha256: digest, bytes,
-            last_run_id: s.last_run_id.clone(), variables: items,
-            variables_truncated: truncated, variables_total: total, variables_unknown: unknown,
+    if due {
+        s.noted_bytes = Some(bytes);
+    } else if bytes < LARGE_STATE_BYTES {
+        s.noted_bytes = None;
+    }
+    Ok((
+        Some(CapturedState {
+            generation,
+            epoch,
+            data,
+            state: NewState {
+                generation: workspace.new_generation_path(),
+                sha256: digest,
+                bytes,
+                last_run_id: s.last_run_id.clone(),
+                variables: items,
+                variables_truncated: truncated,
+                variables_total: total,
+                variables_unknown: unknown,
+            },
+            workspace,
+        }),
+        PersistOutcome {
+            pending: true,
+            bytes,
+            note: due.then(|| large_state_note(bytes, unknown, &largest, unmeasured)),
+            ..Default::default()
         },
-        workspace,
-    }), PersistOutcome { pending: true, bytes, note: due.then(|| large_state_note(bytes, unknown, &largest, unmeasured)), ..Default::default() }))
+    ))
 }
 
 async fn publish_states(registry: KernelRegistry, slot: Arc<Slot>, chat_id: String) {
     loop {
-        let permit = registry.0.workspace_writers.acquire().await.expect("workspace lane remains open");
+        let permit = registry
+            .0
+            .workspace_writers
+            .acquire()
+            .await
+            .expect("workspace lane remains open");
         let captured = {
             let mut state = slot.state_publication.lock().unwrap();
             match state.pending.take() {
@@ -1528,30 +1651,54 @@ async fn publish_states(registry: KernelRegistry, slot: Arc<Slot>, chat_id: Stri
                 }
             }
         };
-        let CapturedState { workspace, generation, epoch, data, state } = captured;
+        let CapturedState {
+            workspace,
+            generation,
+            epoch,
+            data,
+            state,
+        } = captured;
         let candidate = state.generation.clone();
-        let current = || !slot.deleted.load(Ordering::Acquire)
-            && slot.state_epoch.load(Ordering::Acquire) == epoch
-            && slot.state_publication.lock().unwrap().latest == Some(generation);
+        let current = || {
+            !slot.deleted.load(Ordering::Acquire)
+                && slot.state_epoch.load(Ordering::Acquire) == epoch
+                && slot.state_publication.lock().unwrap().latest == Some(generation)
+        };
         let result = async {
-            if !current() { return Ok(false); }
+            if !current() {
+                return Ok(false);
+            }
             #[cfg(any(test, feature = "test-support"))]
             pause_point(workspace.dir(), "state_publication").await;
-            if !current() { return Ok(false); }
+            if !current() {
+                return Ok(false);
+            }
             workspace.write_capture(&candidate, &data).await?;
-            workspace.record_snapshot_when(state, data.len() as u64, &current).await.map(|outcome| outcome.persisted)
-        }.await;
+            workspace
+                .record_snapshot_when(state, data.len() as u64, &current)
+                .await
+                .map(|outcome| outcome.persisted)
+        }
+        .await;
         if !matches!(result, Ok(true)) {
             workspace.discard_generation(&candidate).await;
         }
         drop(permit);
         {
             let mut status = slot.state_publication.lock().unwrap();
-            if slot.state_epoch.load(Ordering::Acquire) == epoch && status.latest == Some(generation) {
+            if slot.state_epoch.load(Ordering::Acquire) == epoch
+                && status.latest == Some(generation)
+            {
                 match result {
-                    Ok(true) => { status.saved = Some(generation); status.failed = false; }
+                    Ok(true) => {
+                        status.saved = Some(generation);
+                        status.failed = false;
+                    }
                     Ok(false) => {}
-                    Err(ref reason) => { status.failed = true; tracing::warn!(%chat_id, %reason, "Python state publication failed; live interpreter retained"); }
+                    Err(ref reason) => {
+                        status.failed = true;
+                        tracing::warn!(%chat_id, %reason, "Python state publication failed; live interpreter retained");
+                    }
                 }
             }
         }

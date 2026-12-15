@@ -92,13 +92,20 @@ pub async fn buddy_ledger_projection_preserves_live_writer_pin_and_rejects_compe
         .join(".refact/buddy/chats/conversations")
         .join(format!("{chat_id}.json"));
     let initial = tokio::fs::read(&path).await.unwrap();
-    assert_eq!(open(&app, chat_id, "buddy-open").await.unwrap().0, StatusCode::OK);
+    assert_eq!(
+        open(&app, chat_id, "buddy-open").await.unwrap().0,
+        StatusCode::OK
+    );
     let session = app.chat.sessions.read().await[chat_id].clone();
     assert!(session.lock().await.persistence_source.is_some());
 
     // Exercise the full projection used by Buddy's ConversationsChanged event
     // after Open has pinned the file, independent of event scheduling.
-    let rows = refact_buddy_core::conversation_ledger::list_all_buddy_conversations(workspace.path(), None).await;
+    let rows = refact_buddy_core::conversation_ledger::list_all_buddy_conversations(
+        workspace.path(),
+        None,
+    )
+    .await;
     assert!(rows.iter().any(|row| row.id == chat_id));
     assert_eq!(tokio::fs::read(&path).await.unwrap(), initial);
 
@@ -128,7 +135,8 @@ pub async fn buddy_ledger_projection_preserves_live_writer_pin_and_rejects_compe
 
     // An independent writer now replaces the same valid Buddy source under
     // its lock. The still-live owner must reject the unrecognized bytes.
-    let mut external: Value = serde_json::from_slice(&tokio::fs::read(&path).await.unwrap()).unwrap();
+    let mut external: Value =
+        serde_json::from_slice(&tokio::fs::read(&path).await.unwrap()).unwrap();
     external["title"] = json!("Independent writer's title");
     let external = serde_json::to_vec(&external).unwrap();
     let tmp = path.with_extension("competitor.tmp");
@@ -182,16 +190,31 @@ pub async fn buddy_setup_create_projects_and_reopens_its_canonical_trajectory() 
         assert_eq!(row.badge.as_deref(), Some("MCP Setup"));
         assert_eq!(row.title, "Setup persistence regression");
     }
-    assert_eq!(open(&app, chat_id, "setup-first-open").await.unwrap().0, StatusCode::OK);
+    assert_eq!(
+        open(&app, chat_id, "setup-first-open").await.unwrap().0,
+        StatusCode::OK
+    );
     assert_eq!(tokio::fs::read(&path).await.unwrap(), bytes);
     app.gcx.shutdown.cancel();
-    trajectories::flush_all_trajectories(app.clone()).await.unwrap();
+    trajectories::flush_all_trajectories(app.clone())
+        .await
+        .unwrap();
     assert_eq!(tokio::fs::read(&path).await.unwrap(), bytes);
 
     let (_, restarted_app) = app_with_workspace().await;
-    *restarted_app.workspace.documents_state.workspace_folders.lock().unwrap() =
-        vec![workspace.path().to_owned()];
-    assert_eq!(open(&restarted_app, chat_id, "setup-cold-open").await.unwrap().0, StatusCode::OK);
+    *restarted_app
+        .workspace
+        .documents_state
+        .workspace_folders
+        .lock()
+        .unwrap() = vec![workspace.path().to_owned()];
+    assert_eq!(
+        open(&restarted_app, chat_id, "setup-cold-open")
+            .await
+            .unwrap()
+            .0,
+        StatusCode::OK
+    );
     let reopened = restarted_app.chat.sessions.read().await[chat_id].clone();
     let live = reopened.lock().await;
     assert_eq!(live.thread.mode, "setup_mcp");

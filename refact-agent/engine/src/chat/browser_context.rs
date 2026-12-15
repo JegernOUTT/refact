@@ -348,8 +348,7 @@ async fn capture_browser_screenshot_with(
         return None;
     }
     let app = crate::app_state::AppState::from_gcx(gcx.clone()).await;
-    let (_, runtime_arc) =
-        crate::wiring::integrations::find_browser_runtime(app, chat_id).await?;
+    let (_, runtime_arc) = crate::wiring::integrations::find_browser_runtime(app, chat_id).await?;
     let policy = image_policy_for_chat(gcx, chat_id).await;
     let rt = runtime_arc.lock().await;
     let tab = rt.get_active_tab()?;

@@ -23,8 +23,13 @@ impl EffectiveTools {
     pub fn inventory(&self) -> ToolInventory {
         ToolInventory {
             native: self.native.clone(),
-            python: self.python.functions.iter().chain(&self.python.helpers)
-                .map(|function| function.py_name.clone()).collect(),
+            python: self
+                .python
+                .functions
+                .iter()
+                .chain(&self.python.helpers)
+                .map(|function| function.py_name.clone())
+                .collect(),
         }
     }
 }
@@ -50,32 +55,67 @@ pub fn effective_tools(
     mut options: BindOptions,
 ) -> EffectiveTools {
     options.engine &= commands.is_empty()
-        && child.as_ref().is_none_or(|policy| matches!(policy, ToolsPolicy::All));
+        && child
+            .as_ref()
+            .is_none_or(|policy| matches!(policy, ToolsPolicy::All));
     let authorized = |tool: &ToolDesc| {
         family_allows(thread, tool)
-            && (commands.is_empty() || commands.iter().any(|allowed| canonical(allowed) == canonical(&tool.name)))
-            && child.as_ref().is_none_or(|policy| allows_dispatch(policy, &tool.name))
+            && (commands.is_empty()
+                || commands
+                    .iter()
+                    .any(|allowed| canonical(allowed) == canonical(&tool.name)))
+            && child
+                .as_ref()
+                .is_none_or(|policy| allows_dispatch(policy, &tool.name))
     };
-    let has = |name: &str| descriptions.iter().any(|tool| tool.name == name && authorized(tool));
+    let has = |name: &str| {
+        descriptions
+            .iter()
+            .any(|tool| tool.name == name && authorized(tool))
+    };
     if python_only(thread, child.as_ref()) {
-        let mut python = catalog_with_options(&[], false, BindOptions { llm: false, engine: false, ..options });
-        python.helpers.retain(|function| matches!(function.py_name.as_str(),
-            "help" | "tools" | refact_python_catalog::AVAILABLE_TOOLS_HELPER | refact_python_catalog::SHOW_HELPER));
+        let mut python = catalog_with_options(
+            &[],
+            false,
+            BindOptions {
+                llm: false,
+                engine: false,
+                ..options
+            },
+        );
+        python.helpers.retain(|function| {
+            matches!(
+                function.py_name.as_str(),
+                "help"
+                    | "tools"
+                    | refact_python_catalog::AVAILABLE_TOOLS_HELPER
+                    | refact_python_catalog::SHOW_HELPER
+            )
+        });
         let native = vec![refact_python_catalog::PYTHON_TOOL_NAME.to_owned()];
-        return EffectiveTools { native, python };
+        return EffectiveTools {
+            native,
+            python,
+        };
     }
-    let native = provider_native_tool_names().filter(|name| {
-        *name == refact_python_catalog::PYTHON_TOOL_NAME || has(name)
-    }).map(str::to_owned).collect();
+    let native = provider_native_tool_names()
+        .filter(|name| *name == refact_python_catalog::PYTHON_TOOL_NAME || has(name))
+        .map(str::to_owned)
+        .collect();
     let mut python = catalog_with_options(descriptions, mcp_lazy, options);
     python.functions.retain(|function| has(&function.tool_name));
-    python.helpers.retain(|function| match function.tool_name.as_str() {
-        "mcp_search" => has("mcp_tool_search"),
-        "mcp_call" => has("mcp_call"),
-        refact_python_catalog::RUN_HELPER => has(refact_python_catalog::RUN_TOOL),
-        _ => true,
-    });
-    EffectiveTools { native, python }
+    python
+        .helpers
+        .retain(|function| match function.tool_name.as_str() {
+            "mcp_search" => has("mcp_tool_search"),
+            "mcp_call" => has("mcp_call"),
+            refact_python_catalog::RUN_HELPER => has(refact_python_catalog::RUN_TOOL),
+            _ => true,
+        });
+    EffectiveTools {
+        native,
+        python,
+    }
 }
 
 pub const INTRO: &str = "Run Python 3 (Monty subset), including top-level await, to compose tools. The last expression is returned. Nested tools return ToolResult dictionaries (ok, data, text, files, diffs, images, error, truncated). Use result['ok'] and result['text'], not result.ok or result.text. Await async tools with named arguments; do not await synchronous helpers like read and grep. PermissionError means a call was denied; TypeError means invalid arguments. Scripts can write to ARTIFACTS_DIR; other direct file changes require an auto-approved equivalent editing tool. Call the editing tool if approval is needed. Variables persist per chat; restart clears variables, not files. If Python is stuck, call with action: hard_restart instead of code. Recovery requires approval and keeps files. A long run continues in the background; its result arrives in this chat by itself and starts your next turn. Do not poll or start another Python run while it is active.\n\n";
@@ -175,7 +215,9 @@ impl BindOptions {
     /// unlike `for_project`, this never follows the currently active workspace.
     pub async fn for_bound_project(project_root: Option<&Path>) -> Self {
         let settings = match project_root {
-            Some(root) => crate::runtime_settings::coordination_for_project(root).await.ok(),
+            Some(root) => crate::runtime_settings::coordination_for_project(root)
+                .await
+                .ok(),
             None => None,
         }
         .unwrap_or_else(refact_work_core::coordination_settings);

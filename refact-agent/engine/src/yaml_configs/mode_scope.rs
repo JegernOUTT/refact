@@ -67,7 +67,10 @@ impl ModeScope {
         Self::from_fresh_chat_modes(root, committed)
     }
 
-    fn from_fresh_chat_modes(root: Option<PathBuf>, committed: Option<Result<Arc<FreshChatModes>, String>>) -> Self {
+    fn from_fresh_chat_modes(
+        root: Option<PathBuf>,
+        committed: Option<Result<Arc<FreshChatModes>, String>>,
+    ) -> Self {
         match committed {
             Some(Ok(modes)) if modes.has_workspace => Self::Project(modes.storage_root.clone()),
             Some(Ok(_)) => Self::Global,
@@ -210,7 +213,8 @@ impl ToolRecoveryBinding {
             model: crate::chat::effective_generation_model(
                 &live.model,
                 session.active_command.model_override.as_deref(),
-            ).to_owned(),
+            )
+            .to_owned(),
             context_tokens_cap: live.context_tokens_cap,
             worktree: live.worktree.clone(),
             task_meta: live.task_meta.clone(),
@@ -220,10 +224,15 @@ impl ToolRecoveryBinding {
             autonomous_no_confirm: live.autonomous_no_confirm,
             ..Default::default()
         };
-        Self { scope, thread, allowed_tools, settings_only, closed: session.closed }
+        Self {
+            scope,
+            thread,
+            allowed_tools,
+            settings_only,
+            closed: session.closed,
+        }
     }
 }
-
 
 impl ScopeBinding {
     pub fn of(session: &ChatSession) -> Self {
@@ -241,7 +250,10 @@ impl ScopeBinding {
     /// Filesystem work: call outside locks. A chat not yet admitted resolves as a new chat.
     pub fn resolve(&self, gcx: &GlobalContext) -> ModeScope {
         ModeScope::for_chat(
-            gcx, self.project_root.as_deref(), self.worktree.as_ref(), self.admitted.as_ref(),
+            gcx,
+            self.project_root.as_deref(),
+            self.worktree.as_ref(),
+            self.admitted.as_ref(),
         )
     }
 }
@@ -295,8 +307,12 @@ fn fresh_modes_for_folders(
 }
 
 /// The current fresh-chat publication when it governs `scope`, also while a republish is pending.
-pub fn captured_fresh_modes(gcx: &Arc<GlobalContext>, scope: &ModeScope) -> Option<Arc<FreshChatModes>> {
-    super::customization_registry::committed_modes_in_scope(gcx).filter(|modes| modes_govern_scope(modes, scope))
+pub fn captured_fresh_modes(
+    gcx: &Arc<GlobalContext>,
+    scope: &ModeScope,
+) -> Option<Arc<FreshChatModes>> {
+    super::customization_registry::committed_modes_in_scope(gcx)
+        .filter(|modes| modes_govern_scope(modes, scope))
 }
 
 fn modes_govern_scope(modes: &FreshChatModes, scope: &ModeScope) -> bool {
@@ -306,9 +322,14 @@ fn modes_govern_scope(modes: &FreshChatModes, scope: &ModeScope) -> bool {
     }
 }
 
-pub(crate) fn governing_fresh_modes(gcx: &Arc<GlobalContext>, scope: &ModeScope) -> Option<Arc<FreshChatModes>> {
+pub(crate) fn governing_fresh_modes(
+    gcx: &Arc<GlobalContext>,
+    scope: &ModeScope,
+) -> Option<Arc<FreshChatModes>> {
     captured_fresh_modes(gcx, scope).or_else(|| {
-        let (_, Some(Ok(modes))) = committed_fresh_modes(gcx) else { return None; };
+        let (_, Some(Ok(modes))) = committed_fresh_modes(gcx) else {
+            return None;
+        };
         modes_govern_scope(&modes, scope).then_some(modes)
     })
 }
@@ -397,7 +418,10 @@ pub fn mode_scope_of_chats<'a>(
         return Some(ModeScope::for_chat(gcx, None, Some(worktree), None));
     }
     scope_binding_of_chats(gcx, chats).ok().map(|binding| {
-        binding.map_or_else(|| ModeScope::for_new_chat(gcx), |binding| binding.resolve(gcx))
+        binding.map_or_else(
+            || ModeScope::for_new_chat(gcx),
+            |binding| binding.resolve(gcx),
+        )
     })
 }
 
@@ -551,11 +575,18 @@ pub struct CommittedRegistries {
 impl CommittedRegistries {
     /// The committed policy publication for this scope, without starting loads.
     pub fn publication(&self, scope: &ModeScope) -> Option<u64> {
-        self.scopes().get(scope).map(Committed::sequence).filter(|sequence| *sequence != 0)
+        self.scopes()
+            .get(scope)
+            .map(Committed::sequence)
+            .filter(|sequence| *sequence != 0)
     }
 
     /// Holds the publication stable across a synchronous result commit.
-    pub(crate) fn pin_publication(&self, scope: &ModeScope, publication: u64) -> Option<impl Drop + '_> {
+    pub(crate) fn pin_publication(
+        &self,
+        scope: &ModeScope,
+        publication: u64,
+    ) -> Option<impl Drop + '_> {
         let guard = self.scopes();
         (guard.get(scope).map(Committed::sequence) == Some(publication)).then_some(guard)
     }
@@ -603,20 +634,38 @@ impl CommittedRegistries {
     }
 
     /// Pins a previously committed scope for Send without starting a load or reading disk.
-    pub(crate) fn send_modes_snapshot(&self, gcx: &GlobalContext, scope: &ModeScope) -> Option<Arc<FreshChatModes>> {
+    pub(crate) fn send_modes_snapshot(
+        &self,
+        gcx: &GlobalContext,
+        scope: &ModeScope,
+    ) -> Option<Arc<FreshChatModes>> {
         let mut scopes = self.scopes();
         let entry = scopes.get_mut(scope)?;
         entry.used = Instant::now();
         let full = match (&entry.full, &entry.fresh) {
-            (Some(full), fresh) if fresh.as_ref().is_none_or(|(sequence, _)| full.sequence > *sequence) => full,
+            (Some(full), fresh)
+                if fresh
+                    .as_ref()
+                    .is_none_or(|(sequence, _)| full.sequence > *sequence) =>
+            {
+                full
+            }
             (_, Some((_, modes))) => return Some(modes.clone()),
             _ => return None,
         };
-        Some(full.send_snapshot.get_or_init(|| {
-            let root = scope.root().map(Path::to_path_buf);
-            let storage_root = root.clone().unwrap_or_else(|| gcx.config_dir.clone());
-            gcx.client_state_refresh.modes_snapshot(root, storage_root, full.registry.clone())
-        }).clone())
+        Some(
+            full.send_snapshot
+                .get_or_init(|| {
+                    let root = scope.root().map(Path::to_path_buf);
+                    let storage_root = root.clone().unwrap_or_else(|| gcx.config_dir.clone());
+                    gcx.client_state_refresh.modes_snapshot(
+                        root,
+                        storage_root,
+                        full.registry.clone(),
+                    )
+                })
+                .clone(),
+        )
     }
 
     async fn modes(&self, gcx: &Arc<GlobalContext>, scope: &ModeScope) -> Option<CommittedModes> {
@@ -1131,8 +1180,14 @@ mod tests {
         let recorded = AdmissionScope::Project {
             root: link.clone(),
         };
-        assert_eq!(ModeScope::from_admission(&recorded), ModeScope::Project(link));
-        assert_eq!(ModeScope::from_admission(&AdmissionScope::Global), ModeScope::Global);
+        assert_eq!(
+            ModeScope::from_admission(&recorded),
+            ModeScope::Project(link)
+        );
+        assert_eq!(
+            ModeScope::from_admission(&AdmissionScope::Global),
+            ModeScope::Global
+        );
     }
 
     /// A chat admitted on Windows before scope roots were simplified recorded its root with the
@@ -1181,7 +1236,10 @@ mod tests {
         let recorded = AdmissionScope::Project {
             root: long.clone(),
         };
-        assert_eq!(ModeScope::from_admission(&recorded), ModeScope::Project(long));
+        assert_eq!(
+            ModeScope::from_admission(&recorded),
+            ModeScope::Project(long)
+        );
     }
 
     /// On Windows a trajectory path longer than MAX_PATH keeps the verbatim prefix that its
@@ -1193,7 +1251,11 @@ mod tests {
         let long = "l".repeat(250);
         let config = PathBuf::from(r"\\?\C:\Users\dev\.config\refact");
         let global = config.join("trajectories").join(&long).join("chat.json");
-        assert_eq!(dunce::simplified(&global), global.as_path(), "the path must stay verbatim");
+        assert_eq!(
+            dunce::simplified(&global),
+            global.as_path(),
+            "the path must stay verbatim"
+        );
         let recorded = AdmissionScope::Project {
             root: PathBuf::from(r"\\?\C:\Users\dev\recorded"),
         };
@@ -1219,17 +1281,29 @@ mod tests {
             .build()
             .unwrap();
         let gcx = runtime.block_on(crate::global_context::tests::make_test_gcx());
-        let global = gcx.config_dir.join("trajectories").join(&long).join("chat.json");
+        let global = gcx
+            .config_dir
+            .join("trajectories")
+            .join(&long)
+            .join("chat.json");
         std::fs::create_dir_all(global.parent().unwrap()).unwrap();
         std::fs::write(&global, "{}").unwrap();
         let resolved = std::fs::canonicalize(&global).unwrap();
-        assert_eq!(dunce::simplified(&resolved), resolved.as_path(), "the path must stay verbatim");
+        assert_eq!(
+            dunce::simplified(&resolved),
+            resolved.as_path(),
+            "the path must stay verbatim"
+        );
         assert_eq!(
             ModeScope::for_restored(&gcx, &global, Some(&recorded)),
             Some(recorded_scope)
         );
         let project = dunce::canonicalize(temp.path()).unwrap().join("repo");
-        let stored = project.join(".refact").join("trajectories").join(&long).join("chat.json");
+        let stored = project
+            .join(".refact")
+            .join("trajectories")
+            .join(&long)
+            .join("chat.json");
         std::fs::create_dir_all(stored.parent().unwrap()).unwrap();
         std::fs::write(&stored, "{}").unwrap();
         assert_eq!(

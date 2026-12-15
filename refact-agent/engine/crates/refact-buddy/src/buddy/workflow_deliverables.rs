@@ -1853,7 +1853,7 @@ mod tests {
             if matches!(
                 workflow_action_family(workflow.id),
                 WorkflowActionFamily::IsolatedCandidateAssessment
-                | WorkflowActionFamily::SavedEvidenceOnly { .. }
+                    | WorkflowActionFamily::SavedEvidenceOnly { .. }
             ) {
                 assert!(
                     local_proposal_protocol_instruction(workflow.id).is_none(),

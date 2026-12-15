@@ -63,7 +63,10 @@ pub(crate) fn install() {
 #[test]
 fn the_test_catalog_has_this_crates_real_tools() {
     let names = |tools: &[Box<dyn Tool + Send>]| -> Vec<String> {
-        tools.iter().map(|tool| tool.tool_description().name).collect()
+        tools
+            .iter()
+            .map(|tool| tool.tool_description().name)
+            .collect()
     };
     let groups = FeaturesTestTools.builtin_tool_groups(String::new());
     let mirror = CoreTestTools.builtin_tool_groups(String::new());

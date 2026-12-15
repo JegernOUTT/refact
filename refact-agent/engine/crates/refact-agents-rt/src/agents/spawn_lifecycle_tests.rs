@@ -2346,7 +2346,15 @@ async fn cold_restart_resumes_authoritative_child_without_replaying_unknown_effe
     )
     .await;
     *new_gcx.documents_state.workspace_folders.lock().unwrap() = vec![fixture.source.clone()];
-    let caps = fixture.app.gcx.caps_state.read().await.caps.clone().unwrap();
+    let caps = fixture
+        .app
+        .gcx
+        .caps_state
+        .read()
+        .await
+        .caps
+        .clone()
+        .unwrap();
     crate::global_context::tests::install_stamped_caps(
         &new_gcx,
         caps,
@@ -2725,7 +2733,14 @@ async fn queued_resume_revalidates_scope_history_and_pause_without_dispatch() {
             "scope" => parent.lock().await.work_project_root = Some(foreign.path().to_path_buf()),
             "disk" => {
                 crate::chat::trajectories::wait_live_writer_for_test(&fixture.app, &session).await;
-                let removed = fixture.app.chat.sessions.write().await.remove(&child).unwrap();
+                let removed = fixture
+                    .app
+                    .chat
+                    .sessions
+                    .write()
+                    .await
+                    .remove(&child)
+                    .unwrap();
                 assert!(Arc::ptr_eq(&removed, &session));
                 let mut trajectory = load_trajectory_for_chat(fixture.app.gcx.clone(), &child)
                     .await
@@ -3169,7 +3184,10 @@ async fn inherited_continuation_accepts_live_model_mode_and_cap_but_legacy_recov
         assert_eq!(thread.mode, expected.mode);
         assert_eq!(thread.context_tokens_cap, expected.context_tokens_cap);
         assert!(!thread.allow_mcp_tools, "must not widen accepted grant");
-        assert!(!thread.allow_skills_tools, "child restriction must survive resume");
+        assert!(
+            !thread.allow_skills_tools,
+            "child restriction must survive resume"
+        );
         drop(observed);
         fixture.app.chat.sessions.write().await.remove(&child_id);
         let recovered =

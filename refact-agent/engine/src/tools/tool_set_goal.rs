@@ -35,7 +35,9 @@ pub(crate) fn goal_tasks_schema() -> Value {
 pub(crate) fn parse_goal_tasks(
     args: &HashMap<String, Value>,
 ) -> Result<Option<Vec<refact_chat_api::GoalTask>>, String> {
-    let Some(value) = args.get("tasks") else { return Ok(None) };
+    let Some(value) = args.get("tasks") else {
+        return Ok(None);
+    };
     let tasks: Vec<refact_chat_api::GoalTask> = serde_json::from_value(value.clone())
         .map_err(|error| format!("argument `tasks` is malformed: {error}"))?;
     if tasks.len() > 100 {

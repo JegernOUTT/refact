@@ -707,13 +707,14 @@ impl Tool for ToolApp {
                     .map(|value| serde_json::from_value(value.clone()))
                     .transpose()
                     .map_err(|error| error.to_string())?;
-                crate::apps::context::known_privacy_paths(
-                    &runtime, app_id, binding_id,
-                )
-                .await?
+                crate::apps::context::known_privacy_paths(&runtime, app_id, binding_id).await?
             };
-            crate::privacy::filename_filter::check_paths(&app.gcx, &destination, records.iter().map(PathBuf::as_path))
-                .map_err(|error| error.to_string())?;
+            crate::privacy::filename_filter::check_paths(
+                &app.gcx,
+                &destination,
+                records.iter().map(PathBuf::as_path),
+            )
+            .map_err(|error| error.to_string())?;
         }
         let mutation_lease = if operation.mutates {
             let session = app
@@ -794,11 +795,23 @@ impl Tool for ToolApp {
                 .map(|value| serde_json::from_value(value.clone()))
                 .transpose()
                 .map_err(|error| error.to_string())?;
-            let paths = crate::apps::context::known_privacy_paths(&runtime, app_id, binding_id).await?;
-            crate::privacy::filename_filter::check_paths(&app.gcx, &destination, paths.iter().map(PathBuf::as_path))
-                .map_err(|error| error.to_string())?;
+            let paths =
+                crate::apps::context::known_privacy_paths(&runtime, app_id, binding_id).await?;
+            crate::privacy::filename_filter::check_paths(
+                &app.gcx,
+                &destination,
+                paths.iter().map(PathBuf::as_path),
+            )
+            .map_err(|error| error.to_string())?;
         }
-        tool_output(&app, &destination, tool_call_id, result, matches!(self.family, Family::Screenshot)).await
+        tool_output(
+            &app,
+            &destination,
+            tool_call_id,
+            result,
+            matches!(self.family, Family::Screenshot),
+        )
+        .await
     }
 }
 
@@ -816,8 +829,12 @@ async fn tool_output(
         .filter_map(|record| record["path"].as_str().map(PathBuf::from))
         .collect();
     crate::privacy::load_privacy_if_needed(app.gcx.clone()).await;
-    crate::privacy::filename_filter::check_paths(&app.gcx, destination, paths.iter().map(PathBuf::as_path))
-        .map_err(|error| error.to_string())?;
+    crate::privacy::filename_filter::check_paths(
+        &app.gcx,
+        destination,
+        paths.iter().map(PathBuf::as_path),
+    )
+    .map_err(|error| error.to_string())?;
     let image = if capture {
         result
             .as_object_mut()
@@ -1231,7 +1248,10 @@ pub(super) mod tests {
                 "{}",
                 family.name()
             );
-            assert_eq!(family_for_tool(family.name()).map(|f| f.name()), Some(family.name()));
+            assert_eq!(
+                family_for_tool(family.name()).map(|f| f.name()),
+                Some(family.name())
+            );
         }
         for name in ["apps", "app_", "application", "schedule", "review_open"] {
             assert!(!crate::tools::tools_list::is_app_tool_name(name), "{name}");

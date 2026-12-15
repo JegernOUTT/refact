@@ -673,7 +673,6 @@ async fn a_cancelled_delivery_resent_after_the_child_stopped_is_never_admitted()
     assert!(!queued_here(&live, &append.id));
 }
 
-
 /// A follow-up note sent without a wake, as follow-up input for an agent is.
 fn quiet_note(text: &str) -> PendingDelivery {
     PendingDelivery::new(
@@ -781,7 +780,9 @@ fn an_unloaded_stopped_childs_cancellation_is_refused_without_reading_the_saved_
         blocker.await.unwrap();
         (
             cancelled,
-            !app.agents.is_delivery_cancelled(&agent_id, &followup.id).await,
+            !app.agents
+                .is_delivery_cancelled(&agent_id, &followup.id)
+                .await,
             durably_queued(&app, &agent_id, &followup.id).await,
         )
     });
@@ -837,7 +838,11 @@ async fn a_live_runners_cancellation_is_not_outrun_by_a_copy_in_its_reopened_cha
             crate::chat::delivery::update_pending_delivery_in_chat(app, chat, &id, None, true).await
         }
     });
-    bounded("the cancellation reached its transaction", entered.notified()).await;
+    bounded(
+        "the cancellation reached its transaction",
+        entered.notified(),
+    )
+    .await;
 
     // The chat is reopened, and a copy of the delivery reaches it past the
     // runner (an admitted delivery is not routed) while a draft keeps its
@@ -857,9 +862,7 @@ async fn a_live_runners_cancellation_is_not_outrun_by_a_copy_in_its_reopened_cha
     let (waits, _) = test_gates::arm("admission_waits_for_cancellation", chat);
     let resend = tokio::spawn({
         let (app, copy) = (app.clone(), queued.clone());
-        async move {
-            crate::chat::delivery::deliver_to_chat_admitted(app, chat, copy, &admit_any).await
-        }
+        async move { crate::chat::delivery::deliver_to_chat_admitted(app, chat, copy, &admit_any).await }
     });
     // The copy was admitted, or waits for the cancellation it would outrun.
     edit_reached_the_move(&resend, &waits).await;
@@ -886,7 +889,6 @@ async fn a_live_runners_cancellation_is_not_outrun_by_a_copy_in_its_reopened_cha
     );
     assert!(!durably_queued(&app, &agent_id, &queued.id).await);
 }
-
 
 #[tokio::test]
 async fn a_cancellation_sees_the_chat_reopened_between_its_looks() {
@@ -940,5 +942,9 @@ async fn a_cancellation_sees_the_chat_reopened_between_its_looks() {
     live.drain_pending_deliveries();
     assert!(!has_text(&live.messages, "Queued in the reopened chat."));
     drop(live);
-    assert!(app.agents.is_delivery_cancelled(&agent_id, &queued.id).await);
+    assert!(
+        app.agents
+            .is_delivery_cancelled(&agent_id, &queued.id)
+            .await
+    );
 }

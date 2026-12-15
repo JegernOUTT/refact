@@ -332,7 +332,10 @@ impl XAIOAuthProvider {
 
     fn quota_auth(&self) -> XAIQuotaRequestAuth {
         let mut digest = Sha256::new();
-        for token in [&self.oauth_tokens.access_token, &self.oauth_tokens.refresh_token] {
+        for token in [
+            &self.oauth_tokens.access_token,
+            &self.oauth_tokens.refresh_token,
+        ] {
             digest.update((token.len() as u64).to_le_bytes());
             digest.update(token.as_bytes());
         }
@@ -450,17 +453,20 @@ impl XAIOAuthProvider {
         }
 
         let captured = format!(" at {captured_at} ms since Unix epoch");
-        Some((captured_at, XAIOAuthUsage {
-            source: "response_headers".to_string(),
-            available: !windows.is_empty(),
-            message: if windows.is_empty() {
-                format!("xAI proxy returned rate-limit headers{captured}, but no valid quota values were present.")
-            } else {
-                format!("Quota captured from xAI proxy response headers{captured}.")
+        Some((
+            captured_at,
+            XAIOAuthUsage {
+                source: "response_headers".to_string(),
+                available: !windows.is_empty(),
+                message: if windows.is_empty() {
+                    format!("xAI proxy returned rate-limit headers{captured}, but no valid quota values were present.")
+                } else {
+                    format!("Quota captured from xAI proxy response headers{captured}.")
+                },
+                windows,
+                headers,
             },
-            windows,
-            headers,
-        }))
+        ))
     }
 
     fn usage_window_from_headers(

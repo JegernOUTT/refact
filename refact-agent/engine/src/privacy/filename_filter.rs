@@ -41,9 +41,7 @@ impl FilenameCache {
         match self.decisions.try_lock() {
             Ok(cache) => Ok(Some(cache)),
             Err(TryLockError::WouldBlock) if !self.decisions.is_poisoned() => Ok(None),
-            Err(_) => {
-                Err(PathCheckError::Unavailable(POLICY_UNAVAILABLE.into()))
-            }
+            Err(_) => Err(PathCheckError::Unavailable(POLICY_UNAVAILABLE.into())),
         }
     }
 }
@@ -116,12 +114,24 @@ impl MatchingInputs {
         let roots = super::records::privacy_roots_with_workspaces(&workspaces, &mappings);
         let mut projects_by_hash = std::collections::BTreeMap::<_, Vec<_>>::new();
         for root in &roots {
-            if !mappings.iter().any(|mapping| root.starts_with(&mapping.root)) {
-                projects_by_hash.entry(refact_worktrees::service::project_hash_for_path(root))
-                    .or_default().push(root.clone());
+            if !mappings
+                .iter()
+                .any(|mapping| root.starts_with(&mapping.root))
+            {
+                projects_by_hash
+                    .entry(refact_worktrees::service::project_hash_for_path(root))
+                    .or_default()
+                    .push(root.clone());
             }
         }
-        Self { mappings, workspaces, roots, projects_by_hash, registry_roots, refusals }
+        Self {
+            mappings,
+            workspaces,
+            roots,
+            projects_by_hash,
+            registry_roots,
+            refusals,
+        }
     }
 }
 
@@ -134,7 +144,11 @@ pub fn policy(gcx: &GlobalContext) -> Result<Arc<PrivacyPolicy>, String> {
 pub fn is_enabled(gcx: &GlobalContext) -> bool {
     committed(gcx).map_or(true, |snapshot| {
         snapshot.policy.filename_filter_enabled()
-            || snapshot.inputs.refusals.iter().any(|refusal| refusal.always)
+            || snapshot
+                .inputs
+                .refusals
+                .iter()
+                .any(|refusal| refusal.always)
     })
 }
 
@@ -201,7 +215,9 @@ pub(crate) fn check_paths_with_provenance<'a>(
     // Unknown source paths are judged by the rules only; the caller's owning item (such as a
     // retained goal's store) is among `paths`, so its project's refusal still applies.
     if !known_provenance && snapshot.policy.filename_filter_enabled() {
-        return Err(PathCheckError::Denied("Source-path provenance is unavailable".into()));
+        return Err(PathCheckError::Denied(
+            "Source-path provenance is unavailable".into(),
+        ));
     }
     #[cfg(test)]
     if let Some(hook) = DURING_FILENAME_AUDIT.with(|slot| slot.borrow_mut().take()) {
@@ -211,7 +227,10 @@ pub(crate) fn check_paths_with_provenance<'a>(
 }
 
 fn snapshot(gcx: &GlobalContext) -> Result<Arc<FilenameSnapshot>, PathCheckError> {
-    gcx.filename_privacy.published.load_full().ok_or_else(policy_unavailable)
+    gcx.filename_privacy
+        .published
+        .load_full()
+        .ok_or_else(policy_unavailable)
 }
 
 pub(super) fn published(gcx: &GlobalContext) -> Option<Arc<FilenameSnapshot>> {
@@ -219,12 +238,19 @@ pub(super) fn published(gcx: &GlobalContext) -> Option<Arc<FilenameSnapshot>> {
 }
 
 pub(super) fn committed_mappings(gcx: &GlobalContext) -> WorktreePathMappings {
-    gcx.filename_privacy.published.load().as_ref()
+    gcx.filename_privacy
+        .published
+        .load()
+        .as_ref()
         .map_or_else(Arc::default, |snapshot| snapshot.mappings().clone())
 }
 
 pub(crate) fn catalog_revision(gcx: &GlobalContext) -> u64 {
-    gcx.filename_privacy.published.load().as_ref().map_or(0, |snapshot| snapshot.catalog_revision)
+    gcx.filename_privacy
+        .published
+        .load()
+        .as_ref()
+        .map_or(0, |snapshot| snapshot.catalog_revision)
 }
 
 pub fn committed(gcx: &GlobalContext) -> Result<Arc<FilenameSnapshot>, String> {
@@ -256,15 +282,20 @@ pub struct FilenameSnapshot {
 fn legacy_with_refusals(policy: &PrivacyPolicy, refusals: &[Refusal]) -> super::PrivacySettings {
     let mut legacy = super::legacy_settings(policy, 0);
     let enabled = policy.filename_filter_enabled();
-    let roots = refusals.iter().filter(|refusal| refusal.always || enabled)
+    let roots = refusals
+        .iter()
+        .filter(|refusal| refusal.always || enabled)
         .flat_map(|refusal| &refusal.roots);
     for root in roots {
         let text = root.to_string_lossy();
-        legacy.privacy_rules.blocked.push(if text.contains(['*', '?', '[', ']']) {
-            format!("{}/**", glob::Pattern::escape(&text))
-        } else {
-            text.into_owned()
-        });
+        legacy
+            .privacy_rules
+            .blocked
+            .push(if text.contains(['*', '?', '[', ']']) {
+                format!("{}/**", glob::Pattern::escape(&text))
+            } else {
+                text.into_owned()
+            });
     }
     legacy
 }
@@ -273,8 +304,10 @@ impl FilenameSnapshot {
     fn new(load: &PolicyLoad, scope: &super::PolicyWorkspace) -> Self {
         let refusals = scope.refusals(load);
         let pathless_error = load.unavailable_projects().next().map(|(path, _)| {
-            format!("Project privacy rules in {} could not be loaded. Check Privacy settings.",
-                path.display())
+            format!(
+                "Project privacy rules in {} could not be loaded. Check Privacy settings.",
+                path.display()
+            )
         });
         Self {
             policy: load.policy.clone(),
@@ -309,7 +342,9 @@ impl FilenameSnapshot {
                 let same_authority = live.policy == next.policy
                     && live.error == next.error
                     && live.pathless_error == next.pathless_error;
-                next.catalog_revision = live.catalog_revision.wrapping_add(u64::from(!same_authority));
+                next.catalog_revision = live
+                    .catalog_revision
+                    .wrapping_add(u64::from(!same_authority));
             }
             gcx.filename_privacy.published.store(Some(Arc::new(next)));
         }
@@ -400,8 +435,14 @@ impl FilenameSnapshot {
     ) -> impl Iterator<Item = &'a crate::files_correction::RegisteredWorktreePathMapping> {
         self.inputs.mappings.iter().filter(move |mapping| {
             refusal.unverified
-                && refusal.roots.iter().any(|root| mapping.root.starts_with(root))
-                && !refusal.roots.iter().any(|root| root.starts_with(&mapping.root))
+                && refusal
+                    .roots
+                    .iter()
+                    .any(|root| mapping.root.starts_with(root))
+                && !refusal
+                    .roots
+                    .iter()
+                    .any(|root| root.starts_with(&mapping.root))
                 && self.governed(mapping)
         })
     }
@@ -410,11 +451,16 @@ impl FilenameSnapshot {
     /// decision, as the audit evaluates them.
     pub fn active_refusals(&self) -> Vec<refact_python_kernel::protocol::RefusedRoots> {
         let enabled = self.policy.filename_filter_enabled();
-        self.inputs.refusals.iter()
+        self.inputs
+            .refusals
+            .iter()
             .filter(|refusal| refusal.always || enabled)
             .map(|refusal| refact_python_kernel::protocol::RefusedRoots {
                 roots: refusal.roots.clone(),
-                exceptions: self.verified_within(refusal).map(|m| m.root.clone()).collect(),
+                exceptions: self
+                    .verified_within(refusal)
+                    .map(|m| m.root.clone())
+                    .collect(),
             })
             .collect()
     }
@@ -422,7 +468,10 @@ impl FilenameSnapshot {
     /// Refuse a path whose governing rules are unknown or whose checkout is unverified.
     pub fn check_refusals(&self, path: &Path) -> Result<(), PathCheckError> {
         let enabled = self.policy.filename_filter_enabled();
-        let mut active = self.inputs.refusals.iter()
+        let mut active = self
+            .inputs
+            .refusals
+            .iter()
             .filter(|refusal| refusal.always || enabled)
             .peekable();
         if active.peek().is_none() {
@@ -430,11 +479,21 @@ impl FilenameSnapshot {
         }
         use refact_files::path_utils::{registered_projections, RefusalPath};
         let actual = RefusalPath::new(path);
-        let projections: Vec<_> = registered_projections(&actual.location, self.inputs.mappings.iter()
-            .map(|m| (m.root.as_path(), m.source_root.as_path())))
-            .iter().map(|alias| RefusalPath::new(alias)).collect();
+        let projections: Vec<_> = registered_projections(
+            &actual.location,
+            self.inputs
+                .mappings
+                .iter()
+                .map(|m| (m.root.as_path(), m.source_root.as_path())),
+        )
+        .iter()
+        .map(|alias| RefusalPath::new(alias))
+        .collect();
         for refusal in active {
-            let exceptions = self.verified_within(refusal).map(|m| m.root.clone()).collect::<Vec<_>>();
+            let exceptions = self
+                .verified_within(refusal)
+                .map(|m| m.root.clone())
+                .collect::<Vec<_>>();
             if actual.refused(&projections, &refusal.roots, &exceptions) {
                 return Err(PathCheckError::Refused(refusal.reason.clone()));
             }
@@ -477,14 +536,24 @@ fn inferred_source_candidates(inputs: &MatchingInputs, path: &Path) -> Vec<PathB
     let Some((hash, suffix)) = super::managed_checkout_suffix(path, &inputs.registry_roots) else {
         return Vec::new();
     };
-    if inputs.mappings.iter().any(|mapping| path.starts_with(&mapping.root)) {
+    if inputs
+        .mappings
+        .iter()
+        .any(|mapping| path.starts_with(&mapping.root))
+    {
         return Vec::new();
     }
-    inputs.projects_by_hash.get(hash).into_iter().flatten().flat_map(|source| {
-        let lexical = source.join(suffix);
-        let canonical = crate::files_correction::canonicalize_normalized_path(lexical.clone());
-        [lexical, canonical]
-    }).collect()
+    inputs
+        .projects_by_hash
+        .get(hash)
+        .into_iter()
+        .flatten()
+        .flat_map(|source| {
+            let lexical = source.join(suffix);
+            let canonical = crate::files_correction::canonicalize_normalized_path(lexical.clone());
+            [lexical, canonical]
+        })
+        .collect()
 }
 
 fn check_builtin_path(gcx: &GlobalContext, path: &Path) -> Result<(), PathCheckError> {
@@ -539,11 +608,7 @@ pub(crate) fn context_file_paths(messages: &[ChatMessage]) -> impl Iterator<Item
         .chain(messages.iter().flat_map(artifact_sources))
 }
 
-pub fn check_path(
-    gcx: &SharedGlobalContext,
-    model: &str,
-    path: &Path,
-) -> Result<(), String> {
+pub fn check_path(gcx: &SharedGlobalContext, model: &str, path: &Path) -> Result<(), String> {
     check_paths(gcx, &super::records::provider_destination(model), [path])
         .map_err(|error| error.to_string())
 }
@@ -562,8 +627,10 @@ fn check(
         &inputs.mappings,
         &inputs.workspaces,
     );
-    let inferred: Vec<_> = candidates.iter()
-        .flat_map(|candidate| inferred_source_candidates(inputs, candidate)).collect();
+    let inferred: Vec<_> = candidates
+        .iter()
+        .flat_map(|candidate| inferred_source_candidates(inputs, candidate))
+        .collect();
     if !inferred.is_empty() {
         candidates.extend(inferred);
         candidates.sort();
@@ -578,16 +645,22 @@ fn check(
     };
     let memo = &gcx.filename_privacy;
     let cached = memo.try_access()?.and_then(|cache| {
-        let cache = cache.as_ref().filter(|cache| Arc::ptr_eq(&cache.policy, policy))?;
+        let cache = cache
+            .as_ref()
+            .filter(|cache| Arc::ptr_eq(&cache.policy, policy))?;
         compiled.get_or_insert_with(|| cache.compiled.clone());
-        (cache.inputs == *inputs).then(|| cache.paths.get(&key).copied()).flatten()
+        (cache.inputs == *inputs)
+            .then(|| cache.paths.get(&key).copied())
+            .flatten()
     });
     let allowed = if let Some(allowed) = cached {
         allowed
     } else {
         if compiled.is_none() {
-            *compiled = Some(Arc::new(policy.compile()
-                .map_err(|_| PathCheckError::Unavailable(POLICY_UNAVAILABLE.into()))?));
+            *compiled =
+                Some(Arc::new(policy.compile().map_err(|_| {
+                    PathCheckError::Unavailable(POLICY_UNAVAILABLE.into())
+                })?));
         }
         let compiled = compiled.as_ref().expect("compiled policy for this audit");
         let zone = compiled.strictest_zone_for_paths_with_roots(
@@ -598,9 +671,10 @@ fn check(
         let key_bytes =
             key.destination.0.len() + key.candidates.iter().map(|path| path.len()).sum::<usize>();
         if let Some(mut slot) = memo.try_access()? {
-            if slot.as_ref().is_none_or(|cache| {
-                !Arc::ptr_eq(&cache.policy, policy) || cache.inputs != *inputs
-            }) {
+            if slot
+                .as_ref()
+                .is_none_or(|cache| !Arc::ptr_eq(&cache.policy, policy) || cache.inputs != *inputs)
+            {
                 *slot = Some(Decisions {
                     policy: policy.clone(),
                     compiled: compiled.clone(),
@@ -630,9 +704,17 @@ fn check(
 }
 
 pub(crate) fn mcp_skill_servers(messages: &[ChatMessage]) -> std::collections::BTreeSet<String> {
-    messages.iter().filter_map(|message| {
-        message.extra.get(crate::wiring::integrations::mcp_skills::PROVENANCE_KEY)?.as_array()
-    }).flatten().filter_map(|entry| entry.as_str().map(str::to_owned)).collect()
+    messages
+        .iter()
+        .filter_map(|message| {
+            message
+                .extra
+                .get(crate::wiring::integrations::mcp_skills::PROVENANCE_KEY)?
+                .as_array()
+        })
+        .flatten()
+        .filter_map(|entry| entry.as_str().map(str::to_owned))
+        .collect()
 }
 
 pub(crate) fn check_mcp_skill_servers(
@@ -640,12 +722,19 @@ pub(crate) fn check_mcp_skill_servers(
     servers: &std::collections::BTreeSet<String>,
     model: &str,
 ) -> Result<(), PathCheckError> {
-    if servers.is_empty() { return Ok(()); }
+    if servers.is_empty() {
+        return Ok(());
+    }
     let snapshot = committed(gcx).map_err(PathCheckError::Unavailable)?;
-    let policy = snapshot.access_policy().map_err(PathCheckError::Unavailable)?;
+    let policy = snapshot
+        .access_policy()
+        .map_err(PathCheckError::Unavailable)?;
     let provider = crate::tools::tools_list::provider_of_model(model);
-    if !policy.tool_access.providers.is_empty() && (provider.is_empty()
-        || servers.iter().any(|server| !policy.tool_access.mcp_allowed(provider, server)))
+    if !policy.tool_access.providers.is_empty()
+        && (provider.is_empty()
+            || servers
+                .iter()
+                .any(|server| !policy.tool_access.mcp_allowed(provider, server)))
     {
         return Err(PathCheckError::Denied("This conversation contains MCP skill content that privacy settings do not permit sending to this provider. Use a permitted model or start a new chat.".into()));
     }
@@ -713,7 +802,10 @@ pub(crate) fn redact_chat_context(
         let mut withheld = Vec::new();
         for (file_index, file) in files.iter().enumerate() {
             let reason = match snapshot.audit_path(
-                gcx, &destination, Path::new(&file.file_name), &mut compiled,
+                gcx,
+                &destination,
+                Path::new(&file.file_name),
+                &mut compiled,
             ) {
                 Ok(()) => continue,
                 Err(PathCheckError::Denied(_)) => "filename_denied",
@@ -751,7 +843,10 @@ pub(crate) fn redact_chat_context(
             "recovery": "Continue with the available context. If essential, ask the user for an allowed excerpt or to check the Privacy settings. Do not try another tool to bypass the restriction.",
         });
         if message.role == "context_file"
-            && matches!(message.tool_call_id.as_str(), "" | "manual_memory_enrichment")
+            && matches!(
+                message.tool_call_id.as_str(),
+                "" | "manual_memory_enrichment"
+            )
         {
             let notice = crate::chat::internal_roles::event(
                 crate::chat::internal_roles::EventSubkind::SystemNotice,
@@ -800,29 +895,47 @@ mod tests {
                 {"file_name": allowed, "file_content": "allowed excerpt"},
                 {"file_name": denied, "file_content": "deny sentinel"}
             ]
-        })).unwrap();
+        }))
+        .unwrap();
         let tool_result = serde_json::from_value(serde_json::json!({
             "role": "tool", "tool_call_id": "provider-call", "content": [
                 {"file_name": denied, "file_content": "another deny sentinel"}
             ]
-        })).unwrap();
+        }))
+        .unwrap();
         let prompt = ChatMessage::new("user".into(), "original prompt".into());
         let original = vec![context, tool_result, prompt.clone()];
         let mut provider_copy = original.clone();
-        assert!(matches!(check_messages(&gcx, &original, "test/model"), Err(PathCheckError::Denied(_))));
+        assert!(matches!(
+            check_messages(&gcx, &original, "test/model"),
+            Err(PathCheckError::Denied(_))
+        ));
         redact_chat_context(&gcx, &mut provider_copy, "test/model").unwrap();
         assert!(check_messages(&gcx, &provider_copy, "test/model").is_ok());
-        assert_eq!(provider_copy[1].extra["event"]["payload"]["code"], "privacy_restricted");
-        assert_eq!(provider_copy[1].extra["event"]["payload"]["affected_content"]["withheld"][0]["position"], 2);
+        assert_eq!(
+            provider_copy[1].extra["event"]["payload"]["code"],
+            "privacy_restricted"
+        );
+        assert_eq!(
+            provider_copy[1].extra["event"]["payload"]["affected_content"]["withheld"][0]
+                ["position"],
+            2
+        );
         assert_eq!(provider_copy[2].role, "tool");
         assert_eq!(provider_copy[2].tool_call_id, "provider-call");
-        assert!(provider_copy[2].content.content_text_only().contains("privacy_restricted"));
+        assert!(provider_copy[2]
+            .content
+            .content_text_only()
+            .contains("privacy_restricted"));
         assert_eq!(provider_copy[3].content, prompt.content);
         let wire = serde_json::to_string(&provider_copy).unwrap();
         assert!(wire.contains("allowed excerpt"));
         assert!(!wire.contains("deny sentinel"));
         assert!(!wire.contains("denied-name.txt"));
-        assert!(original[0].content.content_text_only().contains("deny sentinel"));
+        assert!(original[0]
+            .content
+            .content_text_only()
+            .contains("deny sentinel"));
         let before = serde_json::to_value(&provider_copy).unwrap();
         redact_chat_context(&gcx, &mut provider_copy, "test/model").unwrap();
         assert_eq!(serde_json::to_value(provider_copy).unwrap(), before);
@@ -850,7 +963,10 @@ mod tests {
         let ordinary = root.join("ordinary.txt");
         let result = check_paths(&gcx, &destination, [ordinary.as_path()]);
         assert_ne!(gcx.client_state.workspace_generation(), before);
-        assert!(result.is_ok(), "same roots must not invalidate the audit: {result:?}");
+        assert!(
+            result.is_ok(),
+            "same roots must not invalidate the audit: {result:?}"
+        );
         let blocked = root.join("blocked.txt");
         assert!(matches!(
             check_paths(&gcx, &destination, [blocked.as_path()]),
@@ -871,7 +987,9 @@ mod tests {
             let gcx = gcx.clone();
             let visited = visited.clone();
             *slot.borrow_mut() = Some(Box::new(move || {
-                let mut installed = gcx.privacy_policy_load.try_write()
+                let mut installed = gcx
+                    .privacy_policy_load
+                    .try_write()
                     .expect("cold mapping read must not hold the policy lock");
                 installed.policy = Arc::new(PrivacyPolicy {
                     enabled: Some(true),
@@ -886,8 +1004,14 @@ mod tests {
         let path = gcx.cache_dir.join("tightened.txt");
         let destination = super::super::records::provider_destination("test/model");
         let result = check_paths(&gcx, &destination, [path.as_path()]);
-        assert!(visited.load(std::sync::atomic::Ordering::Relaxed), "expected an audit publication");
-        assert!(result.is_ok(), "the current audit uses its previously committed policy");
+        assert!(
+            visited.load(std::sync::atomic::Ordering::Relaxed),
+            "expected an audit publication"
+        );
+        assert!(
+            result.is_ok(),
+            "the current audit uses its previously committed policy"
+        );
         assert!(matches!(check_paths(&gcx, &destination, [path.as_path()]),
             Err(PathCheckError::Denied(reason)) if reason.contains("tightened.txt")));
     }
@@ -917,7 +1041,10 @@ mod tests {
         let path = first.join("ordinary.txt");
         let destination = super::super::records::provider_destination("test/model");
         check_paths(&gcx, &destination, [path.as_path()]).unwrap();
-        assert_eq!(*gcx.documents_state.workspace_folders.lock().unwrap(), vec![first]);
+        assert_eq!(
+            *gcx.documents_state.workspace_folders.lock().unwrap(),
+            vec![first]
+        );
         check_paths(&gcx, &destination, [path.as_path()]).unwrap();
     }
 
@@ -975,23 +1102,39 @@ mod tests {
             root: alias,
             source_root: source,
         }]);
-        let old = PolicyLoad { policy: old_policy.clone(), ..Default::default() };
+        let old = PolicyLoad {
+            policy: old_policy.clone(),
+            ..Default::default()
+        };
         FilenameSnapshot::publish(&gcx, &old, &scope);
         let destination = super::super::records::provider_destination("test/model");
-        let denied = || matches!(
-            check_paths(&gcx, &destination, [source_path.as_path()]),
-            Err(PathCheckError::Denied(_))
-        );
+        let denied = || {
+            matches!(
+                check_paths(&gcx, &destination, [source_path.as_path()]),
+                Err(PathCheckError::Denied(_))
+            )
+        };
         assert!(denied());
 
         // The mapping removal and tightened rules are not committed separately.
         scope.mappings = Arc::default();
         let mut policy = (*old_policy).clone();
-        policy.blocked.push(source_path.to_string_lossy().into_owned());
-        let new = PolicyLoad { policy: Arc::new(policy), ..Default::default() };
-        assert!(denied(), "audit must retain the committed alias before publication");
+        policy
+            .blocked
+            .push(source_path.to_string_lossy().into_owned());
+        let new = PolicyLoad {
+            policy: Arc::new(policy),
+            ..Default::default()
+        };
+        assert!(
+            denied(),
+            "audit must retain the committed alias before publication"
+        );
         FilenameSnapshot::publish(&gcx, &new, &scope);
-        assert!(denied(), "audit must enforce the new policy after publication");
+        assert!(
+            denied(),
+            "audit must enforce the new policy after publication"
+        );
     }
 
     #[tokio::test]
@@ -1051,7 +1194,8 @@ mod tests {
         let result = tokio::time::timeout(std::time::Duration::from_secs(5), async {
             start.await.unwrap();
             (&mut audit).await
-        }).await;
+        })
+        .await;
         drop(held);
         let (allowed, denied) = match result {
             Ok(result) => result.unwrap(),
@@ -1061,6 +1205,8 @@ mod tests {
             }
         };
         allowed.unwrap();
-        assert!(matches!(denied, Err(PathCheckError::Denied(reason)) if reason.contains("blocked.txt")));
+        assert!(
+            matches!(denied, Err(PathCheckError::Denied(reason)) if reason.contains("blocked.txt"))
+        );
     }
 }

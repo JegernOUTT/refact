@@ -91,9 +91,7 @@ pub mod core_test_tools {
     use crate::at_commands::at_commands::AtCommandsContext;
     use crate::call_validation::ContextEnum;
     use crate::wiring::integrations::integr_abstract::IntegrationConfirmation;
-    use crate::tools::tools_description::{
-        Tool, ToolConfig, ToolDesc, ToolGroup, ToolGroupCategory,
-    };
+    use crate::tools::tools_description::{Tool, ToolConfig, ToolDesc, ToolGroup, ToolGroupCategory};
 
     /// The mirror, as a provider.
     pub struct CoreTestTools;
@@ -184,12 +182,18 @@ pub mod core_test_tools {
 
     impl DescriptorOnlyTool {
         pub(super) fn new(name: &'static str, config_path: String) -> Self {
-            Self { name, config_path }
+            Self {
+                name,
+                config_path,
+            }
         }
 
         fn descriptor(&self) -> &'static Descriptor {
             descriptors().get(self.name).unwrap_or_else(|| {
-                panic!("{} is missing from core_test_tool_descriptors.json", self.name)
+                panic!(
+                    "{} is missing from core_test_tool_descriptors.json",
+                    self.name
+                )
             })
         }
     }
@@ -218,7 +222,9 @@ pub mod core_test_tools {
         }
 
         fn has_config_path(&self) -> Option<String> {
-            self.descriptor().has_config_path.then(|| self.config_path.clone())
+            self.descriptor()
+                .has_config_path
+                .then(|| self.config_path.clone())
         }
 
         fn tool_depends_on(&self) -> Vec<String> {
@@ -247,7 +253,8 @@ pub mod core_test_tools {
             Box::new(crate::tools::tool_python::ToolPython::default()),
             Box::new(crate::tools::tool_shell::ToolShell {
                 cfg: crate::tools::tool_shell::SettingsShell {
-                    output_filter: crate::postprocessing::pp_command_output::OutputFilter::default(),
+                    output_filter: crate::postprocessing::pp_command_output::OutputFilter::default(
+                    ),
                 },
                 config_path: config_path.clone(),
             }),
@@ -382,9 +389,7 @@ pub mod core_test_tools {
 
         let system_tools = builtin_system_tools(config_path.clone(), &mut *moved);
 
-        let deep_analysis_tools: Vec<Box<dyn Tool + Send>> = vec![
-            moved("subagent"),
-        ];
+        let deep_analysis_tools: Vec<Box<dyn Tool + Send>> = vec![moved("subagent")];
 
         let knowledge_tools: Vec<Box<dyn Tool + Send>> = vec![
             Box::new(crate::tools::tool_activate_skill::ToolActivateSkill {
@@ -670,30 +675,61 @@ mod tests {
             .map(|desc| desc.name.clone())
             .collect();
         let moved = core_test_tools::descriptor_only_names();
-        for name in ["python", "shell", "create_textdoc", "cat", "glob", "wait", "agent_finish", "spawn_agent"] {
-            assert!(names.iter().any(|candidate| candidate == name), "{name} missing: {names:?}");
+        for name in [
+            "python",
+            "shell",
+            "create_textdoc",
+            "cat",
+            "glob",
+            "wait",
+            "agent_finish",
+            "spawn_agent",
+        ] {
+            assert!(
+                names.iter().any(|candidate| candidate == name),
+                "{name} missing: {names:?}"
+            );
             assert!(!moved.contains(&name), "{name} lives in core");
         }
         // These live above core: the agent tools in refact-agents-rt, the review, app and
         // schedule tools in refact-features.
-        for name in ["tree", "subagent", "chrome", "board_get", "manage_mcp", "search_pattern", "merge_agent", "agents_overview", "app", "review_open", "schedule"] {
+        for name in [
+            "tree",
+            "subagent",
+            "chrome",
+            "board_get",
+            "manage_mcp",
+            "search_pattern",
+            "merge_agent",
+            "agents_overview",
+            "app",
+            "review_open",
+            "schedule",
+        ] {
             assert!(moved.contains(&name), "{name}");
         }
         // The file records exactly the tools the mirror only describes, each in the catalog once.
-        let mut recorded: Vec<&str> =
-            core_test_tools::descriptors().keys().map(String::as_str).collect();
+        let mut recorded: Vec<&str> = core_test_tools::descriptors()
+            .keys()
+            .map(String::as_str)
+            .collect();
         recorded.sort_unstable();
         let mut expected = moved.clone();
         expected.sort_unstable();
         assert_eq!(recorded, expected);
         for name in &moved {
-            assert_eq!(names.iter().filter(|candidate| candidate == name).count(), 1, "{name}");
+            assert_eq!(
+                names.iter().filter(|candidate| candidate == name).count(),
+                1,
+                "{name}"
+            );
         }
     }
 
     #[test]
     fn descriptor_only_tools_report_their_recorded_metadata() {
-        let tools = core_test_tools::CoreTestTools.system_tools("/missing/builtin_tools.yaml".into());
+        let tools =
+            core_test_tools::CoreTestTools.system_tools("/missing/builtin_tools.yaml".into());
         let tool = |name: &str| {
             tools
                 .iter()
@@ -703,10 +739,14 @@ mod tests {
         // manage_mcp ignores its configuration file; clean_background_processes always asks.
         let config = tool("manage_mcp").config().unwrap();
         assert!(config.enabled && config.allow_parallel.is_none());
-        let rules = tool("clean_background_processes").confirm_deny_rules().unwrap();
+        let rules = tool("clean_background_processes")
+            .confirm_deny_rules()
+            .unwrap();
         assert_eq!(rules.ask_user, ["*"]);
         assert_eq!(
-            tool("clean_background_processes").has_config_path().as_deref(),
+            tool("clean_background_processes")
+                .has_config_path()
+                .as_deref(),
             Some("/missing/builtin_tools.yaml")
         );
     }

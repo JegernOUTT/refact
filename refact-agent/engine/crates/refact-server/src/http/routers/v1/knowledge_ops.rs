@@ -19,8 +19,7 @@ pub use crate::memories::{
     auto_link_memory, AUTO_LINK_MAX_LINKS, AUTO_LINK_MAX_TOTAL, AUTO_LINK_MIN_SCORE,
 };
 
-pub const VALID_STATUSES: &[&str] =
-    &["active", "proposed", "pinned", "archived", "deprecated"];
+pub const VALID_STATUSES: &[&str] = &["active", "proposed", "pinned", "archived", "deprecated"];
 
 fn sanitize_string(s: &str) -> String {
     s.chars()
@@ -93,7 +92,6 @@ pub struct RelinkStats {
     pub docs_updated: usize,
     pub links_added: usize,
 }
-
 
 pub async fn auto_link_all_memories(gcx: Arc<GlobalContext>) -> Result<RelinkStats, String> {
     let kg = build_knowledge_graph(gcx.clone()).await;

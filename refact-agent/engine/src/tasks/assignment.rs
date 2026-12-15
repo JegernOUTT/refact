@@ -230,10 +230,7 @@ fn assignment_path(task_dir: &Path, card_id: &str) -> Result<PathBuf, String> {
         .join(format!("{card_id}.json")))
 }
 
-pub fn require_no_dispatch_record(
-    task_dir: &Path,
-    card_id: &str,
-) -> Result<(), &'static str> {
+pub fn require_no_dispatch_record(task_dir: &Path, card_id: &str) -> Result<(), &'static str> {
     let unknown = "assignment state could not be verified; inspect the task's assignment records";
     let path = assignment_path(task_dir, card_id).map_err(|_| unknown)?;
     let parent = path.parent().ok_or(unknown)?;

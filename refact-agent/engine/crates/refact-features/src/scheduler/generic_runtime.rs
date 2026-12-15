@@ -45,7 +45,11 @@ pub async fn runtime(
     gcx: SharedGlobalContext,
     root: PathBuf,
 ) -> Result<Arc<GenericAutomationRuntime>, String> {
-    Ok(crate::apps::runtimes(&gcx).get(root, gcx.clone()).await?.generic.clone())
+    Ok(crate::apps::runtimes(&gcx)
+        .get(root, gcx.clone())
+        .await?
+        .generic
+        .clone())
 }
 
 impl GenericAutomationRuntime {
@@ -204,10 +208,20 @@ impl GenericAutomationRuntime {
         // with its credential step: once it wrote the approval it finishes, leaving the definition
         // as it was when the bindings are refused, whatever became of the caller.
         let (this, id, digest) = (self.clone(), id.to_string(), digest.to_string());
-        crate::owned::finish_detached("automation approval", &self.approvals, |ticket| async move {
-            this.apply_exact_gated(&id, expected_catalog_revision, expected_revision, &digest, &ticket)
+        crate::owned::finish_detached(
+            "automation approval",
+            &self.approvals,
+            |ticket| async move {
+                this.apply_exact_gated(
+                    &id,
+                    expected_catalog_revision,
+                    expected_revision,
+                    &digest,
+                    &ticket,
+                )
                 .await
-        })
+            },
+        )
         .await?;
         let result = self.tick().await;
         automation_changed();
@@ -1400,7 +1414,10 @@ mod tests {
             scheme: Some("Bearer".into()),
             expected_identity_revision: Some(metadata.identity_revision.clone()),
         };
-        let host = crate::apps::runtimes(&gcx).get(temp.path().into(), gcx.clone()).await.unwrap();
+        let host = crate::apps::runtimes(&gcx)
+            .get(temp.path().into(), gcx.clone())
+            .await
+            .unwrap();
         let mut definition = continuous_definition(false);
         definition.lifecycle = Lifecycle::OnDemand;
         definition.action = AutomationAction::Collect {
@@ -1548,7 +1565,10 @@ mod tests {
     async fn non_resuming_source_starts_this_session_but_not_on_host_rebuild() {
         let temp = crate::test_paths::tempdir();
         let gcx = crate::global_context::tests::make_test_gcx().await;
-        let host = crate::apps::runtimes(&gcx).get(temp.path().into(), gcx.clone()).await.unwrap();
+        let host = crate::apps::runtimes(&gcx)
+            .get(temp.path().into(), gcx.clone())
+            .await
+            .unwrap();
         let definition = continuous_definition(false);
         let document = host
             .generic
@@ -1569,7 +1589,10 @@ mod tests {
         crate::apps::runtimes(&gcx).shutdown().await;
         drop(host);
         // Real App host startup, with no document/UI fetch, must not recreate demand.
-        let host = crate::apps::runtimes(&gcx).get(temp.path().into(), gcx.clone()).await.unwrap();
+        let host = crate::apps::runtimes(&gcx)
+            .get(temp.path().into(), gcx.clone())
+            .await
+            .unwrap();
         host.generic.tick().await.unwrap();
         let id = GenericAutomationRuntime::source_id(&definition).unwrap();
         assert!(host
@@ -1632,7 +1655,10 @@ mod tests {
             release_rx.await.unwrap();
             socket.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 18\r\nConnection: close\r\n\r\n{\"forbidden\":true}").await.unwrap();
         });
-        let host = crate::apps::runtimes(&gcx).get(temp.path().into(), gcx.clone()).await.unwrap();
+        let host = crate::apps::runtimes(&gcx)
+            .get(temp.path().into(), gcx.clone())
+            .await
+            .unwrap();
         let mut definition = continuous_definition(true);
         definition.action = AutomationAction::Collect {
             driver: SourceDriver::HttpPoll {
@@ -1702,7 +1728,10 @@ mod tests {
     async fn invalid_catalog_blocks_source_publish_before_tick_and_recovery_requires_approval() {
         let temp = crate::test_paths::tempdir();
         let gcx = crate::global_context::tests::make_test_gcx().await;
-        let host = crate::apps::runtimes(&gcx).get(temp.path().into(), gcx.clone()).await.unwrap();
+        let host = crate::apps::runtimes(&gcx)
+            .get(temp.path().into(), gcx.clone())
+            .await
+            .unwrap();
         let definition = continuous_definition(true);
         let document = host
             .generic
@@ -1741,7 +1770,10 @@ mod tests {
         );
         crate::apps::runtimes(&gcx).shutdown().await;
         drop(host);
-        let host = crate::apps::runtimes(&gcx).get(temp.path().into(), gcx.clone()).await.unwrap();
+        let host = crate::apps::runtimes(&gcx)
+            .get(temp.path().into(), gcx.clone())
+            .await
+            .unwrap();
         assert_ne!(
             host.generic.status(&definition.id).unwrap(),
             Some(ReconcileStatus::Approved)
@@ -2146,9 +2178,10 @@ mod tests {
             let gcx = gcx.clone();
             tokio::spawn(async move { crate::apps::runtimes(&gcx).shutdown().await })
         };
-        eventually("the shutdown never waited for the approval it admitted", || {
-            host.generic.approvals.closings_waiting() == 1
-        })
+        eventually(
+            "the shutdown never waited for the approval it admitted",
+            || host.generic.approvals.closings_waiting() == 1,
+        )
         .await;
         assert!(
             !host.automation.closed_for_test().await,
@@ -2167,9 +2200,15 @@ mod tests {
         approvals.release();
         joined(shutdown).await.unwrap();
         // The approval ended before the shutdown returned, its rollback included.
-        assert!(!authorized(), "the approval's binding outlived the shutdown");
         assert!(
-            matches!(host.generic.status(&id), Ok(Some(ReconcileStatus::NeedsApproval))),
+            !authorized(),
+            "the approval's binding outlived the shutdown"
+        );
+        assert!(
+            matches!(
+                host.generic.status(&id),
+                Ok(Some(ReconcileStatus::NeedsApproval))
+            ),
             "the approval's definition approval outlived the shutdown"
         );
         assert!(host.automation.closed_for_test().await);
@@ -2266,16 +2305,22 @@ mod tests {
 
         /// The definition's exact approval, as a caller of its own.
         fn apply(&self) -> tokio::task::JoinHandle<Result<(), String>> {
-            let (generic, id, digest) =
-                (self.host.generic.clone(), self.definition.id.clone(), self.digest());
+            let (generic, id, digest) = (
+                self.host.generic.clone(),
+                self.definition.id.clone(),
+                self.digest(),
+            );
             let (catalog, revision) = (self.catalog, self.definition.revision);
             tokio::spawn(async move { generic.apply_exact(&id, catalog, revision, &digest).await })
         }
 
         /// The definition's endpoint approval, as a caller of its own.
         fn approve_endpoint(&self) -> tokio::task::JoinHandle<Result<(), String>> {
-            let (generic, id, digest) =
-                (self.host.generic.clone(), self.definition.id.clone(), self.digest());
+            let (generic, id, digest) = (
+                self.host.generic.clone(),
+                self.definition.id.clone(),
+                self.digest(),
+            );
             let (catalog, revision) = (self.catalog, self.definition.revision);
             tokio::spawn(async move {
                 generic
@@ -2320,7 +2365,10 @@ mod tests {
         /// Another engine sharing the source service compiles another definition into the source
         /// (the same driver and bindings; its policy carries that definition's digest).
         async fn replace_with_another_definition(&self) {
-            let AutomationAction::Collect { policy, .. } = &self.definition.action else {
+            let AutomationAction::Collect {
+                policy, ..
+            } = &self.definition.action
+            else {
                 unreachable!()
             };
             let mut compiled = policy.clone();
@@ -2363,7 +2411,10 @@ mod tests {
             .grants_for_test(PROJECT_SOURCE_OWNER, &c.source_id)
             .await
             .unwrap();
-        assert!(endpoint.is_none(), "the replaced configuration got the endpoint grant");
+        assert!(
+            endpoint.is_none(),
+            "the replaced configuration got the endpoint grant"
+        );
         crate::apps::runtimes(&c.gcx).shutdown().await;
     }
 
@@ -2442,9 +2493,10 @@ mod tests {
             let gcx = c.gcx.clone();
             tokio::spawn(async move { crate::apps::runtimes(&gcx).shutdown().await })
         };
-        eventually("the shutdown never waited for the admitted approval", || {
-            c.host.generic.approvals.closings_waiting() == 1
-        })
+        eventually(
+            "the shutdown never waited for the admitted approval",
+            || c.host.generic.approvals.closings_waiting() == 1,
+        )
         .await;
         credentials.release();
         // The credential step runs: it waits for its source, authorizes and checks.

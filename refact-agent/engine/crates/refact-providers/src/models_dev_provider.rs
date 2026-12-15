@@ -134,7 +134,11 @@ pub fn models_dev_model_selected(
     let provider_aliases = provider_aliases(provider_key, provider);
     provider.models.iter().any(|(model_key, model)| {
         model.id.trim() == model_id
-            && is_model_enabled(&enabled_set, &provider_aliases, &model_aliases(model_key, model))
+            && is_model_enabled(
+                &enabled_set,
+                &provider_aliases,
+                &model_aliases(model_key, model),
+            )
     })
 }
 

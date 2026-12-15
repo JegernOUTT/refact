@@ -369,7 +369,11 @@ pub async fn list_all_buddy_conversations_with_diagnostics(
 fn conversation_entry_from_value(val: &serde_json::Value, id: String) -> BuddyConversationEntry {
     let kind = conversation_kind(val);
     let flow = if kind == "setup" {
-        let field = if buddy_meta(val).is_some() { "mode" } else { "flow" };
+        let field = if buddy_meta(val).is_some() {
+            "mode"
+        } else {
+            "flow"
+        };
         val.get(field).and_then(serde_json::Value::as_str)
     } else {
         None

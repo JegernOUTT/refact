@@ -740,7 +740,10 @@ pub async fn handle_v1_buddy_conversations_create(
         .await
         .map_err(|e| ScratchError::new(StatusCode::INTERNAL_SERVER_ERROR, e))?;
 
-    let _ = app.buddy.buddy_events_tx.send(BuddyEvent::ConversationsChanged);
+    let _ = app
+        .buddy
+        .buddy_events_tx
+        .send(BuddyEvent::ConversationsChanged);
     let meta = BuddyConversationMeta {
         chat_id,
         title,
@@ -907,7 +910,10 @@ pub async fn handle_v1_buddy_conversations_create_setup(
         .await
         .map_err(|e| ScratchError::new(StatusCode::INTERNAL_SERVER_ERROR, e))?;
 
-    let _ = app.buddy.buddy_events_tx.send(BuddyEvent::ConversationsChanged);
+    let _ = app
+        .buddy
+        .buddy_events_tx
+        .send(BuddyEvent::ConversationsChanged);
 
     Ok(axum::Json(serde_json::json!({
         "chat_id": chat_id,

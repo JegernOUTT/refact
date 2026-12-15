@@ -203,14 +203,19 @@ async fn causal_trace_hides_events_not_cleared_for_model() {
     let guarded = dir.path().join("guarded.rs");
     let secret = format!("evidence:private-{}", uuid::Uuid::new_v4());
     let root = format!("decision:private-{}", uuid::Uuid::new_v4());
-    crate::privacy::save_privacy_policy(app.gcx.clone(), PrivacyPolicy {
-    zones: vec![Zone {
-        name: "guarded".into(),
-        patterns: vec![guarded.to_string_lossy().into_owned()],
-        send_to: vec!["other".into()],
-    }],
-    ..Default::default()
-    }).await.unwrap();
+    crate::privacy::save_privacy_policy(
+        app.gcx.clone(),
+        PrivacyPolicy {
+            zones: vec![Zone {
+                name: "guarded".into(),
+                patterns: vec![guarded.to_string_lossy().into_owned()],
+                send_to: vec!["other".into()],
+            }],
+            ..Default::default()
+        },
+    )
+    .await
+    .unwrap();
     record_event(
         dir.path(),
         &secret,

@@ -11,9 +11,7 @@ use crate::call_validation::{ChatMessage, ChatContent, ContextEnum};
 use crate::tools::tools_description::{Tool, ToolDesc, ToolSource, ToolSourceType};
 use crate::attention::{AttentionPriority, AttentionRequest};
 use refact_chat_api::{QuestionContract, QuestionKind};
-use crate::chat::types::{
-    PendingQuestion, PendingQuestionSet, PendingQuestionStatus,
-};
+use crate::chat::types::{PendingQuestion, PendingQuestionSet, PendingQuestionStatus};
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 struct QuestionItem {

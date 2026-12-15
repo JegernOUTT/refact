@@ -137,7 +137,12 @@ mod tests {
             .await;
         assert_eq!(catalog.mode_scope.as_ref(), Some(&catalog_scope));
         let pool = registry
-            .acquire_turn_tool_pool("agent", Some("test/model"), execution_scope.as_deref(), &catalog)
+            .acquire_turn_tool_pool(
+                "agent",
+                Some("test/model"),
+                execution_scope.as_deref(),
+                &catalog,
+            )
             .await;
         let pool = pool
             .expect("shipping pooled execution must be available")
@@ -465,7 +470,10 @@ mod tests {
         );
         let scope = ModeScope::Project(service.source_workspace_root().to_path_buf());
         assert_eq!(chat_mode_scope(&app.gcx, &before), Some(scope.clone()));
-        assert_eq!(context.lock().await.execution_scope_worktree().as_ref(), Some(worktree));
+        assert_eq!(
+            context.lock().await.execution_scope_worktree().as_ref(),
+            Some(worktree)
+        );
         assert_eq!(
             ModeScope::for_catalog(&app.gcx, Some(worktree.root.to_str().unwrap())),
             scope,
@@ -482,7 +490,10 @@ mod tests {
             .await
             .expect("ordinary continuation must not need the original owner's registry reference");
         let landed = landed.messages[0].content.content_text_only();
-        assert!(landed.contains("Landed, not verified"), "an advisory landing says so: {landed}");
+        assert!(
+            landed.contains("Landed, not verified"),
+            "an advisory landing says so: {landed}"
+        );
         assert!(!worktree.root.exists());
         assert_eq!(
             std::fs::read_to_string(service.source_workspace_root().join("landed")).unwrap(),
@@ -569,7 +580,10 @@ mod tests {
             required_checks_arg(&HashMap::from([("required_checks".to_string(), value)]))
         };
         assert_eq!(parse(Value::Null).unwrap(), Vec::<String>::new());
-        assert_eq!(parse(serde_json::json!("cargo check")).unwrap(), vec!["cargo check"]);
+        assert_eq!(
+            parse(serde_json::json!("cargo check")).unwrap(),
+            vec!["cargo check"]
+        );
         assert_eq!(
             parse(serde_json::json!([" cargo test ", ""])).unwrap(),
             vec!["cargo test"],
@@ -589,7 +603,12 @@ mod tests {
         let source = service.source_workspace_root().to_path_buf();
         let mut candidates = Vec::new();
         for (owner, file) in [("race-a", "001_a.sql"), ("race-b", "001_b.sql")] {
-            let meta = service.create_chat_worktree(owner).await.unwrap().worktree.meta;
+            let meta = service
+                .create_chat_worktree(owner)
+                .await
+                .unwrap()
+                .worktree
+                .meta;
             std::fs::create_dir_all(meta.root.join("migrations")).unwrap();
             std::fs::write(meta.root.join("migrations").join(file), "migration\n").unwrap();
             candidates.push(meta);
@@ -606,7 +625,10 @@ mod tests {
             .await
             .expect("the first candidate passes on the integrated tree");
         let landed = first.messages[0].content.content_text_only();
-        assert!(landed.contains("Required checks passed on the integrated tree"), "{landed}");
+        assert!(
+            landed.contains("Required checks passed on the integrated tree"),
+            "{landed}"
+        );
         assert!(source.join("migrations/001_a.sql").exists());
         let target_head = crate::worktrees::git::run_git(&source, &["rev-parse", "main"]).unwrap();
         let refusal = execute(&context, "worktree_merge", args(&candidates[1].id))
@@ -614,8 +636,14 @@ mod tests {
             .err()
             .expect("the second candidate fails on the moved target");
         assert!(refusal.contains("nothing was merged"), "{refusal}");
-        assert!(refusal.contains("test ! -e migrations/001_a.sql"), "{refusal}");
-        assert!(!source.join("migrations/001_b.sql").exists(), "the refused candidate did not land");
+        assert!(
+            refusal.contains("test ! -e migrations/001_a.sql"),
+            "{refusal}"
+        );
+        assert!(
+            !source.join("migrations/001_b.sql").exists(),
+            "the refused candidate did not land"
+        );
         assert_eq!(
             crate::worktrees::git::run_git(&source, &["rev-parse", "main"]).unwrap(),
             target_head,
@@ -642,12 +670,21 @@ mod tests {
         git(&["commit", "-m", "protect main"]);
         let mut candidates = Vec::new();
         for (owner, file) in [("policy-a", "001_a.sql"), ("policy-b", "001_b.sql")] {
-            let meta = service.create_chat_worktree(owner).await.unwrap().worktree.meta;
+            let meta = service
+                .create_chat_worktree(owner)
+                .await
+                .unwrap()
+                .worktree
+                .meta;
             std::fs::create_dir_all(meta.root.join("migrations")).unwrap();
             std::fs::write(meta.root.join("migrations").join(file), "migration\n").unwrap();
             candidates.push(meta);
         }
-        std::fs::write(candidates[1].root.join(LANDING_POLICY_PATH), "protected_targets: {}\n").unwrap();
+        std::fs::write(
+            candidates[1].root.join(LANDING_POLICY_PATH),
+            "protected_targets: {}\n",
+        )
+        .unwrap();
         let args = |id: &str| {
             let mut args = merge_args();
             args["worktree_id"] = Value::String(id.to_string());
@@ -658,7 +695,10 @@ mod tests {
             .await
             .expect("the first candidate passes the target's own check");
         let landed = first.messages[0].content.content_text_only();
-        assert!(landed.contains("Required checks passed on the integrated tree"), "{landed}");
+        assert!(
+            landed.contains("Required checks passed on the integrated tree"),
+            "{landed}"
+        );
         assert!(landed.contains(rule), "{landed}");
         let target_head = git(&["rev-parse", "main"]);
         let refusal = execute(&context, "worktree_merge", args(&candidates[1].id))
@@ -666,10 +706,19 @@ mod tests {
             .err()
             .expect("the second candidate fails the target's check on the moved target");
         assert!(refusal.contains(rule), "{refusal}");
-        assert!(!source.join("migrations/001_b.sql").exists(), "the refused candidate did not land");
-        assert_eq!(git(&["rev-parse", "main"]), target_head, "the refusal left the target untouched");
         assert!(
-            std::fs::read_to_string(source.join(LANDING_POLICY_PATH)).unwrap().contains(rule),
+            !source.join("migrations/001_b.sql").exists(),
+            "the refused candidate did not land"
+        );
+        assert_eq!(
+            git(&["rev-parse", "main"]),
+            target_head,
+            "the refusal left the target untouched"
+        );
+        assert!(
+            std::fs::read_to_string(source.join(LANDING_POLICY_PATH))
+                .unwrap()
+                .contains(rule),
             "the candidate could not drop the protection it was checked against"
         );
     }
@@ -1097,10 +1146,7 @@ async fn service_from_gcx(
 pub struct ToolWorktreeMerge;
 
 fn merge_input_schema(mut schema: Value) -> Value {
-    if let Some(properties) = schema
-        .get_mut("properties")
-        .and_then(Value::as_object_mut)
-    {
+    if let Some(properties) = schema.get_mut("properties").and_then(Value::as_object_mut) {
         properties.insert(
             "required_checks".to_string(),
             serde_json::json!({
@@ -1125,8 +1171,7 @@ fn check_self_merge_caller(
         || context.subchat_depth != 0
         || context.background_agent_id.is_some()
         || context.task_meta.is_some()
-        || crate::supervision::authority::native_edit_scope_for_chat(&context.chat_id)
-            .is_some()
+        || crate::supervision::authority::native_edit_scope_for_chat(&context.chat_id).is_some()
         || worktree.kind != "chat"
         || worktree.task_id.is_some()
         || worktree.card_id.is_some()

@@ -263,7 +263,10 @@ impl AutomationService {
             // A slot only the registry holds is idle: drop it once its service is gone.
             services.retain(|_, slot| {
                 Arc::strong_count(slot) > 1
-                    || slot.0.lock().is_ok_and(|service| service.strong_count() > 0)
+                    || slot
+                        .0
+                        .lock()
+                        .is_ok_and(|service| service.strong_count() > 0)
             });
             services.entry(root.clone()).or_default().clone()
         };
@@ -801,7 +804,10 @@ impl AutomationService {
         source.last_data = None;
         source.generation = uuid::Uuid::new_v4().to_string();
         let key = (app.into(), id.into());
-        if let Err(error) = self.journal.reconcile_app_source(app, id, &digest, &compiled) {
+        if let Err(error) = self
+            .journal
+            .reconcile_app_source(app, id, &digest, &compiled)
+        {
             self.emit(&key, source, SourceStatus::Error, None);
             return Err(error);
         }
@@ -883,8 +889,11 @@ impl AutomationService {
             }
             stop(source).await;
             let unchanged = match (&source.file_grant, &grant) {
-                (Some(old), Some(new)) => old.path == new.path
-                    && std::mem::discriminant(&old.rotation) == std::mem::discriminant(&new.rotation),
+                (Some(old), Some(new)) => {
+                    old.path == new.path
+                        && std::mem::discriminant(&old.rotation)
+                            == std::mem::discriminant(&new.rotation)
+                }
                 (None, None) => true,
                 _ => false,
             };
@@ -960,7 +969,9 @@ impl AutomationService {
         }
         stop(source).await;
         let unchanged = match (&source.endpoint_grant, &grant) {
-            (Some(old), Some(new)) => old.origin == new.origin && old.allowed_private_ips == new.allowed_private_ips,
+            (Some(old), Some(new)) => {
+                old.origin == new.origin && old.allowed_private_ips == new.allowed_private_ips
+            }
             (None, None) => true,
             _ => false,
         };
@@ -1627,7 +1638,11 @@ fn snapshot_row(key: &(String, String), source: &Source, include_latest: bool) -
         generation: source.generation.clone(),
         seq: source.seq,
         status: source.status.clone(),
-        data: if include_latest { source.last_data.clone() } else { None },
+        data: if include_latest {
+            source.last_data.clone()
+        } else {
+            None
+        },
         health: health(source),
         view_stamp: source.view_stamp(),
     }
@@ -3877,7 +3892,10 @@ mod tests {
         let first = first.join().unwrap().unwrap();
         let second = second.join().unwrap().unwrap();
         let third = third.join().unwrap().unwrap();
-        assert!(Arc::ptr_eq(&first, &second), "one project shares one service");
+        assert!(
+            Arc::ptr_eq(&first, &second),
+            "one project shares one service"
+        );
         assert!(!Arc::ptr_eq(&first, &third));
         assert_eq!(
             opens.load(Ordering::SeqCst),
@@ -4149,7 +4167,12 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(
-            service.source_snapshot("app", "secure").await.unwrap().app_revision.as_deref(),
+            service
+                .source_snapshot("app", "secure")
+                .await
+                .unwrap()
+                .app_revision
+                .as_deref(),
             Some("r2")
         );
         assert_ne!(
@@ -4169,7 +4192,10 @@ mod tests {
             Err("source config digest changed".to_string())
         );
         let (granted, endpoint) = service.grants_for_test("app", "secure").await.unwrap();
-        assert!(!granted && endpoint.is_none(), "the replacement was granted");
+        assert!(
+            !granted && endpoint.is_none(),
+            "the replacement was granted"
+        );
         // The approved configuration again: granted, with its endpoint grant persisted.
         service
             .configure("app", "r3".into(), vec![definition("events")])
@@ -4187,7 +4213,10 @@ mod tests {
             .unwrap();
         let (granted, endpoint) = service.grants_for_test("app", "secure").await.unwrap();
         assert!(granted);
-        assert_eq!(endpoint.map(|endpoint| endpoint.origin), Some(grant.origin.clone()));
+        assert_eq!(
+            endpoint.map(|endpoint| endpoint.origin),
+            Some(grant.origin.clone())
+        );
         let persisted = service
             .journal
             .source_state("app", "secure")

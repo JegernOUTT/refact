@@ -58,7 +58,10 @@ pub fn parse_skill_snapshot(
     source: &CommandSource,
 ) -> Result<SkillFull, SkillError> {
     if content.len() as u64 > crate::MAX_SKILL_BYTES {
-        return Err(SkillError::new(SkillErrorCode::TooLarge, "Draft exceeds 100 KiB"));
+        return Err(SkillError::new(
+            SkillErrorCode::TooLarge,
+            "Draft exceeds 100 KiB",
+        ));
     }
     parse_skill(content, dir_name, Path::new(""), source)
 }

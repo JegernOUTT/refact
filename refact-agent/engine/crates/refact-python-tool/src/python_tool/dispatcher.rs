@@ -339,10 +339,9 @@ impl NestedDispatcher {
                     .await;
                 if call.function.name == "agents_overview" {
                     if let Ok((messages, _)) = &mut outcome {
-                        if let Some(message) = messages
-                            .iter_mut()
-                            .find(|message| message.role == "tool" && message.tool_call_id == call.id)
-                        {
+                        if let Some(message) = messages.iter_mut().find(|message| {
+                            message.role == "tool" && message.tool_call_id == call.id
+                        }) {
                             record.summary = message
                                 .extra
                                 .remove("python_agents_overview_summary")
@@ -391,7 +390,10 @@ impl NestedDispatcher {
                     && self.config.tool_catalog.as_ref().is_some_and(|catalog| {
                         catalog.index.tools.iter().any(|tool| {
                             tool.name == "chrome"
-                                && matches!(tool.source.source_type, refact_tool_api::ToolSourceType::Builtin)
+                                && matches!(
+                                    tool.source.source_type,
+                                    refact_tool_api::ToolSourceType::Builtin
+                                )
                         })
                     })
                 {
@@ -413,9 +415,7 @@ impl NestedDispatcher {
                 } else {
                     PythonCallStatus::Failed
                 };
-                record.summary = if record.tool == "agents_overview"
-                    && !record.summary.is_empty()
-                {
+                record.summary = if record.tool == "agents_overview" && !record.summary.is_empty() {
                     record.summary.clone()
                 } else if record.status == PythonCallStatus::Failed
                     && super::render::is_scope_banner(&built.summary)
@@ -454,11 +454,7 @@ impl NestedDispatcher {
                 } else {
                     record.summary.push_str(" [diffs in tool result]");
                 }
-                Ok((
-                    HostResult::Ok(built.envelope),
-                    built.images,
-                    stopped,
-                ))
+                Ok((HostResult::Ok(built.envelope), built.images, stopped))
             }
             (Err(error), _) => Err(error),
         };
@@ -483,17 +479,18 @@ impl NestedDispatcher {
                 )
             }
         };
-        let mut outcome = self.finish_call(
-            seq,
-            record,
-            start,
-            &kwargs,
-            projection.map(|projection| &projection.kwargs),
-            result,
-            images,
-            stop_run,
-        )
-        .await;
+        let mut outcome = self
+            .finish_call(
+                seq,
+                record,
+                start,
+                &kwargs,
+                projection.map(|projection| &projection.kwargs),
+                result,
+                images,
+                stop_run,
+            )
+            .await;
         outcome.pending_reads = pending_reads;
         if outcome.record.status == PythonCallStatus::Ok {
             outcome.browser_project = browser_project;
@@ -799,11 +796,7 @@ impl NestedDispatcher {
         Ok(projected)
     }
 
-    async fn stage_run_log(
-        &self,
-        path: &std::path::Path,
-        output: &str,
-    ) -> Result<PathBuf, String> {
+    async fn stage_run_log(&self, path: &std::path::Path, output: &str) -> Result<PathBuf, String> {
         let folder = path.parent().ok_or("log path has no folder")?;
         tokio::fs::create_dir_all(folder)
             .await
@@ -880,7 +873,11 @@ impl NestedDispatcher {
                     })
                 }))
         {
-            return Err(("PermissionError", "MCP tools are disabled for this chat".into(), false));
+            return Err((
+                "PermissionError",
+                "MCP tools are disabled for this chat".into(),
+                false,
+            ));
         }
         if c.tool_catalog
             .as_ref()

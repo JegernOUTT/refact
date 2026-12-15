@@ -93,9 +93,13 @@ impl SendLedger {
             }
             receipt.disposition = match state {
                 SubmissionState::Queued => SendReceiptDisposition::Accepted,
-                SubmissionState::Preparing | SubmissionState::Saved => SendReceiptDisposition::Preparing,
+                SubmissionState::Preparing | SubmissionState::Saved => {
+                    SendReceiptDisposition::Preparing
+                }
                 SubmissionState::Dispatched => SendReceiptDisposition::Dispatched,
-                SubmissionState::Rejected | SubmissionState::Cancelled => SendReceiptDisposition::Rejected,
+                SubmissionState::Rejected | SubmissionState::Cancelled => {
+                    SendReceiptDisposition::Rejected
+                }
             };
             if state.is_terminal() {
                 self.trim_terminal();
@@ -131,8 +135,12 @@ impl SendLedger {
     }
 
     pub(crate) fn finish(&mut self, request_id: &str, disposition: SendReceiptDisposition) -> bool {
-        let Some(receipt) = self.receipts.get_mut(request_id) else { return false };
-        if Self::terminal(&receipt.disposition) { return false; }
+        let Some(receipt) = self.receipts.get_mut(request_id) else {
+            return false;
+        };
+        if Self::terminal(&receipt.disposition) {
+            return false;
+        }
         receipt.disposition = disposition;
         self.trim_terminal();
         true
@@ -177,13 +185,22 @@ impl SendLedger {
     }
 
     fn trim_terminal(&mut self) {
-        let retained = self.receipts.values().filter(|row| Self::terminal(&row.disposition)).count();
+        let retained = self
+            .receipts
+            .values()
+            .filter(|row| Self::terminal(&row.disposition))
+            .count();
         if retained <= SEND_DIGEST_CAPACITY {
             return;
         }
         let mut evict = retained - SEND_DIGEST_CAPACITY;
         self.digest_order.retain(|id| {
-            if evict > 0 && self.receipts.get(id).is_some_and(|row| Self::terminal(&row.disposition)) {
+            if evict > 0
+                && self
+                    .receipts
+                    .get(id)
+                    .is_some_and(|row| Self::terminal(&row.disposition))
+            {
                 self.receipts.remove(id);
                 evict -= 1;
                 false
@@ -199,7 +216,9 @@ impl ChatSession {
     pub(crate) fn publish_send_event(&mut self, event: SendEvent) {
         let (incarnation, send_seq, dirty) = {
             let state = self.settings.get_mut().unwrap();
-            let dirty = event.request_id().is_some_and(|id| state.sends.receipt(id).is_some());
+            let dirty = event
+                .request_id()
+                .is_some_and(|id| state.sends.receipt(id).is_some());
             state.sends.record(&event);
             state.sends.seq = state.sends.seq.saturating_add(1);
             (
@@ -208,7 +227,12 @@ impl ChatSession {
                 dirty,
             )
         };
-        if dirty && !matches!(event, SendEvent::SubmissionAccepted { .. } | SendEvent::SubmissionPreparing { .. }) {
+        if dirty
+            && !matches!(
+                event,
+                SendEvent::SubmissionAccepted { .. } | SendEvent::SubmissionPreparing { .. }
+            )
+        {
             self.increment_version();
         }
         self.emit(ChatEvent::SendEvent {

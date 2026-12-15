@@ -1372,9 +1372,7 @@ pub(crate) async fn commit_adopted_goal(
 }
 
 /// Settle the live attempt once its turn has ended and the goal is no longer pursued.
-pub async fn settle_finished_adopted_run(
-    session_arc: &Arc<tokio::sync::Mutex<ChatSession>>,
-) {
+pub async fn settle_finished_adopted_run(session_arc: &Arc<tokio::sync::Mutex<ChatSession>>) {
     let owner = {
         let mut session = session_arc.lock().await;
         let pursuing = !session.closed
@@ -1634,7 +1632,9 @@ mod adoption_tests {
         let simplified = dunce::simplified(&canonical);
         let path = store_path(&canonical).unwrap();
         let project = ProjectKey::new(crate::coordination::roots::project_identity(&canonical));
-        let store = CoordinationStore::open(&path, &Default::default()).await.unwrap();
+        let store = CoordinationStore::open(&path, &Default::default())
+            .await
+            .unwrap();
         let access = store.authorize(project.clone());
         let key = WorkKey::goal("existing:base");
         let original = store
@@ -1645,7 +1645,10 @@ mod adoption_tests {
 
         let (store, access) = open_store(simplified).await.unwrap();
         assert_eq!(access.project(), &project);
-        assert_eq!(store.get_goal_work(&access, &key).await.unwrap(), Some(original));
+        assert_eq!(
+            store.get_goal_work(&access, &key).await.unwrap(),
+            Some(original)
+        );
         store.close().await.unwrap();
     }
 
@@ -1702,10 +1705,13 @@ mod adoption_tests {
         let dir = tempfile::tempdir().unwrap();
         let root = tokio::fs::canonicalize(dir.path()).await.unwrap();
         let gcx = privacy_context(&root).await;
-        crate::privacy::save_privacy_policy(gcx.clone(), refact_privacy::PrivacyPolicy {
-            enabled: Some(false),
-            ..Default::default()
-        })
+        crate::privacy::save_privacy_policy(
+            gcx.clone(),
+            refact_privacy::PrivacyPolicy {
+                enabled: Some(false),
+                ..Default::default()
+            },
+        )
         .await
         .unwrap();
         let (healthy, broken) = (root.join("healthy"), root.join("broken"));
@@ -1723,13 +1729,18 @@ mod adoption_tests {
         let destination = GoalDestination::test(&gcx, "other/model");
         let (healthy_store, broken_store) =
             (store_path(&healthy).unwrap(), store_path(&broken).unwrap());
-        destination.check(&healthy_store, Some(&state)).expect("a healthy project's goal");
+        destination
+            .check(&healthy_store, Some(&state))
+            .expect("a healthy project's goal");
         assert!(destination.check(&broken_store, Some(&state)).is_err());
         // The dispatch fence judges a source-less goal run the same way.
         let provider = crate::privacy::records::provider_destination("other/model");
         let dispatch = |store: &Path| {
             crate::privacy::filename_filter::check_paths_with_provenance(
-                &gcx, &provider, [store], false,
+                &gcx,
+                &provider,
+                [store],
+                false,
             )
         };
         dispatch(&healthy_store).expect("a healthy goal run dispatches");
@@ -2221,10 +2232,7 @@ pub(crate) async fn install_working_copy_for_test(
 /// Retains the goal of the saved chat `chat_id` as unassigned project work, as removing that chat
 /// while keeping its work does.
 #[cfg(any(test, feature = "test-support"))]
-pub async fn retain_saved_goal_for_test(
-    app: &AppState,
-    chat_id: &str,
-) -> (PathBuf, WorkKey) {
+pub async fn retain_saved_goal_for_test(app: &AppState, chat_id: &str) -> (PathBuf, WorkKey) {
     let saved = trajectories::load_trajectory_for_chat(app.gcx.clone(), chat_id)
         .await
         .expect("the chat is saved");

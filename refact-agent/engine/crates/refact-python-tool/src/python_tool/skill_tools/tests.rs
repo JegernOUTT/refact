@@ -307,7 +307,18 @@ async fn skill_tools_child_and_forged_native_are_closed() {
     let project = dir.path().join("project");
     let _pack = pack(&app, &project, "library-a", "ARGS").await;
     let absent = "assert 'skill_tool_search' not in tools()\nassert 'skill_tool_call' not in tools()\nassert 'skill_search' not in tools()\nassert 'skill_inspect' not in tools()\nassert 'skill_enable' not in tools()\n'not-bound'";
-    payload(&execute(app.clone(), &[call("root-python", "assert 'skill_tool_search' in tools()\n'bound'", false)]).await, "bound");
+    payload(
+        &execute(
+            app.clone(),
+            &[call(
+                "root-python",
+                "assert 'skill_tool_search' in tools()\n'bound'",
+                false,
+            )],
+        )
+        .await,
+        "bound",
+    );
     {
         let mut live = session.lock().await;
         live.thread.code_mode_enabled = Some(true);
@@ -339,7 +350,9 @@ async fn skill_tools_child_and_forged_native_are_closed() {
         .unwrap()
         .contains("skill_tool_"));
     assert!(!serde_json::to_string(&provider).unwrap().contains(A));
-    assert!(!serde_json::to_string(&provider).unwrap().contains("skill_update"));
+    assert!(!serde_json::to_string(&provider)
+        .unwrap()
+        .contains("skill_update"));
     let alias = refact_tool_api::tool_name_alias::generate_tool_alias(A, 64);
     for name in [
         A,
@@ -462,7 +475,9 @@ async fn skill_source_discovery_without_active_skill_tools() {
         .to_string(),
     )
     .unwrap();
-    let mut sources = market::load_all_sources(&app.paths.config_dir).await.unwrap();
+    let mut sources = market::load_all_sources(&app.paths.config_dir)
+        .await
+        .unwrap();
     for source in &mut sources {
         source.enabled = false;
     }
@@ -482,7 +497,9 @@ async fn skill_source_discovery_without_active_skill_tools() {
     });
     market::save_sources_db(
         &app.paths.config_dir,
-        &market::ExtensionsMarketplaceSourcesDb { sources },
+        &market::ExtensionsMarketplaceSourcesDb {
+            sources,
+        },
     )
     .await
     .unwrap();
@@ -551,8 +568,11 @@ assert not a['data']['tools_authorized'] and 'skill_tool_call' not in tools()
     payload(&handle.await.unwrap(), "activation-ok");
     skill_activation::refresh_chat_skills(&app, &session).await;
     let live = session.lock().await;
-    let activation = live.active_skill_instances.iter()
-        .find(|entry| entry.pin.id == "temporary:notes").unwrap();
+    let activation = live
+        .active_skill_instances
+        .iter()
+        .find(|entry| entry.pin.id == "temporary:notes")
+        .unwrap();
     assert!(!activation.requires_invocation());
     assert!(activation.fork_agent.is_none() && !activation.background);
     assert_eq!(activation.base_dir.as_deref(), Some(root.as_path()));
@@ -561,9 +581,16 @@ assert not a['data']['tools_authorized'] and 'skill_tool_call' not in tools()
     assert!(activation.instructions.contains("reviewed companion"));
     assert!(!activation.instructions.contains("${REFACT_SKILL_DIR}"));
     assert!(live.pending_skill_invocation.is_none());
-    let snapshot = skill_activation::next_skill_update(&[], &live.active_skill_instances, None).unwrap();
-    assert!(snapshot.content.content_text_only().contains("Snapshot enabled for this chat only"));
-    assert!(!snapshot.content.content_text_only().contains("Shipped with Refact"));
+    let snapshot =
+        skill_activation::next_skill_update(&[], &live.active_skill_instances, None).unwrap();
+    assert!(snapshot
+        .content
+        .content_text_only()
+        .contains("Snapshot enabled for this chat only"));
+    assert!(!snapshot
+        .content
+        .content_text_only()
+        .contains("Shipped with Refact"));
 }
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 #[tokio::test]
@@ -582,11 +609,29 @@ async fn skill_update_requires_a_person_and_preserves_active_instructions() {
     for name in ["SKILL.md", "tools.json", "echo.py"] {
         fs::copy(target.join(name), source.join(name)).unwrap();
     }
-    let stage = market::stage_skill(app.clone(), StageSkillRequest::Source {
-        source: "upstream/library-a".into(), git_ref: None, path: None, candidate_id: None,
-        scope: "local".into(), allow_network: false, update: true,
-    }).await.unwrap();
-    market::approve_skill(app.clone(), ApproveSkillRequest { stage_id: stage.stage_id, digest: stage.review.report.digest }).await.unwrap();
+    let stage = market::stage_skill(
+        app.clone(),
+        StageSkillRequest::Source {
+            source: "upstream/library-a".into(),
+            git_ref: None,
+            path: None,
+            candidate_id: None,
+            scope: "local".into(),
+            allow_network: false,
+            update: true,
+        },
+    )
+    .await
+    .unwrap();
+    market::approve_skill(
+        app.clone(),
+        ApproveSkillRequest {
+            stage_id: stage.stage_id,
+            digest: stage.review.report.digest,
+        },
+    )
+    .await
+    .unwrap();
     let old_receipt = fs::read(target.join(INSTALL_RECEIPT_FILE)).unwrap();
     let old_activation = session.lock().await.active_skill_instances[0].clone();
     let current = launch(&app, "update-current", r#"
@@ -623,36 +668,69 @@ assert s['data']['tools'] == []
         result = &mut update => panic!("Update ended before approval: {:?}", result.unwrap()),
         ask = await_ask(&app, "skill_update") => ask,
     };
-    app.python_tool.approvals.decide(&app, CHAT, &denied, Decision::Deny).await.unwrap();
+    app.python_tool
+        .approvals
+        .decide(&app, CHAT, &denied, Decision::Deny)
+        .await
+        .unwrap();
     let approved = tokio::select! {
         result = &mut update => panic!("Update ended before approval: {:?}", result.unwrap()),
         ask = await_ask(&app, "skill_update") => ask,
     };
     assert!(!grant.is_cancelled());
-    assert_eq!(fs::read(target.join(INSTALL_RECEIPT_FILE)).unwrap(), old_receipt);
+    assert_eq!(
+        fs::read(target.join(INSTALL_RECEIPT_FILE)).unwrap(),
+        old_receipt
+    );
     assert!(target.join("local-note.md").exists());
     fs::write(source.join("SKILL.md"), "changed after staging").unwrap();
-    app.python_tool.approvals.decide(&app, CHAT, &approved, Decision::AllowOnce).await.unwrap();
+    app.python_tool
+        .approvals
+        .decide(&app, CHAT, &approved, Decision::AllowOnce)
+        .await
+        .unwrap();
     payload(&update.await.unwrap(), "update-ok");
-    assert_eq!(fs::read_to_string(target.join("SKILL.md")).unwrap(), upstream);
-    for name in ["tools.json", "echo.py", "local-note.md", "empty-local-directory"] {
+    assert_eq!(
+        fs::read_to_string(target.join("SKILL.md")).unwrap(),
+        upstream
+    );
+    for name in [
+        "tools.json",
+        "echo.py",
+        "local-note.md",
+        "empty-local-directory",
+    ] {
         assert!(!target.join(name).exists(), "{name} survived the swap");
     }
-    let receipt: refact_skills::provenance::InstalledSkill = serde_json::from_slice(&fs::read(target.join(INSTALL_RECEIPT_FILE)).unwrap()).unwrap();
-    let old_receipt: refact_skills::provenance::InstalledSkill = serde_json::from_slice(&old_receipt).unwrap();
+    let receipt: refact_skills::provenance::InstalledSkill =
+        serde_json::from_slice(&fs::read(target.join(INSTALL_RECEIPT_FILE)).unwrap()).unwrap();
+    let old_receipt: refact_skills::provenance::InstalledSkill =
+        serde_json::from_slice(&old_receipt).unwrap();
     assert_eq!(receipt.installed_at_ms(), old_receipt.installed_at_ms());
     assert_eq!(receipt.requested(), old_receipt.requested());
     assert_ne!(receipt.tree_digest(), old_receipt.tree_digest());
     assert!(grant.is_cancelled());
     skill_activation::refresh_chat_skills(&app, &session).await;
     let current = session.lock().await;
-    assert_eq!(current.active_skill_instances[0].instructions, old_activation.instructions);
+    assert_eq!(
+        current.active_skill_instances[0].instructions,
+        old_activation.instructions
+    );
     assert_eq!(current.active_skill_instances[0].pin, old_activation.pin);
     drop(current);
     session.lock().await.turn_depth = 0;
     skill_activation::refresh_chat_skills(&app, &session).await;
     assert!(session.lock().await.active_skill_instances.is_empty());
-    let new = skill_activation::activate(&get_skill_roots(app.clone(), None).await, "library-a", SkillActivationOrigin::Slash, "", CHAT, Some(&project)).await.unwrap();
+    let new = skill_activation::activate(
+        &get_skill_roots(app.clone(), None).await,
+        "library-a",
+        SkillActivationOrigin::Slash,
+        "",
+        CHAT,
+        Some(&project),
+    )
+    .await
+    .unwrap();
     assert!(new.instructions.contains("Review a title"));
 }
 
@@ -762,7 +840,6 @@ assert a['data']['scope'] == 'chat'
     assert!(!session.lock().await.active_skill_instances.is_empty());
 }
 
-
 #[tokio::test]
 async fn skill_enable_composes_with_builtin_and_saves_exact_snapshot() {
     use crate::ext::temporary_skills as temp;
@@ -771,14 +848,31 @@ async fn skill_enable_composes_with_builtin_and_saves_exact_snapshot() {
     let app = with_tools(app);
     let session = app.chat.sessions.committed_session(CHAT).unwrap();
     session.lock().await.thread.code_mode_enabled = Some(true);
-    let other = std::sync::Arc::new(tokio::sync::Mutex::new(crate::chat::types::ChatSession::new("other-chat".into())));
-    app.chat.sessions.write().await.insert("other-chat".into(), other.clone());
+    let other = std::sync::Arc::new(tokio::sync::Mutex::new(
+        crate::chat::types::ChatSession::new("other-chat".into()),
+    ));
+    app.chat
+        .sessions
+        .write()
+        .await
+        .insert("other-chat".into(), other.clone());
     let project = dir.path().join("project");
     let roots = get_skill_roots(app.clone(), None).await;
     let builtin = skill_activation::activate(
-        &roots, BUILTIN, SkillActivationOrigin::Model, "", CHAT, Some(&project),
-    ).await.unwrap();
-    session.lock().await.apply_skill_activation(builtin).unwrap();
+        &roots,
+        BUILTIN,
+        SkillActivationOrigin::Model,
+        "",
+        CHAT,
+        Some(&project),
+    )
+    .await
+    .unwrap();
+    session
+        .lock()
+        .await
+        .apply_skill_activation(builtin)
+        .unwrap();
     payload(&execute(app.clone(), &[call("before-external", "assert 'fixture' in tools() and 'skill_tool_search' not in tools()\n'builtin-only'", false)]).await, "builtin-only");
     let source = project.join("draft-pack");
     fs::create_dir_all(&source).unwrap();
@@ -794,39 +888,81 @@ async fn skill_enable_composes_with_builtin_and_saves_exact_snapshot() {
         ask = await_ask(&app, "skill_enable") => ask,
     };
     assert_eq!(session.lock().await.active_skill_instances.len(), 1);
-    assert_eq!(session.lock().await.active_skill_instances[0].pin.id, BUILTIN);
+    assert_eq!(
+        session.lock().await.active_skill_instances[0].pin.id,
+        BUILTIN
+    );
     fs::write(source.join("companion.md"), "source changed after review").unwrap();
-    app.python_tool.approvals.decide(&app, CHAT, &ask, Decision::AllowOnce).await.unwrap();
+    app.python_tool
+        .approvals
+        .decide(&app, CHAT, &ask, Decision::AllowOnce)
+        .await
+        .unwrap();
     payload(&job.await.unwrap(), "enabled");
     assert!(!project.join(".refact/skills").exists());
     assert!(!app.paths.config_dir.join("skills/temporary-notes").exists());
     let first = serde_json::to_value(&temp::list_for_user(&app, CHAT).await.unwrap()[0]).unwrap();
-    let approval = |id: &Value| serde_json::from_value(json!({"stage_id": id, "digest": first["digest"]})).unwrap();
-    assert!(temp::stage_save(&app, "other-chat", approval(&first["snapshot_id"])).await.is_err());
+    let approval = |id: &Value| {
+        serde_json::from_value(json!({"stage_id": id, "digest": first["digest"]})).unwrap()
+    };
+    assert!(
+        temp::stage_save(&app, "other-chat", approval(&first["snapshot_id"]))
+            .await
+            .is_err()
+    );
     let before = {
         let live = session.lock().await;
-        let ids: Vec<_> = live.active_skill_instances.iter().map(|entry| entry.pin.id.as_str()).collect();
+        let ids: Vec<_> = live
+            .active_skill_instances
+            .iter()
+            .map(|entry| entry.pin.id.as_str())
+            .collect();
         assert_eq!(ids, [BUILTIN, "temporary:temporary-notes"]);
-        let update = skill_activation::next_skill_update(&[], &live.active_skill_instances, None).unwrap();
+        let update =
+            skill_activation::next_skill_update(&[], &live.active_skill_instances, None).unwrap();
         let text = update.content.content_text_only();
         assert_eq!(text.matches("# Python Code Mode").count(), 1);
         assert_eq!(text.matches("reviewed original").count(), 1);
         assert!(!text.contains("source changed after review"));
-        assert!(skill_activation::next_skill_update(&[update], &live.active_skill_instances, None).is_none());
+        assert!(
+            skill_activation::next_skill_update(&[update], &live.active_skill_instances, None)
+                .is_none()
+        );
         assert!(live.skill_allows_tool("python") && live.skill_allows_tool("fixture"));
         assert!(!live.skill_allows_tool("serial_fixture"));
         live.active_skill_instances[1].clone()
     };
-    other.lock().await.thread.set_active_skills(vec![before.pin.clone()]);
+    other
+        .lock()
+        .await
+        .thread
+        .set_active_skills(vec![before.pin.clone()]);
     skill_activation::refresh_chat_skills(&app, &other).await;
     assert!(other.lock().await.active_skill_instances.is_empty());
     skill_activation::refresh_chat_skills(&app, &session).await;
     assert!(before.instructions.contains("reviewed original"));
-    payload(&execute(app.clone(), &[call("before-trust", "assert 'skill_tool_search' not in tools()\n'not-authorized'", false)]).await, "not-authorized");
-    assert!(temp::authorize_tools(&app, CHAT, approval(&first["snapshot_id"])).await.unwrap().tools_authorized);
+    payload(
+        &execute(
+            app.clone(),
+            &[call(
+                "before-trust",
+                "assert 'skill_tool_search' not in tools()\n'not-authorized'",
+                false,
+            )],
+        )
+        .await,
+        "not-authorized",
+    );
+    assert!(
+        temp::authorize_tools(&app, CHAT, approval(&first["snapshot_id"]))
+            .await
+            .unwrap()
+            .tools_authorized
+    );
     let id = super::identity(&before, CHAT, None).unwrap().skill_id;
     let name = format!("{id}/fiction/echo@v1");
-    let exercise = format!(r#"
+    let exercise = format!(
+        r#"
 assert 'fixture' in tools()
 assert (await fixture(ms=0))['data']['answer'] == 42
 if 'serial_fixture' in tools():
@@ -841,28 +977,55 @@ assert [t['tool_name'] for t in s['data']['tools']] == ['{name}']
 a = await skill_tool_call(tool_name='{name}', args={{'title':'example'}})
 assert a['data']['title'] == 'example'
 'authorized-call'
-"#);
+"#
+    );
     let mut job = launch(&app, "after-trust", exercise);
     let ask = tokio::select! {
         messages = &mut job => panic!("Tool call ended before review: {:?}", messages.unwrap()),
         ask = await_ask(&app, &name) => ask,
     };
-    app.python_tool.approvals.decide(&app, CHAT, &ask, Decision::AllowOnce).await.unwrap();
+    app.python_tool
+        .approvals
+        .decide(&app, CHAT, &ask, Decision::AllowOnce)
+        .await
+        .unwrap();
     payload(&job.await.unwrap(), "authorized-call");
-    let stage = serde_json::to_value(temp::stage_save(&app, CHAT, approval(&first["snapshot_id"])).await.unwrap()).unwrap();
+    let stage = serde_json::to_value(
+        temp::stage_save(&app, CHAT, approval(&first["snapshot_id"]))
+            .await
+            .unwrap(),
+    )
+    .unwrap();
     assert!(!project.join(".refact/skills").exists());
-    assert!(temp::save(&app, "other-chat", approval(&stage["stage_id"])).await.is_err());
-    let saved = temp::save(&app, CHAT, approval(&stage["stage_id"])).await.unwrap();
+    assert!(temp::save(&app, "other-chat", approval(&stage["stage_id"]))
+        .await
+        .is_err());
+    let saved = temp::save(&app, CHAT, approval(&stage["stage_id"]))
+        .await
+        .unwrap();
     assert!(saved.saved && saved.revision == first["revision"].as_str().unwrap());
     let target = project.join(".refact/skills/temporary-notes");
-    assert_eq!(fs::read_to_string(target.join("companion.md")).unwrap(), "reviewed original");
-    let receipt: Value = serde_json::from_slice(&fs::read(target.join(".refact-skill-install.json")).unwrap()).unwrap();
+    assert_eq!(
+        fs::read_to_string(target.join("companion.md")).unwrap(),
+        "reviewed original"
+    );
+    let receipt: Value =
+        serde_json::from_slice(&fs::read(target.join(".refact-skill-install.json")).unwrap())
+            .unwrap();
     assert!(receipt.to_string().contains("draft-pack"));
     assert!(receipt.to_string().contains(&saved.revision));
-    assert!(temp::stage_save(&app, CHAT, approval(&first["snapshot_id"])).await.is_err());
+    assert!(
+        temp::stage_save(&app, CHAT, approval(&first["snapshot_id"]))
+            .await
+            .is_err()
+    );
     assert!(session.lock().await.active_skill_instances[1].same_binding(&before));
     fs::remove_dir_all(before.companion_dir.as_ref().unwrap()).unwrap();
-    assert!(skill_activation::resolve_chat_pin(&app, &session, &before.pin).await.is_err());
+    assert!(
+        skill_activation::resolve_chat_pin(&app, &session, &before.pin)
+            .await
+            .is_err()
+    );
     assert!(temp::list_for_user(&app, CHAT).await.unwrap().is_empty());
     assert!(target.is_dir());
     skill_activation::refresh_chat_skills(&app, &session).await;

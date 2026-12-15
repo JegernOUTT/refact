@@ -1,11 +1,18 @@
 use super::*;
 use crate::wiring::buddy::{chat_reaction as maybe_enqueue_chat_reaction, AcceptedUserMessage};
 use crate::chat::browser_context;
-use crate::chat::generation::{prepare_session_preamble_and_knowledge, start_generation_with_enrichment};
-use crate::chat::handlers::instant_settings::{published_caps, verify_session_locked, PinnedOrdinary, SendPin};
+use crate::chat::generation::{
+    prepare_session_preamble_and_knowledge, start_generation_with_enrichment,
+};
+use crate::chat::handlers::instant_settings::{
+    published_caps, verify_session_locked, PinnedOrdinary, SendPin,
+};
 use crate::chat::{browser_decisions, delivery, session, trajectories, types};
 use crate::ext::hooks::HookEvent;
-use crate::ext::hooks_runner::{ControlVerdict, HookPayload, PromptHookCaptureError, PromptHookCheck, PromptHookView, run_pinned_prompt_hooks};
+use crate::ext::hooks_runner::{
+    ControlVerdict, HookPayload, PromptHookCaptureError, PromptHookCheck, PromptHookView,
+    run_pinned_prompt_hooks,
+};
 use crate::ext::skill_activation::Activation;
 use crate::ext::slash_expand::expand_slash_command;
 use refact_buddy_core::user_action::UserAction;
@@ -180,7 +187,11 @@ mod companion_command_gate_tests {
             });
             live.set_planner_pause("fixture".into(), None);
             let live = Arc::new(AMutex::new(live));
-            app.chat.sessions.write().await.insert(chat_id, live.clone());
+            app.chat
+                .sessions
+                .write()
+                .await
+                .insert(chat_id, live.clone());
             let context = QueueCommandContext::for_test(app, live.clone(), "question");
             admit_test_pin(&context).await;
             let mut events = live.lock().await.subscribe();
@@ -189,8 +200,13 @@ mod companion_command_gate_tests {
             let mut send = Box::pin(COMPANION_PREPARATION_GATE.scope(
                 (after_append, entered.clone(), release.clone()),
                 Box::pin(handle_user_message(
-                    &context, serde_json::json!("What happened?"), vec![], vec![], false,
-                    Some("client-question".into()), vec![],
+                    &context,
+                    serde_json::json!("What happened?"),
+                    vec![],
+                    vec![],
+                    false,
+                    Some("client-question".into()),
+                    vec![],
                 )),
             ));
             assert!(futures::poll!(&mut send).is_pending());
@@ -198,22 +214,42 @@ mod companion_command_gate_tests {
             {
                 let mut session = live.lock().await;
                 session.set_title("New title".into(), true);
-                assert_eq!(session.messages.iter().any(|m| m.role == "user"), after_append);
+                assert_eq!(
+                    session.messages.iter().any(|m| m.role == "user"),
+                    after_append
+                );
                 if source_changed_at.is_some() {
-                    session.thread.buddy_meta.as_mut().unwrap().source_created_at = Some("new-incarnation".into());
+                    session
+                        .thread
+                        .buddy_meta
+                        .as_mut()
+                        .unwrap()
+                        .source_created_at = Some("new-incarnation".into());
                 }
             }
             release.notify_one();
             let outcome = send.await;
             let session = live.lock().await;
-            let user_messages: Vec<_> = session.messages.iter().filter(|m| m.role == "user").collect();
+            let user_messages: Vec<_> = session
+                .messages
+                .iter()
+                .filter(|m| m.role == "user")
+                .collect();
             if after_append {
-                assert!(matches!(outcome, QueueCommandOutcome::AppendedWithoutDispatch));
+                assert!(matches!(
+                    outcome,
+                    QueueCommandOutcome::AppendedWithoutDispatch
+                ));
                 assert!(!session.has_pending_settings_dispatch());
                 assert_eq!(user_messages.len(), 1);
-                assert_eq!(user_messages[0].content.content_text_only(), "What happened?");
+                assert_eq!(
+                    user_messages[0].content.content_text_only(),
+                    "What happened?"
+                );
                 assert!(session.messages.iter().any(|m| m.role == "error"
-                    && m.content.content_text_only().contains("Companion source or model changed")));
+                    && m.content
+                        .content_text_only()
+                        .contains("Companion source or model changed")));
             } else if source_changed_at.is_some() {
                 assert!(matches!(outcome, QueueCommandOutcome::Continue));
                 assert!(user_messages.is_empty());
@@ -231,8 +267,14 @@ mod companion_command_gate_tests {
             } else {
                 assert!(matches!(outcome, QueueCommandOutcome::Finished));
                 assert_eq!(user_messages.len(), 1);
-                assert_eq!(user_messages[0].content.content_text_only(), "What happened?");
-                assert_eq!(user_messages[0].extra[CLIENT_MESSAGE_ID_EXTRA_KEY], "client-question");
+                assert_eq!(
+                    user_messages[0].content.content_text_only(),
+                    "What happened?"
+                );
+                assert_eq!(
+                    user_messages[0].extra[CLIENT_MESSAGE_ID_EXTRA_KEY],
+                    "client-question"
+                );
                 assert!(session.has_pending_settings_dispatch());
             }
         }
@@ -327,7 +369,11 @@ pub(super) async fn handle_selected_command(
         supervision_guard: request.supervision_guard,
         board_operation: AMutex::new(board_operation),
     };
-    if let ChatCommand::GoalControl { action, work: None } = &request.command {
+    if let ChatCommand::GoalControl {
+        action,
+        work: None,
+    } = &request.command
+    {
         if let Some(outcome) = handle_adopted_goal_control(&context, action).await {
             return outcome;
         }
@@ -684,8 +730,10 @@ pub(super) async fn handle_selected_command(
                 return QueueCommandOutcome::Continue;
             }
             let enrichment = prepare_session_preamble_and_knowledge(
-                context.app.clone(), context.session_arc.clone(),
-            ).await;
+                context.app.clone(),
+                context.session_arc.clone(),
+            )
+            .await;
             if aborted_before_start_generation(&context.session_arc).await {
                 return QueueCommandOutcome::Continue;
             }
@@ -775,29 +823,25 @@ async fn handle_set_goal(
     let result = {
         let mut session = session_arc.lock().await;
         let chat_id = session.chat_id.clone();
-        match crate::supervision::authority::with_command_guard(
-            supervision_guard,
-            &chat_id,
-            || {
-                let budget = budget.map(|budget| {
-                    if supervision_guard.is_some() {
-                        GoalBudget {
-                            supervised: true,
-                            ..budget
-                        }
-                    } else {
-                        budget.without_hard_limits()
+        match crate::supervision::authority::with_command_guard(supervision_guard, &chat_id, || {
+            let budget = budget.map(|budget| {
+                if supervision_guard.is_some() {
+                    GoalBudget {
+                        supervised: true,
+                        ..budget
                     }
-                });
-                Ok(handle_set_goal_command(
-                    &mut session,
-                    content,
-                    budget,
-                    criteria,
-                    plan,
-                ))
-            },
-        ) {
+                } else {
+                    budget.without_hard_limits()
+                }
+            });
+            Ok(handle_set_goal_command(
+                &mut session,
+                content,
+                budget,
+                criteria,
+                plan,
+            ))
+        }) {
             Ok(result) => result,
             Err(error) => {
                 reject_guard(&mut session, &request_id, error);
@@ -903,18 +947,20 @@ async fn handle_adopted_goal_control(
         session.project_goal_run.is_some()
     };
     let result = match (action.trim().to_ascii_lowercase().as_str(), running) {
-        ("resume", false) => match crate::coordination::scope::operator_caller(&context.app).await {
-            Ok(caller) => {
-                Box::pin(crate::chat::goal_retention::resume_saved_receiver_goal(
-                    &context.app,
-                    session_arc,
-                    &caller.source_root,
-                    None,
-                ))
-                .await
+        ("resume", false) => {
+            match crate::coordination::scope::operator_caller(&context.app).await {
+                Ok(caller) => {
+                    Box::pin(crate::chat::goal_retention::resume_saved_receiver_goal(
+                        &context.app,
+                        session_arc,
+                        &caller.source_root,
+                        None,
+                    ))
+                    .await
+                }
+                Err(_) => Err("No authorized project is available".to_string()),
             }
-            Err(_) => Err("No authorized project is available".to_string()),
-        },
+        }
         ("resume", true) => Err("The adopted goal is already running in this chat".to_string()),
         (_, false) => Err(crate::chat::goal_retention::ADOPTED_GOAL_NOT_RUNNING.to_string()),
         (_, true) => return None,
@@ -937,11 +983,9 @@ async fn handle_goal_control(context: &QueueCommandContext, action: String) -> Q
     let result = {
         let mut session = session_arc.lock().await;
         let chat_id = session.chat_id.clone();
-        match crate::supervision::authority::with_command_guard(
-            supervision_guard,
-            &chat_id,
-            || Ok(handle_goal_control_command(&mut session, action)),
-        ) {
+        match crate::supervision::authority::with_command_guard(supervision_guard, &chat_id, || {
+            Ok(handle_goal_control_command(&mut session, action))
+        }) {
             Ok(result) => result,
             Err(error) => {
                 reject_guard(&mut session, &request_id, error);
@@ -1414,10 +1458,8 @@ async fn handle_answer_questions(
     let staged_at = {
         let mut session = session_arc.lock().await;
         let chat_id = session.chat_id.clone();
-        match crate::supervision::authority::with_command_guard(
-            supervision_guard,
-            &chat_id,
-            || match response {
+        match crate::supervision::authority::with_command_guard(supervision_guard, &chat_id, || {
+            match response {
                 Some(response) => session.submit_question_response(
                     &tool_call_id,
                     asked_at_ms.ok_or("question instance timestamp required")?,
@@ -1430,8 +1472,8 @@ async fn handle_answer_questions(
                     resolution_id.clone(),
                     asked_at_ms,
                 ),
-            },
-        ) {
+            }
+        }) {
             Ok(true) => {
                 if !request_id.starts_with("attention-timeout:") {
                     let waiter = format!("{chat_id}:{tool_call_id}");
@@ -1503,16 +1545,14 @@ async fn handle_answer_questions(
     {
         let mut session = session_arc.lock().await;
         let chat_id = session.chat_id.clone();
-        if let Err(error) = crate::supervision::authority::with_command_guard(
-            supervision_guard,
-            &chat_id,
-            || {
+        if let Err(error) =
+            crate::supervision::authority::with_command_guard(supervision_guard, &chat_id, || {
                 note_user_turn_resets_goal_pursuit(&mut session);
                 session.live_diagnostics.accept(staged_at);
                 session.set_runtime_state(SessionState::Generating, None);
                 Ok(())
-            },
-        ) {
+            })
+        {
             reject_guard(&mut session, &resolution_id, error);
             return QueueCommandOutcome::Continue;
         }
@@ -2398,13 +2438,22 @@ async fn handle_browser_context_decision(
             Ok(owner) => owner,
             Err(reason) => {
                 reject_unappended_send(&mut session, &pin.request_id, reason.into());
-                reject_guard(&mut session, request_id, format!("Browser decision was not applied: {reason}"));
+                reject_guard(
+                    &mut session,
+                    request_id,
+                    format!("Browser decision was not applied: {reason}"),
+                );
                 session.mark_persisted_runtime_changed();
                 session.set_runtime_state(SessionState::Idle, None);
                 return QueueCommandOutcome::Continue;
             }
         };
-        let mut pin = session.settings.get_mut().unwrap().take_preparing(request_id).unwrap();
+        let mut pin = session
+            .settings
+            .get_mut()
+            .unwrap()
+            .take_preparing(request_id)
+            .unwrap();
         pin.refresh_before_preparation(&session, caps);
         let prompt = user_message_with_client_message_id(
             parse_content_with_attachments(&pending.content, &pending.attachments),
@@ -2482,15 +2531,20 @@ async fn handle_browser_context_decision(
     browser_context::commit_browser_cursors(app.gcx.clone(), &browser_chat_id).await;
     maybe_save_trajectory_background(app.clone(), session_arc.clone());
     context.release_board_operation().await;
-    let outcome = crate::chat::request_timing::ACTIVE.scope(timing.clone(), async {
-        let enrichment = prepare_session_preamble_and_knowledge(app.clone(), session_arc.clone()).await;
-        if aborted_before_start_generation(&session_arc).await {
-            return QueueCommandOutcome::Continue;
-        }
-        start_generation_with_enrichment(app.clone(), session_arc.clone(), enrichment).await;
-        QueueCommandOutcome::Finished
-    }).await;
-    if let Some(timing) = timing { timing.finish(); }
+    let outcome = crate::chat::request_timing::ACTIVE
+        .scope(timing.clone(), async {
+            let enrichment =
+                prepare_session_preamble_and_knowledge(app.clone(), session_arc.clone()).await;
+            if aborted_before_start_generation(&session_arc).await {
+                return QueueCommandOutcome::Continue;
+            }
+            start_generation_with_enrichment(app.clone(), session_arc.clone(), enrichment).await;
+            QueueCommandOutcome::Finished
+        })
+        .await;
+    if let Some(timing) = timing {
+        timing.finish();
+    }
     outcome
 }
 
@@ -2662,7 +2716,12 @@ async fn handle_user_message(
                     return QueueCommandOutcome::AppendedWithoutDispatch;
                 }
             };
-            let mut pin = session.settings.get_mut().unwrap().take_preparing(&context.request_id).unwrap();
+            let mut pin = session
+                .settings
+                .get_mut()
+                .unwrap()
+                .take_preparing(&context.request_id)
+                .unwrap();
             pin.refresh_before_preparation(&session, caps);
             session.attach_send_dispatch(pin);
             session.live_diagnostics.accept(std::time::Instant::now());
@@ -2784,16 +2843,26 @@ async fn handle_user_message(
             suppress_auto_enrichment,
             client_message_id,
             app_context_ids,
-        )).await {
+        ))
+        .await
+        {
             Ok(prepared) => prepared,
             Err(error) => {
-                reject_unappended_send(&mut *context.session_arc.lock().await, &context.request_id, error);
+                reject_unappended_send(
+                    &mut *context.session_arc.lock().await,
+                    &context.request_id,
+                    error,
+                );
                 return QueueCommandOutcome::Continue;
             }
         }
     };
     if let Some(error) = &prepared.skill_error {
-        reject_unappended_send(&mut *context.session_arc.lock().await, &context.request_id, error.clone());
+        reject_unappended_send(
+            &mut *context.session_arc.lock().await,
+            &context.request_id,
+            error.clone(),
+        );
         return QueueCommandOutcome::Continue;
     }
     if appended.is_none()
@@ -2865,7 +2934,12 @@ impl CompanionSendScope {
 /// Identity and execution ownership, not a fence on ordinary reply settings.
 struct SendScope {
     companion: Option<CompanionSendScope>,
-    owner: (Option<refact_chat_api::TaskMeta>, bool, Option<String>, Option<String>),
+    owner: (
+        Option<refact_chat_api::TaskMeta>,
+        bool,
+        Option<String>,
+        Option<String>,
+    ),
     project: Option<std::path::PathBuf>,
     worktree: Option<WorktreeMeta>,
     execution: Arc<AtomicBool>,
@@ -2900,7 +2974,13 @@ impl SendScope {
         if self.companion != CompanionSendScope::capture(&session.thread) {
             return Err("Companion source or model changed while preparing the question; retry");
         }
-        let worktree_key = |w: &WorktreeMeta| (w.id.clone(), w.root.clone(), w.source_workspace_root.clone());
+        let worktree_key = |w: &WorktreeMeta| {
+            (
+                w.id.clone(),
+                w.root.clone(),
+                w.source_workspace_root.clone(),
+            )
+        };
         if session.runner_lease.is_some()
             || session.runtime.interruption.is_some()
             || self.incarnation != session.settings_revision().incarnation()
@@ -2926,21 +3006,34 @@ fn verify_preparing_send(
     scope: &SendScope,
     pin: &SendPin,
 ) -> Result<crate::chat::session::SessionOwnerGuard, &'static str> {
-    let owner = context.app.chat.sessions.owner_guard(&session.chat_id)
+    let owner = context
+        .app
+        .chat
+        .sessions
+        .owner_guard(&session.chat_id)
         .filter(|owner| owner.is_owner(&context.session_arc))
         .ok_or("Conversation changed while preparing Send; retry")?;
     let verified = verify_session_locked(&context.app, &context.session_arc, session, pin, false);
-    let verified = verified.map_err(|reason| match reason {
-        "scope_changed" | "settings_incarnation_changed" => "Conversation changed while preparing Send; retry",
-        "engine_stopping" => "Engine is stopping",
-        "send_interrupted" => "Send was interrupted",
-        other => other,
-    }).and_then(|_| scope.check(&context.app, session, pin)).and_then(|_| {
-        session.settings.lock().unwrap().preparing_pin(&context.request_id)
-            .is_some_and(|current| Arc::ptr_eq(&current.compression_cap, &pin.compression_cap))
-            .then_some(())
-            .ok_or("Send is no longer active; retry")
-    });
+    let verified = verified
+        .map_err(|reason| match reason {
+            "scope_changed" | "settings_incarnation_changed" => {
+                "Conversation changed while preparing Send; retry"
+            }
+            "engine_stopping" => "Engine is stopping",
+            "send_interrupted" => "Send was interrupted",
+            other => other,
+        })
+        .and_then(|_| scope.check(&context.app, session, pin))
+        .and_then(|_| {
+            session
+                .settings
+                .lock()
+                .unwrap()
+                .preparing_pin(&context.request_id)
+                .is_some_and(|current| Arc::ptr_eq(&current.compression_cap, &pin.compression_cap))
+                .then_some(())
+                .ok_or("Send is no longer active; retry")
+        });
     verified.map(|()| owner)
 }
 
@@ -3029,34 +3122,53 @@ async fn run_send_prompt_hooks(
         serde_json::Value::String(s) => s.clone(),
         other => serde_json::to_string(other).unwrap_or_default(),
     };
-    let payload = HookPayload::new(&HookEvent::UserPromptSubmit, chat_id, view.project_dir().to_owned())
-        .with_user_prompt(prompt_text)
-        .credited_to(Some(activity_owner));
+    let payload = HookPayload::new(
+        &HookEvent::UserPromptSubmit,
+        chat_id,
+        view.project_dir().to_owned(),
+    )
+    .with_user_prompt(prompt_text)
+    .credited_to(Some(activity_owner));
     let progress_pending = AtomicBool::new(false);
-    let verdict = run_pinned_prompt_hooks(app.clone(), view, payload, async {
-        progress_pending.store(turn_id.is_some(), Ordering::Relaxed);
-    }, || async {
-        let mut current = session_arc.lock().await;
-        let owner = app.chat.sessions.owner_guard(&current.chat_id)
-            .filter(|owner| owner.is_owner(session_arc))
-            .ok_or(PromptHookCheck::Stale)?;
-        if scope.check(app, &current, pin).is_err()
-            || appended.is_some_and(|(batch, content)| {
-                !batch.contains_user_prompt(&current, content)
-                    || (batch.quarantined && batch.quarantined_indices(&current).is_none())
-            })
-            || !crate::chat::handlers::instant_settings::admission_scope_open(&current)
-            || !current.settings.lock().unwrap().preparing_pin(&context.request_id).is_some_and(|candidate| {
-                Arc::ptr_eq(&candidate.compression_cap, &pin.compression_cap)
-            })
-        {
-            return Err(PromptHookCheck::Stale);
-        }
-        if let Some(id) = turn_id.filter(|_| progress_pending.swap(false, Ordering::Relaxed)) {
-            current.advance_turn_progress(id, refact_chat_api::TurnProgressStage::Hooks);
-        }
-        Ok((current, owner))
-    }).await;
+    let verdict = run_pinned_prompt_hooks(
+        app.clone(),
+        view,
+        payload,
+        async {
+            progress_pending.store(turn_id.is_some(), Ordering::Relaxed);
+        },
+        || async {
+            let mut current = session_arc.lock().await;
+            let owner = app
+                .chat
+                .sessions
+                .owner_guard(&current.chat_id)
+                .filter(|owner| owner.is_owner(session_arc))
+                .ok_or(PromptHookCheck::Stale)?;
+            if scope.check(app, &current, pin).is_err()
+                || appended.is_some_and(|(batch, content)| {
+                    !batch.contains_user_prompt(&current, content)
+                        || (batch.quarantined && batch.quarantined_indices(&current).is_none())
+                })
+                || !crate::chat::handlers::instant_settings::admission_scope_open(&current)
+                || !current
+                    .settings
+                    .lock()
+                    .unwrap()
+                    .preparing_pin(&context.request_id)
+                    .is_some_and(|candidate| {
+                        Arc::ptr_eq(&candidate.compression_cap, &pin.compression_cap)
+                    })
+            {
+                return Err(PromptHookCheck::Stale);
+            }
+            if let Some(id) = turn_id.filter(|_| progress_pending.swap(false, Ordering::Relaxed)) {
+                current.advance_turn_progress(id, refact_chat_api::TurnProgressStage::Hooks);
+            }
+            Ok((current, owner))
+        },
+    )
+    .await;
     crate::chat::request_timing::mark(crate::chat::request_timing::Stage::HookVerdict);
     match verdict {
         Ok(ControlVerdict::Allow) => Ok(()),
@@ -3065,7 +3177,10 @@ async fn run_send_prompt_hooks(
             "Prompt hooks cannot rewrite the submitted message".into(),
         )),
         Err(PromptHookCheck::Cancelled) => Err(PromptSendFailure::Cancelled),
-        Err(reason) => Err(PromptSendFailure::Preflight(format!("Could not verify prompt hooks: {}", reason.message()))),
+        Err(reason) => Err(PromptSendFailure::Preflight(format!(
+            "Could not verify prompt hooks: {}",
+            reason.message()
+        ))),
     }
 }
 
@@ -3085,11 +3200,19 @@ async fn prepare_user_message(
     if let Some(text) = content.as_str() {
         let (scope, chat_id) = {
             let session = session_arc.lock().await;
-            (crate::worktrees::scope::ExecutionScope::from_thread(&session.thread), session.chat_id.clone())
+            (
+                crate::worktrees::scope::ExecutionScope::from_thread(&session.thread),
+                session.chat_id.clone(),
+            )
         };
         let remote_slash = crate::ext::slash_expand::remote_slash_parts(text).is_some();
-        let expanded = if remote_slash && (context.native_guard.is_some() || context.supervision_guard.is_some()
-            || context.request_id.starts_with(refact_chat_history::history_gates::ENGINE_REQUEST_PREFIX)) {
+        let expanded = if remote_slash
+            && (context.native_guard.is_some()
+                || context.supervision_guard.is_some()
+                || context
+                    .request_id
+                    .starts_with(refact_chat_history::history_gates::ENGINE_REQUEST_PREFIX))
+        {
             Err("MCP skills require direct user invocation".into())
         } else {
             expand_slash_command(app.clone(), text, scope.as_ref(), &chat_id).await
@@ -3267,7 +3390,9 @@ async fn handle_oversized_browser_context(
                     client_message_id: client_message_id.clone(),
                     context_files: context_files.clone(),
                     suppress_auto_enrichment,
-                    skill_activation: skill_activation.as_ref().map(|activation| activation.pin.clone()),
+                    skill_activation: skill_activation
+                        .as_ref()
+                        .map(|activation| activation.pin.clone()),
                 };
                 let event = ChatEvent::BrowserContextOversize {
                     total_bytes: action_bytes + console_bytes + network_bytes + mutation_bytes,
@@ -3302,13 +3427,14 @@ async fn park_browser_decision(
 ) {
     let request_id = &context.request_id;
     let mut session = context.session_arc.lock().await;
-    let _owner = match verify_preparing_send(context, &session, &preparation.scope, &preparation.pin) {
-        Ok(owner) => owner,
-        Err(reason) => {
-            reject_unappended_send(&mut session, request_id, reason.into());
-            return;
-        }
-    };
+    let _owner =
+        match verify_preparing_send(context, &session, &preparation.scope, &preparation.pin) {
+            Ok(owner) => owner,
+            Err(reason) => {
+                reject_unappended_send(&mut session, request_id, reason.into());
+                return;
+            }
+        };
     let progress = session.turn_progress();
     if progress.map(|progress| progress.turn_id.get()) != preparation.turn_id
         || progress.is_some_and(|progress| progress.stage.is_terminal())
@@ -4289,7 +4415,10 @@ mod recovery_acceptance_regressions {
         let model = crate::chat::install_test_send_caps(&context.app).await;
         let (mut events, history) = {
             let session = context.session_arc.lock().await;
-            (session.subscribe(), serde_json::to_value(&session.messages).unwrap())
+            (
+                session.subscribe(),
+                serde_json::to_value(&session.messages).unwrap(),
+            )
         };
         let _publication = context.app.gcx.caps_state.write().await;
         let outcome = tokio::time::timeout(
@@ -4340,10 +4469,7 @@ mod recovery_acceptance_regressions {
         use refact_core::recovery::RecoveryState;
 
         let context = context("cold-recovery-override").await;
-        crate::client_state::refresh::publish_current_modes_for_test(
-            &context.app.gcx,
-        )
-        .await;
+        crate::client_state::refresh::publish_current_modes_for_test(&context.app.gcx).await;
         {
             let mut live = context.session_arc.lock().await;
             live.thread.mode = "ask".into();
@@ -4353,7 +4479,10 @@ mod recovery_acceptance_regressions {
             ]);
         }
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let endpoint = format!("http://{}/v1/chat/completions", listener.local_addr().unwrap());
+        let endpoint = format!(
+            "http://{}/v1/chat/completions",
+            listener.local_addr().unwrap()
+        );
         configure_local_test_models(&context.app.gcx, endpoint).await;
         assert!(context.app.gcx.published_chat_caps.load().is_none());
         let discovery = context.app.gcx.caps_state.read().await.reading_lock.clone();
@@ -4363,8 +4492,11 @@ mod recovery_acceptance_regressions {
             let mut record = waiting_recovery();
             record.state = RecoveryState::NeedsAction;
             session.update_recovery(Some(record));
-            (session.subscribe(), serde_json::to_value(&session.messages).unwrap(),
-             session.thread.model.clone())
+            (
+                session.subscribe(),
+                serde_json::to_value(&session.messages).unwrap(),
+                session.thread.model.clone(),
+            )
         };
         let retry = |id: &str, model: &str| {
             Box::pin(handle_queue_command(
@@ -4388,16 +4520,21 @@ mod recovery_acceptance_regressions {
                 },
             ))
         };
-        let invalid = tokio::time::timeout(std::time::Duration::from_secs(5),
-                                            retry("invalid-model", "test/missing"))
-            .await
-            .expect("cold recovery validation must not wait for discovery");
+        let invalid = tokio::time::timeout(
+            std::time::Duration::from_secs(5),
+            retry("invalid-model", "test/missing"),
+        )
+        .await
+        .expect("cold recovery validation must not wait for discovery");
         assert!(matches!(invalid, QueueCommandOutcome::Continue));
         assert!(context.app.gcx.published_chat_caps.load().is_some());
         let mut rejection = None;
         while let Ok(raw) = events.try_recv() {
-            if let ChatEvent::Ack { client_request_id, accepted: false, result } =
-                serde_json::from_str::<EventEnvelope>(&raw).unwrap().event
+            if let ChatEvent::Ack {
+                client_request_id,
+                accepted: false,
+                result,
+            } = serde_json::from_str::<EventEnvelope>(&raw).unwrap().event
             {
                 if client_request_id == "invalid-model" {
                     rejection = result;
@@ -4405,8 +4542,13 @@ mod recovery_acceptance_regressions {
             }
         }
         let rejection = rejection.unwrap();
-        assert!(rejection["error"].as_str().unwrap().starts_with("Model 'test/missing' not found."),
-                "{rejection}");
+        assert!(
+            rejection["error"]
+                .as_str()
+                .unwrap()
+                .starts_with("Model 'test/missing' not found."),
+            "{rejection}"
+        );
         {
             let session = context.session_arc.lock().await;
             assert_eq!(session.thread.model, model);
@@ -4415,12 +4557,15 @@ mod recovery_acceptance_regressions {
         }
         // Exercise the valid override without reusing the publication from the invalid command.
         context.app.gcx.published_chat_caps.store(None);
-        let (hits, provider) = serve_statuses(listener, vec![(200, None, "data: [DONE]\n\n")]).await;
+        let (hits, provider) =
+            serve_statuses(listener, vec![(200, None, "data: [DONE]\n\n")]).await;
         let _provider = tokio_util::task::AbortOnDropHandle::new(provider);
-        let accepted = tokio::time::timeout(std::time::Duration::from_secs(10),
-                                            retry("valid-model", "test/first"))
-            .await
-            .expect("a configured model retry must finish");
+        let accepted = tokio::time::timeout(
+            std::time::Duration::from_secs(10),
+            retry("valid-model", "test/first"),
+        )
+        .await
+        .expect("a configured model retry must finish");
         assert!(matches!(accepted, QueueCommandOutcome::Finished));
         assert_eq!(context.session_arc.lock().await.thread.model, "test/first");
         assert_eq!(hits.load(Ordering::SeqCst), 1);
@@ -4434,14 +4579,22 @@ mod recovery_acceptance_regressions {
 
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let (app, session_arc) = generation_fixture(listener.local_addr().unwrap()).await;
-        let (hits, provider) = serve_statuses(listener, vec![
-            (401, None, r#"{"error":{"message":"invalid api key"}}"#),
-            (200, None, concat!(
+        let (hits, provider) = serve_statuses(
+            listener,
+            vec![
+                (401, None, r#"{"error":{"message":"invalid api key"}}"#),
+                (
+                    200,
+                    None,
+                    concat!(
                 "data: {\"choices\":[{\"index\":0,\"delta\":{\"content\":\"Recovered\"}}]}\n\n",
                 "data: {\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"stop\"}]}\n\n",
                 "data: [DONE]\n\n",
-            )),
-        ]).await;
+            ),
+                ),
+            ],
+        )
+        .await;
         let provider = tokio_util::task::AbortOnDropHandle::new(provider);
         let deadline = std::time::Duration::from_secs(10);
         tokio::time::timeout(deadline, start_generation(app.clone(), session_arc.clone()))
@@ -4453,8 +4606,12 @@ mod recovery_acceptance_regressions {
             let record = session.runtime.recovery.as_ref().unwrap();
             assert_eq!(record.state, RecoveryState::NeedsAction);
             assert!(session.thread.auto_compact_enabled_effective());
-            (session.thread.model.clone(), record.run_id.clone(), record.revision,
-                serde_json::to_value(&session.messages).unwrap())
+            (
+                session.thread.model.clone(),
+                record.run_id.clone(),
+                record.revision,
+                serde_json::to_value(&session.messages).unwrap(),
+            )
         };
         let retry = |id: &str, model: String| {
             Box::pin(handle_queue_command(
@@ -4478,7 +4635,8 @@ mod recovery_acceptance_regressions {
         let mut events = session_arc.lock().await.subscribe();
         let _publication = app.gcx.caps_state.write().await;
         let invalid = tokio::time::timeout(deadline, retry("invalid-model", "test/missing".into()))
-            .await.unwrap();
+            .await
+            .unwrap();
         assert!(matches!(invalid, QueueCommandOutcome::Continue));
         let mut unknown_model_rejected = false;
         while let Ok(raw) = events.try_recv() {
@@ -4495,13 +4653,17 @@ mod recovery_acceptance_regressions {
         assert!(unknown_model_rejected);
         {
             let session = session_arc.lock().await;
-            assert_eq!(session.runtime.recovery.as_ref().unwrap().revision, revision);
+            assert_eq!(
+                session.runtime.recovery.as_ref().unwrap().revision,
+                revision
+            );
             assert_eq!(serde_json::to_value(&session.messages).unwrap(), history);
             assert_eq!(session.thread.model, model);
         }
         assert_eq!(hits.load(Ordering::SeqCst), 1);
         let valid = tokio::time::timeout(deadline, retry("valid-model", model))
-            .await.expect("eligible recovery must finish without the caps writer");
+            .await
+            .expect("eligible recovery must finish without the caps writer");
         assert!(matches!(valid, QueueCommandOutcome::Finished));
         assert_eq!(hits.load(Ordering::SeqCst), 2);
         provider.await.unwrap();
@@ -5073,7 +5235,8 @@ mod recovery_acceptance_regressions {
             None,
             vec![],
         )
-        .await.unwrap();
+        .await
+        .unwrap();
         assert!(add_user_messages(&context, prepared).await);
         let session = context.session_arc.lock().await;
         assert!(session.runtime.recovery.is_none());

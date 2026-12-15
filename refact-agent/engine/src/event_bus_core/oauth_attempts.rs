@@ -159,12 +159,7 @@ impl OAuthAttempts {
         Ok(id)
     }
 
-    pub async fn cancel(
-        &self,
-        gcx: &GlobalContext,
-        provider: &str,
-        session: Option<&str>,
-    ) -> bool {
+    pub async fn cancel(&self, gcx: &GlobalContext, provider: &str, session: Option<&str>) -> bool {
         let mut active = self.active.lock().await;
         if !active.get(provider).is_some_and(|attempt| {
             session.is_none_or(|id| id == attempt.session || id == attempt.id)

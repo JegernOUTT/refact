@@ -453,7 +453,9 @@ mod tests {
                 ..Default::default()
             };
             row.upsert_background_agent(agent.clone());
-            row.emit(refact_chat_api::ChatEvent::BackgroundAgentUpdated { agent });
+            row.emit(refact_chat_api::ChatEvent::BackgroundAgentUpdated {
+                agent,
+            });
         }
         assert_eq!(
             next(&mut work).await["sessions"][0]["agents"][0]["progress"],

@@ -845,7 +845,8 @@ impl ExecRegistry {
     }
 
     fn bump_revision(&self) {
-        self.revision_tx.send_modify(|rev| *rev = rev.wrapping_add(1));
+        self.revision_tx
+            .send_modify(|rev| *rev = rev.wrapping_add(1));
     }
 
     pub fn subscribe_output(&self) -> broadcast::Receiver<ExecOutputChunk> {
@@ -899,8 +900,12 @@ impl ExecRegistry {
         transcript_limit_bytes: usize,
     ) -> ExecProcessSnapshot {
         let process_id = meta.process_id.clone();
-        let record =
-            ExecProcessRecord::new(meta, transcript_limit_bytes, false, self.spill_root.as_deref());
+        let record = ExecProcessRecord::new(
+            meta,
+            transcript_limit_bytes,
+            false,
+            self.spill_root.as_deref(),
+        );
         let snapshot = record.snapshot.clone();
         let mut records = self.records.lock().await;
         match records.get(&process_id) {

@@ -206,7 +206,8 @@ async fn daemon_inline_skill_update_omits_host_directory() {
     const ID: &str = "relative-inline";
     const ARGUMENTS: &str = "'two words' '雪の café'";
     const BODY: &str = "INLINE-BODY: <$ARGUMENTS[0]> <$ARGUMENTS[1]>";
-    const COMPANION: &str = "INLINE-COMPANION: synthetic notes\n\n  indentation and Unicode: 雪\nend";
+    const COMPANION: &str =
+        "INLINE-COMPANION: synthetic notes\n\n  indentation and Unicode: 雪\nend";
     const FOLLOW_UP: &str = "Continue with those notes.";
 
     assert!(e2e_enabled());
@@ -227,19 +228,28 @@ async fn daemon_inline_skill_update_omits_host_directory() {
     // and include-expanded body before argument substitution, all length-prefixed.
     let expanded = format!("{BODY}\n{COMPANION}");
     let mut digest = Sha256::new();
-    for bytes in [manifest.as_os_str().as_encoded_bytes(), raw.as_bytes(), expanded.as_bytes()] {
+    for bytes in [
+        manifest.as_os_str().as_encoded_bytes(),
+        raw.as_bytes(),
+        expanded.as_bytes(),
+    ] {
         digest.update(bytes.len().to_le_bytes());
         digest.update(bytes);
     }
     let revision = format!("{:x}", digest.finalize());
 
     let (daemon, _provider, mut rx, api) = start_fixture(&dirs, &root).await;
-    let chat = post_json(&daemon, &format!("{api}/chats"), json!({
-        "client_request_id": "owned-inline-path-metadata", "title": "Owned relative-only skill",
-        "seed": {"mode": "agent", "model": "localstub/fixture", "tool_use": "none",
-                 "code_mode_enabled": false, "auto_compact_enabled": false,
-                 "auto_enrichment_enabled": false, "include_project_info": false}
-    })).await;
+    let chat = post_json(
+        &daemon,
+        &format!("{api}/chats"),
+        json!({
+            "client_request_id": "owned-inline-path-metadata", "title": "Owned relative-only skill",
+            "seed": {"mode": "agent", "model": "localstub/fixture", "tool_use": "none",
+                     "code_mode_enabled": false, "auto_compact_enabled": false,
+                     "auto_enrichment_enabled": false, "include_project_info": false}
+        }),
+    )
+    .await;
     let id = chat["chat_id"].as_str().unwrap();
     let commands = format!("{api}/chats/{id}/commands");
     let trajectory = root.join(format!(".refact/trajectories/{id}/{id}.json"));
@@ -249,7 +259,11 @@ async fn daemon_inline_skill_update_omits_host_directory() {
 
     let capture = |wire: &Wire, user_turn: &str| {
         let text = wire.content();
-        assert!(text.contains(user_turn), "wrong provider turn: {}", wire.request);
+        assert!(
+            text.contains(user_turn),
+            "wrong provider turn: {}",
+            wire.request
+        );
         assert_eq!(text.matches("INLINE-BODY:").count(), 1);
         assert_eq!(text.matches("INLINE-COMPANION:").count(), 1);
         let updates: Vec<_> = wire

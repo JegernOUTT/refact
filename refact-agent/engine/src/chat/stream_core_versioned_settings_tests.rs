@@ -121,13 +121,21 @@ pub(super) async fn http_fixture(
 pub(super) async fn scoped_http_model(
     model: BaseModelRecord,
     restricted: bool,
-) -> (AppState, StreamRunParams, ProviderScope, oneshot::Receiver<()>) {
+) -> (
+    AppState,
+    StreamRunParams,
+    ProviderScope,
+    oneshot::Receiver<()>,
+) {
     let (provider, _) = model.id.split_once('/').unwrap();
     let app = tests::app_with_privacy_policy(tests::privacy_policy(provider)).await;
     install_endpoint(&app, &model, model.endpoint.clone()).await;
     let mut params = tests::controlled_params(&model, None, None);
     if restricted {
-        params.llm_request.messages.insert(0, guarded_context_file());
+        params
+            .llm_request
+            .messages
+            .insert(0, guarded_context_file());
     }
     params.llm_request.stream = true;
     let (scope, count) = scoped_chat(&app, &mut params).await;
@@ -340,8 +348,13 @@ async fn http_transport_distinguishes_privacy_rule_changes_from_cache_churn() {
         let mut prepared = with_provider_scope(
             Some(scope.clone()),
             prepare_llm_stream_request(&app, &params, None, None),
-        ).await.unwrap().unwrap();
-        change.apply(&app, &scope, &params.model_rec, &listener).await;
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        change
+            .apply(&app, &scope, &params.model_rec, &listener)
+            .await;
         let send = with_provider_scope(
             Some(scope.clone()),
             send_http_stream_request_with_progress(&app, &params, &mut prepared, None),
@@ -354,7 +367,12 @@ async fn http_transport_distinguishes_privacy_rule_changes_from_cache_churn() {
                     result = send => result.err().expect("filename policy must refuse the send"),
                 }
             }).await.unwrap();
-            assert!(error.message.starts_with("Filename privacy rules do not allow"), "{error}");
+            assert!(
+                error
+                    .message
+                    .starts_with("Filename privacy rules do not allow"),
+                "{error}"
+            );
             assert_not_dispatched(&scope, &mut count, &listener);
             continue;
         }
@@ -365,7 +383,9 @@ async fn http_transport_distinguishes_privacy_rule_changes_from_cache_churn() {
                 assert_eq!(count.try_recv(), Ok(()));
                 reply(&mut socket, "200 OK", SSE, COMPLETED).await;
             })
-        }).await.unwrap();
+        })
+        .await
+        .unwrap();
         assert!(result.is_ok(), "{change:?}");
         assert!(scope.admitted.load(Ordering::Acquire));
     }
@@ -517,27 +537,53 @@ async fn prepared_http_transport_admits_while_provider_registry_writer_is_held()
 }
 
 async fn prepared_draft_http_fixture() -> (
-    TcpListener, AppState, StreamRunParams, ProviderScope, oneshot::Receiver<()>,
-    crate::caps::CodeAssistantCaps, PreparedLlmStreamRequest,
+    TcpListener,
+    AppState,
+    StreamRunParams,
+    ProviderScope,
+    oneshot::Receiver<()>,
+    crate::caps::CodeAssistantCaps,
+    PreparedLlmStreamRequest,
 ) {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let (app, mut params, mut scope, count) = http_fixture(&listener, "versioned-http", false).await;
+    let (app, mut params, mut scope, count) =
+        http_fixture(&listener, "versioned-http", false).await;
     params.llm_request.params.max_tokens = 4096;
     let mut caps = crate::caps::CodeAssistantCaps::default();
     let model = &params.model_rec;
-    caps.chat_models.insert(model.id.clone(), Arc::new(crate::caps::ChatModelRecord {
-        base: BaseModelRecord { enabled: true, ..model.clone() },
-        max_output_tokens: Some(4096),
-        ..Default::default()
-    }));
+    caps.chat_models.insert(
+        model.id.clone(),
+        Arc::new(crate::caps::ChatModelRecord {
+            base: BaseModelRecord {
+                enabled: true,
+                ..model.clone()
+            },
+            max_output_tokens: Some(4096),
+            ..Default::default()
+        }),
+    );
     let now = std::time::UNIX_EPOCH.elapsed().unwrap().as_secs();
     crate::global_context::tests::install_stamped_caps(&app.gcx, Arc::new(caps.clone()), now).await;
     let draft_id = uuid::Uuid::new_v4().to_string();
-    let draft = crate::chat::draft_settings::resolve(&app, &draft_id, refact_chat_api::ResolveDraftSettingsRequest {
-        client_request_id: "preview".into(), model: Some(model.id.clone()),
-        mode: None, draft_settings_token: None, patch: None,
-    }).await.unwrap();
-    scope.pin.draft_receipt = Some(app.gcx.draft_settings.get(&draft_id, draft["draft_settings_token"].as_str().unwrap()).unwrap());
+    let draft = crate::chat::draft_settings::resolve(
+        &app,
+        &draft_id,
+        refact_chat_api::ResolveDraftSettingsRequest {
+            client_request_id: "preview".into(),
+            model: Some(model.id.clone()),
+            mode: None,
+            draft_settings_token: None,
+            patch: None,
+        },
+    )
+    .await
+    .unwrap();
+    scope.pin.draft_receipt = Some(
+        app.gcx
+            .draft_settings
+            .get(&draft_id, draft["draft_settings_token"].as_str().unwrap())
+            .unwrap(),
+    );
     let prepared = with_provider_scope(
         Some(scope.clone()),
         prepare_llm_stream_request(&app, &params, None, None),
@@ -554,7 +600,8 @@ async fn draft_http_transport_admits_while_caps_state_writer_is_held() {
         prepared_draft_http_fixture().await;
     let _writer = app.gcx.caps_state.write().await;
     let send = with_provider_scope(
-        Some(scope.clone()), send_http_stream_request_with_progress(&app, &params, &mut prepared, None),
+        Some(scope.clone()),
+        send_http_stream_request_with_progress(&app, &params, &mut prepared, None),
     );
     let (result, ()) = tokio::time::timeout(DEADLINE, async {
         tokio::join!(send, async {
@@ -563,7 +610,9 @@ async fn draft_http_transport_admits_while_caps_state_writer_is_held() {
             assert_eq!(count.try_recv(), Ok(()));
             reply(&mut socket, "200 OK", SSE, COMPLETED).await;
         })
-    }).await.unwrap();
+    })
+    .await
+    .unwrap();
     assert!(result.is_ok());
     assert!(scope.admitted.load(Ordering::Acquire));
 }
@@ -617,8 +666,13 @@ async fn x1_draft_http_transport_refuses_a_changed_endpoint_after_preparation() 
     })
     .await
     .unwrap();
-    assert!(error.message == SETTINGS_DISPATCH_REFUSED
-        || error.message.contains("Provider configuration changed before dispatch"), "{error:?}");
+    assert!(
+        error.message == SETTINGS_DISPATCH_REFUSED
+            || error
+                .message
+                .contains("Provider configuration changed before dispatch"),
+        "{error:?}"
+    );
     assert_not_dispatched(&scope, &mut count, &listener);
 }
 
@@ -711,7 +765,14 @@ async fn stop_before_handoff_never_runs_credential_or_reaches_wire() {
     let mut collector = ReplayCollector::default();
     let stream = with_provider_scope(
         Some(scope.clone()),
-        run_llm_stream_with_prepare_started(app, params, &mut collector, None, Some(progress), None),
+        run_llm_stream_with_prepare_started(
+            app,
+            params,
+            &mut collector,
+            None,
+            Some(progress),
+            None,
+        ),
     );
     tokio::pin!(stream);
     assert!(futures::poll!(&mut stream).is_pending());
@@ -891,12 +952,7 @@ async fn exercise_cloud_boundary(change: Option<AuthorityChange>) {
         Some(scope.clone()),
         REQUEST_FENCE.scope(
             prepared.fence.clone(),
-            send_claude_cloud_request_with_progress(
-                &params,
-                &prepared,
-                &config,
-                Some(&progress),
-            ),
+            send_claude_cloud_request_with_progress(&params, &prepared, &config, Some(&progress)),
         ),
     );
     tokio::pin!(send);
@@ -906,7 +962,9 @@ async fn exercise_cloud_boundary(change: Option<AuthorityChange>) {
         change.apply(&app, &scope, &model, &listener).await;
     }
     drop(parked);
-    if let Some(change) = change.filter(|change| !matches!(change, AuthorityChange::PrivacyIdentity)) {
+    if let Some(change) =
+        change.filter(|change| !matches!(change, AuthorityChange::PrivacyIdentity))
+    {
         let result = tokio::time::timeout(DEADLINE, async {
             tokio::select! {
                 biased;
@@ -1135,10 +1193,12 @@ async fn codex_send_lost_after_the_frame(scoped: bool, end: LostAfterFrame) -> S
     use tokio_tungstenite::tungstenite::Message;
     let _restore = matches!(end, LostAfterFrame::Stall).then(|| {
         let current = crate::runtime_settings::current();
-        crate::runtime_settings::install_live(&crate::runtime_settings::TrajectoryRuntimeSettings {
-            stream_idle_timeout_secs: 1,
-            ..current.clone()
-        });
+        crate::runtime_settings::install_live(
+            &crate::runtime_settings::TrajectoryRuntimeSettings {
+                stream_idle_timeout_secs: 1,
+                ..current.clone()
+            },
+        );
         RestoreRuntimeSettings(current)
     });
     let (result, (listener, mut ws)) = codex_send(scoped, |listener| async move {
@@ -1151,22 +1211,30 @@ async fn codex_send_lost_after_the_frame(scoped: bool, end: LostAfterFrame) -> S
         match end {
             LostAfterFrame::Close => ws.close(None).await.unwrap(),
             LostAfterFrame::Stall => {}
-            LostAfterFrame::NonUtf8Binary => {
-                ws.send(Message::Binary(vec![0xff, 0xfe, 0xfd].into())).await.unwrap()
-            }
+            LostAfterFrame::NonUtf8Binary => ws
+                .send(Message::Binary(vec![0xff, 0xfe, 0xfd].into()))
+                .await
+                .unwrap(),
             LostAfterFrame::TruncatedJson => ws
-                .send(Message::Text(r#"{"type":"response.created","response":{"id":"resp_"#.into()))
+                .send(Message::Text(
+                    r#"{"type":"response.created","response":{"id":"resp_"#.into(),
+                ))
                 .await
                 .unwrap(),
         }
         (listener, ws)
     })
     .await;
-    let error = result.err().unwrap_or_else(|| panic!("{end:?}: the send must fail"));
+    let error = result
+        .err()
+        .unwrap_or_else(|| panic!("{end:?}: the send must fail"));
     // Check all frames until close, not just the first one (which could be control traffic).
     tokio::time::timeout(DEADLINE, async {
         while let Some(Ok(frame)) = ws.next().await {
-            assert!(!frame.is_text() && !frame.is_binary(), "{end:?}: the prompt was resent");
+            assert!(
+                !frame.is_text() && !frame.is_binary(),
+                "{end:?}: the prompt was resent"
+            );
             if frame.is_close() {
                 break;
             }
@@ -1174,14 +1242,20 @@ async fn codex_send_lost_after_the_frame(scoped: bool, end: LostAfterFrame) -> S
     })
     .await
     .expect("the socket must end");
-    assert!(listener.accept().now_or_never().is_none(), "{end:?}: a second socket was opened");
+    assert!(
+        listener.accept().now_or_never().is_none(),
+        "{end:?}: a second socket was opened"
+    );
     error
 }
 
 async fn scoped_codex_send_lost_after_the_frame(end: LostAfterFrame) {
     let error = codex_send_lost_after_the_frame(true, end).await;
     assert_eq!(error, DELIVERY_UNKNOWN, "{end:?}");
-    assert!(!LlmStreamError::from(error).permits_automatic_retry(), "{end:?}");
+    assert!(
+        !LlmStreamError::from(error).permits_automatic_retry(),
+        "{end:?}"
+    );
 }
 
 #[tokio::test]
@@ -1214,7 +1288,10 @@ async fn unscoped_codex_send_answered_by_a_truncated_json_frame_keeps_its_messag
     // Without a provider scope, as for an ordinary regenerate, the frame's own message
     // stands and the retry policy classifies it as it reads, as base HTTP does.
     let error = codex_send_lost_after_the_frame(false, LostAfterFrame::TruncatedJson).await;
-    assert!(error.starts_with("Malformed stream chunk: EOF while parsing"), "{error}");
+    assert!(
+        error.starts_with("Malformed stream chunk: EOF while parsing"),
+        "{error}"
+    );
 }
 
 #[tokio::test]
@@ -1229,9 +1306,11 @@ async fn scoped_codex_handshake_refusal_before_the_frame_keeps_its_retry() {
             assert_ne!(read, 0);
             head.extend_from_slice(&chunk[..read]);
         }
-        tcp.write_all(b"HTTP/1.1 503 Service Unavailable\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
-            .await
-            .unwrap();
+        tcp.write_all(
+            b"HTTP/1.1 503 Service Unavailable\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+        )
+        .await
+        .unwrap();
     })
     .await;
     let error = LlmStreamError::from(result.err().expect("the refused handshake must fail"));
@@ -1263,7 +1342,9 @@ async fn exercise_prepared_codex_while_provider_writer_is_held(revoke: bool) {
     let endpoint = format!("ws://{}/", listener.local_addr().unwrap());
     let epoch = {
         let mut registry = app.model.providers.write().await;
-        registry.add(Box::new(crate::providers::openai_codex::OpenAICodexProvider::default()));
+        registry.add(Box::new(
+            crate::providers::openai_codex::OpenAICodexProvider::default(),
+        ));
         registry.auth_epoch(provider).unwrap()
     };
     let mut model = tests::model_record(provider);
@@ -1406,7 +1487,12 @@ async fn definitive_401_refreshes_once_unless_stopped() {
             ("cmd", vec!["/D", "/C", "credential-fixture.cmd"])
         };
         params.model_rec.api_key.clear();
-        params.model_rec.credential = Some(serde_json::from_value(json!({"type":"command", "command":program, "args":args, "cwd":dir.path()})).unwrap());
+        params.model_rec.credential = Some(
+            serde_json::from_value(
+                json!({"type":"command", "command":program, "args":args, "cwd":dir.path()}),
+            )
+            .unwrap(),
+        );
         install_endpoint(&app, &params.model_rec, params.model_rec.endpoint.clone()).await;
         let outcome = tokio::time::timeout(DEADLINE, async {
             let stream = run(app, params, scope.clone());
@@ -1527,7 +1613,13 @@ async fn privacy_change_while_admission_waits_does_not_block_generation_or_count
     let peer = async {
         let serve = |mut socket, request: String| async move {
             if request.starts_with("POST /v1/messages/count_tokens ") {
-                reply(&mut socket, "200 OK", "Content-Type: application/json\r\n", r#"{"input_tokens":42}"#).await;
+                reply(
+                    &mut socket,
+                    "200 OK",
+                    "Content-Type: application/json\r\n",
+                    r#"{"input_tokens":42}"#,
+                )
+                .await;
                 true
             } else {
                 assert!(request.starts_with("POST /v1/messages "));
@@ -1541,9 +1633,10 @@ async fn privacy_change_while_admission_waits_does_not_block_generation_or_count
         let second_was_count = serve(second, second_request).await;
         assert_ne!(first_was_count, second_was_count);
     };
-    let (result, count, ()) = tokio::time::timeout(DEADLINE, async {
-        tokio::join!(send, count, peer)
-    }).await.unwrap();
+    let (result, count, ()) =
+        tokio::time::timeout(DEADLINE, async { tokio::join!(send, count, peer) })
+            .await
+            .unwrap();
     assert!(result.is_ok());
     assert_eq!(count.unwrap().unwrap().usage.prompt_tokens, 42);
     assert!(scope.admitted.load(Ordering::Acquire));
@@ -1627,7 +1720,10 @@ async fn admitted_wake_cannot_authorize_count_after_auth_retry_boundary_or_stop(
         let session = scope.session.lock().await;
         let registry = app.model.providers.read().await;
         if stopped {
-            assert!(handoff.verify(&registry).is_ok(), "only Stop invalidates this count");
+            assert!(
+                handoff.verify(&registry).is_ok(),
+                "only Stop invalidates this count"
+            );
             params
                 .abort_flag
                 .as_ref()

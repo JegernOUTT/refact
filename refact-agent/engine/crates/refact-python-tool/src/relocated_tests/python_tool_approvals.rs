@@ -87,7 +87,9 @@ async fn foreground_child_script_with_nested_approval_completes() {
     crate::install_for_tests();
     let mut fixture = crate::agents::approval::tests::fixture().await;
     fixture.app.python_tool = Arc::new(PythonToolRuntime {
-        registry: crate::python_tool::registry::KernelRegistry::new(crate::python_tool::registry::WorkerBackend::InThread),
+        registry: crate::python_tool::registry::KernelRegistry::new(
+            crate::python_tool::registry::WorkerBackend::InThread,
+        ),
         ..Default::default()
     });
     fixture.ccx.lock().await.app = fixture.app.clone();
@@ -194,7 +196,9 @@ async fn python_fixture() -> crate::agents::approval::tests::Fixture {
     crate::install_for_tests();
     let mut fixture = crate::agents::approval::tests::fixture().await;
     fixture.app.python_tool = Arc::new(PythonToolRuntime {
-        registry: crate::python_tool::registry::KernelRegistry::new(crate::python_tool::registry::WorkerBackend::InThread),
+        registry: crate::python_tool::registry::KernelRegistry::new(
+            crate::python_tool::registry::WorkerBackend::InThread,
+        ),
         ..Default::default()
     });
     fixture.ccx.lock().await.app = fixture.app.clone();

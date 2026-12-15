@@ -144,14 +144,19 @@ impl Fixture {
     pub(super) async fn guard(&self, filename: &str) -> std::path::PathBuf {
         let path = self.dir.path().join(filename);
         std::fs::write(&path, "guarded source").unwrap();
-        crate::privacy::save_privacy_policy(self.app.gcx.clone(), refact_privacy::PrivacyPolicy {
+        crate::privacy::save_privacy_policy(
+            self.app.gcx.clone(),
+            refact_privacy::PrivacyPolicy {
                 zones: vec![refact_privacy::Zone {
                     name: "guarded".into(),
                     patterns: vec![path.to_string_lossy().into_owned()],
                     send_to: vec!["trusted".into()],
                 }],
                 ..Default::default()
-            }).await.unwrap();
+            },
+        )
+        .await
+        .unwrap();
         path
     }
 

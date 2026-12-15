@@ -12,9 +12,7 @@ use tokio::sync::Mutex as AMutex;
 use crate::app_state::AppState;
 use crate::call_validation::ChatMessage;
 use crate::chat::types::{ChatSession, SessionState, TaskMeta};
-use crate::tasks::types::{
-    BoardCard, StatusUpdate, TaskBoard, TaskMeta as StoredTaskMeta, TaskStatus,
-};
+use crate::tasks::types::{BoardCard, StatusUpdate, TaskBoard, TaskMeta as StoredTaskMeta, TaskStatus};
 
 /// Drive an admitted worker up to the first generation's thread-snapshot barrier.
 pub async fn run_worker_generation_at_stream_claim<T>(

@@ -271,7 +271,9 @@ impl GoalRunAuthority {
             entered.notify_one();
             release.notified().await;
         }
-        self.store.validate_goal_run(&self.access, &self.permit).await
+        self.store
+            .validate_goal_run(&self.access, &self.permit)
+            .await
     }
 
     /// Write the controller's goal projection under this attempt's fence.
@@ -347,7 +349,8 @@ impl LaunchProtocol {
         revision: GoalWorkRevision,
         controller: &str,
     ) -> Result<(Arc<GoalRunAuthority>, RunIntentRecord), GoalWorkError> {
-        let (permit, record, goal) = self.store
+        let (permit, record, goal) = self
+            .store
             .persist_and_claim_goal_run(
                 &self.access,
                 run,
@@ -358,12 +361,15 @@ impl LaunchProtocol {
             )
             .await?;
         let source_paths = crate::chat::goal_retention::recorded_source_paths(goal.state);
-        Ok((Arc::new(GoalRunAuthority {
-            store: self.store.clone(),
-            access: self.access.clone(),
-            permit,
-            source_paths,
-        }), record))
+        Ok((
+            Arc::new(GoalRunAuthority {
+                store: self.store.clone(),
+                access: self.access.clone(),
+                permit,
+                source_paths,
+            }),
+            record,
+        ))
     }
 
     pub async fn state_of(&self, run: &RunKey) -> Result<Option<RunIntentRecord>, StoreError> {
@@ -655,7 +661,8 @@ impl Reconciler {
         let evidence = (self.evidence)(&run);
         match classify(record.state, evidence) {
             Resolution::StartFresh
-                if self.allow_start_fresh && run.runtime() != refact_work_core::RuntimeKind::Goal =>
+                if self.allow_start_fresh
+                    && run.runtime() != refact_work_core::RuntimeKind::Goal =>
             {
                 self.start_fresh(&holder, &record, at_ms, report).await
             }
@@ -956,7 +963,11 @@ impl ReconciliationService {
     pub fn spawn(reconciler: Arc<Reconciler>) -> ReconciliationService {
         let cancel = Arc::new(Notify::new());
         let initial_pass = Arc::new(Notify::new());
-        let task = tokio::spawn(run_reconciliation(reconciler, cancel.clone(), initial_pass.clone()));
+        let task = tokio::spawn(run_reconciliation(
+            reconciler,
+            cancel.clone(),
+            initial_pass.clone(),
+        ));
         ReconciliationService {
             cancel,
             initial_pass,
@@ -983,7 +994,10 @@ async fn run_reconciliation(
     cancel: Arc<Notify>,
     initial_pass: Arc<Notify>,
 ) {
-    reconciler.reconcile(ReconcileTrigger::Startup, now_ms()).await.report();
+    reconciler
+        .reconcile(ReconcileTrigger::Startup, now_ms())
+        .await
+        .report();
     initial_pass.notify_one();
     cancel.notified().await;
 }

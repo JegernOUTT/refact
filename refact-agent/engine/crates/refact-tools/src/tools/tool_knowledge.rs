@@ -174,7 +174,9 @@ impl Tool for ToolGetKnowledge {
                 if let Some(doc) = kg.get_doc_by_id(&id) {
                     if doc.frontmatter.is_active()
                         && (doc.path.starts_with(&global)
-                            || project_dir.as_ref().is_some_and(|dir| doc.path.starts_with(dir)))
+                            || project_dir
+                                .as_ref()
+                                .is_some_and(|dir| doc.path.starts_with(dir)))
                         && !seen_memids.contains(&id)
                         && check_path(&gcx, &model, &doc.path).is_ok()
                         && crate::tools::tool_task_memory::memory_tag_set_visible_to_reader(
@@ -203,7 +205,6 @@ impl Tool for ToolGetKnowledge {
                 }
             }
         }
-
 
         let roots = workspace_roots(&gcx, execution_scope.as_ref());
         let mut references = NativeReferences::new();

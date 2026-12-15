@@ -311,29 +311,54 @@ async fn a_new_user_message_keeps_the_question_answerable() {
     assert_eq!(fixture.app.attention().blocked_runs(&id), 1);
     let (asked_at_ms, before) = {
         let live = fixture.sessions[0].lock().await;
-        assert!(live.messages.iter().any(|m| m.content.content_text_only() == "A different message before I answer"));
+        assert!(live
+            .messages
+            .iter()
+            .any(|m| m.content.content_text_only() == "A different message before I answer"));
         live.user_interrupt_flag.store(true, Ordering::SeqCst);
-        (live.pending_questions[0].asked_at_ms, serde_json::to_value(&live.messages).unwrap())
+        (
+            live.pending_questions[0].asked_at_ms,
+            serde_json::to_value(&live.messages).unwrap(),
+        )
     };
-    fixture.command(0, ChatCommand::AnswerQuestions {
-        tool_call_id: "ask-call".into(),
-        asked_at_ms: Some(asked_at_ms),
-        answers: vec![QuestionAnswer { id: "q1".into(), answer: serde_json::json!("later answer") }],
-    }, "late-answer").await;
+    fixture
+        .command(
+            0,
+            ChatCommand::AnswerQuestions {
+                tool_call_id: "ask-call".into(),
+                asked_at_ms: Some(asked_at_ms),
+                answers: vec![QuestionAnswer {
+                    id: "q1".into(),
+                    answer: serde_json::json!("later answer"),
+                }],
+            },
+            "late-answer",
+        )
+        .await;
     tokio::time::timeout(WAIT_BOUND, async {
         loop {
-            if fixture.sessions[0].lock().await.pending_questions[0].status == PendingQuestionStatus::Answered {
+            if fixture.sessions[0].lock().await.pending_questions[0].status
+                == PendingQuestionStatus::Answered
+            {
                 break;
             }
             tokio::task::yield_now().await;
         }
-    }).await.unwrap();
+    })
+    .await
+    .unwrap();
     {
         let live = fixture.sessions[0].lock().await;
         let prior = before.as_array().unwrap().len();
-        assert_eq!(serde_json::to_value(&live.messages[..prior]).unwrap(), before);
+        assert_eq!(
+            serde_json::to_value(&live.messages[..prior]).unwrap(),
+            before
+        );
         assert_eq!(live.messages.len(), prior + 1);
-        assert!(live.messages[prior].content.content_text_only().contains("later answer"));
+        assert!(live.messages[prior]
+            .content
+            .content_text_only()
+            .contains("later answer"));
     }
     fixture.close().await;
 }
@@ -346,7 +371,8 @@ async fn a_valid_user_answer_releases_its_waiter_despite_writer_failure() {
     crate::chat::trajectories::wait_live_writer_for_test(&fixture.app, session).await;
     let chat_id = session.lock().await.chat_id.clone();
     let path = crate::chat::trajectories::find_trajectory_path(fixture.app.gcx.clone(), &chat_id)
-        .await.unwrap();
+        .await
+        .unwrap();
     let foreign = b"external edit";
     std::fs::write(&path, foreign).unwrap();
     let asked_at_ms = {
@@ -369,14 +395,30 @@ async fn a_valid_user_answer_releases_its_waiter_despite_writer_failure() {
         )
         .await;
     fixture.barrier(0).await;
-    let failure = crate::chat::trajectories::wait_live_writer_failure_for_test(&fixture.app, session).await;
-    assert_eq!(failure, refact_runtime_api::event_bus::payload::ChatPersistenceFailure::SourceConflict);
+    let failure =
+        crate::chat::trajectories::wait_live_writer_failure_for_test(&fixture.app, session).await;
+    assert_eq!(
+        failure,
+        refact_runtime_api::event_bus::payload::ChatPersistenceFailure::SourceConflict
+    );
     let live = session.lock().await;
-    assert_eq!(live.pending_questions[0].status, PendingQuestionStatus::Answered);
-    assert_eq!(live.pending_questions[0].answers[0].answer, serde_json::json!("yes"));
-    assert_eq!(live.pending_questions[0].resolution_id.as_deref(), Some("failed-user-answer"));
+    assert_eq!(
+        live.pending_questions[0].status,
+        PendingQuestionStatus::Answered
+    );
+    assert_eq!(
+        live.pending_questions[0].answers[0].answer,
+        serde_json::json!("yes")
+    );
+    assert_eq!(
+        live.pending_questions[0].resolution_id.as_deref(),
+        Some("failed-user-answer")
+    );
     drop(live);
-    assert_ne!(fixture.app.questions().get(&id).unwrap().state, QuestionState::Pending);
+    assert_ne!(
+        fixture.app.questions().get(&id).unwrap().state,
+        QuestionState::Pending
+    );
     assert_eq!(fixture.app.attention().blocked_runs(&id), 0);
     assert_eq!(std::fs::read(path).unwrap(), foreign);
     fixture.close().await;

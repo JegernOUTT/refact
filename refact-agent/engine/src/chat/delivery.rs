@@ -21,7 +21,6 @@ use crate::app_state::AppState;
 use crate::chat::queue::process_command_queue;
 use crate::chat::types::{
     ChatSession, DeliveryOutcome, DeliveryStatus, PendingDelivery, PushMode, SessionState,
-
 };
 use crate::coordination::outbox;
 
@@ -38,8 +37,13 @@ pub(crate) fn tool_window_tail(
                 answered.insert(message.tool_call_id.as_str());
             }
             "context_file" | "plain_text" | crate::chat::internal_roles::ERROR_ROLE => {}
-            "event" if message.extra.get("event").and_then(|event| event.get("subkind"))
-                .and_then(serde_json::Value::as_str) == Some("tick") => {}
+            "event"
+                if message
+                    .extra
+                    .get("event")
+                    .and_then(|event| event.get("subkind"))
+                    .and_then(serde_json::Value::as_str)
+                    == Some("tick") => {}
             _ => return (answered, false),
         }
     }
@@ -50,9 +54,9 @@ pub(crate) fn pending_tool_call_ids(
     messages: &[refact_core::chat_types::ChatMessage],
     mutable_start: usize,
 ) -> Vec<String> {
-    let Some((index, ids)) = refact_chat_history::history_patch::latest_tool_call_window(
-        messages, mutable_start, None,
-    ) else {
+    let Some((index, ids)) =
+        refact_chat_history::history_patch::latest_tool_call_window(messages, mutable_start, None)
+    else {
         return Vec::new();
     };
     let (answered, reaches_tail) = tool_window_tail(messages, index);
@@ -75,7 +79,6 @@ pub fn delivery_tail(delivery: &PendingDelivery) -> Vec<refact_core::chat_types:
     }
     messages
 }
-
 
 #[cfg(test)]
 tokio::task_local! {
@@ -100,7 +103,10 @@ static ACCEPT_GATE_ARMED: std::sync::atomic::AtomicBool = std::sync::atomic::Ato
 pub fn arm_accept_gate(chat_id: &str) -> (Arc<tokio::sync::Notify>, Arc<tokio::sync::Notify>) {
     let entered = Arc::new(tokio::sync::Notify::new());
     let release = Arc::new(tokio::sync::Notify::new());
-    ACCEPT_GATE.lock().unwrap().push((chat_id.to_string(), entered.clone(), release.clone()));
+    ACCEPT_GATE
+        .lock()
+        .unwrap()
+        .push((chat_id.to_string(), entered.clone(), release.clone()));
     ACCEPT_GATE_ARMED.store(true, std::sync::atomic::Ordering::Release);
     (entered, release)
 }
@@ -144,9 +150,15 @@ pub(crate) async fn deliver_to_chat_with_expected_session(
     runner: Option<&refact_agents_core::registry::ParentRun>,
     delivery: PendingDelivery,
 ) -> Result<DeliveryOutcome, String> {
-    deliver_to_chat_internal(app, chat_id, delivery, DeliveryTarget::RunnerOrSession(session, runner), None)
-        .await
-        .map(|receipt| receipt.outcome)
+    deliver_to_chat_internal(
+        app,
+        chat_id,
+        delivery,
+        DeliveryTarget::RunnerOrSession(session, runner),
+        None,
+    )
+    .await
+    .map(|receipt| receipt.outcome)
 }
 
 pub(crate) async fn deliver_to_open_chat_with_receipt(
@@ -190,7 +202,10 @@ pub async fn deliver_to_chat_admitted(
 enum DeliveryTarget<'a> {
     ById,
     Open(Arc<AMutex<ChatSession>>),
-    RunnerOrSession(Arc<AMutex<ChatSession>>, Option<&'a refact_agents_core::registry::ParentRun>),
+    RunnerOrSession(
+        Arc<AMutex<ChatSession>>,
+        Option<&'a refact_agents_core::registry::ParentRun>,
+    ),
 }
 
 async fn deliver_to_chat_internal(
@@ -201,7 +216,9 @@ async fn deliver_to_chat_internal(
     admit: Option<&DeliveryAdmission>,
 ) -> Result<DeliveryReceipt, String> {
     use futures::FutureExt;
-    deliver_to_chat_internal_body(app, chat_id, delivery, target, admit).boxed().await
+    deliver_to_chat_internal_body(app, chat_id, delivery, target, admit)
+        .boxed()
+        .await
 }
 
 async fn deliver_to_chat_internal_body(
@@ -243,8 +260,13 @@ async fn deliver_to_chat_internal_body(
         let routed = match &target {
             DeliveryTarget::RunnerOrSession(session, runner) => {
                 crate::agents::delivery::route_to_expected_runner(
-                    &app, chat_id, session, *runner, delivery.clone(),
-                ).await
+                    &app,
+                    chat_id,
+                    session,
+                    *runner,
+                    delivery.clone(),
+                )
+                .await
             }
             _ => crate::agents::delivery::route_to_runner(&app, chat_id, delivery.clone()).await,
         };
@@ -280,15 +302,25 @@ async fn deliver_to_chat_internal_body(
             }
             use crate::chat::session_runtime::SessionRestore;
             match crate::chat::session_runtime::restore_session_if_trajectory_exists(
-                app.clone(), sessions, chat_id,
-            ).await {
+                app.clone(),
+                sessions,
+                chat_id,
+            )
+            .await
+            {
                 SessionRestore::Open => {}
-                SessionRestore::NoTrajectory => return Err(format!("chat '{chat_id}' does not exist")),
+                SessionRestore::NoTrajectory => {
+                    return Err(format!("chat '{chat_id}' does not exist"))
+                }
                 SessionRestore::Refused(error) => {
                     return Err(format!("chat '{chat_id}' cannot be opened now: {error}"));
                 }
             }
-            sessions.read().await.get(chat_id).cloned()
+            sessions
+                .read()
+                .await
+                .get(chat_id)
+                .cloned()
                 .ok_or_else(|| format!("chat '{chat_id}' is unavailable"))?
         }
     };
@@ -366,7 +398,8 @@ async fn deliver_to_chat_internal_body(
         if !pinned_session {
             return Ok(None);
         }
-        sessions.owner_guard(chat_id)
+        sessions
+            .owner_guard(chat_id)
             .filter(|owner| owner.is_owner(&session_arc))
             .map(Some)
             .ok_or_else(|| "chat lifecycle changed".to_owned())
@@ -383,7 +416,11 @@ async fn deliver_to_chat_internal_body(
         // itself, which the enqueue below then refuses.
         await_deciding_cancellation(&app, chat_id, cancel_arbiter.as_deref(), &delivery_id).await;
         let cancelled = match cancel_arbiter.as_deref() {
-            Some(agent_id) => app.agents.is_delivery_cancelled(agent_id, &delivery_id).await,
+            Some(agent_id) => {
+                app.agents
+                    .is_delivery_cancelled(agent_id, &delivery_id)
+                    .await
+            }
             None => false,
         };
         let guarded_delivery = delivery.clone();
@@ -423,11 +460,17 @@ async fn deliver_to_chat_internal_body(
             let routed = match expected_runner {
                 Some(runner) => {
                     crate::agents::delivery::route_to_expected_runner(
-                        &app, chat_id, &session_arc, runner, delivery.clone(),
+                        &app,
+                        chat_id,
+                        &session_arc,
+                        runner,
+                        delivery.clone(),
                     )
                     .await
                 }
-                None => crate::agents::delivery::route_to_runner(&app, chat_id, delivery.clone()).await,
+                None => {
+                    crate::agents::delivery::route_to_runner(&app, chat_id, delivery.clone()).await
+                }
             };
             if let Some(result) = routed {
                 return result.map(|outcome| DeliveryReceipt {
@@ -448,14 +491,19 @@ async fn deliver_to_chat_internal_body(
         // holds across its registry transaction, once any cancellation still
         // deciding ended (above): one cancelled for good is refused here.
         let cancelled = match cancel_arbiter.as_deref() {
-            Some(agent_id) => app.agents.is_delivery_cancelled(agent_id, &delivery_id).await,
+            Some(agent_id) => {
+                app.agents
+                    .is_delivery_cancelled(agent_id, &delivery_id)
+                    .await
+            }
             None => false,
         };
         // The committed owner is pinned for the enqueue alone, never across an await.
         let _owner = accept_session_owner()?;
         Ok(enqueue(&mut session, delivery, cancelled))
     };
-    let (accepted, status, wake, should_start_processor, processor_running, queue_notify) = accepted_reply?;
+    let (accepted, status, wake, should_start_processor, processor_running, queue_notify) =
+        accepted_reply?;
     let outcome = accepted?;
     let audit_app = app.clone();
     let audit_root = source_root.clone();
@@ -463,17 +511,36 @@ async fn deliver_to_chat_internal_body(
     outbox::schedule_observation(async move {
         let key = outbox::project_key_for_root(&audit_app, audit_root).await;
         if let Some(outbox) = outbox::outbox_for(&audit_app, key).await {
-            if outbox.accept_for_dispatch(&recipient, &audit_delivery).await.is_some() {
+            if outbox
+                .accept_for_dispatch(&recipient, &audit_delivery)
+                .await
+                .is_some()
+            {
                 record_outbox_status(Some(&outbox), &audit_delivery.id, status).await;
             }
         }
         crate::coordination::causal::record(&audit_app, causal_event).await;
     });
 
-    persist_delivery_observation(app.clone(), session_arc.clone(), source_root,
-        vec![], if planner_reply { vec![delivery_id.clone()] } else { vec![] });
+    persist_delivery_observation(
+        app.clone(),
+        session_arc.clone(),
+        source_root,
+        vec![],
+        if planner_reply {
+            vec![delivery_id.clone()]
+        } else {
+            vec![]
+        },
+    );
     if should_start_processor || wake {
-        DeliveryWake { app, session_arc, processor_running, queue_notify }.release(should_start_processor);
+        DeliveryWake {
+            app,
+            session_arc,
+            processor_running,
+            queue_notify,
+        }
+        .release(should_start_processor);
     }
 
     Ok(DeliveryReceipt {
@@ -792,8 +859,13 @@ pub(crate) fn persist_delivery_observation(
                 continue;
             }
             if let Err(error) = crate::tools::tool_agent_planner_qna::acknowledge_reply_with_permit(
-                permit.clone(), app.gcx.clone(), &chat_id, &id,
-            ).await {
+                permit.clone(),
+                app.gcx.clone(),
+                &chat_id,
+                &id,
+            )
+            .await
+            {
                 tracing::warn!(delivery_id = %id, %error, "accepted reply acknowledgement persist pending");
             }
         }
@@ -999,11 +1071,25 @@ pub(crate) async fn finalize_boundary_deliveries(
         return false;
     }
 
-    persist_delivery_observation(app.clone(), session_arc.clone(), source_root, statuses, vec![]);
+    persist_delivery_observation(
+        app.clone(),
+        session_arc.clone(),
+        source_root,
+        statuses,
+        vec![],
+    );
     if wake {
-        let start = matches!(session_arc.lock().await.runtime.state,
-            SessionState::Idle | SessionState::Completed | SessionState::WaitingUserInput);
-        DeliveryWake { app, session_arc, processor_running, queue_notify }.release(start);
+        let start = matches!(
+            session_arc.lock().await.runtime.state,
+            SessionState::Idle | SessionState::Completed | SessionState::WaitingUserInput
+        );
+        DeliveryWake {
+            app,
+            session_arc,
+            processor_running,
+            queue_notify,
+        }
+        .release(start);
     }
 
     true
@@ -1029,7 +1115,6 @@ impl DeliveryWake {
             self.queue_notify.notify_one();
         }
     }
-
 }
 
 #[cfg(test)]
@@ -1111,7 +1196,11 @@ mod tests {
         let app = AppState::from_gcx(crate::global_context::tests::make_test_gcx().await).await;
         let id = uuid::Uuid::new_v4().to_string();
         let original = Arc::new(AMutex::new(ChatSession::new(id.clone())));
-        app.chat.sessions.write().await.insert(id.clone(), original.clone());
+        app.chat
+            .sessions
+            .write()
+            .await
+            .insert(id.clone(), original.clone());
         let delivery = |text: &str| {
             PendingDelivery::new(
                 vec![ChatMessage::new("user".into(), text.into())],
@@ -1122,23 +1211,40 @@ mod tests {
         };
         {
             let mut writer = app.chat.sessions.write().await;
-            writer.insert("unrelated".into(), Arc::new(AMutex::new(ChatSession::new("unrelated".into()))));
+            writer.insert(
+                "unrelated".into(),
+                Arc::new(AMutex::new(ChatSession::new("unrelated".into()))),
+            );
             let receipt = tokio::time::timeout(
                 std::time::Duration::from_secs(5),
                 deliver_to_open_chat_with_receipt(app.clone(), &id, delivery("accepted")),
-            ).await.expect("delivery must finish before the unrelated writer is released").unwrap();
+            )
+            .await
+            .expect("delivery must finish before the unrelated writer is released")
+            .unwrap();
             assert_eq!(receipt.outcome, DeliveryOutcome::Delivered);
-            assert_eq!(original.lock().await.messages[0].content.content_text_only(), "accepted");
+            assert_eq!(
+                original.lock().await.messages[0]
+                    .content
+                    .content_text_only(),
+                "accepted"
+            );
         }
 
         let (entered, release) = arm_accept_gate(&id);
         let mut send = std::pin::pin!(deliver_to_open_chat_with_receipt(
-            app.clone(), &id, delivery("stale"),
+            app.clone(),
+            &id,
+            delivery("stale"),
         ));
         assert!(futures::poll!(&mut send).is_pending());
         assert!(futures::poll!(std::pin::pin!(entered.notified())).is_ready());
         let replacement = Arc::new(AMutex::new(ChatSession::new(id.clone())));
-        app.chat.sessions.write().await.insert(id.clone(), replacement.clone());
+        app.chat
+            .sessions
+            .write()
+            .await
+            .insert(id.clone(), replacement.clone());
         release.notify_one();
         assert_eq!(send.await.unwrap_err(), "chat lifecycle changed");
         assert_eq!(original.lock().await.messages.len(), 1);
@@ -1243,7 +1349,15 @@ mod tests {
         processor_running.store(true, Ordering::SeqCst);
         let queue_notify = session.queue_notify.clone();
         let source = Arc::new(AMutex::new(session));
-        DeliveryWake { app, session_arc: source, processor_running, queue_notify: queue_notify.clone() }.release(true);
-        tokio::time::timeout(std::time::Duration::from_secs(5), queue_notify.notified()).await.unwrap();
+        DeliveryWake {
+            app,
+            session_arc: source,
+            processor_running,
+            queue_notify: queue_notify.clone(),
+        }
+        .release(true);
+        tokio::time::timeout(std::time::Duration::from_secs(5), queue_notify.notified())
+            .await
+            .unwrap();
     }
 }

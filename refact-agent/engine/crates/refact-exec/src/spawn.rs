@@ -41,12 +41,16 @@ pub struct ExecSpawnResult {
 }
 
 fn status_from_exit(exit_code: Option<i32>) -> ExecStatus {
-    ExecStatus::Exited { exit_code }
+    ExecStatus::Exited {
+        exit_code,
+    }
 }
 
 impl ExecSpawnResult {
     fn new(snapshot: ExecProcessSnapshot) -> Self {
-        Self { snapshot }
+        Self {
+            snapshot,
+        }
     }
 }
 
@@ -90,9 +94,10 @@ impl RuntimeChild {
                 #[cfg(unix)]
                 Err(error)
                     if child.id().is_some_and(|pid| {
-                        crate::process_group::eperm_left_no_live_member(error.raw_os_error(), || {
-                            crate::process_group::list_members(pid as libc::pid_t)
-                        })
+                        crate::process_group::eperm_left_no_live_member(
+                            error.raw_os_error(),
+                            || crate::process_group::list_members(pid as libc::pid_t),
+                        )
                     }) =>
                 {
                     Ok(())
@@ -215,9 +220,7 @@ fn ensure_command_is_not_empty(request: &ExecSpawnRequest) -> Result<(), String>
     Ok(())
 }
 
-fn launch_parts(
-    request: &ExecSpawnRequest,
-) -> Result<(String, Vec<String>), String> {
+fn launch_parts(request: &ExecSpawnRequest) -> Result<(String, Vec<String>), String> {
     ensure_command_is_not_empty(request)?;
     Ok(if let Some(argv) = request.argv.as_ref() {
         (argv[0].clone(), argv[1..].to_vec())
@@ -230,9 +233,7 @@ fn launch_parts(
     })
 }
 
-fn shell_command(
-    request: &ExecSpawnRequest,
-) -> Result<tokio::process::Command, String> {
+fn shell_command(request: &ExecSpawnRequest) -> Result<tokio::process::Command, String> {
     let (program, args) = launch_parts(request)?;
     let mut command = tokio::process::Command::new(program);
     command.args(args);
@@ -247,9 +248,7 @@ fn shell_command(
     Ok(command)
 }
 
-fn pty_command(
-    request: &ExecSpawnRequest,
-) -> Result<CommandBuilder, String> {
+fn pty_command(request: &ExecSpawnRequest) -> Result<CommandBuilder, String> {
     let (program, args) = launch_parts(request)?;
     let mut command = CommandBuilder::new(program);
     command.args(args);
@@ -572,11 +571,7 @@ async fn kill_and_reap(child: &Arc<Mutex<RuntimeChild>>) -> Result<(), String> {
     kill_reap_result(kill_result, wait_result)
 }
 
-async fn retry_reap(
-    process_id: &ExecProcessId,
-    child: &Arc<Mutex<RuntimeChild>>,
-) -> bool {
-
+async fn retry_reap(process_id: &ExecProcessId, child: &Arc<Mutex<RuntimeChild>>) -> bool {
     let mut backoff = Duration::from_millis(100);
     loop {
         tokio::time::sleep(backoff).await;
@@ -651,9 +646,7 @@ async fn kill_unregistered_child(mut child: Box<dyn TokioChildWrapper>) {
     let _ = tokio::time::timeout(KILL_REAP_TIMEOUT, Box::into_pin(child.wait())).await;
 }
 
-async fn wait_child(
-    child: &Arc<Mutex<RuntimeChild>>,
-) -> Result<Option<i32>, String> {
+async fn wait_child(child: &Arc<Mutex<RuntimeChild>>) -> Result<Option<i32>, String> {
     let is_pty = {
         let child = child.lock().await;
         child.is_pty()
@@ -674,16 +667,12 @@ async fn wait_child(
     Ok(status.code())
 }
 
-async fn try_wait_child(
-    child: &Arc<Mutex<RuntimeChild>>,
-) -> Result<Option<Option<i32>>, String> {
+async fn try_wait_child(child: &Arc<Mutex<RuntimeChild>>) -> Result<Option<Option<i32>>, String> {
     let mut child = child.lock().await;
     child.try_wait_exit_code()
 }
 
-async fn status_or_killed(
-    child: &Arc<Mutex<RuntimeChild>>,
-) -> ExecStatus {
+async fn status_or_killed(child: &Arc<Mutex<RuntimeChild>>) -> ExecStatus {
     match try_wait_child(child).await {
         Ok(Some(exit_code)) => status_from_exit(exit_code),
         Ok(None) => ExecStatus::Killed,
@@ -693,9 +682,7 @@ async fn status_or_killed(
     }
 }
 
-async fn status_or_timed_out(
-    child: &Arc<Mutex<RuntimeChild>>,
-) -> ExecStatus {
+async fn status_or_timed_out(child: &Arc<Mutex<RuntimeChild>>) -> ExecStatus {
     match try_wait_child(child).await {
         Ok(Some(exit_code)) => status_from_exit(exit_code),
         Ok(None) => ExecStatus::TimedOut,
@@ -881,9 +868,7 @@ async fn monitor_process(
     }
     if matches!(
         terminal_status,
-        ExecStatus::Failed { .. }
-            | ExecStatus::TimedOut
-            | ExecStatus::Killed
+        ExecStatus::Failed { .. } | ExecStatus::TimedOut | ExecStatus::Killed
     ) {
         if let Err(error) = kill_and_reap(&child).await {
             quiescent = false;
@@ -1156,9 +1141,7 @@ impl ExecRegistry {
             return Ok(ExecSpawnResult::new(snapshot));
         }
         if matches!(request.mode, ExecMode::Foreground) {
-            return Ok(ExecSpawnResult::new(
-                self.wait(&process_id).await?,
-            ));
+            return Ok(ExecSpawnResult::new(self.wait(&process_id).await?));
         }
         if let Some(readiness) = request.readiness.as_ref() {
             let startup_wait = startup_wait.unwrap_or(Duration::from_secs(10));
@@ -1190,10 +1173,7 @@ impl ExecRegistry {
         ))
     }
 
-    async fn spawn_pty(
-        &self,
-        request: ExecSpawnRequest,
-        ) -> Result<ExecSpawnResult, String> {
+    async fn spawn_pty(&self, request: ExecSpawnRequest) -> Result<ExecSpawnResult, String> {
         let command = pty_command(&request)?;
         let (meta, process_id) = build_process_meta(&request)?;
         let startup_wait = request.startup_wait;
@@ -1274,14 +1254,10 @@ impl ExecRegistry {
         ))
         .await;
         if request.return_after_monitor_attach {
-            return Ok(ExecSpawnResult::new(
-                snapshot,
-            ));
+            return Ok(ExecSpawnResult::new(snapshot));
         }
         if matches!(request.mode, ExecMode::Foreground) {
-            return Ok(ExecSpawnResult::new(
-                self.wait(&process_id).await?,
-            ));
+            return Ok(ExecSpawnResult::new(self.wait(&process_id).await?));
         }
         if let Some(readiness) = request.readiness.as_ref() {
             let startup_wait = startup_wait.unwrap_or(Duration::from_secs(10));
@@ -1297,17 +1273,13 @@ impl ExecRegistry {
                     )
                     .await
                 {
-                    return Ok(ExecSpawnResult::new(
-                        snapshot,
-                    ));
+                    return Ok(ExecSpawnResult::new(snapshot));
                 }
                 let snapshot = self
                     .mark_failed(&process_id, message)
                     .await
                     .unwrap_or_else(|_| snapshot.clone());
-                return Ok(ExecSpawnResult::new(
-                    snapshot,
-                ));
+                return Ok(ExecSpawnResult::new(snapshot));
             }
         } else if let Some(startup_wait) = startup_wait {
             tokio::time::sleep(startup_wait).await;
@@ -1333,7 +1305,10 @@ pub(crate) mod tests {
     #[cfg(unix)]
     pub(crate) fn exited_unreaped_group_leader() -> std::process::Child {
         use std::os::unix::process::CommandExt;
-        let child = std::process::Command::new("true").process_group(0).spawn().unwrap();
+        let child = std::process::Command::new("true")
+            .process_group(0)
+            .spawn()
+            .unwrap();
         let exited = || {
             let mut info = std::mem::MaybeUninit::<libc::siginfo_t>::zeroed();
             // SAFETY: waitid only writes `info`; WNOWAIT leaves the child unreaped.
@@ -3034,11 +3009,7 @@ pub(crate) mod tests {
     }
 
     #[cfg(target_os = "linux")]
-    async fn inherited_output_monitor_settles(
-        tty: bool,
-        interrupt: bool,
-        escaped: bool,
-    ) {
+    async fn inherited_output_monitor_settles(tty: bool, interrupt: bool, escaped: bool) {
         let registry = ExecRegistry::new();
         let temp = tempfile::tempdir().unwrap();
         let ready = temp.path().join("ready");

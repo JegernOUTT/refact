@@ -28,7 +28,8 @@ impl EnvGuard {
         {
             return None;
         }
-        let script = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../..")
+        let script = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("../..")
             .join("tests")
             .join("fake_worker.py");
         let previous = vec![
@@ -577,7 +578,8 @@ async fn open_project_returns_bad_gateway_when_crash_loop_exhausts() {
     let response = match tokio::time::timeout(WATCHDOG, open).await {
         Ok(response) => response.unwrap(),
         Err(_) => {
-            let _ = tokio::time::timeout(Duration::from_secs(30), state.supervisor.stop_all()).await;
+            let _ =
+                tokio::time::timeout(Duration::from_secs(30), state.supervisor.stop_all()).await;
             panic!("watchdog: the crash-loop open did not answer within {WATCHDOG:?}");
         }
     };

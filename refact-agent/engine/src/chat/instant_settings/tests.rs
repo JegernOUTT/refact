@@ -252,16 +252,35 @@ async fn mixed_execution_policy_patch_applies_while_writer_is_held() {
     let session = insert(&app, fixture_session(chat_id)).await;
     let (writer, path) = crate::chat::trajectories::hold_live_writer_for_test(&app, chat_id).await;
     let mut rx = session.lock().await.event_tx.subscribe();
-    let response = timeout(DEADLINE, set_params(&app, chat_id, "policy", json!({"auto_approve_editing_tools":true}))).await.unwrap();
+    let response = timeout(
+        DEADLINE,
+        set_params(
+            &app,
+            chat_id,
+            "policy",
+            json!({"auto_approve_editing_tools":true}),
+        ),
+    )
+    .await
+    .unwrap();
     let updated = event(&mut rx).await;
     assert_eq!(updated["type"], "thread_updated");
     assert_eq!(event(&mut rx).await["result"], json!({"applied":true}));
-    assert_eq!(response_json(response).await, json!({"status":"applied", "settings_revision":updated["settings_revision"]}));
+    assert_eq!(
+        response_json(response).await,
+        json!({"status":"applied", "settings_revision":updated["settings_revision"]})
+    );
     assert!(session.lock().await.thread.auto_approve_editing_tools);
     assert!(!path.exists());
     drop(writer);
     crate::chat::trajectories::wait_live_writer_for_test(&app, &session).await;
-    assert!(load_trajectory_for_chat(app.gcx.clone(), chat_id).await.unwrap().thread.auto_approve_editing_tools);
+    assert!(
+        load_trajectory_for_chat(app.gcx.clone(), chat_id)
+            .await
+            .unwrap()
+            .thread
+            .auto_approve_editing_tools
+    );
 }
 
 fn mutation(revision: SettingsRevision, id: uuid::Uuid, patch: Value) -> Value {
@@ -559,7 +578,8 @@ async fn invalid_claude_transport_fails_the_reply_after_appending_the_send() {
     .enumerate()
     {
         let chat_id = format!("cloud-preparation-failure-{i}");
-        let model_id = install_fixture_caps_with_transport(&app, "http://127.0.0.1:1".into(), Some(raw)).await;
+        let model_id =
+            install_fixture_caps_with_transport(&app, "http://127.0.0.1:1".into(), Some(raw)).await;
         let mut initial = fixture_session(&chat_id);
         initial.thread.mode = "ask".into();
         initial.thread.model = model_id.into();
@@ -581,7 +601,12 @@ async fn invalid_claude_transport_fails_the_reply_after_appending_the_send() {
             evt["type"] == "message_added" && evt["message"]["role"] == "error"
         })
         .await;
-        assert!(error["message"]["content"].to_string().contains(expected_error), "{error}");
+        assert!(
+            error["message"]["content"]
+                .to_string()
+                .contains(expected_error),
+            "{error}"
+        );
         assert!(!error.to_string().contains("fixture-token"));
         let session = session.lock().await;
         assert!(session.has_seen_request(id));
@@ -596,10 +621,26 @@ async fn literal_bedrock_and_foundry_credentials_prepare_without_managed_lookup(
     use refact_core::claude_backend::ClaudeTransportConfig;
 
     for (raw, header_name, expected) in [
-        (r#"{"backend":"bedrock","aws_region":"us-east-1","auth_token":"fixture-token"}"#, "authorization", "Bearer fixture-token"),
-        (r#"{"backend":"bedrock","aws_region":"us-east-1","auth_token":"","aws_profile":"unused","aws_access_key_id":"fixture-id","aws_secret_access_key":"fixture-key"}"#, "authorization", "AWS4-HMAC-SHA256 Credential=fixture-id/"),
-        (r#"{"backend":"foundry","auth_token":"fixture-token"}"#, "authorization", "Bearer fixture-token"),
-        (r#"{"backend":"foundry","auth_token":"","api_key":"fixture-key"}"#, "api-key", "fixture-key"),
+        (
+            r#"{"backend":"bedrock","aws_region":"us-east-1","auth_token":"fixture-token"}"#,
+            "authorization",
+            "Bearer fixture-token",
+        ),
+        (
+            r#"{"backend":"bedrock","aws_region":"us-east-1","auth_token":"","aws_profile":"unused","aws_access_key_id":"fixture-id","aws_secret_access_key":"fixture-key"}"#,
+            "authorization",
+            "AWS4-HMAC-SHA256 Credential=fixture-id/",
+        ),
+        (
+            r#"{"backend":"foundry","auth_token":"fixture-token"}"#,
+            "authorization",
+            "Bearer fixture-token",
+        ),
+        (
+            r#"{"backend":"foundry","auth_token":"","api_key":"fixture-key"}"#,
+            "api-key",
+            "fixture-key",
+        ),
     ] {
         let mut config: ClaudeTransportConfig = serde_json::from_str(raw).unwrap();
         config.base_url = Some("http://127.0.0.1:1".into());
@@ -756,9 +797,14 @@ async fn plain_send_reaches_provider_and_keeps_follow_up_queued_until_reply_fini
         .to_string()
         .contains("queued during the first stream"));
     crate::chat::trajectories::wait_live_writer_for_test(&app, &session).await;
-    let saved = load_trajectory_for_chat(app.gcx.clone(), chat_id).await.unwrap();
+    let saved = load_trajectory_for_chat(app.gcx.clone(), chat_id)
+        .await
+        .unwrap();
     assert_eq!(saved.thread.temperature, Some(0.75));
-    assert!(saved.messages.iter().any(|message| message.content.content_text_only().contains("hello plain send fixture")));
+    assert!(saved.messages.iter().any(|message| message
+        .content
+        .content_text_only()
+        .contains("hello plain send fixture")));
 }
 
 #[tokio::test]
@@ -795,13 +841,7 @@ async fn queued_send_uses_current_settings_when_preparation_starts() {
             .store(true, Ordering::Release);
         session.queue_processor_running.clone()
     };
-    let response = send(
-        &app,
-        chat_id,
-        "queued",
-        json!("admitted at 0.25"),
-    )
-    .await;
+    let response = send(&app, chat_id, "queued", json!("admitted at 0.25")).await;
     assert_eq!(response.status(), StatusCode::ACCEPTED);
     assert_eq!(
         versioned_set(&app, chat_id, "other-client", json!({"temperature":0.75}))
@@ -971,8 +1011,7 @@ async fn browser_decision(app: &AppState, chat_id: &str, request_id: &str, pendi
 }
 
 #[tokio::test]
-async fn browser_pin_reserves_during_both_off_lock_preparations_and_keeps_original_correlation(
-) {
+async fn browser_pin_reserves_during_both_off_lock_preparations_and_keeps_original_correlation() {
     use crate::chat::queue::{process_command_queue, BrowserSnapshotFixture, BROWSER_SNAPSHOT_FIXTURE};
     use tokio::sync::Notify;
 
@@ -987,20 +1026,12 @@ async fn browser_pin_reserves_during_both_off_lock_preparations_and_keeps_origin
         session
             .queue_processor_running
             .store(true, Ordering::Release);
-        (
-            session.subscribe(),
-            session.queue_processor_running.clone(),
-        )
+        (session.subscribe(), session.queue_processor_running.clone())
     };
     assert_eq!(
-        send(
-            &app,
-            chat_id,
-            "guarded",
-            json!("submit me"),
-        )
-        .await
-        .status(),
+        send(&app, chat_id, "guarded", json!("submit me"),)
+            .await
+            .status(),
         StatusCode::ACCEPTED
     );
 
@@ -1102,8 +1133,7 @@ async fn browser_pin_reserves_during_both_off_lock_preparations_and_keeps_origin
 }
 
 #[tokio::test]
-async fn priority_send_replaces_exact_browser_descriptor_and_stale_decision_cannot_adopt_it(
-) {
+async fn priority_send_replaces_exact_browser_descriptor_and_stale_decision_cannot_adopt_it() {
     use crate::chat::queue::{process_command_queue, BrowserSnapshotFixture, BROWSER_SNAPSHOT_FIXTURE};
 
     let (_workspace, app) = app().await;
@@ -1117,20 +1147,12 @@ async fn priority_send_replaces_exact_browser_descriptor_and_stale_decision_cann
         session
             .queue_processor_running
             .store(true, Ordering::Release);
-        (
-            session.subscribe(),
-            session.queue_processor_running.clone(),
-        )
+        (session.subscribe(), session.queue_processor_running.clone())
     };
     assert_eq!(
-        send(
-            &app,
-            chat_id,
-            "old-guarded",
-            json!("must not be appended"),
-        )
-        .await
-        .status(),
+        send(&app, chat_id, "old-guarded", json!("must not be appended"),)
+            .await
+            .status(),
         StatusCode::ACCEPTED
     );
     let _processor = AbortOnDropHandle::new(tokio::spawn(BROWSER_SNAPSHOT_FIXTURE.scope(
@@ -1142,10 +1164,15 @@ async fn priority_send_replaces_exact_browser_descriptor_and_stale_decision_cann
     )));
     let parked = event_matching(&mut rx, |evt| evt["type"] == "browser_context_oversize").await;
     let old = &parked["pending_message_id"];
-    let priority = command(&app, chat_id, json!({
-        "type":"user_message", "client_request_id":"priority", "priority":true,
-        "content":"replacement", "client_message_id":"replacement",
-    })).await;
+    let priority = command(
+        &app,
+        chat_id,
+        json!({
+            "type":"user_message", "client_request_id":"priority", "priority":true,
+            "content":"replacement", "client_message_id":"replacement",
+        }),
+    )
+    .await;
     assert_eq!(priority.status(), StatusCode::ACCEPTED);
     let mut old_settlements = Vec::new();
     let replacement = event_matching(&mut rx, |evt| {
@@ -1237,7 +1264,8 @@ async fn next_normal_send_uses_applied_temperature_before_write_can_commit() {
     session.thread.include_project_info = false;
     session.add_message(crate::chat::prompts::base_system_message());
     let session = insert(&app, session).await;
-    let (writer_block, path) = crate::chat::trajectories::hold_live_writer_for_test(&app, chat_id).await;
+    let (writer_block, path) =
+        crate::chat::trajectories::hold_live_writer_for_test(&app, chat_id).await;
     let mut rx = session.lock().await.event_tx.subscribe();
     let settings = versioned_set(&app, chat_id, "sample", json!({"temperature":0.5}));
     let applied = response_json(timeout(DEADLINE, settings).await.unwrap()).await;
@@ -1273,9 +1301,13 @@ async fn next_normal_send_uses_applied_temperature_before_write_can_commit() {
     .await
     .expect("normal generation should append the mock assistant reply");
     crate::chat::trajectories::wait_live_writer_for_test(&app, &session).await;
-    let saved = load_trajectory_for_chat(app.gcx.clone(), chat_id).await.unwrap();
+    let saved = load_trajectory_for_chat(app.gcx.clone(), chat_id)
+        .await
+        .unwrap();
     assert_eq!(saved.thread.temperature, Some(0.5));
-    assert!(saved.messages.iter().any(|message| message.role == "assistant" && message.content.content_text_only() == "done"));
+    assert!(saved.messages.iter().any(
+        |message| message.role == "assistant" && message.content.content_text_only() == "done"
+    ));
 }
 
 #[cfg(unix)]
@@ -1287,10 +1319,19 @@ const CRASH_CHAT: &str = "crash-unflushed-chat";
 
 #[cfg(unix)]
 async fn crash_test_app(root: &std::path::Path, provider: String) -> AppState {
-    let app = AppState::from_gcx(crate::global_context::tests::make_test_gcx_with_dirs(
-        root.join("cache"), root.join("config"),
-    ).await).await;
-    *app.workspace.documents_state.workspace_folders.lock().unwrap() = vec![root.to_path_buf()];
+    let app = AppState::from_gcx(
+        crate::global_context::tests::make_test_gcx_with_dirs(
+            root.join("cache"),
+            root.join("config"),
+        )
+        .await,
+    )
+    .await;
+    *app.workspace
+        .documents_state
+        .workspace_folders
+        .lock()
+        .unwrap() = vec![root.to_path_buf()];
     *app.gcx.privacy_policy_load.write().unwrap() = refact_privacy::PolicyLoad::default();
     crate::client_state::refresh::publish_current_modes_for_test(&app.gcx).await;
     install_fixture_caps(&app, provider).await;
@@ -1300,7 +1341,9 @@ async fn crash_test_app(root: &std::path::Path, provider: String) -> AppState {
 #[cfg(unix)]
 #[tokio::test]
 async fn chat_persistence_crash_child() {
-    let Some(root) = std::env::var_os(CRASH_ROOT) else { return };
+    let Some(root) = std::env::var_os(CRASH_ROOT) else {
+        return;
+    };
     let root = std::path::PathBuf::from(root);
     let app = crash_test_app(&root, std::env::var(CRASH_PROVIDER).unwrap()).await;
     let session = crate::chat::session_runtime::get_or_create_session_with_trajectory(
@@ -1339,21 +1382,42 @@ async fn chat_persistence_crash_does_not_replay_and_explicit_resend_dispatches_o
         json!([]),
     ));
     seed.add_message(crate::chat::prompts::base_system_message());
-    crate::chat::trajectories::save_trajectory_snapshot(app.gcx.clone(), crate::chat::trajectories::trajectory_snapshot_from_session(&seed)).await.unwrap();
-    let (storage_lock, path) = crate::chat::trajectories::hold_live_writer_for_test(&app, CRASH_CHAT).await;
+    crate::chat::trajectories::save_trajectory_snapshot(
+        app.gcx.clone(),
+        crate::chat::trajectories::trajectory_snapshot_from_session(&seed),
+    )
+    .await
+    .unwrap();
+    let (storage_lock, path) =
+        crate::chat::trajectories::hold_live_writer_for_test(&app, CRASH_CHAT).await;
     let before = tokio::fs::read(&path).await.unwrap();
     drop(storage_lock);
     drop(app);
     let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
     listener.set_nonblocking(true).unwrap();
-    let endpoint = format!("http://{}/v1/chat/completions", listener.local_addr().unwrap());
+    let endpoint = format!(
+        "http://{}/v1/chat/completions",
+        listener.local_addr().unwrap()
+    );
     let (sent, mut seen) = mpsc::unbounded_channel();
-    let router = Router::new().route("/v1/chat/completions", post(fake_model)).with_state(sent);
-    let _server = AbortOnDropHandle::new(tokio::spawn(axum::Server::from_tcp(listener).unwrap().serve(router.into_make_service())));
+    let router = Router::new()
+        .route("/v1/chat/completions", post(fake_model))
+        .with_state(sent);
+    let _server = AbortOnDropHandle::new(tokio::spawn(
+        axum::Server::from_tcp(listener)
+            .unwrap()
+            .serve(router.into_make_service()),
+    ));
     let child_filter = concat!(module_path!(), "::chat_persistence_crash_child");
     let mut child = tokio::process::Command::new(std::env::current_exe().unwrap())
-        .arg("--exact").arg(child_filter.split_once("::").unwrap().1).arg("--nocapture")
-        .env(CRASH_ROOT, root.path()).env(CRASH_PROVIDER, &endpoint).kill_on_drop(true).spawn().unwrap();
+        .arg("--exact")
+        .arg(child_filter.split_once("::").unwrap().1)
+        .arg("--nocapture")
+        .env(CRASH_ROOT, root.path())
+        .env(CRASH_PROVIDER, &endpoint)
+        .kill_on_drop(true)
+        .spawn()
+        .unwrap();
     let body = tokio::select! {
         result = child.wait() => panic!("engine fixture exited before it dispatched: {result:?}"),
         body = timeout(DEADLINE, seen.recv()) => body.unwrap().unwrap(),
@@ -1369,7 +1433,13 @@ async fn chat_persistence_crash_does_not_replay_and_explicit_resend_dispatches_o
     child.kill().await.unwrap();
 
     let app = crash_test_app(root.path(), endpoint).await;
-    let owner = crate::chat::session_runtime::get_or_create_session_with_trajectory(app.clone(), &app.chat.sessions, CRASH_CHAT).await.unwrap();
+    let owner = crate::chat::session_runtime::get_or_create_session_with_trajectory(
+        app.clone(),
+        &app.chat.sessions,
+        CRASH_CHAT,
+    )
+    .await
+    .unwrap();
     {
         let live = owner.lock().await;
         assert!(live.command_queue.is_empty());
@@ -1381,8 +1451,12 @@ async fn chat_persistence_crash_does_not_replay_and_explicit_resend_dispatches_o
     let result = send(&app, CRASH_CHAT, retry, json!("explicit retry effect")).await;
     assert_eq!(result.status(), StatusCode::ACCEPTED);
     let body = timeout(DEADLINE, seen.recv()).await.unwrap().unwrap();
-    assert!(body["messages"].to_string().contains("explicit retry effect"));
-    assert!(!body["messages"].to_string().contains("first provider effect"));
+    assert!(body["messages"]
+        .to_string()
+        .contains("explicit retry effect"));
+    assert!(!body["messages"]
+        .to_string()
+        .contains("first provider effect"));
     let duplicate = send(&app, CRASH_CHAT, retry, json!("explicit retry effect")).await;
     assert_eq!(response_json(duplicate).await["status"], "duplicate");
     let changed = send(&app, CRASH_CHAT, retry, json!("changed retry")).await;

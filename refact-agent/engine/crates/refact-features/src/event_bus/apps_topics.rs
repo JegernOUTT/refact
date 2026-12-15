@@ -81,7 +81,8 @@ fn host_chat_visible(
 }
 
 fn hubs() -> &'static parking_lot::Mutex<Vec<Weak<crate::event_bus_core::hub::Hub>>> {
-    static HUBS: OnceLock<parking_lot::Mutex<Vec<Weak<crate::event_bus_core::hub::Hub>>>> = OnceLock::new();
+    static HUBS: OnceLock<parking_lot::Mutex<Vec<Weak<crate::event_bus_core::hub::Hub>>>> =
+        OnceLock::new();
     HUBS.get_or_init(Default::default)
 }
 

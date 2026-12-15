@@ -1038,8 +1038,7 @@ impl Transport {
                                     Err(e) => {
                                         trace!(
                                             "Message from target isn't recognised: {:?} - {}",
-                                            &raw_message,
-                                            e,
+                                            &raw_message, e,
                                         );
                                     }
                                 }
@@ -1786,9 +1785,11 @@ mod deadline_tests {
         let error = transport
             .call_method_on_browser(GetVersion(None))
             .unwrap_err();
-        assert!(error
-            .to_string()
-            .starts_with("CDP command deadline exceeded:"));
+        assert!(
+            error
+                .to_string()
+                .starts_with("CDP command deadline exceeded:")
+        );
         assert!(
             !error
                 .downcast_ref::<CommandTimeout>()

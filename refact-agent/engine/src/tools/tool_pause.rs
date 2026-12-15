@@ -123,9 +123,7 @@ async fn execute(
         "goal" => {
             crate::tools::tool_goal_pursuit_controls::control_goal(ccx, call_id, args, resume).await
         }
-        "child" => {
-            crate::wiring::agents::child_pause_resume(ccx, call_id, args, resume).await
-        }
+        "child" => crate::wiring::agents::child_pause_resume(ccx, call_id, args, resume).await,
         "card" if resume => {
             crate::tools::tool_agent_lifecycle::resume_card(ccx, call_id, args).await
         }
@@ -136,8 +134,7 @@ async fn execute(
                 .and_then(Value::as_str)
                 .filter(|id| !id.trim().is_empty())
                 .ok_or("id is required")?;
-            let value =
-                crate::wiring::features::set_schedule_enabled(ccx, id, resume).await?;
+            let value = crate::wiring::features::set_schedule_enabled(ccx, id, resume).await?;
             Ok((
                 false,
                 vec![ContextEnum::ChatMessage(ChatMessage {

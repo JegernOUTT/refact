@@ -890,8 +890,14 @@ impl AttentionBudget {
     /// Forget questions the service has already settled so a later identical
     /// question opens a fresh prompt instead of joining a dead one.
     pub fn next_expiry(&self) -> Option<DateTime<Utc>> {
-        self.guard().tracked.keys()
-            .filter_map(|id| self.questions.get(id).and_then(|question| question.expires_at))
+        self.guard()
+            .tracked
+            .keys()
+            .filter_map(|id| {
+                self.questions
+                    .get(id)
+                    .and_then(|question| question.expires_at)
+            })
             .min()
     }
 
@@ -935,7 +941,13 @@ pub(crate) fn scope_for_session(
     app: &AppState,
     session: &crate::chat::types::ChatSession,
 ) -> AttentionScope {
-    scope_for_project(app, session.work_project_root.clone().or_else(|| workspace_root(app)))
+    scope_for_project(
+        app,
+        session
+            .work_project_root
+            .clone()
+            .or_else(|| workspace_root(app)),
+    )
 }
 
 fn scope_for_project(app: &AppState, project: Option<PathBuf>) -> AttentionScope {

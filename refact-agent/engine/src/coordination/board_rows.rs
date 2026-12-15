@@ -262,17 +262,13 @@ pub(super) mod tests {
         changed.cards[0].title = board.cards[0].title.clone();
         assert!(write_provenance(&changed, Some((&board, &source))).complete);
         let legacy = BoardProvenance::default();
-        assert!(
-            !write_provenance(&changed, Some((&board, &legacy))).complete
-        );
+        assert!(!write_provenance(&changed, Some((&board, &legacy))).complete);
         let mut legacy = source.clone();
         legacy.authority_version = 0;
         assert!(legacy.valid_for(&board, &settings));
         assert!(!legacy.authority_valid_for(&board, &settings));
-        assert!(
-            !write_provenance(&board, Some((&board, &legacy)))
-                .authority_valid_for(&board, &settings)
-        );
+        assert!(!write_provenance(&board, Some((&board, &legacy)))
+            .authority_valid_for(&board, &settings));
         assert!(source.authority_valid_for(&board, &settings));
         for field in [
             "owner_chat_id",
@@ -294,10 +290,7 @@ pub(super) mod tests {
                 }
             };
             let changed: TaskBoard = serde_json::from_value(value).unwrap();
-            assert!(
-                !source.valid_for(&changed, &settings),
-                "{field}"
-            );
+            assert!(!source.valid_for(&changed, &settings), "{field}");
         }
         let mut empty = TaskBoard::default();
         let empty_source = write_provenance(&empty, None);

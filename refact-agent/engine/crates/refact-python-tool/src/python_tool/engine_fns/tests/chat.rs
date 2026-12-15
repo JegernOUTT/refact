@@ -4,7 +4,6 @@ fn message(role: &str, text: &str) -> ChatMessage {
     ChatMessage::new(role.into(), text.into())
 }
 
-
 #[tokio::test]
 async fn chat_get_reports_parameters_without_pause_commands() {
     let (_dir, app, _) = fixture().await;

@@ -349,19 +349,40 @@ pub(crate) fn start_selection_warming(gcx: &Arc<GlobalContext>) {
                 _ = shutdown.cancelled() => return,
                 _ = sessions.1.activity.model_selected.notified() => {},
             }
-            let Some(gcx) = weak.upgrade() else { return; };
+            let Some(gcx) = weak.upgrade() else {
+                return;
+            };
             warm_selected_models(&gcx, &shutdown).await;
         }
     });
 }
 
 async fn warm_selected_models(gcx: &Arc<GlobalContext>, shutdown: &CancellationToken) {
-    for model in gcx.chat_sessions.1.activity.take_model_selections().into_iter().rev() {
-        if shutdown.is_cancelled() { return; }
+    for model in gcx
+        .chat_sessions
+        .1
+        .activity
+        .take_model_selections()
+        .into_iter()
+        .rev()
+    {
+        if shutdown.is_cancelled() {
+            return;
+        }
         let generation = gcx.client_state_refresh.caps_generation();
-        let Some(caps) = gcx.caps_state.read().await.caps.clone() else { continue; };
-        let Ok(record) = crate::caps::resolve_chat_model(caps.clone(), &model) else { continue; };
-        let _ = load_resolved_tokenizer(gcx, &record.base, &caps.hf_tokenizer_template, Some((&caps, generation, shutdown))).await;
+        let Some(caps) = gcx.caps_state.read().await.caps.clone() else {
+            continue;
+        };
+        let Ok(record) = crate::caps::resolve_chat_model(caps.clone(), &model) else {
+            continue;
+        };
+        let _ = load_resolved_tokenizer(
+            gcx,
+            &record.base,
+            &caps.hf_tokenizer_template,
+            Some((&caps, generation, shutdown)),
+        )
+        .await;
     }
 }
 
@@ -376,7 +397,10 @@ async fn prewarm_published_tokenizers(
         loop {
             if gcx.shutdown.is_cancelled()
                 || gcx.client_state_refresh.caps_generation() != generation
-                || gcx.caps_state.try_read().is_ok_and(|state| !caps_match(state.caps.as_ref(), caps))
+                || gcx
+                    .caps_state
+                    .try_read()
+                    .is_ok_and(|state| !caps_match(state.caps.as_ref(), caps))
             {
                 cancel.cancel();
                 break;
@@ -848,7 +872,12 @@ mod tests {
         let mut caps = CodeAssistantCaps::default();
         add_prewarm_model(&mut caps, "chosen", &path.to_string_lossy());
         add_prewarm_model(&mut caps, "unused", &path.to_string_lossy());
-        crate::global_context::tests::install_stamped_caps(&gcx, Arc::new(caps), std::time::UNIX_EPOCH.elapsed().unwrap().as_secs()).await;
+        crate::global_context::tests::install_stamped_caps(
+            &gcx,
+            Arc::new(caps),
+            std::time::UNIX_EPOCH.elapsed().unwrap().as_secs(),
+        )
+        .await;
         let generation = gcx.client_state_refresh.caps_generation();
         let activity = &gcx.chat_sessions.1.activity;
         let mut session = crate::chat::types::ChatSession::new("selection-test".into());
@@ -1189,7 +1218,9 @@ mod tests {
         let (_, authenticated, _) = resolve_source(&gcx, &model, "").await.unwrap();
         assert_ne!(first, authenticated);
         let cache_key_path = authenticated.strip_prefix(&gcx.cache_dir).unwrap();
-        assert!(!cache_key_path.to_string_lossy().contains(&model.tokenizer_api_key));
+        assert!(!cache_key_path
+            .to_string_lossy()
+            .contains(&model.tokenizer_api_key));
         model.tokenizer_api_key.clear();
         model.tokenizer = "https://example.invalid/a_b".into();
         let (_, second, _) = resolve_source(&gcx, &model, "").await.unwrap();

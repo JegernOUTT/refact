@@ -361,7 +361,9 @@ pub(super) mod support {
         ),
         (
             "/shell-contextmenu-frame.html",
-            include_str!("../../../../../../../../tests/browser_fixtures/shell-contextmenu-frame.html"),
+            include_str!(
+                "../../../../../../../../tests/browser_fixtures/shell-contextmenu-frame.html"
+            ),
         ),
         (
             "/shell-clipboard.html",
@@ -369,7 +371,9 @@ pub(super) mod support {
         ),
         (
             "/shell-clipboard-frame.html",
-            include_str!("../../../../../../../../tests/browser_fixtures/shell-clipboard-frame.html"),
+            include_str!(
+                "../../../../../../../../tests/browser_fixtures/shell-clipboard-frame.html"
+            ),
         ),
         ("/stopper.html", STOPPER),
     ];

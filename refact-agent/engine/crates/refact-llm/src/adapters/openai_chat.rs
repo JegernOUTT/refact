@@ -309,11 +309,14 @@ impl OpenAiChatAdapter {
             "openai chat adapter request"
         );
 
-        Ok((HttpParts {
-            url: settings.endpoint.clone(),
-            headers,
-            body,
-        }, order))
+        Ok((
+            HttpParts {
+                url: settings.endpoint.clone(),
+                headers,
+                body,
+            },
+            order,
+        ))
     }
 
     fn parse_chunk(&self, data: &str) -> Result<Vec<LlmStreamDelta>, StreamParseError> {
@@ -1181,9 +1184,7 @@ mod tests {
             r#"{"model":"hacked","messages":[],"stream":false,"top_k":40}"#.to_string(),
         );
 
-        let http = OpenAiChatAdapter
-            .build_http(&req, &settings)
-            .unwrap();
+        let http = OpenAiChatAdapter.build_http(&req, &settings).unwrap();
 
         assert_eq!(http.body["model"], json!("openai/gpt-4o"));
         assert!(http.body["messages"]
@@ -1661,9 +1662,7 @@ mod tests {
             ("custom_field".to_string(), json!("allowed")),
         ]));
 
-        let http = adapter
-            .build_http(&req, &default_settings())
-            .unwrap();
+        let http = adapter.build_http(&req, &default_settings()).unwrap();
 
         assert_eq!(http.body["model"], "gpt-4");
         assert_ne!(
@@ -1786,9 +1785,7 @@ mod tests {
             .extra_headers
             .insert(BASE_PROVIDER_HEADER.to_string(), "litellm".to_string());
 
-        let http = OpenAiChatAdapter
-            .build_http(&req, &settings)
-            .unwrap();
+        let http = OpenAiChatAdapter.build_http(&req, &settings).unwrap();
         let converted = http.body["messages"].as_array().unwrap();
 
         assert_eq!(converted.len(), 1);

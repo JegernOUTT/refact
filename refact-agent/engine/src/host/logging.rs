@@ -257,7 +257,10 @@ pub struct LogCandidate {
     pub modified: SystemTime,
 }
 
-pub fn collect_log_candidates(logs_dir: &Path, active_path: &Path) -> io::Result<Vec<LogCandidate>> {
+pub fn collect_log_candidates(
+    logs_dir: &Path,
+    active_path: &Path,
+) -> io::Result<Vec<LogCandidate>> {
     let mut candidates = Vec::new();
     let active_file_name = active_path
         .file_name()
@@ -316,4 +319,3 @@ pub fn remove_log_file(path: &Path) -> io::Result<()> {
         Err(error) => Err(error),
     }
 }
-

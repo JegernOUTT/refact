@@ -420,8 +420,12 @@ impl FileIndex {
             None
         };
         match (previous.flatten().is_some(), facts.is_some()) {
-            (false, true) => { self.file_count.fetch_add(1, Ordering::Relaxed); }
-            (true, false) => { self.file_count.fetch_sub(1, Ordering::Relaxed); }
+            (false, true) => {
+                self.file_count.fetch_add(1, Ordering::Relaxed);
+            }
+            (true, false) => {
+                self.file_count.fetch_sub(1, Ordering::Relaxed);
+            }
             _ => {}
         }
         let status_changed = previous.is_none()
@@ -463,7 +467,10 @@ impl FileIndex {
         self.snapshot_matching(|_| true)
     }
 
-    fn snapshot_matching(&self, matches: impl Fn(&Path) -> bool) -> Vec<(PathBuf, Option<FileFacts>)> {
+    fn snapshot_matching(
+        &self,
+        matches: impl Fn(&Path) -> bool,
+    ) -> Vec<(PathBuf, Option<FileFacts>)> {
         self.entries
             .read()
             .unwrap_or_else(|p| p.into_inner())
@@ -757,7 +764,10 @@ impl FileIndex {
 
     fn begin_build_for_roots(&self, roots: &[PathBuf]) {
         let entries = self.entries.write().unwrap_or_else(|p| p.into_inner());
-        let mut scoped = self.scoped_entries.write().unwrap_or_else(|p| p.into_inner());
+        let mut scoped = self
+            .scoped_entries
+            .write()
+            .unwrap_or_else(|p| p.into_inner());
         let previous_counts = if !same_scope(roots, &scoped.roots) {
             Some(std::mem::replace(
                 &mut scoped.counts,
@@ -788,7 +798,10 @@ impl FileIndex {
         previous: Option<Option<FileFacts>>,
         next: Option<Option<FileFacts>>,
     ) {
-        let mut scoped = self.scoped_entries.write().unwrap_or_else(|p| p.into_inner());
+        let mut scoped = self
+            .scoped_entries
+            .write()
+            .unwrap_or_else(|p| p.into_inner());
         if in_roots(path, &scoped.roots) {
             scoped.counts.update(cost, previous, next);
         }
@@ -892,13 +905,17 @@ impl FileIndex {
     }
 
     pub fn status(&self) -> FileIndexStatus {
-        self.status_for_roots(None).expect("unscoped status is available")
+        self.status_for_roots(None)
+            .expect("unscoped status is available")
     }
 
     fn status_for_roots(&self, roots: Option<&[PathBuf]>) -> Option<FileIndexStatus> {
         let entries = self.entries.read().unwrap_or_else(|p| p.into_inner());
         let (file_count, hard_linked_identities, bytes) = if let Some(roots) = roots {
-            let scoped = self.scoped_entries.read().unwrap_or_else(|p| p.into_inner());
+            let scoped = self
+                .scoped_entries
+                .read()
+                .unwrap_or_else(|p| p.into_inner());
             if roots.is_empty() || !same_roots(roots, &scoped.roots) {
                 return None;
             }
@@ -912,7 +929,10 @@ impl FileIndex {
         } else {
             (
                 self.len(),
-                self.identities.read().unwrap_or_else(|p| p.into_inner()).len(),
+                self.identities
+                    .read()
+                    .unwrap_or_else(|p| p.into_inner())
+                    .len(),
                 self.bytes.load(Ordering::Relaxed),
             )
         };
@@ -921,9 +941,10 @@ impl FileIndex {
         let complete = skipped == 0 && state == FileIndexState::Ready;
         let (last_outcome, last_duration, consecutive, running, pending, not_before) = {
             let schedule = self.lock_schedule();
-            let last = schedule.last.as_ref().filter(|last| {
-                roots.is_none_or(|roots| same_roots(roots, &last.roots))
-            });
+            let last = schedule
+                .last
+                .as_ref()
+                .filter(|last| roots.is_none_or(|roots| same_roots(roots, &last.roots)));
             let outcome = if roots.is_some() {
                 FileIndexWalkOutcome::from_u8(self.last_attempt_outcome.load(Ordering::Relaxed))
             } else {
@@ -934,9 +955,10 @@ impl FileIndex {
                 last.map_or(0, |last| last.duration_ms),
                 last.map_or(0, |_| schedule.consecutive_incomplete),
                 schedule.running && (roots.is_none() || state == FileIndexState::Building),
-                schedule.wanted.as_ref().is_some_and(|wanted| {
-                    roots.is_none_or(|roots| same_roots(roots, wanted))
-                }),
+                schedule
+                    .wanted
+                    .as_ref()
+                    .is_some_and(|wanted| roots.is_none_or(|roots| same_roots(roots, wanted))),
                 last.map_or(0, |_| schedule.not_before_ms()),
             )
         };
@@ -993,7 +1015,8 @@ pub fn start_status_projection(gcx: &Arc<crate::global_context::GlobalContext>) 
                 let Some(gcx) = context.upgrade() else { return };
                 let generation = *workspace.borrow_and_update();
                 if roots_generation != Some(generation) {
-                    roots = Some(crate::files_correction::get_unscoped_project_dirs(gcx.clone()).await);
+                    roots =
+                        Some(crate::files_correction::get_unscoped_project_dirs(gcx.clone()).await);
                     roots_generation = Some(generation);
                 }
                 let index = gcx.file_index.clone();
@@ -1081,7 +1104,9 @@ fn same_scope(a: &[PathBuf], b: &[PathBuf]) -> bool {
 }
 
 fn hard_link_key(facts: Option<FileFacts>) -> Option<(u64, u64)> {
-    facts.filter(|facts| facts.nlink > 1).map(|facts| (facts.dev, facts.ino))
+    facts
+        .filter(|facts| facts.nlink > 1)
+        .map(|facts| (facts.dev, facts.ino))
 }
 
 fn entry_cost(path: &Path) -> u64 {
@@ -1456,13 +1481,18 @@ fn build_attempt(
             .unwrap_or_else(|p| p.into_inner()),
     );
     let previous_scoped = std::mem::replace(
-        &mut *index.scoped_entries.write().unwrap_or_else(|p| p.into_inner()),
+        &mut *index
+            .scoped_entries
+            .write()
+            .unwrap_or_else(|p| p.into_inner()),
         staged
             .scoped_entries
             .into_inner()
             .unwrap_or_else(|p| p.into_inner()),
     );
-    index.file_count.store(staged.file_count.load(Ordering::Relaxed), Ordering::Relaxed);
+    index
+        .file_count
+        .store(staged.file_count.load(Ordering::Relaxed), Ordering::Relaxed);
     index
         .bytes
         .store(staged.bytes.load(Ordering::Relaxed), Ordering::Relaxed);
@@ -1630,21 +1660,41 @@ mod tests {
         index.upsert(&second, linked);
         assert_eq!(
             scoped_totals(&index, &[nested.clone(), root.clone()]),
-            (2, 1, entry_cost(&nested) + entry_cost(&first) + entry_cost(&second)),
+            (
+                2,
+                1,
+                entry_cost(&nested) + entry_cost(&first) + entry_cost(&second)
+            ),
         );
-        index.upsert(&second, FileFacts { ino: 3, ..linked });
+        index.upsert(
+            &second,
+            FileFacts {
+                ino: 3,
+                ..linked
+            },
+        );
         assert_eq!(scoped_totals(&index, &roots).1, 2);
         index.upsert_entry(&second, None);
         assert_eq!(
             scoped_totals(&index, &roots),
-            (1, 1, entry_cost(&nested) + entry_cost(&first) + entry_cost(&second)),
+            (
+                1,
+                1,
+                entry_cost(&nested) + entry_cost(&first) + entry_cost(&second)
+            ),
         );
         index.remove(&nested.join(".").join("a"));
         assert_eq!(
             scoped_totals(&index, &roots),
             (0, 0, entry_cost(&nested) + entry_cost(&second)),
         );
-        index.upsert(&second, FileFacts { nlink: 1, ..linked });
+        index.upsert(
+            &second,
+            FileFacts {
+                nlink: 1,
+                ..linked
+            },
+        );
         assert_eq!(
             scoped_totals(&index, &roots),
             (1, 0, entry_cost(&nested) + entry_cost(&second)),
@@ -1656,7 +1706,10 @@ mod tests {
         let other_roots = [outside.parent().unwrap().to_path_buf()];
         index.begin_build_for_roots(&other_roots);
         assert!(index.status_for_roots(Some(&roots)).is_none());
-        assert_eq!(scoped_totals(&index, &other_roots), (1, 1, entry_cost(&outside)));
+        assert_eq!(
+            scoped_totals(&index, &other_roots),
+            (1, 1, entry_cost(&outside))
+        );
     }
 
     #[test]
@@ -1672,11 +1725,20 @@ mod tests {
             scoped_totals(&index, &[a.clone(), a.clone()]),
             (0, 0, entry_cost(&a)),
         );
-        assert_eq!(SCOPED_COUNT_SCANS.with(|scans| scans.get()), initial_scans + 1);
+        assert_eq!(
+            SCOPED_COUNT_SCANS.with(|scans| scans.get()),
+            initial_scans + 1
+        );
         for roots in [[a.clone(), b.clone()], [b.clone(), a.clone()]] {
-            assert_eq!(scoped_totals(&index, &roots), (0, 0, entry_cost(&a) + entry_cost(&b)));
+            assert_eq!(
+                scoped_totals(&index, &roots),
+                (0, 0, entry_cost(&a) + entry_cost(&b))
+            );
         }
-        assert_eq!(SCOPED_COUNT_SCANS.with(|scans| scans.get()), initial_scans + 1);
+        assert_eq!(
+            SCOPED_COUNT_SCANS.with(|scans| scans.get()),
+            initial_scans + 1
+        );
     }
 
     #[test]
@@ -1700,17 +1762,27 @@ mod tests {
 
         let partial_roots = [root.clone(), temp.path().join("missing")];
         build_blocking(&index, &partial_roots, &shutdown);
-        assert_eq!(index.last_attempt_outcome(), FileIndexWalkOutcome::WalkError);
+        assert_eq!(
+            index.last_attempt_outcome(),
+            FileIndexWalkOutcome::WalkError
+        );
         assert_eq!(
             scoped_totals(&index, &partial_roots),
-            (2, 0, entry_cost(&root) + entry_cost(&fresh) + entry_cost(&stale)),
+            (
+                2,
+                0,
+                entry_cost(&root) + entry_cost(&fresh) + entry_cost(&stale)
+            ),
         );
         assert!(index.get(&old_file).is_some());
 
         let roots = [root.clone()];
         build_blocking(&index, &roots, &shutdown);
         assert_eq!(index.last_attempt_outcome(), FileIndexWalkOutcome::Complete);
-        assert_eq!(scoped_totals(&index, &roots), (1, 0, entry_cost(&root) + entry_cost(&fresh)));
+        assert_eq!(
+            scoped_totals(&index, &roots),
+            (1, 0, entry_cost(&root) + entry_cost(&fresh))
+        );
         assert!(index.status_for_roots(Some(&partial_roots)).is_none());
         assert_eq!(
             index.status().bytes,
@@ -1732,15 +1804,28 @@ mod tests {
         let old_file = a.join("old.rs");
         let cap = entry_cost(&a) + entry_cost(&old_file);
         std::fs::write(&old_file, "fn old() {}\n").unwrap();
-        std::fs::write(b.join("the-new-file-is-longer-than-the-cap-allows.rs"), "fn new() {}\n").unwrap();
+        std::fs::write(
+            b.join("the-new-file-is-longer-than-the-cap-allows.rs"),
+            "fn new() {}\n",
+        )
+        .unwrap();
         let index = FileIndex::new(cap);
         let shutdown = AtomicBool::new(false);
         build_blocking(&index, std::slice::from_ref(&a), &shutdown);
-        assert_eq!(index.status_for_roots(Some(std::slice::from_ref(&a))).unwrap().entries, 1);
+        assert_eq!(
+            index
+                .status_for_roots(Some(std::slice::from_ref(&a)))
+                .unwrap()
+                .entries,
+            1
+        );
         build_blocking(&index, std::slice::from_ref(&b), &shutdown);
         let next = index.status_for_roots(Some(&[b])).unwrap();
         assert_eq!(next.state, FileIndexState::Degraded);
-        assert_eq!(next.incomplete_reason, Some(FileIndexIncompleteReason::CapLimited));
+        assert_eq!(
+            next.incomplete_reason,
+            Some(FileIndexIncompleteReason::CapLimited)
+        );
         assert_eq!(next.entries, 0);
         assert_eq!(next.bytes, 0);
         assert_eq!(next.hard_linked_identities, 0);

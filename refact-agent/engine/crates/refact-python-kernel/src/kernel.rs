@@ -273,7 +273,10 @@ impl Kernel {
                     message: e.to_string(),
                 }))?;
             }
-            KernelCommand::CaptureSnapshot { generation, max_bytes } => {
+            KernelCommand::CaptureSnapshot {
+                generation,
+                max_bytes,
+            } => {
                 use base64::{engine::general_purpose::STANDARD, Engine as _};
                 let repl = self.session();
                 let dump = monty::dump("kernel.py", None, &[], SessionRef::Idle(&repl));
@@ -286,12 +289,26 @@ impl Kernel {
                                 data: STANDARD.encode(chunk),
                             })?;
                         }
-                        (dump.len() as u64, Some(Sha256::digest(&dump).iter().map(|byte| format!("{byte:02x}")).collect()), None)
+                        (
+                            dump.len() as u64,
+                            Some(
+                                Sha256::digest(&dump)
+                                    .iter()
+                                    .map(|byte| format!("{byte:02x}"))
+                                    .collect(),
+                            ),
+                            None,
+                        )
                     }
                     Ok(dump) => (dump.len() as u64, None, None),
                     Err(error) => (0, None, Some(error.to_string())),
                 };
-                io.emit(KernelEvent::CaptureDone { generation, bytes, sha256, error })?;
+                io.emit(KernelEvent::CaptureDone {
+                    generation,
+                    bytes,
+                    sha256,
+                    error,
+                })?;
             }
             KernelCommand::LoadSnapshot {
                 max_state_bytes,
@@ -817,8 +834,7 @@ impl Kernel {
                     }
                 }
                 ReplProgress::OsCall(call) => {
-                    let result = call.resume_with(print, |op| {
-                        match op {
+                    let result = call.resume_with(print, |op| match op {
                         OsFunctionCall::Import(args) => {
                             match crate::shims::module_file(&args.module) {
                                 Some(file) => ExtFunctionResult::ModuleFile(file),
@@ -826,7 +842,6 @@ impl Kernel {
                             }
                         }
                         op => self.os.handle_result(op),
-                        }
                     });
                     for mut event in self.os.take_events() {
                         match &mut event {
@@ -1387,9 +1402,8 @@ impl Kernel {
         };
         // After the scan and before any result or file event: the engine names the matched
         // files its current rules no longer allow.
-        let unavailable = || {
-            HelperError::Raise("RuntimeError".into(), "grep(): results unavailable".into())
-        };
+        let unavailable =
+            || HelperError::Raise("RuntimeError".into(), "grep(): results unavailable".into());
         let mut revalidate = |files: &[std::path::PathBuf]| {
             if !admitted.get() || revalidated.replace(true) {
                 return Err(unavailable());

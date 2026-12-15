@@ -16,8 +16,9 @@ use refact_runtime_api::event_bus::{ControlEnvelope, ControlRecord, DataType, To
 use tower::ServiceExt;
 
 use crate::http::routers::v1::v1_browser_project::START_DEADLINE;
-use crate::integrations::browser_runtime::project_browser::{ensure_project_runtime, ProjectBrowserScope};
-
+use crate::integrations::browser_runtime::project_browser::{
+    ensure_project_runtime, ProjectBrowserScope,
+};
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 #[ignore = "requires REFACT_BROWSER_E2E=1 and Chrome"]
@@ -37,8 +38,7 @@ async fn a_credited_frame_subscription_over_the_worker_http_bus_waits_for_http_a
                 if let Some(end) = self.buffer.windows(2).position(|w| w == b"\n\n") {
                     let event: Vec<u8> = self.buffer.drain(..end + 2).collect();
                     let text = String::from_utf8(event).unwrap();
-                    if let Some(data) = text.lines().find_map(|line| line.strip_prefix("data:"))
-                    {
+                    if let Some(data) = text.lines().find_map(|line| line.strip_prefix("data:")) {
                         return serde_json::from_str(data.trim_start()).unwrap();
                     }
                     continue;
@@ -124,27 +124,28 @@ async fn a_credited_frame_subscription_over_the_worker_http_bus_waits_for_http_a
     .await;
     let tab = open_served_tab(&live.ensured.runtime, url).await;
     let key = bus_key(&live.app, Topic::BrowserFrame, Some(tab.get_target_id()));
-    let bus = |method: &str, path: &str, body: Option<serde_json::Value>| {
-        let mut builder = Request::builder()
-            .method(method)
-            .uri(path)
-            .header(header::HOST, "127.0.0.1:8001");
-        let body = match body {
-            Some(body) => {
-                builder = builder
-                    .header(header::ORIGIN, "http://127.0.0.1:8001")
-                    .header("sec-fetch-site", "same-origin")
-                    .header(header::CONTENT_TYPE, "application/json");
-                Body::from(body.to_string())
-            }
-            None => Body::empty(),
+    let bus =
+        |method: &str, path: &str, body: Option<serde_json::Value>| {
+            let mut builder = Request::builder()
+                .method(method)
+                .uri(path)
+                .header(header::HOST, "127.0.0.1:8001");
+            let body = match body {
+                Some(body) => {
+                    builder = builder
+                        .header(header::ORIGIN, "http://127.0.0.1:8001")
+                        .header("sec-fetch-site", "same-origin")
+                        .header(header::CONTENT_TYPE, "application/json");
+                    Body::from(body.to_string())
+                }
+                None => Body::empty(),
+            };
+            let mut request = builder.body(body).unwrap();
+            request.extensions_mut().insert(axum::extract::ConnectInfo(
+                std::net::SocketAddr::from(([127, 0, 0, 1], 41000)),
+            ));
+            request
         };
-        let mut request = builder.body(body).unwrap();
-        request.extensions_mut().insert(axum::extract::ConnectInfo(
-            std::net::SocketAddr::from(([127, 0, 0, 1], 41000)),
-        ));
-        request
-    };
     let response = live
         .router
         .clone()

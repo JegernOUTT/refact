@@ -214,10 +214,8 @@ async fn real_generation_reports_provider_before_visible_output() {
         .unwrap()
         .unwrap();
     let session = session.lock().await;
-    assert!(
-        session
-            .messages
-            .iter()
-            .any(|msg| msg.role == "assistant" && msg.content.content_text_only() == "answer")
-    );
+    assert!(session
+        .messages
+        .iter()
+        .any(|msg| msg.role == "assistant" && msg.content.content_text_only() == "answer"));
 }

@@ -8,10 +8,7 @@ use tokio::time::Duration;
 use tracing::error;
 use uuid::Uuid;
 
-use crate::files_correction::{
-    canonical_path, privacy_worktree_path_mappings,
-    WorktreePathMappings,
-};
+use crate::files_correction::{canonical_path, privacy_worktree_path_mappings, WorktreePathMappings};
 use filename_filter::FilenameSnapshot;
 use crate::global_context::GlobalContext;
 
@@ -110,15 +107,20 @@ pub async fn global_only_policy(gcx: Arc<GlobalContext>) -> Option<refact_privac
 pub async fn load_privacy_if_needed(gcx: Arc<GlobalContext>) -> Arc<PrivacySettings> {
     committed_legacy_settings(&gcx).unwrap_or_else(|error| {
         tracing::warn!(%error, "Refusing legacy file access without committed privacy rules");
-        Arc::new(legacy_settings(&PrivacyPolicy {
-            blocked: vec!["**".into()],
-            ..Default::default()
-        }, 0))
+        Arc::new(legacy_settings(
+            &PrivacyPolicy {
+                blocked: vec!["**".into()],
+                ..Default::default()
+            },
+            0,
+        ))
     })
 }
 
 /// Committed legacy rules, refusing an unavailable or failed policy publication.
-pub(crate) fn committed_legacy_settings(gcx: &GlobalContext) -> Result<Arc<PrivacySettings>, String> {
+pub(crate) fn committed_legacy_settings(
+    gcx: &GlobalContext,
+) -> Result<Arc<PrivacySettings>, String> {
     let snapshot = filename_filter::committed(gcx)?;
     Ok(snapshot.legacy_settings().clone())
 }
@@ -135,10 +137,14 @@ impl WorktreePrivacyObserver {
     /// Mappings this registry's records add. Records the privacy identity checks reject only
     /// lose their mapping; sources known to be missing stay withheld as the refresh left them.
     fn observed(
-        gcx: &GlobalContext, project: &Path, registry: &refact_worktrees::types::WorktreeRegistry,
+        gcx: &GlobalContext,
+        project: &Path,
+        registry: &refact_worktrees::types::WorktreeRegistry,
     ) -> Vec<crate::files_correction::RegisteredWorktreePathMapping> {
         let (mappings, rejected) = crate::files_correction::accepted_privacy_mappings(
-            project, &registry.project_hash, registry,
+            project,
+            &registry.project_hash,
+            registry,
         );
         if let Some(error) = rejected {
             let mut logged = gcx.filename_privacy.registry_errors.lock().unwrap();
@@ -147,25 +153,38 @@ impl WorktreePrivacyObserver {
                     "Worktree records without a verified privacy mapping");
             }
         }
-        let Some(snapshot) = filename_filter::published(gcx) else { return mappings };
-        mappings.into_iter()
+        let Some(snapshot) = filename_filter::published(gcx) else {
+            return mappings;
+        };
+        mappings
+            .into_iter()
             .filter(|mapping| !snapshot.orphaned().contains(mapping))
             .collect()
     }
 }
 
 impl refact_worktrees::service::RegistryPublicationObserver for WorktreePrivacyObserver {
-    fn needs_publication(&self, project: &Path, registry: &refact_worktrees::types::WorktreeRegistry) -> Result<bool, String> {
-        let Some(gcx) = self.0.upgrade() else { return Ok(false) };
+    fn needs_publication(
+        &self,
+        project: &Path,
+        registry: &refact_worktrees::types::WorktreeRegistry,
+    ) -> Result<bool, String> {
+        let Some(gcx) = self.0.upgrade() else {
+            return Ok(false);
+        };
         let current = filename_filter::committed_mappings(&gcx);
         let observed = Self::observed(&gcx, project, registry);
         Ok(observed.iter().any(|mapping| !current.contains(mapping)))
     }
 
     fn before_publish(
-        &self, project: &Path, registry: &refact_worktrees::types::WorktreeRegistry,
+        &self,
+        project: &Path,
+        registry: &refact_worktrees::types::WorktreeRegistry,
     ) -> Result<Option<Box<dyn FnOnce()>>, String> {
-        let Some(gcx) = self.0.upgrade() else { return Ok(None) };
+        let Some(gcx) = self.0.upgrade() else {
+            return Ok(None);
+        };
         let mappings = Self::observed(&gcx, project, registry);
         Ok(FilenameSnapshot::add_mappings(&gcx, mappings).map(|prior| {
             Box::new(move || FilenameSnapshot::restore(&gcx, prior)) as Box<dyn FnOnce()>
@@ -177,8 +196,12 @@ pub async fn initialize_privacy(gcx: Arc<GlobalContext>) -> Result<(), String> {
     gcx.filename_privacy.registry_observer.get_or_init(|| {
         let observer: Arc<dyn refact_worktrees::service::RegistryPublicationObserver> =
             Arc::new(WorktreePrivacyObserver(Arc::downgrade(&gcx)));
-        let revision = refact_worktrees::service::observe_registry_publications(&gcx.cache_dir, &observer);
-        PrivacyRegistrySubscription { _observer: observer, _revision: revision }
+        let revision =
+            refact_worktrees::service::observe_registry_publications(&gcx.cache_dir, &observer);
+        PrivacyRegistrySubscription {
+            _observer: observer,
+            _revision: revision,
+        }
     });
     reload_policy_for_projection(&gcx, None).await.map(|_| ())
 }
@@ -195,20 +218,27 @@ async fn reload_policy_for_projection(
         loop {
             let (observation, previous) = {
                 let transaction = gcx.privacy_policy_io.lock().await;
-                (*transaction, gcx.privacy_policy_load.read().unwrap().clone())
+                (
+                    *transaction,
+                    gcx.privacy_policy_load.read().unwrap().clone(),
+                )
             };
             let (scope, path, project_paths) = capture_policy_inputs(gcx).await?;
             let loaded = scope.load(&path, &project_paths, &previous).await;
             #[cfg(test)]
-            crate::python_tool::workspace::pause_point(&gcx.config_dir, "privacy_foreground_loaded")
-                .await;
+            crate::python_tool::workspace::pause_point(
+                &gcx.config_dir,
+                "privacy_foreground_loaded",
+            )
+            .await;
             loop {
                 let result = {
                     let mut transaction = gcx.privacy_policy_io.lock().await;
                     if *transaction != observation {
                         break;
                     }
-                    let result = try_install_policy_load(gcx, loaded.clone(), privacy_timestamp()?, &scope);
+                    let result =
+                        try_install_policy_load(gcx, loaded.clone(), privacy_timestamp()?, &scope);
                     if result.is_ok() {
                         *transaction = transaction.wrapping_add(1);
                     }
@@ -221,7 +251,8 @@ async fn reload_policy_for_projection(
                             let _ = POLICY_COMMITTED.try_with(|hook| hook());
                             gcx.tool_catalog_generations.advance_privacy();
                         } else if load_changed {
-                            gcx.tool_catalog_generations.notify_result_authority_changed();
+                            gcx.tool_catalog_generations
+                                .notify_result_authority_changed();
                         }
                         return Ok(settings);
                     }
@@ -245,7 +276,8 @@ async fn reload_policy_for_projection(
 }
 
 fn privacy_timestamp() -> Result<u64, String> {
-    SystemTime::now().duration_since(SystemTime::UNIX_EPOCH)
+    SystemTime::now()
+        .duration_since(SystemTime::UNIX_EPOCH)
         .map(|elapsed| elapsed.as_secs())
         .map_err(|error| format!("system clock error: {error}"))
 }
@@ -259,7 +291,9 @@ async fn capture_policy_inputs(
         let global = global_privacy_path(&gcx);
         let projects = scope.project_paths();
         Ok((scope, global, projects))
-    }).await.map_err(|error| format!("Privacy input capture failed: {error}"))?
+    })
+    .await
+    .map_err(|error| format!("Privacy input capture failed: {error}"))?
 }
 
 /// Parse the on-disk managed checkout shape without consulting its registry.
@@ -267,15 +301,22 @@ fn managed_checkout_suffix<'a>(path: &'a Path, roots: &[PathBuf]) -> Option<(&'a
     use std::path::Component::Normal;
     let relative = roots.iter().find_map(|root| path.strip_prefix(root).ok())?;
     let mut parts = relative.components();
-    let Normal(hash) = parts.next()? else { return None };
+    let Normal(hash) = parts.next()? else {
+        return None;
+    };
     let hash = hash.to_str()?;
     if hash.len() != 16 || !hash.bytes().all(|byte| byte.is_ascii_hexdigit()) {
         return None;
     }
-    let Normal(id) = parts.next()? else { return None };
+    let Normal(id) = parts.next()? else {
+        return None;
+    };
     refact_worktrees::service::validate_worktree_id(id.to_str()?).ok()?;
     let suffix = parts.as_path();
-    suffix.components().all(|part| matches!(part, Normal(_))).then_some((hash, suffix))
+    suffix
+        .components()
+        .all(|part| matches!(part, Normal(_)))
+        .then_some((hash, suffix))
 }
 
 const REGISTRY_SCAN_REUSE: Duration = Duration::from_secs(30);
@@ -308,7 +349,10 @@ pub fn check_submitted_workspace_root(
     resolved: &Path,
 ) -> Result<(), String> {
     let submitted_absolute = std::path::absolute(submitted).map_err(|error| {
-        format!("Could not resolve workspace root '{}': {error}", submitted.display())
+        format!(
+            "Could not resolve workspace root '{}': {error}",
+            submitted.display()
+        )
     })?;
     let managed = managed_worktree_roots(cache_dir);
     let is_managed = |path: &Path| managed.iter().any(|root| path.starts_with(root));
@@ -358,7 +402,11 @@ impl PolicyWorkspace {
     fn capture(gcx: &GlobalContext) -> Result<Self, String> {
         let registry = refact_worktrees::service::registry_revision(&gcx.cache_dir);
         let (roots, generation) = {
-            let roots = gcx.documents_state.workspace_folders.lock().map_err(|_| "Privacy workspace unavailable")?;
+            let roots = gcx
+                .documents_state
+                .workspace_folders
+                .lock()
+                .map_err(|_| "Privacy workspace unavailable")?;
             (roots.clone(), gcx.client_state.workspace_generation())
         };
         let scan = Self::scan_registries(gcx, &registry);
@@ -380,23 +428,30 @@ impl PolicyWorkspace {
         gcx: &GlobalContext,
         registry: &refact_worktrees::service::RegistryRevision,
     ) -> crate::files_correction::PrivacyMappingScan {
-        let (previous, sources) = filename_filter::published(gcx).map_or_else(
-            Default::default,
-            |snapshot| {
+        let (previous, sources) =
+            filename_filter::published(gcx).map_or_else(Default::default, |snapshot| {
                 let mappings = snapshot.mappings().clone();
-                let mut sources = mappings.iter().chain(snapshot.orphaned().iter())
-                    .map(|mapping| mapping.source_root.clone()).collect::<Vec<_>>();
+                let mut sources = mappings
+                    .iter()
+                    .chain(snapshot.orphaned().iter())
+                    .map(|mapping| mapping.source_root.clone())
+                    .collect::<Vec<_>>();
                 sources.sort();
                 sources.dedup();
                 (mappings, sources)
-            },
-        );
+            });
         let stamp = crate::files_correction::privacy_mapping_stamp(&gcx.cache_dir, &sources);
-        let mut cache =
-            gcx.filename_privacy.registry_scan.lock().unwrap_or_else(|e| e.into_inner());
+        let mut cache = gcx
+            .filename_privacy
+            .registry_scan
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
         if let Some(cached) = cache.as_ref().filter(|cached| {
-            stamp.is_some() && cached.stamp == stamp && cached.registry == *registry
-                && cached.previous == previous && cached.at.elapsed() < REGISTRY_SCAN_REUSE
+            stamp.is_some()
+                && cached.stamp == stamp
+                && cached.registry == *registry
+                && cached.previous == previous
+                && cached.at.elapsed() < REGISTRY_SCAN_REUSE
         }) {
             return cached.scan.clone();
         }
@@ -418,45 +473,71 @@ impl PolicyWorkspace {
 
     /// Resolve the current roots on a blocking thread before classifying them.
     fn resolve_roots(&mut self) {
-        self.canonical_roots = self.roots.iter().map(|root| {
-            (root.clone(), crate::files_correction::canonicalize_normalized_path(root.clone()))
-        }).collect();
+        self.canonical_roots = self
+            .roots
+            .iter()
+            .map(|root| {
+                (
+                    root.clone(),
+                    crate::files_correction::canonicalize_normalized_path(root.clone()),
+                )
+            })
+            .collect();
     }
 
     fn root_forms(&self, root: &Path) -> Vec<PathBuf> {
         let mut forms = vec![root.to_path_buf()];
-        forms.extend(self.canonical_roots.iter()
-            .filter(|(lexical, canonical)| lexical == root && canonical != root)
-            .map(|(_, canonical)| canonical.clone()));
+        forms.extend(
+            self.canonical_roots
+                .iter()
+                .filter(|(lexical, canonical)| lexical == root && canonical != root)
+                .map(|(_, canonical)| canonical.clone()),
+        );
         forms
     }
 
     /// Under the managed worktrees directory, by path alone.
     fn is_managed(&self, root: &Path) -> bool {
-        self.root_forms(root).iter()
-            .any(|form| self.registry_roots.iter().any(|managed| form.starts_with(managed)))
+        self.root_forms(root).iter().any(|form| {
+            self.registry_roots
+                .iter()
+                .any(|managed| form.starts_with(managed))
+        })
     }
 
     /// Managed, without a verified mapping.
     fn is_unverified(&self, root: &Path) -> bool {
         self.is_managed(root)
             && !self.root_forms(root).iter().any(|form| {
-                self.mappings.iter().any(|mapping| form.starts_with(&mapping.root))
+                self.mappings
+                    .iter()
+                    .any(|mapping| form.starts_with(&mapping.root))
             })
     }
 
     fn project_dir(&self, root: &Path) -> PathBuf {
-        self.mappings.iter().find_map(|mapping| {
-            root.strip_prefix(&mapping.root).ok().map(|suffix| mapping.source_root.join(suffix))
-        }).unwrap_or_else(|| root.to_path_buf())
+        self.mappings
+            .iter()
+            .find_map(|mapping| {
+                root.strip_prefix(&mapping.root)
+                    .ok()
+                    .map(|suffix| mapping.source_root.join(suffix))
+            })
+            .unwrap_or_else(|| root.to_path_buf())
     }
 
     fn refusals(&self, load: &PolicyLoad) -> Vec<filename_filter::Refusal> {
         let mut refusals = Vec::new();
         for (path, error) in load.unavailable_projects() {
-            let Some(project) = path.parent().and_then(Path::parent) else { continue };
+            let Some(project) = path.parent().and_then(Path::parent) else {
+                continue;
+            };
             let mut roots = vec![project.to_path_buf()];
-            for root in self.roots.iter().filter(|root| self.project_dir(root) == project) {
+            for root in self
+                .roots
+                .iter()
+                .filter(|root| self.project_dir(root) == project)
+            {
                 roots.extend(self.root_forms(root));
             }
             roots.extend(self.mappings.iter().filter_map(|mapping| {
@@ -481,7 +562,9 @@ impl PolicyWorkspace {
             let policy = self.project_dir(root).join(".refact").join("privacy.yaml");
             load.project_paths.contains(&policy)
         };
-        let unverified = self.roots.iter()
+        let unverified = self
+            .roots
+            .iter()
             .filter(|root| self.is_unverified(root) || (self.is_managed(root) && !governed(root)));
         for root in unverified {
             refusals.push(filename_filter::Refusal {
@@ -538,17 +621,26 @@ impl PolicyWorkspace {
     /// verified checkouts inside it are governed by their source projects.
     fn project_paths(&self) -> Vec<PathBuf> {
         let mut seen = std::collections::HashSet::new();
-        let nested = self.roots.iter().filter(|root| self.is_unverified(root)).flat_map(|root| {
-            let forms = self.root_forms(root);
-            self.mappings.iter()
-                .filter(move |mapping| forms.iter().any(|form| mapping.root.starts_with(form)))
-                .map(|mapping| mapping.source_root.clone())
-        });
-        project_privacy_paths(self.roots.iter()
-            .filter(|root| !self.is_unverified(root))
-            .map(|root| self.project_dir(root))
-            .chain(nested)
-            .filter(|root| seen.insert(root.clone())).collect())
+        let nested = self
+            .roots
+            .iter()
+            .filter(|root| self.is_unverified(root))
+            .flat_map(|root| {
+                let forms = self.root_forms(root);
+                self.mappings
+                    .iter()
+                    .filter(move |mapping| forms.iter().any(|form| mapping.root.starts_with(form)))
+                    .map(|mapping| mapping.source_root.clone())
+            });
+        project_privacy_paths(
+            self.roots
+                .iter()
+                .filter(|root| !self.is_unverified(root))
+                .map(|root| self.project_dir(root))
+                .chain(nested)
+                .filter(|root| seen.insert(root.clone()))
+                .collect(),
+        )
     }
 
     async fn load(&self, global: &Path, projects: &[PathBuf], previous: &PolicyLoad) -> PolicyLoad {
@@ -564,7 +656,10 @@ pub async fn change_workspace_roots(
         loop {
             let (observation, previous) = {
                 let transaction = gcx.privacy_policy_io.lock().await;
-                (*transaction, gcx.privacy_policy_load.read().unwrap().clone())
+                (
+                    *transaction,
+                    gcx.privacy_policy_load.read().unwrap().clone(),
+                )
             };
             let (mut scope, global, _) = capture_policy_inputs(gcx).await?;
             let before = scope.roots.clone();
@@ -579,11 +674,17 @@ pub async fn change_workspace_roots(
                     &scope.roots,
                 );
                 (scope, task_roots)
-            }).await.map_err(|error| format!("Privacy input capture failed: {error}"))?;
+            })
+            .await
+            .map_err(|error| format!("Privacy input capture failed: {error}"))?;
             let project_paths = scope.project_paths();
             let loaded = scope.load(&global, &project_paths, &previous).await;
             #[cfg(test)]
-            crate::python_tool::workspace::pause_point(&gcx.config_dir, "before_workspace_privacy_publish").await;
+            crate::python_tool::workspace::pause_point(
+                &gcx.config_dir,
+                "before_workspace_privacy_publish",
+            )
+            .await;
             let mut transaction = gcx.privacy_policy_io.lock().await;
             if *transaction != observation {
                 continue;
@@ -602,14 +703,24 @@ pub async fn change_workspace_roots(
                         if *roots != before || generation != scope.generation {
                             continue;
                         }
-                        let settings = loaded.error.is_none()
+                        let settings = loaded
+                            .error
+                            .is_none()
                             .then(|| Arc::new(legacy_settings(&loaded.policy, 0)));
                         log_new_load_errors(&current, &loaded);
-                        let changed =
-                            publish_policy_load(&gcx.privacy_commit, &mut current, &mut live, loaded, settings);
+                        let changed = publish_policy_load(
+                            &gcx.privacy_commit,
+                            &mut current,
+                            &mut live,
+                            loaded,
+                            settings,
+                        );
                         FilenameSnapshot::publish(gcx, &current, &scope);
                         crate::event_bus_core::task_access::workspace_roots_committed(
-                            gcx, &roots, &scope.roots, &task_roots,
+                            gcx,
+                            &roots,
+                            &scope.roots,
+                            &task_roots,
                         );
                         *roots = scope.roots;
                         *transaction = transaction.wrapping_add(1);
@@ -633,9 +744,12 @@ pub async fn change_workspace_roots(
             }
         }
     };
-    let committed = tokio::time::timeout(Duration::from_secs(10), publish).await
+    let committed = tokio::time::timeout(Duration::from_secs(10), publish)
+        .await
         .map_err(|_| "Workspace privacy publication timed out")??;
-    let Some(policy_changed) = committed else { return Ok(false) };
+    let Some(policy_changed) = committed else {
+        return Ok(false);
+    };
     if policy_changed {
         gcx.tool_catalog_generations.advance_privacy();
     }
@@ -646,15 +760,23 @@ pub async fn change_workspace_roots(
 
 /// Project policy files that failed to load, for the user to repair.
 pub fn project_error_summary(load: &PolicyLoad) -> Option<String> {
-    let errors = load.project_errors.iter().map(|(path, message)| {
-        if load.project_policies.contains_key(path) {
-            format!("{message} (its last valid rules still apply)")
-        } else {
-            format!("{message} (its files are unavailable until it is fixed)")
-        }
-    }).collect::<Vec<_>>();
-    (!errors.is_empty()).then(|| format!("Project privacy policy is invalid or unreadable: {}",
-        errors.join("; ")))
+    let errors = load
+        .project_errors
+        .iter()
+        .map(|(path, message)| {
+            if load.project_policies.contains_key(path) {
+                format!("{message} (its last valid rules still apply)")
+            } else {
+                format!("{message} (its files are unavailable until it is fixed)")
+            }
+        })
+        .collect::<Vec<_>>();
+    (!errors.is_empty()).then(|| {
+        format!(
+            "Project privacy policy is invalid or unreadable: {}",
+            errors.join("; ")
+        )
+    })
 }
 
 /// Log a policy error or a project error that the previous publication did not have.
@@ -724,13 +846,18 @@ async fn refresh_committed_policy(gcx: Arc<GlobalContext>) {
         && previous.project_errors == loaded.project_errors
         && previous.project_paths == loaded.project_paths
     {
-        let Ok(policy_io) = gcx.privacy_policy_io.try_lock() else { return };
+        let Ok(policy_io) = gcx.privacy_policy_io.try_lock() else {
+            return;
+        };
         if *policy_io == observation {
             let _ = scope.commit(&gcx, || FilenameSnapshot::publish(&gcx, &previous, &scope));
         }
         return;
     }
-    let legacy = loaded.error.is_none().then(|| legacy_settings(&loaded.policy, 0));
+    let legacy = loaded
+        .error
+        .is_none()
+        .then(|| legacy_settings(&loaded.policy, 0));
     let policy_changed;
     let result_authority_changed;
     {
@@ -751,7 +878,13 @@ async fn refresh_committed_policy(gcx: Arc<GlobalContext>) {
             });
             let load_changed = result_load_changed(&current, &loaded);
             log_new_load_errors(&current, &loaded);
-            let changed = publish_policy_load(&gcx.privacy_commit, &mut current, &mut live, loaded, settings);
+            let changed = publish_policy_load(
+                &gcx.privacy_commit,
+                &mut current,
+                &mut live,
+                loaded,
+                settings,
+            );
             FilenameSnapshot::publish(&gcx, &current, &scope);
             *policy_io = policy_io.wrapping_add(1);
             Some((changed, load_changed))
@@ -765,7 +898,8 @@ async fn refresh_committed_policy(gcx: Arc<GlobalContext>) {
         gcx.tool_catalog_generations.advance_privacy();
     }
     if !policy_changed && result_authority_changed {
-        gcx.tool_catalog_generations.notify_result_authority_changed();
+        gcx.tool_catalog_generations
+            .notify_result_authority_changed();
     }
     // The settings projection reads committed state; it need not reload policy files.
     crate::event_bus_core::metadata::privacy_matches_changed(&gcx);
@@ -825,9 +959,14 @@ pub fn publish_test_scope(
 pub fn publish_test_filename_inputs(gcx: &GlobalContext) {
     let scope = PolicyWorkspace::capture(gcx).unwrap();
     let load = gcx.privacy_policy_load.read().unwrap();
-    if scope.commit(gcx, || FilenameSnapshot::publish(gcx, &load, &scope)).is_err() {
+    if scope
+        .commit(gcx, || FilenameSnapshot::publish(gcx, &load, &scope))
+        .is_err()
+    {
         let scope = PolicyWorkspace::capture(gcx).unwrap();
-        scope.commit(gcx, || FilenameSnapshot::publish(gcx, &load, &scope)).unwrap();
+        scope
+            .commit(gcx, || FilenameSnapshot::publish(gcx, &load, &scope))
+            .unwrap();
     }
 }
 
@@ -838,11 +977,13 @@ fn install_policy_load(
     current_time: u64,
 ) -> Arc<PrivacySettings> {
     let scope = PolicyWorkspace::capture(gcx).unwrap();
-    let (settings, changed, load_changed) = try_install_policy_load(gcx, loaded, current_time, &scope).unwrap();
+    let (settings, changed, load_changed) =
+        try_install_policy_load(gcx, loaded, current_time, &scope).unwrap();
     if changed {
         gcx.tool_catalog_generations.advance_privacy();
     } else if load_changed {
-        gcx.tool_catalog_generations.notify_result_authority_changed();
+        gcx.tool_catalog_generations
+            .notify_result_authority_changed();
     }
     settings
 }
@@ -879,7 +1020,13 @@ fn try_install_policy_load(
     scope.commit(gcx, || {
         let load_changed = result_load_changed(&current, &loaded);
         log_new_load_errors(&current, &loaded);
-        let changed = publish_policy_load(&gcx.privacy_commit, &mut current, &mut live, loaded, settings);
+        let changed = publish_policy_load(
+            &gcx.privacy_commit,
+            &mut current,
+            &mut live,
+            loaded,
+            settings,
+        );
         FilenameSnapshot::publish(gcx, &current, scope);
         (live.clone(), changed, load_changed)
     })
@@ -1115,11 +1262,15 @@ mod tests {
 
         let gcx = crate::global_context::tests::make_test_gcx().await;
         let policy = refact_privacy::parse_policy_yaml("blocked: ['**/blocked.txt']\n").unwrap();
-        save_privacy_policy(gcx.clone(), policy.clone()).await.unwrap();
+        save_privacy_policy(gcx.clone(), policy.clone())
+            .await
+            .unwrap();
         *gcx.privacy_settings.write().unwrap() = Arc::new(legacy_settings(&policy, 0));
         let ordinary = gcx.cache_dir.join("ordinary.txt");
         let blocked = gcx.cache_dir.join("blocked.txt");
-        tokio::fs::write(&ordinary, "ordinary content").await.unwrap();
+        tokio::fs::write(&ordinary, "ordinary content")
+            .await
+            .unwrap();
         tokio::fs::write(&blocked, "blocked content").await.unwrap();
         let _held = gcx.privacy_policy_io.lock().await;
         let (ordinary, blocked) = tokio::time::timeout(Duration::from_millis(100), async {
@@ -1138,7 +1289,9 @@ mod tests {
     async fn committed_privacy_mcp_catalog_does_not_wait_for_policy_io() {
         let gcx = crate::global_context::tests::make_test_gcx().await;
         let policy = refact_privacy::parse_policy_yaml("blocked: ['**/blocked.txt']\n").unwrap();
-        save_privacy_policy(gcx.clone(), policy.clone()).await.unwrap();
+        save_privacy_policy(gcx.clone(), policy.clone())
+            .await
+            .unwrap();
         *gcx.privacy_settings.write().unwrap() = Arc::new(legacy_settings(&policy, 0));
         let _held = gcx.privacy_policy_io.lock().await;
         let installed = tokio::time::timeout(
@@ -1150,26 +1303,57 @@ mod tests {
         assert_eq!(*installed.unwrap(), policy);
     }
 
-    async fn privacy_registry_fixture() -> (Arc<GlobalContext>, refact_worktrees::service::WorktreeService, PathBuf) {
+    async fn privacy_registry_fixture() -> (
+        Arc<GlobalContext>,
+        refact_worktrees::service::WorktreeService,
+        PathBuf,
+    ) {
         let gcx = crate::global_context::tests::make_test_gcx().await;
         let source = gcx.cache_dir.join("source");
         std::fs::create_dir(&source).unwrap();
         for args in [
             &["init", "-b", "main"][..],
-            &["-c", "user.name=Test", "-c", "user.email=test@example.com", "commit", "--allow-empty", "-m", "initial"],
+            &[
+                "-c",
+                "user.name=Test",
+                "-c",
+                "user.email=test@example.com",
+                "commit",
+                "--allow-empty",
+                "-m",
+                "initial",
+            ],
         ] {
-            assert!(std::process::Command::new("git").args(args).current_dir(&source).status().unwrap().success());
+            assert!(std::process::Command::new("git")
+                .args(args)
+                .current_dir(&source)
+                .status()
+                .unwrap()
+                .success());
         }
-        let service = refact_worktrees::service::WorktreeService::new_async(gcx.cache_dir.clone(), source.clone()).await.unwrap();
+        let service = refact_worktrees::service::WorktreeService::new_async(
+            gcx.cache_dir.clone(),
+            source.clone(),
+        )
+        .await
+        .unwrap();
         (gcx, service, source)
     }
 
-    async fn create_privacy_fixture_worktree(service: &refact_worktrees::service::WorktreeService) -> PathBuf {
+    async fn create_privacy_fixture_worktree(
+        service: &refact_worktrees::service::WorktreeService,
+    ) -> PathBuf {
         use refact_worktrees::types::CreateWorktreeRequest;
-        service.create_worktree(CreateWorktreeRequest {
-            kind: Some("chat".into()),
-            ..Default::default()
-        }).await.unwrap().worktree.meta.root
+        service
+            .create_worktree(CreateWorktreeRequest {
+                kind: Some("chat".into()),
+                ..Default::default()
+            })
+            .await
+            .unwrap()
+            .worktree
+            .meta
+            .root
     }
 
     #[tokio::test]
@@ -1177,9 +1361,14 @@ mod tests {
         let (gcx, service, _) = privacy_registry_fixture().await;
         let root = create_privacy_fixture_worktree(&service).await;
         std::fs::write(gcx.cache_dir.join("worktrees/.DS_Store"), "stray").unwrap();
-        initialize_privacy(gcx.clone()).await.expect("stray files must not stop startup");
+        initialize_privacy(gcx.clone())
+            .await
+            .expect("stray files must not stop startup");
         let snapshot = filename_filter::committed(&gcx).unwrap();
-        assert!(snapshot.mappings().iter().any(|mapping| mapping.root == root));
+        assert!(snapshot
+            .mappings()
+            .iter()
+            .any(|mapping| mapping.root == root));
     }
 
     #[tokio::test]
@@ -1189,19 +1378,32 @@ mod tests {
         let bad = gcx.cache_dir.join("worktrees").join("a".repeat(16));
         std::fs::create_dir(&bad).unwrap();
         std::fs::write(bad.join("index.json"), "{").unwrap();
-        initialize_privacy(gcx.clone()).await.expect("one corrupt project must not stop startup");
-        assert!(filename_filter::committed(&gcx).unwrap().mappings().iter().any(|m| m.root == good));
+        initialize_privacy(gcx.clone())
+            .await
+            .expect("one corrupt project must not stop startup");
+        assert!(filename_filter::committed(&gcx)
+            .unwrap()
+            .mappings()
+            .iter()
+            .any(|m| m.root == good));
         // A corrupt registry cannot authorize checkout use, but must not make an
         // ordinary historical filename unauditable. Ordinary rules still apply.
         let destination = records::provider_destination("test/model");
         let history = bad.join("checkout/config/secret.txt");
         filename_filter::check_paths(&gcx, &destination, [history.as_path()]).unwrap();
-        save_privacy_policy(gcx.clone(), PrivacyPolicy {
-            blocked: vec!["secret.txt".into()],
-            ..Default::default()
-        }).await.unwrap();
-        assert!(matches!(filename_filter::check_paths(&gcx, &destination, [history.as_path()]),
-            Err(filename_filter::PathCheckError::Denied(_))));
+        save_privacy_policy(
+            gcx.clone(),
+            PrivacyPolicy {
+                blocked: vec!["secret.txt".into()],
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+        assert!(matches!(
+            filename_filter::check_paths(&gcx, &destination, [history.as_path()]),
+            Err(filename_filter::PathCheckError::Denied(_))
+        ));
     }
 
     #[tokio::test]
@@ -1209,18 +1411,29 @@ mod tests {
         let (gcx, service, source) = privacy_registry_fixture().await;
         let root = create_privacy_fixture_worktree(&service).await;
         let source_path = source.join("config/secret.txt");
-        save_privacy_policy(gcx.clone(), PrivacyPolicy {
-            blocked: vec![source_path.to_string_lossy().into_owned()],
-            ..Default::default()
-        }).await.unwrap();
+        save_privacy_policy(
+            gcx.clone(),
+            PrivacyPolicy {
+                blocked: vec![source_path.to_string_lossy().into_owned()],
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
         let index = root.parent().unwrap().join("index.json");
         let mut registry: refact_worktrees::types::WorktreeRegistry =
             serde_json::from_slice(&std::fs::read(&index).unwrap()).unwrap();
         registry.records[0].meta.root = source.clone();
         std::fs::write(index, serde_json::to_vec(&registry).unwrap()).unwrap();
         refresh_committed_policy(gcx.clone()).await;
-        assert!(matches!(filename_filter::check_paths(&gcx, &records::provider_destination("test/model"),
-            [&*root.join("config/secret.txt")]), Err(filename_filter::PathCheckError::Denied(_))));
+        assert!(matches!(
+            filename_filter::check_paths(
+                &gcx,
+                &records::provider_destination("test/model"),
+                [&*root.join("config/secret.txt")]
+            ),
+            Err(filename_filter::PathCheckError::Denied(_))
+        ));
     }
 
     #[tokio::test]
@@ -1230,13 +1443,19 @@ mod tests {
         crate::event_bus_core::signals::state::ON_PRIVACY_CHANGED.with(|slot| {
             let gcx = gcx.clone();
             *slot.borrow_mut() = Some(Box::new(move || {
-                tx.send(filename_filter::policy(&gcx).unwrap().blocked.clone()).unwrap();
+                tx.send(filename_filter::policy(&gcx).unwrap().blocked.clone())
+                    .unwrap();
             }));
         });
-        save_privacy_policy(gcx, PrivacyPolicy {
-            blocked: vec!["secret.txt".into()],
-            ..Default::default()
-        }).await.unwrap();
+        save_privacy_policy(
+            gcx,
+            PrivacyPolicy {
+                blocked: vec!["secret.txt".into()],
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
         assert_eq!(rx.try_recv().unwrap(), ["secret.txt"]);
     }
 
@@ -1245,9 +1464,16 @@ mod tests {
         let (gcx, service, source) = privacy_registry_fixture().await;
         initialize_privacy(gcx.clone()).await.unwrap();
         let _held = gcx.privacy_policy_io.lock().await;
-        let root = tokio::time::timeout(Duration::from_secs(5),
-            create_privacy_fixture_worktree(&service)).await.unwrap();
-        assert!(filename_filter::committed(&gcx).unwrap().mappings().iter()
+        let root = tokio::time::timeout(
+            Duration::from_secs(5),
+            create_privacy_fixture_worktree(&service),
+        )
+        .await
+        .unwrap();
+        assert!(filename_filter::committed(&gcx)
+            .unwrap()
+            .mappings()
+            .iter()
             .any(|mapping| mapping.root == root && mapping.source_root == source));
     }
 
@@ -1260,17 +1486,34 @@ mod tests {
         std::fs::create_dir_all(root.join(".refact")).unwrap();
         std::fs::create_dir_all(&other).unwrap();
         let policy = root.join(".refact/privacy.yaml");
-        std::fs::write(&policy, format!("blocked: [{}]\ntool_access:\n  providers:\n    test:\n      mcp: []\n", secret.display())).unwrap();
+        std::fs::write(
+            &policy,
+            format!(
+                "blocked: [{}]\ntool_access:\n  providers:\n    test:\n      mcp: []\n",
+                secret.display()
+            ),
+        )
+        .unwrap();
         *gcx.documents_state.workspace_folders.lock().unwrap() = vec![root, other];
         reload_privacy(gcx.clone()).await.unwrap();
         std::fs::write(&policy, "privacy_rules: [").unwrap();
         reload_privacy(gcx.clone()).await.unwrap();
-        assert!(!crate::tools::tools_list::mcp_config_allowed_for_model(
-            gcx.clone(), "test/model", "mcp_http_test.yaml",
-        ).await);
-        assert!(matches!(filename_filter::check_paths(&gcx,
-            &records::provider_destination("test/model"), [secret.as_path()]),
-            Err(filename_filter::PathCheckError::Denied(_))));
+        assert!(
+            !crate::tools::tools_list::mcp_config_allowed_for_model(
+                gcx.clone(),
+                "test/model",
+                "mcp_http_test.yaml",
+            )
+            .await
+        );
+        assert!(matches!(
+            filename_filter::check_paths(
+                &gcx,
+                &records::provider_destination("test/model"),
+                [secret.as_path()]
+            ),
+            Err(filename_filter::PathCheckError::Denied(_))
+        ));
     }
 
     #[tokio::test]
@@ -1284,29 +1527,63 @@ mod tests {
         let existing = root.join("private.txt");
         let missing = root.join("private-new.txt");
         let policy = root.join(".refact/privacy.yaml");
-        write_privacy_file(&policy, "blocked: [private.txt, private-new.txt]\n").await.unwrap();
+        write_privacy_file(&policy, "blocked: [private.txt, private-new.txt]\n")
+            .await
+            .unwrap();
         std::fs::write(&existing, "private fixture").unwrap();
         assert!(change_workspace_roots(&gcx, |roots| {
             roots.push(root.clone());
             true
-        }).await.unwrap());
+        })
+        .await
+        .unwrap());
         std::fs::write(&policy, "privacy_rules: [").unwrap();
         reload_privacy(gcx.clone()).await.unwrap();
         let app = crate::app_state::AppState::from_gcx(gcx.clone()).await;
-        let ccx = Arc::new(tokio::sync::Mutex::new(crate::at_commands::at_commands::AtCommandsContext::new_from_app(
-            app, 8192, 10, false, vec![], "legacy-corrupt-project".into(), None,
-            "test/model".into(), None, None,
-        ).await));
-        let rm_args = HashMap::from([("path".into(), json!(existing)), ("dry_run".into(), json!(true))]);
-        let rm = crate::tools::tool_rm::ToolRm { config_path: String::new() }
-            .tool_execute(ccx, &"rm".into(), &rm_args).await;
-        assert!(matches!(rm, Err(error) if error.contains("Blocked")), "expected rm privacy denial");
-        let args = HashMap::from([("path".into(), json!(missing)), ("content".into(), json!("fixture"))]);
+        let ccx = Arc::new(tokio::sync::Mutex::new(
+            crate::at_commands::at_commands::AtCommandsContext::new_from_app(
+                app,
+                8192,
+                10,
+                false,
+                vec![],
+                "legacy-corrupt-project".into(),
+                None,
+                "test/model".into(),
+                None,
+                None,
+            )
+            .await,
+        ));
+        let rm_args = HashMap::from([
+            ("path".into(), json!(existing)),
+            ("dry_run".into(), json!(true)),
+        ]);
+        let rm = crate::tools::tool_rm::ToolRm {
+            config_path: String::new(),
+        }
+        .tool_execute(ccx, &"rm".into(), &rm_args)
+        .await;
+        assert!(
+            matches!(rm, Err(error) if error.contains("Blocked")),
+            "expected rm privacy denial"
+        );
+        let args = HashMap::from([
+            ("path".into(), json!(missing)),
+            ("content".into(), json!("fixture")),
+        ]);
         let create = crate::tools::file_edit::tool_create_textdoc::tool_create_text_doc_exec(
             gcx, &args, true, None, None,
-        ).await;
-        assert!(matches!(create, Err(error) if error.to_lowercase().contains("privacy")), "expected create privacy denial");
-        assert_eq!(std::fs::read_to_string(existing).unwrap(), "private fixture");
+        )
+        .await;
+        assert!(
+            matches!(create, Err(error) if error.to_lowercase().contains("privacy")),
+            "expected create privacy denial"
+        );
+        assert_eq!(
+            std::fs::read_to_string(existing).unwrap(),
+            "private fixture"
+        );
         assert!(!missing.exists());
     }
 
@@ -1323,9 +1600,14 @@ mod tests {
             filename_filter::check_paths(&gcx, &destination, [&*root.join("notes.txt")]),
             Err(filename_filter::PathCheckError::Refused(_))
         ));
-        assert!(!crate::tools::tools_list::mcp_config_allowed_for_model(
-            gcx.clone(), "test/model", "mcp_http_test.yaml",
-        ).await);
+        assert!(
+            !crate::tools::tools_list::mcp_config_allowed_for_model(
+                gcx.clone(),
+                "test/model",
+                "mcp_http_test.yaml",
+            )
+            .await
+        );
     }
 
     #[tokio::test]
@@ -1334,7 +1616,9 @@ mod tests {
         let gcx = crate::global_context::tests::make_test_gcx().await;
         let root = gcx.cache_dir.join("private-workspace");
         let policy_path = root.join(".refact/privacy.yaml");
-        write_privacy_file(&policy_path, "blocked: [secret.txt]\n").await.unwrap();
+        write_privacy_file(&policy_path, "blocked: [secret.txt]\n")
+            .await
+            .unwrap();
         let paused = arm_pause(&gcx.config_dir, "before_workspace_privacy_publish");
         let mut add = tokio_util::task::AbortOnDropHandle::new(tokio::spawn({
             let gcx = gcx.clone();
@@ -1350,22 +1634,49 @@ mod tests {
                 panic!("workspace add returned without reaching privacy publication");
             }
         }
-        assert!(!gcx.documents_state.workspace_folders.lock().unwrap().contains(&root));
+        assert!(!gcx
+            .documents_state
+            .workspace_folders
+            .lock()
+            .unwrap()
+            .contains(&root));
         paused.release();
         add.await.unwrap();
-        assert!(gcx.documents_state.workspace_folders.lock().unwrap().contains(&root));
-        assert!(matches!(filename_filter::check_paths(&gcx, &records::provider_destination("test/model"),
-            [&*root.join("secret.txt")]), Err(filename_filter::PathCheckError::Denied(_))));
+        assert!(gcx
+            .documents_state
+            .workspace_folders
+            .lock()
+            .unwrap()
+            .contains(&root));
+        assert!(matches!(
+            filename_filter::check_paths(
+                &gcx,
+                &records::provider_destination("test/model"),
+                [&*root.join("secret.txt")]
+            ),
+            Err(filename_filter::PathCheckError::Denied(_))
+        ));
     }
 
     #[tokio::test]
     async fn newly_registered_worktree_has_source_filename_rules_before_return() {
         let (gcx, service, source) = privacy_registry_fixture().await;
         initialize_privacy(gcx.clone()).await.unwrap();
-        let policy = refact_privacy::parse_policy_yaml(&format!("blocked: [{}]\n", source.join("config/secret.txt").display())).unwrap();
+        let policy = refact_privacy::parse_policy_yaml(&format!(
+            "blocked: [{}]\n",
+            source.join("config/secret.txt").display()
+        ))
+        .unwrap();
         save_privacy_policy(gcx.clone(), policy).await.unwrap();
         let root = create_privacy_fixture_worktree(&service).await;
-        assert!(matches!(filename_filter::check_paths(&gcx, &records::provider_destination("test/model"), [&*root.join("config/secret.txt")]), Err(filename_filter::PathCheckError::Denied(_))));
+        assert!(matches!(
+            filename_filter::check_paths(
+                &gcx,
+                &records::provider_destination("test/model"),
+                [&*root.join("config/secret.txt")]
+            ),
+            Err(filename_filter::PathCheckError::Denied(_))
+        ));
     }
 
     #[tokio::test]
@@ -1373,19 +1684,35 @@ mod tests {
         let (gcx, service, source) = privacy_registry_fixture().await;
         let root = create_privacy_fixture_worktree(&service).await;
         std::fs::create_dir_all(source.join(".refact")).unwrap();
-        std::fs::write(source.join(".refact/privacy.yaml"), "blocked: [project-secret.txt]\n").unwrap();
+        std::fs::write(
+            source.join(".refact/privacy.yaml"),
+            "blocked: [project-secret.txt]\n",
+        )
+        .unwrap();
         *gcx.documents_state.workspace_folders.lock().unwrap() = vec![root.clone()];
-        let policy = refact_privacy::parse_policy_yaml(&format!("blocked: [{}]\n", root.join("alias-secret.txt").display())).unwrap();
+        let policy = refact_privacy::parse_policy_yaml(&format!(
+            "blocked: [{}]\n",
+            root.join("alias-secret.txt").display()
+        ))
+        .unwrap();
         save_privacy_policy(gcx.clone(), policy).await.unwrap();
         let destination = records::provider_destination("test/model");
-        let denied = |path: &Path| matches!(filename_filter::check_paths(&gcx, &destination, [path]), Err(filename_filter::PathCheckError::Denied(_)));
+        let denied = |path: &Path| {
+            matches!(
+                filename_filter::check_paths(&gcx, &destination, [path]),
+                Err(filename_filter::PathCheckError::Denied(_))
+            )
+        };
         let alias = source.join("alias-secret.txt");
         let project = source.join("project-secret.txt");
         assert!(denied(&alias) && denied(&project));
         std::fs::write(root.parent().unwrap().join("index.json"), "{").unwrap();
         refresh_committed_policy(gcx.clone()).await;
         assert!(denied(&alias), "corrupt registry lost the committed alias");
-        assert!(denied(&project), "corrupt registry lost the source project policy");
+        assert!(
+            denied(&project),
+            "corrupt registry lost the source project policy"
+        );
     }
 
     #[tokio::test]
@@ -1393,27 +1720,44 @@ mod tests {
         let (gcx, service, source) = privacy_registry_fixture().await;
         *gcx.documents_state.workspace_folders.lock().unwrap() = vec![source.clone()];
         let path = source.join("config/secret.txt");
-        save_privacy_policy(gcx.clone(), PrivacyPolicy {
-            blocked: vec![path.to_string_lossy().into_owned(), "nested/*.private".into()],
-            ..Default::default()
-        }).await.unwrap();
+        save_privacy_policy(
+            gcx.clone(),
+            PrivacyPolicy {
+                blocked: vec![
+                    path.to_string_lossy().into_owned(),
+                    "nested/*.private".into(),
+                ],
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
         let prior = filename_filter::committed(&gcx).unwrap();
         let root = create_privacy_fixture_worktree(&service).await;
         let alias = root.join("config/secret.txt");
         let destination = records::provider_destination("test/model");
         let allowed = root.join("ordinary.txt");
         assert!(filename_filter::check_paths(&gcx, &destination, [allowed.as_path()]).is_ok());
-        assert!(matches!(filename_filter::check_paths(&gcx, &destination, [alias.as_path()]),
-            Err(filename_filter::PathCheckError::Denied(_))));
+        assert!(matches!(
+            filename_filter::check_paths(&gcx, &destination, [alias.as_path()]),
+            Err(filename_filter::PathCheckError::Denied(_))
+        ));
         let relative = root.join("nested/secret.private");
-        assert!(matches!(filename_filter::check_paths(&gcx, &destination, [relative.as_path()]),
-            Err(filename_filter::PathCheckError::Denied(_))));
-        assert_eq!(filename_filter::committed(&gcx).unwrap().mappings(), prior.mappings());
+        assert!(matches!(
+            filename_filter::check_paths(&gcx, &destination, [relative.as_path()]),
+            Err(filename_filter::PathCheckError::Denied(_))
+        ));
+        assert_eq!(
+            filename_filter::committed(&gcx).unwrap().mappings(),
+            prior.mappings()
+        );
         refresh_committed_policy(gcx.clone()).await;
         let current = filename_filter::committed(&gcx).unwrap();
         assert!(Arc::ptr_eq(&prior.policy, &current.policy));
-        assert!(matches!(filename_filter::check_paths(&gcx, &destination, [alias.as_path()]),
-            Err(filename_filter::PathCheckError::Denied(_))));
+        assert!(matches!(
+            filename_filter::check_paths(&gcx, &destination, [alias.as_path()]),
+            Err(filename_filter::PathCheckError::Denied(_))
+        ));
     }
 
     #[cfg(unix)]
@@ -1427,8 +1771,10 @@ mod tests {
         std::fs::create_dir(&physical).unwrap();
         std::os::unix::fs::symlink(&physical, &lexical).unwrap();
         let gcx = crate::global_context::tests::make_test_gcx_with_dirs(
-            lexical, temp.path().join("config"),
-        ).await;
+            lexical,
+            temp.path().join("config"),
+        )
+        .await;
         let source = temp.path().join("source");
         std::fs::create_dir(&source).unwrap();
         let allowed = source.join("ordinary.txt");
@@ -1437,11 +1783,24 @@ mod tests {
         std::fs::write(&blocked, "secret").unwrap();
         let link = source.join("link.txt");
         std::os::unix::fs::symlink(&allowed, &link).unwrap();
-        change_workspace_roots(&gcx, |roots| { roots.push(source.clone()); true }).await.unwrap();
-        save_privacy_policy(gcx.clone(), PrivacyPolicy {
-            blocked: vec![blocked.to_string_lossy().into_owned(), "nested/*.private".into()],
-            ..Default::default()
-        }).await.unwrap();
+        change_workspace_roots(&gcx, |roots| {
+            roots.push(source.clone());
+            true
+        })
+        .await
+        .unwrap();
+        save_privacy_policy(
+            gcx.clone(),
+            PrivacyPolicy {
+                blocked: vec![
+                    blocked.to_string_lossy().into_owned(),
+                    "nested/*.private".into(),
+                ],
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
         let hash = refact_worktrees::service::project_hash_for_path(&source);
         let project = physical.join("worktrees").join(hash);
         let historical = project.join("deleted/link.txt");
@@ -1451,10 +1810,16 @@ mod tests {
         let audit = |file: &Path| filename_filter::check_paths(&gcx, &destination, [file]);
         audit(&historical).unwrap();
         audit(&invalid_id).unwrap();
-        assert!(matches!(audit(&valid_id), Err(filename_filter::PathCheckError::Denied(_))));
+        assert!(matches!(
+            audit(&valid_id),
+            Err(filename_filter::PathCheckError::Denied(_))
+        ));
         std::fs::remove_file(&link).unwrap();
         std::os::unix::fs::symlink(&blocked, &link).unwrap();
-        assert!(matches!(audit(&historical), Err(filename_filter::PathCheckError::Denied(_))));
+        assert!(matches!(
+            audit(&historical),
+            Err(filename_filter::PathCheckError::Denied(_))
+        ));
     }
 
     #[tokio::test]
@@ -1463,24 +1828,42 @@ mod tests {
         let root = create_privacy_fixture_worktree(&service).await;
         let index = root.parent().unwrap().join("index.json");
         let saved = std::fs::read(&index).unwrap();
-        write_privacy_file(&source.join(".refact/privacy.yaml"), "blocked: [private.txt]\n").await.unwrap();
+        write_privacy_file(
+            &source.join(".refact/privacy.yaml"),
+            "blocked: [private.txt]\n",
+        )
+        .await
+        .unwrap();
         std::fs::write(&index, "{").unwrap();
-        save_privacy_policy(gcx.clone(), PrivacyPolicy {
-            enabled: Some(true),
-            ..Default::default()
-        }).await.unwrap();
+        save_privacy_policy(
+            gcx.clone(),
+            PrivacyPolicy {
+                enabled: Some(true),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
         // Admitted, but an unverifiable checkout is never judged as an ordinary workspace.
         assert!(change_workspace_roots(&gcx, |roots| {
             roots.push(root.clone());
             true
-        }).await.unwrap());
+        })
+        .await
+        .unwrap());
         let destination = records::provider_destination("test/model");
         let audit =
             || filename_filter::check_paths(&gcx, &destination, [&*root.join("private.txt")]);
-        assert!(matches!(audit(), Err(filename_filter::PathCheckError::Refused(_))));
+        assert!(matches!(
+            audit(),
+            Err(filename_filter::PathCheckError::Refused(_))
+        ));
         std::fs::write(&index, saved).unwrap();
         refresh_committed_policy(gcx.clone()).await;
-        assert!(matches!(audit(), Err(filename_filter::PathCheckError::Denied(_))));
+        assert!(matches!(
+            audit(),
+            Err(filename_filter::PathCheckError::Denied(_))
+        ));
     }
 
     #[tokio::test]
@@ -1492,12 +1875,18 @@ mod tests {
         let hidden = index.with_extension("foreign-fixture");
         std::fs::rename(&index, &hidden).unwrap();
         initialize_privacy(gcx.clone()).await.unwrap();
-        assert!(filename_filter::committed(&gcx).unwrap().mappings().is_empty());
+        assert!(filename_filter::committed(&gcx)
+            .unwrap()
+            .mappings()
+            .is_empty());
         std::fs::rename(&hidden, &index).unwrap();
 
         let registry = service.load_registry().await.unwrap();
         assert_eq!(registry.records[0].meta.root, root);
-        assert!(filename_filter::committed(&gcx).unwrap().mappings().iter()
+        assert!(filename_filter::committed(&gcx)
+            .unwrap()
+            .mappings()
+            .iter()
             .any(|mapping| mapping.root == root && mapping.source_root == source));
     }
 
@@ -1505,15 +1894,30 @@ mod tests {
     async fn committed_policy_load_error_refuses_file_reads_and_mcp() {
         let gcx = crate::global_context::tests::make_test_gcx().await;
         let path = gcx.cache_dir.join("ordinary.txt");
-        tokio::fs::write(&path, "not available for this turn").await.unwrap();
-        write_privacy_file(&gcx.config_dir.join("privacy.yaml"), "privacy_rules: [").await.unwrap();
+        tokio::fs::write(&path, "not available for this turn")
+            .await
+            .unwrap();
+        write_privacy_file(&gcx.config_dir.join("privacy.yaml"), "privacy_rules: [")
+            .await
+            .unwrap();
         reload_privacy(gcx.clone()).await.unwrap();
-        assert!(crate::files_in_workspace::get_file_text_from_memory_or_disk_for_model_context(
-            gcx.clone(), &path,
-        ).await.unwrap_err().contains("privacy"));
-        assert!(!crate::tools::tools_list::mcp_config_allowed_for_model(
-            gcx.clone(), "test/model", "mcp_http_test.yaml",
-        ).await);
+        assert!(
+            crate::files_in_workspace::get_file_text_from_memory_or_disk_for_model_context(
+                gcx.clone(),
+                &path,
+            )
+            .await
+            .unwrap_err()
+            .contains("privacy")
+        );
+        assert!(
+            !crate::tools::tools_list::mcp_config_allowed_for_model(
+                gcx.clone(),
+                "test/model",
+                "mcp_http_test.yaml",
+            )
+            .await
+        );
     }
 
     async fn wait_for_blocked_rules(gcx: &GlobalContext, expected: &[&str]) {
@@ -1523,7 +1927,12 @@ mod tests {
                 {
                     let installed = gcx.privacy_policy_load.read().unwrap();
                     if installed.error.is_none()
-                        && installed.policy.blocked.iter().map(String::as_str).eq(expected.iter().copied())
+                        && installed
+                            .policy
+                            .blocked
+                            .iter()
+                            .map(String::as_str)
+                            .eq(expected.iter().copied())
                     {
                         return;
                     }
@@ -1550,9 +1959,12 @@ mod tests {
         write_privacy_file(&override_path, "blocked: [startup.txt]\n")
             .await
             .unwrap();
-        write_privacy_file(&project.join(".refact/privacy.yaml"), "blocked: [project.txt]\n")
-            .await
-            .unwrap();
+        write_privacy_file(
+            &project.join(".refact/privacy.yaml"),
+            "blocked: [project.txt]\n",
+        )
+        .await
+        .unwrap();
 
         let worker = tokio_util::task::AbortOnDropHandle::new(tokio::spawn(
             refresh_policy_in_background(gcx.clone()),
@@ -1570,7 +1982,10 @@ mod tests {
         }
         wait_for_blocked_rules(&gcx, &["edited.txt", "project.txt"]).await;
         let legacy = gcx.privacy_settings.read().unwrap().clone();
-        assert_eq!(legacy.loaded_ts, 0, "the worker must not extend foreground freshness");
+        assert_eq!(
+            legacy.loaded_ts, 0,
+            "the worker must not extend foreground freshness"
+        );
         assert_eq!(legacy.privacy_rules.blocked, ["edited.txt", "project.txt"]);
         gcx.request_shutdown();
         tokio::time::timeout(Duration::from_secs(5), worker)
@@ -1614,7 +2029,8 @@ mod tests {
         assert_eq!(before.privacy_rules.blocked, ["global.txt"]);
         let generation = gcx.tool_catalog_generations.privacy.load(Ordering::Acquire);
         let destination = records::provider_destination("test/model");
-        let audit = |path: &str| filename_filter::check_paths(&gcx, &destination, [Path::new(path)]);
+        let audit =
+            |path: &str| filename_filter::check_paths(&gcx, &destination, [Path::new(path)]);
 
         set_root(&first);
         let pause = arm_pause(&gcx.config_dir, "privacy_foreground_loaded");
@@ -1633,8 +2049,14 @@ mod tests {
             .unwrap();
         assert_eq!(result.privacy_rules.blocked, ["global.txt", "second.txt"]);
         assert!(audit("first.txt").is_ok());
-        assert!(matches!(audit("second.txt"), Err(filename_filter::PathCheckError::Denied(_))));
-        assert_eq!(gcx.tool_catalog_generations.privacy.load(Ordering::Acquire), generation + 1);
+        assert!(matches!(
+            audit("second.txt"),
+            Err(filename_filter::PathCheckError::Denied(_))
+        ));
+        assert_eq!(
+            gcx.tool_catalog_generations.privacy.load(Ordering::Acquire),
+            generation + 1
+        );
     }
 
     #[tokio::test]
@@ -1711,7 +2133,8 @@ mod tests {
         };
         let applied = tokio::time::timeout(Duration::from_secs(5), reload)
             .await
-            .expect("reload must complete after the overlapping reader leaves").unwrap();
+            .expect("reload must complete after the overlapping reader leaves")
+            .unwrap();
         assert_eq!(applied.privacy_rules.blocked, expected);
         assert_eq!(
             gcx.privacy_policy_load.read().unwrap().policy.blocked,
@@ -1784,9 +2207,12 @@ mod tests {
             gcx.client_state_refresh.workspace_changed(&gcx);
         };
         let first_policy = first.join(".refact/privacy.yaml");
-        write_privacy_file(&gcx.config_dir.join("privacy.yaml"), "blocked: [global.txt]\n")
-            .await
-            .unwrap();
+        write_privacy_file(
+            &gcx.config_dir.join("privacy.yaml"),
+            "blocked: [global.txt]\n",
+        )
+        .await
+        .unwrap();
         write_privacy_file(&first_policy, "blocked: [old.txt]\n")
             .await
             .unwrap();
@@ -1804,7 +2230,12 @@ mod tests {
             .unwrap();
         pause.release();
         load.await.unwrap();
-        assert!(gcx.privacy_policy_load.read().unwrap().source_paths.is_empty());
+        assert!(gcx
+            .privacy_policy_load
+            .read()
+            .unwrap()
+            .source_paths
+            .is_empty());
 
         refresh_committed_policy(gcx.clone()).await;
         assert_eq!(
@@ -1832,10 +2263,13 @@ mod tests {
         ));
         pause.reached().await;
         let saved = refact_privacy::parse_policy_yaml("blocked: [new.txt]\n").unwrap();
-        tokio::time::timeout(Duration::from_secs(5), save_privacy_policy(gcx.clone(), saved.clone()))
-            .await
-            .expect("background file read must not hold the foreground transaction")
-            .unwrap();
+        tokio::time::timeout(
+            Duration::from_secs(5),
+            save_privacy_policy(gcx.clone(), saved.clone()),
+        )
+        .await
+        .expect("background file read must not hold the foreground transaction")
+        .unwrap();
         let installed = gcx.privacy_policy_load.read().unwrap().policy.clone();
         assert_eq!(*installed, saved);
         pause.release();

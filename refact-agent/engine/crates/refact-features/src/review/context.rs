@@ -71,9 +71,14 @@ pub(super) fn check_candidate_paths(
     worktree: Option<&WorktreeMeta>,
 ) -> std::result::Result<(), String> {
     let repository = std::path::Path::new(&candidate.repository);
-    let paths = candidate.files.iter().flat_map(|file| {
-        std::iter::once(repository.join(&file.path)).chain(worktree.map(|w| w.root.join(&file.path)))
-    }).collect::<Vec<_>>();
+    let paths = candidate
+        .files
+        .iter()
+        .flat_map(|file| {
+            std::iter::once(repository.join(&file.path))
+                .chain(worktree.map(|w| w.root.join(&file.path)))
+        })
+        .collect::<Vec<_>>();
     check_paths(app, model, paths.iter().map(PathBuf::as_path))
 }
 
@@ -86,7 +91,8 @@ pub(super) fn check_paths<'a>(
         &app.gcx,
         &crate::privacy::records::provider_destination(model),
         paths,
-    ).map_err(|error| error.to_string())
+    )
+    .map_err(|error| error.to_string())
 }
 
 /// Private binding intent. Resolving and validating this value has no session effects.
@@ -315,7 +321,12 @@ pub async fn set_context(
     }
     let (app, chat_id, root_chat_id, model) = {
         let c = ccx.lock().await;
-        (c.app.clone(), c.chat_id.clone(), c.root_chat_id.clone(), c.current_model.clone())
+        (
+            c.app.clone(),
+            c.chat_id.clone(),
+            c.root_chat_id.clone(),
+            c.current_model.clone(),
+        )
     };
     let session = app
         .chat
@@ -426,7 +437,6 @@ pub async fn set_context(
                     investigation_material_id,
                     execution_commit,
                     worktree,
-
                 });
             }
         }
@@ -630,7 +640,6 @@ pub async fn set_context(
                 investigation_material_id,
                 execution_commit,
                 worktree,
-
             });
         }
     }
@@ -741,7 +750,6 @@ pub async fn set_context(
         investigation_material_id,
         execution_commit,
         worktree,
-
     })
 }
 
@@ -791,7 +799,9 @@ pub(crate) mod tests {
             .workspace_folders
             .lock()
             .expect("workspace folders") = vec![source.clone()];
-        crate::privacy::initialize_privacy(gcx.clone()).await.unwrap();
+        crate::privacy::initialize_privacy(gcx.clone())
+            .await
+            .unwrap();
         let app = crate::app_state::AppState::from_gcx(gcx).await;
         let mut live = ChatSession::new("review-context-root".into());
         live.work_project_root = Some(source.clone());
@@ -871,7 +881,9 @@ pub(crate) mod tests {
             .await
             .unwrap();
         *gcx.documents_state.workspace_folders.lock().unwrap() = vec![source.clone()];
-        crate::privacy::initialize_privacy(gcx.clone()).await.unwrap();
+        crate::privacy::initialize_privacy(gcx.clone())
+            .await
+            .unwrap();
         let app = crate::app_state::AppState::from_gcx(gcx).await;
         let mut live = ChatSession::new("review-context-root".into());
         live.work_project_root = Some(source.clone());
@@ -975,10 +987,15 @@ pub(crate) mod tests {
         )
         .await
         .unwrap();
-        crate::privacy::save_privacy_policy(app.gcx.clone(), crate::privacy::PrivacyPolicy {
-            blocked: vec!["tracked".into()],
-            ..Default::default()
-        }).await.unwrap();
+        crate::privacy::save_privacy_policy(
+            app.gcx.clone(),
+            crate::privacy::PrivacyPolicy {
+                blocked: vec!["tracked".into()],
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
         // A completed preflight does not authorize admission under old rules.
         let error = super::super::readiness::prepare_readiness(
             &app,
@@ -988,7 +1005,12 @@ pub(crate) mod tests {
         .await
         .expect_err("changed filename policy must deny admission");
         assert!(error.contains("Filename privacy rules"), "{error}");
-        crate::privacy::save_privacy_policy(app.gcx.clone(), crate::privacy::PrivacyPolicy::default()).await.unwrap();
+        crate::privacy::save_privacy_policy(
+            app.gcx.clone(),
+            crate::privacy::PrivacyPolicy::default(),
+        )
+        .await
+        .unwrap();
         std::fs::write(
             first.worktree.root.join("tracked"),
             "old investigation edit\n",

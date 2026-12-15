@@ -343,7 +343,10 @@ mod tests {
                     reset: None,
                 },
                 |key| {
-                    crate::event_bus::validate_project_key(key, crate::event_bus_core::project_id(gcx))?;
+                    crate::event_bus::validate_project_key(
+                        key,
+                        crate::event_bus_core::project_id(gcx),
+                    )?;
                     Ok(Partition::Project)
                 },
             )

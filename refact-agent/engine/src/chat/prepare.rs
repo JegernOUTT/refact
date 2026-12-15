@@ -79,11 +79,25 @@ pub(crate) fn sampling_parameters_for_thread(
             temperature: thread.temperature.or(baseline.temperature),
             frequency_penalty: thread.frequency_penalty.or(baseline.frequency_penalty),
             top_p: baseline.top_p,
-            max_new_tokens: thread.max_tokens.filter(|&n| n > 0).unwrap_or(baseline.max_tokens),
+            max_new_tokens: thread
+                .max_tokens
+                .filter(|&n| n > 0)
+                .unwrap_or(baseline.max_tokens),
             boost_reasoning: thread.boost_reasoning.unwrap_or(baseline.boost_reasoning),
-            reasoning_effort: thread.reasoning_effort.as_deref().or_else(|| defaults_reasoning.then_some(baseline.reasoning_effort.as_deref()).flatten())
+            reasoning_effort: thread
+                .reasoning_effort
+                .as_deref()
+                .or_else(|| {
+                    defaults_reasoning
+                        .then_some(baseline.reasoning_effort.as_deref())
+                        .flatten()
+                })
                 .and_then(ReasoningEffort::from_str_opt),
-            thinking_budget: thread.thinking_budget.or_else(|| defaults_reasoning.then_some(baseline.thinking_budget).flatten()),
+            thinking_budget: thread.thinking_budget.or_else(|| {
+                defaults_reasoning
+                    .then_some(baseline.thinking_budget)
+                    .flatten()
+            }),
             ..Default::default()
         };
     }
@@ -159,7 +173,10 @@ pub fn build_canonical_openai_tools_from_aliases(
     }
 }
 
-pub fn build_canonical_openai_tools(tools: &[ToolDesc], supports_tools: bool) -> CanonicalOpenAiTools {
+pub fn build_canonical_openai_tools(
+    tools: &[ToolDesc],
+    supports_tools: bool,
+) -> CanonicalOpenAiTools {
     let tools = if supports_tools { tools } else { &[] };
     let mut aliases = ToolAliasRegistry::new();
     for tool in tools {
@@ -234,12 +251,16 @@ fn detach_trailing_review_context(messages: &mut Vec<ChatMessage>) -> Vec<ChatMe
 fn narrow_at_command_scan(messages: &mut Vec<ChatMessage>, append_only: bool) -> Vec<ChatMessage> {
     // The separate append-only base retains these notices in their exact provider positions.
     if append_only {
-        if messages.last().is_some_and(|message| message.role == "cd_instruction"
-            && message.tool_call_id == super::prompts::TOOL_AVAILABILITY_MARKER)
-        {
+        if messages.last().is_some_and(|message| {
+            message.role == "cd_instruction"
+                && message.tool_call_id == super::prompts::TOOL_AVAILABILITY_MARKER
+        }) {
             messages.pop();
         }
-        if messages.last().is_some_and(crate::ext::skill_activation::is_skill_update) {
+        if messages
+            .last()
+            .is_some_and(crate::ext::skill_activation::is_skill_update)
+        {
             messages.pop();
         }
     }
@@ -322,7 +343,10 @@ fn select_canonical_openai_tools(
     execution_tools: &[ToolDesc],
 ) -> CanonicalOpenAiTools {
     let alias_registry = build_registry_from_names(
-        &execution_tools.iter().map(|tool| tool.name.clone()).collect::<Vec<_>>(),
+        &execution_tools
+            .iter()
+            .map(|tool| tool.name.clone())
+            .collect::<Vec<_>>(),
     );
     build_canonical_openai_tools_from_aliases(alias_registry, supports_tools)
 }
@@ -376,8 +400,18 @@ pub async fn prepare_chat_passthrough(
         .map_err(|e| e.message)?;
     let model = resolve_chat_model(caps, model_id)?;
     prepare_chat_passthrough_with_model(
-        gcx, ccx, t, messages, thread, model_id, &model, mode_id, tools, meta,
-        sampling_parameters, options,
+        gcx,
+        ccx,
+        t,
+        messages,
+        thread,
+        model_id,
+        &model,
+        mode_id,
+        tools,
+        meta,
+        sampling_parameters,
+        options,
     )
     .await
 }
@@ -463,13 +497,15 @@ pub(super) async fn prepare_chat_passthrough_with_model(
         .unwrap_or(&tools);
     let tool_names: HashSet<String> = execution_tools.iter().map(|x| x.name.clone()).collect();
 
-
     let effective_n_ctx =
         effective_context_window(model_record.base.n_ctx, meta.context_tokens_cap);
 
     // 2. Adapt sampling parameters for reasoning models BEFORE history limiting
     let pinned = super::draft_settings::ordinary_thread(thread)
-        && thread.generation_baseline.as_ref().is_some_and(|b| b.model == model_record.base.id);
+        && thread
+            .generation_baseline
+            .as_ref()
+            .is_some_and(|b| b.model == model_record.base.id);
     normalize_sampling(sampling_parameters, model_record, effective_n_ctx, pinned);
     if let Some(mode) = options.codex_mode {
         use refact_llm::codex::CodexMode;
@@ -534,12 +570,19 @@ pub(super) async fn prepare_chat_passthrough_with_model(
         }
     }
     let mut messages = if options.prepend_system_prompt {
-        let scope = options.pinned_mode_scope.clone()
+        let scope = options
+            .pinned_mode_scope
+            .clone()
             .or(ccx.lock().await.subchat_scope.clone())
             .or_else(|| crate::yaml_configs::mode_scope::chat_mode_scope(&app.gcx, thread))
             .ok_or_else(|| crate::yaml_configs::mode_scope::CHAT_SCOPE_UNAVAILABLE.to_string())?;
         let (allowed, _) = crate::tools::tools_list::provider_tool_ceiling(&app, &thread.id).await;
-        let pinned = PinnedPrompt { thread, scope: &scope, allowed_tools: &allowed, template: None };
+        let pinned = PinnedPrompt {
+            thread,
+            scope: &scope,
+            allowed_tools: &allowed,
+            template: None,
+        };
         prepend_with_workspace_discovery(
             app.clone(),
             messages,
@@ -652,8 +695,11 @@ pub(super) async fn prepare_chat_passthrough_with_model(
             )
             .await;
             crate::privacy::filename_filter::check_messages(
-                &gcx, &tool_results, &model_record.base.id,
-            ).map_err(String::from)?;
+                &gcx,
+                &tool_results,
+                &model_record.base.id,
+            )
+            .map_err(String::from)?;
             messages.extend(tool_results);
         }
     }
@@ -751,7 +797,10 @@ pub(super) async fn prepare_chat_passthrough_with_model(
     }
     if let Some(guide) = options.tool_guide.as_ref().filter(|_| supports_tools) {
         let before_clock = limited_adapted_msgs.last().is_some_and(|last| {
-            options.codex_notice.as_ref().is_some_and(|clock| last.message_id == clock.message_id)
+            options
+                .codex_notice
+                .as_ref()
+                .is_some_and(|clock| last.message_id == clock.message_id)
         });
         limited_adapted_msgs.insert(
             limited_adapted_msgs.len() - usize::from(before_clock),
@@ -857,10 +906,18 @@ pub(super) fn normalize_sampling(
     }
 
     if pinned {
-        let openai = matches!(model_record.base.wire_format, WireFormat::OpenaiChatCompletions | WireFormat::OpenaiResponses);
+        let openai = matches!(
+            model_record.base.wire_format,
+            WireFormat::OpenaiChatCompletions | WireFormat::OpenaiResponses
+        );
         let codex = model_record.base.wire_format == WireFormat::OpenaiResponses
-            && model_record.base.endpoint.contains("chatgpt.com/backend-api");
-        if openai && (!model_record.supports_temperature || model_record.has_reasoning_support() || codex) {
+            && model_record
+                .base
+                .endpoint
+                .contains("chatgpt.com/backend-api");
+        if openai
+            && (!model_record.supports_temperature || model_record.has_reasoning_support() || codex)
+        {
             sampling_parameters.temperature = None;
             sampling_parameters.top_p = None;
         }
@@ -1123,7 +1180,10 @@ mod tests {
         let descriptor = |name: &str| ToolDesc {
             name: name.to_string(),
             display_name: name.to_string(),
-            source: ToolSource { source_type: ToolSourceType::Builtin, config_path: String::new() },
+            source: ToolSource {
+                source_type: ToolSourceType::Builtin,
+                config_path: String::new(),
+            },
             experimental: false,
             allow_parallel: false,
             description: format!("{name} description"),
@@ -1137,16 +1197,30 @@ mod tests {
         assert_ne!(alias, "du p");
 
         let from_aliases = build_canonical_openai_tools_from_aliases(aliases.clone(), true);
-        let names = |tools: &[Value]| tools.iter().map(|tool| tool["function"]["name"].as_str().unwrap().to_owned()).collect::<Vec<_>>();
-        assert_eq!(names(&from_aliases.tools), refact_python_catalog::provider_native_tool_names().collect::<Vec<_>>());
+        let names = |tools: &[Value]| {
+            tools
+                .iter()
+                .map(|tool| tool["function"]["name"].as_str().unwrap().to_owned())
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(
+            names(&from_aliases.tools),
+            refact_python_catalog::provider_native_tool_names().collect::<Vec<_>>()
+        );
 
         let generated = build_canonical_openai_tools(&tools, true);
         assert_eq!(generated.tools, from_aliases.tools);
-        assert_eq!(generated.alias_registry.get_alias("du p"), Some(alias.as_str()));
+        assert_eq!(
+            generated.alias_registry.get_alias("du p"),
+            Some(alias.as_str())
+        );
 
         let unsupported = build_canonical_openai_tools_from_aliases(aliases, false);
         assert!(unsupported.tools.is_empty());
-        assert_eq!(unsupported.alias_registry.get_alias("du p"), Some(alias.as_str()));
+        assert_eq!(
+            unsupported.alias_registry.get_alias("du p"),
+            Some(alias.as_str())
+        );
         let unsupported = build_canonical_openai_tools(&tools, false);
         assert!(unsupported.tools.is_empty());
         assert!(unsupported.alias_registry.get_alias("du p").is_none());
@@ -1344,25 +1418,40 @@ mod tests {
         let temp = tempfile::tempdir().unwrap();
         let path = temp.path().join("tracked");
         std::fs::write(&path, "reviewable content\n").unwrap();
-        let ccx = Arc::new(AMutex::new(AtCommandsContext::new(
-            gcx, 8192, 1, false, vec![], "notice-at-command".into(), None,
-            String::new(), None, None,
-        ).await));
+        let ccx = Arc::new(AMutex::new(
+            AtCommandsContext::new(
+                gcx,
+                8192,
+                1,
+                false,
+                vec![],
+                "notice-at-command".into(),
+                None,
+                String::new(),
+                None,
+                None,
+            )
+            .await,
+        ));
         let review = crate::chat::internal_roles::event(
             crate::chat::internal_roles::EventSubkind::SystemNotice,
-            "review.context", json!({"id": "review"}), "Review context",
+            "review.context",
+            json!({"id": "review"}),
+            "Review context",
         );
         let notice = super::super::prompts::tool_availability_notice(&Default::default());
         let wire_base = vec![
             ChatMessage::new("user".into(), format!("Review @file {}", path.display())),
-            review.clone(), notice.clone(),
+            review.clone(),
+            notice.clone(),
         ];
         let mut scratch = wire_base.clone();
         let detached = narrow_at_command_scan(&mut scratch, true);
         assert_eq!(detached.len(), 1);
         assert_eq!(detached[0].message_id, review.message_id);
         let mut rag = HasRagResults::new();
-        let (_, produced, parsed) = run_at_commands_locally(ccx, None, 1024, scratch, &mut rag).await;
+        let (_, produced, parsed) =
+            run_at_commands_locally(ccx, None, 1024, scratch, &mut rag).await;
         assert!(parsed && produced);
         assert!(!rag.in_json.is_empty());
         assert_eq!(wire_base.last().unwrap().tool_call_id, notice.tool_call_id);
@@ -1541,10 +1630,7 @@ mod tests {
                 supports_cache_control: false,
             };
             let body = get_adapter(WireFormat::AnthropicMessages)
-                .build_http(
-                    &prepared.llm_request,
-                    &settings,
-                )
+                .build_http(&prepared.llm_request, &settings)
                 .unwrap()
                 .body;
             let sent = body
@@ -1567,8 +1653,15 @@ mod tests {
                 "{case}"
             );
             assert_eq!(
-                sent.iter().filter(|tool| tool.get("input_schema").is_some()).map(|tool| tool["name"].as_str().unwrap()).collect::<Vec<_>>(),
-                if supports_tools { refact_python_catalog::provider_native_tool_names().collect::<Vec<_>>() } else { Vec::new() },
+                sent.iter()
+                    .filter(|tool| tool.get("input_schema").is_some())
+                    .map(|tool| tool["name"].as_str().unwrap())
+                    .collect::<Vec<_>>(),
+                if supports_tools {
+                    refact_python_catalog::provider_native_tool_names().collect::<Vec<_>>()
+                } else {
+                    Vec::new()
+                },
                 "{case}"
             );
         }
@@ -1650,7 +1743,11 @@ mod tests {
                 .iter()
                 .map(|message| message.content.content_text_only())
                 .collect::<Vec<_>>(),
-            ["Remember pebble", "I will remember pebble", "What did I ask?"],
+            [
+                "Remember pebble",
+                "I will remember pebble",
+                "What did I ask?"
+            ],
         );
     }
 
@@ -1770,7 +1867,10 @@ mod tests {
         use crate::tools::tools_description::Tool;
         let tools = [crate::tools::tool_python::ToolPython::default().tool_description()];
         let selected = select_canonical_openai_tools(true, &tools);
-        assert_eq!(selected.tools, crate::tools::tools_list::provider_tool_specs(true));
+        assert_eq!(
+            selected.tools,
+            crate::tools::tools_list::provider_tool_specs(true)
+        );
     }
 
     #[tokio::test]
@@ -1830,7 +1930,10 @@ mod tests {
             .map(|tool| tool.tool_description())
             .collect::<Vec<_>>();
         let selected = select_canonical_openai_tools(true, &tools);
-        assert_eq!(selected.tools, crate::tools::tools_list::provider_tool_specs(true));
+        assert_eq!(
+            selected.tools,
+            crate::tools::tools_list::provider_tool_specs(true)
+        );
         let selected = select_canonical_openai_tools(true, &[]);
         assert!(!selected
             .tools

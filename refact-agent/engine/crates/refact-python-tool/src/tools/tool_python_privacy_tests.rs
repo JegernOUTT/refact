@@ -56,7 +56,13 @@ async fn result(message: &ChatMessage) -> Value {
     let python = &message.extra["python"];
     assert_eq!(python["status"], "completed", "{python}");
     let result_path = Path::new(python["run_dir"].as_str().unwrap()).join("result.json");
-    tokio::time::timeout(Duration::from_secs(10), async { while !result_path.exists() { tokio::time::sleep(Duration::from_millis(10)).await; } }).await.unwrap();
+    tokio::time::timeout(Duration::from_secs(10), async {
+        while !result_path.exists() {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .unwrap();
     serde_json::from_slice(&fs::read(result_path).unwrap()).unwrap()
 }
 
@@ -72,8 +78,6 @@ fn assert_denied(message: &ChatMessage, reason: &str) {
         "{python}"
     );
 }
-
-
 
 #[tokio::test]
 async fn unchanged_policy_keeps_direct_project_and_artifact_writes_and_reads() {
@@ -93,7 +97,10 @@ artifact.write_text(after)
 [before, after, artifact.read_text()]"#,
     )
     .await;
-    assert_eq!(result(&message).await, json!(["before\n", "after\n", "after\n"]));
+    assert_eq!(
+        result(&message).await,
+        json!(["before\n", "after\n", "after\n"])
+    );
     let artifact_path = workspace.artifacts_dir().join("notes.txt");
     assert_eq!(fs::read_to_string(&source).unwrap(), "after\n");
     assert_eq!(fs::read_to_string(&artifact_path).unwrap(), "after\n");

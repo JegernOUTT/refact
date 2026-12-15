@@ -120,11 +120,7 @@ fn is_project_root_session(
         && session.thread.task_meta.is_none()
 }
 
-async fn authorize(
-    app: &AppState,
-    caller: &WorkCaller,
-    items: &[Item],
-) -> Result<(), Error> {
+async fn authorize(app: &AppState, caller: &WorkCaller, items: &[Item]) -> Result<(), Error> {
     let mut pending = Vec::new();
     for item in items {
         let live = if item.kind == ItemKind::Chat {

@@ -14,7 +14,6 @@ pub struct NativeWorkSnapshot {
     verification_deadline: Option<u64>,
 }
 
-
 impl NativeWorkSnapshot {
     pub(crate) fn verification_deadline(&self) -> Option<u64> {
         self.verification_deadline
@@ -140,7 +139,11 @@ fn project_session(session: &crate::chat::types::ChatSession) -> NativeWorkView 
 /// Retain at most 100 loaded sessions and 192 KiB of rows; the GUI pages this locally.
 pub(crate) async fn build_native_work(app: &AppState, root: &str) -> NativeWorkSnapshot {
     let mut snapshot = NativeWorkSnapshot {
-        status: if root.is_empty() { "unavailable" } else { "ready" },
+        status: if root.is_empty() {
+            "unavailable"
+        } else {
+            "ready"
+        },
         truncated: false,
         project_root: root.into(),
         coverage: "loaded_native_sessions",
@@ -153,13 +156,23 @@ pub(crate) async fn build_native_work(app: &AppState, root: &str) -> NativeWorkS
     }
     let mut rows = super::buddy_decisions::loaded_sessions(app).await;
     let filter = crate::buddy::attribution::BuddyRootFilter::new(
-        app.gcx.clone(), std::path::Path::new(root),
-    ).await;
+        app.gcx.clone(),
+        std::path::Path::new(root),
+    )
+    .await;
     let mut bytes = 0;
     for (chat_id, session) in rows.drain(..) {
         use super::buddy_decisions::NativeRow;
-        match super::buddy_decisions::next_native_row(app, &filter, &chat_id, &session,
-            snapshot.sessions.len(), 100, std::time::Duration::from_millis(100)).await
+        match super::buddy_decisions::next_native_row(
+            app,
+            &filter,
+            &chat_id,
+            &session,
+            snapshot.sessions.len(),
+            100,
+            std::time::Duration::from_millis(100),
+        )
+        .await
         {
             Ok(NativeRow::Take(guard)) => {
                 let view = project_session(&guard);
@@ -167,9 +180,16 @@ pub(crate) async fn build_native_work(app: &AppState, root: &str) -> NativeWorkS
                     snapshot.truncated = true;
                     break;
                 }
-                if view.goal.as_ref().is_some_and(|goal| goal.verification_blocked) {
-                    snapshot.verification_deadline = snapshot.verification_deadline.into_iter()
-                        .chain(guard.goal_verification_blocked_until_ms).min();
+                if view
+                    .goal
+                    .as_ref()
+                    .is_some_and(|goal| goal.verification_blocked)
+                {
+                    snapshot.verification_deadline = snapshot
+                        .verification_deadline
+                        .into_iter()
+                        .chain(guard.goal_verification_blocked_until_ms)
+                        .min();
                 }
                 snapshot.sessions.push(view);
             }

@@ -90,11 +90,7 @@ pub struct FinishVerificationFence {
 }
 
 impl FinishVerificationFence {
-    pub fn is_current(
-        &self,
-        gcx: &GlobalContext,
-        board: &crate::tasks::types::TaskBoard,
-    ) -> bool {
+    pub fn is_current(&self, gcx: &GlobalContext, board: &crate::tasks::types::TaskBoard) -> bool {
         board
             .get_card(
                 self.snapshot
@@ -463,9 +459,16 @@ impl RuntimeVerifierActor {
                 return Err(format!("{}; session interrupted", stale()));
             }
             if !state_ok {
-                return Err(format!("{}; worker is not at its finish boundary ({:?})", stale(), session.runtime.state));
+                return Err(format!(
+                    "{}; worker is not at its finish boundary ({:?})",
+                    stale(),
+                    session.runtime.state
+                ));
             }
-            if self.terminal_version.is_some_and(|version| session.trajectory_version != version) {
+            if self
+                .terminal_version
+                .is_some_and(|version| session.trajectory_version != version)
+            {
                 return Err(format!("{}; worker changed after completion", stale()));
             }
             if session.closed
@@ -1217,7 +1220,8 @@ async fn schedule_card_verifier(gcx: Arc<GlobalContext>, request: VerifyCardRequ
 }
 
 pub async fn shutdown_card_verifiers(gcx: Arc<GlobalContext>) {
-    gcx.card_verifiers_shutting_down.store(true, Ordering::SeqCst);
+    gcx.card_verifiers_shutting_down
+        .store(true, Ordering::SeqCst);
     gcx.card_verifier_shutdown.cancel();
     let shutdown = async {
         {
@@ -2166,8 +2170,12 @@ async fn run_verifier_review(
 ) -> Result<ReviewFindings, String> {
     let model = resolve_verifier_model(gcx.clone()).await?;
     let destination = crate::privacy::records::provider_destination(&model);
-    crate::privacy::filename_filter::check_paths(&gcx, &destination, paths.iter().map(PathBuf::as_path))
-        .map_err(|error| error.to_string())?;
+    crate::privacy::filename_filter::check_paths(
+        &gcx,
+        &destination,
+        paths.iter().map(PathBuf::as_path),
+    )
+    .map_err(|error| error.to_string())?;
     let config = crate::subchat::SubchatConfig {
         parent_inherited_launch: None,
         runner_lease_token: None,
@@ -3776,9 +3784,14 @@ pub(crate) mod tests {
         let request = VerifyCardRequest {
             task_id: "task-1".into(),
             card_id: "T-1".into(),
-            expected_state: Some(ExpectedCardState::from_card(board.rev, board.get_card("T-1").unwrap())),
+            expected_state: Some(ExpectedCardState::from_card(
+                board.rev,
+                board.get_card("T-1").unwrap(),
+            )),
         };
-        let mut actor = RuntimeVerifierActor::after_finish(&app, &request).await.unwrap();
+        let mut actor = RuntimeVerifierActor::after_finish(&app, &request)
+            .await
+            .unwrap();
         let session = actor.session.clone();
         {
             let mut live = session.lock().await;
@@ -3812,7 +3825,11 @@ pub(crate) mod tests {
             wait.await.unwrap();
         }
         session.lock().await.increment_version();
-        assert!(actor.ensure_current(&app, false).await.unwrap_err().contains("worker changed after completion"));
+        assert!(actor
+            .ensure_current(&app, false)
+            .await
+            .unwrap_err()
+            .contains("worker changed after completion"));
     }
 
     #[tokio::test]

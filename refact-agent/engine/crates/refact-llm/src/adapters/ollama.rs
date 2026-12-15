@@ -352,7 +352,11 @@ fn convert_messages_to_ollama(
 
         result.push(obj);
         if append_only {
-            push_pending_user_message(&mut result, &mut pending_user_text, &mut pending_user_images);
+            push_pending_user_message(
+                &mut result,
+                &mut pending_user_text,
+                &mut pending_user_images,
+            );
         }
     }
 

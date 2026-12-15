@@ -215,8 +215,8 @@ fn validate_committed_resume_model(app: &AppState, model: &str) -> Result<(), &'
     }
     let published = app.gcx.published_chat_caps.load();
     let published = published.as_ref().ok_or(unavailable)?;
-    let record = crate::caps::resolve_chat_model(published.caps.clone(), model)
-        .map_err(|_| unavailable)?;
+    let record =
+        crate::caps::resolve_chat_model(published.caps.clone(), model).map_err(|_| unavailable)?;
     // Provider edits do not change the saved model; dispatch re-resolves its runtime.
     if !crate::chat::stream_core::committed_model_available(&app.gcx, published, &record.base) {
         return Err(unavailable);
@@ -240,7 +240,12 @@ pub(crate) async fn recover_run_config(
         .ok_or("parent session unavailable")?;
     let (source, parent_thread) = {
         let session = parent.lock().await;
-        if session.closed || !app.chat.sessions.is_committed_owner(parent_chat_id, &parent) {
+        if session.closed
+            || !app
+                .chat
+                .sessions
+                .is_committed_owner(parent_chat_id, &parent)
+        {
             return Err("parent session changed before recovery".into());
         }
         (
@@ -477,8 +482,13 @@ pub(crate) async fn recover_run_config(
     let authority_migrated = matches!(config.tools, crate::subchat::ToolsPolicy::All);
     if !inherited || authority_migrated {
         let ceiling = if inherited {
-            super::tool_authority::child_launch_ceiling(app, parent_chat_id, &config.model, &config.mode)
-                .await?
+            super::tool_authority::child_launch_ceiling(
+                app,
+                parent_chat_id,
+                &config.model,
+                &config.mode,
+            )
+            .await?
         } else {
             super::tool_authority::current_ceiling(app, parent_chat_id, &config.model, &config.mode)
                 .await?
@@ -558,7 +568,9 @@ async fn recovery_trajectory(
     if let Some(owner) = owner {
         let session = owner.lock().await;
         resume_session_revision(&session)?;
-        return Ok(crate::chat::trajectories::LoadedTrajectory::from_live(&session));
+        return Ok(crate::chat::trajectories::LoadedTrajectory::from_live(
+            &session,
+        ));
     }
     crate::chat::trajectories::load_trajectory_for_recovery(app.gcx.clone(), chat_id)
         .await
@@ -738,12 +750,23 @@ pub struct LaunchEffective {
     pub profile: Option<super::profile::ResolvedProfile>,
 }
 
-async fn parent_mode_scope(app: &AppState, parent_chat_id: &str) -> Result<crate::yaml_configs::mode_scope::ModeScope, String> {
-    let parent = app.chat.sessions.read().await.get(parent_chat_id).cloned()
+async fn parent_mode_scope(
+    app: &AppState,
+    parent_chat_id: &str,
+) -> Result<crate::yaml_configs::mode_scope::ModeScope, String> {
+    let parent = app
+        .chat
+        .sessions
+        .read()
+        .await
+        .get(parent_chat_id)
+        .cloned()
         .ok_or_else(|| "parent session unavailable".to_string())?;
-    let thread = parent.try_lock()
+    let thread = parent
+        .try_lock()
         .map_err(|_| crate::yaml_configs::mode_scope::CHAT_SCOPE_UNAVAILABLE.to_string())?
-        .thread.clone();
+        .thread
+        .clone();
     crate::yaml_configs::mode_scope::chat_mode_scope(&app.gcx, &thread)
         .ok_or_else(|| crate::yaml_configs::mode_scope::CHAT_SCOPE_UNAVAILABLE.to_string())
 }
@@ -1557,15 +1580,9 @@ async fn prepare_launch_for_parent_run(
     String,
 > {
     use futures::FutureExt;
-    prepare_launch_for_parent_run_body(
-        app,
-        req,
-        child_chat_id,
-        project_root,
-        parent_state,
-    )
-    .boxed()
-    .await
+    prepare_launch_for_parent_run_body(app, req, child_chat_id, project_root, parent_state)
+        .boxed()
+        .await
 }
 
 async fn prepare_launch_for_parent_run_body(
@@ -1977,15 +1994,37 @@ mod bound_child_scope_tests {
     #[tokio::test]
     #[serial_test::serial(test_runner)]
     async fn stateless_child_prompt_uses_parent_project_when_active_workspace_is_elsewhere() {
-        let (_gcx, app, _, project_a) = super::super::tests::app_with_parent_session("bound-child-parent").await;
+        let (_gcx, app, _, project_a) =
+            super::super::tests::app_with_parent_session("bound-child-parent").await;
         let project_b = tempfile::tempdir().unwrap();
         let b_root = dunce::canonicalize(project_b.path()).unwrap();
-        *app.gcx.documents_state.workspace_folders.lock().unwrap() = vec![project_b.path().to_path_buf()];
+        *app.gcx.documents_state.workspace_folders.lock().unwrap() =
+            vec![project_b.path().to_path_buf()];
         let request = super::super::tests::subagent_spawn_request("bound-child-parent", "src/a.rs");
         let scope = parent_mode_scope(&app, "bound-child-parent").await.unwrap();
-        let config = prepare_launch(&app, &request, "bound-child-stateless", project_a.path().canonicalize().unwrap()).await.unwrap().0.config;
-        assert_eq!(config.bound_scope, Some(crate::yaml_configs::mode_scope::ModeScope::Project(dunce::canonicalize(project_a.path()).unwrap())));
-        assert_ne!(config.bound_scope.as_ref().and_then(crate::yaml_configs::mode_scope::ModeScope::root), Some(b_root.as_path()));
+        let config = prepare_launch(
+            &app,
+            &request,
+            "bound-child-stateless",
+            project_a.path().canonicalize().unwrap(),
+        )
+        .await
+        .unwrap()
+        .0
+        .config;
+        assert_eq!(
+            config.bound_scope,
+            Some(crate::yaml_configs::mode_scope::ModeScope::Project(
+                dunce::canonicalize(project_a.path()).unwrap()
+            ))
+        );
+        assert_ne!(
+            config
+                .bound_scope
+                .as_ref()
+                .and_then(crate::yaml_configs::mode_scope::ModeScope::root),
+            Some(b_root.as_path())
+        );
         assert_eq!(scope, config.bound_scope.clone().unwrap());
     }
 }
@@ -1997,14 +2036,24 @@ mod accepted_launch_tests {
     #[tokio::test]
     async fn resume_model_validation_uses_committed_caps_and_rejects_provider_removal() {
         let app = AppState::from_gcx(crate::global_context::tests::make_test_gcx().await).await;
-        app.gcx.providers.write().await.add(refact_providers::create_provider("openai").unwrap());
+        app.gcx
+            .providers
+            .write()
+            .await
+            .add(refact_providers::create_provider("openai").unwrap());
         let model = "openai/gpt-4o";
         let mut caps = crate::caps::CodeAssistantCaps::default();
         caps.defaults.chat_default_model = model.into();
-        caps.chat_models.insert(model.into(), Arc::new(crate::caps::ChatModelRecord {
-            base: crate::caps::BaseModelRecord { id: model.into(), ..Default::default() },
-            ..Default::default()
-        }));
+        caps.chat_models.insert(
+            model.into(),
+            Arc::new(crate::caps::ChatModelRecord {
+                base: crate::caps::BaseModelRecord {
+                    id: model.into(),
+                    ..Default::default()
+                },
+                ..Default::default()
+            }),
+        );
         crate::global_context::tests::install_stamped_caps(&app.gcx, Arc::new(caps), 0).await;
         let legacy = app.gcx.caps_state.write().await;
         let mut providers = app.gcx.providers.write().await;
@@ -2019,13 +2068,23 @@ mod accepted_launch_tests {
     #[tokio::test]
     async fn resume_model_validation_survives_provider_edits_before_republish() {
         let app = AppState::from_gcx(crate::global_context::tests::make_test_gcx().await).await;
-        app.gcx.providers.write().await.add(refact_providers::create_provider("openai").unwrap());
+        app.gcx
+            .providers
+            .write()
+            .await
+            .add(refact_providers::create_provider("openai").unwrap());
         let model = "openai/gpt-4o";
         let mut caps = crate::caps::CodeAssistantCaps::default();
-        caps.chat_models.insert(model.into(), Arc::new(crate::caps::ChatModelRecord {
-            base: crate::caps::BaseModelRecord { id: model.into(), ..Default::default() },
-            ..Default::default()
-        }));
+        caps.chat_models.insert(
+            model.into(),
+            Arc::new(crate::caps::ChatModelRecord {
+                base: crate::caps::BaseModelRecord {
+                    id: model.into(),
+                    ..Default::default()
+                },
+                ..Default::default()
+            }),
+        );
         crate::global_context::tests::install_stamped_caps(&app.gcx, Arc::new(caps), 0).await;
         assert_eq!(validate_committed_resume_model(&app, model), Ok(()));
         drop(app.gcx.providers.write().await.get_mut("openai").unwrap());
@@ -2067,8 +2126,13 @@ mod accepted_launch_tests {
         }
         crate::client_state::refresh::publish_startup_modes(&app.gcx).await;
         let initial_ceiling = super::super::tool_authority::child_launch_ceiling(
-            &app, "narrow-parent", "model", "agent",
-        ).await.unwrap();
+            &app,
+            "narrow-parent",
+            "model",
+            "agent",
+        )
+        .await
+        .unwrap();
         assert!(initial_ceiling.allows_tool("cat"));
         assert!(initial_ceiling.allows_tool("shell"));
         assert!(!initial_ceiling.allows_tool("update_goal"));
@@ -2500,7 +2564,10 @@ mod accepted_launch_tests {
             parent.thread.link_type = Some("subagent".into());
             parent.thread.clone()
         };
-        let parent_dir = PythonWorkspace::for_chat(&app, parent_id).await.unwrap().artifacts_dir();
+        let parent_dir = PythonWorkspace::for_chat(&app, parent_id)
+            .await
+            .unwrap()
+            .artifacts_dir();
         let mut req = super::super::tests::subagent_spawn_request(parent_id, "base.txt");
         req.prompt = "Reply with a short acknowledgement. Do not call any tools.".into();
         req.notify_parent = NotifyParent::Silent;
@@ -2517,7 +2584,10 @@ mod accepted_launch_tests {
             .unwrap();
         assert!(prepared.config.tools.allows_tool("python"));
         assert!(!prepared.config.tools.allows_tool("shell"));
-        assert!(prepared.messages.iter().all(|message| message.role != "system"));
+        assert!(prepared
+            .messages
+            .iter()
+            .all(|message| message.role != "system"));
 
         let (start, accepted) = oneshot::channel();
         let handle = accept_prepared_launch(
@@ -2590,15 +2660,32 @@ mod accepted_launch_tests {
             .collect();
         assert!(tool_names.contains(&"python"), "{tool_names:?}");
         assert!(!tool_names.contains(&"shell"), "{tool_names:?}");
-        let systems = requests[0].messages.iter().filter(|message| message.role == "system")
-            .map(|message| message.content.content_text_only()).collect::<Vec<_>>();
+        let systems = requests[0]
+            .messages
+            .iter()
+            .filter(|message| message.role == "system")
+            .map(|message| message.content.content_text_only())
+            .collect::<Vec<_>>();
         assert_eq!(systems, vec![crate::chat::prompts::BASE_SYSTEM_PROMPT]);
-        let guidance = requests[0].messages.iter().filter(|message| message.role != "system")
-            .map(|message| message.content.content_text_only()).collect::<Vec<_>>().join("\n");
-        assert_eq!(guidance.matches("PARENT OVERRIDE ONLY IN STARTUP").count(), 1);
+        let guidance = requests[0]
+            .messages
+            .iter()
+            .filter(|message| message.role != "system")
+            .map(|message| message.content.content_text_only())
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert_eq!(
+            guidance.matches("PARENT OVERRIDE ONLY IN STARTUP").count(),
+            1
+        );
         assert!(guidance.contains("Parent-provided child instructions"));
         assert!(guidance.contains("Tool availability"));
-        assert!(guidance.contains("agents_overview") && guidance.contains("agent_message") && guidance.contains("progress_report"), "{guidance}");
+        assert!(
+            guidance.contains("agents_overview")
+                && guidance.contains("agent_message")
+                && guidance.contains("progress_report"),
+            "{guidance}"
+        );
         assert!(!guidance.contains("Available tools: shell"));
 
         let worker_dir = PythonWorkspace::for_chat(&app, &child_id)
@@ -2621,7 +2708,10 @@ mod accepted_launch_tests {
             parent_artifacts_dir(&app, &child_id).await,
             Some(parent_dir)
         );
-        assert!(guidance.contains(&worker_dir.display().to_string()), "{guidance}");
+        assert!(
+            guidance.contains(&worker_dir.display().to_string()),
+            "{guidance}"
+        );
         assert!(guidance.contains(&format!("refact://artifact/{child_id}/")));
         assert!(!guidance.contains("refact://artifact/subchat-artifacts-parent/"));
         assert!(!guidance.contains(ARTIFACTS_INSTRUCTIONS_MARKER));
@@ -2994,7 +3084,12 @@ mod accepted_launch_tests {
             super::super::tests::app_with_parent_session("preamble-parent").await;
         let thread = parent.lock().await.thread.clone();
         let mut startup_context = Vec::new();
-        for marker in ["project_context", "memories_context", "buddy_project_memory_pulse", "skills_context"] {
+        for marker in [
+            "project_context",
+            "memories_context",
+            "buddy_project_memory_pulse",
+            "skills_context",
+        ] {
             let mut file = ChatMessage::new("context_file".into(), marker.into());
             file.tool_call_id = marker.into();
             startup_context.push(file);
@@ -3006,18 +3101,41 @@ mod accepted_launch_tests {
             context_messages: startup_context.clone(),
             parent_instructions: Some("  Parent guidance\n".into()),
         });
-        req.initial_context_messages = vec![ChatMessage::new("user".into(), "launch spec context".into())];
+        req.initial_context_messages = vec![ChatMessage::new(
+            "user".into(),
+            "launch spec context".into(),
+        )];
         req.profile = Some(resolved_profile(1, 4));
         req.custom_instructions = Some("custom instructions".into());
         let (prepared, _) = prepare_launch(
-            &app, &req, "subchat-preamble", workspace.path().canonicalize().unwrap(),
-        ).await.unwrap();
-        assert_eq!(serde_json::to_value(&prepared.messages[..4]).unwrap(), serde_json::to_value(startup_context).unwrap());
-        assert_eq!(prepared.messages[4].content.content_text_only(), "launch spec context");
-        assert!(prepared.messages.iter().all(|message| message.role != "system"));
+            &app,
+            &req,
+            "subchat-preamble",
+            workspace.path().canonicalize().unwrap(),
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            serde_json::to_value(&prepared.messages[..4]).unwrap(),
+            serde_json::to_value(startup_context).unwrap()
+        );
+        assert_eq!(
+            prepared.messages[4].content.content_text_only(),
+            "launch spec context"
+        );
+        assert!(prepared
+            .messages
+            .iter()
+            .all(|message| message.role != "system"));
         let assignment = prepared.messages.last().unwrap();
         assert_eq!(assignment.role, crate::chat::internal_roles::EVENT_ROLE);
-        assert_eq!(assignment.content.content_text_only(), format!("{}\n\n## Parent-provided child instructions\n  Parent guidance\n", req.prompt));
+        assert_eq!(
+            assignment.content.content_text_only(),
+            format!(
+                "{}\n\n## Parent-provided child instructions\n  Parent guidance\n",
+                req.prompt
+            )
+        );
         assert!(prepared.config.tools.allows_tool("python"));
         assert!(!prepared.config.tools.allows_tool("cat"));
     }
@@ -3606,7 +3724,10 @@ async fn resume_agent_for_parent_run_body(
         let session = parent.lock().await;
         if session.closed
             || !Arc::ptr_eq(&session.abort_flag, &parent_abort)
-            || !app.chat.sessions.is_committed_owner(parent_chat_id, &parent)
+            || !app
+                .chat
+                .sessions
+                .is_committed_owner(parent_chat_id, &parent)
         {
             return Err("parent session changed before resume".into());
         }
@@ -5304,10 +5425,16 @@ async fn build_messages(
         .await
         .ok_or_else(|| crate::yaml_configs::mode_scope::CHAT_SCOPE_UNAVAILABLE.to_string())?;
     let config = crate::yaml_configs::customization_registry::resolve_subagent_for_model(
-        &registry, config_name, None,
-    ).ok_or_else(|| format!("subagent config '{}' not found", config_name))?;
+        &registry,
+        config_name,
+        None,
+    )
+    .ok_or_else(|| format!("subagent config '{}' not found", config_name))?;
     let role_instructions = config.messages.system_prompt.ok_or_else(|| {
-        format!("messages.system_prompt not defined for subagent '{}'", config_name)
+        format!(
+            "messages.system_prompt not defined for subagent '{}'",
+            config_name
+        )
     })?;
     // Artifact guidance is resolved against the child workspace by the request
     // path; do not send the legacy template token as part of a configured role.

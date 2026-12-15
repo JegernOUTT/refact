@@ -74,7 +74,8 @@ pub fn invalidate(gcx: &GlobalContext) {
     gcx.privacy_classification
         .epoch
         .fetch_add(1, Ordering::SeqCst);
-    gcx.tool_catalog_generations.notify_result_authority_changed();
+    gcx.tool_catalog_generations
+        .notify_result_authority_changed();
 }
 
 #[derive(Default)]
@@ -87,7 +88,9 @@ pub struct ClassificationCache {
 #[cfg(test)]
 impl ClassificationCache {
     pub(crate) fn hold_publication_for_test(&self) -> std::sync::RwLockWriteGuard<'_, ()> {
-        self.publication.try_write().expect("privacy publication is unheld")
+        self.publication
+            .try_write()
+            .expect("privacy publication is unheld")
     }
 }
 
@@ -154,7 +157,9 @@ impl ClearanceStamp {
         if policy.error.is_some()
             || !Arc::ptr_eq(&policy.policy, &self.key.policy)
             || *workspaces != self.key.workspaces
-            || !published.as_ref().is_some_and(|live| Arc::ptr_eq(live, &self.key.filename))
+            || !published
+                .as_ref()
+                .is_some_and(|live| Arc::ptr_eq(live, &self.key.filename))
         {
             return None;
         }

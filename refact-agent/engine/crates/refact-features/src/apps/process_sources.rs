@@ -339,11 +339,7 @@ impl ProcessSourceAdapter {
         }
     }
 
-    async fn read_target(
-        &self,
-        target: &mut Target,
-        lagged: bool,
-    ) -> Result<(), String> {
+    async fn read_target(&self, target: &mut Target, lagged: bool) -> Result<(), String> {
         let snapshot = self
             .authorize(&target.process, &target.caller, &target.checkout)
             .await?;

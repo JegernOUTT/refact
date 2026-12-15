@@ -118,9 +118,15 @@ impl PolicyLoad {
                 .unwrap_or_else(|| Arc::new(PrivacyPolicy::default())),
             error: Some(error),
             source_paths,
-            project_policies: previous.map(|load| load.project_policies.clone()).unwrap_or_default(),
-            project_errors: previous.map(|load| load.project_errors.clone()).unwrap_or_default(),
-            project_paths: previous.map(|load| load.project_paths.clone()).unwrap_or_default(),
+            project_policies: previous
+                .map(|load| load.project_policies.clone())
+                .unwrap_or_default(),
+            project_errors: previous
+                .map(|load| load.project_errors.clone())
+                .unwrap_or_default(),
+            project_paths: previous
+                .map(|load| load.project_paths.clone())
+                .unwrap_or_default(),
         }
     }
 
@@ -314,14 +320,18 @@ pub async fn load_policy(
     let mut project_errors = BTreeMap::new();
     for project_path in project_paths {
         let candidate = match tokio::fs::read_to_string(project_path).await {
-            Ok(content) => parse_policy_yaml(&content).map_err(|error| format!("failed to parse: {error}")),
+            Ok(content) => {
+                parse_policy_yaml(&content).map_err(|error| format!("failed to parse: {error}"))
+            }
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
             Err(error) => Err(format!("failed to read: {error}")),
         };
         source_paths.push(project_path.clone());
         let candidate = candidate.and_then(|project| {
             let merged = merge_project(&policy, &project);
-            merged.compile().map_err(|error| format!("failed to compile: {error}"))?;
+            merged
+                .compile()
+                .map_err(|error| format!("failed to compile: {error}"))?;
             Ok((Arc::new(project), merged))
         });
         let (project, merged) = match candidate {
@@ -329,7 +339,8 @@ pub async fn load_policy(
             Err(error) => {
                 let message = format!("{}: {error}", project_path.display());
                 project_errors.insert(project_path.clone(), message);
-                let Some(known) = previous.and_then(|load| load.project_policies.get(project_path)) else {
+                let Some(known) = previous.and_then(|load| load.project_policies.get(project_path))
+                else {
                     continue;
                 };
                 (known.clone(), merge_project(&policy, known))
@@ -419,11 +430,7 @@ mod tests {
         let project = PrivacyPolicy {
             enabled: None,
             blocked: vec!["project.key".to_string()],
-            zones: vec![zone(
-                "secrets",
-                &["*.pem"],
-                &["b", "c"],
-            )],
+            zones: vec![zone("secrets", &["*.pem"], &["b", "c"])],
             tool_access: ToolAccess::default(),
         };
 
@@ -465,16 +472,8 @@ mod tests {
             enabled: None,
             blocked: Vec::new(),
             zones: vec![
-                zone(
-                    "secrets",
-                    &["*.key"],
-                    &["trusted", "untrusted"],
-                ),
-                zone(
-                    "project_only",
-                    &["project/**"],
-                    &["untrusted"],
-                ),
+                zone("secrets", &["*.key"], &["trusted", "untrusted"]),
+                zone("project_only", &["project/**"], &["untrusted"]),
             ],
             tool_access: ToolAccess::default(),
         };
@@ -622,9 +621,15 @@ mod tests {
         let global = temp.path().join("privacy.yaml");
         let good = temp.path().join("good.yaml");
         let bad = temp.path().join("bad.yaml");
-        tokio::fs::write(&global, "blocked: [global.txt]\n").await.unwrap();
-        tokio::fs::write(&good, "blocked: [good.txt]\n").await.unwrap();
-        tokio::fs::write(&bad, "blocked: [bad.txt]\n").await.unwrap();
+        tokio::fs::write(&global, "blocked: [global.txt]\n")
+            .await
+            .unwrap();
+        tokio::fs::write(&good, "blocked: [good.txt]\n")
+            .await
+            .unwrap();
+        tokio::fs::write(&bad, "blocked: [bad.txt]\n")
+            .await
+            .unwrap();
         let projects = [good.clone(), bad.clone()];
         let loaded = load_policy(&global, &projects, None).await;
         assert!(loaded.error.is_none() && loaded.project_errors.is_empty());
@@ -638,8 +643,10 @@ mod tests {
 
         let cold = load_policy(&global, &projects, None).await;
         assert!(cold.error.is_none());
-        let unavailable =
-            cold.unavailable_projects().map(|(path, _)| path.clone()).collect::<Vec<_>>();
+        let unavailable = cold
+            .unavailable_projects()
+            .map(|(path, _)| path.clone())
+            .collect::<Vec<_>>();
         assert_eq!(unavailable, vec![bad]);
         assert!(cold.policy.blocked.contains(&"good.txt".to_string()));
         assert!(!cold.policy.blocked.contains(&"bad.txt".to_string()));

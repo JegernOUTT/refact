@@ -17,10 +17,7 @@ use super::{
     SkillToolError as Error,
 };
 pub(super) use super::Live;
-use crate::{
-    app_state::AppState,
-    ext::skill_activation,
-};
+use crate::{app_state::AppState, ext::skill_activation};
 use crate::python_tool::{
     dispatcher::{NestedDispatcher, NestedOutcome},
     envelope::preview,
@@ -86,7 +83,9 @@ impl NestedDispatcher {
             if matches!(function, SKILL_TOOL_SEARCH | SKILL_TOOL_CALL)
                 && !self.config.thread.allow_skills_tools
             {
-                return Err(Error::Denied("skill tools are disabled for this chat".into()));
+                return Err(Error::Denied(
+                    "skill tools are disabled for this chat".into(),
+                ));
             }
             let catalog = &self.config.catalog;
             let binding = catalog
@@ -113,7 +112,12 @@ impl NestedDispatcher {
             }
             if matches!(
                 function,
-                SKILL_SEARCH | SKILL_DIAGNOSE | SKILL_INSPECT | SKILL_ENABLE | SKILL_INSTALL | SKILL_UPDATE
+                SKILL_SEARCH
+                    | SKILL_DIAGNOSE
+                    | SKILL_INSPECT
+                    | SKILL_ENABLE
+                    | SKILL_INSTALL
+                    | SKILL_UPDATE
             ) {
                 let data = self
                     .dispatch_skill_discovery(

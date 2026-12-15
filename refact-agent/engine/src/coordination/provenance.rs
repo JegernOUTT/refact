@@ -10,7 +10,9 @@ impl WorkProvenance {
     }
 
     pub fn from_message_count(message_count: usize) -> Self {
-        Self { message_count }
+        Self {
+            message_count,
+        }
     }
 
     pub fn observe(&mut self, message_count: usize) {

@@ -124,7 +124,9 @@ impl SettingsState {
 
     pub(crate) fn claim_queued(&mut self, request_id: &str) {
         if let Some(pin) = self.queued.remove(request_id) {
-            if let Some(timing) = &pin.timing { timing.mark(crate::chat::request_timing::Stage::Claim); }
+            if let Some(timing) = &pin.timing {
+                timing.mark(crate::chat::request_timing::Stage::Claim);
+            }
             self.begin_preparation(request_id, pin);
         }
     }
@@ -235,7 +237,10 @@ impl ChatSession {
             .contains_key(request_id)
     }
 
-    pub(in crate::chat) fn select_send_modes(&self, gcx: &crate::global_context::GlobalContext) -> Option<Arc<FreshChatModes>> {
+    pub(in crate::chat) fn select_send_modes(
+        &self,
+        gcx: &crate::global_context::GlobalContext,
+    ) -> Option<Arc<FreshChatModes>> {
         self.select_send_modes_for_admission(gcx, None)
     }
 
@@ -244,22 +249,42 @@ impl ChatSession {
         gcx: &crate::global_context::GlobalContext,
         prospective_scope: Option<&crate::yaml_configs::mode_scope::ModeScope>,
     ) -> Option<Arc<FreshChatModes>> {
-        if self.thread.worktree.is_some() || !super::super::draft_settings::ordinary_thread(&self.thread) {
+        if self.thread.worktree.is_some()
+            || !super::super::draft_settings::ordinary_thread(&self.thread)
+        {
             return None;
         }
         let state = self.settings.lock().unwrap();
-        let root = self.send_mode_project_root().or_else(|| prospective_scope.and_then(|scope| scope.root()));
-        let matches_root = |modes: &&Arc<FreshChatModes>| modes.effective_project_root.as_ref().map(|root| root.as_path()) == root;
+        let root = self
+            .send_mode_project_root()
+            .or_else(|| prospective_scope.and_then(|scope| scope.root()));
+        let matches_root = |modes: &&Arc<FreshChatModes>| {
+            modes
+                .effective_project_root
+                .as_ref()
+                .map(|root| root.as_path())
+                == root
+        };
         let refresh = &gcx.client_state_refresh;
         let root = root.map(std::path::Path::to_path_buf);
-        state.fresh_modes.as_ref().filter(matches_root).cloned()
+        state
+            .fresh_modes
+            .as_ref()
+            .filter(matches_root)
+            .cloned()
             .or_else(|| refresh.committed_project_modes(root.as_ref()))
             .or_else(|| {
                 use crate::yaml_configs::mode_scope::ModeScope;
                 let scope = root.clone().map_or(ModeScope::Global, ModeScope::Project);
                 gcx.committed_registries.send_modes_snapshot(gcx, &scope)
             })
-            .or_else(|| state.last_admitted_modes.as_ref().filter(matches_root).cloned())
+            .or_else(|| {
+                state
+                    .last_admitted_modes
+                    .as_ref()
+                    .filter(matches_root)
+                    .cloned()
+            })
             .or_else(|| refresh.committed_chat_modes(root.as_ref()))
             .or_else(|| {
                 let storage_root = root.clone().unwrap_or_else(|| gcx.config_dir.clone());
@@ -268,11 +293,19 @@ impl ChatSession {
     }
 
     fn send_mode_project_root(&self) -> Option<&std::path::Path> {
-        self.work_project_root.as_deref().or_else(|| self.admission_scope.as_ref().and_then(|scope| scope.root()))
+        self.work_project_root
+            .as_deref()
+            .or_else(|| self.admission_scope.as_ref().and_then(|scope| scope.root()))
     }
 
     pub(crate) fn committed_dispatch_modes(&self) -> Option<Arc<FreshChatModes>> {
-        self.settings.lock().unwrap().awaiting_dispatch.as_ref()?.committed_modes.clone()
+        self.settings
+            .lock()
+            .unwrap()
+            .awaiting_dispatch
+            .as_ref()?
+            .committed_modes
+            .clone()
     }
 
     /// Re-evaluate a retained ordinary Send against committed inputs, before any provider
@@ -282,7 +315,8 @@ impl ChatSession {
         &mut self,
         gcx: &crate::global_context::GlobalContext,
     ) -> bool {
-        if !admission_scope_open(self) || gcx.shutdown.is_cancelled()
+        if !admission_scope_open(self)
+            || gcx.shutdown.is_cancelled()
             || self.execution_abort.load(Ordering::Acquire)
             || self.user_interrupt_flag.load(Ordering::Acquire)
             || self.draft_message.is_some()
@@ -293,19 +327,33 @@ impl ChatSession {
         }
         let (mut pin, message_id) = {
             let state = self.settings.get_mut().unwrap();
-            let Some(pin) = state.awaiting_dispatch.clone().filter(|pin| pin.draft_receipt.is_none()) else {
+            let Some(pin) = state
+                .awaiting_dispatch
+                .clone()
+                .filter(|pin| pin.draft_receipt.is_none())
+            else {
                 return false;
             };
-            if state.dispatched { return false; }
+            if state.dispatched {
+                return false;
+            }
             (pin, state.awaiting_message_id.clone())
         };
-        if message_id.as_ref().is_none_or(|id| self.messages.iter().rev().find(|m| m.role == "user")
-            .is_none_or(|m| &m.message_id != id))
-        {
+        if message_id.as_ref().is_none_or(|id| {
+            self.messages
+                .iter()
+                .rev()
+                .find(|m| m.role == "user")
+                .is_none_or(|m| &m.message_id != id)
+        }) {
             return false;
         }
-        let Some(modes) = self.select_send_modes(gcx) else { return false; };
-        let Some(publication) = gcx.published_chat_caps.load_full() else { return false; };
+        let Some(modes) = self.select_send_modes(gcx) else {
+            return false;
+        };
+        let Some(publication) = gcx.published_chat_caps.load_full() else {
+            return false;
+        };
         if publication.effective_project_root() != modes.effective_project_root.as_deref()
             || modes.effective_project_root.as_deref() != self.send_mode_project_root()
         {
@@ -314,18 +362,29 @@ impl ChatSession {
         }
         let revision = self.settings_revision();
         let scope_changed = pin.revision.incarnation() != revision.incarnation()
-            || pin.committed_modes.as_ref().is_some_and(|old| old.effective_project_root != modes.effective_project_root);
+            || pin
+                .committed_modes
+                .as_ref()
+                .is_some_and(|old| old.effective_project_root != modes.effective_project_root);
         if scope_changed && super::super::generation::provider_history_started(self) {
             // A previous provider context may already contain the old project's data.
             return false;
         }
-        if !scope_changed && pin.caps.as_ref().is_some_and(|old| Arc::ptr_eq(old, &publication.caps))
-            && pin.committed_modes.as_ref().is_some_and(|old| Arc::ptr_eq(old, &modes))
+        if !scope_changed
+            && pin
+                .caps
+                .as_ref()
+                .is_some_and(|old| Arc::ptr_eq(old, &publication.caps))
+            && pin
+                .committed_modes
+                .as_ref()
+                .is_some_and(|old| Arc::ptr_eq(old, &modes))
         {
             return false;
         }
         let thread = self.effective_thread();
-        let Ok(model) = crate::caps::resolve_chat_model(publication.caps.clone(), &thread.model) else {
+        let Ok(model) = crate::caps::resolve_chat_model(publication.caps.clone(), &thread.model)
+        else {
             return false;
         };
         if !pin.model_id.is_empty() && pin.model_id != model.base.id {
@@ -335,10 +394,14 @@ impl ChatSession {
             &modes.registry,
             crate::yaml_configs::customization_registry::map_legacy_mode_to_id(&thread.mode),
             Some(&model.base.id),
-        ).is_none() {
+        )
+        .is_none()
+        {
             return false;
         }
-        let Some(_publication_guard) = gcx.try_pin_chat_caps(|current| std::ptr::eq(current, &*publication)) else {
+        let Some(_publication_guard) =
+            gcx.try_pin_chat_caps(|current| std::ptr::eq(current, &*publication))
+        else {
             return false;
         };
         if scope_changed {
@@ -419,15 +482,20 @@ impl ChatSession {
     }
 
     pub(crate) fn turn_auto_enrichment_enabled(&self) -> Option<bool> {
-        self.settings.lock().unwrap().turn_settings.as_ref().map_or(
-            self.thread.auto_enrichment_enabled,
-            |pinned| pinned.auto_enrichment_enabled,
-        )
+        self.settings
+            .lock()
+            .unwrap()
+            .turn_settings
+            .as_ref()
+            .map_or(self.thread.auto_enrichment_enabled, |pinned| {
+                pinned.auto_enrichment_enabled
+            })
     }
 
     pub(crate) fn knowledge_enrichment_revision(&self) -> u64 {
         let settings = self.settings.lock().unwrap();
-        settings.auto_enrichment_only_versions
+        settings
+            .auto_enrichment_only_versions
             .filter(|&(_, end)| settings.turn_settings.is_some() && end == self.trajectory_version)
             .map_or(self.trajectory_version, |(start, _)| start)
     }
@@ -435,9 +503,11 @@ impl ChatSession {
     /// A Send held before its first provider request (for example by a planner pause) keeps its pin.
     pub(crate) fn end_turn_settings(&mut self) {
         let state = self.settings.get_mut().unwrap();
-        if !state.dispatched && state.awaiting_dispatch.as_ref().is_some_and(|pin| {
-            pin.caps_error.is_none() || self.runtime.state != SessionState::Error
-        }) {
+        if !state.dispatched
+            && state.awaiting_dispatch.as_ref().is_some_and(|pin| {
+                pin.caps_error.is_none() || self.runtime.state != SessionState::Error
+            })
+        {
             return;
         }
         self.drop_turn_settings();
@@ -449,11 +519,20 @@ impl ChatSession {
         state.turn_settings = None;
         let changed = state.awaiting_dispatch.take().is_some_and(|pin| {
             use refact_chat_history::trajectory_snapshot::SendReceiptDisposition;
-            state.sends.finish(&pin.request_id, if state.dispatched { SendReceiptDisposition::Completed } else { SendReceiptDisposition::Rejected })
+            state.sends.finish(
+                &pin.request_id,
+                if state.dispatched {
+                    SendReceiptDisposition::Completed
+                } else {
+                    SendReceiptDisposition::Rejected
+                },
+            )
         });
         state.awaiting_message_id = None;
         state.dispatched = false;
-        if changed { self.increment_version(); }
+        if changed {
+            self.increment_version();
+        }
     }
 }
 
@@ -592,9 +671,11 @@ impl SendPin {
         }
         self.ordinary = Arc::new(PinnedOrdinary::capture(&prepared));
         self.settings.compression_cap = session.compression_cap_fence();
-        let caps = self.settings.draft_receipt.as_ref().map_or(caps, |receipt| {
-            Ok(receipt.caps.clone())
-        });
+        let caps = self
+            .settings
+            .draft_receipt
+            .as_ref()
+            .map_or(caps, |receipt| Ok(receipt.caps.clone()));
         let resolved = caps.and_then(|caps| {
             if let Some(receipt) = &self.settings.draft_receipt {
                 if !crate::chat::draft_settings::confirmed_fields_equal(&prepared, &receipt.thread) {
@@ -669,7 +750,8 @@ impl SettingsPin {
         arc: &Arc<tokio::sync::Mutex<ChatSession>>,
         session: &ChatSession,
     ) -> Result<(), &'static str> {
-        self.check(app, arc, session).map_err(SettingsCheckError::reason)
+        self.check(app, arc, session)
+            .map_err(SettingsCheckError::reason)
     }
 
     fn check(
@@ -683,8 +765,12 @@ impl SettingsPin {
     }
 
     // Used under the owner guard when installing a preamble, before transport admission.
-    pub(in crate::chat) fn verify_pinned_settings(&self, session: &ChatSession) -> Result<(), &'static str> {
-        self.check_pinned_settings(session).map_err(SettingsCheckError::reason)
+    pub(in crate::chat) fn verify_pinned_settings(
+        &self,
+        session: &ChatSession,
+    ) -> Result<(), &'static str> {
+        self.check_pinned_settings(session)
+            .map_err(SettingsCheckError::reason)
     }
 
     fn check_pinned_settings(&self, session: &ChatSession) -> Result<(), SettingsCheckError> {
@@ -695,19 +781,25 @@ impl SettingsPin {
     fn verify_incarnation(&self, session: &ChatSession) -> Result<(), SettingsCheckError> {
         if self.committed_modes.as_ref().is_some_and(|modes| {
             modes.has_workspace != session.send_mode_project_root().is_some()
-                || (modes.has_workspace && Some(dunce::simplified(&modes.storage_root)) != session.send_mode_project_root())
+                || (modes.has_workspace
+                    && Some(dunce::simplified(&modes.storage_root))
+                        != session.send_mode_project_root())
                 || session.thread.worktree.is_some()
         }) {
             return Err("scope_changed".into());
         }
-        (session.settings.lock().unwrap().cas.current().incarnation() == self.revision.incarnation())
-            .then_some(())
-            .ok_or("scope_changed".into())
+        (session.settings.lock().unwrap().cas.current().incarnation()
+            == self.revision.incarnation())
+        .then_some(())
+        .ok_or("scope_changed".into())
     }
 
     fn check_settings(&self, session: &ChatSession) -> Result<(), SettingsCheckError> {
         let cap = CompressionCapFence::capture(session);
-        Ok(Self::check_compression(&self.compression_cap.lock().unwrap(), &cap)?)
+        Ok(Self::check_compression(
+            &self.compression_cap.lock().unwrap(),
+            &cap,
+        )?)
     }
 
     fn verify_scope(
@@ -1006,10 +1098,17 @@ pub(crate) async fn admit_provider_request_with_session_check(
     provider_boundary(true, retry, check).await
 }
 
-pub(crate) fn provider_committed_modes(gcx: &Arc<crate::global_context::GlobalContext>) -> Option<Arc<FreshChatModes>> {
-    PROVIDER_SCOPE.try_with(|scope| {
-        Arc::ptr_eq(&scope.app.gcx, gcx).then(|| scope.pin.committed_modes.clone()).flatten()
-    }).ok().flatten()
+pub(crate) fn provider_committed_modes(
+    gcx: &Arc<crate::global_context::GlobalContext>,
+) -> Option<Arc<FreshChatModes>> {
+    PROVIDER_SCOPE
+        .try_with(|scope| {
+            Arc::ptr_eq(&scope.app.gcx, gcx)
+                .then(|| scope.pin.committed_modes.clone())
+                .flatten()
+        })
+        .ok()
+        .flatten()
 }
 
 pub(crate) fn capture_provider_scope() -> Option<ProviderScope> {
@@ -1019,16 +1118,22 @@ pub(crate) fn capture_provider_scope() -> Option<ProviderScope> {
 pub(crate) async fn published_caps(
     gcx: &crate::global_context::GlobalContext,
 ) -> Result<Arc<crate::caps::CodeAssistantCaps>, crate::custom_error::ScratchError> {
-    published_caps_with_authority(gcx).await.map(|(caps, _)| caps)
+    published_caps_with_authority(gcx)
+        .await
+        .map(|(caps, _)| caps)
 }
 
 pub(crate) async fn published_caps_with_authority(
     gcx: &crate::global_context::GlobalContext,
 ) -> Result<
-    (Arc<crate::caps::CodeAssistantCaps>, Arc<crate::global_context::PublishedChatCaps>),
+    (
+        Arc<crate::caps::CodeAssistantCaps>,
+        Arc<crate::global_context::PublishedChatCaps>,
+    ),
     crate::custom_error::ScratchError,
 > {
-    if let Some(scope) = capture_provider_scope().filter(|scope| std::ptr::eq(gcx, &*scope.app.gcx)) {
+    if let Some(scope) = capture_provider_scope().filter(|scope| std::ptr::eq(gcx, &*scope.app.gcx))
+    {
         if let Some(receipt) = &scope.pin.draft_receipt {
             // The selected model's authority is the one the receipt was resolved under, and
             // only for the account it was resolved under.
@@ -1056,7 +1161,8 @@ pub(crate) async fn published_caps_with_authority(
 pub(crate) async fn scoped_cached_caps(
     gcx: &Arc<crate::global_context::GlobalContext>,
 ) -> Option<Result<Arc<crate::caps::CodeAssistantCaps>, crate::custom_error::ScratchError>> {
-    let Some(scope) = capture_provider_scope().filter(|scope| Arc::ptr_eq(gcx, &scope.app.gcx)) else {
+    let Some(scope) = capture_provider_scope().filter(|scope| Arc::ptr_eq(gcx, &scope.app.gcx))
+    else {
         return if CACHE_ONLY_CAPS.try_with(|_| ()).is_ok() {
             Some(published_caps(gcx).await)
         } else {
@@ -1093,7 +1199,11 @@ pub(crate) fn stop_after_settings_refusal(session: &mut ChatSession) {
     let delivered = session.settings.get_mut().unwrap().dispatched;
     session.finish_recoverable_reply(
         RecoveryCode::AuthorityChanged,
-        if delivered { DeliveryState::PossiblyDelivered } else { DeliveryState::KnownUnsent },
+        if delivered {
+            DeliveryState::PossiblyDelivered
+        } else {
+            DeliveryState::KnownUnsent
+        },
         SETTINGS_DISPATCH_REFUSED,
     );
 }
@@ -1167,19 +1277,28 @@ impl StagedSettings {
     ) -> bool {
         self.model.as_ref().is_none_or(|model| {
             effective_root == model.effective_project_root.as_deref()
-                && gcx.published_chat_caps.load().as_ref().is_some_and(|published| {
-                    crate::chat::draft_settings::resolve_model(&published.caps, &model.id)
-                        .is_some_and(|record| {
-                            crate::chat::draft_settings::capabilities(&record) == model.capabilities
-                        })
-                })
+                && gcx
+                    .published_chat_caps
+                    .load()
+                    .as_ref()
+                    .is_some_and(|published| {
+                        crate::chat::draft_settings::resolve_model(&published.caps, &model.id)
+                            .is_some_and(|record| {
+                                crate::chat::draft_settings::capabilities(&record)
+                                    == model.capabilities
+                            })
+                    })
         })
     }
 
     fn apply_thread(&self, thread: &mut ThreadParams, patch: &OrdinaryPatch) -> bool {
         let before = serde_json::to_value(&*thread).ok();
         let old_mode = thread.mode.clone();
-        if let Some(baseline) = self.model.as_ref().and_then(|model| model.baseline.as_ref()) {
+        if let Some(baseline) = self
+            .model
+            .as_ref()
+            .and_then(|model| model.baseline.as_ref())
+        {
             crate::chat::draft_settings::clear_generation_overrides(thread);
             thread.generation_baseline = Some(baseline.clone());
         }
@@ -1237,9 +1356,18 @@ pub(crate) async fn stage_settings(
         .unwrap_or(&model)
         .to_owned();
     let staged_model = if require_model || patch.and_then(OrdinaryPatch::model).is_some() {
-        let published = app.gcx.published_chat_caps.load_full()
+        let published = app
+            .gcx
+            .published_chat_caps
+            .load_full()
             .ok_or(StageError::Conflict("model_unavailable"))?;
-        let folders = app.gcx.documents_state.workspace_folders.lock().unwrap().clone();
+        let folders = app
+            .gcx
+            .documents_state
+            .workspace_folders
+            .lock()
+            .unwrap()
+            .clone();
         let cache_dir = app.gcx.cache_dir.clone();
         let project_root = tokio::task::spawn_blocking(move || {
             crate::files_correction::project_dirs_for_unscoped_paths(&cache_dir, &folders)
@@ -1248,7 +1376,9 @@ pub(crate) async fn stage_settings(
         })
         .await
         .map_err(|_| StageError::Conflict("model_unavailable"))?;
-        let defaults = published.project_defaults_for(project_root.as_deref()).await;
+        let defaults = published
+            .project_defaults_for(project_root.as_deref())
+            .await;
         let caps = published.for_project(&defaults);
         let resolved = if require_model {
             crate::chat::draft_settings::resolve_model(&caps, &proposed_model)
@@ -1263,13 +1393,18 @@ pub(crate) async fn stage_settings(
             crate::chat::codex_modes::validate(&proposed, &resolved)
                 .map_err(|_| StageError::Conflict("reasoning_mode_unavailable"))?;
         }
-        let baseline = if require_model && model != proposed_model && crate::chat::draft_settings::ordinary_thread(&thread) {
+        let baseline = if require_model
+            && model != proposed_model
+            && crate::chat::draft_settings::ordinary_thread(&thread)
+        {
             let mut proposed = thread;
             crate::chat::draft_settings::clear_generation_overrides(&mut proposed);
             if let Some(patch) = patch {
                 apply_ordinary_patch(&mut proposed, patch);
             }
-            proposed.generation_baseline = Some(crate::chat::draft_settings::capture_baseline(&caps, &proposed, &resolved));
+            proposed.generation_baseline = Some(crate::chat::draft_settings::capture_baseline(
+                &caps, &proposed, &resolved,
+            ));
             crate::chat::draft_settings::effective_sampling(&caps, &proposed, &resolved)
                 .map_err(|_| StageError::Conflict("draft_settings_limits"))?;
             proposed.generation_baseline
@@ -1412,8 +1547,15 @@ fn finish_effects(
     if let Some(value) = params.get_mut("code_mode_enabled") {
         *value = json!(true);
     }
-    if model_changed && staged.model.as_ref().is_some_and(|model| model.baseline.is_some()) {
-        if let (Some(params), Value::Object(sampling)) = (params.as_object_mut(), sampling(&session.thread)) {
+    if model_changed
+        && staged
+            .model
+            .as_ref()
+            .is_some_and(|model| model.baseline.is_some())
+    {
+        if let (Some(params), Value::Object(sampling)) =
+            (params.as_object_mut(), sampling(&session.thread))
+        {
             params.extend(sampling);
         }
     }
@@ -1434,15 +1576,16 @@ fn finish_effects(
             );
         }
     }
-    let auto_enrichment_only = params.as_object().is_some_and(|fields| {
-        fields.len() == 1 && fields.contains_key("auto_enrichment_enabled")
-    });
+    let auto_enrichment_only = params
+        .as_object()
+        .is_some_and(|fields| fields.len() == 1 && fields.contains_key("auto_enrichment_enabled"));
     let previous_version = session.trajectory_version;
     publish_locked(session, params, true);
     if auto_enrichment_only {
         let end = session.trajectory_version;
         let settings = session.settings.get_mut().unwrap();
-        let start = settings.auto_enrichment_only_versions
+        let start = settings
+            .auto_enrichment_only_versions
             .filter(|&(_, previous_end)| previous_end == previous_version)
             .map_or(previous_version, |(start, _)| start);
         settings.auto_enrichment_only_versions = Some((start, end));
@@ -1524,7 +1667,12 @@ impl PreparedSettingsCommit {
             crate::chat::trajectory_ops::sanitize_messages_for_model_switch(&mut messages);
             messages
         });
-        Self { before, thread, changed, messages }
+        Self {
+            before,
+            thread,
+            changed,
+            messages,
+        }
     }
 
     pub(super) fn commit(
@@ -1533,11 +1681,19 @@ impl PreparedSettingsCommit {
         mutation: &SettingsMutation,
     ) -> Result<MutationOutcome, SettingsConflict> {
         let state = session.settings.get_mut().unwrap();
-        let outcome = state.cas.apply_standalone_with(&mut session.thread, mutation, |thread, _| {
-            std::mem::swap(thread, &mut self.thread);
-            self.changed
-        })?;
-        if matches!(outcome.status, MutationStatus::Applied { changed: true }) {
+        let outcome =
+            state
+                .cas
+                .apply_standalone_with(&mut session.thread, mutation, |thread, _| {
+                    std::mem::swap(thread, &mut self.thread);
+                    self.changed
+                })?;
+        if matches!(
+            outcome.status,
+            MutationStatus::Applied {
+                changed: true
+            }
+        ) {
             if let Some(messages) = &mut self.messages {
                 std::mem::swap(&mut session.messages, messages);
             }
@@ -1552,7 +1708,11 @@ impl PreparedSettingsCommit {
         staged: &StagedSettings,
         outcome: &MutationOutcome,
     ) {
-        session.settings.get_mut().unwrap().observe_cas_application(&session.thread);
+        session
+            .settings
+            .get_mut()
+            .unwrap()
+            .observe_cas_application(&session.thread);
         finish_effects(session, self.before, mutation.patch(), staged, outcome);
         session.publish_send_event(settings_event(outcome));
     }
@@ -1685,10 +1845,7 @@ pub async fn install_test_send_caps(app: &AppState) -> String {
 
 /// A queued Send placeholder for tests; it is runnable only through `enqueue_*_test_send`.
 #[cfg(any(test, feature = "test-support"))]
-pub fn queued_user_message(
-    request_id: &str,
-    fields: Value,
-) -> crate::chat::types::CommandRequest {
+pub fn queued_user_message(request_id: &str, fields: Value) -> crate::chat::types::CommandRequest {
     let list = |name: &str| -> Vec<Value> {
         fields
             .get(name)
@@ -1762,7 +1919,7 @@ fn admit_test_send(
             committed_modes: None,
         },
         ordinary: Arc::new(PinnedOrdinary::capture(&session.thread)),
-            hook_cancellation: Default::default(),
+        hook_cancellation: Default::default(),
     };
     session.enqueue_admitted_send(AdmittedSend::new(request, pin, [0; 32]));
 }

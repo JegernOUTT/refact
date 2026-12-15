@@ -9,7 +9,11 @@ use crate::codegraph::cg_status::CodeGraphStatus;
 use crate::yaml_configs::customization_types::ModeConfig;
 
 fn label(value: &str, max_chars: usize) -> String {
-    value.chars().filter(|c| !c.is_control()).take(max_chars).collect()
+    value
+        .chars()
+        .filter(|c| !c.is_control())
+        .take(max_chars)
+        .collect()
 }
 
 fn identifier(value: &str) -> bool {
@@ -17,7 +21,11 @@ fn identifier(value: &str) -> bool {
 }
 
 fn labels(values: &[String], max_items: usize) -> Vec<String> {
-    values.iter().take(max_items).map(|value| label(value, 64)).collect()
+    values
+        .iter()
+        .take(max_items)
+        .map(|value| label(value, 64))
+        .collect()
 }
 
 #[derive(Serialize)]
@@ -43,11 +51,19 @@ struct Features {
 
 impl CapsMetadata {
     pub fn from_caps(caps: &CodeAssistantCaps) -> Self {
-        let chat_models = caps.chat_models.iter()
+        let chat_models = caps
+            .chat_models
+            .iter()
             .filter(|(id, _)| identifier(id))
             .map(|(id, model)| (id.clone(), ModelMetadata::from_model(id, model)))
             .collect::<BTreeMap<_, _>>();
-        let model_id = |id: &str| if identifier(id) { id.to_owned() } else { String::new() };
+        let model_id = |id: &str| {
+            if identifier(id) {
+                id.to_owned()
+            } else {
+                String::new()
+            }
+        };
         let defaults = &caps.defaults;
         Self {
             caps_version: caps.caps_version,
@@ -67,7 +83,8 @@ impl CapsMetadata {
     }
 
     pub(crate) fn with_pending_model_discovery(mut self, mut providers: Vec<String>) -> Self {
-        providers.retain(|id| refact_providers::identity::validate_provider_instance_id(id).is_ok());
+        providers
+            .retain(|id| refact_providers::identity::validate_provider_instance_id(id).is_ok());
         providers.sort_unstable();
         providers.dedup();
         providers.truncate(64);
@@ -113,7 +130,11 @@ impl ModelMetadata {
             model_type: "chat",
             id: id.to_owned(),
             name: label(&model.base.name, 256),
-            display_name: model.base.display_name.as_ref().map(|name| label(name, 256)),
+            display_name: model
+                .base
+                .display_name
+                .as_ref()
+                .map(|name| label(name, 256)),
             n_ctx: model.base.n_ctx,
             enabled: model.base.enabled,
             supports_tools: model.supports_tools,
@@ -125,7 +146,10 @@ impl ModelMetadata {
             supports_file_upload: model.supports_file_upload,
             supports_clicks: model.supports_clicks,
             supports_agent: model.supports_agent,
-            reasoning_effort_options: model.reasoning_effort_options.as_ref().map(|v| labels(v, 16)),
+            reasoning_effort_options: model
+                .reasoning_effort_options
+                .as_ref()
+                .map(|v| labels(v, 16)),
             supports_thinking_budget: model.supports_thinking_budget,
             supports_adaptive_thinking_budget: model.supports_adaptive_thinking_budget,
             max_thinking_tokens: model.max_thinking_tokens,
@@ -134,7 +158,11 @@ impl ModelMetadata {
             default_frequency_penalty: model.default_frequency_penalty.filter(|v| v.is_finite()),
             default_max_tokens: model.default_max_tokens,
             max_output_tokens: model.max_output_tokens,
-            pricing: model.pricing.as_ref().filter(|v| v.is_valid()).map(Pricing::from),
+            pricing: model
+                .pricing
+                .as_ref()
+                .filter(|v| v.is_valid())
+                .map(Pricing::from),
         }
     }
 }
@@ -238,25 +266,39 @@ struct ModeUi {
 
 impl ModesMetadata {
     pub fn from_modes<'a>(modes: impl IntoIterator<Item = &'a ModeConfig>) -> Self {
-        let mut modes = modes.into_iter()
+        let mut modes = modes
+            .into_iter()
             .filter(|mode| !mode.specific && identifier(&mode.id))
             .map(|mode| ModeMetadata {
                 id: mode.id.clone(),
-                title: if mode.title.is_empty() { mode.id.clone() } else { label(&mode.title, 256) },
+                title: if mode.title.is_empty() {
+                    mode.id.clone()
+                } else {
+                    label(&mode.title, 256)
+                },
                 description: label(&mode.description, 1024),
                 tools_count: mode.tools.len(),
                 thread_defaults: ThreadDefaults {
                     include_project_info: mode.thread_defaults.include_project_info.unwrap_or(true),
-                    auto_approve_editing_tools: mode.thread_defaults.auto_approve_editing_tools.unwrap_or(false),
-                    auto_approve_dangerous_commands: mode.thread_defaults.auto_approve_dangerous_commands.unwrap_or(false),
+                    auto_approve_editing_tools: mode
+                        .thread_defaults
+                        .auto_approve_editing_tools
+                        .unwrap_or(false),
+                    auto_approve_dangerous_commands: mode
+                        .thread_defaults
+                        .auto_approve_dangerous_commands
+                        .unwrap_or(false),
                 },
                 ui: ModeUi {
                     order: mode.ui.order.unwrap_or(100),
                     tags: labels(&mode.ui.tags, 16),
                 },
-            }).collect::<Vec<_>>();
+            })
+            .collect::<Vec<_>>();
         modes.sort_by(|a, b| (a.ui.order, &a.id).cmp(&(b.ui.order, &b.id)));
-        Self { modes }
+        Self {
+            modes,
+        }
     }
 }
 
@@ -332,7 +374,11 @@ impl IndexingMetadata {
             queued,
             cross_file_edges: None,
             cross_file_ready: false,
-            throughput_files_per_min: if throughput.is_finite() { throughput } else { 0.0 },
+            throughput_files_per_min: if throughput.is_finite() {
+                throughput
+            } else {
+                0.0
+            },
             eta_seconds,
             state,
             parse_failures,
@@ -349,7 +395,10 @@ impl IndexingMetadata {
         self
     }
 
-    pub(super) fn with_file_index(mut self, status: Option<crate::file_index::FileIndexStatus>) -> Self {
+    pub(super) fn with_file_index(
+        mut self,
+        status: Option<crate::file_index::FileIndexStatus>,
+    ) -> Self {
         self.file_index = status;
         self
     }

@@ -239,7 +239,8 @@ impl Tool for ToolGetGoal {
                 .await
                 .and_then(|work| {
                     work.map(|work| {
-                        crate::chat::goal_retention::durable_ledger(&work).map(|ledger| (work, ledger))
+                        crate::chat::goal_retention::durable_ledger(&work)
+                            .map(|ledger| (work, ledger))
                     })
                     .transpose()
                 });

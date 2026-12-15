@@ -6,36 +6,35 @@ pub mod attachment_store;
 mod attachments;
 pub(crate) use image_files::supports_image_file_upload;
 pub(crate) mod author;
-pub mod history_revisions;
-pub mod mail;
 pub mod browser_context;
 pub(crate) mod browser_decisions;
-pub mod native_decisions;
 pub mod cache_diagnostics;
 pub mod cache_guard;
 #[cfg(any(test, feature = "test-support"))]
 pub mod cache_stability_tests;
 pub mod cloud_token_count;
 pub(crate) mod codex_modes;
-pub mod companion;
 #[cfg(test)]
 mod compaction_hook_tests;
+pub mod companion;
 #[cfg(test)]
 mod compression_vocabulary_tests;
 pub mod config;
 pub mod content;
 pub mod context_rebuild;
-pub mod decision_receipts;
 #[cfg(test)]
 mod context_rebuild_recovery_tests;
+pub mod decision_receipts;
 pub mod delivery;
 pub mod diagnostics;
 mod generation;
+pub mod history_revisions;
 mod instant_enrichment;
 mod instant_progress;
+pub mod mail;
+pub mod native_decisions;
 pub use generation::{
-    compute_code_mode_status, request_tool_availability_notice,
-    tool_catalog_intent_for_thread,
+    compute_code_mode_status, request_tool_availability_notice, tool_catalog_intent_for_thread,
     ProviderGovernance,
 };
 pub use generation::effective_generation_model;
@@ -48,14 +47,14 @@ pub use generation::{
 pub mod live_diagnostics;
 pub(crate) use generation::{length_stop_continue_instruction, LengthStopKind};
 pub use generation::{normalize_stop_reason, NormalizedStopReason};
+#[cfg(any(test, feature = "test-support"))]
+pub mod generation_retry_fixture;
 #[cfg(test)]
 mod generation_retry_tests;
 #[cfg(any(test, feature = "test-support"))]
-pub mod generation_retry_fixture;
+pub mod preamble_install_fixture;
 #[cfg(any(test, feature = "test-support"))]
 pub mod task_agent_monitor_fixture;
-#[cfg(any(test, feature = "test-support"))]
-pub mod preamble_install_fixture;
 #[cfg(any(test, feature = "test-support"))]
 pub use generation::preamble_buddy_fixture;
 #[cfg(any(test, feature = "test-support"))]
@@ -92,13 +91,17 @@ pub mod goal_role;
 pub mod goal_verifier;
 pub mod goal_wait;
 mod handlers;
-pub(crate) use handlers::instant_settings::{provider_committed_modes, scoped_cached_caps, verify_provider_request};
+pub(crate) use handlers::instant_settings::{
+    provider_committed_modes, scoped_cached_caps, verify_provider_request,
+};
 #[cfg(test)]
 pub(crate) use handlers::instant_settings::{
     published_caps as test_published_caps, enqueue_live_test_send, enqueue_test_send,
 };
 #[cfg(any(test, feature = "test-support"))]
-pub use handlers::instant_settings::{install_test_send_caps, queued_user_message, test_command_request};
+pub use handlers::instant_settings::{
+    install_test_send_caps, queued_user_message, test_command_request,
+};
 pub mod history_limit;
 mod image_artifacts;
 mod image_dispatch;
@@ -146,13 +149,13 @@ pub mod system_context;
 mod task_agent_attention_tests;
 pub mod task_agent_monitor;
 mod task_worker_recovery;
-pub mod transition_reservation;
 #[cfg(test)]
 mod tests;
 mod tool_call_recovery;
 mod tool_call_recovery_oss;
 mod tool_guides;
 pub mod tool_job_delivery;
+pub mod transition_reservation;
 
 /// Named gates that hold a production path at one point, so a test can force an
 /// interleaving there. A gate is armed for one pass of one point and key (a chat
@@ -359,8 +362,8 @@ pub use trajectories::{
 pub use handlers::handle_v1_chat_command_http;
 pub use handlers::{
     handle_v1_chats_subscribe_many, handle_v1_chat_subscribe, handle_v1_chat_command,
-    handle_v1_create_chat, handle_v1_create_review_chat, handle_v1_create_setup_chat, handle_v1_chat_cancel_queued, handle_v1_chat_reprioritize_queued,
-    handle_v1_chat_app_workspace,
+    handle_v1_create_chat, handle_v1_create_review_chat, handle_v1_create_setup_chat,
+    handle_v1_chat_cancel_queued, handle_v1_chat_reprioritize_queued, handle_v1_chat_app_workspace,
 };
 pub use app_workspace::{get_app_workspace, set_app_workspace};
 pub use goal_monitor::start_goal_monitor;

@@ -616,7 +616,12 @@ fn agent_session_idle_stall_eligible(
 }
 
 #[cfg(test)]
-fn agent_session_idle_stall_ready(session: &ChatSession, task_id: &str, card: &BoardCard, has_open_question: bool) -> bool {
+fn agent_session_idle_stall_ready(
+    session: &ChatSession,
+    task_id: &str,
+    card: &BoardCard,
+    has_open_question: bool,
+) -> bool {
     agent_session_idle_stall_eligible(session, task_id, card, has_open_question)
         && session.last_activity.elapsed() >= STALL_PLANNER_NOTIFY_GRACE
 }
@@ -980,7 +985,8 @@ async fn mark_agent_as_failed(
     failure_kind: AgentFailureKind,
 ) -> Result<(), String> {
     if let Some(kind) = agent_failure_attention_kind(failure_kind) {
-        return record_agent_attention(app, task_id, card_id, expected_agent_id, kind, reason).await;
+        return record_agent_attention(app, task_id, card_id, expected_agent_id, kind, reason)
+            .await;
     }
 
     let _ = update_card_heartbeat(app.clone(), task_id, card_id).await;
@@ -1743,7 +1749,10 @@ struct MonitorClock {
 
 impl MonitorClock {
     fn new() -> Self {
-        Self { utc: Utc::now(), monotonic: Instant::now() }
+        Self {
+            utc: Utc::now(),
+            monotonic: Instant::now(),
+        }
     }
 }
 
@@ -1818,12 +1827,19 @@ async fn sweep_planner_wake_ups(
     for session_arc in all_session_arcs {
         let (task_id, chat_id) = {
             let mut session = session_arc.lock().await;
-            let Some(meta) = session.thread.task_meta.as_ref().filter(|m| m.role == "planner") else {
+            let Some(meta) = session
+                .thread
+                .task_meta
+                .as_ref()
+                .filter(|m| m.role == "planner")
+            else {
                 continue;
             };
             if session.runtime.state != SessionState::WaitingUserInput
                 || !task_metas.iter().any(|task| task.id == meta.task_id)
-                || !session.wake_up_at.is_some_and(|at| next.wall_ready(clock, at))
+                || !session
+                    .wake_up_at
+                    .is_some_and(|at| next.wall_ready(clock, at))
             {
                 continue;
             }
@@ -1897,7 +1913,12 @@ pub(crate) fn session_is_failure(session: &super::types::ChatSession) -> bool {
 
 #[cfg(test)]
 pub(crate) async fn check_for_stuck_agents(app: AppState) -> Result<(), String> {
-    MONITOR_SWEEP.scope((), reconcile_monitor(&app, &MonitorClock::new(), &mut Deadline::default())).await
+    MONITOR_SWEEP
+        .scope(
+            (),
+            reconcile_monitor(&app, &MonitorClock::new(), &mut Deadline::default()),
+        )
+        .await
 }
 
 async fn reconcile_monitor(
@@ -1905,7 +1926,9 @@ async fn reconcile_monitor(
     clock: &MonitorClock,
     next: &mut Deadline,
 ) -> Result<(), String> {
-    let task_metas = storage::list_tasks(app.gcx.clone()).await?.into_iter()
+    let task_metas = storage::list_tasks(app.gcx.clone())
+        .await?
+        .into_iter()
         .filter(|task| task.status == crate::tasks::types::TaskStatus::Active)
         .collect::<Vec<_>>();
     sweep_planner_wake_ups(app, &task_metas, clock, next).await?;
@@ -1952,9 +1975,15 @@ async fn reconcile_monitor(
                 .map(|u| u.timestamp.as_str())
                 .or(card.started_at.as_deref())
                 .unwrap_or(&card.created_at);
-            let missing_session_deadline = chrono::DateTime::parse_from_rfc3339(last_activity_timestamp)
-                .ok()
-                .and_then(|last| last.with_timezone(&Utc).checked_add_signed(chrono::Duration::seconds(AGENT_STUCK_TIMEOUT.as_secs() as i64)));
+            let missing_session_deadline =
+                chrono::DateTime::parse_from_rfc3339(last_activity_timestamp)
+                    .ok()
+                    .and_then(|last| {
+                        last.with_timezone(&Utc)
+                            .checked_add_signed(chrono::Duration::seconds(
+                                AGENT_STUCK_TIMEOUT.as_secs() as i64,
+                            ))
+                    });
 
             let agent_chat_id = match &card.agent_chat_id {
                 Some(id) => id,
@@ -1963,9 +1992,17 @@ async fn reconcile_monitor(
                         && missing_session_deadline.is_some_and(|at| next.wall_ready(clock, at))
                     {
                         record_agent_attention(
-                            app.clone(), task_id, &card.id, card.assignee.as_deref(),
-                            "no_session", &format!("Agent appears stuck (no agent_chat_id, no activity for {})", humantime::format_duration(AGENT_STUCK_TIMEOUT)),
-                        ).await?;
+                            app.clone(),
+                            task_id,
+                            &card.id,
+                            card.assignee.as_deref(),
+                            "no_session",
+                            &format!(
+                                "Agent appears stuck (no agent_chat_id, no activity for {})",
+                                humantime::format_duration(AGENT_STUCK_TIMEOUT)
+                            ),
+                        )
+                        .await?;
                     }
                     continue;
                 }
@@ -2061,7 +2098,9 @@ async fn reconcile_monitor(
 
                 let failure_kind = AgentFailureKind::from_error(&error_msg);
                 let failure_reason = failure_kind.final_report_reason(&error_msg);
-                if agent_failure_attention_kind(failure_kind).is_some_and(|kind| attention_is(card, kind)) {
+                if agent_failure_attention_kind(failure_kind)
+                    .is_some_and(|kind| attention_is(card, kind))
+                {
                     continue;
                 }
                 mark_agent_as_failed(
@@ -2085,16 +2124,38 @@ async fn reconcile_monitor(
             );
             let stall = match session.runtime.state {
                 SessionState::Completed => Some((StallKind::Completed, activity, Duration::ZERO)),
-                SessionState::Idle if agent_session_idle_stall_eligible(&session, task_id, card, waiting_on_question) => {
-                    Some((StallKind::IdleNoFinish, activity, STALL_PLANNER_NOTIFY_GRACE))
+                SessionState::Idle
+                    if agent_session_idle_stall_eligible(
+                        &session,
+                        task_id,
+                        card,
+                        waiting_on_question,
+                    ) =>
+                {
+                    Some((
+                        StallKind::IdleNoFinish,
+                        activity,
+                        STALL_PLANNER_NOTIFY_GRACE,
+                    ))
                 }
                 SessionState::Generating => Some((
                     StallKind::GeneratingNoTokens,
-                    session.last_stream_delta_at.map(Instant::from_std).unwrap_or(activity),
+                    session
+                        .last_stream_delta_at
+                        .map(Instant::from_std)
+                        .unwrap_or(activity),
                     STREAM_STALL_TIMEOUT,
                 )),
-                SessionState::ExecutingTools => session.last_tool_progress_at.or(session.last_tool_started_at)
-                    .map(|at| (StallKind::ExecutingToolsNoProgress, Instant::from_std(at), TOOL_STALL_TIMEOUT)),
+                SessionState::ExecutingTools => session
+                    .last_tool_progress_at
+                    .or(session.last_tool_started_at)
+                    .map(|at| {
+                        (
+                            StallKind::ExecutingToolsNoProgress,
+                            Instant::from_std(at),
+                            TOOL_STALL_TIMEOUT,
+                        )
+                    }),
                 _ => None,
             };
             let stall_info = stall.and_then(|(kind, at, timeout)| {
@@ -2134,7 +2195,9 @@ async fn reconcile_monitor(
 }
 
 fn attention_is(card: &BoardCard, kind: &str) -> bool {
-    card.attention.as_ref().is_some_and(|attention| attention.kind == kind)
+    card.attention
+        .as_ref()
+        .is_some_and(|attention| attention.kind == kind)
 }
 
 #[cfg(test)]
@@ -2148,8 +2211,10 @@ pub(crate) mod tests {
     async fn first_worker_launch_ignores_the_retired_code_mode_patch() {
         use axum::extract::{Path, State};
         use refact_chat_api::{ChatCommand, ThreadParams};
-        use refact_runtime_api::{ChatSessionFacade, ChatSessionSnapshot, ChatSessionUpdate,
-            CreateSessionRequest, RuntimeTrajectorySnapshot};
+        use refact_runtime_api::{
+            ChatSessionFacade, ChatSessionSnapshot, ChatSessionUpdate, CreateSessionRequest,
+            RuntimeTrajectorySnapshot,
+        };
         use std::sync::atomic::{AtomicBool, Ordering};
         use tokio::{io::AsyncWriteExt, sync::Notify, time::timeout};
 
@@ -2167,20 +2232,32 @@ pub(crate) mod tests {
             async fn session_snapshot(&self, id: &str) -> Result<ChatSessionSnapshot, String> {
                 self.engine.session_snapshot(id).await
             }
-            async fn update_session(&self, id: &str, update: ChatSessionUpdate) -> Result<(), String> {
+            async fn update_session(
+                &self,
+                id: &str,
+                update: ChatSessionUpdate,
+            ) -> Result<(), String> {
                 self.engine.update_session(id, update).await
             }
             async fn create_session(&self, request: CreateSessionRequest) -> Result<(), String> {
                 let id = request.chat_id.clone();
                 self.engine.create_session(request).await?;
                 let owner = self.sessions.committed_session(&id).unwrap();
-                owner.lock().await.queue_processor_running.store(true, Ordering::SeqCst);
+                owner
+                    .lock()
+                    .await
+                    .queue_processor_running
+                    .store(true, Ordering::SeqCst);
                 Ok(())
             }
             async fn push_command(&self, id: &str, command: ChatCommand) -> Result<(), String> {
                 self.engine.push_command(id, command).await
             }
-            async fn push_priority_command(&self, id: &str, command: ChatCommand) -> Result<(), String> {
+            async fn push_priority_command(
+                &self,
+                id: &str,
+                command: ChatCommand,
+            ) -> Result<(), String> {
                 assert!(matches!(command, ChatCommand::Regenerate {}));
                 self.engine.push_priority_command(id, command).await?;
                 self.enqueued.notify_one();
@@ -2192,7 +2269,10 @@ pub(crate) mod tests {
             async fn maybe_save_session(&self, id: &str) -> Result<(), String> {
                 self.engine.maybe_save_session(id).await
             }
-            async fn save_trajectory_snapshot(&self, snapshot: RuntimeTrajectorySnapshot) -> Result<(), String> {
+            async fn save_trajectory_snapshot(
+                &self,
+                snapshot: RuntimeTrajectorySnapshot,
+            ) -> Result<(), String> {
                 self.engine.save_trajectory_snapshot(snapshot).await
             }
         }
@@ -2201,7 +2281,9 @@ pub(crate) mod tests {
             let session = app.chat.sessions.committed_session(id).unwrap();
             let revision = session.lock().await.settings_revision();
             let response = super::super::handlers::handle_v1_chat_command(
-                State(app.clone()), Path(id.into()), json!({
+                State(app.clone()),
+                Path(id.into()),
+                json!({
                     "type": "set_params_versioned",
                     "client_request_id": uuid::Uuid::new_v4().to_string(),
                     "mutation": {
@@ -2209,18 +2291,28 @@ pub(crate) mod tests {
                         "mutation_id": uuid::Uuid::new_v4(),
                         "patch": {"code_mode_enabled": enabled},
                     },
-                }).to_string().into(),
-            ).await.unwrap();
+                })
+                .to_string()
+                .into(),
+            )
+            .await
+            .unwrap();
             response.status()
         }
 
         let (gcx, _temp, _source) = crate::tasks::test_fixtures::setup_repo_task().await;
         storage::update_board_atomic(gcx.clone(), "task-1", |board| {
-            board.try_transfer_owner("planner", crate::agents::approval::now_ms())
+            board
+                .try_transfer_owner("planner", crate::agents::approval::now_ms())
                 .map_err(|error| error.to_string())
-        }).await.unwrap();
+        })
+        .await
+        .unwrap();
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let endpoint = format!("http://{}/v1/chat/completions", listener.local_addr().unwrap());
+        let endpoint = format!(
+            "http://{}/v1/chat/completions",
+            listener.local_addr().unwrap()
+        );
         crate::global_context::tests::configure_local_test_models(&gcx, endpoint).await;
         crate::global_context::publish_startup_local_chat_caps(&gcx).await;
         let mut app = AppState::from_gcx(gcx.clone()).await;
@@ -2231,22 +2323,36 @@ pub(crate) mod tests {
         });
         app.chat.facade = facade.clone();
         let planner_meta = TaskMeta {
-            task_id: "task-1".into(), role: "planner".into(), agent_id: None,
-            card_id: None, planner_chat_id: Some("planner".into()),
+            task_id: "task-1".into(),
+            role: "planner".into(),
+            agent_id: None,
+            card_id: None,
+            planner_chat_id: Some("planner".into()),
         };
         let mut planner = ChatSession::new("planner".into());
         planner.thread = ThreadParams {
-            id: "planner".into(), model: "test/first".into(), mode: "task_planner".into(),
-            task_meta: Some(planner_meta.clone()), ..planner.thread
+            id: "planner".into(),
+            model: "test/first".into(),
+            mode: "task_planner".into(),
+            task_meta: Some(planner_meta.clone()),
+            ..planner.thread
         };
-        app.chat.sessions.write().await.insert("planner".into(), Arc::new(AMutex::new(planner)));
-        assert_eq!(patch_code_mode(&app, "planner", false).await, hyper::StatusCode::OK);
+        app.chat
+            .sessions
+            .write()
+            .await
+            .insert("planner".into(), Arc::new(AMutex::new(planner)));
+        assert_eq!(
+            patch_code_mode(&app, "planner", false).await,
+            hyper::StatusCode::OK
+        );
 
         let worker_hit = Arc::new(AtomicBool::new(false));
         let hit = worker_hit.clone();
         let provider = tokio_util::task::AbortOnDropHandle::new(tokio::spawn(async move {
             let (mut socket, _) = listener.accept().await.unwrap();
-            let body = super::super::generation_retry_tests::read_provider_request(&mut socket).await;
+            let body =
+                super::super::generation_retry_tests::read_provider_request(&mut socket).await;
             let request: serde_json::Value = serde_json::from_slice(&body).unwrap();
             let body = concat!(
                 "data: {\"choices\":[{\"index\":0,\"delta\":{\"content\":\"worker started\"},\"finish_reason\":\"stop\"}]}\n\n",
@@ -2257,17 +2363,35 @@ pub(crate) mod tests {
             socket.write_all(response.as_bytes()).await.unwrap();
             request
         }));
-        let ccx = Arc::new(AMutex::new(crate::at_commands::at_commands::AtCommandsContext::new_from_app(
-            app.clone(), 4096, 20, false, vec![], "planner".into(), Some("planner".into()),
-            "test/first".into(), Some(planner_meta), None,
-        ).await));
+        let ccx = Arc::new(AMutex::new(
+            crate::at_commands::at_commands::AtCommandsContext::new_from_app(
+                app.clone(),
+                4096,
+                20,
+                false,
+                vec![],
+                "planner".into(),
+                Some("planner".into()),
+                "test/first".into(),
+                Some(planner_meta),
+                None,
+            )
+            .await,
+        ));
         use crate::tools::tools_description::Tool;
-        crate::tools::tool_task_spawn_agent::ToolTaskSpawnAgent::new().tool_execute(
-            ccx, &"spawn-first-worker".into(), &[("card_id".into(), json!("T-1"))].into(),
-        ).await.unwrap();
+        crate::tools::tool_task_spawn_agent::ToolTaskSpawnAgent::new()
+            .tool_execute(
+                ccx,
+                &"spawn-first-worker".into(),
+                &[("card_id".into(), json!("T-1"))].into(),
+            )
+            .await
+            .unwrap();
 
         let deadline = Duration::from_secs(15);
-        timeout(deadline, facade.enqueued.notified()).await.expect("worker auto-Regenerate queued");
+        timeout(deadline, facade.enqueued.notified())
+            .await
+            .expect("worker auto-Regenerate queued");
         let board = storage::load_board(gcx.clone(), "task-1").await.unwrap();
         let card = board.get_card("T-1").unwrap();
         assert!(card.started_at.is_some());
@@ -2276,9 +2400,13 @@ pub(crate) mod tests {
         // The launch saves the worker's trajectory in the background.
         super::super::trajectories::wait_live_writer_for_test(&app, &worker).await;
         let published = super::super::trajectories::load_trajectory_for_chat(gcx.clone(), id)
-            .await.unwrap().thread.code_mode_enabled;
+            .await
+            .unwrap()
+            .thread
+            .code_mode_enabled;
         let command = super::super::queue::take_test_command(&worker)
-            .await.expect("the auto-dispatched command is queued");
+            .await
+            .expect("the auto-dispatched command is queued");
         assert!(command.priority && matches!(command.command, ChatCommand::Regenerate {}));
         let entered = Arc::new(Notify::new());
         let release = Arc::new(Notify::new());
@@ -2298,10 +2426,15 @@ pub(crate) mod tests {
             }
         }).await.expect("Regenerate reaches stream claim");
         let before = worker.lock().await.thread.code_mode_enabled;
-        assert_eq!(patch_code_mode(&app, id, false).await, hyper::StatusCode::OK);
+        assert_eq!(
+            patch_code_mode(&app, id, false).await,
+            hyper::StatusCode::OK
+        );
         assert_eq!(worker.lock().await.thread.code_mode_enabled, before);
         release.notify_one();
-        assert!(timeout(deadline, dispatch).await.expect("gated generation completes"));
+        assert!(timeout(deadline, dispatch)
+            .await
+            .expect("gated generation completes"));
 
         let error = worker.lock().await.runtime.error.clone();
         let board = storage::load_board(gcx.clone(), "task-1").await.unwrap();
@@ -2322,44 +2455,86 @@ pub(crate) mod tests {
 
     #[tokio::test]
     async fn agent_monitor_retries_busy_worker_custody_without_another_board_event() {
-        let (_temp, app, task_id, _, agent, planner) =
-            setup_monitor_case("doing", SessionState::WaitingUserInput, Duration::ZERO, vec![]).await;
-        app.chat.sessions.write().await.insert("successor".into(), Arc::new(AMutex::new(ChatSession::new("successor".into()))));
+        let (_temp, app, task_id, _, agent, planner) = setup_monitor_case(
+            "doing",
+            SessionState::WaitingUserInput,
+            Duration::ZERO,
+            vec![],
+        )
+        .await;
+        app.chat.sessions.write().await.insert(
+            "successor".into(),
+            Arc::new(AMutex::new(ChatSession::new("successor".into()))),
+        );
         assert_eq!(planner.lock().await.chat_id, "planner-test");
         storage::update_board_atomic(app.gcx.clone(), &task_id, |board| {
             board.try_transfer_owner("planner-test", 1).unwrap();
             board.try_transfer_owner("successor", 2).unwrap();
             board.get_card_mut("T-1").unwrap().paused_at = Some(Utc::now().to_rfc3339());
             Ok(())
-        }).await.unwrap();
+        })
+        .await
+        .unwrap();
         tokio::time::pause();
         let _ = futures::FutureExt::now_or_never(app.gcx.task_monitor_changed.notified());
         let entered = Arc::new(tokio::sync::Notify::new());
         let resume = Arc::new(tokio::sync::Notify::new());
         let (tx, mut sweeps) = tokio::sync::mpsc::unbounded_channel();
-        let monitor = tokio::spawn(BEFORE_CUSTODY_REBIND.scope((entered.clone(), resume.clone()),
-            run_monitor(app.clone(), move |deadline| { tx.send(deadline).unwrap(); })));
+        let monitor = tokio::spawn(BEFORE_CUSTODY_REBIND.scope(
+            (entered.clone(), resume.clone()),
+            run_monitor(app.clone(), move |deadline| {
+                tx.send(deadline).unwrap();
+            }),
+        ));
         entered.notified().await;
         let held = agent.lock().await;
         let before = tokio::time::Instant::now();
         resume.notify_one();
-        let deadline = sweeps.recv().await.unwrap().expect("busy custody must schedule a retry");
+        let deadline = sweeps
+            .recv()
+            .await
+            .unwrap()
+            .expect("busy custody must schedule a retry");
         assert!(deadline >= before + Duration::from_secs(1));
-        assert_eq!(held.thread.task_meta.as_ref().unwrap().planner_chat_id.as_deref(), Some("planner-test"));
+        assert_eq!(
+            held.thread
+                .task_meta
+                .as_ref()
+                .unwrap()
+                .planner_chat_id
+                .as_deref(),
+            Some("planner-test")
+        );
         drop(held);
         tokio::time::advance(deadline.saturating_duration_since(tokio::time::Instant::now())).await;
         entered.notified().await;
         resume.notify_one();
         assert_eq!(sweeps.recv().await.unwrap(), None);
-        assert_eq!(agent.lock().await.thread.task_meta.as_ref().unwrap().planner_chat_id.as_deref(), Some("successor"));
+        assert_eq!(
+            agent
+                .lock()
+                .await
+                .thread
+                .task_meta
+                .as_ref()
+                .unwrap()
+                .planner_chat_id
+                .as_deref(),
+            Some("successor")
+        );
         app.gcx.shutdown.cancel();
         monitor.await.unwrap();
     }
 
     #[tokio::test]
     async fn agent_monitor_sleeps_until_event_then_detects_stall_at_deadline() {
-        let (_temp, app, task_id, _, agent, _) =
-            setup_monitor_case("doing", SessionState::WaitingUserInput, Duration::ZERO, vec![]).await;
+        let (_temp, app, task_id, _, agent, _) = setup_monitor_case(
+            "doing",
+            SessionState::WaitingUserInput,
+            Duration::ZERO,
+            vec![],
+        )
+        .await;
         tokio::time::pause();
         let _ = futures::FutureExt::now_or_never(app.gcx.task_monitor_changed.notified());
         let (tx, mut sweeps) = tokio::sync::mpsc::unbounded_channel();
@@ -2379,14 +2554,28 @@ pub(crate) mod tests {
             session.set_runtime_state(SessionState::Generating, None);
             session.last_activity = started.into_std();
         }
-        assert_eq!(sweeps.recv().await.unwrap(), Some(started + STREAM_STALL_TIMEOUT));
+        assert_eq!(
+            sweeps.recv().await.unwrap(),
+            Some(started + STREAM_STALL_TIMEOUT)
+        );
         tokio::time::advance(STREAM_STALL_TIMEOUT - Duration::from_secs(1)).await;
         tokio::task::yield_now().await;
         assert!(sweeps.try_recv().is_err());
         tokio::time::advance(Duration::from_secs(1)).await;
         assert_eq!(sweeps.recv().await.unwrap(), None);
-        let board = storage::load_board(app.gcx.clone(), &task_id).await.unwrap();
-        assert_eq!(board.get_card("T-1").unwrap().attention.as_ref().unwrap().kind, "stall");
+        let board = storage::load_board(app.gcx.clone(), &task_id)
+            .await
+            .unwrap();
+        assert_eq!(
+            board
+                .get_card("T-1")
+                .unwrap()
+                .attention
+                .as_ref()
+                .unwrap()
+                .kind,
+            "stall"
+        );
         tokio::time::advance(Duration::from_secs(1200)).await;
         tokio::task::yield_now().await;
         assert!(sweeps.try_recv().is_err());

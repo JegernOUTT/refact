@@ -25,7 +25,10 @@ pub struct BoardEvent {
 #[cfg(any(test, feature = "test-support"))]
 impl From<PathBuf> for BoardEvent {
     fn from(path: PathBuf) -> Self {
-        Self { path, removed: false }
+        Self {
+            path,
+            removed: false,
+        }
     }
 }
 
@@ -52,17 +55,24 @@ pub fn paths_changed(event: &notify::Event) {
         }
         if path.file_name().is_some_and(|file| file == "board.yaml")
             || tasks_root
-            || path.parent().is_some_and(|parent| parent.ends_with(".refact/tasks"))
+            || path
+                .parent()
+                .is_some_and(|parent| parent.ends_with(".refact/tasks"))
         {
             let removed = match event.kind {
-                EventKind::Remove(_) | EventKind::Modify(ModifyKind::Name(RenameMode::From)) => true,
+                EventKind::Remove(_) | EventKind::Modify(ModifyKind::Name(RenameMode::From)) => {
+                    true
+                }
                 EventKind::Modify(ModifyKind::Name(RenameMode::Both)) => position == 0,
                 EventKind::Modify(ModifyKind::Name(RenameMode::Any | RenameMode::Other)) => {
                     tasks_root
                 }
                 _ => false,
             };
-            let _ = board_events().send(BoardEvent { path: path.clone(), removed });
+            let _ = board_events().send(BoardEvent {
+                path: path.clone(),
+                removed,
+            });
         } else if path.ends_with(".refact/organization.sqlite") {
             ORGANIZATION_CHANGED.bump();
         }

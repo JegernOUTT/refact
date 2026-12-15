@@ -35,8 +35,7 @@ async fn wait_agents_records_ab_variant_ids() {
     };
     let variants = board.cards[0].ab_variants.clone().unwrap();
     let gcx = write_task_board(temp.path(), board).await;
-    insert_live_variant_session(gcx.clone(), "T-AB", &variants.a, SessionState::Generating)
-        .await;
+    insert_live_variant_session(gcx.clone(), "T-AB", &variants.a, SessionState::Generating).await;
     insert_live_variant_session(
         gcx.clone(),
         "T-AB",

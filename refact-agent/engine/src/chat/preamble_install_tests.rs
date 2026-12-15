@@ -28,9 +28,9 @@ use super::preamble_buddy_fixture::{
     wire_context, without_availability, FOREIGN_PROMPT, PROJECT_MEMORY,
 };
 use crate::chat::preamble_install_fixture::{
-    command, commit_registry, fixture, new_session, project, provider_fixture, provider_with_responses,
-    publish, queued_send, register, request_body, wait_for_turn_end, write_mode, Provider, GOVERNED_MODE,
-    GOVERNING_PROMPT, TIMEOUT,
+    command, commit_registry, fixture, new_session, project, provider_fixture,
+    provider_with_responses, publish, queued_send, register, request_body, wait_for_turn_end,
+    write_mode, Provider, GOVERNED_MODE, GOVERNING_PROMPT, TIMEOUT,
 };
 
 #[path = "preamble_governance_tests.rs"]
@@ -114,7 +114,10 @@ fn editing(
 fn assert_governed_prompt_only(request: &Value, governing: &str) {
     assert_base_system_prompt(request);
     let messages = without_availability(request);
-    let roles = messages.iter().map(|(role, _)| role.as_str()).collect::<Vec<_>>();
+    let roles = messages
+        .iter()
+        .map(|(role, _)| role.as_str())
+        .collect::<Vec<_>>();
     assert_eq!(roles, ["system", "user", "user"], "{request}");
     assert!(messages[1].1.contains(governing), "{request}");
     assert_eq!(messages[2].1, "hello", "{request}");
@@ -143,16 +146,27 @@ async fn assert_refused_without_request(provider: &Provider, session: &Arc<AMute
         .messages
         .iter()
         .all(|message| message.role != "system"));
-    let user = session.messages.iter().find(|m| m.role == "user").expect("retained user message");
+    let user = session
+        .messages
+        .iter()
+        .find(|m| m.role == "user")
+        .expect("retained user message");
     let notice = session.messages.last().expect("recovery notice");
     assert_eq!(notice.role, "event");
     assert_eq!(notice.extra["event"]["subkind"], "system_notice");
     let payload = &notice.extra["event"]["payload"];
     assert_eq!(payload["code"], "mode_unavailable");
     assert_eq!(payload["delivery_state"], "known_unsent");
-    assert_eq!(payload["affected_action"]["user_message_id"], user.message_id);
-    assert!(payload["recovery_instructions"].as_str().is_some_and(|s| !s.is_empty()));
-    assert!(payload["safe_retry_conditions"].as_str().is_some_and(|s| !s.is_empty()));
+    assert_eq!(
+        payload["affected_action"]["user_message_id"],
+        user.message_id
+    );
+    assert!(payload["recovery_instructions"]
+        .as_str()
+        .is_some_and(|s| !s.is_empty()));
+    assert!(payload["safe_retry_conditions"]
+        .as_str()
+        .is_some_and(|s| !s.is_empty()));
 }
 
 fn tool_call(name: &str, arguments: Value) -> ChatToolCall {
@@ -478,7 +492,11 @@ async fn fresh_first_reply_waits_for_model_publication_and_preserves_history() {
         publish(&app).await;
         let mut provider = provider(&app, "startup-publication").await;
         let mut candidate = new_session(
-            "startup-publication", GOVERNED_MODE, &provider.model_id, false, Some(&workspace),
+            "startup-publication",
+            GOVERNED_MODE,
+            &provider.model_id,
+            false,
+            Some(&workspace),
         );
         candidate.fresh_client_chat = true;
         let session = register(&app, candidate).await;
@@ -486,7 +504,10 @@ async fn fresh_first_reply_waits_for_model_publication_and_preserves_history() {
         let user_id = {
             let mut live = session.lock().await;
             let mut messages = live.messages.clone();
-            let user = messages.iter_mut().find(|message| message.role == "user").unwrap();
+            let user = messages
+                .iter_mut()
+                .find(|message| message.role == "user")
+                .unwrap();
             let id = user.message_id.clone();
             if edit_while_waiting {
                 user.content = ChatContent::SimpleText("changed while waiting".into());
@@ -499,11 +520,17 @@ async fn fresh_first_reply_waits_for_model_publication_and_preserves_history() {
             wait_for_recovery(&session, "authority_changed").await;
             assert_eq!(provider.connections.load(Ordering::SeqCst), 0);
         } else {
-            let request = provider.next_request("original first reply after model setup").await;
+            let request = provider
+                .next_request("original first reply after model setup")
+                .await;
             assert_governed_prompt_only(&request, GOVERNING_PROMPT);
         }
         let live = session.lock().await;
-        let users: Vec<_> = live.messages.iter().filter(|message| message.role == "user").collect();
+        let users: Vec<_> = live
+            .messages
+            .iter()
+            .filter(|message| message.role == "user")
+            .collect();
         assert_eq!(users.len(), 1);
         assert_eq!(users[0].message_id, user_id);
     }
@@ -566,24 +593,40 @@ async fn admitted_mode_survives_removal_and_concurrent_edit_but_next_send_refuse
     let running = session.lock().await.queue_processor_running.clone();
     running.store(true, Ordering::SeqCst);
     queued_send(&app, &session, "send-before-removal").await;
-    assert!(session.lock().await.has_queued_settings_pin("send-before-removal"));
+    assert!(session
+        .lock()
+        .await
+        .has_queued_settings_pin("send-before-removal"));
     remove_mode(&app, &mode_file).await;
     let (hook, calls) = editing(&app, &session, |call| {
         Some(json!({"temperature": 0.1 * call as f64}))
     });
     let _hook = hook_installation(&session, Point::BeforeInstall, hook).await;
     let queue = AbortOnDropHandle::new(tokio::spawn(crate::chat::process_command_queue(
-        app.clone(), session.clone(), running,
+        app.clone(),
+        session.clone(),
+        running,
     )));
-    let request = provider.next_request("the Send admitted before mode removal").await;
+    let request = provider
+        .next_request("the Send admitted before mode removal")
+        .await;
     assert_governed_prompt_only(&request, "VANISHING-PROMPT-3a9e");
-    assert!(calls.load(Ordering::SeqCst) >= 1, "no installation point ran");
-    assert!(session.lock().await.thread.temperature.is_some(), "the edit never applied");
+    assert!(
+        calls.load(Ordering::SeqCst) >= 1,
+        "no installation point ran"
+    );
+    assert!(
+        session.lock().await.thread.temperature.is_some(),
+        "the edit never applied"
+    );
     let status = command(&app, "removed-edited", json!({
         "type": "user_message", "client_request_id": "send-after-removal", "content": "not admitted",
     })).await;
     assert_eq!(status, axum::http::StatusCode::CONFLICT);
-    assert!(!session.lock().await.has_queued_settings_pin("send-after-removal"));
+    assert!(!session
+        .lock()
+        .await
+        .has_queued_settings_pin("send-after-removal"));
     assert_eq!(provider.connections.load(Ordering::SeqCst), 1);
     drop(queue);
 }
@@ -592,15 +635,23 @@ async fn wait_for_recovery(session: &Arc<AMutex<ChatSession>>, code: &str) {
     tokio::time::timeout(TIMEOUT, async {
         loop {
             if let Some(event) = session.lock().await.messages.iter().find_map(|m| {
-                m.extra.get("event").filter(|e| e["source"] == "chat.recovery").cloned()
+                m.extra
+                    .get("event")
+                    .filter(|e| e["source"] == "chat.recovery")
+                    .cloned()
             }) {
                 assert_eq!(event["payload"]["code"], code, "{event}");
-                assert_eq!(event["payload"]["delivery_state"], "known_unsent", "{event}");
+                assert_eq!(
+                    event["payload"]["delivery_state"], "known_unsent",
+                    "{event}"
+                );
                 break;
             }
             tokio::time::sleep(std::time::Duration::from_millis(10)).await;
         }
-    }).await.expect("no reply recovery notice");
+    })
+    .await
+    .expect("no reply recovery notice");
 }
 
 #[tokio::test]
@@ -627,18 +678,27 @@ async fn mode_change_after_the_pin_never_installs_another_modes_prompt() {
     let hook = hook_installation(&session, Point::BeforeInstall, hook).await;
     queued_send(&app, &session, "send-mode-change").await;
     wait_for_recovery(&session, "authority_changed").await;
-    assert_eq!(calls.load(Ordering::SeqCst), 1, "the mode switch did not run");
+    assert_eq!(
+        calls.load(Ordering::SeqCst),
+        1,
+        "the mode switch did not run"
+    );
     assert_eq!(provider.connections.load(Ordering::SeqCst), 0);
     {
         let live = session.lock().await;
         assert_eq!(live.thread.mode, OTHER_MODE);
         assert!(live.messages.iter().all(|m| m.role != "system"));
-        assert!(live.messages.iter().any(|m| m.role == "user" && m.content.content_text_only() == "hello"));
+        assert!(live
+            .messages
+            .iter()
+            .any(|m| m.role == "user" && m.content.content_text_only() == "hello"));
     }
     drop(hook);
 
     queued_send(&app, &session, "send-after-mode-change").await;
-    let request = provider.next_request("a fresh Send after the mode switch").await;
+    let request = provider
+        .next_request("a fresh Send after the mode switch")
+        .await;
     assert_runtime_instruction(&request, OTHER_PROMPT);
     assert!(!request.to_string().contains(GOVERNING_PROMPT), "{request}");
 }
@@ -960,7 +1020,10 @@ async fn removed_mode_refuses_tool_step_instead_of_applying_empty_rules() {
     // The host policy check above still refuses the removed mode; provider-origin `cat`
     // is now rejected even earlier because it is not in the native declaration set.
     assert_eq!(result.extra["error_kind"], "tool_does_not_exist");
-    assert!(text.contains("Tool `cat` does not exist as a direct tool"), "{text}");
+    assert!(
+        text.contains("Tool `cat` does not exist as a direct tool"),
+        "{text}"
+    );
     assert!(
         !text.contains("TOOL-OUTPUT-SENTINEL-77aa"),
         "the tool ran: {text}"
@@ -1045,7 +1108,9 @@ async fn committed_mode_governs_first_send_until_republished_without_it() {
     // The never-sent chat still has its creation pin. The republish applies to subsequent
     // Sends, not the first Send already authorized by that pin.
     send_command(&app, &after, "first-send-after-republish").await;
-    let request = provider.next_request("first Send with its creation policy").await;
+    let request = provider
+        .next_request("first Send with its creation policy")
+        .await;
     assert_governed_prompt_only(&request, COMMITTED_PROMPT);
     let connections = provider.connections.load(Ordering::SeqCst);
     let chat_id = after.lock().await.chat_id.clone();
@@ -1055,7 +1120,9 @@ async fn committed_mode_governs_first_send_until_republished_without_it() {
         json!({"type":"user_message", "client_request_id":"later-send-after-republish", "content":"not admitted"}).to_string().into(),
     ).await.unwrap();
     assert_eq!(response.status(), axum::http::StatusCode::CONFLICT);
-    let body: Value = serde_json::from_slice(&hyper::body::to_bytes(response.into_body()).await.unwrap()).unwrap();
+    let body: Value =
+        serde_json::from_slice(&hyper::body::to_bytes(response.into_body()).await.unwrap())
+            .unwrap();
     assert_eq!(body["code"], "mode_unavailable", "{body}");
     assert_eq!(provider.connections.load(Ordering::SeqCst), connections);
     let (asks, denials) = confirm(&app, &after, &provider.model_id).await;
@@ -1377,7 +1444,10 @@ async fn empty_system_message_is_repaired_in_place_before_the_next_request() {
         .collect::<Vec<_>>();
     assert_eq!(systems.len(), 1, "the system message was duplicated");
     assert_eq!(systems[0].message_id, system_id);
-    assert_eq!(systems[0].content.content_text_only(), crate::chat::prompts::BASE_SYSTEM_PROMPT);
+    assert_eq!(
+        systems[0].content.content_text_only(),
+        crate::chat::prompts::BASE_SYSTEM_PROMPT
+    );
 }
 
 const PREVIOUS_BASE: &str = "a different build’s system instructions";
@@ -1478,8 +1548,15 @@ async fn tool_result_continuation_installs_the_missing_governing_prompt() {
         .await;
     assert_base_system_prompt(&request);
     let messages = without_availability(&request);
-    let roles = messages.iter().map(|(role, _)| role.as_str()).collect::<Vec<_>>();
-    assert_eq!(roles, ["system", "user", "user", "assistant", "tool"], "{request}");
+    let roles = messages
+        .iter()
+        .map(|(role, _)| role.as_str())
+        .collect::<Vec<_>>();
+    assert_eq!(
+        roles,
+        ["system", "user", "user", "assistant", "tool"],
+        "{request}"
+    );
     assert!(messages[1].1.contains(GOVERNING_PROMPT), "{request}");
     assert_eq!(messages[2].1, "read the notes", "{request}");
     assert_eq!(messages[4].1, "notes content", "{request}");
@@ -1510,10 +1587,17 @@ async fn an_explicitly_empty_mode_prompt_is_policy_not_a_refusal() {
         .next_request("a fresh chat in a mode with an empty prompt")
         .await;
     assert_base_system_prompt(&request);
-    assert!(request.get("tools").is_none(), "text-only provider was given tools: {request}");
+    assert!(
+        request.get("tools").is_none(),
+        "text-only provider was given tools: {request}"
+    );
     let messages = without_availability(&request);
     assert_eq!(messages.len(), 2, "{request}");
-    assert_eq!(messages[1], ("user".to_owned(), "hello".to_owned()), "{request}");
+    assert_eq!(
+        messages[1],
+        ("user".to_owned(), "hello".to_owned()),
+        "{request}"
+    );
     finish(turn).await;
 
     let mut restored = new_session(
@@ -1719,22 +1803,40 @@ async fn project_a_memories_are_excluded_from_project_b_initial_and_deferred_con
     );
     let a = vec![project_a];
     let b = vec![project_b.path().to_path_buf()];
-    let (_, initial) = crate::chat::system_context::gather_preamble_context(app.gcx.clone(), &a, None).await;
-    assert!(initial.unwrap().iter().any(|memo| memo.content.contains(PROJECT_MEMORY)));
+    let (_, initial) =
+        crate::chat::system_context::gather_preamble_context(app.gcx.clone(), &a, None).await;
+    assert!(initial
+        .unwrap()
+        .iter()
+        .any(|memo| memo.content.contains(PROJECT_MEMORY)));
     let held = app.gcx.knowledge_index.lock().await;
-    assert!(crate::chat::system_context::committed_preamble_memories(app.gcx.clone(), &b).await.is_none(),
-        "B borrowed the committed A read while the index was busy");
+    assert!(
+        crate::chat::system_context::committed_preamble_memories(app.gcx.clone(), &b)
+            .await
+            .is_none(),
+        "B borrowed the committed A read while the index was busy"
+    );
     drop(held);
-    let (_, initial) = crate::chat::system_context::gather_preamble_context(app.gcx.clone(), &b, None).await;
+    let (_, initial) =
+        crate::chat::system_context::gather_preamble_context(app.gcx.clone(), &b, None).await;
     let initial = initial.expect("index is available");
-    assert!(!initial.iter().any(|memo| memo.content.contains(PROJECT_MEMORY)));
-    assert!(initial.iter().any(|memo| memo.content.contains("PROJECT-B-MEMORY-209d")));
+    assert!(!initial
+        .iter()
+        .any(|memo| memo.content.contains(PROJECT_MEMORY)));
+    assert!(initial
+        .iter()
+        .any(|memo| memo.content.contains("PROJECT-B-MEMORY-209d")));
     let held = app.gcx.knowledge_index.lock().await;
     let deferred = crate::chat::system_context::committed_preamble_memories(app.gcx.clone(), &b)
-        .await.expect("B now has its own committed read");
+        .await
+        .expect("B now has its own committed read");
     drop(held);
-    assert!(!deferred.iter().any(|memo| memo.content.contains(PROJECT_MEMORY)));
-    assert!(deferred.iter().any(|memo| memo.content.contains("PROJECT-B-MEMORY-209d")));
+    assert!(!deferred
+        .iter()
+        .any(|memo| memo.content.contains(PROJECT_MEMORY)));
+    assert!(deferred
+        .iter()
+        .any(|memo| memo.content.contains("PROJECT-B-MEMORY-209d")));
 }
 
 // ---- P7: the Buddy pulse never waits for Buddy or index writers ----
@@ -1854,7 +1956,9 @@ async fn a_rootless_chat_resolves_in_the_scope_its_admission_uses() {
     assert_governed_history(&request, GOVERNING_PROMPT);
     assert_eq!(
         session.lock().await.admission_scope,
-        Some(crate::yaml_configs::mode_scope::ModeScope::Project(workspace)),
+        Some(crate::yaml_configs::mode_scope::ModeScope::Project(
+            workspace
+        )),
     );
     let (asks, denials) = confirm(&app, &session, &provider.model_id).await;
     assert_eq!(tool_names(&asks), ["cat"], "{asks:?} {denials:?}");
@@ -1866,13 +1970,26 @@ async fn rejected_first_send_does_not_bind_a_rootless_chat() {
     use crate::yaml_configs::mode_scope::{mode_scope_of_chats, ModeScope};
     let (_temp, app, a, b) = two_projects().await;
     let mut provider = provider(&app, "rejected-first-send").await;
-    let session = register(&app, new_session(
-        "rejected-first-send", GOVERNED_MODE, &provider.model_id, false, None,
-    )).await;
-    let status = command(&app, "rejected-first-send", json!({
-        "type": "user_message", "client_request_id": "invalid-first", "content": "invalid",
-        "app_context_ids": [uuid::Uuid::new_v4().to_string()],
-    })).await;
+    let session = register(
+        &app,
+        new_session(
+            "rejected-first-send",
+            GOVERNED_MODE,
+            &provider.model_id,
+            false,
+            None,
+        ),
+    )
+    .await;
+    let status = command(
+        &app,
+        "rejected-first-send",
+        json!({
+            "type": "user_message", "client_request_id": "invalid-first", "content": "invalid",
+            "app_context_ids": [uuid::Uuid::new_v4().to_string()],
+        }),
+    )
+    .await;
     assert_eq!(status, axum::http::StatusCode::BAD_REQUEST);
     {
         let live = session.lock().await;
@@ -1889,8 +2006,14 @@ async fn rejected_first_send_does_not_bind_a_rootless_chat() {
     assert_governed_prompt_only(&request, GOVERNING_PROMPT);
     assert!(!request.to_string().contains(FOREIGN_PROMPT), "{request}");
     let expected = ModeScope::Project(b);
-    assert_eq!(session.lock().await.admission_scope.as_ref(), Some(&expected));
-    assert_eq!(mode_scope_of_chats(&app.gcx, ["rejected-first-send"], None), Some(expected));
+    assert_eq!(
+        session.lock().await.admission_scope.as_ref(),
+        Some(&expected)
+    );
+    assert_eq!(
+        mode_scope_of_chats(&app.gcx, ["rejected-first-send"], None),
+        Some(expected)
+    );
 }
 
 #[tokio::test]
@@ -1901,9 +2024,17 @@ async fn bound_send_honors_its_committed_override_of_a_shipped_mode() {
     invalidate_customization_caches(&app.gcx, false);
     publish(&app).await;
     let mut provider = provider(&app, "scoped-shipped-override").await;
-    let session = register(&app, new_session(
-        "scoped-shipped-override", "explore", &provider.model_id, false, Some(&b),
-    )).await;
+    let session = register(
+        &app,
+        new_session(
+            "scoped-shipped-override",
+            "explore",
+            &provider.model_id,
+            false,
+            Some(&b),
+        ),
+    )
+    .await;
     queued_send(&app, &session, "send-scoped-shipped-override").await;
     let request = provider.next_request("a bound override of explore").await;
     assert_governed_prompt_only(&request, GOVERNING_PROMPT);
@@ -2094,7 +2225,11 @@ async fn staging_offers_a_chat_its_own_projects_modes_only() {
         .next_request("a send in project B's own mode")
         .await;
     assert_runtime_instruction(&request, "B-ONLY-PROMPT-51ad");
-    assert_eq!(without_availability(&request).last(), Some(&("user".into(), "hello".into())), "{request}");
+    assert_eq!(
+        without_availability(&request).last(),
+        Some(&("user".into(), "hello".into())),
+        "{request}"
+    );
     assert!(
         !request.to_string().contains("A-ONLY-PROMPT-51ad"),
         "{request}"
@@ -2138,7 +2273,6 @@ async fn deferred_memories_stay_pending_when_they_cannot_be_inserted() {
         .any(|message| message.content.content_text_only().contains(PROJECT_MEMORY)));
 }
 
-
 #[tokio::test]
 async fn detached_provider_status_catalog_and_prompt_use_admission_not_the_active_project() {
     const MODE: &str = "detached_provider_scope_mode";
@@ -2146,47 +2280,112 @@ async fn detached_provider_status_catalog_and_prompt_use_admission_not_the_activ
     let b = project(&temp, "detached-project-b");
     for (root, tool, enabled, action) in [(&a, "cat", true, "deny"), (&b, "tree", false, "ask")] {
         let mode = write_mode(root, MODE, "detached scope fixture", &[("python", action)]);
-        let yaml = std::fs::read_to_string(&mode).unwrap().replace("[cat, tree]", &format!("[{tool}]"));
+        let yaml = std::fs::read_to_string(&mode)
+            .unwrap()
+            .replace("[cat, tree]", &format!("[{tool}]"));
         std::fs::write(mode, yaml).unwrap();
-        std::fs::write(crate::runtime_settings::project_coordination_path(root),
-            format!("python_tool_enabled: {enabled}\n")).unwrap();
+        std::fs::write(
+            crate::runtime_settings::project_coordination_path(root),
+            format!("python_tool_enabled: {enabled}\n"),
+        )
+        .unwrap();
     }
     publish(&app).await;
     // B is deliberately not open; prime its policy without changing the active project.
     commit_registry(&app, &b).await;
     let mut thread = ThreadParams {
-        id: "detached-provider-scope".into(), mode: MODE.into(), code_mode_enabled: Some(true),
-        admission_scope: Some(refact_chat_api::AdmissionScope::Project { root: b }),
+        id: "detached-provider-scope".into(),
+        mode: MODE.into(),
+        code_mode_enabled: Some(true),
+        admission_scope: Some(refact_chat_api::AdmissionScope::Project {
+            root: b,
+        }),
         ..Default::default()
     };
-    let status = crate::tools::tools_list::code_mode_status(&app, &thread, true, true, true).await.unwrap();
-    assert!(status.active, "legacy project opt-out must not disable Python: {status:?}");
+    let status = crate::tools::tools_list::code_mode_status(&app, &thread, true, true, true)
+        .await
+        .unwrap();
+    assert!(
+        status.active,
+        "legacy project opt-out must not disable Python: {status:?}"
+    );
     let catalog = crate::tools::tools_list::chat_execution_catalog(&app, &thread, None).await;
-    let names = catalog.index.tools.iter().map(|tool| tool.name.as_str()).collect::<HashSet<_>>();
-    assert!(names.contains("tree") && !names.contains("cat"), "{names:?}");
+    let names = catalog
+        .index
+        .tools
+        .iter()
+        .map(|tool| tool.name.as_str())
+        .collect::<HashSet<_>>();
+    assert!(
+        names.contains("tree") && !names.contains("cat"),
+        "{names:?}"
+    );
 
     use crate::tools::tools_description::Tool;
     let tools = [crate::tools::tool_python::ToolPython::default().tool_description()];
-    let mut messages = vec![ChatMessage::new("system".into(), "Detached %CODE_MODE%".into())];
-    crate::chat::prompts::refresh_code_mode_prompt(&app, &mut messages, &thread, &tools, &tools, true, false, false).await;
+    let mut messages = vec![ChatMessage::new(
+        "system".into(),
+        "Detached %CODE_MODE%".into(),
+    )];
+    crate::chat::prompts::refresh_code_mode_prompt(
+        &app,
+        &mut messages,
+        &thread,
+        &tools,
+        &tools,
+        true,
+        false,
+        false,
+    )
+    .await;
     let prompt = messages[0].content.content_text_only();
-    assert!(prompt.contains(crate::chat::prompt_snippets::CODE_MODE_CALLS), "B's rule allows python: {prompt}");
+    assert!(
+        prompt.contains(crate::chat::prompt_snippets::CODE_MODE_CALLS),
+        "B's rule allows python: {prompt}"
+    );
 
     thread.admission_scope = None;
-    let status = crate::tools::tools_list::code_mode_status(&app, &thread, true, true, true).await.unwrap();
+    let status = crate::tools::tools_list::code_mode_status(&app, &thread, true, true, true)
+        .await
+        .unwrap();
     assert!(!status.active, "missing binding borrowed active project A");
     let catalog = crate::tools::tools_list::chat_execution_catalog(&app, &thread, None).await;
-    assert!(catalog.index.tools.is_empty(), "missing binding borrowed active project A's catalog");
+    assert!(
+        catalog.index.tools.is_empty(),
+        "missing binding borrowed active project A's catalog"
+    );
 
     // A committed live chat still resolves through its own ordinary project binding.
     let a_session = chat(&app, "bound-live-provider", MODE, "", false, Some(&a)).await;
     let live = a_session.lock().await.thread.clone();
     let catalog = crate::tools::tools_list::chat_execution_catalog(&app, &live, None).await;
-    let names = catalog.index.tools.iter().map(|tool| tool.name.as_str()).collect::<HashSet<_>>();
-    assert!(names.contains("cat") && !names.contains("tree"), "{names:?}");
+    let names = catalog
+        .index
+        .tools
+        .iter()
+        .map(|tool| tool.name.as_str())
+        .collect::<HashSet<_>>();
+    assert!(
+        names.contains("cat") && !names.contains("tree"),
+        "{names:?}"
+    );
     let mut messages = vec![ChatMessage::new("system".into(), "Live %CODE_MODE%".into())];
-    crate::chat::prompts::refresh_code_mode_prompt(&app, &mut messages, &live, &tools, &tools, true, false, false).await;
-    assert_eq!(messages[0].content.content_text_only(), "Live ", "A's rule denies python");
+    crate::chat::prompts::refresh_code_mode_prompt(
+        &app,
+        &mut messages,
+        &live,
+        &tools,
+        &tools,
+        true,
+        false,
+        false,
+    )
+    .await;
+    assert_eq!(
+        messages[0].content.content_text_only(),
+        "Live ",
+        "A's rule denies python"
+    );
 }
 
 #[tokio::test]
@@ -2198,25 +2397,50 @@ async fn provider_catalog_never_borrows_active_scope_after_committed_owner_remov
     let owner = chat(&app, id, GOVERNED_MODE, "", false, Some(&b)).await;
     let pending = owner.lock().await.thread.clone();
     assert_eq!(
-        chat_execution_catalog(&app, &pending, None).await.mode_scope,
+        chat_execution_catalog(&app, &pending, None)
+            .await
+            .mode_scope,
         Some(ModeScope::Project(b).to_catalog()),
     );
     // Gate the pending provider preparation after it copied the existing thread but before
     // it resolves the catalog. The session Arc stays alive; only the committed owner is gone.
-    let removed = app.chat.sessions.write().await.remove_if_owner(id, &owner).unwrap();
+    let removed = app
+        .chat
+        .sessions
+        .write()
+        .await
+        .remove_if_owner(id, &owner)
+        .unwrap();
     assert!(Arc::ptr_eq(&removed, &owner));
-    assert!(chat_execution_catalog(&app, &pending, None).await.index.tools.is_empty());
-    assert_eq!(chat_mode_scope(&app.gcx, &pending), Some(ModeScope::Project(a)));
+    assert!(chat_execution_catalog(&app, &pending, None)
+        .await
+        .index
+        .tools
+        .is_empty());
+    assert_eq!(
+        chat_mode_scope(&app.gcx, &pending),
+        Some(ModeScope::Project(a))
+    );
 }
 
 #[tokio::test]
 async fn provider_catalog_never_borrows_active_scope_for_a_committed_unbound_owner() {
     let (_temp, app, a, _b) = two_projects().await;
-    let owner = chat(&app, "provider-unbound-owner", GOVERNED_MODE, "", false, None).await;
+    let owner = chat(
+        &app,
+        "provider-unbound-owner",
+        GOVERNED_MODE,
+        "",
+        false,
+        None,
+    )
+    .await;
     let thread = owner.lock().await.thread.clone();
     assert!(app.chat.sessions.committed_session(&thread.id).is_some());
-    assert_eq!(crate::yaml_configs::mode_scope::chat_mode_scope(&app.gcx, &thread),
-        Some(crate::yaml_configs::mode_scope::ModeScope::Project(a)));
+    assert_eq!(
+        crate::yaml_configs::mode_scope::chat_mode_scope(&app.gcx, &thread),
+        Some(crate::yaml_configs::mode_scope::ModeScope::Project(a))
+    );
     let catalog = crate::tools::tools_list::chat_execution_catalog(&app, &thread, None).await;
     assert!(catalog.index.tools.is_empty());
 }
@@ -2230,7 +2454,11 @@ async fn provider_worktree_scope_requires_committed_authority_or_explicit_admiss
     let worktree = register_worktree(&app, &b, "provider-worktree-authority").await;
     std::fs::create_dir_all(worktree.root.join(".refact")).unwrap();
     for root in [&b, &worktree.root] {
-        std::fs::write(crate::runtime_settings::project_coordination_path(root), "python_tool_enabled: false\n").unwrap();
+        std::fs::write(
+            crate::runtime_settings::project_coordination_path(root),
+            "python_tool_enabled: false\n",
+        )
+        .unwrap();
     }
     let id = "provider-worktree-owner";
     let mut session = new_session(id, GOVERNED_MODE, "", false, Some(&b));
@@ -2239,31 +2467,96 @@ async fn provider_worktree_scope_requires_committed_authority_or_explicit_admiss
     let owner = register(&app, session).await;
     let pending = owner.lock().await.thread.clone();
     let expected_scope = ModeScope::Project(b.clone());
-    assert_eq!(chat_execution_catalog(&app, &pending, None).await.mode_scope, Some(expected_scope.to_catalog()));
-    let removed = app.chat.sessions.write().await.remove_if_owner(id, &owner).unwrap();
+    assert_eq!(
+        chat_execution_catalog(&app, &pending, None)
+            .await
+            .mode_scope,
+        Some(expected_scope.to_catalog())
+    );
+    let removed = app
+        .chat
+        .sessions
+        .write()
+        .await
+        .remove_if_owner(id, &owner)
+        .unwrap();
     assert!(Arc::ptr_eq(&removed, &owner));
-    let copied = ThreadParams { id: "never-owned-worktree-copy".into(), ..pending.clone() };
+    let copied = ThreadParams {
+        id: "never-owned-worktree-copy".into(),
+        ..pending.clone()
+    };
     let tools = [crate::tools::tool_python::ToolPython::default().tool_description()];
     for thread in [&pending, &copied] {
         // Ordinary non-provider mode resolution still interprets the copied worktree as before.
-        assert_eq!(chat_mode_scope(&app.gcx, thread), Some(expected_scope.clone()));
+        assert_eq!(
+            chat_mode_scope(&app.gcx, thread),
+            Some(expected_scope.clone())
+        );
         let catalog = chat_execution_catalog(&app, thread, None).await;
-        assert!(catalog.index.tools.is_empty(), "{} retained unowned tools", thread.id);
-        let status = code_mode_status(&app, thread, true, true, true).await.unwrap();
-        assert_eq!(status.reason.as_deref(), Some("Python requires an active project."));
-        let mut messages = vec![ChatMessage::new("system".into(), "No authority %CODE_MODE%".into())];
-        crate::chat::prompts::refresh_code_mode_prompt(&app, &mut messages, thread, &tools, &tools, true, false, false).await;
+        assert!(
+            catalog.index.tools.is_empty(),
+            "{} retained unowned tools",
+            thread.id
+        );
+        let status = code_mode_status(&app, thread, true, true, true)
+            .await
+            .unwrap();
+        assert_eq!(
+            status.reason.as_deref(),
+            Some("Python requires an active project.")
+        );
+        let mut messages = vec![ChatMessage::new(
+            "system".into(),
+            "No authority %CODE_MODE%".into(),
+        )];
+        crate::chat::prompts::refresh_code_mode_prompt(
+            &app,
+            &mut messages,
+            thread,
+            &tools,
+            &tools,
+            true,
+            false,
+            false,
+        )
+        .await;
         assert_eq!(messages[0].content.content_text_only(), "No authority ");
     }
     let explicit = ThreadParams {
         admission_scope: Some(ModeScope::Project(a.clone()).to_admission()),
         ..copied
     };
-    assert_eq!(chat_execution_catalog(&app, &explicit, None).await.mode_scope, Some(ModeScope::Project(a).to_catalog()));
-    assert!(code_mode_status(&app, &explicit, true, true, true).await.unwrap().active);
-    let mut messages = vec![ChatMessage::new("system".into(), "Admitted %CODE_MODE%".into())];
-    crate::chat::prompts::refresh_code_mode_prompt(&app, &mut messages, &explicit, &tools, &tools, true, false, false).await;
-    assert!(messages[0].content.content_text_only().contains(crate::chat::prompt_snippets::CODE_MODE_CALLS));
+    assert_eq!(
+        chat_execution_catalog(&app, &explicit, None)
+            .await
+            .mode_scope,
+        Some(ModeScope::Project(a).to_catalog())
+    );
+    assert!(
+        code_mode_status(&app, &explicit, true, true, true)
+            .await
+            .unwrap()
+            .active
+    );
+    let mut messages = vec![ChatMessage::new(
+        "system".into(),
+        "Admitted %CODE_MODE%".into(),
+    )];
+    crate::chat::prompts::refresh_code_mode_prompt(
+        &app,
+        &mut messages,
+        &explicit,
+        &tools,
+        &tools,
+        true,
+        false,
+        false,
+    )
+    .await;
+    assert!(messages[0]
+        .content
+        .content_text_only()
+        .contains(crate::chat::prompt_snippets::CODE_MODE_CALLS));
 }
 
 #[tokio::test]
@@ -2284,14 +2577,31 @@ async fn subchat_reactive_compaction_uses_admitted_scope_after_trace_owner_remov
     commit_registry(&app, &b).await;
     for (root, marker) in [(&a, "COMPACTION-A"), (&b, "COMPACTION-B")] {
         let committed = crate::yaml_configs::mode_scope::committed_subagent_config(
-            &app.gcx, &ModeScope::Project(root.clone()), "mode_transition", None,
-        ).await.unwrap();
-        assert_eq!(committed.messages.user_template.as_deref(), Some(format!("{marker} {{target_mode}}").as_str()));
+            &app.gcx,
+            &ModeScope::Project(root.clone()),
+            "mode_transition",
+            None,
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            committed.messages.user_template.as_deref(),
+            Some(format!("{marker} {{target_mode}}").as_str())
+        );
     }
     let (respond, responses) = tokio::sync::mpsc::unbounded_channel();
-    let mut provider = provider_with_responses(&app, "compaction-scope", true, Some(responses)).await;
+    let mut provider =
+        provider_with_responses(&app, "compaction-scope", true, Some(responses)).await;
     let root_id = "compaction-a-trace-owner";
-    let root = chat(&app, root_id, GOVERNED_MODE, &provider.model_id, false, Some(&a)).await;
+    let root = chat(
+        &app,
+        root_id,
+        GOVERNED_MODE,
+        &provider.model_id,
+        false,
+        Some(&a),
+    )
+    .await;
     let mut config = minimal_config("compaction-b-child", "compaction-b-parent");
     config.n_ctx = 32768;
     config.stateful = false;
@@ -2301,14 +2611,25 @@ async fn subchat_reactive_compaction_uses_admitted_scope_after_trace_owner_remov
     config.bound_scope = Some(ModeScope::Project(b));
     let gcx = app.gcx.clone();
     let mut run = AbortOnDropHandle::new(tokio::spawn(async move {
-        run_subchat(gcx, vec![
-            ChatMessage::new("system".into(), "EXACT-B-CHILD-SYSTEM".into()),
-            ChatMessage::new("user".into(), "Finish the task".into()),
-        ], config).await
+        run_subchat(
+            gcx,
+            vec![
+                ChatMessage::new("system".into(), "EXACT-B-CHILD-SYSTEM".into()),
+                ChatMessage::new("user".into(), "Finish the task".into()),
+            ],
+            config,
+        )
+        .await
     }));
     let first = provider.next_request("the first child turn").await;
     assert_runtime_instruction(&first, "EXACT-B-CHILD-SYSTEM");
-    assert!(app.chat.sessions.write().await.remove_if_owner(root_id, &root).is_some());
+    assert!(app
+        .chat
+        .sessions
+        .write()
+        .await
+        .remove_if_owner(root_id, &root)
+        .is_some());
     let rejection = r#"{"error":{"message":"This model's maximum context length was exceeded","type":"invalid_request_error","code":"context_length_exceeded"}}"#;
     respond.send(format!("HTTP/1.1 400 Bad Request\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{rejection}", rejection.len())).unwrap();
 
@@ -2319,27 +2640,45 @@ async fn subchat_reactive_compaction_uses_admitted_scope_after_trace_owner_remov
     };
     assert_base_system_prompt(&analysis);
     let analysis_context = wire_context(&analysis, "user");
-    assert_eq!(analysis_context.matches(&format!(
-        "COMPACTION-B {GOVERNED_MODE}\nCaller preservation hints (source-grounded only): "
-    )).count(), 1, "{analysis}");
+    assert_eq!(
+        analysis_context
+            .matches(&format!(
+                "COMPACTION-B {GOVERNED_MODE}\nCaller preservation hints (source-grounded only): "
+            ))
+            .count(),
+        1,
+        "{analysis}"
+    );
     assert!(!analysis.to_string().contains("COMPACTION-A"), "{analysis}");
     let success = |content: &str| {
-        let delta = json!({"choices":[{"index":0,"delta":{"content":content},"finish_reason":"stop"}]});
+        let delta =
+            json!({"choices":[{"index":0,"delta":{"content":content},"finish_reason":"stop"}]});
         let body = format!("data: {delta}\n\ndata: [DONE]\n\n");
         format!("HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len())
     };
     respond.send(success("<summary>Continue the task.</summary><handoff_message>Finish the task.</handoff_message>")).unwrap();
-    let retry = provider.next_request("the single compacted child retry").await;
+    let retry = provider
+        .next_request("the single compacted child retry")
+        .await;
     assert_runtime_instruction(&retry, "EXACT-B-CHILD-SYSTEM");
     assert_runtime_instruction(&retry, "Continue the task.");
-    assert_eq!(retry["tools"], first["tools"], "compaction changed static declarations");
+    assert_eq!(
+        retry["tools"], first["tools"],
+        "compaction changed static declarations"
+    );
     assert!(!retry.to_string().contains("COMPACTION-A"), "{retry}");
     respond.send(success("done")).unwrap();
-    let result = tokio::time::timeout(TIMEOUT, run).await.unwrap().unwrap().unwrap();
-    assert_eq!(result.messages.last().unwrap().content.content_text_only(), "done");
+    let result = tokio::time::timeout(TIMEOUT, run)
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        result.messages.last().unwrap().content.content_text_only(),
+        "done"
+    );
     assert_eq!(provider.connections.load(Ordering::SeqCst), 3);
 }
-
 
 #[tokio::test]
 async fn warm_send_never_waits_for_the_registry_loads_its_catalog_performs() {
@@ -2446,10 +2785,17 @@ pub(super) mod confirmed {
         };
         let head = messages.first().expect("prepared preamble");
         assert_eq!(head.role, "system");
-        assert_eq!(head.content.content_text_only(), crate::chat::prompts::BASE_SYSTEM_PROMPT);
-        let prompt = messages.iter().find(|message| {
-            message.role == "cd_instruction" && message.content.content_text_only().contains(PROMPT)
-        }).expect("prepared committed mode context");
+        assert_eq!(
+            head.content.content_text_only(),
+            crate::chat::prompts::BASE_SYSTEM_PROMPT
+        );
+        let prompt = messages
+            .iter()
+            .find(|message| {
+                message.role == "cd_instruction"
+                    && message.content.content_text_only().contains(PROMPT)
+            })
+            .expect("prepared committed mode context");
         entered.send(prompt.content.content_text_only()).unwrap();
         release.await.unwrap();
     }
@@ -2603,16 +2949,30 @@ pub(super) mod confirmed {
             .filter(|message| message.role == "system");
         if movement.retains_prompt() {
             assert!(outcome.is_ok());
-            assert!(prompt.is_some_and(|message| message.content.content_text_only() == crate::chat::prompts::BASE_SYSTEM_PROMPT));
-            assert!(live.messages.iter().any(|message| {
-                message.role == "cd_instruction" && message.content.content_text_only().contains(PROMPT)
-            }), "{movement:?} discarded the computed mode context");
+            assert!(
+                prompt.is_some_and(|message| message.content.content_text_only()
+                    == crate::chat::prompts::BASE_SYSTEM_PROMPT)
+            );
+            assert!(
+                live.messages.iter().any(|message| {
+                    message.role == "cd_instruction"
+                        && message.content.content_text_only().contains(PROMPT)
+                }),
+                "{movement:?} discarded the computed mode context"
+            );
         } else {
             assert!(outcome.is_err());
-            assert!(prompt.is_none(), "{movement:?} installed a stale system prompt");
-            assert!(live.messages.iter().all(|message| {
-                message.role != "cd_instruction" || !message.content.content_text_only().contains(PROMPT)
-            }), "{movement:?} installed stale mode context");
+            assert!(
+                prompt.is_none(),
+                "{movement:?} installed a stale system prompt"
+            );
+            assert!(
+                live.messages.iter().all(|message| {
+                    message.role != "cd_instruction"
+                        || !message.content.content_text_only().contains(PROMPT)
+                }),
+                "{movement:?} installed stale mode context"
+            );
         }
     }
 
@@ -2683,7 +3043,8 @@ pub(super) mod confirmed {
         let (entered, computed) = oneshot::channel();
         let (resume, release) = oneshot::channel();
         let turn = INSTALL_GATE.scope(RefCell::new(Some((entered, release))), async {
-            let prepared = prepare_session_preamble_and_knowledge(app.clone(), session.clone()).await;
+            let prepared =
+                prepare_session_preamble_and_knowledge(app.clone(), session.clone()).await;
             start_generation_with_enrichment(app.clone(), session.clone(), prepared).await;
         });
         let drive = async {
@@ -2713,8 +3074,9 @@ pub(super) mod confirmed {
                 .await
                 .messages
                 .iter()
-                .any(|message| message.role == "system" || (message.role == "cd_instruction"
-                    && message.content.content_text_only().contains(PROMPT))));
+                .any(|message| message.role == "system"
+                    || (message.role == "cd_instruction"
+                        && message.content.content_text_only().contains(PROMPT))));
         }
     }
 
@@ -2855,7 +3217,12 @@ pub(super) mod confirmed {
             let discovery = app
                 .gcx
                 .preamble_cache
-                .discovery_at(&app.gcx, &crate::yaml_configs::mode_scope::ModeScope::Global, warm.discovery_roots().to_vec(), Some(&warm))
+                .discovery_at(
+                    &app.gcx,
+                    &crate::yaml_configs::mode_scope::ModeScope::Global,
+                    warm.discovery_roots().to_vec(),
+                    Some(&warm),
+                )
                 .await
                 .unwrap();
             let (files, _) = gather_preamble_context(app.gcx.clone(), &[], Some(&discovery)).await;
@@ -2866,7 +3233,12 @@ pub(super) mod confirmed {
                 &discovery,
                 &app.gcx
                     .preamble_cache
-                    .discovery_at(&app.gcx, &crate::yaml_configs::mode_scope::ModeScope::Global, warm.discovery_roots().to_vec(), Some(&warm))
+                    .discovery_at(
+                        &app.gcx,
+                        &crate::yaml_configs::mode_scope::ModeScope::Global,
+                        warm.discovery_roots().to_vec(),
+                        Some(&warm)
+                    )
                     .await
                     .unwrap()
             ));
@@ -2896,7 +3268,8 @@ pub(super) mod confirmed {
         );
         if memory_scope {
             let global = crate::memories::get_global_knowledge_dir(app.gcx.clone()).await;
-            let local = |root: &std::path::Path| root.join(crate::file_filter::KNOWLEDGE_FOLDER_NAME);
+            let local =
+                |root: &std::path::Path| root.join(crate::file_filter::KNOWLEDGE_FOLDER_NAME);
             let mut config =
                 crate::yaml_configs::project_information::ProjectInformationConfig::default();
             config.sections.memories.max_items = Some(if admitted_b_memory { 3 } else { 2 });
@@ -2924,8 +3297,12 @@ pub(super) mod confirmed {
                 let path = directory.join("selection-note.md");
                 std::fs::write(&path, format!("---\ntitle: {tag} {date}\nstatus: pinned\ntags: [{tag}]\ncreated_at: '{date}'\n---\n{marker}\n")).unwrap();
                 assert!(
-                    crate::knowledge_index::refresh_knowledge_index_path(app.gcx.clone(), &path, false)
-                        .await
+                    crate::knowledge_index::refresh_knowledge_index_path(
+                        app.gcx.clone(),
+                        &path,
+                        false
+                    )
+                    .await
                 );
                 assert_eq!(
                     app.gcx
@@ -3062,9 +3439,7 @@ pub(super) mod confirmed {
                     *app.gcx.documents_state.workspace_folders.lock().unwrap() = folders.clone();
                 }
                 assert_eq!(
-                    crate::client_state::refresh::effective_fresh_chat_root(
-                        &app.gcx, &folders,
-                    ),
+                    crate::client_state::refresh::effective_fresh_chat_root(&app.gcx, &folders,),
                     folders.first().cloned(),
                 );
                 let knowledge_dir = root_b.join(crate::file_filter::KNOWLEDGE_FOLDER_NAME);
@@ -3083,7 +3458,12 @@ pub(super) mod confirmed {
                 let discovery = app
                     .gcx
                     .preamble_cache
-                    .discovery_at(&app.gcx, &crate::yaml_configs::mode_scope::ModeScope::Global, revision.discovery_roots().to_vec(), Some(&revision))
+                    .discovery_at(
+                        &app.gcx,
+                        &crate::yaml_configs::mode_scope::ModeScope::Global,
+                        revision.discovery_roots().to_vec(),
+                        Some(&revision),
+                    )
                     .await
                     .unwrap();
                 let (files, memories) = crate::chat::system_context::gather_preamble_context(
@@ -3098,10 +3478,12 @@ pub(super) mod confirmed {
                 assert_eq!(
                     files
                         .iter()
-                        .any(|file| std::path::Path::new(&file.file_path) == root_a.join("AGENTS.md")),
+                        .any(|file| std::path::Path::new(&file.file_path)
+                            == root_a.join("AGENTS.md")),
                     !matches!(race, DraftRace::RootChanged),
                 );
-                assert!(memories.expect("the fixture index is not held")
+                assert!(memories
+                    .expect("the fixture index is not held")
                     .iter()
                     .any(|memo| memo.file_path.as_deref() == Some(memory.as_path())
                         && memo.content.contains(B_MEMORY)));
@@ -3175,7 +3557,8 @@ pub(super) mod confirmed {
         );
 
         let run_turn = async {
-            let prepared = prepare_session_preamble_and_knowledge(app.clone(), session.clone()).await;
+            let prepared =
+                prepare_session_preamble_and_knowledge(app.clone(), session.clone()).await;
             start_generation_with_enrichment(app.clone(), session.clone(), prepared).await;
         };
         let drive = async {
@@ -3186,7 +3569,8 @@ pub(super) mod confirmed {
                     STREAM_CLAIM_GATE.scope((entered.clone(), release.clone()), run_turn),
                     async {
                         entered.notified().await;
-                        let persisted = serde_json::to_string(&session.lock().await.messages).unwrap();
+                        let persisted =
+                            serde_json::to_string(&session.lock().await.messages).unwrap();
                         assert!(
                             persisted.contains(PROMPT) && persisted.contains(A_INSTRUCTION),
                             "preamble must be installed before this gate: {persisted}"
@@ -3316,11 +3700,11 @@ pub(super) mod confirmed {
             assert!(wire.is_none());
             let live = session.lock().await;
             assert!(
-                !live
-                    .messages
-                    .iter()
-                    .any(|message| matches!(message.role.as_str(), "system" | "context_file")
-                        || (message.role == "cd_instruction" && message.content.content_text_only().contains(PROMPT))),
+                !live.messages.iter().any(|message| matches!(
+                    message.role.as_str(),
+                    "system" | "context_file"
+                ) || (message.role == "cd_instruction"
+                    && message.content.content_text_only().contains(PROMPT))),
                 "{race:?} persisted preamble for an invalid receipt: {:?}",
                 live.messages
                     .iter()
@@ -3362,24 +3746,39 @@ pub(super) mod confirmed {
             enabled_models: vec!["overflow-test".into()],
             ..Default::default()
         };
-        app.gcx.providers.write().await.add(Box::new(provider(previous.local_addr().unwrap())));
+        app.gcx
+            .providers
+            .write()
+            .await
+            .add(Box::new(provider(previous.local_addr().unwrap())));
         let mut caps = CodeAssistantCaps::default();
         caps.defaults.chat_default_model = MODEL.into();
-        caps.chat_models.insert(MODEL.into(), Arc::new(ChatModelRecord {
-            base: BaseModelRecord {
-                id: MODEL.into(),
-                name: "overflow-test".into(),
-                enabled: true,
-                n_ctx: 128_000,
-                endpoint: format!("http://{}/v1/chat/completions", previous.local_addr().unwrap()),
-                wire_format: crate::llm::WireFormat::OpenaiChatCompletions,
-                tokenizer: "fake".into(),
+        caps.chat_models.insert(
+            MODEL.into(),
+            Arc::new(ChatModelRecord {
+                base: BaseModelRecord {
+                    id: MODEL.into(),
+                    name: "overflow-test".into(),
+                    enabled: true,
+                    n_ctx: 128_000,
+                    endpoint: format!(
+                        "http://{}/v1/chat/completions",
+                        previous.local_addr().unwrap()
+                    ),
+                    wire_format: crate::llm::WireFormat::OpenaiChatCompletions,
+                    tokenizer: "fake".into(),
+                    ..Default::default()
+                },
+                max_output_tokens: Some(8192),
                 ..Default::default()
-            },
-            max_output_tokens: Some(8192),
-            ..Default::default()
-        }));
-        install_stamped_caps(&app.gcx, Arc::new(caps), std::time::UNIX_EPOCH.elapsed().unwrap().as_secs()).await;
+            }),
+        );
+        install_stamped_caps(
+            &app.gcx,
+            Arc::new(caps),
+            std::time::UNIX_EPOCH.elapsed().unwrap().as_secs(),
+        )
+        .await;
         let chat_id = Uuid::new_v4().to_string();
         let resolved = draft_settings::resolve(&app, &chat_id, refact_chat_api::ResolveDraftSettingsRequest {
             client_request_id: "confirm-overflow".into(),
@@ -3388,17 +3787,31 @@ pub(super) mod confirmed {
                 "code_mode_enabled": false, "auto_compact_enabled": true, "context_tokens_cap": 8192,
                 "max_tokens": 512, "auto_compression_cap": 6000})),
         }).await.unwrap_or_else(|error| panic!("{}", error.wire().2));
-        let receipt = app.gcx.draft_settings.get(&chat_id, resolved["draft_settings_token"].as_str().unwrap()).unwrap_or_else(|error| panic!("{}", error.wire().2));
+        let receipt = app
+            .gcx
+            .draft_settings
+            .get(&chat_id, resolved["draft_settings_token"].as_str().unwrap())
+            .unwrap_or_else(|error| panic!("{}", error.wire().2));
         // Commit the analyzer's registry in the receipt's own scope so a cold registry
         // cannot masquerade as an endpoint refusal.
         let root = receipt.effective_project_root.clone();
         crate::yaml_configs::customization_registry::get_project_registry_for_root(
-            app.gcx.clone(), root.clone(), false,
-        ).await.unwrap();
+            app.gcx.clone(),
+            root.clone(),
+            false,
+        )
+        .await
+        .unwrap();
         let scope = root.map_or(ModeScope::Global, ModeScope::Project);
-        assert!(committed_subagent_config(&app.gcx, &scope, "mode_transition", None).await.is_some());
+        assert!(
+            committed_subagent_config(&app.gcx, &scope, "mode_transition", None)
+                .await
+                .is_some()
+        );
         let original = receipt.provider_pin(MODEL);
-        assert!(original.verify_published(&app.gcx.provider_dispatch_authority).is_ok());
+        assert!(original
+            .verify_published(&app.gcx.provider_dispatch_authority)
+            .is_ok());
         let mut live = ChatSession::new(chat_id.clone());
         live.thread = receipt.thread.clone();
         live.work_project_root = receipt.effective_project_root.clone();
@@ -3408,11 +3821,19 @@ pub(super) mod confirmed {
         ));
         for _ in 0..24 {
             for role in ["user", "assistant"] {
-                live.add_message(ChatMessage::new(role.into(), "Earlier discussion. ".repeat(100)));
+                live.add_message(ChatMessage::new(
+                    role.into(),
+                    "Earlier discussion. ".repeat(100),
+                ));
             }
         }
         let last = live.messages.last_mut().unwrap();
-        last.usage = Some(crate::call_validation::ChatUsage { prompt_tokens: 512, completion_tokens: 64, total_tokens: 576, ..Default::default() });
+        last.usage = Some(crate::call_validation::ChatUsage {
+            prompt_tokens: 512,
+            completion_tokens: 64,
+            total_tokens: 576,
+            ..Default::default()
+        });
         let reply_id = last.message_id.clone();
         live.confirm_provider_usage(&reply_id);
         let mut send = instant_settings::SendPin::admit(&live, "confirmed-overflow");
@@ -3420,19 +3841,33 @@ pub(super) mod confirmed {
         send.settings.committed_modes = live.select_send_modes(&app.gcx);
         send.refresh_before_preparation(&live, Ok(receipt.caps.clone()));
         assert!(send.caps_error.is_none());
-        live.append_admitted_input(ChatMessage::new("user".into(), "Overflow private context".into()));
+        live.append_admitted_input(ChatMessage::new(
+            "user".into(),
+            "Overflow private context".into(),
+        ));
         live.attach_send_dispatch(send);
         let session = Arc::new(AMutex::new(live));
-        app.chat.sessions.write().await.insert(chat_id.clone(), session.clone());
+        app.chat
+            .sessions
+            .write()
+            .await
+            .insert(chat_id.clone(), session.clone());
         let entered = Arc::new(tokio::sync::Notify::new());
         let release = Arc::new(tokio::sync::Notify::new());
-        let _hook = preamble_hooks::set(&chat_id, preamble_hooks::Point::BeforeOverflowRecovery, Arc::new({
-            let (entered, release) = (entered.clone(), release.clone());
-            move || {
+        let _hook = preamble_hooks::set(
+            &chat_id,
+            preamble_hooks::Point::BeforeOverflowRecovery,
+            Arc::new({
                 let (entered, release) = (entered.clone(), release.clone());
-                Box::pin(async move { entered.notify_one(); release.notified().await; })
-            }
-        }));
+                move || {
+                    let (entered, release) = (entered.clone(), release.clone());
+                    Box::pin(async move {
+                        entered.notify_one();
+                        release.notified().await;
+                    })
+                }
+            }),
+        );
         tokio::time::timeout(TIMEOUT, async {
             let turn = start_generation(app.clone(), session.clone());
             tokio::pin!(turn);
@@ -3607,7 +4042,16 @@ pub(super) mod confirmed {
         // X→A before consuming the result. No timing or watcher event is involved.
         unlink_directory(&alias);
         link_directory(root_b.path(), &alias);
-        let discovery = gcx.preamble_cache.discovery_at(&gcx, &crate::yaml_configs::mode_scope::ModeScope::Global, revision.discovery_roots().to_vec(), Some(&revision)).await.unwrap();
+        let discovery = gcx
+            .preamble_cache
+            .discovery_at(
+                &gcx,
+                &crate::yaml_configs::mode_scope::ModeScope::Global,
+                revision.discovery_roots().to_vec(),
+                Some(&revision),
+            )
+            .await
+            .unwrap();
         unlink_directory(&alias);
         link_directory(root_a.path(), &alias);
         let (files, _) = gather_preamble_context(gcx, &[], Some(&discovery)).await;

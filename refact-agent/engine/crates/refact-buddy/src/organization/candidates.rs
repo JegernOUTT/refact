@@ -226,8 +226,7 @@ pub async fn commit_review(
     let model = caller.model.clone().ok_or_else(Error::denied)?;
     let policy = crate::coordination::privacy_guard::policy_key(&app.gcx, &model)
         .map_err(|_| Error::denied())?;
-    let payload =
-        serde_json::to_string(&(&caller.principal, &model.id, &request))?;
+    let payload = serde_json::to_string(&(&caller.principal, &model.id, &request))?;
     let read_root = caller.source_root.clone();
     let read_principal = caller.principal.clone();
     let read_request = request.clone();
@@ -493,16 +492,23 @@ mod tests {
     #[tokio::test]
     async fn actual_pipeline_denial_leaks_no_title_and_assign_is_atomic() {
         let (dir, app, caller) = fixture(1).await;
-        crate::privacy::save_privacy_policy(app.gcx.clone(), refact_privacy::PrivacyPolicy {
-            blocked: vec!["**/meta.yaml".into()],
-            ..Default::default()
-        }).await.unwrap();
+        crate::privacy::save_privacy_policy(
+            app.gcx.clone(),
+            refact_privacy::PrivacyPolicy {
+                blocked: vec!["**/meta.yaml".into()],
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
         let denied = list_candidates(&app, &caller, 12).await.unwrap();
         assert!(denied.candidates.is_empty());
         assert!(!serde_json::to_string(&denied)
             .unwrap()
             .contains("Synthetic"));
-        crate::privacy::save_privacy_policy(app.gcx.clone(), Default::default()).await.unwrap();
+        crate::privacy::save_privacy_policy(app.gcx.clone(), Default::default())
+            .await
+            .unwrap();
         let page = list_candidates(&app, &caller, 12).await.unwrap();
         let mut assign = request(&page, ReviewDecision::Assign, "assign");
         assign.outcomes[0].topic_name = Some("Synthetic topic".into());
@@ -514,8 +520,6 @@ mod tests {
         assert_eq!(a.tag_ids.len(), 1);
         assert_eq!(reviewed(dir.path()), 1);
     }
-
-
 }
 
 pub fn status(caller: &WorkCaller) -> Result<serde_json::Value, Error> {

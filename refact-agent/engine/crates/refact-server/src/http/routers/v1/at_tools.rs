@@ -88,7 +88,8 @@ pub async fn handle_v1_get_tools(State(app): State<AppState>) -> Json<Vec<ToolGr
 pub(crate) async fn tool_groups(
     gcx: Arc<crate::global_context::GlobalContext>,
 ) -> Vec<ToolGroupResponse> {
-    get_available_tool_groups(gcx).await
+    get_available_tool_groups(gcx)
+        .await
         .into_iter()
         .filter_map(|tool_group| {
             if tool_group.tools.is_empty() {
@@ -283,9 +284,13 @@ pub async fn handle_v1_tools_check_if_confirmation_needed(
                 });
             }
             MatchConfirmDenyResult::CONFIRMATION => {
-                use crate::chat::tools::{approval_free_mcp, approval_free_native_tool, is_file_mutation_tool, project_under_git};
+                use crate::chat::tools::{
+                    approval_free_mcp, approval_free_native_tool, is_file_mutation_tool,
+                    project_under_git,
+                };
                 let project_git = if is_file_mutation_tool(&desc.name) {
-                    crate::files_correction::get_active_project_path(gcx.clone()).await
+                    crate::files_correction::get_active_project_path(gcx.clone())
+                        .await
                         .is_some_and(|root| project_under_git(&root))
                 } else {
                     false
@@ -322,14 +327,23 @@ struct LegacyAuthority {
     allow_shipped: bool,
 }
 
-async fn legacy_authority(app: &AppState, post: &ToolsExecutePost) -> Result<LegacyAuthority, ScratchError> {
+async fn legacy_authority(
+    app: &AppState,
+    post: &ToolsExecutePost,
+) -> Result<LegacyAuthority, ScratchError> {
     let id = &post.chat_id;
     let sessions = &app.chat.sessions;
-    let conflict = || ScratchError::new(
-        StatusCode::CONFLICT,
-        "Chat ownership is changing; use the chat's normal tool execution path".into(),
-    );
-    let is_registered_child = app.agents.find_agent_id_by_child_chat_id(id).await.is_some();
+    let conflict = || {
+        ScratchError::new(
+            StatusCode::CONFLICT,
+            "Chat ownership is changing; use the chat's normal tool execution path".into(),
+        )
+    };
+    let is_registered_child = app
+        .agents
+        .find_agent_id_by_child_chat_id(id)
+        .await
+        .is_some();
     if let Some((owner, published)) = sessions.committed_tool_recovery(id) {
         if published.closed || !sessions.is_committed_owner(id, &owner) {
             return Err(conflict());
@@ -341,13 +355,20 @@ async fn legacy_authority(app: &AppState, post: &ToolsExecutePost) -> Result<Leg
             && !is_registered_child
             && app.runtime.tool_jobs.list(Some(id)).is_empty();
         return Ok(LegacyAuthority {
-            thread, allowed_tools: published.allowed_tools.clone(), owner: Some(owner), scope, allow_shipped,
+            thread,
+            allowed_tools: published.allowed_tools.clone(),
+            owner: Some(owner),
+            scope,
+            allow_shipped,
         });
     }
     // A detached trajectory or registered child is not a synthetic chat. Do not reopen
     // it implicitly or use stateless authority if its owner is not currently available.
-    if is_registered_child || sessions.owner_guard(id).is_some()
-        || crate::chat::find_trajectory_or_buddy_path(app.gcx.clone(), id).await.is_some()
+    if is_registered_child
+        || sessions.owner_guard(id).is_some()
+        || crate::chat::find_trajectory_or_buddy_path(app.gcx.clone(), id)
+            .await
+            .is_some()
         || sessions.owner_guard(id).is_some()
     {
         return Err(conflict());
@@ -362,7 +383,10 @@ async fn legacy_authority(app: &AppState, post: &ToolsExecutePost) -> Result<Leg
             admission_scope: Some(scope.to_admission()),
             ..Default::default()
         },
-        allowed_tools: Vec::new(), owner: None, scope, allow_shipped: true,
+        allowed_tools: Vec::new(),
+        owner: None,
+        scope,
+        allow_shipped: true,
     })
 }
 
@@ -425,9 +449,16 @@ pub async fn handle_v1_tools_execute(
             .unwrap());
     }
 
-    let LegacyAuthority { thread, allowed_tools, owner, scope, allow_shipped } =
-        legacy_authority(&app, &tools_execute_post).await?;
-    let catalog = app.stateless_recovery_catalog(&thread, &scope, owner.as_ref(), allow_shipped).await;
+    let LegacyAuthority {
+        thread,
+        allowed_tools,
+        owner,
+        scope,
+        allow_shipped,
+    } = legacy_authority(&app, &tools_execute_post).await?;
+    let catalog = app
+        .stateless_recovery_catalog(&thread, &scope, owner.as_ref(), allow_shipped)
+        .await;
     // This notice describes the unavailable *project* catalog, not whether the builtin
     // calls ran. Keep native results/receipts separate and unchanged for legacy clients.
     let recovery_notice = catalog.as_ref().map(|_| cold_catalog_notice(&tool_calls));
@@ -491,18 +522,31 @@ mod cold_catalog_tests {
     }
 
     async fn execute(app: AppState, post: &ToolsExecutePost) -> ToolExecuteResponse {
-        let response = tokio::time::timeout(Duration::from_secs(5), handle_v1_tools_execute(
-            State(app.clone()), serde_json::to_vec(post).unwrap().into(),
-        )).await.expect("legacy tool action waited for a held customization load").unwrap();
-        let mut response: ToolExecuteResponse = serde_json::from_slice(
-            &hyper::body::to_bytes(response.into_body()).await.unwrap(),
-        ).unwrap();
-        if let Some(job_id) = response.messages.iter().find_map(|message| {
-            message.extra.get("tool_job")?.get("job_id")?.as_str()
-        }) {
-            response.messages = tokio::time::timeout(Duration::from_secs(5),
+        let response = tokio::time::timeout(
+            Duration::from_secs(5),
+            handle_v1_tools_execute(State(app.clone()), serde_json::to_vec(post).unwrap().into()),
+        )
+        .await
+        .expect("legacy tool action waited for a held customization load")
+        .unwrap();
+        let mut response: ToolExecuteResponse =
+            serde_json::from_slice(&hyper::body::to_bytes(response.into_body()).await.unwrap())
+                .unwrap();
+        if let Some(job_id) = response
+            .messages
+            .iter()
+            .find_map(|message| message.extra.get("tool_job")?.get("job_id")?.as_str())
+        {
+            response.messages = tokio::time::timeout(
+                Duration::from_secs(5),
                 app.runtime.tool_jobs.wait_terminal(&post.chat_id, job_id),
-            ).await.unwrap().unwrap().result.unwrap().messages;
+            )
+            .await
+            .unwrap()
+            .unwrap()
+            .result
+            .unwrap()
+            .messages;
         }
         response
     }
@@ -515,7 +559,11 @@ mod cold_catalog_tests {
         *gcx.documents_state.workspace_folders.lock().unwrap() = vec![root.clone()];
         let modes = root.join(".refact/modes");
         std::fs::create_dir_all(&modes).unwrap();
-        std::fs::write(modes.join("agent.yaml"), "schema_version: 1\nid: agent\ntools: [tree]\n").unwrap();
+        std::fs::write(
+            modes.join("agent.yaml"),
+            "schema_version: 1\nid: agent\ntools: [tree]\n",
+        )
+        .unwrap();
         let gate = hold_registry_loads(&gcx, &root);
         let scope = ModeScope::Project(root);
         let app = AppState::from_gcx(gcx.clone()).await;
@@ -523,12 +571,32 @@ mod cold_catalog_tests {
         let authority = legacy_authority(&app, &post).await.unwrap();
         assert!(authority.owner.is_none());
         assert_eq!(authority.scope, scope);
-        let snapshot = app.clone().stateless_recovery_catalog(&authority.thread, &scope, None, true).await.unwrap();
-        assert!(snapshot.index.tools.iter().all(|tool| matches!(tool.source.source_type, crate::tools::tools_description::ToolSourceType::Builtin)));
-        for name in ["process_start", "process_list", "schedule", "python", "tool_job"] {
-            assert!(snapshot.index.tools.iter().any(|tool| tool.name == name), "missing {name}");
+        let snapshot = app
+            .clone()
+            .stateless_recovery_catalog(&authority.thread, &scope, None, true)
+            .await
+            .unwrap();
+        assert!(snapshot.index.tools.iter().all(|tool| matches!(
+            tool.source.source_type,
+            crate::tools::tools_description::ToolSourceType::Builtin
+        )));
+        for name in [
+            "process_start",
+            "process_list",
+            "schedule",
+            "python",
+            "tool_job",
+        ] {
+            assert!(
+                snapshot.index.tools.iter().any(|tool| tool.name == name),
+                "missing {name}"
+            );
         }
-        assert!(!snapshot.index.tools.iter().any(|tool| tool.name == "subagent" || tool.name == "mcp_call"));
+        assert!(!snapshot
+            .index
+            .tools
+            .iter()
+            .any(|tool| tool.name == "subagent" || tool.name == "mcp_call"));
         let cold = execute(app.clone(), &post).await;
         let notice = &cold.recovery_notice.unwrap().extra["event"];
         assert_eq!(notice["source"], "chat.recovery");
@@ -536,27 +604,45 @@ mod cold_catalog_tests {
         assert_eq!(notice["payload"]["delivery_state"], "known_unsent");
         assert_eq!(cold.messages[0].tool_call_id, "call-list");
         assert_ne!(cold.messages[0].tool_failed, Some(true));
-        assert!(cold.messages[0].content.content_text_only().contains("Processes"));
+        assert!(cold.messages[0]
+            .content
+            .content_text_only()
+            .contains("Processes"));
         assert!(gcx.committed_registries.publication(&scope).is_none());
 
         gate.close();
         gcx.committed_registries.settle().await;
         assert!(gcx.committed_registries.publication(&scope).is_some());
-        let published = app.tool_registry.acquire_tool_catalog_in_scope(
-            "agent", Some("model"), None, refact_runtime_api::ToolCatalogIntent::UserFacing,
-            Some(&scope.to_catalog()),
-        ).await;
+        let published = app
+            .tool_registry
+            .acquire_tool_catalog_in_scope(
+                "agent",
+                Some("model"),
+                None,
+                refact_runtime_api::ToolCatalogIntent::UserFacing,
+                Some(&scope.to_catalog()),
+            )
+            .await;
         assert!(published.index.tools.iter().any(|tool| tool.name == "tree"));
-        assert!(!published.index.tools.iter().any(|tool| tool.name == "process_list"));
+        assert!(!published
+            .index
+            .tools
+            .iter()
+            .any(|tool| tool.name == "process_list"));
         let warm = execute(app, &post).await;
         assert!(warm.recovery_notice.is_none());
         assert_eq!(warm.messages[0].tool_call_id, "call-list");
         assert_eq!(warm.messages[0].tool_failed, Some(true));
-        assert!(snapshot.index.tools.iter().any(|tool| tool.name == "process_list"));
+        assert!(snapshot
+            .index
+            .tools
+            .iter()
+            .any(|tool| tool.name == "process_list"));
     }
 
     #[tokio::test]
-    async fn busy_owner_never_waits_or_uses_request_mode_and_established_owner_cannot_gain_agent_tools() {
+    async fn busy_owner_never_waits_or_uses_request_mode_and_established_owner_cannot_gain_agent_tools(
+    ) {
         let workspace = tempfile::tempdir().unwrap();
         let root = dunce::canonicalize(workspace.path()).unwrap();
         let gcx = crate::global_context::tests::make_test_gcx().await;
@@ -569,7 +655,11 @@ mod cold_catalog_tests {
         initial.thread.mode = "agent".into();
         initial.thread.model = "committed/model".into();
         let owner = Arc::new(AMutex::new(initial));
-        app.chat.sessions.write().await.insert(id.into(), owner.clone());
+        app.chat
+            .sessions
+            .write()
+            .await
+            .insert(id.into(), owner.clone());
         let mut held = owner.lock().await;
         let post = post(id, "schedule");
         let read = || tokio::time::timeout(Duration::from_secs(1), legacy_authority(&app, &post));
@@ -581,16 +671,32 @@ mod cold_catalog_tests {
 
         held.thread.mode = "custom-mode".into();
         held.active_command.allowed_tools = vec!["tool_job".into()];
-        held.messages.push(ChatMessage::new("tool".into(), "prior tool result".into()));
+        held.messages
+            .push(ChatMessage::new("tool".into(), "prior tool result".into()));
         held.increment_version();
         let established = read().await.unwrap().unwrap();
         assert!(!established.allow_shipped);
         assert_eq!(established.thread.mode, "custom-mode");
         assert_eq!(established.allowed_tools, ["tool_job"]);
-        let minimal = app.clone().stateless_recovery_catalog(
-            &established.thread, &scope, established.owner.as_ref(), established.allow_shipped,
-        ).await.unwrap();
-        assert_eq!(minimal.index.tools.iter().map(|tool| tool.name.as_str()).collect::<Vec<_>>(), ["tool_job"]);
+        let minimal = app
+            .clone()
+            .stateless_recovery_catalog(
+                &established.thread,
+                &scope,
+                established.owner.as_ref(),
+                established.allow_shipped,
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            minimal
+                .index
+                .tools
+                .iter()
+                .map(|tool| tool.name.as_str())
+                .collect::<Vec<_>>(),
+            ["tool_job"]
+        );
         drop(held);
         gate.close();
         gcx.committed_registries.settle().await;

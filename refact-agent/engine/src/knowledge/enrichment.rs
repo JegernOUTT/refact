@@ -415,7 +415,12 @@ pub async fn enrich_messages_with_knowledge(
             return;
         }
     };
-    let Some(input) = KnowledgeEnrichmentInput::capture(messages, last_user_idx, force_enrichment, current_chat_id) else {
+    let Some(input) = KnowledgeEnrichmentInput::capture(
+        messages,
+        last_user_idx,
+        force_enrichment,
+        current_chat_id,
+    ) else {
         return;
     };
     if let Some(context) = lookup_knowledge_context(gcx, input, current_chat_id).await {
@@ -465,7 +470,10 @@ impl KnowledgeEnrichmentInput {
                 chat_id,
                 PerfComponent::EnrichmentSkipAlreadyPresent,
                 PerfOutcome::Skipped,
-                0, None, Some(messages.len() as u64), None,
+                0,
+                None,
+                Some(messages.len() as u64),
+                None,
             );
             return None;
         }
@@ -476,13 +484,18 @@ impl KnowledgeEnrichmentInput {
             PerfComponent::EnrichmentExistingContextScan,
             PerfOutcome::Success,
             elapsed_us(context_scan_started),
-            None, Some(existing_paths.len() as u64), None,
+            None,
+            Some(existing_paths.len() as u64),
+            None,
         );
         Some(Self {
             query_raw: bounded_query_text(&messages.get(user_idx)?.content),
             local_search_only: false,
             single_user: !force_enrichment
-                && !messages[..user_idx].iter().rev().any(|message| message.role == "user"),
+                && !messages[..user_idx]
+                    .iter()
+                    .rev()
+                    .any(|message| message.role == "user"),
             force_enrichment,
             existing_paths,
             target: None,
@@ -605,12 +618,18 @@ pub(crate) async fn lookup_knowledge_context(
     )
     .await;
     if perf_diagnostics::is_enabled() {
-        let (file_count, char_count, estimated_tokens) =
-            context.as_ref().map(context_message_stats).unwrap_or_default();
+        let (file_count, char_count, estimated_tokens) = context
+            .as_ref()
+            .map(context_message_stats)
+            .unwrap_or_default();
         record_enrichment(
             current_chat_id,
             PerfComponent::EnrichmentInsertion,
-            if context.is_some() { PerfOutcome::Success } else { PerfOutcome::Skipped },
+            if context.is_some() {
+                PerfOutcome::Success
+            } else {
+                PerfOutcome::Skipped
+            },
             0,
             Some(char_count),
             Some(file_count),
@@ -815,15 +834,21 @@ async fn revalidate_cached_memories(
         ) {
             return None;
         }
-        if frontmatter.status.as_deref() == Some("proposed") || frontmatter.review_needed == Some(true)
+        if frontmatter.status.as_deref() == Some("proposed")
+            || frontmatter.review_needed == Some(true)
             || !crate::tools::tool_task_memory::memory_tags_visible_to_reader(
-                &frontmatter.tags, &Default::default(),
+                &frontmatter.tags,
+                &Default::default(),
             )
             || !crate::tools::tool_task_memory::memory_tag_set_visible_to_reader(
                 frontmatter.tags.iter().map(String::as_str),
-                frontmatter.extra.get("namespace").and_then(serde_yaml::Value::as_str),
+                frontmatter
+                    .extra
+                    .get("namespace")
+                    .and_then(serde_yaml::Value::as_str),
                 &Default::default(),
-            ) {
+            )
+        {
             continue;
         }
         memo.content = text[content_start..].to_string();
@@ -1105,14 +1130,17 @@ async fn create_knowledge_context(
 
     let high_score_memories: Vec<_> = memories
         .into_iter()
-        .filter(|memo| memo.file_path.as_ref().is_some_and(|path| {
-            !existing_paths.contains(path.to_string_lossy().as_ref())
-                && target.as_ref().is_none_or(|(project, model)| {
-                    (path.starts_with(project.join(KNOWLEDGE_FOLDER_NAME))
-                        || path.starts_with(gcx.config_dir.join("knowledge")))
-                        && crate::privacy::filename_filter::check_path(&gcx, model, path).is_ok()
-                })
-        }))
+        .filter(|memo| {
+            memo.file_path.as_ref().is_some_and(|path| {
+                !existing_paths.contains(path.to_string_lossy().as_ref())
+                    && target.as_ref().is_none_or(|(project, model)| {
+                        (path.starts_with(project.join(KNOWLEDGE_FOLDER_NAME))
+                            || path.starts_with(gcx.config_dir.join("knowledge")))
+                            && crate::privacy::filename_filter::check_path(&gcx, model, path)
+                                .is_ok()
+                    })
+            })
+        })
         .take(settings.auto_enrichment_knowledge_top_n)
         .collect();
     if high_score_memories.is_empty() {
@@ -1652,7 +1680,8 @@ mod tests {
         messages.push(context("near.md"));
         let query = "a".repeat(MAX_QUERY_LENGTH * 8 - 1) + "💡";
         messages.push(ChatMessage::new("user".into(), query));
-        let input = KnowledgeEnrichmentInput::capture(&messages, messages.len() - 1, false, None).unwrap();
+        let input =
+            KnowledgeEnrichmentInput::capture(&messages, messages.len() - 1, false, None).unwrap();
         assert_eq!(input.existing_paths, HashSet::from(["near.md".into()]));
         assert_eq!(input.query_raw, "a".repeat(MAX_QUERY_LENGTH * 8 - 1));
         assert!(input.single_user);
@@ -2176,14 +2205,15 @@ pub async fn model_gather_and_rewrite(
         &gcx,
         scope.root().map(FilePath::to_path_buf).as_slice(),
     );
-    let system_prompt = committed_subagent_config(&gcx, scope, ENRICHMENT_SUBAGENT_ID, Some(&config.model))
-        .await
-        .and_then(|c| c.messages.system_prompt)
-        .unwrap_or_else(|| {
-            "Search for relevant memories using the knowledge tool, then output JSON: \
+    let system_prompt =
+        committed_subagent_config(&gcx, scope, ENRICHMENT_SUBAGENT_ID, Some(&config.model))
+            .await
+            .and_then(|c| c.messages.system_prompt)
+            .unwrap_or_else(|| {
+                "Search for relevant memories using the knowledge tool, then output JSON: \
             {\"rewritten_text\": \"...\"}"
-                .to_string()
-        });
+                    .to_string()
+            });
 
     let messages = vec![
         ChatMessage {
@@ -2197,7 +2227,6 @@ pub async fn model_gather_and_rewrite(
             ..Default::default()
         },
     ];
-
 
     let result = run_subchat(gcx.clone(), messages, config)
         .await

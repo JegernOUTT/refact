@@ -32,7 +32,9 @@ async fn reads_report_resources_perf_setup_and_browser_settings() {
     assert_eq!(out[0]["pid"], std::process::id());
     assert!(out[0]["rss_bytes"].as_u64().unwrap() > 0);
     assert_eq!(out[1]["components"], json!([]));
-    assert!(out[1]["rollout_switches"].get("trajectory_writer_enabled").is_none());
+    assert!(out[1]["rollout_switches"]
+        .get("trajectory_writer_enabled")
+        .is_none());
     assert!(out[1]["queue_diagnostics"]["coverage"].is_object());
     assert_eq!(out[2]["configured"], false);
     let reasons = out[2]["reasons"].as_array().unwrap();
@@ -357,7 +359,11 @@ async fn session_status_says_when_the_variables_could_not_be_listed() {
     let (_dir, app, _) = fixture().await;
     run(&app, "def locals():\n    return {}").await;
     // The status reads the variables the last run's state save listed.
-    let saved = app.python_tool.registry.wait_for_state_publication("python-test").await;
+    let saved = app
+        .python_tool
+        .registry
+        .wait_for_state_publication("python-test")
+        .await;
     assert_eq!(saved, "saved");
     let m = run(
         &app,
@@ -381,7 +387,11 @@ async fn session_status_and_runs_describe_this_chat() {
     run(&app, "token = 'sk-abcdefghijklmnopqrstuvwxyz0123'\nn = 1").await;
     run(&app, "n = 2").await;
     // The status reads the variables the last run's state save listed.
-    let saved = app.python_tool.registry.wait_for_state_publication("python-test").await;
+    let saved = app
+        .python_tool
+        .registry
+        .wait_for_state_publication("python-test")
+        .await;
     assert_eq!(saved, "saved");
     let m = run(
         &app,

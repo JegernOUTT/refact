@@ -440,7 +440,10 @@ mod tests {
         .unwrap();
         assert_eq!(patch.model(), Some("provider/model"));
         assert_eq!(patch.mode(), Some("agent"));
-        assert_eq!(patch.as_json().get("auto_compression_cap"), Some(&Value::Null));
+        assert_eq!(
+            patch.as_json().get("auto_compression_cap"),
+            Some(&Value::Null)
+        );
         let mut thread = ThreadParams::default();
         thread.previous_response_id = Some("resp".into());
         assert!(apply_ordinary_patch(&mut thread, &patch));

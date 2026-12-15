@@ -51,10 +51,7 @@ fn call(id: &str, name: &str, arguments: &str) -> ChatToolCall {
     }
 }
 
-async fn paused_session(
-    chat_id: &str,
-    tool_call: ChatToolCall,
-) -> Arc<AMutex<ChatSession>> {
+async fn paused_session(chat_id: &str, tool_call: ChatToolCall) -> Arc<AMutex<ChatSession>> {
     let mut session = ChatSession::new(chat_id.into());
     session.add_message(ChatMessage {
         role: "assistant".into(),

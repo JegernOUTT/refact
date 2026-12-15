@@ -13,7 +13,12 @@ use crate::global_context::GlobalContext;
 
 /// Starts the board watcher of a running engine (refact-server's work topics do, with the bus).
 pub fn start_board_changes(gcx: &Arc<GlobalContext>) {
-    watch_board_changes(gcx, board_events().subscribe(), true, Duration::from_secs(30));
+    watch_board_changes(
+        gcx,
+        board_events().subscribe(),
+        true,
+        Duration::from_secs(30),
+    );
 }
 
 #[cfg(any(test, feature = "test-support"))]
@@ -44,7 +49,9 @@ pub fn watch_board_changes(
     #[cfg(any(test, feature = "test-support"))]
     let discarded = BOARD_RETRY_DISCARDED.try_with(Clone::clone).ok();
     #[cfg(any(test, feature = "test-support"))]
-    let contended = crate::tasks::board_lock::BOARD_LOCK_CONTENDED.try_with(Clone::clone).ok();
+    let contended = crate::tasks::board_lock::BOARD_LOCK_CONTENDED
+        .try_with(Clone::clone)
+        .ok();
     let shutdown = gcx.shutdown.clone();
     let listener = async move {
         let mut pending: HashMap<BoardKey, RetryBoard> = HashMap::new();
@@ -56,8 +63,11 @@ pub fn watch_board_changes(
             let Some(gcx) = weak.upgrade() else { return };
             let reconcile = gcx.task_card_states.reconcile_changed.clone();
             drop(gcx);
-            let next_check = pending.values().map(|retry| retry.due)
-                .min().map_or(global_check, |due| due.min(global_check));
+            let next_check = pending
+                .values()
+                .map(|retry| retry.due)
+                .min()
+                .map_or(global_check, |due| due.min(global_check));
             let received = if std::mem::take(&mut startup) {
                 Some(Err(tokio::sync::broadcast::error::RecvError::Lagged(0)))
             } else {
@@ -80,20 +90,31 @@ pub fn watch_board_changes(
                 return;
             }
             let roots = crate::files_correction::get_unscoped_project_dirs(gcx.clone())
-                .await.into_iter()
+                .await
+                .into_iter()
                 .map(crate::files_correction::canonicalize_normalized_path)
                 .collect::<Vec<_>>();
             let global = global_tasks_root(&gcx);
-            let local = roots.iter().map(|root| root.join(".refact/tasks")).collect::<HashSet<_>>();
-            let mut scan = local.difference(&known_local).cloned().collect::<HashSet<_>>();
+            let local = roots
+                .iter()
+                .map(|root| root.join(".refact/tasks"))
+                .collect::<HashSet<_>>();
+            let mut scan = local
+                .difference(&known_local)
+                .cloned()
+                .collect::<HashSet<_>>();
             known_local = local;
-            let allowed = known_local.iter().cloned()
-                .chain(std::iter::once(global.clone())).collect::<HashSet<_>>();
+            let allowed = known_local
+                .iter()
+                .cloned()
+                .chain(std::iter::once(global.clone()))
+                .collect::<HashSet<_>>();
             for dir in gcx.task_card_states.take_reconcile_requests() {
                 if let Some(root) = dir.parent().filter(|root| allowed.contains(*root)) {
                     if let Some(id) = task_for_board_event(&dir, root) {
                         ready.insert((root.to_path_buf(), id.to_owned()));
-                        if let Some(project) = crate::coordination::board_index::project_root(&dir) {
+                        if let Some(project) = crate::coordination::board_index::project_root(&dir)
+                        {
                             gcx.work_boards.mark_for_reload(project, Some(&dir));
                         }
                     }
@@ -101,7 +122,10 @@ pub fn watch_board_changes(
             }
             let now = tokio::time::Instant::now();
             match received {
-                Some(Ok(BoardEvent { path, removed })) => {
+                Some(Ok(BoardEvent {
+                    path,
+                    removed,
+                })) => {
                     for tasks in &allowed {
                         if path == *tasks || path == tasks.join("index.json") {
                             scan.insert(tasks.clone());
@@ -116,7 +140,8 @@ pub fn watch_board_changes(
                         } else if path == tasks || path == tasks.join("index.json") {
                             gcx.work_boards.mark_membership_for_reload(root);
                         } else if let Some(task) = task_for_board_event(&path, &tasks) {
-                            gcx.work_boards.mark_for_reload(root, Some(&tasks.join(task)));
+                            gcx.work_boards
+                                .mark_for_reload(root, Some(&tasks.join(task)));
                         }
                     }
                 }
@@ -153,9 +178,15 @@ pub fn watch_board_changes(
             ready.retain(|(root, _)| allowed.contains(root));
             if let Some(task) = next_board_refresh(&mut ready, &pending, now, &mut prefer_retry) {
                 reconcile_execution_board(
-                    &gcx, &closed, &shutdown, task, &mut pending,
-                    #[cfg(any(test, feature = "test-support"))] attempted.as_deref(),
-                ).await;
+                    &gcx,
+                    &closed,
+                    &shutdown,
+                    task,
+                    &mut pending,
+                    #[cfg(any(test, feature = "test-support"))]
+                    attempted.as_deref(),
+                )
+                .await;
             } else {
                 ready.retain(|task| !pending.contains_key(task));
             }
@@ -163,7 +194,10 @@ pub fn watch_board_changes(
     };
     #[cfg(any(test, feature = "test-support"))]
     if let Some(contended) = contended {
-        keyed::spawn(gcx, crate::tasks::board_lock::BOARD_LOCK_CONTENDED.scope(contended, listener));
+        keyed::spawn(
+            gcx,
+            crate::tasks::board_lock::BOARD_LOCK_CONTENDED.scope(contended, listener),
+        );
         return;
     }
     keyed::spawn(gcx, listener);
@@ -179,9 +213,18 @@ pub fn next_board_refresh(
     prefer_retry: &mut bool,
 ) -> Option<BoardKey> {
     let fresh = || ready.iter().find(|task| !pending.contains_key(*task));
-    let retry = || pending.iter().filter(|(_, retry)| retry.due <= now)
-        .min_by_key(|(_, retry)| retry.due).map(|(task, _)| task);
-    let selected = if *prefer_retry { retry().or_else(fresh) } else { fresh().or_else(retry) }?;
+    let retry = || {
+        pending
+            .iter()
+            .filter(|(_, retry)| retry.due <= now)
+            .min_by_key(|(_, retry)| retry.due)
+            .map(|(task, _)| task)
+    };
+    let selected = if *prefer_retry {
+        retry().or_else(fresh)
+    } else {
+        fresh().or_else(retry)
+    }?;
     let selected = selected.clone();
     *prefer_retry = !pending.contains_key(&selected);
     ready.shift_remove(&selected);
@@ -230,7 +273,9 @@ async fn reconcile_execution_board(
         ) => result,
     };
     match result {
-        Ok(()) => { pending.remove(&task); }
+        Ok(()) => {
+            pending.remove(&task);
+        }
         Err(ExecutionRefreshError::Invalid(error)) => {
             tracing::warn!(
                 task_id = %task.1, %error, "Task board refresh skipped: the board is invalid"
@@ -252,7 +297,14 @@ async fn reconcile_execution_board(
                     now
                 }
             };
-            pending.insert(task, RetryBoard { due: now + delay, delay, warned });
+            pending.insert(
+                task,
+                RetryBoard {
+                    due: now + delay,
+                    delay,
+                    warned,
+                },
+            );
         }
     }
     #[cfg(any(test, feature = "test-support"))]

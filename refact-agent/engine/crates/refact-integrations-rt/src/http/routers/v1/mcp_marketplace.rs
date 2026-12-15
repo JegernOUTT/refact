@@ -1852,7 +1852,11 @@ mod tests {
                 .body(axum::body::Body::from(body))
                 .unwrap()
         });
-        tokio::spawn(axum::Server::from_tcp(listener).unwrap().serve(app.into_make_service()));
+        tokio::spawn(
+            axum::Server::from_tcp(listener)
+                .unwrap()
+                .serve(app.into_make_service()),
+        );
         base
     }
 

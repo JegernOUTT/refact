@@ -672,7 +672,9 @@ pub async fn count_mcp_sessions(app: &AppState) -> u32 {
     }
 }
 
-pub async fn unavailable_mcp_sessions(gcx: &GlobalContext) -> (HashSet<String>, Vec<(String, String)>) {
+pub async fn unavailable_mcp_sessions(
+    gcx: &GlobalContext,
+) -> (HashSet<String>, Vec<(String, String)>) {
     match runtime() {
         Some(runtime) => runtime.unavailable_mcp_sessions(gcx).await,
         None => {

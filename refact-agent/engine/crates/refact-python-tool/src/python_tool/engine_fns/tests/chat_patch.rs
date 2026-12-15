@@ -69,19 +69,24 @@ fn spawn_call(app: &AppState, code: &str) -> tokio::task::JoinHandle<ChatMessage
     })
 }
 
-async fn approve_call(
-    app: &AppState,
-    code: &str,
-) -> (refact_chat_api::PythonEngineRequest, Value) {
+async fn approve_call(app: &AppState, code: &str) -> (refact_chat_api::PythonEngineRequest, Value) {
     let (preview, resume) = preview_gate(app);
     let task = spawn_call(app, code);
-    let request = tokio::time::timeout(BUDGET, preview).await.unwrap().unwrap();
+    let request = tokio::time::timeout(BUDGET, preview)
+        .await
+        .unwrap()
+        .unwrap();
     resume.send(()).unwrap();
     let message = finish(task).await;
-    let path = std::path::Path::new(message.extra["python"]["run_dir"].as_str().unwrap()).join("result.json");
-tokio::time::timeout(std::time::Duration::from_secs(10), async {
-        while !(path).exists() { tokio::time::sleep(std::time::Duration::from_millis(10)).await; }
-    }).await.unwrap();
+    let path = std::path::Path::new(message.extra["python"]["run_dir"].as_str().unwrap())
+        .join("result.json");
+    tokio::time::timeout(std::time::Duration::from_secs(10), async {
+        while !(path).exists() {
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .unwrap();
     (request, result(&message))
 }
 
@@ -300,7 +305,10 @@ async fn cancellation_before_apply_queues_nothing() {
     let before = texts(&*session(&app).await.lock().await);
     let (preview, resume) = preview_gate(&app);
     let task = spawn_call(&app, EDIT_FIRST);
-    tokio::time::timeout(BUDGET, preview).await.unwrap().unwrap();
+    tokio::time::timeout(BUDGET, preview)
+        .await
+        .unwrap()
+        .unwrap();
     drop(resume);
     finish(task).await;
     let session = session(&app).await;

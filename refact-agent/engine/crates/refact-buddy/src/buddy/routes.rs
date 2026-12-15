@@ -481,7 +481,11 @@ mod tests {
             "/buddy/approvals/current",
             "/buddy/approvals/chat/outcomes/request",
         ] {
-            assert_eq!(status(&router, "GET", uri).await, StatusCode::NOT_FOUND, "GET {uri}");
+            assert_eq!(
+                status(&router, "GET", uri).await,
+                StatusCode::NOT_FOUND,
+                "GET {uri}"
+            );
         }
         for uri in [
             "/buddy/settings",

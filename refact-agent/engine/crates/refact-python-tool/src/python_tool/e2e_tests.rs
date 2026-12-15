@@ -41,9 +41,14 @@ for action in ['read', 'exists', 'resolve', 'write']:
         pass
 sum([2, 3, 5])
 "#;
-    let (_, messages) = ToolPython::default().tool_execute(
-        ctx, &"pure-python".into(), &[("code".into(), serde_json::json!(script))].into(),
-    ).await.unwrap();
+    let (_, messages) = ToolPython::default()
+        .tool_execute(
+            ctx,
+            &"pure-python".into(),
+            &[("code".into(), serde_json::json!(script))].into(),
+        )
+        .await
+        .unwrap();
     let crate::call_validation::ContextEnum::ChatMessage(message) = &messages[0] else {
         panic!("expected a Python result");
     };
@@ -265,10 +270,15 @@ async fn preempting_an_attached_python_turn_does_not_deliver_or_wake_later() {
         panic!("expected one sender result: {messages:?}")
     };
     assert_eq!(sent.extra["python"]["status"], "completed", "{sent:?}");
-    let output = std::path::Path::new(sent.extra["python"]["run_dir"].as_str().unwrap()).join("result.json");
-tokio::time::timeout(std::time::Duration::from_secs(10), async {
-        while !(output).exists() { tokio::time::sleep(std::time::Duration::from_millis(10)).await; }
-    }).await.unwrap();
+    let output =
+        std::path::Path::new(sent.extra["python"]["run_dir"].as_str().unwrap()).join("result.json");
+    tokio::time::timeout(std::time::Duration::from_secs(10), async {
+        while !(output).exists() {
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .unwrap();
     let result: Value = serde_json::from_slice(
         &std::fs::read(
             std::path::Path::new(sent.extra["python"]["run_dir"].as_str().unwrap())

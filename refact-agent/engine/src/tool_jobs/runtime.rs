@@ -22,8 +22,10 @@ pub struct ScopedJobAuthorization {
 
 impl PartialEq for ScopedJobAuthorization {
     fn eq(&self, other: &Self) -> bool {
-        self.owner.ptr_eq(&other.owner) && self.binding == other.binding
-            && self.scope == other.scope && self.publication == other.publication
+        self.owner.ptr_eq(&other.owner)
+            && self.binding == other.binding
+            && self.scope == other.scope
+            && self.publication == other.publication
             && self.mode == other.mode
     }
 }
@@ -247,7 +249,10 @@ impl Record {
             let notice = undispatched_mcp_notice(self.receipt.binding.tool_call_id.clone());
             let notice_bytes = serialized_size(&notice);
             self.result = Some(notice);
-            (std::mem::replace(&mut self.result_bytes, notice_bytes), notice_bytes)
+            (
+                std::mem::replace(&mut self.result_bytes, notice_bytes),
+                notice_bytes,
+            )
         } else {
             (0, 0)
         }
@@ -339,8 +344,10 @@ impl Drop for ForegroundClaim {
                     }
                 }
             }
-            state.retained_bytes = state.retained_bytes
-                .saturating_sub(budget_adjustment.0).saturating_add(budget_adjustment.1);
+            state.retained_bytes = state
+                .retained_bytes
+                .saturating_sub(budget_adjustment.0)
+                .saturating_add(budget_adjustment.1);
             runtime.enforce_retention(&mut state);
         }
     }
@@ -579,7 +586,9 @@ impl JobRuntime {
                 }
                 changed.await;
             }
-        }).await.expect("tool-job acknowledgement did not settle");
+        })
+        .await
+        .expect("tool-job acknowledgement did not settle");
     }
 
     fn terminal_ref(record: &Record) -> TerminalRef {
@@ -633,22 +642,37 @@ impl JobRuntime {
         {
             return None;
         }
-        Some((JobBusStatus {
-            job_id: record.receipt.job_id.clone(),
-            chat_id: binding.chat_id.clone(),
-            tool_call_id: binding.tool_call_id.clone(),
-            tool_name: binding.tool_name.clone(),
-            model: binding.model.clone(),
-            turn_id: binding.turn_id.clone(),
-            status: record.status,
-            revision: record.revision,
-        }, binding.scope_keys.clone()))
+        Some((
+            JobBusStatus {
+                job_id: record.receipt.job_id.clone(),
+                chat_id: binding.chat_id.clone(),
+                tool_call_id: binding.tool_call_id.clone(),
+                tool_name: binding.tool_name.clone(),
+                model: binding.model.clone(),
+                turn_id: binding.turn_id.clone(),
+                status: record.status,
+                revision: record.revision,
+            },
+            binding.scope_keys.clone(),
+        ))
     }
 
     pub fn bus_job_ids(&self) -> Vec<(String, String)> {
-        self.state.lock().unwrap_or_else(|error| error.into_inner()).records.values()
-            .filter(|record| !record.claiming && matches!(record.owner, Owner::Background | Owner::InternalReadiness))
-            .map(|record| (record.receipt.binding.chat_id.clone(), record.receipt.job_id.clone()))
+        self.state
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .records
+            .values()
+            .filter(|record| {
+                !record.claiming
+                    && matches!(record.owner, Owner::Background | Owner::InternalReadiness)
+            })
+            .map(|record| {
+                (
+                    record.receipt.binding.chat_id.clone(),
+                    record.receipt.job_id.clone(),
+                )
+            })
             .collect()
     }
 
@@ -695,8 +719,10 @@ impl JobRuntime {
         Make: FnOnce(Arc<AtomicBool>) -> F,
     {
         let budget = self.inline_budget(budget);
-        self.submit_owned(binding, budget, false, false, None, None, |flag, _| make(flag))
-            .await
+        self.submit_owned(binding, budget, false, false, None, None, |flag, _| {
+            make(flag)
+        })
+        .await
     }
 
     pub(crate) async fn submit_with_cancellation<F, Make>(
@@ -736,7 +762,16 @@ impl JobRuntime {
         F: Future<Output = (JobStatus, JobResult)> + Send + 'static,
         Make: FnOnce(Arc<AtomicBool>, CancellationToken) -> F,
     {
-        self.submit_owned(binding, None, false, true, Some((abort, shutdown)), None, make).await
+        self.submit_owned(
+            binding,
+            None,
+            false,
+            true,
+            Some((abort, shutdown)),
+            None,
+            make,
+        )
+        .await
     }
 
     #[cfg(any(test, feature = "test-support"))]
@@ -750,7 +785,9 @@ impl JobRuntime {
         Make: FnOnce(Arc<AtomicBool>) -> F,
     {
         match self
-            .submit_owned(binding, None, false, false, None, None, |flag, _| make(flag))
+            .submit_owned(binding, None, false, false, None, None, |flag, _| {
+                make(flag)
+            })
             .await?
         {
             Submission::Accepted(receipt) => Ok(receipt),
@@ -871,10 +908,11 @@ impl JobRuntime {
                     "tool invocation already owned; inspect existing result, do not replay".into(),
                 );
             }
-            let lease = match self
-                .scopes
-                .acquire_with_cancellation(&receipt.binding.scope_keys, cancel.clone(), Some(job_cancellation.clone()))
-            {
+            let lease = match self.scopes.acquire_with_cancellation(
+                &receipt.binding.scope_keys,
+                cancel.clone(),
+                Some(job_cancellation.clone()),
+            ) {
                 Ok(lease) => lease,
                 Err(super::scope::ScopeChangeError::Busy) => continue,
                 Err(error) => return Err(self.scope_error(error)),
@@ -916,66 +954,69 @@ impl JobRuntime {
             let id = job_id.clone();
             // Construction itself may perform effects and panic. Keep that
             // failure inside the same owned terminal path as a polling panic.
-            let future =
-                std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| make(cancel.clone(), job_cancellation.clone())));
+            let future = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                make(cancel.clone(), job_cancellation.clone())
+            }));
             let proxy = receipt.binding.tool_name == "mcp_call";
-            let task = tokio::spawn(MCP_JOB_DISPATCH.scope(proxy.then(Default::default), async move {
-                use futures::FutureExt;
-                let completed = match future {
-                    Ok(future) => std::panic::AssertUnwindSafe(future).catch_unwind().await,
-                    Err(panic) => Err(panic),
-                };
-                let mcp_dispatch = MCP_JOB_DISPATCH.with(|slot| {
-                    slot.as_ref().map(|slot| slot.take())
-                });
-                drop(lease);
-                let Some(runtime) = runtime.upgrade() else {
-                    return;
-                };
-                let (mut status, result) = match completed {
-                    Ok(value) => value,
-                    Err(_) => (
-                        JobStatus::Unknown,
-                        JobResult {
-                            had_corrections: false,
-                            messages: vec![],
-                            context_files: vec![],
-                        },
-                    ),
-                };
-                if !status.terminal() {
-                    status = JobStatus::Unknown;
-                }
-                let result_bytes = serialized_size(&result);
-                let _transition = runtime.transition.lock().await;
-                let mut state = runtime.state.lock().unwrap_or_else(|e| e.into_inner());
-                state.finished += 1;
-                let finished = state.finished;
-                let mut retained = 0;
-                if let Some(record) = state.records.get_mut(&id) {
-                    if !record.status.terminal() {
-                        record.status = status;
-                        record.mcp_dispatch = mcp_dispatch;
-                        record.result = Some(result);
-                        record.result_bytes = result_bytes;
-                        record.finished = finished;
-                        if record.owner == Owner::Background {
-                            record.sanitize_on_detach();
-                        }
-                        retained = record.result_bytes;
-                        record.revision += 1;
-                        runtime.status_changed(record);
-                        if record.owner == Owner::Background {
-                            let _ = runtime.events.send(Self::event(record));
+            let task = tokio::spawn(MCP_JOB_DISPATCH.scope(
+                proxy.then(Default::default),
+                async move {
+                    use futures::FutureExt;
+                    let completed = match future {
+                        Ok(future) => std::panic::AssertUnwindSafe(future).catch_unwind().await,
+                        Err(panic) => Err(panic),
+                    };
+                    let mcp_dispatch =
+                        MCP_JOB_DISPATCH.with(|slot| slot.as_ref().map(|slot| slot.take()));
+                    drop(lease);
+                    let Some(runtime) = runtime.upgrade() else {
+                        return;
+                    };
+                    let (mut status, result) = match completed {
+                        Ok(value) => value,
+                        Err(_) => (
+                            JobStatus::Unknown,
+                            JobResult {
+                                had_corrections: false,
+                                messages: vec![],
+                                context_files: vec![],
+                            },
+                        ),
+                    };
+                    if !status.terminal() {
+                        status = JobStatus::Unknown;
+                    }
+                    let result_bytes = serialized_size(&result);
+                    let _transition = runtime.transition.lock().await;
+                    let mut state = runtime.state.lock().unwrap_or_else(|e| e.into_inner());
+                    state.finished += 1;
+                    let finished = state.finished;
+                    let mut retained = 0;
+                    if let Some(record) = state.records.get_mut(&id) {
+                        if !record.status.terminal() {
+                            record.status = status;
+                            record.mcp_dispatch = mcp_dispatch;
+                            record.result = Some(result);
+                            record.result_bytes = result_bytes;
+                            record.finished = finished;
+                            if record.owner == Owner::Background {
+                                record.sanitize_on_detach();
+                            }
+                            retained = record.result_bytes;
+                            record.revision += 1;
+                            runtime.status_changed(record);
+                            if record.owner == Owner::Background {
+                                let _ = runtime.events.send(Self::event(record));
+                            }
                         }
                     }
-                }
-                state.retained_bytes = state.retained_bytes.saturating_add(retained);
-                runtime.enforce_retention(&mut state);
-                drop(state);
-                runtime.changed.notify_waiters();
-                let _ = tx.send(());
-            }));
+                    state.retained_bytes = state.retained_bytes.saturating_add(retained);
+                    runtime.enforce_retention(&mut state);
+                    drop(state);
+                    runtime.changed.notify_waiters();
+                    let _ = tx.send(());
+                },
+            ));
             state.records.get_mut(&job_id).expect("inserted job").task = Some(task);
         }
         drop(transition);
@@ -1026,8 +1067,10 @@ impl JobRuntime {
             self.status_changed(record);
             Submission::Accepted(receipt)
         };
-        state.retained_bytes = state.retained_bytes
-            .saturating_sub(budget_adjustment.0).saturating_add(budget_adjustment.1);
+        state.retained_bytes = state
+            .retained_bytes
+            .saturating_sub(budget_adjustment.0)
+            .saturating_add(budget_adjustment.1);
         self.enforce_retention(&mut state);
         Ok(submission)
     }
@@ -1061,7 +1104,12 @@ impl JobRuntime {
             .is_some_and(|record| record.receipt.binding.chat_id == chat_id)
     }
 
-    pub(crate) fn mcp_dispatch(&self, chat_id: &str, job_id: &str, revision: u64) -> Option<McpJobDispatch> {
+    pub(crate) fn mcp_dispatch(
+        &self,
+        chat_id: &str,
+        job_id: &str,
+        revision: u64,
+    ) -> Option<McpJobDispatch> {
         let state = self.state.lock().unwrap_or_else(|e| e.into_inner());
         let record = state.records.get(job_id)?;
         if record.receipt.binding.chat_id != chat_id || record.revision != revision {
@@ -1084,13 +1132,15 @@ impl JobRuntime {
             receipt: record.receipt.clone(),
             status: record.status,
             revision: record.revision,
-            result: if for_inspection && record.owner != Owner::Background
+            result: if for_inspection
+                && record.owner != Owner::Background
                 && matches!(record.mcp_dispatch, Some(McpJobDispatch::NotDispatched))
                 && record.status != JobStatus::Succeeded
             {
-                record.result.as_ref().map(|_| {
-                    undispatched_mcp_notice(record.receipt.binding.tool_call_id.clone())
-                })
+                record
+                    .result
+                    .as_ref()
+                    .map(|_| undispatched_mcp_notice(record.receipt.binding.tool_call_id.clone()))
             } else {
                 record.result.clone()
             },
@@ -1139,7 +1189,11 @@ impl JobRuntime {
 
     /// Broadcast is only a wake hint. Retained terminal records are the source
     /// of truth, including completion-before-subscribe and lagged receivers.
-    pub(crate) fn background_terminal_ref(&self, chat_id: &str, job_id: &str) -> Option<TerminalRef> {
+    pub(crate) fn background_terminal_ref(
+        &self,
+        chat_id: &str,
+        job_id: &str,
+    ) -> Option<TerminalRef> {
         let state = self.state.lock().unwrap_or_else(|e| e.into_inner());
         state
             .records
@@ -1313,7 +1367,10 @@ mod tests {
         runtime.set_test_inline_budget(None);
         assert_eq!(runtime.inline_budget(budget), None);
         runtime.set_test_inline_budget(Some(Duration::from_millis(5)));
-        assert_eq!(runtime.inline_budget(budget), Some(Duration::from_millis(5)));
+        assert_eq!(
+            runtime.inline_budget(budget),
+            Some(Duration::from_millis(5))
+        );
     }
 
     fn result() -> JobResult {
@@ -1327,13 +1384,30 @@ mod tests {
     #[tokio::test]
     async fn inline_undispatched_mcp_keeps_original_diagnostic_and_corrections() {
         let runtime = JobRuntime::new(4, 65536);
-        let binding = JobBinding { tool_name: "mcp_call".into(), ..binding() };
-        let submission = runtime.submit(binding, Duration::from_secs(60), |_| async {
-            (JobStatus::Failed, JobResult { had_corrections: true, ..result() })
-        }).await.unwrap();
-        let Submission::Inline(result) = submission else { panic!("expected inline failure") };
+        let binding = JobBinding {
+            tool_name: "mcp_call".into(),
+            ..binding()
+        };
+        let submission = runtime
+            .submit(binding, Duration::from_secs(60), |_| async {
+                (
+                    JobStatus::Failed,
+                    JobResult {
+                        had_corrections: true,
+                        ..result()
+                    },
+                )
+            })
+            .await
+            .unwrap();
+        let Submission::Inline(result) = submission else {
+            panic!("expected inline failure")
+        };
         assert!(result.had_corrections);
-        assert_eq!(result.messages[0].content.content_text_only(), "plain, not JSON");
+        assert_eq!(
+            result.messages[0].content.content_text_only(),
+            "plain, not JSON"
+        );
         assert!(runtime.background_terminal_refs().is_empty());
         runtime.shutdown().await;
     }
@@ -1462,7 +1536,10 @@ mod tests {
         let (entered, entered_rx) = oneshot::channel();
         let (finish, finish_rx) = oneshot::channel();
         let submit = runtime.submit_unbounded_with_cancellation(
-            binding(), abort.clone(), CancellationToken::new(), move |cancel, _| async move {
+            binding(),
+            abort.clone(),
+            CancellationToken::new(),
+            move |cancel, _| async move {
                 entered.send(cancel).unwrap();
                 finish_rx.await.unwrap();
                 (JobStatus::Cancelled, result())
@@ -1678,31 +1755,41 @@ mod tests {
         let (enter, entered) = oneshot::channel();
         let nested_runtime = runtime.clone();
         let outer = runtime
-            .submit_owned(binding(), None, false, false, None, None, move |_, outer_cancel| async move {
-                entered.await.unwrap();
-                let mut nested_binding = binding();
-                nested_binding.tool_call_id = "nested".into();
-                let nested = nested_runtime
-                    .submit_with_cancellation(
-                        nested_binding,
-                        Duration::ZERO,
-                        outer_cancel,
-                        CancellationToken::new(),
-                        None,
-                        |_, _| async {
-                            panic!("cancelled nested admission must not execute");
-                        },
-                    )
-                    .await;
-                assert!(nested
-                    .err()
-                    .unwrap()
-                    .contains("Aborted while waiting for tool admission"));
-                (JobStatus::Cancelled, result())
-            })
+            .submit_owned(
+                binding(),
+                None,
+                false,
+                false,
+                None,
+                None,
+                move |_, outer_cancel| async move {
+                    entered.await.unwrap();
+                    let mut nested_binding = binding();
+                    nested_binding.tool_call_id = "nested".into();
+                    let nested = nested_runtime
+                        .submit_with_cancellation(
+                            nested_binding,
+                            Duration::ZERO,
+                            outer_cancel,
+                            CancellationToken::new(),
+                            None,
+                            |_, _| async {
+                                panic!("cancelled nested admission must not execute");
+                            },
+                        )
+                        .await;
+                    assert!(nested
+                        .err()
+                        .unwrap()
+                        .contains("Aborted while waiting for tool admission"));
+                    (JobStatus::Cancelled, result())
+                },
+            )
             .await
             .unwrap();
-        let Submission::Accepted(outer) = outer else { panic!("background receipt required") };
+        let Submission::Accepted(outer) = outer else {
+            panic!("background receipt required")
+        };
         let keys = binding().scope_keys;
         let mut fence = Box::pin(runtime.scopes.begin_scope_change(&keys));
         assert!(futures::poll!(&mut fence).is_pending());
@@ -2311,7 +2398,9 @@ mod tests {
         let runtime = JobRuntime::with_limits("/project".into(), 64, usize::MAX, 3, 4);
         let first = finish_background(&runtime, "first", 1).await;
         let second = finish_background(&runtime, "second", 1).await;
-        assert!(runtime.background_terminal_refs_for_chat("other").is_empty());
+        assert!(runtime
+            .background_terminal_refs_for_chat("other")
+            .is_empty());
         assert!(runtime
             .background_terminal_ref("other", &first.receipt.job_id)
             .is_none());

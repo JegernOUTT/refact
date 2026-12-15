@@ -1014,7 +1014,12 @@ impl BackgroundAgentRegistry {
         let mut updated = records
             .get(&setup.record.agent_id)
             .cloned()
-            .ok_or_else(|| failure("child unavailable; published checkout setup retained".into(), true))?;
+            .ok_or_else(|| {
+                failure(
+                    "child unavailable; published checkout setup retained".into(),
+                    true,
+                )
+            })?;
         updated.worktree_id = Some(worktree_id);
         updated.worktree_branch = worktree_branch;
         touch_record(&mut updated, Utc::now());
@@ -2378,10 +2383,7 @@ impl BackgroundAgentRegistry {
         id: &str,
     ) -> DeliveryCancellation {
         let fence = {
-            let mut under_way = self
-                .cancellations
-                .lock()
-                .unwrap_or_else(|e| e.into_inner());
+            let mut under_way = self.cancellations.lock().unwrap_or_else(|e| e.into_inner());
             under_way.retain(|_, fence| fence.strong_count() > 0);
             let key = (agent_id.to_string(), id.to_string());
             match under_way.get(&key).and_then(std::sync::Weak::upgrade) {
@@ -2600,7 +2602,11 @@ impl BackgroundAgentRegistry {
         }
         self.update_record(agent_id, |record, _| {
             // Follow-up input kept for the agent's next run is edited the same way.
-            let queue = if record.pending_deliveries.iter().any(|delivery| delivery.id == id) {
+            let queue = if record
+                .pending_deliveries
+                .iter()
+                .any(|delivery| delivery.id == id)
+            {
                 &mut record.pending_deliveries
             } else {
                 &mut record.followups
@@ -2773,7 +2779,10 @@ impl BackgroundAgentRegistry {
             })
             .cloned()
             .collect::<Vec<_>>();
-        let ids = deliveries.iter().map(|delivery| delivery.id.clone()).collect::<Vec<_>>();
+        let ids = deliveries
+            .iter()
+            .map(|delivery| delivery.id.clone())
+            .collect::<Vec<_>>();
         let wake = deliveries.iter().any(|delivery| delivery.wake);
         let result = apply(deliveries)?;
         state.claimed.extend(ids);
@@ -2851,9 +2860,13 @@ impl BackgroundAgentRegistry {
         agent_id: &str,
         idle: bool,
     ) -> Result<Vec<PendingDelivery>, String> {
-        self.claim_pending_deliveries(agent_id, false, None, |delivery| {
-            idle || delivery.push != PushMode::WhenIdle
-        }, Ok)
+        self.claim_pending_deliveries(
+            agent_id,
+            false,
+            None,
+            |delivery| idle || delivery.push != PushMode::WhenIdle,
+            Ok,
+        )
         .await
     }
 
@@ -2875,9 +2888,13 @@ impl BackgroundAgentRegistry {
         incarnation: Uuid,
         apply: impl FnOnce(Vec<PendingDelivery>) -> Result<R, String>,
     ) -> Result<R, String> {
-        self.claim_pending_deliveries(agent_id, finish, Some(incarnation), |delivery| {
-            idle || finish || delivery.push != PushMode::WhenIdle
-        }, apply)
+        self.claim_pending_deliveries(
+            agent_id,
+            finish,
+            Some(incarnation),
+            |delivery| idle || finish || delivery.push != PushMode::WhenIdle,
+            apply,
+        )
         .await
     }
 
@@ -3715,13 +3732,19 @@ mod tests {
             .await
             .unwrap();
         let stopped = registry.get_any(&record.agent_id).await.unwrap();
-        assert!(stopped.followups.iter().any(|delivery| delivery.id == followup.id));
+        assert!(stopped
+            .followups
+            .iter()
+            .any(|delivery| delivery.id == followup.id));
 
         // The cancellation read the stopped run and is held before its transaction.
         let (entered, release) = cancel_gate::arm(&followup.id);
         let cancel = tokio::spawn({
-            let (registry, agent_id, id) =
-                (registry.clone(), record.agent_id.clone(), followup.id.clone());
+            let (registry, agent_id, id) = (
+                registry.clone(),
+                record.agent_id.clone(),
+                followup.id.clone(),
+            );
             async move { registry.cancel_delivery(&agent_id, &id, false).await }
         });
         tokio::time::timeout(Duration::from_secs(5), entered.notified())
@@ -3733,7 +3756,10 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(reopened.run_generation, stopped.run_generation + 1);
-        let taken = registry.drain_deliveries(&record.agent_id, true).await.unwrap();
+        let taken = registry
+            .drain_deliveries(&record.agent_id, true)
+            .await
+            .unwrap();
         assert!(taken.iter().any(|delivery| delivery.id == followup.id));
         release.notify_one();
 
@@ -3743,10 +3769,15 @@ mod tests {
             .await
             .expect("the cancellation ended")
             .unwrap();
-        assert_eq!(cancelled, Err("delivery is already being applied".to_string()));
-        assert!(!registry
-            .is_delivery_cancelled(&record.agent_id, &followup.id)
-            .await);
+        assert_eq!(
+            cancelled,
+            Err("delivery is already being applied".to_string())
+        );
+        assert!(
+            !registry
+                .is_delivery_cancelled(&record.agent_id, &followup.id)
+                .await
+        );
         assert!(registry
             .pending_deliveries(&record.agent_id)
             .await
@@ -4440,20 +4471,36 @@ mod tests {
         let mut first = delivery(PushMode::Append);
         first.wake = false;
         first.set_ttl_secs(3600);
-        registry.enqueue_delivery(agent_id, first.clone()).await.unwrap();
+        registry
+            .enqueue_delivery(agent_id, first.clone())
+            .await
+            .unwrap();
         let incarnation = Uuid::new_v4();
-        let refused = registry.apply_session_deliveries(agent_id, true, true, incarnation, |batch| {
-            assert_eq!(batch, vec![first.clone()]);
-            Err::<(), _>("owner changed".to_string())
-        }).await;
+        let refused = registry
+            .apply_session_deliveries(agent_id, true, true, incarnation, |batch| {
+                assert_eq!(batch, vec![first.clone()]);
+                Err::<(), _>("owner changed".to_string())
+            })
+            .await;
         assert_eq!(refused, Err("owner changed".to_string()));
         let second = PendingDelivery::new(first.messages.clone(), PushMode::Append, "later", false);
-        registry.enqueue_delivery(agent_id, second.clone()).await.unwrap();
-        let applied = registry.apply_session_deliveries(agent_id, true, true, incarnation, Ok)
-            .await.unwrap();
-        assert_eq!(applied.iter().map(|mail| &mail.id).collect::<Vec<_>>(), vec![&first.id, &second.id]);
-        assert!(registry.apply_session_deliveries(agent_id, true, false, incarnation, Ok)
-            .await.unwrap().is_empty());
+        registry
+            .enqueue_delivery(agent_id, second.clone())
+            .await
+            .unwrap();
+        let applied = registry
+            .apply_session_deliveries(agent_id, true, true, incarnation, Ok)
+            .await
+            .unwrap();
+        assert_eq!(
+            applied.iter().map(|mail| &mail.id).collect::<Vec<_>>(),
+            vec![&first.id, &second.id]
+        );
+        assert!(registry
+            .apply_session_deliveries(agent_id, true, false, incarnation, Ok)
+            .await
+            .unwrap()
+            .is_empty());
     }
 
     #[tokio::test]

@@ -179,7 +179,10 @@ pub async fn wait_for_agent_abort(
         session.apply_priority_abort();
         session.close_event_channel();
         session.queue_notify.notify_waiters();
-        (session.queue_processor_running.clone(), session.state_changed.clone())
+        (
+            session.queue_processor_running.clone(),
+            session.state_changed.clone(),
+        )
     };
 
     let deadline = tokio::time::Instant::now() + timeout;
@@ -284,14 +287,17 @@ pub(crate) async fn wait_for_agent_stop(
     chat_facade: &dyn refact_runtime_api::ChatSessionFacade,
     chat_id: &str,
 ) -> Result<(), String> {
-    tokio::time::timeout(CANCEL_AGENT_STOP_TIMEOUT, chat_facade.wait_for_session_not_running(chat_id))
-        .await
-        .map_err(|_| {
-            format!(
-                "abort requested; agent still running after {} s",
-                CANCEL_AGENT_STOP_TIMEOUT.as_secs()
-            )
-        })?
+    tokio::time::timeout(
+        CANCEL_AGENT_STOP_TIMEOUT,
+        chat_facade.wait_for_session_not_running(chat_id),
+    )
+    .await
+    .map_err(|_| {
+        format!(
+            "abort requested; agent still running after {} s",
+            CANCEL_AGENT_STOP_TIMEOUT.as_secs()
+        )
+    })?
 }
 
 pub async fn resolve_agent_model(

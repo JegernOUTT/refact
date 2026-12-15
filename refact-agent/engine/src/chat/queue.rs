@@ -427,9 +427,7 @@ async fn native_guard_root(
     if guard.is_none() {
         return None;
     }
-    crate::chat::native_decisions::decision_root(app)
-        .await
-        .ok()
+    crate::chat::native_decisions::decision_root(app).await.ok()
 }
 
 fn command_triggers_generation(cmd: &ChatCommand) -> bool {
@@ -1758,7 +1756,9 @@ pub async fn queue_compression_first_reply(
     expected_scope: &crate::yaml_configs::mode_scope::ModeScope,
 ) -> Result<(), String> {
     use futures::FutureExt;
-    queue_compression_first_reply_body(app, child_id, parent_id, expected_scope).boxed().await
+    queue_compression_first_reply_body(app, child_id, parent_id, expected_scope)
+        .boxed()
+        .await
 }
 
 async fn queue_compression_first_reply_body(
@@ -1767,9 +1767,10 @@ async fn queue_compression_first_reply_body(
     parent_id: &str,
     expected_scope: &crate::yaml_configs::mode_scope::ModeScope,
 ) -> Result<(), String> {
-    let child = super::get_or_create_session_with_trajectory(
-        app.clone(), &app.chat.sessions, child_id,
-    ).await.map_err(|error| error.to_string())?;
+    let child =
+        super::get_or_create_session_with_trajectory(app.clone(), &app.chat.sessions, child_id)
+            .await
+            .map_err(|error| error.to_string())?;
     let request = CommandRequest {
         author: None,
         client_request_id: format!("compression-start-{child_id}"),
@@ -1783,7 +1784,10 @@ async fn queue_compression_first_reply_body(
         return Err("The saved continuation's project scope changed before its first reply".into());
     }
     let mut session = child.lock().await;
-    if session.recent_request_ids_set.contains(&request.client_request_id) {
+    if session
+        .recent_request_ids_set
+        .contains(&request.client_request_id)
+    {
         return Ok(());
     }
     if guarded_retry_blocked_at_dispatch(&session)
@@ -1797,7 +1801,7 @@ async fn queue_compression_first_reply_body(
         return Err("The saved continuation changed before its first reply could start".into());
     }
     match session.enqueue_command(request) {
-        EnqueueCommandOutcome::Accepted => {},
+        EnqueueCommandOutcome::Accepted => {}
         EnqueueCommandOutcome::Duplicate => return Ok(()),
         _ => return Err("Couldn't queue the saved continuation's first reply".into()),
     }
@@ -1981,7 +1985,9 @@ pub struct SelectedCommand {
     waiter: Option<Pin<Box<dyn std::future::Future<Output = ()> + Send>>>,
 }
 
-pub async fn select_next_command(session_arc: &Arc<AMutex<ChatSession>>) -> Option<SelectedCommand> {
+pub async fn select_next_command(
+    session_arc: &Arc<AMutex<ChatSession>>,
+) -> Option<SelectedCommand> {
     let mut session = session_arc.lock().await;
 
     if session.closed {
@@ -3472,7 +3478,6 @@ mod tests {
         assert!(target.project_goal_custody.is_some());
     }
 
-
     #[test]
     fn errors_retain_all_extra_through_restore_and_branch() {
         let mut error = super::super::diagnostics::make_ui_only_error_message("expired token");
@@ -3645,36 +3650,71 @@ mod tests {
         paused.tool_calls = Some(vec![serde_json::from_value(json!({
             "id": CALL_ID, "type": "function",
             "function": {"name": "activate_skill", "arguments": "{}"},
-        })).unwrap()]);
+        }))
+        .unwrap()]);
         live.add_message(paused);
-        live.set_paused_with_reasons_and_auto_approved(vec![PauseReason {
-            reason_type: "confirmation".into(), tool_name: "activate_skill".into(),
-            command: "activate_skill".into(), rule: "ask".into(),
-            tool_call_id: CALL_ID.into(), integr_config_path: None,
-        }], vec![], Some(index));
+        live.set_paused_with_reasons_and_auto_approved(
+            vec![PauseReason {
+                reason_type: "confirmation".into(),
+                tool_name: "activate_skill".into(),
+                command: "activate_skill".into(),
+                rule: "ask".into(),
+                tool_call_id: CALL_ID.into(),
+                integr_config_path: None,
+            }],
+            vec![],
+            Some(index),
+        );
         let session = Arc::new(AMutex::new(live));
-        app.chat.sessions.write().await.insert(chat.clone(), session.clone());
+        app.chat
+            .sessions
+            .write()
+            .await
+            .insert(chat.clone(), session.clone());
         // Suppress only the next model request; the real queue still handles the
         // decision, dispatches the tool, and merges its accepted receipt.
         app.runtime.shutdown_flag.store(true, Ordering::Release);
         let timeout = std::time::Duration::from_secs(15);
-        tokio::time::timeout(timeout, handle_regular_tool_decisions(
-            app.clone(), session.clone(), &[ToolDecisionItem {
-                tool_call_id: CALL_ID.into(), accepted: true,
-            }], &HashMap::new(), None, "confirm-once", None, None,
-        )).await.unwrap();
+        tokio::time::timeout(
+            timeout,
+            handle_regular_tool_decisions(
+                app.clone(),
+                session.clone(),
+                &[ToolDecisionItem {
+                    tool_call_id: CALL_ID.into(),
+                    accepted: true,
+                }],
+                &HashMap::new(),
+                None,
+                "confirm-once",
+                None,
+                None,
+            ),
+        )
+        .await
+        .unwrap();
         let job_id = {
             let live = session.lock().await;
-            let receipt = live.messages.iter().find_map(|message| {
-                message.extra.get("tool_job").filter(|meta| meta["status"] == "accepted")
-            }).expect("the confirmed tool was admitted by the real producer");
+            let receipt = live
+                .messages
+                .iter()
+                .find_map(|message| {
+                    message
+                        .extra
+                        .get("tool_job")
+                        .filter(|meta| meta["status"] == "accepted")
+                })
+                .expect("the confirmed tool was admitted by the real producer");
             receipt["job_id"].as_str().unwrap().to_owned()
         };
         let binding = runtime.get(&chat, &job_id).unwrap().receipt.binding;
         assert_eq!(binding.tool_call_id, CALL_ID);
         assert_eq!(binding.turn_id, TURN_ID);
         tokio::time::timeout(timeout, barrier.wait()).await.unwrap();
-        tokio::time::timeout(timeout, runtime.wait_terminal(&chat, &job_id)).await.unwrap().unwrap();
+        tokio::time::timeout(timeout, runtime.wait_terminal(&chat, &job_id))
+            .await
+            .unwrap()
+            .unwrap();
         runtime.shutdown().await;
     }
 
@@ -5296,7 +5336,9 @@ mod tests {
         let task_dir = crate::tasks::storage::find_task_dir(app.gcx.clone(), &task_id)
             .await
             .unwrap();
-        let held_board = crate::tasks::board_lock::acquire_board(&task_dir).await.unwrap();
+        let held_board = crate::tasks::board_lock::acquire_board(&task_dir)
+            .await
+            .unwrap();
         let started = Arc::new(tokio::sync::Notify::new());
         let refresh = tokio::spawn(crate::tasks::board_lock::BOARD_LOCK_CONTENDED.scope(
             started.clone(),
@@ -5320,7 +5362,11 @@ mod tests {
             json!({"content": "Send while the board is refreshing"}),
         );
         crate::chat::enqueue_live_test_send(&app, &session, request).await;
-        let selected = select_next_command(&session).await.unwrap().command.unwrap();
+        let selected = select_next_command(&session)
+            .await
+            .unwrap()
+            .command
+            .unwrap();
         tokio::time::timeout(
             std::time::Duration::from_secs(5),
             command_handlers::handle_queue_command(app.clone(), session.clone(), selected),
@@ -5337,7 +5383,10 @@ mod tests {
         crate::tasks::admission::end(&chat_id).await;
         server.abort();
         assert!(appended, "a blocked board refresh rejected the queued send");
-        assert_eq!(dispatched, 1, "send must dispatch during the blocked refresh");
+        assert_eq!(
+            dispatched, 1,
+            "send must dispatch during the blocked refresh"
+        );
     }
 
     #[tokio::test]
@@ -5350,17 +5399,27 @@ mod tests {
             let (chat_id, id, root) = {
                 let mut session = session.lock().await;
                 session.messages.pop().unwrap();
-                (session.chat_id.clone(), session.thread.task_meta.as_ref().unwrap().task_id.clone(),
-                    session.work_project_root.clone().unwrap())
+                (
+                    session.chat_id.clone(),
+                    session.thread.task_meta.as_ref().unwrap().task_id.clone(),
+                    session.work_project_root.clone().unwrap(),
+                )
             };
             let dir = storage::find_task_dir(app.gcx.clone(), &id).await.unwrap();
             let (rows, unavailable) = app.gcx.work_boards.rows(&root).await;
             assert!(!unavailable && !rows.is_empty());
-            let revision = app.gcx.task_card_states.execution_board(&app.gcx.config_dir, Some(&root), &id)
-                .unwrap().rev;
+            let revision = app
+                .gcx
+                .task_card_states
+                .execution_board(&app.gcx.config_dir, Some(&root), &id)
+                .unwrap()
+                .rev;
             crate::tasks::admission::reserve(&app, &chat_id, "restore-project", "restore-root", 0)
-                .await.unwrap();
-            crate::tasks::admission::wait_for_permit(&chat_id).await.unwrap();
+                .await
+                .unwrap();
+            crate::tasks::admission::wait_for_permit(&chat_id)
+                .await
+                .unwrap();
             let entered = Arc::new(tokio::sync::Notify::new());
             let resume = Arc::new(tokio::sync::Notify::new());
             let work = tokio::spawn({
@@ -5370,49 +5429,103 @@ mod tests {
                 let gate = (entered.clone(), resume.clone());
                 async move {
                     if writing {
-                        storage::BOARD_AFTER_WRITE.scope(gate, storage::update_board_atomic(gcx, &id, |board| {
-                            board.cards[0].title = "Attempted write".to_owned();
-                            Ok(())
-                        })).await.unwrap();
+                        storage::BOARD_AFTER_WRITE
+                            .scope(
+                                gate,
+                                storage::update_board_atomic(gcx, &id, |board| {
+                                    board.cards[0].title = "Attempted write".to_owned();
+                                    Ok(())
+                                }),
+                            )
+                            .await
+                            .unwrap();
                     } else {
-                        storage::REFRESH_BOARD_READ_GATE.scope(gate,
-                            storage::test_load_bound_board(gcx, &root, &id)).await;
+                        storage::REFRESH_BOARD_READ_GATE
+                            .scope(gate, storage::test_load_bound_board(gcx, &root, &id))
+                            .await;
                     }
                 }
             });
-            tokio::time::timeout(std::time::Duration::from_secs(5), entered.notified()).await.unwrap();
-            let mut replacement = storage::load_board_unlocked(app.gcx.clone(), &id).await.unwrap();
+            tokio::time::timeout(std::time::Duration::from_secs(5), entered.notified())
+                .await
+                .unwrap();
+            let mut replacement = storage::load_board_unlocked(app.gcx.clone(), &id)
+                .await
+                .unwrap();
             replacement.rev += 1;
             replacement.cards[0].title = "External edit".into();
-            let contents = if malformed { "cards: [".into() } else { serde_yaml::to_string(&replacement).unwrap() };
-            tokio::fs::write(dir.join("board.yaml"), contents).await.unwrap();
+            let contents = if malformed {
+                "cards: [".into()
+            } else {
+                serde_yaml::to_string(&replacement).unwrap()
+            };
+            tokio::fs::write(dir.join("board.yaml"), contents)
+                .await
+                .unwrap();
             resume.notify_one();
             work.await.unwrap();
-            let current = app.gcx.task_card_states.execution_board(&app.gcx.config_dir, Some(&root), &id)
+            let current = app
+                .gcx
+                .task_card_states
+                .execution_board(&app.gcx.config_dir, Some(&root), &id)
                 .map(|board| board.rev);
-            let requested = app.gcx.task_card_states.take_reconcile_requests().contains(&dir);
+            let requested = app
+                .gcx
+                .task_card_states
+                .take_reconcile_requests()
+                .contains(&dir);
             let (rows, _) = app.gcx.work_boards.rows(&root).await;
-            let has_attempted_row = rows.iter().any(|row| row.title.as_deref() == Some("Attempted write"));
-            let has_external_row = rows.iter().any(|row| row.title.as_deref() == Some("External edit"));
+            let has_attempted_row = rows
+                .iter()
+                .any(|row| row.title.as_deref() == Some("Attempted write"));
+            let has_external_row = rows
+                .iter()
+                .any(|row| row.title.as_deref() == Some("External edit"));
             let request = crate::chat::queued_user_message(
-                "replacement-window-send", json!({"content": "Send during a board replacement"}),
+                "replacement-window-send",
+                json!({"content": "Send during a board replacement"}),
             );
             crate::chat::enqueue_live_test_send(&app, &session, request).await;
-            let selected = select_next_command(&session).await.unwrap().command.unwrap();
+            let selected = select_next_command(&session)
+                .await
+                .unwrap()
+                .command
+                .unwrap();
             command_handlers::handle_queue_command(app.clone(), session.clone(), selected).await;
             let dispatches = model_calls.load(Ordering::SeqCst);
             if !malformed {
-                storage::refresh_execution_board_at(&app.gcx, dir.parent().unwrap(), &id).await.unwrap();
-                assert_eq!(app.gcx.task_card_states.execution_board(&app.gcx.config_dir, Some(&root), &id)
-                    .unwrap().rev, replacement.rev);
+                storage::refresh_execution_board_at(&app.gcx, dir.parent().unwrap(), &id)
+                    .await
+                    .unwrap();
+                assert_eq!(
+                    app.gcx
+                        .task_card_states
+                        .execution_board(&app.gcx.config_dir, Some(&root), &id)
+                        .unwrap()
+                        .rev,
+                    replacement.rev
+                );
             }
             crate::tasks::admission::end(&chat_id).await;
             server.abort();
-            outcomes.push((writing, malformed, current == (!malformed).then_some(revision),
-                requested, dispatches, has_attempted_row, has_external_row));
+            outcomes.push((
+                writing,
+                malformed,
+                current == (!malformed).then_some(revision),
+                requested,
+                dispatches,
+                has_attempted_row,
+                has_external_row,
+            ));
         }
-        assert_eq!(outcomes, vec![(false, false, true, true, 1, false, false),
-            (true, false, true, true, 1, false, true), (true, true, true, true, 0, false, false)]);
+        assert_eq!(
+            outcomes,
+            vec![
+                (false, false, true, true, 1, false, false),
+                (true, false, true, true, 1, false, true),
+                (true, true, true, true, 0, false, false)
+            ]
+        );
     }
 
     #[tokio::test]
@@ -5424,27 +5537,49 @@ mod tests {
         let (chat_id, id, root) = {
             let mut session = session.lock().await;
             session.messages.pop().unwrap();
-            (session.chat_id.clone(), session.thread.task_meta.as_ref().unwrap().task_id.clone(),
-                session.work_project_root.clone().unwrap())
+            (
+                session.chat_id.clone(),
+                session.thread.task_meta.as_ref().unwrap().task_id.clone(),
+                session.work_project_root.clone().unwrap(),
+            )
         };
         let dir = storage::find_task_dir(app.gcx.clone(), &id).await.unwrap();
         app.gcx.task_card_states.invalidate_execution(&dir);
-        app.gcx.documents_state.workspace_folders.lock().unwrap().clear();
+        app.gcx
+            .documents_state
+            .workspace_folders
+            .lock()
+            .unwrap()
+            .clear();
         let (_sender, events) = tokio::sync::broadcast::channel(1);
         listen_for_board_changes(&app.gcx, events);
-        app.gcx.documents_state.workspace_folders.lock().unwrap().push(root.clone());
+        app.gcx
+            .documents_state
+            .workspace_folders
+            .lock()
+            .unwrap()
+            .push(root.clone());
         app.gcx.client_state_refresh.workspace_changed(&app.gcx);
-        app.gcx.task_card_states.wait_execution_board(&app.gcx.config_dir, &root, &id, |board| {
-            board.is_some()
-        }).await;
+        app.gcx
+            .task_card_states
+            .wait_execution_board(&app.gcx.config_dir, &root, &id, |board| board.is_some())
+            .await;
         crate::tasks::admission::reserve(&app, &chat_id, "restore-project", "restore-root", 0)
-            .await.unwrap();
-        crate::tasks::admission::wait_for_permit(&chat_id).await.unwrap();
+            .await
+            .unwrap();
+        crate::tasks::admission::wait_for_permit(&chat_id)
+            .await
+            .unwrap();
         let request = crate::chat::queued_user_message(
-            "late-workspace-send", json!({"content": "Use the newly added workspace"}),
+            "late-workspace-send",
+            json!({"content": "Use the newly added workspace"}),
         );
         crate::chat::enqueue_live_test_send(&app, &session, request).await;
-        let selected = select_next_command(&session).await.unwrap().command.unwrap();
+        let selected = select_next_command(&session)
+            .await
+            .unwrap()
+            .command
+            .unwrap();
         command_handlers::handle_queue_command(app.clone(), session.clone(), selected).await;
         assert_eq!(model_calls.load(Ordering::SeqCst), 1);
         crate::tasks::admission::end(&chat_id).await;
@@ -5461,11 +5596,17 @@ mod tests {
             let (chat_id, id) = {
                 let mut session = session.lock().await;
                 session.messages.pop().unwrap();
-                (session.chat_id.clone(), session.thread.task_meta.as_ref().unwrap().task_id.clone())
+                (
+                    session.chat_id.clone(),
+                    session.thread.task_meta.as_ref().unwrap().task_id.clone(),
+                )
             };
             crate::tasks::admission::reserve(&app, &chat_id, "restore-project", "restore-root", 0)
-                .await.unwrap();
-            crate::tasks::admission::wait_for_permit(&chat_id).await.unwrap();
+                .await
+                .unwrap();
+            crate::tasks::admission::wait_for_permit(&chat_id)
+                .await
+                .unwrap();
             let dir = storage::find_task_dir(app.gcx.clone(), &id).await.unwrap();
             let held = board_lock::acquire_board(&dir).await.unwrap();
             let (sender, events) = tokio::sync::broadcast::channel(1);
@@ -5473,28 +5614,41 @@ mod tests {
                 let contended = Arc::new(tokio::sync::Notify::new());
                 sender.send(dir.join("board.yaml").into()).unwrap();
                 sender.send(dir.join("unrelated").into()).unwrap();
-                board_lock::BOARD_LOCK_CONTENDED.scope(contended.clone(), async {
-                    listen_for_board_changes(&app.gcx, events);
-                }).await;
+                board_lock::BOARD_LOCK_CONTENDED
+                    .scope(contended.clone(), async {
+                        listen_for_board_changes(&app.gcx, events);
+                    })
+                    .await;
                 tokio::time::timeout(std::time::Duration::from_secs(5), contended.notified())
-                    .await.unwrap();
+                    .await
+                    .unwrap();
             } else {
                 app.gcx.task_card_states.invalidate_execution(&dir);
             }
             let request = crate::chat::queued_user_message(
-                "lag-or-absence", json!({"content": "Check committed board authority"}),
+                "lag-or-absence",
+                json!({"content": "Check committed board authority"}),
             );
             crate::chat::enqueue_live_test_send(&app, &session, request).await;
-            let selected = select_next_command(&session).await.unwrap().command.unwrap();
+            let selected = select_next_command(&session)
+                .await
+                .unwrap()
+                .command
+                .unwrap();
             let mut receipts = session.lock().await.event_tx.subscribe();
             tokio::time::timeout(
                 std::time::Duration::from_secs(5),
                 command_handlers::handle_queue_command(app.clone(), session.clone(), selected),
-            ).await.unwrap();
+            )
+            .await
+            .unwrap();
             let session = session.lock().await;
-            assert_eq!(session.messages.iter().any(|message| {
-                message.content.content_text_only() == "Check committed board authority"
-            }), lagged);
+            assert_eq!(
+                session.messages.iter().any(|message| {
+                    message.content.content_text_only() == "Check committed board authority"
+                }),
+                lagged
+            );
             assert_eq!(model_calls.load(Ordering::SeqCst), usize::from(lagged));
             assert_eq!(tools.load(Ordering::SeqCst), 0);
             if !lagged {
@@ -5504,11 +5658,14 @@ mod tests {
                     refused |= event["type"] == "ack"
                         && event["client_request_id"] == "lag-or-absence"
                         && event["accepted"] == false
-                        && event["result"]["error"].as_str().is_some_and(|error| {
-                            error.contains("board_unreadable")
-                        });
+                        && event["result"]["error"]
+                            .as_str()
+                            .is_some_and(|error| error.contains("board_unreadable"));
                 }
-                assert!(refused, "a missing projection must refuse the exact queued Send");
+                assert!(
+                    refused,
+                    "a missing projection must refuse the exact queued Send"
+                );
             }
             drop(session);
             drop(held);
@@ -5525,47 +5682,72 @@ mod tests {
         let (_temp, app, session, _, _, server) = restore_gate_fixture().await;
         let (chat_id, id) = {
             let session = session.lock().await;
-            (session.chat_id.clone(), session.thread.task_meta.as_ref().unwrap().task_id.clone())
+            (
+                session.chat_id.clone(),
+                session.thread.task_meta.as_ref().unwrap().task_id.clone(),
+            )
         };
         crate::tasks::admission::reserve(&app, &chat_id, "restore-project", "restore-root", 0)
-            .await.unwrap();
-        crate::tasks::admission::wait_for_permit(&chat_id).await.unwrap();
+            .await
+            .unwrap();
+        crate::tasks::admission::wait_for_permit(&chat_id)
+            .await
+            .unwrap();
         let dir = storage::find_task_dir(app.gcx.clone(), &id).await.unwrap();
         let original = storage::load_board(app.gcx.clone(), &id).await.unwrap();
         for update in ["foreign", "released", "missing"] {
             let entered = Arc::new(tokio::sync::Notify::new());
             let resume = Arc::new(tokio::sync::Notify::new());
-            let pending = tokio::spawn(super::super::session_runtime::EXECUTION_FENCE_GATE.scope(
-                (entered.clone(), resume.clone()), {
-                    let app = app.clone();
-                    let session = session.clone();
-                    async move {
-                        super::super::session_runtime::board_execution(&app, &session).await
-                    }
-                },
-            ));
+            let pending =
+                tokio::spawn(super::super::session_runtime::EXECUTION_FENCE_GATE.scope(
+                    (entered.clone(), resume.clone()),
+                    {
+                        let app = app.clone();
+                        let session = session.clone();
+                        async move {
+                            super::super::session_runtime::board_execution(&app, &session).await
+                        }
+                    },
+                ));
             tokio::time::timeout(std::time::Duration::from_secs(5), entered.notified())
-                .await.unwrap();
+                .await
+                .unwrap();
             let result = if update == "missing" {
                 app.gcx.task_card_states.invalidate_execution(&dir);
-                Err(ExecutionUnavailable::StaleBinding(StaleReason::BoardUnreadable))
+                Err(ExecutionUnavailable::StaleBinding(
+                    StaleReason::BoardUnreadable,
+                ))
             } else {
                 let mut replacement = original.clone();
                 let expected = if update == "foreign" {
-                    replacement.card_claims.get_mut("T-1").unwrap().claimant_chat_id = "other".into();
-                    Err(ExecutionUnavailable::StaleBinding(StaleReason::ClaimHeldByOther))
+                    replacement
+                        .card_claims
+                        .get_mut("T-1")
+                        .unwrap()
+                        .claimant_chat_id = "other".into();
+                    Err(ExecutionUnavailable::StaleBinding(
+                        StaleReason::ClaimHeldByOther,
+                    ))
                 } else {
                     replacement.card_claims.remove("T-1");
                     Ok(true)
                 };
-                tokio::fs::write(dir.join("board.yaml"), serde_yaml::to_string(&replacement).unwrap())
-                    .await.unwrap();
+                tokio::fs::write(
+                    dir.join("board.yaml"),
+                    serde_yaml::to_string(&replacement).unwrap(),
+                )
+                .await
+                .unwrap();
                 storage::refresh_execution_board_at(&app.gcx, dir.parent().unwrap(), &id)
-                    .await.unwrap();
+                    .await
+                    .unwrap();
                 expected
             };
             resume.notify_one();
-            assert_eq!(pending.await.unwrap().map(|execution| execution.is_some()), result);
+            assert_eq!(
+                pending.await.unwrap().map(|execution| execution.is_some()),
+                result
+            );
         }
         crate::tasks::admission::end(&chat_id).await;
         server.abort();
@@ -5597,19 +5779,27 @@ mod tests {
         ] {
             let entered = Arc::new(tokio::sync::Notify::new());
             let resume = Arc::new(tokio::sync::Notify::new());
-            let pending = tokio::spawn(super::super::session_runtime::EXECUTION_FENCE_GATE.scope(
-                (entered.clone(), resume.clone()),
-                {
-                    let app = app.clone();
-                    let session = session.clone();
-                    async move {
-                        super::super::session_runtime::board_execution(&app, &session).await
-                    }
-                },
-            ));
+            let pending =
+                tokio::spawn(super::super::session_runtime::EXECUTION_FENCE_GATE.scope(
+                    (entered.clone(), resume.clone()),
+                    {
+                        let app = app.clone();
+                        let session = session.clone();
+                        async move {
+                            super::super::session_runtime::board_execution(&app, &session).await
+                        }
+                    },
+                ));
             entered.notified().await;
-            let original_owner = session.lock().await.thread.task_meta.as_ref().unwrap()
-                .planner_chat_id.clone();
+            let original_owner = session
+                .lock()
+                .await
+                .thread
+                .task_meta
+                .as_ref()
+                .unwrap()
+                .planner_chat_id
+                .clone();
             crate::tasks::storage::update_board_atomic(app.gcx.clone(), &task_id, |board| {
                 match update {
                     "unrelated" => {
@@ -5626,8 +5816,13 @@ mod tests {
             .await
             .unwrap();
             resume.notify_one();
-            outcomes.push((update, pending.await.unwrap().map(|execution| execution.is_some()),
-                reason.map(ExecutionUnavailable::StaleBinding).map_or(Ok(true), Err)));
+            outcomes.push((
+                update,
+                pending.await.unwrap().map(|execution| execution.is_some()),
+                reason
+                    .map(ExecutionUnavailable::StaleBinding)
+                    .map_or(Ok(true), Err),
+            ));
             if update == "custody" {
                 crate::tasks::storage::update_board_atomic(app.gcx.clone(), &task_id, |board| {
                     board.owner_chat_id = original_owner;
@@ -5640,7 +5835,10 @@ mod tests {
         crate::tasks::admission::end(&chat_id).await;
         server.abort();
         for (update, actual, expected) in outcomes {
-            assert_eq!(actual, expected, "execution fence after {update} publication");
+            assert_eq!(
+                actual, expected,
+                "execution fence after {update} publication"
+            );
         }
     }
 
@@ -6127,11 +6325,8 @@ mod tests {
         });
         let guard = refact_chat_api::NativeApprovalGuard {
             project_root: root.clone(),
-            engine_identity:
-                crate::chat::native_decisions::native_engine_identity().into(),
-            source_version: crate::chat::native_decisions::source_version(
-                &session, &root,
-            ),
+            engine_identity: crate::chat::native_decisions::native_engine_identity().into(),
+            source_version: crate::chat::native_decisions::source_version(&session, &root),
         };
         let receipt = receipts::DecisionReceipt {
             source_user_id: None,
@@ -6142,9 +6337,7 @@ mod tests {
             client_request_id: "once".into(),
             target_id: "pending".into(),
             accepted: Some(false),
-            request_identity: crate::chat::native_decisions::request_identity(
-                &session, "pending",
-            ),
+            request_identity: crate::chat::native_decisions::request_identity(&session, "pending"),
             source_version: guard.source_version.clone(),
             payload_hash: "refuse".into(),
             status: "queued".into(),
@@ -6250,11 +6443,8 @@ mod tests {
         });
         let guard = refact_chat_api::NativeApprovalGuard {
             project_root: root.clone(),
-            engine_identity:
-                crate::chat::native_decisions::native_engine_identity().into(),
-            source_version: crate::chat::native_decisions::source_version(
-                &session, &root,
-            ),
+            engine_identity: crate::chat::native_decisions::native_engine_identity().into(),
+            source_version: crate::chat::native_decisions::source_version(&session, &root),
         };
         assert!(consume_native_guard(
             &mut session,
@@ -6321,11 +6511,8 @@ mod tests {
         });
         let guard = refact_chat_api::NativeApprovalGuard {
             project_root: root.clone(),
-            engine_identity:
-                crate::chat::native_decisions::native_engine_identity().into(),
-            source_version: crate::chat::native_decisions::source_version(
-                &session, &root,
-            ),
+            engine_identity: crate::chat::native_decisions::native_engine_identity().into(),
+            source_version: crate::chat::native_decisions::source_version(&session, &root),
         };
         let mut request = make_request(ChatCommand::BrowserContextDecision {
             pending_message_id: "old-browser".into(),
@@ -8378,17 +8565,26 @@ mod tests {
                 session.messages.iter().filter(|m| m.role == "user").count(),
                 2
             );
-            let failure = session.messages.last().expect("failed Send records a diagnostic");
+            let failure = session
+                .messages
+                .last()
+                .expect("failed Send records a diagnostic");
             assert_eq!(failure.role, "error");
             let detail = failure.content.content_text_only();
             if remove_context {
-                assert_eq!(detail, format!(
-                    "Could not verify prompt hooks: {}",
-                    crate::ext::hooks_runner::STALE_PROMPT_HOOK_SCOPE,
-                ));
+                assert_eq!(
+                    detail,
+                    format!(
+                        "Could not verify prompt hooks: {}",
+                        crate::ext::hooks_runner::STALE_PROMPT_HOOK_SCOPE,
+                    )
+                );
             } else {
                 assert!(detail.starts_with("Message blocked by hook:"), "{detail}");
-                assert!(!detail.contains(crate::ext::hooks_runner::STALE_PROMPT_HOOK_SCOPE), "{detail}");
+                assert!(
+                    !detail.contains(crate::ext::hooks_runner::STALE_PROMPT_HOOK_SCOPE),
+                    "{detail}"
+                );
             }
             assert!(!session.submission_projections().iter().any(|submission| {
                 submission.request_id == "denied"

@@ -126,7 +126,15 @@ async fn realistic_work_projection_scale() {
                 let zone = n % 20;
                 let path = dir.path().join(format!("z{zone}-{index}-{n}.rs"));
                 std::fs::write(&path, "synthetic source\n").unwrap();
-                crate::file_activity::record_read(Some(&peer.chat_id), &path, "synthetic source", 1, 1, 1, None);
+                crate::file_activity::record_read(
+                    Some(&peer.chat_id),
+                    &path,
+                    "synthetic source",
+                    1,
+                    1,
+                    1,
+                    None,
+                );
             }
             app.chat
                 .sessions

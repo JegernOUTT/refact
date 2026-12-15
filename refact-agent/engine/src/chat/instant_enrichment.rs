@@ -258,14 +258,19 @@ pub(super) fn spawn_lookup<T: Send + 'static>(
     Some(Lookup {
         task: Some(tokio::spawn(async move {
             let _permit = permit;
-            let output = tokio::time::timeout_at(expires, compute).await.ok().flatten();
+            let output = tokio::time::timeout_at(expires, compute)
+                .await
+                .ok()
+                .flatten();
             output.filter(|_| Instant::now() < expires)
         })),
     })
 }
 
 pub(super) fn at_boundary<T>(lookup: Option<Lookup<T>>, can_append: bool) -> AtBoundary<T> {
-    let Some(mut lookup) = lookup else { return AtBoundary::Finished(None) };
+    let Some(mut lookup) = lookup else {
+        return AtBoundary::Finished(None);
+    };
     if !can_append {
         return AtBoundary::Pending(lookup);
     }
@@ -373,7 +378,10 @@ mod tests {
             async move { first.await.ok().map(|()| 11) },
         );
         started_rx.await.unwrap(); // The current-thread worker finishes in that poll.
-        assert!(matches!(at_boundary(quick, true), AtBoundary::Finished(Some(7))));
+        assert!(matches!(
+            at_boundary(quick, true),
+            AtBoundary::Finished(Some(7))
+        ));
         let AtBoundary::Pending(mut slow) = at_boundary(slow, true) else {
             panic!("the cutoff must not wait for a blocked lookup");
         };
@@ -690,7 +698,9 @@ mod tests {
         tokio::fs::write(app.gcx.config_dir.join("privacy.yaml"), yaml)
             .await
             .unwrap();
-        crate::privacy::reload_privacy(app.gcx.clone()).await.unwrap();
+        crate::privacy::reload_privacy(app.gcx.clone())
+            .await
+            .unwrap();
     }
 
     /// A thread contending for the committed policy's lock for `hold`: a writer holding it, or a
@@ -788,7 +798,8 @@ mod tests {
         .unwrap();
         crate::privacy::POLICY_COMMITTED
             .scope(hook, crate::privacy::reload_privacy(app.gcx.clone()))
-            .await.unwrap();
+            .await
+            .unwrap();
         assert_eq!(
             *seen.lock().unwrap(),
             Some(false),

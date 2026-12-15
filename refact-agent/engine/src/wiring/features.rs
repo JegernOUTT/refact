@@ -63,8 +63,11 @@ pub trait FeatureHooks: Send + Sync + 'static {
     async fn shutdown_review_readiness(&self, gcx: Arc<GlobalContext>) -> Result<(), String>;
 
     /// Checks that a review child chat still runs in its accepted checkout.
-    async fn verify_review_child_binding(&self, app: &AppState, chat_id: &str)
-        -> Result<(), String>;
+    async fn verify_review_child_binding(
+        &self,
+        app: &AppState,
+        chat_id: &str,
+    ) -> Result<(), String>;
 
     /// Whether `chat_id` owns a review of `root` with a current candidate.
     async fn review_has_candidate(&self, root: PathBuf, chat_id: &str) -> Result<bool, String>;
@@ -185,7 +188,11 @@ pub async fn prepare_review_readiness(
     turn_nonce: &str,
 ) -> Result<Option<JobReceipt>, String> {
     match hooks() {
-        Some(hooks) => hooks.prepare_review_readiness(app, chat_id, turn_nonce).await,
+        Some(hooks) => {
+            hooks
+                .prepare_review_readiness(app, chat_id, turn_nonce)
+                .await
+        }
         None => {
             uninstalled_fallback();
             Ok(None)
@@ -259,7 +266,11 @@ pub async fn is_pinned_review_launch(
     worktree: Option<&WorktreeMeta>,
 ) -> Result<bool, String> {
     match hooks() {
-        Some(hooks) => hooks.is_pinned_review_launch(app, root, owner, worktree).await,
+        Some(hooks) => {
+            hooks
+                .is_pinned_review_launch(app, root, owner, worktree)
+                .await
+        }
         None => {
             uninstalled_fallback();
             Ok(false)

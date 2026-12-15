@@ -125,13 +125,7 @@ async fn role_grant_error(
 #[tokio::test]
 async fn branch_chat_with_foreign_root_cannot_grant() {
     let (app, workspace, project, _) = privacy_fixture().await;
-    let ccx = add_chat(
-        &app,
-        workspace.path(),
-        "branch-chat",
-        Some("foreign-root"),
-    )
-    .await;
+    let ccx = add_chat(&app, workspace.path(), "branch-chat", Some("foreign-root")).await;
     add_chat(
         &app,
         workspace.path(),

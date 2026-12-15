@@ -36,8 +36,9 @@ pub(super) type PreviewGate = (
     tokio::sync::oneshot::Receiver<()>,
 );
 #[cfg(test)]
-pub(super) static PREVIEW_GATES: LazyLock<std::sync::Mutex<std::collections::HashMap<usize, PreviewGate>>> =
-    LazyLock::new(Default::default);
+pub(super) static PREVIEW_GATES: LazyLock<
+    std::sync::Mutex<std::collections::HashMap<usize, PreviewGate>>,
+> = LazyLock::new(Default::default);
 
 /// Functions whose handler runs long and so runs without `APPLY`; each relies on its target's own
 /// guard (and on `take_plan`) against a concurrent change of the same target.
@@ -48,31 +49,52 @@ fn runs_without_apply_lock(name: &str) -> bool {
 /// How long a stored run message is awaited before an approved shutdown is dropped.
 const SHUTDOWN_STORE_WAIT: std::time::Duration = std::time::Duration::from_secs(600);
 
-async fn wait_for_run_result(app: &crate::app_state::AppState, chat_id: &str, run_id: &str) -> bool {
+async fn wait_for_run_result(
+    app: &crate::app_state::AppState,
+    chat_id: &str,
+    run_id: &str,
+) -> bool {
     use refact_chat_api::{ChatEvent, EventEnvelope};
     use tokio::sync::broadcast::error::RecvError;
 
     let matches = |message: &crate::call_validation::ChatMessage| {
         message.role == "tool"
-            && message.extra.get("python").and_then(|p| p.get("run_id")).and_then(Value::as_str) == Some(run_id)
+            && message
+                .extra
+                .get("python")
+                .and_then(|p| p.get("run_id"))
+                .and_then(Value::as_str)
+                == Some(run_id)
     };
     let Some(session) = app.chat.sessions.read().await.get(chat_id).cloned() else {
         return false;
     };
     let mut events = {
         let session = session.lock().await;
-        if session.messages.iter().any(matches) { return true; }
+        if session.messages.iter().any(matches) {
+            return true;
+        }
         session.event_tx.subscribe()
     };
     loop {
         match events.recv().await {
             Ok(json) => match serde_json::from_str::<EventEnvelope>(&json) {
-                Ok(EventEnvelope { event: ChatEvent::MessageAdded { message, .. } | ChatEvent::MessageUpdated { message, .. }, .. })
-                    if matches(&message) => return true,
+                Ok(EventEnvelope {
+                    event:
+                        ChatEvent::MessageAdded {
+                            message, ..
+                        }
+                        | ChatEvent::MessageUpdated {
+                            message, ..
+                        },
+                    ..
+                }) if matches(&message) => return true,
                 _ => {}
             },
             Err(RecvError::Lagged(_)) => {
-                if session.lock().await.messages.iter().any(matches) { return true; }
+                if session.lock().await.messages.iter().any(matches) {
+                    return true;
+                }
             }
             Err(RecvError::Closed) => return false,
         }
@@ -136,9 +158,12 @@ impl EngineRunState {
         }
         let (app, chat_id, run_id) = (app.clone(), chat_id.to_string(), run_id.to_string());
         tokio::spawn(async move {
-            if tokio::time::timeout(SHUTDOWN_STORE_WAIT, wait_for_run_result(&app, &chat_id, &run_id))
-                .await
-                .ok()
+            if tokio::time::timeout(
+                SHUTDOWN_STORE_WAIT,
+                wait_for_run_result(&app, &chat_id, &run_id),
+            )
+            .await
+            .ok()
                 != Some(true)
             {
                 tracing::error!(%chat_id, %run_id, "python engine shutdown dropped: the run's result was not stored within {} s", SHUTDOWN_STORE_WAIT.as_secs());
@@ -774,7 +799,10 @@ impl NestedDispatcher {
         }
         #[cfg(test)]
         {
-            let gate = PREVIEW_GATES.lock().unwrap().remove(&(std::sync::Arc::as_ptr(&c.app.python_tool) as usize));
+            let gate = PREVIEW_GATES
+                .lock()
+                .unwrap()
+                .remove(&(std::sync::Arc::as_ptr(&c.app.python_tool) as usize));
             if let Some((preview_tx, resume_rx)) = gate {
                 let _ = preview_tx.send(request(name, &preview));
                 if resume_rx.await.is_err() {
@@ -966,10 +994,12 @@ impl NestedDispatcher {
             None => crate::files_correction::get_active_project_path(c.app.gcx.clone()).await,
         };
         let settings = match &project_root {
-            Some(root) => crate::python_tool::ProjectSettingsRead::for_python_turn(c.settings_notice_owner.as_ref())
-                .resolve(&c.app, root)
-                .await
-                .map_err(|e| ("RuntimeError", e, false))?,
+            Some(root) => crate::python_tool::ProjectSettingsRead::for_python_turn(
+                c.settings_notice_owner.as_ref(),
+            )
+            .resolve(&c.app, root)
+            .await
+            .map_err(|e| ("RuntimeError", e, false))?,
             None => crate::runtime_settings::current().coordination,
         };
         Ok(EngineCtx {
@@ -1307,8 +1337,14 @@ mod tests {
     async fn exact_tool_result_install_wakes_without_advancing_clock() {
         let gcx = crate::global_context::tests::make_test_gcx().await;
         let app = crate::app_state::AppState::from_gcx(gcx).await;
-        let session = std::sync::Arc::new(tokio::sync::Mutex::new(crate::chat::types::ChatSession::new("python-install".into())));
-        app.chat.sessions.write().await.insert("python-install".into(), session.clone());
+        let session = std::sync::Arc::new(tokio::sync::Mutex::new(
+            crate::chat::types::ChatSession::new("python-install".into()),
+        ));
+        app.chat
+            .sessions
+            .write()
+            .await
+            .insert("python-install".into(), session.clone());
         let wait = wait_for_run_result(&app, "python-install", "wanted");
         tokio::pin!(wait);
         let started = tokio::time::Instant::now();
@@ -1316,7 +1352,9 @@ mod tests {
         for run_id in ["other", "wanted"] {
             let mut message = crate::call_validation::ChatMessage::default();
             message.role = "tool".into();
-            message.extra.insert("python".into(), json!({"run_id": run_id}));
+            message
+                .extra
+                .insert("python".into(), json!({"run_id": run_id}));
             session.lock().await.add_message(message);
             if run_id != "wanted" {
                 assert!(futures::poll!(&mut wait).is_pending());

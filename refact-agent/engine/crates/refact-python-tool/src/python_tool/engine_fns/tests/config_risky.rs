@@ -1415,7 +1415,6 @@ async fn a2_mo_new_values_are_shown_in_full() {
     assert_eq!(item(&card, "prompt").new, Some(json!(long)));
 }
 
-
 #[tokio::test]
 async fn a2_pv_1_tighten_cannot_relax_through_zone_order() {
     let (_dir, app, _) = fixture().await;

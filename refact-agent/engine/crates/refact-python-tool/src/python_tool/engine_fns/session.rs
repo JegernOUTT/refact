@@ -143,7 +143,9 @@ async fn view(
     crate::python_tool::workspace_view::workspace_view_with_policy(
         &ctx.app,
         &ctx.chat_id,
-        crate::python_tool::ProjectSettingsRead::for_python_turn(ctx.settings_notice_owner.as_ref()),
+        crate::python_tool::ProjectSettingsRead::for_python_turn(
+            ctx.settings_notice_owner.as_ref(),
+        ),
     )
     .await
     .map_err(EngineError::Failed)

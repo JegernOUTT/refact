@@ -360,7 +360,9 @@ impl Tool for ToolTree {
                         path_mb.clone(),
                         build_budget.truncated
                             || !scope_notices.is_empty()
-                            || content.lines().any(|line| line.trim_start().starts_with("...+")),
+                            || content
+                                .lines()
+                                .any(|line| line.trim_start().starts_with("...+")),
                     ))
                     .unwrap(),
                 );
@@ -439,7 +441,15 @@ mod privacy_and_bounds_tests {
         let gcx = crate::global_context::tests::make_test_gcx().await;
         *gcx.documents_state.workspace_folders.lock().unwrap() = vec![fixture.source.clone()];
         {
-            crate::privacy::save_privacy_policy(gcx.clone(), refact_privacy::PrivacyPolicy { blocked, ..Default::default() }).await.unwrap();
+            crate::privacy::save_privacy_policy(
+                gcx.clone(),
+                refact_privacy::PrivacyPolicy {
+                    blocked,
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap();
         }
         gcx
     }

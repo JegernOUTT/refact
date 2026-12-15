@@ -374,17 +374,12 @@ impl IntegrationsRuntime for Runtime {
         let mut snapshots: Vec<(String, String)> = Vec::new();
         for session in sessions {
             let mut locked = session.lock().await;
-            let Some(session) = locked
-                .as_any_mut()
-                .downcast_mut::<SessionMCP>()
-            else {
+            let Some(session) = locked.as_any_mut().downcast_mut::<SessionMCP>() else {
                 continue;
             };
-            prefixes.insert(
-                super::mcp::integr_mcp_common::tool_name_server_prefix(
-                    &session.config_path,
-                ),
-            );
+            prefixes.insert(super::mcp::integr_mcp_common::tool_name_server_prefix(
+                &session.config_path,
+            ));
             if session.launched_cfg.get("operator_tools").is_some() {
                 continue;
             }
@@ -396,10 +391,9 @@ impl IntegrationsRuntime for Runtime {
                 MCPConnectionStatus::Reconnecting {
                     attempt,
                 } => {
-                    let next = super::mcp::integr_mcp_common::mcp_next_retry_in_secs(
-                        &session.config_path,
-                    )
-                    .unwrap_or(0);
+                    let next =
+                        super::mcp::integr_mcp_common::mcp_next_retry_in_secs(&session.config_path)
+                            .unwrap_or(0);
                     format!("reconnecting (attempt {attempt}, next try in {next}s)")
                 }
                 MCPConnectionStatus::Failed {

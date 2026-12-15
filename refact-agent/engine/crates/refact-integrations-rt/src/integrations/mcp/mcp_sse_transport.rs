@@ -40,11 +40,19 @@ pub(super) enum LegacySseClient {
 }
 
 impl LegacySseClient {
-    async fn request(&self, method: reqwest::Method, url: &str) -> Result<reqwest::RequestBuilder, String> {
+    async fn request(
+        &self,
+        method: reqwest::Method,
+        url: &str,
+    ) -> Result<reqwest::RequestBuilder, String> {
         match self {
             Self::Static(client) => Ok(client.request(method, url)),
-            Self::Machine(client, manager) => Ok(client.request(method, url).bearer_auth(manager.get_token().await?)),
-            Self::Interactive(client, provider) => Ok(client.request(method, url).bearer_auth(provider.get_token().await?)),
+            Self::Machine(client, manager) => Ok(client
+                .request(method, url)
+                .bearer_auth(manager.get_token().await?)),
+            Self::Interactive(client, provider) => Ok(client
+                .request(method, url)
+                .bearer_auth(provider.get_token().await?)),
         }
     }
 }
@@ -120,17 +128,19 @@ pub(super) async fn connect_legacy_sse(
     logs: Arc<AMutex<Vec<String>>>,
     debug_name: &str,
 ) -> Result<LegacySseTransport, String> {
-    let request = client.request(reqwest::Method::GET, url).await?
+    let request = client
+        .request(reqwest::Method::GET, url)
+        .await?
         .header(reqwest::header::ACCEPT, "text/event-stream");
     let response = timeout(Duration::from_secs(SSE_HEADER_TIMEOUT_SECS), request.send())
-    .await
-    .map_err(|_| {
-        format!(
-            "SSE GET {} timed out after {}s waiting for response headers",
-            url, SSE_HEADER_TIMEOUT_SECS
-        )
-    })?
-    .map_err(|e| format!("SSE GET {} failed: {}", url, e))?;
+        .await
+        .map_err(|_| {
+            format!(
+                "SSE GET {} timed out after {}s waiting for response headers",
+                url, SSE_HEADER_TIMEOUT_SECS
+            )
+        })?
+        .map_err(|e| format!("SSE GET {} failed: {}", url, e))?;
 
     let status = response.status();
     if !status.is_success() {
@@ -189,7 +199,10 @@ pub(super) async fn connect_legacy_sse(
                     continue;
                 }
             };
-            let request = match poster_client.request(reqwest::Method::POST, &poster_endpoint).await {
+            let request = match poster_client
+                .request(reqwest::Method::POST, &poster_endpoint)
+                .await
+            {
                 Ok(request) => request,
                 Err(error) => {
                     add_log_entry(poster_logs.clone(), error).await;
@@ -267,9 +280,14 @@ pub(super) async fn connect_legacy_sse(
     ))
 }
 
-async fn observe_oauth_challenge(challenge: Option<&RuntimeOAuthChallenge>, response: &reqwest::Response) {
+async fn observe_oauth_challenge(
+    challenge: Option<&RuntimeOAuthChallenge>,
+    response: &reqwest::Response,
+) {
     if let Some(challenge) = challenge {
-        let header = response.headers().get(reqwest::header::WWW_AUTHENTICATE)
+        let header = response
+            .headers()
+            .get(reqwest::header::WWW_AUTHENTICATE)
             .and_then(|value| value.to_str().ok());
         challenge.observe(response.status().as_u16(), header).await;
     }
@@ -287,14 +305,26 @@ pub(super) async fn build_legacy_sse_client(
 ) -> Option<LegacySseClient> {
     if auth.auth_type == AuthType::Oauth2Pkce {
         return super::integr_mcp_common::build_auth_client_for_mcp(
-            url, headers, config_path, "legacy SSE", logs, debug_name, session, host_root?,
+            url,
+            headers,
+            config_path,
+            "legacy SSE",
+            logs,
+            debug_name,
+            session,
+            host_root?,
         )
         .await
         .map(|(client, provider)| LegacySseClient::Interactive(client, provider));
     }
 
     let client = super::integr_mcp_common::build_reqwest_client_for_mcp(
-        url, headers, &auth, "legacy SSE", logs, debug_name,
+        url,
+        headers,
+        &auth,
+        "legacy SSE",
+        logs,
+        debug_name,
     )
     .await?;
     Some(if auth.auth_type == AuthType::Oauth2ClientCredentials {

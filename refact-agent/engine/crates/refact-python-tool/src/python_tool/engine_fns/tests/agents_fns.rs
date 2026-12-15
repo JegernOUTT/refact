@@ -288,7 +288,10 @@ async fn agents_set_task_rejects_metadata_changed_after_preview() {
         &app,
         &format!("r = await engine('agents.set_task', task_id='{task_id}', task_name='zone again')\n[r['ok'], r['error']]"),
     );
-    let preview = tokio::time::timeout(BUDGET, preview).await.unwrap().unwrap();
+    let preview = tokio::time::timeout(BUDGET, preview)
+        .await
+        .unwrap()
+        .unwrap();
     assert_eq!(preview.function, "agents.set_task");
     let mut meta = crate::tasks::storage::load_task_meta(app.gcx.clone(), &task_id)
         .await

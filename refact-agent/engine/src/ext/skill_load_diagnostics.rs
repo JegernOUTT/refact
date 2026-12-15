@@ -98,7 +98,9 @@ impl Row {
             CommandSource::ProjectRefact(_) => "Project .refact",
             CommandSource::ProjectAgents(_) => "Project .agents",
             CommandSource::InstalledPlugin(_) => "Installed plugin",
-            CommandSource::AdditionalSkills { .. } => "Configured skills root",
+            CommandSource::AdditionalSkills {
+                ..
+            } => "Configured skills root",
         });
         self.path = safe_path(path);
         self
@@ -438,7 +440,9 @@ impl ProviderObservation {
         use refact_llm::canonical::CanonicalToolChoice;
         let activation_allowed = match &request.tool_choice {
             Some(CanonicalToolChoice::None) => false,
-            Some(CanonicalToolChoice::Function { name }) => name == "activate_skill",
+            Some(CanonicalToolChoice::Function {
+                name,
+            }) => name == "activate_skill",
             _ => true,
         };
         let can_activate = activation_allowed
@@ -506,10 +510,7 @@ impl ProviderObservation {
         }
         if has(&self.selected) {
             push(Status::Selected, "activation_requested", "The provider reply requested activation. This is not proof that activation succeeded.");
-        } else if self.can_activate
-            && has(&self.facts.offered)
-            && !has(&self.facts.active)
-        {
+        } else if self.can_activate && has(&self.facts.offered) && !has(&self.facts.active) {
             push(Status::OfferedNotSelected, "no_activation_call", "The last observed provider request listed this skill; the reply did not request its activation.");
         }
     }
@@ -590,11 +591,15 @@ pub async fn explain(
                     "winner",
                     "This source currently wins skill resolution.",
                 ),
-                SkillCandidateStatus::Invalid { reason } => {
+                SkillCandidateStatus::Invalid {
+                    reason,
+                } => {
                     let (code, detail) = resolver_reason(reason.code);
                     Row::new(Stage::Resolver, Status::Invalid, code, detail)
                 }
-                SkillCandidateStatus::Shadowed { winner_path } => {
+                SkillCandidateStatus::Shadowed {
+                    winner_path,
+                } => {
                     let mut row = Row::new(
                         Stage::Resolver,
                         Status::Shadowed,
@@ -836,8 +841,7 @@ mod tests {
             vec![json!({"type":"function", "function":{"name":"activate_skill"}})],
             None,
         );
-        let mut observation =
-            ProviderObservation::from_request(Binding::of(&thread), &req);
+        let mut observation = ProviderObservation::from_request(Binding::of(&thread), &req);
         observation.record_selection(&[json!({"function": {"name": "activate_skill", "arguments":
             "{\"name\":\"first\",\"arguments\":\"SECRET ARGUMENT\"}"}})]);
         for (id, status, code) in [

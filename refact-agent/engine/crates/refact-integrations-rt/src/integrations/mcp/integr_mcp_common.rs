@@ -15,12 +15,12 @@ use crate::integrations::integr_abstract::IntegrationCommon;
 use crate::integrations::sessions::IntegrationSession;
 use crate::integrations::utils::{serialize_num_to_str, deserialize_str_to_num};
 use super::session_mcp::{
-    SessionMCP, McpClientHandler, McpClientSlot, McpRunningService, MCPConnectionStatus, MCPAuthStatus,
-    add_log_entry, cancel_mcp_client, redact_sensitive_value,
+    SessionMCP, McpClientHandler, McpClientSlot, McpRunningService, MCPConnectionStatus,
+    MCPAuthStatus, add_log_entry, cancel_mcp_client, redact_sensitive_value,
 };
 use super::mcp_auth::{
-    MCPAuthSettings, MCPTokenManager, AuthType, NativeOAuthTokenProvider,
-    load_private_tokens, mcp_oauth_refresh_task, probe_mcp_auth,
+    MCPAuthSettings, MCPTokenManager, AuthType, NativeOAuthTokenProvider, load_private_tokens,
+    mcp_oauth_refresh_task, probe_mcp_auth,
 };
 use super::tool_mcp::ToolMCP;
 
@@ -254,12 +254,15 @@ tokio::task_local! {
 
 fn transport_auth_epoch(session: &SessionArc, mcp: &SessionMCP) -> Option<u64> {
     match NATIVE_TRANSPORT_LIFECYCLE.try_with(|(owner, epoch)| {
-        (owner.ptr_eq(&Arc::downgrade(session)) && mcp.accepts_status_epoch(*epoch)).then_some(*epoch)
+        (owner.ptr_eq(&Arc::downgrade(session)) && mcp.accepts_status_epoch(*epoch))
+            .then_some(*epoch)
     }) {
         Ok(epoch) => epoch,
         // Detached callers retain their existing auth behavior; an unscoped caller cannot
         // write or publish through an enrolled native session.
-        Err(_) => mcp.allows_unscoped_transport_auth().then_some(mcp.lifecycle_epoch),
+        Err(_) => mcp
+            .allows_unscoped_transport_auth()
+            .then_some(mcp.lifecycle_epoch),
     }
 }
 
@@ -588,11 +591,10 @@ pub async fn mcp_integr_tools(
                             describe_connection_status(&session_downcasted.connection_status)
                         );
                     }
-                    let placeholder_client: McpClientSlot =
-                        session_downcasted
-                            .mcp_client
-                            .clone()
-                            .unwrap_or_else(|| Arc::new(AMutex::new(None)));
+                    let placeholder_client: McpClientSlot = session_downcasted
+                        .mcp_client
+                        .clone()
+                        .unwrap_or_else(|| Arc::new(AMutex::new(None)));
                     build_mcp_tool_boxes(
                         cached_tools.as_slice(),
                         config_path,
@@ -689,7 +691,11 @@ pub(crate) async fn build_auth_client_for_mcp(
             let mut locked = session.lock().await;
             if let Some(mcp) = locked.as_any_mut().downcast_mut::<SessionMCP>() {
                 if let Some(epoch) = transport_auth_epoch(&session, mcp) {
-                    mcp.set_status(epoch, Some(MCPConnectionStatus::NeedsAuth), Some(MCPAuthStatus::NeedsReauth));
+                    mcp.set_status(
+                        epoch,
+                        Some(MCPConnectionStatus::NeedsAuth),
+                        Some(MCPAuthStatus::NeedsReauth),
+                    );
                 }
             }
             return None;
@@ -726,28 +732,39 @@ pub(crate) async fn build_auth_client_for_mcp(
         }
     };
 
-    let auth_manager = match NativeOAuthTokenProvider::restore(url, config_path, host_root, tokens).await {
-        Ok(provider) => Arc::new(provider),
-        Err(e) => {
-            let msg = format!(
-                "Failed to restore OAuth session for {} transport: {}",
-                transport_name, e
-            );
-            tracing::error!("{msg} for {debug_name}");
-            add_log_entry(logs, msg).await;
-            let mut locked = session.lock().await;
-            if let Some(mcp) = locked.as_any_mut().downcast_mut::<SessionMCP>() {
-                if let Some(epoch) = transport_auth_epoch(&session, mcp) {
-                    mcp.set_status(epoch, Some(MCPConnectionStatus::NeedsAuth), Some(MCPAuthStatus::NeedsReauth));
+    let auth_manager =
+        match NativeOAuthTokenProvider::restore(url, config_path, host_root, tokens).await {
+            Ok(provider) => Arc::new(provider),
+            Err(e) => {
+                let msg = format!(
+                    "Failed to restore OAuth session for {} transport: {}",
+                    transport_name, e
+                );
+                tracing::error!("{msg} for {debug_name}");
+                add_log_entry(logs, msg).await;
+                let mut locked = session.lock().await;
+                if let Some(mcp) = locked.as_any_mut().downcast_mut::<SessionMCP>() {
+                    if let Some(epoch) = transport_auth_epoch(&session, mcp) {
+                        mcp.set_status(
+                            epoch,
+                            Some(MCPConnectionStatus::NeedsAuth),
+                            Some(MCPAuthStatus::NeedsReauth),
+                        );
+                    }
                 }
+                return None;
             }
-            return None;
-        }
-    };
+        };
 
     let base_client = build_reqwest_client_for_mcp(
-        url, headers, &MCPAuthSettings::default(), transport_name, logs, debug_name,
-    ).await?;
+        url,
+        headers,
+        &MCPAuthSettings::default(),
+        transport_name,
+        logs,
+        debug_name,
+    )
+    .await?;
     {
         let mut session_locked = session.lock().await;
         let mcp_session = match session_locked.as_any_mut().downcast_mut::<SessionMCP>() {
@@ -834,7 +851,8 @@ pub(crate) async fn serve_streamable_http_transport(
         let validation = timeout(
             Duration::from_secs(init_timeout.min(10)),
             super::mcp_auth::gateway_oauth::validate_restored_issuer(&config_path, url.trim()),
-        ).await;
+        )
+        .await;
         if !matches!(validation, Ok(Ok(()))) {
             let message = match validation {
                 Ok(Err(error)) => error,
@@ -844,7 +862,11 @@ pub(crate) async fn serve_streamable_http_transport(
                 let mut locked = session.lock().await;
                 if let Some(mcp) = locked.as_any_mut().downcast_mut::<SessionMCP>() {
                     if let Some(epoch) = transport_auth_epoch(&session, mcp) {
-                        mcp.set_status(epoch, Some(MCPConnectionStatus::NeedsAuth), Some(MCPAuthStatus::NeedsReauth));
+                        mcp.set_status(
+                            epoch,
+                            Some(MCPConnectionStatus::NeedsAuth),
+                            Some(MCPAuthStatus::NeedsReauth),
+                        );
                     }
                 }
             }
@@ -869,10 +891,15 @@ pub(crate) async fn serve_streamable_http_transport(
             super::litellm_transport::ProviderGatewaySource,
         );
         let transport = StreamableHttpClientTransport::with_client(
-            client.with_discovery_budget(discovery_budget(init_timeout)), config,
+            client.with_discovery_budget(discovery_budget(init_timeout)),
+            config,
         );
         return serve_client_with_timeout(
-            rmcp::service::serve_client_with_lifecycle(handler, transport, modern_client_lifecycle()),
+            rmcp::service::serve_client_with_lifecycle(
+                handler,
+                transport,
+                modern_client_lifecycle(),
+            ),
             init_timeout,
             transport_name,
             logs,
@@ -898,12 +925,18 @@ pub(crate) async fn serve_streamable_http_transport(
             client,
             &config_path,
             super::litellm_transport::ProviderGatewaySource,
-        ).with_interactive_oauth(provider, handler.runtime_oauth_challenge());
+        )
+        .with_interactive_oauth(provider, handler.runtime_oauth_challenge());
         let transport = StreamableHttpClientTransport::with_client(
-            auth_client.with_discovery_budget(discovery_budget(init_timeout)), config,
+            auth_client.with_discovery_budget(discovery_budget(init_timeout)),
+            config,
         );
         serve_client_with_timeout(
-            rmcp::service::serve_client_with_lifecycle(handler, transport, modern_client_lifecycle()),
+            rmcp::service::serve_client_with_lifecycle(
+                handler,
+                transport,
+                modern_client_lifecycle(),
+            ),
             init_timeout,
             transport_name,
             logs,
@@ -933,10 +966,15 @@ pub(crate) async fn serve_streamable_http_transport(
             client
         };
         let transport = StreamableHttpClientTransport::with_client(
-            client.with_discovery_budget(discovery_budget(init_timeout)), config,
+            client.with_discovery_budget(discovery_budget(init_timeout)),
+            config,
         );
         serve_client_with_timeout(
-            rmcp::service::serve_client_with_lifecycle(handler, transport, modern_client_lifecycle()),
+            rmcp::service::serve_client_with_lifecycle(
+                handler,
+                transport,
+                modern_client_lifecycle(),
+            ),
             init_timeout,
             transport_name,
             logs,
@@ -1424,7 +1462,10 @@ pub async fn mcp_session_setup<T: MCPTransportInitializer + Clone + Send + Sync 
                         Some(s) if s.accepts_status_epoch(epoch) => s,
                         _ => return,
                     };
-                    if !matches!(mcp_session.connection_status, MCPConnectionStatus::NeedsAuth) {
+                    if !matches!(
+                        mcp_session.connection_status,
+                        MCPConnectionStatus::NeedsAuth
+                    ) {
                         mcp_session.set_status(
                             epoch,
                             Some(MCPConnectionStatus::Failed {
@@ -1792,7 +1833,10 @@ async fn publish_connected_client(
         mcp.publish_event_state(true);
         if let Some(auth_manager) = mcp.auth_manager.clone() {
             let refresh_task = tokio::spawn(mcp_oauth_refresh_task(
-                session.clone(), config_path, epoch, auth_manager,
+                session.clone(),
+                config_path,
+                epoch,
+                auth_manager,
             ));
             if let Some(old) = mcp
                 .oauth_refresh_task_handle
@@ -2009,7 +2053,9 @@ async fn reconnect_with_backoff<T: MCPTransportInitializer>(
         let peer_arc: Arc<AMutex<Option<Peer<RoleClient>>>> = Arc::new(AMutex::new(None));
         {
             let mut guard = session_arc.lock().await;
-            let Some(mcp) = guard.as_any_mut().downcast_mut::<SessionMCP>() else { return false };
+            let Some(mcp) = guard.as_any_mut().downcast_mut::<SessionMCP>() else {
+                return false;
+            };
             if !mcp.register_native_peer(epoch, &peer_arc) {
                 return false;
             }
@@ -2145,16 +2191,23 @@ mod tests {
         for attempt in [1, 2] {
             assert!(session.set_status(
                 epoch,
-                Some(MCPConnectionStatus::Reconnecting { attempt }),
+                Some(MCPConnectionStatus::Reconnecting {
+                    attempt
+                }),
                 None,
             ));
             assert_eq!(status.has_changed().unwrap(), attempt == 1);
-            assert_eq!(status.borrow_and_update().connection, NativeMcpConnection::Reconnecting);
+            assert_eq!(
+                status.borrow_and_update().connection,
+                NativeMcpConnection::Reconnecting
+            );
         }
         for detail in ["first", "second"] {
             assert!(session.set_status(
                 epoch,
-                Some(MCPConnectionStatus::Failed { message: detail.into() }),
+                Some(MCPConnectionStatus::Failed {
+                    message: detail.into()
+                }),
                 Some(MCPAuthStatus::Error(detail.into())),
             ));
             assert_eq!(status.has_changed().unwrap(), detail == "first");
@@ -2198,13 +2251,23 @@ mod tests {
         let old_value = old.borrow();
         let (done, finished) = std::sync::mpsc::channel();
         let rotation = std::thread::spawn(move || {
-            let epoch = session.begin_lifecycle(MCPConnectionStatus::Reconnecting { attempt: 0 });
+            let epoch = session.begin_lifecycle(MCPConnectionStatus::Reconnecting {
+                attempt: 0,
+            });
             let mut current = session.test_status_receiver().unwrap();
             assert!(!session.set_status(old_epoch, Some(MCPConnectionStatus::Connected), None));
             assert!(!current.has_changed().unwrap());
-            assert_eq!(session.connection_status, MCPConnectionStatus::Reconnecting { attempt: 0 });
+            assert_eq!(
+                session.connection_status,
+                MCPConnectionStatus::Reconnecting {
+                    attempt: 0
+                }
+            );
             assert!(session.set_status(epoch, Some(MCPConnectionStatus::Connected), None));
-            assert_eq!(current.borrow_and_update().connection, NativeMcpConnection::Connected);
+            assert_eq!(
+                current.borrow_and_update().connection,
+                NativeMcpConnection::Connected
+            );
             done.send(()).unwrap();
         });
         let completed_while_borrowed = finished.recv_timeout(Duration::from_secs(5));
@@ -2218,7 +2281,10 @@ mod tests {
     #[tokio::test]
     async fn native_status_transport_auth_requires_the_exact_session_and_epoch() {
         let item = || -> SessionArc {
-            Arc::new(AMutex::new(Box::new(SessionMCP::native("same-path", Value::Null))))
+            Arc::new(AMutex::new(Box::new(SessionMCP::native(
+                "same-path",
+                Value::Null,
+            ))))
         };
         let session = item();
         let other = item();
@@ -2279,7 +2345,13 @@ mod tests {
         let gate = Arc::new(tokio::sync::Notify::new());
         setup(gate.clone()).await;
         let (old, mut status) = {
-            let old = gcx.integration_sessions.lock().await.get(path).cloned().unwrap();
+            let old = gcx
+                .integration_sessions
+                .lock()
+                .await
+                .get(path)
+                .cloned()
+                .unwrap();
             let status = old
                 .lock()
                 .await
@@ -2292,8 +2364,14 @@ mod tests {
         };
         assert_eq!(status.borrow().connection, NativeMcpConnection::Connecting);
         gate.notify_one();
-        timeout(Duration::from_secs(5), status.changed()).await.unwrap().unwrap();
-        assert_eq!(status.borrow_and_update().connection, NativeMcpConnection::Failed);
+        timeout(Duration::from_secs(5), status.changed())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            status.borrow_and_update().connection,
+            NativeMcpConnection::Failed
+        );
 
         remove_mcp_session_for_config(gcx.clone(), path).await;
         assert!(!gcx.integration_sessions.lock().await.contains_key(path));
@@ -2301,11 +2379,21 @@ mod tests {
         {
             let mut locked = old.lock().await;
             let old = locked.as_any_mut().downcast_mut::<SessionMCP>().unwrap();
-            assert!(!old.set_status(old.lifecycle_epoch, Some(MCPConnectionStatus::Connected), None));
+            assert!(!old.set_status(
+                old.lifecycle_epoch,
+                Some(MCPConnectionStatus::Connected),
+                None
+            ));
             assert!(old.test_status_receiver().is_none());
         }
         setup(Arc::new(tokio::sync::Notify::new())).await;
-        let replacement = gcx.integration_sessions.lock().await.get(path).cloned().unwrap();
+        let replacement = gcx
+            .integration_sessions
+            .lock()
+            .await
+            .get(path)
+            .cloned()
+            .unwrap();
         assert!(!Arc::ptr_eq(&old, &replacement));
         let replacement_status = replacement
             .lock()
@@ -2315,7 +2403,10 @@ mod tests {
             .unwrap()
             .test_status_receiver()
             .unwrap();
-        assert_eq!(replacement_status.borrow().connection, NativeMcpConnection::Connecting);
+        assert_eq!(
+            replacement_status.borrow().connection,
+            NativeMcpConnection::Connecting
+        );
         assert_eq!(status.borrow().connection, NativeMcpConnection::Failed);
         assert!(status.has_changed().is_err());
         remove_mcp_session_for_config(gcx.clone(), path).await;
@@ -2716,7 +2807,14 @@ mod tests {
                     assert_eq!(status.borrow().connection, NativeMcpConnection::Connected);
                     assert_eq!(session.mcp_tools[0].name, "read");
                     assert_eq!(
-                        session.server_info.as_ref().unwrap().server_info.as_ref().unwrap().name,
+                        session
+                            .server_info
+                            .as_ref()
+                            .unwrap()
+                            .server_info
+                            .as_ref()
+                            .unwrap()
+                            .name,
                         "fixture"
                     );
                     assert_eq!(session.mcp_resources[0].uri, "file:///fixture.txt");
@@ -3187,20 +3285,21 @@ mod tests {
         let session_arc: SessionArc = Arc::new(AMutex::new(Box::new(session)));
 
         let headers = HashMap::new();
-        let result = NATIVE_TRANSPORT_LIFECYCLE.scope(
-            (Arc::downgrade(&session_arc), epoch),
-            super::build_auth_client_for_mcp(
-                "http://localhost:8080",
-                &headers,
-                &config_path,
-                "legacy SSE",
-                logs,
-                "test_server",
-                session_arc.clone(),
-                tmp.path().parent().unwrap(),
-            ),
-        )
-        .await;
+        let result = NATIVE_TRANSPORT_LIFECYCLE
+            .scope(
+                (Arc::downgrade(&session_arc), epoch),
+                super::build_auth_client_for_mcp(
+                    "http://localhost:8080",
+                    &headers,
+                    &config_path,
+                    "legacy SSE",
+                    logs,
+                    "test_server",
+                    session_arc.clone(),
+                    tmp.path().parent().unwrap(),
+                ),
+            )
+            .await;
 
         assert!(result.is_none(), "Should return None when no tokens");
         assert!(status.has_changed().unwrap());

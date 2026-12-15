@@ -99,7 +99,8 @@ pub(crate) fn migrate(c: &mut Connection) -> Result<()> {
         if table == "stack_requests" && !has_stack_requests {
             continue;
         }
-        for (rowid, _, response) in rows(&tx, &format!("SELECT rowid,scope,response FROM {table}"))? {
+        for (rowid, _, response) in rows(&tx, &format!("SELECT rowid,scope,response FROM {table}"))?
+        {
             if table == "requests" && response.starts_with("review:") {
                 continue;
             }

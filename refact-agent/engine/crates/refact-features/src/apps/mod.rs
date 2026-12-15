@@ -104,7 +104,14 @@ impl AppRuntimes {
     pub async fn shutdown(&self) {
         // Starts in flight publish their runtimes first: they go on without their callers. How a
         // start ended is its callers' business; the shared outcome never panics here.
-        let starting: Vec<_> = self.projects.lock().await.starting.values().cloned().collect();
+        let starting: Vec<_> = self
+            .projects
+            .lock()
+            .await
+            .starting
+            .values()
+            .cloned()
+            .collect();
         for started in starting {
             let _ = started.await;
         }
@@ -535,7 +542,9 @@ pub async fn runtime(
     caller: &Caller,
 ) -> Result<Arc<AppRuntime>, String> {
     let caller = work_caller(app, caller).await?;
-    crate::apps::runtimes(&app.gcx).get(caller.source_root, app.gcx.clone()).await
+    crate::apps::runtimes(&app.gcx)
+        .get(caller.source_root, app.gcx.clone())
+        .await
 }
 
 pub async fn validate_binding(

@@ -161,10 +161,20 @@ async fn foreign_sessions_never_truncate_own_rows_or_become_the_cursor() {
     assert_eq!(decisions["truncated"], false);
 
     let page = native_snapshot(app, Topic::BuddyWork).await;
-    let ids: Vec<_> = page["sessions"].as_array().unwrap().iter()
-        .map(|row| row["chat_id"].as_str().unwrap()).collect();
-    assert_eq!(ids, (0..25).map(|i| format!("m-own-{i:02}")).collect::<Vec<_>>());
-    assert_eq!(&ids[20..], ["m-own-20", "m-own-21", "m-own-22", "m-own-23", "m-own-24"]);
+    let ids: Vec<_> = page["sessions"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|row| row["chat_id"].as_str().unwrap())
+        .collect();
+    assert_eq!(
+        ids,
+        (0..25).map(|i| format!("m-own-{i:02}")).collect::<Vec<_>>()
+    );
+    assert_eq!(
+        &ids[20..],
+        ["m-own-20", "m-own-21", "m-own-22", "m-own-23", "m-own-24"]
+    );
     assert_eq!(page["truncated"], false);
     assert!(page["next_cursor"].is_null());
 }
@@ -263,8 +273,12 @@ async fn diagnostics_projection_and_resolve_use_buddys_bound_root() {
     })
     .await
     .unwrap_or_else(|_| panic!("watchdog: no BuddyState snapshot within {WATCHDOG:?}"));
-    let messages: Vec<_> = snapshot["diagnostics"].as_array().unwrap().iter()
-        .map(|value| value["error_message"].as_str().unwrap()).collect();
+    let messages: Vec<_> = snapshot["diagnostics"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|value| value["error_message"].as_str().unwrap())
+        .collect();
     assert_eq!(messages, vec!["own failure"]);
     let resolved = super::actor::resolve_diagnostic(fixture.app.clone(), Some(0), None, None, None)
         .await
@@ -362,10 +376,7 @@ async fn rootless_sessions_belong_to_buddy_only_in_a_single_root_workspace() {
         assert_eq!(ids, vec!["own", "rootless"]);
     }
     let attention = native_snapshot(&single.app, Topic::BuddyAttention).await;
-    assert_eq!(
-        attention["busy_chat_ids"],
-        serde_json::json!([])
-    );
+    assert_eq!(attention["busy_chat_ids"], serde_json::json!([]));
 
     let multi = multi_root(true).await;
     insert(&multi.app, "own", &multi.own).await;
@@ -374,10 +385,7 @@ async fn rootless_sessions_belong_to_buddy_only_in_a_single_root_workspace() {
         assert_eq!(ids, vec!["own"]);
     }
     let attention = native_snapshot(&multi.app, Topic::BuddyAttention).await;
-    assert_eq!(
-        attention["busy_chat_ids"],
-        serde_json::json!([])
-    );
+    assert_eq!(attention["busy_chat_ids"], serde_json::json!([]));
 }
 
 #[tokio::test]
@@ -458,10 +466,7 @@ async fn root_change_under_lock_flips_the_hint_through_the_publish_hook() {
         Some(Some(fixture.foreign.clone()))
     );
     let snapshot = native_snapshot(&fixture.app, Topic::BuddyApprovals).await;
-    assert!(snapshot["sessions"]
-        .as_array()
-        .unwrap()
-        .is_empty());
+    assert!(snapshot["sessions"].as_array().unwrap().is_empty());
     drop(guard);
 }
 
@@ -543,10 +548,7 @@ async fn busy_own_session_past_the_cap_only_marks_more_rows() {
     let busy = insert(&fixture.app, "own-200", &fixture.own).await;
     let _busy = busy.lock().await;
     let approvals = native_snapshot(&fixture.app, Topic::BuddyApprovals).await;
-    assert_eq!(
-        approvals["truncated"],
-        true
-    );
+    assert_eq!(approvals["truncated"], true);
 }
 
 #[tokio::test]

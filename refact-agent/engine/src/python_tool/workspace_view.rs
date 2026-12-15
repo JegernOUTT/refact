@@ -113,9 +113,7 @@ pub async fn workspace_view_with_policy(
     let mut quota = 0;
     for root in crate::files_correction::get_project_dirs(app.gcx.clone()).await {
         if workspace.dir().starts_with(&root) {
-            quota = policy.resolve(app, &root)
-                .await?
-                .python_disk_quota_bytes;
+            quota = policy.resolve(app, &root).await?.python_disk_quota_bytes;
             break;
         }
     }

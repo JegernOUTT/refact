@@ -79,25 +79,10 @@ impl RequestTiming {
         {
             return;
         }
-        let [
-            http_accept_us,
-            queued_us,
-            claim_us,
-            hook_snapshot_us,
-            hook_verdict_us,
-            user_append_us,
-            enrichment_start_us,
-            enrichment_end_us,
-            privacy_start_us,
-            privacy_end_us,
-            provider_send_us,
-            first_wire_byte_us,
-            first_visible_token_us,
-            turn_end_us,
-        ] = self
-            .stamps
-            .each_ref()
-            .map(|stamp| stamp.load(Ordering::Acquire));
+        let [http_accept_us, queued_us, claim_us, hook_snapshot_us, hook_verdict_us, user_append_us, enrichment_start_us, enrichment_end_us, privacy_start_us, privacy_end_us, provider_send_us, first_wire_byte_us, first_visible_token_us, turn_end_us] =
+            self.stamps
+                .each_ref()
+                .map(|stamp| stamp.load(Ordering::Acquire));
         tracing::info!(target: "perf_diagnostics", schema_version = 1_u64, request_sequence = self.id,
             http_accept_us, queued_us, claim_us, hook_snapshot_us, hook_verdict_us, user_append_us,
             enrichment_start_us, enrichment_end_us, privacy_start_us, privacy_end_us, provider_send_us,

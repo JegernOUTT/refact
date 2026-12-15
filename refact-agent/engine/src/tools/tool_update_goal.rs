@@ -32,28 +32,31 @@ fn progress_schema() -> Value {
     }
 
     let text = json!({"type":"string","minLength":1,"maxLength":500});
-    object(json!({
-        "position": object(json!({
-            "stage": object(json!({
-                "label":{"type":"string","minLength":1,"maxLength":120},
-                "link":{"oneOf":[tagged("plan_task", Some(("id", "string"))), tagged("criterion", Some(("id", "string")))]}
-            }), &["label"]),
-            "activity":text,
-            "next_decision":object(json!({
-                "description":text,
-                "owner":{"oneOf":[tagged("chat", Some(("id", "string"))), tagged("user", None),
-                    tagged("check", Some(("id", "string"))), tagged("external", Some(("id", "string")))]}
-            }), &["description", "owner"]),
-            "blocker":object(json!({
-                "description":text,
-                "state":{"type":"string","enum":["blocked","waiting","paused","abandoned","unknown"]},
-                "subject":{"oneOf":[tagged("process", Some(("process_id", "string"))),
-                    tagged("child", Some(("agent_id", "string"))), tagged("event", Some(("name", "string"))),
-                    tagged("deadline", Some(("until_ms", "integer")))]}
-            }), &["description", "state"])
-        }), &[]),
-        "result":text
-    }), &["position"])
+    object(
+        json!({
+            "position": object(json!({
+                "stage": object(json!({
+                    "label":{"type":"string","minLength":1,"maxLength":120},
+                    "link":{"oneOf":[tagged("plan_task", Some(("id", "string"))), tagged("criterion", Some(("id", "string")))]}
+                }), &["label"]),
+                "activity":text,
+                "next_decision":object(json!({
+                    "description":text,
+                    "owner":{"oneOf":[tagged("chat", Some(("id", "string"))), tagged("user", None),
+                        tagged("check", Some(("id", "string"))), tagged("external", Some(("id", "string")))]}
+                }), &["description", "owner"]),
+                "blocker":object(json!({
+                    "description":text,
+                    "state":{"type":"string","enum":["blocked","waiting","paused","abandoned","unknown"]},
+                    "subject":{"oneOf":[tagged("process", Some(("process_id", "string"))),
+                        tagged("child", Some(("agent_id", "string"))), tagged("event", Some(("name", "string"))),
+                        tagged("deadline", Some(("until_ms", "integer")))]}
+                }), &["description", "state"])
+            }), &[]),
+            "result":text
+        }),
+        &["position"],
+    )
 }
 
 fn fact_schema() -> Value {
@@ -74,20 +77,22 @@ fn fact_schema() -> Value {
 /// Checks a goal fact has what its kind needs; each fact is recorded on its own.
 fn parse_fact(value: &Value) -> Result<(String, Value), String> {
     let kind = value["kind"].as_str().unwrap_or_default().to_string();
-    let required: &[&str] = match kind.as_str() {
-        "handed_off" => &[],
-        "accepted" => &["basis"],
-        "landed" => &["candidate", "target"],
-        "verified_on_target" => &["target", "result"],
-        "reconciled" => &["attempt", "summary"],
-        _ => {
-            return Err(
+    let required: &[&str] =
+        match kind.as_str() {
+            "handed_off" => &[],
+            "accepted" => &["basis"],
+            "landed" => &["candidate", "target"],
+            "verified_on_target" => &["target", "result"],
+            "reconciled" => &["attempt", "summary"],
+            _ => return Err(
                 "fact.kind must be handed_off, accepted, landed, verified_on_target or reconciled"
                     .into(),
-            )
-        }
-    };
-    if let Some(missing) = required.iter().find(|field| value.get(**field).is_none_or(Value::is_null)) {
+            ),
+        };
+    if let Some(missing) = required
+        .iter()
+        .find(|field| value.get(**field).is_none_or(Value::is_null))
+    {
         return Err(format!("a {kind} fact needs `{missing}`"));
     }
     if kind == "reconciled" && value["attempt"].as_u64().is_none_or(|attempt| attempt == 0) {
@@ -148,16 +153,32 @@ impl Tool for ToolUpdateGoal {
             })
             .transpose()?;
         let tasks = parse_goal_tasks(args)?;
-        let progress = args.get("progress").map(|value| {
-            serde_json::from_value::<refact_chat_api::goal_progress::WorkProgressUpdate>(value.clone())
+        let progress = args
+            .get("progress")
+            .map(|value| {
+                serde_json::from_value::<refact_chat_api::goal_progress::WorkProgressUpdate>(
+                    value.clone(),
+                )
                 .map_err(|error| format!("invalid progress update: {error}"))
-        }).transpose()?;
+            })
+            .transpose()?;
         let completion = crate::chat::goal_completion::parse(args.get("completion"))?;
         let fact = args.get("fact").map(parse_fact).transpose()?;
-        let progress_only = (progress.is_some() || fact.is_some()) && note.is_none() && plan.is_none()
-            && tasks.is_none() && completion.is_none();
-        if note.is_none() && plan.is_none() && tasks.is_none() && progress.is_none() && completion.is_none() && fact.is_none() {
-            return Err("provide at least one of note, plan, tasks, progress, completion, or fact".into());
+        let progress_only = (progress.is_some() || fact.is_some())
+            && note.is_none()
+            && plan.is_none()
+            && tasks.is_none()
+            && completion.is_none();
+        if note.is_none()
+            && plan.is_none()
+            && tasks.is_none()
+            && progress.is_none()
+            && completion.is_none()
+            && fact.is_none()
+        {
+            return Err(
+                "provide at least one of note, plan, tasks, progress, completion, or fact".into(),
+            );
         }
         if completion.is_some() && push != PushMode::Append {
             return Err("completion must use the append delivery mode".into());
@@ -168,8 +189,13 @@ impl Tool for ToolUpdateGoal {
 
         let (app, chat_id, execution_cancellation, execution_abort, uses_session_origin) = {
             let cgcx = ccx.lock().await;
-            (cgcx.app.clone(), cgcx.chat_id.clone(), cgcx.execution_cancellation.clone(),
-             cgcx.execution_abort.clone(), !Arc::ptr_eq(&cgcx.abort_flag, &cgcx.execution_abort))
+            (
+                cgcx.app.clone(),
+                cgcx.chat_id.clone(),
+                cgcx.execution_cancellation.clone(),
+                cgcx.execution_abort.clone(),
+                !Arc::ptr_eq(&cgcx.abort_flag, &cgcx.execution_abort),
+            )
         };
         let gcx = app.gcx.clone();
         let policy = crate::chat::verify_cmd::VerifyCommandPolicy::load(gcx.clone()).await;
@@ -186,7 +212,8 @@ impl Tool for ToolUpdateGoal {
             if let Some(update) = &progress {
                 if execution_cancellation.is_cancelled()
                     || execution_abort.load(std::sync::atomic::Ordering::Acquire)
-                    || (uses_session_origin && !Arc::ptr_eq(&execution_abort, &session.execution_abort))
+                    || (uses_session_origin
+                        && !Arc::ptr_eq(&execution_abort, &session.execution_abort))
                 {
                     return Err("the originating turn was stopped or replaced; publish progress from the current turn".into());
                 }
@@ -195,7 +222,12 @@ impl Tool for ToolUpdateGoal {
             let mut messages = if progress_only {
                 Vec::new()
             } else {
-                goal_role::prepare_goal_update(&session, note.as_deref(), plan.as_ref(), "tool.update_goal")?
+                goal_role::prepare_goal_update(
+                    &session,
+                    note.as_deref(),
+                    plan.as_ref(),
+                    "tool.update_goal",
+                )?
             };
             let projection = session.try_accepted_control_projection()?;
             let base = goal_role::current_base_goal(&projection).ok_or("no goal to update")?;
@@ -241,8 +273,11 @@ impl Tool for ToolUpdateGoal {
             }
             if let Some(update) = &progress {
                 let revision = goal_role::goal_revision(&session);
-                if session.publish_work_progress(update.clone(), Some(tool_call_id.clone()), revision)
-                    && session.task_goal_messages.is_none()
+                if session.publish_work_progress(
+                    update.clone(),
+                    Some(tool_call_id.clone()),
+                    revision,
+                ) && session.task_goal_messages.is_none()
                 {
                     session.emit_goal_status();
                 }
@@ -260,11 +295,13 @@ impl Tool for ToolUpdateGoal {
                     && session.goal.as_ref().is_some_and(|goal| {
                         matches!(
                             goal.status,
-                            refact_chat_api::GoalStatus::Active | refact_chat_api::GoalStatus::Verifying
+                            refact_chat_api::GoalStatus::Active
+                                | refact_chat_api::GoalStatus::Verifying
                         )
                     })
                 {
-                    session.goal_set_status_reason(refact_chat_api::GoalStatus::Paused, "handed_off");
+                    session
+                        .goal_set_status_reason(refact_chat_api::GoalStatus::Paused, "handed_off");
                 }
                 if session.task_goal_messages.is_none() {
                     session.emit_goal_status();
@@ -287,14 +324,23 @@ impl Tool for ToolUpdateGoal {
         let mut result = update_goal_tool_result(seq, result_truncation);
         if let Some((kind, _)) = &fact {
             if progress.is_none() {
-                crate::chat::trajectories::maybe_save_trajectory_background(app.clone(), session_arc.clone());
+                crate::chat::trajectories::maybe_save_trajectory_background(
+                    app.clone(),
+                    session_arc.clone(),
+                );
             }
             result["fact"] = json!(kind);
-            result["facts"] = crate::chat::goal_role::work_facts(session_arc.lock().await.goal.as_ref());
+            result["facts"] =
+                crate::chat::goal_role::work_facts(session_arc.lock().await.goal.as_ref());
         }
         if progress.is_some() {
             crate::chat::trajectories::maybe_save_trajectory_background(app, session_arc.clone());
-            result["work_progress"] = json!(session_arc.lock().await.goal.as_ref().and_then(|goal| goal.work_progress.as_ref()));
+            result["work_progress"] = json!(session_arc
+                .lock()
+                .await
+                .goal
+                .as_ref()
+                .and_then(|goal| goal.work_progress.as_ref()));
         }
         if plan.is_some() {
             let session = session_arc.lock().await;
@@ -314,7 +360,10 @@ impl Tool for ToolUpdateGoal {
         }
         if let Some(completion) = completion {
             result["completion"] = json!("verification_requested");
-            extra.insert(crate::chat::goal_completion::REQUEST_KEY.into(), json!(completion));
+            extra.insert(
+                crate::chat::goal_completion::REQUEST_KEY.into(),
+                json!(completion),
+            );
         }
         let mut result = result.to_string();
         if !advisory.is_empty() {
@@ -584,7 +633,10 @@ mod tests {
             .await
             .unwrap_err();
 
-        assert_eq!(err, "provide at least one of note, plan, tasks, progress, completion, or fact");
+        assert_eq!(
+            err,
+            "provide at least one of note, plan, tasks, progress, completion, or fact"
+        );
     }
 
     #[tokio::test]
@@ -593,16 +645,33 @@ mod tests {
         session.install_goal("agent", "Ship", true, GoalBudget::default());
         session.add_message(assistant_tool_call("progress-call", "update_goal", "{}"));
         let (gcx, ccx) = ccx_for_session(session).await;
-        let args = HashMap::from([("progress".into(), json!({
-            "position": {"stage": {"label": "Checking CI"}}
-        }))]);
-        let mut tool = ToolUpdateGoal { config_path: String::new() };
-        let (_, mut results) = tool.tool_execute(ccx.clone(), &"progress-call".into(), &args).await.unwrap();
-        assert_eq!(tool_result_json(&results)["work_progress"]["position"]["stage"]["label"], "Checking CI");
+        let args = HashMap::from([(
+            "progress".into(),
+            json!({
+                "position": {"stage": {"label": "Checking CI"}}
+            }),
+        )]);
+        let mut tool = ToolUpdateGoal {
+            config_path: String::new(),
+        };
+        let (_, mut results) = tool
+            .tool_execute(ccx.clone(), &"progress-call".into(), &args)
+            .await
+            .unwrap();
+        assert_eq!(
+            tool_result_json(&results)["work_progress"]["position"]["stage"]["label"],
+            "Checking CI"
+        );
         let ContextEnum::ChatMessage(reply) = results.pop().unwrap() else {
             panic!("expected progress tool result");
         };
-        let session = gcx.chat_sessions.read().await.get(CHAT_ID).cloned().unwrap();
+        let session = gcx
+            .chat_sessions
+            .read()
+            .await
+            .get(CHAT_ID)
+            .cloned()
+            .unwrap();
         session.lock().await.add_message(reply);
         assert!(!session.lock().await.goal_turn_evidence);
 
@@ -618,16 +687,33 @@ mod tests {
         session.install_goal("agent", "Ship", true, GoalBudget::default());
         session.add_message(assistant_tool_call("fact-call", "update_goal", "{}"));
         let (gcx, ccx) = ccx_for_session(session).await;
-        let mut tool = ToolUpdateGoal { config_path: String::new() };
-        let handoff = HashMap::from([("fact".into(), json!({
-            "kind": "handed_off", "deliverables": ["patch"], "open_gaps": ["docs"]
-        }))]);
-        let (_, results) = tool.tool_execute(ccx.clone(), &"fact-call".into(), &handoff).await.unwrap();
+        let mut tool = ToolUpdateGoal {
+            config_path: String::new(),
+        };
+        let handoff = HashMap::from([(
+            "fact".into(),
+            json!({
+                "kind": "handed_off", "deliverables": ["patch"], "open_gaps": ["docs"]
+            }),
+        )]);
+        let (_, results) = tool
+            .tool_execute(ccx.clone(), &"fact-call".into(), &handoff)
+            .await
+            .unwrap();
         let result = tool_result_json(&results);
         assert_eq!(result["fact"], "handed_off");
         assert_eq!(result["facts"]["handed_off"]["open_gaps"][0], "docs");
-        assert!(result["facts"].get("accepted").is_none(), "a handoff is not an acceptance");
-        let session = gcx.chat_sessions.read().await.get(CHAT_ID).cloned().unwrap();
+        assert!(
+            result["facts"].get("accepted").is_none(),
+            "a handoff is not an acceptance"
+        );
+        let session = gcx
+            .chat_sessions
+            .read()
+            .await
+            .get(CHAT_ID)
+            .cloned()
+            .unwrap();
         assert_eq!(
             session.lock().await.goal.as_ref().unwrap().status,
             refact_chat_api::GoalStatus::Paused,
@@ -651,13 +737,26 @@ mod tests {
             session.lock().await.goal.as_ref().unwrap().status,
             refact_chat_api::GoalStatus::Paused
         );
-        let landed = HashMap::from([("fact".into(), json!({"kind": "landed", "candidate": "a18c", "target": "main"}))]);
-        let (_, results) = tool.tool_execute(ccx.clone(), &"fact-call".into(), &landed).await.unwrap();
+        let landed = HashMap::from([(
+            "fact".into(),
+            json!({"kind": "landed", "candidate": "a18c", "target": "main"}),
+        )]);
+        let (_, results) = tool
+            .tool_execute(ccx.clone(), &"fact-call".into(), &landed)
+            .await
+            .unwrap();
         let facts = &tool_result_json(&results)["facts"];
         assert_eq!(facts["landed"]["candidate"], "a18c");
-        assert!(facts.get("verified_on_target").is_none(), "landed is not verified");
+        assert!(
+            facts.get("verified_on_target").is_none(),
+            "landed is not verified"
+        );
         let incomplete = HashMap::from([("fact".into(), json!({"kind": "accepted"}))]);
-        assert!(tool.tool_execute(ccx, &"fact-call".into(), &incomplete).await.unwrap_err().contains("basis"));
+        assert!(tool
+            .tool_execute(ccx, &"fact-call".into(), &incomplete)
+            .await
+            .unwrap_err()
+            .contains("basis"));
     }
 
     #[tokio::test]

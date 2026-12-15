@@ -228,7 +228,9 @@ enum DiscoveryBodyError {
     Read(reqwest::Error),
 }
 
-async fn read_discovery_body(mut response: reqwest::Response) -> Result<Vec<u8>, DiscoveryBodyError> {
+async fn read_discovery_body(
+    mut response: reqwest::Response,
+) -> Result<Vec<u8>, DiscoveryBodyError> {
     if response
         .content_length()
         .is_some_and(|length| length > MAX_DISCOVERY_BODY_BYTES as u64)
@@ -376,10 +378,12 @@ impl<'a> StrictDiscoveryScope<'a> {
         if response.status() != reqwest::StatusCode::OK {
             return Err(HttpStatus(response.status().as_u16()));
         }
-        let body = read_discovery_body(response).await.map_err(|error| match error {
-            DiscoveryBodyError::TooLarge => BodyTooLarge,
-            DiscoveryBodyError::Read(error) => strict_transport_error(error),
-        })?;
+        let body = read_discovery_body(response)
+            .await
+            .map_err(|error| match error {
+                DiscoveryBodyError::TooLarge => BodyTooLarge,
+                DiscoveryBodyError::Read(error) => strict_transport_error(error),
+            })?;
         strict_response_rows(&body)
     }
 
@@ -393,10 +397,8 @@ impl<'a> StrictDiscoveryScope<'a> {
         for row in rows {
             let id = strict_agreement([&row], &["id", "model_name"], |value| {
                 let value = value.as_str()?;
-                (!value.is_empty()
-                    && value.trim() == value
-                    && !value.chars().any(char::is_control))
-                .then(|| value.to_owned())
+                (!value.is_empty() && value.trim() == value && !value.chars().any(char::is_control))
+                    .then(|| value.to_owned())
             })
             .ok()
             .flatten()
@@ -418,12 +420,19 @@ impl<'a> StrictDiscoveryScope<'a> {
 
 fn strict_response_rows(body: &[u8]) -> Result<Vec<Value>, LiteLLMStrictDiscoveryError> {
     use LiteLLMStrictDiscoveryError::MalformedListing;
-    match serde_json::from_slice::<StrictJson>(body).map_err(|_| MalformedListing)?.0 {
+    match serde_json::from_slice::<StrictJson>(body)
+        .map_err(|_| MalformedListing)?
+        .0
+    {
         Value::Array(rows) => Ok(rows),
         Value::Object(mut envelope)
             if envelope.get("error").is_none_or(Value::is_null)
-                && envelope.get("has_more").is_none_or(|value| value.as_bool() == Some(false))
-                && envelope.get("object").is_none_or(|value| value.as_str() == Some("list")) =>
+                && envelope
+                    .get("has_more")
+                    .is_none_or(|value| value.as_bool() == Some(false))
+                && envelope
+                    .get("object")
+                    .is_none_or(|value| value.as_str() == Some("list")) =>
         {
             match envelope.remove("data") {
                 Some(Value::Array(rows)) => Ok(rows),
@@ -652,10 +661,12 @@ impl LiteLLMProvider {
         if !response.status().is_success() {
             return Err(format!("HTTP {}", response.status().as_u16()));
         }
-        let body = read_discovery_body(response).await.map_err(|error| match error {
-            DiscoveryBodyError::TooLarge => "response body is too large".to_string(),
-            DiscoveryBodyError::Read(_) => "failed to read response".to_string(),
-        })?;
+        let body = read_discovery_body(response)
+            .await
+            .map_err(|error| match error {
+                DiscoveryBodyError::TooLarge => "response body is too large".to_string(),
+                DiscoveryBodyError::Read(_) => "failed to read response".to_string(),
+            })?;
         let mut value: Value =
             serde_json::from_slice(&body).map_err(|_| "invalid JSON response".to_string())?;
         Self::redact_json_strings(&mut value, &auth.bearer);
@@ -1594,7 +1605,9 @@ impl LiteLLMProvider {
                 strict_enrich(&mut aliases, &rows);
             }
         }
-        Ok(LiteLLMStrictListing { aliases })
+        Ok(LiteLLMStrictListing {
+            aliases,
+        })
     }
 
     pub fn validated_base_url(&self) -> Result<String, LiteLLMFailure> {
@@ -1714,7 +1727,9 @@ impl LiteLLMProvider {
         match self.native_session(instance_id).await {
             Ok(mut session) => {
                 let snapshot = litellm_account::fetch_account(&mut session).await;
-                let identity = self.fingerprint_for_bearer(instance_id, &session.bearer).ok();
+                let identity = self
+                    .fingerprint_for_bearer(instance_id, &session.bearer)
+                    .ok();
                 (snapshot, identity)
             }
             Err(failure) => (LiteLLMAccountSnapshot::failed(failure), None),
@@ -1737,7 +1752,9 @@ impl LiteLLMProvider {
         match self.native_session(instance_id).await {
             Ok(mut session) => {
                 let report = litellm_usage::fetch_usage(&mut session, query).await;
-                let identity = self.fingerprint_for_bearer(instance_id, &session.bearer).ok();
+                let identity = self
+                    .fingerprint_for_bearer(instance_id, &session.bearer)
+                    .ok();
                 (report, identity)
             }
             Err(failure) => (LiteLLMUsageReport::failed(query, failure), None),
@@ -2213,7 +2230,10 @@ mod tests {
 
     #[test]
     fn model_selection_agrees_with_the_discovery_listing() {
-        let tuned = CustomModelConfig { n_ctx: Some(4096), ..Default::default() };
+        let tuned = CustomModelConfig {
+            n_ctx: Some(4096),
+            ..Default::default()
+        };
         let provider = LiteLLMProvider {
             enabled: true,
             enabled_models: vec!["custom-only".into()],
@@ -2230,13 +2250,21 @@ mod tests {
         let models = provider.available_from_discovery(&listing, None, &HashMap::new());
         assert_eq!(models.len(), 4);
         for model in &models {
-            assert_eq!(provider.model_selected(&model.id), model.enabled, "{}", model.id);
+            assert_eq!(
+                provider.model_selected(&model.id),
+                model.enabled,
+                "{}",
+                model.id
+            );
         }
     }
 
     #[test]
     fn model_selection_never_refuses_what_either_listing_enables() {
-        let tuned = CustomModelConfig { n_ctx: Some(4096), ..Default::default() };
+        let tuned = CustomModelConfig {
+            n_ctx: Some(4096),
+            ..Default::default()
+        };
         let mut provider = LiteLLMProvider {
             enabled: true,
             enabled_models: vec!["custom-only".into()],
@@ -2259,7 +2287,11 @@ mod tests {
         };
         for model in listings(&provider) {
             if model.enabled {
-                assert!(provider.model_selected(&model.id), "{} is listed but refused", model.id);
+                assert!(
+                    provider.model_selected(&model.id),
+                    "{} is listed but refused",
+                    model.id
+                );
             }
         }
         // A custom entry that no selection entry names is never listed as enabled, so no
@@ -2272,7 +2304,13 @@ mod tests {
         for id in ["proxy-on", "proxy-tuned", "custom-only"] {
             provider.set_model_enabled(id, false);
             assert!(!provider.model_selected(id), "{id} stayed selected");
-            assert!(listings(&provider).iter().filter(|model| model.id == id).all(|model| !model.enabled), "{id}");
+            assert!(
+                listings(&provider)
+                    .iter()
+                    .filter(|model| model.id == id)
+                    .all(|model| !model.enabled),
+                "{id}"
+            );
         }
     }
 
@@ -2316,10 +2354,11 @@ mod tests {
                 let expected = format!("Bearer {}", provider.api_key);
                 assert_eq!(authorization, [expected.as_str()]);
                 for (name, value) in &provider.extra_headers {
-                    assert!(request.lines().any(|line| line.split_once(':').is_some_and(
-                        |(actual_name, actual_value)| actual_name.eq_ignore_ascii_case(name)
-                            && actual_value.trim() == value.as_str()
-                    )));
+                    assert!(request.lines().any(|line| line
+                        .split_once(':')
+                        .is_some_and(|(actual_name, actual_value)| actual_name
+                            .eq_ignore_ascii_case(name)
+                            && actual_value.trim() == value.as_str())));
                 }
                 let response = format!(
                     "HTTP/1.1 {status}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
@@ -2346,7 +2385,10 @@ mod tests {
             (r#"{"data":[{"id":"live","model_name":"other"}]}"#, false),
             (r#"{"data":[{"id":"other","id":"live"}]}"#, false),
             (r#"{"data":[{}],"data":[]}"#, false),
-            (r#"{"data":[],"error":{"message":"credential rejected"}}"#, false),
+            (
+                r#"{"data":[],"error":{"message":"credential rejected"}}"#,
+                false,
+            ),
             (r#"{"data":[],"has_more":true}"#, false),
             (r#"{"object":"list"}"#, false),
             (r#"{"data":{}}"#, false),
@@ -2354,8 +2396,11 @@ mod tests {
         ] {
             let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
             let mut provider = strict_fixture_provider(listener.local_addr().unwrap());
-            provider.custom_models.insert("custom-only".into(), CustomModelConfig::default());
-            let result = strict_script(&provider, &listener, &[("/v1/models", "200 OK", body)]).await;
+            provider
+                .custom_models
+                .insert("custom-only".into(), CustomModelConfig::default());
+            let result =
+                strict_script(&provider, &listener, &[("/v1/models", "200 OK", body)]).await;
             if valid {
                 assert!(result.unwrap().aliases.is_empty());
             } else {
@@ -2369,7 +2414,9 @@ mod tests {
         use tokio::net::TcpListener;
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let mut provider = strict_fixture_provider(listener.local_addr().unwrap());
-        provider.custom_models.insert("custom-only".into(), CustomModelConfig::default());
+        provider
+            .custom_models
+            .insert("custom-only".into(), CustomModelConfig::default());
         provider.disabled_models.push("chat-alias".into());
         let body = json!({"data": [
             {"id":"text-embedding-3-small"}, {"id":"chat-alias"}, {"id":"chat-alias"},
@@ -2394,22 +2441,49 @@ mod tests {
             {"model_name":"route-conflict", "litellm_params":{"model":"upstream/b"},
               "model_info":{"mode":"chat", "context_length":4096, "max_output_tokens":256}}
         ]}).to_string();
-        let listing = strict_script(&provider, &listener, &[
-            ("/v1/models", "200 OK", &body),
-            ("/v1/model/info", "200 OK", &info),
-        ]).await.unwrap();
-        let actual = listing.aliases.iter().map(|alias| (alias.id.as_str(), alias.evidence)).collect::<Vec<_>>();
-        assert_eq!(actual, [
-            ("chat-alias", VerifiedChat { wire_format: WireFormat::OpenaiChatCompletions, context_tokens: 4096, output_tokens: 256 }),
-            ("conflicting", Unverified),
-            ("explicit-non-chat", NonChat),
-            ("listed-only", Unverified),
-            ("odd-mode", Unverified),
-            ("partial", Unverified),
-            ("responses-alias", VerifiedChat { wire_format: WireFormat::OpenaiResponses, context_tokens: 8704, output_tokens: 512 }),
-            ("route-conflict", Unverified),
-            ("text-embedding-3-small", Unverified),
-        ]);
+        let listing = strict_script(
+            &provider,
+            &listener,
+            &[
+                ("/v1/models", "200 OK", &body),
+                ("/v1/model/info", "200 OK", &info),
+            ],
+        )
+        .await
+        .unwrap();
+        let actual = listing
+            .aliases
+            .iter()
+            .map(|alias| (alias.id.as_str(), alias.evidence))
+            .collect::<Vec<_>>();
+        assert_eq!(
+            actual,
+            [
+                (
+                    "chat-alias",
+                    VerifiedChat {
+                        wire_format: WireFormat::OpenaiChatCompletions,
+                        context_tokens: 4096,
+                        output_tokens: 256
+                    }
+                ),
+                ("conflicting", Unverified),
+                ("explicit-non-chat", NonChat),
+                ("listed-only", Unverified),
+                ("odd-mode", Unverified),
+                ("partial", Unverified),
+                (
+                    "responses-alias",
+                    VerifiedChat {
+                        wire_format: WireFormat::OpenaiResponses,
+                        context_tokens: 8704,
+                        output_tokens: 512
+                    }
+                ),
+                ("route-conflict", Unverified),
+                ("text-embedding-3-small", Unverified),
+            ]
+        );
     }
 
     #[test]
@@ -2429,12 +2503,15 @@ mod tests {
             json!({"mode":null}),
         ] {
             let mut row = json!({"mode":"chat", "context_length":4096, "max_output_tokens":256});
-            row.as_object_mut().unwrap().extend(patch.as_object().unwrap().clone());
+            row.as_object_mut()
+                .unwrap()
+                .extend(patch.as_object().unwrap().clone());
             assert!(strict_deployment(&row).is_none(), "{row}");
         }
         assert!(strict_deployment(&json!({
             "mode":"chat", "context_length":4096, "litellm_params":{"max_tokens":256}
-        })).is_none());
+        }))
+        .is_none());
     }
 
     #[tokio::test]
@@ -2443,27 +2520,57 @@ mod tests {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let provider = strict_fixture_provider(listener.local_addr().unwrap());
         for key in ["", "  ", "$PATH", "***", "bad\r\nkey"] {
-            let candidate = LiteLLMProvider { api_key: key.into(), ..provider.clone() };
-            assert_eq!(candidate.discover_models_strict().await, Err(StrictError::InvalidApiKey));
+            let candidate = LiteLLMProvider {
+                api_key: key.into(),
+                ..provider.clone()
+            };
+            assert_eq!(
+                candidate.discover_models_strict().await,
+                Err(StrictError::InvalidApiKey)
+            );
         }
         let candidate = LiteLLMProvider {
-            credential: Some(serde_yaml::from_str("type: command\ncommand: never-called-fixture-helper").unwrap()),
+            credential: Some(
+                serde_yaml::from_str("type: command\ncommand: never-called-fixture-helper")
+                    .unwrap(),
+            ),
             ..provider.clone()
         };
-        assert_eq!(candidate.discover_models_strict().await, Err(StrictError::CredentialHelperUnsupported));
-        for header in ["aUtHoRiZaTiOn", "HOST", "Proxy-Authorization", "Cookie", "X-Api-Key", "X-LiteLLM-API-Key", "X-Forwarded-Host"] {
+        assert_eq!(
+            candidate.discover_models_strict().await,
+            Err(StrictError::CredentialHelperUnsupported)
+        );
+        for header in [
+            "aUtHoRiZaTiOn",
+            "HOST",
+            "Proxy-Authorization",
+            "Cookie",
+            "X-Api-Key",
+            "X-LiteLLM-API-Key",
+            "X-Forwarded-Host",
+        ] {
             let candidate = LiteLLMProvider {
                 extra_headers: HashMap::from([(header.into(), "opaque-override".into())]),
                 ..provider.clone()
             };
-            assert_eq!(candidate.discover_models_strict().await, Err(StrictError::HeaderOverride));
+            assert_eq!(
+                candidate.discover_models_strict().await,
+                Err(StrictError::HeaderOverride)
+            );
         }
         let candidate = LiteLLMProvider {
             endpoint: format!("{}?auth=endpoint-secret", provider.endpoint),
             ..provider
         };
-        assert_eq!(candidate.discover_models_strict().await, Err(StrictError::InvalidEndpoint));
-        assert!(tokio::time::timeout(Duration::from_millis(30), listener.accept()).await.is_err());
+        assert_eq!(
+            candidate.discover_models_strict().await,
+            Err(StrictError::InvalidEndpoint)
+        );
+        assert!(
+            tokio::time::timeout(Duration::from_millis(30), listener.accept())
+                .await
+                .is_err()
+        );
     }
 
     #[tokio::test]
@@ -2471,28 +2578,61 @@ mod tests {
         use tokio::net::TcpListener;
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let mut provider = strict_fixture_provider(listener.local_addr().unwrap());
-        provider.extra_headers.insert("X-Gateway-Region".into(), "owned-fixture-region".into());
-        let listing = strict_script(&provider, &listener, &[
-            ("/v1/models", "404 Not Found", ""),
-            ("/models", "200 OK", r#"[{"id":"fallback"}]"#),
-            ("/v1/model/info", "405 Method Not Allowed", ""),
-            ("/model/info", "200 OK", r#"{"data":[{"model_name":"fallback","mode":"embedding"}]}"#),
-        ]).await.unwrap();
-        assert_eq!(listing.aliases, [LiteLLMStrictAlias { id: "fallback".into(), evidence: NonChat }]);
-        let unauthorized = strict_script(&provider, &listener, &[
-            ("/v1/models", "401 Unauthorized", STRICT_FIXTURE_KEY),
-        ]).await;
+        provider
+            .extra_headers
+            .insert("X-Gateway-Region".into(), "owned-fixture-region".into());
+        let listing = strict_script(
+            &provider,
+            &listener,
+            &[
+                ("/v1/models", "404 Not Found", ""),
+                ("/models", "200 OK", r#"[{"id":"fallback"}]"#),
+                ("/v1/model/info", "405 Method Not Allowed", ""),
+                (
+                    "/model/info",
+                    "200 OK",
+                    r#"{"data":[{"model_name":"fallback","mode":"embedding"}]}"#,
+                ),
+            ],
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            listing.aliases,
+            [LiteLLMStrictAlias {
+                id: "fallback".into(),
+                evidence: NonChat
+            }]
+        );
+        let unauthorized = strict_script(
+            &provider,
+            &listener,
+            &[("/v1/models", "401 Unauthorized", STRICT_FIXTURE_KEY)],
+        )
+        .await;
         assert_eq!(unauthorized, Err(StrictError::HttpStatus(401)));
         assert!(!format!("{unauthorized:?}").contains(STRICT_FIXTURE_KEY));
         for body in [
             r#"{"data":"malformed"}"#,
             r#"{"data":[{"model_name":"listed","mode":"embedding","mode":"chat","context_length":4096,"max_output_tokens":256}]}"#,
         ] {
-            let result = strict_script(&provider, &listener, &[
-                ("/v1/models", "200 OK", r#"[{"id":"listed"}]"#),
-                ("/v1/model/info", "200 OK", body),
-            ]).await.unwrap();
-            assert_eq!(result.aliases, [LiteLLMStrictAlias { id: "listed".into(), evidence: Unverified }]);
+            let result = strict_script(
+                &provider,
+                &listener,
+                &[
+                    ("/v1/models", "200 OK", r#"[{"id":"listed"}]"#),
+                    ("/v1/model/info", "200 OK", body),
+                ],
+            )
+            .await
+            .unwrap();
+            assert_eq!(
+                result.aliases,
+                [LiteLLMStrictAlias {
+                    id: "listed".into(),
+                    evidence: Unverified
+                }]
+            );
         }
     }
 
@@ -2502,10 +2642,14 @@ mod tests {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let mut provider = strict_fixture_provider(listener.local_addr().unwrap());
         let header_value = "scope-value-fixture";
-        provider.extra_headers.insert("X-Gateway-Region".into(), header_value.into());
+        provider
+            .extra_headers
+            .insert("X-Gateway-Region".into(), header_value.into());
         for secret in [STRICT_FIXTURE_KEY, header_value] {
-            let body = json!({"data":[{"id":"valid"},{"id":format!("alias-{secret}")}]}).to_string();
-            let result = strict_script(&provider, &listener, &[("/v1/models", "200 OK", &body)]).await;
+            let body =
+                json!({"data":[{"id":"valid"},{"id":format!("alias-{secret}")}]}).to_string();
+            let result =
+                strict_script(&provider, &listener, &[("/v1/models", "200 OK", &body)]).await;
             assert_eq!(result, Err(StrictError::MalformedListing));
             assert!(!format!("{result:?}").contains(secret));
         }
@@ -2522,7 +2666,9 @@ mod tests {
                 let _ = strict_read_request(&mut socket).await;
                 let size = MAX_DISCOVERY_BODY_BYTES + 1;
                 if chunked {
-                    let head = format!("HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n{size:X}\r\n");
+                    let head = format!(
+                        "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n{size:X}\r\n"
+                    );
                     socket.write_all(head.as_bytes()).await.unwrap();
                     socket.write_all(&vec![b' '; size]).await.unwrap();
                     let _ = socket.write_all(b"\r\n0\r\n\r\n").await;
@@ -2533,7 +2679,9 @@ mod tests {
             };
             let result = tokio::time::timeout(Duration::from_secs(4), async {
                 tokio::join!(server, provider.discover_models_strict()).1
-            }).await.unwrap();
+            })
+            .await
+            .unwrap();
             assert_eq!(result, Err(StrictError::BodyTooLarge));
         }
     }
@@ -2544,7 +2692,13 @@ mod tests {
         let origin = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let target = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let provider = strict_fixture_provider(origin.local_addr().unwrap());
-        for location in ["/reflected-destination".to_owned(), format!("http://{}/reflected-destination", target.local_addr().unwrap())] {
+        for location in [
+            "/reflected-destination".to_owned(),
+            format!(
+                "http://{}/reflected-destination",
+                target.local_addr().unwrap()
+            ),
+        ] {
             let server = async {
                 let (mut socket, _) = origin.accept().await.unwrap();
                 let _ = strict_read_request(&mut socket).await;
@@ -2553,11 +2707,21 @@ mod tests {
             };
             let result = tokio::time::timeout(Duration::from_secs(4), async {
                 tokio::join!(server, provider.discover_models_strict()).1
-            }).await.unwrap();
+            })
+            .await
+            .unwrap();
             assert_eq!(result, Err(StrictError::HttpStatus(302)));
         }
-        assert!(tokio::time::timeout(Duration::from_millis(30), origin.accept()).await.is_err());
-        assert!(tokio::time::timeout(Duration::from_millis(30), target.accept()).await.is_err());
+        assert!(
+            tokio::time::timeout(Duration::from_millis(30), origin.accept())
+                .await
+                .is_err()
+        );
+        assert!(
+            tokio::time::timeout(Duration::from_millis(30), target.accept())
+                .await
+                .is_err()
+        );
     }
 
     #[tokio::test]
@@ -2569,14 +2733,20 @@ mod tests {
         let client = strict_discovery_client().unwrap();
         let server = async {
             let (mut socket, _) = listener.accept().await.unwrap();
-            assert!(strict_read_request(&mut socket).await.starts_with("GET /prefix/v1/models "));
+            assert!(strict_read_request(&mut socket)
+                .await
+                .starts_with("GET /prefix/v1/models "));
             socket
-                .write_all(b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+                .write_all(
+                    b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                )
                 .await
                 .unwrap();
             drop(socket);
             let (mut socket, _) = listener.accept().await.unwrap();
-            assert!(strict_read_request(&mut socket).await.starts_with("GET /prefix/models "));
+            assert!(strict_read_request(&mut socket)
+                .await
+                .starts_with("GET /prefix/models "));
             socket
                 .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 1024\r\n\r\n[")
                 .await
@@ -3606,23 +3776,35 @@ mod tests {
     #[tokio::test]
     async fn discovery_sends_only_the_command_bearer_and_non_auth_headers() {
         use crate::litellm_account::test_server::command_provider;
-        let mut provider = command_provider(
-            "http://127.0.0.1:1".into(),
-            "printf %s eyJ0.e30.discovery",
-        );
+        let mut provider =
+            command_provider("http://127.0.0.1:1".into(), "printf %s eyJ0.e30.discovery");
         provider.extra_headers = HashMap::from([
             ("AUTHORIZATION".into(), "Bearer ignored".into()),
             ("x-litellm-api-key".into(), "ignored".into()),
             ("x-forwarded-user".into(), "ignored".into()),
             ("x-tenant".into(), "test-tenant".into()),
         ]);
-        let auth = provider.discovery_auth("command-discovery-headers").await.unwrap();
+        let auth = provider
+            .discovery_auth("command-discovery-headers")
+            .await
+            .unwrap();
         let client = reqwest::Client::new();
-        let request = provider.request(&client, "http://127.0.0.1:1/v1/models", &auth.bearer)
-            .build().unwrap();
+        let request = provider
+            .request(&client, "http://127.0.0.1:1/v1/models", &auth.bearer)
+            .build()
+            .unwrap();
         let headers = request.headers();
-        assert_eq!(headers.get_all(reqwest::header::AUTHORIZATION).iter().count(), 1);
-        assert_eq!(headers[reqwest::header::AUTHORIZATION], "Bearer eyJ0.e30.discovery");
+        assert_eq!(
+            headers
+                .get_all(reqwest::header::AUTHORIZATION)
+                .iter()
+                .count(),
+            1
+        );
+        assert_eq!(
+            headers[reqwest::header::AUTHORIZATION],
+            "Bearer eyJ0.e30.discovery"
+        );
         assert_eq!(headers["x-tenant"], "test-tenant");
         assert!(!headers.contains_key("x-litellm-api-key"));
         assert!(!headers.contains_key("x-forwarded-user"));

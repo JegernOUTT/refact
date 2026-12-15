@@ -25,12 +25,27 @@ async fn r11_send_retains_committed_mode_for_nested_python_status() {
     let yaml = std::fs::read_to_string(&mode).unwrap();
     std::fs::write(&mode, yaml.replace("tools: [cat, tree]", "tools: [python]")).unwrap();
     // A valid legacy project opt-out cannot suppress a live canonical Python call.
-    std::fs::write(root.join(".refact/coordination.yaml"), "python_tool_enabled: false\n").unwrap();
+    std::fs::write(
+        root.join(".refact/coordination.yaml"),
+        "python_tool_enabled: false\n",
+    )
+    .unwrap();
     publish(&app).await;
     commit_registry(&app, &root).await;
     let (respond, responses) = tokio::sync::mpsc::unbounded_channel();
-    let mut provider = provider_with_responses(&app, "r11-real-python-send", true, Some(responses)).await;
-    let session = register(&app, new_session("r11-real-python-send", GOVERNED_MODE, &provider.model_id, false, Some(&root))).await;
+    let mut provider =
+        provider_with_responses(&app, "r11-real-python-send", true, Some(responses)).await;
+    let session = register(
+        &app,
+        new_session(
+            "r11-real-python-send",
+            GOVERNED_MODE,
+            &provider.model_id,
+            false,
+            Some(&root),
+        ),
+    )
+    .await;
     let sse = |delta: Value, finish: &str| {
         let choice = json!({"choices":[{"index":0,"delta":delta,"finish_reason":finish}]});
         let body = format!("data: {choice}\n\ndata: [DONE]\n\n");
@@ -38,12 +53,27 @@ async fn r11_send_retains_committed_mode_for_nested_python_status() {
     };
     queued_send(&app, &session, "r11-python-send").await;
     let first = provider.next_request("the admitted Python turn").await;
-    assert_eq!(first["tools"], json!(crate::tools::tools_list::provider_tool_specs(true)));
+    assert_eq!(
+        first["tools"],
+        json!(crate::tools::tools_list::provider_tool_specs(true))
+    );
     let arguments = json!({"code":"s = await engine('session.status')\nassert s['data']['status'] == 'running'\nprint('r11-mode-policy-ok')"}).to_string();
     respond.send(sse(json!({"tool_calls":[{"index":0,"id":"call-r11-python","type":"function","function":{"name":"python","arguments":arguments}}]}), "tool_calls")).unwrap();
-    let second = provider.next_request("the Python result under the admitted scope").await;
-    let result = second["messages"].as_array().unwrap().iter().find(|message| message["role"] == "tool" && message["tool_call_id"] == "call-r11-python").expect("same assistant tool call result");
-    assert!(result["content"].to_string().contains("r11-mode-policy-ok"), "{result}");
-    respond.send(sse(json!({"content":"done"}), "stop")).unwrap();
+    let second = provider
+        .next_request("the Python result under the admitted scope")
+        .await;
+    let result = second["messages"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|message| message["role"] == "tool" && message["tool_call_id"] == "call-r11-python")
+        .expect("same assistant tool call result");
+    assert!(
+        result["content"].to_string().contains("r11-mode-policy-ok"),
+        "{result}"
+    );
+    respond
+        .send(sse(json!({"content":"done"}), "stop"))
+        .unwrap();
     wait_for_turn_end(&session).await;
 }

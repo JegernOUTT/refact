@@ -20,8 +20,8 @@ use crate::chat::prepare::{prepare_chat_passthrough, ChatPrepareOptions, Prepare
 use crate::chat::internal_roles::{event, EventSubkind};
 use crate::llm::params::CacheControl;
 use crate::chat::stream_core::{
-    run_subchat_llm_stream, GovernedRequest, RunnerHistory, StreamRunParams, ChoiceFinal, StreamCollector, LlmStreamError,
-    clear_unbound_openai_codex_websocket_session,
+    run_subchat_llm_stream, GovernedRequest, RunnerHistory, StreamRunParams, ChoiceFinal,
+    StreamCollector, LlmStreamError, clear_unbound_openai_codex_websocket_session,
 };
 use crate::chat::diagnostics::{make_ui_only_error_message, safe_provider_error_diagnostic};
 use crate::chat::retry_policy::{classify_llm_error_for_retry, sleep_or_abort};
@@ -147,7 +147,8 @@ pub(crate) async fn append_authorized_runner_batch(
     let incarnation = match lease {
         Some(lease) => {
             let (owner, state) = session.ok_or("Runner session is no longer available")?;
-            if state.closed || !state.runner_owned_by(Some(lease))
+            if state.closed
+                || !state.runner_owned_by(Some(lease))
                 || !app.chat.sessions.is_committed_owner(chat_id, owner)
             {
                 return Err("Runner no longer owns the current session".into());
@@ -157,18 +158,28 @@ pub(crate) async fn append_authorized_runner_batch(
         None => None,
     };
     crate::agents::delivery::apply_authorized_for_session(
-        app, agent_id, idle, finish, incarnation, |deliveries| {
+        app,
+        agent_id,
+        idle,
+        finish,
+        incarnation,
+        |deliveries| {
             let _owner = if incarnation.is_some() {
                 let (owner, _) = session.ok_or("Runner session is no longer available")?;
-                Some(app.chat.sessions.owner_guard(chat_id)
-                    .filter(|guard| guard.is_owner(owner))
-                    .ok_or("Runner no longer owns the current session")?)
+                Some(
+                    app.chat
+                        .sessions
+                        .owner_guard(chat_id)
+                        .filter(|guard| guard.is_owner(owner))
+                        .ok_or("Runner no longer owns the current session")?,
+                )
             } else {
                 None
             };
             Ok(append_runner_deliveries(messages, deliveries))
         },
-    ).await
+    )
+    .await
 }
 
 fn runner_tool_window_closed(messages: &[ChatMessage]) -> bool {
@@ -284,9 +295,17 @@ pub(crate) async fn drain_background_agent_inbox(
             .as_ref()
             .is_some_and(|session| session.wait_delivery_boundary);
         match append_authorized_runner_batch(
-            &app, &agent_id, &chat_id, runner_lease.as_deref(),
-            session_arc.as_ref().zip(session.as_deref()), include_when_idle, false, messages,
-        ).await {
+            &app,
+            &agent_id,
+            &chat_id,
+            runner_lease.as_deref(),
+            session_arc.as_ref().zip(session.as_deref()),
+            include_when_idle,
+            false,
+            messages,
+        )
+        .await
+        {
             Ok(_) => {
                 if let Some(session) = session.as_mut() {
                     session.wait_delivery_boundary = false;
@@ -508,14 +527,8 @@ async fn apply_subchat_reactive_compaction(
     {
         return false;
     }
-    let compacted = rebuild_subchat_context(
-        gcx,
-        config,
-        messages,
-        "subchat_context_limit",
-        0,
-    )
-    .await;
+    let compacted =
+        rebuild_subchat_context(gcx, config, messages, "subchat_context_limit", 0).await;
 
     if !compacted && SUBCHAT_ERROR_CONTEXT.try_with(|_| ()).is_err() {
         let last = preserve_last_message.then(|| messages.pop()).flatten();
@@ -557,23 +570,26 @@ async fn rebuild_subchat_context(
     let preamble = subchat_compaction_preamble(&input);
     let owner = config.trace_parent.trace_folder_owner();
     let outcome = match config.bound_scope.clone() {
-        Some(mode_scope) => Box::pin(crate::agentic::mode_transition::reconstruct_context(
-            gcx,
-            crate::agentic::mode_transition::ReconstructionRequest {
-                messages: &input,
-                mode_scope: Some(mode_scope),
-                target_mode: &config.mode,
-                target_mode_description: "Continue this subchat with rebuilt context",
-                parent_chat_id: owner.as_deref(),
-                model_override: Some(config.model.clone()),
-                chat_model: None,
-                abort_flag: config.abort_flag.clone(),
-                abort_token: config.abort_token.clone(),
-                hints: None,
-                preserve_goal_messages: true,
-                live_agents_scope: config.chat_id.as_deref(),
-            },
-        )).await,
+        Some(mode_scope) => {
+            Box::pin(crate::agentic::mode_transition::reconstruct_context(
+                gcx,
+                crate::agentic::mode_transition::ReconstructionRequest {
+                    messages: &input,
+                    mode_scope: Some(mode_scope),
+                    target_mode: &config.mode,
+                    target_mode_description: "Continue this subchat with rebuilt context",
+                    parent_chat_id: owner.as_deref(),
+                    model_override: Some(config.model.clone()),
+                    chat_model: None,
+                    abort_flag: config.abort_flag.clone(),
+                    abort_token: config.abort_token.clone(),
+                    hints: None,
+                    preserve_goal_messages: true,
+                    live_agents_scope: config.chat_id.as_deref(),
+                },
+            ))
+            .await
+        }
         None => Err(crate::yaml_configs::mode_scope::CHAT_SCOPE_UNAVAILABLE.to_owned()),
     };
     let compacted = match outcome {
@@ -717,15 +733,7 @@ async fn maybe_auto_compact_subchat(
         return Ok(false);
     }
     let carried = subchat_unanswered_messages(messages);
-    if !rebuild_subchat_context(
-        gcx,
-        config,
-        messages,
-        "subchat_auto_compression",
-        carried,
-    )
-    .await
-    {
+    if !rebuild_subchat_context(gcx, config, messages, "subchat_auto_compression", carried).await {
         return Ok(false);
     }
     reset_compacted_runner_history(ccx, config, messages).await?;
@@ -1153,7 +1161,9 @@ pub struct SubchatResult {
     pub aborted: bool,
 }
 
-pub(crate) fn prepare_subchat_messages(messages: Vec<ChatMessage>) -> Result<Vec<ChatMessage>, String> {
+pub(crate) fn prepare_subchat_messages(
+    messages: Vec<ChatMessage>,
+) -> Result<Vec<ChatMessage>, String> {
     refact_core::active_context::active_context(&messages)
         .map(|context| context.messages)
         .map_err(|e| e.to_string())
@@ -1559,9 +1569,28 @@ pub async fn resolve_subchat_config(
     mode: String,
 ) -> Result<SubchatConfig, String> {
     resolve_subchat_config_with_parent_inner(
-        gcx, tool_name, stateful, chat_id, title, parent_id, link_type, root_chat_id,
-        tools, max_steps, prepend_system_prompt, wrap_up, mode, None, None, None, None, None, 0, None,
-    ).await
+        gcx,
+        tool_name,
+        stateful,
+        chat_id,
+        title,
+        parent_id,
+        link_type,
+        root_chat_id,
+        tools,
+        max_steps,
+        prepend_system_prompt,
+        wrap_up,
+        mode,
+        None,
+        None,
+        None,
+        None,
+        None,
+        0,
+        None,
+    )
+    .await
 }
 
 async fn parent_thread_worktree(gcx: Arc<GlobalContext>, parent_id: &str) -> Option<WorktreeMeta> {
@@ -1681,10 +1710,28 @@ pub async fn resolve_subchat_config_with_parent_in_scope(
     subchat_depth: usize,
 ) -> Result<SubchatConfig, String> {
     resolve_subchat_config_with_parent_inner(
-        gcx, tool_name, stateful, chat_id, title, parent_id, link_type, root_chat_id,
-        tools, max_steps, prepend_system_prompt, wrap_up, mode, task_meta, worktree,
-        parent_tool_call_id, parent_subchat_tx, abort_flag, subchat_depth, Some(scope.clone()),
-    ).await
+        gcx,
+        tool_name,
+        stateful,
+        chat_id,
+        title,
+        parent_id,
+        link_type,
+        root_chat_id,
+        tools,
+        max_steps,
+        prepend_system_prompt,
+        wrap_up,
+        mode,
+        task_meta,
+        worktree,
+        parent_tool_call_id,
+        parent_subchat_tx,
+        abort_flag,
+        subchat_depth,
+        Some(scope.clone()),
+    )
+    .await
 }
 
 pub async fn resolve_subchat_config_with_parent(
@@ -1719,10 +1766,28 @@ pub async fn resolve_subchat_config_with_parent(
     }
 
     resolve_subchat_config_with_parent_inner(
-        gcx, tool_name, stateful, chat_id, title, parent_id, link_type, root_chat_id, tools,
-        max_steps, prepend_system_prompt, wrap_up, mode, task_meta, worktree, parent_tool_call_id,
-        parent_subchat_tx, abort_flag, subchat_depth, None,
-    ).await
+        gcx,
+        tool_name,
+        stateful,
+        chat_id,
+        title,
+        parent_id,
+        link_type,
+        root_chat_id,
+        tools,
+        max_steps,
+        prepend_system_prompt,
+        wrap_up,
+        mode,
+        task_meta,
+        worktree,
+        parent_tool_call_id,
+        parent_subchat_tx,
+        abort_flag,
+        subchat_depth,
+        None,
+    )
+    .await
 }
 
 async fn resolve_subchat_config_with_parent_inner(
@@ -1754,8 +1819,10 @@ async fn resolve_subchat_config_with_parent_inner(
         .chain(root_chat_id.as_deref());
     let scope = match pinned_scope {
         Some(scope) => scope,
-        None => crate::yaml_configs::mode_scope::mode_scope_of_chats(&gcx, callers, worktree.as_ref())
-            .ok_or_else(|| crate::yaml_configs::mode_scope::CHAT_SCOPE_UNAVAILABLE.to_string())?,
+        None => {
+            crate::yaml_configs::mode_scope::mode_scope_of_chats(&gcx, callers, worktree.as_ref())
+                .ok_or_else(|| crate::yaml_configs::mode_scope::CHAT_SCOPE_UNAVAILABLE.to_string())?
+        }
     };
     let params = resolve_subchat_params_in(gcx.clone(), tool_name, &scope).await?;
     let model = resolve_subchat_model_for_tool(gcx.clone(), tool_name, &params).await?;
@@ -1915,9 +1982,13 @@ pub async fn resolve_subchat_config_with_explicit_params(
 
     let bound_scope = crate::yaml_configs::mode_scope::mode_scope_of_chats(
         &gcx,
-        parent_id.as_deref().into_iter().chain(root_chat_id.as_deref()),
+        parent_id
+            .as_deref()
+            .into_iter()
+            .chain(root_chat_id.as_deref()),
         worktree.as_ref(),
-    ).ok_or_else(|| crate::yaml_configs::mode_scope::CHAT_SCOPE_UNAVAILABLE.to_string())?;
+    )
+    .ok_or_else(|| crate::yaml_configs::mode_scope::CHAT_SCOPE_UNAVAILABLE.to_string())?;
     let worktree = resolve_subchat_worktree(gcx.clone(), parent_id.as_deref(), worktree).await;
 
     if let Some(requested_tools) = tools.as_ref().filter(|list| !list.is_empty()) {
@@ -2070,7 +2141,10 @@ fn stateful_thread_from_config(chat_id: &str, config: &SubchatConfig) -> ThreadP
         auto_approve_dangerous_commands: config.auto_approve_dangerous_commands,
         buddy_meta: config.buddy_meta.clone(),
         context_tokens_cap: config.context_tokens_cap(),
-        admission_scope: config.bound_scope.as_ref().map(|scope| scope.to_admission()),
+        admission_scope: config
+            .bound_scope
+            .as_ref()
+            .map(|scope| scope.to_admission()),
         ..Default::default()
     };
     if let Some(inherited) = &config.parent_inherited_launch {
@@ -2155,7 +2229,10 @@ fn should_persist_subchat_trajectory(config: &SubchatConfig) -> bool {
 
 fn text_only_helper(config: &SubchatConfig) -> bool {
     !config.stateful
-        && matches!(config.tool_name.as_str(), "skill_fork" | "memory_analyst" | "memo_extraction" | "kg_enrich" | "kg_deprecate")
+        && matches!(
+            config.tool_name.as_str(),
+            "skill_fork" | "memory_analyst" | "memo_extraction" | "kg_enrich" | "kg_deprecate"
+        )
         && matches!(config.tools, ToolsPolicy::None)
 }
 
@@ -2169,60 +2246,108 @@ struct SubchatProgressState {
 struct TracePublication {
     latest: tokio::sync::watch::Sender<Option<(u64, Vec<ChatMessage>)>>,
     #[cfg(test)]
-    status: tokio::sync::watch::Receiver<refact_runtime_api::event_bus::payload::ChatPersistencePayload>,
+    status: tokio::sync::watch::Receiver<
+        refact_runtime_api::event_bus::payload::ChatPersistencePayload,
+    >,
 }
 
 fn new_subchat_progress(messages: Vec<ChatMessage>) -> SubchatProgressMessages {
-    Arc::new(SubchatProgressState { messages: StdMutex::new(messages), trace: StdMutex::default() })
+    Arc::new(SubchatProgressState {
+        messages: StdMutex::new(messages),
+        trace: StdMutex::default(),
+    })
 }
 
-fn publish_subchat_trace(app: &AppState, thread: &ThreadParams, progress: &SubchatProgressState, messages: &[ChatMessage]) {
-    use refact_runtime_api::event_bus::{Topic, payload::{ChatPersistenceFailure, ChatPersistencePayload, ChatPersistenceState}};
+fn publish_subchat_trace(
+    app: &AppState,
+    thread: &ThreadParams,
+    progress: &SubchatProgressState,
+    messages: &[ChatMessage],
+) {
+    use refact_runtime_api::event_bus::{
+        Topic,
+        payload::{ChatPersistenceFailure, ChatPersistencePayload, ChatPersistenceState},
+    };
     use crate::event_bus_core::{chat_key, hub::Partition};
     let mut slot = progress.trace.lock().unwrap();
     let publication = slot.get_or_insert_with(|| {
-        let (latest, mut snapshots) = tokio::sync::watch::channel::<Option<(u64, Vec<ChatMessage>)>>(None);
+        let (latest, mut snapshots) =
+            tokio::sync::watch::channel::<Option<(u64, Vec<ChatMessage>)>>(None);
         let mut payload = ChatPersistencePayload {
-            incarnation: Uuid::new_v4().simple().to_string(), live_version: 0,
-            saved_version: None, pending_since: None, state: ChatPersistenceState::Pending,
+            incarnation: Uuid::new_v4().simple().to_string(),
+            live_version: 0,
+            saved_version: None,
+            pending_since: None,
+            state: ChatPersistenceState::Pending,
         };
         #[cfg(test)]
         let (status_tx, status) = tokio::sync::watch::channel(payload.clone());
         let gcx = app.gcx.clone();
         let thread = thread.clone();
         let authority = crate::tasks::storage::TaskPublicationScope::capture();
-        let worker: std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send>> = Box::pin(async move {
-            let key = chat_key(&gcx, Topic::ChatPersistence, &thread.id);
-            while snapshots.changed().await.is_ok() {
-                let Some((version, messages)) = snapshots.borrow_and_update().clone() else { continue };
-                payload.live_version = version;
-                payload.pending_since.get_or_insert(chrono::Utc::now().timestamp_millis().max(0) as u64);
-                payload.state = ChatPersistenceState::Pending;
-                #[cfg(test)]
-                status_tx.send_replace(payload.clone());
-                let _ = gcx.event_bus.publish(Partition::Project, key.clone(), &payload, Some(&payload));
-                let export = Box::pin(crate::chat::trajectories::save_trajectory_as_checked(gcx.clone(), &thread, &messages));
-                match authority.run(export).await {
-                    Ok(()) => {
-                        payload.saved_version = Some(version);
-                        payload.pending_since = None;
-                        payload.state = ChatPersistenceState::Saved;
+        let worker: std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send>> =
+            Box::pin(async move {
+                let key = chat_key(&gcx, Topic::ChatPersistence, &thread.id);
+                while snapshots.changed().await.is_ok() {
+                    let Some((version, messages)) = snapshots.borrow_and_update().clone() else {
+                        continue;
+                    };
+                    payload.live_version = version;
+                    payload
+                        .pending_since
+                        .get_or_insert(chrono::Utc::now().timestamp_millis().max(0) as u64);
+                    payload.state = ChatPersistenceState::Pending;
+                    #[cfg(test)]
+                    status_tx.send_replace(payload.clone());
+                    let _ = gcx.event_bus.publish(
+                        Partition::Project,
+                        key.clone(),
+                        &payload,
+                        Some(&payload),
+                    );
+                    let export = Box::pin(crate::chat::trajectories::save_trajectory_as_checked(
+                        gcx.clone(),
+                        &thread,
+                        &messages,
+                    ));
+                    match authority.run(export).await {
+                        Ok(()) => {
+                            payload.saved_version = Some(version);
+                            payload.pending_since = None;
+                            payload.state = ChatPersistenceState::Saved;
+                        }
+                        Err(error) => {
+                            warn!(%error, chat_id = %thread.id, "Subchat trace was not saved");
+                            payload.state = ChatPersistenceState::Failed {
+                                reason: ChatPersistenceFailure::StorageUnavailable,
+                            };
+                        }
                     }
-                    Err(error) => {
-                        warn!(%error, chat_id = %thread.id, "Subchat trace was not saved");
-                        payload.state = ChatPersistenceState::Failed { reason: ChatPersistenceFailure::StorageUnavailable };
-                    }
+                    #[cfg(test)]
+                    status_tx.send_replace(payload.clone());
+                    let _ = gcx.event_bus.publish(
+                        Partition::Project,
+                        key.clone(),
+                        &payload,
+                        Some(&payload),
+                    );
                 }
-                #[cfg(test)]
-                status_tx.send_replace(payload.clone());
-                let _ = gcx.event_bus.publish(Partition::Project, key.clone(), &payload, Some(&payload));
-            }
-        });
+            });
         tokio::spawn(worker);
-        TracePublication { latest, #[cfg(test)] status }
+        TracePublication {
+            latest,
+            #[cfg(test)]
+            status,
+        }
     });
-    let version = publication.latest.borrow().as_ref().map_or(1, |(version, _)| version + 1);
-    publication.latest.send_replace(Some((version, messages.to_vec())));
+    let version = publication
+        .latest
+        .borrow()
+        .as_ref()
+        .map_or(1, |(version, _)| version + 1);
+    publication
+        .latest
+        .send_replace(Some((version, messages.to_vec())));
 }
 
 #[cfg(test)]
@@ -2233,13 +2358,25 @@ async fn wait_subchat_trace(progress: &SubchatProgressState, saved: bool) {
         let target = trace.latest.borrow().as_ref().unwrap().0;
         (trace.status.clone(), target)
     };
-    tokio::time::timeout(std::time::Duration::from_secs(10), status.wait_for(|status| {
-        status.live_version >= target && if saved {
-            status.saved_version.is_some_and(|version| version >= target)
-        } else {
-            matches!(status.state, refact_runtime_api::event_bus::payload::ChatPersistenceState::Failed { .. })
-        }
-    })).await.unwrap().unwrap();
+    tokio::time::timeout(
+        std::time::Duration::from_secs(10),
+        status.wait_for(|status| {
+            status.live_version >= target
+                && if saved {
+                    status
+                        .saved_version
+                        .is_some_and(|version| version >= target)
+                } else {
+                    matches!(
+                        status.state,
+                        refact_runtime_api::event_bus::payload::ChatPersistenceState::Failed { .. }
+                    )
+                }
+        }),
+    )
+    .await
+    .unwrap()
+    .unwrap();
 }
 
 fn record_subchat_progress(progress: &SubchatProgressMessages, messages: &[ChatMessage]) {
@@ -2331,8 +2468,7 @@ async fn save_through_runner_session(
     custody: RunnerCheckoutCustody,
 ) -> Option<Result<(), String>> {
     for attempt in 0..6 {
-        let result =
-            save_through_runner_session_once(app, config, thread, messages, custody).await;
+        let result = save_through_runner_session_once(app, config, thread, messages, custody).await;
         let busy = matches!(&result, Some(Err(error)) if matches!(error.as_str(),
             "Runner session registry busy; retain progress" | "Runner session busy; retain progress" | "Parent checkout transition in progress; retain source and retry"));
         if !busy || attempt == 5 || app.runtime.shutdown_flag.load(Ordering::Acquire) {
@@ -2480,8 +2616,14 @@ async fn save_subchat_trajectory(
     thread: &ThreadParams,
     messages: &[ChatMessage],
 ) -> Result<(), String> {
-    save_subchat_trajectory_with(app, config, thread, messages, RunnerCheckoutCustody::Progress)
-        .await
+    save_subchat_trajectory_with(
+        app,
+        config,
+        thread,
+        messages,
+        RunnerCheckoutCustody::Progress,
+    )
+    .await
 }
 
 /// The save that ends a stateful run. Finishing is where the checkout must be
@@ -2780,14 +2922,7 @@ async fn save_failed_subchat_trajectory(
         publish_subchat_trace(&app, &thread, progress, &messages);
         return;
     }
-    if let Err(error) = save_subchat_trajectory(
-        &app,
-        config,
-        &thread,
-        &messages,
-    )
-    .await
-    {
+    if let Err(error) = save_subchat_trajectory(&app, config, &thread, &messages).await {
         warn!("Failed to save trajectory: {}", error);
     }
 }
@@ -2914,10 +3049,7 @@ pub mod test_support {
     }
 }
 
-pub fn prepare_child_history(
-    messages: &[ChatMessage],
-    config: &SubchatConfig,
-) -> Vec<ChatMessage> {
+pub fn prepare_child_history(messages: &[ChatMessage], config: &SubchatConfig) -> Vec<ChatMessage> {
     let mut selected = sanitize_messages_for_new_thread(messages);
     let same_model = config.history_source_model.as_deref() == Some(config.model.as_str());
     for (target, source) in selected.iter_mut().zip(
@@ -3044,7 +3176,13 @@ async fn run_subchat_with_lease_body(
                 .worktree
                 .as_ref()
                 .map(|worktree| worktree.source_workspace_root.clone())
-                .or_else(|| config.bound_scope.as_ref()?.root().map(std::path::Path::to_owned))
+                .or_else(|| {
+                    config
+                        .bound_scope
+                        .as_ref()?
+                        .root()
+                        .map(std::path::Path::to_owned)
+                })
                 .or_else(|| {
                     gcx.documents_state
                         .workspace_folders
@@ -3087,7 +3225,11 @@ pub(crate) async fn release_runner_chat(
     };
     if guard.hand_off.is_none() {
         let agent = run_hand_back_agent(app, config).await;
-        guard.hand_off_on_drop(app, chat_id, agent.as_ref().map(|(id, g)| (id.as_str(), *g)));
+        guard.hand_off_on_drop(
+            app,
+            chat_id,
+            agent.as_ref().map(|(id, g)| (id.as_str(), *g)),
+        );
     }
     guard.release_and_hand_back().await;
 }
@@ -3160,8 +3302,11 @@ async fn run_subchat_with_lease_scoped(
             // Resume installation already committed the continuation (including
             // pending input) under this lease. Migrate before projecting legacy history.
             crate::chat::context_rebuild::migrate_runner_model_contract_if_needed(
-                gcx.clone(), session, &guard.token,
-            ).await?;
+                gcx.clone(),
+                session,
+                &guard.token,
+            )
+            .await?;
             let mut live = session.lock().await;
             live.refresh_runner_history()?;
             messages = live.messages.clone();
@@ -3201,7 +3346,8 @@ async fn run_subchat_with_lease_scoped(
             };
             let mut context = crate::scratchpads::scratchpad_utils::HasRagResults::new();
             let scope = crate::yaml_configs::mode_scope::provider_scope_binding(&app.gcx, &thread)
-                .ok().flatten()
+                .ok()
+                .flatten()
                 .ok_or_else(|| crate::yaml_configs::mode_scope::CHAT_SCOPE_UNAVAILABLE.to_string())?
                 .resolve(&app.gcx);
             let (prepared, _) = crate::chat::prompts::prepend_the_right_system_prompt_and_maybe_more_initial_messages(
@@ -3244,13 +3390,7 @@ async fn run_subchat_with_lease_scoped(
         if !resuming {
             expand_subchat_artifacts(&app, &chat_id, &config, &mut messages).await;
             let thread = trace_thread_from_config(&chat_id, &config);
-            save_subchat_trajectory(
-                &app,
-                &config,
-                &thread,
-                &messages,
-            )
-            .await?;
+            save_subchat_trajectory(&app, &config, &thread, &messages).await?;
         }
     }
     if !config.stateful {
@@ -3277,7 +3417,10 @@ async fn run_subchat_with_lease_scoped(
     if let Some(token) = config.abort_token.clone() {
         ccx.lock().await.execution_cancellation = token;
     }
-    ccx.lock().await.runner_delivery_lease = config.runner_lease_token.clone().filter(|_| config.stateful);
+    ccx.lock().await.runner_delivery_lease = config
+        .runner_lease_token
+        .clone()
+        .filter(|_| config.stateful);
     ccx.lock().await.subchat_depth = config.subchat_depth;
     ccx.lock().await.subchat_scope = config.bound_scope.clone();
     ccx.lock().await.background_agent_id = config.background_agent_id.clone();
@@ -3805,9 +3948,15 @@ pub async fn expand_subchat_artifacts(
         } else {
             let thread = trace_thread_from_config(chat_id, config);
             let trace = crate::chat::trajectories::snapshot_target_path(
-                app.gcx.clone(), chat_id, thread.task_meta.as_ref(), thread.buddy_meta.is_some(),
-                thread.root_chat_id.as_deref(), thread.link_type.as_deref(),
-            ).await.ok();
+                app.gcx.clone(),
+                chat_id,
+                thread.task_meta.as_ref(),
+                thread.buddy_meta.is_some(),
+                thread.root_chat_id.as_deref(),
+                thread.link_type.as_deref(),
+            )
+            .await
+            .ok();
             let workspace = trace.map(|path| {
                 crate::python_tool::workspace::PythonWorkspace::from_trajectory(
                     &path,
@@ -3990,15 +4139,9 @@ pub async fn run_subchat_once_with_abort(
     trace_parent: TraceParent,
 ) -> Result<SubchatResult, String> {
     use futures::FutureExt;
-    run_subchat_once_with_abort_body(
-        gcx,
-        tool_name,
-        messages,
-        abort_flag,
-        trace_parent,
-    )
-    .boxed()
-    .await
+    run_subchat_once_with_abort_body(gcx, tool_name, messages, abort_flag, trace_parent)
+        .boxed()
+        .await
 }
 
 async fn run_subchat_once_with_abort_body(
@@ -4241,8 +4384,11 @@ fn merge_retained_subchat_errors(messages: &mut Vec<ChatMessage>) {
 // The runner owns its lease, but the dispatch checkpoint belongs to the chat.
 // Non-durable tool loops own a private session for exactly the lifetime of the loop.
 fn continuing_subchat(config: &SubchatConfig) -> bool {
-    config.stateful || config.max_steps > 1 || config.wrap_up.is_some()
-        || config.final_step_force_answer || config.background_agent_id.is_some()
+    config.stateful
+        || config.max_steps > 1
+        || config.wrap_up.is_some()
+        || config.final_step_force_answer
+        || config.background_agent_id.is_some()
 }
 
 async fn subchat_history_session(
@@ -4257,14 +4403,19 @@ async fn subchat_history_session(
             let context = ccx.lock().await;
             (context.app.clone(), context.chat_id.clone())
         };
-        return runner_owned_session(&app, config, &chat_id).await.map(Some)
+        return runner_owned_session(&app, config, &chat_id)
+            .await
+            .map(Some)
             .ok_or_else(|| "Runner no longer owns the current session".into());
     }
     let mut context = ccx.lock().await;
     let chat_id = context.chat_id.clone();
-    Ok(Some(context.local_subchat_history.get_or_insert_with(|| {
-        Arc::new(AMutex::new(ChatSession::new(chat_id)))
-    }).clone()))
+    Ok(Some(
+        context
+            .local_subchat_history
+            .get_or_insert_with(|| Arc::new(AMutex::new(ChatSession::new(chat_id))))
+            .clone(),
+    ))
 }
 
 async fn reset_compacted_runner_history(
@@ -4293,7 +4444,15 @@ async fn runner_model_turn(
     tools_subset: Option<Vec<String>>,
     prepend_system_prompt: bool,
 ) -> Result<Vec<Vec<ChatMessage>>, String> {
-    runner_model_turn_with_phase(ccx, config, messages, tools_subset, prepend_system_prompt, false).await
+    runner_model_turn_with_phase(
+        ccx,
+        config,
+        messages,
+        tools_subset,
+        prepend_system_prompt,
+        false,
+    )
+    .await
 }
 
 async fn runner_model_turn_with_phase(
@@ -4328,59 +4487,86 @@ async fn runner_model_turn_with_phase(
         // and preemption deliveries are appended inside this boundary and
         // must be mirrored before the send can advance the checkpoint.
         if pending_persistence && config.stateful {
-            if let Ok(Some(progress)) = SUBCHAT_ERROR_CONTEXT.try_with(|(_, progress, owner)| {
-                (owner == &chat_id).then(|| progress.clone())
-            }) {
+            if let Ok(Some(progress)) = SUBCHAT_ERROR_CONTEXT
+                .try_with(|(_, progress, owner)| (owner == &chat_id).then(|| progress.clone()))
+            {
                 persist_subchat_progress(&ccx, config, &progress, messages).await?;
             }
         }
         let history_session = subchat_history_session(&ccx, config).await?;
         let workflow_owner = history_session.as_ref().filter(|_| {
-            config.stateful && config.buddy_meta.as_ref().and_then(|meta| meta.workflow_id.as_ref()).is_some()
+            config.stateful
+                && config
+                    .buddy_meta
+                    .as_ref()
+                    .and_then(|meta| meta.workflow_id.as_ref())
+                    .is_some()
         });
         if let Some(owner) = workflow_owner {
             crate::ext::skill_activation::refresh_chat_skills(&app, owner).await;
-            let supports_tools = crate::tools::tools_list::provider_model_supports_tools(
-                &app, &config.model,
-            ).await;
+            let supports_tools =
+                crate::tools::tools_list::provider_model_supports_tools(&app, &config.model).await;
             let live = owner.lock().await;
             let active_history = refact_core::active_context::active_context(messages)
-                .map_err(|error| error.to_string())?.messages;
+                .map_err(|error| error.to_string())?
+                .messages;
             let index = (supports_tools
                 && !terminal_without_tools
-                && tools_subset.as_ref().is_some_and(|names| {
-                    names.iter().any(|name| name == "activate_skill")
-                }))
+                && tools_subset
+                    .as_ref()
+                    .is_some_and(|names| names.iter().any(|name| name == "activate_skill")))
             .then_some(live.skill_model_index.as_str());
-            let update = crate::ext::skill_activation::next_skill_update(&active_history, &live.active_skill_instances, index);
+            let update = crate::ext::skill_activation::next_skill_update(
+                &active_history,
+                &live.active_skill_instances,
+                index,
+            );
             drop(live);
             if let Some(update) = update {
                 messages.push(update);
-                if let Ok(progress) = SUBCHAT_ERROR_CONTEXT.try_with(|(_, progress, _)| progress.clone()) {
+                if let Ok(progress) =
+                    SUBCHAT_ERROR_CONTEXT.try_with(|(_, progress, _)| progress.clone())
+                {
                     persist_subchat_progress(&ccx, config, &progress, messages).await?;
                 }
             }
         }
         let (live_thread, history) = if let Some(owner) = &history_session {
             let live = owner.lock().await;
-            let thread = config.parent_inherited_launch.as_ref().filter(|_| config.stateful)
+            let thread = config
+                .parent_inherited_launch
+                .as_ref()
+                .filter(|_| config.stateful)
                 .map(|_| live.thread.clone());
-            (thread, Some(RunnerHistory {
-                session: Arc::downgrade(owner),
-                lease: config.runner_lease_token.clone().filter(|_| config.stateful),
-                reset_generation: live.cache_guard_reset_generation,
-                terminal_without_tools,
-                attachment: config.stateful.then(|| Arc::new(live.thread.clone())),
-            }))
+            (
+                thread,
+                Some(RunnerHistory {
+                    session: Arc::downgrade(owner),
+                    lease: config
+                        .runner_lease_token
+                        .clone()
+                        .filter(|_| config.stateful),
+                    reset_generation: live.cache_guard_reset_generation,
+                    terminal_without_tools,
+                    attachment: config.stateful.then(|| Arc::new(live.thread.clone())),
+                }),
+            )
         } else if config.parent_inherited_launch.is_some() {
-            let session = app.chat.sessions.read().await.get(&chat_id).cloned()
+            let session = app
+                .chat
+                .sessions
+                .read()
+                .await
+                .get(&chat_id)
+                .cloned()
                 .ok_or("child session unavailable")?;
             let thread = session.lock().await.thread.clone();
             (Some(thread), None)
         } else {
             (None, None)
         };
-        let invocation_governance = capture_subchat_governance(&app, &chat_id, live_thread.as_ref()).await?;
+        let invocation_governance =
+            capture_subchat_governance(&app, &chat_id, live_thread.as_ref()).await?;
         #[cfg(test)]
         if let Ok(Some((snapshot_taken, resume))) =
             AFTER_RUNNER_THREAD_SNAPSHOT.try_with(|gate| gate.borrow_mut().take())
@@ -4488,9 +4674,19 @@ async fn runner_model_turn_with_phase(
                     None => None,
                 };
                 append_authorized_runner_batch(
-                    &app, agent_id, &chat_id, config.runner_lease_token.as_deref().filter(|_| config.stateful),
-                    history_session.as_ref().zip(session.as_deref()), false, false, messages,
-                ).await?;
+                    &app,
+                    agent_id,
+                    &chat_id,
+                    config
+                        .runner_lease_token
+                        .as_deref()
+                        .filter(|_| config.stateful),
+                    history_session.as_ref().zip(session.as_deref()),
+                    false,
+                    false,
+                    messages,
+                )
+                .await?;
                 drop(session);
                 crate::agents::delivery::publish_runner_queue(&app, agent_id).await;
             }
@@ -4835,7 +5031,10 @@ async fn run_subchat_loop(
             break;
         }
         if text_only_helper(config) {
-            return Err(format!("Tool-free {} did not produce a final text answer", config.tool_name));
+            return Err(format!(
+                "Tool-free {} did not produce a final text answer",
+                config.tool_name
+            ));
         }
 
         // Tool boundary: the provider outcome above is retained; a pause
@@ -4929,8 +5128,15 @@ async fn run_forced_final_answer_turn(
 
     let results = loop {
         match runner_model_turn_with_phase(
-            ccx.clone(), config, &mut messages, config.tools.to_subset_for_llm(), false, true,
-        ).await {
+            ccx.clone(),
+            config,
+            &mut messages,
+            config.tools.to_subset_for_llm(),
+            false,
+            true,
+        )
+        .await
+        {
             Ok(r) => break r,
             Err(ref err)
                 if subchat_retries_allowed(config)
@@ -5142,8 +5348,15 @@ async fn run_subchat_with_wrap_up(
 
     let final_results = loop {
         match runner_model_turn_with_phase(
-            ccx.clone(), config, &mut messages, config.tools.to_subset_for_llm(), false, true,
-        ).await {
+            ccx.clone(),
+            config,
+            &mut messages,
+            config.tools.to_subset_for_llm(),
+            false,
+            true,
+        )
+        .await
+        {
             Ok(r) => break r,
             Err(ref err)
                 if subchat_retries_allowed(config)
@@ -5339,11 +5552,14 @@ pub async fn execute_pending_tool_calls(
     if let Some(scope) = ccx.lock().await.subchat_scope.as_ref() {
         thread.admission_scope = Some(scope.to_admission());
     }
-    let catalog = crate::tools::tools_list::chat_execution_catalog(&app, &thread, Some(model_id)).await;
+    let catalog =
+        crate::tools::tools_list::chat_execution_catalog(&app, &thread, Some(model_id)).await;
     let tool_calls =
         crate::chat::tools::resolve_tool_call_aliases_with_catalog(tool_calls, catalog.as_ref());
-    let supports_tools = crate::tools::tools_list::provider_model_supports_tools(&app, model_id).await;
-    let (commands, saved_ceiling) = crate::tools::tools_list::provider_tool_ceiling(&app, &chat_id).await;
+    let supports_tools =
+        crate::tools::tools_list::provider_model_supports_tools(&app, model_id).await;
+    let (commands, saved_ceiling) =
+        crate::tools::tools_list::provider_tool_ceiling(&app, &chat_id).await;
     let ceiling = saved_ceiling.as_ref().map_or_else(
         || tools_policy.clone(),
         |saved| crate::agents::tool_authority::intersect(tools_policy, saved),
@@ -5354,23 +5570,37 @@ pub async fn execute_pending_tool_calls(
     for call in &tool_calls {
         let python = call.function.name == "python";
         let denial = crate::chat::tools::provider_tool_declaration_denial(
-            call, (!python).then_some(catalog.as_ref()), supports_tools,
-        ).or_else(|| {
+            call,
+            (!python).then_some(catalog.as_ref()),
+            supports_tools,
+        )
+        .or_else(|| {
             (!crate::tools::tools_list::provider_tool_allowed(&authority, &call.function.name))
-                .then(|| crate::chat::tools::provider_tool_denial(call, "tool_unavailable", "not granted to this subchat"))
+                .then(|| {
+                    crate::chat::tools::provider_tool_denial(
+                        call,
+                        "tool_unavailable",
+                        "not granted to this subchat",
+                    )
+                })
         });
         if let Some(denial) = denial {
             denied_msgs.push(crate::chat::tools::provider_tool_rejection_result(&denial));
-        } else if foreground_python_only && python && (
-            crate::tools::tool_python::is_recovery_call(call)
-                || call.function.parse_args().is_ok_and(|args| args.get("run_in_background").and_then(Value::as_bool) == Some(true))
-        ) {
+        } else if foreground_python_only
+            && python
+            && (crate::tools::tool_python::is_recovery_call(call)
+                || call.function.parse_args().is_ok_and(|args| {
+                    args.get("run_in_background").and_then(Value::as_bool) == Some(true)
+                }))
+        {
             denied_msgs.push(ChatMessage {
                 message_id: Uuid::new_v4().to_string(),
                 role: "tool".into(),
                 tool_call_id: call.id.clone(),
                 tool_failed: Some(true),
-                content: ChatContent::SimpleText("This subchat only supports foreground Python computation".into()),
+                content: ChatContent::SimpleText(
+                    "This subchat only supports foreground Python computation".into(),
+                ),
                 ..Default::default()
             });
         } else {
@@ -5397,7 +5627,10 @@ pub async fn execute_pending_tool_calls(
     )
     .await;
     let (confirmations, denials): (Vec<_>, Vec<_>) = if foreground_python_only {
-        (Vec::new(), confirmations.into_iter().chain(denials).collect())
+        (
+            Vec::new(),
+            confirmations.into_iter().chain(denials).collect(),
+        )
     } else {
         (confirmations, denials)
     };
@@ -5829,13 +6062,29 @@ mod readiness_consumer_tests {
         let abort = tokio_util::sync::CancellationToken::new();
         abort.cancel();
         assert_eq!(
-            wait_for_subchat_readiness(&app, "child", &receipt, "original-attempt", &abort, deadline).await,
+            wait_for_subchat_readiness(
+                &app,
+                "child",
+                &receipt,
+                "original-attempt",
+                &abort,
+                deadline
+            )
+            .await,
             Err("Aborted".into())
         );
         let abort = tokio_util::sync::CancellationToken::new();
         app.gcx.shutdown.cancel();
         assert_eq!(
-            wait_for_subchat_readiness(&app, "child", &receipt, "original-attempt", &abort, deadline).await,
+            wait_for_subchat_readiness(
+                &app,
+                "child",
+                &receipt,
+                "original-attempt",
+                &abort,
+                deadline
+            )
+            .await,
             Err("Aborted".into())
         );
     }
@@ -5950,12 +6199,17 @@ async fn capture_subchat_governance(
     };
     let snapshot = {
         let live = owner.lock().await;
-        if thread.is_some_and(|thread| !crate::tools::tools_list::same_provider_thread(&live.thread, thread)) {
+        if thread.is_some_and(|thread| {
+            !crate::tools::tools_list::same_provider_thread(&live.thread, thread)
+        }) {
             return Err("Subchat settings changed before request preparation".into());
         }
         crate::chat::ProviderGovernance::capture(&live)
     };
-    Ok(Some(GovernedRequest { pin: snapshot.resolve(&app.gcx), owner: Arc::downgrade(&owner) }))
+    Ok(Some(GovernedRequest {
+        pin: snapshot.resolve(&app.gcx),
+        owner: Arc::downgrade(&owner),
+    }))
 }
 
 enum SubchatOutput {
@@ -6021,13 +6275,20 @@ async fn subchat_stream_for_thread(
         crate::chat::recovery::SettingsNoticeOwner::of_chat(&context_app, &context_chat_id).await;
 
     let reconstruction = crate::chat::stream_core::reconstruction_dispatch();
-    let governance = match reconstruction.and_then(|dispatch| dispatch.governance).or(invocation_governance) {
+    let governance = match reconstruction
+        .and_then(|dispatch| dispatch.governance)
+        .or(invocation_governance)
+    {
         Some(governance) => Some(governance),
         None => capture_subchat_governance(&context_app, &context_chat_id, live_thread).await?,
     };
-    let prompt_scope = governance.as_ref().map(|request| request.pin.scope().clone())
+    let prompt_scope = governance
+        .as_ref()
+        .map(|request| request.pin.scope().clone())
         .or(bound_scope)
-        .unwrap_or_else(|| crate::yaml_configs::mode_scope::ModeScope::for_detached_chat(&gcx, worktree.as_ref()));
+        .unwrap_or_else(|| {
+            crate::yaml_configs::mode_scope::ModeScope::for_detached_chat(&gcx, worktree.as_ref())
+        });
 
     let caps = try_load_caps_quickly_if_not_present(gcx.clone(), 0)
         .await
@@ -6107,21 +6368,38 @@ async fn subchat_stream_for_thread(
     let turn_blocks_native_search = authority.1.as_ref().is_some_and(|ceiling| {
         !crate::agents::tool_authority::allows_dispatch(ceiling, "web_search")
     });
-    let terminal_without_tools = history.as_ref().is_some_and(|history| history.terminal_without_tools);
-    let catalog = crate::tools::tools_list::chat_execution_catalog(&app, &thread, Some(model_id)).await;
-    let tools: Vec<_> = catalog.index.tools.iter().filter(|tool| {
-        tool.name == "python" || (provider_tool_allowed(&authority, &tool.name)
-            && tools.iter().any(|requested| requested.name == tool.name))
-    }).cloned().collect();
-    let (mcp_lazy, _) = crate::tools::tools_list::code_mode_python_authority(&catalog.index, &authority);
+    let terminal_without_tools = history
+        .as_ref()
+        .is_some_and(|history| history.terminal_without_tools);
+    let catalog =
+        crate::tools::tools_list::chat_execution_catalog(&app, &thread, Some(model_id)).await;
+    let tools: Vec<_> = catalog
+        .index
+        .tools
+        .iter()
+        .filter(|tool| {
+            tool.name == "python"
+                || (provider_tool_allowed(&authority, &tool.name)
+                    && tools.iter().any(|requested| requested.name == tool.name))
+        })
+        .cloned()
+        .collect();
+    let (mcp_lazy, _) =
+        crate::tools::tools_list::code_mode_python_authority(&catalog.index, &authority);
     let mut wire_messages = messages.clone();
     install_auxiliary_base_prompt(&mut wire_messages);
     wire_messages
         .retain(|message| message.tool_call_id != crate::chat::prompts::TOOL_AVAILABILITY_MARKER);
     let tool_names = if supports_tools {
         crate::chat::prompts::effective_tool_availability_names(
-            &app, &thread, &tools, mcp_lazy, &authority, &prompt_scope,
-        ).await
+            &app,
+            &thread,
+            &tools,
+            mcp_lazy,
+            &authority,
+            &prompt_scope,
+        )
+        .await
     } else {
         Default::default()
     };
@@ -6255,15 +6533,23 @@ async fn subchat_stream_for_thread(
                 turn_nonce,
             } => {
                 drop(operation);
-                wait_for_subchat_readiness(&app, &meta.chat_id, &receipt, &turn_nonce, &abort_token, readiness_deadline)
-                    .await?;
+                wait_for_subchat_readiness(
+                    &app,
+                    &meta.chat_id,
+                    &receipt,
+                    &turn_nonce,
+                    &abort_token,
+                    readiness_deadline,
+                )
+                .await?;
             }
         }
     };
 
     let t1 = std::time::Instant::now();
     let mut llm_request = prepared.llm_request;
-    if terminal_without_tools && model_rec.base.wire_format == crate::llm::WireFormat::OllamaNative {
+    if terminal_without_tools && model_rec.base.wire_format == crate::llm::WireFormat::OllamaNative
+    {
         // Ollama has no equivalent to an explicit `tool_choice: none`.
         llm_request.tools = None;
     }
@@ -6382,12 +6668,20 @@ async fn subchat_stream_for_thread(
         let stream_result = async {
             let app = AppState::from_gcx(gcx.clone()).await;
             let result = run_subchat_llm_stream(
-                app, params, &mut collector, history.clone(), governance.clone(),
-            ).await;
+                app,
+                params,
+                &mut collector,
+                history.clone(),
+                governance.clone(),
+            )
+            .await;
             result.and_then(|o| match o {
                 crate::chat::stream_core::LlmStreamOutcome::Choices(c) => Ok(c),
                 crate::chat::stream_core::LlmStreamOutcome::PausedForCacheGuard => {
-                    Err(crate::chat::stream_core::LlmStreamError::new("subchat generation paused by cache guard; retry", false))
+                    Err(crate::chat::stream_core::LlmStreamError::new(
+                        "subchat generation paused by cache guard; retry",
+                        false,
+                    ))
                 }
             })
         };
@@ -6797,20 +7091,30 @@ async fn subchat_single_internal(
     } else {
         let (app, chat_id, scope) = {
             let context = ccx.lock().await;
-            (context.app.clone(), context.chat_id.clone(), context.subchat_scope.clone())
+            (
+                context.app.clone(),
+                context.chat_id.clone(),
+                context.subchat_scope.clone(),
+            )
         };
         let mut tools_turned_on_by_cmdline = match scope.as_ref() {
-            Some(scope) => crate::tools::tools_list::get_available_tools_in_scope(gcx.clone(), scope)
-                .await.into_iter().map(|tool| tool.tool_description()).collect(),
+            Some(scope) => {
+                crate::tools::tools_list::get_available_tools_in_scope(gcx.clone(), scope)
+                    .await
+                    .into_iter()
+                    .map(|tool| tool.tool_description())
+                    .collect()
+            }
             None => subchat_tool_catalog(gcx.clone()).await,
         };
         let has_parent = crate::tools::tools_list::chat_has_parent_agent(&app, &chat_id).await;
         crate::tools::tools_list::filter_chat_tools(&mut tools_turned_on_by_cmdline, has_parent);
         if let Ok(policy) = crate::tools::tools_list::tool_access_policy(gcx.clone()).await {
             let provider = crate::tools::tools_list::provider_of_model(model_id);
-            tools_turned_on_by_cmdline
-                .retain(|desc| policy.tool_access.providers.is_empty()
-                    || crate::tools::tools_list::mcp_tool_allowed(&policy, provider, desc));
+            tools_turned_on_by_cmdline.retain(|desc| {
+                policy.tool_access.providers.is_empty()
+                    || crate::tools::tools_list::mcp_tool_allowed(&policy, provider, desc)
+            });
         } else {
             tools_turned_on_by_cmdline.retain(|desc| !crate::tools::tools_list::is_mcp_tool(desc));
         }
@@ -6989,7 +7293,11 @@ mod subchat_tests {
         let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         listener.set_nonblocking(true).unwrap();
         let address = listener.local_addr().unwrap();
-        let server = tokio::spawn(axum::Server::from_tcp(listener).unwrap().serve(router.into_make_service()));
+        let server = tokio::spawn(
+            axum::Server::from_tcp(listener)
+                .unwrap()
+                .serve(router.into_make_service()),
+        );
         let model = "openai_codex/local-runner-fixture";
         for (durable, legacy) in [(true, false), (true, true), (false, false)] {
             let ccx = abort_test_ccx().await;
@@ -6997,26 +7305,35 @@ mod subchat_tests {
                 let mut ccx = ccx.lock().await;
                 ccx.chat_id = format!("subchat-wire-{}", uuid::Uuid::new_v4());
                 ccx.n_ctx = 32768;
-                (ccx.global_context.clone(), ccx.app.clone(), ccx.chat_id.clone())
+                (
+                    ccx.global_context.clone(),
+                    ccx.app.clone(),
+                    ccx.chat_id.clone(),
+                )
             };
             let workspace = tempfile::tempdir().unwrap();
             *gcx.documents_state.workspace_folders.lock().unwrap() = vec![workspace.path().into()];
             let mut caps = CodeAssistantCaps::default();
-            caps.chat_models.insert(model.into(), Arc::new(ChatModelRecord {
-                base: BaseModelRecord {
-                    id: model.into(),
-                    name: "fixture".into(),
-                    tokenizer: "fake".into(),
-                    // The continuing runner declares the shared provider schema even
-                    // with no callable workflow tools; leave room for that prefix.
-                    n_ctx: 32768,
-                    endpoint: format!("http://{address}/chatgpt.com/backend-api/codex/responses"),
-                    wire_format: crate::llm::WireFormat::OpenaiResponses,
+            caps.chat_models.insert(
+                model.into(),
+                Arc::new(ChatModelRecord {
+                    base: BaseModelRecord {
+                        id: model.into(),
+                        name: "fixture".into(),
+                        tokenizer: "fake".into(),
+                        // The continuing runner declares the shared provider schema even
+                        // with no callable workflow tools; leave room for that prefix.
+                        n_ctx: 32768,
+                        endpoint: format!(
+                            "http://{address}/chatgpt.com/backend-api/codex/responses"
+                        ),
+                        wire_format: crate::llm::WireFormat::OpenaiResponses,
+                        ..Default::default()
+                    },
+                    supports_tools: true,
                     ..Default::default()
-                },
-                supports_tools: true,
-                ..Default::default()
-            }));
+                }),
+            );
             install_caps(gcx.clone(), caps).await;
             let mut config = test_subchat_config();
             config.model = model.into();
@@ -7029,41 +7346,83 @@ mod subchat_tests {
             if durable {
                 let mut session = ChatSession::new(id.clone());
                 session.thread.model = model.into();
-                session.thread.admission_scope = Some(crate::yaml_configs::mode_scope::ModeScope::for_new_chat(&gcx).to_admission());
+                session.thread.admission_scope = Some(
+                    crate::yaml_configs::mode_scope::ModeScope::for_new_chat(&gcx).to_admission(),
+                );
                 session.thread.codex_developer_instructions = !legacy;
                 session.mirror_runner_messages(messages.clone());
-                config.runner_lease_token = Some(session.claim_runner(
-                    "first-lease".into(), Arc::new(AtomicBool::new(false)),
-                ).unwrap());
-                app.chat.sessions.write().await.insert(id.clone(), Arc::new(tokio::sync::Mutex::new(session)));
+                config.runner_lease_token = Some(
+                    session
+                        .claim_runner("first-lease".into(), Arc::new(AtomicBool::new(false)))
+                        .unwrap(),
+                );
+                app.chat
+                    .sessions
+                    .write()
+                    .await
+                    .insert(id.clone(), Arc::new(tokio::sync::Mutex::new(session)));
             }
-            super::runner_model_turn(ccx.clone(), &config, &mut messages, Some(vec![]), false).await.unwrap();
+            super::runner_model_turn(ccx.clone(), &config, &mut messages, Some(vec![]), false)
+                .await
+                .unwrap();
             let first = rx.try_recv().unwrap();
-            assert_eq!(first["input"][0]["role"], if legacy { "user" } else { "developer" });
+            assert_eq!(
+                first["input"][0]["role"],
+                if legacy { "user" } else { "developer" }
+            );
             if legacy {
-                assert_eq!(first["instructions"], crate::chat::prompts::BASE_SYSTEM_PROMPT);
+                assert_eq!(
+                    first["instructions"],
+                    crate::chat::prompts::BASE_SYSTEM_PROMPT
+                );
             } else {
-                assert_eq!(first["input"][0]["content"][0]["text"], crate::chat::prompts::BASE_SYSTEM_PROMPT);
+                assert_eq!(
+                    first["input"][0]["content"][0]["text"],
+                    crate::chat::prompts::BASE_SYSTEM_PROMPT
+                );
             }
-            assert!(first["input"].to_string().contains("stable runner instructions"));
-            let owner = super::subchat_history_session(&ccx, &config).await.unwrap().unwrap();
+            assert!(first["input"]
+                .to_string()
+                .contains("stable runner instructions"));
+            let owner = super::subchat_history_session(&ccx, &config)
+                .await
+                .unwrap()
+                .unwrap();
             let first_thread = owner.lock().await.thread.clone();
             assert!(first_thread.sent_provider_history.is_some());
             if durable {
-                save_trajectory_snapshot(gcx.clone(), TrajectorySnapshot::from_thread_parts(
-                    id.clone(), &first_thread, messages.clone(), "2026-05-29T00:00:00Z".into(), 1,
-                )).await.unwrap();
+                save_trajectory_snapshot(
+                    gcx.clone(),
+                    TrajectorySnapshot::from_thread_parts(
+                        id.clone(),
+                        &first_thread,
+                        messages.clone(),
+                        "2026-05-29T00:00:00Z".into(),
+                        1,
+                    ),
+                )
+                .await
+                .unwrap();
                 let loaded = load_trajectory_for_chat(gcx.clone(), &id).await.unwrap();
-                assert_eq!(loaded.thread.sent_provider_history, first_thread.sent_provider_history);
+                assert_eq!(
+                    loaded.thread.sent_provider_history,
+                    first_thread.sent_provider_history
+                );
                 assert_eq!(loaded.thread.codex_developer_instructions, !legacy);
                 messages = loaded.messages;
                 let mut session = ChatSession::new(id.clone());
                 session.thread = loaded.thread;
                 session.mirror_runner_messages(messages.clone());
-                config.runner_lease_token = Some(session.claim_runner(
-                    "reloaded-lease".into(), Arc::new(AtomicBool::new(false)),
-                ).unwrap());
-                app.chat.sessions.write().await.insert(id.clone(), Arc::new(tokio::sync::Mutex::new(session)));
+                config.runner_lease_token = Some(
+                    session
+                        .claim_runner("reloaded-lease".into(), Arc::new(AtomicBool::new(false)))
+                        .unwrap(),
+                );
+                app.chat
+                    .sessions
+                    .write()
+                    .await
+                    .insert(id.clone(), Arc::new(tokio::sync::Mutex::new(session)));
             }
             let assistant: ChatMessage = serde_json::from_value(json!({
                 "role": "assistant", "content": "", "tool_calls": [{
@@ -7075,24 +7434,51 @@ mod subchat_tests {
             let mut output = ChatMessage::new("tool".into(), "synthetic result".into());
             output.tool_call_id = "call_fixture".into();
             messages.push(output);
-            let late = super::event(super::EventSubkind::SystemNotice, "fixture", json!({}), "late synthetic notice");
+            let late = super::event(
+                super::EventSubkind::SystemNotice,
+                "fixture",
+                json!({}),
+                "late synthetic notice",
+            );
             assert!(super::runner_tool_window_closed(&messages));
             messages.push(late);
-            super::runner_model_turn(ccx.clone(), &config, &mut messages, Some(vec![]), false).await.unwrap();
+            super::runner_model_turn(ccx.clone(), &config, &mut messages, Some(vec![]), false)
+                .await
+                .unwrap();
             let second = rx.try_recv().unwrap();
             assert_eq!(first["instructions"], second["instructions"]);
             let items = second["input"].as_array().unwrap();
             assert!(items.starts_with(first["input"].as_array().unwrap()));
             assert_eq!(items[items.len() - 2]["type"], "function_call_output");
-            assert!(items.last().unwrap().to_string().contains("late synthetic notice"));
+            assert!(items
+                .last()
+                .unwrap()
+                .to_string()
+                .contains("late synthetic notice"));
 
             // A derived one-shot request using the same context ID must not advance the guard.
-            let owner = super::subchat_history_session(&ccx, &config).await.unwrap().unwrap();
+            let owner = super::subchat_history_session(&ccx, &config)
+                .await
+                .unwrap()
+                .unwrap();
             let checkpoint = owner.lock().await.thread.sent_provider_history.clone();
             super::subchat_stream(
-                ccx.clone(), model, "agent", vec![ChatMessage::new("user".into(), "one shot".into())],
-                vec![], false, None, 256, None, CacheControl::Off, false, None, false,
-            ).await.unwrap();
+                ccx.clone(),
+                model,
+                "agent",
+                vec![ChatMessage::new("user".into(), "one shot".into())],
+                vec![],
+                false,
+                None,
+                256,
+                None,
+                CacheControl::Off,
+                false,
+                None,
+                false,
+            )
+            .await
+            .unwrap();
             rx.try_recv().unwrap();
             assert_eq!(owner.lock().await.thread.sent_provider_history, checkpoint);
 
@@ -7108,10 +7494,15 @@ mod subchat_tests {
             assert_ne!(owner.lock().await.thread.sent_provider_history, checkpoint);
             // Reset deliberately starts a new wire prefix using the modern developer head.
             owner.lock().await.reset_sent_provider_history();
-            super::runner_model_turn(ccx, &config, &mut messages, Some(vec![]), false).await.unwrap();
+            super::runner_model_turn(ccx, &config, &mut messages, Some(vec![]), false)
+                .await
+                .unwrap();
             let reset = rx.try_recv().unwrap();
             assert_eq!(reset["input"][0]["role"], "developer");
-            assert_eq!(reset["input"][0]["content"][0]["text"], crate::chat::prompts::BASE_SYSTEM_PROMPT);
+            assert_eq!(
+                reset["input"][0]["content"][0]["text"],
+                crate::chat::prompts::BASE_SYSTEM_PROMPT
+            );
             assert!(reset["input"].to_string().contains("edited accepted input"));
         }
         server.abort();
@@ -7129,7 +7520,11 @@ mod subchat_tests {
             .workspace_folders
             .lock()
             .unwrap() = vec![root.path().into()];
-        crate::yaml_configs::customization_registry::tests::commit_project_registry(&gcx, root.path()).await;
+        crate::yaml_configs::customization_registry::tests::commit_project_registry(
+            &gcx,
+            root.path(),
+        )
+        .await;
         let mut app = app;
         super::lazy_mcp_fixture::install(&mut app, false);
         let lazy = app
@@ -7201,7 +7596,9 @@ mod subchat_tests {
                 let mut locked = session.lock().await;
                 locked.thread.model = model.into();
                 locked.thread.mode = "agent".into();
-                locked.thread.admission_scope = Some(crate::yaml_configs::mode_scope::ModeScope::for_new_chat(&gcx).to_admission());
+                locked.thread.admission_scope = Some(
+                    crate::yaml_configs::mode_scope::ModeScope::for_new_chat(&gcx).to_admission(),
+                );
                 locked.thread.include_project_info = false;
                 locked.thread.clone()
             };
@@ -7229,7 +7626,9 @@ mod subchat_tests {
                 None,
             )
             .await;
-            let requested = subset.as_ref().map(|names| names.iter().map(|name| (*name).to_owned()).collect());
+            let requested = subset
+                .as_ref()
+                .map(|names| names.iter().map(|name| (*name).to_owned()).collect());
             ccx.child_tool_ceiling = Some(ToolsPolicy::from_option(requested.clone()));
             let ccx = Arc::new(tokio::sync::Mutex::new(ccx));
             if force_final {
@@ -7270,28 +7669,64 @@ mod subchat_tests {
                 .unwrap();
             }
             let body = rx.try_recv().unwrap();
-            assert_eq!(body["tools"], serde_json::json!(crate::tools::tools_list::provider_tool_specs(true)));
+            assert_eq!(
+                body["tools"],
+                serde_json::json!(crate::tools::tools_list::provider_tool_specs(true))
+            );
             let messages = body["messages"].as_array().unwrap();
-            let system: Vec<_> = messages.iter().filter(|message| message["role"] == "system").collect();
+            let system: Vec<_> = messages
+                .iter()
+                .filter(|message| message["role"] == "system")
+                .collect();
             assert_eq!(system.len(), 1);
-            assert_eq!(system[0]["content"], crate::chat::prompts::BASE_SYSTEM_PROMPT);
-            let visible_text = messages.iter().flat_map(|message| {
-                let content = &message["content"];
-                content.as_str().into_iter().chain(content.as_array().into_iter().flatten()
-                    .filter_map(|part| part["text"].as_str()))
-            }).collect::<Vec<_>>();
-            let availability = visible_text.iter().rfind(|text| text.contains("## Tool availability"))
-                .unwrap_or_else(|| panic!("missing availability for {subset:?}, terminal={force_final}: {messages:?}"));
+            assert_eq!(
+                system[0]["content"],
+                crate::chat::prompts::BASE_SYSTEM_PROMPT
+            );
+            let visible_text = messages
+                .iter()
+                .flat_map(|message| {
+                    let content = &message["content"];
+                    content.as_str().into_iter().chain(
+                        content
+                            .as_array()
+                            .into_iter()
+                            .flatten()
+                            .filter_map(|part| part["text"].as_str()),
+                    )
+                })
+                .collect::<Vec<_>>();
+            let availability = visible_text
+                .iter()
+                .rfind(|text| text.contains("## Tool availability"))
+                .unwrap_or_else(|| {
+                    panic!(
+                        "missing availability for {subset:?}, terminal={force_final}: {messages:?}"
+                    )
+                });
             if force_final {
                 assert_eq!(body["tool_choice"], "none");
-                assert!(availability.contains("python"), "keep the startup inventory stable");
-                assert!(visible_text.iter().any(|text| text.contains("Do not call any tools.")));
-                assert_eq!(visible_text.iter().filter(|text| text.contains("## Tool availability")).count(), 1);
+                assert!(
+                    availability.contains("python"),
+                    "keep the startup inventory stable"
+                );
+                assert!(visible_text
+                    .iter()
+                    .any(|text| text.contains("Do not call any tools.")));
+                assert_eq!(
+                    visible_text
+                        .iter()
+                        .filter(|text| text.contains("## Tool availability"))
+                        .count(),
+                    1
+                );
             } else if let Some(subset) = subset {
                 assert!(availability.contains("python"), "{availability}");
                 assert_eq!(availability.contains("cat"), subset.contains(&"cat"));
                 assert!(!availability.contains("shell") && !availability.contains("engine"));
-                assert!(visible_text.iter().any(|text| text.contains("Finish the task")));
+                assert!(visible_text
+                    .iter()
+                    .any(|text| text.contains("Finish the task")));
             }
         }
         server.abort();
@@ -7317,17 +7752,16 @@ mod subchat_tests {
     }
 
     use super::{
-        apply_subchat_reactive_compaction,
-        emit_parent_compaction_diagnostics,
+        apply_subchat_reactive_compaction, emit_parent_compaction_diagnostics,
         parent_compaction_diagnostic_status, parent_thread_worktree, parse_subchat_cache_control,
         partial_output_stream_error_message, prepare_subchat_messages,
         resolve_subagent_confirmation_defaults, resolve_subchat_model, resolve_subchat_params,
         resolve_subchat_worktree, safe_context_limit_error_for_log,
         should_compact_context_limit_error, should_persist_subchat_trajectory,
-        stateful_thread_from_config, subchat_retries_allowed,
-        trace_thread_from_config, save_failed_subchat_trajectory, new_subchat_progress,
-        wait_subchat_trace, SubchatConfig, SubchatProgress, ToolsPolicy, TraceParent,
-        GUARDED_REPORT_INSTRUCTION, PARENT_COMPACTION_DIAGNOSTIC_MAX_CHARS,
+        stateful_thread_from_config, subchat_retries_allowed, trace_thread_from_config,
+        save_failed_subchat_trajectory, new_subchat_progress, wait_subchat_trace, SubchatConfig,
+        SubchatProgress, ToolsPolicy, TraceParent, GUARDED_REPORT_INSTRUCTION,
+        PARENT_COMPACTION_DIAGNOSTIC_MAX_CHARS,
         PARENT_COMPACTION_DIAGNOSTIC_REDACTION_LOOKAHEAD_CHARS,
         PARENT_COMPACTION_DIAGNOSTIC_TRUNCATED, PARTIAL_OUTPUT_STREAM_ERROR,
     };
@@ -8037,10 +8471,16 @@ mod subchat_tests {
             .insert("provider_state".into(), serde_json::json!("old"));
         let diagnostic = super::make_ui_only_error_message("retained failure");
         let config = test_subchat_config();
-        let resumed =
-            super::prepare_subchat_run_history(vec![assistant.clone(), diagnostic.clone()], &config, true);
+        let resumed = super::prepare_subchat_run_history(
+            vec![assistant.clone(), diagnostic.clone()],
+            &config,
+            true,
+        );
         assert_eq!(resumed.len(), 2);
-        assert_eq!(serde_json::to_value(&resumed[0]).unwrap(), serde_json::to_value(&assistant).unwrap());
+        assert_eq!(
+            serde_json::to_value(&resumed[0]).unwrap(),
+            serde_json::to_value(&assistant).unwrap()
+        );
         assert_eq!(
             serde_json::to_value(&resumed[1]).unwrap(),
             serde_json::to_value(&diagnostic).unwrap()
@@ -8106,10 +8546,7 @@ mod subchat_tests {
         let mut config = test_subchat_config();
         config.chat_id = Some(chat_id.clone());
         config.background_agent_id = Some(agent.agent_id.clone());
-        let progress = new_subchat_progress(vec![ChatMessage::new(
-            "user".into(),
-            "work".into(),
-        )]);
+        let progress = new_subchat_progress(vec![ChatMessage::new("user".into(), "work".into())]);
         let gate = Arc::new(tokio::sync::Semaphore::new(1));
         super::install_model_fixture_replies(
             &chat_id,
@@ -8270,26 +8707,39 @@ mod subchat_tests {
     #[tokio::test]
     async fn detached_trace_uses_the_accepted_task_source_after_workspace_reorder() {
         let (gcx, _root, source) = crate::tasks::test_fixtures::setup_repo_task().await;
-        let (_foreign_gcx, _foreign_root, foreign) = crate::tasks::test_fixtures::setup_repo_task().await;
-        let binding = crate::tasks::storage::TaskDirectoryBinding::capture(gcx.clone(), &source, "task-1")
-            .await.unwrap();
+        let (_foreign_gcx, _foreign_root, foreign) =
+            crate::tasks::test_fixtures::setup_repo_task().await;
+        let binding =
+            crate::tasks::storage::TaskDirectoryBinding::capture(gcx.clone(), &source, "task-1")
+                .await
+                .unwrap();
         let app = AppState::from_gcx(gcx.clone()).await;
         let chat = format!("detached-task-trace-{}", uuid::Uuid::new_v4().simple());
         let mut config = test_subchat_config();
         config.task_meta = Some(crate::chat::types::TaskMeta {
-            task_id: "task-1".into(), role: "subchats".into(), agent_id: None,
-            card_id: None, planner_chat_id: None,
+            task_id: "task-1".into(),
+            role: "subchats".into(),
+            agent_id: None,
+            card_id: None,
+            planner_chat_id: None,
         });
         let thread = trace_thread_from_config(&chat, &config);
         let progress = new_subchat_progress(Vec::new());
-        *gcx.documents_state.workspace_folders.lock().unwrap() = vec![foreign.clone(), source.clone()];
-        binding.scope(async {
-            super::publish_subchat_trace(&app, &thread, &progress, &[
-                ChatMessage::new("user".into(), "scoped trace".into()),
-            ]);
-        }).await;
+        *gcx.documents_state.workspace_folders.lock().unwrap() =
+            vec![foreign.clone(), source.clone()];
+        binding
+            .scope(async {
+                super::publish_subchat_trace(
+                    &app,
+                    &thread,
+                    &progress,
+                    &[ChatMessage::new("user".into(), "scoped trace".into())],
+                );
+            })
+            .await;
         wait_subchat_trace(&progress, true).await;
-        let relative = std::path::Path::new(".refact/tasks/task-1/trajectories/subchats").join(format!("{chat}.json"));
+        let relative = std::path::Path::new(".refact/tasks/task-1/trajectories/subchats")
+            .join(format!("{chat}.json"));
         assert!(source.join(&relative).is_file());
         assert!(!foreign.join(&relative).exists());
     }
@@ -8301,10 +8751,7 @@ mod subchat_tests {
         let workspace = tempfile::tempdir().unwrap();
         *gcx.documents_state.workspace_folders.lock().unwrap() =
             vec![workspace.path().to_path_buf()];
-        let progress = new_subchat_progress(vec![ChatMessage::new(
-            "user".into(),
-            "work".into(),
-        )]);
+        let progress = new_subchat_progress(vec![ChatMessage::new("user".into(), "work".into())]);
         let config = test_subchat_config();
         super::save_failed_subchat_trajectory(
             gcx.clone(),
@@ -8351,14 +8798,28 @@ mod subchat_tests {
         let app = AppState::from_gcx(gcx.clone()).await;
         let chat_id = "stateful-accepted-admission";
         let mut config = super::test_support::minimal_config(chat_id, "parent");
-        config.bound_scope = Some(crate::yaml_configs::mode_scope::ModeScope::Project(project.clone()));
+        config.bound_scope = Some(crate::yaml_configs::mode_scope::ModeScope::Project(
+            project.clone(),
+        ));
         config.runner_lease_token = Some("stateful-admission-test".into());
         config.abort_flag = Some(Arc::new(AtomicBool::new(false)));
         let mut lease = super::install_stateful_subchat_session(&app, chat_id, &config, &[], None)
-            .await.unwrap().unwrap();
+            .await
+            .unwrap()
+            .unwrap();
         let thread = lease.session.lock().await.thread.clone();
-        assert_eq!(thread.admission_scope, Some(refact_chat_api::AdmissionScope::Project { root: project }));
-        assert!(super::capture_subchat_governance(&app, chat_id, Some(&thread)).await.unwrap().is_some());
+        assert_eq!(
+            thread.admission_scope,
+            Some(refact_chat_api::AdmissionScope::Project {
+                root: project
+            })
+        );
+        assert!(
+            super::capture_subchat_governance(&app, chat_id, Some(&thread))
+                .await
+                .unwrap()
+                .is_some()
+        );
         lease.release().await;
     }
 
@@ -8366,21 +8827,49 @@ mod subchat_tests {
     async fn pure_auxiliary_rejects_host_and_ungranted_native_tools_before_progress() {
         let ccx = abort_test_ccx().await;
         let mut assistant = ChatMessage::new("assistant".into(), "".into());
-        assistant.tool_calls = Some(["shell", "worktree_create"].into_iter().map(|name| {
-            serde_json::from_value(serde_json::json!({
+        assistant.tool_calls = Some(
+            ["shell", "worktree_create"]
+                .into_iter()
+                .map(|name| {
+                    serde_json::from_value(serde_json::json!({
                 "id": name, "type": "function", "function": {"name": name, "arguments": "{}"}
             })).unwrap()
-        }).collect());
+                })
+                .collect(),
+        );
         let (progress, mut progress_rx) = tokio::sync::mpsc::unbounded_channel();
         let result = super::execute_pending_tool_calls(
-            ccx, "model", "agent", vec![assistant], &ToolsPolicy::None,
-            0, super::AUXILIARY_TEXT_STEPS, true, None, false, false, false,
-            Some(Arc::new(move |event| { let _ = progress.send(event); })),
-        ).await.unwrap();
-        let results: Vec<_> = result.iter().filter(|message| message.role == "tool").collect();
+            ccx,
+            "model",
+            "agent",
+            vec![assistant],
+            &ToolsPolicy::None,
+            0,
+            super::AUXILIARY_TEXT_STEPS,
+            true,
+            None,
+            false,
+            false,
+            false,
+            Some(Arc::new(move |event| {
+                let _ = progress.send(event);
+            })),
+        )
+        .await
+        .unwrap();
+        let results: Vec<_> = result
+            .iter()
+            .filter(|message| message.role == "tool")
+            .collect();
         assert_eq!(results.len(), 2);
-        for (name, error) in [("shell", "tool_does_not_exist"), ("worktree_create", "tool_unavailable")] {
-            let result = results.iter().find(|message| message.tool_call_id == name).unwrap();
+        for (name, error) in [
+            ("shell", "tool_does_not_exist"),
+            ("worktree_create", "tool_unavailable"),
+        ] {
+            let result = results
+                .iter()
+                .find(|message| message.tool_call_id == name)
+                .unwrap();
             assert_eq!(result.tool_failed, Some(true));
             assert_eq!(result.extra["error_kind"], error);
         }
@@ -10151,7 +10640,6 @@ mod subchat_tests {
         assert!(should_persist_subchat_trajectory(&config));
     }
 
-
     #[tokio::test]
     async fn final_and_failed_subchat_snapshots_use_required_durable_commits() {
         let workspace = tempfile::tempdir().unwrap();
@@ -10166,12 +10654,7 @@ mod subchat_tests {
             "final".to_string(),
         )];
 
-        save_trajectory_as(
-            gcx.clone(),
-            &thread,
-            &final_messages,
-        )
-        .await;
+        save_trajectory_as(gcx.clone(), &thread, &final_messages).await;
         let final_saved = crate::chat::trajectories::load_trajectory_for_chat(gcx.clone(), chat_id)
             .await
             .expect("final subchat snapshot should be durable");
@@ -10200,13 +10683,24 @@ mod subchat_tests {
             "I will not run that. We could inspect the documentation instead.".into(),
         );
         assert!(super::validate_refusal_reply(&config, std::slice::from_ref(&reply), true).is_ok());
-        let call = |name| serde_json::from_value(serde_json::json!({
-            "id":name, "type":"function", "function":{"name":name, "arguments":"{}"}
-        })).unwrap();
+        let call = |name| {
+            serde_json::from_value(serde_json::json!({
+                "id":name, "type":"function", "function":{"name":name, "arguments":"{}"}
+            }))
+            .unwrap()
+        };
         reply.tool_calls = Some(vec![call("python")]);
-        assert!(super::validate_refusal_reply(&config, std::slice::from_ref(&reply), false).is_ok());
-        assert!(super::validate_refusal_reply(&config, std::slice::from_ref(&reply), true).is_err());
-        reply.tool_calls.as_mut().unwrap().push(call("worktree_create"));
+        assert!(
+            super::validate_refusal_reply(&config, std::slice::from_ref(&reply), false).is_ok()
+        );
+        assert!(
+            super::validate_refusal_reply(&config, std::slice::from_ref(&reply), true).is_err()
+        );
+        reply
+            .tool_calls
+            .as_mut()
+            .unwrap()
+            .push(call("worktree_create"));
         assert!(super::validate_refusal_reply(&config, &[reply], false).is_err());
         assert!(!subchat_retries_allowed(&config));
     }
@@ -10266,8 +10760,7 @@ mod subchat_tests {
             Default::default(),
         )
         .unwrap();
-        let prepared =
-            prepare_subchat_messages(vec![archived, report]).unwrap();
+        let prepared = prepare_subchat_messages(vec![archived, report]).unwrap();
         assert_eq!(prepared.len(), 1);
         assert_eq!(
             prepared[0].content.content_text_only(),
@@ -10930,13 +11423,9 @@ mod subchat_tests {
             crate::chat::prompts::ARTIFACTS_INSTRUCTIONS_MARKER.into(),
         )];
         let thread = trace_thread_from_config(child, &config);
-        crate::chat::trajectories::save_trajectory_as_checked(
-            gcx,
-            &thread,
-            &messages,
-        )
-        .await
-        .unwrap();
+        crate::chat::trajectories::save_trajectory_as_checked(gcx, &thread, &messages)
+            .await
+            .unwrap();
         messages[0].content = ChatContent::Multimodal(vec![
             crate::call_validation::MultimodalElement {
                 m_type: "text".into(),
@@ -11191,19 +11680,17 @@ mod subchat_tests {
             let waiting = waiting.clone();
             tokio::spawn(async move {
                 let mut messages = messages;
-                messages.push(ChatMessage::new("assistant".into(), "completed work".into()));
+                messages.push(ChatMessage::new(
+                    "assistant".into(),
+                    "completed work".into(),
+                ));
                 let thread = stateful_thread_from_config("busy-child", &config);
                 super::BEFORE_RUNNER_SAVE_COMMIT
                     .scope(
                         std::cell::RefCell::new(Some((entered, release))),
                         super::RUNNER_SAVE_WAITING_FOR_SESSION.scope(
                             waiting,
-                            super::save_subchat_trajectory(
-                                &app,
-                                &config,
-                                &thread,
-                                &messages,
-                            ),
+                            super::save_subchat_trajectory(&app, &config, &thread, &messages),
                         ),
                     )
                     .await
@@ -11226,7 +11713,10 @@ mod subchat_tests {
         let session = session.lock().await;
         assert!(session.runner_owned_by(Some("owner")));
         assert_eq!(session.messages[0].content.content_text_only(), "retained");
-        assert_eq!(session.messages[1].content.content_text_only(), "completed work");
+        assert_eq!(
+            session.messages[1].content.content_text_only(),
+            "completed work"
+        );
     }
 
     #[tokio::test]
@@ -11273,7 +11763,8 @@ mod subchat_tests {
             &app,
             &config,
             &thread,
-            &[ChatMessage::new("user".into(), "stale".into())])
+            &[ChatMessage::new("user".into(), "stale".into())]
+        )
         .await
         .is_err());
         let mut session = session.lock().await;
@@ -11538,12 +12029,7 @@ mod subchat_tests {
             ..Default::default()
         };
         let messages = vec![ChatMessage::new("user".to_string(), "hello".to_string())];
-        save_trajectory_as(
-            gcx.clone(),
-            &thread,
-            &messages,
-        )
-        .await;
+        save_trajectory_as(gcx.clone(), &thread, &messages).await;
 
         tokio::time::timeout(std::time::Duration::from_secs(30), async {
             loop {
@@ -11598,12 +12084,7 @@ mod subchat_tests {
             ..Default::default()
         };
         let messages = vec![ChatMessage::new("user".to_string(), "hello".to_string())];
-        save_trajectory_as(
-            gcx.clone(),
-            &persisted_thread,
-            &messages,
-        )
-        .await;
+        save_trajectory_as(gcx.clone(), &persisted_thread, &messages).await;
         let sessions = gcx.chat_sessions.clone();
         {
             let mut sessions_write = sessions.write().await;
@@ -11732,14 +12213,9 @@ mod subchat_tests {
         assert!(!before["worktree"]["id"].as_str().unwrap().is_empty());
         let registry_before = serde_json::to_value(service.load_registry().await.unwrap()).unwrap();
         let transition = crate::chat::worktree_lifecycle::try_transition_lock(&session).unwrap();
-        let error = super::save_subchat_trajectory(
-            &app,
-            &config,
-            &thread,
-            &messages,
-        )
-        .await
-        .unwrap_err();
+        let error = super::save_subchat_trajectory(&app, &config, &thread, &messages)
+            .await
+            .unwrap_err();
         assert!(error.contains("transition in progress"));
         assert_eq!(
             serde_json::to_value(&session.lock().await.thread).unwrap(),
@@ -11750,14 +12226,9 @@ mod subchat_tests {
             registry_before
         );
         drop(transition);
-        super::save_subchat_trajectory(
-            &app,
-            &config,
-            &thread,
-            &messages,
-        )
-        .await
-        .unwrap();
+        super::save_subchat_trajectory(&app, &config, &thread, &messages)
+            .await
+            .unwrap();
         crate::chat::trajectories::wait_live_writer_for_test(&app, &session).await;
         let loaded = crate::chat::trajectories::load_trajectory_for_chat(gcx, "child-ref-chat")
             .await
@@ -11771,14 +12242,9 @@ mod subchat_tests {
             .lock()
             .await
             .stamp_tool_call_timing("timed-call", Some(100), None));
-        super::save_subchat_trajectory(
-            &app,
-            &config,
-            &thread,
-            &appended,
-        )
-        .await
-        .unwrap();
+        super::save_subchat_trajectory(&app, &config, &thread, &appended)
+            .await
+            .unwrap();
         session.lock().await.trajectory_dirty = true;
         assert_eq!(
             session.lock().await.runtime.state,
@@ -11790,14 +12256,9 @@ mod subchat_tests {
             .lock()
             .await
             .stamp_tool_call_timing("timed-call", None, Some(200)));
-        super::save_subchat_trajectory(
-            &app,
-            &config,
-            &thread,
-            &final_messages,
-        )
-        .await
-        .unwrap();
+        super::save_subchat_trajectory(&app, &config, &thread, &final_messages)
+            .await
+            .unwrap();
         let call = &mut final_messages[1].tool_calls.as_mut().unwrap()[0];
         call.started_at_ms = Some(100);
         call.completed_at_ms = Some(200);
@@ -11810,14 +12271,9 @@ mod subchat_tests {
             .lock()
             .await
             .add_message(ChatMessage::new("user".into(), "foreign live edit".into()));
-        let error = super::save_subchat_trajectory(
-            &app,
-            &config,
-            &thread,
-            &final_messages,
-        )
-        .await
-        .unwrap_err();
+        let error = super::save_subchat_trajectory(&app, &config, &thread, &final_messages)
+            .await
+            .unwrap_err();
         assert!(error.contains("no longer owns"));
         assert_eq!(
             session
@@ -11903,9 +12359,10 @@ mod subchat_tests {
         config.abort_flag = Some(Arc::new(AtomicBool::new(false)));
         let app = AppState::from_gcx(gcx.clone()).await;
         let mut messages = vec![ChatMessage::new("user".into(), "rewrite the branch".into())];
-        let _runner = super::install_stateful_subchat_session(&app, chat_id, &config, &messages, None)
-            .await
-            .unwrap();
+        let _runner =
+            super::install_stateful_subchat_session(&app, chat_id, &config, &messages, None)
+                .await
+                .unwrap();
         let ccx = Arc::new(tokio::sync::Mutex::new(
             crate::at_commands::at_commands::AtCommandsContext::new(
                 gcx.clone(),
@@ -11936,19 +12393,30 @@ mod subchat_tests {
             .unwrap();
         assert!(!stopped.status.success());
 
-        messages.push(ChatMessage::new("assistant".into(), "stopped at the edit".into()));
+        messages.push(ChatMessage::new(
+            "assistant".into(),
+            "stopped at the edit".into(),
+        ));
         super::persist_subchat_progress(&ccx, &config, &progress, &messages)
             .await
             .expect("progress made during a rebase is kept, not refused");
-        let session = app.chat.sessions.read().await.get(chat_id).cloned().unwrap();
+        let session = app
+            .chat
+            .sessions
+            .read()
+            .await
+            .get(chat_id)
+            .cloned()
+            .unwrap();
         assert_eq!(session.lock().await.messages.len(), messages.len());
 
         // The save that ends a successful run (what `run_subchat` calls) needs
         // the branch back, and says how to get there.
         messages.push(ChatMessage::new("assistant".into(), "all done".into()));
-        let finishing = super::save_ended_subchat_trajectory(&app, &config, chat_id, &messages, false)
-            .await
-            .unwrap_err();
+        let finishing =
+            super::save_ended_subchat_trajectory(&app, &config, chat_id, &messages, false)
+                .await
+                .unwrap_err();
         assert!(
             finishing.contains("detached HEAD")
                 && finishing.contains(branch)
@@ -11970,20 +12438,29 @@ mod subchat_tests {
             .await
             .unwrap_err();
         assert!(
-            refused.starts_with("Runner progress save refused; retained progress and delivery payloads:")
-                && refused.contains("detached HEAD"),
+            refused.starts_with(
+                "Runner progress save refused; retained progress and delivery payloads:"
+            ) && refused.contains("detached HEAD"),
             "{refused}"
         );
         for aborted in [false, true] {
-            let ended = super::save_ended_subchat_trajectory(&app, &config, chat_id, &messages, aborted)
+            let ended =
+                super::save_ended_subchat_trajectory(&app, &config, chat_id, &messages, aborted)
+                    .await
+                    .unwrap_err();
+            assert!(
+                ended.contains("detached HEAD"),
+                "aborted={aborted}: {ended}"
+            );
+        }
+        let finishing =
+            super::save_ended_subchat_trajectory(&app, &config, chat_id, &messages, false)
                 .await
                 .unwrap_err();
-            assert!(ended.contains("detached HEAD"), "aborted={aborted}: {ended}");
-        }
-        let finishing = super::save_ended_subchat_trajectory(&app, &config, chat_id, &messages, false)
-            .await
-            .unwrap_err();
-        assert!(finishing.contains(&format!("Check out '{branch}' again")), "{finishing}");
+        assert!(
+            finishing.contains(&format!("Check out '{branch}' again")),
+            "{finishing}"
+        );
 
         run_git(&root, &["checkout", branch]);
         super::save_ended_subchat_trajectory(&app, &config, chat_id, &messages, false)

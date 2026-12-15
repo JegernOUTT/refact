@@ -175,7 +175,8 @@ async fn providers_status_uses_a_fresh_cached_quota_and_redacts_blobs() {
     let message = run(
         &app,
         "(await engine('providers.status', provider='openai_2'))['data']",
-    ).await;
+    )
+    .await;
     assert_ne!(message.tool_failed, Some(true), "{:?}", message.extra);
     let out = result(&message);
     assert_eq!(out["quotas"][0]["plan"], "zone plan", "{out}");

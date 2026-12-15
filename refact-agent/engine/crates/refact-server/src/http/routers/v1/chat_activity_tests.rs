@@ -445,15 +445,22 @@ async fn next_chats(rx: &mut watch::Receiver<Option<Snapshot>>) -> Value {
     let snapshot = tokio::time::timeout(Duration::from_secs(5), async {
         loop {
             let current = rx.borrow_and_update().clone();
-            if let Some(snapshot) = current { break snapshot.unwrap(); }
+            if let Some(snapshot) = current {
+                break snapshot.unwrap();
+            }
             rx.changed().await.unwrap();
         }
-    }).await.unwrap();
+    })
+    .await
+    .unwrap();
     serde_json::to_value(&*snapshot).unwrap()
 }
 
 async fn next_changed_chats(rx: &mut watch::Receiver<Option<Snapshot>>) -> Value {
-    tokio::time::timeout(Duration::from_secs(5), rx.changed()).await.unwrap().unwrap();
+    tokio::time::timeout(Duration::from_secs(5), rx.changed())
+        .await
+        .unwrap()
+        .unwrap();
     next_chats(rx).await
 }
 
@@ -463,7 +470,12 @@ async fn activity_shutdown_closes_the_idle_feed_and_refuses_new_subscriptions() 
     let mut snapshots = connect_activity(&app).await;
     assert_eq!(next_chats(&mut snapshots).await, json!({"chats": []}));
     app.chat.sessions.1.activity.close();
-    assert!(tokio::time::timeout(Duration::from_secs(5), snapshots.changed()).await.unwrap().is_err());
+    assert!(
+        tokio::time::timeout(Duration::from_secs(5), snapshots.changed())
+            .await
+            .unwrap()
+            .is_err()
+    );
     assert!(connect_activity(&app).await.changed().await.is_err());
 }
 
@@ -534,7 +546,10 @@ async fn activity_stream_resets_on_project_change_even_without_data_changes() {
     assert_eq!(next_chats(&mut body).await["chats"][0]["id"], "first");
     *app.gcx.documents_state.workspace_folders.lock().unwrap() = vec![other.path().to_path_buf()];
     app.chat.sessions.1.activity.project_changed();
-    assert!(tokio::time::timeout(Duration::from_secs(5), body.changed()).await.unwrap().is_err());
+    assert!(tokio::time::timeout(Duration::from_secs(5), body.changed())
+        .await
+        .unwrap()
+        .is_err());
     let mut new = connect_activity(&app).await;
     assert_eq!(next_chats(&mut new).await, json!({"chats": []}));
 }
@@ -612,7 +627,10 @@ async fn activity_stream_observes_new_and_removed_cold_recovery() {
         None,
         serde_json::to_value(recovery(RecoveryState::Waiting)).unwrap(),
     );
-    assert_eq!(next_changed_chats(&mut body).await["chats"][0]["id"], "external");
+    assert_eq!(
+        next_changed_chats(&mut body).await["chats"][0]["id"],
+        "external"
+    );
     std::fs::remove_file(directory.join("external.json")).unwrap();
     assert_eq!(next_changed_chats(&mut body).await, json!({"chats": []}));
 }

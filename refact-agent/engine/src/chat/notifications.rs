@@ -860,22 +860,56 @@ mod tests {
         use crate::agents::types::{AgentCompletion, BgAgentKind, CreateAgentRequest};
         let (gcx, _workspace) = test_gcx_with_workspace().await;
         let chat_id = "seal-notification-fixture";
-        let (agent, _, _) = gcx.agents.create(CreateAgentRequest {
-            parent_chat_id: "parent".into(), parent_root_chat_id: None, parent_tool_call_id: None,
-            kind: BgAgentKind::Subagent, config_name: "test".into(), title: "seal".into(),
-            prompt: "test".into(), target_files: vec![], model: "test".into(), model_type: None,
-            goal_summary: None, plan_present: false, worktree_id: None, worktree_branch: None,
-        }).await.unwrap();
-        gcx.agents.mark_running(&agent.agent_id, chat_id.into()).await.unwrap();
-        let mut process = gcx.exec_registry.register_test_process(
-            crate::exec::ExecProcessMeta::new(ExecMode::Background, "fake".into()).with_owner(owner(chat_id)),
-        ).await;
+        let (agent, _, _) = gcx
+            .agents
+            .create(CreateAgentRequest {
+                parent_chat_id: "parent".into(),
+                parent_root_chat_id: None,
+                parent_tool_call_id: None,
+                kind: BgAgentKind::Subagent,
+                config_name: "test".into(),
+                title: "seal".into(),
+                prompt: "test".into(),
+                target_files: vec![],
+                model: "test".into(),
+                model_type: None,
+                goal_summary: None,
+                plan_present: false,
+                worktree_id: None,
+                worktree_branch: None,
+            })
+            .await
+            .unwrap();
+        gcx.agents
+            .mark_running(&agent.agent_id, chat_id.into())
+            .await
+            .unwrap();
+        let mut process = gcx
+            .exec_registry
+            .register_test_process(
+                crate::exec::ExecProcessMeta::new(ExecMode::Background, "fake".into())
+                    .with_owner(owner(chat_id)),
+            )
+            .await;
         let subscriber = SubscriberGuard::spawn(&gcx);
-        gcx.agents.mark_completed(&agent.agent_id, AgentCompletion {
-            result_summary: "done".into(), edited_files: vec![], diff_summary: None,
-            conflict_summary: None, child_chat_id: Some(chat_id.into()), deliverable_status: None, handoff: None,
-        }).await.unwrap();
-        tokio::time::timeout(Duration::from_secs(1), process.acknowledge_kill()).await.unwrap();
+        gcx.agents
+            .mark_completed(
+                &agent.agent_id,
+                AgentCompletion {
+                    result_summary: "done".into(),
+                    edited_files: vec![],
+                    diff_summary: None,
+                    conflict_summary: None,
+                    child_chat_id: Some(chat_id.into()),
+                    deliverable_status: None,
+                    handoff: None,
+                },
+            )
+            .await
+            .unwrap();
+        tokio::time::timeout(Duration::from_secs(1), process.acknowledge_kill())
+            .await
+            .unwrap();
         subscriber.shutdown().await;
     }
 
@@ -905,7 +939,8 @@ mod tests {
                 let raw = events.recv().await.unwrap();
                 let value: serde_json::Value = serde_json::from_str(&raw).unwrap();
                 if value["type"] == "exec_process_spawned" {
-                    let envelope: refact_chat_api::EventEnvelope = serde_json::from_str(&raw).unwrap();
+                    let envelope: refact_chat_api::EventEnvelope =
+                        serde_json::from_str(&raw).unwrap();
                     return (value, envelope);
                 }
             }

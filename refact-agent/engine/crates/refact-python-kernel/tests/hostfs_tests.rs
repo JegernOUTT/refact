@@ -61,11 +61,13 @@ fn positional_writes_are_rejected_without_mutating_files() {
     let t = Temp::new();
     let file = t.0.join("a");
     std::fs::write(&file, b"original").unwrap();
-    let write_at = || OsFunctionCall::WriteBytesAt(WriteBytesAtArgs {
-        path: "a".into(),
-        offset: 1,
-        data: b"X".to_vec(),
-    });
+    let write_at = || {
+        OsFunctionCall::WriteBytesAt(WriteBytesAtArgs {
+            path: "a".into(),
+            offset: 1,
+            data: b"X".to_vec(),
+        })
+    };
 
     let mut allowed = t.fs();
     let (kind, message) = allowed.handle(write_at()).unwrap_err();
@@ -1871,7 +1873,6 @@ fn policy_refusal(err: (String, String), remedy: &str) {
     assert!(err.1.contains(remedy), "{err:?}");
 }
 
-
 #[cfg(unix)]
 #[test]
 fn scoped_mutations_refuse_escapes_but_can_move_and_remove_outside_links() {
@@ -2056,11 +2057,7 @@ fn partial_script_write_configuration_cannot_authorize_project_writes() {
     let c = Chat::new();
     let project_file = c.project.join("private.txt");
     let artifact = c.artifacts.join("output.txt");
-    for missing in [
-        "approval",
-        "scope",
-        "privacy",
-    ] {
+    for missing in ["approval", "scope", "privacy"] {
         let mut config = c.policy_config(ScriptWritePolicy {
             create: true,
             ..Default::default()
@@ -3082,7 +3079,11 @@ fn grep_directory_asks_once_and_guards_every_listed_file() {
         t.0.join("src/none.rs"),
         t.0.join("src/a.rs"),
     ];
-    let protected = if cfg!(unix) { "2 protected files" } else { "1 protected file" };
+    let protected = if cfg!(unix) {
+        "2 protected files"
+    } else {
+        "1 protected file"
+    };
     #[cfg(unix)]
     {
         std::os::unix::fs::symlink(t.0.join("config/secret.rs"), t.0.join("src/link.rs")).unwrap();
@@ -3252,7 +3253,10 @@ async fn grep_under_a_root_that_is_not_utf8_raises_instead_of_panicking() {
         // `grep_listing_a_path_that_is_not_utf8_raises_without_such_a_file` covers the
         // rejection without the filesystem.
         Err(error) if error.raw_os_error() == Some(libc::EILSEQ) => {
-            eprintln!("{} refuses a file name that is not UTF-8: {error}", t.0.display());
+            eprintln!(
+                "{} refuses a file name that is not UTF-8: {error}",
+                t.0.display()
+            );
             return;
         }
         Err(error) => panic!("cannot create the root that is not UTF-8: {error}"),
@@ -3286,7 +3290,12 @@ impl OsBackend for ListsAPathThatIsNotUtf8 {
         #[cfg(windows)]
         let path = {
             use std::os::windows::ffi::OsStringExt;
-            std::ffi::OsString::from_wide(&[u16::from(b'c'), u16::from(b'a'), u16::from(b'f'), 0xD800])
+            std::ffi::OsString::from_wide(&[
+                u16::from(b'c'),
+                u16::from(b'a'),
+                u16::from(b'f'),
+                0xD800,
+            ])
         };
         (call.list_files)(&FileListRequest {
             path: PathBuf::from(path),
@@ -4289,7 +4298,10 @@ async fn script_write_policy_rechecks_open_handles_in_later_runs() {
         std::fs::read_to_string(c.project.join("held.txt")).unwrap(),
         "original"
     );
-    assert_eq!(std::fs::read(c.project.join("raw.bin")).unwrap(), b"original");
+    assert_eq!(
+        std::fs::read(c.project.join("raw.bin")).unwrap(),
+        b"original"
+    );
     std::fs::remove_file(c.project.join("raw.bin")).unwrap();
     for (code, remedy) in [
         ("f.write('bad')", "update_textdoc"),
@@ -4435,15 +4447,25 @@ async fn helpers_run_in_the_worker_and_ignore_chdir() {
 async fn grep_drops_matches_the_engine_denies_after_the_scan() {
     use refact_python_kernel::client::ClientEvent;
     // A revoked file counts the same whether or not it matched.
-    for (revoked, name) in [("apple denied\n", "a.txt"), ("pear denied\n", "a.txt"),
-                             ("apple denied\n", "c.txt"), ("pear denied\n", "c.txt")] {
+    for (revoked, name) in [
+        ("apple denied\n", "a.txt"),
+        ("pear denied\n", "a.txt"),
+        ("apple denied\n", "c.txt"),
+        ("pear denied\n", "c.txt"),
+    ] {
         let t = Temp::new();
         std::fs::write(t.0.join("b.txt"), "apple kept\n").unwrap();
         std::fs::write(t.0.join(name), revoked).unwrap();
         let mut client = helper_client(Box::new(t.fs())).await;
-        feed_helpers(&client, "refilter", "grep('apple', '.', data=True, limit=1)").await;
-        let ClientEvent::Kernel(KernelEvent::SyncCall { call_id, .. }) =
-            next_event(&mut client).await
+        feed_helpers(
+            &client,
+            "refilter",
+            "grep('apple', '.', data=True, limit=1)",
+        )
+        .await;
+        let ClientEvent::Kernel(KernelEvent::SyncCall {
+            call_id, ..
+        }) = next_event(&mut client).await
         else {
             panic!("expected listing request")
         };
@@ -4459,8 +4481,11 @@ async fn grep_drops_matches_the_engine_denies_after_the_scan() {
             })
             .await
             .unwrap();
-        let ClientEvent::Kernel(KernelEvent::GrepRevalidate { run_id, call_id, files: read }) =
-            next_event(&mut client).await
+        let ClientEvent::Kernel(KernelEvent::GrepRevalidate {
+            run_id,
+            call_id,
+            files: read,
+        }) = next_event(&mut client).await
         else {
             panic!("expected revalidation")
         };
@@ -4476,8 +4501,12 @@ async fn grep_drops_matches_the_engine_denies_after_the_scan() {
             .unwrap();
         let value = loop {
             match next_event(&mut client).await {
-                ClientEvent::Kernel(KernelEvent::Completed { value, .. }) => break value,
-                event @ ClientEvent::Kernel(KernelEvent::Fs { .. }) => {
+                ClientEvent::Kernel(KernelEvent::Completed {
+                    value, ..
+                }) => break value,
+                event @ ClientEvent::Kernel(KernelEvent::Fs {
+                    ..
+                }) => {
                     assert!(!format!("{event:?}").contains(name), "{event:?}");
                 }
                 other => panic!("unexpected {other:?}"),
@@ -4485,7 +4514,10 @@ async fn grep_drops_matches_the_engine_denies_after_the_scan() {
         };
         let matches = value["matches"].as_array().unwrap();
         if name == "a.txt" {
-            assert!(matches.is_empty(), "no disclosure of whether a revoked match displaced the preview");
+            assert!(
+                matches.is_empty(),
+                "no disclosure of whether a revoked match displaced the preview"
+            );
             assert_eq!(value["truncated"], true);
         } else {
             assert_eq!(matches.len(), 1, "{value}");

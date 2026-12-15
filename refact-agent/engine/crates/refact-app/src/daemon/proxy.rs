@@ -627,8 +627,10 @@ fn board_owner_recovery_endpoint(path: &str) -> bool {
             !task.is_empty()
                 && matches!(
                     tail,
-                    "board/owner-recovery" | "board/owner-recovery/preview"
-                        | "board/provenance-repair" | "board/provenance-repair/preview"
+                    "board/owner-recovery"
+                        | "board/owner-recovery/preview"
+                        | "board/provenance-repair"
+                        | "board/provenance-repair/preview"
                 )
         })
 }
@@ -1226,7 +1228,8 @@ mod tests {
             {
                 return None;
             }
-            let script = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../..")
+            let script = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+                .join("../..")
                 .join("tests")
                 .join("fake_worker.py");
             let keys = vec![

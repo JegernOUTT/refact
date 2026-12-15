@@ -52,7 +52,10 @@ fn installing_a_runtime_of_another_type_panics_and_keeps_the_first() {
         .downcast_ref::<String>()
         .cloned()
         .unwrap_or_default();
-    assert!(message.contains("different Python tool runtime"), "{message}");
+    assert!(
+        message.contains("different Python tool runtime"),
+        "{message}"
+    );
     assert!(message.contains("Other"), "{message}");
     // The first runtime stays: it documents the real engine functions, `Other` documents none.
     assert!(!hooks().unwrap().engine_docs().is_empty());

@@ -58,7 +58,10 @@ async fn without_activation_hooks_read_home_claude_and_gh_starts() {
     )
     .await
     .unwrap();
-    assert_eq!(gcx.prompt_hook_metadata.global_claude(), Some(claude.clone()));
+    assert_eq!(
+        gcx.prompt_hook_metadata.global_claude(),
+        Some(claude.clone())
+    );
     let surface = hook_surface(AppState::from_gcx(gcx).await, 10).await;
     assert!(
         surface

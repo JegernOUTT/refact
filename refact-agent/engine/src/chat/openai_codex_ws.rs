@@ -29,7 +29,10 @@ impl CodexWebSocketConnection {
     pub fn reset(&mut self) -> Option<CodexWebSocket> {
         let connection = self.connection.take();
         let closing = std::mem::take(&mut self.closing);
-        *self = Self { closing, ..Default::default() };
+        *self = Self {
+            closing,
+            ..Default::default()
+        };
         connection
     }
 }

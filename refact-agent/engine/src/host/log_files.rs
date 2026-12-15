@@ -6,11 +6,7 @@ use std::borrow::Cow;
 use std::sync::LazyLock;
 use tokio::io::{AsyncReadExt, AsyncSeekExt};
 
-pub fn log_tail_truncation_notice(
-    shown_bytes: u64,
-    total_bytes: u64,
-    limit: usize,
-) -> String {
+pub fn log_tail_truncation_notice(shown_bytes: u64, total_bytes: u64, limit: usize) -> String {
     format!(
         "⚠️ showing the last {} of {} log bytes (limit: get_logs_max_tail_bytes = {}). 💡 Raise get_logs_max_tail_bytes in trajectory settings to read more of the log.",
         shown_bytes, total_bytes, limit
@@ -298,7 +294,10 @@ mod tests {
             .open(&path)
             .await
             .unwrap();
-        writer.write_all(b"more-than-the-limit\nnew\n").await.unwrap();
+        writer
+            .write_all(b"more-than-the-limit\nnew\n")
+            .await
+            .unwrap();
         writer.flush().await.unwrap();
 
         let tail = read_log_tail_snapshot(file, &path, len, 10).await.unwrap();
@@ -324,7 +323,9 @@ mod tests {
             .unwrap();
         tokio::fs::write(&path, "after rotation").await.unwrap();
 
-        let old = read_log_tail_snapshot(old_file, &path, old_len, 32).await.unwrap();
+        let old = read_log_tail_snapshot(old_file, &path, old_len, 32)
+            .await
+            .unwrap();
         assert_eq!(old.text, "before rotation\n");
         assert!(old.notice.is_none());
         let new = read_bounded_log_tail_with_notice(&path).await.unwrap();
@@ -336,7 +337,9 @@ mod tests {
     async fn log_tail_snapshot_does_not_show_a_secret_suffix_without_its_label() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("engine.log");
-        tokio::fs::write(&path, "token=example-secret").await.unwrap();
+        tokio::fs::write(&path, "token=example-secret")
+            .await
+            .unwrap();
         let file = tokio::fs::File::open(&path).await.unwrap();
         let len = file.metadata().await.unwrap().len();
 

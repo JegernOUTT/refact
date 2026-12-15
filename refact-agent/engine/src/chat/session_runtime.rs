@@ -81,8 +81,7 @@ fn snapshot_event_with_agents(
         session.background_agents.clone();
     async move {
         let browser =
-            crate::wiring::integrations::browser_snapshot_for_chat(app.clone(), &chat_id)
-                .await;
+            crate::wiring::integrations::browser_snapshot_for_chat(app.clone(), &chat_id).await;
         let mut background_agents = base_background_agents;
         let agents = app
             .agents
@@ -280,7 +279,9 @@ async fn board_execution_inner(
     let (chat_id, thread, source, closed, restored_pending_tools, abort) = {
         let session = session_arc.lock().await;
         if session.worker_restore_authority == WorkerRestoreAuthority::RetiredHistorical {
-            return Err(ExecutionUnavailable::StaleBinding(StaleReason::CardBindingMismatch));
+            return Err(ExecutionUnavailable::StaleBinding(
+                StaleReason::CardBindingMismatch,
+            ));
         }
         (
             session.chat_id.clone(),
@@ -340,7 +341,9 @@ async fn board_execution_inner(
         resume.notified().await;
     }
     if closed || meta.task_id.is_empty() {
-        return Err(ExecutionUnavailable::StaleBinding(StaleReason::SessionClosed));
+        return Err(ExecutionUnavailable::StaleBinding(
+            StaleReason::SessionClosed,
+        ));
     }
     if abort.load(Ordering::SeqCst) || app.runtime.shutdown_flag.load(Ordering::Relaxed) {
         return Err(ExecutionUnavailable::Held);
@@ -349,7 +352,9 @@ async fn board_execution_inner(
         app.gcx
             .task_card_states
             .execution_board(&app.gcx.config_dir, source.as_deref(), &meta.task_id)
-            .ok_or(ExecutionUnavailable::StaleBinding(StaleReason::BoardUnreadable))
+            .ok_or(ExecutionUnavailable::StaleBinding(
+                StaleReason::BoardUnreadable,
+            ))
     };
     let board = committed_board()?;
     let checked = validate_board_execution_binding(&board, &meta, &chat_id);
@@ -364,7 +369,9 @@ async fn board_execution_inner(
         .sessions
         .owner_guard(&chat_id)
         .filter(|owner| owner.is_owner(session_arc))
-        .ok_or(ExecutionUnavailable::StaleBinding(StaleReason::SessionReplaced))?;
+        .ok_or(ExecutionUnavailable::StaleBinding(
+            StaleReason::SessionReplaced,
+        ))?;
     if abort.load(Ordering::SeqCst) || app.runtime.shutdown_flag.load(Ordering::Relaxed) {
         return Err(ExecutionUnavailable::Held);
     }
@@ -389,8 +396,7 @@ async fn board_execution_inner(
     }
     let current = current_execution(app, &chat_id).map_err(|reason| {
         if reason == ExecutionUnavailable::Cancelled
-            && (abort.load(Ordering::SeqCst)
-                || app.runtime.shutdown_flag.load(Ordering::Relaxed))
+            && (abort.load(Ordering::SeqCst) || app.runtime.shutdown_flag.load(Ordering::Relaxed))
         {
             tracing::debug!(
                 chat_id = %chat_id,
@@ -437,24 +443,19 @@ fn validate_board_execution_binding(
             StaleReason::CardNotDoing,
         ))?;
     let agent = meta.agent_id.as_deref().filter(|id| !id.is_empty()).ok_or(
-        ExecutionUnavailable::StaleBinding(
-            StaleReason::AgentUnbound,
-        ),
+        ExecutionUnavailable::StaleBinding(StaleReason::AgentUnbound),
     )?;
     let bound = if let Some(variants) = &card.ab_variants {
         variants.winner.is_none()
             && [&variants.a, &variants.b].iter().any(|variant| {
-                variant.chat_id == chat_id
-                    && variant.agent_id == agent
-                    && variant.finish.is_none()
+                variant.chat_id == chat_id && variant.agent_id == agent && variant.finish.is_none()
             })
     } else if !card.team_members.is_empty() {
         card.team_members
             .iter()
             .any(|member| member.agent_chat_id.as_deref() == Some(chat_id))
     } else {
-        card.agent_chat_id.as_deref() == Some(chat_id)
-            && card.assignee.as_deref() == Some(agent)
+        card.agent_chat_id.as_deref() == Some(chat_id) && card.assignee.as_deref() == Some(agent)
     };
     if !bound {
         return Err(ExecutionUnavailable::StaleBinding(
@@ -648,7 +649,10 @@ pub(crate) const SESSION_OPEN_DRAIN_TIMEOUT: std::time::Duration =
 
 impl SessionOpenError {
     pub(super) fn is_worker_custody_error(&self) -> bool {
-        matches!(self, Self::WorkerReplaced | Self::WorkerIdentityInvalid | Self::WorkerHistoryReadOnly)
+        matches!(
+            self,
+            Self::WorkerReplaced | Self::WorkerIdentityInvalid | Self::WorkerHistoryReadOnly
+        )
     }
 
     pub fn status_code(&self) -> axum::http::StatusCode {
@@ -657,7 +661,9 @@ impl SessionOpenError {
             Self::Closed | Self::Busy | Self::GoalCustodyUnavailable => {
                 axum::http::StatusCode::SERVICE_UNAVAILABLE
             }
-            Self::WorkerReplaced | Self::WorkerIdentityInvalid | Self::WorkerHistoryReadOnly => axum::http::StatusCode::FORBIDDEN,
+            Self::WorkerReplaced | Self::WorkerIdentityInvalid | Self::WorkerHistoryReadOnly => {
+                axum::http::StatusCode::FORBIDDEN
+            }
             Self::DraftStale
             | Self::DraftModesUnreadable(_)
             | Self::GoalRetained
@@ -769,7 +775,9 @@ pub async fn get_or_create_session_with_trajectory(
     chat_id: &str,
 ) -> Result<Arc<AMutex<ChatSession>>, SessionOpenError> {
     use futures::FutureExt;
-    get_or_create_session_with_trajectory_body(app, sessions, chat_id).boxed().await
+    get_or_create_session_with_trajectory_body(app, sessions, chat_id)
+        .boxed()
+        .await
 }
 
 async fn get_or_create_session_with_trajectory_body(
@@ -792,9 +800,14 @@ pub(super) async fn open_ordinary_send_session(
     sessions: &SessionsMap,
     chat_id: &str,
 ) -> Result<Arc<AMutex<ChatSession>>, SessionOpenError> {
-    Box::pin(get_or_create_session(app, sessions, chat_id, SessionOpen::Send))
-        .await
-        .map(|opened| opened.session)
+    Box::pin(get_or_create_session(
+        app,
+        sessions,
+        chat_id,
+        SessionOpen::Send,
+    ))
+    .await
+    .map(|opened| opened.session)
 }
 
 pub(super) struct OpenedSession {
@@ -822,7 +835,13 @@ pub(super) async fn resume_existing_chat(
     chat_id: &str,
 ) -> Result<OpenedSession, SessionOpenError> {
     let sessions = app.chat.sessions.clone();
-    Box::pin(get_or_create_session(app, &sessions, chat_id, SessionOpen::Resume)).await
+    Box::pin(get_or_create_session(
+        app,
+        &sessions,
+        chat_id,
+        SessionOpen::Resume,
+    ))
+    .await
 }
 
 pub(super) async fn open_draft_send_session(
@@ -904,7 +923,13 @@ pub(super) async fn create_fresh_ordinary_chat(
     seed: Option<&super::versioned_settings::OrdinaryPatch>,
     title: Option<String>,
     open_review: bool,
-) -> Result<(String, refact_chat_api::versioned_settings::SettingsRevision), FreshChatError> {
+) -> Result<
+    (
+        String,
+        refact_chat_api::versioned_settings::SettingsRevision,
+    ),
+    FreshChatError,
+> {
     create_ordinary_chat(app, seed, title, None, open_review).await
 }
 
@@ -912,8 +937,21 @@ pub(super) async fn create_worker_recovery_chat(
     app: &AppState,
     source_root: std::path::PathBuf,
     history: Vec<ChatMessage>,
-) -> Result<(String, refact_chat_api::versioned_settings::SettingsRevision), FreshChatError> {
-    create_ordinary_chat(app, None, Some("Detached worker conversation".into()), Some((source_root, history)), false).await
+) -> Result<
+    (
+        String,
+        refact_chat_api::versioned_settings::SettingsRevision,
+    ),
+    FreshChatError,
+> {
+    create_ordinary_chat(
+        app,
+        None,
+        Some("Detached worker conversation".into()),
+        Some((source_root, history)),
+        false,
+    )
+    .await
 }
 
 async fn create_ordinary_chat(
@@ -936,31 +974,41 @@ async fn create_ordinary_chat(
     if app.gcx.published_chat_caps.load().is_none() {
         crate::global_context::publish_startup_local_chat_caps(&app.gcx).await;
     }
-    let storage_ready = |root: &std::path::Path, has_workspace: bool| -> Result<(), FreshChatError> {
-        let mut storage = std::path::PathBuf::new();
-        if has_workspace {
-            storage.push(".refact");
-        }
-        storage.push("trajectories");
-        let storage = super::trajectory_archive::checked_path(root, &storage)
-            .map_err(FreshChatError::StorageUnavailable)?;
-        if std::fs::symlink_metadata(&storage).is_ok_and(|metadata| !metadata.is_dir()) {
-            return Err(FreshChatError::StorageUnavailable(format!(
-                "{} is not a directory",
-                storage.display()
-            )));
-        }
-        Ok(())
-    };
+    let storage_ready =
+        |root: &std::path::Path, has_workspace: bool| -> Result<(), FreshChatError> {
+            let mut storage = std::path::PathBuf::new();
+            if has_workspace {
+                storage.push(".refact");
+            }
+            storage.push("trajectories");
+            let storage = super::trajectory_archive::checked_path(root, &storage)
+                .map_err(FreshChatError::StorageUnavailable)?;
+            if std::fs::symlink_metadata(&storage).is_ok_and(|metadata| !metadata.is_dir()) {
+                return Err(FreshChatError::StorageUnavailable(format!(
+                    "{} is not a directory",
+                    storage.display()
+                )));
+            }
+            Ok(())
+        };
     let sessions = &app.chat.sessions;
     let mut checked = None;
     let (mut map, roots, modes, published, caps) = loop {
         if app.runtime.shutdown_flag.load(Ordering::Acquire) {
             return Err(FreshChatError::Closing);
         }
-        let folders = app.gcx.documents_state.workspace_folders.lock().unwrap().clone();
+        let folders = app
+            .gcx
+            .documents_state
+            .workspace_folders
+            .lock()
+            .unwrap()
+            .clone();
         let effective_root = effective_fresh_chat_root(&app.gcx, &folders);
-        let modes = app.gcx.client_state_refresh.committed_chat_modes(effective_root.as_ref());
+        let modes = app
+            .gcx
+            .client_state_refresh
+            .committed_chat_modes(effective_root.as_ref());
         let destination = match modes.as_ref() {
             Some(modes) => (modes.storage_root.clone(), modes.has_workspace),
             None => {
@@ -981,11 +1029,23 @@ async fn create_ordinary_chat(
                 }
             }
         };
-        if checked.as_ref().is_none_or(|(previous, _)| previous != &destination) {
-            checked = Some((destination.clone(), storage_ready(&destination.0, destination.1)));
+        if checked
+            .as_ref()
+            .is_none_or(|(previous, _)| previous != &destination)
+        {
+            checked = Some((
+                destination.clone(),
+                storage_ready(&destination.0, destination.1),
+            ));
         }
-        let publication = app.gcx.published_chat_caps.load_full().ok_or(FreshChatError::NotReady)?;
-        let defaults = publication.project_defaults_for(effective_root.as_deref()).await;
+        let publication = app
+            .gcx
+            .published_chat_caps
+            .load_full()
+            .ok_or(FreshChatError::NotReady)?;
+        let defaults = publication
+            .project_defaults_for(effective_root.as_deref())
+            .await;
         #[cfg(test)]
         let _ = BEFORE_FRESH_CHAT_COMMIT.try_with(|hook| hook(&app.gcx));
         let probed_again = effective_fresh_chat_root(&app.gcx, &folders);
@@ -997,14 +1057,19 @@ async fn create_ordinary_chat(
         if *roots != folders || probed_again != effective_root {
             continue;
         }
-        let modes = app.gcx.client_state_refresh.commit_shipped_chat_modes(
-            effective_root, destination.0.clone(),
-        );
+        let modes = app
+            .gcx
+            .client_state_refresh
+            .commit_shipped_chat_modes(effective_root, destination.0.clone());
         if modes.storage_root != destination.0 || modes.has_workspace != destination.1 {
             continue;
         }
         checked.take().unwrap().1?;
-        let published = app.gcx.published_chat_caps.load_full().ok_or(FreshChatError::NotReady)?;
+        let published = app
+            .gcx
+            .published_chat_caps
+            .load_full()
+            .ok_or(FreshChatError::NotReady)?;
         let caps = published.for_project(&defaults);
         break (map, roots, modes, published, caps);
     };
@@ -1073,8 +1138,12 @@ async fn create_ordinary_chat(
     let detached = recovery_history.is_some();
     candidate.fresh_client_chat = !detached;
     if let Some((source_root, history)) = recovery_history {
-        if !modes.has_workspace || dunce::simplified(&modes.storage_root) != dunce::simplified(&source_root) {
-            return Err(FreshChatError::StorageUnavailable("Select the worker's original project before detaching its text".into()));
+        if !modes.has_workspace
+            || dunce::simplified(&modes.storage_root) != dunce::simplified(&source_root)
+        {
+            return Err(FreshChatError::StorageUnavailable(
+                "Select the worker's original project before detaching its text".into(),
+            ));
         }
         for message in history {
             candidate.add_message(message);
@@ -1090,8 +1159,13 @@ async fn create_ordinary_chat(
             break 'commit Err(unavailable());
         }
         let result = super::trajectories::bind_fresh_writer(
-            app, &mut unpublished, Arc::downgrade(&session), &modes.storage_root, modes.has_workspace,
-        ).map_err(|error| {
+            app,
+            &mut unpublished,
+            Arc::downgrade(&session),
+            &modes.storage_root,
+            modes.has_workspace,
+        )
+        .map_err(|error| {
             warn!(%chat_id, %error, "Could not queue the initial trajectory snapshot");
             FreshChatError::Closing
         });
@@ -1136,7 +1210,8 @@ async fn create_ordinary_chat(
             &app.gcx,
             Some(modes),
             super::generation::compute_code_mode_status(&app, &thread, None),
-        ).await;
+        )
+        .await;
         let mut owner = session.lock().await;
         if !owner.closed && owner.messages.is_empty() && owner.settings_revision() == revision {
             owner.set_code_mode_status(status);
@@ -1174,11 +1249,19 @@ pub(crate) async fn create_fresh_worker_session(
     let sessions = app.chat.sessions.clone();
     let chat_id = request.chat_id.clone();
     if request.thread.id != chat_id {
-        return Err(SessionOpenError::failed(&chat_id, "new session thread identity does not match"));
+        return Err(SessionOpenError::failed(
+            &chat_id,
+            "new session thread identity does not match",
+        ));
     }
-    Box::pin(open_session_owned(app, &sessions, &chat_id, SessionOpen::Worker(request)))
-        .await
-        .map(|_| ())
+    Box::pin(open_session_owned(
+        app,
+        &sessions,
+        &chat_id,
+        SessionOpen::Worker(request),
+    ))
+    .await
+    .map(|_| ())
 }
 
 enum SessionOpen<'a> {
@@ -1319,10 +1402,7 @@ impl Drop for DeleteReservation {
 }
 
 /// `None` when another delete holds the chat already.
-pub fn reserve_for_delete(
-    sessions: &SessionsMap,
-    chat_id: &str,
-) -> Option<DeleteReservation> {
+pub fn reserve_for_delete(sessions: &SessionsMap, chat_id: &str) -> Option<DeleteReservation> {
     sessions
         .2
         .deleting
@@ -1465,13 +1545,17 @@ pub(super) async fn lock_live_worker_open(
     if session.worker_restore_authority == WorkerRestoreAuthority::RetiredHistorical {
         return Err(SessionOpenError::WorkerHistoryReadOnly);
     }
-    let worker = restorable_worker(session.thread.task_meta.clone(), session.thread.link_type.as_deref());
+    let worker = restorable_worker(
+        session.thread.task_meta.clone(),
+        session.thread.link_type.as_deref(),
+    );
     match worker {
         Some(worker) => {
             let binding = session.persistence_binding.as_ref();
             let path = binding.map(|(path, _)| path.as_path());
             let unsaved = binding.is_some_and(|(_, pin)| pin.is_none());
-            let (guard, authority) = lock_worker_restore(app, &session.chat_id, &worker, path, unsaved).await?;
+            let (guard, authority) =
+                lock_worker_restore(app, &session.chat_id, &worker, path, unsaved).await?;
             if authority == WorkerRestoreAuthority::RetiredHistorical {
                 // Restart owns shutdown of the old execution; don't close or
                 // abort its session during a non-mutating custody lookup.
@@ -1489,24 +1573,41 @@ async fn lock_worker_restore(
     meta: &TaskMeta,
     path: Option<&std::path::Path>,
     allow_unsaved: bool,
-) -> Result<(crate::tasks::board_lock::BoardLockGuard, WorkerRestoreAuthority), SessionOpenError> {
+) -> Result<
+    (
+        crate::tasks::board_lock::BoardLockGuard,
+        WorkerRestoreAuthority,
+    ),
+    SessionOpenError,
+> {
     use crate::tasks::custody::WorkerBindingError;
-    crate::tasks::custody::lock_restored_worker_binding(app.gcx.clone(), meta, chat_id, path, allow_unsaved)
-        .await
-        .map_err(|error| match error {
-            WorkerBindingError::Replaced => SessionOpenError::WorkerReplaced,
-            WorkerBindingError::InvalidIdentity => SessionOpenError::WorkerIdentityInvalid,
-            WorkerBindingError::Unavailable(reason) => {
-                warn!(%chat_id, %reason, "worker backing did not pass the custody check");
-                SessionOpenError::WorkerIdentityInvalid
-            }
-        })
+    crate::tasks::custody::lock_restored_worker_binding(
+        app.gcx.clone(),
+        meta,
+        chat_id,
+        path,
+        allow_unsaved,
+    )
+    .await
+    .map_err(|error| match error {
+        WorkerBindingError::Replaced => SessionOpenError::WorkerReplaced,
+        WorkerBindingError::InvalidIdentity => SessionOpenError::WorkerIdentityInvalid,
+        WorkerBindingError::Unavailable(reason) => {
+            warn!(%chat_id, %reason, "worker backing did not pass the custody check");
+            SessionOpenError::WorkerIdentityInvalid
+        }
+    })
 }
 
 async fn check_unreserved_chat(app: &AppState, chat_id: &str) -> Result<(), SessionOpenError> {
-    if app.agents.find_agent_id_by_child_chat_id(chat_id).await.is_some()
+    if app
+        .agents
+        .find_agent_id_by_child_chat_id(chat_id)
+        .await
+        .is_some()
         || crate::tasks::storage::worker_chat_reserved(app.gcx.clone(), chat_id)
-            .await.map_err(|error| SessionOpenError::failed(chat_id, error))?
+            .await
+            .map_err(|error| SessionOpenError::failed(chat_id, error))?
     {
         return Err(SessionOpenError::WorkerIdentityInvalid);
     }
@@ -1528,7 +1629,9 @@ async fn get_or_create_session_under_transition(
     let client_open = matches!(request, SessionOpen::ClientOpen(_));
     let send_open = matches!(request, SessionOpen::Send);
     let (expected, fresh_params, seed, draft, worker) = match request {
-        SessionOpen::Ordinary | SessionOpen::Send | SessionOpen::Resume => (None, None, None, None, None),
+        SessionOpen::Ordinary | SessionOpen::Send | SessionOpen::Resume => {
+            (None, None, None, None, None)
+        }
         SessionOpen::ClientOpen(seed) => (None, None, seed, None, None),
         SessionOpen::Pinned(pin) => (Some(pin), None, None, None, None),
         SessionOpen::FreshWithParams(params) => (None, Some(params), None, None, None),
@@ -1551,7 +1654,10 @@ async fn get_or_create_session_under_transition(
             let session = session_arc.lock().await;
             (
                 session.closed,
-                restorable_worker(session.thread.task_meta.clone(), session.thread.link_type.as_deref()),
+                restorable_worker(
+                    session.thread.task_meta.clone(),
+                    session.thread.link_type.as_deref(),
+                ),
                 session.persistence_binding.clone(),
             )
         };
@@ -1566,15 +1672,22 @@ async fn get_or_create_session_under_transition(
             let path = binding.map(|(path, _)| path);
             // Keep the stopped owner in place until the replacement candidate
             // can be published. A restart may claim the board while it loads.
-            let (_fence, authority) = lock_worker_restore(&app, chat_id, &worker, path.as_deref(), unsaved).await?;
+            let (_fence, authority) =
+                lock_worker_restore(&app, chat_id, &worker, path.as_deref(), unsaved).await?;
             if authority == WorkerRestoreAuthority::RetiredHistorical {
                 // Restart validates that this stopped Arc stays identical until
                 // successor admission. Read it without publishing another owner.
-                return Ok(OpenedSession { session: session_arc, created: false });
+                return Ok(OpenedSession {
+                    session: session_arc,
+                    created: false,
+                });
             }
             stopped_worker = Some((session_arc, worker, path));
         } else {
-            sessions.write().await.remove_if_owner(chat_id, &session_arc);
+            sessions
+                .write()
+                .await
+                .remove_if_owner(chat_id, &session_arc);
         }
     }
 
@@ -1591,9 +1704,12 @@ async fn get_or_create_session_under_transition(
             return Err(changed());
         }
     }
-    let saved = Box::pin(super::trajectories::find_session_restore_candidate(gcx.clone(), chat_id))
-        .await
-        .map_err(|_| SessionOpenError::WorkerIdentityInvalid)?;
+    let saved = Box::pin(super::trajectories::find_session_restore_candidate(
+        gcx.clone(),
+        chat_id,
+    ))
+    .await
+    .map_err(|_| SessionOpenError::WorkerIdentityInvalid)?;
     if (fresh_only || draft.is_some()) && saved.is_some() {
         return Err(if draft.is_some() {
             SessionOpenError::DraftStale
@@ -1624,7 +1740,12 @@ async fn get_or_create_session_under_transition(
                         record.kind.as_str() == kind
                             && record.child_chat_id.as_deref() == Some(chat_id)
                             && saved.parent_id() == Some(record.parent_chat_id.as_str())
-                            && saved.path().parent().and_then(|dir| dir.file_name()).and_then(|id| id.to_str()) == meta.agent_id.as_deref()
+                            && saved
+                                .path()
+                                .parent()
+                                .and_then(|dir| dir.file_name())
+                                .and_then(|id| id.to_str())
+                                == meta.agent_id.as_deref()
                     }) {
                         return Err(SessionOpenError::WorkerIdentityInvalid);
                     }
@@ -1634,15 +1755,27 @@ async fn get_or_create_session_under_transition(
         }
         if let Some((_, previous, _)) = &stopped_worker {
             if !worker.as_ref().is_some_and(|meta| {
-                meta.task_id == previous.task_id && meta.card_id == previous.card_id && meta.agent_id == previous.agent_id
+                meta.task_id == previous.task_id
+                    && meta.card_id == previous.card_id
+                    && meta.agent_id == previous.agent_id
             }) {
-                return Err(SessionOpenError::failed(chat_id, "the saved worker identity changed"));
+                return Err(SessionOpenError::failed(
+                    chat_id,
+                    "the saved worker identity changed",
+                ));
             }
         }
         if let Some(worker) = worker {
             let path = saved.path().to_owned();
-            if stopped_worker.as_ref().and_then(|(_, _, path)| path.as_ref()).is_some_and(|previous| previous != &path) {
-                return Err(SessionOpenError::failed(chat_id, "the saved worker path changed"));
+            if stopped_worker
+                .as_ref()
+                .and_then(|(_, _, path)| path.as_ref())
+                .is_some_and(|previous| previous != &path)
+            {
+                return Err(SessionOpenError::failed(
+                    chat_id,
+                    "the saved worker path changed",
+                ));
             }
             drop(lock_worker_restore(&app, chat_id, &worker, Some(&path), false).await?);
             Some((worker, path))
@@ -1650,16 +1783,29 @@ async fn get_or_create_session_under_transition(
             None
         }
     } else if stopped_worker.is_some() {
-        return Err(SessionOpenError::failed(chat_id, "the stopped worker has no saved trajectory"));
+        return Err(SessionOpenError::failed(
+            chat_id,
+            "the stopped worker has no saved trajectory",
+        ));
     } else {
         None
     };
     let loaded = match saved {
-        Some(saved) => Box::pin(super::trajectories::load_trajectory_candidate(gcx.clone(), chat_id, saved)).await,
+        Some(saved) => {
+            Box::pin(super::trajectories::load_trajectory_candidate(
+                gcx.clone(),
+                chat_id,
+                saved,
+            ))
+            .await
+        }
         None => None,
     };
     if worker_identity.is_some() && loaded.is_none() {
-        return Err(SessionOpenError::failed(chat_id, "the saved worker could not be loaded"));
+        return Err(SessionOpenError::failed(
+            chat_id,
+            "the saved worker could not be loaded",
+        ));
     }
     if let Some(pin) = expected {
         let from_pin = loaded
@@ -1683,8 +1829,10 @@ async fn get_or_create_session_under_transition(
         );
         let work_project_root =
             crate::coordination::scope::restored_source_root(&app, &loaded.source_path).await;
-        let modes = (send_open && loaded.thread.worktree.is_none()
-            && super::draft_settings::ordinary_thread(&loaded.thread)).then(|| {
+        let modes = (send_open
+            && loaded.thread.worktree.is_none()
+            && super::draft_settings::ordinary_thread(&loaded.thread))
+        .then(|| {
             let root = work_project_root.as_ref();
             let refresh = &gcx.client_state_refresh;
             refresh.committed_chat_modes(root).unwrap_or_else(|| {
@@ -1717,13 +1865,14 @@ async fn get_or_create_session_under_transition(
             &gcx,
             modes,
             super::trajectories::apply_mode_defaults_in_scope(
-            gcx.clone(),
-            &scope,
-            &mut loaded.thread,
-            loaded.auto_approve_editing_tools_present,
-            loaded.auto_approve_dangerous_commands_present,
+                gcx.clone(),
+                &scope,
+                &mut loaded.thread,
+                loaded.auto_approve_editing_tools_present,
+                loaded.auto_approve_dangerous_commands_present,
             ),
-        ).await;
+        )
+        .await;
         let transition_identity_repaired = loaded.transition_identity_repaired;
         let transition_repair_patch = transition_identity_repaired.then(|| loaded.repair_patch());
         // Goal custody checks use the restored root computed above for the chat's scope.
@@ -1882,8 +2031,9 @@ async fn get_or_create_session_under_transition(
                     .await
                     .ok();
             if s.work_project_root.is_none() {
-                s.admission_scope =
-                    Some(crate::yaml_configs::mode_scope::ModeScope::for_new_chat(&gcx));
+                s.admission_scope = Some(crate::yaml_configs::mode_scope::ModeScope::for_new_chat(
+                    &gcx,
+                ));
             }
         }
         s.increment_version();
@@ -1897,7 +2047,11 @@ async fn get_or_create_session_under_transition(
         .await;
     session.upsert_background_agents(background_agents.iter().map(BackgroundAgentSummary::from));
 
-    let send_modes = if send_open { session.select_send_modes(&gcx) } else { None };
+    let send_modes = if send_open {
+        session.select_send_modes(&gcx)
+    } else {
+        None
+    };
     if is_new {
         session.thread.auto_enrichment_enabled = Some(true);
         session.thread.code_mode_enabled = Some(true);
@@ -1905,15 +2059,25 @@ async fn get_or_create_session_under_transition(
             &gcx,
             session.work_project_root.as_deref(),
             session.thread.worktree.as_ref(),
-            session.thread.admission_scope.as_ref().map(crate::yaml_configs::mode_scope::ModeScope::from_admission).as_ref(),
+            session
+                .thread
+                .admission_scope
+                .as_ref()
+                .map(crate::yaml_configs::mode_scope::ModeScope::from_admission)
+                .as_ref(),
         );
-        if let Some(mode_config) = crate::yaml_configs::customization_registry::with_committed_modes(
-            &gcx, send_modes.clone(), crate::yaml_configs::mode_scope::committed_mode_config(
-            &gcx,
-            &scope,
-            &session.thread.mode,
-            None,
-        )).await
+        if let Some(mode_config) =
+            crate::yaml_configs::customization_registry::with_committed_modes(
+                &gcx,
+                send_modes.clone(),
+                crate::yaml_configs::mode_scope::committed_mode_config(
+                    &gcx,
+                    &scope,
+                    &session.thread.mode,
+                    None,
+                ),
+            )
+            .await
         {
             let defaults = &mode_config.thread_defaults;
             if let Some(v) = defaults.include_project_info {
@@ -2005,25 +2169,31 @@ async fn get_or_create_session_under_transition(
         {
             return Err(SessionOpenError::DraftStale);
         }
-        let folders = gcx.documents_state.workspace_folders.lock().unwrap().clone();
-        let modes = crate::client_state::refresh::activate_fresh_chat_modes(
-            &gcx, &folders,
-        )
-        .await
-        .ok_or(SessionOpenError::DraftStale)?
-        .map_err(|error| {
-            if error.effective_project_root != draft.receipt.effective_project_root {
-                SessionOpenError::DraftStale
-            } else {
-                SessionOpenError::DraftModesUnreadable(error.detail)
-            }
-        })?;
+        let folders = gcx
+            .documents_state
+            .workspace_folders
+            .lock()
+            .unwrap()
+            .clone();
+        let modes = crate::client_state::refresh::activate_fresh_chat_modes(&gcx, &folders)
+            .await
+            .ok_or(SessionOpenError::DraftStale)?
+            .map_err(|error| {
+                if error.effective_project_root != draft.receipt.effective_project_root {
+                    SessionOpenError::DraftStale
+                } else {
+                    SessionOpenError::DraftModesUnreadable(error.detail)
+                }
+            })?;
         if modes.effective_project_root != draft.receipt.effective_project_root {
             return Err(SessionOpenError::DraftStale);
         }
         let config = crate::yaml_configs::customization_registry::resolve_mode_for_model(
-            &modes.registry, &draft.receipt.thread.mode, Some(&draft.receipt.thread.model),
-        ).ok_or(SessionOpenError::DraftStale)?;
+            &modes.registry,
+            &draft.receipt.thread.mode,
+            Some(&draft.receipt.thread.model),
+        )
+        .ok_or(SessionOpenError::DraftStale)?;
         // Ordinary fields come only from the confirmed preview. Permissions still
         // come from trusted mode configuration, never from a client patch.
         session.work_project_root = modes.effective_project_root.clone();
@@ -2050,10 +2220,19 @@ async fn get_or_create_session_under_transition(
     if is_new && !worker_open && session.thread.is_ownership_root() {
         session.thread.created_by = new_chat_owner();
     }
-    let loaded_backing = if is_new { None } else { session.persistence_binding.clone() };
+    let loaded_backing = if is_new {
+        None
+    } else {
+        session.persistence_binding.clone()
+    };
     let writer = if loaded_backing.is_some() {
-        super::trajectories::prepare_live_writer(&app, &session.thread, session.persistence_binding.clone())
-            .await.map_err(|error| SessionOpenError::failed(chat_id, error))?
+        super::trajectories::prepare_live_writer(
+            &app,
+            &session.thread,
+            session.persistence_binding.clone(),
+        )
+        .await
+        .map_err(|error| SessionOpenError::failed(chat_id, error))?
     } else {
         None
     };
@@ -2065,8 +2244,11 @@ async fn get_or_create_session_under_transition(
     }
     let thread = candidate.lock().await.thread.clone();
     let code_mode = crate::yaml_configs::customization_registry::with_committed_modes(
-        &gcx, send_modes, super::generation::compute_code_mode_status(&app, &thread, None),
-    ).await;
+        &gcx,
+        send_modes,
+        super::generation::compute_code_mode_status(&app, &thread, None),
+    )
+    .await;
     let candidate_scope = {
         let mut candidate = candidate.lock().await;
         candidate.runtime.code_mode = code_mode;
@@ -2078,13 +2260,13 @@ async fn get_or_create_session_under_transition(
     let draft_scope = draft_receipt.as_ref().map(|_| {
         #[cfg(test)]
         let _ = DRAFT_INSERT_PROBE_LOCK_HELD.try_with(|observed| {
-            observed.set(Some(super::trajectory_archive::trajectory_mutation_scope_held()));
+            observed.set(Some(
+                super::trajectory_archive::trajectory_mutation_scope_held(),
+            ));
         });
         let folders = workspace_folders.lock().unwrap().clone();
         let publication = crate::client_state::refresh::ScopePublications::capture(&gcx);
-        let effective = crate::client_state::refresh::effective_fresh_chat_root(
-            &gcx, &folders,
-        );
+        let effective = crate::client_state::refresh::effective_fresh_chat_root(&gcx, &folders);
         (folders, effective, publication)
     });
     #[cfg(test)]
@@ -2096,7 +2278,9 @@ async fn get_or_create_session_under_transition(
     let restored_from_disk = loaded_backing.is_some();
     let staged_candidate = &candidate;
     let staged_app = &app;
-    let stopped_worker_for_history = stopped_worker.as_ref().map(|(session, _, _)| session.clone());
+    let stopped_worker_for_history = stopped_worker
+        .as_ref()
+        .map(|(session, _, _)| session.clone());
     let insert = |authority: WorkerRestoreAuthority| async move {
         let mut sessions_write = if has_worker_identity {
             sessions.try_write().map_err(|_| SessionOpenError::Busy)?
@@ -2109,7 +2293,10 @@ async fn get_or_create_session_under_transition(
         // Published with the candidate when it becomes the owner; ignored otherwise.
         sessions_write.scope_owner(chat_id, staged_candidate, candidate_scope);
         if let Some((previous, _, _)) = stopped_worker.as_ref() {
-            if !sessions_write.get(chat_id).is_some_and(|current| Arc::ptr_eq(current, previous)) {
+            if !sessions_write
+                .get(chat_id)
+                .is_some_and(|current| Arc::ptr_eq(current, previous))
+            {
                 return Err(SessionOpenError::Busy);
             }
         }
@@ -2118,7 +2305,9 @@ async fn get_or_create_session_under_transition(
                 return Err(SessionOpenError::Busy);
             }
             let commit = || {
-                let mut unpublished = staged_candidate.try_lock().expect("restore candidate is still private");
+                let mut unpublished = staged_candidate
+                    .try_lock()
+                    .expect("restore candidate is still private");
                 unpublished.worker_restore_authority = authority;
                 if authority == WorkerRestoreAuthority::RetiredHistorical {
                     super::trajectories::retire_worker_writer(&mut unpublished);
@@ -2126,7 +2315,12 @@ async fn get_or_create_session_under_transition(
                         writer.revoke_previous(staged_app);
                     }
                 } else if let Some(writer) = writer {
-                    writer.bind(staged_app, &mut unpublished, Arc::downgrade(staged_candidate))
+                    writer
+                        .bind(
+                            staged_app,
+                            &mut unpublished,
+                            Arc::downgrade(staged_candidate),
+                        )
                         .map_err(|error| SessionOpenError::failed(chat_id, error))?;
                 }
                 drop(unpublished);
@@ -2139,13 +2333,18 @@ async fn get_or_create_session_under_transition(
         }
         Ok(match sessions_write.entry(chat_id.to_string()) {
             std::collections::hash_map::Entry::Vacant(e) => {
-                let roots = draft_receipt.as_ref().map(|_| workspace_folders.lock().unwrap());
+                let roots = draft_receipt
+                    .as_ref()
+                    .map(|_| workspace_folders.lock().unwrap());
                 if let (Some(receipt), Some(roots), Some((folders, effective, publication))) =
                     (&draft_receipt, &roots, &draft_scope)
                 {
                     if *effective != receipt.effective_project_root
                         || !publication.scope_is_current(
-                            insert_gcx, effective.as_deref(), folders, roots,
+                            insert_gcx,
+                            effective.as_deref(),
+                            folders,
+                            roots,
                         )
                         || reserved_for_delete(sessions, chat_id)
                         || !draft_settings.is_live(chat_id, receipt)
@@ -2177,11 +2376,14 @@ async fn get_or_create_session_under_transition(
         // backing lock shared with cooperating writers. A worker also needs
         // the board fence, acquired after file I/O is complete. Board-held
         // saves try the backing nonblocking rather than waiting on restore.
-        let _backing = match super::trajectories::lock_restore_backing_for_publication(path, *pin, expected).await {
-            Ok(Some(guard)) => guard,
-            Ok(None) => return Err(changed()),
-            Err(error) => return Err(SessionOpenError::failed(chat_id, error)),
-        };
+        let _backing =
+            match super::trajectories::lock_restore_backing_for_publication(path, *pin, expected)
+                .await
+            {
+                Ok(Some(guard)) => guard,
+                Ok(None) => return Err(changed()),
+                Err(error) => return Err(SessionOpenError::failed(chat_id, error)),
+            };
         #[cfg(test)]
         if has_worker_identity {
             if let Ok((entered, resume)) = WORKER_RESTORE_BACKING_LOCKED.try_with(Clone::clone) {
@@ -2191,7 +2393,8 @@ async fn get_or_create_session_under_transition(
         }
         let (_guard, authority) = match worker_identity.as_ref() {
             Some((meta, path)) => {
-                let (guard, authority) = lock_worker_restore(&app, chat_id, meta, Some(path), false).await?;
+                let (guard, authority) =
+                    lock_worker_restore(&app, chat_id, meta, Some(path), false).await?;
                 (Some(guard), authority)
             }
             None => (None, WorkerRestoreAuthority::Current),
@@ -2201,7 +2404,10 @@ async fn get_or_create_session_under_transition(
                 if !sessions.is_committed_owner(chat_id, &previous) {
                     return Err(SessionOpenError::Busy);
                 }
-                return Ok(OpenedSession { session: previous, created: false });
+                return Ok(OpenedSession {
+                    session: previous,
+                    created: false,
+                });
             }
         }
         insert(authority).await?
@@ -2217,7 +2423,9 @@ async fn get_or_create_session_under_transition(
             // Staging can await model discovery. Do not publish a seeded candidate if a
             // trajectory was committed while it was still private; a retry can restore it.
             if super::trajectories::find_session_restore_candidate(gcx.clone(), chat_id)
-                .await.map_err(|_| SessionOpenError::WorkerIdentityInvalid)?.is_some()
+                .await
+                .map_err(|_| SessionOpenError::WorkerIdentityInvalid)?
+                .is_some()
             {
                 return Err(if draft_open {
                     SessionOpenError::DraftStale
@@ -2235,11 +2443,17 @@ async fn get_or_create_session_under_transition(
         .await?
     };
 
-    if inserted && session_arc.lock().await.worker_restore_authority == WorkerRestoreAuthority::RetiredHistorical {
+    if inserted
+        && session_arc.lock().await.worker_restore_authority
+            == WorkerRestoreAuthority::RetiredHistorical
+    {
         drop(restoring);
         drop(transition);
         schedule_idle_session(&app, chat_id.to_owned(), &session_arc).await;
-        return Ok(OpenedSession { session: session_arc, created: false });
+        return Ok(OpenedSession {
+            session: session_arc,
+            created: false,
+        });
     }
     if inserted {
         session_arc.lock().await.signal_task_monitor();
@@ -3061,8 +3275,12 @@ mod tests {
         assert_eq!(live.runtime.state, SessionState::Generating);
         assert!(live.runtime.interruption.is_none());
         drop(live);
-        let task_dir = crate::tasks::storage::find_task_dir(app.gcx.clone(), &task).await.unwrap();
-        let held_board = crate::tasks::board_lock::acquire_board(&task_dir).await.unwrap();
+        let task_dir = crate::tasks::storage::find_task_dir(app.gcx.clone(), &task)
+            .await
+            .unwrap();
+        let held_board = crate::tasks::board_lock::acquire_board(&task_dir)
+            .await
+            .unwrap();
         let held_sessions = app.chat.sessions.write().await;
         let execution = tokio::time::timeout(
             std::time::Duration::from_secs(2),
@@ -3101,7 +3319,11 @@ mod tests {
         abort.store(false, Ordering::SeqCst);
         assert!(crate::tasks::admission::ExecutionUnavailable::Cancelled.persistent());
         let replacement = Arc::new(AMutex::new(ChatSession::new(chat.clone())));
-        app.chat.sessions.write().await.insert(chat.clone(), replacement);
+        app.chat
+            .sessions
+            .write()
+            .await
+            .insert(chat.clone(), replacement);
         assert!(matches!(
             board_execution(&app, &session).await,
             Err(crate::tasks::admission::ExecutionUnavailable::StaleBinding(
@@ -3222,13 +3444,21 @@ mod tests {
             let path = dir.join(format!("{id}.json"));
             tokio::fs::write(&path, bytes).await.unwrap();
             let response = crate::chat::handle_v1_chat_command_http(
-                axum::extract::State(app.clone()), axum::extract::Path(id.into()),
+                axum::extract::State(app.clone()),
+                axum::extract::Path(id.into()),
                 axum::http::HeaderMap::new(),
-                axum::body::Bytes::from_static(br#"{"type":"open_chat","client_request_id":"open-invalid"}"#),
-            ).await.unwrap();
+                axum::body::Bytes::from_static(
+                    br#"{"type":"open_chat","client_request_id":"open-invalid"}"#,
+                ),
+            )
+            .await
+            .unwrap();
             assert_eq!(response.status(), axum::http::StatusCode::FORBIDDEN);
             let body = hyper::body::to_bytes(response.into_body()).await.unwrap();
-            assert_eq!(serde_json::from_slice::<serde_json::Value>(&body).unwrap()["code"], "worker_custody_transfer");
+            assert_eq!(
+                serde_json::from_slice::<serde_json::Value>(&body).unwrap()["code"],
+                "worker_custody_transfer"
+            );
             assert!(app.chat.sessions.committed_session(id).is_none());
             assert!(!app.chat.sessions.3.has_chat_binding(id));
             assert_eq!(tokio::fs::read(&path).await.unwrap(), bytes);
@@ -3245,15 +3475,23 @@ mod tests {
         let target = root.join("unrelated.json");
         tokio::fs::write(&target, b"unrelated").await.unwrap();
         std::os::unix::fs::symlink(&target, dir.join("symlink-leaf.json")).unwrap();
-        tokio::fs::create_dir(dir.join("directory-leaf.json")).await.unwrap();
+        tokio::fs::create_dir(dir.join("directory-leaf.json"))
+            .await
+            .unwrap();
         for id in ["symlink-leaf", "directory-leaf"] {
-            assert!(matches!(open_chat_session(app.clone(), id, None).await, Err(SessionOpenError::WorkerIdentityInvalid)));
+            assert!(matches!(
+                open_chat_session(app.clone(), id, None).await,
+                Err(SessionOpenError::WorkerIdentityInvalid)
+            ));
             assert!(app.chat.sessions.committed_session(id).is_none());
             assert!(!app.chat.sessions.3.has_chat_binding(id));
         }
         assert_eq!(tokio::fs::read(&target).await.unwrap(), b"unrelated");
         assert!(dir.join("directory-leaf.json").is_dir());
-        assert!(tokio::fs::symlink_metadata(dir.join("symlink-leaf.json")).await.unwrap().is_symlink());
+        assert!(tokio::fs::symlink_metadata(dir.join("symlink-leaf.json"))
+            .await
+            .unwrap()
+            .is_symlink());
     }
 
     #[tokio::test]
@@ -3265,31 +3503,51 @@ mod tests {
             let card = board.get_card_mut("T-1").unwrap();
             card.column = "doing".into();
             card.team_members.push(crate::tasks::types::TeamMember {
-                role: "implementer".into(), agent_chat_id: Some(id.into()), agent_id: Some("trusted-agent".into()),
+                role: "implementer".into(),
+                agent_chat_id: Some(id.into()),
+                agent_id: Some("trusted-agent".into()),
                 ..Default::default()
             });
             Ok(())
-        }).await.unwrap();
+        })
+        .await
+        .unwrap();
         let write = |agent: &'static str| {
             let root = root.clone();
             async move {
-                let dir = root.join(".refact/tasks/task-1/trajectories/agents").join(agent);
+                let dir = root
+                    .join(".refact/tasks/task-1/trajectories/agents")
+                    .join(agent);
                 tokio::fs::create_dir_all(&dir).await.unwrap();
                 let path = dir.join(format!("{id}.json"));
                 let value = serde_json::json!({"id":id,"messages":[],"link_type":"task_agent","task_meta":{
                     "task_id":"task-1","role":"agents","agent_id":agent,"card_id":"T-1","planner_chat_id":"planner"
                 }});
-                tokio::fs::write(&path, serde_json::to_vec(&value).unwrap()).await.unwrap();
+                tokio::fs::write(&path, serde_json::to_vec(&value).unwrap())
+                    .await
+                    .unwrap();
                 path
             }
         };
         let trusted = write("trusted-agent").await;
         let forged = write("untrusted-agent").await;
-        let forged_meta = TaskMeta { task_id: "task-1".into(), role: "agents".into(), card_id: Some("T-1".into()), agent_id: Some("untrusted-agent".into()), planner_chat_id: Some("planner".into()) };
-        assert!(matches!(lock_worker_restore(&app, id, &forged_meta, Some(&forged), false).await, Err(SessionOpenError::WorkerIdentityInvalid)));
+        let forged_meta = TaskMeta {
+            task_id: "task-1".into(),
+            role: "agents".into(),
+            card_id: Some("T-1".into()),
+            agent_id: Some("untrusted-agent".into()),
+            planner_chat_id: Some("planner".into()),
+        };
+        assert!(matches!(
+            lock_worker_restore(&app, id, &forged_meta, Some(&forged), false).await,
+            Err(SessionOpenError::WorkerIdentityInvalid)
+        ));
         assert!(app.chat.sessions.committed_session(id).is_none());
         tokio::fs::remove_file(&forged).await.unwrap();
-        let opened = open_chat_session(app.clone(), id, None).await.unwrap().session;
+        let opened = open_chat_session(app.clone(), id, None)
+            .await
+            .unwrap()
+            .session;
         let live = opened.lock().await;
         assert_eq!(live.persistence_binding.as_ref().unwrap().0, trusted);
         assert!(live.persistence_source.is_some());
@@ -3307,7 +3565,9 @@ mod tests {
                 card.agent_chat_id = Some(chat.into());
                 card.assignee = Some(chat.into());
                 Ok(())
-            }).await.unwrap();
+            })
+            .await
+            .unwrap();
         }
         let board_path = root.join(".refact/tasks/task-1/board.yaml");
         let board_before = tokio::fs::read(&board_path).await.unwrap();
@@ -3315,7 +3575,8 @@ mod tests {
             let resume = serde_json::to_vec(&serde_json::json!({
                 "type": "open_chat", "client_request_id": "missing-resume",
                 "resume_worker": app.gcx.event_bus_instance_id,
-            })).unwrap();
+            }))
+            .unwrap();
             for payload in [
                 resume.as_slice(),
                 br#"{"type":"open_chat","client_request_id":"missing-open"}"#.as_slice(),
@@ -3333,8 +3594,16 @@ mod tests {
             }
         }
         assert_eq!(tokio::fs::read(&board_path).await.unwrap(), board_before);
-        assert_eq!(super::super::trajectories::find_trajectory_or_buddy_path(gcx, current).await, None);
-        assert!(open_chat_session(app, "genuinely-new-chat", None).await.unwrap().created);
+        assert_eq!(
+            super::super::trajectories::find_trajectory_or_buddy_path(gcx, current).await,
+            None
+        );
+        assert!(
+            open_chat_session(app, "genuinely-new-chat", None)
+                .await
+                .unwrap()
+                .created
+        );
     }
 
     #[tokio::test]
@@ -3348,14 +3617,24 @@ mod tests {
         let bytes = b"{broken json";
         let entered = Arc::new(tokio::sync::Notify::new());
         let resume = Arc::new(tokio::sync::Notify::new());
-        let open = FRESH_RESTORE_BEFORE_PUBLISH.scope((entered.clone(), resume.clone()), open_chat_session(app.clone(), id, None));
+        let open = FRESH_RESTORE_BEFORE_PUBLISH.scope(
+            (entered.clone(), resume.clone()),
+            open_chat_session(app.clone(), id, None),
+        );
         let create = async {
             entered.notified().await;
             tokio::fs::write(&path, bytes).await.unwrap();
             resume.notify_one();
         };
-        let (opened, ()) = tokio::time::timeout(std::time::Duration::from_secs(10), async { tokio::join!(open, create) }).await.unwrap();
-        assert!(matches!(opened, Err(SessionOpenError::WorkerIdentityInvalid)));
+        let (opened, ()) = tokio::time::timeout(std::time::Duration::from_secs(10), async {
+            tokio::join!(open, create)
+        })
+        .await
+        .unwrap();
+        assert!(matches!(
+            opened,
+            Err(SessionOpenError::WorkerIdentityInvalid)
+        ));
         assert!(app.chat.sessions.committed_session(id).is_none());
         assert!(!app.chat.sessions.3.has_chat_binding(id));
         assert_eq!(tokio::fs::read(path).await.unwrap(), bytes);
@@ -3370,11 +3649,14 @@ mod tests {
         session.thread.is_title_generated = true;
         session.add_message(ChatMessage::new("user".into(), "preserve".into()));
         let snapshot = super::super::trajectories::trajectory_snapshot_from_session(&session);
-        super::super::trajectories::save_trajectory_snapshot(app.gcx.clone(), snapshot).await.unwrap();
+        super::super::trajectories::save_trajectory_snapshot(app.gcx.clone(), snapshot)
+            .await
+            .unwrap();
         let entered = Arc::new(tokio::sync::Notify::new());
         let release = Arc::new(tokio::sync::Notify::new());
         let open = WORKER_RESTORE_BEFORE_PUBLISH.scope(
-            (entered.clone(), release.clone()), resume_existing_chat(app.clone(), id),
+            (entered.clone(), release.clone()),
+            resume_existing_chat(app.clone(), id),
         );
         let reserve = async {
             entered.notified().await;
@@ -3383,16 +3665,24 @@ mod tests {
             release.notify_one();
             reservation
         };
-        let (opened, reservation) = tokio::time::timeout(std::time::Duration::from_secs(10), async {
-            tokio::join!(open, reserve)
-        }).await.unwrap();
+        let (opened, reservation) =
+            tokio::time::timeout(std::time::Duration::from_secs(10), async {
+                tokio::join!(open, reserve)
+            })
+            .await
+            .unwrap();
         assert!(matches!(opened, Err(SessionOpenError::Busy)));
         assert!(app.chat.sessions.committed_session(id).is_none());
         assert!(!app.chat.sessions.3.has_chat_binding(id));
         drop(reservation);
         let reopened = resume_existing_chat(app, id).await.unwrap();
         assert!(!reopened.created);
-        assert_eq!(reopened.session.lock().await.messages[0].content.content_text_only(), "preserve");
+        assert_eq!(
+            reopened.session.lock().await.messages[0]
+                .content
+                .content_text_only(),
+            "preserve"
+        );
     }
 
     #[tokio::test]
@@ -3406,23 +3696,40 @@ mod tests {
         session.thread.is_title_generated = true;
         session.add_message(ChatMessage::new("user".into(), "before".into()));
         let snapshot = super::super::trajectories::trajectory_snapshot_from_session(&session);
-        super::super::trajectories::save_trajectory_snapshot(app.gcx.clone(), snapshot).await.unwrap();
+        super::super::trajectories::save_trajectory_snapshot(app.gcx.clone(), snapshot)
+            .await
+            .unwrap();
         let entered = Arc::new(tokio::sync::Notify::new());
         let resume = Arc::new(tokio::sync::Notify::new());
-        let open = WORKER_RESTORE_BEFORE_PUBLISH.scope((entered.clone(), resume.clone()), open_chat_session(app.clone(), id, None));
+        let open = WORKER_RESTORE_BEFORE_PUBLISH.scope(
+            (entered.clone(), resume.clone()),
+            open_chat_session(app.clone(), id, None),
+        );
         let save = async {
             entered.notified().await;
             session.add_message(ChatMessage::new("user".into(), "after".into()));
             let snapshot = super::super::trajectories::trajectory_snapshot_from_session(&session);
-            super::super::trajectories::save_trajectory_snapshot(app.gcx.clone(), snapshot).await.unwrap();
+            super::super::trajectories::save_trajectory_snapshot(app.gcx.clone(), snapshot)
+                .await
+                .unwrap();
             resume.notify_one();
         };
-        let (opened, ()) = tokio::time::timeout(std::time::Duration::from_secs(10), async { tokio::join!(open, save) }).await.unwrap();
+        let (opened, ()) = tokio::time::timeout(std::time::Duration::from_secs(10), async {
+            tokio::join!(open, save)
+        })
+        .await
+        .unwrap();
         assert!(matches!(opened, Err(SessionOpenError::Failed(_))));
         assert!(app.chat.sessions.committed_session(id).is_none());
         assert!(!app.chat.sessions.3.has_chat_binding(id));
-        let opened = open_chat_session(app.clone(), id, None).await.unwrap().session;
-        assert_eq!(opened.lock().await.messages[1].content.content_text_only(), "after");
+        let opened = open_chat_session(app.clone(), id, None)
+            .await
+            .unwrap()
+            .session;
+        assert_eq!(
+            opened.lock().await.messages[1].content.content_text_only(),
+            "after"
+        );
     }
 
     #[tokio::test]
@@ -3438,27 +3745,45 @@ mod tests {
             card.agent_chat_id = Some(id.into());
             card.assignee = Some("worker-agent".into());
             Ok(())
-        }).await.unwrap();
+        })
+        .await
+        .unwrap();
         let dir = root.join(".refact/tasks/task-1/trajectories/agents/worker-agent");
         tokio::fs::create_dir_all(&dir).await.unwrap();
         let path = dir.join(format!("{id}.json"));
         let value = serde_json::json!({"id":id,"messages":[],"link_type":"task_agent","parent_id":"before","task_meta":{
             "task_id":"task-1","role":"agents","agent_id":"worker-agent","card_id":"T-1","planner_chat_id":"before"
         }});
-        tokio::fs::write(&path, serde_json::to_vec(&value).unwrap()).await.unwrap();
+        tokio::fs::write(&path, serde_json::to_vec(&value).unwrap())
+            .await
+            .unwrap();
         let entered = Arc::new(tokio::sync::Notify::new());
         let resume = Arc::new(tokio::sync::Notify::new());
-        let opened = WORKER_RESTORE_BEFORE_PUBLISH.scope((entered.clone(), resume.clone()), open_chat_session(app.clone(), id, None));
+        let opened = WORKER_RESTORE_BEFORE_PUBLISH.scope(
+            (entered.clone(), resume.clone()),
+            open_chat_session(app.clone(), id, None),
+        );
         let rebind = async {
             entered.notified().await;
-            assert!(super::super::trajectories::rebind_persisted_task_agent(gcx.clone(), "task-1", id).await.unwrap());
+            assert!(super::super::trajectories::rebind_persisted_task_agent(
+                gcx.clone(),
+                "task-1",
+                id
+            )
+            .await
+            .unwrap());
             resume.notify_one();
         };
-        let (result, ()) = tokio::time::timeout(std::time::Duration::from_secs(10), async { tokio::join!(opened, rebind) }).await.unwrap();
+        let (result, ()) = tokio::time::timeout(std::time::Duration::from_secs(10), async {
+            tokio::join!(opened, rebind)
+        })
+        .await
+        .unwrap();
         assert!(matches!(result, Err(SessionOpenError::Failed(_))));
         assert!(app.chat.sessions.committed_session(id).is_none());
         assert!(!app.chat.sessions.3.has_chat_binding(id));
-        let rebound: serde_json::Value = serde_json::from_slice(&tokio::fs::read(path).await.unwrap()).unwrap();
+        let rebound: serde_json::Value =
+            serde_json::from_slice(&tokio::fs::read(path).await.unwrap()).unwrap();
         assert_eq!(rebound["task_meta"]["planner_chat_id"], "after");
         assert_eq!(rebound["parent_id"], "after");
     }
@@ -3470,18 +3795,37 @@ mod tests {
         let app = AppState::from_gcx(gcx.clone()).await;
         let id = "registered-native-child";
         let parent = "board-parent";
-        let (record, _, _) = app.agents.create(CreateAgentRequest {
-            parent_chat_id: parent.into(), parent_root_chat_id: Some(parent.into()),
-            parent_tool_call_id: None, kind: BgAgentKind::Subagent, config_name: "test".into(),
-            title: "Native child".into(), prompt: "inspect".into(), target_files: vec![],
-            model: "test/model".into(), model_type: None, goal_summary: None, plan_present: false,
-            worktree_id: None, worktree_branch: None,
-        }).await.unwrap();
-        app.agents.mark_running(&record.agent_id, id.into()).await.unwrap();
+        let (record, _, _) = app
+            .agents
+            .create(CreateAgentRequest {
+                parent_chat_id: parent.into(),
+                parent_root_chat_id: Some(parent.into()),
+                parent_tool_call_id: None,
+                kind: BgAgentKind::Subagent,
+                config_name: "test".into(),
+                title: "Native child".into(),
+                prompt: "inspect".into(),
+                target_files: vec![],
+                model: "test/model".into(),
+                model_type: None,
+                goal_summary: None,
+                plan_present: false,
+                worktree_id: None,
+                worktree_branch: None,
+            })
+            .await
+            .unwrap();
+        app.agents
+            .mark_running(&record.agent_id, id.into())
+            .await
+            .unwrap();
         let mut session = ChatSession::new(id.into());
         session.thread.task_meta = Some(TaskMeta {
-            task_id: "task-1".into(), role: "agents".into(), card_id: Some("T-1".into()),
-            agent_id: Some("old-agent".into()), planner_chat_id: Some("planner".into()),
+            task_id: "task-1".into(),
+            role: "agents".into(),
+            card_id: Some("T-1".into()),
+            agent_id: Some("old-agent".into()),
+            planner_chat_id: Some("planner".into()),
         });
         session.thread.link_type = Some("subagent".into());
         session.thread.parent_id = Some(parent.into());
@@ -3489,14 +3833,28 @@ mod tests {
         // A placeholder title makes the save start a background title rewrite of the file,
         // which would race the reopen below as an unrelated change on disk.
         session.thread.is_title_generated = true;
-        session.add_message(ChatMessage::new("user".into(), "registered native history".into()));
+        session.add_message(ChatMessage::new(
+            "user".into(),
+            "registered native history".into(),
+        ));
         let snapshot = super::super::trajectories::trajectory_snapshot_from_session(&session);
-        super::super::trajectories::save_trajectory_snapshot(gcx, snapshot).await.unwrap();
-        assert!(root.join(".refact/tasks/task-1/trajectories/agents/old-agent").join(format!("{id}.json")).is_file());
+        super::super::trajectories::save_trajectory_snapshot(gcx, snapshot)
+            .await
+            .unwrap();
+        assert!(root
+            .join(".refact/tasks/task-1/trajectories/agents/old-agent")
+            .join(format!("{id}.json"))
+            .is_file());
         assert!(app.chat.sessions.committed_session(id).is_none());
-        let opened = open_chat_session(app.clone(), id, None).await.unwrap().session;
+        let opened = open_chat_session(app.clone(), id, None)
+            .await
+            .unwrap()
+            .session;
         assert!(app.chat.sessions.is_committed_owner(id, &opened));
-        assert_eq!(opened.lock().await.messages[0].content.content_text_only(), "registered native history");
+        assert_eq!(
+            opened.lock().await.messages[0].content.content_text_only(),
+            "registered native history"
+        );
     }
 
     #[tokio::test]
@@ -3528,19 +3886,32 @@ mod tests {
             planner_chat_id: Some("planner".into()),
         });
         session.thread.link_type = Some("task_agent".into());
-        let dir = root.join(".refact/tasks/task-1/trajectories/agents").join(chat_id);
+        let dir = root
+            .join(".refact/tasks/task-1/trajectories/agents")
+            .join(chat_id);
         tokio::fs::create_dir_all(&dir).await.unwrap();
         let path = dir.join(format!("{chat_id}.json"));
         session.persistence_binding = Some((path.clone(), None));
         let owner = Arc::new(AMutex::new(session));
-        app.chat.sessions.write().await.insert(chat_id.into(), owner.clone());
-        let dispatch = |body: &'static [u8]| crate::chat::handle_v1_chat_command_http(
-            axum::extract::State(app.clone()), axum::extract::Path(chat_id.into()),
-            axum::http::HeaderMap::new(), axum::body::Bytes::from_static(body),
-        );
+        app.chat
+            .sessions
+            .write()
+            .await
+            .insert(chat_id.into(), owner.clone());
+        let dispatch = |body: &'static [u8]| {
+            crate::chat::handle_v1_chat_command_http(
+                axum::extract::State(app.clone()),
+                axum::extract::Path(chat_id.into()),
+                axum::http::HeaderMap::new(),
+                axum::body::Bytes::from_static(body),
+            )
+        };
         let open = br#"{"type":"open_chat","client_request_id":"open-live"}"#;
         let send = br#"{"type":"user_message","client_request_id":"send-live","content":"stale"}"#;
-        assert_eq!(dispatch(open).await.unwrap().status(), axum::http::StatusCode::OK);
+        assert_eq!(
+            dispatch(open).await.unwrap().status(),
+            axum::http::StatusCode::OK
+        );
         assert!(app.chat.sessions.is_committed_owner(chat_id, &owner));
         // Hold the live mutex precisely at final send admission. A selected
         // worker should wait, not return a spurious 503 while it is held.
@@ -3548,7 +3919,9 @@ mod tests {
         let resume = Arc::new(tokio::sync::Notify::new());
         let send_in_flight = super::super::handlers::SEND_BEFORE_FINAL_SESSION_LOCK.scope(
             (entered.clone(), resume.clone()),
-            dispatch(br#"{"type":"user_message","client_request_id":"stable-live","content":"valid"}"#),
+            dispatch(
+                br#"{"type":"user_message","client_request_id":"stable-live","content":"valid"}"#,
+            ),
         );
         tokio::pin!(send_in_flight);
         let enter = async { entered.notified().await };
@@ -3558,24 +3931,38 @@ mod tests {
         }
         let held = owner.lock().await;
         resume.notify_one();
-        assert!(futures::poll!(&mut send_in_flight).is_pending(), "send must wait for the live owner");
+        assert!(
+            futures::poll!(&mut send_in_flight).is_pending(),
+            "send must wait for the live owner"
+        );
         // The matching board lock is still available while the send waits.
-        let board_guard = tokio::time::timeout(std::time::Duration::from_secs(5),
-            crate::tasks::board_lock::acquire_board(&root.join(".refact/tasks/task-1")))
-            .await.unwrap().unwrap();
+        let board_guard = tokio::time::timeout(
+            std::time::Duration::from_secs(5),
+            crate::tasks::board_lock::acquire_board(&root.join(".refact/tasks/task-1")),
+        )
+        .await
+        .unwrap()
+        .unwrap();
         drop(board_guard);
         drop(held);
         // This fixture has no board execution authority; existing terminal/
         // unavailable-seal checks may refuse it, but lock contention must not.
         let stable_response = send_in_flight.await.unwrap();
-        assert_ne!(stable_response.status(), axum::http::StatusCode::SERVICE_UNAVAILABLE);
+        assert_ne!(
+            stable_response.status(),
+            axum::http::StatusCode::SERVICE_UNAVAILABLE
+        );
 
         // The successor reaches the durable board before restart closes this Arc.
         select_worker("new-live-worker").await;
         let board_path = root.join(".refact/tasks/task-1/board.yaml");
         let before = tokio::fs::read(&board_path).await.unwrap();
         for (body, expected_status, field) in [
-            (open.as_slice(), axum::http::StatusCode::OK, Some("worker_custody")),
+            (
+                open.as_slice(),
+                axum::http::StatusCode::OK,
+                Some("worker_custody"),
+            ),
             (send.as_slice(), axum::http::StatusCode::FORBIDDEN, None),
         ] {
             let response = dispatch(body).await.unwrap();
@@ -3608,11 +3995,16 @@ mod tests {
             card.agent_chat_id = Some(id.into());
             card.assignee = Some(id.into());
             Ok(())
-        }).await.unwrap();
+        })
+        .await
+        .unwrap();
         let mut session = ChatSession::new(id.into());
         session.thread.task_meta = Some(TaskMeta {
-            task_id: "task-1".into(), role: "agents".into(), card_id: Some("T-1".into()),
-            agent_id: Some(id.into()), planner_chat_id: Some("planner".into()),
+            task_id: "task-1".into(),
+            role: "agents".into(),
+            card_id: Some("T-1".into()),
+            agent_id: Some(id.into()),
+            planner_chat_id: Some("planner".into()),
         });
         session.thread.link_type = Some("task_agent".into());
         // A placeholder title makes the save start a background title rewrite of the file,
@@ -3620,30 +4012,48 @@ mod tests {
         session.thread.is_title_generated = true;
         session.add_message(ChatMessage::new("user".into(), "saved input".into()));
         let snapshot = super::super::trajectories::trajectory_snapshot_from_session(&session);
-        super::super::trajectories::save_trajectory_snapshot(gcx.clone(), snapshot).await.unwrap();
+        super::super::trajectories::save_trajectory_snapshot(gcx.clone(), snapshot)
+            .await
+            .unwrap();
         let task_dir = root.join(".refact/tasks/task-1");
-        let path = task_dir.join("trajectories/agents").join(id).join(format!("{id}.json"));
+        let path = task_dir
+            .join("trajectories/agents")
+            .join(id)
+            .join(format!("{id}.json"));
         let pin = super::super::trajectories::trajectory_disk_pin_at(Some(path.clone())).await;
         let entered = Arc::new(tokio::sync::Notify::new());
         let resume = Arc::new(tokio::sync::Notify::new());
         let restore = WORKER_RESTORE_BEFORE_PUBLISH.scope(
-            (entered.clone(), resume.clone()), restore_session_if_unchanged(app.clone(), &app.chat.sessions, id, &pin),
+            (entered.clone(), resume.clone()),
+            restore_session_if_unchanged(app.clone(), &app.chat.sessions, id, &pin),
         );
         let save = async {
             entered.notified().await;
-            let _guard = crate::tasks::board_lock::acquire_board(&task_dir).await.unwrap();
-            let _backing = super::super::trajectories::lock_trajectory_backing(&path).await.unwrap();
-            let mut json: serde_json::Value = serde_json::from_slice(&tokio::fs::read(&path).await.unwrap()).unwrap();
+            let _guard = crate::tasks::board_lock::acquire_board(&task_dir)
+                .await
+                .unwrap();
+            let _backing = super::super::trajectories::lock_trajectory_backing(&path)
+                .await
+                .unwrap();
+            let mut json: serde_json::Value =
+                serde_json::from_slice(&tokio::fs::read(&path).await.unwrap()).unwrap();
             json["title"] = serde_json::json!("changed after staging");
-            tokio::fs::write(&path, serde_json::to_vec(&json).unwrap()).await.unwrap();
+            tokio::fs::write(&path, serde_json::to_vec(&json).unwrap())
+                .await
+                .unwrap();
             drop(_backing);
             drop(_guard);
             resume.notify_one();
         };
         let (result, ()) = tokio::time::timeout(std::time::Duration::from_secs(10), async {
             tokio::join!(restore, save)
-        }).await.unwrap();
-        assert!(matches!(result, SessionRestore::Refused(SessionOpenError::Failed(_))));
+        })
+        .await
+        .unwrap();
+        assert!(matches!(
+            result,
+            SessionRestore::Refused(SessionOpenError::Failed(_))
+        ));
         assert!(app.chat.sessions.committed_session(id).is_none());
         assert!(!app.chat.sessions.3.has_chat_binding(id));
 
@@ -3651,13 +4061,19 @@ mod tests {
         let entered = Arc::new(tokio::sync::Notify::new());
         let resume = Arc::new(tokio::sync::Notify::new());
         let restore = WORKER_RESTORE_BACKING_LOCKED.scope(
-            (entered.clone(), resume.clone()), restore_session_if_unchanged(app.clone(), &app.chat.sessions, id, &fresh),
+            (entered.clone(), resume.clone()),
+            restore_session_if_unchanged(app.clone(), &app.chat.sessions, id, &fresh),
         );
         let contend = async {
             entered.notified().await;
-            let board = crate::tasks::board_lock::acquire_board(&task_dir).await.unwrap();
+            let board = crate::tasks::board_lock::acquire_board(&task_dir)
+                .await
+                .unwrap();
             // The board-held writer fails fast rather than waiting on restore.
-            assert!(super::super::trajectories::lock_trajectory_backing(&path).await.unwrap_err().contains("SourceBusy"));
+            assert!(super::super::trajectories::lock_trajectory_backing(&path)
+                .await
+                .unwrap_err()
+                .contains("SourceBusy"));
             assert!(app.chat.sessions.committed_session(id).is_none());
             assert!(!app.chat.sessions.3.has_chat_binding(id));
             drop(board);
@@ -3665,12 +4081,18 @@ mod tests {
         };
         let (result, ()) = tokio::time::timeout(std::time::Duration::from_secs(10), async {
             tokio::join!(restore, contend)
-        }).await.unwrap();
+        })
+        .await
+        .unwrap();
         assert_eq!(result, SessionRestore::Open);
         let live = app.chat.sessions.committed_session(id).unwrap();
         let live = live.lock().await;
         assert_eq!(live.thread.title, "changed after staging");
-        assert!(app.chat.sessions.3.is_current_unrevoked(live.persistence_source.as_ref().unwrap()));
+        assert!(app
+            .chat
+            .sessions
+            .3
+            .is_current_unrevoked(live.persistence_source.as_ref().unwrap()));
     }
 
     #[tokio::test]
@@ -3688,14 +4110,19 @@ mod tests {
                     card.agent_chat_id = Some(worker.into());
                     card.assignee = Some(worker.into());
                     Ok(())
-                }).await.unwrap();
+                })
+                .await
+                .unwrap();
             }
         };
         set_worker(id).await;
         let mut session = ChatSession::new(id.into());
         session.thread.task_meta = Some(TaskMeta {
-            task_id: task.into(), role: "agents".into(), card_id: Some("T-1".into()),
-            agent_id: Some(id.into()), planner_chat_id: Some("planner".into()),
+            task_id: task.into(),
+            role: "agents".into(),
+            card_id: Some("T-1".into()),
+            agent_id: Some(id.into()),
+            planner_chat_id: Some("planner".into()),
         });
         session.thread.link_type = Some("task_agent".into());
         // A placeholder title makes the save start a background title rewrite of the file,
@@ -3703,19 +4130,39 @@ mod tests {
         session.thread.is_title_generated = true;
         session.add_message(ChatMessage::new("user".into(), "saved input".into()));
         let snapshot = super::super::trajectories::trajectory_snapshot_from_session(&session);
-        super::super::trajectories::save_trajectory_snapshot(gcx.clone(), snapshot).await.unwrap();
-        let path = root.join(".refact/tasks/task-1/trajectories/agents").join(id).join(format!("{id}.json"));
+        super::super::trajectories::save_trajectory_snapshot(gcx.clone(), snapshot)
+            .await
+            .unwrap();
+        let path = root
+            .join(".refact/tasks/task-1/trajectories/agents")
+            .join(id)
+            .join(format!("{id}.json"));
         let before = tokio::fs::read(&path).await.unwrap();
         session.trajectory_dirty = false;
         session.set_runtime_state(SessionState::Idle, None);
         let source = TrajectorySourceIdentity::from_session_parts(&session.thread);
         let pending = ExternalReloadPending::update(source);
         session.external_reload_pending = Some(pending.clone());
-        session.persistence_binding = Some((path.clone(), super::super::persistence::pin_for_bytes(&before)));
+        session.persistence_binding = Some((
+            path.clone(),
+            super::super::persistence::pin_for_bytes(&before),
+        ));
         let owner = Arc::new(AMutex::new(session));
-        app.chat.sessions.write().await.insert(id.into(), owner.clone());
-        super::super::trajectories::bind_live_writer(&app, &owner).await.unwrap();
-        let writer = owner.lock().await.persistence_source.as_ref().unwrap().clone();
+        app.chat
+            .sessions
+            .write()
+            .await
+            .insert(id.into(), owner.clone());
+        super::super::trajectories::bind_live_writer(&app, &owner)
+            .await
+            .unwrap();
+        let writer = owner
+            .lock()
+            .await
+            .persistence_source
+            .as_ref()
+            .unwrap()
+            .clone();
         let entered = Arc::new(tokio::sync::Notify::new());
         let resume = Arc::new(tokio::sync::Notify::new());
         let send = super::super::trajectories::OWN_RELOAD_LOAD_GATE.scope(
@@ -3733,11 +4180,16 @@ mod tests {
         };
         let (response, ()) = tokio::time::timeout(std::time::Duration::from_secs(10), async {
             tokio::join!(send, replace)
-        }).await.unwrap();
+        })
+        .await
+        .unwrap();
         let response = response.unwrap();
         assert_eq!(response.status(), axum::http::StatusCode::FORBIDDEN);
         let body = hyper::body::to_bytes(response.into_body()).await.unwrap();
-        assert_eq!(serde_json::from_slice::<serde_json::Value>(&body).unwrap()["code"], "worker_custody_transfer");
+        assert_eq!(
+            serde_json::from_slice::<serde_json::Value>(&body).unwrap()["code"],
+            "worker_custody_transfer"
+        );
         assert_eq!(tokio::fs::read(path).await.unwrap(), before);
         assert!(app.chat.sessions.is_committed_owner(id, &owner));
         assert!(app.chat.sessions.3.is_current_unrevoked(&writer));
@@ -3753,7 +4205,10 @@ mod tests {
         let app = AppState::from_gcx(gcx.clone()).await;
         let id = "old-historical-worker";
         let initial_path = root.join(".refact/tasks/task-1/board.yaml");
-        assert!(!tokio::fs::read_to_string(&initial_path).await.unwrap().contains("retired_workers:"));
+        assert!(!tokio::fs::read_to_string(&initial_path)
+            .await
+            .unwrap()
+            .contains("retired_workers:"));
         crate::tasks::storage::update_board_atomic(gcx.clone(), "task-1", |board| {
             let mut other = crate::tasks::test_fixtures::test_card();
             other.id = "T-other".into();
@@ -3765,37 +4220,78 @@ mod tests {
             card.agent_chat_id = Some(id.into());
             card.assignee = Some("old-agent".into());
             Ok(())
-        }).await.unwrap();
+        })
+        .await
+        .unwrap();
         let dir = root.join(".refact/tasks/task-1/trajectories/agents/old-agent");
         tokio::fs::create_dir_all(&dir).await.unwrap();
         let path = dir.join(format!("{id}.json"));
-        let json = |card: &str| serde_json::json!({"id":id,"messages":[],"link_type":"task_agent", "task_meta":{
-            "task_id":"task-1","role":"agents","card_id":card,"agent_id":"old-agent","planner_chat_id":"planner"
-        }});
+        let json = |card: &str| {
+            serde_json::json!({"id":id,"messages":[],"link_type":"task_agent", "task_meta":{
+                "task_id":"task-1","role":"agents","card_id":card,"agent_id":"old-agent","planner_chat_id":"planner"
+            }})
+        };
         // No legacy index is required to inspect a currently board-bound worker.
         let valid = serde_json::to_vec(&json("T-1")).unwrap();
         tokio::fs::write(&path, &valid).await.unwrap();
-        let legacy = crate::tasks::storage::load_board(gcx.clone(), "task-1").await.unwrap();
+        let legacy = crate::tasks::storage::load_board(gcx.clone(), "task-1")
+            .await
+            .unwrap();
         assert!(legacy.retired_workers.is_empty());
         let forged = serde_json::to_vec(&json("T-other")).unwrap();
         tokio::fs::write(&path, &forged).await.unwrap();
-        assert!(matches!(open_chat_session(app.clone(), id, None).await, Err(SessionOpenError::WorkerIdentityInvalid)));
+        assert!(matches!(
+            open_chat_session(app.clone(), id, None).await,
+            Err(SessionOpenError::WorkerIdentityInvalid)
+        ));
         tokio::fs::write(&path, &valid).await.unwrap();
-        let live = open_chat_session(app.clone(), id, None).await.unwrap().session;
-        assert!(app.chat.sessions.write().await.remove_if_owner(id, &live).is_some());
-        let old_writer = live.lock().await.persistence_source.as_ref().unwrap().clone();
+        let live = open_chat_session(app.clone(), id, None)
+            .await
+            .unwrap()
+            .session;
+        assert!(app
+            .chat
+            .sessions
+            .write()
+            .await
+            .remove_if_owner(id, &live)
+            .is_some());
+        let old_writer = live
+            .lock()
+            .await
+            .persistence_source
+            .as_ref()
+            .unwrap()
+            .clone();
 
         crate::tasks::storage::update_board_atomic(gcx.clone(), "task-1", |board| {
             let card = board.get_card_mut("T-1").unwrap();
             card.agent_chat_id = Some("replacement".into());
             card.assignee = Some("replacement-agent".into());
             Ok(())
-        }).await.unwrap();
-        let historical = open_chat_session(app.clone(), id, None).await.unwrap().session;
-        assert_eq!(historical.lock().await.worker_restore_authority, WorkerRestoreAuthority::RetiredHistorical);
-        assert!(app.chat.sessions.write().await.remove_if_owner(id, &historical).is_some());
+        })
+        .await
+        .unwrap();
+        let historical = open_chat_session(app.clone(), id, None)
+            .await
+            .unwrap()
+            .session;
+        assert_eq!(
+            historical.lock().await.worker_restore_authority,
+            WorkerRestoreAuthority::RetiredHistorical
+        );
+        assert!(app
+            .chat
+            .sessions
+            .write()
+            .await
+            .remove_if_owner(id, &historical)
+            .is_some());
         tokio::fs::write(&path, &forged).await.unwrap();
-        assert!(matches!(open_chat_session(app.clone(), id, None).await, Err(SessionOpenError::WorkerIdentityInvalid)));
+        assert!(matches!(
+            open_chat_session(app.clone(), id, None).await,
+            Err(SessionOpenError::WorkerIdentityInvalid)
+        ));
         assert!(app.chat.sessions.committed_session(id).is_none());
         assert!(!app.chat.sessions.3.is_current_unrevoked(&old_writer));
         assert_eq!(tokio::fs::read(&path).await.unwrap(), forged);
@@ -3803,15 +4299,26 @@ mod tests {
         crate::tasks::storage::update_board_atomic(gcx.clone(), "task-1", |board| {
             board.get_card_mut("T-1").unwrap().column = "planned".into();
             Ok(())
-        }).await.unwrap();
+        })
+        .await
+        .unwrap();
         tokio::fs::write(&path, &valid).await.unwrap();
-        let reopened = open_chat_session(app.clone(), id, None).await.unwrap().session;
+        let reopened = open_chat_session(app.clone(), id, None)
+            .await
+            .unwrap()
+            .session;
         assert!(board_execution(&app, &reopened).await.is_err());
-        let mut board = crate::tasks::storage::load_board(gcx.clone(), "task-1").await.unwrap();
+        let mut board = crate::tasks::storage::load_board(gcx.clone(), "task-1")
+            .await
+            .unwrap();
         assert_eq!(board.retired_workers[id].card_id, "T-1");
         assert!(board.card_claim("T-1").is_none());
         board.retired_workers.get_mut(id).unwrap().card_id = "T-other".into();
-        assert!(crate::tasks::storage::save_board_checked(gcx, "task-1", board.rev, &board).await.is_err());
+        assert!(
+            crate::tasks::storage::save_board_checked(gcx, "task-1", board.rev, &board)
+                .await
+                .is_err()
+        );
     }
 
     #[tokio::test]
@@ -3835,7 +4342,9 @@ mod tests {
                     card.agent_chat_id = Some(owner.into());
                     card.assignee = Some(agent.into());
                     Ok(())
-                }).await.unwrap();
+                })
+                .await
+                .unwrap();
             }
         };
         set_owner(id, "old-agent").await;
@@ -3845,20 +4354,40 @@ mod tests {
         // A placeholder title makes the save start a background title rewrite of the file,
         // which would race the restore below as an unrelated change on disk.
         session.thread.is_title_generated = true;
-        session.add_message(ChatMessage::new("user".into(), "historical worker output".into()));
+        session.add_message(ChatMessage::new(
+            "user".into(),
+            "historical worker output".into(),
+        ));
         let snapshot = super::super::trajectories::trajectory_snapshot_from_session(&session);
-        super::super::trajectories::save_trajectory_snapshot(gcx.clone(), snapshot).await.unwrap();
+        super::super::trajectories::save_trajectory_snapshot(gcx.clone(), snapshot)
+            .await
+            .unwrap();
         let previous = Arc::new(AMutex::new(session));
-        app.chat.sessions.write().await.insert(id.into(), previous.clone());
-        super::super::trajectories::bind_live_writer(&app, &previous).await.unwrap();
-        let writer = previous.lock().await.persistence_source.as_ref().unwrap().clone();
+        app.chat
+            .sessions
+            .write()
+            .await
+            .insert(id.into(), previous.clone());
+        super::super::trajectories::bind_live_writer(&app, &previous)
+            .await
+            .unwrap();
+        let writer = previous
+            .lock()
+            .await
+            .persistence_source
+            .as_ref()
+            .unwrap()
+            .clone();
         previous.lock().await.close_event_channel();
-        let path = root.join(".refact/tasks/task-1/trajectories/agents/old-agent").join(format!("{id}.json"));
+        let path = root
+            .join(".refact/tasks/task-1/trajectories/agents/old-agent")
+            .join(format!("{id}.json"));
         let bytes = tokio::fs::read(&path).await.unwrap();
         let entered = Arc::new(tokio::sync::Notify::new());
         let resume = Arc::new(tokio::sync::Notify::new());
         let opening = WORKER_RESTORE_BEFORE_PUBLISH.scope(
-            (entered.clone(), resume.clone()), open_chat_session(app.clone(), id, None),
+            (entered.clone(), resume.clone()),
+            open_chat_session(app.clone(), id, None),
         );
         let replace = async {
             entered.notified().await;
@@ -3868,27 +4397,52 @@ mod tests {
         };
         let (opened, ()) = tokio::time::timeout(std::time::Duration::from_secs(10), async {
             tokio::join!(opening, replace)
-        }).await.unwrap();
+        })
+        .await
+        .unwrap();
         assert!(Arc::ptr_eq(&opened.unwrap().session, &previous));
         assert!(app.chat.sessions.is_committed_owner(id, &previous));
-        assert_eq!(previous.lock().await.persistence_source.as_ref().unwrap().id(), writer.id());
+        assert_eq!(
+            previous
+                .lock()
+                .await
+                .persistence_source
+                .as_ref()
+                .unwrap()
+                .id(),
+            writer.id()
+        );
         assert!(app.chat.sessions.3.is_current_unrevoked(&writer));
         assert_eq!(tokio::fs::read(&path).await.unwrap(), bytes);
-        let board = crate::tasks::storage::load_board(gcx.clone(), "task-1").await.unwrap();
-        assert_eq!(board.get_card("T-1").unwrap().agent_chat_id.as_deref(), Some("new-worker"));
+        let board = crate::tasks::storage::load_board(gcx.clone(), "task-1")
+            .await
+            .unwrap();
+        assert_eq!(
+            board.get_card("T-1").unwrap().agent_chat_id.as_deref(),
+            Some("new-worker")
+        );
 
         // A claim alone is a fence, even before the successor has a primary binding.
         crate::tasks::storage::update_board_atomic(gcx.clone(), "task-1", |board| {
             let card = board.get_card_mut("T-1").unwrap();
             card.agent_chat_id = None;
             card.assignee = None;
-            board.claim_card("T-1", "new-worker", "successor", "now".into())
+            board
+                .claim_card("T-1", "new-worker", "successor", "now".into())
                 .map_err(crate::tasks::storage::violation_error)?;
             Ok(())
-        }).await.unwrap();
+        })
+        .await
+        .unwrap();
         let board_path = root.join(".refact/tasks/task-1/board.yaml");
         let claimed = tokio::fs::read(&board_path).await.unwrap();
-        assert!(Arc::ptr_eq(&open_chat_session(app.clone(), id, None).await.unwrap().session, &previous));
+        assert!(Arc::ptr_eq(
+            &open_chat_session(app.clone(), id, None)
+                .await
+                .unwrap()
+                .session,
+            &previous
+        ));
         assert!(app.chat.sessions.is_committed_owner(id, &previous));
         assert_eq!(tokio::fs::read(&board_path).await.unwrap(), claimed);
 
@@ -3897,27 +4451,55 @@ mod tests {
         crate::tasks::storage::update_board_atomic(gcx.clone(), "task-1", |board| {
             board.get_card_mut("T-1").unwrap().column = "planned".into();
             Ok(())
-        }).await.unwrap();
-        let board = crate::tasks::storage::load_board(gcx.clone(), "task-1").await.unwrap();
+        })
+        .await
+        .unwrap();
+        let board = crate::tasks::storage::load_board(gcx.clone(), "task-1")
+            .await
+            .unwrap();
         assert!(board.card_claim("T-1").is_none());
         let foreign = path.with_file_name("other-worker.json");
         tokio::fs::write(&foreign, &bytes).await.unwrap();
-        assert!(matches!(lock_worker_restore(&app, id, &meta, Some(&foreign), false).await, Err(SessionOpenError::WorkerIdentityInvalid)));
-        let identity = board.retired_workers.get(id).expect("reset must retain trusted historical membership");
-        assert_eq!((identity.card_id.as_str(), identity.agent_id.as_str()), ("T-1", "old-agent"));
+        assert!(matches!(
+            lock_worker_restore(&app, id, &meta, Some(&foreign), false).await,
+            Err(SessionOpenError::WorkerIdentityInvalid)
+        ));
+        let identity = board
+            .retired_workers
+            .get(id)
+            .expect("reset must retain trusted historical membership");
+        assert_eq!(
+            (identity.card_id.as_str(), identity.agent_id.as_str()),
+            ("T-1", "old-agent")
+        );
         let serialized = serde_yaml::to_string(&board).unwrap();
         let roundtrip: crate::tasks::types::TaskBoard = serde_yaml::from_str(&serialized).unwrap();
         assert_eq!(roundtrip.retired_workers, board.retired_workers);
-        assert!(app.chat.sessions.write().await.remove_if_owner(id, &previous).is_some());
-        let historical = open_chat_session(app.clone(), id, None).await.unwrap().session;
+        assert!(app
+            .chat
+            .sessions
+            .write()
+            .await
+            .remove_if_owner(id, &previous)
+            .is_some());
+        let historical = open_chat_session(app.clone(), id, None)
+            .await
+            .unwrap()
+            .session;
         assert!(!Arc::ptr_eq(&previous, &historical));
         assert!(app.chat.sessions.is_committed_owner(id, &historical));
         let historical = historical.lock().await;
-        assert_eq!(historical.worker_restore_authority, WorkerRestoreAuthority::RetiredHistorical);
+        assert_eq!(
+            historical.worker_restore_authority,
+            WorkerRestoreAuthority::RetiredHistorical
+        );
         assert!(historical.persistence_source.is_none());
         assert!(historical.persistence_binding.is_none());
         assert!(!app.chat.sessions.3.has_chat_binding(id));
-        assert_eq!(historical.messages[0].content.content_text_only(), "historical worker output");
+        assert_eq!(
+            historical.messages[0].content.content_text_only(),
+            "historical worker output"
+        );
         drop(historical);
         let board_before = tokio::fs::read(&board_path).await.unwrap();
         let commands: &[&[u8]] = &[
@@ -3927,12 +4509,19 @@ mod tests {
         ];
         for &body in commands {
             let response = crate::chat::handle_v1_chat_command_http(
-                axum::extract::State(app.clone()), axum::extract::Path(id.into()),
-                axum::http::HeaderMap::new(), axum::body::Bytes::from_static(body),
-            ).await.unwrap();
+                axum::extract::State(app.clone()),
+                axum::extract::Path(id.into()),
+                axum::http::HeaderMap::new(),
+                axum::body::Bytes::from_static(body),
+            )
+            .await
+            .unwrap();
             assert_eq!(response.status(), axum::http::StatusCode::FORBIDDEN);
             let body = hyper::body::to_bytes(response.into_body()).await.unwrap();
-            assert_eq!(serde_json::from_slice::<serde_json::Value>(&body).unwrap()["code"], "worker_custody_transfer");
+            assert_eq!(
+                serde_json::from_slice::<serde_json::Value>(&body).unwrap()["code"],
+                "worker_custody_transfer"
+            );
         }
         assert_eq!(tokio::fs::read(&path).await.unwrap(), bytes);
         assert_eq!(tokio::fs::read(&board_path).await.unwrap(), board_before);
@@ -4486,13 +5075,23 @@ mod tests {
         let (app, _config) = test_app_with_workspace(&root).await;
         let model = "trusted/model";
         let mut caps = CodeAssistantCaps::default();
-        caps.chat_models.insert(model.into(), Arc::new(ChatModelRecord {
-            base: BaseModelRecord { id: model.into(), enabled: true, ..Default::default() },
-            ..Default::default()
-        }));
+        caps.chat_models.insert(
+            model.into(),
+            Arc::new(ChatModelRecord {
+                base: BaseModelRecord {
+                    id: model.into(),
+                    enabled: true,
+                    ..Default::default()
+                },
+                ..Default::default()
+            }),
+        );
         crate::global_context::tests::install_stamped_caps(
-            &app.gcx, Arc::new(caps), chrono::Utc::now().timestamp() as u64,
-        ).await;
+            &app.gcx,
+            Arc::new(caps),
+            chrono::Utc::now().timestamp() as u64,
+        )
+        .await;
         let (store_root, key) = retain_predecessor_goal(&app).await;
         let mut receivers = Vec::new();
         for id in ["first-receiver", "second-receiver", "third-receiver"] {
@@ -4500,9 +5099,10 @@ mod tests {
             saved.thread.model = model.into();
             saved.add_message(ChatMessage::new("user".into(), format!("{id} transcript")));
             store_and_forget(&app, saved).await;
-            let receiver = get_or_create_session_with_trajectory(app.clone(), &app.chat.sessions, id)
-                .await
-                .unwrap();
+            let receiver =
+                get_or_create_session_with_trajectory(app.clone(), &app.chat.sessions, id)
+                    .await
+                    .unwrap();
             trajectories::wait_live_writer_for_test(&app, &receiver).await;
             receivers.push(receiver);
         }
@@ -4516,31 +5116,64 @@ mod tests {
             }
         };
         let original = revision_of().await.revision;
-        goal_retention::adopt_for_saved_receiver(&app, &receivers[0], &store_root, None, &key, original)
-            .await
-            .unwrap();
-        let adopted = revision_of().await.revision;
-        {
-            let mut former = receivers[0].lock().await;
-            assert!(former.goal.is_none(), "adoption alone installs no working copy");
-            former.install_goal("agent", "working copy of the adopted goal", true, GoalBudget::default());
-        }
-
-        let receipt = goal_retention::transfer_to_saved_receiver(
-            &app, &receivers[1], &store_root, None, &key, adopted, "first-receiver",
+        goal_retention::adopt_for_saved_receiver(
+            &app,
+            &receivers[0],
+            &store_root,
+            None,
+            &key,
+            original,
         )
         .await
         .unwrap();
-        assert!(matches!(receipt, goal_retention::AdoptionReceipt::Adopted { .. }));
+        let adopted = revision_of().await.revision;
+        {
+            let mut former = receivers[0].lock().await;
+            assert!(
+                former.goal.is_none(),
+                "adoption alone installs no working copy"
+            );
+            former.install_goal(
+                "agent",
+                "working copy of the adopted goal",
+                true,
+                GoalBudget::default(),
+            );
+        }
+
+        let receipt = goal_retention::transfer_to_saved_receiver(
+            &app,
+            &receivers[1],
+            &store_root,
+            None,
+            &key,
+            adopted,
+            "first-receiver",
+        )
+        .await
+        .unwrap();
+        assert!(matches!(
+            receipt,
+            goal_retention::AdoptionReceipt::Adopted { .. }
+        ));
         let moved = revision_of().await;
         assert_eq!(moved.controller_chat_id.as_deref(), Some("second-receiver"));
         assert_eq!(moved.revision.custody, adopted.custody + 1);
         {
             let receiver = receivers[1].lock().await;
-            let custody = receiver.project_goal_custody.as_ref().expect("the receiver holds custody");
-            assert_eq!(custody.controller_chat_id.as_deref(), Some("second-receiver"));
+            let custody = receiver
+                .project_goal_custody
+                .as_ref()
+                .expect("the receiver holds custody");
+            assert_eq!(
+                custody.controller_chat_id.as_deref(),
+                Some("second-receiver")
+            );
             assert_eq!(custody.revision, moved.revision);
-            assert!(receiver.project_goal_run.is_none(), "nothing runs until the receiver resumes it");
+            assert!(
+                receiver.project_goal_run.is_none(),
+                "nothing runs until the receiver resumes it"
+            );
         }
         assert_eq!(
             moved.state["goal"]["status"], "paused",
@@ -4548,26 +5181,48 @@ mod tests {
         );
 
         let late = goal_retention::transfer_to_saved_receiver(
-            &app, &receivers[2], &store_root, None, &key, adopted, "first-receiver",
+            &app,
+            &receivers[2],
+            &store_root,
+            None,
+            &key,
+            adopted,
+            "first-receiver",
         )
         .await;
-        assert!(late.is_err(), "a second transfer from the same revision loses");
-        assert_eq!(revision_of().await.controller_chat_id.as_deref(), Some("second-receiver"));
+        assert!(
+            late.is_err(),
+            "a second transfer from the same revision loses"
+        );
+        assert_eq!(
+            revision_of().await.controller_chat_id.as_deref(),
+            Some("second-receiver")
+        );
 
         let mut former = receivers[0].lock().await;
-        assert!(former.project_goal_custody.is_none(), "the transfer released the former controller");
+        assert!(
+            former.project_goal_custody.is_none(),
+            "the transfer released the former controller"
+        );
         let goal = former.goal.as_ref().unwrap();
         assert!(!goal.active);
         assert_eq!(goal.status, refact_chat_api::GoalStatus::Transferred);
         assert_eq!(goal.transferred_to.as_deref(), Some("second-receiver"));
-        assert!(!former.release_transferred_work(&key, "second-receiver"), "released once");
+        assert!(
+            !former.release_transferred_work(&key, "second-receiver"),
+            "released once"
+        );
     }
 
     /// Retained work that "current-controller" adopted, in a project whose caps trust the model
     /// the test chats use. The two folders must outlive the test.
-    async fn work_directed_by_current_controller(
-    ) -> (tempfile::TempDir, tempfile::TempDir, AppState, std::path::PathBuf, refact_work_core::WorkKey)
-    {
+    async fn work_directed_by_current_controller() -> (
+        tempfile::TempDir,
+        tempfile::TempDir,
+        AppState,
+        std::path::PathBuf,
+        refact_work_core::WorkKey,
+    ) {
         use crate::caps::{BaseModelRecord, ChatModelRecord, CodeAssistantCaps};
         use super::super::{goal_retention, trajectories};
 
@@ -4576,29 +5231,57 @@ mod tests {
         let (app, config) = test_app_with_workspace(&root).await;
         let model = "trusted/model";
         let mut caps = CodeAssistantCaps::default();
-        caps.chat_models.insert(model.into(), Arc::new(ChatModelRecord {
-            base: BaseModelRecord { id: model.into(), enabled: true, ..Default::default() },
-            ..Default::default()
-        }));
+        caps.chat_models.insert(
+            model.into(),
+            Arc::new(ChatModelRecord {
+                base: BaseModelRecord {
+                    id: model.into(),
+                    enabled: true,
+                    ..Default::default()
+                },
+                ..Default::default()
+            }),
+        );
         crate::global_context::tests::install_stamped_caps(
-            &app.gcx, Arc::new(caps), chrono::Utc::now().timestamp() as u64,
-        ).await;
+            &app.gcx,
+            Arc::new(caps),
+            chrono::Utc::now().timestamp() as u64,
+        )
+        .await;
         let (store_root, key) = retain_predecessor_goal(&app).await;
         let mut saved = ChatSession::new("current-controller".into());
         saved.thread.model = model.into();
-        saved.add_message(ChatMessage::new("user".into(), "controller transcript".into()));
+        saved.add_message(ChatMessage::new(
+            "user".into(),
+            "controller transcript".into(),
+        ));
         store_and_forget(&app, saved).await;
-        let controller =
-            get_or_create_session_with_trajectory(app.clone(), &app.chat.sessions, "current-controller")
-                .await
-                .unwrap();
+        let controller = get_or_create_session_with_trajectory(
+            app.clone(),
+            &app.chat.sessions,
+            "current-controller",
+        )
+        .await
+        .unwrap();
         trajectories::wait_live_writer_for_test(&app, &controller).await;
         let (store, access) = goal_retention::open_store(&store_root).await.unwrap();
-        let revision = store.get_goal_work(&access, &key).await.unwrap().unwrap().revision;
-        store.close().await.unwrap();
-        goal_retention::adopt_for_saved_receiver(&app, &controller, &store_root, None, &key, revision)
+        let revision = store
+            .get_goal_work(&access, &key)
             .await
-            .unwrap();
+            .unwrap()
+            .unwrap()
+            .revision;
+        store.close().await.unwrap();
+        goal_retention::adopt_for_saved_receiver(
+            &app,
+            &controller,
+            &store_root,
+            None,
+            &key,
+            revision,
+        )
+        .await
+        .unwrap();
         (workspace, config, app, store_root, key)
     }
 
@@ -4611,24 +5294,33 @@ mod tests {
         let mut former = ChatSession::new("former-controller".into());
         former.thread.model = "trusted/model".into();
         former.add_message(ChatMessage::new("user".into(), "former transcript".into()));
-        super::super::goal_retention::install_working_copy_for_test(&mut former, store_root, key, 1)
-            .await;
+        super::super::goal_retention::install_working_copy_for_test(
+            &mut former,
+            store_root,
+            key,
+            1,
+        )
+        .await;
         former
     }
 
     #[tokio::test]
     async fn a_reopened_former_controller_does_not_pursue_work_handed_to_another_chat() {
-        let (_workspace, _config, app, store_root, key) = work_directed_by_current_controller().await;
+        let (_workspace, _config, app, store_root, key) =
+            work_directed_by_current_controller().await;
         // The former controller's last save still holds its active working copy: the transfer
         // committed before its release was saved.
         let former = former_controller_with_working_copy(&store_root, &key).await;
         assert!(former.goal.as_ref().is_some_and(|goal| goal.active));
         store_and_forget(&app, former).await;
 
-        let reopened =
-            get_or_create_session_with_trajectory(app.clone(), &app.chat.sessions, "former-controller")
-                .await
-                .unwrap();
+        let reopened = get_or_create_session_with_trajectory(
+            app.clone(),
+            &app.chat.sessions,
+            "former-controller",
+        )
+        .await
+        .unwrap();
         let reopened = reopened.lock().await;
         assert!(reopened.project_goal_custody.is_none());
         let goal = reopened.goal.as_ref().unwrap();
@@ -4639,19 +5331,31 @@ mod tests {
 
     #[tokio::test]
     async fn a_fresh_goal_set_after_handing_work_over_survives_reopen() {
-        let (_workspace, _config, app, store_root, key) = work_directed_by_current_controller().await;
+        let (_workspace, _config, app, store_root, key) =
+            work_directed_by_current_controller().await;
         let mut former = former_controller_with_working_copy(&store_root, &key).await;
         former.release_working_copy(Some("current-controller"));
-        former.install_goal("agent", "fresh work of this chat", true, GoalBudget::default());
+        former.install_goal(
+            "agent",
+            "fresh work of this chat",
+            true,
+            GoalBudget::default(),
+        );
         store_and_forget(&app, former).await;
 
-        let reopened =
-            get_or_create_session_with_trajectory(app.clone(), &app.chat.sessions, "former-controller")
-                .await
-                .unwrap();
+        let reopened = get_or_create_session_with_trajectory(
+            app.clone(),
+            &app.chat.sessions,
+            "former-controller",
+        )
+        .await
+        .unwrap();
         let reopened = reopened.lock().await;
         let goal = reopened.goal.as_ref().unwrap();
-        assert!(goal.active, "a goal set after the handover is this chat's own work");
+        assert!(
+            goal.active,
+            "a goal set after the handover is this chat's own work"
+        );
         assert_eq!(goal.status, refact_chat_api::GoalStatus::Active);
         assert_eq!(goal.transferred_to, None);
         assert!(
@@ -4663,7 +5367,8 @@ mod tests {
 
     #[tokio::test]
     async fn a_former_controller_whose_copy_cannot_be_linked_is_not_left_active() {
-        let (_workspace, _config, app, store_root, key) = work_directed_by_current_controller().await;
+        let (_workspace, _config, app, store_root, key) =
+            work_directed_by_current_controller().await;
         let mut former = former_controller_with_working_copy(&store_root, &key).await;
         // The transcript keeps the resume but lost the goal's controls, so it cannot tell whether
         // the saved goal is the copy of the handed-on work.
@@ -4673,13 +5378,19 @@ mod tests {
         assert!(former.goal.as_ref().is_some_and(|goal| goal.active));
         store_and_forget(&app, former).await;
 
-        let reopened =
-            get_or_create_session_with_trajectory(app.clone(), &app.chat.sessions, "former-controller")
-                .await
-                .unwrap();
+        let reopened = get_or_create_session_with_trajectory(
+            app.clone(),
+            &app.chat.sessions,
+            "former-controller",
+        )
+        .await
+        .unwrap();
         let reopened = reopened.lock().await;
         let goal = reopened.goal.as_ref().expect("the saved goal is restored");
-        assert!(!goal.active, "a copy that cannot be told apart from the work's is not pursued again");
+        assert!(
+            !goal.active,
+            "a copy that cannot be told apart from the work's is not pursued again"
+        );
         assert_eq!(goal.transferred_to.as_deref(), Some("current-controller"));
     }
 
@@ -4687,12 +5398,23 @@ mod tests {
     async fn a_transfer_racing_a_live_attempt_leaves_it_interrupted_for_the_receiver() {
         use super::super::{goal_retention, trajectories};
 
-        let (_workspace, _config, app, store_root, key) = work_directed_by_current_controller().await;
-        let former = app.chat.sessions.read().await.get("current-controller").cloned().unwrap();
+        let (_workspace, _config, app, store_root, key) =
+            work_directed_by_current_controller().await;
+        let former = app
+            .chat
+            .sessions
+            .read()
+            .await
+            .get("current-controller")
+            .cloned()
+            .unwrap();
         goal_retention::resume_saved_receiver_goal(&app, &former, &store_root, None)
             .await
             .unwrap();
-        assert!(former.lock().await.project_goal_run.is_some(), "attempt 1 is live");
+        assert!(
+            former.lock().await.project_goal_run.is_some(),
+            "attempt 1 is live"
+        );
         // A turn of attempt 1 is in flight, holding its execution proof.
         {
             let mut session = former.lock().await;
@@ -4707,26 +5429,46 @@ mod tests {
         saved.thread.model = "trusted/model".into();
         saved.add_message(ChatMessage::new("user".into(), "next transcript".into()));
         store_and_forget(&app, saved).await;
-        let next =
-            get_or_create_session_with_trajectory(app.clone(), &app.chat.sessions, "next-controller")
-                .await
-                .unwrap();
+        let next = get_or_create_session_with_trajectory(
+            app.clone(),
+            &app.chat.sessions,
+            "next-controller",
+        )
+        .await
+        .unwrap();
         trajectories::wait_live_writer_for_test(&app, &next).await;
         let (store, access) = goal_retention::open_store(&store_root).await.unwrap();
-        let revision = store.get_goal_work(&access, &key).await.unwrap().unwrap().revision;
+        let revision = store
+            .get_goal_work(&access, &key)
+            .await
+            .unwrap()
+            .unwrap()
+            .revision;
         store.close().await.unwrap();
 
         // chats.goal_control refuses a transfer while the attempt is live; a resume racing that
         // check still reaches the store's transfer.
         goal_retention::transfer_to_saved_receiver(
-            &app, &next, &store_root, None, &key, revision, "current-controller",
+            &app,
+            &next,
+            &store_root,
+            None,
+            &key,
+            revision,
+            "current-controller",
         )
         .await
         .unwrap();
-        assert!(former.lock().await.project_goal_run.is_none(), "the former controller let the attempt go");
+        assert!(
+            former.lock().await.project_goal_run.is_none(),
+            "the former controller let the attempt go"
+        );
         let proof = former.lock().await.project_goal_execution.clone();
         let proof = proof.expect("the turn in flight keeps its proof, so nested turns stay fenced");
-        assert!(proof.authority.validate().await.is_err(), "the kept proof no longer validates");
+        assert!(
+            proof.authority.validate().await.is_err(),
+            "the kept proof no longer validates"
+        );
 
         let resumed = goal_retention::resume_saved_receiver_goal(&app, &next, &store_root, None)
             .await
@@ -4749,37 +5491,73 @@ mod tests {
         let (app, _config) = test_app_with_workspace(&root).await;
         let model = "trusted/model";
         let mut caps = CodeAssistantCaps::default();
-        caps.chat_models.insert(model.into(), Arc::new(ChatModelRecord {
-            base: BaseModelRecord { id: model.into(), enabled: true, ..Default::default() },
-            ..Default::default()
-        }));
+        caps.chat_models.insert(
+            model.into(),
+            Arc::new(ChatModelRecord {
+                base: BaseModelRecord {
+                    id: model.into(),
+                    enabled: true,
+                    ..Default::default()
+                },
+                ..Default::default()
+            }),
+        );
         crate::global_context::tests::install_stamped_caps(
-            &app.gcx, Arc::new(caps.clone()), chrono::Utc::now().timestamp() as u64,
-        ).await;
+            &app.gcx,
+            Arc::new(caps.clone()),
+            chrono::Utc::now().timestamp() as u64,
+        )
+        .await;
         let (store_root, key) = retain_predecessor_goal(&app).await;
         let (store, access) = goal_retention::open_store(&store_root).await.unwrap();
         let original = store.get_goal_work(&access, &key).await.unwrap().unwrap();
         let mut saved = ChatSession::new("prepared-receiver".into());
         saved.thread.model = model.into();
-        saved.add_message(ChatMessage::new("user".into(), "receiver transcript".into()));
+        saved.add_message(ChatMessage::new(
+            "user".into(),
+            "receiver transcript".into(),
+        ));
         store_and_forget(&app, saved).await;
         let receiver = get_or_create_session_with_trajectory(
-            app.clone(), &app.chat.sessions, "prepared-receiver",
-        ).await.unwrap();
+            app.clone(),
+            &app.chat.sessions,
+            "prepared-receiver",
+        )
+        .await
+        .unwrap();
         trajectories::wait_live_writer_for_test(&app, &receiver).await;
         goal_retention::adopt_for_saved_receiver(
-            &app, &receiver, &store_root, None, &key, original.revision,
-        ).await.unwrap();
+            &app,
+            &receiver,
+            &store_root,
+            None,
+            &key,
+            original.revision,
+        )
+        .await
+        .unwrap();
 
         let reservation = reserve_for_delete(&app.chat.sessions, "prepared-receiver").unwrap();
         let error = match goal_retention::prepare_saved_receiver_run(
-            &app, "prepared-receiver", &store_root,
-        ).await {
+            &app,
+            "prepared-receiver",
+            &store_root,
+        )
+        .await
+        {
             Err(error) => error,
             Ok(_) => panic!("a deleting receiver claimed a durable attempt"),
         };
         assert!(error.contains("lifecycle"), "{error}");
-        assert_eq!(store.get_goal_work(&access, &key).await.unwrap().unwrap().last_attempt, 0);
+        assert_eq!(
+            store
+                .get_goal_work(&access, &key)
+                .await
+                .unwrap()
+                .unwrap()
+                .last_attempt,
+            0
+        );
         assert!(store.list_run_intents(&access).await.unwrap().is_empty());
         drop(reservation);
 
@@ -4792,29 +5570,58 @@ mod tests {
             _ => panic!("expected exactly one prepared owner"),
         };
         assert_eq!(attempt, 1);
-        assert_eq!(store.get_goal_work(&access, &key).await.unwrap().unwrap().last_attempt, 1);
-        assert!(store.get_run_intent(&access, &key.run(2)).await.unwrap().is_none());
-        assert!(matches!(authority.validate().await, Err(refact_work_core::store::goals::GoalWorkError::RunNotAcknowledged)));
+        assert_eq!(
+            store
+                .get_goal_work(&access, &key)
+                .await
+                .unwrap()
+                .unwrap()
+                .last_attempt,
+            1
+        );
+        assert!(store
+            .get_run_intent(&access, &key.run(2))
+            .await
+            .unwrap()
+            .is_none());
+        assert!(matches!(
+            authority.validate().await,
+            Err(refact_work_core::store::goals::GoalWorkError::RunNotAcknowledged)
+        ));
         let first = key.run(attempt);
-        assert_eq!(store.get_run_intent(&access, &first).await.unwrap().unwrap().state, IntentState::Persisted);
+        assert_eq!(
+            store
+                .get_run_intent(&access, &first)
+                .await
+                .unwrap()
+                .unwrap()
+                .state,
+            IntentState::Persisted
+        );
         let origin_before_activation = receiver.lock().await.execution_abort.clone();
         let entered = Arc::new(tokio::sync::Notify::new());
         let release = Arc::new(tokio::sync::Notify::new());
-        let activation = tokio::spawn(
-            crate::coordination::launch_intents::AFTER_GOAL_INTENT_ADVANCE_COMMIT.scope(
-                (IntentState::Dispatched, entered.clone(), release.clone()),
-                {
-                    let app = app.clone();
-                    let receiver = receiver.clone();
-                    async move {
-                        goal_retention::activate_prepared_receiver_run(&app, &receiver).await
-                    }
-                },
-            ),
-        );
+        let activation =
+            tokio::spawn(
+                crate::coordination::launch_intents::AFTER_GOAL_INTENT_ADVANCE_COMMIT.scope(
+                    (IntentState::Dispatched, entered.clone(), release.clone()),
+                    {
+                        let app = app.clone();
+                        let receiver = receiver.clone();
+                        async move {
+                            goal_retention::activate_prepared_receiver_run(&app, &receiver).await
+                        }
+                    },
+                ),
+            );
         entered.notified().await;
         assert_eq!(
-            store.get_run_intent(&access, &first).await.unwrap().unwrap().state,
+            store
+                .get_run_intent(&access, &first)
+                .await
+                .unwrap()
+                .unwrap()
+                .state,
             IntentState::Dispatched,
         );
         assert!(reserve_for_delete(&app.chat.sessions, "prepared-receiver").is_none());
@@ -4829,14 +5636,22 @@ mod tests {
             tokio::task::yield_now().await;
         }
         assert_eq!(
-            store.get_run_intent(&access, &first).await.unwrap().unwrap().state,
+            store
+                .get_run_intent(&access, &first)
+                .await
+                .unwrap()
+                .unwrap()
+                .state,
             IntentState::Acknowledged,
         );
         {
             let live = receiver.lock().await;
             assert!(live.project_goal_run.is_some());
             assert!(origin_before_activation.load(Ordering::Acquire));
-            assert!(!Arc::ptr_eq(&origin_before_activation, &live.execution_abort));
+            assert!(!Arc::ptr_eq(
+                &origin_before_activation,
+                &live.execution_abort
+            ));
         }
         let execution = goal_retention::activate_prepared_receiver_run(&app, &receiver)
             .await
@@ -4845,36 +5660,52 @@ mod tests {
         {
             let live = receiver.lock().await;
             assert_eq!(live.messages.len(), 1);
-            assert_eq!(live.messages[0].content.content_text_only(), "receiver transcript");
+            assert_eq!(
+                live.messages[0].content.content_text_only(),
+                "receiver transcript"
+            );
             assert!(live.goal.is_none());
             assert!(live.turn_finished());
             assert!(live.command_queue.is_empty());
-            assert_eq!(live.project_goal_run.as_ref().and_then(|owner| owner.run()), Some(&first));
+            assert_eq!(
+                live.project_goal_run.as_ref().and_then(|owner| owner.run()),
+                Some(&first)
+            );
         }
         let mut first_owner = receiver.lock().await.project_goal_run.take().unwrap();
         first_owner.settle().await.unwrap();
-        assert_eq!(store.get_run_intent(&access, &first).await.unwrap().unwrap().state, IntentState::Terminal);
+        assert_eq!(
+            store
+                .get_run_intent(&access, &first)
+                .await
+                .unwrap()
+                .unwrap()
+                .state,
+            IntentState::Terminal
+        );
         assert!(execution.with_live(&app, |_| ()).await.is_none());
 
-        let (second, _) = goal_retention::prepare_saved_receiver_run(
-            &app, "prepared-receiver", &store_root,
-        ).await.unwrap();
+        let (second, _) =
+            goal_retention::prepare_saved_receiver_run(&app, "prepared-receiver", &store_root)
+                .await
+                .unwrap();
         assert_eq!(second, 2);
         let second_run = key.run(second);
         let entered = Arc::new(tokio::sync::Notify::new());
         let release = Arc::new(tokio::sync::Notify::new());
-        let activation = tokio::spawn(
-            crate::coordination::launch_intents::AFTER_GOAL_INTENT_ADVANCE_COMMIT.scope(
-                (IntentState::Dispatched, entered.clone(), release),
-                {
-                    let app = app.clone();
-                    let receiver = receiver.clone();
-                    async move {
-                        goal_retention::activate_prepared_receiver_run(&app, &receiver).await
-                    }
-                },
-            ),
-        );
+        let activation =
+            tokio::spawn(
+                crate::coordination::launch_intents::AFTER_GOAL_INTENT_ADVANCE_COMMIT.scope(
+                    (IntentState::Dispatched, entered.clone(), release),
+                    {
+                        let app = app.clone();
+                        let receiver = receiver.clone();
+                        async move {
+                            goal_retention::activate_prepared_receiver_run(&app, &receiver).await
+                        }
+                    },
+                ),
+            );
         entered.notified().await;
         assert!(execution.origin.load(Ordering::Acquire));
         activation.abort();
@@ -4883,12 +5714,21 @@ mod tests {
             Ok(_) => panic!("cancelled activation returned to its caller"),
         }
         assert_eq!(app.chat.sessions.2.tracked(), 1);
-        app.chat.sessions.2.shutdown(std::time::Duration::ZERO).await;
+        app.chat
+            .sessions
+            .2
+            .shutdown(std::time::Duration::ZERO)
+            .await;
         assert_eq!(app.chat.sessions.2.tracked(), 0);
         assert!(receiver.lock().await.project_goal_run.is_none());
         assert!(reserve_for_delete(&app.chat.sessions, "prepared-receiver").is_some());
         assert_eq!(
-            store.get_run_intent(&access, &second_run).await.unwrap().unwrap().state,
+            store
+                .get_run_intent(&access, &second_run)
+                .await
+                .unwrap()
+                .unwrap()
+                .state,
             IntentState::Dispatched,
             "forced continuation shutdown must leave uncertainty for reconciliation",
         );
@@ -4900,23 +5740,40 @@ mod tests {
             None,
             key.clone(),
             record_before_stop.revision,
-        ).await.unwrap();
+        )
+        .await
+        .unwrap();
         assert!(receiver.lock().await.project_goal_run.is_none());
         assert_eq!(
-            store.get_run_intent(&access, &second_run).await.unwrap().unwrap().state,
+            store
+                .get_run_intent(&access, &second_run)
+                .await
+                .unwrap()
+                .unwrap()
+                .state,
             IntentState::Dispatched,
             "Stop must not fabricate terminal settlement for an unknown attempt",
         );
         let record = store.get_goal_work(&access, &key).await.unwrap().unwrap();
         assert_eq!(record.last_attempt, 2);
         assert_eq!(
-            receiver.lock().await.project_goal_custody.as_ref().map(|custody| custody.revision),
+            receiver
+                .lock()
+                .await
+                .project_goal_custody
+                .as_ref()
+                .map(|custody| custody.revision),
             Some(record.revision),
             "a durable stop refreshes the receiver's live custody copy",
         );
         let stale = goal_retention::resume_saved_receiver_goal(
-            &app, &receiver, &store_root, Some((key.clone(), record_before_stop.revision)),
-        ).await.unwrap_err();
+            &app,
+            &receiver,
+            &store_root,
+            Some((key.clone(), record_before_stop.revision)),
+        )
+        .await
+        .unwrap_err();
         assert!(stale.contains("durable goal changed"), "{stale}");
         assert_eq!(
             store.get_goal_work(&access, &key).await.unwrap().unwrap(),
@@ -4927,11 +5784,18 @@ mod tests {
 
         let (restarted, _config) = test_app_with_workspace(&root).await;
         crate::global_context::tests::install_stamped_caps(
-            &restarted.gcx, Arc::new(caps.clone()), chrono::Utc::now().timestamp() as u64,
-        ).await;
+            &restarted.gcx,
+            Arc::new(caps.clone()),
+            chrono::Utc::now().timestamp() as u64,
+        )
+        .await;
         let recovered = get_or_create_session_with_trajectory(
-            restarted.clone(), &restarted.chat.sessions, "prepared-receiver",
-        ).await.unwrap();
+            restarted.clone(),
+            &restarted.chat.sessions,
+            "prepared-receiver",
+        )
+        .await
+        .unwrap();
         let recovered = recovered.lock().await;
         assert!(recovered.project_goal_custody.is_some());
         assert!(recovered.project_goal_run.is_none());
@@ -4939,34 +5803,78 @@ mod tests {
         assert!(recovered.turn_finished());
         assert_eq!(recovered.messages.len(), 1);
         drop(recovered);
-        let (restarted_store, restarted_access) = goal_retention::open_store(&store_root).await.unwrap();
+        let (restarted_store, restarted_access) =
+            goal_retention::open_store(&store_root).await.unwrap();
         assert_eq!(
-            restarted_store.get_run_intent(&restarted_access, &second_run).await.unwrap().unwrap().state,
+            restarted_store
+                .get_run_intent(&restarted_access, &second_run)
+                .await
+                .unwrap()
+                .unwrap()
+                .state,
             IntentState::Dispatched,
         );
         assert_eq!(
-            restarted_store.get_goal_work(&restarted_access, &key).await.unwrap().unwrap().last_attempt,
+            restarted_store
+                .get_goal_work(&restarted_access, &key)
+                .await
+                .unwrap()
+                .unwrap()
+                .last_attempt,
             2,
         );
         let error = match goal_retention::prepare_saved_receiver_run(
-            &restarted, "prepared-receiver", &store_root,
-        ).await {
+            &restarted,
+            "prepared-receiver",
+            &store_root,
+        )
+        .await
+        {
             Err(error) => error,
             Ok(_) => panic!("stopped work prepared another attempt"),
         };
         assert!(error.contains("explicitly paused"), "{error}");
-        let reopened = restarted.chat.sessions.read().await.get("prepared-receiver").cloned().unwrap();
-        let current = restarted_store.get_goal_work(&restarted_access, &key).await.unwrap().unwrap();
+        let reopened = restarted
+            .chat
+            .sessions
+            .read()
+            .await
+            .get("prepared-receiver")
+            .cloned()
+            .unwrap();
+        let current = restarted_store
+            .get_goal_work(&restarted_access, &key)
+            .await
+            .unwrap()
+            .unwrap();
         let resumed = goal_retention::resume_saved_receiver_goal(
-            &restarted, &reopened, &store_root, Some((key.clone(), current.revision)),
-        ).await.unwrap();
+            &restarted,
+            &reopened,
+            &store_root,
+            Some((key.clone(), current.revision)),
+        )
+        .await
+        .unwrap();
         assert_eq!(resumed["attempt"], 3, "{resumed}");
-        assert_eq!(resumed["unreconciled_attempts"], serde_json::json!([2]), "{resumed}");
         assert_eq!(
-            restarted_store.get_run_intent(&restarted_access, &second_run).await.unwrap().unwrap().state,
+            resumed["unreconciled_attempts"],
+            serde_json::json!([2]),
+            "{resumed}"
+        );
+        assert_eq!(
+            restarted_store
+                .get_run_intent(&restarted_access, &second_run)
+                .await
+                .unwrap()
+                .unwrap()
+                .state,
             IntentState::Terminal,
         );
-        let durable = restarted_store.get_goal_work(&restarted_access, &key).await.unwrap().unwrap();
+        let durable = restarted_store
+            .get_goal_work(&restarted_access, &key)
+            .await
+            .unwrap()
+            .unwrap();
         let ledger: Vec<refact_chat_api::GoalLedgerEntry> =
             serde_json::from_value(durable.state["ledger"].clone()).unwrap();
         assert_eq!(
@@ -4976,9 +5884,8 @@ mod tests {
         );
 
         let shutdown_workspace = tempfile::tempdir().unwrap();
-        let shutdown_project = crate::files_correction::canonicalize_normalized_path(
-            shutdown_workspace.path().into(),
-        );
+        let shutdown_project =
+            crate::files_correction::canonicalize_normalized_path(shutdown_workspace.path().into());
         let (shutdown_app, _shutdown_config) = test_app_with_workspace(&shutdown_project).await;
         crate::global_context::tests::install_stamped_caps(
             &shutdown_app.gcx,
@@ -5027,20 +5934,24 @@ mod tests {
         let shutdown_origin = shutdown_receiver.lock().await.execution_abort.clone();
         let entered = Arc::new(tokio::sync::Notify::new());
         let release = Arc::new(tokio::sync::Notify::new());
-        let activation = tokio::spawn(
-            crate::coordination::launch_intents::AFTER_GOAL_INTENT_ADVANCE_COMMIT.scope(
-                (IntentState::Dispatched, entered.clone(), release.clone()),
-                {
-                    let app = shutdown_app.clone();
-                    let receiver = shutdown_receiver.clone();
-                    async move {
-                        goal_retention::activate_prepared_receiver_run(&app, &receiver).await
-                    }
-                },
-            ),
-        );
+        let activation =
+            tokio::spawn(
+                crate::coordination::launch_intents::AFTER_GOAL_INTENT_ADVANCE_COMMIT.scope(
+                    (IntentState::Dispatched, entered.clone(), release.clone()),
+                    {
+                        let app = shutdown_app.clone();
+                        let receiver = shutdown_receiver.clone();
+                        async move {
+                            goal_retention::activate_prepared_receiver_run(&app, &receiver).await
+                        }
+                    },
+                ),
+            );
         entered.notified().await;
-        shutdown_app.runtime.shutdown_flag.store(true, Ordering::Release);
+        shutdown_app
+            .runtime
+            .shutdown_flag
+            .store(true, Ordering::Release);
         release.notify_one();
         let error = match activation.await.unwrap() {
             Err(error) => error,
@@ -5062,7 +5973,10 @@ mod tests {
                 .state,
             IntentState::Acknowledged,
         );
-        assert!(reserve_for_delete(&shutdown_app.chat.sessions, "activation-shutdown-receiver").is_some());
+        assert!(
+            reserve_for_delete(&shutdown_app.chat.sessions, "activation-shutdown-receiver")
+                .is_some()
+        );
         shutdown_store.close().await.unwrap();
     }
 
@@ -5078,43 +5992,75 @@ mod tests {
         let (app, _config) = test_app_with_workspace(&root).await;
         let model = "trusted/model";
         let mut caps = CodeAssistantCaps::default();
-        caps.chat_models.insert(model.into(), Arc::new(ChatModelRecord {
-            base: BaseModelRecord { id: model.into(), enabled: true, ..Default::default() },
-            ..Default::default()
-        }));
+        caps.chat_models.insert(
+            model.into(),
+            Arc::new(ChatModelRecord {
+                base: BaseModelRecord {
+                    id: model.into(),
+                    enabled: true,
+                    ..Default::default()
+                },
+                ..Default::default()
+            }),
+        );
         crate::global_context::tests::install_stamped_caps(
-            &app.gcx, Arc::new(caps), chrono::Utc::now().timestamp() as u64,
-        ).await;
+            &app.gcx,
+            Arc::new(caps),
+            chrono::Utc::now().timestamp() as u64,
+        )
+        .await;
         let (store_root, key) = retain_predecessor_goal(&app).await;
         let (store, access) = goal_retention::open_store(&store_root).await.unwrap();
         let original = store.get_goal_work(&access, &key).await.unwrap().unwrap();
         let mut saved = ChatSession::new("resumed-receiver".into());
         saved.thread.model = model.into();
-        saved.add_message(ChatMessage::new("user".into(), "receiver transcript".into()));
+        saved.add_message(ChatMessage::new(
+            "user".into(),
+            "receiver transcript".into(),
+        ));
         store_and_forget(&app, saved).await;
         let receiver = get_or_create_session_with_trajectory(
-            app.clone(), &app.chat.sessions, "resumed-receiver",
-        ).await.unwrap();
+            app.clone(),
+            &app.chat.sessions,
+            "resumed-receiver",
+        )
+        .await
+        .unwrap();
         trajectories::wait_live_writer_for_test(&app, &receiver).await;
         goal_retention::adopt_for_saved_receiver(
-            &app, &receiver, &store_root, None, &key, original.revision,
-        ).await.unwrap();
+            &app,
+            &receiver,
+            &store_root,
+            None,
+            &key,
+            original.revision,
+        )
+        .await
+        .unwrap();
         let status = |state: &serde_json::Value| {
             serde_json::from_value::<GoalStatus>(state["goal"]["status"].clone()).unwrap()
         };
 
-        let receipt = goal_retention::resume_saved_receiver_goal(&app, &receiver, &store_root, None)
-            .await
-            .unwrap();
+        let receipt =
+            goal_retention::resume_saved_receiver_goal(&app, &receiver, &store_root, None)
+                .await
+                .unwrap();
         assert_eq!(receipt["attempt"], 1);
         assert!(receipt["interrupted_attempt"].is_null());
         let first = {
             let session = receiver.lock().await;
             let goal = session.goal.as_ref().unwrap();
-            assert!(goal.content.contains("Finish the migration"), "{}", goal.content);
+            assert!(
+                goal.content.contains("Finish the migration"),
+                "{}",
+                goal.content
+            );
             assert_eq!(goal.status, GoalStatus::Active);
             assert!(!session.messages.iter().any(|message| {
-                message.content.content_text_only().contains("private predecessor prompt")
+                message
+                    .content
+                    .content_text_only()
+                    .contains("private predecessor prompt")
             }));
             session.project_goal_run.as_ref().unwrap().authority()
         };
@@ -5122,13 +6068,20 @@ mod tests {
         assert_eq!(record.last_attempt, 1);
         assert_eq!(status(&record.state), GoalStatus::Active);
         assert_eq!(
-            store.get_run_intent(&access, &key.run(1)).await.unwrap().unwrap().state,
+            store
+                .get_run_intent(&access, &key.run(1))
+                .await
+                .unwrap()
+                .unwrap()
+                .state,
             IntentState::Acknowledged,
         );
-        assert!(goal_retention::resume_saved_receiver_goal(&app, &receiver, &store_root, None)
-            .await
-            .unwrap_err()
-            .contains("already running"));
+        assert!(
+            goal_retention::resume_saved_receiver_goal(&app, &receiver, &store_root, None)
+                .await
+                .unwrap_err()
+                .contains("already running")
+        );
 
         receiver
             .lock()
@@ -5140,7 +6093,12 @@ mod tests {
         let record = store.get_goal_work(&access, &key).await.unwrap().unwrap();
         assert_eq!(status(&record.state), GoalStatus::Paused);
         assert_eq!(
-            store.get_run_intent(&access, &key.run(1)).await.unwrap().unwrap().state,
+            store
+                .get_run_intent(&access, &key.run(1))
+                .await
+                .unwrap()
+                .unwrap()
+                .state,
             IntentState::Terminal,
         );
         assert!(receiver.lock().await.project_goal_run.is_none());
@@ -5155,11 +6113,27 @@ mod tests {
             "client_request_id": "resume-adopted", "type": "goal_control", "action": "resume",
         }))
         .unwrap();
-        assert!(crate::chat::queue::run_command_for_test(app.clone(), receiver.clone(), resume).await);
-        assert_eq!(store.get_goal_work(&access, &key).await.unwrap().unwrap().last_attempt, 2);
+        assert!(
+            crate::chat::queue::run_command_for_test(app.clone(), receiver.clone(), resume).await
+        );
+        assert_eq!(
+            store
+                .get_goal_work(&access, &key)
+                .await
+                .unwrap()
+                .unwrap()
+                .last_attempt,
+            2
+        );
         assert!(receiver.lock().await.project_goal_run.is_some());
         assert_eq!(
-            receiver.lock().await.messages.iter().filter(|message| message.role == "goal").count(),
+            receiver
+                .lock()
+                .await
+                .messages
+                .iter()
+                .filter(|message| message.role == "goal")
+                .count(),
             1,
         );
         let current = store.get_goal_work(&access, &key).await.unwrap().unwrap();
@@ -5174,18 +6148,32 @@ mod tests {
             session.project_goal_run.take()
         };
         drop(abandoned);
-        let receipt = goal_retention::resume_saved_receiver_goal(&app, &receiver, &store_root, None)
-            .await
-            .unwrap();
+        let receipt =
+            goal_retention::resume_saved_receiver_goal(&app, &receiver, &store_root, None)
+                .await
+                .unwrap();
         assert_eq!(receipt["attempt"], 3);
         assert_eq!(receipt["interrupted_attempt"], 2);
         assert_eq!(
-            store.get_run_intent(&access, &key.run(2)).await.unwrap().unwrap().state,
+            store
+                .get_run_intent(&access, &key.run(2))
+                .await
+                .unwrap()
+                .unwrap()
+                .state,
             IntentState::Terminal,
         );
-        let resumed = receiver.lock().await.messages.iter().rev().find(|message| {
-            message.role == "event" && message.content.content_text_only().contains("interrupted")
-        }).is_some();
+        let resumed = receiver
+            .lock()
+            .await
+            .messages
+            .iter()
+            .rev()
+            .find(|message| {
+                message.role == "event"
+                    && message.content.content_text_only().contains("interrupted")
+            })
+            .is_some();
         assert!(resumed);
         store.close().await.unwrap();
     }
@@ -5207,13 +6195,23 @@ mod tests {
         let model = "trusted/model";
         let install_caps = |app: crate::app_state::AppState| async move {
             let mut caps = CodeAssistantCaps::default();
-            caps.chat_models.insert(model.into(), Arc::new(ChatModelRecord {
-                base: BaseModelRecord { id: model.into(), enabled: true, ..Default::default() },
-                ..Default::default()
-            }));
+            caps.chat_models.insert(
+                model.into(),
+                Arc::new(ChatModelRecord {
+                    base: BaseModelRecord {
+                        id: model.into(),
+                        enabled: true,
+                        ..Default::default()
+                    },
+                    ..Default::default()
+                }),
+            );
             crate::global_context::tests::install_stamped_caps(
-                &app.gcx, Arc::new(caps), chrono::Utc::now().timestamp() as u64,
-            ).await;
+                &app.gcx,
+                Arc::new(caps),
+                chrono::Utc::now().timestamp() as u64,
+            )
+            .await;
         };
 
         // The first engine: the parent owns the goal and has asked a worker for a review.
@@ -5228,10 +6226,16 @@ mod tests {
                 .unwrap();
             let status = response.status();
             let body = hyper::body::to_bytes(response.into_body()).await.unwrap();
-            (status, serde_json::from_slice::<serde_json::Value>(&body).unwrap_or_default())
+            (
+                status,
+                serde_json::from_slice::<serde_json::Value>(&body).unwrap_or_default(),
+            )
         };
         let mut parent = ChatSession::new("predecessor".into());
-        parent.add_message(ChatMessage::new("user".into(), "private predecessor prompt".into()));
+        parent.add_message(ChatMessage::new(
+            "user".into(),
+            "private predecessor prompt".into(),
+        ));
         parent.install_goal("agent", "Finish the migration", true, GoalBudget::default());
         store_and_forget(&app, parent).await;
         // The parent is deleted through the public route; its work stays.
@@ -5246,7 +6250,9 @@ mod tests {
         let key: refact_work_core::WorkKey =
             serde_json::from_value(removed["retained_goal"].clone()).unwrap();
         assert!(
-            trajectories::find_trajectory_path(app.gcx.clone(), "predecessor").await.is_none(),
+            trajectories::find_trajectory_path(app.gcx.clone(), "predecessor")
+                .await
+                .is_none(),
             "the parent is gone"
         );
         let store_root = root.clone();
@@ -5273,11 +6279,18 @@ mod tests {
         .unwrap();
         let mut saved = ChatSession::new("gate-controller".into());
         saved.thread.model = model.into();
-        saved.add_message(ChatMessage::new("user".into(), "take over the migration".into()));
+        saved.add_message(ChatMessage::new(
+            "user".into(),
+            "take over the migration".into(),
+        ));
         store_and_forget(&app, saved).await;
         let controller = get_or_create_session_with_trajectory(
-            app.clone(), &app.chat.sessions, "gate-controller",
-        ).await.unwrap();
+            app.clone(),
+            &app.chat.sessions,
+            "gate-controller",
+        )
+        .await
+        .unwrap();
         trajectories::wait_live_writer_for_test(&app, &controller).await;
         let (store, access) = goal_retention::open_store(&store_root).await.unwrap();
         let retained = store.get_goal_work(&access, &key).await.unwrap().unwrap();
@@ -5298,11 +6311,18 @@ mod tests {
         )
         .await;
         assert_eq!(status, axum::http::StatusCode::OK, "{adopted}");
-        let first = goal_retention::resume_saved_receiver_goal(&app, &controller, &store_root, None)
-            .await
-            .unwrap();
+        let first =
+            goal_retention::resume_saved_receiver_goal(&app, &controller, &store_root, None)
+                .await
+                .unwrap();
         assert_eq!(first["attempt"], 1);
-        let stale = controller.lock().await.project_goal_run.as_ref().unwrap().authority();
+        let stale = controller
+            .lock()
+            .await
+            .project_goal_run
+            .as_ref()
+            .unwrap()
+            .authority();
         trajectories::wait_live_writer_for_test(&app, &controller).await;
 
         // The engine restarts mid-work: its live attempt dies with it, unsettled.
@@ -5318,11 +6338,18 @@ mod tests {
         let (restarted, _config2) = test_app_with_workspace(&root).await;
         install_caps(restarted.clone()).await;
         let controller = get_or_create_session_with_trajectory(
-            restarted.clone(), &restarted.chat.sessions, "gate-controller",
-        ).await.unwrap();
+            restarted.clone(),
+            &restarted.chat.sessions,
+            "gate-controller",
+        )
+        .await
+        .unwrap();
         {
             let session = controller.lock().await;
-            assert!(session.project_goal_run.is_none(), "a restart never resumes on its own");
+            assert!(
+                session.project_goal_run.is_none(),
+                "a restart never resumes on its own"
+            );
             assert_eq!(
                 session.goal.as_ref().map(|goal| goal.status),
                 Some(GoalStatus::Paused),
@@ -5332,12 +6359,18 @@ mod tests {
         // The new controller finds the outstanding request the way chats.requests does: by the
         // work it directs now, re-checked against the store, never by the departed parent's ID.
         assert_eq!(
-            goal_retention::directed_work(&restarted, &store_root, "gate-controller").await.unwrap(),
+            goal_retention::directed_work(&restarted, &store_root, "gate-controller")
+                .await
+                .unwrap(),
             Some(work.clone()),
         );
-        let outstanding = crate::chat::mail::for_work(&store_root, &work).await.unwrap();
+        let outstanding = crate::chat::mail::for_work(&store_root, &work)
+            .await
+            .unwrap();
         assert!(
-            outstanding.iter().any(|record| record.id == request.id && record.status.is_open()),
+            outstanding
+                .iter()
+                .any(|record| record.id == request.id && record.status.is_open()),
             "the outstanding request survives the parent and the restart"
         );
         assert!(
@@ -5345,19 +6378,29 @@ mod tests {
             "private mail to the departed parent is not forwarded"
         );
         assert_eq!(
-            goal_retention::work_controller(&store_root, &work).await.unwrap().as_deref(),
+            goal_retention::work_controller(&store_root, &work)
+                .await
+                .unwrap()
+                .as_deref(),
             Some("gate-controller"),
             "the worker's answer routes to the new controller"
         );
 
-        let second = goal_retention::resume_saved_receiver_goal(&restarted, &controller, &store_root, None)
-            .await
-            .unwrap();
+        let second =
+            goal_retention::resume_saved_receiver_goal(&restarted, &controller, &store_root, None)
+                .await
+                .unwrap();
         assert_eq!(second["attempt"], 2);
-        assert_eq!(second["interrupted_attempt"], 1, "the interrupted attempt is reported, not replayed");
+        assert_eq!(
+            second["interrupted_attempt"], 1,
+            "the interrupted attempt is reported, not replayed"
+        );
         let current = store.get_goal_work(&access, &key).await.unwrap().unwrap();
         assert!(
-            stale.update_state(current.revision.state, current.state.clone()).await.is_err(),
+            stale
+                .update_state(current.revision.state, current.state.clone())
+                .await
+                .is_err(),
             "a late result from the wrong attempt cannot write the goal"
         );
 
@@ -5384,17 +6427,25 @@ mod tests {
                 "fact".to_string(),
                 serde_json::json!({"kind": "handed_off", "open_gaps": [format!("awaiting reply to {}", request.id)]}),
             )]);
-            crate::tools::tool_update_goal::ToolUpdateGoal { config_path: String::new() }
-                .tool_execute(ccx, &"handoff-call".to_string(), &args)
-                .await
-                .unwrap();
+            crate::tools::tool_update_goal::ToolUpdateGoal {
+                config_path: String::new(),
+            }
+            .tool_execute(ccx, &"handoff-call".to_string(), &args)
+            .await
+            .unwrap();
         }
         let facts = super::super::goal_role::work_facts(controller.lock().await.goal.as_ref());
-        assert!(facts["handed_off"]["open_gaps"][0].as_str().unwrap().contains(&request.id));
+        assert!(facts["handed_off"]["open_gaps"][0]
+            .as_str()
+            .unwrap()
+            .contains(&request.id));
         assert!(facts.get("verified_on_target").is_none());
         let finished = store.get_goal_work(&access, &key).await.unwrap().unwrap();
         assert_eq!(finished.state["goal"]["status"], "paused");
-        assert_eq!(finished.controller_chat_id.as_deref(), Some("gate-controller"));
+        assert_eq!(
+            finished.controller_chat_id.as_deref(),
+            Some("gate-controller")
+        );
         store.close().await.unwrap();
     }
 
@@ -6295,8 +7346,7 @@ mod tests {
         let mut events = session.lock().await.subscribe();
         let (_, release, mut waits, processor) = start_selected_goal_wake(&app, &session).await;
         let reservation =
-            crate::chat::transition_reservation::reserve_transition_for_test(session.clone())
-                .await;
+            crate::chat::transition_reservation::reserve_transition_for_test(session.clone()).await;
         release.notify_one();
         tokio::time::timeout(Duration::from_secs(10), async {
             tokio::select! {

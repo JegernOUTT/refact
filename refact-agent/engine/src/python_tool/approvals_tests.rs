@@ -653,7 +653,6 @@ async fn wire_preview_is_bounded_but_broker_retains_full_arguments() {
         .unwrap();
 }
 
-
 #[tokio::test]
 async fn approval_has_no_command_when_policy_repeats_tool_name() {
     tokio::time::timeout(std::time::Duration::from_secs(10), async {
@@ -683,7 +682,6 @@ async fn approval_has_no_command_when_policy_repeats_tool_name() {
     .await
     .unwrap();
 }
-
 
 fn protected_ask() -> ApprovalAsk {
     let mut request = ask(true);

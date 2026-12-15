@@ -25,5 +25,4 @@ pub struct CodeLensCache {
     pub store: HashMap<String, CodeLensCacheEntry>,
 }
 
-impl CodeLensCache {
-}
+impl CodeLensCache {}

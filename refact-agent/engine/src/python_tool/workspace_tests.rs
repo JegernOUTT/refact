@@ -58,8 +58,13 @@ async fn terminal_run_metadata_refuses_a_nonregular_destination() {
     std::fs::create_dir(&path).unwrap();
     std::fs::write(&retained, "keep me").unwrap();
 
-    let error = write_terminal_run_json(temp.path(), b"{}").await.unwrap_err();
-    assert!(error.starts_with("Destination is not a regular file:"), "{error}");
+    let error = write_terminal_run_json(temp.path(), b"{}")
+        .await
+        .unwrap_err();
+    assert!(
+        error.starts_with("Destination is not a regular file:"),
+        "{error}"
+    );
     assert_eq!(std::fs::read_to_string(retained).unwrap(), "keep me");
     assert_no_run_staging_files(temp.path());
 }
@@ -73,17 +78,24 @@ async fn terminal_run_metadata_cancellation_after_staging_does_not_publish() {
     std::fs::create_dir_all(&run).unwrap();
     let path = run.join("run.json");
     write_running_run_json(&run, "cancelled", 42, false, &serde_json::Value::Null)
-        .await.unwrap();
+        .await
+        .unwrap();
     let staged = arm_pause(&run, "terminal_run_staged");
     let worker = tokio::spawn(async move {
         let mut abandoned = FailedRunGuard::new(run.clone(), "cancelled".into(), 42, false);
-        write_terminal_run_json(&run, br#"{"status":"completed"}"#).await.unwrap();
+        write_terminal_run_json(&run, br#"{"status":"completed"}"#)
+            .await
+            .unwrap();
         abandoned.disarm();
     });
     staged.reached().await;
     let dir = path.parent().unwrap();
     assert!(std::fs::read_dir(dir).unwrap().any(|entry| {
-        entry.unwrap().file_name().to_string_lossy().starts_with("run.tmp.")
+        entry
+            .unwrap()
+            .file_name()
+            .to_string_lossy()
+            .starts_with("run.tmp.")
     }));
     worker.abort();
     assert!(worker.await.unwrap_err().is_cancelled());
@@ -187,10 +199,7 @@ fn workspace(root: &std::path::Path, id: &str) -> PythonWorkspace {
 async fn snapshot(ws: &PythonWorkspace) -> std::path::PathBuf {
     record(ws, false).await
 }
-async fn record(
-    ws: &PythonWorkspace,
-    variables_truncated: bool,
-) -> std::path::PathBuf {
+async fn record(ws: &PythonWorkspace, variables_truncated: bool) -> std::path::PathBuf {
     ws.ensure_dirs().await.unwrap();
     let generation = ws.new_generation_path();
     fs::write(&generation, b"trusted dump").await.unwrap();
@@ -341,8 +350,6 @@ async fn fork_copies_state_and_artifacts_and_resigns_hmac() {
     assert!(!dst.run_dir("run").exists());
 }
 
-
-
 #[tokio::test]
 async fn fork_copies_workspace_state_and_artifacts() {
     let temp = crate::test_paths::tempdir();
@@ -361,7 +368,6 @@ async fn fork_copies_workspace_state_and_artifacts() {
         b"artifact"
     );
 }
-
 
 #[tokio::test]
 async fn delete_for_chat_removes_workspace() {
@@ -525,7 +531,6 @@ async fn quota_never_deletes_active_or_recent_runs() {
     assert!(ws.run_dir("recent").exists());
 }
 
-
 #[tokio::test]
 async fn quota_discovers_only_owned_storage_roots() {
     let temp = crate::test_paths::tempdir();
@@ -581,7 +586,6 @@ async fn quota_discovers_only_owned_storage_roots() {
     }
 }
 
-
 #[tokio::test]
 async fn variable_truncation_metadata_survives_persistence() {
     let temp = crate::test_paths::tempdir();
@@ -598,10 +602,7 @@ async fn workspace_path_matches_later_saved_trajectory_folder() {
         .await
         .unwrap();
     let session = app.chat.sessions.read().await["python-test"].clone();
-    crate::chat::trajectories::maybe_save_trajectory_background(
-        app.clone(),
-        session,
-    );
+    crate::chat::trajectories::maybe_save_trajectory_background(app.clone(), session);
     let after = PythonWorkspace::for_chat(&app, "python-test")
         .await
         .unwrap();
@@ -747,5 +748,4 @@ async fn a_fork_of_a_busy_source_leaves_out_artifacts_the_run_may_be_writing() {
     assert_eq!(outcome.artifacts_skipped, 1);
     assert!(dst.artifacts_dir().join("old.txt").exists());
     assert!(!dst.artifacts_dir().join("new.txt").exists());
-
 }

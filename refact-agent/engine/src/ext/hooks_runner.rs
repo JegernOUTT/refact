@@ -495,7 +495,9 @@ pub fn source_trust(source: &CommandSource, trusted_projects: &[String]) -> Hook
         CommandSource::BuiltinRefact
         | CommandSource::GlobalAgents
         | CommandSource::ProjectAgents(_)
-        | CommandSource::AdditionalSkills { .. } => HookTrust::UntrustedProject,
+        | CommandSource::AdditionalSkills {
+            ..
+        } => HookTrust::UntrustedProject,
     }
 }
 
@@ -509,7 +511,9 @@ pub fn source_label(source: &CommandSource) -> String {
         CommandSource::BuiltinRefact
         | CommandSource::GlobalAgents
         | CommandSource::ProjectAgents(_)
-        | CommandSource::AdditionalSkills { .. } => "skill-only source".to_string(),
+        | CommandSource::AdditionalSkills {
+            ..
+        } => "skill-only source".to_string(),
     }
 }
 
@@ -764,7 +768,9 @@ fn record_control_activity(
             crate::ext::hooks_catalog::record_hook_activity(&app.gcx, project, record);
         }
     }
-    hook_activity().record(control_activity(event, tool, configs, outcomes, trusted, decision));
+    hook_activity().record(control_activity(
+        event, tool, configs, outcomes, trusted, decision,
+    ));
 }
 
 /// Records what the observation hooks of one event did: all of it in the global hook log, and in
@@ -793,7 +799,9 @@ fn record_observation_activity(
             crate::ext::hooks_catalog::record_hook_activity(&app.gcx, project, record);
         }
     }
-    hook_activity().record(observation_activity(event, tool, configs, outcomes, trusted));
+    hook_activity().record(observation_activity(
+        event, tool, configs, outcomes, trusted,
+    ));
 }
 
 /// Drops the compiled hooks so the next tool call reads the hooks files again.
@@ -1215,7 +1223,9 @@ pub fn hook_source_allowed(source: &CommandSource, trusted_projects: &[String]) 
         | CommandSource::InstalledPlugin(_)
         | CommandSource::GlobalAgents
         | CommandSource::ProjectAgents(_)
-        | CommandSource::AdditionalSkills { .. } => false,
+        | CommandSource::AdditionalSkills {
+            ..
+        } => false,
     }
 }
 
@@ -1440,11 +1450,19 @@ impl PromptHookMetadataCache {
         self.wake.notify_one();
     }
 
-    fn get_or_load(&self, project: Option<&Path>, config: &HooksConfig, config_dir: &Path, claude: Option<PathBuf>) -> Result<Arc<PromptHookMetadata>, &'static str> {
+    fn get_or_load(
+        &self,
+        project: Option<&Path>,
+        config: &HooksConfig,
+        config_dir: &Path,
+        claude: Option<PathBuf>,
+    ) -> Result<Arc<PromptHookMetadata>, &'static str> {
         let project = project.map(Path::to_path_buf);
         let generation = {
             let data = self.entries.lock().map_err(|_| STALE_PROMPT_HOOK_SCOPE)?;
-            if let Some(snapshot) = data.1.get(&project) { return Ok(snapshot.clone()); }
+            if let Some(snapshot) = data.1.get(&project) {
+                return Ok(snapshot.clone());
+            }
             data.0
         };
         let loaded =
@@ -1482,10 +1500,15 @@ impl PromptHookMetadataCache {
     }
 }
 
-pub(crate) fn warm_prompt_hook_at_open(gcx: &crate::global_context::SharedGlobalContext, project: Option<PathBuf>) {
+pub(crate) fn warm_prompt_hook_at_open(
+    gcx: &crate::global_context::SharedGlobalContext,
+    project: Option<PathBuf>,
+) {
     let gcx = gcx.clone();
     tokio::task::spawn_blocking(move || {
-        if gcx.shutdown.is_cancelled() { return; }
+        if gcx.shutdown.is_cancelled() {
+            return;
+        }
         // Mirrors capture: a pinned project is used whether or not it is a workspace folder.
         let root = match project {
             Some(project) => Some(dunce::canonicalize(&project).unwrap_or(project)),
@@ -1498,7 +1521,12 @@ pub(crate) fn warm_prompt_hook_at_open(gcx: &crate::global_context::SharedGlobal
             }
         };
         let claude = gcx.prompt_hook_metadata.global_claude();
-        let _ = gcx.prompt_hook_metadata.get_or_load(root.as_deref(), &gcx.hooks_config, &gcx.config_dir, claude);
+        let _ = gcx.prompt_hook_metadata.get_or_load(
+            root.as_deref(),
+            &gcx.hooks_config,
+            &gcx.config_dir,
+            claude,
+        );
     });
 }
 
@@ -1522,15 +1550,34 @@ pub(crate) fn start_prompt_hook_warming(gcx: &crate::global_context::SharedGloba
                 }
                 _ = cache.wake.notified() => {},
             }
-            let Some(gcx) = weak.upgrade() else { return; };
+            let Some(gcx) = weak.upgrade() else {
+                return;
+            };
             let _ = tokio::task::spawn_blocking(move || {
-                let roots = gcx.documents_state.workspace_folders.lock().unwrap_or_else(|e| e.into_inner()).clone();
-                let roots = crate::files_correction::project_dirs_for_unscoped_paths(&gcx.cache_dir, &roots);
+                let roots = gcx
+                    .documents_state
+                    .workspace_folders
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .clone();
+                let roots = crate::files_correction::project_dirs_for_unscoped_paths(
+                    &gcx.cache_dir,
+                    &roots,
+                );
                 let claude = gcx.prompt_hook_metadata.global_claude();
-                for project in std::iter::once(None).chain(roots.iter().map(|root| Some(root.as_path()))).take(32) {
-                    let _ = gcx.prompt_hook_metadata.get_or_load(project, &gcx.hooks_config, &gcx.config_dir, claude.clone());
+                for project in std::iter::once(None)
+                    .chain(roots.iter().map(|root| Some(root.as_path())))
+                    .take(32)
+                {
+                    let _ = gcx.prompt_hook_metadata.get_or_load(
+                        project,
+                        &gcx.hooks_config,
+                        &gcx.config_dir,
+                        claude.clone(),
+                    );
                 }
-            }).await;
+            })
+            .await;
         }
     });
 }
@@ -1589,7 +1636,10 @@ fn load_prompt_hook_files(
             }
         }
     }
-    Ok(PromptHookMetadata { files, hooks })
+    Ok(PromptHookMetadata {
+        files,
+        hooks,
+    })
 }
 
 /// One config file's hooks, committed for its path unless a later observation of it already
@@ -1980,7 +2030,10 @@ impl PromptHookCheck {
     }
 }
 
-async fn prompt_hook_cancelled(cancellation: &PromptHookCancellation, shutdown: &CancellationToken) {
+async fn prompt_hook_cancelled(
+    cancellation: &PromptHookCancellation,
+    shutdown: &CancellationToken,
+) {
     tokio::select! {
         _ = cancellation.token.cancelled() => (),
         _ = shutdown.cancelled() => (),
@@ -3143,7 +3196,9 @@ where
         match PromptHookChild::spawn(cmd) {
             Ok(child) => child,
             Err(error) => {
-                return Ok(RawHookOutcome::Failed(format!("failed to spawn prompt hook: {error}")))
+                return Ok(RawHookOutcome::Failed(format!(
+                    "failed to spawn prompt hook: {error}"
+                )))
             }
         }
     };
@@ -3699,7 +3754,10 @@ mod tests {
 
     fn worktree_checkout_paths(cache_dir: &Path, source: &Path) -> (PathBuf, PathBuf) {
         let hash = refact_worktrees::service::project_hash_for_path(source);
-        let root = cache_dir.join("worktrees").join(hash).join("prompt-hook-test");
+        let root = cache_dir
+            .join("worktrees")
+            .join(hash)
+            .join("prompt-hook-test");
         (root, source.to_path_buf())
     }
 
@@ -3715,13 +3773,19 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let path = dunce::canonicalize(dir.path()).unwrap();
         let cache = PromptHookMetadataCache::default();
-        let config = HooksConfig { enabled: true, ..HooksConfig::default() };
+        let config = HooksConfig {
+            enabled: true,
+            ..HooksConfig::default()
+        };
         let absent = cache.get_or_load(None, &config, &path, None).unwrap();
         assert!(absent.hooks.is_empty());
         assert_eq!(absent.files.len(), 1);
         assert!(absent.files[0].1.is_none());
         write_prompt_config(&path, &["echo new"]);
-        assert!(Arc::ptr_eq(&absent, &cache.get_or_load(None, &config, &path, None).unwrap()));
+        assert!(Arc::ptr_eq(
+            &absent,
+            &cache.get_or_load(None, &config, &path, None).unwrap()
+        ));
         cache.changed();
         let installed = cache.get_or_load(None, &config, &path, None).unwrap();
         assert_eq!(installed.hooks.len(), 1);
@@ -3813,11 +3877,7 @@ mod tests {
 
         fs::remove_file(&root).unwrap();
         fs::create_dir_all(&root).unwrap();
-        write_worktree_registration(
-            &app.paths.cache_dir,
-            &source,
-            b"{malformed registry",
-        );
+        write_worktree_registration(&app.paths.cache_dir, &source, b"{malformed registry");
         assert_eq!(
             capture(root).await.err(),
             Some(PromptHookCaptureError::UnresolvedRegistration)
@@ -3918,13 +3978,9 @@ mod tests {
         let roots = &app.workspace.documents_state.workspace_folders;
         *roots.lock().unwrap() = vec![root.join("unrelated")];
         assert_eq!(
-            run_pinned_prompt_hooks(
-                app.clone(),
-                view,
-                payload,
-                std::future::ready(()),
-                || std::future::ready(Some(()))
-            )
+            run_pinned_prompt_hooks(app.clone(), view, payload, std::future::ready(()), || {
+                std::future::ready(Some(()))
+            })
             .await,
             ControlVerdict::Deny("blocked".into())
         );
@@ -3970,8 +4026,12 @@ mod tests {
             let run = super::run_pinned_prompt_hooks(
                 app.clone(),
                 view,
-                HookPayload::new(&HookEvent::UserPromptSubmit, "busy-early".into(), String::new())
-                    .with_user_prompt("exact submitted prompt".into()),
+                HookPayload::new(
+                    &HookEvent::UserPromptSubmit,
+                    "busy-early".into(),
+                    String::new(),
+                )
+                .with_user_prompt("exact submitted prompt".into()),
                 async { started.store(true, Ordering::Relaxed) },
                 || async {
                     if started.load(Ordering::Relaxed) {
@@ -3997,7 +4057,10 @@ mod tests {
                     serde_json::from_slice(&fs::read(&received_path).unwrap()).unwrap();
                 assert_eq!(received["user_prompt"], "exact submitted prompt");
             } else {
-                assert!(!received_path.exists(), "stale authority must prevent launch");
+                assert!(
+                    !received_path.exists(),
+                    "stale authority must prevent launch"
+                );
             }
         }
     }
@@ -6398,9 +6461,16 @@ mod tests {
             source,
             ..make_hook_config(HookEvent::PreToolUse, None, "hook")
         };
-        let global = [hook(CommandSource::GlobalRefact), hook(CommandSource::GlobalClaude)];
+        let global = [
+            hook(CommandSource::GlobalRefact),
+            hook(CommandSource::GlobalClaude),
+        ];
         assert_eq!(counted_hooks(&global, &project, load), [0, 1]);
-        assert_eq!(loads.load(Ordering::Relaxed), 0, "global hooks need no mappings");
+        assert_eq!(
+            loads.load(Ordering::Relaxed),
+            0,
+            "global hooks need no mappings"
+        );
         let mixed = [
             hook(CommandSource::GlobalRefact),
             hook(CommandSource::ProjectRefact(own.clone())),
@@ -6408,7 +6478,11 @@ mod tests {
             hook(CommandSource::ProjectRefact(other.clone())),
         ];
         assert_eq!(counted_hooks(&mixed, &project, load), [0, 1, 2]);
-        assert_eq!(loads.load(Ordering::Relaxed), 1, "read once for all the project hooks");
+        assert_eq!(
+            loads.load(Ordering::Relaxed),
+            1,
+            "read once for all the project hooks"
+        );
     }
 
     #[tokio::test]

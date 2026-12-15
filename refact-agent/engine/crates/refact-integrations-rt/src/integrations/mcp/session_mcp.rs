@@ -8,11 +8,14 @@ use tokio::task::{AbortHandle, JoinHandle};
 use rmcp::{RoleClient, service::RunningService};
 use rmcp::handler::client::ClientHandler;
 use rmcp::model::{
-    Tool as McpTool, Resource as McpResource, Prompt as McpPrompt, ServerPeerInfo, ClientConfig, ProtocolVersion,
-    ClientCapabilities, ElicitRequestParams, ElicitResult, ElicitationAction,
+    Tool as McpTool, Resource as McpResource, Prompt as McpPrompt, ServerPeerInfo, ClientConfig,
+    ProtocolVersion, ClientCapabilities, ElicitRequestParams, ElicitResult, ElicitationAction,
     ElicitationCapability, ProgressNotificationParam,
 };
-#[expect(deprecated, reason = "MCP SEP-2577 deprecates sampling, roots and logging without a replacement; the client keeps serving servers that use them")]
+#[expect(
+    deprecated,
+    reason = "MCP SEP-2577 deprecates sampling, roots and logging without a replacement; the client keeps serving servers that use them"
+)]
 use rmcp::model::{ListRootsResult, LoggingMessageNotificationParam, Root};
 use rmcp::service::{Peer, RequestContext, NotificationContext};
 use tokio::time::{timeout, sleep, Duration};
@@ -140,36 +143,51 @@ impl McpClientHandler {
 
     pub(super) async fn oauth_login_pending(&self) -> bool {
         let mut session = self.session_arc.lock().await;
-        session.as_any_mut().downcast_mut::<SessionMCP>().is_some_and(|mcp| {
-            mcp.accepts_native_peer(&self.peer_arc) && matches!(
-                mcp.auth_status,
-                MCPAuthStatus::NeedsLogin | MCPAuthStatus::NeedsReauth
-            )
-        })
+        session
+            .as_any_mut()
+            .downcast_mut::<SessionMCP>()
+            .is_some_and(|mcp| {
+                mcp.accepts_native_peer(&self.peer_arc)
+                    && matches!(
+                        mcp.auth_status,
+                        MCPAuthStatus::NeedsLogin | MCPAuthStatus::NeedsReauth
+                    )
+            })
     }
 }
 
 impl RuntimeOAuthChallenge {
     pub(super) async fn observe(&self, status: u16, header: Option<&str>) {
-        let challenge = header.and_then(parse_www_authenticate)
+        let challenge = header
+            .and_then(parse_www_authenticate)
             .filter(|value| value.scheme.eq_ignore_ascii_case("bearer"));
-        if status != 401 && !(status == 403 && challenge.as_ref()
-            .is_some_and(|value| value.error.as_deref() == Some("insufficient_scope"))) {
+        if status != 401
+            && !(status == 403
+                && challenge
+                    .as_ref()
+                    .is_some_and(|value| value.error.as_deref() == Some("insufficient_scope")))
+        {
             return;
         }
         let (Some(session), Some(peer)) = (self.session.upgrade(), self.peer.upgrade()) else {
             return;
         };
         let mut locked = session.lock().await;
-        let Some(mcp) = locked.as_any_mut().downcast_mut::<SessionMCP>()
-            .filter(|mcp| mcp.accepts_native_peer(&peer) && mcp.accepts_status_epoch(mcp.lifecycle_epoch))
+        let Some(mcp) = locked
+            .as_any_mut()
+            .downcast_mut::<SessionMCP>()
+            .filter(|mcp| {
+                mcp.accepts_native_peer(&peer) && mcp.accepts_status_epoch(mcp.lifecycle_epoch)
+            })
         else {
             return;
         };
         if matches!(mcp.auth_status, MCPAuthStatus::NeedsReauth) && mcp.oauth_probe.is_some() {
             return;
         }
-        let scopes = challenge.as_ref().and_then(|c| c.scope.as_deref())
+        let scopes = challenge
+            .as_ref()
+            .and_then(|c| c.scope.as_deref())
             .map(|scopes| scopes.split_whitespace().map(str::to_owned).collect())
             .unwrap_or_default();
         mcp.oauth_probe = Some(MCPAuthProbeResult {
@@ -180,7 +198,11 @@ impl RuntimeOAuthChallenge {
             http_status: Some(status),
             discovery_error: None,
         });
-        mcp.set_status(mcp.lifecycle_epoch, Some(MCPConnectionStatus::NeedsAuth), Some(MCPAuthStatus::NeedsReauth));
+        mcp.set_status(
+            mcp.lifecycle_epoch,
+            Some(MCPConnectionStatus::NeedsAuth),
+            Some(MCPAuthStatus::NeedsReauth),
+        );
     }
 }
 
@@ -276,7 +298,10 @@ pub fn redact_sensitive_json(value: &serde_json::Value) -> serde_json::Value {
     }
 }
 
-#[expect(deprecated, reason = "MCP SEP-2577 deprecates sampling, roots and logging without a replacement; the client keeps serving servers that use them")]
+#[expect(
+    deprecated,
+    reason = "MCP SEP-2577 deprecates sampling, roots and logging without a replacement; the client keeps serving servers that use them"
+)]
 impl ClientHandler for McpClientHandler {
     fn get_info(&self) -> ClientConfig {
         let mut info = ClientConfig::default();
@@ -288,9 +313,11 @@ impl ClientHandler for McpClientHandler {
             .enable_sampling()
             .enable_roots()
             .build();
-        capabilities.elicitation = Some(ElicitationCapability::default()
-            .with_form(rmcp::model::FormElicitationCapability::default())
-            .with_url(rmcp::model::UrlElicitationCapability::default()));
+        capabilities.elicitation = Some(
+            ElicitationCapability::default()
+                .with_form(rmcp::model::FormElicitationCapability::default())
+                .with_url(rmcp::model::UrlElicitationCapability::default()),
+        );
         info.capabilities = capabilities;
         info
     }
@@ -312,7 +339,9 @@ impl ClientHandler for McpClientHandler {
                     None,
                 ));
             }
-            let gcx = gcx_weak.upgrade().ok_or_else(|| rmcp::ErrorData::internal_error("MCP engine unavailable", None))?;
+            let gcx = gcx_weak
+                .upgrade()
+                .ok_or_else(|| rmcp::ErrorData::internal_error("MCP engine unavailable", None))?;
             let (config_path, policy, already_approved) = {
                 let mut session_locked = session_arc.lock().await;
                 match session_locked.as_any_mut().downcast_mut::<SessionMCP>() {
@@ -326,10 +355,7 @@ impl ClientHandler for McpClientHandler {
                         s.sampling_session_approved,
                     ),
                     _ => {
-                        return Err(rmcp::ErrorData::internal_error(
-                            "Stale MCP callback",
-                            None,
-                        ));
+                        return Err(rmcp::ErrorData::internal_error("Stale MCP callback", None));
                     }
                 }
             };
@@ -368,8 +394,15 @@ impl ClientHandler for McpClientHandler {
                             })
                             .unwrap_or_default();
                         let mut guard = session_arc.lock().await;
-                        if !guard.as_any_mut().downcast_mut::<SessionMCP>().is_some_and(|s| s.accepts_native_peer(&self.peer_arc)) {
-                            return Err(rmcp::ErrorData::internal_error("Stale MCP callback", None));
+                        if !guard
+                            .as_any_mut()
+                            .downcast_mut::<SessionMCP>()
+                            .is_some_and(|s| s.accepts_native_peer(&self.peer_arc))
+                        {
+                            return Err(rmcp::ErrorData::internal_error(
+                                "Stale MCP callback",
+                                None,
+                            ));
                         }
                         let (_, rx) = super::mcp_interactions::create_mcp_interaction(
                             &gcx,
@@ -380,7 +413,10 @@ impl ClientHandler for McpClientHandler {
                                 preview,
                             },
                         )
-                        .await.ok_or_else(|| rmcp::ErrorData::internal_error("MCP approval queue unavailable", None))?;
+                        .await
+                        .ok_or_else(|| {
+                            rmcp::ErrorData::internal_error("MCP approval queue unavailable", None)
+                        })?;
                         drop(guard);
                         add_log_entry(
                             logs.clone(),
@@ -409,8 +445,15 @@ impl ClientHandler for McpClientHandler {
                         )
                         .await;
                         let mut session_locked = session_arc.lock().await;
-                        let Some(s) = session_locked.as_any_mut().downcast_mut::<SessionMCP>().filter(|s| s.accepts_native_peer(&self.peer_arc)) else {
-                            return Err(rmcp::ErrorData::internal_error("MCP session changed during approval", None));
+                        let Some(s) = session_locked
+                            .as_any_mut()
+                            .downcast_mut::<SessionMCP>()
+                            .filter(|s| s.accepts_native_peer(&self.peer_arc))
+                        else {
+                            return Err(rmcp::ErrorData::internal_error(
+                                "MCP session changed during approval",
+                                None,
+                            ));
                         };
                         s.sampling_session_approved = true;
                     }
@@ -418,9 +461,14 @@ impl ClientHandler for McpClientHandler {
             }
 
             let mut locked = session_arc.lock().await;
-            if !locked.as_any_mut().downcast_mut::<SessionMCP>().is_some_and(|s|
-                s.accepts_native_peer(&self.peer_arc) && super::event_state::path_is_admitted(&gcx, &config_path)
-            ) {
+            if !locked
+                .as_any_mut()
+                .downcast_mut::<SessionMCP>()
+                .is_some_and(|s| {
+                    s.accepts_native_peer(&self.peer_arc)
+                        && super::event_state::path_is_admitted(&gcx, &config_path)
+                })
+            {
                 return Err(rmcp::ErrorData::internal_error("Stale MCP callback", None));
             }
             drop(locked);
@@ -477,7 +525,9 @@ impl ClientHandler for McpClientHandler {
                     None,
                 ));
             }
-            let gcx = gcx.upgrade().ok_or_else(|| rmcp::ErrorData::internal_error("MCP engine unavailable", None))?;
+            let gcx = gcx
+                .upgrade()
+                .ok_or_else(|| rmcp::ErrorData::internal_error("MCP engine unavailable", None))?;
             let kind = match &request {
                 ElicitRequestParams::FormElicitationParams {
                     message,
@@ -500,7 +550,12 @@ impl ClientHandler for McpClientHandler {
                     url: Some(url.clone()),
                     elicitation_id: Some(elicitation_id.clone()),
                 },
-                _ => return Err(rmcp::ErrorData::invalid_params("Unsupported elicitation mode", None)),
+                _ => {
+                    return Err(rmcp::ErrorData::invalid_params(
+                        "Unsupported elicitation mode",
+                        None,
+                    ))
+                }
             };
             add_log_entry(
                 logs.clone(),
@@ -509,12 +564,19 @@ impl ClientHandler for McpClientHandler {
             .await;
             tracing::info!("MCP elicitation request from {}", debug_name);
             let mut guard = session_arc.lock().await;
-            let Some(session) = guard.as_any_mut().downcast_mut::<SessionMCP>().filter(|s| s.accepts_native_peer(&self.peer_arc)) else {
+            let Some(session) = guard
+                .as_any_mut()
+                .downcast_mut::<SessionMCP>()
+                .filter(|s| s.accepts_native_peer(&self.peer_arc))
+            else {
                 return Err(rmcp::ErrorData::internal_error("Stale MCP callback", None));
             };
             let config_path = session.config_path.clone();
             let (_, rx) = super::mcp_interactions::create_mcp_interaction(&gcx, &config_path, kind)
-                .await.ok_or_else(|| rmcp::ErrorData::internal_error("MCP approval queue unavailable", None))?;
+                .await
+                .ok_or_else(|| {
+                    rmcp::ErrorData::internal_error("MCP approval queue unavailable", None)
+                })?;
             drop(guard);
             let response = super::mcp_interactions::wait_for_mcp_interaction_response(
                 rx,
@@ -527,9 +589,14 @@ impl ClientHandler for McpClientHandler {
             )
             .await;
             let mut guard = session_arc.lock().await;
-            if !guard.as_any_mut().downcast_mut::<SessionMCP>().is_some_and(|s|
-                s.accepts_native_peer(&self.peer_arc) && super::event_state::path_is_admitted(&gcx, &config_path)
-            ) {
+            if !guard
+                .as_any_mut()
+                .downcast_mut::<SessionMCP>()
+                .is_some_and(|s| {
+                    s.accepts_native_peer(&self.peer_arc)
+                        && super::event_state::path_is_admitted(&gcx, &config_path)
+                })
+            {
                 return Ok(ElicitResult::new(ElicitationAction::Decline));
             }
             let action = match response.action.as_str() {
@@ -566,7 +633,11 @@ impl ClientHandler for McpClientHandler {
                 updated_at_ms: now_ms,
             };
             let mut session_locked = session_arc.lock().await;
-            if let Some(s) = session_locked.as_any_mut().downcast_mut::<SessionMCP>().filter(|s| s.accepts_native_peer(&self.peer_arc)) {
+            if let Some(s) = session_locked
+                .as_any_mut()
+                .downcast_mut::<SessionMCP>()
+                .filter(|s| s.accepts_native_peer(&self.peer_arc))
+            {
                 upsert_progress(&mut s.active_progress, info);
                 s.publish_event_state(false);
             }
@@ -942,7 +1013,11 @@ pub struct SessionMCP {
     pub lifecycle_epoch: u64,
     native_status: NativeMcpStatusPublisher,
     callback_peer: Weak<AMutex<Option<Peer<RoleClient>>>>,
-    event_owner: Option<(Weak<GlobalContext>, uuid::Uuid, Option<super::event_state::LogRegistration>)>,
+    event_owner: Option<(
+        Weak<GlobalContext>,
+        uuid::Uuid,
+        Option<super::event_state::LogRegistration>,
+    )>,
     pub logs: Arc<AMutex<Vec<String>>>,
     pub stderr_file_path: Option<PathBuf>,
     pub stderr_cursor: Arc<AMutex<u64>>,
@@ -1119,12 +1194,21 @@ mod tests {
         let epoch = state.lifecycle_epoch;
         assert!(state.register_native_peer(epoch, &old_peer));
         assert!(state.register_native_peer(epoch, &current_peer));
-        let session: Arc<AMutex<Box<dyn IntegrationSession>>> = Arc::new(AMutex::new(Box::new(state)));
-        let stale = RuntimeOAuthChallenge { session: Arc::downgrade(&session), peer: Arc::downgrade(&old_peer) };
-        let current = RuntimeOAuthChallenge { session: Arc::downgrade(&session), peer: Arc::downgrade(&current_peer) };
+        let session: Arc<AMutex<Box<dyn IntegrationSession>>> =
+            Arc::new(AMutex::new(Box::new(state)));
+        let stale = RuntimeOAuthChallenge {
+            session: Arc::downgrade(&session),
+            peer: Arc::downgrade(&old_peer),
+        };
+        let current = RuntimeOAuthChallenge {
+            session: Arc::downgrade(&session),
+            peer: Arc::downgrade(&current_peer),
+        };
 
         stale.observe(401, Some("Bearer error=invalid_token")).await;
-        current.observe(403, Some("Bearer error=invalid_token")).await;
+        current
+            .observe(403, Some("Bearer error=invalid_token"))
+            .await;
         {
             let mut locked = session.lock().await;
             let mcp = locked.as_any_mut().downcast_mut::<SessionMCP>().unwrap();
@@ -1136,12 +1220,23 @@ mod tests {
         current.observe(401, None).await;
         let mut locked = session.lock().await;
         let mcp = locked.as_any_mut().downcast_mut::<SessionMCP>().unwrap();
-        assert!(matches!(mcp.connection_status, MCPConnectionStatus::NeedsAuth));
+        assert!(matches!(
+            mcp.connection_status,
+            MCPConnectionStatus::NeedsAuth
+        ));
         assert_eq!(mcp.auth_status, MCPAuthStatus::NeedsReauth);
         let probe = mcp.oauth_probe.as_ref().unwrap();
         assert_eq!(probe.http_status, Some(403));
         assert_eq!(probe.suggested_scopes, ["mcp.write", "mcp.audit"]);
-        assert_eq!(probe.www_authenticate.as_ref().unwrap().resource_metadata.as_deref(), Some("https://example.test/metadata"));
+        assert_eq!(
+            probe
+                .www_authenticate
+                .as_ref()
+                .unwrap()
+                .resource_metadata
+                .as_deref(),
+            Some("https://example.test/metadata")
+        );
     }
 
     #[test]
@@ -1184,7 +1279,9 @@ mod tests {
             (in_flight, MCPAuthStatus::NeedsReauth),
             (in_flight, MCPAuthStatus::Error("fixture".into())),
         ] {
-            assert!(session.set_refresh_auth_status(epoch, observation, stale_result).is_none());
+            assert!(session
+                .set_refresh_auth_status(epoch, observation, stale_result)
+                .is_none());
         }
         assert_eq!(session.auth_status, MCPAuthStatus::NeedsLogin);
         assert!(!status.has_changed().unwrap());
@@ -1194,7 +1291,10 @@ mod tests {
             Some(MCPConnectionStatus::Connected),
             Some(MCPAuthStatus::Authenticated),
         ));
-        assert_eq!(status.borrow_and_update().auth, NativeMcpAuth::Authenticated);
+        assert_eq!(
+            status.borrow_and_update().auth,
+            NativeMcpAuth::Authenticated
+        );
         let after_login = session.auth_status_observation();
         let in_flight = session
             .set_refresh_auth_status(epoch, after_login, MCPAuthStatus::Refreshing)
@@ -1202,13 +1302,18 @@ mod tests {
         assert_eq!(status.borrow_and_update().auth, NativeMcpAuth::Refreshing);
         assert!(session.set_status(
             epoch,
-            Some(MCPConnectionStatus::Reconnecting { attempt: 1 }),
+            Some(MCPConnectionStatus::Reconnecting {
+                attempt: 1
+            }),
             None,
         ));
         assert!(session
             .set_refresh_auth_status(epoch, in_flight, MCPAuthStatus::Authenticated)
             .is_some());
-        assert_eq!(status.borrow_and_update().auth, NativeMcpAuth::Authenticated);
+        assert_eq!(
+            status.borrow_and_update().auth,
+            NativeMcpAuth::Authenticated
+        );
     }
 
     #[test]
@@ -1221,14 +1326,18 @@ mod tests {
 
         assert!(session.set_status(epoch, None, Some(MCPAuthStatus::NeedsLogin)));
         assert!(!status.has_changed().unwrap());
-        assert!(session.set_refresh_auth_status(epoch, older, MCPAuthStatus::Refreshing).is_none());
+        assert!(session
+            .set_refresh_auth_status(epoch, older, MCPAuthStatus::Refreshing)
+            .is_none());
         assert_eq!(session.auth_status, MCPAuthStatus::NeedsLogin);
         assert!(!status.has_changed().unwrap());
     }
 
     #[tokio::test]
     async fn mcp_lifecycle_rollover_cancels_old_interactions_and_rejects_old_peer() {
-        use super::super::mcp_interactions::{create_mcp_interaction, mcp_interaction_detail, MCPInteractionKind};
+        use super::super::mcp_interactions::{
+            create_mcp_interaction, mcp_interaction_detail, MCPInteractionKind,
+        };
 
         let gcx = crate::global_context::tests::make_test_gcx().await;
         let path = "/tmp/mcp_http_callback_generation.yaml";
@@ -1248,7 +1357,9 @@ mod tests {
                 url: None,
                 elicitation_id: None,
             },
-        ).await.unwrap();
+        )
+        .await
+        .unwrap();
         let next = session.begin_lifecycle(MCPConnectionStatus::Connecting);
         assert!(!session.accepts_native_peer(&old));
         assert!(!session.register_native_peer(old_epoch, &old));
@@ -1479,7 +1590,11 @@ impl SessionMCP {
         session
     }
 
-    pub(super) fn register_native_peer(&mut self, epoch: u64, peer: &Arc<AMutex<Option<Peer<RoleClient>>>>) -> bool {
+    pub(super) fn register_native_peer(
+        &mut self,
+        epoch: u64,
+        peer: &Arc<AMutex<Option<Peer<RoleClient>>>>,
+    ) -> bool {
         if !self.accepts_status_epoch(epoch) {
             return false;
         }
@@ -1492,7 +1607,9 @@ impl SessionMCP {
     }
 
     pub(super) fn attach_event_owner(&mut self, gcx: &Arc<GlobalContext>) {
-        if self.event_owner.is_none() && matches!(self.native_status, NativeMcpStatusPublisher::Active(_)) {
+        if self.event_owner.is_none()
+            && matches!(self.native_status, NativeMcpStatusPublisher::Active(_))
+        {
             let id = uuid::Uuid::new_v4();
             let logs = super::event_state::attach_logs(gcx, &self.config_path, id, &self.logs);
             self.event_owner = Some((Arc::downgrade(gcx), id, logs));
@@ -1521,8 +1638,12 @@ impl SessionMCP {
             connection: match &self.connection_status {
                 MCPConnectionStatus::Connected => NativeMcpConnection::Connected,
                 MCPConnectionStatus::Connecting => NativeMcpConnection::Connecting,
-                MCPConnectionStatus::Reconnecting { .. } => NativeMcpConnection::Reconnecting,
-                MCPConnectionStatus::Failed { .. } => NativeMcpConnection::Failed,
+                MCPConnectionStatus::Reconnecting {
+                    ..
+                } => NativeMcpConnection::Reconnecting,
+                MCPConnectionStatus::Failed {
+                    ..
+                } => NativeMcpConnection::Failed,
                 MCPConnectionStatus::Disconnected => NativeMcpConnection::Disconnected,
                 MCPConnectionStatus::NeedsAuth => NativeMcpConnection::NeedsAuth,
             },
@@ -1549,7 +1670,10 @@ impl SessionMCP {
         self.active_progress.clear();
         if let Some((owner, _, _)) = &self.event_owner {
             if let Some(gcx) = owner.upgrade() {
-                super::mcp_interactions::cancel_mcp_interactions_for_config(&gcx, &self.config_path);
+                super::mcp_interactions::cancel_mcp_interactions_for_config(
+                    &gcx,
+                    &self.config_path,
+                );
             }
         }
         self.publish_event_state(true);
@@ -1607,7 +1731,10 @@ impl SessionMCP {
         if let Some((gcx, id, _)) = self.event_owner.take() {
             if let Some(gcx) = gcx.upgrade() {
                 super::event_state::retire_session(&gcx, &self.config_path, id);
-                super::mcp_interactions::cancel_mcp_interactions_for_config(&gcx, &self.config_path);
+                super::mcp_interactions::cancel_mcp_interactions_for_config(
+                    &gcx,
+                    &self.config_path,
+                );
             }
         }
         if matches!(self.native_status, NativeMcpStatusPublisher::Active(_)) {

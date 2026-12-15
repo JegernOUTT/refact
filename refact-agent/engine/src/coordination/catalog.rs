@@ -129,7 +129,9 @@ pub(super) fn row_from_session(
     } else {
         Some(session.thread.title.clone())
     };
-    let provenance_complete = session.work_provenance.matches_message_count(session.messages.len());
+    let provenance_complete = session
+        .work_provenance
+        .matches_message_count(session.messages.len());
     WorkRow {
         key: WorkKey::trajectory(session.chat_id.clone()),
         metadata: WorkMetadata {
@@ -961,5 +963,4 @@ mod tests {
         assert!(catalog.find("foreign").is_none());
         assert!(catalog.find("unknown").is_none());
     }
-
 }

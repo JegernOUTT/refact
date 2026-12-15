@@ -10,7 +10,8 @@ use super::state::default_buddy_state;
 use crate::app_state::AppState;
 
 /// A Buddy service on a fresh temporary root, and the receiver of its events.
-pub fn make_service_with_events() -> (BuddyService, broadcast::Receiver<super::events::BuddyEvent>) {
+pub fn make_service_with_events() -> (BuddyService, broadcast::Receiver<super::events::BuddyEvent>)
+{
     let (tx, rx) = broadcast::channel(16);
     let svc = BuddyService::new(
         std::env::temp_dir().join(format!("buddy-test-{}", uuid::Uuid::new_v4())),

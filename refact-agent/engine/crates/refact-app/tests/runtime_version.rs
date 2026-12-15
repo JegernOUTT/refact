@@ -52,7 +52,11 @@ fn package_version_reads_only_the_package_table() {
 fn emit_resolves_the_manifest_version_like_the_build_script() {
     let scratch = tempfile::tempdir().unwrap();
     let manifest = scratch.path().join("Cargo.toml");
-    std::fs::write(&manifest, "[package]\nname = \"probe\"\nversion = \"8.7.0\"\n").unwrap();
+    std::fs::write(
+        &manifest,
+        "[package]\nname = \"probe\"\nversion = \"8.7.0\"\n",
+    )
+    .unwrap();
     let expected = runtime_version::resolve(
         "8.7.0",
         std::env::var("REFACT_BUILD_VERSION").ok().as_deref(),

@@ -67,15 +67,20 @@ pub async fn handle_v1_skill_catalogs_get(
         fn hit(hit: &refact_skills::catalog_service::CatalogHit) -> serde_json::Value {
             let mut value = json!(hit);
             if hit.item.resolution.is_some() {
-                value["catalog_id"] = json!(refact_skills::search::SearchCandidate::catalog(hit).candidate_key());
+                value["catalog_id"] =
+                    json!(refact_skills::search::SearchCandidate::catalog(hit).candidate_key());
             }
             value
         }
         let mut value = json!(&results);
-        value["groups"] = json!(results.groups.iter().map(|group| json!({
-            "primary": hit(&group.primary),
-            "alternatives": group.alternatives.iter().map(hit).collect::<Vec<_>>(),
-        })).collect::<Vec<_>>());
+        value["groups"] = json!(results
+            .groups
+            .iter()
+            .map(|group| json!({
+                "primary": hit(&group.primary),
+                "alternatives": group.alternatives.iter().map(hit).collect::<Vec<_>>(),
+            }))
+            .collect::<Vec<_>>());
         Json(value)
     })
     .map_err(|error| match error {
@@ -126,7 +131,10 @@ pub async fn handle_v1_skill_source_inspect(
         (scope, project)
     } else {
         let project = crate::files_correction::get_project_dirs(app.gcx.clone())
-            .await.into_iter().next().unwrap_or_default();
+            .await
+            .into_iter()
+            .next()
+            .unwrap_or_default();
         (None, project)
     };
     let resolved = crate::ext::skill_sources::resolve_request(
@@ -139,7 +147,8 @@ pub async fn handle_v1_skill_source_inspect(
     )
     .await
     .map_err(|e| ScratchError::new(StatusCode::BAD_REQUEST, e))?;
-    let installed = crate::ext::extensions_marketplace::installed_skill_scopes(&app, scope.as_ref()).await;
+    let installed =
+        crate::ext::extensions_marketplace::installed_skill_scopes(&app, scope.as_ref()).await;
     let total = resolved.packs.len();
     let results: Vec<_> = resolved
         .packs
@@ -186,7 +195,6 @@ pub(crate) async fn handle_v1_skills_marketplace_install(
     Ok(Json(json!(installed)))
 }
 
-
 pub(crate) async fn skill_update_stage(
     State(app): State<AppState>,
     Json(req): Json<skill_update::UpdateRequest>,
@@ -200,18 +208,32 @@ pub(crate) async fn skill_update_stage(
         // project. Do not update a same-named pack in a different project.
         let roots = get_skill_roots(app.clone(), None).await;
         let resolution = refact_skills::resolve_skills(&roots).await;
-        match resolution.winners.get(&req.skill_id).map(|skill| &skill.full.index.source) {
+        match resolution
+            .winners
+            .get(&req.skill_id)
+            .map(|skill| &skill.full.index.source)
+        {
             Some(CommandSource::ProjectRefact(project)) => project.clone(),
             _ => return Ok(Json(json!(skill_update::UpdateStatus::NoTrackedSource))),
         }
     } else {
-        crate::files_correction::get_active_project_path(app.gcx.clone()).await.unwrap_or_default()
+        crate::files_correction::get_active_project_path(app.gcx.clone())
+            .await
+            .unwrap_or_default()
     };
-    let target = skill_update::target(&app, &project, req).await
+    let target = skill_update::target(&app, &project, req)
+        .await
         .map_err(|e| ScratchError::new(StatusCode::BAD_REQUEST, e))?;
     let result = match target {
-        Some(target) => target.stage(SourceContext { app: &app, project: &project, network: true, model: None })
-            .await.map_err(|e| ScratchError::new(StatusCode::CONFLICT, e))?,
+        Some(target) => target
+            .stage(SourceContext {
+                app: &app,
+                project: &project,
+                network: true,
+                model: None,
+            })
+            .await
+            .map_err(|e| ScratchError::new(StatusCode::CONFLICT, e))?,
         None => skill_update::UpdateStatus::NoTrackedSource,
     };
     Ok(Json(json!(result)))
@@ -221,8 +243,16 @@ pub(crate) async fn skill_update_decide(
     State(app): State<AppState>,
     Json(req): Json<SkillUpdateDecision>,
 ) -> Result<Json<serde_json::Value>, ScratchError> {
-    let result = skill_update::decide(&app, ApproveSkillRequest { stage_id: req.stage_id, digest: req.digest }, req.confirmed)
-        .await.map_err(|e| ScratchError::new(StatusCode::CONFLICT, e))?;
+    let result = skill_update::decide(
+        &app,
+        ApproveSkillRequest {
+            stage_id: req.stage_id,
+            digest: req.digest,
+        },
+        req.confirmed,
+    )
+    .await
+    .map_err(|e| ScratchError::new(StatusCode::CONFLICT, e))?;
     Ok(Json(json!(result)))
 }
 
@@ -237,34 +267,69 @@ pub(crate) struct SkillUpdateDecision {
 use crate::ext::temporary_skills as temporary;
 use axum::extract::Path;
 
-pub(crate) async fn temporary_list(State(app): State<AppState>, Path(chat): Path<String>) -> Result<Json<serde_json::Value>, ScratchError> {
-    let result = temporary::list_for_user(&app, &chat).await.map_err(temporary_error)?;
+pub(crate) async fn temporary_list(
+    State(app): State<AppState>,
+    Path(chat): Path<String>,
+) -> Result<Json<serde_json::Value>, ScratchError> {
+    let result = temporary::list_for_user(&app, &chat)
+        .await
+        .map_err(temporary_error)?;
     Ok(Json(json!(result)))
 }
 
-pub(crate) async fn temporary_stage(State(app): State<AppState>, Path(chat): Path<String>, Json(req): Json<temporary::EnableRequest>) -> Result<Json<serde_json::Value>, ScratchError> {
-    let review = temporary::stage_for_user(&app, &chat, req).await.map_err(temporary_error)?;
+pub(crate) async fn temporary_stage(
+    State(app): State<AppState>,
+    Path(chat): Path<String>,
+    Json(req): Json<temporary::EnableRequest>,
+) -> Result<Json<serde_json::Value>, ScratchError> {
+    let review = temporary::stage_for_user(&app, &chat, req)
+        .await
+        .map_err(temporary_error)?;
     Ok(Json(json!(review)))
 }
 
-pub(crate) async fn temporary_enable(State(app): State<AppState>, Path(chat): Path<String>, Json(req): Json<temporary::Approval>) -> Result<Json<serde_json::Value>, ScratchError> {
-    let result = temporary::enable_for_user(&app, &chat, req).await.map_err(temporary_error)?;
+pub(crate) async fn temporary_enable(
+    State(app): State<AppState>,
+    Path(chat): Path<String>,
+    Json(req): Json<temporary::Approval>,
+) -> Result<Json<serde_json::Value>, ScratchError> {
+    let result = temporary::enable_for_user(&app, &chat, req)
+        .await
+        .map_err(temporary_error)?;
     Ok(Json(json!(result)))
 }
 
-pub(crate) async fn temporary_stage_save(State(app): State<AppState>, Path(chat): Path<String>, Json(req): Json<temporary::Approval>) -> Result<Json<serde_json::Value>, ScratchError> {
-    let review = temporary::stage_save(&app, &chat, req).await.map_err(temporary_error)?;
+pub(crate) async fn temporary_stage_save(
+    State(app): State<AppState>,
+    Path(chat): Path<String>,
+    Json(req): Json<temporary::Approval>,
+) -> Result<Json<serde_json::Value>, ScratchError> {
+    let review = temporary::stage_save(&app, &chat, req)
+        .await
+        .map_err(temporary_error)?;
     Ok(Json(json!(review)))
 }
 
-pub(crate) async fn temporary_save(State(app): State<AppState>, Path(chat): Path<String>, Json(req): Json<temporary::Approval>) -> Result<Json<serde_json::Value>, ScratchError> {
-    let result = tokio::spawn(async move { temporary::save(&app, &chat, req).await }).await
-        .map_err(|_| temporary_error("Skill save did not complete".into()))?.map_err(temporary_error)?;
+pub(crate) async fn temporary_save(
+    State(app): State<AppState>,
+    Path(chat): Path<String>,
+    Json(req): Json<temporary::Approval>,
+) -> Result<Json<serde_json::Value>, ScratchError> {
+    let result = tokio::spawn(async move { temporary::save(&app, &chat, req).await })
+        .await
+        .map_err(|_| temporary_error("Skill save did not complete".into()))?
+        .map_err(temporary_error)?;
     Ok(Json(json!(result)))
 }
 
-pub(crate) async fn temporary_tools(State(app): State<AppState>, Path(chat): Path<String>, Json(req): Json<temporary::Approval>) -> Result<Json<serde_json::Value>, ScratchError> {
-    let result = temporary::authorize_tools(&app, &chat, req).await.map_err(temporary_error)?;
+pub(crate) async fn temporary_tools(
+    State(app): State<AppState>,
+    Path(chat): Path<String>,
+    Json(req): Json<temporary::Approval>,
+) -> Result<Json<serde_json::Value>, ScratchError> {
+    let result = temporary::authorize_tools(&app, &chat, req)
+        .await
+        .map_err(temporary_error)?;
     Ok(Json(json!(result)))
 }
 

@@ -28,14 +28,24 @@ impl History {
 
     pub(in crate::chat) fn insert(&mut self, index: usize, message: &ChatMessage) {
         let (left, right) = self.split(index);
-        let middle = Self::new(rand::random(), Arc::new(message.clone()), Self::default(), Self::default());
+        let middle = Self::new(
+            rand::random(),
+            Arc::new(message.clone()),
+            Self::default(),
+            Self::default(),
+        );
         *self = left.join(&middle).join(&right);
     }
 
     pub(in crate::chat) fn replace(&mut self, index: usize, message: &ChatMessage) {
         let (left, rest) = self.split(index);
         let (_, right) = rest.split(1);
-        let middle = Self::new(rand::random(), Arc::new(message.clone()), Self::default(), Self::default());
+        let middle = Self::new(
+            rand::random(),
+            Arc::new(message.clone()),
+            Self::default(),
+            Self::default(),
+        );
         *self = left.join(&middle).join(&right);
     }
 
@@ -85,20 +95,45 @@ impl History {
         let count_left = node.left.len();
         if index <= count_left {
             let (left, right) = node.left.split(index);
-            (left, Self::new(node.priority, node.message.clone(), right, node.right.clone()))
+            (
+                left,
+                Self::new(
+                    node.priority,
+                    node.message.clone(),
+                    right,
+                    node.right.clone(),
+                ),
+            )
         } else {
             let (left, right) = node.right.split(index - count_left - 1);
-            (Self::new(node.priority, node.message.clone(), node.left.clone(), left), right)
+            (
+                Self::new(node.priority, node.message.clone(), node.left.clone(), left),
+                right,
+            )
         }
     }
 
     fn join(&self, other: &Self) -> Self {
-        let Some(left) = self.0.as_ref() else { return other.clone() };
-        let Some(right) = other.0.as_ref() else { return self.clone() };
+        let Some(left) = self.0.as_ref() else {
+            return other.clone();
+        };
+        let Some(right) = other.0.as_ref() else {
+            return self.clone();
+        };
         if left.priority >= right.priority {
-            Self::new(left.priority, left.message.clone(), left.left.clone(), left.right.join(other))
+            Self::new(
+                left.priority,
+                left.message.clone(),
+                left.left.clone(),
+                left.right.join(other),
+            )
         } else {
-            Self::new(right.priority, right.message.clone(), self.join(&right.left), right.right.clone())
+            Self::new(
+                right.priority,
+                right.message.clone(),
+                self.join(&right.left),
+                right.right.clone(),
+            )
         }
     }
 }
@@ -112,7 +147,10 @@ mod tests {
     }
 
     fn texts(history: &History) -> Vec<String> {
-        history.iter().map(|message| message.content.content_text_only()).collect()
+        history
+            .iter()
+            .map(|message| message.content.content_text_only())
+            .collect()
     }
 
     #[test]

@@ -125,7 +125,10 @@ async fn set_model_raises_for_another_provider_and_refuses_unknown_models() {
         &app,
         "await engine('chat.set_model', model='other/model-c')",
     );
-    let request = tokio::time::timeout(BUDGET, preview).await.unwrap().unwrap();
+    let request = tokio::time::timeout(BUDGET, preview)
+        .await
+        .unwrap()
+        .unwrap();
     let engine = request;
     assert_eq!(engine.class, refact_chat_api::PythonEngineClass::Risky);
     assert!(engine.warning.unwrap().contains("different provider"));
@@ -234,10 +237,7 @@ async fn reasoning_sampling_context_flags_and_recovery_are_checked() {
     assert_eq!(engine.class, refact_chat_api::PythonEngineClass::Change);
     assert!(engine.warning.is_none());
     let (request, _) = approve(&app, "await engine('chat.set_recovery', max_retries=5)").await;
-    assert!(request
-        .warning
-        .unwrap()
-        .contains("retried more"));
+    assert!(request.warning.unwrap().contains("retried more"));
     let (request, _) = approve(
         &app,
         "await engine('chat.set_context', context_tokens_cap=8000, auto_compression_cap=None)",
@@ -274,7 +274,10 @@ async fn a_change_moved_after_the_preview_is_not_applied() {
         &app,
         "r = await engine('chat.set_model', model='zone/model-b')\n[r['ok'], r['error']]",
     );
-    tokio::time::timeout(BUDGET, preview).await.unwrap().unwrap();
+    tokio::time::timeout(BUDGET, preview)
+        .await
+        .unwrap()
+        .unwrap();
     session(&app).await.lock().await.thread.model = "other/model-c".into();
     resume.send(()).unwrap();
     let out = result(&finish(task).await);
@@ -352,10 +355,7 @@ async fn cancel_queued_removes_one_item_and_is_destructive_for_user_messages() {
         "(await engine('chat.cancel_queued', id='zone-q1'))['data']",
     )
     .await;
-    assert_eq!(
-        request.class,
-        refact_chat_api::PythonEngineClass::Change
-    );
+    assert_eq!(request.class, refact_chat_api::PythonEngineClass::Change);
     assert_eq!(result(&m)["removed"], true);
     let ids: Vec<String> = session(&app)
         .await
@@ -368,7 +368,10 @@ async fn cancel_queued_removes_one_item_and_is_destructive_for_user_messages() {
     assert_eq!(ids, ["zone-q2", "zone-q3"]);
     let (preview, resume) = preview_gate(&app);
     let task = spawn(&app, "await engine('chat.cancel_queued', id='zone-q3')");
-    let request = tokio::time::timeout(BUDGET, preview).await.unwrap().unwrap();
+    let request = tokio::time::timeout(BUDGET, preview)
+        .await
+        .unwrap()
+        .unwrap();
     let engine = request;
     assert_eq!(
         engine.class,

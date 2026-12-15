@@ -30,7 +30,8 @@ impl EnvGuard {
         {
             return None;
         }
-        let script = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../..")
+        let script = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("../..")
             .join("tests")
             .join("fake_worker.py");
         let previous = vec![
@@ -88,7 +89,10 @@ impl TempHome {
             "XDG_DATA_HOME",
             "XDG_STATE_HOME",
         ];
-        let previous = KEYS.iter().map(|key| (*key, std::env::var_os(key))).collect();
+        let previous = KEYS
+            .iter()
+            .map(|key| (*key, std::env::var_os(key)))
+            .collect();
         for key in HOMES {
             std::env::set_var(key, home.path());
         }
@@ -720,7 +724,9 @@ async fn percent_encoded_non_browser_paths_are_forwarded_unchanged() {
 
 fn use_browser_echo_worker(dir: &std::path::Path) {
     let script = dir.join("browser_echo_worker.py");
-    let worker_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../..").join("tests");
+    let worker_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("../..")
+        .join("tests");
     std::fs::write(
         &script,
         format!(
@@ -1213,7 +1219,9 @@ async fn proxy_apps_commands_forwards_large_body_with_exact_boundaries_and_auth(
     let _env = EnvGuard::set().expect("python3 fake worker is required");
     let fixture = tempdir().unwrap();
     let script = fixture.path().join("apps_worker.py");
-    let worker_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../..").join("tests");
+    let worker_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("../..")
+        .join("tests");
     std::fs::write(
         &script,
         format!(
@@ -1373,7 +1381,9 @@ async fn proxy_streams_browser_download_content_with_its_range_headers() {
     let _env = EnvGuard::set().expect("python3 fake worker is required");
     let fixture = tempdir().unwrap();
     let script = fixture.path().join("download_worker.py");
-    let worker_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../..").join("tests");
+    let worker_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("../..")
+        .join("tests");
     std::fs::write(
         &script,
         format!(

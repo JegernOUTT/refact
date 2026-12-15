@@ -12,7 +12,9 @@ pub struct HasRagResults {
 
 impl HasRagResults {
     pub fn new() -> Self {
-        HasRagResults { in_json: vec![] }
+        HasRagResults {
+            in_json: vec![],
+        }
     }
 }
 

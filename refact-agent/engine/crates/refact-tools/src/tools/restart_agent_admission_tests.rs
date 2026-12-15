@@ -328,7 +328,10 @@ async fn exercise_pre_session_admission(batch: bool, cancel: bool) {
         Some(&expected)
     );
     assert!(final_board.get_card("T-1").unwrap().started_at.is_some());
-    assert_eq!(facade.threads.lock().unwrap()[0].code_mode_enabled, Some(true));
+    assert_eq!(
+        facade.threads.lock().unwrap()[0].code_mode_enabled,
+        Some(true)
+    );
     crate::tasks::admission::shutdown(&app).await;
     assert_eq!(app.work_scheduler.snapshot().outstanding, 0);
 }

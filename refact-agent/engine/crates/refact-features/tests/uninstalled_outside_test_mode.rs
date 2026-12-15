@@ -38,7 +38,10 @@ async fn assert_refused<T>(name: &str, query: impl std::future::Future<Output = 
         Ok(_) => panic!("{name} answered without refact-features outside test mode"),
         Err(panic) => message(panic),
     };
-    assert!(refusal.contains(FEATURES_NOT_INSTALLED), "{name}: {refusal}");
+    assert!(
+        refusal.contains(FEATURES_NOT_INSTALLED),
+        "{name}: {refusal}"
+    );
     assert!(refusal.contains("only in test mode"), "{name}: {refusal}");
 }
 

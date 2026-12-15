@@ -1818,15 +1818,9 @@ mod tests {
         session.thread.parent_id = Some(PARENT.into());
         let partial_text = format!("Observed parser finding: {}", "é".repeat(5000));
         assert_eq!(partial_text.chars().count(), 5025);
-        let messages = vec![
-            ChatMessage::new("assistant".into(), partial_text.clone()),
-        ];
-        crate::chat::trajectories::save_trajectory_as(
-            app.gcx.clone(),
-            &session.thread,
-            &messages,
-        )
-        .await;
+        let messages = vec![ChatMessage::new("assistant".into(), partial_text.clone())];
+        crate::chat::trajectories::save_trajectory_as(app.gcx.clone(), &session.thread, &messages)
+            .await;
         let saved =
             crate::chat::trajectories::load_trajectory_for_chat(app.gcx.clone(), "subchat-partial")
                 .await
@@ -1863,11 +1857,9 @@ mod tests {
         let saved_record = app.agents.get_any(&record.agent_id).await.unwrap();
         let mut non_cap = saved_record.clone();
         non_cap.error = Some("provider crash".into());
-        assert!(
-            crate::agents::push::saved_budget_partial(&app, &non_cap)
-                .await
-                .is_none()
-        );
+        assert!(crate::agents::push::saved_budget_partial(&app, &non_cap)
+            .await
+            .is_none());
         let mut wrong_parent = saved_record.clone();
         wrong_parent.parent_chat_id = "foreign-parent".into();
         assert!(
@@ -1877,12 +1869,9 @@ mod tests {
         );
         let mut absent = saved_record.clone();
         absent.child_chat_id = Some("subchat-missing".into());
-        assert!(
-            crate::agents::push::saved_budget_partial(&app, &absent)
-                .await
-                .is_none()
-        );
-
+        assert!(crate::agents::push::saved_budget_partial(&app, &absent)
+            .await
+            .is_none());
     }
 
     async fn quarantined_context() -> (

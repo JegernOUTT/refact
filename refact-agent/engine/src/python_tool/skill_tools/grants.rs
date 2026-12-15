@@ -32,11 +32,7 @@ impl SkillToolGrants {
     /// Internal entry point for a trusted temporary snapshot owner. The owner
     /// must cancel `lifetime` at expiry/revocation, even if no run is active.
     #[cfg(any(test, feature = "test-support"))]
-    pub fn allow_temporary(
-        &self,
-        record: SkillToolGrant,
-        lifetime: CancellationToken,
-    ) -> bool {
+    pub fn allow_temporary(&self, record: SkillToolGrant, lifetime: CancellationToken) -> bool {
         let mut grants = self.temporary.lock().unwrap();
         if lifetime.is_cancelled() {
             return false;

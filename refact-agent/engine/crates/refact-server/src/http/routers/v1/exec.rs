@@ -1074,7 +1074,12 @@ mod tests {
         assert_eq!(stream_ack["payload"], ack);
         let lane: TopicKey = serde_json::from_value(key.clone()).unwrap();
         tokio::time::timeout(Duration::from_secs(8), async {
-            while app.gcx.event_bus.cursor(&Partition::Project, &lane).is_none() {
+            while app
+                .gcx
+                .event_bus
+                .cursor(&Partition::Project, &lane)
+                .is_none()
+            {
                 tokio::time::sleep(Duration::from_millis(10)).await;
             }
         })

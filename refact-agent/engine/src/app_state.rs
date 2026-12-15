@@ -836,7 +836,8 @@ impl AppToolRegistry {
         shipped_mode: Option<&str>,
     ) -> Self {
         let root = scope.root();
-        let python = crate::python_tool::catalog_binding::BindOptions::for_bound_project(root).await;
+        let python =
+            crate::python_tool::catalog_binding::BindOptions::for_bound_project(root).await;
         let tools = crate::tools::tools_list::StatelessRecoveryTools::capture(&gcx, shipped_mode);
         Self {
             stateless_recovery: Some(StatelessRecoveryCatalog {
@@ -850,7 +851,9 @@ impl AppToolRegistry {
     }
 
     fn check_stateless_recovery_owner(&self) -> Result<(), String> {
-        let Some(recovery) = &self.stateless_recovery else { return Ok(()); };
+        let Some(recovery) = &self.stateless_recovery else {
+            return Ok(());
+        };
         let owner = self.gcx.chat_sessions.owner_guard(&recovery.chat_id);
         match (owner, &recovery.owner) {
             (None, None) => Ok(()),
@@ -865,7 +868,10 @@ impl AppToolRegistry {
     ) -> crate::python_tool::catalog_binding::BindOptions {
         match &self.stateless_recovery {
             Some(recovery) => recovery.python,
-            None => crate::python_tool::catalog_binding::BindOptions::for_bound_project(scope.root()).await,
+            None => {
+                crate::python_tool::catalog_binding::BindOptions::for_bound_project(scope.root())
+                    .await
+            }
         }
     }
 
@@ -922,7 +928,11 @@ impl AppToolRegistry {
         mode_scope: &crate::yaml_configs::mode_scope::ModeScope,
     ) -> ToolCatalogKey {
         let committed = crate::yaml_configs::mode_scope::captured_fresh_modes(&gcx, mode_scope);
-        let workspace_scope = mode_scope.root().unwrap_or(&gcx.config_dir).to_string_lossy().into_owned();
+        let workspace_scope = mode_scope
+            .root()
+            .unwrap_or(&gcx.config_dir)
+            .to_string_lossy()
+            .into_owned();
         let generations = &gcx.tool_catalog_generations;
         ToolCatalogKey {
             intent,
@@ -1276,7 +1286,10 @@ impl AppToolRegistry {
         mode_scope: Option<crate::yaml_configs::mode_scope::ModeScope>,
     ) -> Arc<ToolCatalogSnapshot> {
         let scope = mode_scope.unwrap_or_else(|| {
-            crate::yaml_configs::mode_scope::ModeScope::for_catalog(&gcx, execution_scope.as_deref())
+            crate::yaml_configs::mode_scope::ModeScope::for_catalog(
+                &gcx,
+                execution_scope.as_deref(),
+            )
         });
         if self.stateless_recovery.is_some() || !Self::snapshot_cache_enabled() {
             let span = perf_diagnostics::span(PerfComponent::ToolCatalogBuild, None, None);
@@ -1293,7 +1306,14 @@ impl AppToolRegistry {
             return snapshot;
         }
         let key = self
-            .catalog_key_with_scope(gcx.clone(), mode, model_id, execution_scope.clone(), intent, &scope)
+            .catalog_key_with_scope(
+                gcx.clone(),
+                mode,
+                model_id,
+                execution_scope.clone(),
+                intent,
+                &scope,
+            )
             .await;
         if let Some(snapshot) = gcx.tool_catalog_cache.get(&key).await {
             return snapshot;
@@ -1311,14 +1331,8 @@ impl AppToolRegistry {
         }
         let span = perf_diagnostics::span(PerfComponent::ToolCatalogBuild, None, None);
         let snapshot = Arc::new(
-            self.build_snapshot(
-                gcx.clone(),
-                mode,
-                model_id,
-                intent,
-                &scope,
-            )
-            .await,
+            self.build_snapshot(gcx.clone(), mode, model_id, intent, &scope)
+                .await,
         );
         span.finish_tool(
             PerfOutcome::Success,
@@ -1476,7 +1490,7 @@ impl ToolRegistry for AppToolRegistry {
             crate::yaml_configs::mode_scope::ModeScope::for_catalog(&self.gcx, execution_scope);
         crate::yaml_configs::mode_scope::committed_mode_config(&self.gcx, &scope, mode, model_id)
             .await
-        .is_some()
+            .is_some()
     }
 
     async fn get_tools_for_mode(
@@ -1593,11 +1607,17 @@ impl ToolRegistry for AppToolRegistry {
         if gcx.committed_registries.publication(&scope) != Some(publication) {
             return None;
         }
-        let snapshot = self.build_snapshot(gcx.clone(), mode, model_id, intent, &scope).await;
+        let snapshot = self
+            .build_snapshot(gcx.clone(), mode, model_id, intent, &scope)
+            .await;
         if gcx.committed_registries.publication(&scope) != Some(publication) {
             return None;
         }
-        snapshot.index.tools.into_iter().find(|tool| tool.name == name)
+        snapshot
+            .index
+            .tools
+            .into_iter()
+            .find(|tool| tool.name == name)
     }
 
     async fn acquire_turn_tool_pool(
@@ -2128,14 +2148,28 @@ impl AppState {
             return None;
         }
         let mode = crate::yaml_configs::customization_registry::map_legacy_mode_to_id(&thread.mode);
-        let shipped_mode = (allow_shipped && !thread.mode.eq_ignore_ascii_case("NO_TOOLS")).then_some(mode);
-        let registry = Arc::new(AppToolRegistry::for_stateless_recovery(
-            self.gcx.clone(), &thread.id, scope, owner, shipped_mode,
-        ).await);
+        let shipped_mode =
+            (allow_shipped && !thread.mode.eq_ignore_ascii_case("NO_TOOLS")).then_some(mode);
+        let registry = Arc::new(
+            AppToolRegistry::for_stateless_recovery(
+                self.gcx.clone(),
+                &thread.id,
+                scope,
+                owner,
+                shipped_mode,
+            )
+            .await,
+        );
         let intent = crate::chat::tool_catalog_intent_for_thread(self, thread).await;
-        let snapshot = registry.build_snapshot(
-            self.gcx.clone(), &thread.mode, Some(&thread.model), intent, scope,
-        ).await;
+        let snapshot = registry
+            .build_snapshot(
+                self.gcx.clone(),
+                &thread.mode,
+                Some(&thread.model),
+                intent,
+                scope,
+            )
+            .await;
         self.tool_registry = registry;
         Some(Arc::new(snapshot))
     }
@@ -2251,7 +2285,9 @@ mod tests {
             messages: vec![ChatMessage::new("user".into(), "Worker assignment".into())],
         };
         let binding = crate::tasks::storage::TaskDirectoryBinding::capture(
-            gcx.clone(), temp.path(), &task.id,
+            gcx.clone(),
+            temp.path(),
+            &task.id,
         )
         .await
         .unwrap();
@@ -2259,17 +2295,29 @@ mod tests {
         let other_task = first.join(".refact/tasks").join(&task.id);
         tokio::fs::create_dir_all(&other_task).await.unwrap();
         *gcx.documents_state.workspace_folders.lock().unwrap() = vec![first, temp.path().into()];
-        binding.scope(facade.create_session(request.clone())).await.unwrap();
+        binding
+            .scope(facade.create_session(request.clone()))
+            .await
+            .unwrap();
         let owner = gcx.chat_sessions.committed_session(&id).unwrap();
         let version = owner.lock().await.trajectory_version;
-        trajectories::publish_transition_source(&app, &owner, version).await.unwrap();
-        let saved = trajectories::load_trajectory_for_chat(gcx.clone(), &id).await.unwrap();
-        assert!(saved.source_path.starts_with(temp.path().join(".refact/tasks").join(&task.id)));
+        trajectories::publish_transition_source(&app, &owner, version)
+            .await
+            .unwrap();
+        let saved = trajectories::load_trajectory_for_chat(gcx.clone(), &id)
+            .await
+            .unwrap();
+        assert!(saved
+            .source_path
+            .starts_with(temp.path().join(".refact/tasks").join(&task.id)));
         assert!(!other_task.join("trajectories").exists());
         assert_eq!(saved.thread.task_meta, request.thread.task_meta);
         assert_eq!(saved.messages.len(), 1);
         assert!(facade.create_session(request).await.is_err());
-        assert!(Arc::ptr_eq(&owner, &gcx.chat_sessions.committed_session(&id).unwrap()));
+        assert!(Arc::ptr_eq(
+            &owner,
+            &gcx.chat_sessions.committed_session(&id).unwrap()
+        ));
         assert_eq!(owner.lock().await.trajectory_version, version);
     }
 
@@ -2601,15 +2649,41 @@ mod tests {
         let registry = AppToolRegistry::new(gcx.clone());
         let mut snapshots = Vec::new();
         for tool in ["set_trajectory_label", "get_goal"] {
-            std::fs::write(&path, format!("schema_version: 1\nid: g-policy\ntools: [{tool}]\n")).unwrap();
+            std::fs::write(
+                &path,
+                format!("schema_version: 1\nid: g-policy\ntools: [{tool}]\n"),
+            )
+            .unwrap();
             gcx.client_state_refresh.modes_changed();
             refresh::publish_current_modes_for_test(&gcx).await;
-            let policy = gcx.client_state_refresh.committed_chat_modes(Some(&root)).unwrap();
-            let snapshot = with_committed_modes(&gcx, Some(policy), registry.snapshot_for_mode_with_scope(
-                gcx.clone(), "g-policy", Some("provider/model"), None, ToolCatalogIntent::Policy,
-                Some(crate::yaml_configs::mode_scope::ModeScope::Project(root.clone())),
-            )).await;
-            assert_eq!(snapshot.index.tools.iter().map(|tool| tool.name.as_str()).collect::<Vec<_>>(), [tool, "python"]);
+            let policy = gcx
+                .client_state_refresh
+                .committed_chat_modes(Some(&root))
+                .unwrap();
+            let snapshot = with_committed_modes(
+                &gcx,
+                Some(policy),
+                registry.snapshot_for_mode_with_scope(
+                    gcx.clone(),
+                    "g-policy",
+                    Some("provider/model"),
+                    None,
+                    ToolCatalogIntent::Policy,
+                    Some(crate::yaml_configs::mode_scope::ModeScope::Project(
+                        root.clone(),
+                    )),
+                ),
+            )
+            .await;
+            assert_eq!(
+                snapshot
+                    .index
+                    .tools
+                    .iter()
+                    .map(|tool| tool.name.as_str())
+                    .collect::<Vec<_>>(),
+                [tool, "python"]
+            );
             snapshots.push(snapshot);
         }
         assert!(!Arc::ptr_eq(&snapshots[0], &snapshots[1]));
@@ -2990,7 +3064,9 @@ mod tests {
                     invocations: None,
                 })];
                 if available.load(Ordering::SeqCst) {
-                    tools.push(Box::new(GuardedTool { runs: runs.clone() }));
+                    tools.push(Box::new(GuardedTool {
+                        runs: runs.clone(),
+                    }));
                 }
                 tools
             }),

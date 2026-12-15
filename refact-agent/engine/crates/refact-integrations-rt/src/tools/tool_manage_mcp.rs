@@ -213,12 +213,24 @@ pub async fn wait_for_server(
             if !record.on_your_laptop && !record.when_isolated {
                 return;
             }
-            let session = gcx.integration_sessions.lock().await.get(&record.integr_config_path).cloned();
-            let Some(session) = session else { return; };
+            let session = gcx
+                .integration_sessions
+                .lock()
+                .await
+                .get(&record.integr_config_path)
+                .cloned();
+            let Some(session) = session else {
+                return;
+            };
             let mut watch = {
                 let mut session = session.lock().await;
-                let Some(mcp) = session.as_any_mut().downcast_mut::<SessionMCP>() else { return; };
-                if !matches!(mcp.connection_status, MCPConnectionStatus::Connecting | MCPConnectionStatus::Reconnecting { .. }) {
+                let Some(mcp) = session.as_any_mut().downcast_mut::<SessionMCP>() else {
+                    return;
+                };
+                if !matches!(
+                    mcp.connection_status,
+                    MCPConnectionStatus::Connecting | MCPConnectionStatus::Reconnecting { .. }
+                ) {
                     return;
                 }
                 mcp.subscribe_native_status()
@@ -226,8 +238,13 @@ pub async fn wait_for_server(
             let Some(watch) = watch.as_mut() else {
                 return std::future::pending::<()>().await;
             };
-            while matches!(watch.borrow_and_update().connection, NativeMcpConnection::Connecting | NativeMcpConnection::Reconnecting) {
-                if watch.changed().await.is_err() { break; }
+            while matches!(
+                watch.borrow_and_update().connection,
+                NativeMcpConnection::Connecting | NativeMcpConnection::Reconnecting
+            ) {
+                if watch.changed().await.is_err() {
+                    break;
+                }
             }
         }
     };
@@ -239,7 +256,6 @@ pub async fn wait_for_server(
         _ = watch_connection => {},
     }
     entry(gcx, record, false, None).await
-
 }
 
 pub async fn allowed(gcx: Arc<GlobalContext>, model: &str, path: &str) -> Result<(), String> {
@@ -277,10 +293,7 @@ pub fn resolve<'a>(
 }
 
 /// Installed MCP configs, deduplicated by path, that the model's provider may use.
-pub async fn mcp_records_for_model(
-    gcx: Arc<GlobalContext>,
-    model: &str,
-) -> Vec<IntegrationRecord> {
+pub async fn mcp_records_for_model(gcx: Arc<GlobalContext>, model: &str) -> Vec<IntegrationRecord> {
     let all = configs::integrations_all(gcx.clone(), false)
         .await
         .integrations;

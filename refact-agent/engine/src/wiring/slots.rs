@@ -28,13 +28,10 @@ impl Slots {
     /// This context's `T`, if something created it.
     pub fn get<T: Send + Sync + 'static>(&self) -> Option<Arc<T>> {
         let slots = self.slots.lock().unwrap_or_else(|e| e.into_inner());
-        slots
-            .get(&TypeId::of::<T>())
-            .cloned()
-            .map(|slot| {
-                slot.downcast::<T>()
-                    .unwrap_or_else(|_| unreachable!("a slot holds the type it is keyed by"))
-            })
+        slots.get(&TypeId::of::<T>()).cloned().map(|slot| {
+            slot.downcast::<T>()
+                .unwrap_or_else(|_| unreachable!("a slot holds the type it is keyed by"))
+        })
     }
 }
 
@@ -53,8 +50,14 @@ mod tests {
     fn one_instance_per_type_and_context() {
         let slots = Slots::default();
         assert!(slots.get::<Counter>().is_none());
-        slots.get_or_default::<Counter>().0.fetch_add(1, Ordering::SeqCst);
-        slots.get_or_default::<Counter>().0.fetch_add(1, Ordering::SeqCst);
+        slots
+            .get_or_default::<Counter>()
+            .0
+            .fetch_add(1, Ordering::SeqCst);
+        slots
+            .get_or_default::<Counter>()
+            .0
+            .fetch_add(1, Ordering::SeqCst);
         assert_eq!(slots.get::<Counter>().unwrap().0.load(Ordering::SeqCst), 2);
         assert_eq!(slots.get_or_default::<Other>().0.load(Ordering::SeqCst), 0);
         assert!(Slots::default().get::<Counter>().is_none());

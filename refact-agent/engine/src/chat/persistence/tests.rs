@@ -188,8 +188,11 @@ fn verification_rejects_an_in_place_edit_after_publish() {
     // fast storage with the sync, and keeps every metadata field the stamp holds.
     let no_sync = |_: &Path| -> io::Result<()> { Ok(()) };
     for round in 0..20 {
-        let sync: &dyn Fn(&Path) -> io::Result<()> =
-            if round == 0 { &sync_directory } else { &no_sync };
+        let sync: &dyn Fn(&Path) -> io::Result<()> = if round == 0 {
+            &sync_directory
+        } else {
+            &no_sync
+        };
         // publish_snapshot requires a canonical archive root.
         let root = crate::test_paths::tempdir();
         let relative = Path::new("chat.json");
@@ -200,7 +203,10 @@ fn verification_rejects_an_in_place_edit_after_publish() {
         let stamp = verified_commit_stamp(&path, pin)
             .unwrap()
             .expect("writer bytes matched");
-        assert!(stamp.unchanged(&path), "round {round}: the commit is unchanged");
+        assert!(
+            stamp.unchanged(&path),
+            "round {round}: the commit is unchanged"
+        );
         let original = path.metadata().unwrap();
         let file = OpenOptions::new()
             .write(true)
@@ -237,7 +243,15 @@ fn racy_stamp_compares_bytes_where_metadata_cannot_tell() {
     let committed = [1; 32];
     let rewritten = [2; 32];
     let unread = || -> Option<HandleRead> { panic!("a settled stamp must not read the file") };
-    let read = |opened, pin, read| move || Some(HandleRead { opened, pin, read });
+    let read = |opened, pin, read| {
+        move || {
+            Some(HandleRead {
+                opened,
+                pin,
+                read,
+            })
+        }
+    };
     // Within the granularity of the change time or at its edge, before the change (a clock stepped
     // back, a remote clock ahead), or without a clock reading: racy, so equal metadata is not enough.
     for verified_at in [
@@ -248,24 +262,41 @@ fn racy_stamp_compares_bytes_where_metadata_cannot_tell() {
     ] {
         let stamp = CommitStamp::from_identity(identity, committed, verified_at);
         assert!(stamp.racy);
-        assert!(stamp.verify_with(|| Some(identity), read(identity, committed, identity)).is_some());
-        assert!(stamp.verify_with(|| Some(identity), read(identity, rewritten, identity)).is_none());
+        assert!(stamp
+            .verify_with(|| Some(identity), read(identity, committed, identity))
+            .is_some());
+        assert!(stamp
+            .verify_with(|| Some(identity), read(identity, rewritten, identity))
+            .is_none());
         assert!(stamp.verify_with(|| Some(identity), || None).is_none());
         // A file put in its place between the path check and the open.
-        assert!(stamp.verify_with(|| Some(identity), read(replaced, committed, replaced)).is_none());
+        assert!(stamp
+            .verify_with(|| Some(identity), read(replaced, committed, replaced))
+            .is_none());
         // Changed while it was read.
-        assert!(stamp.verify_with(|| Some(identity), read(identity, committed, touched)).is_none());
+        assert!(stamp
+            .verify_with(|| Some(identity), read(identity, committed, touched))
+            .is_none());
         // Replaced at the path after the read.
         let checks = std::cell::Cell::new(0);
         let moved_after_read = || {
             checks.set(checks.get() + 1);
-            Some(if checks.get() == 1 { identity } else { replaced })
+            Some(if checks.get() == 1 {
+                identity
+            } else {
+                replaced
+            })
         };
-        assert!(stamp.verify_with(moved_after_read, read(identity, committed, identity)).is_none());
+        assert!(stamp
+            .verify_with(moved_after_read, read(identity, committed, identity))
+            .is_none());
         assert!(stamp.verify_with(|| Some(touched), unread).is_none());
     }
     // Change times that cannot be compared are racy too.
-    for odd in [(1, 2, 64, -1, 0, -1, 0), (1, 2, 64, second, 1_000_000_000, second, 0)] {
+    for odd in [
+        (1, 2, 64, -1, 0, -1, 0),
+        (1, 2, 64, second, 1_000_000_000, second, 0),
+    ] {
         assert!(CommitStamp::from_identity(odd, committed, at(second + 10, 0)).racy);
     }
     // Verified more than the granularity after both change times: later writes get later ones,

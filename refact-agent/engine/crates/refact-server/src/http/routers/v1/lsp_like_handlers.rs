@@ -64,7 +64,9 @@ pub async fn handle_v1_lsp_initialize(
         }
         *folders = workspace_dirs.clone();
         true
-    }).await.map_err(|error| ScratchError::new(StatusCode::SERVICE_UNAVAILABLE, error))?;
+    })
+    .await
+    .map_err(|error| ScratchError::new(StatusCode::SERVICE_UNAVAILABLE, error))?;
 
     let files_count = if changed {
         let n = files_in_workspace::on_workspaces_init(global_context.clone()).await;
@@ -151,7 +153,9 @@ pub async fn handle_v1_lsp_add_folder(
     let root = resolve_workspace_root(&app, &file_path)?;
     let changed = crate::privacy::change_workspace_roots(&app.gcx, |folders| {
         add_workspace_root_to_set(folders, root.clone())
-    }).await.map_err(|error| ScratchError::new(StatusCode::SERVICE_UNAVAILABLE, error))?;
+    })
+    .await
+    .map_err(|error| ScratchError::new(StatusCode::SERVICE_UNAVAILABLE, error))?;
     if changed {
         files_in_workspace::on_workspaces_init(global_context.clone()).await;
         if let Some(tx) = global_context.workspace_changed_tx.as_ref() {
@@ -206,7 +210,9 @@ pub async fn handle_v1_lsp_remove_folder(
     let cpath = crate::files_correction::canonical_path(file_path.to_string_lossy().into_owned());
     let changed = crate::privacy::change_workspace_roots(&app.gcx, |folders| {
         remove_workspace_root_from_set(folders, &cpath)
-    }).await.map_err(|error| ScratchError::new(StatusCode::SERVICE_UNAVAILABLE, error))?;
+    })
+    .await
+    .map_err(|error| ScratchError::new(StatusCode::SERVICE_UNAVAILABLE, error))?;
     if changed {
         files_in_workspace::on_workspaces_init(global_context.clone()).await;
         if let Some(tx) = global_context.workspace_changed_tx.as_ref() {

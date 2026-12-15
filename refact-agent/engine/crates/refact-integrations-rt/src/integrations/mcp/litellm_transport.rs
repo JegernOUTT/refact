@@ -156,7 +156,8 @@ async fn merged<S: GatewayCredentialSource, E: std::error::Error + Send + Sync +
         let token = match credential {
             RequestCredential::Machine(manager) => manager.get_token().await,
             RequestCredential::Interactive(provider) => provider.get_token().await,
-        }.map_err(refused)?;
+        }
+        .map_err(refused)?;
         let mut value = HeaderValue::from_str(&format!("Bearer {token}"))
             .map_err(|_| refused("Invalid MCP OAuth access token".into()))?;
         value.set_sensitive(true);
@@ -183,7 +184,11 @@ where
            + Send
            + '_ {
         self.post_message_with_response_limits(
-            uri, message, session_id, auth_header, custom_headers,
+            uri,
+            message,
+            session_id,
+            auth_header,
+            custom_headers,
             StreamableHttpResponseLimits::default(),
         )
     }
@@ -217,17 +222,26 @@ where
                 ClientJsonRpcMessage::Request(request)
                     if matches!(&request.request, ClientRequest::DiscoverRequest(_)) =>
                 {
-                    self.discovery_budget.map(|budget| (request.id.clone(), budget))
+                    self.discovery_budget
+                        .map(|budget| (request.id.clone(), budget))
                 }
                 _ => None,
             };
-            let post = self.inner
-                .post_message_with_response_limits(uri, message, session_id, auth_header, h, limits);
+            let post = self.inner.post_message_with_response_limits(
+                uri,
+                message,
+                session_id,
+                auth_header,
+                h,
+                limits,
+            );
             let result = if let Some((id, budget)) = discovery {
                 match tokio::time::timeout(budget, async {
                     let (message, session_id) = post.await?.expect_initialized().await?;
                     Ok(StreamableHttpPostResponse::Json(message, session_id))
-                }).await {
+                })
+                .await
+                {
                     Ok(result) => result,
                     Err(_) => Ok(StreamableHttpPostResponse::Json(
                         ServerJsonRpcMessage::error(
@@ -242,10 +256,16 @@ where
             };
             if let Some(challenge) = &self.oauth_challenge {
                 match &result {
-                    Err(StreamableHttpError::AuthRequired(error)) =>
-                        challenge.observe(401, Some(&error.www_authenticate_header)).await,
-                    Err(StreamableHttpError::InsufficientScope(error)) =>
-                        challenge.observe(403, Some(&error.www_authenticate_header)).await,
+                    Err(StreamableHttpError::AuthRequired(error)) => {
+                        challenge
+                            .observe(401, Some(&error.www_authenticate_header))
+                            .await
+                    }
+                    Err(StreamableHttpError::InsufficientScope(error)) => {
+                        challenge
+                            .observe(403, Some(&error.www_authenticate_header))
+                            .await
+                    }
                     _ => {}
                 }
             }
@@ -295,7 +315,11 @@ where
     > + Send
            + '_ {
         self.get_stream_with_max_sse_event_size(
-            uri, session_id, last_event_id, auth_header, custom_headers,
+            uri,
+            session_id,
+            last_event_id,
+            auth_header,
+            custom_headers,
             StreamableHttpResponseLimits::default().max_sse_event_size,
         )
     }
@@ -331,7 +355,12 @@ where
             };
             self.inner
                 .get_stream_with_max_sse_event_size(
-                    uri, session_id, last_event_id, auth_header, h, max_sse_event_size,
+                    uri,
+                    session_id,
+                    last_event_id,
+                    auth_header,
+                    h,
+                    max_sse_event_size,
                 )
                 .await
         }

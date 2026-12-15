@@ -16,7 +16,11 @@ pub(crate) async fn is_shell_schedule(
     use crate::scheduler::automation_approval::{is_command_definition, runtime};
     use refact_scheduler_core::types::Action;
 
-    let id = || args.get("id").and_then(Value::as_str).ok_or("schedule id required");
+    let id = || {
+        args.get("id")
+            .and_then(Value::as_str)
+            .ok_or("schedule id required")
+    };
     match args.get("action").and_then(Value::as_str) {
         Some("create") => Ok(args.contains_key("command") || args.contains_key("command_argv")),
         Some("list") => Ok(false),
@@ -24,8 +28,11 @@ pub(crate) async fn is_shell_schedule(
             let gcx = ccx.lock().await.global_context.clone();
             let durable = crate::scheduler::active_durable_cron_store(gcx).await?;
             let (job, _) = super::tool_cron_update::load_job_store(
-                id()?, crate::scheduler::session_cron_store(), durable,
-            ).await?;
+                id()?,
+                crate::scheduler::session_cron_store(),
+                durable,
+            )
+            .await?;
             Ok(matches!(job.action, Action::Command { .. }))
         }
         Some("automation") => {
@@ -34,8 +41,12 @@ pub(crate) async fn is_shell_schedule(
                 return Ok(false);
             }
             if matches!(operation, Some("create" | "replace")) {
-                let definition = serde_json::from_value(args.get("definition").cloned()
-                    .ok_or("automation definition required")?).map_err(|e| e.to_string())?;
+                let definition = serde_json::from_value(
+                    args.get("definition")
+                        .cloned()
+                        .ok_or("automation definition required")?,
+                )
+                .map_err(|e| e.to_string())?;
                 if is_command_definition(&definition) || operation == Some("create") {
                     return Ok(is_command_definition(&definition));
                 }
@@ -43,8 +54,11 @@ pub(crate) async fn is_shell_schedule(
             let (_, _, _, rt) = runtime(ccx).await?;
             let doc = rt.list()?;
             let id = id()?;
-            doc.definitions.iter().find(|entry| entry.id == id)
-                .map(is_command_definition).ok_or_else(|| "automation not found".into())
+            doc.definitions
+                .iter()
+                .find(|entry| entry.id == id)
+                .map(is_command_definition)
+                .ok_or_else(|| "automation not found".into())
         }
         _ => Err("invalid schedule action".into()),
     }

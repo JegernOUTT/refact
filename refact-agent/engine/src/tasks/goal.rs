@@ -106,7 +106,11 @@ async fn resolve_task_goal_locked(
     let mut entries = if migration_directory_exists(&trajectories).await?
         && migration_directory_exists(&planner_dir).await?
     {
-        Some(tokio::fs::read_dir(&planner_dir).await.map_err(|e| e.to_string())?)
+        Some(
+            tokio::fs::read_dir(&planner_dir)
+                .await
+                .map_err(|e| e.to_string())?,
+        )
     } else {
         None
     };
@@ -122,9 +126,7 @@ async fn resolve_task_goal_locked(
         }
         let path = entry.path();
         super::storage::require_regular_task_file(&path).await?;
-        let bytes = tokio::fs::read(&path)
-            .await
-            .map_err(|e| e.to_string())?;
+        let bytes = tokio::fs::read(&path).await.map_err(|e| e.to_string())?;
         let value: serde_json::Value = serde_json::from_slice(&bytes).map_err(|e| e.to_string())?;
         let stored: Vec<ChatMessage> = serde_json::from_value(
             value
@@ -217,7 +219,9 @@ async fn resolve_task_goal_locked(
         let mut plan_documents = Vec::new();
         let documents = dir.join("documents");
         if migration_directory_exists(&documents).await? {
-            let mut entries = tokio::fs::read_dir(documents).await.map_err(|e| e.to_string())?;
+            let mut entries = tokio::fs::read_dir(documents)
+                .await
+                .map_err(|e| e.to_string())?;
             while let Some(entry) = entries
                 .next_entry()
                 .await
@@ -308,9 +312,13 @@ async fn resolve_task_goal_locked(
 
 async fn write_record(path: &std::path::Path, record: &TaskGoalRecord) -> Result<(), String> {
     let bytes = serde_json::to_vec(record).map_err(|e| e.to_string())?;
-    crate::file_activity::write_file_durably(path, &bytes, crate::file_activity::ReplaceMode::Replace)
-        .await
-        .map(|_| ())
+    crate::file_activity::write_file_durably(
+        path,
+        &bytes,
+        crate::file_activity::ReplaceMode::Replace,
+    )
+    .await
+    .map(|_| ())
 }
 
 #[cfg(test)]
@@ -367,7 +375,10 @@ async fn commit_task_goal_locked(
     let verification_revision = if let Some(existing) = &existing {
         if ledger.starts_with(&existing.ledger)
             && ledger[existing.ledger.len()..].iter().all(|entry| {
-                matches!(entry.op, refact_chat_api::GoalLedgerOp::WorkProgressPublished { .. })
+                matches!(
+                    entry.op,
+                    refact_chat_api::GoalLedgerOp::WorkProgressPublished { .. }
+                )
             })
             && serde_json::to_value(&existing.messages).map_err(|error| error.to_string())?
                 == serde_json::to_value(&messages).map_err(|error| error.to_string())?
@@ -379,7 +390,12 @@ async fn commit_task_goal_locked(
     } else {
         None
     };
-    let record = TaskGoalRecord { revision, verification_revision, messages, ledger };
+    let record = TaskGoalRecord {
+        revision,
+        verification_revision,
+        messages,
+        ledger,
+    };
     if record.snapshot(task_id).is_none() {
         return Err("Task goal requires an installed goal".into());
     }
@@ -1819,24 +1835,72 @@ mod tests {
         let (_temp, app, task_id, chat_id) = task_fixture().await;
         let mut session = ChatSession::new(chat_id.clone());
         session.install_goal("task_planner", "Retain progress", true, Default::default());
-        let before = commit_task_goal(app.gcx.clone(), &task_id, &chat_id, 0,
-            session.accepted_control_messages().collect(), session.goal_ledger.clone()).await.unwrap();
+        let before = commit_task_goal(
+            app.gcx.clone(),
+            &task_id,
+            &chat_id,
+            0,
+            session.accepted_control_messages().collect(),
+            session.goal_ledger.clone(),
+        )
+        .await
+        .unwrap();
         let progress = serde_json::from_value(serde_json::json!({
             "position":{"stage":{"label":"Waiting for CI"}}
-        })).unwrap();
+        }))
+        .unwrap();
         assert!(session.publish_work_progress(progress, None, 1));
-        let after = commit_task_goal(app.gcx.clone(), &task_id, &chat_id, before.revision,
-            session.accepted_control_messages().collect(), session.goal_ledger.clone()).await.unwrap();
-        let reloaded = resolve_task_goal(app.gcx.clone(), &task_id).await.unwrap().unwrap();
+        let after = commit_task_goal(
+            app.gcx.clone(),
+            &task_id,
+            &chat_id,
+            before.revision,
+            session.accepted_control_messages().collect(),
+            session.goal_ledger.clone(),
+        )
+        .await
+        .unwrap();
+        let reloaded = resolve_task_goal(app.gcx.clone(), &task_id)
+            .await
+            .unwrap()
+            .unwrap();
         assert_eq!(reloaded.revision, before.revision + 1);
-        assert_eq!(reloaded.verification_revision(), before.verification_revision());
-        assert_eq!(reloaded.snapshot(&task_id).unwrap().work_progress.unwrap().position.stage.unwrap().label, "Waiting for CI");
+        assert_eq!(
+            reloaded.verification_revision(),
+            before.verification_revision()
+        );
+        assert_eq!(
+            reloaded
+                .snapshot(&task_id)
+                .unwrap()
+                .work_progress
+                .unwrap()
+                .position
+                .stage
+                .unwrap()
+                .label,
+            "Waiting for CI"
+        );
 
         session.goal_set_status(GoalStatus::Stopped);
-        let stopped = commit_task_goal(app.gcx.clone(), &task_id, &chat_id, after.revision,
-            session.accepted_control_messages().collect(), session.goal_ledger).await.unwrap();
-        assert_ne!(stopped.verification_revision(), reloaded.verification_revision());
-        assert_eq!(stopped.snapshot(&task_id).unwrap().status, GoalStatus::Stopped);
+        let stopped = commit_task_goal(
+            app.gcx.clone(),
+            &task_id,
+            &chat_id,
+            after.revision,
+            session.accepted_control_messages().collect(),
+            session.goal_ledger,
+        )
+        .await
+        .unwrap();
+        assert_ne!(
+            stopped.verification_revision(),
+            reloaded.verification_revision()
+        );
+        assert_eq!(
+            stopped.snapshot(&task_id).unwrap().status,
+            GoalStatus::Stopped
+        );
     }
 
     #[tokio::test]
@@ -3637,12 +3701,14 @@ mod tests {
             planner_chat_id: Some(owner.clone()),
             ..Default::default()
         });
-        session.pending_deliveries.push_back(crate::chat::types::PendingDelivery::new(
-            controls.clone(),
-            crate::chat::types::PushMode::Append,
-            "tool.set_goal",
-            false,
-        ));
+        session
+            .pending_deliveries
+            .push_back(crate::chat::types::PendingDelivery::new(
+                controls.clone(),
+                crate::chat::types::PushMode::Append,
+                "tool.set_goal",
+                false,
+            ));
         let snapshot = crate::chat::trajectories::trajectory_snapshot_from_session(&session);
         assert!(snapshot.messages.is_empty());
         assert_eq!(snapshot.pending_deliveries.len(), 1);
@@ -3664,7 +3730,10 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(record.revision, 1);
-        assert_eq!(record.snapshot(&task_id).unwrap().status, GoalStatus::Paused);
+        assert_eq!(
+            record.snapshot(&task_id).unwrap().status,
+            GoalStatus::Paused
+        );
         let persisted = read_record(&dir.join("goal.json")).await.unwrap().unwrap();
         assert_eq!(persisted.revision, 1);
         assert_eq!(persisted.messages.len(), 1);
@@ -3681,10 +3750,34 @@ mod tests {
         let (_, controls) = replayed_session(&owner);
         let alternate = format!("planner-{task_id}-3");
         for (file_id, stored_id, stored_task, role, expected) in [
-            (&owner, &alternate, &task_id, "planner", "invalid planner identity"),
-            (&owner, &owner, &alternate, "planner", "invalid planner identity"),
-            (&owner, &owner, &task_id, "agent", "invalid planner identity"),
-            (&alternate, &alternate, &task_id, "planner", "alternate planner control histories"),
+            (
+                &owner,
+                &alternate,
+                &task_id,
+                "planner",
+                "invalid planner identity",
+            ),
+            (
+                &owner,
+                &owner,
+                &alternate,
+                "planner",
+                "invalid planner identity",
+            ),
+            (
+                &owner,
+                &owner,
+                &task_id,
+                "agent",
+                "invalid planner identity",
+            ),
+            (
+                &alternate,
+                &alternate,
+                &task_id,
+                "planner",
+                "alternate planner control histories",
+            ),
         ] {
             let path = planner_dir.join(format!("{file_id}.json"));
             let bytes = serde_json::to_vec(&serde_json::json!({
@@ -3695,7 +3788,9 @@ mod tests {
             }))
             .unwrap();
             tokio::fs::write(&path, &bytes).await.unwrap();
-            let error = resolve_task_goal(app.gcx.clone(), &task_id).await.unwrap_err();
+            let error = resolve_task_goal(app.gcx.clone(), &task_id)
+                .await
+                .unwrap_err();
             assert!(error.contains(expected), "{error}");
             assert!(!dir.join("goal.json").exists());
             assert_eq!(tokio::fs::read(&path).await.unwrap(), bytes);
@@ -3732,14 +3827,23 @@ mod tests {
         let linked = documents.join("linked-plan.md");
         tokio::fs::hard_link(&foreign, &linked).await.unwrap();
 
-        let error = resolve_task_goal(app.gcx.clone(), &task_id).await.unwrap_err();
+        let error = resolve_task_goal(app.gcx.clone(), &task_id)
+            .await
+            .unwrap_err();
         assert!(error.contains("unsafe hardlink alias"), "{error}");
         assert!(!dir.join("goal.json").exists());
         assert_eq!(tokio::fs::read_to_string(&foreign).await.unwrap(), body);
 
         tokio::fs::remove_file(&linked).await.unwrap();
         tokio::fs::write(&linked, body).await.unwrap();
-        assert_eq!(resolve_task_goal(app.gcx, &task_id).await.unwrap().unwrap().revision, 1);
+        assert_eq!(
+            resolve_task_goal(app.gcx, &task_id)
+                .await
+                .unwrap()
+                .unwrap()
+                .revision,
+            1
+        );
     }
 
     #[tokio::test]

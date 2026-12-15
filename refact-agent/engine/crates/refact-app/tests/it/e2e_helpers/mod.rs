@@ -177,7 +177,10 @@ impl DaemonProcess {
             Ok(status) => format!(
                 "the daemon exited {:.2} s after the shutdown request ({})",
                 requested.elapsed().as_secs_f64(),
-                status.map_or_else(|error| format!("wait failed: {error}"), |status| status.to_string()),
+                status.map_or_else(
+                    |error| format!("wait failed: {error}"),
+                    |status| status.to_string()
+                ),
             ),
             Err(_) => format!(
                 "the daemon is still alive after {} s",
@@ -209,9 +212,11 @@ fn shutdown_logs(daemon_dir: &Path) -> String {
             entries
                 .filter_map(|entry| entry.ok().map(|entry| entry.path()))
                 .filter(|path| {
-                    path.file_name().and_then(|name| name.to_str()).is_some_and(|name| {
-                        name.starts_with("daemon") || name.starts_with("project-worker-")
-                    })
+                    path.file_name()
+                        .and_then(|name| name.to_str())
+                        .is_some_and(|name| {
+                            name.starts_with("daemon") || name.starts_with("project-worker-")
+                        })
                 })
                 .collect()
         })
@@ -267,7 +272,11 @@ fn proc_stat(path: &Path) -> Option<(String, String, u32)> {
 fn proc_process_tree(root: u32) -> Option<String> {
     let mut children: HashMap<u32, Vec<u32>> = HashMap::new();
     for entry in std::fs::read_dir("/proc").ok()?.flatten() {
-        let Some(pid) = entry.file_name().to_str().and_then(|name| name.parse::<u32>().ok()) else {
+        let Some(pid) = entry
+            .file_name()
+            .to_str()
+            .and_then(|name| name.parse::<u32>().ok())
+        else {
             continue;
         };
         if let Some((_, _, parent)) = proc_stat(&entry.path().join("stat")) {
@@ -292,14 +301,20 @@ fn proc_process_tree(root: u32) -> Option<String> {
             cmdline.trim().chars().take(300).collect::<String>()
         ));
         let mut threads: BTreeMap<(String, String, String), usize> = BTreeMap::new();
-        for task in std::fs::read_dir(dir.join("task")).into_iter().flatten().flatten() {
+        for task in std::fs::read_dir(dir.join("task"))
+            .into_iter()
+            .flatten()
+            .flatten()
+        {
             if let Some((name, state, _)) = proc_stat(&task.path().join("stat")) {
                 let wchan = std::fs::read_to_string(task.path().join("wchan")).unwrap_or_default();
                 *threads.entry((name, state, wchan)).or_default() += 1;
             }
         }
         for ((name, state, wchan), count) in threads {
-            out.push_str(&format!("{indent}  {count} thread(s) {name} state {state} wchan {wchan}\n"));
+            out.push_str(&format!(
+                "{indent}  {count} thread(s) {name} state {state} wchan {wchan}\n"
+            ));
         }
         let mut kids = children.remove(&pid).unwrap_or_default();
         kids.sort_unstable_by(|a, b| b.cmp(a));
@@ -354,7 +369,8 @@ pub fn refact_bin() -> PathBuf {
     if let Some(path) = option_env!("CARGO_BIN_EXE_refact") {
         return PathBuf::from(path);
     }
-    PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../..")
+    PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("../..")
         .join("target")
         .join("debug")
         .join(if cfg!(windows) {
@@ -374,12 +390,18 @@ pub fn watch_file(
     // The watch is non-recursive on the file's directory, so every event names that directory or
     // one of its entries. Compare entry names: FSEvents (macOS) reports canonical paths
     // (`/private/var/...` for a temporary directory under `/var/...`), never the spelling given.
-    let name = path.file_name().expect("watched file has a name").to_owned();
+    let name = path
+        .file_name()
+        .expect("watched file has a name")
+        .to_owned();
     let (changed, changes) = tokio::sync::watch::channel(0u64);
     let mut watch = notify::recommended_watcher(move |event: notify::Result<notify::Event>| {
         let event = event.expect("test filesystem watcher error");
         if !matches!(event.kind, EventKind::Access(_))
-            && event.paths.iter().any(|path| path.file_name() == Some(name.as_os_str()))
+            && event
+                .paths
+                .iter()
+                .any(|path| path.file_name() == Some(name.as_os_str()))
         {
             changed.send_modify(|revision| *revision += 1);
         }

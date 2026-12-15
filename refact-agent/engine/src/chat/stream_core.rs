@@ -170,36 +170,69 @@ impl LlmStreamError {
     }
 
     pub(crate) fn scoped_refusal(message: String) -> Self {
-        Self { scoped_refusal: true, ..Self::new(message, false) }
+        Self {
+            scoped_refusal: true,
+            ..Self::new(message, false)
+        }
     }
 
-    pub(super) fn before_handoff(code: super::notifications::RecoveryCode, message: &'static str) -> Self {
-        Self { pre_handoff_code: Some(code), ..Self::new(message, false) }
+    pub(super) fn before_handoff(
+        code: super::notifications::RecoveryCode,
+        message: &'static str,
+    ) -> Self {
+        Self {
+            pre_handoff_code: Some(code),
+            ..Self::new(message, false)
+        }
     }
 
-    pub(super) fn chat_recovery(&self) -> Option<(super::notifications::RecoveryCode, super::notifications::DeliveryState, &'static str)> {
+    pub(super) fn chat_recovery(
+        &self,
+    ) -> Option<(
+        super::notifications::RecoveryCode,
+        super::notifications::DeliveryState,
+        &'static str,
+    )> {
         use super::notifications::{DeliveryState, RecoveryCode};
         let (code, message) = if let Some(code) = self.pre_handoff_code {
-            (code, match code {
-                RecoveryCode::ProviderUnavailable => "Reply did not start because its selected provider or model is unavailable.",
-                _ => "Reply did not start because its configuration or authority changed.",
-            })
+            (
+                code,
+                match code {
+                    RecoveryCode::ProviderUnavailable => {
+                        "Reply did not start because its selected provider or model is unavailable."
+                    }
+                    _ => "Reply did not start because its configuration or authority changed.",
+                },
+            )
         } else {
             match self.message.as_str() {
-                PROVIDER_CHANGED | BEARER_SUPERSEDED | super::generation::PREAMBLE_SCOPE_CHANGED
-                    | super::handlers::instant_settings::SETTINGS_DISPATCH_REFUSED => (
-                        RecoveryCode::AuthorityChanged, "The reply could not start under the current configuration or authority.",
-                    ),
+                PROVIDER_CHANGED
+                | BEARER_SUPERSEDED
+                | super::generation::PREAMBLE_SCOPE_CHANGED
+                | super::handlers::instant_settings::SETTINGS_DISPATCH_REFUSED => (
+                    RecoveryCode::AuthorityChanged,
+                    "The reply could not start under the current configuration or authority.",
+                ),
                 MODEL_GONE | "Provider registry closed" => (
-                    RecoveryCode::ProviderUnavailable, "The selected provider or model is unavailable.",
+                    RecoveryCode::ProviderUnavailable,
+                    "The selected provider or model is unavailable.",
                 ),
                 super::generation::UNGOVERNED_DISPATCH => (
-                    RecoveryCode::PreambleUnavailable, "The reply did not include its governing instructions.",
+                    RecoveryCode::PreambleUnavailable,
+                    "The reply did not include its governing instructions.",
                 ),
                 _ => return None,
             }
         };
-        Some((code, if self.partial_output_emitted { DeliveryState::Delivered } else { DeliveryState::KnownUnsent }, message))
+        Some((
+            code,
+            if self.partial_output_emitted {
+                DeliveryState::Delivered
+            } else {
+                DeliveryState::KnownUnsent
+            },
+            message,
+        ))
     }
 
     pub(crate) fn retry_after_ms(&self) -> u64 {
@@ -409,7 +442,11 @@ pub(super) const INCOMPLETE_STREAM: &str =
 
 fn durable_prompt_handoff() -> bool {
     REQUEST_FENCE
-        .try_with(|fence| fence.as_ref().is_some_and(|fence| fence.goal_run.is_some() || fence.governance.is_some()))
+        .try_with(|fence| {
+            fence
+                .as_ref()
+                .is_some_and(|fence| fence.goal_run.is_some() || fence.governance.is_some())
+        })
         .unwrap_or(false)
 }
 
@@ -446,7 +483,9 @@ fn codex_frame_lost(response_started: bool, error: impl Into<String>) -> String 
 
 fn after_prompt_handoff(error: impl Into<String>) -> String {
     lost_prompt_response(
-        capture_provider_scope().is_some() || durable_prompt_handoff() || reconstruction_delivery_fenced(),
+        capture_provider_scope().is_some()
+            || durable_prompt_handoff()
+            || reconstruction_delivery_fenced(),
         error,
     )
 }
@@ -560,7 +599,10 @@ fn apply_opencode_session_headers(
     );
     parts.headers.insert(
         reqwest::header::USER_AGENT,
-        reqwest::header::HeaderValue::from_static(concat!("refact-lsp/", env!("CARGO_PKG_VERSION"))),
+        reqwest::header::HeaderValue::from_static(concat!(
+            "refact-lsp/",
+            env!("CARGO_PKG_VERSION")
+        )),
     );
 }
 
@@ -2130,13 +2172,19 @@ async fn ensure_openai_codex_websocket_connected(
         // provider's connection lifetime, never carries a new request.
         let bearer = committed_request_bearer()?;
         let superseded = bearer.is_some() && session.bearer != bearer;
-        let aged = session.opened_at.is_none_or(|opened| opened.elapsed() >= max_age);
+        let aged = session
+            .opened_at
+            .is_none_or(|opened| opened.elapsed() >= max_age);
         if !superseded && !aged {
             return Ok(());
         }
         detach_codex_connection(
             session,
-            if superseded { "OAuth bearer rotated" } else { "connection lifetime" },
+            if superseded {
+                "OAuth bearer rotated"
+            } else {
+                "connection lifetime"
+            },
         );
     }
 
@@ -2181,9 +2229,10 @@ async fn ensure_openai_codex_websocket_connected(
         ))
         .map_err(|e| format!("Bearer credential cannot be used: {e}"))?;
         value.set_sensitive(true);
-        request
-            .headers_mut()
-            .insert(tokio_tungstenite::tungstenite::http::header::AUTHORIZATION, value);
+        request.headers_mut().insert(
+            tokio_tungstenite::tungstenite::http::header::AUTHORIZATION,
+            value,
+        );
     }
     let connect = tokio::time::timeout(
         connect_timeout,
@@ -2306,8 +2355,13 @@ async fn run_openai_codex_websocket_exchange(
         if let Some(watch) = auth_watch {
             watch.ensure_current()?;
         }
-        match admit_model_send_bound(progress, abort_flag.as_ref(), session.bearer.as_deref(), None)
-            .await
+        match admit_model_send_bound(
+            progress,
+            abort_flag.as_ref(),
+            session.bearer.as_deref(),
+            None,
+        )
+        .await
         {
             // A rotation replaced the bearer this socket opened with while nothing was
             // sent on it: reopen once with the newest bearer, never more.
@@ -2450,7 +2504,10 @@ async fn run_openai_codex_websocket_exchange(
             }
             Err(StreamParseError::Skip) => {}
             Err(StreamParseError::FatalError(error)) => {
-                return Err(codex_frame_lost(response_started, format!("LLM error: {error}")))
+                return Err(codex_frame_lost(
+                    response_started,
+                    format!("LLM error: {error}"),
+                ))
             }
             Err(StreamParseError::MalformedChunk(error)) => {
                 return Err(codex_frame_lost(
@@ -2592,7 +2649,13 @@ impl CodexAuthWatch {
         if self.authority.is_closed() {
             return Err("Provider registry closed".into());
         }
-        if self.authority.snapshot().instance(&self.provider_id).auth_epoch != Some(self.epoch) {
+        if self
+            .authority
+            .snapshot()
+            .instance(&self.provider_id)
+            .auth_epoch
+            != Some(self.epoch)
+        {
             return Err("Codex OAuth credentials changed before dispatch".into());
         }
         Ok(())
@@ -2689,7 +2752,9 @@ async fn close_codex_worker_connection(session: &mut CodexWebSocketConnection, r
 /// socket it is leaving. The worker waits for tracked closes before it exits.
 fn detach_codex_connection(session: &mut CodexWebSocketConnection, reason: &'static str) {
     if let Some(websocket) = session.reset() {
-        session.closing.spawn(close_openai_codex_websocket_connection(websocket, reason));
+        session
+            .closing
+            .spawn(close_openai_codex_websocket_connection(websocket, reason));
     }
 }
 
@@ -2955,7 +3020,8 @@ async fn run_codex_websocket_job<C: StreamCollector>(
                 provider_instance: provider_instance.to_owned(),
                 provider_revision,
                 published_provider: Some(pin),
-                reconstruction_selected: reconstruction_dispatch().map(|dispatch| dispatch.selected),
+                reconstruction_selected: reconstruction_dispatch()
+                    .map(|dispatch| dispatch.selected),
                 oauth_epoch: crate::providers::oauth_refresh::model_oauth_auth_epoch(
                     &params.model_rec,
                 ),
@@ -3007,7 +3073,10 @@ async fn run_codex_websocket_job<C: StreamCollector>(
             .map(|runner| runner.session.upgrade().ok_or(ABORT_ERROR_MESSAGE))
             .transpose()?
     };
-    let chat_id = params.chat_id.as_ref().filter(|_| !fence.isolated_secondary);
+    let chat_id = params
+        .chat_id
+        .as_ref()
+        .filter(|_| !fence.isolated_secondary);
     let (jobs, _ephemeral_owner) = openai_codex_worker_for_send(
         app,
         chat_id,
@@ -3029,7 +3098,9 @@ async fn run_codex_websocket_job<C: StreamCollector>(
         connect_timeout,
         max_age: {
             #[cfg(test)]
-            let max_age = CODEX_WS_MAX_AGE_OVERRIDE.try_with(|value| *value).unwrap_or(CODEX_WS_MAX_AGE);
+            let max_age = CODEX_WS_MAX_AGE_OVERRIDE
+                .try_with(|value| *value)
+                .unwrap_or(CODEX_WS_MAX_AGE);
             #[cfg(not(test))]
             let max_age = CODEX_WS_MAX_AGE;
             max_age
@@ -3182,16 +3253,27 @@ fn codex_websocket_error_is_foreign(event: &Value, previous_response_id: Option<
         .into_iter()
         .flatten()
         .any(|location| {
-            ["response_id", "request_id", "client_request_id", "client_event_id"]
-                .into_iter()
-                .any(|name| location.get(name).is_some_and(|id| !id.is_null()))
-                || location.pointer("/response/id").is_some_and(|id| !id.is_null())
+            [
+                "response_id",
+                "request_id",
+                "client_request_id",
+                "client_event_id",
+            ]
+            .into_iter()
+            .any(|name| location.get(name).is_some_and(|id| !id.is_null()))
+                || location
+                    .pointer("/response/id")
+                    .is_some_and(|id| !id.is_null())
                 || location.get("previous_response_id").is_some_and(|id| {
                     !id.is_null()
-                        && id.as_str().is_none_or(|id| id.is_empty() || Some(id) != previous_response_id)
+                        && id
+                            .as_str()
+                            .is_none_or(|id| id.is_empty() || Some(id) != previous_response_id)
                 })
         })
-        || event.pointer("/error/event_id").is_some_and(|id| !id.is_null())
+        || event
+            .pointer("/error/event_id")
+            .is_some_and(|id| !id.is_null())
 }
 
 fn codex_websocket_missing_response(event: &Value) -> bool {
@@ -3512,7 +3594,9 @@ impl PublishedProvider {
     /// `provider_model` is the id the provider lists and selects the model by, see
     /// [`crate::caps::provider_model_id`].
     fn new(model_id: &str, provider_model: &str, authority: PinnedAuthority) -> Self {
-        let instance = model_id.split_once('/').map_or(model_id, |(instance, _)| instance);
+        let instance = model_id
+            .split_once('/')
+            .map_or(model_id, |(instance, _)| instance);
         Self {
             model_id: model_id.to_owned(),
             instance: instance.to_owned(),
@@ -3542,7 +3626,8 @@ impl PublishedProvider {
     }
 
     fn account_matches(&self, auth_epoch: Option<u64>) -> bool {
-        self.account.is_none_or(|account| auth_epoch == Some(account))
+        self.account
+            .is_none_or(|account| auth_epoch == Some(account))
     }
 
     /// Pins a model to the authority its published caps were projected from. A model the
@@ -3560,7 +3645,9 @@ impl PublishedProvider {
         let authority = match published.model_authority(model_id) {
             Some(authority) => PinnedAuthority::Model(authority),
             None if record.is_some() => {
-                let instance = model_id.split_once('/').map_or(model_id, |(instance, _)| instance);
+                let instance = model_id
+                    .split_once('/')
+                    .map_or(model_id, |(instance, _)| instance);
                 PinnedAuthority::Revision(published.provider_revisions.get(instance).copied())
             }
             None => PinnedAuthority::Missing,
@@ -3581,20 +3668,34 @@ impl PublishedProvider {
         let provider_model = crate::caps::provider_model_id(record);
         if let Some(digest) = record.provider_model_authority {
             let authority = refact_providers::ModelAuthority::from_digest(digest);
-            return Some(Self::new(&record.id, provider_model, PinnedAuthority::Model(authority)));
+            return Some(Self::new(
+                &record.id,
+                provider_model,
+                PinnedAuthority::Model(authority),
+            ));
         }
         let revision = record.provider_caps_revision?;
         // Two listed ids can project to one chat id, so the publication's record has to be
         // this very model before its pin is adopted.
-        Some(match published.filter(|published| {
-            published.provider_revisions.get(instance) == Some(&revision)
-                && published.caps.chat_models.get(&record.id).is_some_and(|listed| {
-                    crate::caps::provider_model_id(&listed.base) == provider_model
-                })
-        }) {
-            Some(published) => Self::published(&record.id, published),
-            None => Self::new(&record.id, provider_model, PinnedAuthority::Revision(Some(revision))),
-        })
+        Some(
+            match published.filter(|published| {
+                published.provider_revisions.get(instance) == Some(&revision)
+                    && published
+                        .caps
+                        .chat_models
+                        .get(&record.id)
+                        .is_some_and(|listed| {
+                            crate::caps::provider_model_id(&listed.base) == provider_model
+                        })
+            }) {
+                Some(published) => Self::published(&record.id, published),
+                None => Self::new(
+                    &record.id,
+                    provider_model,
+                    PinnedAuthority::Revision(Some(revision)),
+                ),
+            },
+        )
     }
 
     /// A pin for advisory checks of a model record: the authority it carries, or its
@@ -3606,13 +3707,20 @@ impl PublishedProvider {
             }
             None => PinnedAuthority::Revision(Some(model.provider_caps_revision?)),
         };
-        Some(Self::new(&model.id, crate::caps::provider_model_id(model), authority))
+        Some(Self::new(
+            &model.id,
+            crate::caps::provider_model_id(model),
+            authority,
+        ))
     }
 
     /// The committed authority of a request prepared without a published pin. A provider
     /// without dispatch authority keeps its instance caps revision.
     fn current(snapshot: &ProviderDispatchSnapshot, model: &BaseModelRecord) -> Self {
-        let instance = model.id.split_once('/').map_or(model.id.as_str(), |(instance, _)| instance);
+        let instance = model
+            .id
+            .split_once('/')
+            .map_or(model.id.as_str(), |(instance, _)| instance);
         let provider_model = crate::caps::provider_model_id(model);
         let authority = match snapshot.model_authority(instance, provider_model) {
             Some(authority) => PinnedAuthority::Model(authority),
@@ -3648,7 +3756,10 @@ impl PublishedProvider {
         self.verify_snapshot(snapshot).is_ok()
     }
 
-    pub(super) fn verify_published(&self, authority: &ProviderDispatchAuthority) -> Result<(), String> {
+    pub(super) fn verify_published(
+        &self,
+        authority: &ProviderDispatchAuthority,
+    ) -> Result<(), String> {
         let snapshot = authority.snapshot();
         if authority.is_closed() {
             return Err("Provider registry closed".into());
@@ -3661,14 +3772,19 @@ impl PublishedProvider {
     /// is refused here and re-resolved from the committed provider instead
     /// ([`committed_chat_model`]); only a provider without dispatch authority keeps the
     /// revision pin.
-    pub(super) fn establish(&mut self, authority: &ProviderDispatchAuthority) -> Result<(), String> {
+    pub(super) fn establish(
+        &mut self,
+        authority: &ProviderDispatchAuthority,
+    ) -> Result<(), String> {
         let snapshot = authority.snapshot();
         if authority.is_closed() {
             return Err("Provider registry closed".into());
         }
         self.verify_snapshot(&snapshot)?;
         if matches!(self.authority, PinnedAuthority::Revision(_))
-            && snapshot.model_authority(&self.instance, &self.model).is_some()
+            && snapshot
+                .model_authority(&self.instance, &self.model)
+                .is_some()
         {
             return Err(MODEL_GONE.into());
         }
@@ -3813,7 +3929,9 @@ pub(crate) struct ReconstructionDispatch {
 
 impl std::fmt::Debug for ReconstructionDispatch {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("ReconstructionDispatch").field("selected", &self.selected).finish_non_exhaustive()
+        f.debug_struct("ReconstructionDispatch")
+            .field("selected", &self.selected)
+            .finish_non_exhaustive()
     }
 }
 
@@ -3832,10 +3950,15 @@ impl ReconstructionDispatch {
         let pin = if self.selected.is_model(&model.id) {
             self.selected.clone()
         } else {
-            let record = self.publication.caps.chat_models.get(&model.id)
+            let record = self
+                .publication
+                .caps
+                .chat_models
+                .get(&model.id)
                 .ok_or_else(|| PROVIDER_CHANGED.to_owned())?;
-            PublishedProvider::published(&model.id, &self.publication)
-                .with_account(crate::providers::oauth_refresh::model_oauth_auth_epoch(&record.base))
+            PublishedProvider::published(&model.id, &self.publication).with_account(
+                crate::providers::oauth_refresh::model_oauth_auth_epoch(&record.base),
+            )
         };
         if pin.model != crate::caps::provider_model_id(model) {
             return Err(PROVIDER_CHANGED.into());
@@ -3850,7 +3973,10 @@ tokio::task_local! {
 }
 
 pub(crate) fn reconstruction_dispatch() -> Option<ReconstructionDispatch> {
-    RECONSTRUCTION_DISPATCH.try_with(Clone::clone).ok().flatten()
+    RECONSTRUCTION_DISPATCH
+        .try_with(Clone::clone)
+        .ok()
+        .flatten()
 }
 
 pub(crate) fn terminal_reconstruction_refusal(message: &str) -> bool {
@@ -3917,7 +4043,10 @@ struct OAuthBinding {
 
 impl OAuthBinding {
     fn from_receipt(receipt: &crate::providers::oauth_refresh::RefreshReceipt) -> Self {
-        Self { model: Arc::new(receipt.model.clone()), bearer: receipt.bearer().to_owned() }
+        Self {
+            model: Arc::new(receipt.model.clone()),
+            bearer: receipt.bearer().to_owned(),
+        }
     }
 }
 
@@ -4022,7 +4151,10 @@ impl RequestFence {
     }
 
     /// The newest committed OAuth bearer, never an expired one.
-    fn committed_bearer(&self, snapshot: &ProviderDispatchSnapshot) -> Result<Option<String>, String> {
+    fn committed_bearer(
+        &self,
+        snapshot: &ProviderDispatchSnapshot,
+    ) -> Result<Option<String>, String> {
         let Some(binding) = &self.oauth else {
             return Ok(None);
         };
@@ -4054,7 +4186,9 @@ impl RequestFence {
         };
         // Compared with the bearer the request carries now, which an earlier admission may
         // have rebound, not with the one it was prepared with.
-        let sent = fixed.or(sent).or(self.oauth.as_ref().map(|binding| binding.bearer.as_str()));
+        let sent = fixed
+            .or(sent)
+            .or(self.oauth.as_ref().map(|binding| binding.bearer.as_str()));
         if sent == Some(bearer.as_str()) {
             return Ok(None);
         }
@@ -4087,13 +4221,17 @@ fn bearer_header(token: &str) -> Result<reqwest::header::HeaderValue, String> {
 }
 
 fn verify_request_fence() -> Result<(), String> {
-    REQUEST_FENCE.try_with(|fence| fence.as_ref().map_or(Ok(()), RequestFence::verify)).unwrap_or(Ok(()))
+    REQUEST_FENCE
+        .try_with(|fence| fence.as_ref().map_or(Ok(()), RequestFence::verify))
+        .unwrap_or(Ok(()))
 }
 
 impl RequestFence {
     // Handshakes and file uploads do not commit prompt admission or sent history.
     async fn verify_unsent_governance(&self) -> Result<(), String> {
-        let Some(pin) = &self.governance else { return Ok(()); };
+        let Some(pin) = &self.governance else {
+            return Ok(());
+        };
         pin.pin.verify_unsent(&self.app.gcx, &pin.owner).await
     }
 
@@ -4103,16 +4241,20 @@ impl RequestFence {
                 Err(GOAL_RUN_PRIVACY_REFUSED.into())
             } else {
                 Ok(())
+            };
         };
-        };
-        filename_filter::check_mcp_skill_servers(&self.app.gcx, &filename.mcp_skill_servers, &filename.model)
-            .map_err(|error| error.to_string())?;
+        filename_filter::check_mcp_skill_servers(
+            &self.app.gcx,
+            &filename.mcp_skill_servers,
+            &filename.model,
+        )
+        .map_err(|error| error.to_string())?;
         let destination = crate::privacy::records::provider_destination(&filename.model);
         let prompt_paths = filename.paths.iter().map(std::path::PathBuf::as_path);
         if let Some(goal) = &self.goal_run {
             let sources = goal.execution.authority.source_paths();
             return filename_filter::check_paths_with_provenance(
-            &self.app.gcx,
+                &self.app.gcx,
                 &destination,
                 std::iter::once(goal.execution.authority.store_path())
                     .chain(sources.iter().map(std::path::PathBuf::as_path))
@@ -4147,7 +4289,12 @@ async fn admit_model_resend(
     abort_flag: Option<&Arc<AtomicBool>>,
     sent_bearer: Option<&str>,
 ) -> Result<Option<String>, String> {
-    AUTH_RETRY.scope((), admit_model_send_bound(None, abort_flag, None, sent_bearer)).await
+    AUTH_RETRY
+        .scope(
+            (),
+            admit_model_send_bound(None, abort_flag, None, sent_bearer),
+        )
+        .await
 }
 
 /// `fixed_bearer`: the credential an already authenticated transport carries.
@@ -4176,19 +4323,32 @@ async fn admit_model_send_bound(
     }
     loop {
         let mut session = if let Some(scope) = &scope {
-            Some(scope.lock_for_boundary(retry, true).await.map_err(String::from)?)
+            Some(
+                scope
+                    .lock_for_boundary(retry, true)
+                    .await
+                    .map_err(String::from)?,
+            )
         } else {
             None
         };
         let mut unscoped_history = None;
-        let runner = fence.as_ref().and_then(|fence| fence.runner_history.as_ref());
+        let runner = fence
+            .as_ref()
+            .and_then(|fence| fence.runner_history.as_ref());
         let separate_runner = runner.is_some_and(|runner| {
-            scope.as_ref().is_none_or(|scope| Arc::as_ptr(&scope.session) != runner.session.as_ptr())
+            scope
+                .as_ref()
+                .is_none_or(|scope| Arc::as_ptr(&scope.session) != runner.session.as_ptr())
         });
         if scope.is_none() || separate_runner {
-            if let Some(history) = fence.as_ref().and_then(|fence| fence.history_session.as_ref())
+            if let Some(history) = fence
+                .as_ref()
+                .and_then(|fence| fence.history_session.as_ref())
             {
-                let history = history.upgrade().ok_or_else(|| ABORT_ERROR_MESSAGE.to_owned())?;
+                let history = history
+                    .upgrade()
+                    .ok_or_else(|| ABORT_ERROR_MESSAGE.to_owned())?;
                 unscoped_history = if session.is_some() {
                     match history.clone().try_lock_owned() {
                         Ok(history) => Some(history),
@@ -4204,8 +4364,12 @@ async fn admit_model_send_bound(
             }
         }
         let separate_governance = governance.is_some_and(|request| {
-            !fence.as_ref().and_then(|fence| fence.history_session.as_ref())
-                .is_some_and(|history| unscoped_history.is_some() && Weak::ptr_eq(history, &request.owner))
+            !fence
+                .as_ref()
+                .and_then(|fence| fence.history_session.as_ref())
+                .is_some_and(|history| {
+                    unscoped_history.is_some() && Weak::ptr_eq(history, &request.owner)
+                })
                 && !scope.as_ref().is_some_and(|scope| {
                     Weak::ptr_eq(&Arc::downgrade(&scope.session), &request.owner)
                 })
@@ -4256,7 +4420,10 @@ async fn admit_model_send_bound(
             }
             _goal_owner = Some(owner);
         } else if let Some(runner) = runner {
-            let live = unscoped_history.as_deref().or(session.as_deref()).ok_or(ABORT_ERROR_MESSAGE)?;
+            let live = unscoped_history
+                .as_deref()
+                .or(session.as_deref())
+                .ok_or(ABORT_ERROR_MESSAGE)?;
             if live.closed || live.cache_guard_reset_generation != runner.reset_generation {
                 return Err("Runner history changed while preparing the request".into());
             }
@@ -4265,9 +4432,12 @@ async fn admit_model_send_bound(
                 if !live.runner_owned_by(Some(lease)) {
                     return Err("Runner no longer owns the current session".into());
                 }
-                runner_owner = Some(sessions.owner_guard(&live.thread.id)
-                    .filter(|registered| registered.is_weak_owner(&runner.session))
-                    .ok_or("Runner no longer owns the current session")?);
+                runner_owner = Some(
+                    sessions
+                        .owner_guard(&live.thread.id)
+                        .filter(|registered| registered.is_weak_owner(&runner.session))
+                        .ok_or("Runner no longer owns the current session")?,
+                );
                 if let Some(attachment) = &runner.attachment {
                     super::worktree_lifecycle::check_unchanged_attachment(live, attachment)?;
                 }
@@ -4277,9 +4447,15 @@ async fn admit_model_send_bound(
             if runner_owner.is_some() && !separate_runner {
                 None
             } else {
-                Some(scope.app.chat.sessions.owner_guard(&live.chat_id)
-                    .filter(|registered| registered.is_owner(&scope.session))
-                    .ok_or(super::handlers::instant_settings::SETTINGS_DISPATCH_REFUSED)?)
+                Some(
+                    scope
+                        .app
+                        .chat
+                        .sessions
+                        .owner_guard(&live.chat_id)
+                        .filter(|registered| registered.is_owner(&scope.session))
+                        .ok_or(super::handlers::instant_settings::SETTINGS_DISPATCH_REFUSED)?,
+                )
             }
         } else {
             None
@@ -4289,11 +4465,16 @@ async fn admit_model_send_bound(
         let _governed_owner = if let (Some(fence), Some(request)) = (&fence, governance) {
             let live = if let Some(live) = governance_session.as_deref() {
                 Some(live)
-            } else if fence.history_session.as_ref().is_some_and(|owner| Weak::ptr_eq(owner, &request.owner)) {
+            } else if fence
+                .history_session
+                .as_ref()
+                .is_some_and(|owner| Weak::ptr_eq(owner, &request.owner))
+            {
                 unscoped_history.as_deref().or(session.as_deref())
             } else {
                 session.as_deref()
-            }.ok_or(ABORT_ERROR_MESSAGE)?;
+            }
+            .ok_or(ABORT_ERROR_MESSAGE)?;
             let binding = request.pin.verify_locked(live)?;
             if verified_binding.as_ref() != Some(&binding) {
                 drop(_scoped_owner);
@@ -4306,9 +4487,15 @@ async fn admit_model_send_bound(
                 verified_binding = Some(binding);
                 continue;
             }
-            Some(fence.app.chat.sessions.owner_guard(&live.chat_id)
-                .filter(|registered| registered.is_weak_owner(&request.owner))
-                .ok_or(ABORT_ERROR_MESSAGE)?)
+            Some(
+                fence
+                    .app
+                    .chat
+                    .sessions
+                    .owner_guard(&live.chat_id)
+                    .filter(|registered| registered.is_weak_owner(&request.owner))
+                    .ok_or(ABORT_ERROR_MESSAGE)?,
+            )
         } else {
             None
         };
@@ -4327,7 +4514,9 @@ async fn admit_model_send_bound(
             rotated = fence.rotated_bearer(authority, fixed_bearer, sent_bearer)?;
         }
         if let Some(history) = fence.as_ref().and_then(|fence| fence.sent_history.as_ref()) {
-            let live = unscoped_history.as_deref_mut().or(session.as_deref_mut())
+            let live = unscoped_history
+                .as_deref_mut()
+                .or(session.as_deref_mut())
                 .ok_or(ABORT_ERROR_MESSAGE)?;
             let checkpoint = history
                 .checkpoint_for_phase(runner.is_some_and(|runner| runner.terminal_without_tools))?;
@@ -4514,7 +4703,12 @@ async fn prepare_owned_llm_stream_request(
     let provider_revision = oauth_dispatch
         .as_ref()
         .map(|(revision, _)| *revision)
-        .or_else(|| authority.snapshot().instance(&provider_instance).caps_revision);
+        .or_else(|| {
+            authority
+                .snapshot()
+                .instance(&provider_instance)
+                .caps_revision
+        });
     let pin = published_provider()
         .filter(|provider| provider.is_model(&params.model_rec.id))
         .unwrap_or_else(|| PublishedProvider::current(&authority.snapshot(), &params.model_rec));
@@ -4559,8 +4753,9 @@ async fn prepare_owned_llm_stream_request(
     let litellm = is_litellm_model(&params.model_rec);
     if litellm {
         if params.model_rec.credential.is_some() {
-            adapter_extra_headers
-                .retain(|name, _| !refact_providers::litellm_account::conflicts_with_command_bearer(name));
+            adapter_extra_headers.retain(|name, _| {
+                !refact_providers::litellm_account::conflicts_with_command_bearer(name)
+            });
         }
         adapter_extra_headers.insert(
             crate::caps::caps::MODEL_BASE_PROVIDER_HEADER.to_string(),
@@ -4616,7 +4811,9 @@ async fn prepare_owned_llm_stream_request(
     } else {
         None
     };
-    let flattened_paths = FLATTENED_CONTEXT_PATHS.try_with(Arc::clone).unwrap_or_default();
+    let flattened_paths = FLATTENED_CONTEXT_PATHS
+        .try_with(Arc::clone)
+        .unwrap_or_default();
     let (mut http_parts, adapter_settings, filename, tool_order, attachment_images) = tokio::select! {
         biased;
         _ = wait_for_abort_signal(params.abort_token.clone()) => {
@@ -4691,7 +4888,10 @@ async fn prepare_owned_llm_stream_request(
     let mutated = if let Some(id) = chat_id.as_deref() {
         let authorize = || async {
             verify_provider_request().await?;
-            fence.verify_unsent_governance().await.map_err(LlmStreamError::scoped_refusal)?;
+            fence
+                .verify_unsent_governance()
+                .await
+                .map_err(LlmStreamError::scoped_refusal)?;
             fence.verify()?;
             fence.verify_filename()?;
 
@@ -5287,14 +5487,8 @@ async fn send_http_stream_request_with_progress(
                     let mut headers = http_parts.headers.clone();
                     set_oauth_retry_headers(&mut headers, &receipt.model)?;
                     reserve_model_send(params.recovery_budget.as_ref())?;
-                    send_llm_http_stream_attempts(
-                        prepared,
-                        params,
-                        headers,
-                        progress,
-                        quota_source,
-                    )
-                    .await
+                    send_llm_http_stream_attempts(prepared, params, headers, progress, quota_source)
+                        .await
                 };
                 let (retried, quota_origin) = AUTH_RETRY
                     .scope((), REQUEST_FENCE.scope(retry_fence, retry))
@@ -5372,7 +5566,9 @@ async fn send_http_stream_request_with_progress(
     Ok(HttpStreamResponse {
         response,
         request_sent_at: provider_ttft_started_at,
-        delivery_fenced: scoped_send || params.goal_run.is_some() || reconstruction_delivery_fenced(),
+        delivery_fenced: scoped_send
+            || params.goal_run.is_some()
+            || reconstruction_delivery_fenced(),
     })
 }
 
@@ -5517,15 +5713,7 @@ pub(crate) async fn run_subchat_llm_stream<C: StreamCollector>(
     governance: Option<GovernedRequest>,
 ) -> Result<LlmStreamOutcome, LlmStreamError> {
     run_llm_stream_checked(
-        app,
-        params,
-        collector,
-        None,
-        None,
-        true,
-        None,
-        history,
-        governance,
+        app, params, collector, None, None, true, None, history, governance,
     )
     .await
 }
@@ -5539,7 +5727,16 @@ pub(super) async fn run_llm_stream_with_prepare_started<C: StreamCollector>(
     progress: Option<StreamProgress>,
     history_session: Option<Weak<tokio::sync::Mutex<ChatSession>>>,
 ) -> Result<LlmStreamOutcome, LlmStreamError> {
-    run_governed_chat_stream(app, params, collector, prepare_started_at, progress, history_session, None).await
+    run_governed_chat_stream(
+        app,
+        params,
+        collector,
+        prepare_started_at,
+        progress,
+        history_session,
+        None,
+    )
+    .await
 }
 
 pub(super) async fn run_governed_chat_stream<C: StreamCollector>(
@@ -5641,7 +5838,9 @@ async fn run_llm_stream_with_prepare_started_inner<C: StreamCollector>(
         {
             return Err(LlmStreamError::scoped_refusal(provider.refusal.into()));
         }
-        provider.verify_published(authority).map_err(LlmStreamError::scoped_refusal)?;
+        provider
+            .verify_published(authority)
+            .map_err(LlmStreamError::scoped_refusal)?;
     } else {
         let published = app.gcx.published_chat_caps.load_full();
         if let Some(mut provider) =
@@ -5671,9 +5870,12 @@ async fn run_llm_stream_with_prepare_started_inner<C: StreamCollector>(
             }
         } => result?,
     };
-    let pinned = receipt
-        .as_ref()
-        .map(|receipt| (receipt.structural_revision(), OAuthBinding::from_receipt(receipt)));
+    let pinned = receipt.as_ref().map(|receipt| {
+        (
+            receipt.structural_revision(),
+            OAuthBinding::from_receipt(receipt),
+        )
+    });
     if let Some(receipt) = receipt {
         receipt.ensure_current(&app.gcx).await?;
         params.model_rec = receipt.model;
@@ -6058,14 +6260,23 @@ mod tests {
             first[reqwest::header::USER_AGENT],
             concat!("refact-lsp/", env!("CARGO_PKG_VERSION")),
         );
-        assert_eq!(session, &headers(&model, Some("chat-one"), url)["x-opencode-session"]);
-        assert_ne!(session, &headers(&model, Some("chat-two"), url)["x-opencode-session"]);
+        assert_eq!(
+            session,
+            &headers(&model, Some("chat-one"), url)["x-opencode-session"]
+        );
+        assert_ne!(
+            session,
+            &headers(&model, Some("chat-two"), url)["x-opencode-session"]
+        );
         let mut second = model_record("opencode_work");
         second.extra_headers.insert(
             crate::caps::caps::MODEL_BASE_PROVIDER_HEADER.into(),
             "opencode".into(),
         );
-        assert_ne!(session, &headers(&second, Some("chat-one"), url)["x-opencode-session"]);
+        assert_ne!(
+            session,
+            &headers(&second, Some("chat-one"), url)["x-opencode-session"]
+        );
         for rejected in [
             "https://example.com/zen/go/v1/chat/completions",
             "https://opencode.ai/zen/v1/chat/completions",
@@ -6093,8 +6304,7 @@ mod tests {
         let owner = Arc::new(tokio::sync::Mutex::new(live));
         let live = owner.lock().await;
         let execution = Arc::new(
-            super::super::goal_execution::GoalExecution::capture(authority, &owner, &live)
-                .unwrap(),
+            super::super::goal_execution::GoalExecution::capture(authority, &owner, &live).unwrap(),
         );
         let pin = super::super::generation::GoalStreamExecution::capture(execution, &live).unwrap();
         drop(live);
@@ -6482,7 +6692,16 @@ mod tests {
             let mut request = LlmRequest::new(model.id.clone(), messages);
             request.append_only_history = true;
             let audit = Arc::downgrade(&live);
-            prepare_owned_llm_stream_request(&app, &params, request, false, None, Some(audit), None, None)
+            prepare_owned_llm_stream_request(
+                &app,
+                &params,
+                request,
+                false,
+                None,
+                Some(audit),
+                None,
+                None,
+            )
         };
         let initial = vec![prompt.clone(), first_user];
         for legacy in [false, true] {
@@ -6565,8 +6784,8 @@ mod tests {
             connection.last_request_body = Some(first_body.clone());
             connection.last_response = Some(
                 super::super::openai_codex_ws::OpenAICodexWebSocketLastResponse {
-                response_id: "resp_1".into(),
-                output_items: vec![new_input[old_input.len()].clone()],
+                    response_id: "resp_1".into(),
+                    output_items: vec![new_input[old_input.len()].clone()],
                 },
             );
             let delta = prepare_openai_codex_websocket_body(second, &connection);
@@ -7238,19 +7457,26 @@ mod tests {
     );
 
     /// Starts a send that stops inside wire preparation until `release` is cancelled.
-    fn held_send(app: &AppState, model: &BaseModelRecord, pin: Option<PublishedProvider>) -> HeldSend {
+    fn held_send(
+        app: &AppState,
+        model: &BaseModelRecord,
+        pin: Option<PublishedProvider>,
+    ) -> HeldSend {
         let (entered, entry) = tokio::sync::mpsc::unbounded_channel();
         let release = tokio_util::sync::CancellationToken::new();
         let (hook, attempts) = tokio::sync::mpsc::unbounded_channel();
         let app = app.clone();
         let params = controlled_params(model, None, None);
         let gate = (entered, release.clone());
-        let send = tokio::spawn(HTTP_ATTEMPT_HOOK.scope(hook, WIRE_PREPARATION_GATE.scope(
-            gate,
-            with_published_provider(pin, async move {
-                run_llm_stream(app, params, &mut ReplayCollector::default()).await
-            }),
-        )));
+        let send = tokio::spawn(HTTP_ATTEMPT_HOOK.scope(
+            hook,
+            WIRE_PREPARATION_GATE.scope(
+                gate,
+                with_published_provider(pin, async move {
+                    run_llm_stream(app, params, &mut ReplayCollector::default()).await
+                }),
+            ),
+        ));
         (send, entry, release, attempts)
     }
 
@@ -7288,7 +7514,9 @@ mod tests {
         crate::providers::http::ensure_provider_for_model_management(app.gcx.clone(), "custom")
             .await
             .unwrap();
-        crate::global_context::refresh_caps_if_needed(&app.gcx, 0).await.unwrap();
+        crate::global_context::refresh_caps_if_needed(&app.gcx, 0)
+            .await
+            .unwrap();
         app
     }
 
@@ -7301,16 +7529,24 @@ mod tests {
             let model = published.caps.chat_models["custom/model"].base.clone();
             let (send, mut entry, release, mut attempts) = held_send(&app, &model, None);
             let _release_on_failure = release.clone().drop_guard();
-            entry.recv().await.expect("the send must reach wire preparation");
+            entry
+                .recv()
+                .await
+                .expect("the send must reach wire preparation");
             if single_disk_edit {
                 // One edit deselects the model and reconfigures another one.
                 let mut edited = crate::providers::create_provider("custom").unwrap();
                 let yaml = custom_provider_yaml("other", &[("model", 8192), ("other", 4096)]);
-                edited.provider_settings_apply(serde_yaml::from_str(&yaml).unwrap()).unwrap();
+                edited
+                    .provider_settings_apply(serde_yaml::from_str(&yaml).unwrap())
+                    .unwrap();
                 app.gcx.providers.write().await.add(edited);
             } else {
                 crate::providers::http::set_provider_model_enabled(
-                    app.gcx.clone(), "custom", "model", false,
+                    app.gcx.clone(),
+                    "custom",
+                    "model",
+                    false,
                 )
                 .await
                 .unwrap();
@@ -7320,7 +7556,10 @@ mod tests {
             }
             release.cancel();
             assert_refused(send, &mut attempts).await;
-            assert!(attempts.recv().await.is_none(), "a deselected model reached the provider");
+            assert!(
+                attempts.recv().await.is_none(),
+                "a deselected model reached the provider"
+            );
         }
     }
 
@@ -7333,7 +7572,10 @@ mod tests {
         // A subchat prepared its request from this publication.
         let model = published.caps.chat_models["custom/model"].base.clone();
         crate::providers::http::set_provider_model_enabled(
-            app.gcx.clone(), "custom", "model", false,
+            app.gcx.clone(),
+            "custom",
+            "model",
+            false,
         )
         .await
         .unwrap();
@@ -7353,17 +7595,27 @@ mod tests {
                 run_llm_stream(app, params, &mut ReplayCollector::default()).await
             })
         });
-        assert_eq!(assert_refused(send, &mut attempts).await.message, MODEL_GONE);
-        assert!(attempts.recv().await.is_none(), "a deselected model reached the provider");
+        assert_eq!(
+            assert_refused(send, &mut attempts).await.message,
+            MODEL_GONE
+        );
+        assert!(
+            attempts.recv().await.is_none(),
+            "a deselected model reached the provider"
+        );
     }
 
     #[tokio::test]
     async fn removing_a_provider_specific_alias_refuses_its_prepared_send_and_new_selection() {
         use crate::providers::traits::ProviderTrait;
-        let catalog = refact_core::models_dev::models_dev_snapshot_catalog().as_ref().unwrap();
-        let (key, listed) =
-            refact_providers::models_dev_provider::resolve_models_dev_provider(catalog, "moonshotai")
-                .expect("models.dev lists Moonshot");
+        let catalog = refact_core::models_dev::models_dev_snapshot_catalog()
+            .as_ref()
+            .unwrap();
+        let (key, listed) = refact_providers::models_dev_provider::resolve_models_dev_provider(
+            catalog,
+            "moonshotai",
+        )
+        .expect("models.dev lists Moonshot");
         let (model_key, kimi) = listed.models.iter().next().expect("Moonshot lists a model");
         let families: Vec<(Box<dyn ProviderTrait>, String, String)> = vec![
             (
@@ -7396,31 +7648,57 @@ mod tests {
             let mut record = model_record(&instance);
             record.id = model_id.clone();
             record.name = model.clone();
-            record.provider_caps_revision =
-                app.gcx.providers.read().await.instance_caps_revision(&instance);
+            record.provider_caps_revision = app
+                .gcx
+                .providers
+                .read()
+                .await
+                .instance_caps_revision(&instance);
             let mut caps = crate::caps::CodeAssistantCaps::default();
-            let published_record = crate::caps::ChatModelRecord { base: record.clone(), ..Default::default() };
-            caps.chat_models.insert(model_id.clone(), Arc::new(published_record));
+            let published_record = crate::caps::ChatModelRecord {
+                base: record.clone(),
+                ..Default::default()
+            };
+            caps.chat_models
+                .insert(model_id.clone(), Arc::new(published_record));
             crate::global_context::tests::install_stamped_caps(&app.gcx, Arc::new(caps), 0).await;
             let published = app.gcx.published_chat_caps.load_full().unwrap();
             let pin = PublishedProvider::published(&model_id, &published);
-            pin.verify_published(&app.gcx.provider_dispatch_authority).unwrap();
+            pin.verify_published(&app.gcx.provider_dispatch_authority)
+                .unwrap();
 
-            let (send, mut entry, release, mut attempts) = held_send(&app, &record, Some(pin.clone()));
+            let (send, mut entry, release, mut attempts) =
+                held_send(&app, &record, Some(pin.clone()));
             let _release_on_failure = release.clone().drop_guard();
-            entry.recv().await.expect("the send must reach wire preparation");
-            app.gcx.providers.write().await
-                .get_mut_for_model_selection(&instance).unwrap()
+            entry
+                .recv()
+                .await
+                .expect("the send must reach wire preparation");
+            app.gcx
+                .providers
+                .write()
+                .await
+                .get_mut_for_model_selection(&instance)
+                .unwrap()
                 .set_model_enabled(&alias, false);
             release.cancel();
             let refused = assert_refused(send, &mut attempts).await;
             assert_eq!(refused.message, PROVIDER_CHANGED, "{alias}");
-            assert!(attempts.recv().await.is_none(), "{alias}: the model reached the provider");
+            assert!(
+                attempts.recv().await.is_none(),
+                "{alias}: the model reached the provider"
+            );
             // A new chat pins the selected model the same way, so it cannot select it.
             let snapshot = app.gcx.provider_dispatch_authority.snapshot();
-            assert!(!PublishedProvider::published(&model_id, &published).matches(&snapshot), "{alias}");
+            assert!(
+                !PublishedProvider::published(&model_id, &published).matches(&snapshot),
+                "{alias}"
+            );
             drop(snapshot);
-            assert!(!committed_model_available(&app.gcx, &published, &record), "{alias}");
+            assert!(
+                !committed_model_available(&app.gcx, &published, &record),
+                "{alias}"
+            );
         }
     }
 
@@ -7430,7 +7708,11 @@ mod tests {
         use crate::providers::google_antigravity::GoogleAntigravityProvider;
         use crate::providers::openai_codex::OpenAICodexProvider;
         for codex in [true, false] {
-            let instance = if codex { "openai_codex" } else { "google_antigravity" };
+            let instance = if codex {
+                "openai_codex"
+            } else {
+                "google_antigravity"
+            };
             let account = |name: &str| -> Box<dyn crate::providers::traits::ProviderTrait> {
                 if codex {
                     let mut provider = OpenAICodexProvider::default();
@@ -7462,7 +7744,10 @@ mod tests {
             assert!(refresh::republish_local_caps(&app.gcx).await);
             let model_id = format!("{instance}/discovered");
             let published = app.gcx.published_chat_caps.load_full().unwrap();
-            assert!(published.caps.chat_models.contains_key(&model_id), "{instance}: reused");
+            assert!(
+                published.caps.chat_models.contains_key(&model_id),
+                "{instance}: reused"
+            );
             let account_a_record = published.caps.chat_models[&model_id].base.clone();
 
             // The login switches to account B; local caps republish; a new turn starts.
@@ -7470,7 +7755,10 @@ mod tests {
             assert!(refresh::republish_local_caps(&app.gcx).await);
             let published = app.gcx.published_chat_caps.load_full().unwrap();
             let Some(record) = published.caps.chat_models.get(&model_id) else {
-                assert!(!committed_model_available(&app.gcx, &published, &account_a_record), "{instance}");
+                assert!(
+                    !committed_model_available(&app.gcx, &published, &account_a_record),
+                    "{instance}"
+                );
                 continue;
             };
             let model = record.base.clone();
@@ -7483,13 +7771,19 @@ mod tests {
                 })
             });
             if let Some((request, respond)) = attempts.recv().await {
-                let body = request.body().and_then(reqwest::Body::as_bytes).unwrap_or_default();
+                let body = request
+                    .body()
+                    .and_then(reqwest::Body::as_bytes)
+                    .unwrap_or_default();
                 let sent = format!("{:?} {}", request.headers(), String::from_utf8_lossy(body));
                 assert!(
                     !sent.contains("account-a") && !sent.contains("project-a"),
                     "{instance}: account A's selector went out with account B's bearer: {sent}",
                 );
-                assert_eq!(request.headers()[reqwest::header::AUTHORIZATION], "Bearer access-b");
+                assert_eq!(
+                    request.headers()[reqwest::header::AUTHORIZATION],
+                    "Bearer access-b"
+                );
                 let _ = respond.send(provider_attempt_response(reqwest::StatusCode::BAD_REQUEST));
             }
             let _ = send.await;
@@ -7497,7 +7791,11 @@ mod tests {
     }
 
     /// A request fence as dispatch builds it for `model_id` under the committed state.
-    pub(super) fn committed_fence(app: &AppState, model_id: &str, pin: Option<PublishedProvider>) -> RequestFence {
+    pub(super) fn committed_fence(
+        app: &AppState,
+        model_id: &str,
+        pin: Option<PublishedProvider>,
+    ) -> RequestFence {
         let instance = model_id.split('/').next().unwrap_or_default();
         let authority = app.gcx.provider_dispatch_authority.clone();
         let provider_revision = authority.snapshot().instance(instance).caps_revision;
@@ -7532,7 +7830,10 @@ mod tests {
         let (epoch, caps_revision) = {
             let mut registry = app.gcx.providers.write().await;
             registry.add(Box::new(provider));
-            (registry.auth_epoch("xai_oauth").unwrap(), registry.instance_caps_revision("xai_oauth"))
+            (
+                registry.auth_epoch("xai_oauth").unwrap(),
+                registry.instance_caps_revision("xai_oauth"),
+            )
         };
         let mut model = model_record("xai_oauth");
         model.provider_caps_revision = caps_revision;
@@ -7544,24 +7845,47 @@ mod tests {
             crate::caps::caps::MODEL_BASE_PROVIDER_HEADER.into(),
             "xai_oauth".into(),
         );
-        let receipt = crate::providers::oauth_refresh::prepare_pinned_oauth_dispatch_receipt(&app.gcx, &model)
-            .await
-            .unwrap()
-            .expect("an OAuth model resolves a receipt");
+        let receipt = crate::providers::oauth_refresh::prepare_pinned_oauth_dispatch_receipt(
+            &app.gcx, &model,
+        )
+        .await
+        .unwrap()
+        .expect("an OAuth model resolves a receipt");
         {
             let mut registry = app.gcx.providers.write().await;
-            registry.get_mut("xai_oauth").unwrap().add_custom_model("unrelated".into(), Default::default());
-            registry.get_mut_for_model_selection("xai_oauth").unwrap().set_model_enabled("other", false);
-            let mut rotation = registry.get_mut_for_oauth_rotation("xai_oauth", true).unwrap();
-            rotation.as_any_mut().downcast_mut::<XAIOAuthProvider>().unwrap()
-                .oauth_tokens.access_token = "rotated-access".into();
+            registry
+                .get_mut("xai_oauth")
+                .unwrap()
+                .add_custom_model("unrelated".into(), Default::default());
+            registry
+                .get_mut_for_model_selection("xai_oauth")
+                .unwrap()
+                .set_model_enabled("other", false);
+            let mut rotation = registry
+                .get_mut_for_oauth_rotation("xai_oauth", true)
+                .unwrap();
+            rotation
+                .as_any_mut()
+                .downcast_mut::<XAIOAuthProvider>()
+                .unwrap()
+                .oauth_tokens
+                .access_token = "rotated-access".into();
         }
-        receipt.ensure_current(&app.gcx).await
+        receipt
+            .ensure_current(&app.gcx)
+            .await
             .expect("edits to other models and a same-account rotation keep the receipt");
-        app.gcx.providers.write().await
-            .get_mut_for_model_selection("xai_oauth").unwrap()
+        app.gcx
+            .providers
+            .write()
+            .await
+            .get_mut_for_model_selection("xai_oauth")
+            .unwrap()
             .set_model_enabled("model", false);
-        assert!(receipt.ensure_current(&app.gcx).await.is_err(), "its own model changed");
+        assert!(
+            receipt.ensure_current(&app.gcx).await.is_err(),
+            "its own model changed"
+        );
     }
 
     #[tokio::test]
@@ -7577,10 +7901,16 @@ mod tests {
         let (epoch, caps_revision) = {
             let mut registry = app.gcx.providers.write().await;
             registry.add(Box::new(provider));
-            (registry.auth_epoch("xai_oauth").unwrap(), registry.instance_caps_revision("xai_oauth"))
+            (
+                registry.auth_epoch("xai_oauth").unwrap(),
+                registry.instance_caps_revision("xai_oauth"),
+            )
         };
         // Nothing listens yet, so the first connection is refused.
-        let address = std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap();
+        let address = std::net::TcpListener::bind("127.0.0.1:0")
+            .unwrap()
+            .local_addr()
+            .unwrap();
         let mut model = model_record("xai_oauth");
         model.endpoint = format!("http://{address}/v1/chat/completions");
         model.provider_caps_revision = caps_revision;
@@ -7603,12 +7933,21 @@ mod tests {
                 run_llm_stream(app, params, &mut ReplayCollector::default()).await
             })
         });
-        entry.recv().await.expect("the first connection must be refused");
+        entry
+            .recv()
+            .await
+            .expect("the first connection must be refused");
         {
             let mut registry = app.gcx.providers.write().await;
-            let mut rotation = registry.get_mut_for_oauth_rotation("xai_oauth", true).unwrap();
-            rotation.as_any_mut().downcast_mut::<XAIOAuthProvider>().unwrap()
-                .oauth_tokens.access_token = "rotated-access".into();
+            let mut rotation = registry
+                .get_mut_for_oauth_rotation("xai_oauth", true)
+                .unwrap();
+            rotation
+                .as_any_mut()
+                .downcast_mut::<XAIOAuthProvider>()
+                .unwrap()
+                .oauth_tokens
+                .access_token = "rotated-access".into();
         }
         let listener = tokio::net::TcpListener::bind(address).await.unwrap();
         release.cancel();
@@ -7624,9 +7963,14 @@ mod tests {
             head.extend_from_slice(&chunk[..read]);
         }
         let head = String::from_utf8_lossy(&head).to_ascii_lowercase();
-        assert!(head.contains("authorization: bearer rotated-access"), "{head}");
+        assert!(
+            head.contains("authorization: bearer rotated-access"),
+            "{head}"
+        );
         socket
-            .write_all(b"HTTP/1.1 400 Bad Request\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+            .write_all(
+                b"HTTP/1.1 400 Bad Request\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+            )
             .await
             .unwrap();
         assert!(send.await.unwrap().is_err());
@@ -7635,9 +7979,15 @@ mod tests {
     async fn rotate_xai_bearer(app: &AppState, token: &str) {
         use crate::providers::xai_oauth::XAIOAuthProvider;
         let mut registry = app.gcx.providers.write().await;
-        let mut rotation = registry.get_mut_for_oauth_rotation("xai_oauth", true).unwrap();
-        rotation.as_any_mut().downcast_mut::<XAIOAuthProvider>().unwrap()
-            .oauth_tokens.access_token = token.into();
+        let mut rotation = registry
+            .get_mut_for_oauth_rotation("xai_oauth", true)
+            .unwrap();
+        rotation
+            .as_any_mut()
+            .downcast_mut::<XAIOAuthProvider>()
+            .unwrap()
+            .oauth_tokens
+            .access_token = token.into();
     }
 
     #[tokio::test]
@@ -7653,10 +8003,16 @@ mod tests {
         let (epoch, caps_revision) = {
             let mut registry = app.gcx.providers.write().await;
             registry.add(Box::new(provider));
-            (registry.auth_epoch("xai_oauth").unwrap(), registry.instance_caps_revision("xai_oauth"))
+            (
+                registry.auth_epoch("xai_oauth").unwrap(),
+                registry.instance_caps_revision("xai_oauth"),
+            )
         };
         // Nothing listens yet, so the first connection is refused.
-        let address = std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap();
+        let address = std::net::TcpListener::bind("127.0.0.1:0")
+            .unwrap()
+            .local_addr()
+            .unwrap();
         let mut model = model_record("xai_oauth");
         model.endpoint = format!("http://{address}/v1/chat/completions");
         model.provider_caps_revision = caps_revision;
@@ -7679,15 +8035,24 @@ mod tests {
             let app = app.clone();
             let prepare_gate = (prepared, prepare_release.clone());
             let retry_gate = (refused, retry_release.clone());
-            WIRE_PREPARATION_GATE.scope(prepare_gate, CONNECT_RETRY_GATE.scope(retry_gate, async move {
-                let params = controlled_params(&model, None, None);
-                run_llm_stream(app, params, &mut ReplayCollector::default()).await
-            }))
+            WIRE_PREPARATION_GATE.scope(
+                prepare_gate,
+                CONNECT_RETRY_GATE.scope(retry_gate, async move {
+                    let params = controlled_params(&model, None, None);
+                    run_llm_stream(app, params, &mut ReplayCollector::default()).await
+                }),
+            )
         });
-        preparing.recv().await.expect("the request must be prepared with bearer A");
+        preparing
+            .recv()
+            .await
+            .expect("the request must be prepared with bearer A");
         rotate_xai_bearer(&app, "access-b").await;
         prepare_release.cancel();
-        refusing.recv().await.expect("the send bound to bearer B must be refused at connect");
+        refusing
+            .recv()
+            .await
+            .expect("the send bound to bearer B must be refused at connect");
         rotate_xai_bearer(&app, "access-a").await;
         let listener = tokio::net::TcpListener::bind(address).await.unwrap();
         retry_release.cancel();
@@ -7703,9 +8068,14 @@ mod tests {
             head.extend_from_slice(&chunk[..read]);
         }
         let head = String::from_utf8_lossy(&head).to_ascii_lowercase();
-        assert!(head.contains("authorization: bearer access-a"), "the resend kept bearer B: {head}");
+        assert!(
+            head.contains("authorization: bearer access-a"),
+            "the resend kept bearer B: {head}"
+        );
         socket
-            .write_all(b"HTTP/1.1 400 Bad Request\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+            .write_all(
+                b"HTTP/1.1 400 Bad Request\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+            )
             .await
             .unwrap();
         assert!(send.await.unwrap().is_err());
@@ -7719,28 +8089,42 @@ mod tests {
             let app = app_with_privacy_policy(privacy_policy("openai")).await;
             let mut provider = crate::providers::create_provider("openai").unwrap();
             let yaml = "api_key: fixture-key\nenabled: true\nenabled_models: [discovered]\n";
-            provider.provider_settings_apply(serde_yaml::from_str(yaml).unwrap()).unwrap();
+            provider
+                .provider_settings_apply(serde_yaml::from_str(yaml).unwrap())
+                .unwrap();
             app.gcx.providers.write().await.add(provider);
             // A full rebuild publishes a model only discovery lists.
             let model = refresh::discovered_model("discovered");
             let discovered = refresh::discovered_caps(&app.gcx, "openai", vec![model]).await;
-            crate::global_context::tests::publish_test_rebuild(&app.gcx, discovered).await.unwrap();
+            crate::global_context::tests::publish_test_rebuild(&app.gcx, discovered)
+                .await
+                .unwrap();
             let published = app.gcx.published_chat_caps.load_full().unwrap();
             // An unpinned request, such as a subchat, prepared its record from it.
             let model = published.caps.chat_models["openai/discovered"].base.clone();
             if withdrawal == "deselected" {
-                app.gcx.providers.write().await
-                    .get_mut_for_model_selection("openai").unwrap()
+                app.gcx
+                    .providers
+                    .write()
+                    .await
+                    .get_mut_for_model_selection("openai")
+                    .unwrap()
                     .set_model_enabled("discovered", false);
             }
             // The next full rebuild's discovery never answers.
             let fixture = (HashMap::from([("openai".to_owned(), None)]), Duration::ZERO);
             DISCOVERY_FIXTURE
-                .scope(fixture, crate::global_context::tests::rebuild_for_test(&app.gcx))
+                .scope(
+                    fixture,
+                    crate::global_context::tests::rebuild_for_test(&app.gcx),
+                )
                 .await
                 .unwrap();
             let rebuilt = app.gcx.published_chat_caps.load_full().unwrap();
-            assert!(!Arc::ptr_eq(&rebuilt.caps, &published.caps), "{withdrawal}: not rebuilt");
+            assert!(
+                !Arc::ptr_eq(&rebuilt.caps, &published.caps),
+                "{withdrawal}: not rebuilt"
+            );
             let (hook, mut attempts) = tokio::sync::mpsc::unbounded_channel();
             let send = tokio::spawn({
                 let app = app.clone();
@@ -7750,7 +8134,10 @@ mod tests {
                 })
             });
             if withdrawal == "timed out" {
-                let (_, respond) = attempts.recv().await.expect("a discovery timeout withdrew the model");
+                let (_, respond) = attempts
+                    .recv()
+                    .await
+                    .expect("a discovery timeout withdrew the model");
                 let _ = respond.send(provider_attempt_response(reqwest::StatusCode::BAD_REQUEST));
                 assert!(send.await.unwrap().is_err());
             } else {
@@ -7768,26 +8155,47 @@ mod tests {
             let app = app_with_privacy_policy(privacy_policy("openai")).await;
             let mut provider = crate::providers::create_provider("openai").unwrap();
             let yaml = "api_key: fixture-key\nenabled: true\nenabled_models: [discovered]\n";
-            provider.provider_settings_apply(serde_yaml::from_str(yaml).unwrap()).unwrap();
+            provider
+                .provider_settings_apply(serde_yaml::from_str(yaml).unwrap())
+                .unwrap();
             app.gcx.providers.write().await.add(provider);
             let model = refresh::discovered_model("discovered");
             let discovered = refresh::discovered_caps(&app.gcx, "openai", vec![model]).await;
-            crate::global_context::tests::publish_test_rebuild(&app.gcx, discovered).await.unwrap();
+            crate::global_context::tests::publish_test_rebuild(&app.gcx, discovered)
+                .await
+                .unwrap();
             let published = app.gcx.published_chat_caps.load_full().unwrap();
             // An unpinned request, such as a subchat, prepared its record from it.
             let model = published.caps.chat_models["openai/discovered"].base.clone();
             if deselected {
-                app.gcx.providers.write().await
-                    .get_mut_for_model_selection("openai").unwrap()
+                app.gcx
+                    .providers
+                    .write()
+                    .await
+                    .get_mut_for_model_selection("openai")
+                    .unwrap()
                     .set_model_enabled("discovered", false);
             }
             // Discovery fails without timing out and the provider answers with its fallback
             // list, the custom models alone, so the next publication omits the model.
-            let fallback = app.gcx.providers.read().await.get("openai").unwrap().get_custom_models_only();
+            let fallback = app
+                .gcx
+                .providers
+                .read()
+                .await
+                .get("openai")
+                .unwrap()
+                .get_custom_models_only();
             assert!(fallback.iter().all(|listed| listed.id != "discovered"));
-            let fixture = (HashMap::from([("openai".to_owned(), Some(fallback))]), Duration::ZERO);
+            let fixture = (
+                HashMap::from([("openai".to_owned(), Some(fallback))]),
+                Duration::ZERO,
+            );
             DISCOVERY_FIXTURE
-                .scope(fixture, crate::global_context::tests::rebuild_for_test(&app.gcx))
+                .scope(
+                    fixture,
+                    crate::global_context::tests::rebuild_for_test(&app.gcx),
+                )
                 .await
                 .unwrap();
             let rebuilt = app.gcx.published_chat_caps.load_full().unwrap();
@@ -7854,10 +8262,19 @@ mod tests {
         crate::providers::http::ensure_provider_for_model_management(app.gcx.clone(), "litellm")
             .await
             .unwrap();
-        let listed = vec![refresh::discovered_model("proxy-alias"), refresh::discovered_model("custom-only")];
-        let fixture = (HashMap::from([("litellm".to_owned(), Some(listed))]), Duration::ZERO);
+        let listed = vec![
+            refresh::discovered_model("proxy-alias"),
+            refresh::discovered_model("custom-only"),
+        ];
+        let fixture = (
+            HashMap::from([("litellm".to_owned(), Some(listed))]),
+            Duration::ZERO,
+        );
         DISCOVERY_FIXTURE
-            .scope(fixture, crate::global_context::tests::rebuild_for_test(&app.gcx))
+            .scope(
+                fixture,
+                crate::global_context::tests::rebuild_for_test(&app.gcx),
+            )
             .await
             .unwrap();
         let published = app.gcx.published_chat_caps.load_full().unwrap();
@@ -7870,15 +8287,26 @@ mod tests {
         for settings_api in [false, true] {
             let (app, published) = litellm_published_app().await;
             // A subchat holds the record of the custom-only model.
-            let model = published.caps.chat_models["litellm/custom-only"].base.clone();
-            let revision = app.gcx.providers.read().await.instance_caps_revision("litellm");
+            let model = published.caps.chat_models["litellm/custom-only"]
+                .base
+                .clone();
+            let revision = app
+                .gcx
+                .providers
+                .read()
+                .await
+                .instance_caps_revision("litellm");
             // Its only selection entry is removed without a disabled entry, which the
             // provider's selection alone still reads as selected.
             if settings_api {
                 let settings = serde_yaml::from_str(LITELLM_UNSELECTED_YAML).unwrap();
-                crate::providers::http::update_provider_settings(app.gcx.clone(), "litellm", settings)
-                    .await
-                    .unwrap();
+                crate::providers::http::update_provider_settings(
+                    app.gcx.clone(),
+                    "litellm",
+                    settings,
+                )
+                .await
+                .unwrap();
             } else {
                 let mut replacement = crate::providers::create_provider("litellm").unwrap();
                 replacement
@@ -7888,12 +8316,22 @@ mod tests {
             }
             {
                 let registry = app.gcx.providers.read().await;
-                assert_eq!(registry.instance_caps_revision("litellm"), revision, "a selection-only edit");
-                assert!(registry.get("litellm").unwrap().model_selected("custom-only"));
+                assert_eq!(
+                    registry.instance_caps_revision("litellm"),
+                    revision,
+                    "a selection-only edit"
+                );
+                assert!(registry
+                    .get("litellm")
+                    .unwrap()
+                    .model_selected("custom-only"));
             }
             assert!(refresh::republish_local_caps(&app.gcx).await);
             let republished = app.gcx.published_chat_caps.load_full().unwrap();
-            assert!(!republished.caps.chat_models.contains_key("litellm/custom-only"));
+            assert!(!republished
+                .caps
+                .chat_models
+                .contains_key("litellm/custom-only"));
             let (send, mut attempts) = retained_send(&app, &model);
             let refused = assert_refused(send, &mut attempts).await;
             assert_eq!(refused.message, MODEL_GONE, "settings API: {settings_api}");
@@ -7905,14 +8343,29 @@ mod tests {
     async fn a_discovered_proxy_alias_omitted_by_a_fallback_listing_still_dispatches() {
         use crate::caps::DISCOVERY_FIXTURE;
         let (app, published) = litellm_published_app().await;
-        let model = published.caps.chat_models["litellm/proxy-alias"].base.clone();
+        let model = published.caps.chat_models["litellm/proxy-alias"]
+            .base
+            .clone();
         // Discovery fails without timing out and the proxy reports its fallback list, the
         // custom models alone, so the next publication omits the alias.
-        let fallback = app.gcx.providers.read().await.get("litellm").unwrap().get_custom_models_only();
+        let fallback = app
+            .gcx
+            .providers
+            .read()
+            .await
+            .get("litellm")
+            .unwrap()
+            .get_custom_models_only();
         assert!(fallback.iter().all(|listed| listed.id != "proxy-alias"));
-        let fixture = (HashMap::from([("litellm".to_owned(), Some(fallback))]), Duration::ZERO);
+        let fixture = (
+            HashMap::from([("litellm".to_owned(), Some(fallback))]),
+            Duration::ZERO,
+        );
         DISCOVERY_FIXTURE
-            .scope(fixture, crate::global_context::tests::rebuild_for_test(&app.gcx))
+            .scope(
+                fixture,
+                crate::global_context::tests::rebuild_for_test(&app.gcx),
+            )
             .await
             .unwrap();
         let rebuilt = app.gcx.published_chat_caps.load_full().unwrap();
@@ -7933,34 +8386,65 @@ mod tests {
         use crate::client_state::refresh::tests as refresh;
         use crate::providers::google_gemini::GoogleGeminiProvider;
         let app = app_with_privacy_policy(privacy_policy("google_gemini")).await;
-        app.gcx.providers.write().await.add(Box::new(GoogleGeminiProvider {
-            api_key: "fixture-key".into(),
-            enabled: true,
-            // The exact entry and a leftover alias-qualified one both name the model.
-            enabled_models: vec!["my-model".into(), "google/my-model".into()],
-            custom_models: HashMap::from([(
-                "my-model".into(),
-                refact_core::provider_types::CustomModelConfig { n_ctx: Some(8192), ..Default::default() },
-            )]),
-        }));
+        app.gcx
+            .providers
+            .write()
+            .await
+            .add(Box::new(GoogleGeminiProvider {
+                api_key: "fixture-key".into(),
+                enabled: true,
+                // The exact entry and a leftover alias-qualified one both name the model.
+                enabled_models: vec!["my-model".into(), "google/my-model".into()],
+                custom_models: HashMap::from([(
+                    "my-model".into(),
+                    refact_core::provider_types::CustomModelConfig {
+                        n_ctx: Some(8192),
+                        ..Default::default()
+                    },
+                )]),
+            }));
         let fixture = (
-            HashMap::from([("google_gemini".to_owned(), Some(vec![refresh::discovered_model("my-model")]))]),
+            HashMap::from([(
+                "google_gemini".to_owned(),
+                Some(vec![refresh::discovered_model("my-model")]),
+            )]),
             Duration::ZERO,
         );
         DISCOVERY_FIXTURE
-            .scope(fixture, crate::global_context::tests::rebuild_for_test(&app.gcx))
+            .scope(
+                fixture,
+                crate::global_context::tests::rebuild_for_test(&app.gcx),
+            )
             .await
             .unwrap();
         let published = app.gcx.published_chat_caps.load_full().unwrap();
-        let model = published.caps.chat_models["google_gemini/my-model"].base.clone();
+        let model = published.caps.chat_models["google_gemini/my-model"]
+            .base
+            .clone();
         // The UI deselects the model by its id; the leftover alias entry stays.
         {
             let mut registry = app.gcx.providers.write().await;
-            registry.get_mut_for_model_selection("google_gemini").unwrap().set_model_enabled("my-model", false);
-            assert!(registry.get("google_gemini").unwrap().model_selected("my-model"), "the union still selects it");
+            registry
+                .get_mut_for_model_selection("google_gemini")
+                .unwrap()
+                .set_model_enabled("my-model", false);
+            assert!(
+                registry
+                    .get("google_gemini")
+                    .unwrap()
+                    .model_selected("my-model"),
+                "the union still selects it"
+            );
         }
         assert!(refresh::republish_local_caps(&app.gcx).await);
-        assert!(!app.gcx.published_chat_caps.load_full().unwrap().caps.chat_models.contains_key("google_gemini/my-model"));
+        assert!(!app
+            .gcx
+            .published_chat_caps
+            .load_full()
+            .unwrap()
+            .caps
+            .chat_models
+            .contains_key("google_gemini/my-model"));
         let (send, mut attempts) = retained_send(&app, &model);
         let refused = assert_refused(send, &mut attempts).await;
         assert_eq!(refused.message, MODEL_GONE);
@@ -7982,45 +8466,78 @@ mod tests {
         {
             let mut registry = app.gcx.providers.write().await;
             registry.add(Box::new(router()));
-            registry.add(Box::new(ProviderInstance::from_inner("openrouter_2", Box::new(router()))));
+            registry.add(Box::new(ProviderInstance::from_inner(
+                "openrouter_2",
+                Box::new(router()),
+            )));
         }
-        let listed = || Some(vec![refresh::discovered_model("openrouter/auto"), refresh::discovered_model("vendor/model")]);
+        let listed = || {
+            Some(vec![
+                refresh::discovered_model("openrouter/auto"),
+                refresh::discovered_model("vendor/model"),
+            ])
+        };
         let fixture = (
-            HashMap::from([("openrouter".to_owned(), listed()), ("openrouter_2".to_owned(), listed())]),
+            HashMap::from([
+                ("openrouter".to_owned(), listed()),
+                ("openrouter_2".to_owned(), listed()),
+            ]),
             Duration::ZERO,
         );
         DISCOVERY_FIXTURE
-            .scope(fixture, crate::global_context::tests::rebuild_for_test(&app.gcx))
+            .scope(
+                fixture,
+                crate::global_context::tests::rebuild_for_test(&app.gcx),
+            )
             .await
             .unwrap();
         let published = app.gcx.published_chat_caps.load_full().unwrap();
         // On its default instance the listed id keeps the instance name as the chat id.
-        for id in ["openrouter/auto", "openrouter/vendor/model", "openrouter_2/openrouter/auto"] {
+        for id in [
+            "openrouter/auto",
+            "openrouter/vendor/model",
+            "openrouter_2/openrouter/auto",
+        ] {
             assert!(published.caps.chat_models.contains_key(id), "{id}");
         }
         let auto = published.caps.chat_models["openrouter/auto"].base.clone();
         let pin = PublishedProvider::published(&auto.id, &published);
         let (send, mut entry, release, mut attempts) = held_send(&app, &auto, Some(pin));
         let _release_on_failure = release.clone().drop_guard();
-        entry.recv().await.expect("the send must reach wire preparation");
+        entry
+            .recv()
+            .await
+            .expect("the send must reach wire preparation");
         // The UI disables the model by the id the provider lists.
-        app.gcx.providers.write().await
-            .get_mut_for_model_selection("openrouter").unwrap()
+        app.gcx
+            .providers
+            .write()
+            .await
+            .get_mut_for_model_selection("openrouter")
+            .unwrap()
             .set_model_enabled("openrouter/auto", false);
         release.cancel();
         assert_refused(send, &mut attempts).await;
-        assert!(attempts.recv().await.is_none(), "a disabled model reached the provider");
+        assert!(
+            attempts.recv().await.is_none(),
+            "a disabled model reached the provider"
+        );
         // A local refresh does not republish it, so no new turn resolves it.
         assert!(refresh::republish_local_caps(&app.gcx).await);
         let republished = app.gcx.published_chat_caps.load_full().unwrap();
-        assert!(crate::caps::resolve_chat_model(republished.caps.clone(), "openrouter/auto").is_err());
+        assert!(
+            crate::caps::resolve_chat_model(republished.caps.clone(), "openrouter/auto").is_err()
+        );
         // The ordinary id, and the second instance's own `openrouter/auto`, are unaffected.
         for id in ["openrouter/vendor/model", "openrouter_2/openrouter/auto"] {
             let model = republished.caps.chat_models[id].base.clone();
             let pin = PublishedProvider::published(id, &republished);
             let (send, mut entry, release, mut attempts) = held_send(&app, &model, Some(pin));
             let _release_on_failure = release.clone().drop_guard();
-            entry.recv().await.expect("the send must reach wire preparation");
+            entry
+                .recv()
+                .await
+                .expect("the send must reach wire preparation");
             release.cancel();
             let (_, respond) = attempts.recv().await.expect(id);
             let _ = respond.send(provider_attempt_response(reqwest::StatusCode::BAD_REQUEST));
@@ -8038,22 +8555,30 @@ mod tests {
         model
     }
 
-    async fn discover_colliding_api_models() -> (AppState, Arc<crate::global_context::PublishedChatCaps>) {
+    async fn discover_colliding_api_models(
+    ) -> (AppState, Arc<crate::global_context::PublishedChatCaps>) {
         use crate::caps::DISCOVERY_FIXTURE;
         use crate::client_state::refresh::tests::discovered_model;
         use crate::providers::openrouter::OpenRouterProvider;
         const LISTED: [&str; 2] = ["d10-unlisted-fixture", "openrouter/d10-unlisted-fixture"];
         let app = app_with_privacy_policy(privacy_policy("openrouter")).await;
-        app.gcx.providers.write().await.add(Box::new(OpenRouterProvider {
-            api_key: "fixture-key".into(),
-            enabled: true,
-            enabled_models: LISTED.map(str::to_owned).into(),
-            ..Default::default()
-        }));
+        app.gcx
+            .providers
+            .write()
+            .await
+            .add(Box::new(OpenRouterProvider {
+                api_key: "fixture-key".into(),
+                enabled: true,
+                enabled_models: LISTED.map(str::to_owned).into(),
+                ..Default::default()
+            }));
         let models = LISTED.into_iter().map(discovered_model).collect();
         DISCOVERY_FIXTURE
             .scope(
-                (HashMap::from([("openrouter".into(), Some(models))]), Duration::ZERO),
+                (
+                    HashMap::from([("openrouter".into(), Some(models))]),
+                    Duration::ZERO,
+                ),
                 crate::global_context::tests::rebuild_for_test(&app.gcx),
             )
             .await
@@ -8064,8 +8589,12 @@ mod tests {
         let mut registry = app.gcx.providers.write().await;
         let provider = registry.get("openrouter").unwrap();
         let catalog = provider.get_available_models_from_caps(&published.caps.model_caps);
-        assert!(catalog.iter().all(|model| !LISTED.contains(&model.id.as_str())));
-        registry.get_mut_for_model_selection("openrouter").unwrap()
+        assert!(catalog
+            .iter()
+            .all(|model| !LISTED.contains(&model.id.as_str())));
+        registry
+            .get_mut_for_model_selection("openrouter")
+            .unwrap()
             .set_model_enabled(LISTED[1], false);
         drop(registry);
         (app, published)
@@ -8079,7 +8608,10 @@ mod tests {
         let local = app.gcx.published_chat_caps.load_full().unwrap();
         assert_eq!(local.discovery_sequence, full.discovery_sequence);
         let model = &local.caps.chat_models["openrouter/d10-unlisted-fixture"].base;
-        assert_eq!(crate::caps::provider_model_id(model), "d10-unlisted-fixture");
+        assert_eq!(
+            crate::caps::provider_model_id(model),
+            "d10-unlisted-fixture"
+        );
     }
 
     #[tokio::test]
@@ -8088,32 +8620,50 @@ mod tests {
         let mut retained = colliding_router_record("d10-unlisted-fixture");
         retained.id = "openrouter/d10-unlisted-fixture".into();
         let (resolved, _) = committed_chat_model(&app.gcx, &retained, &published).unwrap();
-        assert_eq!(crate::caps::provider_model_id(&resolved.base), "d10-unlisted-fixture");
+        assert_eq!(
+            crate::caps::provider_model_id(&resolved.base),
+            "d10-unlisted-fixture"
+        );
     }
-
 
     #[tokio::test]
     async fn a_retained_record_never_adopts_the_pin_of_a_sibling_with_its_chat_id() {
         use crate::providers::openrouter::OpenRouterProvider;
         let app = app_with_privacy_policy(privacy_policy("openrouter")).await;
-        app.gcx.providers.write().await.add(Box::new(OpenRouterProvider {
-            api_key: "fixture-key".into(),
-            enabled: true,
-            enabled_models: vec!["auto".into(), "openrouter/auto".into()],
-            ..Default::default()
-        }));
+        app.gcx
+            .providers
+            .write()
+            .await
+            .add(Box::new(OpenRouterProvider {
+                api_key: "fixture-key".into(),
+                enabled: true,
+                enabled_models: vec!["auto".into(), "openrouter/auto".into()],
+                ..Default::default()
+            }));
         // A subchat retained the record of `auto`, with a caps revision but no authority.
         let mut old = colliding_router_record("auto");
-        old.provider_caps_revision = app.gcx.providers.read().await.instance_caps_revision("openrouter");
+        old.provider_caps_revision = app
+            .gcx
+            .providers
+            .read()
+            .await
+            .instance_caps_revision("openrouter");
         // A selection-only edit deselects `auto`; the current publication lists the sibling.
-        app.gcx.providers.write().await
-            .get_mut_for_model_selection("openrouter").unwrap()
+        app.gcx
+            .providers
+            .write()
+            .await
+            .get_mut_for_model_selection("openrouter")
+            .unwrap()
             .set_model_enabled("auto", false);
         let mut caps = crate::caps::CodeAssistantCaps::default();
-        caps.chat_models.insert("openrouter/auto".into(), Arc::new(crate::caps::ChatModelRecord {
-            base: colliding_router_record("openrouter/auto"),
-            ..Default::default()
-        }));
+        caps.chat_models.insert(
+            "openrouter/auto".into(),
+            Arc::new(crate::caps::ChatModelRecord {
+                base: colliding_router_record("openrouter/auto"),
+                ..Default::default()
+            }),
+        );
         crate::global_context::tests::install_stamped_caps(
             &app.gcx,
             Arc::new(caps),
@@ -8129,7 +8679,10 @@ mod tests {
         let (send, mut attempts) = retained_send(&app, &old);
         let refused = assert_refused(send, &mut attempts).await;
         assert_eq!(refused.message, MODEL_GONE);
-        assert!(attempts.recv().await.is_none(), "the deselected model went out under its sibling's pin");
+        assert!(
+            attempts.recv().await.is_none(),
+            "the deselected model went out under its sibling's pin"
+        );
     }
 
     #[tokio::test]
@@ -8137,16 +8690,23 @@ mod tests {
         use crate::providers::openrouter::OpenRouterProvider;
         let app = app_with_privacy_policy(privacy_policy("openrouter")).await;
         // Only the sibling is in the provider's own listing, as a custom model.
-        app.gcx.providers.write().await.add(Box::new(OpenRouterProvider {
-            api_key: "fixture-key".into(),
-            enabled: true,
-            enabled_models: vec!["auto".into(), "openrouter/auto".into()],
-            custom_models: HashMap::from([(
-                "openrouter/auto".into(),
-                refact_core::provider_types::CustomModelConfig { n_ctx: Some(8192), ..Default::default() },
-            )]),
-            ..Default::default()
-        }));
+        app.gcx
+            .providers
+            .write()
+            .await
+            .add(Box::new(OpenRouterProvider {
+                api_key: "fixture-key".into(),
+                enabled: true,
+                enabled_models: vec!["auto".into(), "openrouter/auto".into()],
+                custom_models: HashMap::from([(
+                    "openrouter/auto".into(),
+                    refact_core::provider_types::CustomModelConfig {
+                        n_ctx: Some(8192),
+                        ..Default::default()
+                    },
+                )]),
+                ..Default::default()
+            }));
         crate::global_context::tests::install_stamped_caps(
             &app.gcx,
             Arc::new(crate::caps::CodeAssistantCaps::default()),
@@ -8156,14 +8716,26 @@ mod tests {
         let published = app.gcx.published_chat_caps.load_full().unwrap();
         // A request retained `auto`'s record under an authority that no longer holds.
         let mut old = colliding_router_record("auto");
-        old.provider_caps_revision = app.gcx.providers.read().await.instance_caps_revision("openrouter");
+        old.provider_caps_revision = app
+            .gcx
+            .providers
+            .read()
+            .await
+            .instance_caps_revision("openrouter");
         old.provider_model_authority = Some([7; 32]);
         let resolved = committed_chat_model(&app.gcx, &old, &published);
-        assert_eq!(resolved.err().as_deref(), Some(MODEL_GONE), "the sibling was re-resolved for `auto`");
+        assert_eq!(
+            resolved.err().as_deref(),
+            Some(MODEL_GONE),
+            "the sibling was re-resolved for `auto`"
+        );
         let (send, mut attempts) = retained_send(&app, &old);
         let refused = assert_refused(send, &mut attempts).await;
         assert_eq!(refused.message, MODEL_GONE);
-        assert!(attempts.recv().await.is_none(), "the sibling went out for `auto`");
+        assert!(
+            attempts.recv().await.is_none(),
+            "the sibling went out for `auto`"
+        );
     }
 
     #[tokio::test]
@@ -8172,14 +8744,24 @@ mod tests {
         let app = app_with_privacy_policy(privacy_policy("openrouter")).await;
         // Both models are selected and listed. `openrouter/auto` sorts after `auto`, so a
         // map keyed by chat id keeps only the sibling.
-        let custom = || refact_core::provider_types::CustomModelConfig { n_ctx: Some(8192), ..Default::default() };
-        app.gcx.providers.write().await.add(Box::new(OpenRouterProvider {
-            api_key: "fixture-key".into(),
-            enabled: true,
-            enabled_models: vec!["auto".into(), "openrouter/auto".into()],
-            custom_models: HashMap::from([("auto".into(), custom()), ("openrouter/auto".into(), custom())]),
+        let custom = || refact_core::provider_types::CustomModelConfig {
+            n_ctx: Some(8192),
             ..Default::default()
-        }));
+        };
+        app.gcx
+            .providers
+            .write()
+            .await
+            .add(Box::new(OpenRouterProvider {
+                api_key: "fixture-key".into(),
+                enabled: true,
+                enabled_models: vec!["auto".into(), "openrouter/auto".into()],
+                custom_models: HashMap::from([
+                    ("auto".into(), custom()),
+                    ("openrouter/auto".into(), custom()),
+                ]),
+                ..Default::default()
+            }));
         crate::global_context::tests::install_stamped_caps(
             &app.gcx,
             Arc::new(crate::caps::CodeAssistantCaps::default()),
@@ -8195,28 +8777,45 @@ mod tests {
             old.provider_model_authority = Some([7; 32]);
             old
         };
-        let revision = app.gcx.providers.read().await.instance_caps_revision("openrouter");
+        let revision = app
+            .gcx
+            .providers
+            .read()
+            .await
+            .instance_caps_revision("openrouter");
         for listed in ["auto", "openrouter/auto"] {
-            let (record, _) = committed_chat_model(&app.gcx, &retained(listed, revision), &published)
-                .unwrap_or_else(|error| panic!("{listed} is still selected: {error}"));
+            let (record, _) =
+                committed_chat_model(&app.gcx, &retained(listed, revision), &published)
+                    .unwrap_or_else(|error| panic!("{listed} is still selected: {error}"));
             assert_eq!(record.base.id, "openrouter/auto");
-            assert_eq!(crate::caps::provider_model_id(&record.base), listed, "re-resolved to the sibling");
+            assert_eq!(
+                crate::caps::provider_model_id(&record.base),
+                listed,
+                "re-resolved to the sibling"
+            );
         }
         // Each retained record sends its own listed id, exactly once.
         tokio::time::timeout(Duration::from_secs(5), async {
             for listed in ["auto", "openrouter/auto"] {
                 let (send, mut attempts) = retained_send(&app, &retained(listed, revision));
-                let (request, respond) = attempts.recv().await
+                let (request, respond) = attempts
+                    .recv()
+                    .await
                     .unwrap_or_else(|| panic!("the selected `{listed}` must reach the provider"));
                 let body: Value = serde_json::from_slice(
                     request.body().and_then(reqwest::Body::as_bytes).unwrap(),
-                ).unwrap();
+                )
+                .unwrap();
                 assert_eq!(body["model"], listed);
-                assert!(respond.send(provider_attempt_response(reqwest::StatusCode::BAD_REQUEST)).is_ok());
+                assert!(respond
+                    .send(provider_attempt_response(reqwest::StatusCode::BAD_REQUEST))
+                    .is_ok());
                 assert!(attempts.recv().await.is_none(), "`{listed}` was replayed");
                 assert!(send.await.unwrap().is_err(), "the mock refused the request");
             }
-        }).await.expect("both exact models must dispatch without replay");
+        })
+        .await
+        .expect("both exact models must dispatch without replay");
     }
 
     #[tokio::test]
@@ -8241,13 +8840,20 @@ mod tests {
         model.provider_caps_revision = revision;
         // The request lags an unrelated edit, so it is rebuilt from the committed provider
         // under the capabilities the current publication lists.
-        app.gcx.providers.write().await
-            .get_mut("openrouter").unwrap()
+        app.gcx
+            .providers
+            .write()
+            .await
+            .get_mut("openrouter")
+            .unwrap()
             .add_custom_model("unrelated".into(), Default::default());
         let mut caps = crate::caps::CodeAssistantCaps::default();
         caps.model_caps = Arc::new(HashMap::from([(
             "openrouter/vendor/model".to_owned(),
-            refact_core::model_caps::ModelCapabilities { n_ctx: 8192, ..Default::default() },
+            refact_core::model_caps::ModelCapabilities {
+                n_ctx: 8192,
+                ..Default::default()
+            },
         )]));
         crate::global_context::tests::install_stamped_caps(
             &app.gcx,
@@ -8271,34 +8877,56 @@ mod tests {
     #[tokio::test]
     async fn disabling_a_model_never_refuses_a_sibling_with_the_same_name() {
         let models = [("openai/gpt-4o", 8192), ("azure/gpt-4o", 8192)];
-        let app =
-            custom_provider_app(&custom_provider_yaml("openai/gpt-4o, azure/gpt-4o", &models))
-                .await;
+        let app = custom_provider_app(&custom_provider_yaml(
+            "openai/gpt-4o, azure/gpt-4o",
+            &models,
+        ))
+        .await;
         let published = app.gcx.published_chat_caps.load_full().unwrap();
-        let openai = published.caps.chat_models["custom/openai/gpt-4o"].base.clone();
-        let azure = published.caps.chat_models["custom/azure/gpt-4o"].base.clone();
+        let openai = published.caps.chat_models["custom/openai/gpt-4o"]
+            .base
+            .clone();
+        let azure = published.caps.chat_models["custom/azure/gpt-4o"]
+            .base
+            .clone();
         let (send, mut entry, release, mut attempts) = held_send(&app, &openai, None);
         let _release_on_failure = release.clone().drop_guard();
-        entry.recv().await.expect("the send must reach wire preparation");
+        entry
+            .recv()
+            .await
+            .expect("the send must reach wire preparation");
         crate::providers::http::set_provider_model_enabled(
-            app.gcx.clone(), "custom", "azure/gpt-4o", false,
+            app.gcx.clone(),
+            "custom",
+            "azure/gpt-4o",
+            false,
         )
         .await
         .unwrap();
         release.cancel();
-        let (_, respond) = attempts.recv().await.expect("the sibling must stay dispatchable");
+        let (_, respond) = attempts
+            .recv()
+            .await
+            .expect("the sibling must stay dispatchable");
         let _ = respond.send(provider_attempt_response(reqwest::StatusCode::BAD_REQUEST));
         assert!(send.await.unwrap().is_err());
         assert!(attempts.recv().await.is_none());
         let azure_pin = PublishedProvider::published(&azure.id, &published);
-        assert!(azure_pin.verify_published(&app.gcx.provider_dispatch_authority).is_err());
+        assert!(azure_pin
+            .verify_published(&app.gcx.provider_dispatch_authority)
+            .is_err());
 
         crate::providers::http::set_provider_model_enabled(
-            app.gcx.clone(), "custom", "azure/gpt-4o", true,
+            app.gcx.clone(),
+            "custom",
+            "azure/gpt-4o",
+            true,
         )
         .await
         .unwrap();
-        assert!(azure_pin.verify_published(&app.gcx.provider_dispatch_authority).is_ok());
+        assert!(azure_pin
+            .verify_published(&app.gcx.provider_dispatch_authority)
+            .is_ok());
         assert!(committed_model_available(&app.gcx, &published, &azure));
     }
 
@@ -8314,18 +8942,31 @@ mod tests {
             custom_models: HashMap::from([("fixture-model".into(), Default::default())]),
             ..Default::default()
         };
-        app.model.providers.write().await.add(Box::new(provider(&server.endpoint)));
-        let caps = crate::global_context::refresh_caps_if_needed(&app.gcx, 0).await.unwrap();
+        app.model
+            .providers
+            .write()
+            .await
+            .add(Box::new(provider(&server.endpoint)));
+        let caps = crate::global_context::refresh_caps_if_needed(&app.gcx, 0)
+            .await
+            .unwrap();
         let model = caps.chat_models["custom/fixture-model"].base.clone();
         let published = app.gcx.published_chat_caps.load_full().unwrap();
         // The turn was prepared under this pin before the endpoint changed.
         let pin = PublishedProvider::published(&model.id, &published);
-        app.model.providers.write().await.add(Box::new(provider(&moved.endpoint)));
+        app.model
+            .providers
+            .write()
+            .await
+            .add(Box::new(provider(&moved.endpoint)));
         let mut collector = ReplayCollector::default();
         let params = controlled_params(&model, None, None);
         let result = tokio::time::timeout(
             Duration::from_secs(5),
-            with_published_provider(Some(pin), run_llm_stream(app.clone(), params, &mut collector)),
+            with_published_provider(
+                Some(pin),
+                run_llm_stream(app.clone(), params, &mut collector),
+            ),
         )
         .await
         .unwrap();
@@ -8346,22 +8987,41 @@ mod tests {
             custom_models: HashMap::from([("fixture-model".into(), Default::default())]),
             ..Default::default()
         };
-        app.model.providers.write().await.add(Box::new(provider(&server.endpoint)));
-        let caps = crate::global_context::refresh_caps_if_needed(&app.gcx, 0).await.unwrap();
+        app.model
+            .providers
+            .write()
+            .await
+            .add(Box::new(provider(&server.endpoint)));
+        let caps = crate::global_context::refresh_caps_if_needed(&app.gcx, 0)
+            .await
+            .unwrap();
         let model = caps.chat_models["custom/fixture-model"].base.clone();
-        app.model.providers.write().await.add(Box::new(provider(&moved.endpoint)));
+        app.model
+            .providers
+            .write()
+            .await
+            .add(Box::new(provider(&moved.endpoint)));
         let run = || async {
             let mut collector = ReplayCollector::default();
-            run_llm_stream(app.clone(), controlled_params(&model, None, None), &mut collector).await
+            run_llm_stream(
+                app.clone(),
+                controlled_params(&model, None, None),
+                &mut collector,
+            )
+            .await
         };
-        let defaults = refact_core::provider_types::DEFAULTS_WRITE_LOCK.lock().await;
+        let defaults = refact_core::provider_types::DEFAULTS_WRITE_LOCK
+            .lock()
+            .await;
         let result = tokio::time::timeout(Duration::from_secs(5), run())
             .await
             .expect("recovery must not wait for configuration locks");
         assert!(result.is_err());
         assert_eq!(moved.hits.load(Ordering::SeqCst), 1);
         app.model.providers.write().await.remove("custom");
-        let result = tokio::time::timeout(Duration::from_secs(5), run()).await.unwrap();
+        let result = tokio::time::timeout(Duration::from_secs(5), run())
+            .await
+            .unwrap();
         assert_eq!(result.err().unwrap().message, MODEL_GONE);
         drop(defaults);
         assert_eq!(server.hits.load(Ordering::SeqCst), 0);
@@ -8407,8 +9067,9 @@ mod tests {
             registry.instance_caps_revision("xai_oauth"),
         );
         // Stamped as a publication under the committed provider would stamp it.
-        model.provider_model_authority =
-            registry.model_authority("xai_oauth", "model").map(|authority| authority.digest());
+        model.provider_model_authority = registry
+            .model_authority("xai_oauth", "model")
+            .map(|authority| authority.digest());
         drop(registry);
         (app, model)
     }
@@ -8424,15 +9085,24 @@ mod tests {
         assert!(pin.account().is_some());
         let (send, mut entry, release, mut attempts) = held_send(&app, &model, Some(pin.clone()));
         let _release_on_failure = release.clone().drop_guard();
-        entry.recv().await.expect("the send must reach wire preparation");
+        entry
+            .recv()
+            .await
+            .expect("the send must reach wire preparation");
         rotate_xai_bearer(&app, "rotated-access").await;
-        assert!(pin.account_current(authority), "a same-account rotation keeps the account");
+        assert!(
+            pin.account_current(authority),
+            "a same-account rotation keeps the account"
+        );
         release.cancel();
         let (request, respond) = attempts
             .recv()
             .await
             .expect("a same-account rotation must not refuse a confirmed draft");
-        assert_eq!(request.headers()[reqwest::header::AUTHORIZATION], "Bearer rotated-access");
+        assert_eq!(
+            request.headers()[reqwest::header::AUTHORIZATION],
+            "Bearer rotated-access"
+        );
         let _ = respond.send(provider_attempt_response(reqwest::StatusCode::BAD_REQUEST));
         assert!(send.await.unwrap().is_err());
         assert!(attempts.recv().await.is_none());
@@ -8449,7 +9119,10 @@ mod tests {
         let pin = PublishedProvider::published(&model.id, &published).with_account(account);
         let (send, mut entry, release, mut attempts) = held_send(&app, &model, Some(pin));
         let _release_on_failure = release.clone().drop_guard();
-        entry.recv().await.expect("the send must reach wire preparation");
+        entry
+            .recv()
+            .await
+            .expect("the send must reach wire preparation");
         // The provider-wide epoch advances without touching the model's authority.
         {
             let mut registry = app.gcx.providers.write().await;
@@ -8472,17 +9145,33 @@ mod tests {
         let (app, model) = xai_oauth_app().await;
         let (send, mut entry, release, mut attempts) = held_send(&app, &model, None);
         let _release_on_failure = release.clone().drop_guard();
-        entry.recv().await.expect("the send must reach wire preparation");
+        entry
+            .recv()
+            .await
+            .expect("the send must reach wire preparation");
         {
             let mut registry = app.gcx.providers.write().await;
-            let mut rotation = registry.get_mut_for_oauth_rotation("xai_oauth", true).unwrap();
-            rotation.as_any_mut().downcast_mut::<XAIOAuthProvider>().unwrap()
-                .oauth_tokens.expires_at = 1;
+            let mut rotation = registry
+                .get_mut_for_oauth_rotation("xai_oauth", true)
+                .unwrap();
+            rotation
+                .as_any_mut()
+                .downcast_mut::<XAIOAuthProvider>()
+                .unwrap()
+                .oauth_tokens
+                .expires_at = 1;
         }
         release.cancel();
         let error = assert_refused(send, &mut attempts).await;
-        assert!(error.message.contains("OAuth credentials"), "{}", error.message);
-        assert!(attempts.recv().await.is_none(), "an expired bearer reached the provider");
+        assert!(
+            error.message.contains("OAuth credentials"),
+            "{}",
+            error.message
+        );
+        assert!(
+            attempts.recv().await.is_none(),
+            "an expired bearer reached the provider"
+        );
     }
 
     #[tokio::test]
@@ -8498,10 +9187,16 @@ mod tests {
                 run_llm_stream(app, params, &mut ReplayCollector::default()).await
             })
         });
-        let (request, respond) = attempts.recv().await.expect("the send must reach the provider");
+        let (request, respond) = attempts
+            .recv()
+            .await
+            .expect("the send must reach the provider");
         let authorization = &request.headers()[reqwest::header::AUTHORIZATION];
         assert_eq!(authorization, "Bearer fixture-key");
-        assert!(authorization.is_sensitive(), "the adapter's bearer went out as an ordinary header");
+        assert!(
+            authorization.is_sensitive(),
+            "the adapter's bearer went out as an ordinary header"
+        );
         let _ = respond.send(provider_attempt_response(reqwest::StatusCode::BAD_REQUEST));
         assert!(send.await.unwrap().is_err());
         assert!(attempts.recv().await.is_none());
@@ -8512,7 +9207,10 @@ mod tests {
         let (app, model) = xai_oauth_app().await;
         let (send, mut entry, release, mut attempts) = held_send(&app, &model, None);
         let _release_on_failure = release.clone().drop_guard();
-        entry.recv().await.expect("the send must reach wire preparation");
+        entry
+            .recv()
+            .await
+            .expect("the send must reach wire preparation");
         {
             let mut registry = app.gcx.providers.write().await;
             let mut edit = registry.get_mut("xai_oauth").unwrap();
@@ -8523,7 +9221,10 @@ mod tests {
             .recv()
             .await
             .expect("an unrelated provider edit must not refuse the prepared send");
-        assert_eq!(request.headers()[reqwest::header::AUTHORIZATION], "Bearer prepared-access");
+        assert_eq!(
+            request.headers()[reqwest::header::AUTHORIZATION],
+            "Bearer prepared-access"
+        );
         let _ = respond.send(provider_attempt_response(reqwest::StatusCode::BAD_REQUEST));
         assert!(send.await.unwrap().is_err());
         assert!(attempts.recv().await.is_none());
@@ -8569,18 +9270,29 @@ mod tests {
                     .await
             })
         });
-        entry.recv().await.expect("the send must reach wire preparation");
+        entry
+            .recv()
+            .await
+            .expect("the send must reach wire preparation");
         {
             let mut registry = app.gcx.providers.write().await;
-            let mut rotation = registry.get_mut_for_oauth_rotation("openai_codex", true).unwrap();
-            let tokens = &mut rotation.as_any_mut().downcast_mut::<OpenAICodexProvider>().unwrap()
+            let mut rotation = registry
+                .get_mut_for_oauth_rotation("openai_codex", true)
+                .unwrap();
+            let tokens = &mut rotation
+                .as_any_mut()
+                .downcast_mut::<OpenAICodexProvider>()
+                .unwrap()
                 .oauth_tokens;
             tokens.access_token = "rotated-access".into();
             tokens.expires_at = 1;
         }
         release.cancel();
         assert!(send.await.unwrap().is_err());
-        assert!(futures::poll!(Box::pin(listener.accept())).is_pending(), "a handshake went out");
+        assert!(
+            futures::poll!(Box::pin(listener.accept())).is_pending(),
+            "a handshake went out"
+        );
     }
 
     fn provider_attempt_response(status: reqwest::StatusCode) -> reqwest::Response {
@@ -8620,14 +9332,23 @@ mod tests {
             let send = tokio::spawn({
                 let app = app.clone();
                 let gate = (entered, release.clone());
-                HTTP_ATTEMPT_HOOK.scope(hook, WIRE_PREPARATION_GATE.scope(gate, async move {
-                    let params = controlled_params(&model, None, None);
-                    run_llm_stream(app, params, &mut ReplayCollector::default()).await
-                }))
+                HTTP_ATTEMPT_HOOK.scope(
+                    hook,
+                    WIRE_PREPARATION_GATE.scope(gate, async move {
+                        let params = controlled_params(&model, None, None);
+                        run_llm_stream(app, params, &mut ReplayCollector::default()).await
+                    }),
+                )
             });
-            entry.recv().await.expect("the send must reach wire preparation");
+            entry
+                .recv()
+                .await
+                .expect("the send must reach wire preparation");
             crate::providers::http::set_provider_model_enabled(
-                app.gcx.clone(), "custom", toggled, false,
+                app.gcx.clone(),
+                "custom",
+                toggled,
+                false,
             )
             .await
             .unwrap();
@@ -8643,7 +9364,10 @@ mod tests {
             } else {
                 assert_refused(send, &mut attempts).await;
             }
-            assert!(attempts.recv().await.is_none(), "{toggled}: unexpected provider send");
+            assert!(
+                attempts.recv().await.is_none(),
+                "{toggled}: unexpected provider send"
+            );
         }
     }
 
@@ -8682,18 +9406,29 @@ mod tests {
             let send = tokio::spawn({
                 let app = app.clone();
                 let gate = (entered, release.clone());
-                HTTP_ATTEMPT_HOOK.scope(hook, WIRE_PREPARATION_GATE.scope(gate, async move {
-                    let params = controlled_params(&model, None, None);
-                    run_llm_stream(app, params, &mut ReplayCollector::default()).await
-                }))
+                HTTP_ATTEMPT_HOOK.scope(
+                    hook,
+                    WIRE_PREPARATION_GATE.scope(gate, async move {
+                        let params = controlled_params(&model, None, None);
+                        run_llm_stream(app, params, &mut ReplayCollector::default()).await
+                    }),
+                )
             });
-            entry.recv().await.expect("the send must reach wire preparation");
+            entry
+                .recv()
+                .await
+                .expect("the send must reach wire preparation");
             {
                 let mut registry = app.gcx.providers.write().await;
-                let mut rotation =
-                    registry.get_mut_for_oauth_rotation("xai_oauth", same_identity).unwrap();
-                rotation.as_any_mut().downcast_mut::<XAIOAuthProvider>().unwrap()
-                    .oauth_tokens.access_token = "rotated-access".into();
+                let mut rotation = registry
+                    .get_mut_for_oauth_rotation("xai_oauth", same_identity)
+                    .unwrap();
+                rotation
+                    .as_any_mut()
+                    .downcast_mut::<XAIOAuthProvider>()
+                    .unwrap()
+                    .oauth_tokens
+                    .access_token = "rotated-access".into();
             }
             release.cancel();
             if same_identity {
@@ -8711,7 +9446,10 @@ mod tests {
             } else {
                 assert_refused(send, &mut attempts).await;
             }
-            assert!(attempts.recv().await.is_none(), "same identity {same_identity}: extra send");
+            assert!(
+                attempts.recv().await.is_none(),
+                "same identity {same_identity}: extra send"
+            );
         }
     }
 
@@ -8749,23 +9487,39 @@ mod tests {
             let send = tokio::spawn({
                 let app = app.clone();
                 let gate = (entered, release.clone());
-                HTTP_ATTEMPT_HOOK.scope(hook, WIRE_PREPARATION_GATE.scope(gate, async move {
-                    let mut params = controlled_params(&model, None, None);
-                    params.allow_websocket = true;
-                    let mut collector = ReplayCollector::default();
-                    run_llm_stream_with_prepare_started(
-                        app, params, &mut collector, None, None, None,
-                    )
-                    .await
-                }))
+                HTTP_ATTEMPT_HOOK.scope(
+                    hook,
+                    WIRE_PREPARATION_GATE.scope(gate, async move {
+                        let mut params = controlled_params(&model, None, None);
+                        params.allow_websocket = true;
+                        let mut collector = ReplayCollector::default();
+                        run_llm_stream_with_prepare_started(
+                            app,
+                            params,
+                            &mut collector,
+                            None,
+                            None,
+                            None,
+                        )
+                        .await
+                    }),
+                )
             });
-            entry.recv().await.expect("the send must reach wire preparation");
+            entry
+                .recv()
+                .await
+                .expect("the send must reach wire preparation");
             {
                 let mut registry = app.gcx.providers.write().await;
-                let mut rotation =
-                    registry.get_mut_for_oauth_rotation("openai_codex", same_identity).unwrap();
-                rotation.as_any_mut().downcast_mut::<OpenAICodexProvider>().unwrap()
-                    .oauth_tokens.access_token = "rotated-access".into();
+                let mut rotation = registry
+                    .get_mut_for_oauth_rotation("openai_codex", same_identity)
+                    .unwrap();
+                rotation
+                    .as_any_mut()
+                    .downcast_mut::<OpenAICodexProvider>()
+                    .unwrap()
+                    .oauth_tokens
+                    .access_token = "rotated-access".into();
             }
             release.cancel();
             if same_identity {
@@ -8819,7 +9573,7 @@ mod tests {
             let app = app.clone();
             let job = tokio::spawn(
                 WIRE_PREPARATION_GATE.scope((entered.clone(), escape.clone()), async move {
-                run_llm_stream(app, params, &mut ReplayCollector::default()).await
+                    run_llm_stream(app, params, &mut ReplayCollector::default()).await
                 }),
             );
             jobs.push((job, flag, token));
@@ -8975,8 +9729,8 @@ mod tests {
         LlmRequest::new(
             "model".into(),
             vec![
-            super::versioned_settings_tests::guarded_context_file(),
-            ChatMessage::new("user".into(), "hello".into()),
+                super::versioned_settings_tests::guarded_context_file(),
+                ChatMessage::new("user".into(), "hello".into()),
             ],
         )
     }
@@ -9827,7 +10581,10 @@ mod tests {
     #[test]
     fn mid_stream_disconnect_with_partial_output_does_not_retry() {
         let abort = AtomicBool::new(false);
-        let error = LlmStreamError::new("LLM stream ended unexpectedly without completion signal", true);
+        let error = LlmStreamError::new(
+            "LLM stream ended unexpectedly without completion signal",
+            true,
+        );
 
         assert!(matches!(
             error.retry_decision(),
@@ -10193,30 +10950,35 @@ mod tests {
             .try_with(|value| *value)
             .unwrap_or(CODEX_WS_IDLE_TIMEOUT);
         let barrier = CODEX_WS_CLOSE_BARRIER.try_with(Clone::clone).ok();
-        let max_age = CODEX_WS_MAX_AGE_OVERRIDE.try_with(|value| *value).unwrap_or(CODEX_WS_MAX_AGE);
-        let task = tokio::spawn(CODEX_WS_IDLE_OVERRIDE.scope(idle, CODEX_WS_MAX_AGE_OVERRIDE.scope(max_age, async move {
-            let run = async {
-                let result = tokio::time::timeout(
-                    CODEX_WS_TEST_TIMEOUT,
-                    run_llm_stream_with_prepare_started(
-                        app,
-                        params,
-                        &mut collector,
-                        None,
-                        progress,
-                        None,
-                    ),
-                )
-                .await
-                .expect("Codex WebSocket request must finish");
-                (result, collector)
-            };
-            if let Some(barrier) = barrier {
-                CODEX_WS_CLOSE_BARRIER.scope(barrier, run).await
-            } else {
-                run.await
-            }
-        })));
+        let max_age = CODEX_WS_MAX_AGE_OVERRIDE
+            .try_with(|value| *value)
+            .unwrap_or(CODEX_WS_MAX_AGE);
+        let task = tokio::spawn(CODEX_WS_IDLE_OVERRIDE.scope(
+            idle,
+            CODEX_WS_MAX_AGE_OVERRIDE.scope(max_age, async move {
+                let run = async {
+                    let result = tokio::time::timeout(
+                        CODEX_WS_TEST_TIMEOUT,
+                        run_llm_stream_with_prepare_started(
+                            app,
+                            params,
+                            &mut collector,
+                            None,
+                            progress,
+                            None,
+                        ),
+                    )
+                    .await
+                    .expect("Codex WebSocket request must finish");
+                    (result, collector)
+                };
+                if let Some(barrier) = barrier {
+                    CODEX_WS_CLOSE_BARRIER.scope(barrier, run).await
+                } else {
+                    run.await
+                }
+            }),
+        ));
         (task, received, activity)
     }
 
@@ -10436,7 +11198,8 @@ mod tests {
         codex_ws_test_begin(&mut socket).await;
         codex_ws_test_complete(&mut socket, "first", 1).await;
         assert!(first.await.unwrap().0.is_ok());
-        let (second, _, _) = codex_ws_test_spawn(app.clone(), &listener, &http, Some(id), None, None);
+        let (second, _, _) =
+            codex_ws_test_spawn(app.clone(), &listener, &http, Some(id), None, None);
         assert_eq!(
             codex_ws_test_recv(&mut socket).await["previous_response_id"],
             "first"
@@ -10469,8 +11232,12 @@ mod tests {
         codex_ws_test_begin(&mut socket).await;
         codex_ws_test_complete(&mut socket, "first", 1).await;
         assert!(first.await.unwrap().0.is_ok());
-        let (second, _, _) = codex_ws_test_spawn(app.clone(), &listener, &http, Some(id), None, None);
-        assert_eq!(codex_ws_test_recv(&mut socket).await["previous_response_id"], "first");
+        let (second, _, _) =
+            codex_ws_test_spawn(app.clone(), &listener, &http, Some(id), None, None);
+        assert_eq!(
+            codex_ws_test_recv(&mut socket).await["previous_response_id"],
+            "first"
+        );
         // The provider took the frame before it reported the missing state.
         codex_ws_test_created(&mut socket).await;
         codex_ws_test_send(&mut socket, json!({"type":"error", "error":{"code":"previous_response_not_found", "message":"missing state"}})).await;
@@ -10492,7 +11259,10 @@ mod tests {
         let error = outcome.err().expect("the request must fail");
         assert_eq!(error.message, DELIVERY_UNKNOWN);
         assert!(!error.permits_automatic_retry());
-        assert!(codex_ws_test_closed(&mut socket).await, "the accepted request was replayed");
+        assert!(
+            codex_ws_test_closed(&mut socket).await,
+            "the accepted request was replayed"
+        );
         assert_eq!(http.hits.load(Ordering::SeqCst), 0);
     }
 
@@ -10722,7 +11492,11 @@ mod tests {
         let app = app_with_privacy_policy(privacy_policy("openai_codex")).await;
         let id = "codex-aged".to_owned();
         let session = Arc::new(tokio::sync::Mutex::new(ChatSession::new(id.clone())));
-        app.chat.sessions.write().await.insert(id.clone(), session.clone());
+        app.chat
+            .sessions
+            .write()
+            .await
+            .insert(id.clone(), session.clone());
         let (first, _, _) =
             codex_ws_test_spawn(app.clone(), &listener, &http, Some(id.clone()), None, None);
         let mut aged = codex_ws_test_accept(&listener).await;
@@ -10736,11 +11510,17 @@ mod tests {
         });
         let mut fresh = codex_ws_test_accept(&listener).await;
         let request = codex_ws_test_recv(&mut fresh).await;
-        assert!(request.get("previous_response_id").is_none(), "no state crosses connections");
+        assert!(
+            request.get("previous_response_id").is_none(),
+            "no state crosses connections"
+        );
         codex_ws_test_created(&mut fresh).await;
         codex_ws_test_complete(&mut fresh, "second", 1).await;
         assert!(second.await.unwrap().0.is_ok());
-        assert!(codex_ws_test_closed(&mut aged).await, "the aged socket carried another frame");
+        assert!(
+            codex_ws_test_closed(&mut aged).await,
+            "the aged socket carried another frame"
+        );
         assert!(futures::poll!(Box::pin(listener.accept())).is_pending());
         assert_eq!(http.hits.load(Ordering::SeqCst), 0);
     }
@@ -10761,7 +11541,11 @@ mod tests {
         let app = app_with_privacy_policy(privacy_policy("openai_codex")).await;
         let id = "codex-connection-limit".to_owned();
         let session = Arc::new(tokio::sync::Mutex::new(ChatSession::new(id.clone())));
-        app.chat.sessions.write().await.insert(id.clone(), session.clone());
+        app.chat
+            .sessions
+            .write()
+            .await
+            .insert(id.clone(), session.clone());
         let (first, _, _) =
             codex_ws_test_spawn(app.clone(), &listener, &http, Some(id.clone()), None, None);
         let mut limited = codex_ws_test_accept(&listener).await;
@@ -10774,8 +11558,14 @@ mod tests {
             outcome = first => outcome.unwrap().0,
         };
         assert_eq!(outcome.err().unwrap().message, DELIVERY_UNKNOWN);
-        assert!(codex_ws_test_closed(&mut limited).await, "the limited socket carried another frame");
-        assert!(futures::poll!(Box::pin(listener.accept())).is_pending(), "the request was resent");
+        assert!(
+            codex_ws_test_closed(&mut limited).await,
+            "the limited socket carried another frame"
+        );
+        assert!(
+            futures::poll!(Box::pin(listener.accept())).is_pending(),
+            "the request was resent"
+        );
 
         // The next turn goes out once, on a new socket.
         let (second, _, _) =
@@ -10817,7 +11607,9 @@ mod tests {
     }
 
     /// Accepts a Codex socket and reads the bearer it opened with and its first frame.
-    async fn codex_oauth_ws_accept(listener: &tokio::net::TcpListener) -> (CodexTestSocket, String) {
+    async fn codex_oauth_ws_accept(
+        listener: &tokio::net::TcpListener,
+    ) -> (CodexTestSocket, String) {
         let authorization = Arc::new(std::sync::Mutex::new(None));
         let observed = authorization.clone();
         let (tcp, _) = tokio::time::timeout(CODEX_WS_TEST_TIMEOUT, listener.accept())
@@ -10826,7 +11618,8 @@ mod tests {
             .unwrap();
         let socket = tokio_tungstenite::accept_hdr_async(
             tcp,
-            move |request: &tokio_tungstenite::tungstenite::handshake::server::Request, response| {
+            move |request: &tokio_tungstenite::tungstenite::handshake::server::Request,
+                  response| {
                 *observed.lock().unwrap() = request
                     .headers()
                     .get("authorization")
@@ -10867,8 +11660,14 @@ mod tests {
             _ = listener.accept() => panic!("the refused request was replayed on a new socket"),
             outcome = send => outcome.unwrap(),
         };
-        assert!(codex_ws_test_closed(&mut socket).await, "the refused socket carried another frame");
-        assert!(futures::poll!(Box::pin(listener.accept())).is_pending(), "the request was replayed");
+        assert!(
+            codex_ws_test_closed(&mut socket).await,
+            "the refused socket carried another frame"
+        );
+        assert!(
+            futures::poll!(Box::pin(listener.accept())).is_pending(),
+            "the request was replayed"
+        );
         assert!(attempts.recv().await.is_none(), "no HTTP fallback send");
         outcome.err().expect("the refusal must fail the request")
     }
@@ -10876,9 +11675,15 @@ mod tests {
     async fn rotate_codex_bearer(app: &AppState, token: &str) {
         use crate::providers::openai_codex::OpenAICodexProvider;
         let mut registry = app.gcx.providers.write().await;
-        let mut rotation = registry.get_mut_for_oauth_rotation("openai_codex", true).unwrap();
-        rotation.as_any_mut().downcast_mut::<OpenAICodexProvider>().unwrap()
-            .oauth_tokens.access_token = token.into();
+        let mut rotation = registry
+            .get_mut_for_oauth_rotation("openai_codex", true)
+            .unwrap();
+        rotation
+            .as_any_mut()
+            .downcast_mut::<OpenAICodexProvider>()
+            .unwrap()
+            .oauth_tokens
+            .access_token = token.into();
     }
 
     #[tokio::test]
@@ -10897,11 +11702,16 @@ mod tests {
     #[tokio::test]
     #[serial_test::serial(coordination_metrics, runtime_settings)]
     async fn d10_codex_connection_limit_is_not_masked_by_nested_code() {
-        for code in [Value::Null, json!("invalid_api_key"), json!("previous_response_not_found")] {
+        for code in [
+            Value::Null,
+            json!("invalid_api_key"),
+            json!("previous_response_not_found"),
+        ] {
             let error = codex_oauth_refusal_is_not_replayed(vec![json!({
                 "type": "error", "status": 401, "code": "websocket_connection_limit_reached",
                 "error": {"code": code, "message": "fixture rejection"},
-            })]).await;
+            })])
+            .await;
             assert_eq!(error.message, DELIVERY_UNKNOWN);
             assert!(!error.permits_automatic_retry());
         }
@@ -10912,7 +11722,8 @@ mod tests {
     async fn codex_auth_refusal_after_response_created_is_never_replayed() {
         for status in [401, 403] {
             let created = json!({"type": "response.created", "response": {"id": "main"}});
-            let refusal = json!({"type": "error", "status": status, "message": "fixture rejection"});
+            let refusal =
+                json!({"type": "error", "status": status, "message": "fixture rejection"});
             let error = codex_oauth_refusal_is_not_replayed(vec![created, refusal]).await;
             assert_eq!(error.message, DELIVERY_UNKNOWN, "{status}");
             assert!(!error.permits_automatic_retry());
@@ -10955,7 +11766,6 @@ mod tests {
         ));
     }
 
-
     #[tokio::test]
     #[serial_test::serial(coordination_metrics, runtime_settings)]
     async fn codex_auth_refusal_before_any_response_event_replays_once_with_the_new_bearer() {
@@ -10985,8 +11795,14 @@ mod tests {
         codex_ws_test_begin(&mut current).await;
         codex_ws_test_complete(&mut current, "main", 1).await;
         assert!(send.await.unwrap().is_ok());
-        assert!(codex_ws_test_closed(&mut refused).await, "the refused socket carried another frame");
-        assert!(futures::poll!(Box::pin(listener.accept())).is_pending(), "more than one replay");
+        assert!(
+            codex_ws_test_closed(&mut refused).await,
+            "the refused socket carried another frame"
+        );
+        assert!(
+            futures::poll!(Box::pin(listener.accept())).is_pending(),
+            "more than one replay"
+        );
         assert!(attempts.recv().await.is_none(), "no HTTP fallback send");
     }
 
@@ -11043,16 +11859,25 @@ mod tests {
             .unwrap();
         {
             let mut registry = app.gcx.providers.write().await;
-            let mut rotation = registry.get_mut_for_oauth_rotation("openai_codex", true).unwrap();
-            rotation.as_any_mut().downcast_mut::<OpenAICodexProvider>().unwrap()
-                .oauth_tokens.access_token = "rotated-access".into();
+            let mut rotation = registry
+                .get_mut_for_oauth_rotation("openai_codex", true)
+                .unwrap();
+            rotation
+                .as_any_mut()
+                .downcast_mut::<OpenAICodexProvider>()
+                .unwrap()
+                .oauth_tokens
+                .access_token = "rotated-access".into();
         }
         let first_authorization = Arc::new(std::sync::Mutex::new(None));
         let mut superseded =
             tokio_tungstenite::accept_hdr_async(held, accept(first_authorization.clone()))
                 .await
                 .unwrap();
-        assert_eq!(first_authorization.lock().unwrap().as_deref(), Some("Bearer prepared-access"));
+        assert_eq!(
+            first_authorization.lock().unwrap().as_deref(),
+            Some("Bearer prepared-access")
+        );
 
         // Nothing goes out on the superseded socket; one new socket carries the request.
         let (socket, _) = tokio::time::timeout(CODEX_WS_TEST_TIMEOUT, listener.accept())
@@ -11064,12 +11889,21 @@ mod tests {
             tokio_tungstenite::accept_hdr_async(socket, accept(second_authorization.clone()))
                 .await
                 .unwrap();
-        assert_eq!(second_authorization.lock().unwrap().as_deref(), Some("Bearer rotated-access"));
+        assert_eq!(
+            second_authorization.lock().unwrap().as_deref(),
+            Some("Bearer rotated-access")
+        );
         codex_ws_test_begin(&mut current).await;
         codex_ws_test_complete(&mut current, "main", 1).await;
         assert!(send.await.unwrap().is_ok());
-        assert!(codex_ws_test_closed(&mut superseded).await, "the superseded socket carried a frame");
-        assert!(futures::poll!(Box::pin(listener.accept())).is_pending(), "more than one reopen");
+        assert!(
+            codex_ws_test_closed(&mut superseded).await,
+            "the superseded socket carried a frame"
+        );
+        assert!(
+            futures::poll!(Box::pin(listener.accept())).is_pending(),
+            "more than one reopen"
+        );
         assert!(attempts.recv().await.is_none(), "no HTTP fallback send");
     }
 
@@ -11301,7 +12135,8 @@ mod tests {
             &mut accumulators,
             &mut collector,
         )
-        .unwrap_err().into_message();
+        .unwrap_err()
+        .into_message();
 
         assert!(err.contains("Malformed stream chunk"));
         assert!(collector.events.is_empty());
@@ -11324,7 +12159,8 @@ mod tests {
             &mut accumulators,
             &mut collector,
         )
-        .unwrap_err().into_message();
+        .unwrap_err()
+        .into_message();
 
         assert!(err.contains("exceeds"));
         assert!(collector.events.is_empty());
@@ -11346,7 +12182,8 @@ mod tests {
             &mut accumulators,
             &mut collector,
         )
-        .unwrap_err().into_message();
+        .unwrap_err()
+        .into_message();
 
         assert!(err.contains("exceeds"));
         assert!(collector.events.is_empty());
@@ -11370,14 +12207,8 @@ mod tests {
         .unwrap();
         assert_eq!(accumulators[0].content, "");
 
-        let done = process_ndjson_eof(
-            adapter,
-            "",
-            &mut pending,
-            &mut accumulators,
-            &mut collector,
-        )
-        .unwrap();
+        let done = process_ndjson_eof(adapter, "", &mut pending, &mut accumulators, &mut collector)
+            .unwrap();
 
         assert!(!done);
         assert_eq!(accumulators[0].content, "done");
@@ -12525,7 +13356,9 @@ mod tests {
 
         app.model.providers.write().await.remove("custom");
         crate::providers::http::invalidate_caps(app.gcx.clone()).await;
-        let result = tokio::time::timeout(Duration::from_secs(5), run()).await.unwrap();
+        let result = tokio::time::timeout(Duration::from_secs(5), run())
+            .await
+            .unwrap();
         // A removed provider is the one case a lagging model is refused for.
         assert_eq!(result.err().unwrap().message, MODEL_GONE);
         assert_eq!(server.hits.load(Ordering::SeqCst), 1);
@@ -12543,27 +13376,54 @@ mod tests {
             custom_models: HashMap::from([("fixture-model".into(), Default::default())]),
             ..Default::default()
         };
-        app.model.providers.write().await.add(Box::new(provider(&server.endpoint)));
-        let caps = crate::global_context::refresh_caps_if_needed(&app.gcx, 0).await.unwrap();
+        app.model
+            .providers
+            .write()
+            .await
+            .add(Box::new(provider(&server.endpoint)));
+        let caps = crate::global_context::refresh_caps_if_needed(&app.gcx, 0)
+            .await
+            .unwrap();
         let model = caps.chat_models["custom/fixture-model"].base.clone();
         let run = || async {
             let mut collector = ReplayCollector::default();
-            run_llm_stream(app.clone(), controlled_params(&model, None, None), &mut collector).await
+            run_llm_stream(
+                app.clone(),
+                controlled_params(&model, None, None),
+                &mut collector,
+            )
+            .await
         };
         {
             let mut registry = app.model.providers.write().await;
             let mut edit = registry.get_mut("custom").unwrap();
             edit.add_custom_model("other-model".into(), Default::default());
         }
-        let result = tokio::time::timeout(Duration::from_secs(5), run()).await.unwrap();
+        let result = tokio::time::timeout(Duration::from_secs(5), run())
+            .await
+            .unwrap();
         assert!(result.is_err());
-        assert_eq!(server.hits.load(Ordering::SeqCst), 1, "an unrelated edit must not refuse");
+        assert_eq!(
+            server.hits.load(Ordering::SeqCst),
+            1,
+            "an unrelated edit must not refuse"
+        );
 
-        app.model.providers.write().await.add(Box::new(provider(&moved.endpoint)));
-        let result = tokio::time::timeout(Duration::from_secs(5), run()).await.unwrap();
+        app.model
+            .providers
+            .write()
+            .await
+            .add(Box::new(provider(&moved.endpoint)));
+        let result = tokio::time::timeout(Duration::from_secs(5), run())
+            .await
+            .unwrap();
         assert!(result.is_err());
         assert_eq!(server.hits.load(Ordering::SeqCst), 1);
-        assert_eq!(moved.hits.load(Ordering::SeqCst), 1, "dispatch uses the committed endpoint");
+        assert_eq!(
+            moved.hits.load(Ordering::SeqCst),
+            1,
+            "dispatch uses the committed endpoint"
+        );
     }
 
     #[tokio::test]

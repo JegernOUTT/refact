@@ -159,20 +159,33 @@ impl ProxyChatClient {
         let url = format!("{}/p/{}/v1/chats", self.base_url, self.project_id);
         let request = refact_chat_api::CreateChatRequest {
             client_request_id: client_request_id.to_owned(),
-            seed: seed.as_object().filter(|fields| !fields.is_empty()).map(|_| seed.clone()),
+            seed: seed
+                .as_object()
+                .filter(|fields| !fields.is_empty())
+                .map(|_| seed.clone()),
             title: None,
         };
-        let response = send_with_timeout(self.with_auth(self.client.post(url).json(&request)),
-            "failed to create chat").await?;
+        let response = send_with_timeout(
+            self.with_auth(self.client.post(url).json(&request)),
+            "failed to create chat",
+        )
+        .await?;
         if !response.status().is_success() {
             return Err(status_error(response).await);
         }
         let receipt: refact_chat_api::CreateChatResponse =
-            tokio::time::timeout(CHAT_REQUEST_TIMEOUT, response.json()).await
+            tokio::time::timeout(CHAT_REQUEST_TIMEOUT, response.json())
+                .await
                 .map_err(|_| ChatClientError::Http("create chat response timed out".into()))?
-                .map_err(|error| ChatClientError::Json(format!("invalid create chat response: {error}")))?;
-        if receipt.client_request_id != client_request_id || uuid::Uuid::parse_str(&receipt.chat_id).is_err() {
-            return Err(ChatClientError::Json("the worker did not confirm the new chat identity".into()));
+                .map_err(|error| {
+                    ChatClientError::Json(format!("invalid create chat response: {error}"))
+                })?;
+        if receipt.client_request_id != client_request_id
+            || uuid::Uuid::parse_str(&receipt.chat_id).is_err()
+        {
+            return Err(ChatClientError::Json(
+                "the worker did not confirm the new chat identity".into(),
+            ));
         }
         Ok(receipt.chat_id)
     }

@@ -487,9 +487,7 @@ pub struct SessionStore(
 );
 
 impl SessionStore {
-    pub(super) async fn fresh_entries(
-        &self,
-    ) -> SessionStoreWrite<'_> {
+    pub(super) async fn fresh_entries(&self) -> SessionStoreWrite<'_> {
         SessionStoreWrite::new(self.0.write().await, self, false)
     }
 
@@ -536,7 +534,9 @@ impl SessionStore {
         // already has this chat's owner guard and a replacement writer is queued.
         let owner = slot.owner.read_arc_recursive();
         owner.as_ref()?;
-        Some(SessionOwnerGuard { owner })
+        Some(SessionOwnerGuard {
+            owner,
+        })
     }
 
     /// Synchronous, nonwaiting owner check for hooks and other short admission seams.
@@ -614,12 +614,17 @@ impl SessionStore {
     pub fn committed_tool_recovery(
         &self,
         chat_id: &str,
-    ) -> Option<(Arc<AMutex<ChatSession>>, Arc<crate::yaml_configs::mode_scope::ToolRecoveryBinding>)> {
+    ) -> Option<(
+        Arc<AMutex<ChatSession>>,
+        Arc<crate::yaml_configs::mode_scope::ToolRecoveryBinding>,
+    )> {
         let slot = self.4.lock().get(chat_id).cloned()?;
         let owner = slot.owner.read_arc_recursive();
         let weak = owner.as_ref()?;
         let published = slot.scope.lock();
-        let (_, binding) = published.as_ref().filter(|(owner, _)| Weak::ptr_eq(owner, weak))?;
+        let (_, binding) = published
+            .as_ref()
+            .filter(|(owner, _)| Weak::ptr_eq(owner, weak))?;
         let recovery = binding.read().tools.clone()?;
         Some((weak.upgrade()?, recovery))
     }
@@ -637,7 +642,10 @@ impl SessionStore {
         };
         let owner = slot.owner.read_arc_recursive();
         let current = Arc::downgrade(session);
-        if owner.as_ref().is_some_and(|weak| Weak::ptr_eq(weak, &current)) {
+        if owner
+            .as_ref()
+            .is_some_and(|weak| Weak::ptr_eq(weak, &current))
+        {
             let mut published = slot.scope.lock();
             if !published.as_ref().is_some_and(|(weak, previous)| {
                 Weak::ptr_eq(weak, &current) && Arc::ptr_eq(previous, &binding)
@@ -730,7 +738,8 @@ pub(crate) enum CommittedScope {
 /// A committed-owner lease. The owned read lock serializes same-chat replacement/removal;
 /// its Weak identity never contributes to session Arc strong counts. Do not hold across awaits.
 pub struct SessionOwnerGuard {
-    owner: parking_lot::ArcRwLockReadGuard<parking_lot::RawRwLock, Option<Weak<AMutex<ChatSession>>>>,
+    owner:
+        parking_lot::ArcRwLockReadGuard<parking_lot::RawRwLock, Option<Weak<AMutex<ChatSession>>>>,
 }
 
 impl SessionOwnerGuard {
@@ -926,8 +935,11 @@ impl Drop for SessionStoreWrite<'_> {
                     );
                 }
             }
-            self.publications.retain_source_roots(|id| self.map.contains_key(id));
-            self.publications.activity.retain(|id| self.map.contains_key(id));
+            self.publications
+                .retain_source_roots(|id| self.map.contains_key(id));
+            self.publications
+                .activity
+                .retain(|id| self.map.contains_key(id));
             self.publications.invalidate();
         }
     }
@@ -1518,7 +1530,11 @@ impl ChatSession {
         goal: Option<GoalSnapshot>,
     ) -> Self {
         // A legacy name is UI/history metadata, not an instruction or grant to restore.
-        thread.active_skill = thread.active_skills.as_ref().and_then(|skills| skills.first()).map(|skill| skill.id.clone());
+        thread.active_skill = thread
+            .active_skills
+            .as_ref()
+            .and_then(|skills| skills.first())
+            .map(|skill| skill.id.clone());
         let goal = goal_snapshot_from_messages(&messages, goal.as_ref()).or(goal);
         let (goal_active, goal_status, goal_turns_used, goal_tokens_used, goal_no_progress_turns) =
             goal_runtime_projection(goal.as_ref());
@@ -2460,7 +2476,8 @@ impl ChatSession {
             return false;
         }
         self.goal_stopped_by_abort = false;
-        let can_reactivate = (self.project_goal_custody.is_none() || self.project_goal_run.is_some())
+        let can_reactivate = (self.project_goal_custody.is_none()
+            || self.project_goal_run.is_some())
             && self
                 .goal
                 .as_ref()
@@ -2648,7 +2665,9 @@ impl ChatSession {
     }
 
     pub(crate) fn confirm_provider_usage(&mut self, message_id: &str) {
-        self.provider_context_tokens = self.messages.last()
+        self.provider_context_tokens = self
+            .messages
+            .last()
             .filter(|message| message.message_id == message_id)
             .and_then(super::context_rebuild::reported_context_tokens);
         if self.provider_context_tokens.is_some() {
@@ -2704,30 +2723,45 @@ impl ChatSession {
         self.touch();
     }
 
-    pub(crate) fn record_skill_rejection(&mut self, id: &str, origin: refact_chat_api::SkillActivationOrigin, reason: crate::ext::skill_load_diagnostics::Rejection) {
+    pub(crate) fn record_skill_rejection(
+        &mut self,
+        id: &str,
+        origin: refact_chat_api::SkillActivationOrigin,
+        reason: crate::ext::skill_load_diagnostics::Rejection,
+    ) {
         let binding = crate::ext::skill_load_diagnostics::Binding::of(&self.effective_thread());
         self.skill_load_diagnostics.bind(binding);
         self.skill_load_diagnostics.rejected(id, origin, reason);
     }
 
-    pub fn apply_skill_activation(&mut self, activation: crate::ext::skill_activation::Activation) -> Result<bool, String> {
+    pub fn apply_skill_activation(
+        &mut self,
+        activation: crate::ext::skill_activation::Activation,
+    ) -> Result<bool, String> {
         let binding = crate::ext::skill_load_diagnostics::Binding::of(&self.effective_thread());
         self.skill_load_diagnostics.bind(binding);
         let mut pins = self.thread.active_skills.clone().unwrap_or_default();
         if let Some(index) = pins.iter().position(|pin| pin.id == activation.pin.id) {
             if pins[index] == activation.pin
-                && self.active_skill_instances.iter().any(|active| active.same_binding(&activation))
+                && self
+                    .active_skill_instances
+                    .iter()
+                    .any(|active| active.same_binding(&activation))
             {
                 return Ok(false);
             }
             pins[index] = activation.pin.clone();
         } else {
-            let ordinary_pins = pins.iter().filter(|pin| {
-                pin.origin != refact_chat_api::SkillActivationOrigin::BuiltinStartup
-            }).count();
+            let ordinary_pins = pins
+                .iter()
+                .filter(|pin| pin.origin != refact_chat_api::SkillActivationOrigin::BuiltinStartup)
+                .count();
             if ordinary_pins >= crate::ext::skill_activation::MAX_ACTIVE_SKILLS {
-                self.skill_load_diagnostics.rejected(&activation.pin.id, activation.pin.origin,
-                    crate::ext::skill_load_diagnostics::Rejection::LIMIT);
+                self.skill_load_diagnostics.rejected(
+                    &activation.pin.id,
+                    activation.pin.origin,
+                    crate::ext::skill_load_diagnostics::Rejection::LIMIT,
+                );
                 return Err(format!(
                     "This chat has reached the active skill limit ({ordinary_pins}/{}). Use the skills already active; do not retry new activations until a slot is available.",
                     crate::ext::skill_activation::MAX_ACTIVE_SKILLS,
@@ -2735,26 +2769,39 @@ impl ChatSession {
             }
             pins.push(activation.pin.clone());
         }
-        self.active_skill_instances.retain(|active| active.pin.id != activation.pin.id);
+        self.active_skill_instances
+            .retain(|active| active.pin.id != activation.pin.id);
         self.skill_load_diagnostics.activated(&activation.pin.id);
         self.active_skill_instances.push(activation);
         self.install_skill_pins(pins);
         Ok(true)
     }
 
-    pub(crate) fn admit_skill_invocation(&mut self, activation: crate::ext::skill_activation::Activation) -> Result<bool, String> {
+    pub(crate) fn admit_skill_invocation(
+        &mut self,
+        activation: crate::ext::skill_activation::Activation,
+    ) -> Result<bool, String> {
         if activation.requires_invocation() && self.pending_skill_invocation.is_some() {
             return Err("This reply already has a pending extended skill invocation".into());
         }
         let user_id = if activation.requires_invocation() {
-            Some(self.messages.iter().rfind(|m| m.role == "user")
-                .ok_or("Extended skill invocation requires an admitted user message")?.message_id.clone())
+            Some(
+                self.messages
+                    .iter()
+                    .rfind(|m| m.role == "user")
+                    .ok_or("Extended skill invocation requires an admitted user message")?
+                    .message_id
+                    .clone(),
+            )
         } else {
             None
         };
         // A restored pin may need its runtime binding rebuilt. That is not a new
         // activation for the transcript if the durable pin is unchanged.
-        let already_pinned = self.thread.active_skills.as_ref()
+        let already_pinned = self
+            .thread
+            .active_skills
+            .as_ref()
             .is_some_and(|pins| pins.contains(&activation.pin));
         let changed = self.apply_skill_activation(activation.clone())?;
         if let Some(user_id) = user_id {
@@ -2774,7 +2821,10 @@ impl ChatSession {
 
     fn record_inline_skill_activation(&mut self, pin: &refact_chat_api::ActiveSkill) {
         use refact_chat_api::{internal_roles, SkillActivationOrigin};
-        if !matches!(pin.origin, SkillActivationOrigin::Slash | SkillActivationOrigin::Model) {
+        if !matches!(
+            pin.origin,
+            SkillActivationOrigin::Slash | SkillActivationOrigin::Model
+        ) {
             return;
         }
         // This is a transcript receipt, not a prompt snapshot or a grant. Never copy
@@ -2794,27 +2844,36 @@ impl ChatSession {
     }
 
     pub fn install_skill_pins(&mut self, pins: Vec<refact_chat_api::ActiveSkill>) {
-        self.active_skill_instances.sort_by_key(|active| pins.iter().position(|pin| pin.id == active.pin.id));
+        self.active_skill_instances
+            .sort_by_key(|active| pins.iter().position(|pin| pin.id == active.pin.id));
         self.thread.set_active_skills(pins);
         self.increment_version();
         self.emit_skill_projection();
     }
 
     pub fn emit_skill_projection(&mut self) {
-        self.emit(ChatEvent::ThreadUpdated { params: serde_json::json!({
-            "active_skill": self.thread.primary_skill(),
-            "active_skills": self.thread.active_skills,
-            "skills_status": self.thread.skills_status,
-        }) });
+        self.emit(ChatEvent::ThreadUpdated {
+            params: serde_json::json!({
+                "active_skill": self.thread.primary_skill(),
+                "active_skills": self.thread.active_skills,
+                "skills_status": self.thread.skills_status,
+            }),
+        });
     }
 
     pub fn skill_allows_tool(&self, name: &str) -> bool {
         // Restored pins have no authority before the first scoped revalidation.
         self.thread.active_skills.as_ref().is_none_or(|pins| {
             pins.len() == self.active_skill_instances.len()
-                && pins.iter().zip(&self.active_skill_instances).all(|(pin, skill)| pin == &skill.pin)
-        })
-            && self.active_skill_instances.iter().filter(|skill| skill.fork_agent.is_none()).all(|skill| skill.settings.allows(name))
+                && pins
+                    .iter()
+                    .zip(&self.active_skill_instances)
+                    .all(|(pin, skill)| pin == &skill.pin)
+        }) && self
+            .active_skill_instances
+            .iter()
+            .filter(|skill| skill.fork_agent.is_none())
+            .all(|skill| skill.settings.allows(name))
     }
 
     pub fn touch(&mut self) {
@@ -2855,14 +2914,25 @@ impl ChatSession {
         completed_at_ms: Option<u64>,
     ) -> bool {
         let mut owners = self.messages.iter().filter(|m| {
-            m.role == "assistant" && m.tool_calls.as_ref().is_some_and(|calls| {
-                calls.iter().any(|c| c.id == tool_call_id)
-            })
+            m.role == "assistant"
+                && m.tool_calls
+                    .as_ref()
+                    .is_some_and(|calls| calls.iter().any(|c| c.id == tool_call_id))
         });
-        let Some(owner) = owners.next() else { return false };
-        assert!(owners.next().is_none(), "fixture must supply a unique timing owner");
+        let Some(owner) = owners.next() else {
+            return false;
+        };
+        assert!(
+            owners.next().is_none(),
+            "fixture must supply a unique timing owner"
+        );
         let id = owner.message_id.clone();
-        self.stamp_tool_call_timing_for_turn(Some(&id), tool_call_id, started_at_ms, completed_at_ms)
+        self.stamp_tool_call_timing_for_turn(
+            Some(&id),
+            tool_call_id,
+            started_at_ms,
+            completed_at_ms,
+        )
     }
 
     pub(super) fn stamp_tool_call_timing_for_turn(
@@ -2874,7 +2944,9 @@ impl ChatSession {
     ) -> bool {
         // None means no originating assistant was supplied. Some("") is a real
         // legacy assistant without an ID, not a wildcard for UUID-bearing messages.
-        let Some(owner) = assistant_message_id else { return false };
+        let Some(owner) = assistant_message_id else {
+            return false;
+        };
         let Some(start) = self.mutable_message_start() else {
             return false;
         };
@@ -3393,16 +3465,25 @@ impl ChatSession {
     ) -> bool {
         use crate::event_bus_core::hub::Partition;
 
-        !self.closed && self.persistence_source.as_ref().is_some_and(|source| {
-            source.with_current_status(|status| {
-                if delta {
-                    gcx.event_bus.publish(Partition::Project, key.clone(), status, Some(status))
-                } else {
-                    gcx.event_bus.checkpoint(Partition::Project, key.clone(), status)
-                }
-                .is_ok()
-            }).unwrap_or(false)
-        })
+        !self.closed
+            && self.persistence_source.as_ref().is_some_and(|source| {
+                source
+                    .with_current_status(|status| {
+                        if delta {
+                            gcx.event_bus.publish(
+                                Partition::Project,
+                                key.clone(),
+                                status,
+                                Some(status),
+                            )
+                        } else {
+                            gcx.event_bus
+                                .checkpoint(Partition::Project, key.clone(), status)
+                        }
+                        .is_ok()
+                    })
+                    .unwrap_or(false)
+            })
     }
 
     pub fn subscribe_ui_thread(&self) -> broadcast::Receiver<Arc<serde_json::Value>> {
@@ -4243,10 +4324,15 @@ impl ChatSession {
         if delivery.wake {
             self.scheduled_skill_job = None;
             if delivery.source == "scheduler.cron" {
-                let event = tail.iter().find_map(|m| m.extra.get("event").filter(|event| {
-                    m.role == "event" && event["subkind"] == "cron_fire" && event["source"] == "scheduler.cron"
-                }));
-                if let Some((job, user)) = event.and_then(|event| event["payload"]["task_id"].as_str())
+                let event = tail.iter().find_map(|m| {
+                    m.extra.get("event").filter(|event| {
+                        m.role == "event"
+                            && event["subkind"] == "cron_fire"
+                            && event["source"] == "scheduler.cron"
+                    })
+                });
+                if let Some((job, user)) = event
+                    .and_then(|event| event["payload"]["task_id"].as_str())
                     .zip(tail.iter().rfind(|m| m.role == "user"))
                 {
                     self.scheduled_skill_job = Some((job.to_owned(), user.message_id.clone()));
@@ -6151,9 +6237,15 @@ impl ChatSession {
     }
 
     pub(crate) fn clear_unsent_preamble_for_rebind(&mut self) {
-        let ids = self.messages.iter().take_while(|m| m.role != "user")
-            .filter(|m| m.extra.get("_engine_unsent_preamble") == Some(&serde_json::Value::Bool(true)))
-            .map(|m| m.message_id.clone()).collect::<Vec<_>>();
+        let ids = self
+            .messages
+            .iter()
+            .take_while(|m| m.role != "user")
+            .filter(|m| {
+                m.extra.get("_engine_unsent_preamble") == Some(&serde_json::Value::Bool(true))
+            })
+            .map(|m| m.message_id.clone())
+            .collect::<Vec<_>>();
         for id in ids {
             self.remove_message(&id);
         }
@@ -6170,13 +6262,24 @@ impl ChatSession {
         let (message_id, request_id) = {
             let settings = self.settings.get_mut().unwrap();
             let message_id = settings.awaiting_message_id.clone().or_else(|| {
-                self.messages.iter().rev().find(|m| m.role == "user").map(|m| m.message_id.clone())
+                self.messages
+                    .iter()
+                    .rev()
+                    .find(|m| m.role == "user")
+                    .map(|m| m.message_id.clone())
             });
-            let request_id = settings.awaiting_dispatch.as_ref().map(|pin| pin.request_id.clone());
+            let request_id = settings
+                .awaiting_dispatch
+                .as_ref()
+                .map(|pin| pin.request_id.clone());
             (message_id, request_id)
         };
         let notice = super::notifications::recovery_notice(
-            code, delivery, message, message_id.as_deref(), request_id.as_deref(),
+            code,
+            delivery,
+            message,
+            message_id.as_deref(),
+            request_id.as_deref(),
         );
         let id = notice.message_id.clone();
         // Arm before add_message publishes the next goal deadline, even on Idle -> Idle.
@@ -6200,7 +6303,8 @@ impl ChatSession {
         delivery: super::notifications::DeliveryState,
         message: &str,
     ) -> Option<String> {
-        if self.closed || self.execution_abort.load(Ordering::Acquire)
+        if self.closed
+            || self.execution_abort.load(Ordering::Acquire)
             || self.user_interrupt_flag.load(Ordering::Acquire)
         {
             return None;
@@ -6221,19 +6325,29 @@ impl ChatSession {
         // Only a notice for the current conversation frontier may authorize retry. A new user
         // message, assistant output, restored activity or queued command invalidates the claim.
         let latest_user = self.messages.iter().rev().find(|m| m.role == "user");
-        let notice = self.messages.iter().rev().take_while(|m| {
-            m.role != "user" && m.role != "assistant" && m.role != "tool"
-        }).find_map(|m| {
-            let event = m.extra.get("event")?;
-            (m.role == "event" && event.get("source")?.as_str()? == "chat.recovery")
-                .then(|| (m, &event["payload"]))
-        });
-        let action_message_id = notice.and_then(|(_, p)| p["affected_action"]["user_message_id"].as_str()).map(str::to_owned);
-        let code: Option<RecoveryCode> = notice.and_then(|(_, p)| serde_json::from_value(p["code"].clone()).ok());
-        let in_flight = self.draft_message.is_some() || self.turn_depth != 0 || self.has_pending_settings_dispatch();
+        let notice = self
+            .messages
+            .iter()
+            .rev()
+            .take_while(|m| m.role != "user" && m.role != "assistant" && m.role != "tool")
+            .find_map(|m| {
+                let event = m.extra.get("event")?;
+                (m.role == "event" && event.get("source")?.as_str()? == "chat.recovery")
+                    .then(|| (m, &event["payload"]))
+            });
+        let action_message_id = notice
+            .and_then(|(_, p)| p["affected_action"]["user_message_id"].as_str())
+            .map(str::to_owned);
+        let code: Option<RecoveryCode> =
+            notice.and_then(|(_, p)| serde_json::from_value(p["code"].clone()).ok());
+        let in_flight = self.draft_message.is_some()
+            || self.turn_depth != 0
+            || self.has_pending_settings_dispatch();
         let delivery_state = if in_flight {
             DeliveryState::PossiblyDelivered
-        } else if let Some(delivery) = notice.and_then(|(_, p)| serde_json::from_value(p["delivery_state"].clone()).ok()) {
+        } else if let Some(delivery) =
+            notice.and_then(|(_, p)| serde_json::from_value(p["delivery_state"].clone()).ok())
+        {
             delivery
         } else if self.messages.last().is_some_and(|m| m.role == "assistant") {
             DeliveryState::Delivered
@@ -6241,20 +6355,36 @@ impl ChatSession {
             DeliveryState::NoWork
         };
         let safe_retry = delivery_state == DeliveryState::KnownUnsent
-            && code.is_some_and(|code| !matches!(code, RecoveryCode::ContextRebuildRequired | RecoveryCode::PrivacyRestricted))
-            && action_message_id.as_ref().is_some_and(|id| latest_user.is_some_and(|m| &m.message_id == id))
+            && code.is_some_and(|code| {
+                !matches!(
+                    code,
+                    RecoveryCode::ContextRebuildRequired | RecoveryCode::PrivacyRestricted
+                )
+            })
+            && action_message_id
+                .as_ref()
+                .is_some_and(|id| latest_user.is_some_and(|m| &m.message_id == id))
             && !self.closed
             && super::draft_settings::ordinary_thread(&self.thread)
             && self.thread.worktree.is_none()
-            && !self.runtime.paused && self.runtime.pause_reasons.is_empty()
+            && !self.runtime.paused
+            && self.runtime.pause_reasons.is_empty()
             && self.runtime.state == SessionState::Idle
             && self.command_queue.is_empty()
             && self.pending_deliveries.is_empty()
             && self.runner_lease.is_none();
-        let worktree = self.thread.worktree.as_ref().map(|worktree| worktree.root.clone());
-        let project_root = worktree.or_else(|| self.work_project_root.clone()).or_else(|| {
-            self.admission_scope.as_ref().and_then(|scope| scope.root().map(std::path::Path::to_path_buf))
-        });
+        let worktree = self
+            .thread
+            .worktree
+            .as_ref()
+            .map(|worktree| worktree.root.clone());
+        let project_root = worktree
+            .or_else(|| self.work_project_root.clone())
+            .or_else(|| {
+                self.admission_scope
+                    .as_ref()
+                    .and_then(|scope| scope.root().map(std::path::Path::to_path_buf))
+            });
         ChatRecoveryStatus {
             revision: self.trajectory_version,
             settings_revision: self.settings_revision().into(),
@@ -6264,8 +6394,15 @@ impl ChatSession {
             safe_retry,
             action_message_id,
             project_root,
-            modes_policy_id: gcx.client_state_refresh.committed_project_modes(self.work_project_root.as_ref()).map(|modes| modes.policy_id),
-            provider_discovery_sequence: gcx.published_chat_caps.load().as_ref().map(|caps| caps.discovery_sequence),
+            modes_policy_id: gcx
+                .client_state_refresh
+                .committed_project_modes(self.work_project_root.as_ref())
+                .map(|modes| modes.policy_id),
+            provider_discovery_sequence: gcx
+                .published_chat_caps
+                .load()
+                .as_ref()
+                .map(|caps| caps.discovery_sequence),
         }
     }
 
@@ -6287,7 +6424,10 @@ impl ChatSession {
         let outcome = self.enqueue_command(CommandRequest {
             author: None,
             command: ChatCommand::Regenerate {},
-            client_request_id: format!("recovery-retry-{}", current.notice_id.as_deref().ok_or("retry_not_safe")?),
+            client_request_id: format!(
+                "recovery-retry-{}",
+                current.notice_id.as_deref().ok_or("retry_not_safe")?
+            ),
             priority: false,
             native_approval_guard: None,
             supervision_guard: None,
@@ -6495,7 +6635,9 @@ impl ChatSession {
 
     #[cfg(any(test, feature = "test-support"))]
     pub fn saved_path_for_test(&self) -> Option<std::path::PathBuf> {
-        self.persistence_binding.as_ref().map(|binding| binding.0.clone())
+        self.persistence_binding
+            .as_ref()
+            .map(|binding| binding.0.clone())
     }
 
     #[cfg(any(test, feature = "test-support"))]
@@ -6874,12 +7016,18 @@ mod tests {
         let status = session.recovery_status(&gcx);
         assert_eq!(status.delivery_state, DeliveryState::PossiblyDelivered);
         assert_eq!(status.action_message_id.as_deref(), Some(original.as_str()));
-        assert_eq!(session.retry_recoverable_reply(&gcx, &status), Err("retry_not_safe"));
+        assert_eq!(
+            session.retry_recoverable_reply(&gcx, &status),
+            Err("retry_not_safe")
+        );
         assert!(session.command_queue.is_empty());
         assert_eq!(session.runtime.state, SessionState::Idle);
         assert!(session.runtime.error.is_none());
 
-        session.add_message(ChatMessage::new("user".into(), "another ordered request".into()));
+        session.add_message(ChatMessage::new(
+            "user".into(),
+            "another ordered request".into(),
+        ));
         session.finish_recoverable_reply(
             RecoveryCode::ProviderUnavailable,
             DeliveryState::KnownUnsent,
@@ -6888,10 +7036,16 @@ mod tests {
         let stale = session.recovery_status(&gcx);
         assert!(stale.safe_retry);
         session.thread.temperature = Some(0.7);
-        assert_eq!(session.retry_recoverable_reply(&gcx, &stale), Err("recovery_revision_changed"));
+        assert_eq!(
+            session.retry_recoverable_reply(&gcx, &stale),
+            Err("recovery_revision_changed")
+        );
         let latest = session.recovery_status(&gcx);
         assert_eq!(session.retry_recoverable_reply(&gcx, &latest), Ok(()));
-        assert_eq!(session.retry_recoverable_reply(&gcx, &latest), Err("recovery_revision_changed"));
+        assert_eq!(
+            session.retry_recoverable_reply(&gcx, &latest),
+            Err("recovery_revision_changed")
+        );
         assert_eq!(session.command_queue.len(), 1);
         assert_eq!(session.messages[0].message_id, original);
     }
@@ -6952,12 +7106,16 @@ mod tests {
             session.fresh_provider_context_tokens().is_some()
         };
         assert!(!generate(None));
-        assert!(!generate(Some(crate::call_validation::ChatUsage::default())));
+        assert!(!generate(
+            Some(crate::call_validation::ChatUsage::default())
+        ));
         assert!(generate(Some(reported.clone())));
         assert!(!generate(None));
         assert!(generate(Some(reported.clone())));
 
-        session.messages.push(ChatMessage::new("user".into(), "no reply".into()));
+        session
+            .messages
+            .push(ChatMessage::new("user".into(), "no reply".into()));
         session.confirm_provider_usage("empty-reply");
         assert!(!session.fresh_provider_context_tokens().is_some());
         let older = session.messages.len() - 2;
@@ -7011,7 +7169,9 @@ mod tests {
         store.write().await.insert("owner".into(), first.clone());
         assert_eq!(Arc::strong_count(&first), strong_count + 1); // registry map only
         assert!(store.is_committed_owner("owner", &first));
-        assert!(store.committed_session("owner").is_some_and(|s| Arc::ptr_eq(&s, &first)));
+        assert!(store
+            .committed_session("owner")
+            .is_some_and(|s| Arc::ptr_eq(&s, &first)));
 
         let first_guard = store.owner_guard("owner").unwrap();
         assert!(first_guard.is_owner(&first));
@@ -8215,10 +8375,16 @@ mod tests {
         session.install_goal("agent", "keep going", true, GoalBudget::default());
         session.apply_run_abort();
         assert!(!session.abort_flag.load(Ordering::SeqCst));
-        assert!(!session.user_interrupt_flag.load(Ordering::SeqCst), "nothing latches a later nudge");
+        assert!(
+            !session.user_interrupt_flag.load(Ordering::SeqCst),
+            "nothing latches a later nudge"
+        );
         session.turn_depth = 1;
         session.apply_run_abort();
-        assert!(session.abort_flag.load(Ordering::SeqCst), "a run in flight is told to stop");
+        assert!(
+            session.abort_flag.load(Ordering::SeqCst),
+            "a run in flight is told to stop"
+        );
     }
 
     #[test]
@@ -9636,9 +9802,21 @@ mod tests {
             use crate::chat::generation::{next_run_serial, run_serial_from};
             let max = (1u64 << 53) - 1;
             assert_eq!(run_serial_from(0, 0), 1, "zero is never a token");
-            assert_eq!(run_serial_from(0, 1), 2, "a collision with the previous run moves on");
-            assert_eq!(run_serial_from(u64::MAX, max), 1, "the largest token wraps to a non-zero one");
-            assert_eq!(run_serial_from(u64::MAX, 7), max, "tokens are cut to 53 bits");
+            assert_eq!(
+                run_serial_from(0, 1),
+                2,
+                "a collision with the previous run moves on"
+            );
+            assert_eq!(
+                run_serial_from(u64::MAX, max),
+                1,
+                "the largest token wraps to a non-zero one"
+            );
+            assert_eq!(
+                run_serial_from(u64::MAX, 7),
+                max,
+                "tokens are cut to 53 bits"
+            );
             let mut previous = 0;
             for _ in 0..1000 {
                 let token = next_run_serial(previous);
@@ -9650,11 +9828,18 @@ mod tests {
         #[test]
         fn keyed_starts_stay_recognised_after_the_chat_is_reopened() {
             let mut session = make_session();
-            session.add_message(crate::chat::keyed_start_marker("engine-key-abc", "turn", "caller"));
+            session.add_message(crate::chat::keyed_start_marker(
+                "engine-key-abc",
+                "turn",
+                "caller",
+            ));
             let mut reopened = make_session();
             reopened.messages = session.messages.clone();
             assert!(!reopened.has_seen_request("engine-key-abc"));
-            assert!(reopened.has_accepted_key("engine-key-abc"), "the transcript marker decides");
+            assert!(
+                reopened.has_accepted_key("engine-key-abc"),
+                "the transcript marker decides"
+            );
             reopened.restore_pending_deliveries(Vec::new());
             assert!(reopened.has_seen_request("engine-key-abc"));
             assert!(!reopened.has_accepted_key("engine-key-other"));
@@ -9672,7 +9857,8 @@ mod tests {
             assert!(
                 messages
                     .iter()
-                    .any(|message| crate::chat::session::keyed_start_of(message) == Some("engine-key-abc")),
+                    .any(|message| crate::chat::session::keyed_start_of(message)
+                        == Some("engine-key-abc")),
                 "the key stays durable across a model switch"
             );
         }

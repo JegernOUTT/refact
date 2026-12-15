@@ -26,7 +26,11 @@ async fn exec_output_spills_into_the_test_context_cache() {
         .disk_log_path(&id)
         .await
         .expect("the output spilled to disk");
-    assert!(log.starts_with(gcx.cache_dir.join("exec")), "{}", log.display());
+    assert!(
+        log.starts_with(gcx.cache_dir.join("exec")),
+        "{}",
+        log.display()
+    );
     assert!(log.is_file(), "{}", log.display());
 }
 
@@ -136,7 +140,9 @@ fn run_with_deadline(
         Ok(None) => {
             problem = Some(match child.kill() {
                 Ok(()) => format!("did not finish within {WATCHDOG:?} and was killed"),
-                Err(error) => format!("did not finish within {WATCHDOG:?}; killing it failed: {error}"),
+                Err(error) => {
+                    format!("did not finish within {WATCHDOG:?}; killing it failed: {error}")
+                }
             });
             // Reap it without waiting on a kill that did not take.
             if let Ok(None) | Err(_) = poll(&mut child, Instant::now() + AFTER_EXIT) {
@@ -227,7 +233,12 @@ pub fn assert_fixtures_leave_an_empty_home_untouched(fixtures: &[&str]) {
         command
             .args(["--exact", fixture, "--test-threads=1"])
             .env("HOME", home.path());
-        for var in ["XDG_CACHE_HOME", "XDG_CONFIG_HOME", "XDG_DATA_HOME", "XDG_STATE_HOME"] {
+        for var in [
+            "XDG_CACHE_HOME",
+            "XDG_CONFIG_HOME",
+            "XDG_DATA_HOME",
+            "XDG_STATE_HOME",
+        ] {
             command.env_remove(var);
         }
         // Toolchain proxies keep using the installed toolchain instead of installing one into HOME.
@@ -237,7 +248,10 @@ pub fn assert_fixtures_leave_an_empty_home_untouched(fixtures: &[&str]) {
         }
         let (status, stdout, stderr) = run_with_deadline(command, fixture);
         assert!(status.success(), "{fixture}: {stdout}{stderr}");
-        assert!(stdout.contains("1 passed"), "{fixture} did not run: {stdout}");
+        assert!(
+            stdout.contains("1 passed"),
+            "{fixture} did not run: {stdout}"
+        );
         let written = entries_under(home.path());
         assert!(written.is_empty(), "{fixture} wrote into HOME: {written:?}");
     }

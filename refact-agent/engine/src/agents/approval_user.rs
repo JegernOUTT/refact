@@ -152,7 +152,10 @@ pub(super) async fn ask(
 ) -> Result<String, String> {
     let mut session = parent.lock().await;
     let scope = crate::attention::scope_for_session(app, &session);
-    let owner = app.chat.sessions.owner_guard(&pending.parent_chat_id)
+    let owner = app
+        .chat
+        .sessions
+        .owner_guard(&pending.parent_chat_id)
         .filter(|owner| owner.is_owner(parent))
         .ok_or("parent session changed before user approval")?;
     if session.closed {

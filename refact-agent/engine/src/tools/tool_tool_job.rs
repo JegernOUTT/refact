@@ -95,8 +95,9 @@ impl Tool for ToolToolJob {
             }
         }
         if action == "result" {
-            snapshot =
-                crate::chat::tool_job_delivery::checked_snapshot(&app, &chat_id, job_id).await?.snapshot;
+            snapshot = crate::chat::tool_job_delivery::checked_snapshot(&app, &chat_id, job_id)
+                .await?
+                .snapshot;
             if snapshot.result.is_none() && snapshot.result_released {
                 let meta = crate::chat::tool_job_delivery::metadata(
                     &snapshot.receipt,

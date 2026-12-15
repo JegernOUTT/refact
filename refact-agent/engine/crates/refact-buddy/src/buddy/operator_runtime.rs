@@ -3,9 +3,7 @@ use std::path::Path;
 
 #[cfg(test)]
 use axum::http::HeaderMap;
-use refact_buddy_core::operator_types::{
-    NativeSourceIdentity, WorkerIdentity,
-};
+use refact_buddy_core::operator_types::{NativeSourceIdentity, WorkerIdentity};
 
 use crate::app_state::AppState;
 use super::outcome_runtime::OutcomeRuntime;

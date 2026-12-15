@@ -38,9 +38,11 @@ pub(super) async fn commit_agent_policy(app: &AppState, root: &std::path::Path) 
     let scope = ModeScope::Project(root);
     let thread = session(app).await.lock().await.thread.clone();
     assert_eq!(chat_mode_scope(&app.gcx, &thread), Some(scope));
-    assert!(crate::tools::tool_python::mode_confirm_rules(app, &thread, "agent", Some("model"))
-        .await
-        .is_some());
+    assert!(
+        crate::tools::tool_python::mode_confirm_rules(app, &thread, "agent", Some("model"))
+            .await
+            .is_some()
+    );
 }
 
 /// Latches the origin `command` (with request id `request_id`) gives the test chat's turn, the
@@ -77,7 +79,15 @@ pub(super) async fn run_ccx(
     ccx: Arc<tokio::sync::Mutex<crate::at_commands::at_commands::AtCommandsContext>>,
     code: &str,
 ) -> ChatMessage {
-    let mut changes = ccx.lock().await.app.python_tool.registry.workspace_changes().0.subscribe();
+    let mut changes = ccx
+        .lock()
+        .await
+        .app
+        .python_tool
+        .registry
+        .workspace_changes()
+        .0
+        .subscribe();
     let (_, messages) = tokio::time::timeout(
         BUDGET,
         crate::tools::tool_python::ToolPython::default().tool_execute(
@@ -167,14 +177,17 @@ pub(super) async fn finish(task: tokio::task::JoinHandle<ChatMessage>) -> ChatMe
         .unwrap()
 }
 
-pub(super) fn preview_gate(app: &AppState) -> (
+pub(super) fn preview_gate(
+    app: &AppState,
+) -> (
     tokio::sync::oneshot::Receiver<refact_chat_api::PythonEngineRequest>,
     tokio::sync::oneshot::Sender<()>,
 ) {
     let (preview_tx, preview_rx) = tokio::sync::oneshot::channel();
     let (resume_tx, resume_rx) = tokio::sync::oneshot::channel();
     let replaced = super::dispatch::PREVIEW_GATES.lock().unwrap().insert(
-        Arc::as_ptr(&app.python_tool) as usize, (preview_tx, resume_rx),
+        Arc::as_ptr(&app.python_tool) as usize,
+        (preview_tx, resume_rx),
     );
     assert!(replaced.is_none());
     (preview_rx, resume_tx)
@@ -187,10 +200,20 @@ pub(super) async fn planned(
 ) -> (refact_chat_api::PythonEngineRequest, ChatMessage) {
     let (preview, resume) = preview_gate(app);
     let task = spawn(app, code);
-    let preview = tokio::time::timeout(BUDGET, preview).await.expect("no change preview").unwrap();
-    if apply { resume.send(()).unwrap(); } else { drop(resume); }
+    let preview = tokio::time::timeout(BUDGET, preview)
+        .await
+        .expect("no change preview")
+        .unwrap();
+    if apply {
+        resume.send(()).unwrap();
+    } else {
+        drop(resume);
+    }
     let result = finish(task).await;
-    assert_eq!(result.extra["python"]["calls"][0]["approval"], if apply { "not_needed" } else { "cancelled" });
+    assert_eq!(
+        result.extra["python"]["calls"][0]["approval"],
+        if apply { "not_needed" } else { "cancelled" }
+    );
     (preview, result)
 }
 

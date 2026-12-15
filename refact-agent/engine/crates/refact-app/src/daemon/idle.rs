@@ -173,7 +173,8 @@ mod tests {
             {
                 return None;
             }
-            let script = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../..")
+            let script = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+                .join("../..")
                 .join("tests")
                 .join("fake_worker.py");
             let keys = vec![

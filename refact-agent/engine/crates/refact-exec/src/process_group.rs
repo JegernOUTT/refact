@@ -99,7 +99,9 @@ pub fn list_members(pgid: libc::pid_t) -> io::Result<Vec<GroupMember>> {
             })
             .collect());
     }
-    Err(io::Error::other("process group kept growing while it was listed"))
+    Err(io::Error::other(
+        "process group kept growing while it was listed",
+    ))
 }
 
 /// Never consulted off Apple targets: `eperm_left_no_live_member` keeps `EPERM` there.
@@ -116,10 +118,16 @@ mod tests {
     #[test]
     fn only_a_group_without_live_members_is_gone() {
         assert!(no_live_member(&[Exited]), "exited leader alone");
-        assert!(no_live_member(&[Exited, Exited]), "exited leader and exited descendant");
+        assert!(
+            no_live_member(&[Exited, Exited]),
+            "exited leader and exited descendant"
+        );
         assert!(no_live_member(&[]), "everything reaped since the refusal");
         assert!(!no_live_member(&[Live]), "leader alive but not signalable");
-        assert!(!no_live_member(&[Exited, Live]), "exited leader, unsignalable descendant");
+        assert!(
+            !no_live_member(&[Exited, Live]),
+            "exited leader, unsignalable descendant"
+        );
     }
 
     #[test]
@@ -133,8 +141,14 @@ mod tests {
             eperm_left_no_live_member(Some(libc::EPERM), listed(vec![])),
             cfg!(target_vendor = "apple")
         );
-        assert!(!eperm_left_no_live_member(Some(libc::EPERM), listed(vec![Exited, Live])));
-        assert!(!eperm_left_no_live_member(Some(libc::EPERM), listed(vec![Live])));
+        assert!(!eperm_left_no_live_member(
+            Some(libc::EPERM),
+            listed(vec![Exited, Live])
+        ));
+        assert!(!eperm_left_no_live_member(
+            Some(libc::EPERM),
+            listed(vec![Live])
+        ));
         assert!(!eperm_left_no_live_member(Some(libc::EPERM), || {
             Err(io::Error::from(io::ErrorKind::PermissionDenied))
         }));
@@ -169,7 +183,10 @@ mod tests {
         leader.stdin.take().unwrap().write_all(b"done\n").unwrap();
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
         while list_members(pgid).unwrap() != vec![Exited] {
-            assert!(std::time::Instant::now() < deadline, "leader not listed as exited");
+            assert!(
+                std::time::Instant::now() < deadline,
+                "leader not listed as exited"
+            );
             std::thread::sleep(std::time::Duration::from_millis(10));
         }
         leader.wait().unwrap();

@@ -99,8 +99,12 @@ pub async fn load_private_tokens(
     host_root: &std::path::Path,
     config_path: &str,
 ) -> Result<Option<MCPOAuthTokens>, String> {
-    let path = tokio::fs::canonicalize(config_path).await.map_err(|e| format!("Cannot resolve MCP configuration: {e}"))?;
-    super::oauth_token_store::load(host_root, &path).await.map_err(|e| format!("Cannot read private MCP OAuth credentials: {e}"))
+    let path = tokio::fs::canonicalize(config_path)
+        .await
+        .map_err(|e| format!("Cannot resolve MCP configuration: {e}"))?;
+    super::oauth_token_store::load(host_root, &path)
+        .await
+        .map_err(|e| format!("Cannot read private MCP OAuth credentials: {e}"))
 }
 
 pub async fn save_private_tokens(
@@ -108,20 +112,34 @@ pub async fn save_private_tokens(
     config_path: &str,
     tokens: &MCPOAuthTokens,
 ) -> Result<(), String> {
-    let path = tokio::fs::canonicalize(config_path).await.map_err(|e| format!("Cannot resolve MCP configuration: {e}"))?;
-    super::oauth_token_store::save(host_root, &path, tokens).await.map_err(|e| format!("Cannot write private MCP OAuth credentials: {e}"))
+    let path = tokio::fs::canonicalize(config_path)
+        .await
+        .map_err(|e| format!("Cannot resolve MCP configuration: {e}"))?;
+    super::oauth_token_store::save(host_root, &path, tokens)
+        .await
+        .map_err(|e| format!("Cannot write private MCP OAuth credentials: {e}"))
 }
 
 pub(crate) async fn clear_private_tokens(
     host_root: &std::path::Path,
     config_path: &str,
 ) -> Result<(), String> {
-    let path = tokio::fs::canonicalize(config_path).await.map_err(|e| format!("Cannot resolve MCP configuration: {e}"))?;
-    super::oauth_token_store::clear(host_root, &path).await.map_err(|e| format!("Cannot clear private MCP OAuth credentials: {e}"))
+    let path = tokio::fs::canonicalize(config_path)
+        .await
+        .map_err(|e| format!("Cannot resolve MCP configuration: {e}"))?;
+    super::oauth_token_store::clear(host_root, &path)
+        .await
+        .map_err(|e| format!("Cannot clear private MCP OAuth credentials: {e}"))
 }
 
-pub(crate) fn oauth_token_matches(config_path: &str, url: Option<&str>, tokens: &MCPOAuthTokens) -> bool {
-    let Some(url) = url.filter(|url| !url.is_empty()) else { return false };
+pub(crate) fn oauth_token_matches(
+    config_path: &str,
+    url: Option<&str>,
+    tokens: &MCPOAuthTokens,
+) -> bool {
+    let Some(url) = url.filter(|url| !url.is_empty()) else {
+        return false;
+    };
     if tokens.access_token.is_empty() {
         return false;
     }
@@ -129,7 +147,10 @@ pub(crate) fn oauth_token_matches(config_path: &str, url: Option<&str>, tokens: 
         return gateway_oauth::validate_token_binding(tokens, url).is_ok();
     }
     tokens.bound_url.as_deref() == Some(url)
-        && tokens.bound_issuer.as_deref().is_some_and(|issuer| !issuer.is_empty())
+        && tokens
+            .bound_issuer
+            .as_deref()
+            .is_some_and(|issuer| !issuer.is_empty())
 }
 
 pub async fn clear_tokens_from_config(config_path: &str) -> Result<(), String> {
@@ -138,22 +159,33 @@ pub async fn clear_tokens_from_config(config_path: &str) -> Result<(), String> {
 
     let path = PathBuf::from(config_path);
     tokio::task::spawn_blocking(move || {
-        let original = read_path(&path).map_err(|error| format!("Cannot read MCP configuration: {error:?}"))?;
-        let bytes = original.as_deref().ok_or("MCP configuration no longer exists")?;
-        let source = std::str::from_utf8(bytes).map_err(|_| "Invalid MCP configuration encoding")?;
-        let mut value: serde_yaml::Value = serde_yaml::from_str(source)
-            .map_err(|_| "Could not parse the MCP configuration")?;
+        let original = read_path(&path)
+            .map_err(|error| format!("Cannot read MCP configuration: {error:?}"))?;
+        let bytes = original
+            .as_deref()
+            .ok_or("MCP configuration no longer exists")?;
+        let source =
+            std::str::from_utf8(bytes).map_err(|_| "Invalid MCP configuration encoding")?;
+        let mut value: serde_yaml::Value =
+            serde_yaml::from_str(source).map_err(|_| "Could not parse the MCP configuration")?;
         let Some(mapping) = value.as_mapping_mut() else {
-            return if value.is_null() { Ok(()) } else { Err("MCP configuration is not a mapping".into()) };
+            return if value.is_null() {
+                Ok(())
+            } else {
+                Err("MCP configuration is not a mapping".into())
+            };
         };
         if mapping.remove("oauth_tokens").is_none() {
             return Ok(());
         }
-        let body = serde_yaml::to_string(&value).map_err(|_| "Could not serialize the MCP configuration")?;
+        let body = serde_yaml::to_string(&value)
+            .map_err(|_| "Could not serialize the MCP configuration")?;
         let contents = leading_marketplace_comments(source) + &body;
         replace_path(&path, &version(&original), &Some(contents.into_bytes()))
             .map_err(|error| format!("Cannot remove inline MCP OAuth credentials: {error:?}"))
-    }).await.map_err(|_| "MCP OAuth cleanup task failed".to_string())?
+    })
+    .await
+    .map_err(|_| "MCP OAuth cleanup task failed".to_string())?
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
@@ -333,12 +365,21 @@ async fn raw_mcp_auth_probe(
     let mut challenge = response_challenge(response.headers());
     // A legacy SSE endpoint might only advertise its challenge on the GET.
     if status == reqwest::StatusCode::METHOD_NOT_ALLOWED
-        || (is_auth_challenge(status) && native_discovery::bearer_challenge(challenge.as_ref()).is_none())
+        || (is_auth_challenge(status)
+            && native_discovery::bearer_challenge(challenge.as_ref()).is_none())
     {
         drop(response);
-        if let Ok(response) = client.get(url).header(reqwest::header::ACCEPT, "text/event-stream").send().await {
+        if let Ok(response) = client
+            .get(url)
+            .header(reqwest::header::ACCEPT, "text/event-stream")
+            .send()
+            .await
+        {
             if is_auth_challenge(response.status()) {
-                return Ok((response.status(), response_challenge(response.headers()).or(challenge)));
+                return Ok((
+                    response.status(),
+                    response_challenge(response.headers()).or(challenge),
+                ));
             }
         }
     }
@@ -346,7 +387,10 @@ async fn raw_mcp_auth_probe(
 }
 
 fn is_auth_challenge(status: reqwest::StatusCode) -> bool {
-    matches!(status, reqwest::StatusCode::UNAUTHORIZED | reqwest::StatusCode::FORBIDDEN)
+    matches!(
+        status,
+        reqwest::StatusCode::UNAUTHORIZED | reqwest::StatusCode::FORBIDDEN
+    )
 }
 
 fn response_challenge(headers: &reqwest::header::HeaderMap) -> Option<WwwAuthenticateInfo> {
@@ -355,10 +399,12 @@ fn response_challenge(headers: &reqwest::header::HeaderMap) -> Option<WwwAuthent
     lines()
         .filter_map(find_bearer_challenge)
         .filter_map(parse_www_authenticate)
-        .max_by_key(|challenge| (
-            challenge.resource_metadata.is_some(),
-            challenge.scope.is_some(),
-        ))
+        .max_by_key(|challenge| {
+            (
+                challenge.resource_metadata.is_some(),
+                challenge.scope.is_some(),
+            )
+        })
         .or_else(|| lines().find_map(parse_www_authenticate))
 }
 
@@ -388,7 +434,12 @@ async fn probe_mcp_auth_body(
         let challenge = native_discovery::bearer_challenge(result.www_authenticate.as_ref());
         result.suggested_scopes = native_discovery::challenge_scopes(challenge);
         let metadata_url = challenge.and_then(|c| c.resource_metadata.as_deref());
-        match tokio::time::timeout(Duration::from_secs(10), native_discovery::discover(url, metadata_url, None)).await {
+        match tokio::time::timeout(
+            Duration::from_secs(10),
+            native_discovery::discover(url, metadata_url, None),
+        )
+        .await
+        {
             Ok(Ok(discovery)) => {
                 result.oauth_available = true;
                 if result.suggested_scopes.is_empty() {
@@ -477,7 +528,10 @@ impl MCPTokenManager {
     }
 
     pub(crate) fn for_resource(settings: MCPAuthSettings, resource: &str) -> Self {
-        Self { resource: Some(resource.to_string()), ..Self::new(settings) }
+        Self {
+            resource: Some(resource.to_string()),
+            ..Self::new(settings)
+        }
     }
 
     pub async fn get_token(&self) -> Result<String, String> {
@@ -497,7 +551,9 @@ impl MCPTokenManager {
     async fn get_oauth2_token(&self) -> Result<String, String> {
         let mut cache = self.token_cache.lock().await;
         if let Some(state) = cache.as_ref().filter(|state| {
-            state.expires_at.is_some_and(|expiry| expiry > Instant::now())
+            state
+                .expires_at
+                .is_some_and(|expiry| expiry > Instant::now())
         }) {
             return Ok(state.access_token.clone());
         }
@@ -577,14 +633,30 @@ impl MCPTokenManager {
     }
 }
 
-pub(crate) async fn validate_native_config(config_path: &str, resource: &str) -> Result<(), String> {
-    if gateway_oauth::managed_identity(config_path).await?.is_some() {
+pub(crate) async fn validate_native_config(
+    config_path: &str,
+    resource: &str,
+) -> Result<(), String> {
+    if gateway_oauth::managed_identity(config_path)
+        .await?
+        .is_some()
+    {
         return Err("MCP configuration now belongs to a managed gateway; restart sign-in".into());
     }
-    let config = tokio::fs::read_to_string(config_path).await.map_err(|_| "Could not read the MCP configuration".to_string())?;
-    let config: serde_yaml::Value = serde_yaml::from_str(&config).map_err(|_| "Could not parse the MCP configuration".to_string())?;
-    if config.get("url").and_then(|value| value.as_str()).map(str::trim) != Some(resource) {
-        return Err("MCP configuration no longer points at this OAuth resource; restart sign-in".into());
+    let config = tokio::fs::read_to_string(config_path)
+        .await
+        .map_err(|_| "Could not read the MCP configuration".to_string())?;
+    let config: serde_yaml::Value = serde_yaml::from_str(&config)
+        .map_err(|_| "Could not parse the MCP configuration".to_string())?;
+    if config
+        .get("url")
+        .and_then(|value| value.as_str())
+        .map(str::trim)
+        != Some(resource)
+    {
+        return Err(
+            "MCP configuration no longer points at this OAuth resource; restart sign-in".into(),
+        );
     }
     Ok(())
 }
@@ -597,7 +669,12 @@ pub(crate) struct NativeOAuthTokenProvider {
 }
 
 impl NativeOAuthTokenProvider {
-    pub(crate) async fn restore(mcp_url: &str, config_path: &str, host_root: &std::path::Path, tokens: MCPOAuthTokens) -> Result<Self, String> {
+    pub(crate) async fn restore(
+        mcp_url: &str,
+        config_path: &str,
+        host_root: &std::path::Path,
+        tokens: MCPOAuthTokens,
+    ) -> Result<Self, String> {
         if tokens.bound_url.as_deref() != Some(mcp_url) {
             return Err("Stored OAuth credentials are not bound to the configured MCP resource; re-authentication required".into());
         }
@@ -606,18 +683,37 @@ impl NativeOAuthTokenProvider {
         let _lifecycle = super::integr_mcp_common::mcp_lifecycle_lock(config_path).await;
         validate_native_config(config_path, mcp_url).await?;
         if load_private_tokens(host_root, config_path).await?.as_ref() != Some(&tokens) {
-            return Err("MCP credentials changed during restore; re-authentication required".into());
+            return Err(
+                "MCP credentials changed during restore; re-authentication required".into(),
+            );
         }
-        Ok(Self { config_path: config_path.to_string(), host_root: host_root.to_path_buf(), resource: mcp_url.to_string(), tokens: AMutex::new(tokens) })
+        Ok(Self {
+            config_path: config_path.to_string(),
+            host_root: host_root.to_path_buf(),
+            resource: mcp_url.to_string(),
+            tokens: AMutex::new(tokens),
+        })
     }
 
-    async fn discover_bound(resource: &str, tokens: &MCPOAuthTokens) -> Result<native_discovery::Discovery, String> {
-        let issuer = tokens.bound_issuer.as_deref().filter(|issuer| !issuer.is_empty())
+    async fn discover_bound(
+        resource: &str,
+        tokens: &MCPOAuthTokens,
+    ) -> Result<native_discovery::Discovery, String> {
+        let issuer = tokens
+            .bound_issuer
+            .as_deref()
+            .filter(|issuer| !issuer.is_empty())
             .ok_or("Stored OAuth credentials have no issuer binding; re-authentication required")?;
         tokio::time::timeout(
             Duration::from_secs(10),
-            native_discovery::discover(resource, tokens.resource_metadata_url.as_deref(), Some(issuer)),
-        ).await.map_err(|_| "MCP OAuth discovery timed out".to_string())?
+            native_discovery::discover(
+                resource,
+                tokens.resource_metadata_url.as_deref(),
+                Some(issuer),
+            ),
+        )
+        .await
+        .map_err(|_| "MCP OAuth discovery timed out".to_string())?
     }
 
     pub(crate) async fn get_token(&self) -> Result<String, String> {
@@ -633,7 +729,11 @@ impl NativeOAuthTokenProvider {
             return Err("No refresh token; re-authentication required".into());
         }
         validate_native_config(&self.config_path, &self.resource).await?;
-        if load_private_tokens(&self.host_root, &self.config_path).await?.as_ref() != Some(&*tokens) {
+        if load_private_tokens(&self.host_root, &self.config_path)
+            .await?
+            .as_ref()
+            != Some(&*tokens)
+        {
             return Err("Stored OAuth credentials changed; re-authentication required".into());
         }
         let discovery = Self::discover_bound(&self.resource, tokens).await?;
@@ -644,12 +744,20 @@ impl NativeOAuthTokenProvider {
         let response = native_protocol::token_request(
             &discovery,
             &credentials,
-            vec![("grant_type", "refresh_token"), ("refresh_token", &tokens.refresh_token)],
+            vec![
+                ("grant_type", "refresh_token"),
+                ("refresh_token", &tokens.refresh_token),
+            ],
             "MCP OAuth refresh",
-        ).await?;
+        )
+        .await?;
         let _lifecycle = super::integr_mcp_common::mcp_lifecycle_lock(&self.config_path).await;
         validate_native_config(&self.config_path, &self.resource).await?;
-        if load_private_tokens(&self.host_root, &self.config_path).await?.as_ref() != Some(&*tokens) {
+        if load_private_tokens(&self.host_root, &self.config_path)
+            .await?
+            .as_ref()
+            != Some(&*tokens)
+        {
             return Err("Stored OAuth credentials changed; re-authentication required".into());
         }
         let refreshed = native_tokens_from_response(tokens.clone(), response);
@@ -699,15 +807,24 @@ pub fn needs_refresh(tokens: &MCPOAuthTokens) -> bool {
     needs_refresh_at(tokens.expires_at, now_ms)
 }
 
-fn native_tokens_from_response(mut tokens: MCPOAuthTokens, response: native_protocol::TokenResponse) -> MCPOAuthTokens {
+fn native_tokens_from_response(
+    mut tokens: MCPOAuthTokens,
+    response: native_protocol::TokenResponse,
+) -> MCPOAuthTokens {
     tokens.access_token = response.access_token;
     if let Some(refresh) = response.refresh_token.filter(|value| !value.is_empty()) {
         tokens.refresh_token = refresh;
     }
-    let now_ms = SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_millis() as i64;
-    tokens.expires_at = response.expires_in.map(|secs| {
-        now_ms.saturating_add(i64::try_from(secs).unwrap_or(i64::MAX).saturating_mul(1000))
-    }).unwrap_or_default();
+    let now_ms = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_millis() as i64;
+    tokens.expires_at = response
+        .expires_in
+        .map(|secs| {
+            now_ms.saturating_add(i64::try_from(secs).unwrap_or(i64::MAX).saturating_mul(1000))
+        })
+        .unwrap_or_default();
     if let Some(scope) = response.scope.filter(|scope| !scope.trim().is_empty()) {
         tokens.scopes = scope.split_whitespace().map(str::to_string).collect();
     }
@@ -724,7 +841,10 @@ pub(super) async fn mcp_oauth_refresh_task(
 
     let is_current = |mcp: &SessionMCP| {
         mcp.accepts_status_epoch(epoch)
-            && mcp.auth_manager.as_ref().is_some_and(|current| Arc::ptr_eq(current, &auth_manager))
+            && mcp
+                .auth_manager
+                .as_ref()
+                .is_some_and(|current| Arc::ptr_eq(current, &auth_manager))
     };
     let mut delay = REFRESH_RETRY_BASE_SECS;
     loop {
@@ -735,19 +855,32 @@ pub(super) async fn mcp_oauth_refresh_task(
         }
         let observation = {
             let mut session = session_arc.lock().await;
-            let Some(mcp) = session.as_any_mut().downcast_mut::<SessionMCP>().filter(|mcp| is_current(mcp)) else {
+            let Some(mcp) = session
+                .as_any_mut()
+                .downcast_mut::<SessionMCP>()
+                .filter(|mcp| is_current(mcp))
+            else {
                 return;
             };
-            if matches!(mcp.auth_status, MCPAuthStatus::NeedsLogin | MCPAuthStatus::NeedsReauth) {
+            if matches!(
+                mcp.auth_status,
+                MCPAuthStatus::NeedsLogin | MCPAuthStatus::NeedsReauth
+            ) {
                 continue;
             }
             let observation = mcp.auth_status_observation();
             mcp.set_refresh_auth_status(epoch, observation, MCPAuthStatus::Refreshing)
         };
-        let Some(observation) = observation else { continue; };
+        let Some(observation) = observation else {
+            continue;
+        };
         let result = auth_manager.refresh(&mut tokens).await;
         let mut session = session_arc.lock().await;
-        let Some(mcp) = session.as_any_mut().downcast_mut::<SessionMCP>().filter(|mcp| is_current(mcp)) else {
+        let Some(mcp) = session
+            .as_any_mut()
+            .downcast_mut::<SessionMCP>()
+            .filter(|mcp| is_current(mcp))
+        else {
             return;
         };
         if mcp.auth_status_observation() != observation {
@@ -762,7 +895,8 @@ pub(super) async fn mcp_oauth_refresh_task(
             Err(error) => {
                 warn!("MCP OAuth refresh failed for {}: {}", config_path, error);
                 delay = (delay * 2).min(REFRESH_RETRY_MAX_SECS);
-                if is_permanent_oauth_error(&error) || error.contains("re-authentication required") {
+                if is_permanent_oauth_error(&error) || error.contains("re-authentication required")
+                {
                     MCPAuthStatus::NeedsReauth
                 } else if !is_token_expired(&tokens) {
                     MCPAuthStatus::Authenticated
@@ -799,9 +933,15 @@ fn state_index() -> &'static AMutex<HashMap<String, String>> {
     STATE_INDEX.get_or_init(|| AMutex::new(HashMap::new()))
 }
 
-pub(super) fn validate_callback_issuer(issuer: Option<&str>, expected: &str, required: bool) -> Result<(), String> {
+pub(super) fn validate_callback_issuer(
+    issuer: Option<&str>,
+    expected: &str,
+    required: bool,
+) -> Result<(), String> {
     match issuer {
-        Some(issuer) if issuer != expected => Err("OAuth authorization response issuer does not match the authorization server".into()),
+        Some(issuer) if issuer != expected => Err(
+            "OAuth authorization response issuer does not match the authorization server".into(),
+        ),
         None if required => Err("OAuth authorization response is missing its issuer".into()),
         _ => Ok(()),
     }
@@ -821,21 +961,38 @@ impl MCPOAuthSessionManager {
         redirect_uri: &str,
     ) -> Result<(String, String), String> {
         Self::cleanup_expired_sessions().await;
-        let cached_challenge = native_discovery::bearer_challenge(probe.and_then(|p| p.www_authenticate.as_ref()));
+        let cached_challenge =
+            native_discovery::bearer_challenge(probe.and_then(|p| p.www_authenticate.as_ref()));
         let new_challenge = if cached_challenge.is_none() {
             let (status, challenge) = raw_mcp_auth_probe(mcp_url, headers, auth).await?;
-            if is_auth_challenge(status) { challenge } else { None }
+            if is_auth_challenge(status) {
+                challenge
+            } else {
+                None
+            }
         } else {
             None
         };
-        let challenge = native_discovery::bearer_challenge(new_challenge.as_ref()).or(cached_challenge);
-        let previous = previous.filter(|tokens| tokens.bound_url.as_deref() == Some(mcp_url)
-            && tokens.bound_issuer.as_deref().is_some_and(|issuer| !issuer.is_empty()));
-        let metadata_url = challenge.and_then(|c| c.resource_metadata.as_deref())
+        let challenge =
+            native_discovery::bearer_challenge(new_challenge.as_ref()).or(cached_challenge);
+        let previous = previous.filter(|tokens| {
+            tokens.bound_url.as_deref() == Some(mcp_url)
+                && tokens
+                    .bound_issuer
+                    .as_deref()
+                    .is_some_and(|issuer| !issuer.is_empty())
+        });
+        let metadata_url = challenge
+            .and_then(|c| c.resource_metadata.as_deref())
             .or_else(|| previous.and_then(|t| t.resource_metadata_url.as_deref()));
-        let discovery = tokio::time::timeout(Duration::from_secs(10), native_discovery::discover(mcp_url, metadata_url, None))
-            .await.map_err(|_| "MCP OAuth discovery timed out".to_string())??;
-        let previous = previous.filter(|tokens| tokens.bound_issuer.as_deref() == Some(discovery.issuer.as_str()));
+        let discovery = tokio::time::timeout(
+            Duration::from_secs(10),
+            native_discovery::discover(mcp_url, metadata_url, None),
+        )
+        .await
+        .map_err(|_| "MCP OAuth discovery timed out".to_string())??;
+        let previous = previous
+            .filter(|tokens| tokens.bound_issuer.as_deref() == Some(discovery.issuer.as_str()));
         let mut scopes = native_discovery::challenge_scopes(challenge);
         if scopes.is_empty() {
             scopes = if !request_scopes.is_empty() {
@@ -857,32 +1014,47 @@ impl MCPOAuthSessionManager {
         let credentials = if !auth.oauth2_client_id.is_empty() {
             native_protocol::ClientCredentials {
                 client_id: auth.oauth2_client_id.clone(),
-                client_secret: (!auth.oauth2_client_secret.is_empty()).then(|| auth.oauth2_client_secret.clone()),
+                client_secret: (!auth.oauth2_client_secret.is_empty())
+                    .then(|| auth.oauth2_client_secret.clone()),
             }
-        } else if !auth.oauth2_client_metadata_url.is_empty() && discovery.supports("client_id_metadata_document_supported") {
+        } else if !auth.oauth2_client_metadata_url.is_empty()
+            && discovery.supports("client_id_metadata_document_supported")
+        {
             native_protocol::ClientCredentials {
-                client_id: native_discovery::https_client_metadata_url(&auth.oauth2_client_metadata_url)?.to_string(),
+                client_id: native_discovery::https_client_metadata_url(
+                    &auth.oauth2_client_metadata_url,
+                )?
+                .to_string(),
                 client_secret: None,
             }
         } else {
             native_protocol::register(&discovery, redirect_uri, &scopes).await?
         };
         let (auth_url, state_param, pkce_verifier) = native_protocol::authorization_url(
-            &discovery, &credentials.client_id, redirect_uri, &scopes,
+            &discovery,
+            &credentials.client_id,
+            redirect_uri,
+            &scopes,
         )?;
         let session_id = Uuid::new_v4().to_string();
-        pending_sessions().lock().await.insert(session_id.clone(), PendingOAuthSession {
-            discovery,
-            credentials,
-            pkce_verifier,
-            redirect_uri: redirect_uri.to_string(),
-            config_path: config_path.to_string(),
-            mcp_url: mcp_url.to_string(),
-            created_at: SystemTime::now(),
-            state_param: state_param.clone(),
-            scopes,
-        });
-        state_index().lock().await.insert(state_param, session_id.clone());
+        pending_sessions().lock().await.insert(
+            session_id.clone(),
+            PendingOAuthSession {
+                discovery,
+                credentials,
+                pkce_verifier,
+                redirect_uri: redirect_uri.to_string(),
+                config_path: config_path.to_string(),
+                mcp_url: mcp_url.to_string(),
+                created_at: SystemTime::now(),
+                state_param: state_param.clone(),
+                scopes,
+            },
+        );
+        state_index()
+            .lock()
+            .await
+            .insert(state_param, session_id.clone());
         Ok((session_id, auth_url))
     }
 
@@ -907,20 +1079,38 @@ impl MCPOAuthSessionManager {
         let flow = {
             let mut sessions = pending_sessions().lock().await;
             let pending = sessions.get(session_id).ok_or("No pending OAuth session")?;
-            if pending.created_at.elapsed().map_or(true, |age| age >= PENDING_OAUTH_TTL) {
+            if pending
+                .created_at
+                .elapsed()
+                .map_or(true, |age| age >= PENDING_OAUTH_TTL)
+            {
                 return Err("OAuth session expired; start sign-in again".into());
             }
-            validate_callback_issuer(issuer, &pending.discovery.issuer, pending.discovery.supports("authorization_response_iss_parameter_supported"))?;
-            sessions.remove(session_id).expect("pending session checked while holding the lock")
+            validate_callback_issuer(
+                issuer,
+                &pending.discovery.issuer,
+                pending
+                    .discovery
+                    .supports("authorization_response_iss_parameter_supported"),
+            )?;
+            sessions
+                .remove(session_id)
+                .expect("pending session checked while holding the lock")
         };
         state_index().lock().await.remove(&flow.state_param);
         validate_native_config(&flow.config_path, &flow.mcp_url).await?;
         let response = native_protocol::token_request(
             &flow.discovery,
             &flow.credentials,
-            vec![("grant_type", "authorization_code"), ("code", code), ("redirect_uri", &flow.redirect_uri), ("code_verifier", &flow.pkce_verifier)],
+            vec![
+                ("grant_type", "authorization_code"),
+                ("code", code),
+                ("redirect_uri", &flow.redirect_uri),
+                ("code_verifier", &flow.pkce_verifier),
+            ],
             "MCP OAuth token exchange",
-        ).await?;
+        )
+        .await?;
         let tokens = MCPOAuthTokens {
             client_id: flow.credentials.client_id,
             client_secret: flow.credentials.client_secret,
@@ -982,7 +1172,10 @@ mod tests {
 
     fn pending_fixture(state: String, created_at: SystemTime) -> PendingOAuthSession {
         let mut metadata = rmcp::transport::auth::AuthorizationMetadata::default();
-        metadata.additional_fields.insert("authorization_response_iss_parameter_supported".to_string(), true.into());
+        metadata.additional_fields.insert(
+            "authorization_response_iss_parameter_supported".to_string(),
+            true.into(),
+        );
         PendingOAuthSession {
             discovery: native_discovery::Discovery {
                 resource: url::Url::parse("http://127.0.0.1:1/mcp").unwrap(),
@@ -991,7 +1184,10 @@ mod tests {
                 resource_metadata_url: None,
                 resource_scopes: vec![],
             },
-            credentials: native_protocol::ClientCredentials { client_id: "test-client".to_string(), client_secret: None },
+            credentials: native_protocol::ClientCredentials {
+                client_id: "test-client".to_string(),
+                client_secret: None,
+            },
             pkce_verifier: "unused".to_string(),
             redirect_uri: "http://127.0.0.1:8000/v1/mcp/oauth/callback".to_string(),
             config_path: "/tmp/test.yaml".to_string(),
@@ -1027,7 +1223,9 @@ mod tests {
             scopes: vec!["read".to_string(), "write".to_string()],
             bound_url: Some("https://mcp.example.com/mcp".to_string()),
             bound_issuer: Some("https://idp.example.com".to_string()),
-            resource_metadata_url: Some("https://mcp.example.com/authorization/metadata".to_string()),
+            resource_metadata_url: Some(
+                "https://mcp.example.com/authorization/metadata".to_string(),
+            ),
         };
         let json = serde_json::to_value(&tokens).unwrap();
         let roundtrip: MCPOAuthTokens = serde_json::from_value(json).unwrap();
@@ -1039,9 +1237,13 @@ mod tests {
         let settings: MCPAuthSettings = serde_json::from_value(serde_json::json!({
             "auth_type": "oauth2_pkce",
             "oauth_tokens": { "access_token": "discarded" }
-        })).unwrap();
+        }))
+        .unwrap();
         assert_eq!(settings.auth_type, AuthType::Oauth2Pkce);
-        assert!(serde_json::to_value(settings).unwrap().get("oauth_tokens").is_none());
+        assert!(serde_json::to_value(settings)
+            .unwrap()
+            .get("oauth_tokens")
+            .is_none());
     }
 
     #[tokio::test]
@@ -1302,10 +1504,21 @@ mod tests {
                 bound_issuer: Some("https://idp.example.com".to_string()),
                 ..Default::default()
             },
-            native_protocol::TokenResponse { access_token: "new-access".to_string(), refresh_token: None, expires_in: Some(30), scope: None },
+            native_protocol::TokenResponse {
+                access_token: "new-access".to_string(),
+                refresh_token: None,
+                expires_in: Some(30),
+                scope: None,
+            },
         );
-        assert_eq!(refreshed.bound_url.as_deref(), Some("https://mcp.example.com/mcp"));
-        assert_eq!(refreshed.bound_issuer.as_deref(), Some("https://idp.example.com"));
+        assert_eq!(
+            refreshed.bound_url.as_deref(),
+            Some("https://mcp.example.com/mcp")
+        );
+        assert_eq!(
+            refreshed.bound_issuer.as_deref(),
+            Some("https://idp.example.com")
+        );
         assert_eq!(refreshed.client_secret.as_deref(), Some("secret"));
         assert_eq!(refreshed.access_token, "new-access");
         assert_eq!(refreshed.refresh_token, "old_refresh");
@@ -1328,8 +1541,13 @@ mod tests {
         assert!(validate_callback_issuer(Some(issuer), issuer, true).is_ok());
         assert!(validate_callback_issuer(None, issuer, false).is_ok());
         assert!(validate_callback_issuer(None, issuer, true).is_err());
-        assert!(validate_callback_issuer(Some("https://idp.example.com/other"), issuer, false).is_err());
-        assert!(validate_callback_issuer(Some("https://idp.example.com/tenant/"), issuer, true).is_err());
+        assert!(
+            validate_callback_issuer(Some("https://idp.example.com/other"), issuer, false).is_err()
+        );
+        assert!(
+            validate_callback_issuer(Some("https://idp.example.com/tenant/"), issuer, true)
+                .is_err()
+        );
     }
 
     #[tokio::test]
@@ -1361,7 +1579,10 @@ mod tests {
             let mut sessions = pending_sessions().lock().await;
             sessions.insert(
                 stale_id.clone(),
-                pending_fixture(stale_state.clone(), SystemTime::now() - Duration::from_secs(700)),
+                pending_fixture(
+                    stale_state.clone(),
+                    SystemTime::now() - Duration::from_secs(700),
+                ),
             );
         }
         state_index()
@@ -1458,7 +1679,12 @@ mod tests {
             .await
             .insert(state_val.clone(), session_id.clone());
 
-        let result = MCPOAuthSessionManager::exchange_code(&session_id, "fake_code", Some("https://different-idp.example.com")).await;
+        let result = MCPOAuthSessionManager::exchange_code(
+            &session_id,
+            "fake_code",
+            Some("https://different-idp.example.com"),
+        )
+        .await;
         assert!(
             result.unwrap_err().contains("issuer does not match"),
             "the mismatched issuer must be rejected before reading config or exchanging code"
@@ -1586,42 +1812,65 @@ mod tests {
 
     #[tokio::test]
     async fn test_legacy_get_challenge_uses_advertised_metadata_and_scopes() {
-        use axum::{http::{HeaderMap, HeaderValue, StatusCode}, routing::get, Json, Router};
+        use axum::{
+            http::{HeaderMap, HeaderValue, StatusCode},
+            routing::get,
+            Json, Router,
+        };
         let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         let base = format!("http://{}", listener.local_addr().unwrap());
         let mcp_url = format!("{base}/events");
         let metadata_url = format!("{base}/custom-metadata?tenant=example");
         let challenge = HeaderValue::from_str(&format!(
             "Bearer resource_metadata=\"{metadata_url}\", scope=\"events.read\""
-        )).unwrap();
+        ))
+        .unwrap();
         let resource = serde_json::json!({"resource": mcp_url, "authorization_servers": [base], "scopes_supported": ["unused.resource.scope"]});
         let authorization = serde_json::json!({
             "issuer": base, "authorization_endpoint": format!("{base}/authorize"),
             "token_endpoint": format!("{base}/token"), "scopes_supported": ["unused.issuer.scope"],
         });
         let app = Router::new()
-            .route("/events", get(move || {
-                let challenge = challenge.clone();
-                async move {
-                    let mut headers = HeaderMap::new();
-                    headers.insert("WWW-Authenticate", challenge);
-                    (StatusCode::UNAUTHORIZED, headers)
-                }
-            }))
-            .route("/custom-metadata", get(move || {
-                let resource = resource.clone();
-                async move { Json(resource) }
-            }))
-            .route("/.well-known/oauth-authorization-server", get(move || {
-                let authorization = authorization.clone();
-                async move { Json(authorization) }
-            }));
-        let task = tokio::spawn(axum::Server::from_tcp(listener).unwrap().serve(app.into_make_service()));
-        let probe = probe_mcp_auth(&mcp_url, &HashMap::new(), &MCPAuthSettings::default()).await.unwrap();
+            .route(
+                "/events",
+                get(move || {
+                    let challenge = challenge.clone();
+                    async move {
+                        let mut headers = HeaderMap::new();
+                        headers.insert("WWW-Authenticate", challenge);
+                        (StatusCode::UNAUTHORIZED, headers)
+                    }
+                }),
+            )
+            .route(
+                "/custom-metadata",
+                get(move || {
+                    let resource = resource.clone();
+                    async move { Json(resource) }
+                }),
+            )
+            .route(
+                "/.well-known/oauth-authorization-server",
+                get(move || {
+                    let authorization = authorization.clone();
+                    async move { Json(authorization) }
+                }),
+            );
+        let task = tokio::spawn(
+            axum::Server::from_tcp(listener)
+                .unwrap()
+                .serve(app.into_make_service()),
+        );
+        let probe = probe_mcp_auth(&mcp_url, &HashMap::new(), &MCPAuthSettings::default())
+            .await
+            .unwrap();
         task.abort();
         assert!(probe.needs_auth && probe.oauth_available);
         assert_eq!(probe.suggested_scopes, ["events.read"]);
-        assert_eq!(probe.www_authenticate.unwrap().resource_metadata.as_deref(), Some(metadata_url.as_str()));
+        assert_eq!(
+            probe.www_authenticate.unwrap().resource_metadata.as_deref(),
+            Some(metadata_url.as_str())
+        );
     }
 
     #[tokio::test]

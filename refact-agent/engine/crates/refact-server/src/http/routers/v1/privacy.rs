@@ -74,7 +74,10 @@ pub async fn handle_v1_privacy_policy_post(
     Ok(Json(build_saved_policy_response(&app).await))
 }
 
-pub(crate) async fn privacy_policy_projection(app: &AppState, reload: bool) -> Option<PrivacyPolicyResponse> {
+pub(crate) async fn privacy_policy_projection(
+    app: &AppState,
+    reload: bool,
+) -> Option<PrivacyPolicyResponse> {
     if reload {
         if let Err(error) = crate::privacy::reload_privacy(app.gcx.clone()).await {
             tracing::warn!(%error, "Could not reload privacy settings");
@@ -91,8 +94,17 @@ pub(crate) async fn privacy_policy_projection(app: &AppState, reload: bool) -> O
     let counts = tokio::task::spawn_blocking(move || compute_match_counts(&gcx, &count_policy));
     let caps = app.gcx.caps_state.read().await.caps.clone();
     let destinations = collect_destinations_from_caps(app, &effective, caps.as_deref()).await;
-    let mut projection = policy_response(policy, effective, load, destinations, counts.await.ok()??, false);
-    projection.error = projection.error.map(|_| "Privacy policy is invalid or unreadable".to_owned());
+    let mut projection = policy_response(
+        policy,
+        effective,
+        load,
+        destinations,
+        counts.await.ok()??,
+        false,
+    );
+    projection.error = projection
+        .error
+        .map(|_| "Privacy policy is invalid or unreadable".to_owned());
     Some(projection)
 }
 
@@ -140,7 +152,10 @@ fn policy_response(
         destinations,
         match_counts,
         discovery_deferred,
-        error: load.error.clone().or_else(|| crate::privacy::project_error_summary(&load)),
+        error: load
+            .error
+            .clone()
+            .or_else(|| crate::privacy::project_error_summary(&load)),
         source_paths: load
             .source_paths
             .into_iter()
@@ -150,10 +165,7 @@ fn policy_response(
     }
 }
 
-pub async fn collect_destinations(
-    app: &AppState,
-    policy: &PrivacyPolicy,
-) -> Vec<Destination> {
+pub async fn collect_destinations(app: &AppState, policy: &PrivacyPolicy) -> Vec<Destination> {
     let caps = crate::global_context::try_load_caps_quickly_if_not_present(app.gcx.clone(), 0)
         .await
         .ok();
@@ -176,14 +188,13 @@ async fn collect_destinations_from_caps(
             });
         }
     }
-    let mut mcp_paths =
-        crate::wiring::integrations::integrations_all(app.gcx.clone(), false)
-            .await
-            .integrations
-            .into_iter()
-            .filter(|record| record.integr_name.starts_with("mcp_") && record.integr_config_exists)
-            .map(|record| record.integr_config_path)
-            .collect::<Vec<_>>();
+    let mut mcp_paths = crate::wiring::integrations::integrations_all(app.gcx.clone(), false)
+        .await
+        .integrations
+        .into_iter()
+        .filter(|record| record.integr_name.starts_with("mcp_") && record.integr_config_exists)
+        .map(|record| record.integr_config_path)
+        .collect::<Vec<_>>();
     {
         let sessions = app.gcx.integration_sessions.lock().await;
         mcp_paths.extend(sessions.keys().cloned());
@@ -535,7 +546,9 @@ mod tests {
         tokio::fs::write(config.path().join("privacy.yaml"), "privacy_rules: [")
             .await
             .unwrap();
-        crate::privacy::reload_privacy(app.gcx.clone()).await.unwrap();
+        crate::privacy::reload_privacy(app.gcx.clone())
+            .await
+            .unwrap();
         assert!(app
             .gcx
             .privacy_policy_load
@@ -547,6 +560,9 @@ mod tests {
             .contains("failed to parse"));
         let response = serde_json::to_value(privacy_status_projection(&app)).unwrap();
         assert_eq!(response["platform"], std::env::consts::OS);
-        assert_eq!(response["config_error"], "Privacy policy is invalid or unreadable");
+        assert_eq!(
+            response["config_error"],
+            "Privacy policy is invalid or unreadable"
+        );
     }
 }

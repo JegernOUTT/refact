@@ -721,7 +721,9 @@ async fn subscribe_chat(
         get_or_create_session_with_trajectory(app.clone(), &sessions, &chat_id).await?;
     let (needs_task_goal, version) = {
         let mut session = session_arc.lock().await;
-        let executable = super::session_runtime::lock_live_worker_open(&app, &mut session).await.is_ok();
+        let executable = super::session_runtime::lock_live_worker_open(&app, &mut session)
+            .await
+            .is_ok();
         (
             executable && !session.closed && session.task_goal_messages.is_none(),
             session.trajectory_version,
@@ -1044,7 +1046,13 @@ pub async fn handle_v1_create_setup_chat(
         "subagents" => "setup_subagents",
         "hooks" => "setup_hooks",
         "knowledge" => "setup_knowledge",
-        _ => return command_error_response(StatusCode::NOT_FOUND, "unknown_setup_target", "Unknown project setup target.".into()),
+        _ => {
+            return command_error_response(
+                StatusCode::NOT_FOUND,
+                "unknown_setup_target",
+                "Unknown project setup target.".into(),
+            )
+        }
     };
     create_chat(app, body_bytes, Some(profile)).await
 }
@@ -1304,9 +1312,7 @@ async fn dispatch_chat_command(
                     | refact_chat_api::TypedCommand::ReadGoalWork(_)
             ) {
                 let empty = axum::http::HeaderMap::new();
-                if let Err(error) =
-                    crate::daemon_auth::authorize(&app, headers.unwrap_or(&empty))
-                {
+                if let Err(error) = crate::daemon_auth::authorize(&app, headers.unwrap_or(&empty)) {
                     return Ok(command_error_response(
                         StatusCode::UNAUTHORIZED,
                         error.code,
@@ -1382,9 +1388,7 @@ async fn dispatch_chat_command(
     } = &request.command
     {
         let empty = axum::http::HeaderMap::new();
-        if let Err(error) =
-            crate::daemon_auth::authorize(&app, headers.unwrap_or(&empty))
-        {
+        if let Err(error) = crate::daemon_auth::authorize(&app, headers.unwrap_or(&empty)) {
             return Ok(command_error_response(
                 StatusCode::UNAUTHORIZED,
                 error.code,
@@ -1455,7 +1459,8 @@ async fn dispatch_chat_command(
                 return Ok(command_error_response(
                     StatusCode::CONFLICT,
                     "goal_resume_refused",
-                    "This chat does not control that goal work; reload the goal by exact work key".into(),
+                    "This chat does not control that goal work; reload the goal by exact work key"
+                        .into(),
                 ));
             }
             return Ok(
@@ -1524,9 +1529,12 @@ async fn dispatch_chat_command(
         Some((session_arc, session)) => (session_arc, session, None),
         None => {
             let session_arc =
-                match get_or_create_session_with_trajectory(app.clone(), &sessions, &chat_id).await {
+                match get_or_create_session_with_trajectory(app.clone(), &sessions, &chat_id).await
+                {
                     Ok(session) => session,
-                    Err(error) if error.is_worker_custody_error() => return Ok(worker_custody_response(&chat_id, error)),
+                    Err(error) if error.is_worker_custody_error() => {
+                        return Ok(worker_custody_response(&chat_id, error))
+                    }
                     Err(error) => return Err(error.into()),
                 };
             let lease = if matches!(request.command, ChatCommand::SetAppWorkspace { .. }) {
@@ -2505,7 +2513,11 @@ async fn admit_send(
         if let Some(existing) = existing {
             existing
         } else if let Ok(receipt) = app.gcx.draft_settings.get(&chat_id, token) {
-            let draft = DraftAdmission { receipt, digest, request_id: request_id.clone() };
+            let draft = DraftAdmission {
+                receipt,
+                digest,
+                request_id: request_id.clone(),
+            };
             match open_draft_send_session(app.clone(), &chat_id, draft).await {
                 Ok(open) => open.session,
                 Err(SessionOpenError::DraftStale) => return Ok(draft_error(DraftError::Stale)),
@@ -2523,15 +2535,13 @@ async fn admit_send(
             existing
         }
     } else {
-        match super::session_runtime::open_ordinary_send_session(
-            app.clone(),
-            &sessions,
-            &chat_id,
-        )
-        .await
+        match super::session_runtime::open_ordinary_send_session(app.clone(), &sessions, &chat_id)
+            .await
         {
             Ok(session) => session,
-            Err(error) if error.is_worker_custody_error() => return Ok(worker_custody_response(&chat_id, error)),
+            Err(error) if error.is_worker_custody_error() => {
+                return Ok(worker_custody_response(&chat_id, error))
+            }
             Err(error) => return Err(error.into()),
         }
     };
@@ -2541,7 +2551,9 @@ async fn admit_send(
         let mut session = session_arc.lock().await;
         match super::session_runtime::lock_live_worker_open(&app, &mut session).await {
             Ok(fence) => drop(fence),
-            Err(error) if error.is_worker_custody_error() => return Ok(worker_custody_response(&chat_id, error)),
+            Err(error) if error.is_worker_custody_error() => {
+                return Ok(worker_custody_response(&chat_id, error))
+            }
             Err(error) => return Err(error.into()),
         }
         let reconcile_pending = session.external_reload_pending.is_some()
@@ -2563,37 +2575,51 @@ async fn admit_send(
     };
     let sealed = crate::agents::seal::seal_reason(&app, &chat_id).await;
     let prospective_scope = needs_admission_scope.then(|| {
-        let folders = app.gcx.documents_state.workspace_folders.lock().unwrap().clone();
+        let folders = app
+            .gcx
+            .documents_state
+            .workspace_folders
+            .lock()
+            .unwrap()
+            .clone();
         let scope = ModeScope::for_new_chat_with_folders(&app.gcx, &folders);
         (folders, scope)
     });
     let draft_scope = send.draft_settings_token.as_ref().map(|_| {
-        let folders = app.gcx.documents_state.workspace_folders.lock().unwrap().clone();
+        let folders = app
+            .gcx
+            .documents_state
+            .workspace_folders
+            .lock()
+            .unwrap()
+            .clone();
         let publication = crate::client_state::refresh::ScopePublications::capture(&app.gcx);
-        let effective = crate::client_state::refresh::effective_fresh_chat_root(
-            &app.gcx, &folders,
-        );
+        let effective = crate::client_state::refresh::effective_fresh_chat_root(&app.gcx, &folders);
         (folders, effective, publication)
     });
     #[cfg(test)]
     if draft_scope.is_some() {
         crate::client_state::refresh::before_scope_commit("admit").await;
     }
-    let transition = staged_reload.as_ref().and_then(|_| {
-        super::worktree_lifecycle::try_transition_lock(&session_arc).ok()
-    });
+    let transition = staged_reload
+        .as_ref()
+        .and_then(|_| super::worktree_lifecycle::try_transition_lock(&session_arc).ok());
     #[cfg(test)]
     if let Ok((entered, resume)) = SEND_BEFORE_FINAL_SESSION_LOCK.try_with(Clone::clone) {
         entered.notify_one();
         resume.notified().await;
     }
     let mut session = session_arc.clone().lock_owned().await;
-    let worker_fence = match super::session_runtime::lock_live_worker_open(&app, &mut session).await {
+    let worker_fence = match super::session_runtime::lock_live_worker_open(&app, &mut session).await
+    {
         Ok(fence) => fence,
-        Err(error) if error.is_worker_custody_error() => return Ok(worker_custody_response(&chat_id, error)),
+        Err(error) if error.is_worker_custody_error() => {
+            return Ok(worker_custody_response(&chat_id, error))
+        }
         Err(error) => return Err(error.into()),
     };
-    let owner = sessions.owner_guard(&chat_id)
+    let owner = sessions
+        .owner_guard(&chat_id)
         .filter(|owner| owner.is_owner(&session_arc))
         .ok_or(SessionOpenError::Busy)?;
     if session.closed
@@ -2644,23 +2670,25 @@ async fn admit_send(
     }
     let draft = session.settings.get_mut().unwrap().draft_admission.clone();
     let needs_admission_scope = !ScopeBinding::of(&session).is_bound();
-    let live_roots = (needs_admission_scope || draft_scope.is_some()).then(|| {
-        app.gcx.documents_state.workspace_folders.lock().unwrap()
-    });
+    let live_roots = (needs_admission_scope || draft_scope.is_some())
+        .then(|| app.gcx.documents_state.workspace_folders.lock().unwrap());
     if send.draft_settings_token.is_some() {
-        if !draft.as_ref().zip(live_roots.as_ref()).zip(draft_scope.as_ref())
+        if !draft
+            .as_ref()
+            .zip(live_roots.as_ref())
+            .zip(draft_scope.as_ref())
             .is_some_and(|((draft, roots), (folders, effective, publication))| {
-            *effective == draft.receipt.effective_project_root
-                && publication.scope_is_current(
-                    &app.gcx, effective.as_deref(), folders, roots,
-                )
-                && draft.request_id == request_id && draft.digest == digest
-                && super::draft_settings::ordinary_thread(&session.thread)
-                && super::draft_settings::confirmed_fields_equal(
-                    &session.thread,
-                    &draft.receipt.thread,
-                )
-        }) {
+                *effective == draft.receipt.effective_project_root
+                    && publication.scope_is_current(&app.gcx, effective.as_deref(), folders, roots)
+                    && draft.request_id == request_id
+                    && draft.digest == digest
+                    && super::draft_settings::ordinary_thread(&session.thread)
+                    && super::draft_settings::confirmed_fields_equal(
+                        &session.thread,
+                        &draft.receipt.thread,
+                    )
+            })
+        {
             return Ok(draft_error(DraftError::Stale));
         }
     } else if draft.is_some() {
@@ -2676,20 +2704,31 @@ async fn admit_send(
         ));
     }
     let admission_scope = if needs_admission_scope {
-        let (_, scope) = prospective_scope.filter(|(folders, _)| {
-            live_roots.as_ref().is_some_and(|live| live.as_slice() == folders.as_slice())
-        }).ok_or(SessionOpenError::Busy)?;
+        let (_, scope) = prospective_scope
+            .filter(|(folders, _)| {
+                live_roots
+                    .as_ref()
+                    .is_some_and(|live| live.as_slice() == folders.as_slice())
+            })
+            .ok_or(SessionOpenError::Busy)?;
         Some(scope)
     } else {
         None
     };
     let modes = session.select_send_modes_for_admission(&app.gcx, admission_scope.as_ref());
     if modes.as_ref().is_some_and(|modes| {
-        let mode = crate::yaml_configs::customization_registry::map_legacy_mode_to_id(&session.thread.mode);
+        let mode = crate::yaml_configs::customization_registry::map_legacy_mode_to_id(
+            &session.thread.mode,
+        );
         !modes.registry.modes.contains_key(mode)
     }) {
         let (status, code, detail) = DraftError::Mode.wire();
-        return Ok(reject_send(&mut session, &request_id, status, json!({"code":code,"error":detail})));
+        return Ok(reject_send(
+            &mut session,
+            &request_id,
+            status,
+            json!({"code":code,"error":detail}),
+        ));
     }
     if let Some(error) = attachment_error {
         let payload = json!({"status":"invalid_content", "code":"invalid_content", "error":error});
@@ -2807,14 +2846,18 @@ async fn handle_versioned_settings_command(
         Err(error) => return Ok(invalid_patch_response(error)),
     };
     let sessions = &app.chat.sessions;
-    let session_arc = match get_or_create_session_with_trajectory(app.clone(), sessions, &chat_id).await {
-        Ok(session) => session,
-        Err(error) if error.is_worker_custody_error() => return Ok(worker_custody_response(&chat_id, error)),
-        Err(error) => return Err(error.into()),
-    };
+    let session_arc =
+        match get_or_create_session_with_trajectory(app.clone(), sessions, &chat_id).await {
+            Ok(session) => session,
+            Err(error) if error.is_worker_custody_error() => {
+                return Ok(worker_custody_response(&chat_id, error))
+            }
+            Err(error) => return Err(error.into()),
+        };
     let owner_scope = {
         let mut session = session_arc.lock().await;
-        if let Err(error) = super::session_runtime::lock_live_worker_open(&app, &mut session).await {
+        if let Err(error) = super::session_runtime::lock_live_worker_open(&app, &mut session).await
+        {
             return Ok(worker_custody_response(&chat_id, error));
         }
         send_owner_scope(&session)
@@ -2844,11 +2887,16 @@ async fn handle_versioned_settings_command(
         #[cfg(test)]
         let _ = AFTER_VERSIONED_SETTINGS_STAGE.try_with(|hook| hook(&app.gcx));
         let model_scope = require_pin.then(|| {
-            let folders = app.gcx.documents_state.workspace_folders.lock().unwrap().clone();
+            let folders = app
+                .gcx
+                .documents_state
+                .workspace_folders
+                .lock()
+                .unwrap()
+                .clone();
             let publication = crate::client_state::refresh::ScopePublications::capture(&app.gcx);
-            let effective = crate::client_state::refresh::effective_fresh_chat_root(
-                &app.gcx, &folders,
-            );
+            let effective =
+                crate::client_state::refresh::effective_fresh_chat_root(&app.gcx, &folders);
             (folders, effective, publication)
         });
         #[cfg(test)]
@@ -2867,10 +2915,11 @@ async fn handle_versioned_settings_command(
             return Err(busy.into());
         }
         drop(live);
-        let _worker_fence = match super::session_runtime::lock_live_worker_open(&app, &mut session).await {
-            Ok(fence) => fence,
-            Err(error) => return Ok(worker_custody_response(&chat_id, error)),
-        };
+        let _worker_fence =
+            match super::session_runtime::lock_live_worker_open(&app, &mut session).await {
+                Ok(fence) => fence,
+                Err(error) => return Ok(worker_custody_response(&chat_id, error)),
+            };
         let native_mutation =
             super::session::NativeMutationGuard::enter_locked(&session_arc, &mut session)
                 .map_err(|error| ScratchError::new(StatusCode::CONFLICT, error))?;
@@ -2951,9 +3000,9 @@ async fn handle_versioned_settings_command(
         let provider_thread = session.thread.clone();
         let mut prepared =
             instant_settings::PreparedSettingsCommit::new(&session, &mutation, &staged);
-        let model_roots = model_scope.as_ref().map(|_| {
-            app.gcx.documents_state.workspace_folders.lock().unwrap()
-        });
+        let model_roots = model_scope
+            .as_ref()
+            .map(|_| app.gcx.documents_state.workspace_folders.lock().unwrap());
         if model_scope.as_ref().zip(model_roots.as_ref()).is_some_and(
             |((folders, effective, publication), roots)| {
                 !staged.caps_are_current(&app.gcx, effective.as_deref())
@@ -2962,11 +3011,8 @@ async fn handle_versioned_settings_command(
         ) {
             drop(model_roots);
             let reason = "model_configuration_changed";
-            let payload = instant_settings::conflict_payload(
-                reason,
-                session.settings_revision(),
-                "mutation",
-            );
+            let payload =
+                instant_settings::conflict_payload(reason, session.settings_revision(), "mutation");
             return Ok(reject(&mut session, StatusCode::CONFLICT, payload, reason));
         }
         if let Err(error) = super::queue::apply_guarded_command_authority(&session, &request) {
@@ -2980,33 +3026,32 @@ async fn handle_versioned_settings_command(
         }
         let outcome = prepared.commit(&mut session, &mutation);
         drop(model_roots);
-        let (status, payload, changed) =
-            match outcome {
-                Ok(outcome) => {
-                    prepared.finish(&mut session, &mutation, &staged, &outcome);
-                    let changed = matches!(
-                        outcome.status,
-                        MutationStatus::Applied {
-                            changed: true
-                        }
-                    );
-                    let result = instant_settings::mutation_payload(outcome);
-                    (
-                        StatusCode::OK,
-                        json!({"status":result["status"], "settings":result}),
-                        changed,
-                    )
-                }
-                Err(error) => {
-                    let reason = instant_settings::conflict_reason(error);
-                    let payload = instant_settings::conflict_payload(
-                        reason,
-                        session.settings_revision(),
-                        "mutation",
-                    );
-                    return Ok(reject(&mut session, StatusCode::CONFLICT, payload, reason));
-                }
-            };
+        let (status, payload, changed) = match outcome {
+            Ok(outcome) => {
+                prepared.finish(&mut session, &mutation, &staged, &outcome);
+                let changed = matches!(
+                    outcome.status,
+                    MutationStatus::Applied {
+                        changed: true
+                    }
+                );
+                let result = instant_settings::mutation_payload(outcome);
+                (
+                    StatusCode::OK,
+                    json!({"status":result["status"], "settings":result}),
+                    changed,
+                )
+            }
+            Err(error) => {
+                let reason = instant_settings::conflict_reason(error);
+                let payload = instant_settings::conflict_payload(
+                    reason,
+                    session.settings_revision(),
+                    "mutation",
+                );
+                return Ok(reject(&mut session, StatusCode::CONFLICT, payload, reason));
+            }
+        };
         session.remember_accepted_request(&client_request_id);
         session.emit(ChatEvent::Ack {
             client_request_id,
@@ -3039,7 +3084,10 @@ async fn handle_versioned_settings_command(
     }
 }
 
-fn custody_notice(chat_id: &str, error: &super::session_runtime::SessionOpenError) -> serde_json::Value {
+fn custody_notice(
+    chat_id: &str,
+    error: &super::session_runtime::SessionOpenError,
+) -> serde_json::Value {
     use super::session_runtime::SessionOpenError::*;
     let (state, detail, actions) = match error {
         WorkerHistoryReadOnly => ("transferred", "This worker no longer controls its task, board, or checkout. Its history can still be opened. Detach to continue discussing it in a new ordinary chat, or ask the active planner to assign a new worker.",
@@ -3060,7 +3108,10 @@ fn custody_notice(chat_id: &str, error: &super::session_runtime::SessionOpenErro
     })
 }
 
-fn worker_custody_response(chat_id: &str, error: super::session_runtime::SessionOpenError) -> Response<Body> {
+fn worker_custody_response(
+    chat_id: &str,
+    error: super::session_runtime::SessionOpenError,
+) -> Response<Body> {
     json_command_response(error.status_code(), custody_notice(chat_id, &error))
 }
 
@@ -3080,32 +3131,61 @@ async fn handle_worker_custody_recovery(
     }
     #[derive(serde::Deserialize)]
     #[serde(rename_all = "snake_case")]
-    enum RecoveryAction { Detach, RequestReassignment, InspectHistory, Yield }
+    enum RecoveryAction {
+        Detach,
+        RequestReassignment,
+        InspectHistory,
+        Yield,
+    }
     let request: RecoveryRequest = serde_json::from_slice(&body).map_err(|error| {
-        ScratchError::new(StatusCode::BAD_REQUEST, format!("Invalid worker custody recovery request: {error}"))
+        ScratchError::new(
+            StatusCode::BAD_REQUEST,
+            format!("Invalid worker custody recovery request: {error}"),
+        )
     })?;
     validate_request_id(&request.client_request_id)
         .map_err(|error| ScratchError::new(StatusCode::BAD_REQUEST, error))?;
     if app.chat.sessions.committed_session(&chat_id).is_none()
         && crate::tasks::storage::worker_chat_reserved(app.gcx.clone(), &chat_id).await == Ok(false)
     {
-        return Ok(command_error_response(StatusCode::CONFLICT, "worker_custody_not_applicable", "No task worker custody record was found.".into()));
+        return Ok(command_error_response(
+            StatusCode::CONFLICT,
+            "worker_custody_not_applicable",
+            "No task worker custody record was found.".into(),
+        ));
     }
     let opened = super::session_runtime::open_chat_session(app.clone(), &chat_id, None).await;
     let (error, history) = match opened {
         Ok(opened) => {
             let mut session = opened.session.lock().await;
-            if !app.chat.sessions.is_committed_owner(&chat_id, &opened.session) {
+            if !app
+                .chat
+                .sessions
+                .is_committed_owner(&chat_id, &opened.session)
+            {
                 return Err(SessionOpenError::Busy.into());
             }
             match super::session_runtime::lock_live_worker_open(&app, &mut session).await {
-                Ok(_) => return Ok(command_error_response(StatusCode::CONFLICT, "worker_custody_not_applicable", "This conversation has no retired or fenced worker custody to recover.".into())),
+                Ok(_) => {
+                    return Ok(command_error_response(
+                        StatusCode::CONFLICT,
+                        "worker_custody_not_applicable",
+                        "This conversation has no retired or fenced worker custody to recover."
+                            .into(),
+                    ))
+                }
                 Err(error) if error.is_worker_custody_error() => {
                     let history = (matches!(request.action, RecoveryAction::Detach)
                         && error == SessionOpenError::WorkerHistoryReadOnly)
-                        .then(|| session.work_project_root.clone().map(|root| {
-                            (root, super::trajectories::detached_worker_history(&session.messages))
-                        })).flatten();
+                        .then(|| {
+                            session.work_project_root.clone().map(|root| {
+                                (
+                                    root,
+                                    super::trajectories::detached_worker_history(&session.messages),
+                                )
+                            })
+                        })
+                        .flatten();
                     (error, history)
                 }
                 Err(error) => return Err(error.into()),
@@ -3122,7 +3202,11 @@ async fn handle_worker_custody_recovery(
                 notice["next_step"] = "Detach requires a verified source project. Inspect history or ask the active planner for reassignment instead.".into();
                 return Ok(json_command_response(error.status_code(), notice));
             };
-            let (id, revision) = match super::session_runtime::create_worker_recovery_chat(&app, root, history).await {
+            let (id, revision) = match super::session_runtime::create_worker_recovery_chat(
+                &app, root, history,
+            )
+            .await
+            {
                 Ok(result) => result,
                 Err(error) => return Ok(fresh_chat_error_response(error)),
             };
@@ -3136,9 +3220,12 @@ async fn handle_worker_custody_recovery(
         }
         RecoveryAction::InspectHistory if error != SessionOpenError::WorkerIdentityInvalid => {
             notice["status"] = "inspect_history".into();
-            notice["next_step"] = "Open or subscribe to the original chat to inspect its history.".into();
+            notice["next_step"] =
+                "Open or subscribe to the original chat to inspect its history.".into();
         }
-        RecoveryAction::InspectHistory => return Ok(json_command_response(error.status_code(), notice)),
+        RecoveryAction::InspectHistory => {
+            return Ok(json_command_response(error.status_code(), notice))
+        }
         RecoveryAction::Yield => notice["status"] = "yielded".into(),
     }
     Ok(json_command_response(StatusCode::OK, notice))
@@ -3209,7 +3296,9 @@ async fn handle_open_chat(
                 instant_settings::conflict_payload(reason, revision, "open"),
             ));
         }
-        Err(error) if error.is_worker_custody_error() => return Ok(worker_custody_response(&chat_id, error)),
+        Err(error) if error.is_worker_custody_error() => {
+            return Ok(worker_custody_response(&chat_id, error))
+        }
         Err(error) => return Err(error.into()),
     };
     let mut session = opened.session.lock().await;
@@ -3219,7 +3308,10 @@ async fn handle_open_chat(
         Err(error) => return Err(error.into()),
     };
     if custody.is_none() {
-        crate::ext::hooks_runner::warm_prompt_hook_at_open(&app.gcx, session.work_project_root.clone());
+        crate::ext::hooks_runner::warm_prompt_hook_at_open(
+            &app.gcx,
+            session.work_project_root.clone(),
+        );
     }
     if opened.created && session.thread.include_project_info {
         let gcx = app.gcx.clone();
@@ -3564,35 +3656,44 @@ mod tests {
     async fn existing_send_reaches_provider_while_registry_writers_are_held() {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let address = listener.local_addr().unwrap();
-        let (app, session) = super::super::generation_retry_tests::generation_fixture(address).await;
+        let (app, session) =
+            super::super::generation_retry_tests::generation_fixture(address).await;
         let (chat_id, model_id) = {
             let session = session.lock().await;
             (session.chat_id.clone(), session.thread.model.clone())
         };
         let (provider_id, model_name) = model_id.split_once('/').unwrap();
         let mut provider = crate::providers::custom::CustomProvider::default();
-        provider.custom_models.insert(model_name.to_owned(), refact_core::provider_types::CustomModelConfig {
-            pricing: Some(refact_core::provider_types::ModelPricing {
-                prompt: 2.0,
-                generated: 4.0,
-                ..Default::default()
-            }),
-            ..Default::default()
-        });
-        app.model.providers.write().await.add(Box::new(
-            crate::providers::instance::ProviderInstance::from_inner(provider_id, Box::new(provider)),
-        ));
-        let mut caps = (*app.gcx.published_chat_caps.load_full().unwrap().caps).clone();
-        Arc::make_mut(caps.chat_models.get_mut(&model_id).unwrap()).pricing = Some(
-            refact_core::provider_types::ModelPricing {
-                prompt: 8.0,
-                generated: 16.0,
+        provider.custom_models.insert(
+            model_name.to_owned(),
+            refact_core::provider_types::CustomModelConfig {
+                pricing: Some(refact_core::provider_types::ModelPricing {
+                    prompt: 2.0,
+                    generated: 4.0,
+                    ..Default::default()
+                }),
                 ..Default::default()
             },
         );
+        app.model.providers.write().await.add(Box::new(
+            crate::providers::instance::ProviderInstance::from_inner(
+                provider_id,
+                Box::new(provider),
+            ),
+        ));
+        let mut caps = (*app.gcx.published_chat_caps.load_full().unwrap().caps).clone();
+        Arc::make_mut(caps.chat_models.get_mut(&model_id).unwrap()).pricing =
+            Some(refact_core::provider_types::ModelPricing {
+                prompt: 8.0,
+                generated: 16.0,
+                ..Default::default()
+            });
         crate::global_context::tests::install_stamped_caps(
-            &app.gcx, Arc::new(caps), std::time::UNIX_EPOCH.elapsed().unwrap().as_secs(),
-        ).await;
+            &app.gcx,
+            Arc::new(caps),
+            std::time::UNIX_EPOCH.elapsed().unwrap().as_secs(),
+        )
+        .await;
         let (hits, server) = super::super::generation_retry_tests::serve_statuses(
             listener,
             vec![(200, None, concat!(
@@ -3761,28 +3862,47 @@ mod tests {
         let root = tempfile::tempdir().unwrap();
         let app = test_app_with_workspace(root.path()).await;
         let chat_id = "code-mode-set-params";
-        let session = get_or_create_session_with_trajectory(app.clone(), &app.chat.sessions, chat_id)
-            .await
-            .unwrap();
+        let session =
+            get_or_create_session_with_trajectory(app.clone(), &app.chat.sessions, chat_id)
+                .await
+                .unwrap();
         let (mut events, prefix, revision, version) = {
             let mut session = session.lock().await;
             assert_eq!(session.thread.code_mode_enabled, Some(true));
-            session.thread.frozen_request_prefix = Some(super::super::trajectories::new_frozen_request_prefix(
-                Some("frozen".into()), json!([]),
-            ));
-            (session.subscribe(), session.thread.frozen_request_prefix.clone(),
-                session.settings_revision(), session.trajectory_version)
+            session.thread.frozen_request_prefix =
+                Some(super::super::trajectories::new_frozen_request_prefix(
+                    Some("frozen".into()),
+                    json!([]),
+                ));
+            (
+                session.subscribe(),
+                session.thread.frozen_request_prefix.clone(),
+                session.settings_revision(),
+                session.trajectory_version,
+            )
         };
-        for (i, enabled) in [json!(true), json!(false), json!(null), json!("false")].into_iter().enumerate() {
+        for (i, enabled) in [json!(true), json!(false), json!(null), json!("false")]
+            .into_iter()
+            .enumerate()
+        {
             let invalid = enabled.is_string();
             let body = serde_json::to_vec(&json!({
                 "client_request_id": format!("code-mode-{i}"),
                 "type": "set_params_versioned",
                 "mutation": {"expected_revision":revision, "mutation_id":uuid::Uuid::new_v4(), "patch":{"code_mode_enabled":enabled}},
             })).unwrap();
-            let response = handle_v1_chat_command(State(app.clone()), Path(chat_id.into()), body.into())
-                .await.unwrap();
-            assert_eq!(response.status(), if invalid { StatusCode::BAD_REQUEST } else { StatusCode::OK });
+            let response =
+                handle_v1_chat_command(State(app.clone()), Path(chat_id.into()), body.into())
+                    .await
+                    .unwrap();
+            assert_eq!(
+                response.status(),
+                if invalid {
+                    StatusCode::BAD_REQUEST
+                } else {
+                    StatusCode::OK
+                }
+            );
             let live = session.lock().await;
             assert_eq!(live.thread.code_mode_enabled, Some(true));
             assert_eq!(live.thread.frozen_request_prefix, prefix);
@@ -3795,7 +3915,14 @@ mod tests {
                     updated.extend(event.get("code_mode_enabled").cloned());
                 }
             }
-            assert_eq!(updated, if invalid { Vec::new() } else { vec![json!(true)] });
+            assert_eq!(
+                updated,
+                if invalid {
+                    Vec::new()
+                } else {
+                    vec![json!(true)]
+                }
+            );
         }
     }
 

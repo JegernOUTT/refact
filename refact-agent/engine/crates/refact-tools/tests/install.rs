@@ -35,7 +35,17 @@ async fn the_catalog_needs_install_and_fails_loudly_without_it() {
         .iter()
         .flat_map(|group| group.tools.iter().map(|tool| tool.tool_description().name))
         .collect();
-    for name in ["cat", "tree", "shell", "python", "spawn_agent", "agent_finish"] {
-        assert!(names.iter().any(|candidate| candidate == name), "{name} missing: {names:?}");
+    for name in [
+        "cat",
+        "tree",
+        "shell",
+        "python",
+        "spawn_agent",
+        "agent_finish",
+    ] {
+        assert!(
+            names.iter().any(|candidate| candidate == name),
+            "{name} missing: {names:?}"
+        );
     }
 }

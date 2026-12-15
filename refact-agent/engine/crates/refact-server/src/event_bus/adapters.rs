@@ -414,7 +414,10 @@ async fn finish_chat_forward(
     exit: ForwardExit,
 ) {
     let sessions = gcx.chat_sessions.read().await;
-    if sessions.get(id).is_some_and(|current| !Arc::ptr_eq(current, session)) {
+    if sessions
+        .get(id)
+        .is_some_and(|current| !Arc::ptr_eq(current, session))
+    {
         return;
     }
     match exit {
@@ -431,12 +434,22 @@ fn skills_payload(session: &ChatSession) -> ChatSkillsPayload {
         skills_enabled: session.skills_available_count > 0,
         skills_included: session.skills_included.clone(),
         active_skill: session.thread.active_skill.clone(),
-        active_skills: session.thread.active_skills.iter().flatten().map(|pin| ActiveSkillSummary {
-            id: pin.id.clone(),
-            revision: pin.revision.clone(),
-            origin: pin.origin,
-        }).collect(),
-        automatic_context_off: session.thread.skills_status.as_ref().and_then(|status| status.automatic_context_off),
+        active_skills: session
+            .thread
+            .active_skills
+            .iter()
+            .flatten()
+            .map(|pin| ActiveSkillSummary {
+                id: pin.id.clone(),
+                revision: pin.revision.clone(),
+                origin: pin.origin,
+            })
+            .collect(),
+        automatic_context_off: session
+            .thread
+            .skills_status
+            .as_ref()
+            .and_then(|status| status.automatic_context_off),
     }
 }
 
@@ -473,7 +486,11 @@ async fn forward_chat(
             }
             if first {
                 let key = chat_key(&context, Topic::ChatPersistence, id);
-                if context.event_bus.demand(&Partition::Project, &key).is_some() {
+                if context
+                    .event_bus
+                    .demand(&Partition::Project, &key)
+                    .is_some()
+                {
                     let Some(owner) = context.chat_sessions.owner_guard(id) else {
                         return ForwardExit::Unloaded;
                     };
@@ -582,8 +599,12 @@ async fn forward_chat(
                 }
             }
             let persistence = chat_key(&context, Topic::ChatPersistence, id);
-            if context.event_bus.needs_checkpoint(&Partition::Project, &persistence) {
-                let dirs = crate::files_correction::get_unscoped_project_dirs(context.clone()).await;
+            if context
+                .event_bus
+                .needs_checkpoint(&Partition::Project, &persistence)
+            {
+                let dirs =
+                    crate::files_correction::get_unscoped_project_dirs(context.clone()).await;
                 let locked = session.lock().await;
                 if locked.closed {
                     return ForwardExit::Unloaded;
@@ -725,9 +746,13 @@ async fn forward_chat(
 fn checkpoint_persistence(context: &GlobalContext, session: &ChatSession, key: &TopicKey) {
     if crate::chat::trajectories::is_internal_trace_link_type(session.thread.link_type.as_deref()) {
         // Trace status comes from its own publisher, not a live trajectory writer.
-        context.event_bus.finish_remote_checkpoint(&Partition::Project, key);
+        context
+            .event_bus
+            .finish_remote_checkpoint(&Partition::Project, key);
     } else if !session.publish_persistence_status(context, key, false) {
-        context.event_bus.checkpoint_unavailable(Partition::Project, key.clone());
+        context
+            .event_bus
+            .checkpoint_unavailable(Partition::Project, key.clone());
     }
 }
 
@@ -735,8 +760,7 @@ fn prepare_thread_snapshot(payload: &mut Value) {
     if let Some(thread) = payload.get_mut("thread").and_then(Value::as_object_mut) {
         thread.remove("frozen_request_prefix");
     }
-    payload["engine_instance_id"] =
-        json!(crate::chat::native_decisions::native_engine_identity());
+    payload["engine_instance_id"] = json!(crate::chat::native_decisions::native_engine_identity());
 }
 
 fn project_chat_snapshot(topic: Topic, payload: &Value) -> Value {
@@ -914,13 +938,20 @@ mod tests {
         let app = AppState::from_gcx(gcx.clone()).await;
         let workspace = tempfile::tempdir().unwrap();
         let root = dunce::canonicalize(workspace.path()).unwrap();
-        *app.workspace.documents_state.workspace_folders.lock().unwrap() = vec![root.clone()];
+        *app.workspace
+            .documents_state
+            .workspace_folders
+            .lock()
+            .unwrap() = vec![root.clone()];
         let id = uuid::Uuid::new_v4().to_string();
         let mut live = ChatSession::new(id.clone());
         live.work_project_root = Some(root);
         live.increment_version();
         let session = Arc::new(tokio::sync::Mutex::new(live));
-        gcx.chat_sessions.write().await.insert(id.clone(), session.clone());
+        gcx.chat_sessions
+            .write()
+            .await
+            .insert(id.clone(), session.clone());
         crate::chat::trajectories::wait_live_writer_for_test(&app, &session).await;
 
         let key = chat_key(&gcx, Topic::ChatPersistence, &id);
@@ -935,26 +966,53 @@ mod tests {
             }
         };
         let principal = Principal::new("persistence-reset-test".into());
-        let mut conn = gcx.event_bus.open(principal.clone(), super::super::identity(&gcx)).unwrap();
-        let WireRecord::Control(ControlEnvelope { record: ControlRecord::Hello(hello), .. }) = next(&mut conn).await else {
+        let mut conn = gcx
+            .event_bus
+            .open(principal.clone(), super::super::identity(&gcx))
+            .unwrap();
+        let WireRecord::Control(ControlEnvelope {
+            record: ControlRecord::Hello(hello),
+            ..
+        }) = next(&mut conn).await
+        else {
             panic!("hello first");
         };
-        let control = |request_id, replace, reset| gcx.event_bus.commit_with_fresh_snapshots(
-            &principal,
-            ControlRequest { connection_id: hello.connection_id.clone(), request_id, replace, reset },
-            |_| Ok(Partition::Project),
-            |_| true,
-        ).unwrap();
-        control(1, Some(vec![Interest { topic: key.topic, scope: key.scope.clone(), cursor: None, credits: None }]), None);
+        let control = |request_id, replace, reset| {
+            gcx.event_bus
+                .commit_with_fresh_snapshots(
+                    &principal,
+                    ControlRequest {
+                        connection_id: hello.connection_id.clone(),
+                        request_id,
+                        replace,
+                        reset,
+                    },
+                    |_| Ok(Partition::Project),
+                    |_| true,
+                )
+                .unwrap()
+        };
+        control(
+            1,
+            Some(vec![Interest {
+                topic: key.topic,
+                scope: key.scope.clone(),
+                cursor: None,
+                credits: None,
+            }]),
+            None,
+        );
         assert!(gcx.event_bus.needs_checkpoint(&Partition::Project, &key));
         let _forwarder = tokio_util::task::AbortOnDropHandle::new(tokio::spawn(chats(app)));
         for request_id in 1..=2 {
             if request_id == 2 {
                 control(2, None, Some(vec![key.clone()]));
             }
-            assert!(matches!(next(&mut conn).await, WireRecord::Control(ControlEnvelope {
+            assert!(
+                matches!(next(&mut conn).await, WireRecord::Control(ControlEnvelope {
                 record: ControlRecord::SubscriptionAck(ack), ..
-            }) if ack.request_id == request_id));
+            }) if ack.request_id == request_id)
+            );
             let frame = data(&mut conn).await;
             assert_eq!(frame.topic, Topic::ChatPersistence);
             assert_eq!(frame.data_type, DataType::Snapshot);
@@ -968,7 +1026,9 @@ mod tests {
             let frame = data(&mut conn).await;
             assert_eq!(frame.topic, Topic::ChatPersistence);
             assert_eq!(frame.data_type, DataType::Delta);
-            if frame.payload["saved_version"].as_u64().unwrap_or(0) > saved.payload["saved_version"].as_u64().unwrap() {
+            if frame.payload["saved_version"].as_u64().unwrap_or(0)
+                > saved.payload["saved_version"].as_u64().unwrap()
+            {
                 assert_eq!(frame.payload["status"], "saved");
                 break;
             }
@@ -981,7 +1041,10 @@ mod tests {
         let id = uuid::Uuid::new_v4().to_string();
         let old = Arc::new(tokio::sync::Mutex::new(ChatSession::new(id.clone())));
         let replacement = Arc::new(tokio::sync::Mutex::new(ChatSession::new(id.clone())));
-        gcx.chat_sessions.write().await.insert(id.clone(), old.clone());
+        gcx.chat_sessions
+            .write()
+            .await
+            .insert(id.clone(), old.clone());
         let key = chat_key(&gcx, Topic::ChatPersistence, &id);
         let mut conn = subscribe(&gcx, vec![(key.clone(), None)], true).await;
         let payload = json!({
@@ -990,7 +1053,9 @@ mod tests {
         });
         {
             let mut sessions = gcx.chat_sessions.write().await;
-            gcx.event_bus.reset(Partition::Project, key, &payload).unwrap();
+            gcx.event_bus
+                .reset(Partition::Project, key, &payload)
+                .unwrap();
             sessions.insert(id.clone(), replacement);
         }
         finish_chat_forward(&gcx, &id, &old, ForwardExit::Unloaded).await;
@@ -1023,7 +1088,11 @@ mod tests {
         let app = AppState::from_gcx(gcx.clone()).await;
         let workspace = tempfile::tempdir().unwrap();
         let root = dunce::canonicalize(workspace.path()).unwrap();
-        *app.workspace.documents_state.workspace_folders.lock().unwrap() = vec![root.clone()];
+        *app.workspace
+            .documents_state
+            .workspace_folders
+            .lock()
+            .unwrap() = vec![root.clone()];
         let id = uuid::Uuid::new_v4().to_string();
         let key = chat_key(&gcx, Topic::ChatSkills, &id);
         let mut live = ChatSession::new(id.clone());
@@ -1046,9 +1115,11 @@ mod tests {
             origin: refact_chat_api::SkillActivationOrigin::Slash,
             arguments: "not part of chat.skills".into(),
         };
-        let summary = |id: &str| json!({
-            "id": id, "revision": "exact-revision", "origin": "slash"
-        });
+        let summary = |id: &str| {
+            json!({
+                "id": id, "revision": "exact-revision", "origin": "slash"
+            })
+        };
         for (offset, (pins, summaries)) in [
             (vec![pin("first")], vec![summary("first")]),
             (
@@ -1056,7 +1127,10 @@ mod tests {
                 vec![summary("first"), summary("temporary:second")],
             ),
             (vec![], vec![]),
-        ].into_iter().enumerate() {
+        ]
+        .into_iter()
+        .enumerate()
+        {
             {
                 let mut live = session.lock().await;
                 live.thread.skills_status = Some(refact_chat_api::SkillsStatus {
@@ -1208,10 +1282,15 @@ mod tests {
         }
         assert!(130 * (MIB / 2) > 64 * MIB);
         let session = Arc::new(tokio::sync::Mutex::new(locked));
-        gcx.chat_sessions.write().await.insert(id.clone(), session.clone());
+        gcx.chat_sessions
+            .write()
+            .await
+            .insert(id.clone(), session.clone());
         let mut conn = subscribe(&gcx, vec![(key, None)], true).await;
         let _worker = tokio_util::task::AbortOnDropHandle::new(tokio::spawn(chat_forward(
-            Arc::downgrade(&gcx), id, session.clone(),
+            Arc::downgrade(&gcx),
+            id,
+            session.clone(),
         )));
         let initial = data(&mut conn).await;
         assert_eq!(initial.data_type, DataType::Snapshot);
@@ -1221,7 +1300,9 @@ mod tests {
         assert_eq!(tail.len(), 130);
         assert_eq!(tail[0]["message_id"], "tool-0");
         assert_eq!(tail[129]["message_id"], "tool-129");
-        assert!(tail.iter().all(|row| row["content"] == "" && row["deferred_output"] == true));
+        assert!(tail
+            .iter()
+            .all(|row| row["content"] == "" && row["deferred_output"] == true));
         {
             let mut live = session.lock().await;
             let mut tool = ChatMessage::new("tool".into(), "y".repeat(MIB));
@@ -1230,7 +1311,9 @@ mod tests {
             tool.tool_failed = Some(true);
             live.add_message(tool);
             live.emit(ChatEvent::Ack {
-                client_request_id: "after-large-tool".into(), accepted: true, result: None,
+                client_request_id: "after-large-tool".into(),
+                accepted: true,
+                result: None,
             });
         }
         let message = data(&mut conn).await;
@@ -1251,8 +1334,19 @@ mod tests {
         assert_eq!(ack.payload["seq"], "2");
         assert_eq!(ack.payload["client_request_id"], "after-large-tool");
         let live = session.lock().await;
-        assert_eq!(live.ui_checkpoint().unwrap()["history"]["revision"], revision);
-        assert_eq!(live.messages.last().unwrap().content.content_text_only().len(), MIB);
+        assert_eq!(
+            live.ui_checkpoint().unwrap()["history"]["revision"],
+            revision
+        );
+        assert_eq!(
+            live.messages
+                .last()
+                .unwrap()
+                .content
+                .content_text_only()
+                .len(),
+            MIB
+        );
     }
 
     async fn question_checkpoint(chunked: bool) {

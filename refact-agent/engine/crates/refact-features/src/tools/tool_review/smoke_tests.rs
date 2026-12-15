@@ -293,13 +293,12 @@ async fn pages_get_versions_history_and_anchored_inserts_from_tags_alone() {
 #[tokio::test]
 async fn results_stay_compact_and_declare_only_the_files_they_quote() {
     let f = Fixture::new().await;
-    f
-        .message(
-            ReviewToolKind::Open,
-            json!({"base":f.oids[0],"head":f.oids[1]}),
-        )
-        .await
-        .unwrap();
+    f.message(
+        ReviewToolKind::Open,
+        json!({"base":f.oids[0],"head":f.oids[1]}),
+    )
+    .await
+    .unwrap();
 
     let added = f
         .call(ReviewToolKind::Finding, json!({"title":"b jumps","body":"b is now 20.","path":"tracked.py","lines":"2","severity":"high"}))

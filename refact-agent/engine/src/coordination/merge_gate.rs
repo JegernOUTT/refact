@@ -409,7 +409,9 @@ pub(crate) fn required_commands_check(
                     scope: format!("integrated:{requested_by}"),
                 },
             );
-            let mut runner = SystemEvidenceRunner { gcx };
+            let mut runner = SystemEvidenceRunner {
+                gcx,
+            };
             let mut ran = Vec::new();
             let mut last = None;
             for (index, (command, authority)) in planned.into_iter().enumerate() {
@@ -548,22 +550,33 @@ pub(crate) async fn target_requirements(
     target: &str,
 ) -> Result<TargetChecks, String> {
     let policy = format!("{LANDING_POLICY_PATH} at {} for {target}", short(commit));
-    let listed = git_in(repository, &["ls-tree", "--name-only", commit, "--", LANDING_POLICY_PATH])
-        .await
-        .map_err(|error| format!("could not read the landing policy of `{target}` at {commit}: {error}"))?;
+    let listed = git_in(
+        repository,
+        &["ls-tree", "--name-only", commit, "--", LANDING_POLICY_PATH],
+    )
+    .await
+    .map_err(|error| {
+        format!("could not read the landing policy of `{target}` at {commit}: {error}")
+    })?;
     if listed.is_empty() {
         return Ok(TargetChecks {
             commands: Vec::new(),
             policy,
         });
     }
-    let text = git_in(repository, &["show", &format!("{commit}:{LANDING_POLICY_PATH}")])
-        .await
-        .map_err(|error| format!("could not read {policy}: {error}"))?;
+    let text = git_in(
+        repository,
+        &["show", &format!("{commit}:{LANDING_POLICY_PATH}")],
+    )
+    .await
+    .map_err(|error| format!("could not read {policy}: {error}"))?;
     let commands = parse_target_requirements(&text, target).map_err(|error| {
         format!("{policy} is not a valid landing policy, so nothing lands on `{target}` until it is fixed: {error}")
     })?;
-    Ok(TargetChecks { commands, policy })
+    Ok(TargetChecks {
+        commands,
+        policy,
+    })
 }
 
 fn short(commit: &str) -> &str {
@@ -573,9 +586,16 @@ fn short(commit: &str) -> &str {
 /// The commit a local branch points at, resolved as `refs/heads/<branch>` so a tag or another ref
 /// with the same short name never stands in for the branch the merge lands on.
 async fn resolve_commit(repository: &Path, branch: &str) -> Result<String, MergeGateError> {
-    git_in(repository, &["rev-parse", "--verify", &format!("refs/heads/{branch}^{{commit}}")])
-        .await
-        .map_err(|error| MergeGateError::Merge(format!("cannot resolve branch {branch}: {error}")))
+    git_in(
+        repository,
+        &[
+            "rev-parse",
+            "--verify",
+            &format!("refs/heads/{branch}^{{commit}}"),
+        ],
+    )
+    .await
+    .map_err(|error| MergeGateError::Merge(format!("cannot resolve branch {branch}: {error}")))
 }
 
 /// What the target requires right now, read at its current head.
@@ -656,8 +676,16 @@ where
     F: FnOnce(PathBuf, Option<String>) -> Fut,
     Fut: Future<Output = Option<MergeVerification>>,
 {
-    merge_under_lease_with(gate, service, worktree_id, request, pre_merge, None, verify_merged_tree)
-        .await
+    merge_under_lease_with(
+        gate,
+        service,
+        worktree_id,
+        request,
+        pre_merge,
+        None,
+        verify_merged_tree,
+    )
+    .await
 }
 
 /// Lands a candidate on a protected target only if `required` passes on the exact tree the
@@ -758,7 +786,10 @@ fn integrated_failure(command: String, output_tail: String) -> MergeVerification
 }
 
 /// The candidate's branch head as an exact commit id.
-async fn candidate_head(service: &WorktreeService, worktree_id: &str) -> Result<String, MergeGateError> {
+async fn candidate_head(
+    service: &WorktreeService,
+    worktree_id: &str,
+) -> Result<String, MergeGateError> {
     let branch = service
         .get_worktree(worktree_id)
         .await
@@ -788,12 +819,26 @@ async fn check_integrated_tree(
     let no_hooks = crate::worktrees::git::NO_HOOKS;
     git_in(
         &repository,
-        &["-c", no_hooks, "worktree", "add", "--detach", &path_arg, &pin.target_head],
+        &[
+            "-c",
+            no_hooks,
+            "worktree",
+            "add",
+            "--detach",
+            &path_arg,
+            &pin.target_head,
+        ],
     )
     .await
-    .map_err(|error| MergeGateError::Merge(format!("could not build the integrated tree: {error}")))?;
-    let (verification, tree) =
-        match git_in(&path, &["-c", no_hooks, "merge", "--squash", &pin.source_head]).await {
+    .map_err(|error| {
+        MergeGateError::Merge(format!("could not build the integrated tree: {error}"))
+    })?;
+    let (verification, tree) = match git_in(
+        &path,
+        &["-c", no_hooks, "merge", "--squash", &pin.source_head],
+    )
+    .await
+    {
         Ok(_) => match git_in(&path, &["write-tree"]).await {
             Ok(tree) => (required(path, target).await, Some(tree)),
             Err(error) => (integrated_failure("git write-tree".into(), error), None),
@@ -1488,7 +1533,8 @@ mod tests {
         let service = protected_service(&temp, &source);
         let (gate, _leases) = shared_gate(&Uuid::new_v4().to_string()).await;
         let (id, root) =
-            worktree_with_commit(&service, "refact/chat/dirty", "migrations/001_a.sql", "a\n").await;
+            worktree_with_commit(&service, "refact/chat/dirty", "migrations/001_a.sql", "a\n")
+                .await;
         std::fs::write(root.join("migrations/002_b.sql"), "b\n").unwrap();
         let outcome = land_protected(
             &gate,
@@ -1504,11 +1550,17 @@ mod tests {
         .await;
         match outcome {
             Err(MergeGateError::IntegratedCheckFailed(check)) => {
-                assert_eq!(check.output_tail, "2 migrations", "the dirty file was part of the check")
+                assert_eq!(
+                    check.output_tail, "2 migrations",
+                    "the dirty file was part of the check"
+                )
             }
             other => panic!("the failing uncommitted change must refuse the landing: {other:?}"),
         }
-        assert!(!source.join("migrations").exists(), "nothing reached the target");
+        assert!(
+            !source.join("migrations").exists(),
+            "nothing reached the target"
+        );
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -1518,8 +1570,13 @@ mod tests {
         init_repo(&source);
         let service = protected_service(&temp, &source);
         let (gate, _leases) = shared_gate(&Uuid::new_v4().to_string()).await;
-        let (id, root) =
-            worktree_with_commit(&service, "refact/chat/moving", "migrations/001_a.sql", "a\n").await;
+        let (id, root) = worktree_with_commit(
+            &service,
+            "refact/chat/moving",
+            "migrations/001_a.sql",
+            "a\n",
+        )
+        .await;
         let late = root.clone();
         let outcome = land_protected(
             &gate,
@@ -1552,8 +1609,13 @@ mod tests {
         init_repo(&source);
         let service = protected_service(&temp, &source);
         let (gate, _leases) = shared_gate(&Uuid::new_v4().to_string()).await;
-        let (id, _) =
-            worktree_with_commit(&service, "refact/chat/stale-target", "migrations/001_a.sql", "a\n").await;
+        let (id, _) = worktree_with_commit(
+            &service,
+            "refact/chat/stale-target",
+            "migrations/001_a.sql",
+            "a\n",
+        )
+        .await;
         let target = source.clone();
         let outcome = land_protected(
             &gate,
@@ -1588,8 +1650,13 @@ mod tests {
         init_repo(&source);
         let service = protected_service(&temp, &source);
         let (gate, _leases) = shared_gate(&Uuid::new_v4().to_string()).await;
-        let (id, root) =
-            worktree_with_commit(&service, "refact/chat/dirty-target", "migrations/001_a.sql", "a\n").await;
+        let (id, root) = worktree_with_commit(
+            &service,
+            "refact/chat/dirty-target",
+            "migrations/001_a.sql",
+            "a\n",
+        )
+        .await;
         std::fs::write(root.join("notes.txt"), "uncommitted\n").unwrap();
         let source_head = run_git(&root, &["rev-parse", "HEAD"]);
         std::fs::write(source.join("file.txt"), "target edit\n").unwrap();
@@ -1608,7 +1675,11 @@ mod tests {
         .unwrap();
         assert_eq!(landed.response.status, "dirty_baseline", "{landed:?}");
         assert!(!landed.response.merged);
-        assert_eq!(run_git(&root, &["rev-parse", "HEAD"]), source_head, "the source was not committed");
+        assert_eq!(
+            run_git(&root, &["rev-parse", "HEAD"]),
+            source_head,
+            "the source was not committed"
+        );
         assert!(root.join("notes.txt").exists());
         assert!(!run_git(&root, &["status", "--porcelain"]).trim().is_empty());
     }
@@ -1619,8 +1690,13 @@ mod tests {
         let source = temp.path().join("repo");
         init_repo(&source);
         let service = protected_service(&temp, &source);
-        let (id, root) =
-            worktree_with_commit(&service, "refact/chat/wrong-tree", "migrations/001_a.sql", "a\n").await;
+        let (id, root) = worktree_with_commit(
+            &service,
+            "refact/chat/wrong-tree",
+            "migrations/001_a.sql",
+            "a\n",
+        )
+        .await;
         let target_head = run_git(&source, &["rev-parse", "main"]).trim().to_string();
         let pin = MergePin {
             source_head: run_git(&root, &["rev-parse", "HEAD"]).trim().to_string(),
@@ -1636,8 +1712,17 @@ mod tests {
             .await
             .unwrap_err();
         assert!(error.contains("not the checked tree"), "{error}");
-        assert_eq!(run_git(&source, &["rev-parse", "main"]).trim(), target_head, "nothing landed");
-        assert!(run_git(&source, &["status", "--porcelain"]).trim().is_empty(), "the target was cleaned up");
+        assert_eq!(
+            run_git(&source, &["rev-parse", "main"]).trim(),
+            target_head,
+            "nothing landed"
+        );
+        assert!(
+            run_git(&source, &["status", "--porcelain"])
+                .trim()
+                .is_empty(),
+            "the target was cleaned up"
+        );
     }
 
     #[cfg(unix)]
@@ -1649,8 +1734,13 @@ mod tests {
         init_repo(&source);
         let service = protected_service(&temp, &source);
         let (gate, _leases) = shared_gate(&Uuid::new_v4().to_string()).await;
-        let (id, _) =
-            worktree_with_commit(&service, "refact/chat/hooked", "migrations/001_a.sql", "a\n").await;
+        let (id, _) = worktree_with_commit(
+            &service,
+            "refact/chat/hooked",
+            "migrations/001_a.sql",
+            "a\n",
+        )
+        .await;
         let hooks = source.join(".git/hooks");
         std::fs::create_dir_all(&hooks).unwrap();
         // `--no-verify` would skip only the first; the last amends the commit after it was made.
@@ -1666,14 +1756,27 @@ mod tests {
             std::fs::write(&hook, format!("#!/bin/sh\n{body}")).unwrap();
             std::fs::set_permissions(&hook, std::fs::Permissions::from_mode(0o755)).unwrap();
         }
-        let landed = land_protected(&gate, &service, &id, merge_request(), one_migration(), nothing_verified)
-            .await
-            .unwrap();
+        let landed = land_protected(
+            &gate,
+            &service,
+            &id,
+            merge_request(),
+            one_migration(),
+            nothing_verified,
+        )
+        .await
+        .unwrap();
         assert!(landed.response.merged, "{landed:?}");
         let files = run_git(&source, &["ls-tree", "-r", "--name-only", "main"]);
         for unchecked in ["hooked.txt", "prepared.txt", "amended.txt"] {
-            assert!(!files.contains(unchecked), "the landed tree is the checked tree: {files}");
-            assert!(!source.join(unchecked).exists(), "no hook ran for the protected commit");
+            assert!(
+                !files.contains(unchecked),
+                "the landed tree is the checked tree: {files}"
+            );
+            assert!(
+                !source.join(unchecked).exists(),
+                "no hook ran for the protected commit"
+            );
         }
         assert!(files.contains("migrations/001_a.sql"), "{files}");
     }
@@ -1681,15 +1784,26 @@ mod tests {
     #[test]
     fn a_landing_policy_protects_only_the_targets_it_names() {
         let policy = "protected_targets:\n  main:\n    required_checks:\n      - cargo check\n      - ' cargo test '\n";
-        assert_eq!(parse_target_requirements(policy, "main").unwrap(), vec!["cargo check", "cargo test"]);
-        assert!(parse_target_requirements(policy, "feature").unwrap().is_empty(), "an unnamed target is advisory");
+        assert_eq!(
+            parse_target_requirements(policy, "main").unwrap(),
+            vec!["cargo check", "cargo test"]
+        );
+        assert!(
+            parse_target_requirements(policy, "feature")
+                .unwrap()
+                .is_empty(),
+            "an unnamed target is advisory"
+        );
         for broken in [
             "protected_targets:\n  main:\n    required_checks: []\n",
             "protected_targets:\n  main:\n    required_checks: ['  ']\n",
             "protected:\n  main:\n    required_checks: [cargo check]\n",
             "protected_targets: [\n",
         ] {
-            assert!(parse_target_requirements(broken, "main").is_err(), "{broken}");
+            assert!(
+                parse_target_requirements(broken, "main").is_err(),
+                "{broken}"
+            );
         }
     }
 
@@ -1705,16 +1819,35 @@ mod tests {
         );
         let service = protected_service(&temp, &source);
         let (gate, _leases) = shared_gate(&Uuid::new_v4().to_string()).await;
-        let (id, _) =
-            worktree_with_commit(&service, "refact/chat/weaken", LANDING_POLICY_PATH, "protected_targets: {}\n").await;
+        let (id, _) = worktree_with_commit(
+            &service,
+            "refact/chat/weaken",
+            LANDING_POLICY_PATH,
+            "protected_targets: {}\n",
+        )
+        .await;
         let target_head = run_git(&source, &["rev-parse", "main"]);
 
-        let unchecked = merge_under_lease(&gate, &service, &id, merge_request(), None, nothing_verified)
-            .await
-            .unwrap_err()
-            .to_string();
-        assert!(unchecked.contains("protected target") && unchecked.contains("`test -f file.txt`"), "{unchecked}");
-        assert_eq!(run_git(&source, &["rev-parse", "main"]), target_head, "nothing landed");
+        let unchecked = merge_under_lease(
+            &gate,
+            &service,
+            &id,
+            merge_request(),
+            None,
+            nothing_verified,
+        )
+        .await
+        .unwrap_err()
+        .to_string();
+        assert!(
+            unchecked.contains("protected target") && unchecked.contains("`test -f file.txt`"),
+            "{unchecked}"
+        );
+        assert_eq!(
+            run_git(&source, &["rev-parse", "main"]),
+            target_head,
+            "nothing landed"
+        );
 
         let seen = Arc::new(std::sync::Mutex::new(None));
         let observed = seen.clone();
@@ -1722,15 +1855,40 @@ mod tests {
             *observed.lock().unwrap() = Some(target);
             Box::pin(async { verification(VerificationStage::Integrated, false) })
         });
-        let refused = land_protected(&gate, &service, &id, merge_request(), check, nothing_verified)
-            .await
-            .unwrap_err();
-        assert!(matches!(refused, MergeGateError::IntegratedCheckFailed(_)), "{refused}");
+        let refused = land_protected(
+            &gate,
+            &service,
+            &id,
+            merge_request(),
+            check,
+            nothing_verified,
+        )
+        .await
+        .unwrap_err();
+        assert!(
+            matches!(refused, MergeGateError::IntegratedCheckFailed(_)),
+            "{refused}"
+        );
         let target = seen.lock().unwrap().clone().expect("the check ran");
-        assert_eq!(target.commands, vec!["test -f file.txt"], "the target's policy, not the candidate's");
-        assert!(target.policy.starts_with(LANDING_POLICY_PATH), "{}", target.policy);
-        assert_eq!(run_git(&source, &["rev-parse", "main"]), target_head, "nothing landed");
-        assert!(!run_git(&source, &["worktree", "list"]).contains("refact-integrated"), "the scratch checkout is gone");
+        assert_eq!(
+            target.commands,
+            vec!["test -f file.txt"],
+            "the target's policy, not the candidate's"
+        );
+        assert!(
+            target.policy.starts_with(LANDING_POLICY_PATH),
+            "{}",
+            target.policy
+        );
+        assert_eq!(
+            run_git(&source, &["rev-parse", "main"]),
+            target_head,
+            "nothing landed"
+        );
+        assert!(
+            !run_git(&source, &["worktree", "list"]).contains("refact-integrated"),
+            "the scratch checkout is gone"
+        );
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -1746,22 +1904,54 @@ mod tests {
         );
         let service = protected_service(&temp, &source);
         let (gate, _leases) = shared_gate(&Uuid::new_v4().to_string()).await;
-        let (id, _) =
-            worktree_with_commit(&service, "refact/chat/tagged", "migrations/001_a.sql", "a\n").await;
+        let (id, _) = worktree_with_commit(
+            &service,
+            "refact/chat/tagged",
+            "migrations/001_a.sql",
+            "a\n",
+        )
+        .await;
         let target_head = run_git(&source, &["rev-parse", "refs/heads/main"]);
 
-        let refused = merge_under_lease(&gate, &service, &id, merge_request(), None, nothing_verified)
-            .await
-            .unwrap_err()
-            .to_string();
-        assert!(refused.contains("protected target") && refused.contains("`test -f file.txt`"), "{refused}");
-        assert_eq!(run_git(&source, &["rev-parse", "refs/heads/main"]), target_head, "nothing landed");
+        let refused = merge_under_lease(
+            &gate,
+            &service,
+            &id,
+            merge_request(),
+            None,
+            nothing_verified,
+        )
+        .await
+        .unwrap_err()
+        .to_string();
+        assert!(
+            refused.contains("protected target") && refused.contains("`test -f file.txt`"),
+            "{refused}"
+        );
+        assert_eq!(
+            run_git(&source, &["rev-parse", "refs/heads/main"]),
+            target_head,
+            "nothing landed"
+        );
 
-        let landed = land_protected(&gate, &service, &id, merge_request(), one_migration(), nothing_verified)
-            .await
-            .unwrap();
-        assert!(landed.response.merged, "the checked landing is held to the branch, not the tag: {landed:?}");
-        let files = run_git(&source, &["ls-tree", "-r", "--name-only", "refs/heads/main"]);
+        let landed = land_protected(
+            &gate,
+            &service,
+            &id,
+            merge_request(),
+            one_migration(),
+            nothing_verified,
+        )
+        .await
+        .unwrap();
+        assert!(
+            landed.response.merged,
+            "the checked landing is held to the branch, not the tag: {landed:?}"
+        );
+        let files = run_git(
+            &source,
+            &["ls-tree", "-r", "--name-only", "refs/heads/main"],
+        );
         assert!(files.contains("migrations/001_a.sql"), "{files}");
     }
 
@@ -1777,17 +1967,35 @@ mod tests {
         );
         let service = protected_service(&temp, &source);
         let (gate, _leases) = shared_gate(&Uuid::new_v4().to_string()).await;
-        let (id, root) =
-            worktree_with_commit(&service, "refact/chat/tagged", "migrations/001_a.sql", "a\n").await;
+        let (id, root) = worktree_with_commit(
+            &service,
+            "refact/chat/tagged",
+            "migrations/001_a.sql",
+            "a\n",
+        )
+        .await;
         let candidate = run_git(&root, &["rev-parse", "HEAD"]);
         run_git(&source, &["tag", "main", candidate.trim()]);
         run_git(&source, &["tag", "refact/chat/tagged", "HEAD~1"]);
 
-        let landed = land_protected(&gate, &service, &id, merge_request(), one_migration(), nothing_verified)
-            .await
-            .unwrap();
-        assert!(landed.response.merged, "the landing follows the branches, not the tags: {landed:?}");
-        let files = run_git(&source, &["ls-tree", "-r", "--name-only", "refs/heads/main"]);
+        let landed = land_protected(
+            &gate,
+            &service,
+            &id,
+            merge_request(),
+            one_migration(),
+            nothing_verified,
+        )
+        .await
+        .unwrap();
+        assert!(
+            landed.response.merged,
+            "the landing follows the branches, not the tags: {landed:?}"
+        );
+        let files = run_git(
+            &source,
+            &["ls-tree", "-r", "--name-only", "refs/heads/main"],
+        );
         assert!(files.contains("migrations/001_a.sql"), "{files}");
     }
 
@@ -1799,8 +2007,13 @@ mod tests {
         commit_file(&source, LANDING_POLICY_PATH, "protected_targets: [\n");
         let service = protected_service(&temp, &source);
         let (gate, _leases) = shared_gate(&Uuid::new_v4().to_string()).await;
-        let (id, root) =
-            worktree_with_commit(&service, "refact/chat/policy", "migrations/001_a.sql", "a\n").await;
+        let (id, root) = worktree_with_commit(
+            &service,
+            "refact/chat/policy",
+            "migrations/001_a.sql",
+            "a\n",
+        )
+        .await;
         std::fs::write(root.join("notes.txt"), "uncommitted\n").unwrap();
         let source_head = run_git(&root, &["rev-parse", "HEAD"]);
         let refused = land_protected(
@@ -1818,7 +2031,11 @@ mod tests {
         .unwrap_err()
         .to_string();
         assert!(refused.contains("not a valid landing policy"), "{refused}");
-        assert_eq!(run_git(&root, &["rev-parse", "HEAD"]), source_head, "the source was not committed");
+        assert_eq!(
+            run_git(&root, &["rev-parse", "HEAD"]),
+            source_head,
+            "the source was not committed"
+        );
         assert!(root.join("notes.txt").exists());
     }
 
@@ -1939,22 +2156,53 @@ mod tests {
             Arc::new(crate::tool_jobs::scope::ScopeCoordinator::default()),
         );
         let (gate, _leases) = shared_gate(&Uuid::new_v4().to_string()).await;
-        let (failing, failing_root) =
-            worktree_with_commit(&service, "refact/chat/early-bad", "migrations/001_a.sql", "a\n").await;
+        let (failing, failing_root) = worktree_with_commit(
+            &service,
+            "refact/chat/early-bad",
+            "migrations/001_a.sql",
+            "a\n",
+        )
+        .await;
         commit_file(&failing_root, "migrations/002_a.sql", "a2\n");
-        let (passing, _) =
-            worktree_with_commit(&service, "refact/chat/late-good", "migrations/001_b.sql", "b\n").await;
+        let (passing, _) = worktree_with_commit(
+            &service,
+            "refact/chat/late-good",
+            "migrations/001_b.sql",
+            "b\n",
+        )
+        .await;
         let target_head = run_git(&source, &["rev-parse", "main"]);
 
-        let refused = land_protected(&gate, &service, &failing, merge_request(), one_migration(), nothing_verified)
-            .await
-            .unwrap_err();
-        assert!(matches!(refused, MergeGateError::IntegratedCheckFailed(_)), "{refused}");
-        assert_eq!(run_git(&source, &["rev-parse", "main"]), target_head, "the failing arrival changed nothing");
+        let refused = land_protected(
+            &gate,
+            &service,
+            &failing,
+            merge_request(),
+            one_migration(),
+            nothing_verified,
+        )
+        .await
+        .unwrap_err();
+        assert!(
+            matches!(refused, MergeGateError::IntegratedCheckFailed(_)),
+            "{refused}"
+        );
+        assert_eq!(
+            run_git(&source, &["rev-parse", "main"]),
+            target_head,
+            "the failing arrival changed nothing"
+        );
 
-        let landed = land_protected(&gate, &service, &passing, merge_request(), one_migration(), nothing_verified)
-            .await
-            .unwrap();
+        let landed = land_protected(
+            &gate,
+            &service,
+            &passing,
+            merge_request(),
+            one_migration(),
+            nothing_verified,
+        )
+        .await
+        .unwrap();
         assert!(landed.response.merged, "{landed:?}");
         let files = run_git(&source, &["ls-tree", "-r", "--name-only", "main"]);
         assert!(files.contains("migrations/001_b.sql"), "{files}");

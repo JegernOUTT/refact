@@ -32,10 +32,7 @@ pub struct SkillsConfig {
     pub workflows: std::collections::BTreeMap<String, Vec<String>>,
 }
 
-pub async fn load_skills_config(
-    app: &AppState,
-    projects: &[std::path::PathBuf],
-) -> SkillsConfig {
+pub async fn load_skills_config(app: &AppState, projects: &[std::path::PathBuf]) -> SkillsConfig {
     for dir in projects.iter().rev() {
         if let Some(config) = read_skills_config(dir, ".refact/skills.yaml").await {
             return config;
@@ -69,12 +66,19 @@ pub(crate) async fn expand_skill_includes(
         };
         include_count += 1;
         if include_count > MAX_INCLUDES {
-            return Err(format!("Skill companion include limit exceeded ({MAX_INCLUDES})"));
+            return Err(format!(
+                "Skill companion include limit exceeded ({MAX_INCLUDES})"
+            ));
         }
         let content = match source {
             SkillCompanions::Directory(dir) => load_skill_linked_file(dir, path).await,
-            SkillCompanions::Embedded(id) => super::skills::builtin::load_reference(id, path).map(str::to_owned),
-        }.ok_or_else(|| format!("Skill companion '{path}' is unreadable, oversized, or outside the pack"))?;
+            SkillCompanions::Embedded(id) => {
+                super::skills::builtin::load_reference(id, path).map(str::to_owned)
+            }
+        }
+        .ok_or_else(|| {
+            format!("Skill companion '{path}' is unreadable, oversized, or outside the pack")
+        })?;
         included_bytes += content.len();
         if included_bytes > 48 * 1024 {
             return Err("Combined skill companion context exceeds 48 KiB".into());
@@ -87,7 +91,9 @@ pub(crate) async fn expand_skill_includes(
     Ok((lines.join("\n"), provenance))
 }
 
-pub(crate) fn model_index_text(indices: &[crate::ext::skills::SkillIndex]) -> (String, Vec<String>) {
+pub(crate) fn model_index_text(
+    indices: &[crate::ext::skills::SkillIndex],
+) -> (String, Vec<String>) {
     let mut offered = Vec::new();
     let mut text =
         "## Available skills\nBefore specialized work, choose the closest guide and call native `activate_skill` with its exact name. These are headers, not loaded instructions. Skip guides already supplied; add others only as the task changes.\n"

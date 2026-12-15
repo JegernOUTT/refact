@@ -64,7 +64,8 @@ fn sweep_dead_roots_except(current_root: Option<&Path>) {
         };
         // By name: the current root is stored resolved, while entries are spelled under temp_dir.
         if !name.starts_with(ROOT_PREFIX)
-            || current_root.is_some_and(|path| path.file_name() == Some(entry.file_name().as_os_str()))
+            || current_root
+                .is_some_and(|path| path.file_name() == Some(entry.file_name().as_os_str()))
         {
             continue;
         }

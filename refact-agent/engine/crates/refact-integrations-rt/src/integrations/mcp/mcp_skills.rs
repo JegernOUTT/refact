@@ -991,7 +991,8 @@ mod tests {
             std::fs::write(
                 dir.join(format!("{MODE}.yaml")),
                 format!("schema_version: 1\nid: {MODE}\ntitle: {MODE}\nallow_mcp: {allow}\n"),
-            ).unwrap();
+            )
+            .unwrap();
             commit_project_registry(&f.app.gcx, project).await;
         }
         let held_a = hold_registry_loads(&f.app.gcx, &a);
@@ -1002,7 +1003,9 @@ mod tests {
             timeout(
                 Duration::from_secs(5),
                 refresh_chat_skills_for_generation(&f.app, &f.chat, None, Some(MODEL)),
-            ).await.expect("generation waited for a held registry reload");
+            )
+            .await
+            .expect("generation waited for a held registry reload");
         };
         {
             let mut live = f.chat.lock().await;
@@ -1012,7 +1015,11 @@ mod tests {
         let before = f.methods().await;
         refresh().await;
         assert!(!f.chat.lock().await.skill_model_index.contains(ID));
-        assert_eq!(f.methods().await, before, "B must not borrow A's MCP permission");
+        assert_eq!(
+            f.methods().await,
+            before,
+            "B must not borrow A's MCP permission"
+        );
 
         f.chat.lock().await.work_project_root = Some(a);
         refresh().await;
@@ -1024,7 +1031,11 @@ mod tests {
         f.chat.lock().await.thread.mode = "NO_TOOLS".into();
         refresh().await;
         assert!(!f.chat.lock().await.skill_model_index.contains(ID));
-        assert_eq!(f.methods().await, after, "NO_TOOLS must not list MCP skills");
+        assert_eq!(
+            f.methods().await,
+            after,
+            "NO_TOOLS must not list MCP skills"
+        );
         held_a.close();
         held_b.close();
     }

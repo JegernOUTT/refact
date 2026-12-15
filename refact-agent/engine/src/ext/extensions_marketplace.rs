@@ -1344,16 +1344,33 @@ pub async fn installed_skill_scopes(
 ) -> HashMap<String, Vec<String>> {
     use crate::ext::config_dirs::{get_skill_roots, CommandSource};
     let roots = get_skill_roots(app.clone(), scope).await;
-    crate::ext::skills::resolve_skills(&roots).await.indices().into_iter().filter_map(|item| {
-        let scope = match item.source {
-            CommandSource::GlobalClaude | CommandSource::GlobalRefact | CommandSource::GlobalAgents => "global",
-            CommandSource::ProjectClaude(_) | CommandSource::ProjectRefact(_) | CommandSource::ProjectAgents(_) => "local",
-            CommandSource::BuiltinRefact => return None,
-            CommandSource::InstalledPlugin(_) => "plugin",
-            CommandSource::AdditionalSkills { project, .. } => if project.is_some() { "local" } else { "global" },
-        };
-        Some((item.name, vec![scope.to_string()]))
-    }).collect()
+    crate::ext::skills::resolve_skills(&roots)
+        .await
+        .indices()
+        .into_iter()
+        .filter_map(|item| {
+            let scope = match item.source {
+                CommandSource::GlobalClaude
+                | CommandSource::GlobalRefact
+                | CommandSource::GlobalAgents => "global",
+                CommandSource::ProjectClaude(_)
+                | CommandSource::ProjectRefact(_)
+                | CommandSource::ProjectAgents(_) => "local",
+                CommandSource::BuiltinRefact => return None,
+                CommandSource::InstalledPlugin(_) => "plugin",
+                CommandSource::AdditionalSkills {
+                    project, ..
+                } => {
+                    if project.is_some() {
+                        "local"
+                    } else {
+                        "global"
+                    }
+                }
+            };
+            Some((item.name, vec![scope.to_string()]))
+        })
+        .collect()
 }
 
 pub async fn installed_scopes_by_kind(
@@ -1806,11 +1823,18 @@ pub async fn prepare_resolved_install(
     Ok((stage, review))
 }
 
-pub(super) fn skill_install_base(app: &AppState, project: &Path, scope: &str) -> Result<PathBuf, String> {
+pub(super) fn skill_install_base(
+    app: &AppState,
+    project: &Path,
+    scope: &str,
+) -> Result<PathBuf, String> {
     let base = match scope {
-        "global" => dunce::canonicalize(&app.paths.config_dir).map_err(|_| "Invalid install scope")?,
+        "global" => {
+            dunce::canonicalize(&app.paths.config_dir).map_err(|_| "Invalid install scope")?
+        }
         "local" if project.is_absolute() => dunce::canonicalize(project)
-            .map_err(|_| "Invalid project root")?.join(".refact"),
+            .map_err(|_| "Invalid project root")?
+            .join(".refact"),
         _ => return Err("Invalid scope or no project root".into()),
     };
     check_skill_base(&base, scope)?;
@@ -1891,7 +1915,13 @@ pub async fn promote_skill(
     let app = app.clone();
     tokio::spawn(async move {
         let _boundary = if stage.upstream_update {
-            Some(app.integrations.skill_review_stages.activation_boundary.lock().await)
+            Some(
+                app.integrations
+                    .skill_review_stages
+                    .activation_boundary
+                    .lock()
+                    .await,
+            )
         } else {
             None
         };

@@ -30,12 +30,9 @@ tools: [python]
     .unwrap();
     let other = dir.path().join("other");
     std::fs::create_dir(&other).unwrap();
-    *app.gcx.documents_state.workspace_folders.lock().unwrap() =
-        vec![other.clone(), root.clone()];
-    crate::yaml_configs::customization_registry::invalidate_all_registry_caches(
-        app.gcx.clone(),
-    )
-    .await;
+    *app.gcx.documents_state.workspace_folders.lock().unwrap() = vec![other.clone(), root.clone()];
+    crate::yaml_configs::customization_registry::invalidate_all_registry_caches(app.gcx.clone())
+        .await;
     let scope_root = dunce::canonicalize(&root).unwrap();
     crate::yaml_configs::customization_registry::tests::commit_project_registry(
         &app.gcx,

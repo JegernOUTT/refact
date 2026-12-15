@@ -1001,11 +1001,7 @@ fn set_planner_instructions_preview<'a>(
                     (!old.is_empty()).then(|| json!(old)),
                     Some(json!(content)),
                 ),
-                item(
-                    "read by",
-                    None,
-                    Some(json!("the task planner")),
-                ),
+                item("read by", None, Some(json!("the task planner"))),
             ],
             scope: Some(format!("task {}", meta.name)),
             class: EngineClass::Change,

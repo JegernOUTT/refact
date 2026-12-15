@@ -16,8 +16,11 @@ async fn app() -> AppState {
 async fn app_with_workspace() -> (AppState, tempfile::TempDir) {
     let workspace = tempfile::tempdir().unwrap();
     let app = app().await;
-    *app.workspace.documents_state.workspace_folders.lock().unwrap() =
-        vec![workspace.path().to_path_buf()];
+    *app.workspace
+        .documents_state
+        .workspace_folders
+        .lock()
+        .unwrap() = vec![workspace.path().to_path_buf()];
     (app, workspace)
 }
 
@@ -79,9 +82,6 @@ fn assert_ack(events: &[ChatEvent], id: &str, accepted: bool, payload: Value) {
     assert_eq!(acks, [(accepted, Some(payload))]);
 }
 
-
-
-
 #[tokio::test]
 async fn live_stop_revokes_while_native_job_poll_is_held() {
     use crate::supervision::authority::{chat_is_supervised, test_native_job_owner};
@@ -115,7 +115,12 @@ async fn live_stop_revokes_while_native_job_poll_is_held() {
     );
     assert!(chat_is_supervised(chat_id).unwrap());
     assert!(!cancel.load(Ordering::SeqCst));
-    assert_ack(&drain(&mut events), "refused-stop", false, json!({"error":"native approval guard is not valid for this command"}));
+    assert_ack(
+        &drain(&mut events),
+        "refused-stop",
+        false,
+        json!({"error":"native approval guard is not valid for this command"}),
+    );
 
     let (entered_tx, entered_rx) = tokio::sync::oneshot::channel();
     let (release_tx, release_rx) = std::sync::mpsc::channel();
@@ -134,7 +139,10 @@ async fn live_stop_revokes_while_native_job_poll_is_held() {
     });
     let observed = tokio::time::timeout(DEADLOCK_BOUND, async {
         entered_rx.await.ok()?;
-        let response = router.oneshot(stop(chat_id, abort(request_id))).await.unwrap();
+        let response = router
+            .oneshot(stop(chat_id, abort(request_id)))
+            .await
+            .unwrap();
         Some((
             response_json(response).await,
             drain(&mut events),
@@ -161,10 +169,7 @@ async fn live_stop_revokes_while_native_job_poll_is_held() {
         error.starts_with("Aborted:"),
         "unexpected fence error: {error}"
     );
-
-
 }
-
 
 #[tokio::test]
 async fn live_stop_cancels_and_acks_with_real_runner_recovery_and_required_save_blocked() {
@@ -290,10 +295,24 @@ async fn live_stop_cancels_and_acks_with_real_runner_recovery_and_required_save_
         response_json(response).await,
         (StatusCode::OK, json!({"status":"aborted"})),
     );
-    assert_eq!(read_trajectory(&canonical_path).await["pending_deliveries"][0]["wake"], true);
+    assert_eq!(
+        read_trajectory(&canonical_path).await["pending_deliveries"][0]["wake"],
+        true
+    );
     drop(save_guard);
     crate::chat::trajectories::wait_live_writer_for_test(&app, &session).await;
-    assert!(session.lock().await.persistence_source.as_ref().unwrap().status().saved_version.unwrap() >= cancelled_version);
+    assert!(
+        session
+            .lock()
+            .await
+            .persistence_source
+            .as_ref()
+            .unwrap()
+            .status()
+            .saved_version
+            .unwrap()
+            >= cancelled_version
+    );
     let saved = read_trajectory(&canonical_path).await;
     assert_eq!(saved["pending_deliveries"][0]["id"], "chat-delivery");
     assert_eq!(saved["pending_deliveries"][0]["wake"], false);
@@ -313,10 +332,21 @@ async fn live_stop_cancels_and_acks_with_real_runner_recovery_and_required_save_
     );
     assert!(!next_cancel.load(Ordering::SeqCst));
     assert_eq!(
-        session.lock().await.draft_message.as_ref().unwrap().message_id,
+        session
+            .lock()
+            .await
+            .draft_message
+            .as_ref()
+            .unwrap()
+            .message_id,
         next_draft,
     );
-    assert_ack(&drain(&mut events), request_id, true, json!({"duplicate":true}));
+    assert_ack(
+        &drain(&mut events),
+        request_id,
+        true,
+        json!({"duplicate":true}),
+    );
 
     drop(registry_guard);
     assert_eq!(
@@ -351,7 +381,9 @@ async fn stop_keeps_live_child_and_does_not_overwrite_an_external_snapshot() {
         "isTitleGenerated": true,
         "include_project_info": true
     });
-    tokio::fs::write(&path, trajectory.to_string()).await.unwrap();
+    tokio::fs::write(&path, trajectory.to_string())
+        .await
+        .unwrap();
     let session = get_or_create_session_with_trajectory(app.clone(), &app.chat.sessions, chat_id)
         .await
         .unwrap();
@@ -368,7 +400,9 @@ async fn stop_keeps_live_child_and_does_not_overwrite_an_external_snapshot() {
         "test",
         true,
     )]);
-    tokio::fs::write(&path, trajectory.to_string()).await.unwrap();
+    tokio::fs::write(&path, trajectory.to_string())
+        .await
+        .unwrap();
 
     let response = crate::http::routers::make_refact_http_server(app)
         .oneshot(stop(chat_id, abort("passive-stop")))
@@ -433,12 +467,18 @@ async fn live_stop_keeps_guard_refusals_and_leaves_the_runner_untouched() {
 
     let runner_cancel = Arc::new(AtomicBool::new(false));
     session.lock().await.runner_lease = Some(("runner".into(), runner_cancel.clone()));
-    let response = router.oneshot(stop(chat_id, abort("runner"))).await.unwrap();
+    let response = router
+        .oneshot(stop(chat_id, abort("runner")))
+        .await
+        .unwrap();
     assert_eq!(
         response_json(response).await,
-        (StatusCode::CONFLICT, json!({
-            "detail":"Background runner owns this conversation; use the parent conversation or agent lifecycle controls"
-        })),
+        (
+            StatusCode::CONFLICT,
+            json!({
+                "detail":"Background runner owns this conversation; use the parent conversation or agent lifecycle controls"
+            })
+        ),
     );
     assert!(
         drain(&mut events).is_empty(),
@@ -480,7 +520,10 @@ async fn stop_in_a_companion_does_not_release_a_planner_pause() {
     let mut state = session.lock().await;
     assert!(state.planner_paused());
     assert_eq!(state.planner_pause_revision, pause_revision);
-    assert!(state.start_stream().is_none(), "planner hold still controls execution");
+    assert!(
+        state.start_stream().is_none(),
+        "planner hold still controls execution"
+    );
 }
 
 #[tokio::test]

@@ -350,7 +350,8 @@ pub(crate) async fn execution_owner(
         Some(root) => {
             let root = root.clone();
             crate::owned::blocking(move || {
-                std::fs::canonicalize(root).map_err(|e| format!("scheduler project unavailable: {e}"))
+                std::fs::canonicalize(root)
+                    .map_err(|e| format!("scheduler project unavailable: {e}"))
             })
             .await?
         }
@@ -405,7 +406,10 @@ pub(crate) async fn execution_owner(
         // Spawned once the registry lock is released, with the guard that forgets the start
         // already in it: a start whose task never runs (dropped at once by this spawn, or later by
         // its runtime shutting down) leaves no entry behind either.
-        let forget = ForgetStart { key, id };
+        let forget = ForgetStart {
+            key,
+            id,
+        };
         place.spawn(open_and_publish(forget, max_runs));
     }
     crate::owned::wait(started).await
@@ -471,7 +475,8 @@ struct ForgetStart {
 impl Drop for ForgetStart {
     fn drop(&mut self) {
         let mut owners = owners().lock().unwrap_or_else(|e| e.into_inner());
-        if matches!(owners.get(&self.key), Some(OwnerSlot::Starting(start)) if start.id == self.id) {
+        if matches!(owners.get(&self.key), Some(OwnerSlot::Starting(start)) if start.id == self.id)
+        {
             owners.remove(&self.key);
         }
     }
@@ -558,7 +563,14 @@ mod tests {
     /// The arrival and the release of the first caller for a key held at admission.
     type AdmissionHold = (
         PathBuf,
-        Arc<Mutex<Option<(tokio::sync::oneshot::Sender<()>, tokio::sync::oneshot::Receiver<()>)>>>,
+        Arc<
+            Mutex<
+                Option<(
+                    tokio::sync::oneshot::Sender<()>,
+                    tokio::sync::oneshot::Receiver<()>,
+                )>,
+            >,
+        >,
     );
 
     static POINT_HOOKS: Mutex<Vec<(u64, PointHook)>> = Mutex::new(Vec::new());
@@ -583,8 +595,13 @@ mod tests {
     fn install<T: 'static>(list: &'static Mutex<Vec<(u64, T)>>, hook: T) -> Installed<T> {
         static NEXT: AtomicU64 = AtomicU64::new(0);
         let id = NEXT.fetch_add(1, Ordering::Relaxed);
-        list.lock().unwrap_or_else(|e| e.into_inner()).push((id, hook));
-        Installed { id, list }
+        list.lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .push((id, hook));
+        Installed {
+            id,
+            list,
+        }
     }
 
     fn installed<T: Clone>(list: &Mutex<Vec<(u64, T)>>) -> Vec<T> {
@@ -776,7 +793,9 @@ mod tests {
         gcx
     }
 
-    fn owner_of(gcx: &SharedGlobalContext) -> tokio::task::JoinHandle<Result<Arc<ExecutionOwner>, String>> {
+    fn owner_of(
+        gcx: &SharedGlobalContext,
+    ) -> tokio::task::JoinHandle<Result<Arc<ExecutionOwner>, String>> {
         let gcx = gcx.clone();
         tokio::spawn(async move { execution_owner(&gcx).await })
     }
@@ -796,7 +815,10 @@ mod tests {
     }
 
     fn starting(key: &Path) -> bool {
-        matches!(owners().lock().unwrap().get(key), Some(OwnerSlot::Starting(_)))
+        matches!(
+            owners().lock().unwrap().get(key),
+            Some(OwnerSlot::Starting(_))
+        )
     }
 
     /// Whether the registry has neither an owner nor a start for `key`.
@@ -842,7 +864,11 @@ mod tests {
             Some(true),
             "the journal open blocked the async worker"
         );
-        assert_eq!(opens.count(), 1, "the project's journal opened more than once");
+        assert_eq!(
+            opens.count(),
+            1,
+            "the project's journal opened more than once"
+        );
         let again = tokio::time::timeout(WATCHDOG, execution_owner(&held_gcx))
             .await
             .expect("watchdog: the retry never got the owner")
@@ -935,7 +961,10 @@ mod tests {
             .await
             .expect("watchdog: the caller never registered its start");
         });
-        assert!(starting(&root), "the unpolled start is registered until its task goes");
+        assert!(
+            starting(&root),
+            "the unpolled start is registered until its task goes"
+        );
         drop(first);
         assert!(vacant(&root), "a start that never ran outlived its task");
         assert_eq!(opens.count(), 0, "the dropped start ran");
@@ -973,9 +1002,19 @@ mod tests {
         caller.abort();
         let _ = joined(caller).await;
         settle_while_held(&gcx, opens.releaser()).await;
-        assert!(vacant(&root), "the start outlived the shutdown that settled it, or published an owner");
-        assert_eq!(commits.count(), 0, "the start committed for an engine that shut down");
-        assert_eq!(execution_owner(&gcx).await.err(), Some(SHUTTING_DOWN.to_string()));
+        assert!(
+            vacant(&root),
+            "the start outlived the shutdown that settled it, or published an owner"
+        );
+        assert_eq!(
+            commits.count(),
+            0,
+            "the start committed for an engine that shut down"
+        );
+        assert_eq!(
+            execution_owner(&gcx).await.err(),
+            Some(SHUTTING_DOWN.to_string())
+        );
         let fresh = project_gcx(project.path()).await;
         tokio::time::timeout(WATCHDOG, execution_owner(&fresh))
             .await
@@ -1002,9 +1041,15 @@ mod tests {
         settle_while_held(&gcx, committed.releaser()).await;
         let owner = ready(&root)
             .expect("the settle returned before the committed start published its owner");
-        let got = joined(caller).await.unwrap().expect("the committed start failed");
+        let got = joined(caller)
+            .await
+            .unwrap()
+            .expect("the committed start failed");
         assert!(Arc::ptr_eq(&got, &owner));
-        assert_eq!(execution_owner(&gcx).await.err(), Some(SHUTTING_DOWN.to_string()));
+        assert_eq!(
+            execution_owner(&gcx).await.err(),
+            Some(SHUTTING_DOWN.to_string())
+        );
     }
 
     /// A caller that passed the shutdown check and was still resolving its project when its
@@ -1029,8 +1074,15 @@ mod tests {
             joined(caller).await.unwrap().err(),
             Some(SHUTTING_DOWN.to_string())
         );
-        assert!(vacant(&root), "a start was registered after its engine settled its starts");
-        assert_eq!(opens.count(), 0, "the project's journal opened after its engine shut down");
+        assert!(
+            vacant(&root),
+            "a start was registered after its engine settled its starts"
+        );
+        assert_eq!(
+            opens.count(),
+            0,
+            "the project's journal opened after its engine shut down"
+        );
     }
 
     /// The same for an engine without a project: no session owner is published for an engine
@@ -1051,7 +1103,10 @@ mod tests {
             joined(caller).await.unwrap().err(),
             Some(SHUTTING_DOWN.to_string())
         );
-        assert!(vacant(&key), "a session owner was published after its engine settled its starts");
+        assert!(
+            vacant(&key),
+            "a session owner was published after its engine settled its starts"
+        );
     }
 
     /// A test process keeps private automation runtime state under its temporary root (relocated

@@ -21,8 +21,7 @@ pub fn clear_current_context(
     messages: &[ChatMessage],
     model: &crate::caps::BaseModelRecord,
 ) -> Result<(), String> {
-    clear_model_paths(gcx, model, context_source_paths(messages))
-        .map_err(|error| error.to_string())
+    clear_model_paths(gcx, model, context_source_paths(messages)).map_err(|error| error.to_string())
 }
 
 pub(crate) fn context_source_paths(messages: &[ChatMessage]) -> impl Iterator<Item = &Path> {
@@ -30,11 +29,17 @@ pub(crate) fn context_source_paths(messages: &[ChatMessage]) -> impl Iterator<It
 }
 
 pub(crate) fn launch_source_paths(message: &ChatMessage) -> Vec<&Path> {
-    let Some(source) = message.extra.get("launch_context_source") else { return Vec::new() };
+    let Some(source) = message.extra.get("launch_context_source") else {
+        return Vec::new();
+    };
     match source["type"].as_str() {
         Some("task_doc") => source["path"].as_str().map(Path::new).into_iter().collect(),
-        Some("memory_ref") => source["sources"].as_array().into_iter().flatten()
-            .filter_map(|source| source["path"].as_str().map(Path::new)).collect(),
+        Some("memory_ref") => source["sources"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(|source| source["path"].as_str().map(Path::new))
+            .collect(),
         _ => Vec::new(),
     }
 }
@@ -44,12 +49,20 @@ pub(crate) fn clear_model_paths<'a>(
     model: &crate::caps::BaseModelRecord,
     paths: impl IntoIterator<Item = &'a Path>,
 ) -> Result<(), PathCheckError> {
-    check_paths(gcx, &crate::privacy::records::provider_destination(&model.id), paths)
+    check_paths(
+        gcx,
+        &crate::privacy::records::provider_destination(&model.id),
+        paths,
+    )
 }
 
 impl LaunchScope {
     pub fn clear(&self, gcx: &Arc<GlobalContext>, messages: &[ChatMessage]) -> Result<(), String> {
-        let parent = self.caller.model.as_ref().ok_or("launch destination unavailable")?;
+        let parent = self
+            .caller
+            .model
+            .as_ref()
+            .ok_or("launch destination unavailable")?;
         for model in [parent, &self.child_model] {
             clear_current_context(gcx, messages, model)?;
         }
@@ -57,7 +70,11 @@ impl LaunchScope {
     }
 
     fn clear_path(&self, gcx: &Arc<GlobalContext>, path: &Path) -> Result<(), String> {
-        let parent = self.caller.model.as_ref().ok_or("launch destination unavailable")?;
+        let parent = self
+            .caller
+            .model
+            .as_ref()
+            .ok_or("launch destination unavailable")?;
         for model in [parent, &self.child_model] {
             clear_model_paths(gcx, model, [path]).map_err(|error| match error {
                 PathCheckError::Denied(message) | PathCheckError::Refused(message) => {
@@ -1280,7 +1297,9 @@ mod tests {
         let gcx = crate::global_context::tests::make_test_gcx().await;
         let root = tempfile::tempdir().unwrap();
         authorize_workspace(&gcx, root.path());
-        let parent = (0..2_000).map(|index| msg(&format!("parent-{index}"), "user", "parent context")).collect::<Vec<_>>();
+        let parent = (0..2_000)
+            .map(|index| msg(&format!("parent-{index}"), "user", "parent context"))
+            .collect::<Vec<_>>();
         let spec = LaunchSpec {
             custom_instructions: Some("Never modify files.".into()),
             ..Default::default()
@@ -1311,7 +1330,6 @@ mod tests {
             let result = resolve_launch_spec(gcx.clone(), &spec, &parent).await;
             assert!(result.skipped.is_empty(), "{:?}", result.skipped);
             assert!(result.estimated_tokens < 100);
-
         }
     }
 
@@ -1345,8 +1363,6 @@ mod tests {
             )
         );
     }
-
-
 
     #[tokio::test]
     async fn fresh_and_completed_prefix_are_distinct_without_copying_parent_control() {
@@ -1883,10 +1899,15 @@ mod tests {
         // The path is inside the authorized project scope, so the privacy policy
         // — not the scope gate — must be what rejects it.
         authorize_workspace(&gcx, temp.path());
-        crate::privacy::save_privacy_policy(gcx.clone(), refact_privacy::PrivacyPolicy {
-            blocked: vec!["*.env".into()],
-            ..Default::default()
-        }).await.unwrap();
+        crate::privacy::save_privacy_policy(
+            gcx.clone(),
+            refact_privacy::PrivacyPolicy {
+                blocked: vec!["*.env".into()],
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
         let spec = LaunchSpec {
             context_entries: vec![LaunchContextEntry::FileRange {
                 path: blocked.to_string_lossy().to_string(),

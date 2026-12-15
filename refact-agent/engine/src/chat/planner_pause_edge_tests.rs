@@ -51,7 +51,8 @@ impl BuddyEventSink for EventSink {
         }
     }
 
-    async fn add_diagnostic(&self, _diagnostic: refact_buddy_core::diagnostics::DiagnosticContext) {}
+    async fn add_diagnostic(&self, _diagnostic: refact_buddy_core::diagnostics::DiagnosticContext) {
+    }
 
     async fn report_error(
         &self,

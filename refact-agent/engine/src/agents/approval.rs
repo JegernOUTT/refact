@@ -236,7 +236,10 @@ pub async fn request_with_parking(
     };
     let agent_id = target.work_id.clone();
     let child_chat_id = target.chat_id.clone();
-    let child_session = app.chat.sessions.committed_session(&child_chat_id)
+    let child_session = app
+        .chat
+        .sessions
+        .committed_session(&child_chat_id)
         .ok_or("child session unavailable for approval")?;
     let parent_session = app
         .chat
@@ -264,7 +267,12 @@ pub async fn request_with_parking(
     };
     let (parent_thread, escalate) = {
         let parent = parent_session.lock().await;
-        if parent.closed || !app.chat.sessions.is_committed_owner(&target.parent_id, &parent_session) {
+        if parent.closed
+            || !app
+                .chat
+                .sessions
+                .is_committed_owner(&target.parent_id, &parent_session)
+        {
             return Err("parent session changed before approval".into());
         }
         let resolved = resolved.as_deref().filter(|_| {
@@ -393,7 +401,8 @@ pub async fn request_with_parking(
     target.set_waiting(app, true).await?;
     user::show_waiting(app, &target, &child_session, escalate).await?;
     if escalate {
-        pending_guard.question_id = user::ask(app, &pending, &parent_session, &agent_id, &notice).await?;
+        pending_guard.question_id =
+            user::ask(app, &pending, &parent_session, &agent_id, &notice).await?;
     }
     #[cfg(test)]
     if let Ok((entered, release)) = BEFORE_PARENT_APPROVAL_NOTICE.try_with(Clone::clone) {
@@ -488,8 +497,14 @@ pub async fn request_with_parking(
         return Err("approval execution scope changed while awaiting decision".into());
     }
     current.check(&pending)?;
-    if !app.chat.sessions.is_committed_owner(&child_chat_id, &child_session)
-        || !app.chat.sessions.is_committed_owner(&target.parent_id, &parent_session)
+    if !app
+        .chat
+        .sessions
+        .is_committed_owner(&child_chat_id, &child_session)
+        || !app
+            .chat
+            .sessions
+            .is_committed_owner(&target.parent_id, &parent_session)
     {
         return Err("approval session ownership changed while awaiting decision".into());
     }
@@ -500,12 +515,20 @@ pub async fn request_with_parking(
             entered.notify_one();
             release.notified().await;
         }
-        let pin_child = || app.chat.sessions.owner_guard(&child_chat_id)
-            .filter(|owner| owner.is_owner(&child_session))
-            .ok_or("child session changed before recording approval");
-        let pin_parent = || app.chat.sessions.owner_guard(&target.parent_id)
-            .filter(|owner| owner.is_owner(&parent_session))
-            .ok_or("parent session changed before recording approval");
+        let pin_child = || {
+            app.chat
+                .sessions
+                .owner_guard(&child_chat_id)
+                .filter(|owner| owner.is_owner(&child_session))
+                .ok_or("child session changed before recording approval")
+        };
+        let pin_parent = || {
+            app.chat
+                .sessions
+                .owner_guard(&target.parent_id)
+                .filter(|owner| owner.is_owner(&parent_session))
+                .ok_or("parent session changed before recording approval")
+        };
         {
             let mut session = child_session.lock().await;
             let _child = pin_child()?;
@@ -815,7 +838,11 @@ pub mod tests {
         .await;
         Arc::get_mut(&mut gcx).unwrap().hooks_config.enabled = enabled;
         *gcx.documents_state.workspace_folders.lock().unwrap() = vec![dir.path().into()];
-        crate::yaml_configs::customization_registry::tests::commit_project_registry(&gcx, dir.path()).await;
+        crate::yaml_configs::customization_registry::tests::commit_project_registry(
+            &gcx,
+            dir.path(),
+        )
+        .await;
         let mut shell_policy = crate::tools::shell_gate::ShellGatePolicy::default();
         shell_policy.execution.foreground_timeout_secs = 20;
         crate::tools::shell_gate::save_policy(gcx.clone(), &shell_policy)
@@ -1161,7 +1188,6 @@ pub mod tests {
             .contains("already exists"));
     }
 
-
     #[tokio::test]
     async fn dropped_approval_cancels_its_parked_execution_and_pending_request() {
         let fixture = fixture().await;
@@ -1316,33 +1342,56 @@ pub mod tests {
         let writer = app.chat.sessions.write().await;
         tokio::time::timeout(Duration::from_secs(5), async {
             assert!(super::dangerous_confirmation_enabled(app, "parent").await);
-            let target = super::super::approval_target::ApprovalTarget::resolve(app, &fixture.agent_id)
-                .await
-                .unwrap();
+            let target =
+                super::super::approval_target::ApprovalTarget::resolve(app, &fixture.agent_id)
+                    .await
+                    .unwrap();
             assert_eq!(target.generation, fixture.generation);
             target.set_waiting(app, true).await.unwrap();
-            super::user::show_waiting(app, &target, &child, true).await.unwrap();
-            assert_eq!(child.lock().await.runtime.state, SessionState::WaitingUserInput);
+            super::user::show_waiting(app, &target, &child, true)
+                .await
+                .unwrap();
+            assert_eq!(
+                child.lock().await.runtime.state,
+                SessionState::WaitingUserInput
+            );
             assert!(child.lock().await.messages.iter().any(|message| {
-                message.content.content_text_only().contains("Waiting for user command approval")
+                message
+                    .content
+                    .content_text_only()
+                    .contains("Waiting for user command approval")
             }));
             target.set_waiting(app, false).await.unwrap();
-            assert_eq!(child.lock().await.runtime.state, SessionState::ExecutingTools);
-        }).await.expect("approval checks must not wait for the global session writer");
+            assert_eq!(
+                child.lock().await.runtime.state,
+                SessionState::ExecutingTools
+            );
+        })
+        .await
+        .expect("approval checks must not wait for the global session writer");
         drop(writer);
 
         let target = super::super::approval_target::ApprovalTarget::resolve(app, &fixture.agent_id)
             .await
             .unwrap();
         let replacement = Arc::new(Mutex::new(ChatSession::new(child_id.clone())));
-        app.chat.sessions.write().await.insert(child_id, replacement.clone());
+        app.chat
+            .sessions
+            .write()
+            .await
+            .insert(child_id, replacement.clone());
         assert!(target.set_waiting(app, true).await.is_err());
         let before = child.lock().await.messages.len();
-        assert!(super::user::show_waiting(app, &target, &child, true).await.is_err());
+        assert!(super::user::show_waiting(app, &target, &child, true)
+            .await
+            .is_err());
         assert_eq!(child.lock().await.messages.len(), before);
         assert!(replacement.lock().await.messages.is_empty());
         assert_eq!(replacement.lock().await.runtime.state, SessionState::Idle);
-        assert_eq!(child.lock().await.runtime.state, SessionState::ExecutingTools);
+        assert_eq!(
+            child.lock().await.runtime.state,
+            SessionState::ExecutingTools
+        );
         parent.lock().await.thread.auto_approve_dangerous_commands = false;
         assert!(!super::dangerous_confirmation_enabled(app, "parent").await);
     }

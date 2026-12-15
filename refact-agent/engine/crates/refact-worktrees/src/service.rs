@@ -59,13 +59,20 @@ fn list_cache_generation() -> u64 {
 }
 
 pub trait RegistryPublicationObserver: std::fmt::Debug + Send + Sync {
-    fn needs_publication(&self, _project: &Path, _registry: &WorktreeRegistry) -> Result<bool, String> {
+    fn needs_publication(
+        &self,
+        _project: &Path,
+        _registry: &WorktreeRegistry,
+    ) -> Result<bool, String> {
         Ok(true)
     }
 
     /// Publish before the rename; return a rollback to run on rename failure under the same fence.
-    fn before_publish(&self, project: &Path, registry: &WorktreeRegistry)
-        -> Result<Option<Box<dyn FnOnce()>>, String>;
+    fn before_publish(
+        &self,
+        project: &Path,
+        registry: &WorktreeRegistry,
+    ) -> Result<Option<Box<dyn FnOnce()>>, String>;
 }
 
 #[derive(Debug, Default)]
@@ -85,7 +92,10 @@ pub struct RegistryRevision {
 impl RegistryRevision {
     #[cfg(feature = "test-support")]
     pub fn hold_publication_for_test(&self) -> tokio::sync::RwLockWriteGuard<'_, ()> {
-        self.generation.publication.try_write().expect("registry publication is unheld")
+        self.generation
+            .publication
+            .try_write()
+            .expect("registry publication is unheld")
     }
 
     pub fn changes(&self) -> tokio::sync::watch::Receiver<u64> {
@@ -113,7 +123,8 @@ impl PartialEq for RegistryRevision {
 impl Eq for RegistryRevision {}
 
 fn registry_generation(cache_dir: &Path) -> Arc<RegistryGeneration> {
-    static GENERATIONS: OnceLock<Mutex<HashMap<PathBuf, Weak<RegistryGeneration>>>> = OnceLock::new();
+    static GENERATIONS: OnceLock<Mutex<HashMap<PathBuf, Weak<RegistryGeneration>>>> =
+        OnceLock::new();
     let mut generations = GENERATIONS
         .get_or_init(|| Mutex::new(HashMap::new()))
         .lock()
@@ -182,8 +193,18 @@ struct RegistryPublicationPause {
 #[cfg(test)]
 impl RegistryPublicationPause {
     fn wait(&self) {
-        self.entered.lock().unwrap().take().unwrap().send(()).unwrap();
-        self.release.lock().unwrap().recv_timeout(Duration::from_secs(10)).unwrap();
+        self.entered
+            .lock()
+            .unwrap()
+            .take()
+            .unwrap()
+            .send(())
+            .unwrap();
+        self.release
+            .lock()
+            .unwrap()
+            .recv_timeout(Duration::from_secs(10))
+            .unwrap();
     }
 }
 
@@ -1169,7 +1190,8 @@ impl WorktreeService {
                 }
             }
         };
-        self.include_source_branches(response, include_branches).await
+        self.include_source_branches(response, include_branches)
+            .await
     }
 
     pub async fn list_worktrees_fresh(
@@ -1178,7 +1200,8 @@ impl WorktreeService {
     ) -> Result<WorktreeListResponse, String> {
         let registry = self.load_registry_unlocked().await?;
         let response = self.compute_worktree_list(registry).await?;
-        self.include_source_branches(response, include_branches).await
+        self.include_source_branches(response, include_branches)
+            .await
     }
 
     async fn include_source_branches(
@@ -1199,7 +1222,10 @@ impl WorktreeService {
         Ok(response)
     }
 
-    async fn compute_worktree_list(&self, registry: WorktreeRegistry) -> Result<WorktreeListResponse, String> {
+    async fn compute_worktree_list(
+        &self,
+        registry: WorktreeRegistry,
+    ) -> Result<WorktreeListResponse, String> {
         let records = Arc::new(registry.records);
         let mut source_common_dirs: HashMap<PathBuf, PathBuf> = HashMap::new();
         for record in records.iter() {
@@ -2413,7 +2439,11 @@ impl WorktreeService {
             let head_of = |branch: &str| {
                 git::run_git(
                     &record.meta.source_workspace_root,
-                    &["rev-parse", "--verify", &format!("refs/heads/{branch}^{{commit}}")],
+                    &[
+                        "rev-parse",
+                        "--verify",
+                        &format!("refs/heads/{branch}^{{commit}}"),
+                    ],
                 )
                 .map(|head| head.trim().to_string())
             };
@@ -2598,7 +2628,10 @@ impl WorktreeService {
         ))
         .trim()
         .to_string();
-        if pin.as_ref().is_some_and(|pin| pin.source_head != source_oid) {
+        if pin
+            .as_ref()
+            .is_some_and(|pin| pin.source_head != source_oid)
+        {
             return Err(guard.fail(format!(
                 "Source branch '{source_branch}' moved after its integrated check; nothing was landed"
             )));
@@ -3830,8 +3863,15 @@ impl WorktreeService {
 
     async fn load_registry_unlocked(&self) -> Result<WorktreeRegistry, String> {
         let generation = registry_generation(&self.cache_dir);
-        let observer = generation.privacy_observer.lock().unwrap().as_ref().and_then(Weak::upgrade);
-        let Some(observer) = observer else { return self.read_registry().await };
+        let observer = generation
+            .privacy_observer
+            .lock()
+            .unwrap()
+            .as_ref()
+            .and_then(Weak::upgrade);
+        let Some(observer) = observer else {
+            return self.read_registry().await;
+        };
         loop {
             let revision = generation.value.load(Ordering::SeqCst);
             let registry = self.read_registry().await?;
@@ -5035,7 +5075,10 @@ mod worktree_registry_tests {
         std::fs::create_dir(&source).unwrap();
         let service = WorktreeService::new(temp.path().join("cache"), source).unwrap();
         let registry = service.load_registry().await.unwrap();
-        service.compare_and_save_registry(&registry, &registry).await.unwrap();
+        service
+            .compare_and_save_registry(&registry, &registry)
+            .await
+            .unwrap();
         let index = service.registry_path();
         let published_bytes = std::fs::read(&index).unwrap();
         // Keep the same registry value but distinguish the committed bytes from the staged file.
@@ -5052,7 +5095,9 @@ mod worktree_registry_tests {
         });
         let publisher = service.clone();
         let publication = tokio::spawn(REGISTRY_PREPARATION_PAUSE.scope(pause, async move {
-            publisher.compare_and_save_registry(&registry, &registry).await
+            publisher
+                .compare_and_save_registry(&registry, &registry)
+                .await
         }));
         tokio::time::timeout(Duration::from_secs(10), entered_rx)
             .await
@@ -5065,7 +5110,10 @@ mod worktree_registry_tests {
         publication.await.unwrap().unwrap();
         assert!(before.try_read_current().is_none());
         assert_eq!(std::fs::read(&index).unwrap(), published_bytes);
-        assert_eq!(std::fs::read(index.with_extension("json.bak")).unwrap(), committed);
+        assert_eq!(
+            std::fs::read(index.with_extension("json.bak")).unwrap(),
+            committed
+        );
     }
 
     #[tokio::test]
@@ -5073,21 +5121,37 @@ mod worktree_registry_tests {
         #[derive(Debug, Default)]
         struct Mappings(Mutex<HashMap<PathBuf, PathBuf>>);
         impl RegistryPublicationObserver for Mappings {
-            fn before_publish(&self, _: &Path, registry: &WorktreeRegistry) -> Result<Option<Box<dyn FnOnce()>>, String> {
+            fn before_publish(
+                &self,
+                _: &Path,
+                registry: &WorktreeRegistry,
+            ) -> Result<Option<Box<dyn FnOnce()>>, String> {
                 let mut mappings = self.0.lock().unwrap();
                 for record in &registry.records {
-                    mappings.insert(record.meta.root.clone(), record.meta.source_workspace_root.clone());
+                    mappings.insert(
+                        record.meta.root.clone(),
+                        record.meta.source_workspace_root.clone(),
+                    );
                 }
                 Ok(None)
             }
         }
 
-        fn barrier() -> (Arc<RegistryPublicationPause>, tokio::sync::oneshot::Receiver<()>, std::sync::mpsc::Sender<()>) {
+        fn barrier() -> (
+            Arc<RegistryPublicationPause>,
+            tokio::sync::oneshot::Receiver<()>,
+            std::sync::mpsc::Sender<()>,
+        ) {
             let (entered_tx, entered) = tokio::sync::oneshot::channel();
             let (release, release_rx) = std::sync::mpsc::channel();
-            (Arc::new(RegistryPublicationPause {
-                entered: Mutex::new(Some(entered_tx)), release: Mutex::new(release_rx),
-            }), entered, release)
+            (
+                Arc::new(RegistryPublicationPause {
+                    entered: Mutex::new(Some(entered_tx)),
+                    release: Mutex::new(release_rx),
+                }),
+                entered,
+                release,
+            )
         }
 
         let temp = tempfile::tempdir().unwrap();
@@ -5101,16 +5165,25 @@ mod worktree_registry_tests {
         let (before_pause, before, rename) = barrier();
         let (after_pause, after, finish) = barrier();
         let publisher = service.clone();
-        let publication = tokio::spawn(REGISTRY_BEFORE_RENAME_PAUSE.scope(before_pause,
+        let publication = tokio::spawn(REGISTRY_BEFORE_RENAME_PAUSE.scope(
+            before_pause,
             REGISTRY_DURABILITY_PAUSE.scope(after_pause, async move {
-                publisher.create_worktree(CreateWorktreeRequest::default()).await
+                publisher
+                    .create_worktree(CreateWorktreeRequest::default())
+                    .await
             }),
         ));
-        tokio::time::timeout(Duration::from_secs(10), before).await.unwrap().unwrap();
+        tokio::time::timeout(Duration::from_secs(10), before)
+            .await
+            .unwrap()
+            .unwrap();
         let before_rename = service.load_registry().await.unwrap();
         let protected_before_rename = mappings.0.lock().unwrap().clone();
         rename.send(()).unwrap();
-        tokio::time::timeout(Duration::from_secs(10), after).await.unwrap().unwrap();
+        tokio::time::timeout(Duration::from_secs(10), after)
+            .await
+            .unwrap()
+            .unwrap();
         let observed = service.load_registry().await.unwrap();
         let protected_when_visible = mappings.0.lock().unwrap().clone();
         finish.send(()).unwrap();
@@ -5120,9 +5193,15 @@ mod worktree_registry_tests {
         assert_eq!(observed.records.len(), 1);
         let meta = &observed.records[0].meta;
         assert_eq!(meta.root, created.worktree.meta.root);
-        assert_eq!(protected_when_visible.get(&meta.root), Some(&meta.source_workspace_root),
-            "registry reader observed a checkout without its protecting privacy mapping");
-        assert_eq!(protected_before_rename.get(&meta.root), Some(&meta.source_workspace_root));
+        assert_eq!(
+            protected_when_visible.get(&meta.root),
+            Some(&meta.source_workspace_root),
+            "registry reader observed a checkout without its protecting privacy mapping"
+        );
+        assert_eq!(
+            protected_before_rename.get(&meta.root),
+            Some(&meta.source_workspace_root)
+        );
     }
 
     #[tokio::test]
@@ -5130,9 +5209,17 @@ mod worktree_registry_tests {
         #[derive(Debug, Default)]
         struct Mappings(Arc<Mutex<Vec<PathBuf>>>);
         impl RegistryPublicationObserver for Mappings {
-            fn before_publish(&self, _: &Path, registry: &WorktreeRegistry) -> Result<Option<Box<dyn FnOnce()>>, String> {
+            fn before_publish(
+                &self,
+                _: &Path,
+                registry: &WorktreeRegistry,
+            ) -> Result<Option<Box<dyn FnOnce()>>, String> {
                 let mappings = self.0.clone();
-                let next = registry.records.iter().map(|record| record.meta.root.clone()).collect();
+                let next = registry
+                    .records
+                    .iter()
+                    .map(|record| record.meta.root.clone())
+                    .collect();
                 let prior = std::mem::replace(&mut *mappings.lock().unwrap(), next);
                 Ok(Some(Box::new(move || *mappings.lock().unwrap() = prior)))
             }
@@ -5149,19 +5236,28 @@ mod worktree_registry_tests {
         let (entered_tx, entered) = tokio::sync::oneshot::channel();
         let (release, release_rx) = std::sync::mpsc::channel();
         let pause = Arc::new(RegistryPublicationPause {
-            entered: Mutex::new(Some(entered_tx)), release: Mutex::new(release_rx),
+            entered: Mutex::new(Some(entered_tx)),
+            release: Mutex::new(release_rx),
         });
         let publisher = service.clone();
         let publication = tokio::spawn(REGISTRY_BEFORE_RENAME_PAUSE.scope(pause, async move {
-            publisher.create_worktree(CreateWorktreeRequest::default()).await
+            publisher
+                .create_worktree(CreateWorktreeRequest::default())
+                .await
         }));
-        tokio::time::timeout(Duration::from_secs(10), entered).await.unwrap().unwrap();
+        tokio::time::timeout(Duration::from_secs(10), entered)
+            .await
+            .unwrap()
+            .unwrap();
         assert_eq!(mappings.0.lock().unwrap().len(), 1);
         // A file cannot be renamed onto a directory; preparation and the observer already ran.
         std::fs::create_dir(service.registry_path()).unwrap();
         release.send(()).unwrap();
         let error = publication.await.unwrap().unwrap_err();
-        assert!(error.contains("Failed to publish registry without removing previous index"), "{error}");
+        assert!(
+            error.contains("Failed to publish registry without removing previous index"),
+            "{error}"
+        );
         assert!(mappings.0.lock().unwrap().is_empty());
     }
 
@@ -5269,11 +5365,17 @@ mod worktree_registry_tests {
             .await
             .unwrap()
             .unwrap();
-        assert!(!service.registry_path().exists(), "publisher has not renamed the index");
+        assert!(
+            !service.registry_path().exists(),
+            "publisher has not renamed the index"
+        );
         publication.abort();
         assert!(publication.await.unwrap_err().is_cancelled());
         assert_eq!(before, registry_revision(&service.cache_dir));
-        assert!(before.try_read_current().is_none(), "publisher owns the latch before rename");
+        assert!(
+            before.try_read_current().is_none(),
+            "publisher owns the latch before rename"
+        );
         release_tx.send(()).unwrap();
         let _published =
             tokio::time::timeout(Duration::from_secs(10), service.registry_write_lock())
@@ -5283,8 +5385,13 @@ mod worktree_registry_tests {
         assert!(service.registry_path().is_file());
         assert_eq!(service.load_registry().await.unwrap(), expected);
         assert_ne!(before, registry_revision(&service.cache_dir));
-        assert!(before.try_read_current().is_none(), "publication invalidates the old token");
-        assert!(registry_revision(&service.cache_dir).try_read_current().is_some());
+        assert!(
+            before.try_read_current().is_none(),
+            "publication invalidates the old token"
+        );
+        assert!(registry_revision(&service.cache_dir)
+            .try_read_current()
+            .is_some());
     }
 
     #[tokio::test]
@@ -8075,12 +8182,27 @@ mod worktree_registry_tests {
             run_git(&root, &["commit", "-m", name]);
         }
         let on_branch = (meta.clone(), None);
-        assert_eq!(service.validate_worktree_meta_for_runner(&meta, Progress).await.unwrap(), on_branch);
-        assert_eq!(service.validate_worktree_meta_for_runner(&meta, Completion).await.unwrap(), on_branch);
+        assert_eq!(
+            service
+                .validate_worktree_meta_for_runner(&meta, Progress)
+                .await
+                .unwrap(),
+            on_branch
+        );
+        assert_eq!(
+            service
+                .validate_worktree_meta_for_runner(&meta, Completion)
+                .await
+                .unwrap(),
+            on_branch
+        );
 
         // Stopped part-way through an interactive rebase: HEAD is detached.
         assert!(git::run_git(&root, &["rebase", "--exec", "false", "HEAD~1"]).is_err());
-        let strict = service.validate_worktree_meta_strict(&meta).await.unwrap_err();
+        let strict = service
+            .validate_worktree_meta_strict(&meta)
+            .await
+            .unwrap_err();
         assert!(strict.contains("detached HEAD"), "{strict}");
         let (validated, deferred) = service
             .validate_worktree_meta_for_runner(&meta, Progress)
@@ -8088,7 +8210,10 @@ mod worktree_registry_tests {
             .unwrap();
         assert_eq!(validated, meta);
         let deferred = deferred.expect("the deferred branch check is reported");
-        assert!(deferred.contains("rebase") && deferred.contains(branch), "{deferred}");
+        assert!(
+            deferred.contains("rebase") && deferred.contains(branch),
+            "{deferred}"
+        );
         let finishing = service
             .validate_worktree_meta_for_runner(&meta, Completion)
             .await
@@ -8111,7 +8236,10 @@ mod worktree_registry_tests {
             .validate_worktree_meta_for_runner(&meta, Completion)
             .await
             .unwrap_err();
-        assert!(finishing.contains(&format!("Check out '{branch}' again")), "{finishing}");
+        assert!(
+            finishing.contains(&format!("Check out '{branch}' again")),
+            "{finishing}"
+        );
 
         // So is another branch, even with an operation in progress on it.
         run_git(&root, &["checkout", "-b", "elsewhere", branch]);
@@ -8124,10 +8252,19 @@ mod worktree_registry_tests {
             .validate_worktree_meta_for_runner(&meta, Progress)
             .await
             .unwrap_err();
-        assert!(elsewhere.contains("different branch 'elsewhere'"), "{elsewhere}");
+        assert!(
+            elsewhere.contains("different branch 'elsewhere'"),
+            "{elsewhere}"
+        );
         run_git(&root, &["merge", "--abort"]);
         run_git(&root, &["checkout", branch]);
-        assert_eq!(service.validate_worktree_meta_for_runner(&meta, Completion).await.unwrap(), on_branch);
+        assert_eq!(
+            service
+                .validate_worktree_meta_for_runner(&meta, Completion)
+                .await
+                .unwrap(),
+            on_branch
+        );
     }
 
     #[tokio::test]

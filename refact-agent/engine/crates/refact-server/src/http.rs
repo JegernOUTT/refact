@@ -236,34 +236,45 @@ pub(crate) fn start_server(
                 if foreground_workspace {
                     println!("Refact is running in the foreground. Press Ctrl-C to stop.");
                     println!("UI: http://{addr}/");
-                    std::io::stdout().flush().map_err(|error| format!("print UI address: {error}"))?;
+                    std::io::stdout()
+                        .flush()
+                        .map_err(|error| format!("print UI address: {error}"))?;
                 }
                 gcx.http_listening.send_replace(true);
                 let gcx_for_shutdown = gcx.clone();
                 let (stop_listener, listener_stopped) = tokio::sync::oneshot::channel();
-                let shutdown = tokio::spawn(async move {
-                    crate::global_context::block_until_signal(ask_shutdown_receiver, &gcx_for_shutdown)
+                let shutdown =
+                    tokio::spawn(async move {
+                        crate::global_context::block_until_signal(
+                            ask_shutdown_receiver,
+                            &gcx_for_shutdown,
+                        )
                         .await;
-                    gcx_for_shutdown.client_state.close();
-                    gcx_for_shutdown.event_bus.close();
-                    gcx_for_shutdown.http_listening.send_replace(false);
-                    gcx_for_shutdown.chat_sessions.1.activity.close();
-                    let _ = stop_listener.send(());
-                    if let Some(mdns) = mdns {
-                        mdns.shutdown();
-                    }
-                    let app = crate::app_state::AppState::from_gcx(gcx_for_shutdown).await;
-                    app.runtime
-                        .tool_jobs
-                        .scopes
-                        .begin_shutdown_requested("signal");
-                    crate::chat::close_all_chat_sessions(app.clone()).await.map_err(|error| {
+                        gcx_for_shutdown.client_state.close();
+                        gcx_for_shutdown.event_bus.close();
+                        gcx_for_shutdown.http_listening.send_replace(false);
+                        gcx_for_shutdown.chat_sessions.1.activity.close();
+                        let _ = stop_listener.send(());
+                        if let Some(mdns) = mdns {
+                            mdns.shutdown();
+                        }
+                        let app = crate::app_state::AppState::from_gcx(gcx_for_shutdown).await;
+                        app.runtime
+                            .tool_jobs
+                            .scopes
+                            .begin_shutdown_requested("signal");
+                        crate::chat::close_all_chat_sessions(app.clone()).await.map_err(|error| {
                         format!("graceful shutdown could not confirm tool effects stopped: {error}")
                     })?;
-                    crate::chat::trajectories::flush_all_trajectories(app).await.map_err(|errors| {
-                        format!("graceful shutdown trajectory flush failed: {}", errors.join("; "))
-                    })
-                });
+                        crate::chat::trajectories::flush_all_trajectories(app)
+                            .await
+                            .map_err(|errors| {
+                                format!(
+                                    "graceful shutdown trajectory flush failed: {}",
+                                    errors.join("; ")
+                                )
+                            })
+                    });
                 let server = builder
                     .serve(router.into_make_service_with_connect_info::<SocketAddr>())
                     .with_graceful_shutdown(async move {
@@ -278,7 +289,9 @@ pub(crate) fn start_server(
                     let _ = shutdown.await;
                     return Err(e);
                 }
-                shutdown.await.map_err(|error| format!("shutdown worker failed: {error}"))??;
+                shutdown
+                    .await
+                    .map_err(|error| format!("shutdown worker failed: {error}"))??;
             }
             Err(e) => return Err(e),
         }

@@ -380,7 +380,14 @@ async fn runtime_shutdown_republishes_unavailable_status() {
     let mut probe = subscribed(&f.gcx, &[Topic::BuddyOperator]).await;
     let enabled = latest(&mut probe, Topic::BuddyOperator).await;
     assert_eq!(enabled["status"]["mode"], "enabled");
-    f.gcx.buddy.service().lock().await.as_mut().unwrap().outcome_runtime = None;
+    f.gcx
+        .buddy
+        .service()
+        .lock()
+        .await
+        .as_mut()
+        .unwrap()
+        .outcome_runtime = None;
     f.runtime.shutdown().await;
     let unavailable = latest(&mut probe, Topic::BuddyOperator).await;
     assert_eq!(unavailable["status"]["mode"], "unavailable");

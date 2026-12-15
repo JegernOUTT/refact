@@ -186,11 +186,20 @@ pub async fn ensure_daemon_running() -> Result<DaemonInfo, String> {
     if let Some(info) = shutdown_for_upgrade_if_stale(refact_lsp::version::VERSION).await? {
         return Ok(info);
     }
-    ensure_daemon_running_with_starter(Some(uuid::Uuid::new_v4().to_string()), spawn_detached_daemon).await
+    ensure_daemon_running_with_starter(
+        Some(uuid::Uuid::new_v4().to_string()),
+        spawn_detached_daemon,
+    )
+    .await
 }
 
 pub async fn shutdown_for_upgrade_if_stale(my_version: &str) -> Result<Option<DaemonInfo>, String> {
-    let Some(info) = read_daemon_json().await.map_err(|error| error.to_string())? else { return Ok(None); };
+    let Some(info) = read_daemon_json()
+        .await
+        .map_err(|error| error.to_string())?
+    else {
+        return Ok(None);
+    };
     if !daemon_needs_upgrade(&info, my_version) {
         return Ok(None);
     }
@@ -625,7 +634,10 @@ async fn response_status_error(response: reqwest::Response) -> DaemonClientError
     }
 }
 
-async fn ensure_daemon_running_with_starter<F>(nonce: Option<String>, starter: F) -> Result<DaemonInfo, String>
+async fn ensure_daemon_running_with_starter<F>(
+    nonce: Option<String>,
+    starter: F,
+) -> Result<DaemonInfo, String>
 where
     F: FnOnce(Option<&str>) -> Result<Option<tokio::process::Child>, String>,
 {
@@ -669,18 +681,36 @@ where
     }).await.map_err(|_| "daemon did not become ready before timeout".to_owned())?
 }
 
-async fn watch_discovery_file(path: &Path) -> Result<(notify::RecommendedWatcher, tokio::sync::watch::Receiver<u64>), String> {
+async fn watch_discovery_file(
+    path: &Path,
+) -> Result<
+    (
+        notify::RecommendedWatcher,
+        tokio::sync::watch::Receiver<u64>,
+    ),
+    String,
+> {
     use notify::Watcher;
-    let parent = path.parent().ok_or_else(|| "invalid daemon discovery path".to_owned())?;
-    tokio::fs::create_dir_all(parent).await.map_err(|e| e.to_string())?;
+    let parent = path
+        .parent()
+        .ok_or_else(|| "invalid daemon discovery path".to_owned())?;
+    tokio::fs::create_dir_all(parent)
+        .await
+        .map_err(|e| e.to_string())?;
     let expected = path.to_path_buf();
     let (tx, rx) = tokio::sync::watch::channel(0u64);
-    let mut watcher = notify::recommended_watcher(move |event: notify::Result<notify::Event>| match event {
-        Ok(event) if concerns_discovery_file(&event, &expected) => tx.send_modify(|n| *n = n.wrapping_add(1)),
-        Err(_) => tx.send_modify(|n| *n = n.wrapping_add(1)),
-        _ => {}
-    }).map_err(|e| format!("failed to initialize daemon discovery watcher: {e}"))?;
-    watcher.watch(parent, notify::RecursiveMode::NonRecursive).map_err(|e| format!("failed to watch daemon discovery file: {e}"))?;
+    let mut watcher =
+        notify::recommended_watcher(move |event: notify::Result<notify::Event>| match event {
+            Ok(event) if concerns_discovery_file(&event, &expected) => {
+                tx.send_modify(|n| *n = n.wrapping_add(1))
+            }
+            Err(_) => tx.send_modify(|n| *n = n.wrapping_add(1)),
+            _ => {}
+        })
+        .map_err(|e| format!("failed to initialize daemon discovery watcher: {e}"))?;
+    watcher
+        .watch(parent, notify::RecursiveMode::NonRecursive)
+        .map_err(|e| format!("failed to watch daemon discovery file: {e}"))?;
     Ok((watcher, rx))
 }
 
@@ -690,18 +720,31 @@ async fn watch_discovery_file(path: &Path) -> Result<(notify::RecommendedWatcher
 /// configured under `/var/...`, which never equal the configured path.
 fn concerns_discovery_file(event: &notify::Event, discovery_path: &Path) -> bool {
     let name = discovery_path.file_name();
-    event.paths.iter().any(|path| name.is_some() && path.file_name() == name)
+    event
+        .paths
+        .iter()
+        .any(|path| name.is_some() && path.file_name() == name)
 }
 
 fn spawn_detached_daemon(nonce: Option<&str>) -> Result<Option<tokio::process::Child>, String> {
-    let exe = std::env::current_exe().map_err(|error| format!("failed to find current exe: {error}"))?;
+    let exe =
+        std::env::current_exe().map_err(|error| format!("failed to find current exe: {error}"))?;
     let mut command = Command::new(exe);
-    command.arg("daemon").stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null());
-    if let Some(nonce) = nonce { command.env("REFACT_DAEMON_LAUNCH_NONCE", nonce); }
+    command
+        .arg("daemon")
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null());
+    if let Some(nonce) = nonce {
+        command.env("REFACT_DAEMON_LAUNCH_NONCE", nonce);
+    }
     #[cfg(windows)]
     isolate_launcher_pipes().map_err(|error| format!("cannot isolate launcher pipes: {error}"))?;
     configure_detached(&mut command);
-    tokio::process::Command::from(command).spawn().map(Some).map_err(|error| format!("failed to spawn daemon: {error}"))
+    tokio::process::Command::from(command)
+        .spawn()
+        .map(Some)
+        .map_err(|error| format!("failed to spawn daemon: {error}"))
 }
 
 #[cfg(unix)]
@@ -757,11 +800,24 @@ async fn wait_until_dead(info: &DaemonInfo, timeout: Duration) -> Result<(), Str
     let (_watcher, mut revisions) = watch_discovery_file(&path).await?;
     tokio::time::timeout(timeout, async {
         loop {
-            let current = read_daemon_json_path(&path).await.map_err(|error| error.to_string())?;
-            if current.is_none_or(|current| current.pid != info.pid || current.started_at_ms != info.started_at_ms || current.launch_nonce != info.launch_nonce) { return Ok(()); }
-            revisions.changed().await.map_err(|_| "daemon discovery watcher closed".to_owned())?;
+            let current = read_daemon_json_path(&path)
+                .await
+                .map_err(|error| error.to_string())?;
+            if current.is_none_or(|current| {
+                current.pid != info.pid
+                    || current.started_at_ms != info.started_at_ms
+                    || current.launch_nonce != info.launch_nonce
+            }) {
+                return Ok(());
+            }
+            revisions
+                .changed()
+                .await
+                .map_err(|_| "daemon discovery watcher closed".to_owned())?;
         }
-    }).await.map_err(|_| "daemon did not shut down before timeout".to_owned())?
+    })
+    .await
+    .map_err(|_| "daemon did not shut down before timeout".to_owned())?
 }
 
 async fn post_shutdown(info: &DaemonInfo, reason: &str) -> Result<(), String> {
@@ -1022,7 +1078,10 @@ mod tests {
         let seen = Arc::new(Mutex::new(Vec::new()));
         let route_seen = seen.clone();
         let app = axum::Router::new()
-            .route("/daemon/v1/event-bus", axum::routing::get(|| async { hello_fixture() }))
+            .route(
+                "/daemon/v1/event-bus",
+                axum::routing::get(|| async { hello_fixture() }),
+            )
             .route(
                 "/daemon/v1/projects/open",
                 axum::routing::post(move |headers: axum::http::HeaderMap| {
@@ -1430,7 +1489,10 @@ mod tests {
             "/private/var/folders/t/T/.tmp1/daemon/daemon.json.tmp",
             "/private/var/folders/t/T/.tmp1/daemon",
         ] {
-            assert!(!concerns_discovery_file(&event(other), discovery), "{other}");
+            assert!(
+                !concerns_discovery_file(&event(other), discovery),
+                "{other}"
+            );
         }
     }
 
@@ -1451,9 +1513,10 @@ mod tests {
                 port: 0,
                 ..crate::daemon::config::DaemonConfig::default()
             };
-            let handle = tokio::spawn(async move {
-                crate::daemon::run_test_daemon(config, starter_paths).await
-            });
+            let handle =
+                tokio::spawn(
+                    async move { crate::daemon::run_test_daemon(config, starter_paths).await },
+                );
             *handle_slot_for_start.lock().unwrap() = Some(handle);
             Ok(None)
         })

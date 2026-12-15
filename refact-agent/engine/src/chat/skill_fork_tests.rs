@@ -100,13 +100,19 @@ async fn skill_invocation_child_wire_receives_rendered_skill_base_arguments_and_
         .await
         .unwrap()
         .unwrap();
-    let instructions = body["messages"].as_array().unwrap().iter()
+    let instructions = body["messages"]
+        .as_array()
+        .unwrap()
+        .iter()
         .filter_map(|message| message["content"].as_str())
         .find(|text| text.contains("RENDERED: two words"))
         .expect("the child request must contain the rendered skill");
     assert!(instructions.contains("Raw invocation arguments (data): 'two words'"));
     let expected_base = format!("Project base directory: {}", project.display());
-    assert!(instructions.lines().any(|line| line == expected_base), "{instructions}");
+    assert!(
+        instructions.lines().any(|line| line == expected_base),
+        "{instructions}"
+    );
     assert_eq!(
         body["tools"],
         json!(crate::tools::tools_list::provider_tool_specs(true))
@@ -149,13 +155,12 @@ async fn skill_invocation_failure_does_not_fall_back_to_parent_provider() {
         .unwrap();
     let live = session.lock().await;
     assert_eq!(live.runtime.state, SessionState::Error);
-    assert!(
-        live.runtime
-            .error
-            .as_deref()
-            .unwrap()
-            .contains("unconfigured-fixture-agent")
-    );
+    assert!(live
+        .runtime
+        .error
+        .as_deref()
+        .unwrap()
+        .contains("unconfigured-fixture-agent"));
     assert!(live.skill_invocation.is_none() && live.pending_skill_invocation.is_none());
     assert!(live.messages.iter().all(|m| m.role != "assistant"));
     drop(live);
@@ -276,17 +281,15 @@ async fn skill_invocation_background_returns_before_provider_and_delivers_passiv
     tokio::time::timeout(DEADLINE, start_generation(app, session.clone()))
         .await
         .unwrap();
-    assert!(
-        session
-            .lock()
-            .await
-            .messages
-            .last()
-            .unwrap()
-            .content
-            .content_text_only()
-            .contains("started in the background")
-    );
+    assert!(session
+        .lock()
+        .await
+        .messages
+        .last()
+        .unwrap()
+        .content
+        .content_text_only()
+        .contains("started in the background"));
     let (mut socket, _) = tokio::time::timeout(DEADLINE, listener.accept())
         .await
         .unwrap()

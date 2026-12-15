@@ -436,7 +436,9 @@ pub fn clear_for_model(
     model: Option<&BaseModelRecord>,
     events: Vec<CausalEventRecord>,
 ) -> Result<Vec<CausalEventRecord>, WorkError> {
-    super::privacy_guard::filter_paths(gcx, model, events, |event| event.paths.iter().map(PathBuf::from).collect::<Vec<_>>())
+    super::privacy_guard::filter_paths(gcx, model, events, |event| {
+        event.paths.iter().map(PathBuf::from).collect::<Vec<_>>()
+    })
 }
 
 /// The trace of one event, filtered for the model that is about to read it.
@@ -593,14 +595,19 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let gcx = crate::global_context::tests::make_test_gcx().await;
         let guarded = dir.path().join("guarded.rs");
-        crate::privacy::save_privacy_policy(gcx.clone(), PrivacyPolicy {
-        zones: vec![Zone {
-            name: "guarded".into(),
-            patterns: vec![guarded.to_string_lossy().into_owned()],
-            send_to: vec!["trusted".into()],
-        }],
-        ..Default::default()
-        }).await.unwrap();
+        crate::privacy::save_privacy_policy(
+            gcx.clone(),
+            PrivacyPolicy {
+                zones: vec![Zone {
+                    name: "guarded".into(),
+                    patterns: vec![guarded.to_string_lossy().into_owned()],
+                    send_to: vec!["trusted".into()],
+                }],
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
         let mut secret = event("evidence:secret", CausalKind::Evidence, "child", vec![], 1);
         secret.paths = vec![guarded.to_string_lossy().into_owned()];
         let open = event(

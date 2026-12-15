@@ -664,8 +664,7 @@ pub fn routes() -> axum::Router<AppState> {
         )
         .route(
             "/scheduler/automation/:id",
-            delete(handle_v1_scheduler_automation_delete)
-                .put(handle_v1_scheduler_automation_put),
+            delete(handle_v1_scheduler_automation_delete).put(handle_v1_scheduler_automation_put),
         )
         .route(
             "/scheduler/automation/:id/control",

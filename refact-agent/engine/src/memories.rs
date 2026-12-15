@@ -876,7 +876,8 @@ async fn add_dedup_in(
     dir: &Path,
 ) -> Result<MemoryWriteOutcome, String> {
     with_memory_mutation_lock(async {
-        if let Some(existing) = find_duplicate_memory(gcx.clone(), frontmatter, content, dir).await {
+        if let Some(existing) = find_duplicate_memory(gcx.clone(), frontmatter, content, dir).await
+        {
             info!(
                 "memories: duplicate content detected, touching {} instead of creating a new file",
                 existing.display()
@@ -1140,14 +1141,19 @@ pub fn try_load_standing_memories_from_index(
     max_items: usize,
 ) -> Option<(u64, Vec<MemoRecord>)> {
     let index = gcx.knowledge_index.try_lock().ok()?;
-    let generation = gcx.knowledge_generation.load(std::sync::atomic::Ordering::Acquire);
+    let generation = gcx
+        .knowledge_generation
+        .load(std::sync::atomic::Ordering::Acquire);
     let matched = index.standing_memories(roots, max_items);
     drop(index);
     Some((generation, memo_records(matched)))
 }
 
 pub(crate) fn context_memory_roots(gcx: &GlobalContext, project_dirs: &[PathBuf]) -> Vec<PathBuf> {
-    let mut roots = project_dirs.iter().map(|root| root.join(KNOWLEDGE_FOLDER_NAME)).collect::<Vec<_>>();
+    let mut roots = project_dirs
+        .iter()
+        .map(|root| root.join(KNOWLEDGE_FOLDER_NAME))
+        .collect::<Vec<_>>();
     roots.push(gcx.config_dir.join("knowledge"));
     roots
 }
@@ -1469,11 +1475,14 @@ async fn memories_search_lexical(
                     candidate_cap,
                     |path| {
                         knowledge_dirs.iter().any(|dir| path.starts_with(dir))
-                            && diagnostic_chat_id.is_none_or(|_| index.card_for_path(path).is_some_and(|card| {
-                                crate::tools::tool_task_memory::memory_tags_visible_to_reader(
-                                    &card.tags, &Default::default(),
-                                )
-                            }))
+                            && diagnostic_chat_id.is_none_or(|_| {
+                                index.card_for_path(path).is_some_and(|card| {
+                                    crate::tools::tool_task_memory::memory_tags_visible_to_reader(
+                                        &card.tags,
+                                        &Default::default(),
+                                    )
+                                })
+                            })
                             && exclude_root.is_none_or(|root| {
                                 index.source_chat_id_for_path(path) != Some(root)
                             })
@@ -1567,7 +1576,9 @@ async fn deprecate_with_reason(
             if frontmatter.is_pinned() || !frontmatter.is_active() {
                 return Ok(false);
             }
-            frontmatter.extra.insert("supersession_reason".into(), reason.into());
+            frontmatter
+                .extra
+                .insert("supersession_reason".into(), reason.into());
         }
         frontmatter.status = Some("deprecated".to_string());
         frontmatter.deprecated_at = Some(Local::now().format("%Y-%m-%d").to_string());
@@ -2030,7 +2041,9 @@ pub async fn memories_add_enriched(
 
     if !deprecation_candidates.is_empty() {
         match check_deprecation(
-            gcx.clone(), scope, model,
+            gcx.clone(),
+            scope,
+            model,
             final_title.as_deref().unwrap_or("Untitled"),
             &final_tags,
             &final_filenames,
@@ -2044,11 +2057,18 @@ pub async fn memories_add_enriched(
                 for decision in result.deprecate {
                     let Some(doc) = deprecation_candidates.iter().find(|doc| {
                         doc.frontmatter.id.as_deref() == Some(decision.target_id.as_str())
-                    }) else { continue };
+                    }) else {
+                        continue;
+                    };
                     if decision.confidence >= 0.75 {
                         if let Err(error) = deprecate_with_reason(
-                            gcx.clone(), &doc.path, Some(&new_doc_id), Some(&decision.reason),
-                        ).await {
+                            gcx.clone(),
+                            &doc.path,
+                            Some(&new_doc_id),
+                            Some(&decision.reason),
+                        )
+                        .await
+                        {
                             warn!(%error, "Failed to supersede {}", decision.target_id);
                         }
                     }
@@ -2477,7 +2497,9 @@ mod tests {
             *gcx.documents_state.workspace_folders.lock().unwrap() = vec![dir.path().to_path_buf()];
         }
 
-        deprecate_document(gcx.clone(), &path, Some("new-doc")).await.unwrap();
+        deprecate_document(gcx.clone(), &path, Some("new-doc"))
+            .await
+            .unwrap();
 
         assert!(path.exists());
         let text = tokio::fs::read_to_string(&path).await.unwrap();

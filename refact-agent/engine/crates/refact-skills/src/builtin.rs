@@ -79,7 +79,9 @@ pub fn workflow_instructions(mode_id: &str) -> Option<WorkflowInstructions> {
     let entry = INDEX.iter().find(|entry| {
         matches!(entry.kind, BuiltinSkillKind::Workflow { mode_id: id, .. } if id == mode_id)
     })?;
-    WORKFLOW_REFERENCES.iter().find_map(|(id, refs)| (*id == entry.id).then_some(*refs))
+    WORKFLOW_REFERENCES
+        .iter()
+        .find_map(|(id, refs)| (*id == entry.id).then_some(*refs))
 }
 
 /// Load the exact Markdown after frontmatter, by reserved ID only.
@@ -220,9 +222,16 @@ macro_rules! inventory {
 }
 
 macro_rules! plan_template {
-    ($flow:literal) => { None };
+    ($flow:literal) => {
+        None
+    };
     ($flow:literal, $template:literal) => {
-        Some(include_str!(concat!("../builtin/workflows/", $flow, "/references/", $template)))
+        Some(include_str!(concat!(
+            "../builtin/workflows/",
+            $flow,
+            "/references/",
+            $template
+        )))
     };
 }
 
@@ -299,7 +308,10 @@ mod tests {
     fn workflow_references_preserve_yaml_line_endings() {
         for (id, references) in WORKFLOW_REFERENCES {
             for body in std::iter::once(references.prompt).chain(references.plan_template) {
-                assert!(!body.contains('\r'), "{id}: workflow references must use LF");
+                assert!(
+                    !body.contains('\r'),
+                    "{id}: workflow references must use LF"
+                );
             }
         }
     }

@@ -28,10 +28,10 @@ pub async fn handle_v1_voice_transcribe(
 
     if result.duration_ms >= 1000 && result.text.len() >= 5 {
         let duration_secs = result.duration_ms / 1000;
-        crate::app_state::AppState::from_gcx(gcx.clone()).await
+        crate::app_state::AppState::from_gcx(gcx.clone())
+            .await
             .buddy_event_sink
-            .apply_mutation(
-            refact_buddy_core::types::BuddyMutation {
+            .apply_mutation(refact_buddy_core::types::BuddyMutation {
                 xp: 2,
                 activity: Some(refact_buddy_core::types::BuddyActivity {
                     icon: "🎤".to_string(),
@@ -48,9 +48,8 @@ pub async fn handle_v1_voice_transcribe(
                     failure_summary: None,
                 }),
                 ..Default::default()
-            },
-        )
-        .await;
+            })
+            .await;
     }
 
     let response = TranscribeResponse {

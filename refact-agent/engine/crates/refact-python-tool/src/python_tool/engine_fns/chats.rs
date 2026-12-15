@@ -639,13 +639,18 @@ fn chat_scope(title: &str, id: &str) -> String {
 
 /// The request ID of a keyed start: one caller, operation, target and key always map to the same
 /// ID, so repeating the start is recognised as a duplicate instead of buying a second turn.
-fn keyed_request_id(ctx: &EngineCtx, operation: &str, target: &str, args: &Value) -> Option<String> {
+fn keyed_request_id(
+    ctx: &EngineCtx,
+    operation: &str,
+    target: &str,
+    args: &Value,
+) -> Option<String> {
     let key = args.get("request_id").and_then(Value::as_str)?;
     use sha2::Digest;
-    let digest = sha2::Sha256::digest(format!("{}\n{operation}\n{target}\n{key}", ctx.chat_id).as_bytes());
+    let digest =
+        sha2::Sha256::digest(format!("{}\n{operation}\n{target}\n{key}", ctx.chat_id).as_bytes());
     Some(format!("engine-key-{}", hex::encode(&digest[..16])))
 }
-
 
 /// The receipt of a keyed start that was already accepted: nothing changes and no turn starts.
 /// `run` is the run the chat is in now, if it is running, so the caller can follow or stop it.
@@ -682,9 +687,12 @@ async fn keyed_start_seen(
     let live = ctx.app.chat.sessions.read().await.get(chat_id).cloned();
     if let Some(live) = live {
         let session = live.lock().await;
-        return Ok(session.has_accepted_key(request_id).then(|| session.current_run()));
+        return Ok(session
+            .has_accepted_key(request_id)
+            .then(|| session.current_run()));
     }
-    let saved = crate::chat::trajectories::load_trajectory_for_chat(ctx.app.gcx.clone(), chat_id).await;
+    let saved =
+        crate::chat::trajectories::load_trajectory_for_chat(ctx.app.gcx.clone(), chat_id).await;
     Ok(saved
         .is_some_and(|saved| {
             saved
@@ -974,7 +982,11 @@ async fn other_params_apply(
             "{} settings of {} {}{}{}",
             plan.changed.len(),
             view.thread.title,
-            if busy { "will change after its current turn" } else { "changed" },
+            if busy {
+                "will change after its current turn"
+            } else {
+                "changed"
+            },
             if opened { " (the chat was opened)" } else { "" },
             if flags {
                 format!("; {ENGINE_UNAFFECTED}")
@@ -1058,7 +1070,6 @@ fn set_title<'a>(
         ))
     })
 }
-
 
 fn push_arg(args: &Value) -> Result<refact_chat_api::PushMode, EngineError> {
     refact_chat_api::PushMode::parse(
@@ -1240,7 +1251,6 @@ fn send<'a>(
     })
 }
 
-
 fn abort_preview<'a>(
     ctx: &'a EngineCtx,
     args: &'a Value,
@@ -1289,7 +1299,9 @@ fn abort<'a>(
             if pinned_run.is_some_and(|pinned| run != Some(pinned)) {
                 return Ok(EngineOutput::new(
                     json!({"chat_id":id,"was_state":was,"aborted":false,"run":run}),
-                    format!("chat {id}: that run already ended or was replaced; nothing was stopped"),
+                    format!(
+                        "chat {id}: that run already ended or was replaced; nothing was stopped"
+                    ),
                 ));
             }
             let _guard = crate::chat::NativeMutationGuard::enter_locked(&session, &mut s)
@@ -1342,14 +1354,14 @@ async fn revision_of(
     let file = view.file.clone().ok_or_else(|| {
         EngineError::Failed(format!("chat {id} was never saved, so it has no revisions"))
     })?;
-    let revision = crate::chat::history_revisions::load(
-        &file,
-        args["revision"].as_str().unwrap_or_default(),
-    )
-    .await
-    .map_err(EngineError::Failed)?;
+    let revision =
+        crate::chat::history_revisions::load(&file, args["revision"].as_str().unwrap_or_default())
+            .await
+            .map_err(EngineError::Failed)?;
     if revision.chat_id != id {
-        return Err(EngineError::Failed("that revision belongs to another chat".into()));
+        return Err(EngineError::Failed(
+            "that revision belongs to another chat".into(),
+        ));
     }
     Ok((view, revision))
 }
@@ -1369,7 +1381,9 @@ fn restore_revision_preview<'a>(
             ],
             scope: Some(chat_scope(&view.thread.title, &view.id)),
             class: EngineClass::Change,
-            warning: Some("Creates a new chat; the original chat and its files are not changed.".into()),
+            warning: Some(
+                "Creates a new chat; the original chat and its files are not changed.".into(),
+            ),
             plan: Plan::new(json!({"chat":view.id,"revision":revision.id}), ()),
         })
     })
@@ -1401,13 +1415,22 @@ fn restore_revision<'a>(
         let count = revision.messages.len();
         {
             let mut s = target.lock().await;
-            s.set_title(format!("{} (revision {})", revision.title, revision.id), false);
+            s.set_title(
+                format!("{} (revision {})", revision.title, revision.id),
+                false,
+            );
             s.replace_messages(revision.messages);
         }
-        crate::chat::trajectories::maybe_save_trajectory_background(ctx.app.clone(), target.clone());
+        crate::chat::trajectories::maybe_save_trajectory_background(
+            ctx.app.clone(),
+            target.clone(),
+        );
         Ok(EngineOutput::new(
             json!({"chat_id":new_id,"source_chat_id":view.id,"revision":revision.id,"messages":count}),
-            format!("restored revision {} of {} into chat {new_id} ({count} messages)", revision.id, view.thread.title),
+            format!(
+                "restored revision {} of {} into chat {new_id} ({count} messages)",
+                revision.id, view.thread.title
+            ),
         ))
     })
 }
@@ -1426,7 +1449,10 @@ async fn sender_alias(ctx: &EngineCtx, root: &std::path::Path) -> String {
 
 /// The goal work this chat directs now, re-checked against the project's store: a chat that
 /// lost custody no longer directs the work, even if it still holds a copy of the goal.
-async fn directed_work(ctx: &EngineCtx, root: &std::path::Path) -> Result<Option<String>, EngineError> {
+async fn directed_work(
+    ctx: &EngineCtx,
+    root: &std::path::Path,
+) -> Result<Option<String>, EngineError> {
     crate::chat::goal_retention::directed_work(&ctx.app, root, &ctx.chat_id)
         .await
         .map_err(EngineError::Failed)
@@ -1572,11 +1598,19 @@ fn mail_preview<'a>(
         if id == ctx.chat_id {
             return Err(EngineError::Type("mail goes to another chat".into()));
         }
-        let kind = args.get("kind").and_then(Value::as_str).unwrap_or("note").to_string();
+        let kind = args
+            .get("kind")
+            .and_then(Value::as_str)
+            .unwrap_or("note")
+            .to_string();
         let recorded = mail_kind(args)?;
         let view = target_view(ctx, &id).await?;
         let text = args["text"].as_str().unwrap_or_default();
-        let mut items = vec![super::mask::item("text", None, Some(json!(shown_text(text))))];
+        let mut items = vec![super::mask::item(
+            "text",
+            None,
+            Some(json!(shown_text(text))),
+        )];
         if let Some(work) = args.get("work").and_then(Value::as_str) {
             if recorded.is_none() {
                 return Err(EngineError::Type(
@@ -1593,7 +1627,8 @@ fn mail_preview<'a>(
             scope: Some(chat_scope(&view.thread.title, &id)),
             class: EngineClass::Change,
             warning: recorded.is_some().then(|| {
-                "That chat starts a turn on it when idle; the mail is shown as from this chat.".to_string()
+                "That chat starts a turn on it when idle; the mail is shown as from this chat."
+                    .to_string()
             }),
             plan: Plan::new(json!({"chat":id,"kind":kind}), ()),
         })
@@ -1606,7 +1641,11 @@ fn mail<'a>(
 ) -> BoxFuture<'a, Result<EngineOutput, EngineError>> {
     Box::pin(async move {
         let id = chat_id_arg(args);
-        let kind_name = args.get("kind").and_then(Value::as_str).unwrap_or("note").to_string();
+        let kind_name = args
+            .get("kind")
+            .and_then(Value::as_str)
+            .unwrap_or("note")
+            .to_string();
         let kind = mail_kind(args)?;
         ctx.take_plan::<()>("chats.mail", &json!({"chat":id,"kind":kind_name}))?;
         let view = target_view(ctx, &id).await?;
@@ -1676,7 +1715,11 @@ fn reply_outcome(
         (_, Some(other)) => {
             return Err(EngineError::Type(format!(
                 "outcome {other} does not apply to this {}",
-                if record.kind == MailKind::Request { "request" } else { "assignment" }
+                if record.kind == MailKind::Request {
+                    "request"
+                } else {
+                    "assignment"
+                }
             )))
         }
     };
@@ -1693,9 +1736,15 @@ fn reply_preview<'a>(
         let record = crate::chat::mail::get(&root, id)
             .await
             .map_err(EngineError::Failed)?
-            .ok_or_else(|| EngineError::Type(format!("{id} is not a request or assignment of this project")))?;
+            .ok_or_else(|| {
+                EngineError::Type(format!(
+                    "{id} is not a request or assignment of this project"
+                ))
+            })?;
         if !acts_for(ctx, &root, &record.to_chat, record.to_work.as_deref()).await? {
-            return Err(EngineError::Type(format!("{id} is not a request or assignment to this chat or the work it directs")));
+            return Err(EngineError::Type(format!(
+                "{id} is not a request or assignment to this chat or the work it directs"
+            )));
         }
         if !record.status.is_open() {
             return Err(EngineError::Type(format!("{id} is already closed")));
@@ -1703,7 +1752,11 @@ fn reply_preview<'a>(
         let status = reply_outcome(&record, args)?;
         Ok(Preview {
             title: "answer a request or assignment".into(),
-            items: vec![super::mask::item("outcome", Some(json!(record.status)), Some(json!(status)))],
+            items: vec![super::mask::item(
+                "outcome",
+                Some(json!(record.status)),
+                Some(json!(status)),
+            )],
             scope: Some(format!("chat {}", record.from_chat)),
             class: EngineClass::Change,
             warning: None,
@@ -1724,7 +1777,11 @@ fn reply<'a>(
         let current = crate::chat::mail::get(&root, &id)
             .await
             .map_err(EngineError::Failed)?
-            .ok_or_else(|| EngineError::Type(format!("{id} is not a request or assignment of this project")))?;
+            .ok_or_else(|| {
+                EngineError::Type(format!(
+                    "{id} is not a request or assignment of this project"
+                ))
+            })?;
         let status = reply_outcome(&current, args)?;
         ctx.take_plan::<()>("chats.reply", &json!({"request":id,"status":status}))?;
         let me = ctx.chat_id.clone();
@@ -1754,9 +1811,21 @@ fn reply<'a>(
         };
         crate::chat::mail::transition(&root, &id, status, Some(text.clone()), |record| {
             let allowed = match (record.kind, record.status, status) {
-                (MailKind::Request, MailStatus::Open, MailStatus::Replied | MailStatus::Declined) => true,
-                (MailKind::Assignment, MailStatus::Open, MailStatus::Accepted | MailStatus::Declined | MailStatus::Done) => true,
-                (MailKind::Assignment, MailStatus::Accepted, MailStatus::Done | MailStatus::Declined) => true,
+                (
+                    MailKind::Request,
+                    MailStatus::Open,
+                    MailStatus::Replied | MailStatus::Declined,
+                ) => true,
+                (
+                    MailKind::Assignment,
+                    MailStatus::Open,
+                    MailStatus::Accepted | MailStatus::Declined | MailStatus::Done,
+                ) => true,
+                (
+                    MailKind::Assignment,
+                    MailStatus::Accepted,
+                    MailStatus::Done | MailStatus::Declined,
+                ) => true,
                 _ => false,
             };
             allowed
@@ -1766,7 +1835,10 @@ fn reply<'a>(
         .await
         .map_err(EngineError::Failed)?;
         let alias = sender_alias(ctx, &root).await;
-        let status_name = serde_json::to_value(status).ok().and_then(|value| value.as_str().map(str::to_owned)).unwrap_or_default();
+        let status_name = serde_json::to_value(status)
+            .ok()
+            .and_then(|value| value.as_str().map(str::to_owned))
+            .unwrap_or_default();
         let payload = json!({"mail":{"from_chat":me,"from_alias":alias,"kind":"reply","request_id":id,"status":status_name}});
         let body = format!("[{status_name} from {alias} on {id}] {text}");
         let delivered = match recipient {
@@ -1806,13 +1878,23 @@ fn withdraw_preview<'a>(
         let record = crate::chat::mail::get(&root, id)
             .await
             .map_err(EngineError::Failed)?
-            .ok_or_else(|| EngineError::Type(format!("{id} is not a request or assignment of this project")))?;
+            .ok_or_else(|| {
+                EngineError::Type(format!(
+                    "{id} is not a request or assignment of this project"
+                ))
+            })?;
         if !acts_for(ctx, &root, &record.from_chat, record.from_work.as_deref()).await? {
-            return Err(EngineError::Type(format!("{id} was not sent by this chat or for the work it directs")));
+            return Err(EngineError::Type(format!(
+                "{id} was not sent by this chat or for the work it directs"
+            )));
         }
         Ok(Preview {
             title: "withdraw a request or assignment".into(),
-            items: vec![super::mask::item("status", Some(json!(record.status)), Some(json!("withdrawn")))],
+            items: vec![super::mask::item(
+                "status",
+                Some(json!(record.status)),
+                Some(json!("withdrawn")),
+            )],
             scope: Some(format!("chat {}", record.to_chat)),
             class: EngineClass::Change,
             warning: None,
@@ -1833,7 +1915,11 @@ fn withdraw<'a>(
         let current = crate::chat::mail::get(&root, &id)
             .await
             .map_err(EngineError::Failed)?
-            .ok_or_else(|| EngineError::Type(format!("{id} is not a request or assignment of this project")))?;
+            .ok_or_else(|| {
+                EngineError::Type(format!(
+                    "{id} is not a request or assignment of this project"
+                ))
+            })?;
         if !acts_for(ctx, &root, &current.from_chat, current.from_work.as_deref()).await? {
             return Err(EngineError::Permission(
                 "only the chat that sent it, or the chat directing the work it was sent for now, can withdraw it".into(),
@@ -1874,7 +1960,8 @@ fn withdraw<'a>(
         .await
         .map_err(EngineError::Failed)?;
         let alias = sender_alias(ctx, &root).await;
-        let payload = json!({"mail":{"from_chat":me,"from_alias":alias,"kind":"withdrawn","request_id":id}});
+        let payload =
+            json!({"mail":{"from_chat":me,"from_alias":alias,"kind":"withdrawn","request_id":id}});
         let body = format!("[withdrawn by {alias}] {id} no longer needs an answer.");
         let delivered = match &recipient {
             Ok(recipient) => deliver_mail(ctx, &root, recipient, payload, body, None, false)
@@ -1944,17 +2031,28 @@ fn requests<'a>(
     })
 }
 
-async fn condition_holds(ctx: &EngineCtx, root: &std::path::Path, condition: &Value) -> Result<bool, EngineError> {
+async fn condition_holds(
+    ctx: &EngineCtx,
+    root: &std::path::Path,
+    condition: &Value,
+) -> Result<bool, EngineError> {
     use crate::chat::mail::MailStatus;
     if let Some(id) = condition.get("reply").and_then(Value::as_str) {
-        let record = crate::chat::mail::get(root, id).await.map_err(EngineError::Failed)?
+        let record = crate::chat::mail::get(root, id)
+            .await
+            .map_err(EngineError::Failed)?
             .ok_or_else(|| EngineError::Type(format!("unknown request {id}")))?;
         return Ok(!record.status.is_open());
     }
     if let Some(id) = condition.get("accepted").and_then(Value::as_str) {
-        let record = crate::chat::mail::get(root, id).await.map_err(EngineError::Failed)?
+        let record = crate::chat::mail::get(root, id)
+            .await
+            .map_err(EngineError::Failed)?
             .ok_or_else(|| EngineError::Type(format!("unknown request {id}")))?;
-        return Ok(matches!(record.status, MailStatus::Accepted | MailStatus::Replied | MailStatus::Done));
+        return Ok(matches!(
+            record.status,
+            MailStatus::Accepted | MailStatus::Replied | MailStatus::Done
+        ));
     }
     if let Some(chat) = condition.get("idle").and_then(Value::as_str) {
         let Some(session) = ctx.app.chat.sessions.committed_session(chat) else {
@@ -1962,9 +2060,13 @@ async fn condition_holds(ctx: &EngineCtx, root: &std::path::Path, condition: &Va
             // never a match.
             crate::chat::trajectories::validate_trajectory_id(chat)
                 .map_err(|e| EngineError::Type(format!("invalid chat_id: {}", e.message)))?;
-            return match crate::chat::trajectories::find_trajectory_path(ctx.app.gcx.clone(), chat).await {
+            return match crate::chat::trajectories::find_trajectory_path(ctx.app.gcx.clone(), chat)
+                .await
+            {
                 Some(_) => Ok(true),
-                None => Err(EngineError::Type(format!("unknown chat {chat}: it is neither open nor saved"))),
+                None => Err(EngineError::Type(format!(
+                    "unknown chat {chat}: it is neither open nor saved"
+                ))),
             };
         };
         let (child, tree_root) = child_scope(ctx).await;
@@ -1972,7 +2074,9 @@ async fn condition_holds(ctx: &EngineCtx, root: &std::path::Path, condition: &Va
             dunce::canonicalize(path).unwrap_or_else(|_| path.to_path_buf())
                 == dunce::canonicalize(root).unwrap_or_else(|_| root.to_path_buf())
         };
-        let idle = match tokio::time::timeout(std::time::Duration::from_millis(200), session.lock()).await {
+        let idle = match tokio::time::timeout(std::time::Duration::from_millis(200), session.lock())
+            .await
+        {
             Ok(s) => {
                 let in_project = crate::coordination::scope::session_source_root(&s)
                     .is_some_and(|source| same_root(&source));
@@ -2011,7 +2115,11 @@ enum Watched {
     },
 }
 
-async fn watched_work(ctx: &EngineCtx, root: &std::path::Path, work: &str) -> Result<Watched, EngineError> {
+async fn watched_work(
+    ctx: &EngineCtx,
+    root: &std::path::Path,
+    work: &str,
+) -> Result<Watched, EngineError> {
     if let Some(durable) = crate::chat::goal_retention::read_work(root, work)
         .await
         .map_err(EngineError::Type)?
@@ -2034,17 +2142,27 @@ async fn watched_work(ctx: &EngineCtx, root: &std::path::Path, work: &str) -> Re
         return Err(unknown());
     };
     let (child, tree_root) = child_scope(ctx).await;
-    let canonical = |path: &std::path::Path| dunce::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+    let canonical =
+        |path: &std::path::Path| dunce::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
     let session = live.lock().await;
     let in_project = crate::coordination::scope::session_source_root(&session)
         .is_some_and(|source| canonical(&source) == canonical(root));
-    let own_tree = session.thread.root_chat_id.as_deref().unwrap_or(&session.chat_id) == tree_root
+    let own_tree = session
+        .thread
+        .root_chat_id
+        .as_deref()
+        .unwrap_or(&session.chat_id)
+        == tree_root
         || session.chat_id == tree_root;
     if !in_project || (child && !own_tree) {
-        return Err(EngineError::Permission(format!("{work} is not work this chat can watch")));
+        return Err(EngineError::Permission(format!(
+            "{work} is not work this chat can watch"
+        )));
     }
     match &session.goal {
-        Some(goal) if crate::chat::goal_retention::session_work_id(&session).as_deref() == Some(work) => {
+        Some(goal)
+            if crate::chat::goal_retention::session_work_id(&session).as_deref() == Some(work) =>
+        {
             Ok(Watched::OwnGoal {
                 goal: goal.clone(),
                 changes: session.goal_ledger_last_seq(),
@@ -2080,20 +2198,29 @@ async fn watch_holds(
     root: &std::path::Path,
     condition: &Value,
 ) -> Result<Option<bool>, EngineError> {
-    let work_of = |field: &str| condition.get(field).and_then(Value::as_str).map(str::to_owned);
+    let work_of = |field: &str| {
+        condition
+            .get(field)
+            .and_then(Value::as_str)
+            .map(str::to_owned)
+    };
     let since = condition.get("since").and_then(Value::as_i64);
     let ledger = |work: &refact_work_core::store::goals::GoalWork| {
         crate::chat::goal_retention::durable_ledger(work).map_err(EngineError::Failed)
     };
     if let Some(work) = work_of("custody_changed") {
         let since = since.ok_or_else(|| {
-            EngineError::Type("custody_changed needs since: the custody revision you last saw".into())
+            EngineError::Type(
+                "custody_changed needs since: the custody revision you last saw".into(),
+            )
         })?;
         return Ok(Some(match watched_work(ctx, root, &work).await? {
             Watched::Durable(durable) => {
                 moved_past(durable.revision.custody, since, &work, "custody revision")?
             }
-            Watched::OwnGoal { .. } => false,
+            Watched::OwnGoal {
+                ..
+            } => false,
         }));
     }
     if let Some(work) = work_of("goal_changed") {
@@ -2101,8 +2228,12 @@ async fn watch_holds(
             EngineError::Type("goal_changed needs since: the state revision (or, for a chat's own goal, goal.changes from chats.live) you last saw".into())
         })?;
         return Ok(Some(match watched_work(ctx, root, &work).await? {
-            Watched::Durable(durable) => moved_past(durable.revision.state, since, &work, "state revision")?,
-            Watched::OwnGoal { changes, .. } => moved_past(changes, since, &work, "goal.changes")?,
+            Watched::Durable(durable) => {
+                moved_past(durable.revision.state, since, &work, "state revision")?
+            }
+            Watched::OwnGoal {
+                changes, ..
+            } => moved_past(changes, since, &work, "goal.changes")?,
         }));
     }
     if let Some(work) = work_of("landed") {
@@ -2118,20 +2249,29 @@ async fn watch_holds(
             Watched::Durable(durable) => {
                 !crate::chat::goal_retention::unreconciled_attempts(&ledger(&durable)?).is_empty()
             }
-            Watched::OwnGoal { .. } => false,
+            Watched::OwnGoal {
+                ..
+            } => false,
         }));
     }
     if let Some(link) = work_of("publication_changed") {
         use sha2::Digest;
-        let digest = condition.get("sha256").and_then(Value::as_str).ok_or_else(|| {
-            EngineError::Type("publication_changed needs sha256: the digest you last read".into())
-        })?;
+        let digest = condition
+            .get("sha256")
+            .and_then(Value::as_str)
+            .ok_or_else(|| {
+                EngineError::Type(
+                    "publication_changed needs sha256: the digest you last read".into(),
+                )
+            })?;
         let (_, _, full) = readable_artifact(ctx, &link).await?;
         return Ok(Some(match tokio::fs::read(&full).await {
             Ok(bytes) => hex::encode(sha2::Sha256::digest(&bytes)) != digest,
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => true,
             Err(error) => {
-                return Err(EngineError::Failed(format!("could not read {link}: {error}")))
+                return Err(EngineError::Failed(format!(
+                    "could not read {link}: {error}"
+                )))
             }
         }));
     }
@@ -2143,13 +2283,25 @@ fn wait<'a>(
     args: &'a Value,
 ) -> BoxFuture<'a, Result<EngineOutput, EngineError>> {
     Box::pin(async move {
-        let any_of = args.get("any_of").and_then(Value::as_array).cloned().unwrap_or_default();
-        let all_of = args.get("all_of").and_then(Value::as_array).cloned().unwrap_or_default();
+        let any_of = args
+            .get("any_of")
+            .and_then(Value::as_array)
+            .cloned()
+            .unwrap_or_default();
+        let all_of = args
+            .get("all_of")
+            .and_then(Value::as_array)
+            .cloned()
+            .unwrap_or_default();
         if any_of.is_empty() && all_of.is_empty() {
             return Err(EngineError::Type("give any_of or all_of".into()));
         }
         let root = project_root(ctx).await?;
-        let timeout = std::time::Duration::from_secs(args.get("timeout_secs").and_then(Value::as_u64).unwrap_or(60));
+        let timeout = std::time::Duration::from_secs(
+            args.get("timeout_secs")
+                .and_then(Value::as_u64)
+                .unwrap_or(60),
+        );
         let deadline = tokio::time::Instant::now() + timeout;
         loop {
             let mut matched = Vec::new();
@@ -2161,7 +2313,8 @@ fn wait<'a>(
                     pending.push(condition.clone());
                 }
             }
-            let any_ok = any_of.is_empty() || any_of.iter().any(|condition| matched.contains(condition));
+            let any_ok =
+                any_of.is_empty() || any_of.iter().any(|condition| matched.contains(condition));
             let all_ok = all_of.iter().all(|condition| matched.contains(condition));
             let satisfied = any_ok && all_ok;
             let timed_out = !satisfied && tokio::time::Instant::now() >= deadline;
@@ -2169,22 +2322,29 @@ fn wait<'a>(
                 let summary = if satisfied {
                     format!("{} conditions matched", matched.len())
                 } else {
-                    format!("timed out with {} conditions pending; the work continues", pending.len())
+                    format!(
+                        "timed out with {} conditions pending; the work continues",
+                        pending.len()
+                    )
                 };
                 return Ok(EngineOutput::new(
                     json!({"satisfied":satisfied,"matched":matched,"pending":pending,"timed_out":timed_out}),
                     summary,
                 ));
             }
-            tokio::time::sleep(std::time::Duration::from_millis(250).min(deadline.saturating_duration_since(tokio::time::Instant::now()))).await;
+            tokio::time::sleep(
+                std::time::Duration::from_millis(250)
+                    .min(deadline.saturating_duration_since(tokio::time::Instant::now())),
+            )
+            .await;
         }
     })
 }
 
 fn artifact_link(link: &str) -> Result<(String, String), EngineError> {
-    let rest = link
-        .strip_prefix("refact://artifact/")
-        .ok_or_else(|| EngineError::Type("an artifact link starts with refact://artifact/".into()))?;
+    let rest = link.strip_prefix("refact://artifact/").ok_or_else(|| {
+        EngineError::Type("an artifact link starts with refact://artifact/".into())
+    })?;
     let (chat, path) = rest
         .split_once('/')
         .ok_or_else(|| EngineError::Type("an artifact link names a chat and a path".into()))?;
@@ -2193,7 +2353,9 @@ fn artifact_link(link: &str) -> Result<(String, String), EngineError> {
     if path.len() > 1024
         || path.contains('\\')
         || path.chars().any(|c| c <= '\u{1f}' || c == '\u{7f}')
-        || path.split('/').any(|part| part.is_empty() || part == "." || part == "..")
+        || path
+            .split('/')
+            .any(|part| part.is_empty() || part == "." || part == "..")
     {
         return Err(EngineError::Type("invalid artifact path".into()));
     }
@@ -2207,7 +2369,9 @@ async fn artifact_root(ctx: &EngineCtx, chat: &str) -> Result<std::path::PathBuf
     crate::python_tool::workspace::PythonWorkspace::existing_with_policy(
         &ctx.app,
         chat,
-        crate::python_tool::ProjectSettingsRead::for_python_turn(ctx.settings_notice_owner.as_ref()),
+        crate::python_tool::ProjectSettingsRead::for_python_turn(
+            ctx.settings_notice_owner.as_ref(),
+        ),
     )
     .await
     .map_err(EngineError::Failed)?
@@ -2215,14 +2379,18 @@ async fn artifact_root(ctx: &EngineCtx, chat: &str) -> Result<std::path::PathBuf
     .ok_or_else(|| EngineError::Failed(format!("chat {chat} has no artifacts")))
 }
 
-async fn readable_artifact(ctx: &EngineCtx, link: &str) -> Result<(String, String, std::path::PathBuf), EngineError> {
+async fn readable_artifact(
+    ctx: &EngineCtx,
+    link: &str,
+) -> Result<(String, String, std::path::PathBuf), EngineError> {
     let (chat, path) = artifact_link(link)?;
     let root = artifact_root(ctx, &chat).await?;
     let full = root.join(&path);
     crate::python_tool::workspace::artifact_path_checked(&root, &full)
         .await
         .map_err(EngineError::Permission)?;
-    crate::privacy::check_builtin_read_privacy(&ctx.app.gcx, &full).map_err(EngineError::Permission)?;
+    crate::privacy::check_builtin_read_privacy(&ctx.app.gcx, &full)
+        .map_err(EngineError::Permission)?;
     let model = ctx.ccx.lock().await.current_model.clone();
     if model.trim().is_empty() {
         return Err(EngineError::Permission(
@@ -2230,8 +2398,16 @@ async fn readable_artifact(ctx: &EngineCtx, link: &str) -> Result<(String, Strin
         ));
     }
     let destination = crate::privacy::records::provider_destination(&model);
-    crate::privacy::filename_filter::check_paths(&ctx.app.gcx, &destination, std::iter::once(full.as_path()))
-        .map_err(|_| EngineError::Permission("the privacy policy does not allow this artifact for this chat's model".into()))?;
+    crate::privacy::filename_filter::check_paths(
+        &ctx.app.gcx,
+        &destination,
+        std::iter::once(full.as_path()),
+    )
+    .map_err(|_| {
+        EngineError::Permission(
+            "the privacy policy does not allow this artifact for this chat's model".into(),
+        )
+    })?;
     Ok((chat, path, full))
 }
 
@@ -2318,7 +2494,11 @@ fn artifacts<'a>(
                     }
                     if let Ok(relative) = path.strip_prefix(&root) {
                         let relative = relative.to_string_lossy().replace('\\', "/");
-                        let modified = meta.modified().ok().and_then(|time| time.duration_since(std::time::UNIX_EPOCH).ok()).map(|age| age.as_millis() as u64);
+                        let modified = meta
+                            .modified()
+                            .ok()
+                            .and_then(|time| time.duration_since(std::time::UNIX_EPOCH).ok())
+                            .map(|age| age.as_millis() as u64);
                         rows.push(json!({"path":relative,"link":format!("refact://artifact/{chat}/{relative}"),"bytes":meta.len(),"modified_at_ms":modified}));
                     }
                 }
@@ -2331,7 +2511,11 @@ fn artifacts<'a>(
             format!(
                 "{count} artifacts{}{}",
                 if truncated { " (more not listed)" } else { "" },
-                if unreadable > 0 { format!("; {unreadable} entries could not be read") } else { String::new() }
+                if unreadable > 0 {
+                    format!("; {unreadable} entries could not be read")
+                } else {
+                    String::new()
+                }
             ),
         ))
     })
@@ -2376,7 +2560,11 @@ impl<K: Ord, T> Ord for ByName<K, T> {
 
 impl<K: Ord, T> FirstByName<K, T> {
     pub(super) fn new(cap: usize) -> Self {
-        Self { cap, kept: std::collections::BinaryHeap::new(), cut: false }
+        Self {
+            cap,
+            kept: std::collections::BinaryHeap::new(),
+            cut: false,
+        }
     }
 
     pub(super) fn push(&mut self, name: K, item: T) {
@@ -2389,7 +2577,12 @@ impl<K: Ord, T> FirstByName<K, T> {
 
     /// The kept items in name order, and whether any were left out.
     pub(super) fn finish(self) -> (Vec<T>, bool) {
-        let kept = self.kept.into_sorted_vec().into_iter().map(|ByName(_, item)| item).collect();
+        let kept = self
+            .kept
+            .into_sorted_vec()
+            .into_iter()
+            .map(|ByName(_, item)| item)
+            .collect();
         (kept, self.cut)
     }
 }
@@ -2400,22 +2593,34 @@ fn read_artifact<'a>(
 ) -> BoxFuture<'a, Result<EngineOutput, EngineError>> {
     Box::pin(async move {
         use sha2::Digest;
-        let (chat, path, full) = readable_artifact(ctx, args["link"].as_str().unwrap_or_default()).await?;
-        let meta = tokio::fs::metadata(&full).await.map_err(|_| EngineError::Failed("that artifact does not exist".into()))?;
+        let (chat, path, full) =
+            readable_artifact(ctx, args["link"].as_str().unwrap_or_default()).await?;
+        let meta = tokio::fs::metadata(&full)
+            .await
+            .map_err(|_| EngineError::Failed("that artifact does not exist".into()))?;
         if meta.len() > MAX_ARTIFACT_READ {
-            return Err(EngineError::Failed(format!("that artifact is {} bytes; at most {MAX_ARTIFACT_READ} can be read", meta.len())));
+            return Err(EngineError::Failed(format!(
+                "that artifact is {} bytes; at most {MAX_ARTIFACT_READ} can be read",
+                meta.len()
+            )));
         }
-        let bytes = tokio::fs::read(&full).await.map_err(|error| EngineError::Failed(error.to_string()))?;
+        let bytes = tokio::fs::read(&full)
+            .await
+            .map_err(|error| EngineError::Failed(error.to_string()))?;
         let digest = hex::encode(sha2::Sha256::digest(&bytes));
         let mut data = json!({"chat_id":chat,"path":path,"bytes":bytes.len(),"sha256":digest});
         match String::from_utf8(bytes) {
             Ok(text) => data["text"] = json!(text),
             Err(error) => {
                 use base64::Engine;
-                data["base64"] = json!(base64::engine::general_purpose::STANDARD.encode(error.into_bytes()));
+                data["base64"] =
+                    json!(base64::engine::general_purpose::STANDARD.encode(error.into_bytes()));
             }
         }
-        Ok(EngineOutput::new(data, format!("read {path} of chat {chat}")))
+        Ok(EngineOutput::new(
+            data,
+            format!("read {path} of chat {chat}"),
+        ))
     })
 }
 
@@ -2426,10 +2631,18 @@ fn import_artifact_preview<'a>(
     Box::pin(async move {
         let link = args["link"].as_str().unwrap_or_default();
         let (chat, path, _) = readable_artifact(ctx, link).await?;
-        let to = args.get("to").and_then(Value::as_str).unwrap_or(&path).to_string();
+        let to = args
+            .get("to")
+            .and_then(Value::as_str)
+            .unwrap_or(&path)
+            .to_string();
         Ok(Preview {
             title: "copy another chat's artifact here".into(),
-            items: vec![super::mask::item("artifact", Some(json!(link)), Some(json!(format!("refact://artifact/{}/{to}", ctx.chat_id))))],
+            items: vec![super::mask::item(
+                "artifact",
+                Some(json!(link)),
+                Some(json!(format!("refact://artifact/{}/{to}", ctx.chat_id))),
+            )],
             scope: Some(format!("chat {chat}")),
             class: EngineClass::Change,
             warning: None,
@@ -2446,7 +2659,11 @@ fn import_artifact<'a>(
         use sha2::Digest;
         let link = args["link"].as_str().unwrap_or_default().to_string();
         let (_, path, full) = readable_artifact(ctx, &link).await?;
-        let to = args.get("to").and_then(Value::as_str).unwrap_or(&path).to_string();
+        let to = args
+            .get("to")
+            .and_then(Value::as_str)
+            .unwrap_or(&path)
+            .to_string();
         ctx.take_plan::<()>("chats.import_artifact", &json!({"link":link,"to":to}))?;
         let (_, to_path) = artifact_link(&format!("refact://artifact/{}/{to}", ctx.chat_id))?;
         let size = tokio::fs::metadata(&full)
@@ -2458,7 +2675,9 @@ fn import_artifact<'a>(
                 "that artifact is {size} bytes; at most {MAX_ARTIFACT_IMPORT} can be imported"
             )));
         }
-        let bytes = tokio::fs::read(&full).await.map_err(|_| EngineError::Failed("that artifact does not exist".into()))?;
+        let bytes = tokio::fs::read(&full)
+            .await
+            .map_err(|_| EngineError::Failed("that artifact does not exist".into()))?;
         let root = artifact_root(ctx, &ctx.chat_id.clone()).await?;
         let destination = root.join(&to_path);
         // Nothing is created outside this chat's artifacts: the deepest folder that already
@@ -2484,12 +2703,16 @@ fn import_artifact<'a>(
             }
         }
         if let Some(parent) = destination.parent() {
-            tokio::fs::create_dir_all(parent).await.map_err(|error| EngineError::Failed(error.to_string()))?;
+            tokio::fs::create_dir_all(parent)
+                .await
+                .map_err(|error| EngineError::Failed(error.to_string()))?;
         }
         crate::python_tool::workspace::artifact_path_checked(&root, &destination)
             .await
             .map_err(EngineError::Permission)?;
-        tokio::fs::write(&destination, &bytes).await.map_err(|error| EngineError::Failed(error.to_string()))?;
+        tokio::fs::write(&destination, &bytes)
+            .await
+            .map_err(|error| EngineError::Failed(error.to_string()))?;
         let digest = hex::encode(sha2::Sha256::digest(&bytes));
         let new_link = format!("refact://artifact/{}/{to_path}", ctx.chat_id);
         Ok(EngineOutput::new(
@@ -3200,7 +3423,6 @@ async fn apply_history_plan(
     ))
 }
 
-
 /// The card of a short history form. One that starts a turn shows what that chat may do (A5); a
 /// saved chat with an active goal is said to keep pursuing it once opened (A1).
 async fn history_preview(
@@ -3692,15 +3914,20 @@ async fn delete_one(
     }
     #[cfg(test)]
     pass_test_gate(&DELETE_GATE, &member.id).await;
-    crate::chat::trajectories::delete_trajectory_at(&ctx.app, &member.id, &again.disk, idle_to_delete)
-        .await
-        .map_err(|(error, workspace_deleted)| {
-            if workspace_deleted {
-                Kept::WorkspaceDeleted(error.message)
-            } else {
-                Kept::Whole(error.message)
-            }
-        })
+    crate::chat::trajectories::delete_trajectory_at(
+        &ctx.app,
+        &member.id,
+        &again.disk,
+        idle_to_delete,
+    )
+    .await
+    .map_err(|(error, workspace_deleted)| {
+        if workspace_deleted {
+            Kept::WorkspaceDeleted(error.message)
+        } else {
+            Kept::Whole(error.message)
+        }
+    })
 }
 
 fn delete<'a>(
@@ -3848,7 +4075,10 @@ async fn with_aliases(rows: &mut [Value]) -> Option<String> {
     let mut by_root: std::collections::BTreeMap<String, Vec<String>> = Default::default();
     for row in rows.iter() {
         if let (Some(id), Some(root)) = (row["id"].as_str(), row["project_root"].as_str()) {
-            by_root.entry(root.to_owned()).or_default().push(id.to_owned());
+            by_root
+                .entry(root.to_owned())
+                .or_default()
+                .push(id.to_owned());
         }
     }
     let mut errors = Vec::new();
@@ -4611,8 +4841,6 @@ pub(super) fn frozen_system(thread: &crate::chat::types::ThreadParams) -> Frozen
     }
 }
 
-
-
 /// K3: a loaded history over the planner's size limit is refused before any copy of it is made.
 pub(super) async fn history_size_refusal(ctx: &EngineCtx, id: &str) -> Result<(), EngineError> {
     use refact_chat_history::history_patch::MAX_HISTORY_BYTES;
@@ -4914,7 +5142,12 @@ async fn apply_patch(
     drop(s);
     drop((transition, guard));
     crate::chat::trajectories::maybe_save_trajectory_background(ctx.app.clone(), session.clone());
-    Ok(AppliedPatch { summary, inserted, version, digest })
+    Ok(AppliedPatch {
+        summary,
+        inserted,
+        version,
+        digest,
+    })
 }
 
 fn patch<'a>(
@@ -4928,7 +5161,8 @@ fn patch<'a>(
         let view = target_view(ctx, &id).await?;
         require_idle(&id, &view.idle)?;
         let approved = Approved::of(ctx, &view).await;
-        let plan: PatchCallPlan = ctx.take_plan("chats.patch", &patch_pin_state(&view, &approved))?;
+        let plan: PatchCallPlan =
+            ctx.take_plan("chats.patch", &patch_pin_state(&view, &approved))?;
         let revision = crate::chat::history_revisions::record(
             view.file.as_deref(),
             &view.id,
@@ -4937,18 +5171,12 @@ fn patch<'a>(
             &view.messages,
         )
         .await
-        .map_err(|error| EngineError::Failed(format!("chats.patch: {error}; nothing was changed")))?;
+        .map_err(|error| {
+            EngineError::Failed(format!("chats.patch: {error}; nothing was changed"))
+        })?;
         let (session, opened) = live_target(ctx, &view).await?;
-        let applied = apply_patch(
-            ctx,
-            &view,
-            &approved,
-            &session,
-            opened,
-            &ops,
-            &plan.items,
-        )
-        .await?;
+        let applied =
+            apply_patch(ctx, &view, &approved, &session, opened, &ops, &plan.items).await?;
         let summary = &applied.summary;
         let ids: Vec<&str> = applied
             .inserted
@@ -5589,7 +5817,14 @@ async fn check_transfer_source(
             "{work} is this chat's own goal, not durable project work; branch it into that chat with action='branch' to start distinct work from it"
         )));
     }
-    let me = ctx.app.chat.sessions.read().await.get(&ctx.chat_id).cloned();
+    let me = ctx
+        .app
+        .chat
+        .sessions
+        .read()
+        .await
+        .get(&ctx.chat_id)
+        .cloned();
     let live_attempt = match me {
         Some(me) => me.lock().await.project_goal_run.is_some(),
         None => false,
@@ -5628,7 +5863,11 @@ async fn branch_source(
     Ok((work, goal))
 }
 
-fn branch_preview_card(view: &TargetView, work: &str, goal: &refact_chat_api::GoalSnapshot) -> Preview {
+fn branch_preview_card(
+    view: &TargetView,
+    work: &str,
+    goal: &refact_chat_api::GoalSnapshot,
+) -> Preview {
     Preview {
         title: "Branch this chat's goal into another chat".into(),
         items: vec![
@@ -5673,11 +5912,14 @@ async fn branch_goal(ctx: &EngineCtx, view: &TargetView) -> Result<EngineOutput,
         }
         if s.goal.is_some() {
             return Err(EngineError::Failed(
-                "chats.goal_control: that chat got a goal since the preview; nothing was branched".into(),
+                "chats.goal_control: that chat got a goal since the preview; nothing was branched"
+                    .into(),
             ));
         }
         crate::chat::queue::ensure_set_goal_allowed(s).map_err(|error| {
-            EngineError::Type(format!("chats.goal_control: that chat cannot take a branched goal: {error}"))
+            EngineError::Type(format!(
+                "chats.goal_control: that chat cannot take a branched goal: {error}"
+            ))
         })?;
         Ok(install)
     })
@@ -5709,17 +5951,26 @@ async fn branch_goal(ctx: &EngineCtx, view: &TargetView) -> Result<EngineOutput,
     )
     .await;
     let mut recorded = None;
-    if let Some(me) = ctx.app.chat.sessions.read().await.get(&ctx.chat_id).cloned() {
+    if let Some(me) = ctx
+        .app
+        .chat
+        .sessions
+        .read()
+        .await
+        .get(&ctx.chat_id)
+        .cloned()
+    {
         let pushed = {
             let mut live = me.lock().await;
-            live.goal.is_some() && {
-                live.goal_push_event(refact_chat_api::GoalEvent {
+            live.goal.is_some()
+                && {
+                    live.goal_push_event(refact_chat_api::GoalEvent {
                     at_ms: crate::agents::approval::now_ms(),
                     kind: "work_branched".into(),
                     text: json!({"kind":"branched","to":view.id,"from_work":work,"request_id":request_id,"provenance":"requested"}).to_string(),
                 });
-                true
-            }
+                    true
+                }
         };
         if pushed {
             recorded = crate::tasks::goal::commit_session_task_goal(ctx.app.gcx.clone(), &me)
@@ -5737,7 +5988,9 @@ async fn branch_goal(ctx: &EngineCtx, view: &TargetView) -> Result<EngineOutput,
     ).with_mail_receipt(note.ok().map(|(_, receipt)| receipt)))
 }
 
-fn durable_goal_request(args: &Value) -> Result<Option<refact_chat_api::send::AdoptGoalWorkRequest>, EngineError> {
+fn durable_goal_request(
+    args: &Value,
+) -> Result<Option<refact_chat_api::send::AdoptGoalWorkRequest>, EngineError> {
     let fields = ["work_id", "custody_revision", "state_revision"];
     if args["action"] == "branch" {
         return Ok(None);
@@ -5747,7 +6000,10 @@ fn durable_goal_request(args: &Value) -> Result<Option<refact_chat_api::send::Ad
             return Ok(None);
         }
         if args["action"] != "stop" {
-            return Err(EngineError::Type("Work and revision fields require adoption, a transfer or a durable goal stop".into()));
+            return Err(EngineError::Type(
+                "Work and revision fields require adoption, a transfer or a durable goal stop"
+                    .into(),
+            ));
         }
     }
     let request = refact_chat_api::send::AdoptGoalWorkRequest {
@@ -5760,7 +6016,11 @@ fn durable_goal_request(args: &Value) -> Result<Option<refact_chat_api::send::Ad
     Ok(Some(request))
 }
 
-fn durable_goal_pin(view: &TargetView, action: &str, request: &refact_chat_api::send::AdoptGoalWorkRequest) -> Value {
+fn durable_goal_pin(
+    view: &TargetView,
+    action: &str,
+    request: &refact_chat_api::send::AdoptGoalWorkRequest,
+) -> Value {
     json!({"chat":view.id,"action":action,"backing":view.disk.fingerprint(),"version":view.version,
         "model":view.thread.model,"mode":view.thread.mode,"work_id":request.work_id,
         "custody_revision":request.custody_revision,"state_revision":request.state_revision})
@@ -5785,7 +6045,9 @@ fn goal_control_preview<'a>(
         }
         if let Some(request) = durable_goal_request(args)? {
             if !view.loaded || view.file.is_none() || view.goal.is_some() {
-                return Err(EngineError::Type("Open a saved regular chat without a local goal before adopting work".into()));
+                return Err(EngineError::Type(
+                    "Open a saved regular chat without a local goal before adopting work".into(),
+                ));
             }
             if action == "transfer" {
                 let root = project_root(ctx).await?;
@@ -5800,15 +6062,27 @@ fn goal_control_preview<'a>(
                 });
             }
             return Ok(Preview {
-                title: if action == "adopt" { "Adopt retained goal work" } else { "Stop durable goal pursuit" }.into(),
-                items: vec![super::mask::item("work ID", None, Some(json!(request.work_id)))],
+                title: if action == "adopt" {
+                    "Adopt retained goal work"
+                } else {
+                    "Stop durable goal pursuit"
+                }
+                .into(),
+                items: vec![super::mask::item(
+                    "work ID",
+                    None,
+                    Some(json!(request.work_id)),
+                )],
                 scope: Some(chat_scope(&view.thread.title, &id)),
                 class: EngineClass::Change,
-                warning: Some(if action == "adopt" {
-                    "Changes durable custody without starting a turn or copying the old chat."
-                } else {
-                    "Stops the exact durable goal revision without stopping another chat run."
-                }.into()),
+                warning: Some(
+                    if action == "adopt" {
+                        "Changes durable custody without starting a turn or copying the old chat."
+                    } else {
+                        "Stops the exact durable goal revision without stopping another chat run."
+                    }
+                    .into(),
+                ),
                 plan: Plan::new(durable_goal_pin(&view, &action, &request), ()),
             });
         }
@@ -5871,33 +6145,69 @@ fn goal_control<'a>(
             return branch_goal(ctx, &view).await;
         }
         if let Some(request) = durable_goal_request(args)? {
-            use crate::chat::goal_retention::{adopt_for_saved_receiver, adoption_target, AdoptionReceipt};
+            use crate::chat::goal_retention::{
+                adopt_for_saved_receiver, adoption_target, AdoptionReceipt,
+            };
 
             let (key, revision) = adoption_target(&request).map_err(EngineError::Type)?;
-            ctx.take_plan::<()>("chats.goal_control", &durable_goal_pin(&view, &action, &request))?;
+            ctx.take_plan::<()>(
+                "chats.goal_control",
+                &durable_goal_pin(&view, &action, &request),
+            )?;
             let model_id = ctx.ccx.lock().await.current_model.clone();
-            let caller = crate::coordination::scope::model_caller(&ctx.app, &ctx.chat_id, &model_id)
-                .await.map_err(|e| EngineError::Permission(e.to_string()))?;
-            let model = caller.model.as_ref().ok_or_else(|| EngineError::Permission("Caller model unavailable".into()))?;
+            let caller =
+                crate::coordination::scope::model_caller(&ctx.app, &ctx.chat_id, &model_id)
+                    .await
+                    .map_err(|e| EngineError::Permission(e.to_string()))?;
+            let model = caller
+                .model
+                .as_ref()
+                .ok_or_else(|| EngineError::Permission("Caller model unavailable".into()))?;
             if action == "stop" {
                 let receipt = crate::chat::goal_retention::stop_saved_receiver_goal(
-                    &ctx.app, &id, &caller.source_root, Some(&model.id), key, revision,
-                ).await.map_err(EngineError::Failed)?;
+                    &ctx.app,
+                    &id,
+                    &caller.source_root,
+                    Some(&model.id),
+                    key,
+                    revision,
+                )
+                .await
+                .map_err(EngineError::Failed)?;
                 let summary = match &receipt {
-                    crate::chat::goal_retention::DurableStopReceipt::Stopped { .. } => "Durable goal stopped; no chat run was stopped.",
-                    crate::chat::goal_retention::DurableStopReceipt::CommittedReadbackBlocked { detail } => detail,
+                    crate::chat::goal_retention::DurableStopReceipt::Stopped {
+                        ..
+                    } => "Durable goal stopped; no chat run was stopped.",
+                    crate::chat::goal_retention::DurableStopReceipt::CommittedReadbackBlocked {
+                        detail,
+                    } => detail,
                 };
                 return Ok(EngineOutput::new(
                     json!({"chat_id":id,"request_id":request.client_request_id,"action":action,"opened":false,"stop":receipt}),
                     summary.to_owned(),
                 ));
             }
-            let receiver = ctx.app.chat.sessions.read().await.get(&id).cloned()
-                .ok_or_else(|| EngineError::Failed("Open the saved receiver before adopting work".into()))?;
+            let receiver = ctx
+                .app
+                .chat
+                .sessions
+                .read()
+                .await
+                .get(&id)
+                .cloned()
+                .ok_or_else(|| {
+                    EngineError::Failed("Open the saved receiver before adopting work".into())
+                })?;
             if action == "transfer" {
                 check_transfer_source(ctx, &caller.source_root, &request.work_id).await?;
                 let receipt = crate::chat::goal_retention::transfer_to_saved_receiver(
-                    &ctx.app, &receiver, &caller.source_root, Some(&model.id), &key, revision, &ctx.chat_id,
+                    &ctx.app,
+                    &receiver,
+                    &caller.source_root,
+                    Some(&model.id),
+                    &key,
+                    revision,
+                    &ctx.chat_id,
                 )
                 .await
                 .map_err(EngineError::Failed)?;
@@ -5910,11 +6220,23 @@ fn goal_control<'a>(
                     summary.to_string(),
                 ));
             }
-            let receipt = adopt_for_saved_receiver(&ctx.app, &receiver, &caller.source_root, Some(&model.id), &key, revision)
-                .await.map_err(EngineError::Failed)?;
+            let receipt = adopt_for_saved_receiver(
+                &ctx.app,
+                &receiver,
+                &caller.source_root,
+                Some(&model.id),
+                &key,
+                revision,
+            )
+            .await
+            .map_err(EngineError::Failed)?;
             let summary = match &receipt {
-                AdoptionReceipt::Adopted { .. } => "Goal custody saved; no turn was started.",
-                AdoptionReceipt::CommittedReadbackBlocked { detail } => detail,
+                AdoptionReceipt::Adopted {
+                    ..
+                } => "Goal custody saved; no turn was started.",
+                AdoptionReceipt::CommittedReadbackBlocked {
+                    detail,
+                } => detail,
             };
             return Ok(EngineOutput::new(
                 json!({"chat_id":id,"request_id":request.client_request_id,"action":action,"opened":false,"adoption":receipt}),
@@ -6188,10 +6510,7 @@ fn message_items(
 
 /// Plans the initial settings, including the exact approval flags to set before insertion; its
 /// first messages through the history-patch planner on an empty history; and its approval card.
-async fn plan_new_chat(
-    ctx: &EngineCtx,
-    args: &Value,
-) -> Result<NewChat, EngineError> {
+async fn plan_new_chat(ctx: &EngineCtx, args: &Value) -> Result<NewChat, EngineError> {
     if child_scope(ctx).await.0 {
         return Err(EngineError::Permission(
             "chats.* changes run only in a root chat".into(),
@@ -6359,12 +6678,18 @@ fn keyed_create_id(ctx: &EngineCtx, args: &Value) -> Option<String> {
         let digest = sha2::Sha256::digest(key.as_bytes());
         let mut bytes = [0u8; 16];
         bytes.copy_from_slice(&digest[..16]);
-        uuid::Builder::from_random_bytes(bytes).into_uuid().to_string()
+        uuid::Builder::from_random_bytes(bytes)
+            .into_uuid()
+            .to_string()
     })
 }
 
 /// The receipt of a keyed create whose chat already exists: nothing new is created.
-async fn repeated_create(ctx: &EngineCtx, existing: &str, start_key: Option<String>) -> Option<EngineOutput> {
+async fn repeated_create(
+    ctx: &EngineCtx,
+    existing: &str,
+    start_key: Option<String>,
+) -> Option<EngineOutput> {
     // The original receipt as the chat records it: whether the create's own start key was
     // accepted, so a retry never buys a second turn and a later keyed turn is not mistaken for it.
     let live = ctx.app.chat.sessions.read().await.get(existing).cloned();
@@ -6373,15 +6698,22 @@ async fn repeated_create(ctx: &EngineCtx, existing: &str, start_key: Option<Stri
             let s = live.lock().await;
             (
                 s.messages.len(),
-                start_key.as_deref().is_some_and(|key| s.has_accepted_key(key)),
+                start_key
+                    .as_deref()
+                    .is_some_and(|key| s.has_accepted_key(key)),
                 crate::chat::trajectories::live_trajectory_is_saved(&s),
                 s.current_run(),
             )
         }
         None => {
-            let saved = crate::chat::trajectories::load_trajectory_for_chat(ctx.app.gcx.clone(), existing).await?;
+            let saved =
+                crate::chat::trajectories::load_trajectory_for_chat(ctx.app.gcx.clone(), existing)
+                    .await?;
             let started = start_key.as_deref().is_some_and(|key| {
-                saved.messages.iter().any(|message| crate::chat::keyed_start_of(message) == Some(key))
+                saved
+                    .messages
+                    .iter()
+                    .any(|message| crate::chat::keyed_start_of(message) == Some(key))
             });
             (saved.messages.len(), started, true, None)
         }
@@ -6391,7 +6723,11 @@ async fn repeated_create(ctx: &EngineCtx, existing: &str, start_key: Option<Stri
         json!({"chat_id":existing,"messages":messages,"started":request_id.is_some(),"request_id":request_id,"persisted":persisted,"duplicate":true,"run":run}),
         format!(
             "chat {existing} was already created with this key; nothing new was created{}",
-            if request_id.is_some() { " and its first turn was already started" } else { "" }
+            if request_id.is_some() {
+                " and its first turn was already started"
+            } else {
+                ""
+            }
         ),
     ))
 }
@@ -6402,7 +6738,13 @@ fn create_preview<'a>(
 ) -> BoxFuture<'a, Result<Preview, EngineError>> {
     Box::pin(async move {
         if let Some(existing) = keyed_create_id(ctx, args) {
-            if let Some(receipt) = repeated_create(ctx, &existing, keyed_request_id(ctx, "create-start", "", args)).await {
+            if let Some(receipt) = repeated_create(
+                ctx,
+                &existing,
+                keyed_request_id(ctx, "create-start", "", args),
+            )
+            .await
+            {
                 return Ok(Preview {
                     title: "create a chat".into(),
                     items: Vec::new(),
@@ -6438,13 +6780,22 @@ fn create<'a>(
     Box::pin(async move {
         let keyed = keyed_create_id(ctx, args);
         if let Some(existing) = &keyed {
-            if let Some(receipt) = repeated_create(ctx, existing, keyed_request_id(ctx, "create-start", "", args)).await {
+            if let Some(receipt) = repeated_create(
+                ctx,
+                existing,
+                keyed_request_id(ctx, "create-start", "", args),
+            )
+            .await
+            {
                 return Ok(receipt);
             }
         }
         let new = plan_new_chat(ctx, args).await?;
         ctx.take_plan::<()>("chats.create", &new.state)?;
-        let start_key = keyed.is_some().then(|| keyed_request_id(ctx, "create-start", "", args)).flatten();
+        let start_key = keyed
+            .is_some()
+            .then(|| keyed_request_id(ctx, "create-start", "", args))
+            .flatten();
         let new_id = keyed.unwrap_or_else(|| uuid::Uuid::new_v4().to_string());
         let target = crate::chat::session_runtime::create_fresh_session_with_params(
             ctx.app.clone(),
@@ -6494,7 +6845,10 @@ fn create<'a>(
         } else {
             None
         };
-        crate::chat::trajectories::maybe_save_trajectory_background(ctx.app.clone(), target.clone());
+        crate::chat::trajectories::maybe_save_trajectory_background(
+            ctx.app.clone(),
+            target.clone(),
+        );
         let persisted = crate::chat::trajectories::live_trajectory_is_saved(&*target.lock().await);
         Ok(EngineOutput::new(
             json!({"chat_id":new_id,"messages":count,"started":request_id.is_some(),"request_id":request_id,"persisted":persisted}),

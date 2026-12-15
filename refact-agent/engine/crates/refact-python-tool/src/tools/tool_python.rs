@@ -1,6 +1,9 @@
 use std::{
     collections::HashMap,
-    sync::{Arc, Mutex, atomic::{AtomicBool, Ordering}},
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicBool, Ordering},
+    },
     time::Duration,
 };
 use async_trait::async_trait;
@@ -12,7 +15,10 @@ use crate::{
     app_state::AppState,
     at_commands::at_commands::AtCommandsContext,
     call_validation::{ChatMessage, ChatContent, ContextEnum},
-    python_tool::{CallSink, NestedDispatcher, NestedDispatchConfig, ProjectSettingsRead, workspace::PythonWorkspace},
+    python_tool::{
+        CallSink, NestedDispatcher, NestedDispatchConfig, ProjectSettingsRead,
+        workspace::PythonWorkspace,
+    },
     tools::tools_description::Tool,
 };
 
@@ -70,7 +76,9 @@ async fn recover_python(
     }
     workspace.ensure_dirs().await?;
     lease.stop_worker_for_recovery().await?;
-    lease.ensure_ready_with_policy(app, true, root, policy).await?;
+    lease
+        .ensure_ready_with_policy(app, true, root, policy)
+        .await?;
     lease.remember_reset_reason(Some("hard restart requested".into()));
     lease.remember_restored(false);
     Ok(())
@@ -165,8 +173,12 @@ impl Progress {
                 .find(|r| r.run_id == self.run)
             {
                 match &update {
-                    PythonRunUpdate::CallStarted { record }
-                    | PythonRunUpdate::CallFinished { record } => {
+                    PythonRunUpdate::CallStarted {
+                        record,
+                    }
+                    | PythonRunUpdate::CallFinished {
+                        record,
+                    } => {
                         if let Some(old) = snapshot.calls.iter_mut().find(|c| c.seq == record.seq) {
                             *old = record.clone();
                         } else {
@@ -176,7 +188,9 @@ impl Progress {
                             }
                         }
                     }
-                    PythonRunUpdate::Stdout { text } => {
+                    PythonRunUpdate::Stdout {
+                        text,
+                    } => {
                         snapshot.stdout_tail.push_str(text);
                         let offset = snapshot
                             .stdout_tail
@@ -189,7 +203,9 @@ impl Progress {
                     PythonRunUpdate::Detached {} => {
                         snapshot.status = PythonRunLiveStatus::Background
                     }
-                    PythonRunUpdate::Display { display } => snapshot.displays.push(display.clone()),
+                    PythonRunUpdate::Display {
+                        display,
+                    } => snapshot.displays.push(display.clone()),
                     _ => {}
                 }
             }
@@ -266,7 +282,10 @@ impl RunCleanup {
         }
         let run = self.run.clone();
         let cleanup = |session: &mut crate::chat::types::ChatSession| {
-            session.runtime.python_runs.retain(|item| item.run_id != run);
+            session
+                .runtime
+                .python_runs
+                .retain(|item| item.run_id != run);
         };
         if let Some(pin) = self.goal_execution.as_ref() {
             let _ = pin.with_owner_cleanup(&self.app, cleanup).await;
@@ -296,7 +315,10 @@ impl Drop for RunCleanup {
         if let Ok(handle) = tokio::runtime::Handle::try_current() {
             handle.spawn(async move {
                 let cleanup = |session: &mut crate::chat::types::ChatSession| {
-                    session.runtime.python_runs.retain(|item| item.run_id != run);
+                    session
+                        .runtime
+                        .python_runs
+                        .retain(|item| item.run_id != run);
                 };
                 if let Some(pin) = goal_execution {
                     let _ = pin.with_owner_cleanup(&app, cleanup).await;
@@ -385,13 +407,15 @@ impl ExecutePython for ToolPython {
             refact_chat_api::ThreadParams {
                 id: chat.clone(),
                 root_chat_id: Some(context.root_chat_id.clone()),
-                admission_scope: context.subchat_scope.as_ref().map(|scope| scope.to_admission()),
+                admission_scope: context
+                    .subchat_scope
+                    .as_ref()
+                    .map(|scope| scope.to_admission()),
                 ..Default::default()
             }
         };
-        let (root, workspace_folders) = crate::python_tool::python_execution_project(
-            &app, &binding, scope.clone(),
-        ).await?;
+        let (root, workspace_folders) =
+            crate::python_tool::python_execution_project(&app, &binding, scope.clone()).await?;
         let policy = ProjectSettingsRead::for_python_turn(notice_owner.as_ref());
         let settings = policy.resolve(&app, &root).await?;
         let Some(code) = code else {
@@ -409,7 +433,12 @@ impl ExecutePython for ToolPython {
             ));
         };
         let run = format!("{:08x}", rand::random::<u32>());
-        let guard = app.python_tool.register_run_with_token(&chat, id, &run, execution_cancellation.child_token());
+        let guard = app.python_tool.register_run_with_token(
+            &chat,
+            id,
+            &run,
+            execution_cancellation.child_token(),
+        );
         let cancel = guard.cancellation_token();
         let detached_event = DETACH.try_with(Clone::clone).unwrap_or_default();
         let ticket =
@@ -426,7 +455,8 @@ impl ExecutePython for ToolPython {
         }
         let workspace = PythonWorkspace::for_chat_with_policy(&app, &chat, policy).await?;
         workspace.ensure_dirs().await?;
-        let parent_artifacts = crate::python_tool::workspace::parent_artifacts_with_policy(&app, &chat, policy).await;
+        let parent_artifacts =
+            crate::python_tool::workspace::parent_artifacts_with_policy(&app, &chat, policy).await;
         let permit = app
             .python_tool
             .registry
@@ -495,13 +525,17 @@ impl ExecutePython for ToolPython {
             }
         };
         let child_ceiling = ccx.lock().await.child_tool_ceiling.clone();
-        let pure = crate::python_tool::catalog_binding::python_only(&thread, child_ceiling.as_ref());
+        let pure =
+            crate::python_tool::catalog_binding::python_only(&thread, child_ceiling.as_ref());
         let llm_enabled = !pure && settings.python_max_llm_calls > 0;
         let mut options =
             crate::python_tool::catalog_binding::BindOptions::for_run(app.gcx.clone(), &settings)
                 .await;
-        options.engine &= child_ceiling.as_ref().is_none_or(|policy| matches!(policy, crate::subchat::ToolsPolicy::All))
-            && !crate::tools::tools_list::python_engine_hidden_with(&app, &chat, &allowed_tools).await;
+        options.engine &= child_ceiling
+            .as_ref()
+            .is_none_or(|policy| matches!(policy, crate::subchat::ToolsPolicy::All))
+            && !crate::tools::tools_list::python_engine_hidden_with(&app, &chat, &allowed_tools)
+                .await;
         let skill_tools = if pure {
             crate::python_tool::skill_tools::RunSkillTools::default()
         } else {
@@ -519,10 +553,13 @@ impl ExecutePython for ToolPython {
             .await
         };
         let descriptions = &tool_catalog.index.tools;
-        let catalog_scope = tool_catalog.mode_scope.as_ref()
+        let catalog_scope = tool_catalog
+            .mode_scope
+            .as_ref()
             .map(crate::yaml_configs::mode_scope::ModeScope::from_catalog);
         let names = descriptions.iter().map(|tool| tool.name.clone()).collect();
-        let mut names = prompt_tool_names_in_scope(&app, &names, &thread, catalog_scope.as_ref()).await;
+        let mut names =
+            prompt_tool_names_in_scope(&app, &names, &thread, catalog_scope.as_ref()).await;
         // Python is the fixed native entry point, even if the host-tool mode denies everything.
         names.insert(refact_python_catalog::PYTHON_TOOL_NAME.to_owned());
         if !crate::tools::tools_list::chat_has_parent_agent(&app, &chat).await {
@@ -530,7 +567,9 @@ impl ExecutePython for ToolPython {
         }
         if let Some(session) = app.chat.sessions.committed_session(&chat) {
             let session = session.lock().await;
-            names.retain(|name| name == refact_python_catalog::PYTHON_TOOL_NAME || session.skill_allows_tool(name));
+            names.retain(|name| {
+                name == refact_python_catalog::PYTHON_TOOL_NAME || session.skill_allows_tool(name)
+            });
         }
         let mut effective = crate::python_tool::catalog_binding::effective_tools(
             &thread,
@@ -541,23 +580,35 @@ impl ExecutePython for ToolPython {
         );
         // Keep known restricted calls on the normal audited denial path without advertising them.
         effective.native.retain(|name| names.contains(name));
-        effective.python.functions.retain(|function| names.contains(&function.tool_name));
-        effective.python.helpers.retain(|function| match function.tool_name.as_str() {
-            "mcp_search" => names.contains("mcp_tool_search"),
-            "mcp_call" => names.contains("mcp_call"),
-            refact_python_catalog::RUN_HELPER => names.contains(refact_python_catalog::RUN_TOOL),
-            _ => true,
-        });
+        effective
+            .python
+            .functions
+            .retain(|function| names.contains(&function.tool_name));
+        effective
+            .python
+            .helpers
+            .retain(|function| match function.tool_name.as_str() {
+                "mcp_search" => names.contains("mcp_tool_search"),
+                "mcp_call" => names.contains("mcp_call"),
+                refact_python_catalog::RUN_HELPER => {
+                    names.contains(refact_python_catalog::RUN_TOOL)
+                }
+                _ => true,
+            });
         let catalog = if pure {
             effective.python.clone()
         } else {
             let mut catalog = crate::python_tool::catalog_binding::catalog_with_options(
-                descriptions, tool_catalog.index.mcp_lazy_mode && thread.allow_mcp_tools, options,
+                descriptions,
+                tool_catalog.index.mcp_lazy_mode && thread.allow_mcp_tools,
+                options,
             );
-            catalog.functions.retain(|function| descriptions.iter().any(|tool| {
-                tool.name == function.tool_name
-                    && crate::python_tool::catalog_binding::family_allows(&thread, tool)
-            }));
+            catalog.functions.retain(|function| {
+                descriptions.iter().any(|tool| {
+                    tool.name == function.tool_name
+                        && crate::python_tool::catalog_binding::family_allows(&thread, tool)
+                })
+            });
             skill_tools.project_catalog(&mut effective.python);
             skill_tools.project_catalog(&mut catalog);
             catalog
@@ -565,7 +616,9 @@ impl ExecutePython for ToolPython {
         let inventory = effective.inventory();
         let discovery_catalog = effective.python;
         let catalog = Arc::new(catalog);
-        let engine_state = catalog.resolve(refact_python_catalog::ENGINE_HELPER).is_some()
+        let engine_state = catalog
+            .resolve(refact_python_catalog::ENGINE_HELPER)
+            .is_some()
             .then(|| Arc::new(crate::python_tool::engine_fns::EngineRunState::new()));
         let llm_budget = llm_enabled.then(|| {
             Arc::new(crate::python_tool::llm::LlmBudget::new(
@@ -579,7 +632,8 @@ impl ExecutePython for ToolPython {
             script_writes(&app, &ccx, &tool_catalog, &allowed_tools, &thread).await
         };
         let read_only = script_read_only(&write_policy);
-        let (mut deny_write, mut deny_read) = protected_paths(&app, &root, &workspace, policy).await;
+        let (mut deny_write, mut deny_read) =
+            protected_paths(&app, &root, &workspace, policy).await;
         #[cfg(test)]
         crate::python_tool::workspace::pause_point(&root, "before_run_privacy").await;
         let privacy = crate::privacy::filename_filter::committed(&app.gcx)?;
@@ -606,13 +660,16 @@ impl ExecutePython for ToolPython {
             },
         );
         let parent_artifacts = if pure {
-            deny_read.read_only = Some("Python host filesystem access is disabled for this chat".into());
+            deny_read.read_only =
+                Some("Python host filesystem access is disabled for this chat".into());
             deny_read.allow_prefixes.clear();
             deny_write.allow_prefixes.clear();
             None
         } else {
             deny_read.allow_prefixes = vec![workspace.dir().to_path_buf()];
-            deny_read.allow_prefixes.extend(parent_artifacts.iter().cloned());
+            deny_read
+                .allow_prefixes
+                .extend(parent_artifacts.iter().cloned());
             parent_artifacts
         };
 
@@ -660,39 +717,42 @@ impl ExecutePython for ToolPython {
                 background,
             })
             .await;
-        let dispatcher = Arc::new(NestedDispatcher::new(NestedDispatchConfig {
-            app: app.clone(),
-            ccx: ccx.clone(),
-            chat_id: chat.clone(),
-            outer_tool_call_id: id.clone(),
-            run_id: run.clone(),
-            catalog: catalog.clone(),
-            thread,
-            mode_id: mode,
-            // The tool calls a script makes run with the model the turn's catalog and pool are for.
-            tool_model_id: match &invocation {
-                Some(invocation) => invocation.model.clone(),
-                None => Some(model.clone()),
-            },
-            model_id: Some(model),
-            allowed_tools,
-            tool_catalog: Some(tool_catalog),
-            turn_tool_pool: invocation.and_then(|i| i.pool),
-            max_nested_calls: settings.python_max_nested_calls,
-            max_parallel_calls: settings.python_max_parallel_calls,
-            max_nested_result_bytes: settings.python_max_nested_result_bytes,
-            run_dir: run_dir.clone(),
-            cancel: cancel.clone(),
-            sink: progress.clone(),
-            llm: llm_budget.clone(),
-            engine: engine_state.clone(),
-            skill_tools,
-            project_root: root.clone(),
-            workspace_folders,
-            deny_read: deny_read.clone(),
-            filename_filter: filename_filter.clone(),
-            settings_notice_owner: notice_owner,
-        }).with_workspace(workspace.clone()));
+        let dispatcher = Arc::new(
+            NestedDispatcher::new(NestedDispatchConfig {
+                app: app.clone(),
+                ccx: ccx.clone(),
+                chat_id: chat.clone(),
+                outer_tool_call_id: id.clone(),
+                run_id: run.clone(),
+                catalog: catalog.clone(),
+                thread,
+                mode_id: mode,
+                // The tool calls a script makes run with the model the turn's catalog and pool are for.
+                tool_model_id: match &invocation {
+                    Some(invocation) => invocation.model.clone(),
+                    None => Some(model.clone()),
+                },
+                model_id: Some(model),
+                allowed_tools,
+                tool_catalog: Some(tool_catalog),
+                turn_tool_pool: invocation.and_then(|i| i.pool),
+                max_nested_calls: settings.python_max_nested_calls,
+                max_parallel_calls: settings.python_max_parallel_calls,
+                max_nested_result_bytes: settings.python_max_nested_result_bytes,
+                run_dir: run_dir.clone(),
+                cancel: cancel.clone(),
+                sink: progress.clone(),
+                llm: llm_budget.clone(),
+                engine: engine_state.clone(),
+                skill_tools,
+                project_root: root.clone(),
+                workspace_folders,
+                deny_read: deny_read.clone(),
+                filename_filter: filename_filter.clone(),
+                settings_notice_owner: notice_owner,
+            })
+            .with_workspace(workspace.clone()),
+        );
         let mut globals: Vec<GlobalBinding> = catalog
             .functions
             .iter()
@@ -776,14 +836,18 @@ impl ExecutePython for ToolPython {
             let mut errors = vec![];
             let replacements =
                 crate::integrations::setting_up_integrations::get_public_vars_for_replacements(
-                    app.gcx.clone(), &mut errors,
-                ).await;
+                    app.gcx.clone(),
+                    &mut errors,
+                )
+                .await;
             refact_exec::build_child_env(
                 &refact_exec::ExecEnvPolicy::Scrubbed {
                     passthrough: app.gcx.terminal_security_config.env_passthrough.clone(),
                 },
                 &replacements,
-            ).into_iter().collect()
+            )
+            .into_iter()
+            .collect()
         };
         lease.remember_reset_reason(start.reset_reason.clone());
         lease.remember_restored(start.restored);
@@ -1517,12 +1581,16 @@ impl ExecutePython for ToolPython {
         let publish: Result<(), String> = async {
             for (name, bytes) in &spilled_diffs {
                 crate::python_tool::workspace::atomic_write(&run_dir.join(name), bytes)
-                    .await.map_err(|error| format!("diff sidecar: {error}"))?;
+                    .await
+                    .map_err(|error| format!("diff sidecar: {error}"))?;
             }
             let data = result_json.as_deref().unwrap_or(&result_text).as_bytes();
-            crate::python_tool::workspace::atomic_write(&run_dir.join("stdout.txt"), stdout.as_bytes())
-                .await
-                .map_err(|error| format!("stdout.txt: {error}"))?;
+            crate::python_tool::workspace::atomic_write(
+                &run_dir.join("stdout.txt"),
+                stdout.as_bytes(),
+            )
+            .await
+            .map_err(|error| format!("stdout.txt: {error}"))?;
             crate::python_tool::workspace::atomic_write(&run_dir.join("result.json"), data)
                 .await
                 .map_err(|error| format!("result.json: {error}"))?;
@@ -1533,20 +1601,28 @@ impl ExecutePython for ToolPython {
             .await
             .map_err(|error| format!("run.json: {error}"))?;
             failed_run.disarm();
-            let summary = serde_json::to_vec(&crate::python_tool::workspace::run_summary(&run_meta));
+            let summary =
+                serde_json::to_vec(&crate::python_tool::workspace::run_summary(&run_meta));
             let written = match summary {
-                Ok(bytes) => crate::python_tool::workspace::atomic_write(
-                    &run_dir.join(crate::python_tool::workspace::RUN_SUMMARY_FILE), &bytes,
-                ).await,
+                Ok(bytes) => {
+                    crate::python_tool::workspace::atomic_write(
+                        &run_dir.join(crate::python_tool::workspace::RUN_SUMMARY_FILE),
+                        &bytes,
+                    )
+                    .await
+                }
                 Err(error) => Err(error.to_string()),
             };
             if let Err(error) = written {
                 tracing::warn!(%error, run_id = %run, "Python run summary was not saved");
                 #[cfg(test)]
-                { summary_error = Some(format!("summary.json: {error}")); }
+                {
+                    summary_error = Some(format!("summary.json: {error}"));
+                }
             }
             Ok(())
-        }.await;
+        }
+        .await;
         if let Err(error) = &publish {
             tracing::warn!(%error, run_id = %run, "Python run files were not saved");
         }
@@ -1616,7 +1692,9 @@ impl ExecutePython for ToolPython {
         }
         #[cfg(test)]
         if let Some(error) = publish.err().or(summary_error) {
-            message.extra.insert("sidecar_publication_error".into(), json!(error));
+            message
+                .extra
+                .insert("sidecar_publication_error".into(), json!(error));
         }
         if let Some(engine) = &engine_state {
             engine.attach_mail_receipts(&mut message.extra);
@@ -1670,7 +1748,9 @@ async fn limit_rollback_reason(workspace: &PythonWorkspace) -> String {
 
 fn event_run_id(event: &KernelEvent) -> Option<&str> {
     match event {
-        KernelEvent::CompletedJson { run_id, .. }
+        KernelEvent::CompletedJson {
+            run_id, ..
+        }
         | KernelEvent::Completed {
             run_id, ..
         }
@@ -1733,7 +1813,10 @@ fn live_project_tab(hint: &Value) -> bool {
         return runtime == "runtime" && live;
     }
     runtime_owner_record(runtime).is_some_and(|owner| {
-        owner.attached_chat_id().as_deref().is_some_and(project_browser::is_project_owner_id)
+        owner
+            .attached_chat_id()
+            .as_deref()
+            .is_some_and(project_browser::is_project_owner_id)
             && owner.has_tab(tab)
             && owner.is_current_generation()
     })
@@ -1851,18 +1934,26 @@ fn python_filename_filter(
     roots.dedup();
     // Ship the same verified roots the provider maps from. Other spellings of the cache
     // identify managed paths but do not establish a registered checkout.
-    let aliases = privacy.mappings().iter()
+    let aliases = privacy
+        .mappings()
+        .iter()
         .map(|m| (m.root.clone(), m.source_root.clone()))
         .collect();
     Some(FilenameFilterSnapshot {
-        policy: if enabled { (*privacy.policy).clone() } else { Default::default() },
+        policy: if enabled {
+            (*privacy.policy).clone()
+        } else {
+            Default::default()
+        },
         destination: crate::privacy::records::provider_destination(model_id),
         roots,
         worktree,
         aliases,
         unavailable_projects: Vec::new(),
         refused,
-        managed_worktrees: managed_worktrees.map(|roots| roots.to_vec()).unwrap_or_default(),
+        managed_worktrees: managed_worktrees
+            .map(|roots| roots.to_vec())
+            .unwrap_or_default(),
     })
 }
 
@@ -1890,7 +1981,13 @@ fn grep_denied_files(
         return Some(Vec::new());
     };
     let filter = refact_python_kernel::hostfs::FilenameFilter::new(&snapshot).ok()?;
-    Some(files.iter().filter(|file| !filter.allows(file)).cloned().collect())
+    Some(
+        files
+            .iter()
+            .filter(|file| !filter.allows(file))
+            .cloned()
+            .collect(),
+    )
 }
 
 /// Answers `grep.files`: the files under a directory with `search_pattern`'s ignore rules, or a
@@ -2042,8 +2139,12 @@ async fn protected_paths(
         secrets.push(home.join(".claude/.credentials.json"));
     }
     let mut read_allow = vec![workspace.dir().to_path_buf()];
-    if let Some(parent) =
-        crate::python_tool::workspace::parent_artifacts_with_policy(app, &workspace.chat_id(), policy).await
+    if let Some(parent) = crate::python_tool::workspace::parent_artifacts_with_policy(
+        app,
+        &workspace.chat_id(),
+        policy,
+    )
+    .await
     {
         read_allow.push(parent);
     }

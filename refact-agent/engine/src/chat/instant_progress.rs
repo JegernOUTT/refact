@@ -40,7 +40,9 @@ impl ChatSession {
             return None;
         }
         let turn_progress = self.live_diagnostics.turn_progress.begin()?;
-        self.emit(ChatEvent::TurnProgressUpdated { turn_progress });
+        self.emit(ChatEvent::TurnProgressUpdated {
+            turn_progress,
+        });
         Some(turn_progress.turn_id.get())
     }
 
@@ -48,10 +50,13 @@ impl ChatSession {
         if self.closed {
             return false;
         }
-        let Some(turn_progress) = self.live_diagnostics.turn_progress.advance(turn_id, stage) else {
+        let Some(turn_progress) = self.live_diagnostics.turn_progress.advance(turn_id, stage)
+        else {
             return false;
         };
-        self.emit(ChatEvent::TurnProgressUpdated { turn_progress });
+        self.emit(ChatEvent::TurnProgressUpdated {
+            turn_progress,
+        });
         true
     }
 

@@ -44,7 +44,11 @@ async fn result(
         return Err(StatusCode::NOT_FOUND);
     }
     authorize(&app, &headers, &chat_id, &job_id).await?;
-    let status = if pending { StatusCode::ACCEPTED } else { StatusCode::OK };
+    let status = if pending {
+        StatusCode::ACCEPTED
+    } else {
+        StatusCode::OK
+    };
     let mut response = (status, Json(snapshot)).into_response();
     response.headers_mut().insert(
         header::CACHE_CONTROL,

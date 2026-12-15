@@ -315,8 +315,7 @@ pub(crate) struct RequestsInFlight {
 
 impl RequestsInFlight {
     fn begin(self: &Arc<Self>) -> RequestInFlight {
-        self.count
-            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        self.count.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
         RequestInFlight(self.clone())
     }
 
@@ -342,7 +341,12 @@ struct RequestInFlight(Arc<RequestsInFlight>);
 
 impl Drop for RequestInFlight {
     fn drop(&mut self) {
-        if self.0.count.fetch_sub(1, std::sync::atomic::Ordering::SeqCst) == 1 {
+        if self
+            .0
+            .count
+            .fetch_sub(1, std::sync::atomic::Ordering::SeqCst)
+            == 1
+        {
             self.0.finished.notify_waiters();
         }
     }
@@ -864,7 +868,9 @@ async fn consume_candidate_installation(
     id: String,
     request: refact_buddy::buddy::improvement::installation::NativeRequest,
 ) -> Result<serde_json::Value, String> {
-    use refact_buddy::buddy::{improvement::installation::*, resource_execution::*, action_execution::*};
+    use refact_buddy::buddy::{
+        improvement::installation::*, resource_execution::*, action_execution::*,
+    };
     let _execution = execution_gate().lock().await;
     let _update = state.update_state.lock().await;
     if state.is_shutting_down() || update_phase_active(&_update.phase) {
@@ -883,9 +889,12 @@ async fn consume_candidate_installation(
         epoch: state.started_at_ms,
     };
     // Existing OperatorStore exclusive owner lock prevents opening a live evaluator.
-    let runtime =
-        refact_buddy::buddy::outcome_runtime::OutcomeRuntime::open(&entry.root, project, worker.clone())
-            .map_err(|e| e.to_string())?;
+    let runtime = refact_buddy::buddy::outcome_runtime::OutcomeRuntime::open(
+        &entry.root,
+        project,
+        worker.clone(),
+    )
+    .map_err(|e| e.to_string())?;
     let result = async {
         let prepared = load_prepared(&runtime, request.prepared_hash.clone()).await?;
         validate_prepared_draft(&runtime, &prepared).await?;
@@ -1067,10 +1076,11 @@ async fn confirm_operator_policy(
             OperatorStore::read_document_policy_snapshot(&root, &project)
                 .map_err(|e| e.to_string())?;
             let mut store = OperatorStore::open(&root, &project).map_err(|e| e.to_string())?;
-            let record = refact_buddy::http::routers::v1::buddy_observability::confirm_policy_control(
-                &mut store, &project, &worker, requester, request,
-            )
-            .map_err(|e| e.to_string())?;
+            let record =
+                refact_buddy::http::routers::v1::buddy_observability::confirm_policy_control(
+                    &mut store, &project, &worker, requester, request,
+                )
+                .map_err(|e| e.to_string())?;
             Ok(json!(record))
         })
         .await
@@ -1109,7 +1119,9 @@ async fn receipt_host_release(
     State((state, _)): State<(Arc<DaemonState>, u16)>,
     axum::extract::Path(id): axum::extract::Path<String>,
     headers: HeaderMap,
-    Json(request): Json<refact_buddy::buddy::improvement::installation::release::HostReleaseReceipt>,
+    Json(request): Json<
+        refact_buddy::buddy::improvement::installation::release::HostReleaseReceipt,
+    >,
 ) -> Response {
     host_release_control(state, id, headers, HostReleaseControl::Receipt(request)).await
 }
@@ -1118,7 +1130,9 @@ async fn observe_host_release(
     State((state, _)): State<(Arc<DaemonState>, u16)>,
     axum::extract::Path(id): axum::extract::Path<String>,
     headers: HeaderMap,
-    Json(request): Json<refact_buddy::buddy::improvement::installation::release::HostRunningObservation>,
+    Json(request): Json<
+        refact_buddy::buddy::improvement::installation::release::HostRunningObservation,
+    >,
 ) -> Response {
     host_release_control(state, id, headers, HostReleaseControl::Observe(request)).await
 }
@@ -1246,7 +1260,9 @@ async fn execute_host_release(
     }
     let key = native.prepared_hash.clone();
     runtime
-        .with_store(move |store| refact_buddy::buddy::desk_actions::validate_resource_origin(store, &key))
+        .with_store(move |store| {
+            refact_buddy::buddy::desk_actions::validate_resource_origin(store, &key)
+        })
         .await
         .map_err(|e| e.to_string())?;
     let action = ActionRequest {
@@ -1484,9 +1500,13 @@ async fn update_host(
         return Json(json!({"restarting": false})).into_response();
     }
     if let Err(error) = TcpListener::bind(SocketAddr::new(request.host, 0)) {
-        return (StatusCode::BAD_REQUEST, Json(json!({
-            "error": format!("cannot bind daemon to {}: {error}", request.host),
-        }))).into_response();
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(json!({
+                "error": format!("cannot bind daemon to {}: {error}", request.host),
+            })),
+        )
+            .into_response();
     }
     save_settings_and_relaunch(&state, &config).await
 }
@@ -1512,7 +1532,11 @@ async fn update_settings(
 async fn save_settings_and_relaunch(state: &DaemonState, config: &DaemonConfig) -> Response {
     let update = state.update_state.lock().await;
     if state.is_shutting_down() || update_phase_active(&update.phase) {
-        return (StatusCode::CONFLICT, Json(json!({"error": "daemon update/shutdown active"}))).into_response();
+        return (
+            StatusCode::CONFLICT,
+            Json(json!({"error": "daemon update/shutdown active"})),
+        )
+            .into_response();
     }
     if let Err(error) =
         crate::daemon::config::save_to_path(config, &crate::daemon::paths::daemon_config_path())
@@ -2255,7 +2279,9 @@ mod tests {
     #[cfg(target_os = "linux")]
     #[tokio::test]
     async fn host_release_router_native_prepare_grant_bind_same_worker() {
-        use refact_buddy::buddy::{operator_store::OperatorStore, improvement::installation::release::*};
+        use refact_buddy::buddy::{
+            operator_store::OperatorStore, improvement::installation::release::*,
+        };
         use refact_buddy_core::operator_types::*;
         let (_dir, state, project) = native_router_fixture().await;
         let draft = ReleaseDraft {
@@ -2396,7 +2422,9 @@ mod tests {
     #[cfg(target_os = "linux")]
     #[tokio::test]
     async fn host_release_router_dispatch_fence_immutable_receipt_exact_reconcile() {
-        use refact_buddy::buddy::{operator_store::OperatorStore, improvement::installation::release::*};
+        use refact_buddy::buddy::{
+            operator_store::OperatorStore, improvement::installation::release::*,
+        };
         let (_dir, state, project) = native_router_fixture().await;
         let root = std::path::Path::new(&project.canonical_root);
         let hash = "a".repeat(64);
@@ -2623,7 +2651,9 @@ mod tests {
     #[cfg(target_os = "linux")]
     #[tokio::test]
     async fn host_release_router_evaluated_packages_restart_and_known_good_recovery() {
-        use refact_buddy::buddy::{improvement::installation::release::*, operator_store::OperatorStore};
+        use refact_buddy::buddy::{
+            improvement::installation::release::*, operator_store::OperatorStore,
+        };
         use refact_buddy_core::operator_types::*;
         for target in [HostTarget::Vscode, HostTarget::Jetbrains] {
             let (_dir, state, project) = native_router_fixture().await;
@@ -2972,7 +3002,8 @@ mod tests {
             {
                 return None;
             }
-            let script = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../..")
+            let script = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+                .join("../..")
                 .join("tests")
                 .join("fake_worker.py");
             let keys = vec![
@@ -3180,9 +3211,12 @@ mod tests {
             engine_instance_id: "fixture".into(),
             epoch: 1,
         };
-        let runtime =
-            refact_buddy::buddy::outcome_runtime::OutcomeRuntime::open(&entry.root, project, worker)
-                .unwrap();
+        let runtime = refact_buddy::buddy::outcome_runtime::OutcomeRuntime::open(
+            &entry.root,
+            project,
+            worker,
+        )
+        .unwrap();
         let (draft, mut spec) =
             refact_buddy::buddy::improvement::installation::tests::seed(&runtime, &target).await;
         spec.capabilities.can_execute = false;
@@ -3321,10 +3355,12 @@ mod tests {
             State((state, 0)),
             axum::extract::Path("missing".into()),
             HeaderMap::new(),
-            Json(refact_buddy::buddy::improvement::installation::NativeRequest {
-                prepared_hash: "a".repeat(64),
-                grant_id: "missing".into(),
-            }),
+            Json(
+                refact_buddy::buddy::improvement::installation::NativeRequest {
+                    prepared_hash: "a".repeat(64),
+                    grant_id: "missing".into(),
+                },
+            ),
         )
         .await;
         assert_eq!(response.status(), StatusCode::UNAUTHORIZED);

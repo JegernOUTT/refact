@@ -33,12 +33,15 @@ pub struct NativeApprovalsSnapshot {
     receipts: Vec<crate::buddy::decision_receipts::DecisionReceipt>,
 }
 
-
 /// Retain up to 200 loaded sessions, 100 tool reasons per session, and 64 recent
 /// receipts, sharing a 192 KiB encoded row budget.
 pub(crate) async fn build_approvals(app: &AppState, root: &str) -> NativeApprovalsSnapshot {
     let mut snapshot = NativeApprovalsSnapshot {
-        status: if root.is_empty() { "unavailable" } else { "ready" },
+        status: if root.is_empty() {
+            "unavailable"
+        } else {
+            "ready"
+        },
         project_root: root.into(),
         engine_identity: native_engine_identity().into(),
         coverage: "loaded_native_sessions",
@@ -47,7 +50,9 @@ pub(crate) async fn build_approvals(app: &AppState, root: &str) -> NativeApprova
         sessions: Vec::new(),
         receipts: Vec::new(),
     };
-    if root.is_empty() { return snapshot; }
+    if root.is_empty() {
+        return snapshot;
+    }
     let loaded = super::buddy_decisions::loaded_sessions(app).await;
     let filter = crate::buddy::attribution::BuddyRootFilter::new(
         app.gcx.clone(),
@@ -68,10 +73,14 @@ pub(crate) async fn build_approvals(app: &AppState, root: &str) -> NativeApprova
             200,
             std::time::Duration::ZERO,
         )
-        .await {
+        .await
+        {
             Ok(NativeRow::Take(session)) => session,
             Ok(NativeRow::Skip) => continue,
-            Ok(NativeRow::More) => { snapshot.truncated = true; break; }
+            Ok(NativeRow::More) => {
+                snapshot.truncated = true;
+                break;
+            }
             Err(()) => {
                 snapshot.status = "busy";
                 snapshot.sessions.clear();
@@ -79,16 +88,31 @@ pub(crate) async fn build_approvals(app: &AppState, root: &str) -> NativeApprova
             }
         };
         scanned += 1;
-        for receipt in crate::buddy::decision_receipts::recent_visible(&session, root, native_engine_identity()) {
-            let key = (receipt.version, receipt.chat_id.clone(), receipt.client_request_id.clone());
+        for receipt in crate::buddy::decision_receipts::recent_visible(
+            &session,
+            root,
+            native_engine_identity(),
+        ) {
+            let key = (
+                receipt.version,
+                receipt.chat_id.clone(),
+                receipt.client_request_id.clone(),
+            );
             if receipts.len() == 64 {
                 snapshot.truncated = true;
-                if receipts.first_key_value().is_some_and(|(oldest, _)| *oldest >= key) { continue; }
+                if receipts
+                    .first_key_value()
+                    .is_some_and(|(oldest, _)| *oldest >= key)
+                {
+                    continue;
+                }
                 receipts.pop_first();
             }
             receipts.insert(key, receipt);
         }
-        if session.closed { continue; }
+        if session.closed {
+            continue;
+        }
         let mut warnings = Vec::new();
         if session.trajectory_save_error.is_some() {
             warnings.push("native_storage_error");
@@ -117,17 +141,27 @@ pub(crate) async fn build_approvals(app: &AppState, root: &str) -> NativeApprova
         } else {
             Vec::new()
         };
-        let tools = tools.into_iter().filter(|tool| {
-            let fits = serde_json::to_vec(tool).is_ok_and(|body| body.len() <= 16 * 1024);
-            if !fits { snapshot.truncated = true; }
-            fits
-        }).collect::<Vec<_>>();
-        if tools.len() > 100 { snapshot.truncated = true; }
+        let tools = tools
+            .into_iter()
+            .filter(|tool| {
+                let fits = serde_json::to_vec(tool).is_ok_and(|body| body.len() <= 16 * 1024);
+                if !fits {
+                    snapshot.truncated = true;
+                }
+                fits
+            })
+            .collect::<Vec<_>>();
+        if tools.len() > 100 {
+            snapshot.truncated = true;
+        }
         let row = NativeApprovalSession {
             chat_id,
             source_version: source_version(&session, root),
             tools: tools.into_iter().take(100).collect(),
-            browser_request_id: session.pending_browser_message.as_ref().map(|p| p.pending_message_id.clone()),
+            browser_request_id: session
+                .pending_browser_message
+                .as_ref()
+                .map(|p| p.pending_message_id.clone()),
             warnings,
         };
         if super::buddy_decisions::fits_budget(&row, &mut bytes) {
@@ -137,7 +171,10 @@ pub(crate) async fn build_approvals(app: &AppState, root: &str) -> NativeApprova
         }
     }
     for (_, receipt) in receipts.into_iter().rev() {
-        if !super::buddy_decisions::fits_budget(&receipt, &mut bytes) { snapshot.truncated = true; break; }
+        if !super::buddy_decisions::fits_budget(&receipt, &mut bytes) {
+            snapshot.truncated = true;
+            break;
+        }
         snapshot.receipts.push(receipt);
     }
     snapshot
@@ -401,7 +438,11 @@ mod tests {
     use super::*;
 
     async fn approvals_snapshot(app: &AppState) -> serde_json::Value {
-        super::super::buddy_decisions::native_snapshot(app, refact_runtime_api::event_bus::Topic::BuddyApprovals).await
+        super::super::buddy_decisions::native_snapshot(
+            app,
+            refact_runtime_api::event_bus::Topic::BuddyApprovals,
+        )
+        .await
     }
 
     fn paused() -> ChatSession {
@@ -468,7 +509,10 @@ mod tests {
         let snapshot = approvals_snapshot(&app).await;
         assert_eq!(snapshot["sessions"].as_array().unwrap().len(), 1);
         assert_eq!(snapshot["sessions"][0]["chat_id"], "own");
-        assert_eq!(snapshot["sessions"][0]["tools"].as_array().unwrap().len(), 1);
+        assert_eq!(
+            snapshot["sessions"][0]["tools"].as_array().unwrap().len(),
+            1
+        );
         assert_eq!(
             snapshot["sessions"][0]["browser_request_id"].as_str(),
             Some("own-browser")
@@ -622,7 +666,10 @@ mod tests {
             .insert("chat".into(), session.clone());
         let snapshot = approvals_snapshot(&app).await;
         assert_eq!(snapshot["coverage"], "loaded_native_sessions");
-        assert_eq!(snapshot["sessions"][0]["tools"].as_array().unwrap().len(), 1);
+        assert_eq!(
+            snapshot["sessions"][0]["tools"].as_array().unwrap().len(),
+            1
+        );
         let root = snapshot["project_root"].as_str().unwrap().to_owned();
         {
             let live = session.lock().await;
@@ -637,12 +684,18 @@ mod tests {
             (
                 "/wrong".to_string(),
                 "tool",
-                snapshot["sessions"][0]["source_version"].as_str().unwrap().to_owned(),
+                snapshot["sessions"][0]["source_version"]
+                    .as_str()
+                    .unwrap()
+                    .to_owned(),
             ),
             (
                 root.clone(),
                 "wrong",
-                snapshot["sessions"][0]["source_version"].as_str().unwrap().to_owned(),
+                snapshot["sessions"][0]["source_version"]
+                    .as_str()
+                    .unwrap()
+                    .to_owned(),
             ),
             (root.clone(), "tool", "old".into()),
         ] {
@@ -683,7 +736,10 @@ mod tests {
                 axum::Json(NativeApprovalRequest {
                     project_root: root.clone(),
                     engine_identity: snapshot["engine_identity"].as_str().unwrap().to_owned(),
-                    source_version: snapshot["sessions"][0]["source_version"].as_str().unwrap().to_owned(),
+                    source_version: snapshot["sessions"][0]["source_version"]
+                        .as_str()
+                        .unwrap()
+                        .to_owned(),
                     client_request_id: "unavailable-source".into(),
                     refusal_followup: false,
                     response: ApprovalResponse::Tool {
@@ -707,7 +763,10 @@ mod tests {
         let request = serde_json::to_value(NativeApprovalRequest {
             project_root: root.clone(),
             engine_identity: snapshot["engine_identity"].as_str().unwrap().to_owned(),
-            source_version: snapshot["sessions"][0]["source_version"].as_str().unwrap().to_owned(),
+            source_version: snapshot["sessions"][0]["source_version"]
+                .as_str()
+                .unwrap()
+                .to_owned(),
             client_request_id: "queued".into(),
             refusal_followup: false,
             response: ApprovalResponse::Tool {
@@ -724,7 +783,10 @@ mod tests {
             axum::Json(NativeApprovalRequest {
                 project_root: root.clone(),
                 engine_identity: snapshot["engine_identity"].as_str().unwrap().to_owned(),
-                source_version: snapshot["sessions"][0]["source_version"].as_str().unwrap().to_owned(),
+                source_version: snapshot["sessions"][0]["source_version"]
+                    .as_str()
+                    .unwrap()
+                    .to_owned(),
                 client_request_id: "queued".into(),
                 refusal_followup: false,
                 response: ApprovalResponse::Tool {
@@ -747,19 +809,35 @@ mod tests {
         let replay: serde_json::Value =
             serde_json::from_slice(&hyper::body::to_bytes(replay.into_body()).await.unwrap())
                 .unwrap();
-        let mut probe = crate::event_bus::buddy::common::test_support::Probe::open(&app.gcx, "receipt-test").await;
-        probe.subscribe(&app.gcx, &[refact_runtime_api::event_bus::Topic::BuddyApprovals]).await.unwrap();
-        let outcome: crate::buddy::decision_receipts::DecisionReceipt = tokio::time::timeout(std::time::Duration::from_secs(5), async {
-            loop {
-                let frame = probe.next_data().await;
-                if let Some(receipt) = frame.payload["receipts"].as_array().and_then(|rows| rows.iter().find(|row| row["client_request_id"] == "queued")) {
-                    break serde_json::from_value(receipt.clone()).unwrap();
+        let mut probe =
+            crate::event_bus::buddy::common::test_support::Probe::open(&app.gcx, "receipt-test")
+                .await;
+        probe
+            .subscribe(
+                &app.gcx,
+                &[refact_runtime_api::event_bus::Topic::BuddyApprovals],
+            )
+            .await
+            .unwrap();
+        let outcome: crate::buddy::decision_receipts::DecisionReceipt =
+            tokio::time::timeout(std::time::Duration::from_secs(5), async {
+                loop {
+                    let frame = probe.next_data().await;
+                    if let Some(receipt) = frame.payload["receipts"].as_array().and_then(|rows| {
+                        rows.iter().find(|row| row["client_request_id"] == "queued")
+                    }) {
+                        break serde_json::from_value(receipt.clone()).unwrap();
+                    }
                 }
-            }
-        }).await.unwrap();
+            })
+            .await
+            .unwrap();
         assert_eq!(outcome.project_root, root);
         assert_eq!(outcome.engine_identity, snapshot["engine_identity"]);
-        assert_eq!(outcome.source_version, snapshot["sessions"][0]["source_version"]);
+        assert_eq!(
+            outcome.source_version,
+            snapshot["sessions"][0]["source_version"]
+        );
         assert_eq!(outcome.payload_hash, payload_hash);
         assert_eq!(outcome.request_identity, target_identity);
         assert_eq!(outcome.client_request_id, "queued");

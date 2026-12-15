@@ -3,7 +3,11 @@ use super::*;
 
 async fn automatic_change(app: &AppState, code: &str) -> Value {
     let m = run(app, code).await;
-    assert_eq!(m.extra["python"]["calls"][0]["approval"], "not_needed", "{:?}", m.extra);
+    assert_eq!(
+        m.extra["python"]["calls"][0]["approval"], "not_needed",
+        "{:?}",
+        m.extra
+    );
     result(&m)
 }
 
@@ -319,7 +323,10 @@ async fn mail_lands_as_mail_and_requests_close_through_replies() {
         "await engine('chats.mail', chat_id='zone-mail', text='fyi')",
     )
     .await;
-    assert_eq!(note_run.extra["python"]["calls"][0]["approval"], "not_needed");
+    assert_eq!(
+        note_run.extra["python"]["calls"][0]["approval"],
+        "not_needed"
+    );
     let note = result(&note_run);
     assert_eq!(note["ok"], true, "{note}");
     let receipt = &note_run.extra["delivery_receipt"];
@@ -365,7 +372,10 @@ async fn mail_lands_as_mail_and_requests_close_through_replies() {
         "await engine('chats.mail', chat_id='zone-mail', text='please review', kind='request')",
     )
     .await;
-    assert_eq!(request_run.extra["python"]["calls"][0]["approval"], "not_needed");
+    assert_eq!(
+        request_run.extra["python"]["calls"][0]["approval"],
+        "not_needed"
+    );
     let request = result(&request_run);
     let id = request["data"]["request_id"].as_str().unwrap().to_string();
     let pending = result(
@@ -388,18 +398,28 @@ async fn mail_lands_as_mail_and_requests_close_through_replies() {
     );
     {
         let mut target = peer.lock().await;
-        let request = crate::chat::test_command_request(
-            "delivery-wake-test",
-            json!({"type":"regenerate"}),
-        );
-        if let Some(delivery) = target.pending_deliveries.iter().find(|delivery| delivery.wake) {
+        let request =
+            crate::chat::test_command_request("delivery-wake-test", json!({"type":"regenerate"}));
+        if let Some(delivery) = target
+            .pending_deliveries
+            .iter()
+            .find(|delivery| delivery.wake)
+        {
             let stamped = crate::chat::delivery::delivery_tail(delivery);
             target.messages.extend(stamped);
         }
         crate::chat::queue::latch_turn_origin(&mut target, &request);
-        assert_eq!(target.turn_origin.as_ref().unwrap().automation.as_deref(), Some("a delivery from chat.mail"));
+        assert_eq!(
+            target.turn_origin.as_ref().unwrap().automation.as_deref(),
+            Some("a delivery from chat.mail")
+        );
     }
-    let reply = run_in(&app, "zone-mail", &format!("await engine('chats.reply', request_id='{id}', text='looks good')")).await;
+    let reply = run_in(
+        &app,
+        "zone-mail",
+        &format!("await engine('chats.reply', request_id='{id}', text='looks good')"),
+    )
+    .await;
     assert_eq!(reply.extra["python"]["calls"][0]["approval"], "not_needed");
     assert_eq!(result(&reply)["data"]["status"], "replied");
     let response = &reply.extra["delivery_receipt"];
@@ -567,7 +587,11 @@ async fn another_chats_artifact_listing_omits_names_its_reads_would_refuse() {
          open(ARTIFACTS_DIR + '/withheld-report.txt', 'w').write('hidden')",
     )
     .await;
-    assert!(written.extra["python"]["error"].is_null(), "{:?}", written.extra);
+    assert!(
+        written.extra["python"]["error"].is_null(),
+        "{:?}",
+        written.extra
+    );
     crate::privacy::save_privacy_policy(
         app.gcx.clone(),
         refact_privacy::PrivacyPolicy {
@@ -577,7 +601,13 @@ async fn another_chats_artifact_listing_omits_names_its_reads_would_refuse() {
     )
     .await
     .unwrap();
-    let listed = result(&run(&app, "await engine('chats.artifacts', chat_id='zone-hidden')").await);
+    let listed = result(
+        &run(
+            &app,
+            "await engine('chats.artifacts', chat_id='zone-hidden')",
+        )
+        .await,
+    );
     let paths = listed["data"]["artifacts"]
         .as_array()
         .unwrap()
@@ -598,22 +628,38 @@ async fn another_chats_artifact_listing_reports_unavailable_privacy_rules() {
         "open(ARTIFACTS_DIR + '/report.txt', 'w').write('kept')",
     )
     .await;
-    assert!(written.extra["python"]["error"].is_null(), "{:?}", written.extra);
-    let root = crate::files_correction::get_active_project_path(app.gcx.clone()).await.unwrap();
+    assert!(
+        written.extra["python"]["error"].is_null(),
+        "{:?}",
+        written.extra
+    );
+    let root = crate::files_correction::get_active_project_path(app.gcx.clone())
+        .await
+        .unwrap();
     let pause = crate::python_tool::workspace::arm_pause(&root, "after_run_privacy");
     let (listed, ()) = tokio::join!(
-        run(&app, "await engine('chats.artifacts', chat_id='zone-unknown')"),
+        run(
+            &app,
+            "await engine('chats.artifacts', chat_id='zone-unknown')"
+        ),
         async {
             pause.reached().await;
             let global = app.gcx.config_dir.join("privacy.yaml");
             tokio::fs::write(global, "privacy_rules: [").await.unwrap();
-            crate::privacy::reload_privacy(app.gcx.clone()).await.unwrap();
+            crate::privacy::reload_privacy(app.gcx.clone())
+                .await
+                .unwrap();
             pause.release();
         }
     );
     let call = &listed.extra["python"]["calls"][0];
-    assert_eq!(call["status"], "failed", "an unavailable policy listed as empty: {call}");
-    assert!(call["summary"].as_str().is_some_and(|summary| summary.contains("could not be loaded")));
+    assert_eq!(
+        call["status"], "failed",
+        "an unavailable policy listed as empty: {call}"
+    );
+    assert!(call["summary"]
+        .as_str()
+        .is_some_and(|summary| summary.contains("could not be loaded")));
 }
 
 #[test]

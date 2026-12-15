@@ -93,7 +93,10 @@ async fn agents_message_reaches_a_foreign_agent_and_refuses_own_and_ended() {
 
     let cancelled = run(
         &app,
-        &format!("(await engine('agents.cancel', agent_id={:?}))['ok']", foreign.agent_id),
+        &format!(
+            "(await engine('agents.cancel', agent_id={:?}))['ok']",
+            foreign.agent_id
+        ),
     )
     .await;
     assert_eq!(result(&cancelled), true);
@@ -166,7 +169,10 @@ async fn planner_instructions_and_task_deletion() {
 
     let (preview, resume) = preview_gate(&app);
     let task = spawn(&app, &format!("r = await engine('agents.set_planner_instructions', task_id={task_id:?}, content='other')\n[r['ok'], r['error']]"));
-    let preview = tokio::time::timeout(BUDGET, preview).await.unwrap().unwrap();
+    let preview = tokio::time::timeout(BUDGET, preview)
+        .await
+        .unwrap()
+        .unwrap();
     assert_eq!(preview.function, "agents.set_planner_instructions");
     crate::tasks::storage::save_planner_instructions(app.gcx.clone(), &task_id, "edited meanwhile")
         .await
@@ -174,7 +180,13 @@ async fn planner_instructions_and_task_deletion() {
     resume.send(()).unwrap();
     let out = result(&finish(task).await);
     assert_eq!(out[0], false, "{out}");
-    assert!(out[1].as_str().unwrap().contains("changed since the preview"), "{out}");
+    assert!(
+        out[1]
+            .as_str()
+            .unwrap()
+            .contains("changed since the preview"),
+        "{out}"
+    );
     assert_eq!(
         crate::tasks::storage::load_planner_instructions(app.gcx.clone(), &task_id)
             .await
@@ -466,7 +478,9 @@ async fn mcp_reads_and_answers_follow_the_model_filter_and_hide_previews() {
         "{}",
         result(&m)
     );
-    crate::integrations::mcp::mcp_interactions::cancel_mcp_interactions_for_config(&app.gcx, &hidden);
+    crate::integrations::mcp::mcp_interactions::cancel_mcp_interactions_for_config(
+        &app.gcx, &hidden,
+    );
 }
 
 #[tokio::test]
@@ -683,7 +697,10 @@ async fn agents_cancel_survives_progress_after_preview() {
             foreign.agent_id
         ),
     );
-    let preview = tokio::time::timeout(BUDGET, preview).await.unwrap().unwrap();
+    let preview = tokio::time::timeout(BUDGET, preview)
+        .await
+        .unwrap()
+        .unwrap();
     assert_eq!(preview.function, "agents.cancel");
     app.agents
         .update_progress(&foreign.agent_id, "working".into(), 7)

@@ -58,10 +58,12 @@ impl refact_lsp::wiring::features::FeatureHooks for Features {
     }
 
     async fn review_has_candidate(&self, root: PathBuf, chat_id: &str) -> Result<bool, String> {
-        Ok(crate::review::service::get_for_chat(root, chat_id.to_owned())
-            .await
-            .map_err(|error| error.to_string())?
-            .is_some_and(|review| review.current_candidate_id.is_some()))
+        Ok(
+            crate::review::service::get_for_chat(root, chat_id.to_owned())
+                .await
+                .map_err(|error| error.to_string())?
+                .is_some_and(|review| review.current_candidate_id.is_some()),
+        )
     }
 
     async fn review_context_for_chat(

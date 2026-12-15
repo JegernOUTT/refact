@@ -20,7 +20,9 @@ impl ClientHandler for TestClientHandler {
 
 fn echo_server_command(legacy: bool) -> tokio::process::Command {
     let mut cmd = tokio::process::Command::new(env!("CARGO_BIN_EXE_mcp_echo_server"));
-    if legacy { cmd.arg("--legacy"); }
+    if legacy {
+        cmd.arg("--legacy");
+    }
     cmd.stdin(std::process::Stdio::piped())
         .stdout(std::process::Stdio::piped())
         .stderr(std::process::Stdio::null());
@@ -31,16 +33,23 @@ fn echo_server_command(legacy: bool) -> tokio::process::Command {
 async fn test_stdio_e2e_discover_list_and_call() {
     let transport =
         TokioChildProcess::new(echo_server_command(false)).expect("failed to spawn echo server");
-    let client = serve_client_with_lifecycle(TestClientHandler, transport, ClientLifecycleMode::Auto {
-        preferred_versions: vec![ProtocolVersion::V_2026_07_28],
-        legacy_version: Some(ProtocolVersion::LATEST_WITH_INITIALIZE),
-    })
-        .await
-        .expect("discovery must succeed without initialize");
+    let client = serve_client_with_lifecycle(
+        TestClientHandler,
+        transport,
+        ClientLifecycleMode::Auto {
+            preferred_versions: vec![ProtocolVersion::V_2026_07_28],
+            legacy_version: Some(ProtocolVersion::LATEST_WITH_INITIALIZE),
+        },
+    )
+    .await
+    .expect("discovery must succeed without initialize");
 
     let server_info = client.peer_info().expect("server info must be present");
     assert_eq!(server_info.protocol_version, ProtocolVersion::V_2026_07_28);
-    assert_eq!(server_info.server_info.as_ref().unwrap().name, "refact-mcp-echo-server");
+    assert_eq!(
+        server_info.server_info.as_ref().unwrap().name,
+        "refact-mcp-echo-server"
+    );
 
     let tools = client
         .list_all_tools()

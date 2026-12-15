@@ -146,31 +146,48 @@ impl RefusalPath {
     pub fn new(path: &Path) -> Self {
         let target = path.canonicalize().ok();
         let resolved = target.is_some();
-        let location = target.map(|p| dunce::simplified(&p).to_owned()).unwrap_or_else(|| {
-            for parent in path.ancestors().skip(1) {
-                if let Ok(dir) = parent.canonicalize() {
-                    if let Ok(suffix) = path.strip_prefix(parent) {
-                        return canonicalize_normalized_path(dir.join(suffix));
+        let location = target
+            .map(|p| dunce::simplified(&p).to_owned())
+            .unwrap_or_else(|| {
+                for parent in path.ancestors().skip(1) {
+                    if let Ok(dir) = parent.canonicalize() {
+                        if let Ok(suffix) = path.strip_prefix(parent) {
+                            return canonicalize_normalized_path(dir.join(suffix));
+                        }
                     }
                 }
-            }
-            canonicalize_normalized_path(path.to_owned())
-        });
-        Self { lexical: dunce::simplified(path).to_owned(), location, resolved }
+                canonicalize_normalized_path(path.to_owned())
+            });
+        Self {
+            lexical: dunce::simplified(path).to_owned(),
+            location,
+            resolved,
+        }
     }
 
     fn under(&self, roots: &[PathBuf]) -> bool {
-        roots.iter().any(|root| [&self.lexical, &self.location].iter().any(|p| p.starts_with(root)))
+        roots.iter().any(|root| {
+            [&self.lexical, &self.location]
+                .iter()
+                .any(|p| p.starts_with(root))
+        })
     }
 
     fn verified(&self, exceptions: &[PathBuf]) -> bool {
-        self.resolved && exceptions.iter().any(|root| self.location.starts_with(root))
+        self.resolved
+            && exceptions
+                .iter()
+                .any(|root| self.location.starts_with(root))
     }
 
     /// Neither the requested spelling nor a projection may lend authority to a different target.
     pub fn refused(&self, projections: &[Self], roots: &[PathBuf], exceptions: &[PathBuf]) -> bool {
-        if self.under(roots) && !self.verified(exceptions) { return true; }
-        projections.iter().any(|p| p.under(roots) && !p.verified(exceptions))
+        if self.under(roots) && !self.verified(exceptions) {
+            return true;
+        }
+        projections
+            .iter()
+            .any(|p| p.under(roots) && !p.verified(exceptions))
     }
 }
 
@@ -181,8 +198,12 @@ pub fn registered_projections<'a>(
 ) -> Vec<PathBuf> {
     let mut paths = Vec::new();
     for (checkout, source) in mappings {
-        if let Ok(suffix) = canonical.strip_prefix(checkout) { paths.push(source.join(suffix)); }
-        if let Ok(suffix) = canonical.strip_prefix(source) { paths.push(checkout.join(suffix)); }
+        if let Ok(suffix) = canonical.strip_prefix(checkout) {
+            paths.push(source.join(suffix));
+        }
+        if let Ok(suffix) = canonical.strip_prefix(source) {
+            paths.push(checkout.join(suffix));
+        }
     }
     paths
 }

@@ -6,18 +6,13 @@ use serde_json::json;
 use tokio::sync::Mutex as AMutex;
 
 use crate::{
-    app_state::AppState,
-    at_commands::at_commands::AtCommandsContext,
-    call_validation::ChatMessage,
+    app_state::AppState, at_commands::at_commands::AtCommandsContext, call_validation::ChatMessage,
     python_tool::workspace::PythonWorkspace,
 };
 
 /// Warm the exact project's allow through the public workspace reader, then make the
 /// file malformed. No clocks, concurrent writes or global-default assumptions.
-pub async fn warm_malformed_workspace(
-    dir: &std::path::Path,
-    app: &AppState,
-) -> PythonWorkspace {
+pub async fn warm_malformed_workspace(dir: &std::path::Path, app: &AppState) -> PythonWorkspace {
     let path = crate::runtime_settings::project_coordination_path(&dir.join("project"));
     std::fs::write(&path, "python_tool_enabled: true\n").unwrap();
     let workspace = PythonWorkspace::for_chat(app, "python-test").await.unwrap();
@@ -45,11 +40,9 @@ pub async fn fixture_in(
 ) -> (tempfile::TempDir, AppState, Arc<AMutex<AtCommandsContext>>) {
     let root = dir.path().join("project");
     std::fs::create_dir_all(root.join(".refact")).unwrap();
-    let mut gcx = crate::global_context::tests::make_test_gcx_with_dirs(
-        cache,
-        dir.path().join("config"),
-    )
-    .await;
+    let mut gcx =
+        crate::global_context::tests::make_test_gcx_with_dirs(cache, dir.path().join("config"))
+            .await;
     if let Some(name) = secrets_file {
         let path = dir.path().join(name);
         Arc::get_mut(&mut gcx)
@@ -128,9 +121,19 @@ pub async fn execute(
     .expect("python fixture execution exceeded 20 seconds")
     .0;
     for message in &messages {
-        if let Some(run_dir) = message.extra.get("python").and_then(|python| python["run_dir"].as_str()) {
+        if let Some(run_dir) = message
+            .extra
+            .get("python")
+            .and_then(|python| python["run_dir"].as_str())
+        {
             let path = std::path::Path::new(run_dir).join("result.json");
-tokio::time::timeout(Duration::from_secs(10), async { while !path.exists() { tokio::time::sleep(Duration::from_millis(10)).await; } }).await.unwrap();
+            tokio::time::timeout(Duration::from_secs(10), async {
+                while !path.exists() {
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                }
+            })
+            .await
+            .unwrap();
         }
     }
     messages

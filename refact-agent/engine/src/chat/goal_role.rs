@@ -354,10 +354,26 @@ mod work_facts_tests {
     fn an_observed_fact_is_not_shadowed_by_a_later_self_report() {
         let goal = GoalSnapshot {
             events: vec![
-                event(1, "work_landed", json!({"candidate": "early", "provenance": "self_reported"})),
-                event(2, "work_landed", json!({"candidate": "a18c", "provenance": "observed"})),
-                event(3, "work_landed", json!({"candidate": "b22d", "provenance": "self_reported"})),
-                event(4, "work_handed_off", json!({"summary": "done", "provenance": "self_reported"})),
+                event(
+                    1,
+                    "work_landed",
+                    json!({"candidate": "early", "provenance": "self_reported"}),
+                ),
+                event(
+                    2,
+                    "work_landed",
+                    json!({"candidate": "a18c", "provenance": "observed"}),
+                ),
+                event(
+                    3,
+                    "work_landed",
+                    json!({"candidate": "b22d", "provenance": "self_reported"}),
+                ),
+                event(
+                    4,
+                    "work_handed_off",
+                    json!({"summary": "done", "provenance": "self_reported"}),
+                ),
             ],
             ..Default::default()
         };

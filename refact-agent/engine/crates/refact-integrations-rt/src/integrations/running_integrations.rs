@@ -59,11 +59,20 @@ pub async fn load_integrations(
         if rec.integr_name.starts_with("mcp_")
             && rec.config_unparsed.get("oauth_tokens").is_some()
             && std::path::Path::new(&rec.integr_config_path)
-                .file_stem().and_then(|name| name.to_str()) == Some(rec.integr_name.as_str())
+                .file_stem()
+                .and_then(|name| name.to_str())
+                == Some(rec.integr_name.as_str())
         {
-            let _lifecycle = super::mcp::integr_mcp_common::mcp_lifecycle_lock(&rec.integr_config_path).await;
-            if let Err(error_msg) = super::mcp::mcp_auth::clear_tokens_from_config(&rec.integr_config_path).await {
-                error_log.push(YamlError { path: rec.integr_config_path, error_line: 0, error_msg });
+            let _lifecycle =
+                super::mcp::integr_mcp_common::mcp_lifecycle_lock(&rec.integr_config_path).await;
+            if let Err(error_msg) =
+                super::mcp::mcp_auth::clear_tokens_from_config(&rec.integr_config_path).await
+            {
+                error_log.push(YamlError {
+                    path: rec.integr_config_path,
+                    error_line: 0,
+                    error_msg,
+                });
                 continue;
             }
             if let Some(config) = rec.config_unparsed.as_object_mut() {

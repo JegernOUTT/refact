@@ -399,11 +399,7 @@ impl ProviderQuotaCache {
             .is_some_and(|(previous, _)| previous != revision)
     }
 
-    pub fn forget_displaced_observation(
-        &mut self,
-        provider: &str,
-        revision: Option<&u64>,
-    ) -> bool {
+    pub fn forget_displaced_observation(&mut self, provider: &str, revision: Option<&u64>) -> bool {
         if self
             .observations
             .get(provider)

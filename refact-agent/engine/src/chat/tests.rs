@@ -73,7 +73,9 @@ mod tests {
         assert_eq!(parsed.chat_id, "parent-chat");
         assert_eq!(parsed.seq, 11);
         match parsed.event {
-            ChatEvent::BackgroundAgentUpdated { agent } => {
+            ChatEvent::BackgroundAgentUpdated {
+                agent,
+            } => {
                 assert_eq!(agent, background_agent_summary())
             }
             _ => panic!("Expected BackgroundAgentUpdated"),

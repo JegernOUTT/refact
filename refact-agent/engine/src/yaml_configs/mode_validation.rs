@@ -131,7 +131,9 @@ pub async fn warn_unavailable_mode_tools(
             continue;
         }
         match severity {
-            refact_buddy_core::diagnostics::DiagnosticSeverity::High => tracing::warn!("{}", message),
+            refact_buddy_core::diagnostics::DiagnosticSeverity::High => {
+                tracing::warn!("{}", message)
+            }
             _ => tracing::info!("{}", message),
         }
         notify_buddy(gcx.clone(), &message, severity).await;

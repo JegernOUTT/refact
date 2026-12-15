@@ -134,9 +134,18 @@ async fn a_repeated_keyed_create_reports_the_turn_the_first_one_started() {
     assert_eq!(first["data"]["started"], true, "{first}");
     let again = result(&run(&app, code).await);
     assert_eq!(again["data"]["duplicate"], true, "{again}");
-    assert_eq!(again["data"]["chat_id"], first["data"]["chat_id"], "{again}");
-    assert_eq!(again["data"]["started"], true, "a retry learns the first create already started it: {again}");
-    assert_eq!(again["data"]["request_id"], first["data"]["request_id"], "{again}");
+    assert_eq!(
+        again["data"]["chat_id"], first["data"]["chat_id"],
+        "{again}"
+    );
+    assert_eq!(
+        again["data"]["started"], true,
+        "a retry learns the first create already started it: {again}"
+    );
+    assert_eq!(
+        again["data"]["request_id"], first["data"]["request_id"],
+        "{again}"
+    );
 }
 
 #[tokio::test]
@@ -397,7 +406,6 @@ async fn approval_flags_a_system_prompt_and_an_autonomous_start_make_it_risky() 
     assert_eq!(system.new, Some(json!("zone be brief")));
 }
 
-
 #[tokio::test]
 async fn a_save_that_fails_after_creation_leaves_the_chat_open_and_reports_failure() {
     let (dir, app, _) = fixture().await;
@@ -423,8 +431,12 @@ async fn a_save_that_fails_after_creation_leaves_the_chat_open_and_reports_failu
     assert_eq!(out["data"]["started"], false, "{out}");
     let session = new_session(&app, &out).await;
     assert_eq!(app.chat.sessions.read().await.len(), before + 1);
-    let failure = crate::chat::trajectories::wait_live_writer_failure_for_test(&app, &session).await;
-    assert_eq!(failure, refact_runtime_api::event_bus::payload::ChatPersistenceFailure::Encode);
+    let failure =
+        crate::chat::trajectories::wait_live_writer_failure_for_test(&app, &session).await;
+    assert_eq!(
+        failure,
+        refact_runtime_api::event_bus::payload::ChatPersistenceFailure::Encode
+    );
     let live = session.lock().await;
     assert_eq!(live.messages[0].content.content_text_only(), "zone q");
     assert!(live.command_queue.is_empty());

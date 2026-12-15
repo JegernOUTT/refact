@@ -102,7 +102,8 @@ pub(super) async fn lock_restore_backing_for_publication(
     }
     let path = path.to_path_buf();
     let current = tokio::task::spawn_blocking(move || super::persistence::file_pin(&path))
-        .await.map_err(|error| error.to_string())?
+        .await
+        .map_err(|error| error.to_string())?
         .map_err(|error| error.to_string())?;
     Ok((staged.is_some() && current == staged).then_some(guard))
 }
@@ -2481,10 +2482,18 @@ async fn read_valid_trajectory_candidate(
     // read, so the stamp below describes the bytes read and not a file put in their place.
     let read = async {
         let mut file = fs::File::open(&path).await?;
-        let opened = if cfg!(unix) { file.metadata().await.ok() } else { None };
+        let opened = if cfg!(unix) {
+            file.metadata().await.ok()
+        } else {
+            None
+        };
         let mut content = String::new();
         file.read_to_string(&mut content).await?;
-        let read = if cfg!(unix) { file.metadata().await.ok() } else { None };
+        let read = if cfg!(unix) {
+            file.metadata().await.ok()
+        } else {
+            None
+        };
         Ok::<_, std::io::Error>((content, opened, read))
     };
     let (content, opened, read) = match read.await {
@@ -2504,7 +2513,9 @@ async fn read_valid_trajectory_candidate(
         before
             .as_ref()
             .zip(state.as_ref())
-            .is_some_and(|(before, state)| super::persistence::CommitStamp::same_state(before, state))
+            .is_some_and(|(before, state)| {
+                super::persistence::CommitStamp::same_state(before, state)
+            })
     };
     let consistent = same(&opened) && same(&read) && same(&after);
     let before = before.filter(|_| consistent);
@@ -2513,27 +2524,28 @@ async fn read_valid_trajectory_candidate(
         serde_json::from_str(&content).map(|json| (content, json, pin))
     })
     .await;
-    let (content, json, pin): (String, serde_json::Value, super::persistence::FilePin) = match parsed {
-        Ok(Ok(parsed)) => parsed,
-        Ok(Err(e)) => {
-            warn!(
-                "Skipping trajectory candidate {} for chat {}: failed to parse: {}",
-                path.display(),
-                chat_id,
-                e
-            );
-            return None;
-        }
-        Err(e) => {
-            warn!(
-                "Skipping trajectory candidate {} for chat {}: parse task failed: {}",
-                path.display(),
-                chat_id,
-                e
-            );
-            return None;
-        }
-    };
+    let (content, json, pin): (String, serde_json::Value, super::persistence::FilePin) =
+        match parsed {
+            Ok(Ok(parsed)) => parsed,
+            Ok(Err(e)) => {
+                warn!(
+                    "Skipping trajectory candidate {} for chat {}: failed to parse: {}",
+                    path.display(),
+                    chat_id,
+                    e
+                );
+                return None;
+            }
+            Err(e) => {
+                warn!(
+                    "Skipping trajectory candidate {} for chat {}: parse task failed: {}",
+                    path.display(),
+                    chat_id,
+                    e
+                );
+                return None;
+            }
+        };
     if !trajectory_candidate_has_minimum_schema(&json, chat_id, &path) {
         return None;
     }
@@ -2821,7 +2833,8 @@ pub(crate) async fn python_workspace_trajectory_path(
                 return Err("Reopen the detached Python workspace’s bound project".into());
             }
             let base = project.join(".refact").join("trajectories");
-            return new_nested_trajectory_file_in(base, chat_id, thread.root_chat_id.as_deref()).await;
+            return new_nested_trajectory_file_in(base, chat_id, thread.root_chat_id.as_deref())
+                .await;
         }
         return snapshot_target_path(
             app.gcx.clone(),
@@ -4182,18 +4195,34 @@ async fn load_pinned_trajectory(
             .and_then(|v| v.as_str())
             .unwrap_or("")
             .to_string(),
-        model_contract_version: t.get("model_contract_version").and_then(|v| v.as_u64()).unwrap_or_default(),
-        allow_mcp_tools: t.get("allow_mcp_tools").and_then(|v| v.as_bool()).unwrap_or(true),
-        allow_skills_tools: t.get("allow_skills_tools").and_then(|v| v.as_bool()).unwrap_or(true),
+        model_contract_version: t
+            .get("model_contract_version")
+            .and_then(|v| v.as_u64())
+            .unwrap_or_default(),
+        allow_mcp_tools: t
+            .get("allow_mcp_tools")
+            .and_then(|v| v.as_bool())
+            .unwrap_or(true),
+        allow_skills_tools: t
+            .get("allow_skills_tools")
+            .and_then(|v| v.as_bool())
+            .unwrap_or(true),
         generation_baseline: t
             .get("generation_baseline")
             .and_then(|value| serde_json::from_value(value.clone()).ok()),
         mode: crate::yaml_configs::customization_registry::map_legacy_mode_to_id(
             // Very old snapshots may only have tool_use. Keep the legacy restriction.
-            t.get("mode").and_then(|v| v.as_str()).filter(|id| !id.trim().is_empty())
-                .or_else(|| t.get("tool_use").and_then(|v| v.as_str()).filter(|id| !id.trim().is_empty()))
+            t.get("mode")
+                .and_then(|v| v.as_str())
+                .filter(|id| !id.trim().is_empty())
+                .or_else(|| {
+                    t.get("tool_use")
+                        .and_then(|v| v.as_str())
+                        .filter(|id| !id.trim().is_empty())
+                })
                 .unwrap_or("agent"),
-        ).to_owned(),
+        )
+        .to_owned(),
         tool_use: t
             .get("tool_use")
             .and_then(|v| v.as_str())
@@ -4282,7 +4311,9 @@ async fn load_pinned_trajectory(
             .get("active_skill")
             .and_then(|v| v.as_str())
             .map(|s| s.to_string()),
-        active_skills: t.get("active_skills").and_then(|v| serde_json::from_value(v.clone()).ok()),
+        active_skills: t
+            .get("active_skills")
+            .and_then(|v| serde_json::from_value(v.clone()).ok()),
         skills_status: None,
 
         auto_enrichment_enabled: t.get("auto_enrichment_enabled").and_then(|v| v.as_bool()),
@@ -4436,16 +4467,21 @@ async fn has_unsafe_worker_leaf(gcx: Arc<GlobalContext>, chat_id: &str) -> bool 
     let roots = get_all_task_roots(gcx).await;
     let name = format!("{chat_id}.json");
     tokio::task::spawn_blocking(move || {
-        task_trajectory_containers_sync(&roots).into_iter().any(|container| {
-            let agents = container.join("agents");
-            task_trajectory_dirs_in_container_sync(&container).into_iter()
-                .filter(|dir| dir.starts_with(&agents))
-                .any(|dir| match std::fs::symlink_metadata(dir.join(&name)) {
-                    Ok(meta) => !meta.is_file() || meta.file_type().is_symlink(),
-                    Err(error) => error.kind() != std::io::ErrorKind::NotFound,
-                })
-        })
-    }).await.unwrap_or(true)
+        task_trajectory_containers_sync(&roots)
+            .into_iter()
+            .any(|container| {
+                let agents = container.join("agents");
+                task_trajectory_dirs_in_container_sync(&container)
+                    .into_iter()
+                    .filter(|dir| dir.starts_with(&agents))
+                    .any(|dir| match std::fs::symlink_metadata(dir.join(&name)) {
+                        Ok(meta) => !meta.is_file() || meta.file_type().is_symlink(),
+                        Err(error) => error.kind() != std::io::ErrorKind::NotFound,
+                    })
+            })
+    })
+    .await
+    .unwrap_or(true)
 }
 
 async fn is_worker_backing(gcx: Arc<GlobalContext>, path: &Path) -> bool {
@@ -4463,15 +4499,21 @@ impl ValidTrajectoryCandidate {
     }
 
     pub(super) fn task_meta(&self) -> Option<TaskMeta> {
-        self.json.get("task_meta").and_then(|value| serde_json::from_value(value.clone()).ok())
+        self.json
+            .get("task_meta")
+            .and_then(|value| serde_json::from_value(value.clone()).ok())
     }
 
     pub(super) fn parent_id(&self) -> Option<&str> {
-        self.json.get("parent_id").and_then(serde_json::Value::as_str)
+        self.json
+            .get("parent_id")
+            .and_then(serde_json::Value::as_str)
     }
 
     pub(super) fn link_type(&self) -> Option<&str> {
-        self.json.get("link_type").and_then(serde_json::Value::as_str)
+        self.json
+            .get("link_type")
+            .and_then(serde_json::Value::as_str)
     }
 }
 
@@ -5308,19 +5350,25 @@ pub async fn save_initial_task_chat(
     task_meta: TaskMeta,
     creation: Option<&str>,
 ) -> Result<(), String> {
-    let active_skills = if mode == "task_planner" && task_meta.role == "planner" && creation.is_some() {
-        // Only board-authorized creation pre-seeds a planner. Custom prompt overrides
-        // stay on the compatibility path; model-specific overrides are checked at render.
-        let config = crate::yaml_configs::customization_registry::get_mode_config(
-            gcx.clone(), "task_planner", None,
-        ).await;
-        match config.and_then(|config| crate::ext::skill_activation::StartupWorkflow::for_prompt(mode, &config.prompt)) {
-            Some(workflow) => Some(vec![workflow.pin()?]),
-            None => None,
-        }
-    } else {
-        None
-    };
+    let active_skills =
+        if mode == "task_planner" && task_meta.role == "planner" && creation.is_some() {
+            // Only board-authorized creation pre-seeds a planner. Custom prompt overrides
+            // stay on the compatibility path; model-specific overrides are checked at render.
+            let config = crate::yaml_configs::customization_registry::get_mode_config(
+                gcx.clone(),
+                "task_planner",
+                None,
+            )
+            .await;
+            match config.and_then(|config| {
+                crate::ext::skill_activation::StartupWorkflow::for_prompt(mode, &config.prompt)
+            }) {
+                Some(workflow) => Some(vec![workflow.pin()?]),
+                None => None,
+            }
+        } else {
+            None
+        };
     let snapshot = TrajectorySnapshot {
         model_contract_version: refact_chat_api::CURRENT_MODEL_CONTRACT_VERSION,
         allow_mcp_tools: true,
@@ -5519,7 +5567,10 @@ pub(crate) async fn continuation_destination_dir(
     }
     if let Some(source) = find_normal_snapshot_file(gcx.clone(), source_chat_id, None, true).await {
         let global = get_global_trajectories_dir(gcx).await;
-        if canonical_child_path_under_root(&global, &source.path).await.is_ok() {
+        if canonical_child_path_under_root(&global, &source.path)
+            .await
+            .is_ok()
+        {
             return Ok(Some(global));
         }
     }
@@ -5540,12 +5591,22 @@ pub async fn save_new_continuation_snapshot(
     snapshot: TrajectorySnapshot,
     destination_dir: Option<&Path>,
 ) -> Result<(), String> {
-    let empty_pin = TrajectoryDiskPin { path: None, stamp: None };
-    persist_trajectory_snapshot(gcx, snapshot, false, Some(&empty_pin), None, destination_dir)
-        .await?
-        .ok_or("Continuation destination has no snapshot")?
-        .publish()
-        .await
+    let empty_pin = TrajectoryDiskPin {
+        path: None,
+        stamp: None,
+    };
+    persist_trajectory_snapshot(
+        gcx,
+        snapshot,
+        false,
+        Some(&empty_pin),
+        None,
+        destination_dir,
+    )
+    .await?
+    .ok_or("Continuation destination has no snapshot")?
+    .publish()
+    .await
 }
 
 pub(crate) async fn stage_transition(
@@ -6393,7 +6454,12 @@ async fn persist_trajectory_snapshot_file_coordinated(
     } else if let Some(path) = existing_no_meta_path.as_ref() {
         Ok(path.clone())
     } else if let Some(base) = destination_dir {
-        new_nested_trajectory_file_in(base.to_owned(), &snapshot.chat_id, snapshot.root_chat_id.as_deref()).await
+        new_nested_trajectory_file_in(
+            base.to_owned(),
+            &snapshot.chat_id,
+            snapshot.root_chat_id.as_deref(),
+        )
+        .await
     } else {
         safe_new_nested_trajectory_file(
             gcx.clone(),
@@ -6909,15 +6975,8 @@ async fn save_trajectory_snapshot_inner_options(
     snapshot: TrajectorySnapshot,
     allow_background_generation: bool,
 ) -> Result<(), String> {
-    match persist_trajectory_snapshot(
-        gcx,
-        snapshot,
-        allow_background_generation,
-        None,
-        None,
-        None,
-    )
-    .await?
+    match persist_trajectory_snapshot(gcx, snapshot, allow_background_generation, None, None, None)
+        .await?
     {
         Some(publication) => publication.publish().await,
         None => Ok(()),
@@ -7002,19 +7061,18 @@ async fn persist_trajectory_snapshot(
     } else {
         TrajectorySourceIdentity::Normal
     };
-    let (file_path, updated_at, trajectory, source_sha256) =
-        persist_trajectory_snapshot_file(
-            gcx.clone(),
-            &snapshot,
-            existing_no_meta_path,
-            source,
-            trajectory,
-            message_count,
-            serialize_span,
-            expected,
-            destination_dir,
-        )
-        .await?;
+    let (file_path, updated_at, trajectory, source_sha256) = persist_trajectory_snapshot_file(
+        gcx.clone(),
+        &snapshot,
+        existing_no_meta_path,
+        source,
+        trajectory,
+        message_count,
+        serialize_span,
+        expected,
+        destination_dir,
+    )
+    .await?;
     Ok(Some(SnapshotPublication {
         gcx,
         app,
@@ -7051,7 +7109,14 @@ impl PreparedLiveWriter {
         owner: std::sync::Weak<AMutex<ChatSession>>,
     ) -> Result<(), String> {
         register_live_writer(
-            app, session, owner, self.key, self.relative, self.path, self.pin, self.existing_metadata,
+            app,
+            session,
+            owner,
+            self.key,
+            self.relative,
+            self.path,
+            self.pin,
+            self.existing_metadata,
         )
     }
 }
@@ -7102,21 +7167,33 @@ pub(super) async fn prepare_live_writer(
         kind,
         chat_id: thread.id.clone(),
     };
-    Ok(Some(PreparedLiveWriter { key, relative, path, pin, existing_metadata }))
+    Ok(Some(PreparedLiveWriter {
+        key,
+        relative,
+        path,
+        pin,
+        existing_metadata,
+    }))
 }
 
 /// Copy visible prose, never the source's active prompt, tools, attachments,
 /// incomplete tool exchanges, worktree, task metadata, or goal state.
 pub(super) fn detached_worker_history(messages: &[ChatMessage]) -> Vec<ChatMessage> {
-    let mut history: Vec<_> = messages.iter().filter_map(|message| {
-        if !matches!(message.role.as_str(), "user" | "assistant")
-            || matches!(&message.content, crate::call_validation::ChatContent::ContextFiles(_))
-        {
-            return None;
-        }
-        let text = message.content.content_text_only();
-        (!text.trim().is_empty()).then(|| ChatMessage::new(message.role.clone(), text))
-    }).collect();
+    let mut history: Vec<_> = messages
+        .iter()
+        .filter_map(|message| {
+            if !matches!(message.role.as_str(), "user" | "assistant")
+                || matches!(
+                    &message.content,
+                    crate::call_validation::ChatContent::ContextFiles(_)
+                )
+            {
+                return None;
+            }
+            let text = message.content.content_text_only();
+            (!text.trim().is_empty()).then(|| ChatMessage::new(message.role.clone(), text))
+        })
+        .collect();
     history.push(ChatMessage::new("cd_instruction".into(),
         "Task custody transferred. This is an ordinary conversation with copied text for reference only. Do not resume the old task, operate on its checkout or board, replay its tools, or claim its work. For task work, ask the active planner to assign a new worker. You can discuss the history or yield.".into(),
     ));
@@ -7141,7 +7218,8 @@ pub(super) async fn bind_live_writer(
     let (thread, open_binding) = {
         let session = session_arc.lock().await;
         if session.persistence_source.is_some()
-            || session.worker_restore_authority == super::types::WorkerRestoreAuthority::RetiredHistorical
+            || session.worker_restore_authority
+                == super::types::WorkerRestoreAuthority::RetiredHistorical
         {
             return Ok(());
         }
@@ -7154,7 +7232,8 @@ pub(super) async fn bind_live_writer(
     if session.closed
         || session.persistence_binding != open_binding
         || session.persistence_source.is_some()
-        || session.worker_restore_authority == super::types::WorkerRestoreAuthority::RetiredHistorical
+        || session.worker_restore_authority
+            == super::types::WorkerRestoreAuthority::RetiredHistorical
     {
         return Ok(());
     }
@@ -7285,19 +7364,29 @@ fn register_live_writer(
                         delivery_ids,
                         encode: Box::new(move |out| {
                             let mut value = trajectory_value_from_snapshot(&snapshot, Vec::new())
-                                .map_err(|err| serde_json::Error::io(std::io::Error::other(err)))?;
+                                .map_err(|err| {
+                                serde_json::Error::io(std::io::Error::other(err))
+                            })?;
                             preserve_existing_trajectory_metadata(
                                 &mut value,
                                 existing_metadata.as_deref(),
                             );
                             value["updated_at"] =
                                 serde_json::Value::String(chrono::Utc::now().to_rfc3339());
-                            let projection = std::cell::RefCell::new((0, SnapshotMetrics::default()));
-                            let metadata = value.as_object().expect("trajectory snapshot is an object");
-                            serde_json::to_writer_pretty(out, &LiveSnapshotDocument {
-                                metadata,
-                                messages: LiveSnapshotMessages { history: &history, projection: &projection },
-                            })?;
+                            let projection =
+                                std::cell::RefCell::new((0, SnapshotMetrics::default()));
+                            let metadata =
+                                value.as_object().expect("trajectory snapshot is an object");
+                            serde_json::to_writer_pretty(
+                                out,
+                                &LiveSnapshotDocument {
+                                    metadata,
+                                    messages: LiveSnapshotMessages {
+                                        history: &history,
+                                        projection: &projection,
+                                    },
+                                },
+                            )?;
                             let (message_count, metrics) = projection.into_inner();
                             Ok(Some(super::persistence::Projection {
                                 metadata: value,
@@ -7323,8 +7412,15 @@ fn register_live_writer(
     let mut status = source.subscribe();
     let key = chat_key(&app.gcx, Topic::ChatPersistence, &session.chat_id);
     source.with_current_status(|status| {
-        if app.gcx.event_bus.reset(Partition::Project, key.clone(), status).is_err() {
-            app.gcx.event_bus.checkpoint_unavailable(Partition::Project, key.clone());
+        if app
+            .gcx
+            .event_bus
+            .reset(Partition::Project, key.clone(), status)
+            .is_err()
+        {
+            app.gcx
+                .event_bus
+                .checkpoint_unavailable(Partition::Project, key.clone());
         }
     });
     let gcx = Arc::downgrade(&app.gcx);
@@ -7335,8 +7431,14 @@ fn register_live_writer(
             let state = status.borrow_and_update().clone();
             let Some(owner) = weak.upgrade() else { return };
             let mut live = owner.lock().await;
-            let Some(source) = live.persistence_source.as_ref()
-                .filter(|source| source.id() == state.incarnation).cloned() else { return };
+            let Some(source) = live
+                .persistence_source
+                .as_ref()
+                .filter(|source| source.id() == state.incarnation)
+                .cloned()
+            else {
+                return;
+            };
             let was_dirty = live.trajectory_dirty;
             if let Some(saved) = state.saved_version {
                 live.complete_trajectory_commit(saved);
@@ -7348,13 +7450,20 @@ fn register_live_writer(
                 && live.thread.buddy_meta.is_none();
             let Some(context) = gcx.upgrade() else { return };
             if let Some(committed) = context.chat_sessions.owner_guard(&live.chat_id) {
-                committed.with_owner(&owner, || live.publish_persistence_status(&context, &key, true));
+                committed.with_owner(&owner, || {
+                    live.publish_persistence_status(&context, &key, true)
+                });
             }
             drop(live);
             drop(owner);
             if became_clean {
-                let result = match state.saved_version.and_then(|version| source.take_projection(version)) {
-                    Some(committed) => index_live_commit(context.clone(), &path, &source, committed).await,
+                let result = match state
+                    .saved_version
+                    .and_then(|version| source.take_projection(version))
+                {
+                    Some(committed) => {
+                        index_live_commit(context.clone(), &path, &source, committed).await
+                    }
                     None => Ok(()),
                 };
                 if let Err(error) = result {
@@ -7407,10 +7516,7 @@ pub async fn hold_live_writer_for_test(
 }
 
 #[cfg(any(test, feature = "test-support"))]
-pub async fn bind_saved_live_writer_for_test(
-    app: &AppState,
-    session: &Arc<AMutex<ChatSession>>,
-) {
+pub async fn bind_saved_live_writer_for_test(app: &AppState, session: &Arc<AMutex<ChatSession>>) {
     if session.lock().await.persistence_source.is_some() {
         return;
     }
@@ -8000,7 +8106,12 @@ fn apply_loaded_external_update_to_session(
     session.runtime.recovery = loaded.recovery;
     session.recovery_budget = None;
     session.thread = loaded.thread;
-    session.thread.active_skill = session.thread.active_skills.as_ref().and_then(|skills| skills.first()).map(|skill| skill.id.clone());
+    session.thread.active_skill = session
+        .thread
+        .active_skills
+        .as_ref()
+        .and_then(|skills| skills.first())
+        .map(|skill| skill.id.clone());
     session.temporary_skills.clear();
     session.active_skill_instances.clear();
     session.skill_model_index.clear();
@@ -8597,12 +8708,17 @@ pub(super) async fn prepare_own_pending_update(
 ) -> Option<PreparedOwnReload> {
     let (chat_id, source) = {
         let session = session_arc.lock().await;
-        if session.closed || session.persistence_source.is_none() || is_active_buddy_session(&session)
+        if session.closed
+            || session.persistence_source.is_none()
+            || is_active_buddy_session(&session)
             || !can_apply_external_reload(&session)
         {
             return None;
         }
-        let Some(ExternalReloadPending::Update { source }) = &session.external_reload_pending else {
+        let Some(ExternalReloadPending::Update {
+            source,
+        }) = &session.external_reload_pending
+        else {
             return None;
         };
         if !source.matches_session(&session) {
@@ -8870,10 +8986,7 @@ async fn process_trajectory_change(gcx: Arc<GlobalContext>, chat_id: &str, is_re
 
 /// What the trajectory watcher does for an external update of `chat_id`'s file.
 #[cfg(any(test, feature = "test-support"))]
-pub async fn process_external_trajectory_update_for_test(
-    gcx: Arc<GlobalContext>,
-    chat_id: &str,
-) {
+pub async fn process_external_trajectory_update_for_test(gcx: Arc<GlobalContext>, chat_id: &str) {
     process_trajectory_change_for_source(gcx, chat_id, false, None).await;
 }
 
@@ -9934,14 +10047,21 @@ enum TitleLookup {
 }
 
 impl TitleLookup {
-    async fn config(&self, gcx: &Arc<GlobalContext>) -> Option<crate::yaml_configs::customization_types::SubagentConfig> {
+    async fn config(
+        &self,
+        gcx: &Arc<GlobalContext>,
+    ) -> Option<crate::yaml_configs::customization_types::SubagentConfig> {
         match self {
             Self::Committed(registry) => registry.as_ref().and_then(|registry| {
                 crate::yaml_configs::customization_registry::resolve_subagent_for_model(
-                    registry, TITLE_GENERATION_SUBAGENT_ID, None,
+                    registry,
+                    TITLE_GENERATION_SUBAGENT_ID,
+                    None,
                 )
             }),
-            Self::Legacy => get_subagent_config(gcx.clone(), TITLE_GENERATION_SUBAGENT_ID, None).await,
+            Self::Legacy => {
+                get_subagent_config(gcx.clone(), TITLE_GENERATION_SUBAGENT_ID, None).await
+            }
         }
     }
 }
@@ -9960,7 +10080,10 @@ async fn generate_title_llm(
     }
 
     let Some(subagent_config) = lookup.config(&gcx).await else {
-        warn!("subagent config '{}' not found", TITLE_GENERATION_SUBAGENT_ID);
+        warn!(
+            "subagent config '{}' not found",
+            TITLE_GENERATION_SUBAGENT_ID
+        );
         return None;
     };
 
@@ -9980,12 +10103,32 @@ async fn generate_title_llm(
 
     let trace_parent = crate::subchat::TraceParent::from_parts(parent_chat_id, None);
     let result = if let TitleLookup::Committed(Some(registry)) = lookup {
-        let config = COMMITTED_ANCILLARY.scope(
-            (gcx.clone(), registry), crate::subchat::resolve_subchat_config_with_parent(
-                gcx.clone(), TITLE_GENERATION_SUBAGENT_ID, false, None, None, None, None, None,
-                Some(vec![]), 1, false, None, "agent".into(), None, None, None, None, None, 0,
-            ),
-        ).await;
+        let config = COMMITTED_ANCILLARY
+            .scope(
+                (gcx.clone(), registry),
+                crate::subchat::resolve_subchat_config_with_parent(
+                    gcx.clone(),
+                    TITLE_GENERATION_SUBAGENT_ID,
+                    false,
+                    None,
+                    None,
+                    None,
+                    None,
+                    None,
+                    Some(vec![]),
+                    1,
+                    false,
+                    None,
+                    "agent".into(),
+                    None,
+                    None,
+                    None,
+                    None,
+                    None,
+                    0,
+                ),
+            )
+            .await;
         match config {
             Ok(mut config) => {
                 config.trace_parent = trace_parent;
@@ -9994,7 +10137,13 @@ async fn generate_title_llm(
             Err(error) => Err(error),
         }
     } else {
-        run_subchat_once(gcx, TITLE_GENERATION_SUBAGENT_ID, chat_messages, trace_parent).await
+        run_subchat_once(
+            gcx,
+            TITLE_GENERATION_SUBAGENT_ID,
+            chat_messages,
+            trace_parent,
+        )
+        .await
     };
     match result {
         Ok(result) => {
@@ -10131,11 +10280,18 @@ pub(super) fn start_live_title(
     let expected_title = live.thread.title.clone();
     let owner = Arc::downgrade(owner);
     let app = app.clone();
-    let lookup = live.committed_dispatch_modes().map_or(TitleLookup::Legacy, |modes| {
-        TitleLookup::Committed(crate::yaml_configs::customization_registry::committed_registry(&app.gcx, &modes))
-    });
+    let lookup = live
+        .committed_dispatch_modes()
+        .map_or(TitleLookup::Legacy, |modes| {
+            TitleLookup::Committed(
+                crate::yaml_configs::customization_registry::committed_registry(&app.gcx, &modes),
+            )
+        });
     #[cfg(test)]
-    let gate = LIVE_TITLE_GATE.try_with(|gate| gate.lock().unwrap().take()).ok().flatten();
+    let gate = LIVE_TITLE_GATE
+        .try_with(|gate| gate.lock().unwrap().take())
+        .ok()
+        .flatten();
     live.track_post_turn_task(tokio::spawn(async move {
         #[cfg(test)]
         if let Some((started, release)) = gate {
@@ -10252,7 +10408,8 @@ async fn run_title_generation_task(
     if already_generated || !is_placeholder_title(&data.title) {
         return;
     }
-    let Some(title) = choose_generated_title(&gcx, &id, &messages, TitleLookup::Legacy).await else {
+    let Some(title) = choose_generated_title(&gcx, &id, &messages, TitleLookup::Legacy).await
+    else {
         return;
     };
     if has_open_title_source(&app, &id, &source).await {
@@ -10359,7 +10516,8 @@ fn spawn_task_name_generation_task(
             return;
         }
 
-        let generated_name = generate_title_llm(gcx.clone(), &messages, None, TitleLookup::Legacy).await;
+        let generated_name =
+            generate_title_llm(gcx.clone(), &messages, None, TitleLookup::Legacy).await;
         let name = match generated_name {
             Some(n) => n,
             None => match extract_first_user_message(&messages) {
@@ -10628,7 +10786,10 @@ impl SnapshotMetrics {
                     if function["name"].as_str() == Some("tasks_set") {
                         let id = call["id"].as_str().unwrap_or("");
                         if !id.is_empty() {
-                            self.tasks_set_calls.push((id.into(), function["arguments"].as_str().unwrap_or("").into()));
+                            self.tasks_set_calls.push((
+                                id.into(),
+                                function["arguments"].as_str().unwrap_or("").into(),
+                            ));
                         }
                     }
                 }
@@ -11645,8 +11806,7 @@ pub async fn list_trajectories_page_for_with_filter(
     let roots: std::collections::HashMap<String, PathBuf> = candidates
         .iter()
         .filter_map(|candidate| {
-            trajectory_project_root(&candidate.path)
-                .map(|root| (candidate.id.clone(), root))
+            trajectory_project_root(&candidate.path).map(|root| (candidate.id.clone(), root))
         })
         .collect();
 
@@ -11695,7 +11855,9 @@ async fn attach_aliases(
             None => {
                 let live = app.chat.sessions.read().await.get(&item.id).cloned();
                 match live {
-                    Some(live) => crate::coordination::scope::session_source_root(&*live.lock().await),
+                    Some(live) => {
+                        crate::coordination::scope::session_source_root(&*live.lock().await)
+                    }
                     None => None,
                 }
             }
@@ -11713,7 +11875,9 @@ async fn attach_aliases(
                     }
                 }
             }
-            Err(error) => warn!(%error, root = %root.display(), "chat aliases are unavailable for this list"),
+            Err(error) => {
+                warn!(%error, root = %root.display(), "chat aliases are unavailable for this list")
+            }
         }
     }
 }
@@ -13099,7 +13263,9 @@ mod tests {
             "First",
             vec![ChatMessage::new("user".to_string(), "first".to_string())],
         );
-        save_trajectory_snapshot_inner(gcx.clone(), first).await.unwrap();
+        save_trajectory_snapshot_inner(gcx.clone(), first)
+            .await
+            .unwrap();
         let path = workspace
             .path()
             .join(".refact")
@@ -13136,7 +13302,9 @@ mod tests {
             "First",
             vec![ChatMessage::new("user".to_string(), "first".to_string())],
         );
-        save_trajectory_snapshot_inner(gcx.clone(), first).await.unwrap();
+        save_trajectory_snapshot_inner(gcx.clone(), first)
+            .await
+            .unwrap();
         let nested = trajectories.join(chat_id).join(format!("{chat_id}.json"));
         let nested_before = tokio::fs::read_to_string(&nested).await.unwrap();
         // A second valid copy in the flat location, which a reopen selects before the nested one.
@@ -13146,7 +13314,9 @@ mod tests {
         tokio::fs::write(&competing, serde_json::to_string_pretty(&copy).unwrap())
             .await
             .unwrap();
-        let reopened = find_normal_trajectory_file(gcx.clone(), chat_id).await.unwrap();
+        let reopened = find_normal_trajectory_file(gcx.clone(), chat_id)
+            .await
+            .unwrap();
         assert_eq!(reopened.json["title"], json!("Competing"));
 
         let second = test_snapshot(
@@ -13154,9 +13324,14 @@ mod tests {
             "Second",
             vec![ChatMessage::new("user".to_string(), "second".to_string())],
         );
-        save_trajectory_snapshot_inner(gcx.clone(), second).await.unwrap();
+        save_trajectory_snapshot_inner(gcx.clone(), second)
+            .await
+            .unwrap();
 
-        assert_eq!(tokio::fs::read_to_string(&nested).await.unwrap(), nested_before);
+        assert_eq!(
+            tokio::fs::read_to_string(&nested).await.unwrap(),
+            nested_before
+        );
         let reopened = find_normal_trajectory_file(gcx, chat_id).await.unwrap();
         assert_same_path(&reopened.path, &competing);
         assert_eq!(reopened.json["title"], json!("Second"));
@@ -14749,8 +14924,18 @@ mod tests {
         for (chat_id, mode, tool_use, expected) in [
             ("legacy-read-only", None, "NO_TOOLS", "explore"),
             ("legacy-ask", Some("ASK"), "agent", "ask"),
-            ("legacy-custom", Some("custom-read-only"), "agent", "custom-read-only"),
-            ("legacy-invalid", Some("unknown policy"), "agent", "unknown policy"),
+            (
+                "legacy-custom",
+                Some("custom-read-only"),
+                "agent",
+                "custom-read-only",
+            ),
+            (
+                "legacy-invalid",
+                Some("unknown policy"),
+                "agent",
+                "unknown policy",
+            ),
         ] {
             let mut legacy = sample_trajectory(chat_id, "Legacy chat", "2024-01-01T00:00:00Z");
             legacy.as_object_mut().unwrap().remove("mode");
@@ -14759,10 +14944,14 @@ mod tests {
             }
             legacy["tool_use"] = json!(tool_use);
             let path = nested_trajectory_path(dir.path(), chat_id, chat_id);
-            tokio::fs::create_dir_all(path.parent().unwrap()).await.unwrap();
+            tokio::fs::create_dir_all(path.parent().unwrap())
+                .await
+                .unwrap();
             let bytes = serde_json::to_vec(&legacy).unwrap();
             tokio::fs::write(&path, &bytes).await.unwrap();
-            let loaded = load_trajectory_for_chat(gcx.clone(), chat_id).await.unwrap();
+            let loaded = load_trajectory_for_chat(gcx.clone(), chat_id)
+                .await
+                .unwrap();
             assert_eq!(loaded.thread.mode, expected, "{chat_id}");
             assert_eq!(tokio::fs::read(&path).await.unwrap(), bytes);
         }
@@ -16227,24 +16416,42 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let (_gcx, app) = make_app_with_workspace(dir.path()).await;
         let trajectories = dir.path().join(".refact").join("trajectories");
-        for (id, at) in [("alias-a", "2024-01-01T00:00:01Z"), ("alias-b", "2024-01-01T00:00:02Z")] {
+        for (id, at) in [
+            ("alias-a", "2024-01-01T00:00:01Z"),
+            ("alias-b", "2024-01-01T00:00:02Z"),
+        ] {
             write_trajectory_file(&trajectories.join(format!("{id}.json")), id, id, at).await;
         }
-        let first = list_trajectories_page(app.clone(), 10, None, true).await.unwrap();
+        let first = list_trajectories_page(app.clone(), 10, None, true)
+            .await
+            .unwrap();
         let aliases: std::collections::HashMap<String, String> = first
             .items
             .iter()
-            .map(|item| (item.id.clone(), item.alias.clone().expect("every listed chat has an alias")))
+            .map(|item| {
+                (
+                    item.id.clone(),
+                    item.alias.clone().expect("every listed chat has an alias"),
+                )
+            })
             .collect();
         assert_eq!(aliases.len(), 2);
         assert_ne!(aliases["alias-a"], aliases["alias-b"]);
-        assert!(aliases.values().all(|alias| crate::chat::alias::looks_like_alias(alias)));
+        assert!(aliases
+            .values()
+            .all(|alias| crate::chat::alias::looks_like_alias(alias)));
         let again = list_trajectories_page(app, 10, None, true).await.unwrap();
         for item in &again.items {
-            assert_eq!(item.alias.as_ref(), aliases.get(&item.id), "an alias never changes");
+            assert_eq!(
+                item.alias.as_ref(),
+                aliases.get(&item.id),
+                "an alias never changes"
+            );
         }
         assert_eq!(
-            crate::chat::alias::resolve(dir.path(), &aliases["alias-a"]).await.as_deref(),
+            crate::chat::alias::resolve(dir.path(), &aliases["alias-a"])
+                .await
+                .as_deref(),
             Some("alias-a"),
             "the listed alias is the one tools resolve"
         );
@@ -18769,7 +18976,10 @@ mod tests {
             assert!(live.post_turn_task_handles.is_empty());
         }
         release_tx.closed().await;
-        assert!(release_tx.send(()).is_err(), "session close must drop the held title future");
+        assert!(
+            release_tx.send(()).is_err(),
+            "session close must drop the held title future"
+        );
     }
 
     #[tokio::test]
@@ -18780,23 +18990,38 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let gcx = crate::global_context::tests::make_test_gcx().await;
         let mut snapshots = Vec::new();
-        for (name, template) in [("first", "Title template A"), ("second", "Title template B")] {
+        for (name, template) in [
+            ("first", "Title template A"),
+            ("second", "Title template B"),
+        ] {
             let root = dir.path().join(name);
             std::fs::create_dir(&root).unwrap();
             let root = dunce::canonicalize(root).unwrap();
             *gcx.documents_state.workspace_folders.lock().unwrap() = vec![root.clone()];
             gcx.client_state_refresh.modes_changed();
             refresh::publish_current_modes_for_test(&gcx).await;
-            let modes = gcx.client_state_refresh.committed_chat_modes(Some(&root)).unwrap();
+            let modes = gcx
+                .client_state_refresh
+                .committed_chat_modes(Some(&root))
+                .unwrap();
             let config = serde_yaml::from_str(&format!(
                 "schema_version: 1\nid: title_generation\nmessages:\n  user_template: {template}\n",
-            )).unwrap();
+            ))
+            .unwrap();
             let mut ancillary = TitleRegistry::default();
-            ancillary.subagents.insert(TITLE_GENERATION_SUBAGENT_ID.into(), config);
-            gcx.project_registry_cache.write().unwrap().insert(root, ancillary);
+            ancillary
+                .subagents
+                .insert(TITLE_GENERATION_SUBAGENT_ID.into(), config);
+            gcx.project_registry_cache
+                .write()
+                .unwrap()
+                .insert(root, ancillary);
             snapshots.push(TitleLookup::Committed(committed_registry(&gcx, &modes)));
         }
-        for (lookup, expected) in snapshots.iter().zip(["Title template A", "Title template B"]) {
+        for (lookup, expected) in snapshots
+            .iter()
+            .zip(["Title template A", "Title template B"])
+        {
             let config = lookup.config(&gcx).await.unwrap();
             assert_eq!(config.messages.user_template.as_deref(), Some(expected));
         }
@@ -19251,10 +19476,16 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let (gcx, _) = make_app_with_workspace(dir.path()).await;
         let chat_id = "legacy-model-contract-inactive";
-        let path = dir.path().join(".refact/trajectories").join(format!("{chat_id}.json"));
+        let path = dir
+            .path()
+            .join(".refact/trajectories")
+            .join(format!("{chat_id}.json"));
         write_trajectory_file_with_user_message(&path, chat_id, "Legacy", "Original message").await;
         let before = fs::read(&path).await.unwrap();
-        assert!(serde_json::from_slice::<Value>(&before).unwrap().get("model_contract_version").is_none());
+        assert!(serde_json::from_slice::<Value>(&before)
+            .unwrap()
+            .get("model_contract_version")
+            .is_none());
 
         let loaded = load_trajectory_for_chat(gcx, chat_id).await.unwrap();
         assert_eq!(loaded.thread.model_contract_version, 0);

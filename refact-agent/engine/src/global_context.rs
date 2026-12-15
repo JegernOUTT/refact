@@ -17,9 +17,9 @@ use tracing::{error, info};
 
 use crate::agents::registry::BackgroundAgentRegistry;
 use crate::app_state::{
-    AppActivitySink, AppState, AppToolRegistry, BuddyServices, CapsState,
-    ChatServices, EngineChatSessionFacade, IntegrationServices, ModelServices, PathServices,
-    RuntimeServices, TokenizerState, ToolCatalogCache, WorkspaceServices,
+    AppActivitySink, AppState, AppToolRegistry, BuddyServices, CapsState, ChatServices,
+    EngineChatSessionFacade, IntegrationServices, ModelServices, PathServices, RuntimeServices,
+    TokenizerState, ToolCatalogCache, WorkspaceServices,
 };
 use crate::caps::CodeAssistantCaps;
 use crate::providers::{ProviderRegistry, load_providers_from_config};
@@ -410,15 +410,21 @@ pub struct PublishedChatCaps {
 impl PublishedChatCaps {
     /// The dispatch authority `model_id` was published with; `None` when the publication
     /// does not provide the model.
-    pub(crate) fn model_authority(&self, model_id: &str) -> Option<refact_providers::ModelAuthority> {
+    pub(crate) fn model_authority(
+        &self,
+        model_id: &str,
+    ) -> Option<refact_providers::ModelAuthority> {
         self.model_authorities.get(model_id).copied()
     }
 }
 
 fn provider_settings(providers: &ProviderRegistry) -> Arc<HashMap<String, [u8; 32]>> {
-    Arc::new(providers.iter().filter_map(|(id, _)| {
-        Some((id.to_owned(), providers.settings_authority(id)?.whole()))
-    }).collect())
+    Arc::new(
+        providers
+            .iter()
+            .filter_map(|(id, _)| Some((id.to_owned(), providers.settings_authority(id)?.whole())))
+            .collect(),
+    )
 }
 
 /// The dispatch authority of each public chat model, keyed on its public chat id.
@@ -427,11 +433,16 @@ fn model_authorities(
     caps: &CodeAssistantCaps,
     providers: &ProviderRegistry,
 ) -> Arc<HashMap<String, refact_providers::ModelAuthority>> {
-    Arc::new(caps.chat_models.iter().filter_map(|(id, record)| {
-        let (instance, _) = id.split_once('/')?;
-        let model = crate::caps::provider_model_id(&record.base);
-        Some((id.clone(), providers.model_authority(instance, model)?))
-    }).collect())
+    Arc::new(
+        caps.chat_models
+            .iter()
+            .filter_map(|(id, record)| {
+                let (instance, _) = id.split_once('/')?;
+                let model = crate::caps::provider_model_id(&record.base);
+                Some((id.clone(), providers.model_authority(instance, model)?))
+            })
+            .collect(),
+    )
 }
 
 /// Stamps every chat model with the caps revision of its provider and its own dispatch
@@ -445,14 +456,18 @@ fn stamp_chat_models(
         let provider_id = id.split('/').next().unwrap_or_default();
         let record = Arc::make_mut(record);
         record.base.provider_caps_revision = revisions.get(provider_id).copied();
-        record.base.provider_model_authority =
-            authorities.get(id).map(refact_providers::ModelAuthority::digest);
+        record.base.provider_model_authority = authorities
+            .get(id)
+            .map(refact_providers::ModelAuthority::digest);
     }
 }
 
 /// Providers whose models are pinned to an OAuth auth epoch.
 pub(crate) fn is_oauth_base(base: &str) -> bool {
-    matches!(base, "openai_codex" | "claude_code" | "xai_oauth" | "google_antigravity")
+    matches!(
+        base,
+        "openai_codex" | "claude_code" | "xai_oauth" | "google_antigravity"
+    )
 }
 
 /// The OAuth auth epoch a provider's models are pinned to; `None` without OAuth.
@@ -464,7 +479,10 @@ pub(crate) fn dispatch_auth_epoch(providers: &ProviderRegistry, id: &str) -> Opt
 /// Copies of the committed providers with the auth epoch each one's models are pinned to.
 pub(crate) fn provider_copies(
     providers: &ProviderRegistry,
-) -> Vec<(Box<dyn crate::providers::traits::ProviderTrait>, Option<u64>)> {
+) -> Vec<(
+    Box<dyn crate::providers::traits::ProviderTrait>,
+    Option<u64>,
+)> {
     providers
         .iter()
         .map(|(id, provider)| (provider.clone_box(), dispatch_auth_epoch(providers, id)))
@@ -496,11 +514,18 @@ impl Discovery {
         {
             return None;
         }
-        Some(discovered.models.iter().filter(|model| {
-            model.enabled
-                && discovered.model_authorities.get(&model.id)
-                    == Some(&settings.model(provider, &model.id).digest())
-        }).cloned().collect())
+        Some(
+            discovered
+                .models
+                .iter()
+                .filter(|model| {
+                    model.enabled
+                        && discovered.model_authorities.get(&model.id)
+                            == Some(&settings.model(provider, &model.id).digest())
+                })
+                .cloned()
+                .collect(),
+        )
     }
 }
 
@@ -568,9 +593,8 @@ pub struct GlobalContext {
         Option<tokio::sync::broadcast::Sender<crate::tasks::events::TaskEventEnvelope>>,
     pub task_events_seq: Option<Arc<std::sync::atomic::AtomicU64>>,
     pub(crate) task_monitor_changed: Arc<tokio::sync::Notify>,
-    pub notification_events_tx: Option<
-        tokio::sync::broadcast::Sender<refact_chat_api::NotificationEvent>,
-    >,
+    pub notification_events_tx:
+        Option<tokio::sync::broadcast::Sender<refact_chat_api::NotificationEvent>>,
     pub chat_sessions: crate::chat::SessionsMap,
     pub trajectory_index_coordinator:
         Arc<crate::chat::trajectory_index::TrajectoryIndexCoordinator>,
@@ -596,7 +620,9 @@ pub struct GlobalContext {
         Arc<AMutex<refact_buddy_core::operator_events::OperatorSignalProjection>>,
     pub buddy_events_tx: Option<
         tokio::sync::broadcast::Sender<
-            refact_buddy_core::events::BuddyEvent<refact_buddy_core::diagnostics::DiagnosticContext>,
+            refact_buddy_core::events::BuddyEvent<
+                refact_buddy_core::diagnostics::DiagnosticContext,
+            >,
         >,
     >,
     pub user_activity: Arc<AMutex<refact_buddy_core::user_activity::UserActivityRing>>,
@@ -628,11 +654,14 @@ pub type SharedGlobalContext = Arc<GlobalContext>; // TODO: remove this type ali
 
 impl GlobalContext {
     pub(crate) fn goal_http_client(&self) -> Result<reqwest::Client, &reqwest::Error> {
-        self.goal_http_client.get_or_init(|| {
-            build_shared_http_client_builder(self.cmdline.insecure)
-                .retry(reqwest::retry::never())
-                .build()
-        }).as_ref().cloned()
+        self.goal_http_client
+            .get_or_init(|| {
+                build_shared_http_client_builder(self.cmdline.insecure)
+                    .retry(reqwest::retry::never())
+                    .build()
+            })
+            .as_ref()
+            .cloned()
     }
 
     pub fn request_shutdown(&self) {
@@ -802,22 +831,34 @@ impl HttpClientAccess for GlobalContext {
 pub(crate) const CAPS_RELOAD_BACKOFF: u64 = 60; // seconds
 pub(crate) const CAPS_BACKGROUND_RELOAD: u64 = 3600; // seconds
 
-fn provider_caps_revisions(providers: &crate::providers::ProviderRegistry) -> Arc<HashMap<String, u64>> {
-    Arc::new(providers.iter().filter_map(|(id, _)| {
-        providers.instance_caps_revision(id).map(|revision| (id.to_owned(), revision))
-    }).collect())
+fn provider_caps_revisions(
+    providers: &crate::providers::ProviderRegistry,
+) -> Arc<HashMap<String, u64>> {
+    Arc::new(
+        providers
+            .iter()
+            .filter_map(|(id, _)| {
+                providers
+                    .instance_caps_revision(id)
+                    .map(|revision| (id.to_owned(), revision))
+            })
+            .collect(),
+    )
 }
 
 fn published_custom_pricing(
     caps: &CodeAssistantCaps,
     providers: &ProviderRegistry,
 ) -> HashMap<String, refact_core::provider_types::ModelPricing> {
-    caps.chat_models.values().filter_map(|record| {
-        let id = &record.base.id;
-        let (provider, model) = id.split_once('/')?;
-        let price = providers.get(provider)?.custom_model_pricing(model)?;
-        Some((id.clone(), price))
-    }).collect()
+    caps.chat_models
+        .values()
+        .filter_map(|record| {
+            let id = &record.base.id;
+            let (provider, model) = id.split_once('/')?;
+            let price = providers.get(provider)?.custom_model_pricing(model)?;
+            Some((id.clone(), price))
+        })
+        .collect()
 }
 
 impl PublishedChatCaps {
@@ -833,27 +874,43 @@ impl PublishedChatCaps {
             return self.project_defaults.clone();
         }
         let root = root.map(Path::to_path_buf);
-        let cell = self.other_project_defaults.lock().entry(root.clone()).or_default().clone();
+        let cell = self
+            .other_project_defaults
+            .lock()
+            .entry(root.clone())
+            .or_default()
+            .clone();
         cell.get_or_init(|| async { Arc::new(crate::caps::ProjectDefaults::load(root).await) })
             .await
             .clone()
     }
 
-    pub(crate) fn for_project(&self, project: &crate::caps::ProjectDefaults) -> Arc<CodeAssistantCaps> {
+    pub(crate) fn for_project(
+        &self,
+        project: &crate::caps::ProjectDefaults,
+    ) -> Arc<CodeAssistantCaps> {
         if self.project_defaults.root == project.root {
             return self.caps.clone();
         }
         // A commit may re-read a newer publication after staging project defaults off-lock.
         // Do not cache those older overrides on the newer publication.
-        let cacheable = self.other_project_defaults.lock().get(&project.root)
-            .and_then(|cell| cell.get()).is_some_and(|owned| std::ptr::eq(&**owned, project));
+        let cacheable = self
+            .other_project_defaults
+            .lock()
+            .get(&project.root)
+            .and_then(|cell| cell.get())
+            .is_some_and(|owned| std::ptr::eq(&**owned, project));
         let project_caps = || {
             let mut caps = (*self.caps).clone();
             self.global_defaults.apply(&mut caps, &project.overrides);
             Arc::new(caps)
         };
         if cacheable {
-            self.project_caps.lock().entry(project.root.clone()).or_insert_with(project_caps).clone()
+            self.project_caps
+                .lock()
+                .entry(project.root.clone())
+                .or_insert_with(project_caps)
+                .clone()
         } else {
             project_caps()
         }
@@ -864,7 +921,10 @@ impl GlobalContext {
     /// Publishes `caps` unless the current publication was built from newer discovery.
     fn publish_chat_caps(&self, caps: PublishedChatCaps) -> bool {
         let _publication = self.chat_caps_publication.write();
-        if self.published_chat_caps.load().as_ref()
+        if self
+            .published_chat_caps
+            .load()
+            .as_ref()
             .is_some_and(|current| current.discovery_sequence > caps.discovery_sequence)
         {
             return false;
@@ -887,7 +947,9 @@ impl GlobalContext {
         &self,
         matches: impl FnOnce(&PublishedChatCaps) -> bool,
     ) -> Option<parking_lot::RwLockReadGuard<'_, ()>> {
-        self.try_pin_chat_caps_distinguishing_busy(matches).ok().flatten()
+        self.try_pin_chat_caps_distinguishing_busy(matches)
+            .ok()
+            .flatten()
     }
 
     pub(crate) fn try_pin_chat_caps_distinguishing_busy(
@@ -895,7 +957,12 @@ impl GlobalContext {
         matches: impl FnOnce(&PublishedChatCaps) -> bool,
     ) -> Result<Option<parking_lot::RwLockReadGuard<'_, ()>>, ()> {
         let publication = self.chat_caps_publication.try_read().ok_or(())?;
-        Ok(self.published_chat_caps.load().as_deref().is_some_and(matches).then_some(publication))
+        Ok(self
+            .published_chat_caps
+            .load()
+            .as_deref()
+            .is_some_and(matches)
+            .then_some(publication))
     }
 }
 
@@ -920,55 +987,82 @@ pub(crate) async fn publish_startup_local_chat_caps(gcx: &Arc<GlobalContext>) {
     // Provider copies, revisions, auth epochs and settings digests from one registry read.
     let (local_providers, authorities, provider_snapshot, settings) = {
         let providers = gcx.providers.read().await;
-        let provider_snapshot = providers.iter().map(|(id, provider)| (id.to_owned(), provider.clone_box()))
+        let provider_snapshot = providers
+            .iter()
+            .map(|(id, provider)| (id.to_owned(), provider.clone_box()))
             .collect::<HashMap<_, _>>();
-        let settings = providers.iter()
+        let settings = providers
+            .iter()
             .filter_map(|(id, _)| Some((id.to_owned(), providers.settings_authority(id)?)))
             .collect::<HashMap<_, _>>();
-        (provider_copies(&providers), provider_caps_revisions(&providers), provider_snapshot, settings)
+        (
+            provider_copies(&providers),
+            provider_caps_revisions(&providers),
+            provider_snapshot,
+            settings,
+        )
     };
     let defaults = refact_core::provider_types::ProviderDefaults::load(&gcx.config_dir)
         .await
         .unwrap_or_default();
-    let (mut caps, _, global_defaults, project_defaults) = match crate::caps::project_local_caps(
-        gcx.clone(), local_providers, None, defaults,
-    ).await {
-        Ok(caps) => caps,
-        Err(error) => {
-            tracing::warn!("Failed to publish startup local model capabilities: {error}");
-            return;
-        }
-    };
+    let (mut caps, _, global_defaults, project_defaults) =
+        match crate::caps::project_local_caps(gcx.clone(), local_providers, None, defaults).await {
+            Ok(caps) => caps,
+            Err(error) => {
+                tracing::warn!("Failed to publish startup local model capabilities: {error}");
+                return;
+            }
+        };
     // Each model's authority under the provider state the caps were projected from, keyed
     // on the id its provider lists and selects it by.
-    let model_authorities: HashMap<_, _> = caps.chat_models.iter().filter_map(|(id, record)| {
-        let (instance, _) = id.split_once('/')?;
-        let provider = provider_snapshot.get(instance)?;
-        let model = crate::caps::provider_model_id(&record.base);
-        Some((id.clone(), settings.get(instance)?.model(provider.as_ref(), model)))
-    }).collect();
+    let model_authorities: HashMap<_, _> = caps
+        .chat_models
+        .iter()
+        .filter_map(|(id, record)| {
+            let (instance, _) = id.split_once('/')?;
+            let provider = provider_snapshot.get(instance)?;
+            let model = crate::caps::provider_model_id(&record.base);
+            Some((
+                id.clone(),
+                settings.get(instance)?.model(provider.as_ref(), model),
+            ))
+        })
+        .collect();
     stamp_chat_models(&mut caps, &authorities, &model_authorities);
-    let provider_settings = settings.iter().map(|(id, settings)| (id.clone(), settings.whole())).collect();
+    let provider_settings = settings
+        .iter()
+        .map(|(id, settings)| (id.clone(), settings.whole()))
+        .collect();
     let _publication = gcx.chat_caps_publication.write();
     if gcx.published_chat_caps.load().is_some() || gcx.shutdown.is_cancelled() {
         return;
     }
-    gcx.published_chat_caps.store(Some(Arc::new(PublishedChatCaps {
-        custom_pricing: caps.chat_models.keys().filter_map(|id| {
-            let (provider, model) = id.split_once('/')?;
-            Some((id.clone(), provider_snapshot.get(provider)?.custom_model_pricing(model)?))
-        }).collect(),
-        caps: Arc::new(caps),
-        raw_project_root: probe.project_root,
-        global_defaults,
-        project_defaults: Arc::new(project_defaults),
-        other_project_defaults: Default::default(),
-        project_caps: Default::default(),
-        provider_revisions: authorities,
-        model_authorities: Arc::new(model_authorities),
-        provider_settings: Arc::new(provider_settings),
-        discovery_sequence: 0,
-    })));
+    gcx.published_chat_caps
+        .store(Some(Arc::new(PublishedChatCaps {
+            custom_pricing: caps
+                .chat_models
+                .keys()
+                .filter_map(|id| {
+                    let (provider, model) = id.split_once('/')?;
+                    Some((
+                        id.clone(),
+                        provider_snapshot
+                            .get(provider)?
+                            .custom_model_pricing(model)?,
+                    ))
+                })
+                .collect(),
+            caps: Arc::new(caps),
+            raw_project_root: probe.project_root,
+            global_defaults,
+            project_defaults: Arc::new(project_defaults),
+            other_project_defaults: Default::default(),
+            project_caps: Default::default(),
+            provider_revisions: authorities,
+            model_authorities: Arc::new(model_authorities),
+            provider_settings: Arc::new(provider_settings),
+            discovery_sequence: 0,
+        })));
     gcx.tool_catalog_generations.advance_capabilities();
 }
 
@@ -985,10 +1079,13 @@ pub(crate) struct LocalPublication {
 impl GlobalContext {
     /// Whether published chat caps were stamped from another provider state.
     pub(crate) fn published_chat_caps_stale(&self, providers: &ProviderRegistry) -> bool {
-        self.published_chat_caps.load().as_ref().is_some_and(|published| {
-            *published.provider_revisions != *provider_caps_revisions(providers)
-                || *published.provider_settings != *provider_settings(providers)
-        })
+        self.published_chat_caps
+            .load()
+            .as_ref()
+            .is_some_and(|published| {
+                *published.provider_revisions != *provider_caps_revisions(providers)
+                    || *published.provider_settings != *provider_settings(providers)
+            })
     }
 
     /// Publishes a local projection as dispatchable chat caps, stamped with the provider
@@ -1241,10 +1338,17 @@ pub async fn try_load_caps_quickly_if_not_present(
     if !matches!((&probe, &state), (Some(probe), Some(state)) if state.caps.is_some()
         && !caps_refresh_due(&gcx, state, probe, caps_clock(), max_age_seconds))
     {
-        gcx.client_state_refresh.request_caps_refresh(max_age_seconds);
+        gcx.client_state_refresh
+            .request_caps_refresh(max_age_seconds);
     }
-    state.as_ref().and_then(|state| state.caps.clone())
-        .or_else(|| gcx.published_chat_caps.load_full().map(|published| published.caps.clone()))
+    state
+        .as_ref()
+        .and_then(|state| state.caps.clone())
+        .or_else(|| {
+            gcx.published_chat_caps
+                .load_full()
+                .map(|published| published.caps.clone())
+        })
         .ok_or_else(|| {
             ScratchError::new(
                 StatusCode::SERVICE_UNAVAILABLE,
@@ -1295,7 +1399,9 @@ pub async fn refresh_caps_if_needed(
                 state.last_error.clone(),
             ));
         }
-        if state.last_error.is_empty() && !caps_refresh_due(gcx, &state, &probe, now, max_age_seconds) {
+        if state.last_error.is_empty()
+            && !caps_refresh_due(gcx, &state, &probe, now, max_age_seconds)
+        {
             if let Some(caps) = &state.caps {
                 return Ok(caps.clone());
             }
@@ -1364,8 +1470,14 @@ pub(crate) fn caps_snapshot_is_current(
         project_root: workspace.first().cloned(),
     };
     state.last_error.is_empty()
-        && state.caps.as_ref().is_some_and(|caps| Arc::ptr_eq(caps, expected))
-        && gcx.caps_config_probe.try_lock().is_ok_and(|current| current.as_ref() == Some(&probe))
+        && state
+            .caps
+            .as_ref()
+            .is_some_and(|caps| Arc::ptr_eq(caps, expected))
+        && gcx
+            .caps_config_probe
+            .try_lock()
+            .is_ok_and(|current| current.as_ref() == Some(&probe))
         && gcx.client_state_refresh.caps_generation() == generation
 }
 
@@ -1416,10 +1528,16 @@ pub(crate) type DiscoveryStamps = HashMap<String, ([u8; 32], Option<u64>)>;
 
 /// Per instance: the discovery identity and OAuth auth epoch of the committed providers.
 pub(crate) fn discovery_stamps(providers: &ProviderRegistry) -> DiscoveryStamps {
-    providers.iter().filter_map(|(id, _)| {
-        let identity = providers.settings_authority(id)?.discovery();
-        Some((id.to_owned(), (identity, dispatch_auth_epoch(providers, id))))
-    }).collect()
+    providers
+        .iter()
+        .filter_map(|(id, _)| {
+            let identity = providers.settings_authority(id)?.discovery();
+            Some((
+                id.to_owned(),
+                (identity, dispatch_auth_epoch(providers, id)),
+            ))
+        })
+        .collect()
 }
 
 async fn publish_caps_rebuild(
@@ -1428,7 +1546,14 @@ async fn publish_caps_rebuild(
     now: u64,
     previous: Option<Arc<CodeAssistantCaps>>,
     discovered: DiscoveryStamps,
-    result: Result<(Arc<CodeAssistantCaps>, crate::caps::RootNeutralDefaults, crate::caps::ProjectDefaults), String>,
+    result: Result<
+        (
+            Arc<CodeAssistantCaps>,
+            crate::caps::RootNeutralDefaults,
+            crate::caps::ProjectDefaults,
+        ),
+        String,
+    >,
 ) -> Result<Arc<CodeAssistantCaps>, ScratchError> {
     if caps_config_probe(gcx).await != probe {
         return Err(stale_caps_load());
@@ -1469,9 +1594,9 @@ async fn publish_caps_rebuild(
                         .into_iter()
                         .filter(|(id, stamp)| current.get(id) == Some(stamp))
                         .collect();
-                    let discovery_sequence = gcx.client_state_refresh.remember_discovery(
-                        caps.clone(), discovered,
-                    );
+                    let discovery_sequence = gcx
+                        .client_state_refresh
+                        .remember_discovery(caps.clone(), discovered);
                     state.caps = Some(caps.clone());
                     // Inventory reuse must notice selection edits; published send pins intentionally need not.
                     state.provider_revisions = Arc::new(providers.instance_revisions().clone());
@@ -1491,9 +1616,8 @@ async fn publish_caps_rebuild(
                         custom_pricing: published_custom_pricing(&caps, &providers),
                     });
                     if let Some(metadata) = metadata {
-                        gcx.client_state.publish(
-                            crate::client_state::SectionUpdate::Caps(metadata),
-                        );
+                        gcx.client_state
+                            .publish(crate::client_state::SectionUpdate::Caps(metadata));
                     }
                     published = true;
                     Ok(caps)
@@ -1622,9 +1746,10 @@ pub async fn create_global_context(
         .first()
         .cloned()
         .unwrap_or_else(|| cache_dir.clone());
-    let user_activity =
-        refact_buddy_core::user_activity::UserActivityRing::load(user_activity_project_root.as_path())
-            .await;
+    let user_activity = refact_buddy_core::user_activity::UserActivityRing::load(
+        user_activity_project_root.as_path(),
+    )
+    .await;
     let agents_root = user_activity_project_root
         .join(".refact")
         .join("background_agents");
@@ -1666,7 +1791,7 @@ pub async fn create_global_context(
         hook_catalog: Default::default(),
         provider_oauth_attempts: Default::default(),
         event_bus_instance_id: crate::event_bus_core::instance_id(&cmdline),
-            draft_settings: Default::default(),
+        draft_settings: Default::default(),
         event_bus_started: AtomicBool::new(false),
         http_listening: tokio::sync::watch::channel(false).0,
         event_bus_notifications: parking_lot::Mutex::default(),
@@ -1772,7 +1897,9 @@ pub async fn create_global_context(
         crate::privacy::change_workspace_roots(&gcx, |roots| {
             *roots = workspace_dirs.clone();
             true
-        }).await.map_err(|error| format!("CLI workspace roots remain unavailable: {error}"))?;
+        })
+        .await
+        .map_err(|error| format!("CLI workspace roots remain unavailable: {error}"))?;
     }
     publish_startup_local_chat_caps(&gcx).await;
     crate::files_in_workspace::watcher_init(gcx.clone()).await;
@@ -1797,7 +1924,10 @@ pub mod tests {
         loaded_at: u64,
     ) {
         let probe = caps_config_probe(gcx).await;
-        let root = crate::files_correction::get_project_dirs(gcx.clone()).await.into_iter().next();
+        let root = crate::files_correction::get_project_dirs(gcx.clone())
+            .await
+            .into_iter()
+            .next();
         let providers = gcx.providers.read().await;
         let mut state = gcx.caps_state.write().await;
         state.caps = Some(caps.clone());
@@ -1808,9 +1938,14 @@ pub mod tests {
         gcx.publish_chat_caps(PublishedChatCaps {
             custom_pricing: published_custom_pricing(&caps, &providers),
             global_defaults: crate::caps::RootNeutralDefaults::new(
-                &caps, caps.user_defaults.clone(), false,
+                &caps,
+                caps.user_defaults.clone(),
+                false,
             ),
-            project_defaults: Arc::new(crate::caps::ProjectDefaults { root, ..Default::default() }),
+            project_defaults: Arc::new(crate::caps::ProjectDefaults {
+                root,
+                ..Default::default()
+            }),
             other_project_defaults: Default::default(),
             project_caps: Default::default(),
             model_authorities: model_authorities(&caps, &providers),
@@ -1897,16 +2032,20 @@ pub mod tests {
             tokenizer: Some("fake".into()),
             ..Default::default()
         };
-        gcx.providers.write().await.add(Box::new(ProviderInstance::from_inner(
-            "test",
-            Box::new(CustomProvider {
-                chat_endpoint: endpoint,
-                enabled: true,
-                enabled_models: vec!["first".into(), "second".into()],
-                custom_models: [("first".into(), config.clone()), ("second".into(), config)].into(),
-                ..Default::default()
-            }),
-        )));
+        gcx.providers
+            .write()
+            .await
+            .add(Box::new(ProviderInstance::from_inner(
+                "test",
+                Box::new(CustomProvider {
+                    chat_endpoint: endpoint,
+                    enabled: true,
+                    enabled_models: vec!["first".into(), "second".into()],
+                    custom_models: [("first".into(), config.clone()), ("second".into(), config)]
+                        .into(),
+                    ..Default::default()
+                }),
+            )));
         let mut defaults = ProviderDefaults::default();
         defaults.chat.model = Some("test/first".into());
         defaults.save(&gcx.config_dir).await.unwrap();
@@ -1927,7 +2066,9 @@ pub mod tests {
             use crate::tools::task_tool_helpers::preflight_agent_model;
             use crate::tools::task_tool_helpers::resolve_agent_model;
 
-            let model = resolve_agent_model(gcx.clone(), "test/first").await.unwrap();
+            let model = resolve_agent_model(gcx.clone(), "test/first")
+                .await
+                .unwrap();
             preflight_agent_model(gcx.clone(), &model).await.unwrap();
             assert!(preflight_agent_model(gcx, "test/missing").await.is_err());
             model
@@ -1957,12 +2098,18 @@ pub mod tests {
         caps: CodeAssistantCaps,
     ) -> Result<Arc<CodeAssistantCaps>, ScratchError> {
         let probe = caps_config_probe(gcx).await;
-        let root = crate::files_correction::get_project_dirs(gcx.clone()).await.into_iter().next();
+        let root = crate::files_correction::get_project_dirs(gcx.clone())
+            .await
+            .into_iter()
+            .next();
         let previous = gcx.caps_state.read().await.caps.clone();
         let discovered = discovery_stamps(&*gcx.providers.read().await);
         let global_defaults =
             crate::caps::RootNeutralDefaults::new(&caps, caps.user_defaults.clone(), false);
-        let project_defaults = crate::caps::ProjectDefaults { root, ..Default::default() };
+        let project_defaults = crate::caps::ProjectDefaults {
+            root,
+            ..Default::default()
+        };
         let rebuilt = Ok((Arc::new(caps), global_defaults, project_defaults));
         publish_caps_rebuild(gcx, probe, caps_clock(), previous, discovered, rebuilt).await
     }
@@ -1979,7 +2126,10 @@ pub mod tests {
         let actual = tokio::time::timeout(
             Duration::from_secs(2),
             try_load_caps_quickly_if_not_present(gcx, 0),
-        ).await.expect("cold legacy read must not wait for discovery").unwrap();
+        )
+        .await
+        .expect("cold legacy read must not wait for discovery")
+        .unwrap();
         assert!(Arc::ptr_eq(&expected.caps, &actual));
     }
 
@@ -2123,21 +2273,39 @@ pub mod tests {
         let root = temp.path().join("workspace");
         tokio::fs::create_dir_all(&cache).await.unwrap();
         tokio::fs::create_dir_all(&config).await.unwrap();
-        tokio::fs::create_dir_all(root.join(".refact")).await.unwrap();
-        tokio::fs::write(config.join("privacy.yaml"), "{}\n").await.unwrap();
+        tokio::fs::create_dir_all(root.join(".refact"))
+            .await
+            .unwrap();
+        tokio::fs::write(config.join("privacy.yaml"), "{}\n")
+            .await
+            .unwrap();
         tokio::fs::write(root.join(".refact/privacy.yaml"), "blocked: [secret.txt]\n")
-            .await.unwrap();
+            .await
+            .unwrap();
         let cmdline = CommandLine::from_iter_safe([
-            "cli-privacy-test", "--no-scheduler", "--workspace-folder", root.to_str().unwrap(),
-        ]).unwrap();
+            "cli-privacy-test",
+            "--no-scheduler",
+            "--workspace-folder",
+            root.to_str().unwrap(),
+        ])
+        .unwrap();
         let (gcx, _) = create_global_context(cache, config, cmdline).await.unwrap();
-        assert_eq!(*gcx.documents_state.workspace_folders.lock().unwrap(), vec![root.clone()]);
+        assert_eq!(
+            *gcx.documents_state.workspace_folders.lock().unwrap(),
+            vec![root.clone()]
+        );
         let result = crate::privacy::filename_filter::check_paths(
-            &gcx, &crate::privacy::records::provider_destination("test/model"),
+            &gcx,
+            &crate::privacy::records::provider_destination("test/model"),
             [root.join("secret.txt").as_path()],
         );
-        assert!(matches!(result, Err(crate::privacy::filename_filter::PathCheckError::Denied(_))),
-            "CLI root was visible without its privacy policy: {result:?}");
+        assert!(
+            matches!(
+                result,
+                Err(crate::privacy::filename_filter::PathCheckError::Denied(_))
+            ),
+            "CLI root was visible without its privacy policy: {result:?}"
+        );
     }
 
     #[cfg(test)]
@@ -2162,7 +2330,8 @@ pub mod tests {
                 config.path().to_path_buf(),
                 cmdline,
             )
-            .await.unwrap();
+            .await
+            .unwrap();
             contexts.push((gcx, config));
         }
         for (gcx, _) in &contexts {
@@ -2406,7 +2575,8 @@ pub mod tests {
         let _ = std::fs::create_dir_all(&config_dir);
         register_test_temp_dir(&cache_dir);
         register_test_temp_dir(&config_dir);
-        let user_activity = refact_buddy_core::user_activity::UserActivityRing::load(&cache_dir).await;
+        let user_activity =
+            refact_buddy_core::user_activity::UserActivityRing::load(&cache_dir).await;
         let agents =
             BackgroundAgentRegistry::new(cache_dir.join(".refact").join("background_agents"))
                 .await

@@ -711,11 +711,7 @@ pub async fn stage_save(
     })
 }
 
-pub async fn save(
-    app: &AppState,
-    chat: &str,
-    req: Approval,
-) -> Result<SnapshotView, String> {
+pub async fn save(app: &AppState, chat: &str, req: Approval) -> Result<SnapshotView, String> {
     let (session, _, project) = target(app, chat).await?;
     let reviewed = |live: &ChatSession| {
         live.temporary_skills

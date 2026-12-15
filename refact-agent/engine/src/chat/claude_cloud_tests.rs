@@ -950,7 +950,9 @@ async fn an_expired_receipt_sends_the_newest_committed_bearer_of_its_account() {
     let app = tests::app_with_privacy_policy(tests::privacy_policy("claude_code")).await;
     let mut provider = ClaudeCodeProvider::default();
     provider
-        .provider_settings_apply(serde_yaml::from_str("backend: anthropic\nauth_type: oauth").unwrap())
+        .provider_settings_apply(
+            serde_yaml::from_str("backend: anthropic\nauth_type: oauth").unwrap(),
+        )
         .unwrap();
     // The bearer the receipt samples expires before the send.
     let sampled_expiry = chrono::Utc::now().timestamp_millis() + 200;
@@ -987,7 +989,9 @@ async fn an_expired_receipt_sends_the_newest_committed_bearer_of_its_account() {
         let app = app.clone();
         async move {
             let mut registry = app.gcx.providers.write().await;
-            let mut rotation = registry.get_mut_for_oauth_rotation("claude_code", true).unwrap();
+            let mut rotation = registry
+                .get_mut_for_oauth_rotation("claude_code", true)
+                .unwrap();
             let tokens = &mut rotation
                 .as_any_mut()
                 .downcast_mut::<ClaudeCodeProvider>()
@@ -1015,15 +1019,22 @@ async fn an_expired_receipt_sends_the_newest_committed_bearer_of_its_account() {
     let responses = [status_response(reqwest::StatusCode::OK).await].into();
     REQUEST_HOOK
         .scope(
-            std::cell::RefCell::new(RequestHook { requests: vec![], responses }),
+            std::cell::RefCell::new(RequestHook {
+                requests: vec![],
+                responses,
+            }),
             async {
-                let (response, _) =
-                    send_http_stream_request(&app, &params, &mut prepared).await.unwrap();
+                let (response, _) = send_http_stream_request(&app, &params, &mut prepared)
+                    .await
+                    .unwrap();
                 assert_eq!(response.status(), reqwest::StatusCode::OK);
                 REQUEST_HOOK.with(|hook| {
                     let hook = hook.borrow();
                     assert_eq!(hook.requests.len(), 1);
-                    assert_eq!(hook.requests[0].1["authorization"], "Bearer console-rotated");
+                    assert_eq!(
+                        hook.requests[0].1["authorization"],
+                        "Bearer console-rotated"
+                    );
                 });
             },
         )
@@ -1039,7 +1050,9 @@ async fn console_oauth_send_carries_the_newest_bearer_it_binds() {
     let app = tests::app_with_privacy_policy(tests::privacy_policy("claude_code")).await;
     let mut provider = crate::providers::claude_code::ClaudeCodeProvider::default();
     provider
-        .provider_settings_apply(serde_yaml::from_str("backend: anthropic\nauth_type: oauth").unwrap())
+        .provider_settings_apply(
+            serde_yaml::from_str("backend: anthropic\nauth_type: oauth").unwrap(),
+        )
         .unwrap();
     provider.console_oauth_tokens.access_token = "console-prepared".into();
     provider.console_oauth_tokens.expires_at = i64::MAX;
@@ -1074,7 +1087,9 @@ async fn console_oauth_send_carries_the_newest_bearer_it_binds() {
     // A same-account rotation lands after the request was prepared.
     {
         let mut registry = app.gcx.providers.write().await;
-        let mut rotation = registry.get_mut_for_oauth_rotation("claude_code", true).unwrap();
+        let mut rotation = registry
+            .get_mut_for_oauth_rotation("claude_code", true)
+            .unwrap();
         rotation
             .as_any_mut()
             .downcast_mut::<crate::providers::claude_code::ClaudeCodeProvider>()
@@ -1085,16 +1100,23 @@ async fn console_oauth_send_carries_the_newest_bearer_it_binds() {
     let responses = [status_response(reqwest::StatusCode::OK).await].into();
     REQUEST_HOOK
         .scope(
-            std::cell::RefCell::new(RequestHook { requests: vec![], responses }),
+            std::cell::RefCell::new(RequestHook {
+                requests: vec![],
+                responses,
+            }),
             async {
-                let (response, _) =
-                    send_http_stream_request(&app, &params, &mut prepared).await.unwrap();
+                let (response, _) = send_http_stream_request(&app, &params, &mut prepared)
+                    .await
+                    .unwrap();
                 assert_eq!(response.status(), reqwest::StatusCode::OK);
                 REQUEST_HOOK.with(|hook| {
                     let hook = hook.borrow();
                     assert_eq!(hook.requests.len(), 1);
                     // The headers observed are the ones sent, after the bearer is bound.
-                    assert_eq!(hook.requests[0].1["authorization"], "Bearer console-rotated");
+                    assert_eq!(
+                        hook.requests[0].1["authorization"],
+                        "Bearer console-rotated"
+                    );
                     assert!(hook.requests[0].1["authorization"].is_sensitive());
                 });
             },

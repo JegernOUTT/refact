@@ -2051,7 +2051,6 @@ pub fn validate_report_json(json: &str) -> Result<(), String> {
     Ok(())
 }
 
-
 pub fn assert_ci_invariants(
     counters: &BenchmarkCounters,
     diagnostics: &DiagnosticCounters,
@@ -3863,11 +3862,7 @@ async fn save_real_session_snapshot(
     chat_id: &str,
     payload: &str,
 ) -> Result<(), String> {
-    save_trajectory_snapshot(
-        gcx,
-        snapshot_for_payload(chat_id, payload),
-    )
-    .await
+    save_trajectory_snapshot(gcx, snapshot_for_payload(chat_id, payload)).await
 }
 
 fn snapshot_for_payload(
@@ -4709,7 +4704,10 @@ mod tests {
     async fn fixture_trajectory_watcher_reports_its_registration_and_stops_on_shutdown() {
         let fixture = BenchmarkFixture::new(1).await.unwrap();
         let watcher = FixtureWatcher::start(fixture.gcx.clone()).await;
-        assert!(watcher.ready, "the fixture workspace's trajectory roots were not watched");
+        assert!(
+            watcher.ready,
+            "the fixture workspace's trajectory roots were not watched"
+        );
         let task = watcher.task.as_ref().unwrap().abort_handle();
         assert!(!task.is_finished());
         tokio::time::timeout(std::time::Duration::from_secs(120), watcher.stop())
@@ -4726,13 +4724,14 @@ mod tests {
         std::fs::create_dir_all(&config).unwrap();
         // No project, and the global task root cannot be created: nothing to watch.
         std::fs::write(config.join("tasks"), "not a directory").unwrap();
-        let gcx = crate::global_context::tests::make_test_gcx_with_dirs(
-            dir.path().join("cache"),
-            config,
-        )
-        .await;
+        let gcx =
+            crate::global_context::tests::make_test_gcx_with_dirs(dir.path().join("cache"), config)
+                .await;
         let watcher = FixtureWatcher::start(gcx).await;
-        assert!(!watcher.ready, "a watcher without roots was reported as running");
+        assert!(
+            !watcher.ready,
+            "a watcher without roots was reported as running"
+        );
         tokio::time::timeout(std::time::Duration::from_secs(120), watcher.stop())
             .await
             .expect("watchdog: the watcher was not joined");

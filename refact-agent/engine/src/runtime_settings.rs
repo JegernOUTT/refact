@@ -456,9 +456,13 @@ static ACTIVE_SETTINGS: LazyLock<RwLock<TrajectoryRuntimeSettings>> =
     LazyLock::new(|| RwLock::new(TrajectoryRuntimeSettings::default()));
 
 static STREAM_TIMEOUTS: LazyLock<tokio::sync::watch::Sender<(Duration, Duration)>> =
-    LazyLock::new(|| tokio::sync::watch::channel((
-        refact_chat_api::stream_total_timeout(), refact_chat_api::stream_idle_timeout(),
-    )).0);
+    LazyLock::new(|| {
+        tokio::sync::watch::channel((
+            refact_chat_api::stream_total_timeout(),
+            refact_chat_api::stream_idle_timeout(),
+        ))
+        .0
+    });
 
 pub(crate) fn subscribe_stream_timeouts() -> tokio::sync::watch::Receiver<(Duration, Duration)> {
     STREAM_TIMEOUTS.subscribe()
@@ -466,8 +470,13 @@ pub(crate) fn subscribe_stream_timeouts() -> tokio::sync::watch::Receiver<(Durat
 
 fn publish_stream_timeouts(settings: &TrajectoryRuntimeSettings) {
     STREAM_TIMEOUTS.send_if_modified(|current| {
-        let new = (Duration::from_secs(settings.stream_total_timeout_secs), Duration::from_secs(settings.stream_idle_timeout_secs));
-        if *current == new { return false; }
+        let new = (
+            Duration::from_secs(settings.stream_total_timeout_secs),
+            Duration::from_secs(settings.stream_idle_timeout_secs),
+        );
+        if *current == new {
+            return false;
+        }
         *current = new;
         true
     });
@@ -495,7 +504,9 @@ pub fn parse_persisted(bytes: &[u8]) -> Result<TrajectoryRuntimeSettings, String
         .and_then(serde_yaml::Value::as_mapping_mut)
     {
         // Older files may contain the former Python opt-out, but it has no effect.
-        if let Some(value) = coordination.remove(serde_yaml::Value::String("python_tool_enabled".into())) {
+        if let Some(value) =
+            coordination.remove(serde_yaml::Value::String("python_tool_enabled".into()))
+        {
             if !value.is_bool() {
                 return Err("coordination.python_tool_enabled must be true or false".into());
             }
@@ -1823,19 +1834,30 @@ mod tests {
             .unwrap();
             assert_eq!(global.coordination, CoordinationSettings::default());
             assert!(serde_json::to_value(global.coordination)
-                .unwrap().get("python_tool_enabled").is_none());
+                .unwrap()
+                .get("python_tool_enabled")
+                .is_none());
             let dir = tempfile::tempdir().unwrap();
             let input = format!("python_tool_enabled: {value}\nrecovery_max_retries: 4\n");
             let path = write_project_coordination(dir.path(), &input).await;
             let overrides = load_project_coordination_override(&path).await.unwrap();
             assert!(!overrides.contains_key("python_tool_enabled"));
             assert_eq!(overrides["recovery_max_retries"], 4);
-            assert!(normalize_coordination_override(serde_yaml::from_str(&input).unwrap()).is_err());
+            assert!(
+                normalize_coordination_override(serde_yaml::from_str(&input).unwrap()).is_err()
+            );
         }
         let dir = tempfile::tempdir().unwrap();
         let path = write_project_coordination(dir.path(), "python_tool_enabled: maybe\n").await;
-        assert!(load_project_coordination_override(&path).await.unwrap_err().contains("must be true or false"));
-        assert!(parse_persisted(b"coordination:\n  python_tool_enabled: maybe\n").unwrap_err().contains("must be true or false"));
+        assert!(load_project_coordination_override(&path)
+            .await
+            .unwrap_err()
+            .contains("must be true or false"));
+        assert!(
+            parse_persisted(b"coordination:\n  python_tool_enabled: maybe\n")
+                .unwrap_err()
+                .contains("must be true or false")
+        );
     }
 
     #[test]
@@ -2259,7 +2281,13 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let root = dir.path();
         let path = write_project_coordination(root, "python_engine_read_enabled: true\n").await;
-        assert!(python_coordination_for_project(root).await.unwrap().0.python_engine_read_enabled);
+        assert!(
+            python_coordination_for_project(root)
+                .await
+                .unwrap()
+                .0
+                .python_engine_read_enabled
+        );
         // A stable invalid document and a stable unreadable (non-UTF8) file both have an
         // exact project fallback, and neither can be used without reporting it.
         for bytes in [&b"python_engine_read_enabled: [\n"[..], &[0xff][..]] {
@@ -2269,10 +2297,13 @@ mod tests {
             assert!(notice.is_some_and(|s| s.contains("last valid project")));
         }
         let deny = path.with_extension("staged");
-        tokio::fs::write(&deny, "python_engine_read_enabled: false\n").await.unwrap();
+        tokio::fs::write(&deny, "python_engine_read_enabled: false\n")
+            .await
+            .unwrap();
         let (opened, release) = (Arc::new(Notify::new()), Arc::new(Notify::new()));
         let read = COORDINATION_OPENED_GATE.scope(
-            (opened.clone(), release.clone()), python_coordination_for_project(root),
+            (opened.clone(), release.clone()),
+            python_coordination_for_project(root),
         );
         let replace = async {
             opened.notified().await;
@@ -2280,8 +2311,10 @@ mod tests {
             release.notify_one();
         };
         let (result, ()) = tokio::join!(read, replace);
-        assert!(!result.is_ok_and(|(s, _)| s.python_engine_read_enabled),
-            "the failed read of the replaced file resurrected an allow");
+        assert!(
+            !result.is_ok_and(|(s, _)| s.python_engine_read_enabled),
+            "the failed read of the replaced file resurrected an allow"
+        );
     }
 
     #[tokio::test]
@@ -2290,11 +2323,19 @@ mod tests {
         use std::sync::Arc;
         use tokio::sync::Notify;
         let dir = tempfile::tempdir().unwrap();
-        let path = write_project_coordination(dir.path(), "python_engine_read_enabled: true\n").await;
-        assert!(python_coordination_for_project(dir.path()).await.unwrap().0.python_engine_read_enabled);
+        let path =
+            write_project_coordination(dir.path(), "python_engine_read_enabled: true\n").await;
+        assert!(
+            python_coordination_for_project(dir.path())
+                .await
+                .unwrap()
+                .0
+                .python_engine_read_enabled
+        );
         let (entered, release) = (Arc::new(Notify::new()), Arc::new(Notify::new()));
         let read = COORDINATION_IN_READ_GATE.scope(
-            (entered.clone(), release.clone()), python_coordination_for_project(dir.path()),
+            (entered.clone(), release.clone()),
+            python_coordination_for_project(dir.path()),
         );
         let rewrite = async {
             entered.notified().await;
@@ -2303,8 +2344,13 @@ mod tests {
         };
         let (result, ()) = tokio::time::timeout(Duration::from_secs(5), async {
             tokio::join!(read, rewrite)
-        }).await.expect("an unverified I/O error was retried");
-        assert!(result.is_err(), "a rewrite that broke the read resurrected an allow");
+        })
+        .await
+        .expect("an unverified I/O error was retried");
+        assert!(
+            result.is_err(),
+            "a rewrite that broke the read resurrected an allow"
+        );
     }
 
     #[cfg(unix)]
@@ -2312,12 +2358,21 @@ mod tests {
     #[serial(runtime_settings)]
     async fn r10_unstamped_open_failure_cannot_reuse_a_prior_allow() {
         let dir = tempfile::tempdir().unwrap();
-        let path = write_project_coordination(dir.path(), "python_engine_read_enabled: true\n").await;
-        assert!(python_coordination_for_project(dir.path()).await.unwrap().0.python_engine_read_enabled);
+        let path =
+            write_project_coordination(dir.path(), "python_engine_read_enabled: true\n").await;
+        assert!(
+            python_coordination_for_project(dir.path())
+                .await
+                .unwrap()
+                .0
+                .python_engine_read_enabled
+        );
         tokio::fs::remove_file(&path).await.unwrap();
         std::os::unix::fs::symlink(&path, &path).unwrap();
-        assert!(python_coordination_for_project(dir.path()).await.is_err(),
-            "no handle or path stamp established what failed to open");
+        assert!(
+            python_coordination_for_project(dir.path()).await.is_err(),
+            "no handle or path stamp established what failed to open"
+        );
     }
 
     #[tokio::test]
@@ -2341,7 +2396,8 @@ mod tests {
             }),
         );
         // The file changes (and grows) during every read that reader makes of it.
-        let mut changed = String::from("python_engine_read_enabled: false\nrecovery_max_retries: 15\n");
+        let mut changed =
+            String::from("python_engine_read_enabled: false\nrecovery_max_retries: 15\n");
         for _ in 0..PROJECT_READS {
             entered.notified().await;
             write_project_coordination(dir.path(), &changed).await;
@@ -2467,7 +2523,8 @@ mod tests {
         use tokio::sync::Notify;
         reset_for_test();
         let dir = tempfile::tempdir().unwrap();
-        let path = write_project_coordination(dir.path(), "python_engine_read_enabled: true\n").await;
+        let path =
+            write_project_coordination(dir.path(), "python_engine_read_enabled: true\n").await;
         let (entered, release) = (Arc::new(Notify::new()), Arc::new(Notify::new()));
         let root = dir.path().to_path_buf();
         let gate = if before_open {
@@ -2640,7 +2697,10 @@ mod tests {
                 .scope(tick, python_coordination_for_project(dir.path()))
                 .await
                 .unwrap();
-            assert!(!newer.python_engine_read_enabled, "allow last: {allow_last}");
+            assert!(
+                !newer.python_engine_read_enabled,
+                "allow last: {allow_last}"
+            );
             if let Some(older) = older.take() {
                 release.notify_one();
                 let (older, _) = older.await.unwrap().unwrap();
@@ -2787,7 +2847,8 @@ mod tests {
         );
 
         // A deleted file ends what it last held.
-        let path = write_project_coordination(dir.path(), "python_engine_read_enabled: false\n").await;
+        let path =
+            write_project_coordination(dir.path(), "python_engine_read_enabled: false\n").await;
         assert!(
             !python_coordination_for_project(dir.path())
                 .await

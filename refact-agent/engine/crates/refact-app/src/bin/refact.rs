@@ -47,5 +47,8 @@ fn main() {
 /// The engine's log writer is gone once `run_with_cmdline` returns, so these lines go to stderr,
 /// which the daemon appends to the worker's log, in the engine's log line format.
 fn log_after_engine(message: &str) {
-    eprintln!("{} INFO {message}", chrono::Local::now().format("%H%M%S%.3f"));
+    eprintln!(
+        "{} INFO {message}",
+        chrono::Local::now().format("%H%M%S%.3f")
+    );
 }

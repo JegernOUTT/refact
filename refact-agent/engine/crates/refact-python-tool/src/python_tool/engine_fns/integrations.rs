@@ -319,7 +319,9 @@ async fn visible_interactions(
 ) -> Vec<crate::integrations::mcp::mcp_interactions::MCPInteractionInfo> {
     let model = model(ctx).await;
     let mut visible = Vec::new();
-    for info in crate::integrations::mcp::mcp_interactions::list_mcp_interactions(&ctx.app.gcx).await {
+    for info in
+        crate::integrations::mcp::mcp_interactions::list_mcp_interactions(&ctx.app.gcx).await
+    {
         if crate::tools::tools_list::mcp_config_allowed_for_model(
             ctx.app.gcx.clone(),
             &model,
@@ -976,9 +978,12 @@ fn logout_preview<'a>(
     Box::pin(async move {
         require_root_chat(ctx, "integrations.mcp_oauth_logout").await?;
         let record = record(ctx, args).await?;
-        let tokens =
-            crate::integrations::mcp::mcp_auth::load_private_tokens(&ctx.app.gcx.config_dir, &record.integr_config_path)
-                .await.map_err(EngineError::Failed)?;
+        let tokens = crate::integrations::mcp::mcp_auth::load_private_tokens(
+            &ctx.app.gcx.config_dir,
+            &record.integr_config_path,
+        )
+        .await
+        .map_err(EngineError::Failed)?;
         let Some(tokens) = tokens else {
             return Ok(Preview {
                 title: "sign out of an MCP server".into(),
@@ -1010,10 +1015,13 @@ fn logout<'a>(
 ) -> BoxFuture<'a, Result<EngineOutput, EngineError>> {
     Box::pin(async move {
         let record = record(ctx, args).await?;
-        let signed_in =
-            crate::integrations::mcp::mcp_auth::load_private_tokens(&ctx.app.gcx.config_dir, &record.integr_config_path)
-                .await.map_err(EngineError::Failed)?
-                .is_some();
+        let signed_in = crate::integrations::mcp::mcp_auth::load_private_tokens(
+            &ctx.app.gcx.config_dir,
+            &record.integr_config_path,
+        )
+        .await
+        .map_err(EngineError::Failed)?
+        .is_some();
         previewed::take(ctx, "integrations.mcp_oauth_logout", &json!(signed_in))?;
         crate::http::routers::v1::mcp_oauth::mcp_oauth_logout(
             ctx.app.gcx.clone(),

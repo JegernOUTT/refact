@@ -1868,7 +1868,6 @@ async fn an_unloaded_stopped_childs_follow_up_is_not_cancelled_and_its_continue_
     assert_eq!(done.status, BgAgentStatus::Completed, "{:?}", done.error);
 }
 
-
 /// A copy of follow-up input sent again without a wake, as a replay of it is.
 fn quiet(text: &str) -> PendingDelivery {
     PendingDelivery::new(
@@ -1989,7 +1988,10 @@ async fn a_follow_up_that_landed_in_the_chat_is_not_cancelled() {
         matches!(landed, Ok(refact_chat_api::DeliveryOutcome::Delivered)),
         "{landed:?}"
     );
-    assert!(has_text(&session.lock().await.messages, "Landed follow-up."));
+    assert!(has_text(
+        &session.lock().await.messages,
+        "Landed follow-up."
+    ));
     drop(session);
 
     let cancelled = bounded(
@@ -2025,7 +2027,6 @@ async fn a_follow_up_that_landed_in_the_chat_is_not_cancelled() {
 async fn a_cancellation_refuses_a_follow_up_that_already_landed_in_the_loaded_chat() {
     a_follow_up_that_landed_in_the_chat_is_not_cancelled().await;
 }
-
 
 #[serial(test_runner)]
 #[tokio::test]
@@ -2091,10 +2092,10 @@ async fn a_cancellation_whose_chat_was_replaced_before_it_took_the_lock_looks_ag
     assert!(cancelled.is_ok(), "{cancelled:?}");
 }
 
-
 #[serial(test_runner)]
 #[tokio::test]
-async fn a_delivery_only_the_saved_chat_lists_is_not_cancelled_and_its_reopen_drops_it_as_on_main() {
+async fn a_delivery_only_the_saved_chat_lists_is_not_cancelled_and_its_reopen_drops_it_as_on_main()
+{
     let fixture = repo_fixture().await;
     let app = fixture.app.clone();
     let parent_id = "saved-queue-cancel-parent";
@@ -2117,7 +2118,11 @@ async fn a_delivery_only_the_saved_chat_lists_is_not_cancelled_and_its_reopen_dr
         matches!(outcome, Ok(refact_chat_api::DeliveryOutcome::Queued)),
         "{outcome:?}"
     );
-    assert!(!app.agents.holds_delivery(&completed.agent_id, &queued.id).await);
+    assert!(
+        !app.agents
+            .holds_delivery(&completed.agent_id, &queued.id)
+            .await
+    );
     // The chat is saved with it queued, then unloaded: the saved queue is its only copy.
     crate::chat::trajectories::committed_deliveries(&app, &session, &[])
         .await
@@ -2125,7 +2130,10 @@ async fn a_delivery_only_the_saved_chat_lists_is_not_cancelled_and_its_reopen_dr
     let saved = crate::chat::trajectories::load_trajectory_for_chat(app.gcx.clone(), &chat)
         .await
         .expect("the child's saved chat must exist");
-    assert!(saved.pending_deliveries.iter().any(|entry| entry.id == queued.id));
+    assert!(saved
+        .pending_deliveries
+        .iter()
+        .any(|entry| entry.id == queued.id));
     app.chat.sessions.write().await.remove(&chat);
     drop(session);
 

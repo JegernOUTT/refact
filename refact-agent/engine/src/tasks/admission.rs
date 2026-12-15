@@ -206,7 +206,10 @@ impl Attempt {
         let holders = global().holders();
         let scheduler = app.work_scheduler.snapshot();
         let work = WorkKey::trajectory(chat.to_owned());
-        let mut tickets = scheduler.tickets.iter().filter(|ticket| ticket.run.work == work);
+        let mut tickets = scheduler
+            .tickets
+            .iter()
+            .filter(|ticket| ticket.run.work == work);
         match (expected, holders.get(chat), tickets.next()) {
             (None, None, None) if app.agent_executions.get(chat).is_none() => Ok(()),
             (Some(attempt), Some(entry), Some(ticket))
@@ -216,8 +219,14 @@ impl Attempt {
                     && Arc::ptr_eq(&app.agent_executions, &entry.executions)
                     && ticket.id == entry.ticket_id
                     && ticket.run == run_key(chat)
-                    && &ticket.scope == scope => Ok(()),
-            _ => Err("Previous admission has no matching planner/project scope; force cannot stop it".into()),
+                    && &ticket.scope == scope =>
+            {
+                Ok(())
+            }
+            _ => Err(
+                "Previous admission has no matching planner/project scope; force cannot stop it"
+                    .into(),
+            ),
         }
     }
 
@@ -245,10 +254,7 @@ impl Attempt {
         })
     }
 
-    pub async fn cancel_setup_and_wait(
-        &self,
-        timeout: std::time::Duration,
-    ) -> Result<(), String> {
+    pub async fn cancel_setup_and_wait(&self, timeout: std::time::Duration) -> Result<(), String> {
         let task = {
             let mut holders = global().holders();
             if holders
@@ -664,7 +670,9 @@ pub async fn synchronize(app: &AppState, agent_chat_id: &str) {
         };
         if !Arc::ptr_eq(&entry.executions, &app.agent_executions)
             || !Arc::ptr_eq(&entry.scheduler, &app.work_scheduler)
-            || !entry.executions.get(agent_chat_id)
+            || !entry
+                .executions
+                .get(agent_chat_id)
                 .is_some_and(|current| Arc::ptr_eq(&current, execution))
         {
             return;
@@ -923,10 +931,14 @@ mod tests {
     async fn synchronize_parks_committed_idle_session_without_waiting_for_map_writer() {
         let app = app_with_cap(1).await;
         let child = unique_id("synchronize");
-        let session = Arc::new(tokio::sync::Mutex::new(crate::chat::types::ChatSession::new(
-            child.clone(),
-        )));
-        app.chat.sessions.write().await.insert(child.clone(), session);
+        let session = Arc::new(tokio::sync::Mutex::new(
+            crate::chat::types::ChatSession::new(child.clone()),
+        ));
+        app.chat
+            .sessions
+            .write()
+            .await
+            .insert(child.clone(), session);
         reserve(&app, &child, "proj", "root", 0).await.unwrap();
         wait_for_permit(&child).await.unwrap();
         let execution = app.agent_executions.get(&child).unwrap();
@@ -939,7 +951,10 @@ mod tests {
         let parked = !execution.holds_permit() && !execution.is_cancelled();
         end(&child).await;
 
-        assert!(result.is_ready(), "unrelated session map writer blocked synchronization");
+        assert!(
+            result.is_ready(),
+            "unrelated session map writer blocked synchronization"
+        );
         assert!(parked, "idle session was not parked");
     }
 
@@ -951,10 +966,19 @@ mod tests {
         reserve(&app, &chat, "proj", "planner", 0).await.unwrap();
         let attempt = Attempt::capture_for_app(&app, &chat).unwrap().unwrap();
         Attempt::verify_restart_admission(&app, &chat, Some(&attempt), &scope).unwrap();
-        assert!(Attempt::verify_restart_admission(&app, &chat, Some(&attempt), &board_scope("other", "planner")).is_err());
+        assert!(Attempt::verify_restart_admission(
+            &app,
+            &chat,
+            Some(&attempt),
+            &board_scope("other", "planner")
+        )
+        .is_err());
         assert!(app.work_scheduler.cancel(&run_key(&chat)));
         assert!(Attempt::verify_restart_admission(&app, &chat, Some(&attempt), &scope).is_err());
-        let replacement = app.work_scheduler.reserve(AdmissionRequest::new(run_key(&chat), scope.clone())).unwrap();
+        let replacement = app
+            .work_scheduler
+            .reserve(AdmissionRequest::new(run_key(&chat), scope.clone()))
+            .unwrap();
         assert!(Attempt::verify_restart_admission(&app, &chat, Some(&attempt), &scope).is_err());
         attempt.end();
         assert!(Attempt::verify_restart_admission(&app, &chat, None, &scope).is_err());
@@ -966,14 +990,23 @@ mod tests {
     async fn cancelled_admission_retires_only_after_operations_drain() {
         let app = app_with_cap(1).await;
         let child = unique_id("cancel-drain");
-        let session = Arc::new(AMutex::new(crate::chat::types::ChatSession::new(child.clone())));
-        app.chat.sessions.write().await.insert(child.clone(), session);
+        let session = Arc::new(AMutex::new(crate::chat::types::ChatSession::new(
+            child.clone(),
+        )));
+        app.chat
+            .sessions
+            .write()
+            .await
+            .insert(child.clone(), session);
         reserve(&app, &child, "proj", "planner", 0).await.unwrap();
         wait_for_permit(&child).await.unwrap();
         let attempt = Attempt::capture_for_app(&app, &child).unwrap().unwrap();
         let execution = app.agent_executions.get(&child).unwrap();
         let operation = execution.begin_operation().await.unwrap();
-        attempt.cancel_setup_and_wait(std::time::Duration::from_secs(1)).await.unwrap();
+        attempt
+            .cancel_setup_and_wait(std::time::Duration::from_secs(1))
+            .await
+            .unwrap();
         synchronize(&app, &child).await;
         assert!(attempt.is_current());
         assert!(execution.holds_permit());
@@ -993,7 +1026,9 @@ mod tests {
         let mut writer = app.chat.sessions.write().await;
         writer.insert(
             child.clone(),
-            Arc::new(tokio::sync::Mutex::new(crate::chat::types::ChatSession::new(child.clone()))),
+            Arc::new(tokio::sync::Mutex::new(
+                crate::chat::types::ChatSession::new(child.clone()),
+            )),
         );
 
         let mut sync = std::pin::pin!(synchronize(&app, &child));
@@ -1004,9 +1039,18 @@ mod tests {
         let parked = !execution.holds_permit() && !execution.is_cancelled();
         end(&child).await;
 
-        assert!(result.is_ready(), "first publication blocked synchronization");
-        assert!(still_active, "an unpublished session was mistaken for a missing session");
-        assert!(parked, "the next synchronization did not park the committed session");
+        assert!(
+            result.is_ready(),
+            "first publication blocked synchronization"
+        );
+        assert!(
+            still_active,
+            "an unpublished session was mistaken for a missing session"
+        );
+        assert!(
+            parked,
+            "the next synchronization did not park the committed session"
+        );
     }
 
     #[tokio::test]

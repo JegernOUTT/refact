@@ -10,11 +10,10 @@ use crate::custom_error::MapErrToString;
 use crate::wiring::integrations::integr_abstract::IntegrationConfirmation;
 
 pub use refact_tool_api::{
-    command_should_be_confirmed_by_user_segment_aware,
-    command_should_be_denied_segment_aware, extract_command_segments,
-    is_strict_compatible, json_schema_from_params, make_openai_tool_value, structural_flags,
-    MatchConfirmDeny, MatchConfirmDenyResult, ToolConfig, ToolDesc, ToolGroupCategory, ToolSource,
-    ToolSourceType,
+    command_should_be_confirmed_by_user_segment_aware, command_should_be_denied_segment_aware,
+    extract_command_segments, is_strict_compatible, json_schema_from_params,
+    make_openai_tool_value, structural_flags, MatchConfirmDeny, MatchConfirmDenyResult, ToolConfig,
+    ToolDesc, ToolGroupCategory, ToolSource, ToolSourceType,
 };
 
 const TOOL_CONFIG_CACHE_CAPACITY: usize = 128;
@@ -343,7 +342,11 @@ impl WaitInterrupt {
     pub async fn from_context(ccx: &Arc<AMutex<AtCommandsContext>>) -> Self {
         let (app, chat_id, abort) = {
             let context = ccx.lock().await;
-            (context.app.clone(), context.chat_id.clone(), context.execution_cancellation.clone())
+            (
+                context.app.clone(),
+                context.chat_id.clone(),
+                context.execution_cancellation.clone(),
+            )
         };
         let session = app.chat.sessions.read().await.get(&chat_id).cloned();
         let wait_only = if let Some(session) = session {
@@ -351,7 +354,11 @@ impl WaitInterrupt {
         } else {
             tokio_util::sync::CancellationToken::new()
         };
-        Self { abort, wait_only, shutdown: app.gcx.shutdown.clone() }
+        Self {
+            abort,
+            wait_only,
+            shutdown: app.gcx.shutdown.clone(),
+        }
     }
 
     pub fn interrupted(&self) -> bool {
@@ -359,7 +366,11 @@ impl WaitInterrupt {
     }
 
     pub(crate) fn reason(&self, elapsed_seconds: f64) -> String {
-        let cause = if self.wait_only.is_cancelled() { "message arrived" } else { "user aborted" };
+        let cause = if self.wait_only.is_cancelled() {
+            "message arrived"
+        } else {
+            "user aborted"
+        };
         format!("interrupted after {elapsed_seconds:.1}s: {cause}")
     }
 

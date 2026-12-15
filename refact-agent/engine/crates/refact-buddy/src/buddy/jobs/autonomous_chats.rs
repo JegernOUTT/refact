@@ -13,8 +13,8 @@ use sha2::{Digest, Sha256};
 use uuid::Uuid;
 
 use crate::buddy::actor::{
-    buddy_apply, make_runtime_event, render_buddy_activity_title,
-    render_buddy_runtime_event, validate_workflow_id, BuddyMutation,
+    buddy_apply, make_runtime_event, render_buddy_activity_title, render_buddy_runtime_event,
+    validate_workflow_id, BuddyMutation,
 };
 use crate::buddy::voice_service::VoiceIntent;
 use crate::buddy::autonomous_workflows::{
@@ -805,7 +805,9 @@ pub(crate) async fn execute_autonomous_spec(
     cooldown_seconds: u64,
 ) -> BuddyJobResult {
     use futures::FutureExt;
-    execute_autonomous_spec_body(gcx, ctx, spec, cooldown_seconds).boxed().await
+    execute_autonomous_spec_body(gcx, ctx, spec, cooldown_seconds)
+        .boxed()
+        .await
 }
 
 async fn execute_autonomous_spec_body(
@@ -2932,9 +2934,9 @@ async fn build_autonomous_messages(
             contract.kind, contract.local_proposal, contract.coverage_limit,
         ));
     }
-    if let Some(protocol) = crate::buddy::workflow_deliverables::local_proposal_protocol_instruction(
-        &spec.workflow_id,
-    ) {
+    if let Some(protocol) =
+        crate::buddy::workflow_deliverables::local_proposal_protocol_instruction(&spec.workflow_id)
+    {
         system_prompt.push('\n');
         system_prompt.push_str(&protocol);
     }
@@ -3567,7 +3569,9 @@ async fn execute_built_autonomous_job(
     spec: AutonomousBuddyChatSpec,
 ) -> BuddyJobResult {
     use futures::FutureExt;
-    execute_built_autonomous_job_body(gcx, ctx, definition, spec).boxed().await
+    execute_built_autonomous_job_body(gcx, ctx, definition, spec)
+        .boxed()
+        .await
 }
 
 async fn execute_built_autonomous_job_body(

@@ -45,7 +45,10 @@ struct Remaining(usize);
 impl Write for Remaining {
     fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
         self.0 = self.0.checked_sub(bytes.len()).ok_or_else(|| {
-            io::Error::new(io::ErrorKind::WriteZero, "chat history wire budget exceeded")
+            io::Error::new(
+                io::ErrorKind::WriteZero,
+                "chat history wire budget exceeded",
+            )
         })?;
         Ok(bytes.len())
     }
@@ -266,13 +269,24 @@ fn outer_mail_summary(call: &Value, receipts: &[Value]) -> Option<Value> {
 
 fn python_call_summary(value: &Value) -> Option<Value> {
     let mut summary = serde_json::Map::new();
-    for field in ["seq", "call_id", "tool", "status", "started_at_ms", "duration_ms", "approval"] {
+    for field in [
+        "seq",
+        "call_id",
+        "tool",
+        "status",
+        "started_at_ms",
+        "duration_ms",
+        "approval",
+    ] {
         let value = value.get(field)?;
         wire_size(value, 128)?;
         summary.insert(field.into(), value.clone());
     }
     for field in ["line", "col", "model", "tokens_in", "tokens_out"] {
-        if let Some(value) = value.get(field).filter(|value| wire_size(value, 128).is_some()) {
+        if let Some(value) = value
+            .get(field)
+            .filter(|value| wire_size(value, 128).is_some())
+        {
             summary.insert(field.into(), value.clone());
         }
     }
@@ -303,15 +317,35 @@ fn python_run_summary(extra: &Map<String, Value>) -> Option<(Value, Vec<Value>)>
     }
     let mut summary = serde_json::Map::new();
     for field in [
-        "schema", "status", "background", "started_at_ms", "finished_at_ms",
-        "calls_total", "stdout_bytes", "result_bytes", "read_only", "result_truncated",
+        "schema",
+        "status",
+        "background",
+        "started_at_ms",
+        "finished_at_ms",
+        "calls_total",
+        "stdout_bytes",
+        "result_bytes",
+        "read_only",
+        "result_truncated",
     ] {
-        if let Some(value) = source.get(field).filter(|value| wire_size(value, 64).is_some()) {
+        if let Some(value) = source
+            .get(field)
+            .filter(|value| wire_size(value, 64).is_some())
+        {
             summary.insert(field.into(), value.clone());
         }
     }
-    for field in ["run_id", "run_dir", "workspace_dir", "description", "code_preview"] {
-        if let Some(value) = source.get(field).filter(|value| wire_size(value, SUMMARY_FIELD_BYTES).is_some()) {
+    for field in [
+        "run_id",
+        "run_dir",
+        "workspace_dir",
+        "description",
+        "code_preview",
+    ] {
+        if let Some(value) = source
+            .get(field)
+            .filter(|value| wire_size(value, SUMMARY_FIELD_BYTES).is_some())
+        {
             summary.insert(field.into(), value.clone());
         }
     }
@@ -326,13 +360,16 @@ fn python_run_summary(extra: &Map<String, Value>) -> Option<(Value, Vec<Value>)>
         summary.insert(field.into(), Value::Array(Vec::new()));
     }
     let state = source.get("state")?.as_object()?;
-    summary.insert("state".into(), json!({
-        "restored": state.get("restored")?.as_bool()?,
-        "persisted": state.get("persisted")?.as_bool()?,
-        "bytes": state.get("bytes")?.as_u64()?,
-        "reset_reason": state.get("reset_reason").and_then(Value::as_str)
-            .map(|text| crate::python_tool::render::cut(text, 128)),
-    }));
+    summary.insert(
+        "state".into(),
+        json!({
+            "restored": state.get("restored")?.as_bool()?,
+            "persisted": state.get("persisted")?.as_bool()?,
+            "bytes": state.get("bytes")?.as_u64()?,
+            "reset_reason": state.get("reset_reason").and_then(Value::as_str)
+                .map(|text| crate::python_tool::render::cut(text, 128)),
+        }),
+    );
     let error = source.get("error")?;
     let error = if error.is_null() {
         Value::Null
@@ -435,7 +472,11 @@ fn summarize_message(message: &ChatMessage) -> (usize, ChatMessage) {
         role: message.role.clone(),
         tool_call_id: message.tool_call_id.clone(),
         tool_failed: message.tool_failed,
-        finish_reason: message.finish_reason.as_ref().filter(|s| s.len() <= 128).cloned(),
+        finish_reason: message
+            .finish_reason
+            .as_ref()
+            .filter(|s| s.len() <= 128)
+            .cloned(),
         summarized_range: message.summarized_range,
         usage: message.usage.clone(),
         ..Default::default()
@@ -491,20 +532,24 @@ fn summarize_message(message: &ChatMessage) -> (usize, ChatMessage) {
         }
     }
     if let Some(calls) = &message.tool_calls {
-        summary.tool_calls = Some(calls.iter().take(32).map(|call| {
-            refact_core::chat_types::ChatToolCall {
-                id: call.id.clone(),
-                index: call.index,
-                function: refact_core::chat_types::ChatToolFunction {
-                    name: call.function.name.clone(),
-                    arguments: "{}".into(),
-                },
-                tool_type: call.tool_type.clone(),
-                extra_content: None,
-                started_at_ms: call.started_at_ms,
-                completed_at_ms: call.completed_at_ms,
-            }
-        }).collect());
+        summary.tool_calls = Some(
+            calls
+                .iter()
+                .take(32)
+                .map(|call| refact_core::chat_types::ChatToolCall {
+                    id: call.id.clone(),
+                    index: call.index,
+                    function: refact_core::chat_types::ChatToolFunction {
+                        name: call.function.name.clone(),
+                        arguments: "{}".into(),
+                    },
+                    tool_type: call.tool_type.clone(),
+                    extra_content: None,
+                    started_at_ms: call.started_at_ms,
+                    completed_at_ms: call.completed_at_ms,
+                })
+                .collect(),
+        );
         if wire_size(&summary, PAGE_BYTES).is_none() {
             summary.tool_calls = None;
         }
@@ -517,8 +562,12 @@ fn summarize_message(message: &ChatMessage) -> (usize, ChatMessage) {
 
 fn deferred_history_row() -> (usize, ChatMessage) {
     let mut row = ChatMessage::new("plain_text".into(), String::new());
-    row.extra.insert("deferred_history_row".into(), Value::Bool(true));
-    (wire_size(&row, PAGE_BYTES).expect("placeholder fits history window"), row)
+    row.extra
+        .insert("deferred_history_row".into(), Value::Bool(true));
+    (
+        wire_size(&row, PAGE_BYTES).expect("placeholder fits history window"),
+        row,
+    )
 }
 
 fn old_history_end(messages: &[ChatMessage]) -> usize {
@@ -536,9 +585,17 @@ fn collect_window<'a>(
     limit: usize,
     old_end: usize,
 ) -> (usize, Vec<Cow<'a, ChatMessage>>) {
-    collect_window_with(end, messages, draft, limit, old_end,
+    collect_window_with(
+        end,
+        messages,
+        draft,
+        limit,
+        old_end,
         |message, limit| wire_size(message, limit).map(|size| (size, Cow::Borrowed(message))),
-        |message| { let (size, summary) = summarize_message(message); (size, Cow::Owned(summary)) },
+        |message| {
+            let (size, summary) = summarize_message(message);
+            (size, Cow::Owned(summary))
+        },
     )
 }
 
@@ -551,7 +608,13 @@ fn collect_window_with<'a, Row>(
     full_row: impl Fn(&'a ChatMessage, usize) -> Option<(usize, Row)>,
     summary: impl Fn(&'a ChatMessage) -> (usize, Row),
 ) -> (usize, Vec<Row>) {
-    let row = |index: usize| if index == messages.len() { draft.unwrap() } else { &messages[index] };
+    let row = |index: usize| {
+        if index == messages.len() {
+            draft.unwrap()
+        } else {
+            &messages[index]
+        }
+    };
     let mut remaining = limit;
     let mut window = Vec::new();
     let mut start = end;
@@ -561,7 +624,10 @@ fn collect_window_with<'a, Row>(
             while first > 0 && row(first - 1).role == "tool" {
                 first -= 1;
             }
-            if first > 0 && row(first - 1).role == "assistant" && row(first - 1).tool_calls.is_some() {
+            if first > 0
+                && row(first - 1).role == "assistant"
+                && row(first - 1).tool_calls.is_some()
+            {
                 first -= 1;
             }
         }
@@ -573,7 +639,11 @@ fn collect_window_with<'a, Row>(
             let mut group = Vec::new();
             for index in (first..start).rev() {
                 let message = row(index);
-                let row_limit = if index < old_end && message.role == "tool" { limit.min(OLD_TOOL_ROW_BYTES + 1) } else { limit };
+                let row_limit = if index < old_end && message.role == "tool" {
+                    limit.min(OLD_TOOL_ROW_BYTES + 1)
+                } else {
+                    limit
+                };
                 let full = if !compact && message.message_id.len() <= MESSAGE_ID_BYTES {
                     full_row(message, row_limit.saturating_sub(1))
                 } else {
@@ -594,9 +664,13 @@ fn collect_window_with<'a, Row>(
             window.extend(group.drain(..).map(|(_, message)| message));
         } else if window.is_empty() {
             let (mut budget, mut compact_group, complete) = collect_group(true);
-            for (index, (summary_size, summary)) in (first..start).rev().zip(compact_group.iter_mut()) {
+            for (index, (summary_size, summary)) in
+                (first..start).rev().zip(compact_group.iter_mut())
+            {
                 let message = row(index);
-                if message.message_id.len() > MESSAGE_ID_BYTES || (index < old_end && message.role == "tool") {
+                if message.message_id.len() > MESSAGE_ID_BYTES
+                    || (index < old_end && message.role == "tool")
+                {
                     continue;
                 }
                 if let Some((size, full)) = full_row(message, budget + *summary_size) {
@@ -685,12 +759,25 @@ struct Page {
     messages: Vec<Box<RawValue>>,
 }
 
-fn encode_page_rows(before: usize, prefix: &[ChatMessage], old_end: usize) -> (usize, Vec<Box<RawValue>>) {
-    collect_window_with(before, prefix, None, PAGE_BYTES, old_end, encode_row, |message| {
-        let (size, summary) = summarize_message(message);
-        let row = serde_json::value::to_raw_value(&summary).expect("measured history summary serializes");
-        (size, row)
-    })
+fn encode_page_rows(
+    before: usize,
+    prefix: &[ChatMessage],
+    old_end: usize,
+) -> (usize, Vec<Box<RawValue>>) {
+    collect_window_with(
+        before,
+        prefix,
+        None,
+        PAGE_BYTES,
+        old_end,
+        encode_row,
+        |message| {
+            let (size, summary) = summarize_message(message);
+            let row = serde_json::value::to_raw_value(&summary)
+                .expect("measured history summary serializes");
+            (size, row)
+        },
+    )
 }
 
 /// Clients total usage over loaded rows, so they need the usage of rows outside the window.
@@ -797,8 +884,13 @@ pub(super) fn event_payload(
             | ChatEvent::StreamFinished { .. }
     );
     let mut payload = match source {
-        ChatEvent::Snapshot { .. } => return project_checkpoint(session, seq, source),
-        ChatEvent::MessageAdded { message, index } => {
+        ChatEvent::Snapshot {
+            ..
+        } => return project_checkpoint(session, seq, source),
+        ChatEvent::MessageAdded {
+            message,
+            index,
+        } => {
             let (_, message) = bounded_message(message, LIVE_PAYLOAD_BYTES - SUMMARY_FIELD_BYTES);
             if message.extra.get("deferred_history_row") == Some(&Value::Bool(true)) {
                 return checkpoint(session, seq);
@@ -810,7 +902,10 @@ pub(super) fn event_payload(
             payload["message"] = serde_json::to_value(message)?;
             payload
         }
-        ChatEvent::MessageUpdated { message_id, message } => {
+        ChatEvent::MessageUpdated {
+            message_id,
+            message,
+        } => {
             let (_, message) = bounded_message(message, LIVE_PAYLOAD_BYTES - 2 * MESSAGE_ID_BYTES);
             if message_id.len() > MESSAGE_ID_BYTES
                 || message.extra.get("deferred_history_row") == Some(&Value::Bool(true))
@@ -824,11 +919,18 @@ pub(super) fn event_payload(
             payload["message"] = serde_json::to_value(message)?;
             payload
         }
-        ChatEvent::MessageRemoved { message_id }
-        | ChatEvent::StreamStarted { message_id }
-        | ChatEvent::StreamDelta { message_id, .. }
-        | ChatEvent::StreamFinished { message_id, .. }
-            if message_id.len() > MESSAGE_ID_BYTES => return checkpoint(session, seq),
+        ChatEvent::MessageRemoved {
+            message_id,
+        }
+        | ChatEvent::StreamStarted {
+            message_id,
+        }
+        | ChatEvent::StreamDelta {
+            message_id, ..
+        }
+        | ChatEvent::StreamFinished {
+            message_id, ..
+        } if message_id.len() > MESSAGE_ID_BYTES => return checkpoint(session, seq),
         event => serialize_event(session, seq, event)?,
     };
     if change.structural {
@@ -857,8 +959,16 @@ struct Event<'a> {
     event: &'a ChatEvent,
 }
 
-fn serialize_event(session: &ChatSession, seq: u64, event: &ChatEvent) -> serde_json::Result<Value> {
-    serde_json::to_value(Event { chat_id: &session.chat_id, seq: seq.to_string(), event })
+fn serialize_event(
+    session: &ChatSession,
+    seq: u64,
+    event: &ChatEvent,
+) -> serde_json::Result<Value> {
+    serde_json::to_value(Event {
+        chat_id: &session.chat_id,
+        seq: seq.to_string(),
+        event,
+    })
 }
 
 pub(super) fn checkpoint(session: &ChatSession, seq: u64) -> serde_json::Result<Value> {
@@ -940,14 +1050,25 @@ async fn visible_session(
     chat_id: &str,
 ) -> Result<tokio::sync::OwnedMutexGuard<ChatSession>, Response> {
     authorize(app, headers).map_err(|err| no_store(err.into_response()))?;
-    let session: Arc<Mutex<ChatSession>> = app.gcx.chat_sessions.read().await.get(chat_id)
-        .cloned().ok_or_else(not_found)?;
+    let session: Arc<Mutex<ChatSession>> = app
+        .gcx
+        .chat_sessions
+        .read()
+        .await
+        .get(chat_id)
+        .cloned()
+        .ok_or_else(not_found)?;
     let roots = get_unscoped_project_dirs(app.gcx.clone()).await;
     let live = session.clone().lock_owned().await;
-    let sessions = app.gcx.chat_sessions.try_read()
+    let sessions = app
+        .gcx
+        .chat_sessions
+        .try_read()
         .map_err(|_| no_store(StatusCode::SERVICE_UNAVAILABLE.into_response()))?;
     if !is_visible(&live, &roots)
-        || !sessions.get(chat_id).is_some_and(|current| Arc::ptr_eq(current, &session))
+        || !sessions
+            .get(chat_id)
+            .is_some_and(|current| Arc::ptr_eq(current, &session))
     {
         return Err(not_found());
     }
@@ -955,7 +1076,10 @@ async fn visible_session(
 }
 
 fn no_store(mut response: Response) -> Response {
-    response.headers_mut().insert(header::CACHE_CONTROL, HeaderValue::from_static("private, no-store"));
+    response.headers_mut().insert(
+        header::CACHE_CONTROL,
+        HeaderValue::from_static("private, no-store"),
+    );
     response
 }
 
@@ -983,7 +1107,15 @@ pub async fn get_history(
     let usage_before = usage_before(&prefix[..start]);
     let revision = live.ui_history_revision.clone();
     drop(live);
-    no_store(Json(Page { start, revision, usage_before, messages }).into_response())
+    no_store(
+        Json(Page {
+            start,
+            revision,
+            usage_before,
+            messages,
+        })
+        .into_response(),
+    )
 }
 
 pub async fn get_history_message(
@@ -1025,8 +1157,14 @@ pub async fn get_message(
         Ok(live) => live,
         Err(response) => return response,
     };
-    let message = live.messages.iter().rfind(|message| message.message_id == message_id)
-        .or_else(|| live.visible_history_draft().filter(|draft| draft.message_id == message_id))
+    let message = live
+        .messages
+        .iter()
+        .rfind(|message| message.message_id == message_id)
+        .or_else(|| {
+            live.visible_history_draft()
+                .filter(|draft| draft.message_id == message_id)
+        })
         .cloned();
     drop(live);
     match message {
@@ -1046,9 +1184,16 @@ mod tests {
         if authorized {
             request = request.header(header::AUTHORIZATION, "Bearer fixture-token");
         }
-        let response = router.clone().oneshot(request.body(Body::empty()).unwrap()).await.unwrap();
+        let response = router
+            .clone()
+            .oneshot(request.body(Body::empty()).unwrap())
+            .await
+            .unwrap();
         let status = response.status();
-        assert_eq!(response.headers()[header::CACHE_CONTROL], "private, no-store");
+        assert_eq!(
+            response.headers()[header::CACHE_CONTROL],
+            "private, no-store"
+        );
         let body = hyper::body::to_bytes(response.into_body()).await.unwrap();
         (status, serde_json::from_slice(&body).unwrap_or(Value::Null))
     }
@@ -1062,9 +1207,15 @@ mod tests {
         assert_eq!(start, 0);
         assert!(matches!(&window[0], Cow::Borrowed(_)));
         assert!(matches!(&window[1], Cow::Owned(_)));
-        assert_eq!(serde_json::to_value(&window[0]).unwrap(), serde_json::to_value(&messages[0]).unwrap());
+        assert_eq!(
+            serde_json::to_value(&window[0]).unwrap(),
+            serde_json::to_value(&messages[0]).unwrap()
+        );
         let (summary_size, summary) = summarize_message(&messages[1]);
-        assert_eq!(serde_json::to_value(&window[1]).unwrap(), serde_json::to_value(&summary).unwrap());
+        assert_eq!(
+            serde_json::to_value(&window[1]).unwrap(),
+            serde_json::to_value(&summary).unwrap()
+        );
         assert_eq!(summary_size, wire_size(&window[1], PAGE_BYTES).unwrap());
     }
 
@@ -1078,8 +1229,15 @@ mod tests {
         let (plain_start, plain) = collect_window(2, &messages, None, PAGE_BYTES, 2);
         assert_eq!(start, 0);
         assert_eq!(start, plain_start);
-        assert_eq!(serde_json::to_vec(&raw).unwrap(), serde_json::to_vec(&plain).unwrap());
-        assert!(serde_json::from_str::<Value>(raw[1].get()).unwrap()["deferred_output"].as_bool().unwrap());
+        assert_eq!(
+            serde_json::to_vec(&raw).unwrap(),
+            serde_json::to_vec(&plain).unwrap()
+        );
+        assert!(
+            serde_json::from_str::<Value>(raw[1].get()).unwrap()["deferred_output"]
+                .as_bool()
+                .unwrap()
+        );
         let full_size = wire_size(&messages[0], PAGE_BYTES).unwrap();
         assert!(encode_row(&messages[0], full_size - 1).is_none());
         assert_eq!(encode_row(&messages[0], full_size).unwrap().0, full_size);
@@ -1267,7 +1425,10 @@ mod tests {
         let app = AppState::from_gcx(gcx.clone()).await;
         let router = Router::new()
             .route("/chats/:chat_id/history", axum::routing::get(get_history))
-            .route("/chats/:chat_id/messages/:message_id", axum::routing::get(get_message))
+            .route(
+                "/chats/:chat_id/messages/:message_id",
+                axum::routing::get(get_message),
+            )
             .with_state(app);
         let root = crate::test_paths::tempdir();
         let root_path = root.path().to_path_buf();
@@ -1287,7 +1448,9 @@ mod tests {
             if i == 1 {
                 message.tool_call_id = "deferrable-call".into();
                 message.tool_failed = Some(false);
-                message.extra.insert("tool_job_result".into(), json!({"job_id": "fixture-job"}));
+                message
+                    .extra
+                    .insert("tool_job_result".into(), json!({"job_id": "fixture-job"}));
             }
             chat.add_message(message);
         }
@@ -1299,18 +1462,46 @@ mod tests {
         let mut hidden = ChatSession::new("hidden".into());
         hidden.work_project_root = Some(outside.path().to_path_buf());
         let hidden_revision = hidden.ui_history_revision.clone();
-        hidden.add_message(ChatMessage { message_id: "row-1".into(), role: "tool".into(), ..Default::default() });
+        hidden.add_message(ChatMessage {
+            message_id: "row-1".into(),
+            role: "tool".into(),
+            ..Default::default()
+        });
         {
             let mut sessions = gcx.chat_sessions.write().await;
             sessions.insert("chat".into(), visible.clone());
             sessions.insert("hidden".into(), Arc::new(Mutex::new(hidden)));
         }
-        let page_url = |before, rev: &str| format!("/chats/chat/history?before={before}&revision={rev}");
-        assert_eq!(get(&router, &page_url(before, revision), false).await.0, StatusCode::UNAUTHORIZED);
-        assert_eq!(get(&router, &page_url(WINDOW_ROWS * 2 + 6, revision), true).await.0, StatusCode::BAD_REQUEST);
-        assert_eq!(get(&router, "/chats/hidden/messages/row-1", true).await.0, StatusCode::NOT_FOUND);
-        assert_eq!(get(&router, &format!("/chats/hidden/history?before=1&revision={hidden_revision}"), true).await.0, StatusCode::NOT_FOUND);
-        assert_eq!(get(&router, "/chats/chat/messages/row-1", false).await.0, StatusCode::UNAUTHORIZED);
+        let page_url =
+            |before, rev: &str| format!("/chats/chat/history?before={before}&revision={rev}");
+        assert_eq!(
+            get(&router, &page_url(before, revision), false).await.0,
+            StatusCode::UNAUTHORIZED
+        );
+        assert_eq!(
+            get(&router, &page_url(WINDOW_ROWS * 2 + 6, revision), true)
+                .await
+                .0,
+            StatusCode::BAD_REQUEST
+        );
+        assert_eq!(
+            get(&router, "/chats/hidden/messages/row-1", true).await.0,
+            StatusCode::NOT_FOUND
+        );
+        assert_eq!(
+            get(
+                &router,
+                &format!("/chats/hidden/history?before=1&revision={hidden_revision}"),
+                true
+            )
+            .await
+            .0,
+            StatusCode::NOT_FOUND
+        );
+        assert_eq!(
+            get(&router, "/chats/chat/messages/row-1", false).await.0,
+            StatusCode::UNAUTHORIZED
+        );
         let mut pages = 0;
         loop {
             let (status, page) = get(&router, &page_url(before, revision), true).await;
@@ -1331,7 +1522,9 @@ mod tests {
                     assert_eq!(row["tool_job_result"]["job_id"], "fixture-job");
                 }
             }
-            if before == 0 { break; }
+            if before == 0 {
+                break;
+            }
             assert!(start < before);
             before = start;
             pages += 1;
@@ -1363,12 +1556,24 @@ mod tests {
         assert_ne!(remove["history_revision"], update["history_revision"]);
         let last_revision = live.ui_history_revision.clone();
         drop(live);
-        assert_eq!(get(&router, &page_url(5, revision), true).await.0, StatusCode::CONFLICT);
-        assert_eq!(get(&router, "/chats/chat/messages/row-1", true).await.0, StatusCode::NOT_FOUND);
+        assert_eq!(
+            get(&router, &page_url(5, revision), true).await.0,
+            StatusCode::CONFLICT
+        );
+        assert_eq!(
+            get(&router, "/chats/chat/messages/row-1", true).await.0,
+            StatusCode::NOT_FOUND
+        );
         let mut reopened = ChatSession::new("chat".into());
         reopened.work_project_root = Some(root_path);
-        gcx.chat_sessions.write().await.insert("chat".into(), Arc::new(Mutex::new(reopened)));
-        assert_eq!(get(&router, &page_url(0, &last_revision), true).await.0, StatusCode::CONFLICT);
+        gcx.chat_sessions
+            .write()
+            .await
+            .insert("chat".into(), Arc::new(Mutex::new(reopened)));
+        assert_eq!(
+            get(&router, &page_url(0, &last_revision), true).await.0,
+            StatusCode::CONFLICT
+        );
     }
 
     #[tokio::test]
@@ -1379,8 +1584,14 @@ mod tests {
         Arc::get_mut(&mut gcx).unwrap().cmdline.daemon_auth_token = Some("fixture-token".into());
         let app = AppState::from_gcx(gcx.clone()).await;
         let router = Router::new()
-            .route("/v1/chats/:chat_id/history", axum::routing::get(get_history))
-            .route("/v1/chats/:chat_id/history/message", axum::routing::get(get_history_message))
+            .route(
+                "/v1/chats/:chat_id/history",
+                axum::routing::get(get_history),
+            )
+            .route(
+                "/v1/chats/:chat_id/history/message",
+                axum::routing::get(get_history_message),
+            )
             .with_state(app);
         let root = crate::test_paths::tempdir();
         let root_path = root.path().to_path_buf();
@@ -1406,7 +1617,9 @@ mod tests {
         let mut stream = chat.subscribe_ui_thread();
         let mut message = ChatMessage::new("user".into(), "imported fixture".into());
         message.message_id = "/".repeat(MAX_RECORD_BYTES + 1);
-        message.extra.insert("fixture_metadata".into(), json!({"preserve": [1, 2]}));
+        message
+            .extra
+            .insert("fixture_metadata".into(), json!({"preserve": [1, 2]}));
         let expected = serde_json::to_value(&message).unwrap();
         let id = message.message_id.clone();
         chat.add_message(message.clone());
@@ -1415,16 +1628,23 @@ mod tests {
             assert_eq!(snapshot["type"], "snapshot");
             assert_eq!(snapshot["seq"], seq.to_string());
             assert_eq!(snapshot["runtime"]["queue_size"], 1);
-            assert_eq!(snapshot["runtime"]["queued_items"][0]["client_request_id"], "queued-fixture");
+            assert_eq!(
+                snapshot["runtime"]["queued_items"][0]["client_request_id"],
+                "queued-fixture"
+            );
             assert!(wire_size(snapshot, LIVE_PAYLOAD_BYTES).is_some());
         };
         assert_checkpoint(&snapshot, chat.event_seq);
-        let placeholder = json!({"role": "plain_text", "content": "", "deferred_history_row": true});
+        let placeholder =
+            json!({"role": "plain_text", "content": "", "deferred_history_row": true});
         assert_eq!(snapshot["history"]["start"], 0);
         assert_eq!(snapshot["messages"][1], placeholder);
         let revision = chat.ui_history_revision.clone();
         let visible = Arc::new(Mutex::new(chat));
-        gcx.chat_sessions.write().await.insert("chat".into(), visible.clone());
+        gcx.chat_sessions
+            .write()
+            .await
+            .insert("chat".into(), visible.clone());
         let detail_url = |index: usize, rev: &str| {
             format!("/v1/chats/chat/history/message?index={index}&revision={rev}")
         };
@@ -1433,10 +1653,24 @@ mod tests {
         assert_eq!(status, StatusCode::OK);
         assert_eq!(page["start"], 0);
         assert_eq!(page["messages"][1], placeholder);
-        assert_eq!(get(&router, &detail_url(1, &revision), false).await.0, StatusCode::UNAUTHORIZED);
-        assert_eq!(get(&router, &detail_url(1, &revision), true).await, (StatusCode::OK, expected));
-        assert_eq!(get(&router, &detail_url(2, &revision), true).await.0, StatusCode::NOT_FOUND);
-        assert_eq!(get(&router, "/v1/chats/chat/history/message?index=bad", true).await.0, StatusCode::BAD_REQUEST);
+        assert_eq!(
+            get(&router, &detail_url(1, &revision), false).await.0,
+            StatusCode::UNAUTHORIZED
+        );
+        assert_eq!(
+            get(&router, &detail_url(1, &revision), true).await,
+            (StatusCode::OK, expected)
+        );
+        assert_eq!(
+            get(&router, &detail_url(2, &revision), true).await.0,
+            StatusCode::NOT_FOUND
+        );
+        assert_eq!(
+            get(&router, "/v1/chats/chat/history/message?index=bad", true)
+                .await
+                .0,
+            StatusCode::BAD_REQUEST
+        );
 
         let draft_id = {
             let mut chat = visible.lock().await;
@@ -1454,10 +1688,15 @@ mod tests {
             assert_eq!(removal["messages"].as_array().unwrap().len(), 1);
             chat.command_queue.clear();
             let (draft_id, _) = chat.start_stream().unwrap();
-            chat.emit_stream_delta(vec![DeltaOp::AppendContent { text: "visible draft".into() }]);
+            chat.emit_stream_delta(vec![DeltaOp::AppendContent {
+                text: "visible draft".into(),
+            }]);
             draft_id
         };
-        assert_eq!(get(&router, &detail_url(1, &revision), true).await.0, StatusCode::CONFLICT);
+        assert_eq!(
+            get(&router, &detail_url(1, &revision), true).await.0,
+            StatusCode::CONFLICT
+        );
         let current_revision = visible.lock().await.ui_history_revision.clone();
         let (status, draft) = get(&router, &detail_url(1, &current_revision), true).await;
         assert_eq!(status, StatusCode::OK);
@@ -1526,7 +1765,8 @@ mod tests {
         assert_eq!(snapshot["messages"][0]["content"], output);
 
         for _ in 0..29 {
-            chat.messages.push(ChatMessage::new("user".into(), "run Python".into()));
+            chat.messages
+                .push(ChatMessage::new("user".into(), "run Python".into()));
             chat.messages.push(tool_result.clone());
         }
         let snapshot = chat.ui_checkpoint().unwrap();
@@ -1567,14 +1807,18 @@ mod tests {
         }));
         chat.messages.push(invocation);
         chat.messages.push(result);
-        chat.messages.extend((0..WINDOW_ROWS - 1).map(|_| ChatMessage::new("user".into(), "later".into())));
+        chat.messages
+            .extend((0..WINDOW_ROWS - 1).map(|_| ChatMessage::new("user".into(), "later".into())));
         let snapshot = chat.ui_checkpoint().unwrap();
         assert_eq!(snapshot["history"]["start"], 2);
         let old_end = old_history_end(&chat.messages);
         assert!(old_end > 1);
         let (start, page) = collect_window(2, &chat.messages[..2], None, PAGE_BYTES, old_end);
         assert_eq!(start, 0);
-        assert_eq!(page[0].tool_calls.as_ref().unwrap()[0].id, page[1].tool_call_id);
+        assert_eq!(
+            page[0].tool_calls.as_ref().unwrap()[0].id,
+            page[1].tool_call_id
+        );
         let extras = &page[1].extra;
         assert_eq!(extras["deferred_output"], true);
         let python = &extras["python"];
@@ -1582,12 +1826,21 @@ mod tests {
         assert_eq!(python["status"], "completed");
         assert_eq!(python["description"], "Build a report");
         assert_eq!(python["stdout_bytes"], 32 * 1024);
-        assert_eq!(python["stdout_preview"].as_str().unwrap().len(), PYTHON_PREVIEW_BYTES);
+        assert_eq!(
+            python["stdout_preview"].as_str().unwrap().len(),
+            PYTHON_PREVIEW_BYTES
+        );
         assert_eq!(python["calls"][0]["tool"], "fixture");
         assert_eq!(python["calls"][0]["summary"], "");
         assert_eq!(python["calls"][0]["diffs"], json!([]));
         assert!(wire_size(python, PYTHON_SUMMARY_BYTES).is_some());
-        assert_eq!(chat.messages[1].extra["python"]["stdout_preview"].as_str().unwrap().len(), 32 * 1024);
+        assert_eq!(
+            chat.messages[1].extra["python"]["stdout_preview"]
+                .as_str()
+                .unwrap()
+                .len(),
+            32 * 1024
+        );
     }
 
     fn dialog_call(seq: u32, tool: &str) -> Value {
@@ -1893,11 +2146,16 @@ mod tests {
         }
         let snapshot = chat.ui_checkpoint().unwrap();
         assert_eq!(snapshot["history"]["start"], 1);
-        assert_eq!(snapshot["context_rebuild_reason"], "legacy_rebuild_required");
+        assert_eq!(
+            snapshot["context_rebuild_reason"],
+            "legacy_rebuild_required"
+        );
         chat.replace_messages(Vec::new());
         let revision = chat.ui_history_revision.clone();
         let (draft, _) = chat.start_stream().unwrap();
-        chat.emit_stream_delta(vec![refact_chat_api::DeltaOp::AppendContent { text: "draft text".into() }]);
+        chat.emit_stream_delta(vec![refact_chat_api::DeltaOp::AppendContent {
+            text: "draft text".into(),
+        }]);
         let snapshot = chat.ui_checkpoint().unwrap();
         assert_eq!(snapshot["history"]["start"], 0);
         assert_eq!(snapshot["history"]["revision"], revision);

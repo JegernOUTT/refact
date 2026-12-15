@@ -117,8 +117,7 @@ pub fn task_removed(gcx: &GlobalContext, id: &str) {
 
 pub fn revoke_task_keys(gcx: &GlobalContext, id: &str) {
     for topic in RESOURCE_TOPICS {
-        gcx.event_bus
-            .revoke_key(&resource_key(gcx, topic, id));
+        gcx.event_bus.revoke_key(&resource_key(gcx, topic, id));
     }
 }
 

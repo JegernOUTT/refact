@@ -79,9 +79,9 @@ pub fn validate_native_approval(
     engine_identity: &str,
     version: &str,
 ) -> Result<(), String> {
-    if crate::coordination::scope::session_source_root(session).is_none_or(|source| {
-        !same_native_project_root(&source, std::path::Path::new(root))
-    }) || session.closed
+    if crate::coordination::scope::session_source_root(session)
+        .is_none_or(|source| !same_native_project_root(&source, std::path::Path::new(root)))
+        || session.closed
         || engine_identity != native_engine_identity()
         || version != source_version(session, root)
     {
@@ -206,7 +206,8 @@ pub fn authenticated_operator_request(
     Ok(authenticated_operator_identity())
 }
 
-pub fn authenticated_operator_identity() -> refact_buddy_core::operator_types::NativeSourceIdentity {
+pub fn authenticated_operator_identity() -> refact_buddy_core::operator_types::NativeSourceIdentity
+{
     refact_buddy_core::operator_types::NativeSourceIdentity {
         source_kind: refact_buddy_core::operator_types::NativeSourceKind::External,
         source_id: "authenticated-user".into(),
@@ -269,7 +270,10 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(canonical, root);
-        assert!(!canonical.to_string_lossy().starts_with(r"\\?\"), "{canonical:?}");
+        assert!(
+            !canonical.to_string_lossy().starts_with(r"\\?\"),
+            "{canonical:?}"
+        );
         assert!(canonical_project_root(&root.join("missing")).await.is_err());
     }
 

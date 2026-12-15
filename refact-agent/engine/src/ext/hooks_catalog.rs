@@ -191,7 +191,11 @@ impl State {
 /// without an owner never reach here. The catalog covers the workspace's primary root only: its
 /// rules are installed for `get_project_dir_string()`, so activity attributed to any other root is
 /// not shown here and its verdicts stay in the global hook log. Per-root catalogs are a follow-up.
-pub(crate) fn record_hook_activity(gcx: &GlobalContext, project_dir: &str, record: HookActivityRecord) {
+pub(crate) fn record_hook_activity(
+    gcx: &GlobalContext,
+    project_dir: &str,
+    record: HookActivityRecord,
+) {
     let _roots = gcx.documents_state.workspace_folders.lock().unwrap();
     if gcx.shutdown_flag.load(Ordering::Relaxed) {
         return;
@@ -324,7 +328,6 @@ mod tests {
         assert_eq!(summary.runs.len(), MAX_RUNS_PER_EVENT);
         assert!(summary.runs.last().unwrap().decided);
     }
-
 }
 
 /// Fixtures for tests that read the published `catalog.hooks` topic, shared with `chat::tools`
@@ -421,8 +424,7 @@ pub(crate) mod test_support {
             std::fs::create_dir_all(root).unwrap();
         }
         let mut gcx =
-            crate::global_context::tests::make_test_gcx_with_dirs(base.join("cache"), config)
-                .await;
+            crate::global_context::tests::make_test_gcx_with_dirs(base.join("cache"), config).await;
         {
             let gcx = Arc::get_mut(&mut gcx).unwrap();
             gcx.hooks_config.enabled = enabled;
@@ -433,7 +435,11 @@ pub(crate) mod test_support {
         }
         *gcx.documents_state.workspace_folders.lock().unwrap() = roots.to_vec();
         let app = AppState::from_gcx(gcx).await;
-        let generation = *app.gcx.client_state_refresh.project_projection_generation.lock();
+        let generation = *app
+            .gcx
+            .client_state_refresh
+            .project_projection_generation
+            .lock();
         let workspace_generation = app.gcx.client_state.workspace_generation();
         refresh_hook_catalog(app.clone(), generation, workspace_generation).await;
         app
@@ -502,7 +508,11 @@ mod published_tests {
         clear_hook_cache_for_tests();
         let temp = tempfile::tempdir().unwrap();
         let base = dunce::canonicalize(temp.path()).unwrap();
-        write_hooks(&base.join("config"), "PreToolUse", "echo blocked >&2; exit 2");
+        write_hooks(
+            &base.join("config"),
+            "PreToolUse",
+            "echo blocked >&2; exit 2",
+        );
         let workspace = base.join("workspace");
         let app = hooks_app(&base, std::slice::from_ref(&workspace)).await;
         let owner = live_owner(&app, "own-chat", Some(&workspace), None).await;
@@ -523,10 +533,18 @@ mod published_tests {
 
         let snapshot = published_catalog(&app.gcx).await;
         assert_eq!(snapshot["denials"], 1, "{snapshot}");
-        assert_eq!(snapshot["recent"].as_array().unwrap().len(), 1, "{snapshot}");
+        assert_eq!(
+            snapshot["recent"].as_array().unwrap().len(),
+            1,
+            "{snapshot}"
+        );
         assert_eq!(snapshot["recent"][0]["event"], "PreToolUse", "{snapshot}");
         assert_eq!(snapshot["recent"][0]["verdict"], "deny");
-        assert_eq!(hook_activity().recent(10).len(), 2, "both stay in the global hook log");
+        assert_eq!(
+            hook_activity().recent(10).len(),
+            2,
+            "both stay in the global hook log"
+        );
         let mut keys: Vec<_> = snapshot.as_object().unwrap().keys().cloned().collect();
         keys.sort();
         assert_eq!(
@@ -552,7 +570,11 @@ mod published_tests {
         let base = dunce::canonicalize(temp.path()).unwrap();
         let (a, b) = (base.join("a"), base.join("b"));
         write_hooks(&a.join(".refact"), "PreToolUse", "exit 0");
-        write_hooks(&b.join(".refact"), "PreToolUse", "echo blocked by b >&2; exit 2");
+        write_hooks(
+            &b.join(".refact"),
+            "PreToolUse",
+            "echo blocked by b >&2; exit 2",
+        );
         let app = hooks_app(&base, &[a.clone(), b.clone()]).await;
         let owner = live_owner(&app, "a-chat", Some(&a), None).await;
         // Every chat in the workspace labels its hook payloads with the first root.
@@ -565,7 +587,10 @@ mod published_tests {
             pre_tool_use("a-chat", &project).credited_to(Some(owner)),
         )
         .await;
-        assert!(matches!(verdict, ControlVerdict::Deny(_)), "b's hook decides the call");
+        assert!(
+            matches!(verdict, ControlVerdict::Deny(_)),
+            "b's hook decides the call"
+        );
 
         // The first root's catalog shows only what its own hook answered, not b's denial.
         let snapshot = published_catalog(&app.gcx).await;
@@ -586,13 +611,22 @@ mod published_tests {
         clear_hook_cache_for_tests();
         let temp = tempfile::tempdir().unwrap();
         let base = dunce::canonicalize(temp.path()).unwrap();
-        write_hooks(&base.join("config"), "PreToolUse", "echo blocked >&2; exit 2");
+        write_hooks(
+            &base.join("config"),
+            "PreToolUse",
+            "echo blocked >&2; exit 2",
+        );
         let a = base.join("a");
         let checkout = base.join("worktrees").join("a-feature");
         std::fs::create_dir_all(&checkout).unwrap();
         let app = hooks_app(&base, std::slice::from_ref(&a)).await;
-        let owner =
-            live_owner(&app, "worktree-chat", None, Some(worktree_of(&checkout, &a))).await;
+        let owner = live_owner(
+            &app,
+            "worktree-chat",
+            None,
+            Some(worktree_of(&checkout, &a)),
+        )
+        .await;
         // Hooks of a worktree chat run in its checkout; the activity is still the source root's.
         let in_checkout = checkout.to_string_lossy().to_string();
 
@@ -630,8 +664,16 @@ mod published_tests {
         let temp = tempfile::tempdir().unwrap();
         let base = dunce::canonicalize(temp.path()).unwrap();
         let (a, b) = (base.join("a"), base.join("b"));
-        write_hooks(&base.join("config"), "PreToolUse", "echo blocked >&2; exit 2");
-        write_hooks(&a.join(".refact"), "PreToolUse", "echo blocked by a >&2; exit 2");
+        write_hooks(
+            &base.join("config"),
+            "PreToolUse",
+            "echo blocked >&2; exit 2",
+        );
+        write_hooks(
+            &a.join(".refact"),
+            "PreToolUse",
+            "echo blocked by a >&2; exit 2",
+        );
         let app = hooks_app(&base, &[a.clone(), b.clone()]).await;
         let owner = live_owner(&app, "b-chat", Some(&b), None).await;
         // Even labelled with the primary root, as tool calls label every payload.
@@ -776,6 +818,3 @@ mod published_tests {
         assert_eq!(snapshot["denials"], 2, "{snapshot}");
     }
 }
-
-
-

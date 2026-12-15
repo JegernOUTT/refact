@@ -293,7 +293,8 @@ pub async fn retain(max_records: usize) -> Result<usize, StoreError> {
     let Some(sink) = sink() else {
         return Ok(0);
     };
-    let removed = sink.store
+    let removed = sink
+        .store
         .prune_activity_observations(&sink.access, max_records)
         .await?;
     if removed > 0 {
@@ -309,7 +310,8 @@ pub async fn forget(file_key: Option<&str>) -> Result<usize, StoreError> {
         return Ok(0);
     };
     flush().await;
-    let removed = sink.store
+    let removed = sink
+        .store
         .delete_activity_observations(&sink.access, file_key)
         .await?;
     if removed > 0 {
@@ -412,8 +414,12 @@ pub fn clear_for_model(
     model: Option<&BaseModelRecord>,
     entries: Vec<ProvenanceEntry>,
 ) -> Result<Vec<ProvenanceEntry>, WorkError> {
-    let Some(model) = model else { return Ok(Vec::new()) };
-    super::privacy_guard::filter_paths(gcx, Some(model), entries, |entry| std::iter::once(PathBuf::from(&entry.path)))
+    let Some(model) = model else {
+        return Ok(Vec::new());
+    };
+    super::privacy_guard::filter_paths(gcx, Some(model), entries, |entry| {
+        std::iter::once(PathBuf::from(&entry.path))
+    })
 }
 
 async fn wait_for_shutdown(shutdown: Arc<AtomicBool>) {
@@ -597,14 +603,19 @@ mod tests {
         let guarded = dir.path().join("guarded.rs");
         std::fs::write(&guarded, "secret").unwrap();
         let gcx = crate::global_context::tests::make_test_gcx().await;
-        crate::privacy::save_privacy_policy(gcx.clone(), refact_privacy::PrivacyPolicy {
-        zones: vec![refact_privacy::Zone {
-            name: "guarded".into(),
-            patterns: vec![guarded.to_string_lossy().into_owned()],
-            send_to: vec!["trusted".into()],
-        }],
-        ..Default::default()
-        }).await.unwrap();
+        crate::privacy::save_privacy_policy(
+            gcx.clone(),
+            refact_privacy::PrivacyPolicy {
+                zones: vec![refact_privacy::Zone {
+                    name: "guarded".into(),
+                    patterns: vec![guarded.to_string_lossy().into_owned()],
+                    send_to: vec!["trusted".into()],
+                }],
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
         install_sink(store().await, ProjectKey::new("alpha"), "engine-a", None);
         let key = guarded.to_string_lossy().into_owned();
         observe(ObservedActivity {

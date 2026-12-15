@@ -344,12 +344,7 @@ mod tests {
         let token = approval.prepare(prepared);
         assert!(selected(&path).unwrap().is_none());
         assert!(approval.take(uuid::Uuid::new_v4()).is_err());
-        let staged = approval
-            .take(token)
-            .unwrap()
-            .stage(&path)
-            .await
-            .unwrap();
+        let staged = approval.take(token).unwrap().stage(&path).await.unwrap();
         assert!(approval.take(token).is_err());
         assert!(selected(&path).unwrap().is_none());
         let installed = staged.publish(&path).unwrap();

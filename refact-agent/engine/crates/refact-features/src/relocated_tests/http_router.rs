@@ -50,7 +50,10 @@ const MOVED_ROUTES: &[(&str, &[&str])] = &[
     ("/review-stacks/by-chat/known/prepare", &["POST"]),
     ("/review-stacks/by-chat/known/import", &["POST"]),
     ("/review-stacks/by-chat/known/refresh", &["POST"]),
-    ("/review-stacks/by-chat/known/cumulative/known/files", &["GET"]),
+    (
+        "/review-stacks/by-chat/known/cumulative/known/files",
+        &["GET"],
+    ),
     ("/review-stacks/by-chat/known/history", &["GET"]),
     ("/review-stacks/by-chat/known/members/known", &["GET"]),
     ("/review-stacks/by-chat/known/cumulative/known", &["GET"]),
@@ -76,7 +79,10 @@ const MOVED_ROUTES: &[(&str, &[&str])] = &[
     ("/scheduler/credentials/remove", &["POST"]),
     // core_routes() and coordination_routes()
     ("/hooks/fire", &["POST"]),
-    ("/apps/00000000-0000-4000-8000-000000000000/document", &["GET"]),
+    (
+        "/apps/00000000-0000-4000-8000-000000000000/document",
+        &["GET"],
+    ),
     ("/apps/commands", &["POST"]),
 ];
 

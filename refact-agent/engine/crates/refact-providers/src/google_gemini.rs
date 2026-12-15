@@ -401,7 +401,10 @@ mod tests {
         let runtime = provider.build_runtime().unwrap();
         assert!(runtime.enabled);
         assert_eq!(runtime.wire_format, WireFormat::GoogleCloudCode);
-        assert_eq!(runtime.chat_endpoint, "https://generativelanguage.googleapis.com");
+        assert_eq!(
+            runtime.chat_endpoint,
+            "https://generativelanguage.googleapis.com"
+        );
         assert_eq!(runtime.api_key, "test-key");
         assert!(runtime.auth_token.is_empty());
         assert!(runtime.extra_headers.is_empty());

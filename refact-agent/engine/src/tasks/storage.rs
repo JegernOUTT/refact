@@ -106,9 +106,19 @@ impl BoardPublication<'_> {
     }
 
     fn publish(&self, board: &TaskBoard) -> bool {
-        let mut entries = self.cache.execution.write().unwrap_or_else(|e| e.into_inner());
-        let Some(entry) = entries.get_mut(self.guard.dir()) else { return false };
-        if !entry.publication.as_ref().is_some_and(|token| Arc::ptr_eq(token, &self.token)) {
+        let mut entries = self
+            .cache
+            .execution
+            .write()
+            .unwrap_or_else(|e| e.into_inner());
+        let Some(entry) = entries.get_mut(self.guard.dir()) else {
+            return false;
+        };
+        if !entry
+            .publication
+            .as_ref()
+            .is_some_and(|token| Arc::ptr_eq(token, &self.token))
+        {
             return false;
         }
         entry.board = Some(Arc::new(board.clone()));
@@ -120,9 +130,17 @@ impl BoardPublication<'_> {
 
 impl Drop for BoardPublication<'_> {
     fn drop(&mut self) {
-        let mut entries = self.cache.execution.write().unwrap_or_else(|e| e.into_inner());
+        let mut entries = self
+            .cache
+            .execution
+            .write()
+            .unwrap_or_else(|e| e.into_inner());
         if let Some(entry) = entries.get_mut(self.guard.dir()) {
-            if entry.publication.as_ref().is_some_and(|token| Arc::ptr_eq(token, &self.token)) {
+            if entry
+                .publication
+                .as_ref()
+                .is_some_and(|token| Arc::ptr_eq(token, &self.token))
+            {
                 entry.publication = None;
                 if entry.board.is_none() {
                     entries.remove(self.guard.dir());
@@ -134,33 +152,53 @@ impl Drop for BoardPublication<'_> {
 
 impl CardStateCache {
     pub fn take_reconcile_requests(&self) -> HashSet<PathBuf> {
-        std::mem::take(&mut *self.reconcile_requested.lock().unwrap_or_else(|e| e.into_inner()))
+        std::mem::take(
+            &mut *self
+                .reconcile_requested
+                .lock()
+                .unwrap_or_else(|e| e.into_inner()),
+        )
     }
 
     fn request_reconcile(&self, dir: &Path) {
-        self.reconcile_requested.lock().unwrap_or_else(|e| e.into_inner())
+        self.reconcile_requested
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
             .insert(dir.to_path_buf());
         self.reconcile_changed.notify_one();
     }
 
-    fn begin_execution_publication<'a>(&'a self, guard: &'a BoardLockGuard) -> BoardPublication<'a> {
+    fn begin_execution_publication<'a>(
+        &'a self,
+        guard: &'a BoardLockGuard,
+    ) -> BoardPublication<'a> {
         debug_assert!(guard.guards(BOARD_LOCK_FILE));
         let token = Arc::new(());
         let mut entries = self.execution.write().unwrap_or_else(|e| e.into_inner());
         let entry = entries.entry(guard.dir().to_path_buf()).or_default();
         entry.publication = Some(token.clone());
-        BoardPublication { cache: self, guard, token, previous: entry.board.clone() }
+        BoardPublication {
+            cache: self,
+            guard,
+            token,
+            previous: entry.board.clone(),
+        }
     }
 
     pub(crate) fn invalidate_execution(&self, directory: &Path) {
-        self.execution.write().unwrap_or_else(|e| e.into_inner())
+        self.execution
+            .write()
+            .unwrap_or_else(|e| e.into_inner())
             .retain(|key, _| !key.starts_with(directory));
         #[cfg(any(test, feature = "test-support"))]
         self.execution_changed.notify_waiters();
     }
 
     fn projected_tasks(&self, tasks_root: &Path) -> HashSet<String> {
-        self.execution.read().unwrap_or_else(|e| e.into_inner()).iter()
+        self.execution
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .iter()
             .filter(|(task, entry)| entry.board.is_some() && task.parent() == Some(tasks_root))
             .filter_map(|(task, _)| task.file_name()?.to_str().map(str::to_owned))
             .filter(|id| validate_task_id(id).is_ok())
@@ -168,8 +206,11 @@ impl CardStateCache {
     }
 
     fn execution_at(&self, task_dir: &Path) -> Option<Arc<TaskBoard>> {
-        self.execution.read().unwrap_or_else(|e| e.into_inner())
-            .get(task_dir).and_then(|entry| entry.board.clone())
+        self.execution
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(task_dir)
+            .and_then(|entry| entry.board.clone())
     }
 
     fn revoke_execution_if_current(
@@ -180,8 +221,8 @@ impl CardStateCache {
         let mut entries = self.execution.write().unwrap_or_else(|e| e.into_inner());
         let current = entries.get(task_dir).and_then(|entry| entry.board.as_ref());
         match (expected, current) {
-            (None, None) => {},
-            (Some(a), Some(b)) if Arc::ptr_eq(a, b) => {},
+            (None, None) => {}
+            (Some(a), Some(b)) if Arc::ptr_eq(a, b) => {}
             _ => return Err(()),
         }
         entries.remove(task_dir);
@@ -190,11 +231,25 @@ impl CardStateCache {
         Ok(expected.is_some())
     }
 
-    pub fn execution_board(&self, config: &Path, source: Option<&Path>, id: &str) -> Option<Arc<TaskBoard>> {
+    pub fn execution_board(
+        &self,
+        config: &Path,
+        source: Option<&Path>,
+        id: &str,
+    ) -> Option<Arc<TaskBoard>> {
         validate_task_id(id).ok()?;
-        let entries = self.execution.read().unwrap_or_else(|error| error.into_inner());
-        let global = entries.get(&config.join("tasks").join(id)).and_then(|entry| entry.board.as_ref());
-        let local = source.and_then(|source| entries.get(&source.join(".refact/tasks").join(id)).and_then(|entry| entry.board.as_ref()));
+        let entries = self
+            .execution
+            .read()
+            .unwrap_or_else(|error| error.into_inner());
+        let global = entries
+            .get(&config.join("tasks").join(id))
+            .and_then(|entry| entry.board.as_ref());
+        let local = source.and_then(|source| {
+            entries
+                .get(&source.join(".refact/tasks").join(id))
+                .and_then(|entry| entry.board.as_ref())
+        });
         match (local, global) {
             (Some(_), Some(_)) => None,
             (Some(board), None) | (None, Some(board)) => Some(board.clone()),
@@ -234,7 +289,9 @@ impl CardStateCache {
                 }
                 changed.await;
             }
-        }).await.expect("board projection did not settle");
+        })
+        .await
+        .expect("board projection did not settle");
     }
 }
 
@@ -260,7 +317,10 @@ pub(crate) async fn card_seal_state(
     let entry = gcx.task_card_states.task(&task_dir);
     {
         let cached = entry.lock().await;
-        if let Some(stamp) = board_stamp(&board_path).await.map_err(|error| error.to_string())? {
+        if let Some(stamp) = board_stamp(&board_path)
+            .await
+            .map_err(|error| error.to_string())?
+        {
             if cached.stamp.as_ref() == Some(&stamp) {
                 return Ok(cached.cards.get(card_id).cloned());
             }
@@ -268,7 +328,9 @@ pub(crate) async fn card_seal_state(
     }
     let _guard = board_lock::acquire_board(&task_dir).await?;
     let mut cached = entry.lock().await;
-    let stamp = board_stamp(&board_path).await.map_err(|error| error.to_string())?;
+    let stamp = board_stamp(&board_path)
+        .await
+        .map_err(|error| error.to_string())?;
     if stamp.is_none() || cached.stamp != stamp {
         let board = read_board_from_dir(&gcx, &task_dir).await?;
         cached.replace(stamp, &board);
@@ -711,11 +773,18 @@ impl TaskPublicationScope {
         }
     }
 
-    pub(crate) async fn run<T>(&self, operation: std::pin::Pin<Box<dyn std::future::Future<Output = T> + Send + '_>>) -> T {
+    pub(crate) async fn run<T>(
+        &self,
+        operation: std::pin::Pin<Box<dyn std::future::Future<Output = T> + Send + '_>>,
+    ) -> T {
         let Some(binding) = self.binding.clone() else {
-            return crate::file_activity::TOOL_ACTOR.scope(self.actor.clone(), operation).await;
+            return crate::file_activity::TOOL_ACTOR
+                .scope(self.actor.clone(), operation)
+                .await;
         };
-        crate::file_activity::TOOL_ACTOR.scope(self.actor.clone(), BOUND_TASK.scope(binding, operation)).await
+        crate::file_activity::TOOL_ACTOR
+            .scope(self.actor.clone(), BOUND_TASK.scope(binding, operation))
+            .await
     }
 }
 
@@ -1152,11 +1221,16 @@ pub struct PinnedTaskRead {
 
 impl PinnedTaskRead {
     pub async fn capture(dir: PathBuf) -> Result<Self, String> {
-        let identity = fs::symlink_metadata(&dir).await.map_err(|error| error.to_string())?;
+        let identity = fs::symlink_metadata(&dir)
+            .await
+            .map_err(|error| error.to_string())?;
         if !identity.is_dir() || identity.file_type().is_symlink() {
             return Err("Task directory is not a regular directory".into());
         }
-        let pin = Self { dir, identity };
+        let pin = Self {
+            dir,
+            identity,
+        };
         pin.validate().await?;
         Ok(pin)
     }
@@ -1166,8 +1240,12 @@ impl PinnedTaskRead {
     }
 
     pub async fn validate(&self) -> Result<(), String> {
-        let canonical = fs::canonicalize(&self.dir).await.map_err(|error| error.to_string())?;
-        if dunce::simplified(&canonical) != self.dir || !same_directory_identity(&self.identity, &self.dir)? {
+        let canonical = fs::canonicalize(&self.dir)
+            .await
+            .map_err(|error| error.to_string())?;
+        if dunce::simplified(&canonical) != self.dir
+            || !same_directory_identity(&self.identity, &self.dir)?
+        {
             return Err("Task directory changed during the read".into());
         }
         Ok(())
@@ -1177,7 +1255,9 @@ impl PinnedTaskRead {
         let path = self.dir.join("meta.yaml");
         require_regular_task_file(&path).await?;
         let meta = load_task_meta_from_path(&path).await?;
-        if meta.id != task_id { return Err("Task metadata identity changed".into()); }
+        if meta.id != task_id {
+            return Err("Task metadata identity changed".into());
+        }
         self.validate().await?;
         Ok(meta)
     }
@@ -1217,7 +1297,9 @@ pub(crate) fn same_directory_identity(
 }
 
 async fn require_regular_directory(path: &Path) -> Result<(), String> {
-    check_regular_directory(path).await.map_err(|error| error.to_string())
+    check_regular_directory(path)
+        .await
+        .map_err(|error| error.to_string())
 }
 
 async fn check_regular_directory(path: &Path) -> std::io::Result<()> {
@@ -1232,7 +1314,9 @@ async fn check_regular_directory(path: &Path) -> std::io::Result<()> {
 }
 
 pub async fn require_regular_task_file(path: &Path) -> Result<(), String> {
-    check_regular_task_file(path).await.map_err(|error| error.to_string())
+    check_regular_task_file(path)
+        .await
+        .map_err(|error| error.to_string())
 }
 
 async fn check_regular_task_file(path: &Path) -> std::io::Result<()> {
@@ -1269,7 +1353,11 @@ async fn check_observed_task_file(
         }
     }
     #[cfg(windows)]
-    if task_meta_windows_link_count(path).await.map_err(std::io::Error::other)? != 1 {
+    if task_meta_windows_link_count(path)
+        .await
+        .map_err(std::io::Error::other)?
+        != 1
+    {
         return Err(std::io::Error::new(
             std::io::ErrorKind::InvalidData,
             "Accepted task file has an unsafe hardlink alias",
@@ -1667,7 +1755,8 @@ pub async fn load_board_locked(
         let board = validate_locked_task_dir(gcx.clone(), task_id, guard).await?;
         verify_locked_location(gcx.clone(), task_id, guard.dir()).await?;
         Ok(board)
-    }.await;
+    }
+    .await;
     let board = match result {
         Ok(board) => board,
         Err(error) => {
@@ -1678,8 +1767,10 @@ pub async fn load_board_locked(
     let board = match board {
         Some(checked) => {
             match read_verified_board(&gcx, guard).await {
-                Ok((observed, _)) if serde_yaml::to_value(&observed).ok()
-                    == serde_yaml::to_value(&checked).ok() => {
+                Ok((observed, _))
+                    if serde_yaml::to_value(&observed).ok()
+                        == serde_yaml::to_value(&checked).ok() =>
+                {
                     #[cfg(any(test, feature = "test-support"))]
                     board_test_gate(&BOARD_BEFORE_PUBLISH).await;
                     if !publication.publish(&observed) {
@@ -1728,30 +1819,50 @@ async fn read_board_from_dir(gcx: &GlobalContext, task_dir: &Path) -> Result<Tas
 /// Check durable worker reservations even when their trajectory vanished.
 /// These are atomic board snapshots; do not acquire a board lock while the
 /// caller is in the trajectory mutation scope.
-pub(crate) async fn worker_chat_reserved(gcx: Arc<GlobalContext>, chat_id: &str) -> Result<bool, String> {
+pub(crate) async fn worker_chat_reserved(
+    gcx: Arc<GlobalContext>,
+    chat_id: &str,
+) -> Result<bool, String> {
     for root in get_all_tasks_dirs(gcx.clone()).await {
-        check_regular_directory(&root).await.map_err(|e| e.to_string())?;
+        check_regular_directory(&root)
+            .await
+            .map_err(|e| e.to_string())?;
         let mut entries = fs::read_dir(&root).await.map_err(|e| e.to_string())?;
         while let Some(entry) = entries.next_entry().await.map_err(|e| e.to_string())? {
-            let Some(task) = entry.file_name().into_string().ok() else { continue; };
-            if validate_task_id(&task).is_err() || !entry.file_type().await.map_err(|e| e.to_string())?.is_dir() {
+            let Some(task) = entry.file_name().into_string().ok() else {
+                continue;
+            };
+            if validate_task_id(&task).is_err()
+                || !entry.file_type().await.map_err(|e| e.to_string())?.is_dir()
+            {
                 continue;
             }
             let dir = entry.path();
             match check_regular_task_file(&dir.join("board.yaml")).await {
-                Ok(()) => {},
+                Ok(()) => {}
                 Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
                 Err(error) => return Err(error.to_string()),
             }
             let board = read_board_from_dir(&gcx, &dir).await?;
             if board.retired_workers.contains_key(chat_id)
-                || board.card_claims.values().any(|claim| claim.claimant_chat_id == chat_id)
-                || board.pre_session_failures.values().any(|failure| failure.chat_id == chat_id)
+                || board
+                    .card_claims
+                    .values()
+                    .any(|claim| claim.claimant_chat_id == chat_id)
+                || board
+                    .pre_session_failures
+                    .values()
+                    .any(|failure| failure.chat_id == chat_id)
                 || board.cards.iter().any(|card| {
                     card.agent_chat_id.as_deref() == Some(chat_id)
-                        || card.team_members.iter().any(|member| member.agent_chat_id.as_deref() == Some(chat_id))
+                        || card
+                            .team_members
+                            .iter()
+                            .any(|member| member.agent_chat_id.as_deref() == Some(chat_id))
                         || card.ab_variants.as_ref().is_some_and(|variants| {
-                            [&variants.a, &variants.b].iter().any(|variant| variant.chat_id == chat_id)
+                            [&variants.a, &variants.b]
+                                .iter()
+                                .any(|variant| variant.chat_id == chat_id)
                         })
                 })
             {
@@ -1804,10 +1915,19 @@ tokio::task_local! {
 #[cfg(test)]
 pub(crate) async fn test_load_bound_board(gcx: Arc<GlobalContext>, root: &Path, id: &str) {
     let binding = TaskDirectoryBinding::capture_as(gcx.clone(), root, id, TaskPrincipal::Internal)
-        .await.unwrap();
+        .await
+        .unwrap();
     let guard = board_lock::acquire_board(&binding.task_dir).await.unwrap();
-    BOUND_TASK.scope(BoundTaskAccess { binding, reconciliation: true },
-        load_board_locked(gcx, id, &guard)).await.unwrap();
+    BOUND_TASK
+        .scope(
+            BoundTaskAccess {
+                binding,
+                reconciliation: true,
+            },
+            load_board_locked(gcx, id, &guard),
+        )
+        .await
+        .unwrap();
 }
 
 #[derive(Debug)]
@@ -1879,22 +1999,31 @@ pub async fn refresh_execution_board(
         }
         check_directories().await?;
         read_verified_board(gcx, &guard).await
-    }.await;
+    }
+    .await;
     let (board, _) = result.map_err(|error| resolve_error(error, previous.as_ref()))?;
     let published = if let Some(closed) = watcher {
-        let raw = gcx.documents_state.workspace_folders.lock().unwrap().clone();
+        let raw = gcx
+            .documents_state
+            .workspace_folders
+            .lock()
+            .unwrap()
+            .clone();
         #[cfg(any(test, feature = "test-support"))]
         let _ = BOARD_WORKSPACE_NORMALIZE.try_with(|gate| gate());
         let global = crate::files_correction::canonicalize_normalized_path(gcx.config_dir.clone());
         let allowed = tasks_root == global.join("tasks")
             || crate::files_correction::project_dirs_for_unscoped_paths(&gcx.cache_dir, &raw)
-                .iter().any(|root| root.join(".refact/tasks") == tasks_root);
+                .iter()
+                .any(|root| root.join(".refact/tasks") == tasks_root);
         let current = gcx.documents_state.workspace_folders.lock().unwrap();
         if closed.is_cancelled() || gcx.shutdown.is_cancelled() {
             return Ok(());
         }
         if *current != raw {
-            return Err(Retry("Workspace changed during task board reconciliation".into()));
+            return Err(Retry(
+                "Workspace changed during task board reconciliation".into(),
+            ));
         }
         if !allowed {
             return Ok(());
@@ -1906,7 +2035,9 @@ pub async fn refresh_execution_board(
     if !published {
         return Err(Retry("Board authority was revoked during the read".into()));
     }
-    if previous.as_ref().map(|board| (board.rev, board.owner_epoch))
+    if previous
+        .as_ref()
+        .map(|board| (board.rev, board.owner_epoch))
         != Some((board.rev, board.owner_epoch))
     {
         crate::chat::task_agent_monitor::signal(&gcx.task_monitor_changed);
@@ -1926,7 +2057,10 @@ async fn board_test_gate(
 
 fn source_unavailable(error: &std::io::Error) -> bool {
     use std::io::ErrorKind;
-    matches!(error.kind(), ErrorKind::NotFound | ErrorKind::NotADirectory | ErrorKind::InvalidData)
+    matches!(
+        error.kind(),
+        ErrorKind::NotFound | ErrorKind::NotADirectory | ErrorKind::InvalidData
+    )
 }
 
 fn revoke_board(
@@ -1935,7 +2069,10 @@ fn revoke_board(
     expected: Option<&Arc<TaskBoard>>,
     error: &std::io::Error,
 ) -> Result<(), ()> {
-    if gcx.task_card_states.revoke_execution_if_current(dir, expected)? {
+    if gcx
+        .task_card_states
+        .revoke_execution_if_current(dir, expected)?
+    {
         crate::chat::task_agent_monitor::signal(&gcx.task_monitor_changed);
         tracing::info!(task = ?dir.file_name(), %error, "Task board authority revoked");
     }
@@ -1982,7 +2119,9 @@ async fn read_verified_board_content(guard: &BoardLockGuard) -> std::io::Result<
     #[cfg(windows)]
     let opened_links = {
         use std::os::windows::io::AsRawHandle;
-        windows_file_link_count(file.as_raw_handle()).ok().map(u64::from)
+        windows_file_link_count(file.as_raw_handle())
+            .ok()
+            .map(u64::from)
     };
     if !opened.is_file() {
         return Err(unsafe_board_source());
@@ -2001,15 +2140,20 @@ async fn read_verified_board_content(guard: &BoardLockGuard) -> std::io::Result<
     #[cfg(unix)]
     {
         use std::os::unix::fs::MetadataExt;
-        verify_board_identity(Ok(((opened.dev(), opened.ino()), opened.nlink())),
-            Ok(((current.dev(), current.ino()), current.nlink())), None)?;
+        verify_board_identity(
+            Ok(((opened.dev(), opened.ino()), opened.nlink())),
+            Ok(((current.dev(), current.ino()), current.nlink())),
+            None,
+        )?;
     }
     #[cfg(windows)]
     {
         use std::os::windows::io::AsRawHandle;
         let mut current_file = fs::File::open(&path).await?;
         let current_links = windows_file_link_count(current_file.as_raw_handle()).ok();
-        let independent_links = opened_links.into_iter().chain(current_links.map(u64::from))
+        let independent_links = opened_links
+            .into_iter()
+            .chain(current_links.map(u64::from))
             .filter(|&links| links != 1)
             .max();
         let verified = verify_board_identity(
@@ -2062,10 +2206,11 @@ fn verify_board_identity<T: Eq>(
 
 #[cfg(windows)]
 fn warn_board_identity_unavailable() {
-    static LAST_WARNING: std::sync::Mutex<Option<std::time::Instant>> =
-        std::sync::Mutex::new(None);
+    static LAST_WARNING: std::sync::Mutex<Option<std::time::Instant>> = std::sync::Mutex::new(None);
     let now = std::time::Instant::now();
-    let mut last = LAST_WARNING.lock().unwrap_or_else(|error| error.into_inner());
+    let mut last = LAST_WARNING
+        .lock()
+        .unwrap_or_else(|error| error.into_inner());
     if last.is_none_or(|last| now.duration_since(last) >= std::time::Duration::from_secs(60)) {
         *last = Some(now);
         tracing::warn!("Board file identity unavailable; verifying source bytes instead");
@@ -2073,7 +2218,10 @@ fn warn_board_identity_unavailable() {
 }
 
 fn board_replaced() -> std::io::Error {
-    std::io::Error::new(std::io::ErrorKind::WouldBlock, "Board source changed during read")
+    std::io::Error::new(
+        std::io::ErrorKind::WouldBlock,
+        "Board source changed during read",
+    )
 }
 
 #[cfg(windows)]
@@ -2106,7 +2254,10 @@ fn windows_board_identity(
         let error = std::io::Error::last_os_error();
         return Err(std::io::Error::new(std::io::ErrorKind::InvalidData, error));
     }
-    Ok(((info.volume_serial, info.index_high, info.index_low), info.links))
+    Ok((
+        (info.volume_serial, info.index_high, info.index_low),
+        info.links,
+    ))
 }
 
 fn same_board_file(opened: &std::fs::Metadata, current: &std::fs::Metadata) -> bool {
@@ -2212,7 +2363,9 @@ async fn write_board_locked(
         &board_path,
         content.as_bytes(),
         crate::file_activity::ReplaceMode::Replace,
-    ).await {
+    )
+    .await
+    {
         publication.reconcile_failed_operation(gcx).await;
         return Err(error);
     }
@@ -2230,7 +2383,8 @@ async fn write_board_locked(
             return Err(board_replaced());
         }
         Ok(stamp)
-    }.await;
+    }
+    .await;
     match verified {
         Ok(stamp) => {
             #[cfg(any(test, feature = "test-support"))]
@@ -2241,7 +2395,11 @@ async fn write_board_locked(
             }
             if let Some(root) = &inventory_root {
                 gcx.work_boards.publish_verified_write_at(
-                    root, task_dir, board, provenance, inventory_receipt,
+                    root,
+                    task_dir,
+                    board,
+                    provenance,
+                    inventory_receipt,
                 );
             }
         }
@@ -2260,7 +2418,9 @@ pub async fn stale_bootstrap_board(
     gcx: &GlobalContext,
     guard: &BoardLockGuard,
 ) -> Result<(TaskBoard, String), String> {
-    let (path, bytes) = read_verified_board_content(guard).await.map_err(|e| e.to_string())?;
+    let (path, bytes) = read_verified_board_content(guard)
+        .await
+        .map_err(|e| e.to_string())?;
     let (board, provenance) = read_board_content(gcx, path, &bytes).map_err(|e| e.to_string())?;
     let raw: serde_yaml::Value = serde_yaml::from_str(&bytes).map_err(|e| e.to_string())?;
     let mut canonical = serde_yaml::to_value(&board).map_err(|e| e.to_string())?;
@@ -2275,7 +2435,9 @@ pub async fn stale_bootstrap_board(
     original.owner_epoch = 0;
     original.owner_custody.clear();
     let owner = board.owner_chat_id.as_deref();
-    if board.rev != 1 || board.owner_epoch != 1 || owner.is_none()
+    if board.rev != 1
+        || board.owner_epoch != 1
+        || owner.is_none()
         || !matches!(board.owner_custody.as_slice(), [c] if c.epoch == 1 && c.from.is_none() && Some(c.to.as_str()) == owner)
         || serde_json::to_value(&original).map_err(|e| e.to_string())?
             != serde_json::to_value(&initial).map_err(|e| e.to_string())?
@@ -2301,7 +2463,9 @@ pub async fn repair_stale_bootstrap_board(
     board.rev += 1;
     let provenance = board_rows::write_provenance(&board, None);
     write_board_locked(&gcx, guard, guard.dir(), &board, &provenance).await?;
-    let (persisted, verified) = read_verified_board(&gcx, guard).await.map_err(|e| e.to_string())?;
+    let (persisted, verified) = read_verified_board(&gcx, guard)
+        .await
+        .map_err(|e| e.to_string())?;
     if !verified.authority_valid_for(&persisted, &crate::file_activity::settings())
         || serde_json::to_value(&persisted).map_err(|e| e.to_string())?
             != serde_json::to_value(&board).map_err(|e| e.to_string())?
@@ -2473,8 +2637,11 @@ async fn validate_locked_task_dir(
                 let board_path = canonical.join("board.yaml");
                 let meta_path = canonical.join("meta.yaml");
                 crate::privacy::filename_filter::check_paths(
-                    &gcx, &destination, [board_path.as_path(), meta_path.as_path()],
-                ).map_err(|error| error.to_string())?;
+                    &gcx,
+                    &destination,
+                    [board_path.as_path(), meta_path.as_path()],
+                )
+                .map_err(|error| error.to_string())?;
                 if crate::coordination::privacy_guard::policy_key(&gcx, &model)
                     .map_err(|error| error.to_string())?
                     != policy
@@ -2743,37 +2910,60 @@ fn demote_untrusted_reply_statuses(existing: &TaskBoard, board: &mut TaskBoard) 
 fn record_retired_workers(existing: &TaskBoard, board: &mut TaskBoard) -> Result<(), String> {
     const MAX_RETIRED_WORKERS: usize = 4096;
     for old in &existing.cards {
-        let (Some(chat_id), Some(agent_id)) = (&old.agent_chat_id, &old.assignee) else { continue; };
-        if let Some(current) = board.get_card(&old.id).filter(|current| current.agent_chat_id.as_ref() == Some(chat_id)) {
+        let (Some(chat_id), Some(agent_id)) = (&old.agent_chat_id, &old.assignee) else {
+            continue;
+        };
+        if let Some(current) = board
+            .get_card(&old.id)
+            .filter(|current| current.agent_chat_id.as_ref() == Some(chat_id))
+        {
             if current.assignee.as_ref() != Some(agent_id) {
-                return Err("A worker chat cannot be reused with a different agent identity".into());
+                return Err(
+                    "A worker chat cannot be reused with a different agent identity".into(),
+                );
             }
             continue;
         }
         let identity = super::types::RetiredWorker {
-            card_id: old.id.clone(), agent_id: agent_id.clone(), retired_at_revision: existing.rev,
+            card_id: old.id.clone(),
+            agent_id: agent_id.clone(),
+            retired_at_revision: existing.rev,
         };
         match board.retired_workers.entry(chat_id.clone()) {
-            std::collections::btree_map::Entry::Vacant(entry) => { entry.insert(identity); }
+            std::collections::btree_map::Entry::Vacant(entry) => {
+                entry.insert(identity);
+            }
             std::collections::btree_map::Entry::Occupied(entry)
-                if entry.get().card_id == identity.card_id && entry.get().agent_id == identity.agent_id => {}
-            std::collections::btree_map::Entry::Occupied(_) => return Err("Retired worker identity conflicts with its committed board binding".into()),
+                if entry.get().card_id == identity.card_id
+                    && entry.get().agent_id == identity.agent_id => {}
+            std::collections::btree_map::Entry::Occupied(_) => {
+                return Err(
+                    "Retired worker identity conflicts with its committed board binding".into(),
+                )
+            }
         }
     }
     for card in &board.cards {
         if let Some(chat) = &card.agent_chat_id {
             if board.retired_workers.get(chat).is_some_and(|prior| {
-                prior.card_id != card.id || card.assignee.as_deref() != Some(prior.agent_id.as_str())
+                prior.card_id != card.id
+                    || card.assignee.as_deref() != Some(prior.agent_id.as_str())
             }) {
                 return Err("A retired worker chat cannot be reused with a different card or agent identity".into());
             }
         }
     }
     if board.retired_workers.len() > MAX_RETIRED_WORKERS {
-        let mut oldest: Vec<_> = board.retired_workers.iter()
-            .map(|(chat, record)| (record.retired_at_revision, chat.clone())).collect();
+        let mut oldest: Vec<_> = board
+            .retired_workers
+            .iter()
+            .map(|(chat, record)| (record.retired_at_revision, chat.clone()))
+            .collect();
         oldest.sort_unstable();
-        for (_, chat) in oldest.into_iter().take(board.retired_workers.len() - MAX_RETIRED_WORKERS) {
+        for (_, chat) in oldest
+            .into_iter()
+            .take(board.retired_workers.len() - MAX_RETIRED_WORKERS)
+        {
             board.retired_workers.remove(&chat);
         }
     }
@@ -3539,9 +3729,17 @@ pub async fn discover_model_cards(
     let destination = crate::privacy::records::provider_destination(&model.id);
     let mut cards = Vec::new();
     for row in rows {
-        let task_id = row.metadata.task_id.as_deref().ok_or_else(WorkError::not_visible)?;
+        let task_id = row
+            .metadata
+            .task_id
+            .as_deref()
+            .ok_or_else(WorkError::not_visible)?;
         validate_task_id(task_id).map_err(|_| WorkError::not_visible())?;
-        let path = caller.source_root.join(".refact/tasks").join(task_id).join("board.yaml");
+        let path = caller
+            .source_root
+            .join(".refact/tasks")
+            .join(task_id)
+            .join("board.yaml");
         match crate::privacy::filename_filter::check_paths(gcx, &destination, [path.as_path()]) {
             Ok(()) => {}
             Err(
@@ -3784,7 +3982,11 @@ pub async fn create_task_with_owner(
         .map_err(|e| e.message())?;
     save_planner_instructions(gcx.clone(), &task_id, "").await?;
     let canonical_dir = dunce::canonicalize(&task_dir).unwrap_or(task_dir);
-    crate::event_bus_core::task_access::task_created(&gcx, dunce::simplified(&canonical_dir), &task_id);
+    crate::event_bus_core::task_access::task_created(
+        &gcx,
+        dunce::simplified(&canonical_dir),
+        &task_id,
+    );
 
     emit_task_event(
         gcx.clone(),
@@ -4132,7 +4334,9 @@ pub async fn list_task_trajectories_from_dir(
             continue;
         }
         if pinned {
-            let real = fs::canonicalize(&traj_dir).await.map_err(|error| error.to_string())?;
+            let real = fs::canonicalize(&traj_dir)
+                .await
+                .map_err(|error| error.to_string())?;
             if dunce::simplified(&real) != traj_dir {
                 return Err("Task trajectory directory is not at its trusted path".into());
             }
@@ -4155,7 +4359,9 @@ pub async fn list_task_trajectories_from_dir(
             *role == "planner"
                 && could_be_legacy_planner_copy(&entry.mode, entry.link_type.as_deref())
         }) {
-        if pinned { require_regular_task_file(&task_dir.join("board.yaml")).await?; }
+        if pinned {
+            require_regular_task_file(&task_dir.join("board.yaml")).await?;
+        }
         read_board_from_dir(&gcx, task_dir).await.ok()
     } else {
         None
@@ -4195,7 +4401,14 @@ pub async fn list_task_trajectories_from_dir(
     for traj in &mut trajectories {
         if let Some(session_arc) = sessions.get(&traj.id) {
             let session = session_arc.lock().await;
-            if pinned && !session.thread.task_meta.as_ref().is_some_and(|meta| task_dir.file_name().and_then(|name| name.to_str()) == Some(meta.task_id.as_str())) { continue; }
+            if pinned
+                && !session.thread.task_meta.as_ref().is_some_and(|meta| {
+                    task_dir.file_name().and_then(|name| name.to_str())
+                        == Some(meta.task_id.as_str())
+                })
+            {
+                continue;
+            }
             traj.session_state = Some(session.runtime.state.to_string());
             if !session.waiting_for_card_ids.is_empty() {
                 traj.waiting_for_card_ids = session.waiting_for_card_ids.clone();
@@ -4236,9 +4449,14 @@ mod tests {
         assert!(!encoded.contains("retired_workers:"));
         let mut before: TaskBoard = serde_yaml::from_str(&encoded).unwrap();
         for index in 0..4096 {
-            before.retired_workers.insert(format!("retired-{index:04}"), super::super::types::RetiredWorker {
-                card_id: "T-old".into(), agent_id: format!("agent-{index}"), retired_at_revision: index + 1,
-            });
+            before.retired_workers.insert(
+                format!("retired-{index:04}"),
+                super::super::types::RetiredWorker {
+                    card_id: "T-old".into(),
+                    agent_id: format!("agent-{index}"),
+                    retired_at_revision: index + 1,
+                },
+            );
         }
         before.rev = 4097;
         let mut card = crate::tasks::test_fixtures::test_card();
@@ -4253,9 +4471,14 @@ mod tests {
         assert!(after.retired_workers.contains_key("retired-0001"));
         assert_eq!(after.retired_workers["latest"].agent_id, "latest-agent");
         let mut conflicting = before.clone();
-        conflicting.retired_workers.insert("latest".into(), super::super::types::RetiredWorker {
-            card_id: before.cards[0].id.clone(), agent_id: "wrong-agent".into(), retired_at_revision: 1,
-        });
+        conflicting.retired_workers.insert(
+            "latest".into(),
+            super::super::types::RetiredWorker {
+                card_id: before.cards[0].id.clone(),
+                agent_id: "wrong-agent".into(),
+                retired_at_revision: 1,
+            },
+        );
         let mut proposed = conflicting.clone();
         proposed.cards[0].agent_chat_id = None;
         assert!(record_retired_workers(&conflicting, &mut proposed).is_err());
@@ -4415,25 +4638,52 @@ mod tests {
 
     #[test]
     fn board_reconcile_identity_api_failure_does_not_mask_real_mismatch() {
-        let unavailable = || std::io::Error::new(std::io::ErrorKind::Unsupported, "identity unavailable");
-        assert_eq!(verify_board_identity(Ok((1, 1)), Ok((2, 1)), None).unwrap_err().kind(),
-            std::io::ErrorKind::WouldBlock);
-        assert_eq!(verify_board_identity(Err(unavailable()), Ok((1, 2)), None).unwrap_err().kind(),
-            std::io::ErrorKind::InvalidData);
+        let unavailable =
+            || std::io::Error::new(std::io::ErrorKind::Unsupported, "identity unavailable");
+        assert_eq!(
+            verify_board_identity(Ok((1, 1)), Ok((2, 1)), None)
+                .unwrap_err()
+                .kind(),
+            std::io::ErrorKind::WouldBlock
+        );
+        assert_eq!(
+            verify_board_identity(Err(unavailable()), Ok((1, 2)), None)
+                .unwrap_err()
+                .kind(),
+            std::io::ErrorKind::InvalidData
+        );
         assert!(!verify_board_identity(Err(unavailable()), Ok((1, 1)), None).unwrap());
         assert!(verify_board_identity(Ok((1, 1)), Ok((1, 1)), None).unwrap());
-        assert_eq!(verify_board_identity(Ok((1, 0)), Ok((2, 1)), None).unwrap_err().kind(),
-            std::io::ErrorKind::WouldBlock);
-        assert_eq!(verify_board_identity(Err(unavailable()), Ok((1, 1)), Some(2))
-            .unwrap_err().kind(), std::io::ErrorKind::InvalidData);
-        assert_eq!(verify_board_identity(Ok((1, 0)), Err(unavailable()), Some(2))
-            .unwrap_err().kind(), std::io::ErrorKind::InvalidData);
+        assert_eq!(
+            verify_board_identity(Ok((1, 0)), Ok((2, 1)), None)
+                .unwrap_err()
+                .kind(),
+            std::io::ErrorKind::WouldBlock
+        );
+        assert_eq!(
+            verify_board_identity(Err(unavailable()), Ok((1, 1)), Some(2))
+                .unwrap_err()
+                .kind(),
+            std::io::ErrorKind::InvalidData
+        );
+        assert_eq!(
+            verify_board_identity(Ok((1, 0)), Err(unavailable()), Some(2))
+                .unwrap_err()
+                .kind(),
+            std::io::ErrorKind::InvalidData
+        );
     }
 
     #[tokio::test]
     async fn board_reconcile_publishers_report_source_loss_without_watcher() {
         let mut outcomes = Vec::new();
-        for action in ["writer", "writer-directory", "reader", "reader-directory", "transient"] {
+        for action in [
+            "writer",
+            "writer-directory",
+            "reader",
+            "reader-directory",
+            "transient",
+        ] {
             let root = tempfile::tempdir().unwrap();
             let id = "publisher-observation";
             let gcx = task_with_board(root.path(), id).await;
@@ -4442,7 +4692,8 @@ mod tests {
                 let entered = Arc::new(tokio::sync::Notify::new());
                 let resume = Arc::new(tokio::sync::Notify::new());
                 let write = tokio::spawn(BOARD_AFTER_WRITE.scope(
-                    (entered.clone(), resume.clone()), update_board_atomic(gcx.clone(), id, |_| Ok(())),
+                    (entered.clone(), resume.clone()),
+                    update_board_atomic(gcx.clone(), id, |_| Ok(())),
                 ));
                 entered.notified().await;
                 if action == "writer-directory" {
@@ -4460,16 +4711,34 @@ mod tests {
                 } else if action == "reader" {
                     fs::remove_file(dir.join("board.yaml")).await.unwrap();
                 }
-                let result = BOARD_TRANSIENT_READ.scope(
-                    action == "transient", load_board_locked(gcx.clone(), id, &held),
-                ).await;
+                let result = BOARD_TRANSIENT_READ
+                    .scope(
+                        action == "transient",
+                        load_board_locked(gcx.clone(), id, &held),
+                    )
+                    .await;
                 assert_eq!(result.is_err(), action == "reader-directory");
             }
-            outcomes.push((action, gcx.task_card_states.execution_at(&dir).is_some(),
-                gcx.task_card_states.reconcile_requested.lock().unwrap().contains(&dir)));
+            outcomes.push((
+                action,
+                gcx.task_card_states.execution_at(&dir).is_some(),
+                gcx.task_card_states
+                    .reconcile_requested
+                    .lock()
+                    .unwrap()
+                    .contains(&dir),
+            ));
         }
-        assert_eq!(outcomes, vec![("writer", false, true), ("writer-directory", false, true),
-            ("reader", false, true), ("reader-directory", false, true), ("transient", true, true)]);
+        assert_eq!(
+            outcomes,
+            vec![
+                ("writer", false, true),
+                ("writer-directory", false, true),
+                ("reader", false, true),
+                ("reader-directory", false, true),
+                ("transient", true, true)
+            ]
+        );
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -4482,14 +4751,25 @@ mod tests {
         let gate_entered = entered.clone();
         let (resume, gate_resume) = std::sync::mpsc::channel();
         let gate_resume = std::sync::Mutex::new(gate_resume);
-        let watcher = tokio::spawn(BOARD_WORKSPACE_NORMALIZE.scope(Box::new(move || {
-            gate_entered.notify_one();
-            gate_resume.lock().unwrap().recv().unwrap();
-        }), {
-            let gcx = gcx.clone();
-            async move { refresh_execution_board(&gcx, dir.parent().unwrap(), id, None,
-                Some(&tokio_util::sync::CancellationToken::new())).await }
-        }));
+        let watcher = tokio::spawn(BOARD_WORKSPACE_NORMALIZE.scope(
+            Box::new(move || {
+                gate_entered.notify_one();
+                gate_resume.lock().unwrap().recv().unwrap();
+            }),
+            {
+                let gcx = gcx.clone();
+                async move {
+                    refresh_execution_board(
+                        &gcx,
+                        dir.parent().unwrap(),
+                        id,
+                        None,
+                        Some(&tokio_util::sync::CancellationToken::new()),
+                    )
+                    .await
+                }
+            },
+        ));
         entered.notified().await;
         let available = gcx.documents_state.workspace_folders.try_lock().is_ok();
         resume.send(()).unwrap();
@@ -4507,20 +4787,32 @@ mod tests {
         fs::rename(&dir, &moved).await.unwrap();
         let entered = Arc::new(tokio::sync::Notify::new());
         let resume = Arc::new(tokio::sync::Notify::new());
-        let refresh = tokio::spawn(BOARD_INVALID_GATE.scope((entered.clone(), resume.clone()), {
-            let gcx = gcx.clone();
-            let dir = dir.clone();
-            async move { refresh_execution_board_at(&gcx, dir.parent().unwrap(), id).await }
-        }));
+        let refresh = tokio::spawn(
+            BOARD_INVALID_GATE.scope((entered.clone(), resume.clone()), {
+                let gcx = gcx.clone();
+                let dir = dir.clone();
+                async move { refresh_execution_board_at(&gcx, dir.parent().unwrap(), id).await }
+            }),
+        );
         entered.notified().await;
         fs::rename(&moved, &dir).await.unwrap();
-        let (newer, ()) = update_board_atomic(gcx.clone(), id, |_| Ok(())).await.unwrap();
+        let (newer, ()) = update_board_atomic(gcx.clone(), id, |_| Ok(()))
+            .await
+            .unwrap();
         fs::remove_dir_all(&dir).await.unwrap();
         resume.notify_one();
         let outcome = refresh.await.unwrap();
-        assert_eq!(gcx.task_card_states.execution_at(&dir).unwrap().rev, newer.rev);
-        assert!(matches!(outcome, Err(ExecutionRefreshError::Retry(_))), "{outcome:?}");
-        assert!(refresh_execution_board_at(&gcx, dir.parent().unwrap(), id).await.is_err());
+        assert_eq!(
+            gcx.task_card_states.execution_at(&dir).unwrap().rev,
+            newer.rev
+        );
+        assert!(
+            matches!(outcome, Err(ExecutionRefreshError::Retry(_))),
+            "{outcome:?}"
+        );
+        assert!(refresh_execution_board_at(&gcx, dir.parent().unwrap(), id)
+            .await
+            .is_err());
         assert!(gcx.task_card_states.execution_at(&dir).is_none());
     }
 
@@ -4533,15 +4825,26 @@ mod tests {
         let entered = Arc::new(tokio::sync::Notify::new());
         let resume = Arc::new(tokio::sync::Notify::new());
         let write = tokio::spawn(BOARD_AFTER_WRITE.scope(
-            (entered.clone(), resume.clone()), update_board_atomic(gcx.clone(), id, |_| Ok(())),
+            (entered.clone(), resume.clone()),
+            update_board_atomic(gcx.clone(), id, |_| Ok(())),
         ));
         entered.notified().await;
-        assert!(board_stamp(&dir.join("board.yaml")).await.unwrap().is_some());
+        assert!(board_stamp(&dir.join("board.yaml"))
+            .await
+            .unwrap()
+            .is_some());
         let previous = gcx.task_card_states.execution_at(&dir).unwrap();
-        assert_eq!(gcx.task_card_states.revoke_execution_if_current(&dir, Some(&previous)), Ok(true));
+        assert_eq!(
+            gcx.task_card_states
+                .revoke_execution_if_current(&dir, Some(&previous)),
+            Ok(true)
+        );
         resume.notify_one();
         let (written, ()) = write.await.unwrap().unwrap();
-        assert_eq!(load_board_unlocked(gcx.clone(), id).await.unwrap().rev, written.rev);
+        assert_eq!(
+            load_board_unlocked(gcx.clone(), id).await.unwrap().rev,
+            written.rev
+        );
         assert!(gcx.task_card_states.execution_at(&dir).is_none());
     }
 
@@ -4555,7 +4858,10 @@ mod tests {
             let dir = find_task_dir(gcx.clone(), id).await.unwrap();
             let _settings = board_lock::set_board_lock_settings_override(
                 &dir,
-                board_lock::BoardLockSettings { wait_timeout_ms: 100, poll_interval_ms: 5 },
+                board_lock::BoardLockSettings {
+                    wait_timeout_ms: 100,
+                    poll_interval_ms: 5,
+                },
             );
             let entered = Arc::new(tokio::sync::Notify::new());
             let resume = Arc::new(tokio::sync::Notify::new());
@@ -4565,19 +4871,25 @@ mod tests {
                 let gate = (entered.clone(), resume.clone());
                 async move {
                     if writing {
-                        BOARD_AFTER_WRITE.scope(gate, update_board_atomic(gcx, id, |_| Ok(())))
-                            .await.map(|_| ())
+                        BOARD_AFTER_WRITE
+                            .scope(gate, update_board_atomic(gcx, id, |_| Ok(())))
+                            .await
+                            .map(|_| ())
                     } else {
                         let guard = board_lock::acquire_board(&dir).await.unwrap();
-                        BOARD_BEFORE_PUBLISH.scope(gate, load_board_locked(gcx, id, &guard))
-                            .await.map(|_| ())
+                        BOARD_BEFORE_PUBLISH
+                            .scope(gate, load_board_locked(gcx, id, &guard))
+                            .await
+                            .map(|_| ())
                     }
                 }
             });
             entered.notified().await;
             fs::remove_file(dir.join("board.yaml")).await.unwrap();
-            assert!(matches!(refresh_execution_board_at(&gcx, dir.parent().unwrap(), id).await,
-                Err(ExecutionRefreshError::Invalid(_))));
+            assert!(matches!(
+                refresh_execution_board_at(&gcx, dir.parent().unwrap(), id).await,
+                Err(ExecutionRefreshError::Invalid(_))
+            ));
             assert!(gcx.task_card_states.execution_at(&dir).is_none());
             resume.notify_one();
             let _ = worker.await.unwrap();
@@ -4585,7 +4897,10 @@ mod tests {
                 retained.push(writing);
             }
         }
-        assert!(retained.is_empty(), "resurrected authority (writing): {retained:?}");
+        assert!(
+            retained.is_empty(),
+            "resurrected authority (writing): {retained:?}"
+        );
     }
 
     #[cfg(unix)]
@@ -4597,15 +4912,23 @@ mod tests {
         let dir = find_task_dir(gcx.clone(), id).await.unwrap();
         let entered = Arc::new(tokio::sync::Notify::new());
         let resume = Arc::new(tokio::sync::Notify::new());
-        let refresh = tokio::spawn(BOARD_FINAL_IDENTITY.scope((entered.clone(), resume.clone()), {
-            let gcx = gcx.clone();
-            let dir = dir.clone();
-            async move { refresh_execution_board_at(&gcx, dir.parent().unwrap(), id).await }
-        }));
+        let refresh = tokio::spawn(BOARD_FINAL_IDENTITY.scope(
+            (entered.clone(), resume.clone()),
+            {
+                let gcx = gcx.clone();
+                let dir = dir.clone();
+                async move { refresh_execution_board_at(&gcx, dir.parent().unwrap(), id).await }
+            },
+        ));
         entered.notified().await;
-        fs::hard_link(dir.join("board.yaml"), root.path().join("alias.yaml")).await.unwrap();
+        fs::hard_link(dir.join("board.yaml"), root.path().join("alias.yaml"))
+            .await
+            .unwrap();
         resume.notify_one();
-        assert!(matches!(refresh.await.unwrap(), Err(ExecutionRefreshError::Invalid(_))));
+        assert!(matches!(
+            refresh.await.unwrap(),
+            Err(ExecutionRefreshError::Invalid(_))
+        ));
         assert!(gcx.task_card_states.execution_at(&dir).is_none());
     }
 
@@ -4623,11 +4946,15 @@ mod tests {
         std::fs::rename(&staged, &path).unwrap();
         let stale = replaced.metadata().unwrap();
         assert_eq!(stale.nlink(), 0);
-        check_observed_task_file(&path, Ok(stale.clone())).await.unwrap();
+        check_observed_task_file(&path, Ok(stale.clone()))
+            .await
+            .unwrap();
 
         // Deleted rather than replaced: the file is reported missing, not as an alias.
         std::fs::remove_file(&path).unwrap();
-        let error = check_observed_task_file(&path, Ok(stale)).await.unwrap_err();
+        let error = check_observed_task_file(&path, Ok(stale))
+            .await
+            .unwrap_err();
         assert_eq!(error.kind(), std::io::ErrorKind::NotFound);
 
         // A real second link is still refused.
@@ -4645,15 +4972,31 @@ mod tests {
         let dir = find_task_dir(gcx.clone(), id).await.unwrap();
         let original = load_board(gcx.clone(), id).await.unwrap();
         for _ in 0..3 {
-            update_board_atomic(gcx.clone(), id, |_| Ok(())).await.unwrap();
+            update_board_atomic(gcx.clone(), id, |_| Ok(()))
+                .await
+                .unwrap();
         }
-        fs::write(dir.join("board.yaml"), serde_yaml::to_string(&original).unwrap())
-            .await.unwrap();
-        refresh_execution_board_at(&gcx, dir.parent().unwrap(), id).await.unwrap();
+        fs::write(
+            dir.join("board.yaml"),
+            serde_yaml::to_string(&original).unwrap(),
+        )
+        .await
+        .unwrap();
+        refresh_execution_board_at(&gcx, dir.parent().unwrap(), id)
+            .await
+            .unwrap();
         let restored = gcx.task_card_states.execution_at(&dir).unwrap().rev;
-        let (next, ()) = update_board_atomic(gcx.clone(), id, |_| Ok(())).await.unwrap();
-        assert_eq!(restored, original.rev, "locked refresh must publish the restored revision");
-        assert_eq!(gcx.task_card_states.execution_at(&dir).unwrap().rev, next.rev);
+        let (next, ()) = update_board_atomic(gcx.clone(), id, |_| Ok(()))
+            .await
+            .unwrap();
+        assert_eq!(
+            restored, original.rev,
+            "locked refresh must publish the restored revision"
+        );
+        assert_eq!(
+            gcx.task_card_states.execution_at(&dir).unwrap().rev,
+            next.rev
+        );
     }
 
     #[tokio::test]
@@ -4665,10 +5008,13 @@ mod tests {
         let reader_ready = Arc::new(tokio::sync::Notify::new());
         let reader_resume = Arc::new(tokio::sync::Notify::new());
         let reader = tokio::spawn(UNLOCKED_BOARD_READ_GATE.scope(
-            (reader_ready.clone(), reader_resume.clone()), load_board_unlocked(gcx.clone(), id),
+            (reader_ready.clone(), reader_resume.clone()),
+            load_board_unlocked(gcx.clone(), id),
         ));
         reader_ready.notified().await;
-        fs::write(dir.join("board.yaml"), "cards: [invalid").await.unwrap();
+        fs::write(dir.join("board.yaml"), "cards: [invalid")
+            .await
+            .unwrap();
         let refresh_ready = Arc::new(tokio::sync::Notify::new());
         let refresh_resume = Arc::new(tokio::sync::Notify::new());
         let refresh = tokio::spawn(REFRESH_BOARD_READ_GATE.scope(
@@ -4684,7 +5030,10 @@ mod tests {
         reader.await.unwrap().unwrap();
         refresh_resume.notify_one();
         assert!(refresh.await.unwrap().is_err());
-        assert!(gcx.task_card_states.execution_at(&dir).is_none(), "stale bytes cannot keep authority");
+        assert!(
+            gcx.task_card_states.execution_at(&dir).is_none(),
+            "stale bytes cannot keep authority"
+        );
     }
 
     #[tokio::test]
@@ -4704,7 +5053,10 @@ mod tests {
         fs::remove_dir_all(&dir).await.unwrap();
         drop(held);
         assert!(refresh.await.unwrap().is_err());
-        assert!(gcx.task_card_states.execution_at(&dir).is_none(), "deleted task retains authority");
+        assert!(
+            gcx.task_card_states.execution_at(&dir).is_none(),
+            "deleted task retains authority"
+        );
     }
 
     #[tokio::test]
@@ -4716,7 +5068,10 @@ mod tests {
         let held = board_lock::acquire_board(&dir).await.unwrap();
         let _settings = board_lock::set_board_lock_settings_override(
             &dir,
-            board_lock::BoardLockSettings { wait_timeout_ms: 100, poll_interval_ms: 5 },
+            board_lock::BoardLockSettings {
+                wait_timeout_ms: 100,
+                poll_interval_ms: 5,
+            },
         );
         fs::remove_file(dir.join("board.yaml")).await.unwrap();
         let contended = Arc::new(tokio::sync::Notify::new());
@@ -4727,7 +5082,10 @@ mod tests {
         }));
         contended.notified().await;
         let result = refresh.await.unwrap();
-        assert!(matches!(result, Err(ExecutionRefreshError::Invalid(_))), "{result:?}");
+        assert!(
+            matches!(result, Err(ExecutionRefreshError::Invalid(_))),
+            "{result:?}"
+        );
         assert!(gcx.task_card_states.execution_at(&dir).is_none());
         drop(held);
     }
@@ -4746,22 +5104,30 @@ mod tests {
         let mut board = load_board(gcx.clone(), id).await.unwrap();
         board.rev += 1;
         board.owner_chat_id = Some("outside".into());
-        fs::write(&outside, serde_yaml::to_string(&board).unwrap()).await.unwrap();
+        fs::write(&outside, serde_yaml::to_string(&board).unwrap())
+            .await
+            .unwrap();
         let ready = Arc::new(tokio::sync::Notify::new());
         let resume = Arc::new(tokio::sync::Notify::new());
-        let refresh = tokio::spawn(REFRESH_BOARD_READ_GATE.scope((ready.clone(), resume.clone()), {
-            let gcx = gcx.clone();
-            let dir = dir.clone();
-            async move { refresh_execution_board_at(&gcx, dir.parent().unwrap(), id).await }
-        }));
+        let refresh = tokio::spawn(REFRESH_BOARD_READ_GATE.scope(
+            (ready.clone(), resume.clone()),
+            {
+                let gcx = gcx.clone();
+                let dir = dir.clone();
+                async move { refresh_execution_board_at(&gcx, dir.parent().unwrap(), id).await }
+            },
+        ));
         ready.notified().await;
         fs::remove_file(&path).await.unwrap();
         symlink(outside, path).unwrap();
         resume.notify_one();
         refresh.await.unwrap().ok();
-        assert!(!gcx.task_card_states.execution_at(&dir).is_some_and(|board| {
-            board.owner_chat_id.as_deref() == Some("outside")
-        }), "foreign bytes became execution authority");
+        assert!(
+            !gcx.task_card_states
+                .execution_at(&dir)
+                .is_some_and(|board| { board.owner_chat_id.as_deref() == Some("outside") }),
+            "foreign bytes became execution authority"
+        );
     }
 
     #[tokio::test]
@@ -5254,12 +5620,10 @@ mod tests {
         std::os::unix::fs::symlink(root.join("settings"), root.join(".refact")).unwrap();
         let gcx = setup_workspace(root).await;
         let path = dir.join("board.yaml");
-        let board: TaskBoard = serde_yaml::from_str(
-            concat!(
-                "rev: 1\ncards:\n- id: card-a\n  title: Committed\n  column: todo\n",
-                "  created_at: '2026-01-01T00:00:00Z'\n",
-            ),
-        )
+        let board: TaskBoard = serde_yaml::from_str(concat!(
+            "rev: 1\ncards:\n- id: card-a\n  title: Committed\n  column: todo\n",
+            "  created_at: '2026-01-01T00:00:00Z'\n",
+        ))
         .unwrap();
         std::fs::write(&path, serde_yaml::to_string(&board).unwrap()).unwrap();
         assert_eq!(gcx.work_boards.rows(root).await.0.len(), 1);

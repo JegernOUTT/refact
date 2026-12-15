@@ -90,8 +90,11 @@ async fn rebuild(app: &AppState, session: &Arc<AMutex<ChatSession>>) {
             // Governance refusal emits a UI-only error, never a reconstruction message.
             refact_chat_api::diagnostics::filter_ui_only_messages(payload)
                 .into_iter()
-                .filter(|message| message.role != "system"
-                    && !(message.role == "cd_instruction" && message.tool_call_id == "refact_runtime_context"))
+                .filter(|message| {
+                    message.role != "system"
+                        && !(message.role == "cd_instruction"
+                            && message.tool_call_id == "refact_runtime_context")
+                })
                 .collect::<Vec<_>>(),
         )
     };
@@ -269,7 +272,10 @@ async fn an_empty_optional_mode_render_keeps_the_base_and_user_message() {
     let request = next_request_without_stopping(&session, &mut provider, "empty mode render").await;
     finish(turn).await;
     assert_base_system_prompt(&request);
-    assert_eq!(without_availability(&request)[1..], [("user".to_owned(), "hello".to_owned())]);
+    assert_eq!(
+        without_availability(&request)[1..],
+        [("user".to_owned(), "hello".to_owned())]
+    );
     assert!(!request.to_string().contains("%SYSTEM_INFO%"), "{request}");
 }
 
@@ -311,19 +317,32 @@ async fn migrate_restored_scope(
     const SUMMARY: &str = "The earlier question was answered.";
     let trigger_id = {
         let mut live = session.lock().await;
-        assert_eq!(live.thread.model_contract_version, 0, "opening migrated the chat");
         assert_eq!(
-            live.messages.iter().map(|m| (m.role.as_str(), m.content.content_text_only())).collect::<Vec<_>>(),
-            [("user", "earlier question".to_owned()), ("assistant", "earlier answer".to_owned())],
+            live.thread.model_contract_version, 0,
+            "opening migrated the chat"
+        );
+        assert_eq!(
+            live.messages
+                .iter()
+                .map(|m| (m.role.as_str(), m.content.content_text_only()))
+                .collect::<Vec<_>>(),
+            [
+                ("user", "earlier question".to_owned()),
+                ("assistant", "earlier answer".to_owned())
+            ],
             "opening rewrote the transcript",
         );
-        assert_eq!(chat_mode_scope(&app.gcx, &live.thread), Some(ModeScope::Project(expected_root.into())));
+        assert_eq!(
+            chat_mode_scope(&app.gcx, &live.thread),
+            Some(ModeScope::Project(expected_root.into()))
+        );
         assert_eq!(provider.connections.load(Ordering::SeqCst), 0);
         live.add_message(ChatMessage::new("user".into(), TRIGGER.into()));
         live.messages.last().unwrap().message_id.clone()
     };
     let reply = |content: &str| {
-        let delta = json!({"choices":[{"index":0,"delta":{"content":content},"finish_reason":"stop"}]});
+        let delta =
+            json!({"choices":[{"index":0,"delta":{"content":content},"finish_reason":"stop"}]});
         let body = format!("data: {delta}\n\ndata: [DONE]\n\n");
         format!(
             "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
@@ -334,11 +353,20 @@ async fn migrate_restored_scope(
     let analysis = next_request_without_stopping(session, provider, "restore reconstruction").await;
     assert_base_system_prompt(&analysis);
     let analyzer_prompt = wire_context(&analysis, "user");
-    assert!(analyzer_prompt.contains(&format!("RESTORE-ANALYZER-A {GOVERNED_MODE}")), "{analysis}");
+    assert!(
+        analyzer_prompt.contains(&format!("RESTORE-ANALYZER-A {GOVERNED_MODE}")),
+        "{analysis}"
+    );
     for text in ["earlier question", "earlier answer", TRIGGER] {
-        assert!(analyzer_prompt.contains(text), "analysis omitted {text:?}: {analysis}");
+        assert!(
+            analyzer_prompt.contains(text),
+            "analysis omitted {text:?}: {analysis}"
+        );
     }
-    assert!(!analyzer_prompt.contains("RESTORE-ANALYZER-B"), "{analysis}");
+    assert!(
+        !analyzer_prompt.contains("RESTORE-ANALYZER-B"),
+        "{analysis}"
+    );
     respond.send(reply(&format!("<summary>{SUMMARY}</summary><handoff_message>Continue after the earlier exchange.</handoff_message>"))).unwrap();
 
     let request = next_request_without_stopping(session, provider, "migrated continuation").await;
@@ -348,17 +376,31 @@ async fn migrate_restored_scope(
     assert!(prompt.contains(SUMMARY), "{request}");
     // This text-only request can append its own no-tools notice after the input.
     let messages = without_availability(&request);
-    assert_eq!(messages.last(), Some(&("user".into(), TRIGGER.into())), "{request}");
+    assert_eq!(
+        messages.last(),
+        Some(&("user".into(), TRIGGER.into())),
+        "{request}"
+    );
     assert_eq!(prompt.matches(TRIGGER).count(), 1, "{request}");
     respond.send(reply("done")).unwrap();
     finish(turn).await;
     assert_eq!(provider.connections.load(Ordering::SeqCst), 2);
     let live = session.lock().await;
-    assert_eq!(live.thread.model_contract_version, refact_chat_api::CURRENT_MODEL_CONTRACT_VERSION);
+    assert_eq!(
+        live.thread.model_contract_version,
+        refact_chat_api::CURRENT_MODEL_CONTRACT_VERSION
+    );
     assert_eq!(live.thread.mode, GOVERNED_MODE);
-    assert_eq!(chat_mode_scope(&app.gcx, &live.thread), Some(ModeScope::Project(expected_root.into())));
+    assert_eq!(
+        chat_mode_scope(&app.gcx, &live.thread),
+        Some(ModeScope::Project(expected_root.into()))
+    );
     let active = refact_core::active_context::active_context(&live.messages).unwrap();
-    let trigger = active.messages.iter().find(|message| message.message_id == trigger_id).unwrap();
+    let trigger = active
+        .messages
+        .iter()
+        .find(|message| message.message_id == trigger_id)
+        .unwrap();
     assert_eq!(trigger.content.content_text_only(), TRIGGER);
 }
 
@@ -906,7 +948,11 @@ async fn python_removed_between_decision_and_dispatch_does_not_change_the_abi() 
     assert!(removed.load(Ordering::SeqCst) >= 1, "the removal never ran");
     let installed = session.lock().await.messages[0].content.content_text_only();
     assert_base_system_prompt(&request);
-    assert!(request["tools"].as_array().unwrap().iter().any(|tool| tool["function"]["name"] == "python"));
+    assert!(request["tools"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|tool| tool["function"]["name"] == "python"));
     assert!(!request.to_string().contains("%CODE_MODE%"));
     assert_eq!(
         governing_system_prompt(&request),
@@ -1372,19 +1418,32 @@ async fn availability_uses_the_captured_allowance_while_the_session_is_held() {
     let scope = ModeScope::Project(workspace);
     let view = request_view(&app, &thread, &thread.id, true, &catalog, allowed, &scope).await;
     let _held = session.lock().await;
-    let notice = view.availability.next_notice(&[]).expect("restricted run must explain availability");
+    let notice = view
+        .availability
+        .next_notice(&[])
+        .expect("restricted run must explain availability");
     assert_eq!(notice.role, "cd_instruction");
     assert!(view.availability.names.contains("python") && view.availability.names.contains("tree"));
     assert!(!view.availability.names.contains("cat"));
-    assert!(notice.content.content_text_only().starts_with("## Tool availability\nAvailable tools: "));
+    assert!(notice
+        .content
+        .content_text_only()
+        .starts_with("## Tool availability\nAvailable tools: "));
 }
 
 #[test]
 fn final_render_never_substitutes_foreign_literal_instructions() {
-    let python = crate::chat::prompt_snippets::python_tool_instructions(&Default::default(), false, false);
+    let python =
+        crate::chat::prompt_snippets::python_tool_instructions(&Default::default(), false, false);
     let installed = format!("First rule.\n{}\nLast rule.", python.trim_end());
-    assert!(!sent_generated_head(&installed, "First rule.\nforeign rule\nLast rule."));
-    assert!(!sent_generated_head(&installed, &installed.replace("Last rule.", "Foreign rule.")));
+    assert!(!sent_generated_head(
+        &installed,
+        "First rule.\nforeign rule\nLast rule."
+    ));
+    assert!(!sent_generated_head(
+        &installed,
+        &installed.replace("Last rule.", "Foreign rule.")
+    ));
     assert!(!sent_generated_head("%CODE_MODE%", ""));
 }
 
@@ -1392,13 +1451,20 @@ fn final_render_never_substitutes_foreign_literal_instructions() {
 async fn publication_preserves_sent_mode_context_while_rebuild_refreshes_it() {
     let current_availability = |request: &Value| -> HashSet<String> {
         let messages = transcript(request);
-        messages.iter().rev().find_map(|(role, text)| {
-            (role == "user").then(|| text.strip_prefix("## Tool availability\n")).flatten()
-        })
-        .and_then(|notice| notice.strip_prefix("Available tools: "))
-        .and_then(|line| line.strip_suffix('.'))
-        .unwrap_or_else(|| panic!("missing named tool availability in {request}"))
-        .split(", ").map(str::to_owned).collect()
+        messages
+            .iter()
+            .rev()
+            .find_map(|(role, text)| {
+                (role == "user")
+                    .then(|| text.strip_prefix("## Tool availability\n"))
+                    .flatten()
+            })
+            .and_then(|notice| notice.strip_prefix("Available tools: "))
+            .and_then(|line| line.strip_suffix('.'))
+            .unwrap_or_else(|| panic!("missing named tool availability in {request}"))
+            .split(", ")
+            .map(str::to_owned)
+            .collect()
     };
     const PROMPT: &str =
         "Literal governing instruction before.\n%CODE_MODE%\nLiteral governing instruction after.";
@@ -1412,7 +1478,13 @@ async fn publication_preserves_sent_mode_context_while_rebuild_refreshes_it() {
     publish(&app).await;
     let mut provider = provider_with(&app, "mixed-frozen-head", true).await;
     let new_chat = |id| {
-        let mut session = new_session(id, GOVERNED_MODE, &provider.model_id, false, Some(&workspace));
+        let mut session = new_session(
+            id,
+            GOVERNED_MODE,
+            &provider.model_id,
+            false,
+            Some(&workspace),
+        );
         session.active_command.allowed_tools = vec!["cat".into(), "tree".into()];
         session
     };
@@ -1427,7 +1499,10 @@ async fn publication_preserves_sent_mode_context_while_rebuild_refreshes_it() {
         let live = session.lock().await;
         assert!(live.thread.sent_provider_history.is_some());
         let prefix = live.thread.frozen_request_prefix.clone().unwrap();
-        assert_eq!(prefix.system_prompt.as_deref(), Some(crate::chat::prompts::BASE_SYSTEM_PROMPT));
+        assert_eq!(
+            prefix.system_prompt.as_deref(),
+            Some(crate::chat::prompts::BASE_SYSTEM_PROMPT)
+        );
         prefix
     };
     // A publication changes fresh mode context and live grants, not the sent prefix.
@@ -1439,13 +1514,20 @@ async fn publication_preserves_sent_mode_context_while_rebuild_refreshes_it() {
     let second = send_text(&app, &session, &mut provider, "second message").await;
     let first_messages = first["messages"].as_array().unwrap();
     let second_messages = second["messages"].as_array().unwrap();
-    assert_eq!(&second_messages[..first_messages.len()], first_messages, "publication rewrote the sent prefix");
+    assert_eq!(
+        &second_messages[..first_messages.len()],
+        first_messages,
+        "publication rewrote the sent prefix"
+    );
     assert!(!second.to_string().contains(REVISED), "{second}");
     assert_eq!(second["tools"], first["tools"]);
     // Notices are append-only: the old grant stays in the prefix, but the most
     // recent notice must advertise the live grant, not the first notice's grant.
     let live_names = current_availability(&second);
-    assert!(live_names.contains("tree") && !live_names.contains("cat"), "{second}");
+    assert!(
+        live_names.contains("tree") && !live_names.contains("cat"),
+        "{second}"
+    );
     assert_eq!(
         session.lock().await.thread.frozen_request_prefix.as_ref(),
         Some(&original)
@@ -1457,7 +1539,12 @@ async fn publication_preserves_sent_mode_context_while_rebuild_refreshes_it() {
     let fresh = send_text(&app, &fresh, &mut provider, "new chat").await;
     for request in [rebuilt, fresh] {
         assert_runtime_instruction(&request, REVISED);
-        assert!(!request.to_string().contains("Literal governing instruction before."), "{request}");
+        assert!(
+            !request
+                .to_string()
+                .contains("Literal governing instruction before."),
+            "{request}"
+        );
         assert_eq!(current_availability(&request), live_names, "{request}");
         assert_eq!(request["tools"], first["tools"]);
     }
@@ -1484,7 +1571,13 @@ async fn mismatched_sent_literal(id: &str, after_decision: bool) {
     );
     publish(&app).await;
     let mut provider = provider_with(&app, id, true).await;
-    let live = new_session(id, GOVERNED_MODE, &provider.model_id, false, Some(&workspace));
+    let live = new_session(
+        id,
+        GOVERNED_MODE,
+        &provider.model_id,
+        false,
+        Some(&workspace),
+    );
     let session = register(&app, live).await;
     let first = send_text(&app, &session, &mut provider, "first message").await;
     let sent = governing_system_prompt(&first);
@@ -1542,12 +1635,23 @@ async fn final_authority_rejects_model_change_before_recapture() {
     let provider = provider(&app, "p5-model-fence").await;
     // The configured default resolves to the same valid endpoint; the command changes the
     // model selection without requiring another provider to be installed.
-    let session = chat(&app, "p5-model-fence", GOVERNED_MODE, "", false, Some(&root)).await;
+    let session = chat(
+        &app,
+        "p5-model-fence",
+        GOVERNED_MODE,
+        "",
+        false,
+        Some(&root),
+    )
+    .await;
     let hook: Hook = {
         let (session, model) = (session.clone(), provider.model_id.clone());
         Arc::new(move || {
             let (session, model) = (session.clone(), model.clone());
-            async move { session.lock().await.thread.model = model; }.boxed()
+            async move {
+                session.lock().await.thread.model = model;
+            }
+            .boxed()
         })
     };
     let _hook = hook_installation(&session, Point::BeforeThreadRecapture, hook).await;
@@ -1573,10 +1677,12 @@ async fn after_prepare_only_a_scope_change_blocks_dispatch() {
                         live.work_project_root = Some(b);
                     } else {
                         assert_eq!(live.messages[0].role, "system");
-                        live.messages[0].content = ChatContent::SimpleText("post-prepare repair".into());
+                        live.messages[0].content =
+                            ChatContent::SimpleText("post-prepare repair".into());
                     }
                     changed.fetch_add(1, Ordering::SeqCst);
-                }.boxed()
+                }
+                .boxed()
             })
         };
         let _hook = hook_installation(&session, Point::AfterPrepare, hook).await;
@@ -1605,8 +1711,13 @@ async fn final_authority_mixers_use_their_committed_scope_under_held_loads() {
     let mut provider = provider_with(&app, "p5-scoped-mixers", true).await;
     let scope = ModeScope::Project(b.clone());
     assert!(crate::yaml_configs::mode_scope::committed_mode_config(
-        &app.gcx, &scope, "setup", Some(&provider.model_id),
-    ).await.is_some());
+        &app.gcx,
+        &scope,
+        "setup",
+        Some(&provider.model_id),
+    )
+    .await
+    .is_some());
     app.gcx.committed_registries.settle().await;
     invalidate_customization_caches(&app.gcx, false);
     let held_a = hold_registry_loads(&app.gcx, &a);
@@ -1620,7 +1731,10 @@ async fn final_authority_mixers_use_their_committed_scope_under_held_loads() {
         assert_runtime_instruction(&request, GOVERNING_PROMPT);
         assert!(!request.to_string().contains(FOREIGN_PROMPT), "{request}");
         let names = available_names(&request);
-        assert!(names.contains("cat") && !names.contains("tree"), "{names:?}");
+        assert!(
+            names.contains("cat") && !names.contains("tree"),
+            "{names:?}"
+        );
         finish(turn).await;
     }
     held_a.close();
@@ -1660,7 +1774,15 @@ async fn provider_admission_rechecks_scope_model_and_mode_but_keeps_the_prepared
     let mut provider = provider(&app, "p5-provider-authority").await;
     for changed in ["scope", "head", "model", "mode"] {
         let id = format!("p5-provider-authority-{changed}");
-        let session = chat(&app, &id, GOVERNED_MODE, &provider.model_id, false, Some(&a)).await;
+        let session = chat(
+            &app,
+            &id,
+            GOVERNED_MODE,
+            &provider.model_id,
+            false,
+            Some(&a),
+        )
+        .await;
         let before = provider.connections.load(Ordering::SeqCst);
         let entries = Arc::new(AtomicUsize::new(0));
         let hook: Hook = {
@@ -1673,7 +1795,8 @@ async fn provider_admission_rechecks_scope_model_and_mode_but_keeps_the_prepared
                         "scope" => live.work_project_root = Some(b),
                         "head" => {
                             assert_eq!(live.messages[0].role, "system");
-                            live.messages[0].content = ChatContent::SimpleText("late repair".into());
+                            live.messages[0].content =
+                                ChatContent::SimpleText("late repair".into());
                         }
                         "model" => live.thread.model = "different-model".into(),
                         "mode" => live.thread.mode = "ask".into(),
@@ -1686,7 +1809,11 @@ async fn provider_admission_rechecks_scope_model_and_mode_but_keeps_the_prepared
         };
         let _hook = hook_installation(&session, Point::BeforeProviderAdmission, hook).await;
         finish(spawn_turn(&app, &session).await).await;
-        assert_eq!(entries.load(Ordering::SeqCst), 1, "hook did not run for {changed}");
+        assert_eq!(
+            entries.load(Ordering::SeqCst),
+            1,
+            "hook did not run for {changed}"
+        );
         let dispatched = changed == "head";
         assert_eq!(
             provider.connections.load(Ordering::SeqCst),
@@ -1704,11 +1831,26 @@ async fn provider_admission_ignores_late_changes_to_the_cached_prompt() {
         let (_temp, app, root) = fixture().await;
         write_mode(&root, GOVERNED_MODE, GOVERNING_PROMPT, &[]);
         publish(&app).await;
-        let id = if remove { "missing-sent-head-at-admission" } else { "changed-sent-head-at-admission" };
+        let id = if remove {
+            "missing-sent-head-at-admission"
+        } else {
+            "changed-sent-head-at-admission"
+        };
         let mut provider = provider(&app, id).await;
-        let session = chat(&app, id, GOVERNED_MODE, &provider.model_id, false, Some(&root)).await;
+        let session = chat(
+            &app,
+            id,
+            GOVERNED_MODE,
+            &provider.model_id,
+            false,
+            Some(&root),
+        )
+        .await;
         let _first = send_text(&app, &session, &mut provider, "first message").await;
-        session.lock().await.add_message(ChatMessage::new("user".into(), "second message".into()));
+        session
+            .lock()
+            .await
+            .add_message(ChatMessage::new("user".into(), "second message".into()));
         let entries = Arc::new(AtomicUsize::new(0));
         let hook: Hook = {
             let (session, entries) = (session.clone(), entries.clone());
@@ -1721,12 +1863,17 @@ async fn provider_admission_ignores_late_changes_to_the_cached_prompt() {
                     assert!(frozen.system_prompt.is_some());
                     frozen.system_prompt = (!remove).then(|| "Different sent head".to_owned());
                     entries.fetch_add(1, Ordering::SeqCst);
-                }.boxed()
+                }
+                .boxed()
             })
         };
         let _hook = hook_installation(&session, Point::BeforeProviderAdmission, hook).await;
         finish(spawn_turn(&app, &session).await).await;
-        assert_eq!(entries.load(Ordering::SeqCst), 1, "physical admission seam was not reached");
+        assert_eq!(
+            entries.load(Ordering::SeqCst),
+            1,
+            "physical admission seam was not reached"
+        );
         assert_eq!(provider.connections.load(Ordering::SeqCst), 2);
         let second = provider.requests.try_recv().unwrap();
         assert_base_system_prompt(&second);
@@ -1747,7 +1894,17 @@ async fn provider_admission_auxiliary_check_never_initializes_or_replaces_sent_h
     write_mode(&root, GOVERNED_MODE, GOVERNING_PROMPT, &[]);
     publish(&app).await;
     let mut provider = provider(&app, "auxiliary-sent-head").await;
-    let session = register(&app, new_session("auxiliary-sent-head", GOVERNED_MODE, &provider.model_id, false, Some(&root))).await;
+    let session = register(
+        &app,
+        new_session(
+            "auxiliary-sent-head",
+            GOVERNED_MODE,
+            &provider.model_id,
+            false,
+            Some(&root),
+        ),
+    )
+    .await;
     send_text(&app, &session, &mut provider, "first message").await;
     let owner = Arc::downgrade(&session);
     let (present, absent, checkpoint, system_prompt) = {
@@ -1755,7 +1912,14 @@ async fn provider_admission_auxiliary_check_never_initializes_or_replaces_sent_h
         let present = ProviderGovernance::capture(&live).resolve(&app.gcx);
         let checkpoint = live.thread.sent_provider_history.take().unwrap();
         let absent = ProviderGovernance::capture(&live).resolve(&app.gcx);
-        let prompt = live.thread.frozen_request_prefix.as_ref().unwrap().system_prompt.clone().unwrap();
+        let prompt = live
+            .thread
+            .frozen_request_prefix
+            .as_ref()
+            .unwrap()
+            .system_prompt
+            .clone()
+            .unwrap();
         (present, absent, checkpoint, prompt)
     };
     absent.verify_unsent(&app.gcx, &owner).await.unwrap();
@@ -1765,7 +1929,14 @@ async fn provider_admission_auxiliary_check_never_initializes_or_replaces_sent_h
     }
     absent.verify_unsent(&app.gcx, &owner).await.unwrap();
     present.verify_unsent(&app.gcx, &owner).await.unwrap();
-    session.lock().await.thread.frozen_request_prefix.as_mut().unwrap().system_prompt = None;
+    session
+        .lock()
+        .await
+        .thread
+        .frozen_request_prefix
+        .as_mut()
+        .unwrap()
+        .system_prompt = None;
     absent.verify_unsent(&app.gcx, &owner).await.unwrap();
     present.verify_unsent(&app.gcx, &owner).await.unwrap();
     assert!(session
@@ -1777,7 +1948,14 @@ async fn provider_admission_auxiliary_check_never_initializes_or_replaces_sent_h
         .unwrap()
         .system_prompt
         .is_none());
-    session.lock().await.thread.frozen_request_prefix.as_mut().unwrap().system_prompt = Some(system_prompt);
+    session
+        .lock()
+        .await
+        .thread
+        .frozen_request_prefix
+        .as_mut()
+        .unwrap()
+        .system_prompt = Some(system_prompt);
     present.verify_unsent(&app.gcx, &owner).await.unwrap();
 }
 
@@ -1788,7 +1966,12 @@ async fn provider_admission_allows_an_equivalent_scope_binding() {
     publish(&app).await;
     let mut provider = provider(&app, "p5-provider-same-scope").await;
     let session = chat(
-        &app, "p5-provider-same-scope", GOVERNED_MODE, &provider.model_id, false, Some(&root),
+        &app,
+        "p5-provider-same-scope",
+        GOVERNED_MODE,
+        &provider.model_id,
+        false,
+        Some(&root),
     )
     .await;
     let hook: Hook = {
@@ -1805,7 +1988,8 @@ async fn provider_admission_allows_an_equivalent_scope_binding() {
     };
     let _hook = hook_installation(&session, Point::BeforeProviderAdmission, hook).await;
     let turn = spawn_turn(&app, &session).await;
-    let request = next_request_without_stopping(&session, &mut provider, "equivalent binding").await;
+    let request =
+        next_request_without_stopping(&session, &mut provider, "equivalent binding").await;
     assert_governed_prompt_only(&request, GOVERNING_PROMPT);
     finish(turn).await;
     assert!(session.lock().await.work_project_root.is_none());
@@ -1820,7 +2004,15 @@ async fn temperature_retry_keeps_the_prepared_prompt_but_rechecks_ownership() {
     for changed in ["none", "installed", "sent", "missing", "owner"] {
         let id = format!("p5-provider-temperature-retry-{changed}");
         let mut provider = provider_with_empty_first_reply(&app, &id, false, true).await;
-        let session = chat(&app, &id, GOVERNED_MODE, &provider.model_id, false, Some(&root)).await;
+        let session = chat(
+            &app,
+            &id,
+            GOVERNED_MODE,
+            &provider.model_id,
+            false,
+            Some(&root),
+        )
+        .await;
         let entries = Arc::new(AtomicUsize::new(0));
         let hook: Hook = {
             let (app, session, entries) = (app.clone(), session.clone(), entries.clone());
@@ -1836,15 +2028,23 @@ async fn temperature_retry_keeps_the_prepared_prompt_but_rechecks_ownership() {
                         "none" => {}
                         "installed" => {
                             assert_eq!(live.messages[0].role, "system");
-                            live.messages[0].content = ChatContent::SimpleText("new retry head".into());
+                            live.messages[0].content =
+                                ChatContent::SimpleText("new retry head".into());
                         }
                         "sent" | "missing" => {
                             let prefix = live.thread.frozen_request_prefix.as_mut().unwrap();
                             assert!(prefix.system_prompt.is_some());
-                            prefix.system_prompt = (changed == "sent").then(|| "new sent retry head".into());
+                            prefix.system_prompt =
+                                (changed == "sent").then(|| "new sent retry head".into());
                         }
                         "owner" => {
-                            let mut replacement = new_session(&live.chat_id, &live.thread.mode, &live.thread.model, false, live.work_project_root.as_deref());
+                            let mut replacement = new_session(
+                                &live.chat_id,
+                                &live.thread.mode,
+                                &live.thread.model,
+                                false,
+                                live.work_project_root.as_deref(),
+                            );
                             replacement.thread = live.thread.clone();
                             replacement.messages = live.messages.clone();
                             drop(live);
@@ -1870,12 +2070,17 @@ async fn temperature_retry_keeps_the_prepared_prompt_but_rechecks_ownership() {
         let first = next_request_without_stopping(&session, &mut provider, "first attempt").await;
         assert_governed_prompt_only(&first, GOVERNING_PROMPT);
         if changed != "owner" {
-            let retry = next_request_without_stopping(&session, &mut provider, "temperature retry").await;
+            let retry =
+                next_request_without_stopping(&session, &mut provider, "temperature retry").await;
             assert_governed_prompt_only(&retry, GOVERNING_PROMPT);
             assert_eq!(retry["temperature"].as_f64(), Some(0.0));
         }
         finish(turn).await;
-        assert_eq!(entries.load(Ordering::SeqCst), 2, "retry must reach admission");
+        assert_eq!(
+            entries.load(Ordering::SeqCst),
+            2,
+            "retry must reach admission"
+        );
         assert_eq!(
             provider.connections.load(Ordering::SeqCst),
             if changed == "owner" { 1 } else { 2 },

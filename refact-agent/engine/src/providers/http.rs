@@ -1058,7 +1058,8 @@ pub async fn update_provider_settings(
     refact_providers::credential::invalidate(&identity.instance_id);
     super::litellm_http::invalidate(&gcx, &identity.instance_id);
     if identity.base_provider == "litellm" {
-        crate::wiring::integrations::litellm_provider_saved(gcx.clone(), &identity.instance_id).await;
+        crate::wiring::integrations::litellm_provider_saved(gcx.clone(), &identity.instance_id)
+            .await;
     }
 
     invalidate_provider_caps(&gcx);
@@ -2648,9 +2649,20 @@ async fn start_provider_device_login(
     let device_provider = match base_provider.as_str() {
         "openai_codex" => DeviceProvider::Codex,
         "xai_oauth" => DeviceProvider::Xai,
-        _ => return Err(ScratchError::new(StatusCode::BAD_REQUEST, "Device sign-in is not supported for this provider".into())),
+        _ => {
+            return Err(ScratchError::new(
+                StatusCode::BAD_REQUEST,
+                "Device sign-in is not supported for this provider".into(),
+            ))
+        }
     };
-    let revision = gcx.providers.read().await.instance_revisions().get(&provider).copied();
+    let revision = gcx
+        .providers
+        .read()
+        .await
+        .instance_revisions()
+        .get(&provider)
+        .copied();
     let login = DeviceLogin::start(device_provider)
         .await
         .map_err(|error| ScratchError::new(StatusCode::BAD_GATEWAY, error))?;
@@ -2663,28 +2675,56 @@ async fn start_provider_device_login(
         "user_code": login.user_code,
     });
     let response_provider = provider.clone();
-    let attempt_id = gcx.provider_oauth_attempts.start(
-        &gcx,
-        provider.clone(),
-        session_id,
-        async move {
-            login.complete().await.map_err(|failure| match failure {
-                DeviceFailure::Expired => OAuthPhase::Expired,
-                DeviceFailure::Failed => OAuthPhase::Failed,
-            })
-        },
-        move |gcx, tokens| async move {
-            if gcx.providers.read().await.instance_revisions().get(&provider).copied() != revision {
-                return false;
-            }
-            let Ok(value) = serde_yaml::to_value(tokens) else { return false; };
-            save_provider_oauth_tokens(&gcx, &gcx.config_dir, &provider, &base_provider, &value).await.is_ok()
-        },
-    ).await.map_err(|error| ScratchError::new(StatusCode::CONFLICT, error.into()))?;
+    let attempt_id = gcx
+        .provider_oauth_attempts
+        .start(
+            &gcx,
+            provider.clone(),
+            session_id,
+            async move {
+                login.complete().await.map_err(|failure| match failure {
+                    DeviceFailure::Expired => OAuthPhase::Expired,
+                    DeviceFailure::Failed => OAuthPhase::Failed,
+                })
+            },
+            move |gcx, tokens| async move {
+                if gcx
+                    .providers
+                    .read()
+                    .await
+                    .instance_revisions()
+                    .get(&provider)
+                    .copied()
+                    != revision
+                {
+                    return false;
+                }
+                let Ok(value) = serde_yaml::to_value(tokens) else {
+                    return false;
+                };
+                save_provider_oauth_tokens(&gcx, &gcx.config_dir, &provider, &base_provider, &value)
+                    .await
+                    .is_ok()
+            },
+        )
+        .await
+        .map_err(|error| ScratchError::new(StatusCode::CONFLICT, error.into()))?;
     if let Some(previous) = replace_callback {
         match device_provider {
-            DeviceProvider::Codex => crate::providers::openai_codex_oauth::cancel_pending_callback(&previous, &response_provider).await,
-            DeviceProvider::Xai => crate::providers::xai_oauth_flow::cancel_pending_callback(&previous, &response_provider).await,
+            DeviceProvider::Codex => {
+                crate::providers::openai_codex_oauth::cancel_pending_callback(
+                    &previous,
+                    &response_provider,
+                )
+                .await
+            }
+            DeviceProvider::Xai => {
+                crate::providers::xai_oauth_flow::cancel_pending_callback(
+                    &previous,
+                    &response_provider,
+                )
+                .await
+            }
         }
     }
     let mut response = response;
@@ -2704,11 +2744,24 @@ pub async fn handle_v1_provider_oauth_start(
     let base_provider = oauth_base_provider_for_instance(&gcx, &params.name).await?;
     if matches!(base_provider.as_str(), "openai_codex" | "xai_oauth") && !body_bytes.is_empty() {
         #[derive(Deserialize)]
-        struct StartRequest { mode: Option<String>, replace_callback: Option<String> }
-        let request: StartRequest = serde_json::from_slice(&body_bytes)
-            .map_err(|_| ScratchError::new(StatusCode::UNPROCESSABLE_ENTITY, "Invalid OAuth start request".into()))?;
+        struct StartRequest {
+            mode: Option<String>,
+            replace_callback: Option<String>,
+        }
+        let request: StartRequest = serde_json::from_slice(&body_bytes).map_err(|_| {
+            ScratchError::new(
+                StatusCode::UNPROCESSABLE_ENTITY,
+                "Invalid OAuth start request".into(),
+            )
+        })?;
         if request.mode.as_deref() == Some("device") {
-            return start_provider_device_login(gcx, params.name, base_provider, request.replace_callback).await;
+            return start_provider_device_login(
+                gcx,
+                params.name,
+                base_provider,
+                request.replace_callback,
+            )
+            .await;
         }
     }
     match base_provider.as_str() {
@@ -2806,7 +2859,11 @@ pub async fn handle_v1_provider_oauth_start(
             )
             .await
             .map_err(|e| ScratchError::new(StatusCode::INTERNAL_SERVER_ERROR, e))?;
-            crate::providers::claude_code_oauth::attach_callback_listener(&session_id, listener_handle.abort_handle()).await;
+            crate::providers::claude_code_oauth::attach_callback_listener(
+                &session_id,
+                listener_handle.abort_handle(),
+            )
+            .await;
             tokio::spawn(async move {
                 let _ = listener_handle.await;
             });
@@ -2830,7 +2887,11 @@ pub async fn handle_v1_provider_oauth_start(
                 listener,
                 gcx.http_client.clone(),
             );
-            crate::providers::openai_codex_oauth::attach_callback_listener(&session_id, listener_handle.abort_handle()).await;
+            crate::providers::openai_codex_oauth::attach_callback_listener(
+                &session_id,
+                listener_handle.abort_handle(),
+            )
+            .await;
             let gcx_clone = gcx.clone();
             tokio::spawn(async move {
                 if let Some((tokens, provider_instance_id)) = listener_handle.await.ok().flatten() {
@@ -2871,7 +2932,11 @@ pub async fn handle_v1_provider_oauth_start(
                 listener,
                 gcx.http_client.clone(),
             );
-            crate::providers::xai_oauth_flow::attach_callback_listener(&session_id, listener_handle.abort_handle()).await;
+            crate::providers::xai_oauth_flow::attach_callback_listener(
+                &session_id,
+                listener_handle.abort_handle(),
+            )
+            .await;
             let gcx_clone = gcx.clone();
             tokio::spawn(async move {
                 if let Some((tokens, provider_instance_id)) = listener_handle.await.ok().flatten() {
@@ -2920,7 +2985,11 @@ pub async fn handle_v1_provider_oauth_start(
                     listener,
                     gcx.http_client.clone(),
                 );
-            crate::providers::google_antigravity_oauth::attach_callback_listener(&session_id, listener_handle.abort_handle()).await;
+            crate::providers::google_antigravity_oauth::attach_callback_listener(
+                &session_id,
+                listener_handle.abort_handle(),
+            )
+            .await;
             let gcx_clone = gcx.clone();
             tokio::spawn(async move {
                 if let Some((tokens, provider_instance_id)) = listener_handle.await.ok().flatten() {
@@ -3142,7 +3211,8 @@ pub async fn handle_v1_provider_oauth_exchange(
                 .map_err(|e| ScratchError::new(StatusCode::BAD_REQUEST, e))?;
                 return json_response(StatusCode::OK, &result);
             };
-            let (tokens, session_provider_name) = if let Some(callback_url) = &request.callback_url {
+            let (tokens, session_provider_name) = if let Some(callback_url) = &request.callback_url
+            {
                 crate::providers::claude_code_oauth::exchange_callback_url(
                     &http_client, &request.session_id, callback_url, &params.name, &mode,
                 )
@@ -3150,9 +3220,11 @@ pub async fn handle_v1_provider_oauth_exchange(
                 .map_err(|_| ScratchError::new(StatusCode::BAD_REQUEST, "Could not complete this OAuth callback. Check the URL or start sign-in again.".into()))?
             } else {
                 crate::providers::claude_code_oauth::exchange_code(
-                    &http_client, &request.session_id, &request.code,
-                        &params.name,
-                        &mode,
+                    &http_client,
+                    &request.session_id,
+                    &request.code,
+                    &params.name,
+                    &mode,
                 )
                 .await
                 .map_err(|e| ScratchError::new(StatusCode::BAD_REQUEST, e))?
@@ -3182,7 +3254,8 @@ pub async fn handle_v1_provider_oauth_exchange(
             .await?;
         }
         "openai_codex" => {
-            let (tokens, session_provider_name) = if let Some(callback_url) = &request.callback_url {
+            let (tokens, session_provider_name) = if let Some(callback_url) = &request.callback_url
+            {
                 crate::providers::openai_codex_oauth::exchange_callback_url(
                     &http_client, &request.session_id, callback_url, &params.name,
                 )
@@ -3190,7 +3263,9 @@ pub async fn handle_v1_provider_oauth_exchange(
                 .map_err(|_| ScratchError::new(StatusCode::BAD_REQUEST, "Could not complete this OAuth callback. Check the URL or start sign-in again.".into()))?
             } else {
                 crate::providers::openai_codex_oauth::exchange_code_for_session(
-                    &http_client, &request.session_id, &request.code,
+                    &http_client,
+                    &request.session_id,
+                    &request.code,
                 )
                 .await
                 .map_err(|e| ScratchError::new(StatusCode::BAD_REQUEST, e))?
@@ -3220,7 +3295,8 @@ pub async fn handle_v1_provider_oauth_exchange(
             .await?;
         }
         "xai_oauth" => {
-            let (tokens, session_provider_name) = if let Some(callback_url) = &request.callback_url {
+            let (tokens, session_provider_name) = if let Some(callback_url) = &request.callback_url
+            {
                 crate::providers::xai_oauth_flow::exchange_callback_url(
                     &http_client, &request.session_id, callback_url, &params.name,
                 )
@@ -3228,7 +3304,9 @@ pub async fn handle_v1_provider_oauth_exchange(
                 .map_err(|_| ScratchError::new(StatusCode::BAD_REQUEST, "Could not complete this OAuth callback. Check the URL or start sign-in again.".into()))?
             } else {
                 crate::providers::xai_oauth_flow::exchange_code_for_session(
-                    &http_client, &request.session_id, &request.code,
+                    &http_client,
+                    &request.session_id,
+                    &request.code,
                 )
                 .await
                 .map_err(|e| ScratchError::new(StatusCode::BAD_REQUEST, e))?
@@ -3258,7 +3336,8 @@ pub async fn handle_v1_provider_oauth_exchange(
             .await?;
         }
         "google_antigravity" => {
-            let (tokens, session_provider_name) = if let Some(callback_url) = &request.callback_url {
+            let (tokens, session_provider_name) = if let Some(callback_url) = &request.callback_url
+            {
                 crate::providers::google_antigravity_oauth::exchange_callback_url(
                     &http_client, &request.session_id, callback_url, &params.name,
                 )
@@ -3266,7 +3345,9 @@ pub async fn handle_v1_provider_oauth_exchange(
                 .map_err(|_| ScratchError::new(StatusCode::BAD_REQUEST, "Could not complete this OAuth callback. Check the URL or start sign-in again.".into()))?
             } else {
                 crate::providers::google_antigravity_oauth::exchange_code_for_session(
-                    &http_client, &request.session_id, &request.code,
+                    &http_client,
+                    &request.session_id,
+                    &request.code,
                 )
                 .await
                 .map_err(|e| ScratchError::new(StatusCode::BAD_REQUEST, e))?

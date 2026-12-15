@@ -438,10 +438,7 @@ impl WorkSnapshot {
         {
             serde_json::to_writer(
                 &mut output,
-                &(
-                    row.provenance_complete,
-                    row.metadata.source_revision,
-                ),
+                &(row.provenance_complete, row.metadata.source_revision),
             )
             .map_err(encoding_failure)?;
         }
@@ -865,11 +862,19 @@ async fn inspect_goal_work(
     if request.cursor.is_some() {
         return Err(WorkError::invalid_cursor());
     }
-    let disclosure = caller.model.as_ref().map(|model| privacy_guard::policy_key(&app.gcx, model)).transpose()?;
-    let root = tokio::fs::canonicalize(&caller.source_root).await.map_err(|_| WorkError::scope_denied())?;
-    let settings = crate::runtime_settings::coordination_for_project(&root).await
+    let disclosure = caller
+        .model
+        .as_ref()
+        .map(|model| privacy_guard::policy_key(&app.gcx, model))
+        .transpose()?;
+    let root = tokio::fs::canonicalize(&caller.source_root)
+        .await
+        .map_err(|_| WorkError::scope_denied())?;
+    let settings = crate::runtime_settings::coordination_for_project(&root)
+        .await
         .map_err(|_| WorkError::projection_failure(WorkFailureCause::SettingsUnavailable))?;
-    let path = crate::chat::goal_retention::store_path(&root).map_err(|_| WorkError::unavailable())?;
+    let path =
+        crate::chat::goal_retention::store_path(&root).map_err(|_| WorkError::unavailable())?;
     if let Some(model) = &caller.model {
         if !privacy_guard::check_model_paths(&app.gcx, model, [&path])? {
             return Err(WorkError::not_visible());
@@ -877,12 +882,17 @@ async fn inspect_goal_work(
     }
     match tokio::fs::symlink_metadata(&path).await {
         Ok(meta) if meta.is_file() => {}
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Err(WorkError::not_visible()),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            return Err(WorkError::not_visible())
+        }
         _ => return Err(WorkError::unavailable()),
     }
     let project = ProjectKey::new(super::roots::project_identity(&root));
-    let goal = CoordinationStore::read_goal_custody(&path, &project, &key, settings.store_busy_timeout_ms)
-        .await.map_err(|_| WorkError::unavailable())?.ok_or_else(WorkError::not_visible)?;
+    let goal =
+        CoordinationStore::read_goal_custody(&path, &project, &key, settings.store_busy_timeout_ms)
+            .await
+            .map_err(|_| WorkError::unavailable())?
+            .ok_or_else(WorkError::not_visible)?;
     if let Some(disclosure) = disclosure {
         check_disclosure(app, caller, &disclosure)?;
     }
@@ -931,7 +941,12 @@ async fn inspect_collisions(
     caller: &WorkCaller,
     request: InspectRequest,
 ) -> Result<Inspection, WorkError> {
-    let InspectSelector::Collisions { paths, symbols, terms } = &request.selector else {
+    let InspectSelector::Collisions {
+        paths,
+        symbols,
+        terms,
+    } = &request.selector
+    else {
         return Err(WorkError::invalid("expected a collisions selector"));
     };
     if request.cursor.is_some() {
@@ -941,8 +956,12 @@ async fn inspect_collisions(
     if queries == 0 || queries > MAX_COLLISION_QUERIES {
         return Err(WorkError::invalid("give 1 to 50 paths, symbols or terms"));
     }
-    if symbols.iter().chain(terms.iter()).any(|value| value.trim().is_empty() || value.len() > 200 || value.chars().any(char::is_control)) {
-        return Err(WorkError::invalid("symbols and terms must be short non-empty text"));
+    if symbols.iter().chain(terms.iter()).any(|value| {
+        value.trim().is_empty() || value.len() > 200 || value.chars().any(char::is_control)
+    }) {
+        return Err(WorkError::invalid(
+            "symbols and terms must be short non-empty text",
+        ));
     }
     let mut coverage = CollisionCoverage {
         live_work: "complete",
@@ -972,7 +991,11 @@ async fn inspect_collisions(
                         Err(_) => complete = false,
                     }
                 }
-                if complete { "complete" } else { "partial" }
+                if complete {
+                    "complete"
+                } else {
+                    "partial"
+                }
             }
             None => "unavailable",
         };
@@ -992,7 +1015,9 @@ async fn inspect_collisions(
         for (kind, matched, path) in &queried {
             let single = std::slice::from_ref(path);
             let physical = path_matches(&row, single);
-            if physical || logical_path_matches(&row, caller, &caller_relative_paths(caller, single)) {
+            if physical
+                || logical_path_matches(&row, caller, &caller_relative_paths(caller, single))
+            {
                 matches.push(CollisionMatch {
                     work: row.key.to_string(),
                     source: "live_work",
@@ -1035,16 +1060,28 @@ async fn inspect_collisions(
         let settings = crate::runtime_settings::coordination_for_project(&root)
             .await
             .map_err(|_| WorkError::projection_failure(WorkFailureCause::SettingsUnavailable))?;
-        let store = crate::chat::goal_retention::store_path(&root).map_err(|_| WorkError::unavailable())?;
-        if tokio::fs::symlink_metadata(&store).await.is_ok_and(|meta| meta.is_file()) {
+        let store =
+            crate::chat::goal_retention::store_path(&root).map_err(|_| WorkError::unavailable())?;
+        if tokio::fs::symlink_metadata(&store)
+            .await
+            .is_ok_and(|meta| meta.is_file())
+        {
             let project = ProjectKey::new(super::roots::project_identity(&root));
-            match CoordinationStore::list_goal_work(&store, &project, MAX_GOAL_WORK_SCANNED, settings.store_busy_timeout_ms).await {
+            match CoordinationStore::list_goal_work(
+                &store,
+                &project,
+                MAX_GOAL_WORK_SCANNED,
+                settings.store_busy_timeout_ms,
+            )
+            .await
+            {
                 Ok(goals) => {
                     if goals.len() >= MAX_GOAL_WORK_SCANNED {
                         coverage.goal_work = "partial";
                     }
                     for goal in goals {
-                        let sources = crate::chat::goal_retention::recorded_source_paths(goal.state.clone());
+                        let sources =
+                            crate::chat::goal_retention::recorded_source_paths(goal.state.clone());
                         if let Some(model) = &caller.model {
                             // Unknown sources are withheld from a model, as adoption refuses them.
                             if sources.is_empty()
@@ -1055,7 +1092,10 @@ async fn inspect_collisions(
                             }
                         }
                         let status = goal.state["goal"]["status"].as_str().map(str::to_owned);
-                        let revision = Some(format!("custody {} state {}", goal.revision.custody, goal.revision.state));
+                        let revision = Some(format!(
+                            "custody {} state {}",
+                            goal.revision.custody, goal.revision.state
+                        ));
                         let text = format!(
                             "{}\n{}",
                             goal.state["goal"]["content"].as_str().unwrap_or_default(),
@@ -1134,7 +1174,10 @@ async fn inspect_collisions(
                                 source: "mail",
                                 kind: "term",
                                 matched: term.clone(),
-                                reason: format!("a request from {} to {} mentions it", record.from_chat, record.to_chat),
+                                reason: format!(
+                                    "a request from {} to {} mentions it",
+                                    record.from_chat, record.to_chat
+                                ),
                                 revision: None,
                                 status: serde_json::to_value(record.status)
                                     .ok()
@@ -1192,10 +1235,16 @@ pub async fn inspect(
     caller: &WorkCaller,
     request: InspectRequest,
 ) -> Result<Inspection, WorkError> {
-    if let InspectSelector::Collisions { .. } = &request.selector {
+    if let InspectSelector::Collisions {
+        ..
+    } = &request.selector
+    {
         return inspect_collisions(app, caller, request).await;
     }
-    if let InspectSelector::Work { work_id } = &request.selector {
+    if let InspectSelector::Work {
+        work_id,
+    } = &request.selector
+    {
         if let Some(id) = work_id.strip_prefix("goal:") {
             if id.trim().is_empty() || id.len() > 512 || id.chars().any(char::is_control) {
                 return Err(WorkError::invalid("invalid goal work ID"));
@@ -1285,7 +1334,10 @@ pub async fn inspect(
             roots = catalog.roots.by_id.values().cloned().collect();
             Vec::new()
         }
-        InspectSelector::WaitGraph {} | InspectSelector::Collisions { .. } => Vec::new(),
+        InspectSelector::WaitGraph {}
+        | InspectSelector::Collisions {
+            ..
+        } => Vec::new(),
     };
     let mut wait_graph = match &request.selector {
         InspectSelector::WaitGraph {} => Some(super::deadlock::visible_view(

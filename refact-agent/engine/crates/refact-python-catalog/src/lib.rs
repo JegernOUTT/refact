@@ -38,7 +38,10 @@ pub const NATIVE_ONLY_TOOLS: &[&str] = &[
 /// The fixed provider-facing native declaration order excludes MCP proxies;
 /// their dedicated Python helpers are the model's MCP entrypoints.
 pub fn provider_native_tool_names() -> impl Iterator<Item = &'static str> {
-    NATIVE_ONLY_TOOLS.iter().copied().filter(|name| !matches!(*name, "mcp_tool_search" | "mcp_call"))
+    NATIVE_ONLY_TOOLS
+        .iter()
+        .copied()
+        .filter(|name| !matches!(*name, "mcp_tool_search" | "mcp_call"))
 }
 const CONSTANTS: &[&str] = &[
     "PROJECT_ROOT",

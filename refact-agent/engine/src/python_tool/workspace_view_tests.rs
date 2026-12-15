@@ -538,7 +538,6 @@ fn write_bus_fixture(
     ws
 }
 
-
 #[tokio::test]
 async fn bus_view_never_falls_back_to_same_id_in_shared_or_sibling_storage() {
     let (_temp, app, project, sibling) = bus_fixture().await;

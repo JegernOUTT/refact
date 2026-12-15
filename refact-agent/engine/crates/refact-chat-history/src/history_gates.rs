@@ -55,7 +55,8 @@ pub struct TurnOrigin {
     pub at_ms: u64,
 }
 
-pub const COMPRESSION_CONTINUATION_ORIGIN: &str = "a Compression continuation from reconstructed context";
+pub const COMPRESSION_CONTINUATION_ORIGIN: &str =
+    "a Compression continuation from reconstructed context";
 
 /// The origin a queued command latches, or `None` when the chat keeps its latched origin: the
 /// command starts no new turn (a recovery retry or a tool decision continues the current one), or

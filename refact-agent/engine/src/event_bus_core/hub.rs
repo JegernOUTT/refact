@@ -3846,12 +3846,18 @@ mod tests {
         let (mut conn, id) = open(&hub, &p).await;
         hub.commit_with_fresh_snapshots(
             &p,
-            credited(&id, 1, vec![(frame.clone(), Some(1)), (sibling.clone(), Some(1))]),
+            credited(
+                &id,
+                1,
+                vec![(frame.clone(), Some(1)), (sibling.clone(), Some(1))],
+            ),
             |_| Ok(Partition::Project),
             |_| true,
-        ).unwrap();
+        )
+        .unwrap();
         ack(&mut conn, 1).await;
-        hub.replace(Partition::Project, frame.clone(), &json!("old")).unwrap();
+        hub.replace(Partition::Project, frame.clone(), &json!("old"))
+            .unwrap();
         let old = next(&mut conn).await;
         assert_eq!(old.payload, json!("old"));
         hub.checkpoint_unavailable(Partition::Project, frame.clone());
@@ -3859,12 +3865,14 @@ mod tests {
         assert_eq!(loss.data_type, DataType::Unavailable);
         assert_eq!(loss.scope, frame.scope);
         assert_eq!(loss.payload["code"], "unavailable");
-        hub.replace(Partition::Project, sibling.clone(), &json!("independent")).unwrap();
+        hub.replace(Partition::Project, sibling.clone(), &json!("independent"))
+            .unwrap();
         let other = next(&mut conn).await;
         assert_eq!(other.scope, sibling.scope);
         assert_eq!(other.payload, json!("independent"));
         hub.ack(&p, &frame_ack(&id, &frame, old.seq)).unwrap();
-        hub.replace(Partition::Project, frame.clone(), &json!("fresh")).unwrap();
+        hub.replace(Partition::Project, frame.clone(), &json!("fresh"))
+            .unwrap();
         let fresh = next(&mut conn).await;
         assert_eq!(fresh.data_type, DataType::Snapshot);
         assert_eq!(fresh.payload, json!("fresh"));

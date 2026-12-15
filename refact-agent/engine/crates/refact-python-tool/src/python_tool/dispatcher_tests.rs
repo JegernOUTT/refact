@@ -1060,12 +1060,22 @@ async fn nested_messages_are_not_added_to_session() {
 async fn mcp_flag_denies_known_proxy_before_dispatch() {
     for (function, args) in [
         ("mcp_search", json!({"query": "lookup"})),
-        ("mcp_call", json!({"tool_name": "library_lookup", "args": {}})),
+        (
+            "mcp_call",
+            json!({"tool_name": "library_lookup", "args": {}}),
+        ),
     ] {
         let (mut dispatcher, _) = fixture().await;
         dispatcher.config.thread.allow_mcp_tools = false;
-        dispatcher.config.catalog = Arc::new(crate::python_tool::catalog_binding::catalog(&[], true, 10_000));
-        let error = exception(dispatcher.dispatch(1, function, args, None).await, "PermissionError");
+        dispatcher.config.catalog = Arc::new(crate::python_tool::catalog_binding::catalog(
+            &[],
+            true,
+            10_000,
+        ));
+        let error = exception(
+            dispatcher.dispatch(1, function, args, None).await,
+            "PermissionError",
+        );
         assert!(error.contains("MCP tools are disabled"), "{error}");
         assert_eq!(dispatcher.charged_calls(), 0);
     }
@@ -1511,7 +1521,6 @@ async fn run_without_a_result_of_its_own_ended_process_is_withheld_without_a_log
     );
     assert!(!dir.path().join("logs").exists());
 }
-
 
 #[tokio::test]
 async fn oversized_run_returns_a_handle_to_the_whole_ordered_output() {

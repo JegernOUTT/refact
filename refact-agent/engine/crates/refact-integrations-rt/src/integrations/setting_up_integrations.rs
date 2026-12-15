@@ -14,8 +14,8 @@ use crate::integrations::running_integrations::load_integrations;
 // use crate::yaml_configs::create_configs::{integrations_enabled_cfg, read_yaml_into_value};
 
 pub use crate::wiring::integrations::config::{
-    get_config_dirs, get_public_vars_for_replacements, get_vars_for_replacements, IntegrationRecord,
-    IntegrationResult,
+    get_config_dirs, get_public_vars_for_replacements, get_vars_for_replacements,
+    IntegrationRecord, IntegrationResult,
 };
 
 fn get_array_of_str_or_empty(val: &serde_json::Value, path: &str) -> Vec<String> {
@@ -625,11 +625,7 @@ mod tests {
         let existing = "url: https://mcp.example.com/mcp\noauth_tokens:\n  access_token: kept\n";
         let mut new_value: serde_yaml::Value =
             serde_yaml::from_str("url: https://mcp.example.com/mcp\n").unwrap();
-        super::preserve_unknown_fields(
-            true,
-            existing,
-            &mut new_value,
-        );
+        super::preserve_unknown_fields(true, existing, &mut new_value);
         assert_eq!(access_token_of(&new_value), None);
     }
 
@@ -640,11 +636,7 @@ mod tests {
             "url: https://mcp.example.com/mcp\noauth_tokens:\n  access_token: fresh\n",
         )
         .unwrap();
-        super::preserve_unknown_fields(
-            true,
-            existing,
-            &mut new_value,
-        );
+        super::preserve_unknown_fields(true, existing, &mut new_value);
         assert_eq!(access_token_of(&new_value), None);
     }
 
@@ -653,11 +645,7 @@ mod tests {
         let existing = "url: https://mcp.example.com/mcp\noauth_tokens:\n  access_token: old\n";
         let mut new_value: serde_yaml::Value =
             serde_yaml::from_str("command: uvx mcp-server-fetch\n").unwrap();
-        super::preserve_unknown_fields(
-            true,
-            existing,
-            &mut new_value,
-        );
+        super::preserve_unknown_fields(true, existing, &mut new_value);
         assert_eq!(access_token_of(&new_value), None);
     }
 
@@ -666,11 +654,7 @@ mod tests {
         let existing = "url: https://mcp.example.com/mcp\nsome_future_field:\n  nested: 7\nplain_scalar: kept\n";
         let mut new_value: serde_yaml::Value =
             serde_yaml::from_str("url: https://mcp.example.com/mcp\n").unwrap();
-        super::preserve_unknown_fields(
-            true,
-            existing,
-            &mut new_value,
-        );
+        super::preserve_unknown_fields(true, existing, &mut new_value);
         let map = new_value.as_mapping().unwrap();
         assert_eq!(
             map.get(&yaml_key("some_future_field"))
@@ -690,11 +674,7 @@ mod tests {
         let existing = "url: https://old.example.com/mcp\nextra: old\n";
         let mut new_value: serde_yaml::Value =
             serde_yaml::from_str("url: https://new.example.com/mcp\nextra: new\n").unwrap();
-        super::preserve_unknown_fields(
-            true,
-            existing,
-            &mut new_value,
-        );
+        super::preserve_unknown_fields(true, existing, &mut new_value);
         let map = new_value.as_mapping().unwrap();
         assert_eq!(
             map.get(&yaml_key("url")).and_then(|v| v.as_str()),
@@ -711,11 +691,7 @@ mod tests {
         let existing = "url: https://mcp.example.com/mcp\ncommand: old-cmd\nnote: keep-me\n";
         let mut new_value: serde_yaml::Value =
             serde_yaml::from_str("command: uvx mcp-server-fetch\n").unwrap();
-        super::preserve_unknown_fields(
-            true,
-            existing,
-            &mut new_value,
-        );
+        super::preserve_unknown_fields(true, existing, &mut new_value);
         let map = new_value.as_mapping().unwrap();
         assert!(map.get(&yaml_key("url")).is_none());
         assert_eq!(
@@ -735,11 +711,7 @@ mod tests {
             "command: uvx mcp-server-fetch\noauth_tokens:\n  access_token: supplied\n",
         )
         .unwrap();
-        super::preserve_unknown_fields(
-            true,
-            existing,
-            &mut new_value,
-        );
+        super::preserve_unknown_fields(true, existing, &mut new_value);
         assert_eq!(access_token_of(&new_value), None);
     }
 
@@ -748,11 +720,7 @@ mod tests {
         let existing = "url: https://mcp.example.com/mcp\noauth_tokens:\n  access_token: dead\nnote: keep-me\n";
         let mut new_value: serde_yaml::Value =
             serde_yaml::from_str("command: uvx mcp-server-fetch\nurl: ''\n").unwrap();
-        super::preserve_unknown_fields(
-            true,
-            existing,
-            &mut new_value,
-        );
+        super::preserve_unknown_fields(true, existing, &mut new_value);
         assert_eq!(access_token_of(&new_value), None);
         assert_eq!(
             new_value

@@ -1110,7 +1110,10 @@ fn names_that_cannot_be_checked_as_they_are_are_withheld() {
         fs::write(dir.path().join(name), "secret changed\n").unwrap();
     }
     write(dir.path(), "plain.txt", "plain changed\n");
-    let blocked = odd.iter().map(|name| root(&dir).join(name)).collect::<Vec<_>>();
+    let blocked = odd
+        .iter()
+        .map(|name| root(&dir).join(name))
+        .collect::<Vec<_>>();
     let may_read = move |path: &Path| !blocked.iter().any(|b| b == path);
     let cancel = AtomicBool::new(false);
     let folders = [root(&dir)];

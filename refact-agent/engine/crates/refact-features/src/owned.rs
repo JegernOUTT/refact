@@ -38,7 +38,11 @@ fn panic_message(panic: &(dyn std::any::Any + Send)) -> String {
     panic
         .downcast_ref::<String>()
         .cloned()
-        .or_else(|| panic.downcast_ref::<&str>().map(|message| message.to_string()))
+        .or_else(|| {
+            panic
+                .downcast_ref::<&str>()
+                .map(|message| message.to_string())
+        })
         .unwrap_or_else(|| "owned work panicked".to_string())
 }
 
@@ -76,7 +80,12 @@ where
     }
     .boxed()
     .shared();
-    (Unspawned { deliver }, outcome)
+    (
+        Unspawned {
+            deliver,
+        },
+        outcome,
+    )
 }
 
 impl<T: Send + 'static> Unspawned<T> {
@@ -210,7 +219,8 @@ impl Operations {
             if ended {
                 return;
             }
-            let running: Vec<&'static str> = self.state.borrow().running.values().copied().collect();
+            let running: Vec<&'static str> =
+                self.state.borrow().running.values().copied().collect();
             report_slow_drain(&self.label, &running);
         }
     }
@@ -657,7 +667,10 @@ mod tests {
         // Time is paused: it advances only while every task waits, so the drain's report deadlines
         // pass one after another, deterministically.
         tokio::time::sleep(DRAIN_REPORT_EVERY * 2 + Duration::from_secs(1)).await;
-        assert!(!drain.is_finished(), "the drain gave up on a running operation");
+        assert!(
+            !drain.is_finished(),
+            "the drain gave up on a running operation"
+        );
         assert_eq!(
             test_hooks::slow_drain_reports(LABEL),
             vec![vec!["stalled approval"], vec!["stalled approval"]]

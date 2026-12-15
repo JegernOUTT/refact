@@ -141,8 +141,8 @@ impl RuntimeCoordinator {
     }
     /// Paths are host-owned configuration, never request parameters. Construction is read-only.
     pub fn new(selection_path: PathBuf, stage_root: PathBuf) -> Result<Self> {
-        let info: serde_json::Value =
-            serde_json::from_str(refact_lsp::version::build_info_json()).map_err(|e| e.to_string())?;
+        let info: serde_json::Value = serde_json::from_str(refact_lsp::version::build_info_json())
+            .map_err(|e| e.to_string())?;
         let target = info["target"]
             .as_str()
             .ok_or("compiled target absent")?

@@ -34,9 +34,7 @@ fn transition_mutex(session: &Arc<AsyncMutex<ChatSession>>) -> Arc<AsyncMutex<()
         })
 }
 
-pub async fn transition_lock(
-    session: &Arc<AsyncMutex<ChatSession>>,
-) -> AttachmentTransitionGuard {
+pub async fn transition_lock(session: &Arc<AsyncMutex<ChatSession>>) -> AttachmentTransitionGuard {
     AttachmentTransitionGuard {
         _guard: transition_mutex(session).lock_owned().await,
         session: session.clone(),
@@ -55,11 +53,7 @@ pub fn try_transition_lock(
         .map_err(|_| "Parent checkout transition in progress; retain source and retry".into())
 }
 
-pub fn is_ordinary_worktree_lineage(
-    chat_id: &str,
-    root: &str,
-    thread: &ThreadParams,
-) -> bool {
+pub fn is_ordinary_worktree_lineage(chat_id: &str, root: &str, thread: &ThreadParams) -> bool {
     if thread.id != chat_id || chat_id.starts_with("subchat-") || thread.task_meta.is_some() {
         return false;
     }

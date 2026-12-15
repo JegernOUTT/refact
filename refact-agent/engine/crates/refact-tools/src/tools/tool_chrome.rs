@@ -1380,7 +1380,8 @@ mod tests {
             config.path().into(),
             command,
         )
-        .await.unwrap();
+        .await
+        .unwrap();
         let context = AtCommandsContext::new(
             gcx.clone(),
             4096,
@@ -1654,7 +1655,8 @@ mod tests {
             config.path().to_path_buf(),
             cmdline,
         )
-        .await.unwrap();
+        .await
+        .unwrap();
         let chat_id = format!("browser-setup-{}", uuid::Uuid::new_v4());
         let key = get_session_hashmap_key("chrome", &chat_id);
         let settings = SettingsChrome {
@@ -1724,7 +1726,8 @@ mod tests {
             config.path().to_path_buf(),
             cmdline,
         )
-        .await.unwrap();
+        .await
+        .unwrap();
         let chat_id = format!("browser-legacy-device-{}", uuid::Uuid::new_v4());
         let key = get_session_hashmap_key("chrome", &chat_id);
         let settings = SettingsChrome {

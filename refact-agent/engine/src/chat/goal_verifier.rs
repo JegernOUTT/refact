@@ -1359,18 +1359,15 @@ pub async fn run_goal_verifier(
     };
 
     let source_capture = match source_facts {
-        Some(facts) => match crate::wiring::buddy::capture_source(
-            app.paths.cache_dir.clone(),
-            &facts,
-        )
-        .await
-        {
-            Ok(capture) => capture,
-            Err(_) => {
-                tracing::warn!("Native engineering source observation unavailable; no engineering proof will be issued");
-                None
+        Some(facts) => {
+            match crate::wiring::buddy::capture_source(app.paths.cache_dir.clone(), &facts).await {
+                Ok(capture) => capture,
+                Err(_) => {
+                    tracing::warn!("Native engineering source observation unavailable; no engineering proof will be issued");
+                    None
+                }
             }
-        },
+        }
         None => None,
     };
     let verifier_abort_flag = Arc::new(AtomicBool::new(false));
@@ -1962,10 +1959,7 @@ fn apply_goal_verdict_with_delivery(
     }
     if let Some(epoch) = epoch {
         if session.goal_status_changed_since(epoch) {
-            crate::wiring::buddy::discard_pending_proof(
-                &session.chat_id,
-                &reply.verifier_reply,
-            );
+            crate::wiring::buddy::discard_pending_proof(&session.chat_id, &reply.verifier_reply);
             return GoalVerificationApplyOutcome::Superseded;
         }
     }
@@ -2926,7 +2920,6 @@ mod tests {
         );
         assert!(session.thread.frozen_request_prefix.is_some());
     }
-
 
     #[test]
     fn unusable_reply_charges_only_the_current_fork_and_never_creates_a_gap() {

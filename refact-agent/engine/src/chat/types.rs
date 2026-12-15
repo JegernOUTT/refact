@@ -327,8 +327,7 @@ pub struct ChatSession {
     pub test_queue_capacity: Option<usize>,
     pub review_readiness_pending: Option<ReviewReadinessContinuation>,
     pub review_readiness_resume_nonce: Option<String>,
-    pub verifier_readiness_pending:
-        Option<super::goal_verifier::VerifierReadinessContinuation>,
+    pub verifier_readiness_pending: Option<super::goal_verifier::VerifierReadinessContinuation>,
     pub verifier_readiness_resume_nonce: Option<String>,
     pub(crate) delivery_save_id: uuid::Uuid,
     pub(crate) instant_enrichment_epoch: u64,

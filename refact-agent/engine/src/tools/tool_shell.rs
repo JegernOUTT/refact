@@ -185,10 +185,7 @@ pub(crate) async fn approval_request_without_cache(
 > {
     let (gcx, scope) = {
         let context = ccx.lock().await;
-        (
-            context.app.gcx.clone(),
-            context.execution_scope.clone(),
-        )
+        (context.app.gcx.clone(), context.execution_scope.clone())
     };
     let filter = OutputFilter::no_limits();
     let checkout = command_checkout::resolve(ccx, args).await?;
@@ -204,11 +201,9 @@ pub(crate) async fn approval_request_without_cache(
         .workdir
         .or(get_active_project_path(gcx.clone()).await);
     let mut errors = Vec::new();
-    let env = crate::wiring::integrations::config::get_vars_for_replacements(
-        gcx.clone(),
-        &mut errors,
-    )
-    .await;
+    let env =
+        crate::wiring::integrations::config::get_vars_for_replacements(gcx.clone(), &mut errors)
+            .await;
     let policy = build_exec_request(
         gcx,
         CommandPolicyInput {
@@ -254,14 +249,7 @@ impl Tool for ToolShell {
         args: &HashMap<String, Value>,
     ) -> Result<(bool, Vec<ContextEnum>), String> {
         let prepare_span = perf_diagnostics::span(PerfComponent::ShellPrepare, None, None);
-        let (
-            gcx,
-            exec_registry,
-            abort_flag,
-            cancellation,
-            execution_scope,
-            chat_id,
-        ) = {
+        let (gcx, exec_registry, abort_flag, cancellation, execution_scope, chat_id) = {
             let ccx_lock = ccx.lock().await;
             (
                 ccx_lock.app.gcx.clone(),
@@ -314,12 +302,11 @@ impl Tool for ToolShell {
         }
 
         let mut error_log = Vec::new();
-        let env_variables =
-            crate::wiring::integrations::config::get_vars_for_replacements(
-                gcx.clone(),
-                &mut error_log,
-            )
-            .await;
+        let env_variables = crate::wiring::integrations::config::get_vars_for_replacements(
+            gcx.clone(),
+            &mut error_log,
+        )
+        .await;
         let output_filter = parsed.custom_filter.clone().unwrap_or(default_filter);
         let cwd = match parsed.workdir.clone() {
             Some(workdir) => Some(workdir),
@@ -626,8 +613,10 @@ impl Tool for ToolShell {
         let filtered_stdout = output_mini_postprocessing(&output_filter, &stdout);
         let filtered_stderr = output_mini_postprocessing(&output_filter, &stderr);
 
-        let mut out =
-            crate::wiring::integrations::config::format_cmdline_output(&filtered_stdout, &filtered_stderr);
+        let mut out = crate::wiring::integrations::config::format_cmdline_output(
+            &filtered_stdout,
+            &filtered_stderr,
+        );
         if !parsed.scope_warnings.is_empty() {
             out = format!("{}\n{}", parsed.scope_warnings.join("\n"), out);
         }
@@ -1263,7 +1252,10 @@ async fn resolve_shell_workdir(
 }
 
 #[cfg(all(windows, any(test, feature = "test-support")))]
-pub async fn configure_ci_powershell_cache(cache_dir: &std::path::Path, config_dir: &std::path::Path) {
+pub async fn configure_ci_powershell_cache(
+    cache_dir: &std::path::Path,
+    config_dir: &std::path::Path,
+) {
     if std::env::var_os("REFACT_TEST_WINDOWS_POWERSHELL_CACHE").as_deref()
         != Some(std::ffi::OsStr::new("true"))
     {
@@ -1274,9 +1266,12 @@ pub async fn configure_ci_powershell_cache(cache_dir: &std::path::Path, config_d
     // Its cold module scan takes longer than the tests' command deadline. Give these tests a
     // private copy through explicit shell configuration, not ambient environment passthrough.
     let cache_path = cache_dir.join("powershell-module-analysis-cache");
-    tokio::fs::copy(r"C:\PSModuleAnalysisCachePath\ModuleAnalysisCache", &cache_path)
-        .await
-        .expect("copy the verified Windows CI PowerShell cache");
+    tokio::fs::copy(
+        r"C:\PSModuleAnalysisCachePath\ModuleAnalysisCache",
+        &cache_path,
+    )
+    .await
+    .expect("copy the verified Windows CI PowerShell cache");
     let variables = serde_yaml::to_string(&HashMap::from([(
         "PSModuleAnalysisCachePath",
         cache_path.to_str().expect("UTF-8 Windows CI cache path"),
@@ -1358,44 +1353,75 @@ mod tests {
         let (gcx, ccx) = ccx_with_gcx_and_abort(None).await;
         let app = ccx.lock().await.app.clone();
         let session = Arc::new(AMutex::new(ChatSession::new("chat".into())));
-        app.chat.sessions.write().await.insert("chat".into(), session.clone());
+        app.chat
+            .sessions
+            .write()
+            .await
+            .insert("chat".into(), session.clone());
         let settings = CoordinationSettings::default();
         let store = Arc::new(CoordinationStore::open_in_memory(&settings).await.unwrap());
         let project = ProjectKey::new("shell-goal");
         let access = store.authorize(project);
         let key = WorkKey::goal("shell-goal");
-        let goal = store.import_goal_work(&access, &key, "chat", json!({"status":"active"}))
-            .await.unwrap();
+        let goal = store
+            .import_goal_work(&access, &key, "chat", json!({"status":"active"}))
+            .await
+            .unwrap();
         let leases = Arc::new(LeaseManager::new(store, access, "shell-engine", &settings).unwrap());
-        let (mut intent, authority) = LaunchIntent::claim_for_goal(
-            leases, key.run(1), goal.revision, "chat",
-        ).await.unwrap();
+        let (mut intent, authority) =
+            LaunchIntent::claim_for_goal(leases, key.run(1), goal.revision, "chat")
+                .await
+                .unwrap();
         intent.dispatched(now_ms()).await.unwrap();
         intent.acknowledged(now_ms()).await.unwrap();
         ccx.lock().await.goal_execution = Some(Arc::new(
             GoalExecution::capture(authority, &session, &*session.lock().await).unwrap(),
         ));
 
-        let background = ToolShell::default().tool_execute(
-            ccx.clone(), &"background".into(),
-            &args(vec![("command", json!(success_command())),
-                ("description", json!("Do not detach")), ("run_in_background", json!(true))]),
-        ).await.unwrap_err();
-        assert_eq!(background, "Durable goal attempts cannot detach shell execution");
+        let background = ToolShell::default()
+            .tool_execute(
+                ccx.clone(),
+                &"background".into(),
+                &args(vec![
+                    ("command", json!(success_command())),
+                    ("description", json!("Do not detach")),
+                    ("run_in_background", json!(true)),
+                ]),
+            )
+            .await
+            .unwrap_err();
+        assert_eq!(
+            background,
+            "Durable goal attempts cannot detach shell execution"
+        );
 
-        let (_, messages) = TEST_FOREGROUND_WINDOW.scope(Duration::from_millis(1),
-            ToolShell::default().tool_execute(
-                ccx, &"foreground".into(),
-                &args(vec![("command", json!(success_command())),
-                    ("description", json!("Wait to completion")), ("timeout", json!(10))]),
-            )).await.unwrap();
+        let (_, messages) = TEST_FOREGROUND_WINDOW
+            .scope(
+                Duration::from_millis(1),
+                ToolShell::default().tool_execute(
+                    ccx,
+                    &"foreground".into(),
+                    &args(vec![
+                        ("command", json!(success_command())),
+                        ("description", json!("Wait to completion")),
+                        ("timeout", json!(10)),
+                    ]),
+                ),
+            )
+            .await
+            .unwrap();
         let message = only_chat_message(messages);
         assert_eq!(exec(&message)["status"], "exited");
         assert_ne!(exec(&message)["detached"], true);
-        assert!(gcx.exec_registry.list(crate::exec::ExecProcessFilter {
-            chat_id: Some("chat".into()), status: Some(crate::exec::ExecStatusKind::Running),
-            ..Default::default()
-        }).await.is_empty());
+        assert!(gcx
+            .exec_registry
+            .list(crate::exec::ExecProcessFilter {
+                chat_id: Some("chat".into()),
+                status: Some(crate::exec::ExecStatusKind::Running),
+                ..Default::default()
+            })
+            .await
+            .is_empty());
         intent.terminal(now_ms()).await.unwrap();
     }
 

@@ -489,9 +489,11 @@ async fn compression_fixture() -> (
     *gcx.documents_state.workspace_folders.lock().unwrap() = vec![root.clone()];
     commit_project_registry(&gcx, &root).await;
     let scope = ModeScope::Project(root);
-    assert!(committed_subagent_config(&gcx, &scope, "mode_transition", None)
-        .await
-        .is_some());
+    assert!(
+        committed_subagent_config(&gcx, &scope, "mode_transition", None)
+            .await
+            .is_some()
+    );
     (dir, gcx, scope)
 }
 
@@ -516,8 +518,22 @@ async fn automatic_compression_uses_only_the_latest_fresh_provider_usage() {
         ("below default cap", None, 35_000, true, false, false),
         ("reply crosses cap", Some(30_000), 29_800, true, false, true),
         ("exactly at cap", Some(30_000), 29_600, true, false, false),
-        ("only local estimate crosses cap", Some(2_000), 1_000, true, false, false),
-        ("no usage on latest reply", Some(2_000), 31_000, false, false, false),
+        (
+            "only local estimate crosses cap",
+            Some(2_000),
+            1_000,
+            true,
+            false,
+            false,
+        ),
+        (
+            "no usage on latest reply",
+            Some(2_000),
+            31_000,
+            false,
+            false,
+            false,
+        ),
     ] {
         let (_dir, gcx, scope) = compression_fixture().await;
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -581,7 +597,11 @@ async fn automatic_compression_uses_only_the_latest_fresh_provider_usage() {
             let last_reply = s.messages.last().unwrap().message_id.clone();
             s.confirm_provider_usage(&last_reply);
         }
-        let mut current = msg("current", "user", "PENDING-ONLY: Continue the current task.");
+        let mut current = msg(
+            "current",
+            "user",
+            "PENDING-ONLY: Continue the current task.",
+        );
         current.preserve = Some(true);
         s.add_message(current);
         s.provider_usage_stale = stale;
@@ -617,7 +637,14 @@ async fn automatic_compression_uses_only_the_latest_fresh_provider_usage() {
         if compacts {
             let active = active_context(&session.messages).unwrap();
             let carried = active.messages.last().unwrap();
-            assert_eq!(active.messages.iter().filter(|m| m.content.content_text_only().contains("PENDING-ONLY")).count(), 1);
+            assert_eq!(
+                active
+                    .messages
+                    .iter()
+                    .filter(|m| m.content.content_text_only().contains("PENDING-ONLY"))
+                    .count(),
+                1
+            );
             assert_eq!(carried.message_id, pending.message_id);
             assert_eq!(
                 carried.content.content_text_only(),
@@ -638,7 +665,8 @@ async fn check_automatic_compression(scenario: AnalyzerScenario) {
     let primary = "test-primary/compaction";
     let fallback = "test-fallback/compaction";
     let rejected_then_lost = matches!(scenario, AnalyzerScenario::ContextRejectedThenLost);
-    let delivery_lost = matches!(scenario, AnalyzerScenario::LostBeforeAlternate) || rejected_then_lost;
+    let delivery_lost =
+        matches!(scenario, AnalyzerScenario::LostBeforeAlternate) || rejected_then_lost;
     let denied = matches!(scenario, AnalyzerScenario::DeniedFallback { .. });
     let primary_window = if delivery_lost { 8192 } else { 2048 };
     let mut caps = CodeAssistantCaps::default();
@@ -672,21 +700,26 @@ async fn check_automatic_compression(scenario: AnalyzerScenario) {
     .await;
 
     if denied {
-        crate::privacy::save_privacy_policy(gcx.clone(), refact_privacy::PrivacyPolicy {
-            zones: vec![
-                refact_privacy::Zone {
-                    name: "restricted".into(),
-                    patterns: vec!["analyzer-private.txt".into()],
-                    send_to: vec!["test-primary".into()],
-                },
-                refact_privacy::Zone {
-                    name: "normal".into(),
-                    patterns: vec!["*".into()],
-                    send_to: vec!["*".into()],
-                },
-            ],
-            ..Default::default()
-        }).await.unwrap();
+        crate::privacy::save_privacy_policy(
+            gcx.clone(),
+            refact_privacy::PrivacyPolicy {
+                zones: vec![
+                    refact_privacy::Zone {
+                        name: "restricted".into(),
+                        patterns: vec!["analyzer-private.txt".into()],
+                        send_to: vec!["test-primary".into()],
+                    },
+                    refact_privacy::Zone {
+                        name: "normal".into(),
+                        patterns: vec!["*".into()],
+                        send_to: vec!["*".into()],
+                    },
+                ],
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
     }
     let mut s = ChatSession::new("auto-compaction-analyzer-fallback".into());
     s.thread.model = primary.into();
@@ -715,9 +748,16 @@ async fn check_automatic_compression(scenario: AnalyzerScenario) {
     let last_reply_id = last_reply.message_id.clone();
     s.confirm_provider_usage(&last_reply_id);
     if rejected_then_lost || matches!(scenario, AnalyzerScenario::ContextRejectedThenRetried) {
-        s.add_message(msg("prunable", "context_file", &"File context. ".repeat(1024)));
+        s.add_message(msg(
+            "prunable",
+            "context_file",
+            &"File context. ".repeat(1024),
+        ));
     }
-    if let AnalyzerScenario::DeniedFallback { launch_source } = scenario {
+    if let AnalyzerScenario::DeniedFallback {
+        launch_source,
+    } = scenario
+    {
         let mut file = msg("source-file", "context_file", "File context.");
         let name = "analyzer-private.txt";
         if launch_source {
@@ -726,12 +766,13 @@ async fn check_automatic_compression(scenario: AnalyzerScenario) {
                 serde_json::json!({"type": "task_doc", "path": name}),
             );
         } else {
-            file.content = crate::call_validation::ChatContent::ContextFiles(vec![
-                serde_json::from_value(serde_json::json!({
-                    "file_name": name, "file_content": "File context.", "line1": 1, "line2": 1,
-                }))
-                .unwrap(),
-            ]);
+            file.content =
+                crate::call_validation::ChatContent::ContextFiles(vec![serde_json::from_value(
+                    serde_json::json!({
+                        "file_name": name, "file_content": "File context.", "line1": 1, "line2": 1,
+                    }),
+                )
+                .unwrap()]);
         }
         file.preserve = Some(true);
         s.add_message(file);
@@ -754,9 +795,16 @@ async fn check_automatic_compression(scenario: AnalyzerScenario) {
     let (responses, expected_calls) = match scenario {
         AnalyzerScenario::ContextRejectedThenRetried => (vec![context_rejection, answer], 2),
         AnalyzerScenario::LostBeforeAlternate => (vec![(200, None, ""), answer], 1),
-        AnalyzerScenario::ContextRejectedThenLost => (vec![context_rejection, (200, None, ""), answer], 2),
-        AnalyzerScenario::DeniedFallback { .. } => (
-            vec![(401, None, r#"{"error":{"message":"not authorized"}}"#), answer],
+        AnalyzerScenario::ContextRejectedThenLost => {
+            (vec![context_rejection, (200, None, ""), answer], 2)
+        }
+        AnalyzerScenario::DeniedFallback {
+            ..
+        } => (
+            vec![
+                (401, None, r#"{"error":{"message":"not authorized"}}"#),
+                answer,
+            ],
             1,
         ),
     };
@@ -783,9 +831,13 @@ async fn check_automatic_compression(scenario: AnalyzerScenario) {
             );
         }
         if delivery_lost {
-            assert_eq!(session.runtime.error.as_deref(), Some(concat!(
-                "Context rebuild failed: ", "Provider delivery is unknown; generation interrupted",
-            )));
+            assert_eq!(
+                session.runtime.error.as_deref(),
+                Some(concat!(
+                    "Context rebuild failed: ",
+                    "Provider delivery is unknown; generation interrupted",
+                ))
+            );
         }
         assert!(!session
             .messages
@@ -858,7 +910,9 @@ async fn apply_proceeds_past_live_question_and_abandoned_call_without_mutating_h
 #[serial_test::serial(coordination_metrics, runtime_settings)]
 async fn model_contract_migration_keeps_pending_input_and_retries_without_replaying_tools() {
     use crate::caps::{BaseModelRecord, ChatModelRecord, CodeAssistantCaps};
-    use crate::chat::trajectories::{load_trajectory_for_chat, save_trajectory_snapshot, trajectory_snapshot_from_session};
+    use crate::chat::trajectories::{
+        load_trajectory_for_chat, save_trajectory_snapshot, trajectory_snapshot_from_session,
+    };
     use crate::llm::WireFormat;
     use refact_chat_api::CURRENT_MODEL_CONTRACT_VERSION;
     use tokio::io::AsyncWriteExt;
@@ -868,23 +922,29 @@ async fn model_contract_migration_keeps_pending_input_and_retries_without_replay
     let address = listener.local_addr().unwrap();
     let model = "test/contract-migration";
     let mut caps = CodeAssistantCaps::default();
-    caps.chat_models.insert(model.into(), Arc::new(ChatModelRecord {
-        base: BaseModelRecord {
-            id: model.into(),
-            name: model.into(),
-            endpoint: format!("http://{address}/v1/chat/completions"),
-            wire_format: WireFormat::OpenaiChatCompletions,
-            tokenizer: "fake".into(),
-            n_ctx: 32_768,
+    caps.chat_models.insert(
+        model.into(),
+        Arc::new(ChatModelRecord {
+            base: BaseModelRecord {
+                id: model.into(),
+                name: model.into(),
+                endpoint: format!("http://{address}/v1/chat/completions"),
+                wire_format: WireFormat::OpenaiChatCompletions,
+                tokenizer: "fake".into(),
+                n_ctx: 32_768,
+                ..Default::default()
+            },
+            max_output_tokens: Some(256),
             ..Default::default()
-        },
-        max_output_tokens: Some(256),
-        ..Default::default()
-    }));
+        }),
+    );
     caps.defaults.chat_default_model = model.into();
     crate::global_context::tests::install_stamped_caps(
-        &gcx, Arc::new(caps), chrono::Utc::now().timestamp() as u64,
-    ).await;
+        &gcx,
+        Arc::new(caps),
+        chrono::Utc::now().timestamp() as u64,
+    )
+    .await;
 
     let mut session = ChatSession::new("legacy-model-contract-fixture".into());
     session.thread.model = model.into();
@@ -895,19 +955,48 @@ async fn model_contract_migration_keeps_pending_input_and_retries_without_replay
     session.thread.allow_skills_tools = false;
     session.thread.auto_approve_editing_tools = true;
     let mut old_summary = msg("legacy-summary", "user", "Old summarized notes");
-    old_summary.extra.insert("compression".into(), serde_json::json!({"kind":"llm_segment_summary"}));
-    let request = msg("pending", "user", "  Use the already completed result.
-Do not run it again.  ");
-    let handled_call = assistant_calls("pending-call", "Obtaining previous result", vec![call("call-1", "cat")]);
-    let handled_result = result("pending-result", "call-1", "Exact previously completed tool result");
+    old_summary.extra.insert(
+        "compression".into(),
+        serde_json::json!({"kind":"llm_segment_summary"}),
+    );
+    let request = msg(
+        "pending",
+        "user",
+        "  Use the already completed result.
+Do not run it again.  ",
+    );
+    let handled_call = assistant_calls(
+        "pending-call",
+        "Obtaining previous result",
+        vec![call("call-1", "cat")],
+    );
+    let handled_result = result(
+        "pending-result",
+        "call-1",
+        "Exact previously completed tool result",
+    );
     let mut wake = crate::chat::internal_roles::event(
         crate::chat::internal_roles::EventSubkind::SystemNotice,
-        "agents.notice", serde_json::json!({}), "Worker completed; continue with its result.",
+        "agents.notice",
+        serde_json::json!({}),
+        "Worker completed; continue with its result.",
     );
     wake.message_id = "child-wake".into();
-    let mut attachment = msg("selected-file", "context_file", "Exact selected file contents");
+    let mut attachment = msg(
+        "selected-file",
+        "context_file",
+        "Exact selected file contents",
+    );
     attachment.tool_call_id = "manual_memory_enrichment".into();
-    for message in [msg("old-system", "system", "Old dynamic governed head"), old_summary, handled_call.clone(), handled_result.clone(), attachment.clone(), request.clone(), wake.clone()] {
+    for message in [
+        msg("old-system", "system", "Old dynamic governed head"),
+        old_summary,
+        handled_call.clone(),
+        handled_result.clone(),
+        attachment.clone(),
+        request.clone(),
+        wake.clone(),
+    ] {
         session.add_message(message);
     }
     let raw = session.messages.clone();
@@ -916,16 +1005,30 @@ Do not run it again.  ");
 
     // An authentication failure must not mark the trajectory converted or rewrite its log.
     let (calls, failure_server) = super::generation_retry_tests::serve_statuses_keeping_listener(
-        listener, vec![(401, None, r#"{"error":{"message":"not authorized"}}"#)],
-    ).await;
-    let failure = tokio::time::timeout(std::time::Duration::from_secs(15),
-        migrate_model_contract_if_needed(gcx.clone(), &session)).await.unwrap().unwrap_err();
-    assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 1, "{failure}");
+        listener,
+        vec![(401, None, r#"{"error":{"message":"not authorized"}}"#)],
+    )
+    .await;
+    let failure = tokio::time::timeout(
+        std::time::Duration::from_secs(15),
+        migrate_model_contract_if_needed(gcx.clone(), &session),
+    )
+    .await
+    .unwrap()
+    .unwrap_err();
+    assert_eq!(
+        calls.load(std::sync::atomic::Ordering::SeqCst),
+        1,
+        "{failure}"
+    );
     let listener = failure_server.await.unwrap();
     {
         let locked = session.lock().await;
         assert_eq!(locked.thread.model_contract_version, 0);
-        assert_eq!(serde_json::to_vec(&locked.messages).unwrap(), original_bytes);
+        assert_eq!(
+            serde_json::to_vec(&locked.messages).unwrap(),
+            original_bytes
+        );
         assert!(!compression_attempt_active(&locked));
     }
 
@@ -942,57 +1045,126 @@ Do not run it again.  ");
         socket.write_all(response.as_bytes()).await.unwrap();
         body
     });
-    tokio::time::timeout(std::time::Duration::from_secs(15),
-        migrate_model_contract_if_needed(gcx.clone(), &session)).await.unwrap().unwrap();
+    tokio::time::timeout(
+        std::time::Duration::from_secs(15),
+        migrate_model_contract_if_needed(gcx.clone(), &session),
+    )
+    .await
+    .unwrap()
+    .unwrap();
     let body = success_server.await.unwrap();
-    let analyzer_text = body["messages"].as_array().unwrap().iter()
+    let analyzer_text = body["messages"]
+        .as_array()
+        .unwrap()
+        .iter()
         .flat_map(|message| match &message["content"] {
             serde_json::Value::String(text) => vec![text.as_str()],
-            serde_json::Value::Array(parts) => parts.iter()
-                .filter_map(|part| part["text"].as_str()).collect(),
+            serde_json::Value::Array(parts) => parts
+                .iter()
+                .filter_map(|part| part["text"].as_str())
+                .collect(),
             _ => Vec::new(),
-        }).collect::<Vec<_>>().join("\n");
-    assert!(analyzer_text.contains("Use the already completed result."), "{analyzer_text}");
+        })
+        .collect::<Vec<_>>()
+        .join("\n");
+    assert!(
+        analyzer_text.contains("Use the already completed result."),
+        "{analyzer_text}"
+    );
     assert!(analyzer_text.contains("Exact previously completed tool result"));
     assert!(analyzer_text.contains("Legacy summary — lossy historical context"));
 
     let startup = {
         let locked = session.lock().await;
         let active = active_context(&locked.messages).unwrap().messages;
-        let startup = crate::ext::skill_activation::StartupWorkflow::from_preamble("review", &active)
-            .expect("migrated Review selects the shipped workflow");
+        let startup =
+            crate::ext::skill_activation::StartupWorkflow::from_preamble("review", &active)
+                .expect("migrated Review selects the shipped workflow");
         assert_eq!(startup.id(), "builtin:workflow:refact-workflow-review");
-        assert!(active.iter().any(|message| message.role == "cd_instruction"));
+        assert!(active
+            .iter()
+            .any(|message| message.role == "cd_instruction"));
         startup
     };
     let app = crate::app_state::AppState::from_gcx(gcx.clone()).await;
-    crate::ext::skill_activation::refresh_chat_skills_for_generation(&app, &session, Some(startup), Some(model)).await;
+    crate::ext::skill_activation::refresh_chat_skills_for_generation(
+        &app,
+        &session,
+        Some(startup),
+        Some(model),
+    )
+    .await;
     let snapshot = {
         let locked = session.lock().await;
-        assert_eq!(locked.thread.model_contract_version, CURRENT_MODEL_CONTRACT_VERSION);
-        assert_eq!(locked.thread.primary_skill(), Some("builtin:workflow:refact-workflow-review"));
+        assert_eq!(
+            locked.thread.model_contract_version,
+            CURRENT_MODEL_CONTRACT_VERSION
+        );
+        assert_eq!(
+            locked.thread.primary_skill(),
+            Some("builtin:workflow:refact-workflow-review")
+        );
         assert!(locked.thread.auto_approve_editing_tools);
         assert!(!locked.thread.allow_mcp_tools && !locked.thread.allow_skills_tools);
-        assert_eq!(serde_json::to_vec(&locked.messages[..raw.len()]).unwrap(), original_bytes);
+        assert_eq!(
+            serde_json::to_vec(&locked.messages[..raw.len()]).unwrap(),
+            original_bytes
+        );
         let active = active_context(&locked.messages).unwrap().messages;
         assert_eq!(active[0].role, "system");
-        assert_eq!(active[0].content.content_text_only(), crate::chat::prompts::BASE_SYSTEM_PROMPT);
+        assert_eq!(
+            active[0].content.content_text_only(),
+            crate::chat::prompts::BASE_SYSTEM_PROMPT
+        );
         for carried in [&handled_call, &handled_result, &attachment, &request, &wake] {
-            let copies: Vec<_> = active.iter().filter(|m| m.message_id == carried.message_id).collect();
+            let copies: Vec<_> = active
+                .iter()
+                .filter(|m| m.message_id == carried.message_id)
+                .collect();
             assert_eq!(copies.len(), 1);
-            assert_eq!(serde_json::to_value(copies[0]).unwrap(), serde_json::to_value(carried).unwrap());
+            assert_eq!(
+                serde_json::to_value(copies[0]).unwrap(),
+                serde_json::to_value(carried).unwrap()
+            );
         }
-        assert_eq!(active.iter().filter(|m| m.content.content_text_only().contains("Use the already completed result.")).count(), 1);
-        assert_eq!(active.iter().filter(|m| m.content.content_text_only().contains("Exact previously completed tool result")).count(), 1);
+        assert_eq!(
+            active
+                .iter()
+                .filter(|m| m
+                    .content
+                    .content_text_only()
+                    .contains("Use the already completed result."))
+                .count(),
+            1
+        );
+        assert_eq!(
+            active
+                .iter()
+                .filter(|m| m
+                    .content
+                    .content_text_only()
+                    .contains("Exact previously completed tool result"))
+                .count(),
+            1
+        );
         trajectory_snapshot_from_session(&locked)
     };
     let version = snapshot.version;
     let chat_id = snapshot.chat_id.clone();
-    save_trajectory_snapshot(gcx.clone(), snapshot).await.unwrap();
-    let reloaded = load_trajectory_for_chat(gcx.clone(), &chat_id).await.unwrap();
-    assert_eq!(reloaded.thread.model_contract_version, CURRENT_MODEL_CONTRACT_VERSION);
+    save_trajectory_snapshot(gcx.clone(), snapshot)
+        .await
+        .unwrap();
+    let reloaded = load_trajectory_for_chat(gcx.clone(), &chat_id)
+        .await
+        .unwrap();
+    assert_eq!(
+        reloaded.thread.model_contract_version,
+        CURRENT_MODEL_CONTRACT_VERSION
+    );
     assert!(!reloaded.thread.allow_mcp_tools && !reloaded.thread.allow_skills_tools);
-    migrate_model_contract_if_needed(gcx, &session).await.unwrap();
+    migrate_model_contract_if_needed(gcx, &session)
+        .await
+        .unwrap();
     assert_eq!(session.lock().await.trajectory_version, version);
 }
 
@@ -1002,13 +1174,36 @@ async fn model_contract_migration_rejects_live_streams_and_unowned_runner_leases
     let mut session = ChatSession::new("model-contract-runner-lease".into());
     session.thread.model_contract_version = 0;
     session.set_runtime_state(SessionState::Generating, None);
-    session.runner_lease = Some(("owner".into(), Arc::new(std::sync::atomic::AtomicBool::new(false))));
+    session.runner_lease = Some((
+        "owner".into(),
+        Arc::new(std::sync::atomic::AtomicBool::new(false)),
+    ));
     let session = Arc::new(Mutex::new(session));
-    assert_eq!(migrate_model_contract_if_needed(gcx.clone(), &session).await.unwrap_err(), SKIP_NOT_IDLE);
-    assert_eq!(migrate_runner_model_contract_if_needed(gcx.clone(), &session, "other").await.unwrap_err(), SKIP_NOT_IDLE);
+    assert_eq!(
+        migrate_model_contract_if_needed(gcx.clone(), &session)
+            .await
+            .unwrap_err(),
+        SKIP_NOT_IDLE
+    );
+    assert_eq!(
+        migrate_runner_model_contract_if_needed(gcx.clone(), &session, "other")
+            .await
+            .unwrap_err(),
+        SKIP_NOT_IDLE
+    );
     // The owner passed boundary admission: this empty fixture now fails for content, not lifecycle state.
-    assert_eq!(migrate_runner_model_contract_if_needed(gcx.clone(), &session, "owner").await.unwrap_err(), SKIP_PENDING_TOOLS);
+    assert_eq!(
+        migrate_runner_model_contract_if_needed(gcx.clone(), &session, "owner")
+            .await
+            .unwrap_err(),
+        SKIP_PENDING_TOOLS
+    );
     session.lock().await.draft_message = Some(msg("draft", "assistant", "Active draft"));
-    assert_eq!(migrate_runner_model_contract_if_needed(gcx, &session, "owner").await.unwrap_err(), SKIP_NOT_IDLE);
+    assert_eq!(
+        migrate_runner_model_contract_if_needed(gcx, &session, "owner")
+            .await
+            .unwrap_err(),
+        SKIP_NOT_IDLE
+    );
     assert_eq!(session.lock().await.thread.model_contract_version, 0);
 }

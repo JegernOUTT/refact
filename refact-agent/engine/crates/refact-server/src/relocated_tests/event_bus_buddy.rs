@@ -40,9 +40,9 @@ async fn router(token: Option<&str>) -> (Router, tempfile::TempDir) {
 }
 
 fn loopback(mut request: Request<Body>) -> Request<Body> {
-    request
-        .extensions_mut()
-        .insert(ConnectInfo("127.0.0.1:9".parse::<std::net::SocketAddr>().unwrap()));
+    request.extensions_mut().insert(ConnectInfo(
+        "127.0.0.1:9".parse::<std::net::SocketAddr>().unwrap(),
+    ));
     request
 }
 
@@ -80,7 +80,9 @@ async fn control(
     }
     router
         .clone()
-        .oneshot(loopback(request.body(Body::from(wire.to_string())).unwrap()))
+        .oneshot(loopback(
+            request.body(Body::from(wire.to_string())).unwrap(),
+        ))
         .await
         .unwrap()
         .status()
@@ -130,7 +132,13 @@ async fn buddy_topics_authorize_only_the_authenticated_workers_own_project_with_
             scope
         };
         let cases = [
-            (Some(TOKEN), "http://localhost", own(json!({})), StatusCode::OK, "own project"),
+            (
+                Some(TOKEN),
+                "http://localhost",
+                own(json!({})),
+                StatusCode::OK,
+                "own project",
+            ),
             (
                 Some(TOKEN),
                 "http://localhost",
@@ -166,7 +174,13 @@ async fn buddy_topics_authorize_only_the_authenticated_workers_own_project_with_
                 StatusCode::FORBIDDEN,
                 "wrong credential",
             ),
-            (None, "http://localhost", own(json!({})), StatusCode::FORBIDDEN, "no credential"),
+            (
+                None,
+                "http://localhost",
+                own(json!({})),
+                StatusCode::FORBIDDEN,
+                "no credential",
+            ),
         ];
         for (n, (auth, origin, scope, expected, why)) in cases.into_iter().enumerate() {
             let key = json!({"topic": topic.name(), "scope": scope});
@@ -208,9 +222,15 @@ async fn the_daemon_broker_cannot_read_the_operator_privileged_buddy_topics() {
             topic.name()
         );
     }
-    assert!(refact_lsp::event_bus::buddy_broker_denied(Topic::BuddySupervision));
-    assert!(refact_lsp::event_bus::buddy_broker_denied(Topic::BuddyEditorial));
-    assert!(!refact_lsp::event_bus::buddy_broker_denied(Topic::BuddyApprovals));
+    assert!(refact_lsp::event_bus::buddy_broker_denied(
+        Topic::BuddySupervision
+    ));
+    assert!(refact_lsp::event_bus::buddy_broker_denied(
+        Topic::BuddyEditorial
+    ));
+    assert!(!refact_lsp::event_bus::buddy_broker_denied(
+        Topic::BuddyApprovals
+    ));
 }
 
 #[tokio::test]

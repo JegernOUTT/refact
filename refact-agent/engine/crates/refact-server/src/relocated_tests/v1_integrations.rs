@@ -32,10 +32,9 @@ async fn v1_integrations_delete_removes_live_session_and_cached_tools() {
         .lock()
         .await
         .insert(key.clone(), Arc::new(Mutex::new(Box::new(session))));
-    let tool = serde_json::from_value(
-        serde_json::json!({"name":"read", "inputSchema":{"type":"object"}}),
-    )
-    .unwrap();
+    let tool =
+        serde_json::from_value(serde_json::json!({"name":"read", "inputSchema":{"type":"object"}}))
+            .unwrap();
     crate::integrations::mcp::integr_mcp_common::tool_catalog_cache_store(&key, &[tool]);
     assert!(gcx.integration_sessions.lock().await.contains_key(&key));
     let before =
@@ -59,9 +58,7 @@ async fn v1_integrations_delete_removes_live_session_and_cached_tools() {
     assert_eq!(response.status(), StatusCode::OK);
     assert!(!path.exists());
     assert!(!gcx.integration_sessions.lock().await.contains_key(&key));
-    assert!(
-        crate::integrations::mcp::integr_mcp_common::tool_catalog_cache_get(&key).is_none()
-    );
+    assert!(crate::integrations::mcp::integr_mcp_common::tool_catalog_cache_get(&key).is_none());
     let after = crate::http::routers::v1::privacy::handle_v1_privacy_policy_get(State(app))
         .await
         .unwrap()

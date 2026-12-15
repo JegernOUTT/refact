@@ -364,7 +364,12 @@ pub async fn prepare_readiness(
                 return Err("Review binding changed during readiness".into());
             }
             let model = super::service::chat_model(app, chat_id).await?;
-            super::context::check_candidate_paths(app, &model, &current.candidate, Some(&current.worktree))?;
+            super::context::check_candidate_paths(
+                app,
+                &model,
+                &current.candidate,
+                Some(&current.worktree),
+            )?;
             super::context::publish_binding_checked(
                 app,
                 chat_id,
@@ -692,7 +697,9 @@ pub async fn prepare_readiness(
                             invalidating = closed
                                 || abandoned.load(Ordering::Acquire)
                                 || stopped.is_cancelled()
-                                || cancellation.as_ref().is_some_and(|token| token.is_cancelled())
+                                || cancellation
+                                    .as_ref()
+                                    .is_some_and(|token| token.is_cancelled())
                                 || Instant::now() >= deadline
                                 || !entry.identity.matches(&s);
                         }
@@ -770,10 +777,17 @@ async fn build_batch(
         if cancel.load(Ordering::Acquire) {
             return Err("Review readiness cancelled".into());
         }
-        super::context::check_candidate_paths(&app, &model, &checked_binding.candidate, Some(&checked_binding.worktree))
+        super::context::check_candidate_paths(
+            &app,
+            &model,
+            &checked_binding.candidate,
+            Some(&checked_binding.worktree),
+        )
     })
     .await?;
-    Ok(Batch { binding })
+    Ok(Batch {
+        binding,
+    })
 }
 
 #[cfg(test)]
@@ -934,19 +948,11 @@ mod tests {
             .all(|entry| entry.cancel.is_none()));
         drop(submitting);
         release.send(()).unwrap();
-        tokio::time::timeout(
-            Duration::from_secs(10),
-            registry(&app.gcx).shutdown(),
-        )
-        .await
-        .unwrap()
-        .unwrap();
-        assert!(registry(&app.gcx)
-            .state
-            .lock()
+        tokio::time::timeout(Duration::from_secs(10), registry(&app.gcx).shutdown())
+            .await
             .unwrap()
-            .entries
-            .is_empty());
+            .unwrap();
+        assert!(registry(&app.gcx).state.lock().unwrap().entries.is_empty());
         app.runtime.tool_jobs.shutdown().await;
     }
 
@@ -962,13 +968,7 @@ mod tests {
         tokio::time::timeout(Duration::from_secs(10), async {
             loop {
                 assert!(futures::poll!(&mut submitting).is_pending());
-                if !registry(&app.gcx)
-                    .state
-                    .lock()
-                    .unwrap()
-                    .entries
-                    .is_empty()
-                {
+                if !registry(&app.gcx).state.lock().unwrap().entries.is_empty() {
                     break;
                 }
                 tokio::task::yield_now().await;
@@ -1002,36 +1002,20 @@ mod tests {
         let mut shutdown = Box::pin(readiness.shutdown());
         assert!(futures::poll!(&mut shutdown).is_pending());
         drop(shutdown);
-        assert_eq!(
-            registry(&app.gcx)
-                .state
-                .lock()
-                .unwrap()
-                .owners
-                .len(),
-            1
-        );
+        assert_eq!(registry(&app.gcx).state.lock().unwrap().owners.len(), 1);
         reply_release.send(()).unwrap();
         release.send(()).unwrap();
-        tokio::time::timeout(
-            Duration::from_secs(10),
-            registry(&app.gcx).shutdown(),
-        )
-        .await
-        .unwrap()
-        .unwrap();
+        tokio::time::timeout(Duration::from_secs(10), registry(&app.gcx).shutdown())
+            .await
+            .unwrap()
+            .unwrap();
         drop(
             tokio::time::timeout(Duration::from_secs(10), transition)
                 .await
                 .unwrap()
                 .unwrap(),
         );
-        assert!(registry(&app.gcx)
-            .state
-            .lock()
-            .unwrap()
-            .entries
-            .is_empty());
+        assert!(registry(&app.gcx).state.lock().unwrap().entries.is_empty());
         app.runtime.tool_jobs.shutdown().await;
     }
 
@@ -1060,12 +1044,7 @@ mod tests {
             .await
             .unwrap()
             .unwrap();
-        assert!(registry(&app.gcx)
-            .state
-            .lock()
-            .unwrap()
-            .owners
-            .is_empty());
+        assert!(registry(&app.gcx).state.lock().unwrap().owners.is_empty());
         app.runtime.tool_jobs.shutdown().await;
     }
 
@@ -1073,16 +1052,25 @@ mod tests {
     async fn ready_review_releases_its_lease_on_a_new_message_without_clock_advance() {
         let (_temp, app) = drop_fixture().await;
         let key: Key = ("drop-v14".into(), "frontier-change".into());
-        let receipt = prepare_readiness(&app, &key.0, &key.1).await.unwrap().unwrap();
-        wait_for_readiness(&app, &key.0, &receipt, &key.1).await.unwrap();
+        let receipt = prepare_readiness(&app, &key.0, &key.1)
+            .await
+            .unwrap()
+            .unwrap();
+        wait_for_readiness(&app, &key.0, &receipt, &key.1)
+            .await
+            .unwrap();
         let registry = registry(&app.gcx);
         assert!(registry.state.lock().unwrap().entries[&key].lease.is_some());
         let session = app.chat.sessions.read().await.get(&key.0).cloned().unwrap();
         tokio::time::pause();
         let before = Instant::now();
-        session.lock().await.add_message(crate::call_validation::ChatMessage::new(
-            "user".into(), "a newer request".into(),
-        ));
+        session
+            .lock()
+            .await
+            .add_message(crate::call_validation::ChatMessage::new(
+                "user".into(),
+                "a newer request".into(),
+            ));
         tokio::time::timeout(Duration::from_secs(5), async {
             loop {
                 let changed = registry.changed.notified();
@@ -1093,7 +1081,9 @@ mod tests {
                 }
                 changed.await;
             }
-        }).await.unwrap();
+        })
+        .await
+        .unwrap();
         assert_eq!(Instant::now(), before);
         registry.shutdown().await.unwrap();
         app.runtime.tool_jobs.shutdown().await;

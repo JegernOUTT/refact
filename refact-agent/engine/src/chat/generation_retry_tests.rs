@@ -65,11 +65,17 @@ async fn run_generation_with_admission(
         // introducing queue, enrichment, title or hook requests into the POST oracle.
         let caps = app.gcx.caps_state.read().await.caps.clone().unwrap();
         let mut session = session_arc.lock().await;
-        let mut pin = super::handlers::instant_settings::SendPin::admit(&session, "scoped-http-send");
+        let mut pin =
+            super::handlers::instant_settings::SendPin::admit(&session, "scoped-http-send");
         pin.refresh_before_preparation(&session, Ok(caps));
         assert_eq!(pin.settings.model_id, session.thread.model);
         session.attach_send_dispatch(pin);
-        assert!(session.settings.get_mut().unwrap().awaiting_dispatch.is_some());
+        assert!(session
+            .settings
+            .get_mut()
+            .unwrap()
+            .awaiting_dispatch
+            .is_some());
     }
     let task = tasks.track(tokio::spawn(start_generation(app, session_arc.clone())));
     tokio::time::timeout(SAFETY_TIMEOUT, task)
@@ -128,11 +134,19 @@ async fn check_smaller_retry(rejection: (u16, &str)) {
     };
     tokio::time::timeout(SAFETY_TIMEOUT, async {
         tokio::join!(provider, start_generation(app, session.clone()));
-    }).await.unwrap();
+    })
+    .await
+    .unwrap();
     let live = session.lock().await;
     assert_eq!(live.runtime.error, None);
-    assert!(live.messages.iter().any(|m| m.content.content_text_only() == large));
-    assert_eq!(live.messages.last().unwrap().content.content_text_only(), "Recovered reply");
+    assert!(live
+        .messages
+        .iter()
+        .any(|m| m.content.content_text_only() == large));
+    assert_eq!(
+        live.messages.last().unwrap().content.content_text_only(),
+        "Recovered reply"
+    );
 }
 
 #[tokio::test]
@@ -404,11 +418,15 @@ async fn cold_generation_uses_local_caps_while_provider_discovery_is_held() {
     let chat_address = chat_listener.local_addr().unwrap();
     let (hits, chat_server) = serve_statuses(
         chat_listener,
-        vec![(200, None, concat!(
+        vec![(
+            200,
+            None,
+            concat!(
             "data: {\"choices\":[{\"index\":0,\"delta\":{\"content\":\"cold start worked\"}}]}\n\n",
             "data: {\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"stop\"}]}\n\n",
             "data: [DONE]\n\n",
-        ))],
+        ),
+        )],
     )
     .await;
     let chat_server = tasks.track(chat_server);
@@ -464,7 +482,9 @@ async fn cold_generation_uses_local_caps_while_provider_discovery_is_held() {
         }));
     }
 
-    crate::yaml_configs::customization_registry::get_project_registry(gcx.clone()).await.unwrap();
+    crate::yaml_configs::customization_registry::get_project_registry(gcx.clone())
+        .await
+        .unwrap();
     let chat_id = "cold-start-local-caps".to_string();
     let mut session = ChatSession::new(chat_id.clone());
     session.thread.model = "test/generation-retry".to_string();
@@ -477,14 +497,24 @@ async fn cold_generation_uses_local_caps_while_provider_discovery_is_held() {
         ..Default::default()
     });
     let session_arc = Arc::new(AMutex::new(session));
-    app.chat.sessions.write().await.insert(chat_id, session_arc.clone());
+    app.chat
+        .sessions
+        .write()
+        .await
+        .insert(chat_id, session_arc.clone());
 
     // This startup publication must not seed CapsState or claim full discovery.
-    app.gcx.caps_state.write().await.models_dev_startup_refresh_attempted = true;
+    app.gcx
+        .caps_state
+        .write()
+        .await
+        .models_dev_startup_refresh_attempted = true;
     crate::global_context::publish_startup_local_chat_caps(&app.gcx).await;
     assert!(app.gcx.caps_state.read().await.caps.is_none());
     let published = app.gcx.published_chat_caps.load();
-    let published = published.as_ref().expect("local configured model is published");
+    let published = published
+        .as_ref()
+        .expect("local configured model is published");
     let model = published
         .caps
         .chat_models

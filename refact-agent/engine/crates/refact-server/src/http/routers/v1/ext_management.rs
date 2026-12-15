@@ -260,7 +260,9 @@ fn source_str(source: &CommandSource) -> String {
         CommandSource::InstalledPlugin(name) => format!("plugin:{}", name),
         CommandSource::GlobalAgents => "global_agents".into(),
         CommandSource::ProjectAgents(_) => "project_agents".into(),
-        CommandSource::AdditionalSkills { .. } => "additional_skills".into(),
+        CommandSource::AdditionalSkills {
+            ..
+        } => "additional_skills".into(),
     }
 }
 
@@ -274,19 +276,25 @@ fn source_label_str(source: &CommandSource) -> String {
         CommandSource::InstalledPlugin(name) => format!("Plugin ({})", name),
         CommandSource::GlobalAgents => "Global (.agents)".into(),
         CommandSource::ProjectAgents(_) => "Project (.agents)".into(),
-        CommandSource::AdditionalSkills { path, .. } => format!("Additional skills ({})", path.display()),
+        CommandSource::AdditionalSkills {
+            path, ..
+        } => format!("Additional skills ({})", path.display()),
     }
 }
 
 fn scope_str(source: &CommandSource) -> String {
     match source {
-        CommandSource::GlobalClaude | CommandSource::GlobalRefact | CommandSource::GlobalAgents => "global".to_string(),
-        CommandSource::ProjectClaude(_) | CommandSource::ProjectRefact(_) | CommandSource::ProjectAgents(_) => "local".to_string(),
+        CommandSource::GlobalClaude | CommandSource::GlobalRefact | CommandSource::GlobalAgents => {
+            "global".to_string()
+        }
+        CommandSource::ProjectClaude(_)
+        | CommandSource::ProjectRefact(_)
+        | CommandSource::ProjectAgents(_) => "local".to_string(),
         CommandSource::BuiltinRefact => "builtin".into(),
         CommandSource::InstalledPlugin(_) => "plugin".to_string(),
-        CommandSource::AdditionalSkills { project, .. } => {
-            if project.is_some() { "local" } else { "global" }.into()
-        }
+        CommandSource::AdditionalSkills {
+            project, ..
+        } => if project.is_some() { "local" } else { "global" }.into(),
     }
 }
 
@@ -316,10 +324,7 @@ fn validate_name(name: &str) -> std::result::Result<(), String> {
     Ok(())
 }
 
-pub async fn write_file_atomic(
-    path: &std::path::Path,
-    content: &str,
-) -> std::io::Result<()> {
+pub async fn write_file_atomic(path: &std::path::Path, content: &str) -> std::io::Result<()> {
     crate::ext::operator_service::write_file_atomic(path, content).await
 }
 
@@ -396,9 +401,7 @@ impl From<&HookConfig> for HookConfigFlat {
     }
 }
 
-pub fn hooks_to_yaml_string(
-    hooks: &[HookConfigFlat],
-) -> std::result::Result<String, String> {
+pub fn hooks_to_yaml_string(hooks: &[HookConfigFlat]) -> std::result::Result<String, String> {
     use serde_yaml::Value;
 
     let mut by_event: std::collections::HashMap<String, Vec<&HookConfigFlat>> =
@@ -694,13 +697,19 @@ pub async fn ext_registry(app: AppState) -> ExtRegistryResponse {
         .available_indices()
         .into_iter()
         .map(|s| RegistrySkillEntry {
-            file_path: resolution.winners.get(&s.name)
+            file_path: resolution
+                .winners
+                .get(&s.name)
                 .map_or_else(String::new, |skill| skill.path.display().to_string()),
             kind: match &s.source {
-                CommandSource::BuiltinRefact => match refact_skills::builtin::get(&s.name).map(|entry| entry.kind) {
-                    Some(refact_skills::builtin::BuiltinSkillKind::Workflow { .. }) => "workflow",
-                    _ => "capability",
-                },
+                CommandSource::BuiltinRefact => {
+                    match refact_skills::builtin::get(&s.name).map(|entry| entry.kind) {
+                        Some(refact_skills::builtin::BuiltinSkillKind::Workflow {
+                            ..
+                        }) => "workflow",
+                        _ => "capability",
+                    }
+                }
                 CommandSource::ProjectRefact(_) | CommandSource::GlobalRefact => "installed",
                 _ => "compatibility",
             },
@@ -859,11 +868,21 @@ pub async fn handle_v1_ext_skill_get(
         None => json_error(StatusCode::NOT_FOUND, "skill not found"),
         Some(skill) => {
             let full = skill.full;
-            let installation = if matches!(&full.index.source, CommandSource::ProjectRefact(_) | CommandSource::GlobalRefact) {
+            let installation = if matches!(
+                &full.index.source,
+                CommandSource::ProjectRefact(_) | CommandSource::GlobalRefact
+            ) {
                 if let Some(base) = skill.path.parent().and_then(|pack| pack.parent()) {
-                    refact_skills::pack_source::installed_receipt_bytes(base, &full.index.name).await
-                        .ok().flatten()
-                        .and_then(|bytes| serde_json::from_slice::<refact_skills::provenance::InstalledSkill>(&bytes).ok())
+                    refact_skills::pack_source::installed_receipt_bytes(base, &full.index.name)
+                        .await
+                        .ok()
+                        .flatten()
+                        .and_then(|bytes| {
+                            serde_json::from_slice::<refact_skills::provenance::InstalledSkill>(
+                                &bytes,
+                            )
+                            .ok()
+                        })
                         .filter(|receipt| receipt.id().name() == full.index.name)
                 } else {
                     None
@@ -924,7 +943,11 @@ pub struct SaveSkillRequest {
     pub validate_only: bool,
 }
 
-pub(super) fn render_skill_form(existing_content: &str, name: &str, req: &SaveSkillRequest) -> std::result::Result<String, String> {
+pub(super) fn render_skill_form(
+    existing_content: &str,
+    name: &str,
+    req: &SaveSkillRequest,
+) -> std::result::Result<String, String> {
     let (existing_fm, existing_body) = parse_frontmatter_and_body(existing_content);
     let body = req.body.as_deref().unwrap_or(&existing_body);
     let model_opt = req.model.as_ref().map(|v| {
@@ -1033,10 +1056,16 @@ pub async fn handle_v1_ext_skill_put(
         return json_response(StatusCode::OK, &serde_json::json!({"warnings": warnings}));
     }
     if let Err(e) = tokio::fs::create_dir_all(&skill_dir).await {
-        return json_error(StatusCode::INTERNAL_SERVER_ERROR, &format!("mkdir error: {e}"));
+        return json_error(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            &format!("mkdir error: {e}"),
+        );
     }
     if let Err(e) = write_file_atomic(&file_path, &content).await {
-        return json_error(StatusCode::INTERNAL_SERVER_ERROR, &format!("write error: {e}"));
+        return json_error(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            &format!("write error: {e}"),
+        );
     }
 
     invalidate_slash_cache().await;

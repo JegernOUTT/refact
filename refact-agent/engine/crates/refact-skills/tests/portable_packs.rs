@@ -48,7 +48,9 @@ async fn resolves_foreign_fixtures_preserving_yaml_and_companion_files() {
     );
     assert!(pdf.body.contains("(assets/template.txt)"));
     assert_eq!(
-        load_skill_linked_file(&pdf.skill_dir, "assets/template.txt").await.unwrap(),
+        load_skill_linked_file(&pdf.skill_dir, "assets/template.txt")
+            .await
+            .unwrap(),
         "Portable asset: example PDF summary template.\n"
     );
     let explain = &resolution.winners["explain-code"].full;

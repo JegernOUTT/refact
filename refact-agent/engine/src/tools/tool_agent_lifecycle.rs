@@ -1054,7 +1054,9 @@ impl Tool for ToolCancelAgent {
 
         // Also invalidate queued setup; it has no chat session to receive Abort.
         if let Some(attempt) = &attempt {
-            attempt.cancel_setup_and_wait(CANCEL_AGENT_STOP_TIMEOUT).await?;
+            attempt
+                .cancel_setup_and_wait(CANCEL_AGENT_STOP_TIMEOUT)
+                .await?;
         }
         let push_report = push_if_card_current_and_live(
             planner.gcx.clone(),
@@ -1477,7 +1479,10 @@ pub mod test_support {
         }
 
         async fn wait_for_session_not_running(&self, chat_id: &str) -> Result<(), String> {
-            if matches!(self.session_state(chat_id).await?, Some(SessionState::Generating | SessionState::ExecutingTools)) {
+            if matches!(
+                self.session_state(chat_id).await?,
+                Some(SessionState::Generating | SessionState::ExecutingTools)
+            ) {
                 std::future::pending().await
             } else {
                 Ok(())
@@ -1655,7 +1660,6 @@ pub mod test_support {
             _ => panic!("expected chat message"),
         }
     }
-
 }
 
 #[cfg(test)]

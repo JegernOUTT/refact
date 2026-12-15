@@ -8,10 +8,10 @@ use refact_integrations_rt::integrations::browser_controller::{
     execute_request_with_runtime, execute_steps_with_runtime,
 };
 use refact_integrations_rt::integrations::browser_models::{
-    BrowserActionRequest, BrowserAuthenticatorProtocol,
-    BrowserAuthenticatorTransport, BrowserLocator, BrowserStep, FieldKind, FillStrategy,
-    HarContentPolicy, HarMode, HarNotFound, NetworkReportMode, SessionPolicy, TabTarget,
-    UrlPattern, WebSocketEventKind, WebSocketMessageAction, WebSocketRouteMode,
+    BrowserActionRequest, BrowserAuthenticatorProtocol, BrowserAuthenticatorTransport,
+    BrowserLocator, BrowserStep, FieldKind, FillStrategy, HarContentPolicy, HarMode, HarNotFound,
+    NetworkReportMode, SessionPolicy, TabTarget, UrlPattern, WebSocketEventKind,
+    WebSocketMessageAction, WebSocketRouteMode,
 };
 use refact_lsp::refact_browser::{setup_recording_for_tab, BrowserRuntime};
 use serde_json::{json, Value};

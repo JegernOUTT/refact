@@ -3789,12 +3789,24 @@ mod worktree_merge_tool_tests {
             "protected_targets:\n  main:\n    required_checks:\n      - test -f file.txt\n",
         )
         .unwrap();
-        run_git(&source, &["add", "-f", crate::coordination::merge_gate::LANDING_POLICY_PATH]);
+        run_git(
+            &source,
+            &[
+                "add",
+                "-f",
+                crate::coordination::merge_gate::LANDING_POLICY_PATH,
+            ],
+        );
         run_git(&source, &["commit", "-m", "protect main"]);
         let agent_worktree = temp.path().join("agent-worktree-protected");
         let branch = "refact/task/task-1/card/T-1/agent-protected";
         create_legacy_agent_worktree(&source, &agent_worktree, branch);
-        commit_file(&agent_worktree, "file.txt", "agent change\n", "agent change");
+        commit_file(
+            &agent_worktree,
+            "file.txt",
+            "agent change\n",
+            "agent change",
+        );
         let target_head = run_git(&source, &["rev-parse", "refs/heads/main"]);
 
         let gcx = crate::global_context::tests::make_test_gcx().await;
@@ -3817,8 +3829,14 @@ mod worktree_merge_tool_tests {
             refused.contains("protected target") && refused.contains("`test -f file.txt`"),
             "{refused}"
         );
-        assert_eq!(run_git(&source, &["rev-parse", "refs/heads/main"]), target_head);
-        assert_eq!(std::fs::read_to_string(source.join("file.txt")).unwrap(), "hello\n");
+        assert_eq!(
+            run_git(&source, &["rev-parse", "refs/heads/main"]),
+            target_head
+        );
+        assert_eq!(
+            std::fs::read_to_string(source.join("file.txt")).unwrap(),
+            "hello\n"
+        );
     }
 
     #[tokio::test]

@@ -274,13 +274,18 @@ impl ProjectAccess {
     }
 }
 
-fn require_goal_run_lease(run: &RunKey, authority: Option<&LeaseAuthority>) -> Result<(), StoreError> {
+fn require_goal_run_lease(
+    run: &RunKey,
+    authority: Option<&LeaseAuthority>,
+) -> Result<(), StoreError> {
     if run.runtime() == RuntimeKind::Goal
         && (run.attempt == 0
             || i64::try_from(run.attempt).is_err()
             || !authority.is_some_and(|lease| lease.lease_key == run.lease_key()))
     {
-        return Err(StoreError::GoalRunIntent("goal intent requires a positive attempt and its exact run lease"));
+        return Err(StoreError::GoalRunIntent(
+            "goal intent requires a positive attempt and its exact run lease",
+        ));
     }
     Ok(())
 }
@@ -2689,10 +2694,12 @@ fn cas_run_intent(
         let from = IntentState::parse(&state)
             .ok_or_else(|| decode("unknown goal run intent state".to_owned()))?;
         use IntentState::*;
-        if !matches!((from, next_state),
-            (Persisted, Dispatched) | (Dispatched, Acknowledged)
-                | (Persisted | Dispatched | Acknowledged, Terminal))
-        {
+        if !matches!(
+            (from, next_state),
+            (Persisted, Dispatched)
+                | (Dispatched, Acknowledged)
+                | (Persisted | Dispatched | Acknowledged, Terminal)
+        ) {
             return Ok(CasOutcome::GoalOutOfOrder);
         }
         // Historical attempts can still settle, but only the claimed attempt can start.

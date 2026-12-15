@@ -203,7 +203,6 @@ async fn git_withholds_blocked_files() {
     assert!(result.contains("2:plain.txt"), "{result}");
     assert!(!result.contains("secret"), "{result}");
     assert!(!result.contains("hidden"), "{result}");
-
 }
 
 #[tokio::test]
@@ -252,9 +251,13 @@ diff = await git("diff")
     let python = &message.extra["python"];
     assert_eq!(message.tool_failed, Some(false), "{python}");
     let run_dir = Path::new(python["run_dir"].as_str().unwrap());
-tokio::time::timeout(std::time::Duration::from_secs(10), async {
-        while !(run_dir.join("result.json")).exists() { tokio::time::sleep(std::time::Duration::from_millis(10)).await; }
-    }).await.unwrap();
+    tokio::time::timeout(std::time::Duration::from_secs(10), async {
+        while !(run_dir.join("result.json")).exists() {
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .unwrap();
     let read_json = |path: &str| -> Value {
         serde_json::from_slice(&std::fs::read(run_dir.join(path)).unwrap()).unwrap()
     };
@@ -277,7 +280,6 @@ tokio::time::timeout(std::time::Duration::from_secs(10), async {
     assert!(!diff.to_string().contains("samples/withheld.txt"), "{diff}");
     assert!(!diff.to_string().contains("fixture plum"), "{diff}");
 }
-
 
 #[tokio::test]
 async fn git_works_in_a_read_only_chat_and_obeys_the_mode_deny_rule() {

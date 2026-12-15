@@ -169,10 +169,18 @@ pub(crate) fn privacy_worktree_path_mappings(
     for entry in entries {
         let path = entry.path();
         let hash = entry.file_name();
-        let Some(hash) = hash.to_str().filter(|hash| hash.len() == 16
-            && hash.bytes().all(|byte| byte.is_ascii_hexdigit())) else { continue };
+        let Some(hash) = hash
+            .to_str()
+            .filter(|hash| hash.len() == 16 && hash.bytes().all(|byte| byte.is_ascii_hexdigit()))
+        else {
+            continue;
+        };
         let result = (|| {
-            if !entry.file_type().map_err(|error| error.to_string())?.is_dir() {
+            if !entry
+                .file_type()
+                .map_err(|error| error.to_string())?
+                .is_dir()
+            {
                 return Ok((Vec::new(), false));
             }
             read_privacy_project_mappings(&path, hash)
@@ -182,13 +190,21 @@ pub(crate) fn privacy_worktree_path_mappings(
             Ok((project, true)) => orphaned.extend(project),
             Err(error) => {
                 report(&path, &error);
-                mappings.extend(previous.iter().filter(|mapping| mapping.root.starts_with(&path)).cloned());
+                mappings.extend(
+                    previous
+                        .iter()
+                        .filter(|mapping| mapping.root.starts_with(&path))
+                        .cloned(),
+                );
             }
         }
     }
     sort_worktree_path_mappings(&mut mappings);
     sort_worktree_path_mappings(&mut orphaned);
-    PrivacyMappingScan { mappings: Arc::new(mappings), orphaned: Arc::new(orphaned) }
+    PrivacyMappingScan {
+        mappings: Arc::new(mappings),
+        orphaned: Arc::new(orphaned),
+    }
 }
 
 pub(crate) type PrivacyMappingStamp = Vec<(PathBuf, Option<(std::time::SystemTime, u64)>)>;
@@ -210,9 +226,11 @@ pub(crate) fn privacy_mapping_stamp(
     let root = canonicalize_normalized_path(cache_dir.join("worktrees"));
     let mut stamps = vec![stamp(root.clone())?];
     match std::fs::read_dir(&root) {
-        Ok(entries) => for entry in entries {
-            stamps.push(stamp(entry.ok()?.path().join("index.json"))?);
-        },
+        Ok(entries) => {
+            for entry in entries {
+                stamps.push(stamp(entry.ok()?.path().join("index.json"))?);
+            }
+        }
         Err(error) if is_missing_path(&error) => {}
         Err(_) => return None,
     }
@@ -238,7 +256,7 @@ pub(crate) fn read_privacy_project_mappings(
     let mappings = privacy_mappings_from_registry(project, hash, &registry)?;
     if !mappings.is_empty() {
         match std::fs::metadata(&registry.source_workspace_root) {
-            Ok(metadata) if metadata.is_dir() => {},
+            Ok(metadata) if metadata.is_dir() => {}
             Ok(_) => return Err("Registry source is not a directory".into()),
             Err(error) if is_missing_path(&error) => return Ok((mappings, true)),
             Err(error) => return Err(error.to_string()),
@@ -267,10 +285,15 @@ pub(crate) fn accepted_privacy_mappings(
 ) -> (Vec<RegisteredWorktreePathMapping>, Option<String>) {
     use refact_worktrees::service::{project_hash_for_path, validate_worktree_id};
     let source = &registry.source_workspace_root;
-    if registry.schema_version != 1 || registry.project_hash != hash
-        || !source.is_absolute() || project_hash_for_path(source) != hash
+    if registry.schema_version != 1
+        || registry.project_hash != hash
+        || !source.is_absolute()
+        || project_hash_for_path(source) != hash
     {
-        return (Vec::new(), Some("Registry project identity does not match its directory".into()));
+        return (
+            Vec::new(),
+            Some("Registry project identity does not match its directory".into()),
+        );
     }
     let mut seen = HashSet::new();
     let mut rejected = None;
@@ -281,7 +304,8 @@ pub(crate) fn accepted_privacy_mappings(
             rejected.get_or_insert(error);
             continue;
         }
-        if meta.root != project.join(&meta.id) || meta.source_workspace_root != *source
+        if meta.root != project.join(&meta.id)
+            || meta.source_workspace_root != *source
             || !seen.insert(&meta.id)
         {
             let error = "Registry record identity does not match its project";
@@ -789,7 +813,9 @@ pub async fn check_if_its_inside_a_workspace_or_config(
     let managed_path = [&lexical, &path]
         .iter()
         .any(|spelling| managed.iter().any(|root| spelling.starts_with(root)));
-    let in_workspace = workspace_folders_normalized.iter().any(|dir| path.starts_with(dir))
+    let in_workspace = workspace_folders_normalized
+        .iter()
+        .any(|dir| path.starts_with(dir))
         && (!managed_path
             || registered_worktree_roots(gcx.cache_dir.as_path())
                 .into_iter()

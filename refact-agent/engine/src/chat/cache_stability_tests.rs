@@ -62,8 +62,7 @@ fn goal_tool_desc() -> ToolDesc {
         },
         experimental: false,
         allow_parallel: false,
-        description: "Update the active goal."
-            .to_string(),
+        description: "Update the active goal.".to_string(),
         input_schema: json!({
             "type": "object",
             "properties": {
@@ -339,10 +338,7 @@ pub async fn prepare_request(
 #[cfg(test)]
 fn openai_body(req: &LlmRequest, model_name: &str) -> Value {
     OpenAiChatAdapter
-        .build_http(
-            &req,
-            &openai_settings(model_name),
-        )
+        .build_http(&req, &openai_settings(model_name))
         .unwrap()
         .body
 }
@@ -350,10 +346,7 @@ fn openai_body(req: &LlmRequest, model_name: &str) -> Value {
 #[cfg(test)]
 fn claude_body(req: &LlmRequest, model_name: &str) -> Value {
     AnthropicAdapter
-        .build_http(
-            &req,
-            &claude_code_settings(model_name),
-        )
+        .build_http(&req, &claude_code_settings(model_name))
         .unwrap()
         .body
 }
@@ -423,17 +416,26 @@ async fn question_answer_appends_to_serialized_history_after_reload() {
                 "name": "ask_questions", "arguments": "{}"
             }
         }]
-    })).unwrap();
-    let messages = vec![system("Be concise"), user("Ask before proceeding"), call,
-        tool(r#"{"type":"ask_questions","tool_call_id":"call_1"}"#)];
+    }))
+    .unwrap();
+    let messages = vec![
+        system("Be concise"),
+        user("Ask before proceeding"),
+        call,
+        tool(r#"{"type":"ask_questions","tool_call_id":"call_1"}"#),
+    ];
     for wire in [WireFormat::OpenaiResponses, WireFormat::AnthropicMessages] {
         let render = |messages| {
             let mut req = LlmRequest::new("test/question".into(), messages)
                 .with_cache_control(CacheControl::Ephemeral);
             req.append_only_history = true;
             match wire {
-                WireFormat::OpenaiResponses => OpenAiResponsesAdapter
-                    .build_http(&req, &openai_settings("test/question")).unwrap().body,
+                WireFormat::OpenaiResponses => {
+                    OpenAiResponsesAdapter
+                        .build_http(&req, &openai_settings("test/question"))
+                        .unwrap()
+                        .body
+                }
                 _ => claude_body(&req, "test/question"),
             }
         };
@@ -446,9 +448,18 @@ async fn question_answer_appends_to_serialized_history_after_reload() {
             sent_provider_history: Some(history.clone()),
             ..Default::default()
         };
-        save_trajectory_snapshot(gcx.clone(), TrajectorySnapshot::from_thread_parts(
-            route.clone(), &thread, messages.clone(), "2026-05-29T00:00:00Z".into(), 1,
-        )).await.unwrap();
+        save_trajectory_snapshot(
+            gcx.clone(),
+            TrajectorySnapshot::from_thread_parts(
+                route.clone(),
+                &thread,
+                messages.clone(),
+                "2026-05-29T00:00:00Z".into(),
+                1,
+            ),
+        )
+        .await
+        .unwrap();
         let loaded = load_trajectory_for_chat(gcx.clone(), &route).await.unwrap();
         assert_eq!(loaded.thread.sent_provider_history.as_ref(), Some(&history));
         let mut resumed = loaded.messages;
@@ -571,16 +582,10 @@ async fn cache_stability_claude_code_identity_survives_reload_and_reuses_bytes()
     .with_claude_code_identity(loaded.thread.claude_code_identity.clone());
     let req_b = req_a.clone();
     let http_a = AnthropicAdapter
-        .build_http(
-            &req_a,
-            &claude_code_settings("claude-opus-4"),
-        )
+        .build_http(&req_a, &claude_code_settings("claude-opus-4"))
         .unwrap();
     let http_b = AnthropicAdapter
-        .build_http(
-            &req_b,
-            &claude_code_settings("claude-opus-4"),
-        )
+        .build_http(&req_b, &claude_code_settings("claude-opus-4"))
         .unwrap();
 
     assert_eq!(
@@ -749,12 +754,7 @@ async fn completed_prefix_fork_keeps_parent_wire_bytes_and_thinking_signatures_p
     let reasoning_body = |req: &LlmRequest| {
         let mut settings = claude_code_settings("claude-opus-4");
         settings.supports_reasoning = true;
-        normalize_claude_code_cache_body(
-            AnthropicAdapter
-                .build_http(&req, &settings)
-                .unwrap()
-                .body,
-        )
+        normalize_claude_code_cache_body(AnthropicAdapter.build_http(&req, &settings).unwrap().body)
     };
     let claude_parent = reasoning_body(&request(parent_segment));
     let claude_child = reasoning_body(&request(child.clone()));

@@ -328,11 +328,9 @@ mod tests {
             invocation_effort(&model, Some("high")).unwrap(),
             Some(ReasoningEffort::High)
         );
-        assert!(
-            invocation_effort(&model, Some("low"))
-                .unwrap_err()
-                .contains("does not support")
-        );
+        assert!(invocation_effort(&model, Some("low"))
+            .unwrap_err()
+            .contains("does not support"));
         assert!(
             invocation_model(caps.clone(), "fixture/parent", Some("other/child"))
                 .unwrap_err()

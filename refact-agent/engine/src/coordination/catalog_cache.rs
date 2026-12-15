@@ -284,7 +284,9 @@ pub(super) async fn neutral(
         catalog.board_index_pending = true;
         if !catalog.board_index_degraded {
             catalog.board_index_degraded = true;
-            catalog.degraded.push("board index changed during catalog read".into());
+            catalog
+                .degraded
+                .push("board index changed during catalog read".into());
         }
     }
     let bytes = size(&catalog);
@@ -353,7 +355,12 @@ pub(crate) use crate::test_mode::run_in_isolated_process as run_with_isolated_ca
 
 #[cfg(test)]
 pub(super) async fn has_cached_catalog(app: &AppState, caller: &WorkCaller) -> bool {
-    app.work_views.2 .0.lock().await.contains_key(caller.source_root.to_string_lossy().as_ref())
+    app.work_views
+        .2
+         .0
+        .lock()
+        .await
+        .contains_key(caller.source_root.to_string_lossy().as_ref())
 }
 
 #[cfg(test)]

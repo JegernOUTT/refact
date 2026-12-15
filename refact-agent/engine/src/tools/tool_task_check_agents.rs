@@ -210,9 +210,7 @@ pub(crate) fn agent_status_input_schema() -> Value {
     })
 }
 
-pub fn parse_agent_status_query(
-    args: &HashMap<String, Value>,
-) -> Result<AgentStatusQuery, String> {
+pub fn parse_agent_status_query(args: &HashMap<String, Value>) -> Result<AgentStatusQuery, String> {
     let format = parse_format(args.get("format"))?;
     let mut query = AgentStatusQuery::default_for_format(format);
 

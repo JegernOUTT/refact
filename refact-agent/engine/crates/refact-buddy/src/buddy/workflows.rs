@@ -171,7 +171,20 @@ impl WorkflowRun for BuddyWorkflowRun {
         let icon = icon.as_str();
         let success = end.error.is_none();
         let summary = end.summary;
-        finish_run(gcx, workflow_id, icon, &label, dedupe_key, outcome_runtime, outcome_start, success, summary, end.error, end.report).await
+        finish_run(
+            gcx,
+            workflow_id,
+            icon,
+            &label,
+            dedupe_key,
+            outcome_runtime,
+            outcome_start,
+            success,
+            summary,
+            end.error,
+            end.report,
+        )
+        .await
     }
 }
 
@@ -437,9 +450,14 @@ mod tests {
     async fn rejected_or_failed_workflow_transcript_does_not_notify() {
         let dir = tempfile::tempdir().unwrap();
         let (tx, mut rx) = broadcast::channel(8);
-        let written =
-            BuddyService::append_workflow_transcript_to_path(&tx, dir.path(), "", "Invalid ID", true)
-                .await;
+        let written = BuddyService::append_workflow_transcript_to_path(
+            &tx,
+            dir.path(),
+            "",
+            "Invalid ID",
+            true,
+        )
+        .await;
         assert!(!written);
         assert!(matches!(rx.try_recv(), Err(TryRecvError::Empty)));
         assert!(!dir.path().join(".refact").exists());

@@ -193,7 +193,10 @@ async fn out_of_bounds_locked_and_restart_only_keys_are_refused_before_asking() 
         texts[3].starts_with("TypeError") && texts[3].contains("scope=\"global\""),
         "{texts:?}"
     );
-    assert!(texts[4].starts_with("TypeError") && texts[4].contains("python_tool_enabled"), "{texts:?}");
+    assert!(
+        texts[4].starts_with("TypeError") && texts[4].contains("python_tool_enabled"),
+        "{texts:?}"
+    );
     for text in &texts[5..7] {
         assert!(
             text.starts_with("PermissionError") && text.contains("locked"),

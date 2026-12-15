@@ -8,7 +8,9 @@ pub enum SealReason {
         status: String,
         run_generation: u64,
     },
-    TaskAuthorityUnavailable { task_id: String },
+    TaskAuthorityUnavailable {
+        task_id: String,
+    },
     TaskCardLeftDoing {
         task_id: String,
         card_id: String,

@@ -156,20 +156,37 @@ mod tests {
             (second, first)
         };
         assert_eq!(accepted.status(), StatusCode::ACCEPTED);
-        assert_eq!(accepted.headers()[header::CACHE_CONTROL], "private, no-store");
-        assert!(hyper::body::to_bytes(accepted.into_body()).await.unwrap().is_empty());
+        assert_eq!(
+            accepted.headers()[header::CACHE_CONTROL],
+            "private, no-store"
+        );
+        assert!(hyper::body::to_bytes(accepted.into_body())
+            .await
+            .unwrap()
+            .is_empty());
         assert_eq!(limited.status(), StatusCode::TOO_MANY_REQUESTS);
         assert_eq!(limited.headers()[header::RETRY_AFTER], "2");
         tokio::time::timeout(Duration::from_millis(1), hub.wait_for_indexing_refresh())
             .await
             .expect("accepted request must notify the indexing producer");
-        assert!(tokio::time::timeout(Duration::from_millis(1), hub.wait_for_indexing_refresh())
-            .await
-            .is_err());
+        assert!(
+            tokio::time::timeout(Duration::from_millis(1), hub.wait_for_indexing_refresh())
+                .await
+                .is_err()
+        );
         tokio::time::advance(COOLDOWN).await;
         assert_eq!(post(&router).await.status(), StatusCode::ACCEPTED);
         assert_eq!(
-            request(&router, Method::POST, "/client-state/indexing/refresh", Some(TOKEN), "127.0.0.1:7", None).await.status(),
+            request(
+                &router,
+                Method::POST,
+                "/client-state/indexing/refresh",
+                Some(TOKEN),
+                "127.0.0.1:7",
+                None
+            )
+            .await
+            .status(),
             StatusCode::NOT_FOUND
         );
     }

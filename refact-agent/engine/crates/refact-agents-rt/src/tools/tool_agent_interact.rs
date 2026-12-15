@@ -435,10 +435,12 @@ fn overview_line(record: &BackgroundAgent, depth: usize) -> String {
 pub(crate) fn agents_overview_summary(
     statuses: impl IntoIterator<Item = refact_agents_core::types::BgAgentStatus>,
 ) -> String {
-    let statuses = statuses.into_iter().fold(HashMap::new(), |mut counts, status| {
-        *counts.entry(status.as_str()).or_insert(0usize) += 1;
-        counts
-    });
+    let statuses = statuses
+        .into_iter()
+        .fold(HashMap::new(), |mut counts, status| {
+            *counts.entry(status.as_str()).or_insert(0usize) += 1;
+            counts
+        });
     let ordered = [
         ("queued", "queued"),
         ("running", "running"),
@@ -1548,7 +1550,6 @@ mod tests {
         }
     }
 
-
     #[tokio::test]
     async fn mailbox_retains_agent_lifecycle_receipts_without_inventing_payloads() {
         let (app, _) = test_context("root", "root", None).await;
@@ -2025,7 +2026,10 @@ mod tests {
             .unwrap();
         let note_receipt = receipt_of(&note);
         assert_eq!(note_receipt["question_id"], Value::Null);
-        assert_eq!(text(note), "Message queued for parent. Accepted in memory; do not resend");
+        assert_eq!(
+            text(note),
+            "Message queued for parent. Accepted in memory; do not resend"
+        );
         {
             let mut session = session.lock().await;
             assert!(session.messages.is_empty());
@@ -2349,12 +2353,7 @@ mod tests {
             .await
             .thread
             .clone();
-        crate::chat::trajectories::save_trajectory_as(
-            gcx.clone(),
-            &thread,
-            &[],
-        )
-        .await;
+        crate::chat::trajectories::save_trajectory_as(gcx.clone(), &thread, &[]).await;
         tokio::time::timeout(std::time::Duration::from_secs(30), async {
             loop {
                 if crate::chat::trajectories::load_trajectory_for_chat(

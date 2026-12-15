@@ -119,7 +119,8 @@ impl Llm {
         let mut caps = (**state.caps.as_ref().unwrap()).clone();
         let mut capable = (*model("cheap/light")).clone();
         capable.supports_tools = true;
-        caps.chat_models.insert(capable.base.id.clone(), Arc::new(capable));
+        caps.chat_models
+            .insert(capable.base.id.clone(), Arc::new(capable));
         state.caps = Some(Arc::new(caps));
     }
 }
@@ -162,9 +163,13 @@ async fn execute_in(
     for message in &messages {
         if let Some(run_dir) = message.extra["python"]["run_dir"].as_str() {
             let path = std::path::Path::new(run_dir).join("result.json");
-tokio::time::timeout(std::time::Duration::from_secs(10), async {
-                while !(path).exists() { tokio::time::sleep(std::time::Duration::from_millis(10)).await; }
-            }).await.unwrap();
+            tokio::time::timeout(std::time::Duration::from_secs(10), async {
+                while !(path).exists() {
+                    tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+                }
+            })
+            .await
+            .unwrap();
         }
     }
     messages
@@ -204,8 +209,10 @@ async fn llm_fixture_in(chat: &str, settings: &str, fixture_tools: bool) -> Llm 
         .await;
     }
     crate::yaml_configs::customization_registry::tests::commit_project_registry(
-        &app.gcx, &dir.path().join("project"),
-    ).await;
+        &app.gcx,
+        &dir.path().join("project"),
+    )
+    .await;
     let mut session = crate::chat::types::ChatSession::new(chat.into());
     session.thread.model = "model".into();
     session.work_project_root = Some(dir.path().join("project"));
@@ -365,7 +372,9 @@ async fn tool_capable_llm_runs_pure_python_with_stable_declarations_and_no_paren
         ], 11, 7),
         answer("computed", 17, 2),
     ], None);
-    let history = [crate::python_tool::llm::user_message("PARENT_HISTORY_SENTINEL")];
+    let history = [crate::python_tool::llm::user_message(
+        "PARENT_HISTORY_SENTINEL",
+    )];
     let python = llm.run_with_history(&history, "isolated-python",
         "caller_secret = 'PARENT_GLOBAL_SENTINEL'\nawait llm('Compute.', system='Task instructions only.', max_tokens=300)",
     ).await;
@@ -377,26 +386,52 @@ async fn tool_capable_llm_runs_pure_python_with_stable_declarations_and_no_paren
     let sent = llm.requests();
     assert_eq!(sent.len(), 2);
     let canonical_tools = crate::tools::tools_list::provider_tool_specs(true);
-    assert!(canonical_tools.iter().any(|tool| tool["function"]["name"] == "python"));
+    assert!(canonical_tools
+        .iter()
+        .any(|tool| tool["function"]["name"] == "python"));
     for request in &sent {
-        assert_eq!(request.messages[0].content.content_text_only(), crate::chat::prompts::BASE_SYSTEM_PROMPT);
-        assert_eq!(request.messages.iter().filter(|m| m.role == "system").count(), 1);
+        assert_eq!(
+            request.messages[0].content.content_text_only(),
+            crate::chat::prompts::BASE_SYSTEM_PROMPT
+        );
+        assert_eq!(
+            request
+                .messages
+                .iter()
+                .filter(|m| m.role == "system")
+                .count(),
+            1
+        );
         assert_eq!(request.tools.as_ref(), Some(&canonical_tools));
         assert!(request.previous_response_id.is_none());
-        assert!(request.messages.iter().all(|m| !m.content.content_text_only().contains("PARENT_")));
-        assert!(request.messages.iter().any(|m| m.role == "cd_instruction" && m.content.content_text_only() == "Task instructions only."));
+        assert!(request
+            .messages
+            .iter()
+            .all(|m| !m.content.content_text_only().contains("PARENT_")));
+        assert!(request.messages.iter().any(|m| m.role == "cd_instruction"
+            && m.content.content_text_only() == "Task instructions only."));
     }
-    assert_eq!((sent[0].params.max_tokens, sent[1].params.max_tokens), (300, 293));
+    assert_eq!(
+        (sent[0].params.max_tokens, sent[1].params.max_tokens),
+        (300, 293)
+    );
     let result_for = |id: &str| {
-        sent[1].messages.iter().find(|message| message.role == "tool" && message.tool_call_id == id)
+        sent[1]
+            .messages
+            .iter()
+            .find(|message| message.role == "tool" && message.tool_call_id == id)
             .unwrap_or_else(|| panic!("missing tool result for {id:?}"))
     };
     let computed = result_for("calculate").content.content_text_only();
     let compact: String = computed.chars().filter(|c| !c.is_whitespace()).collect();
     assert!(compact.contains("[42,true,true]"), "{computed}");
-    assert!(result_for("background").content.content_text_only().contains("only supports foreground Python"));
+    assert!(result_for("background")
+        .content
+        .content_text_only()
+        .contains("only supports foreground Python"));
     assert_eq!(result_for("denied").tool_failed, Some(true));
-    let stream_id = crate::python_tool::llm::llm_stream_id(&llm.chat, python["run_id"].as_str().unwrap(), 1);
+    let stream_id =
+        crate::python_tool::llm::llm_stream_id(&llm.chat, python["run_id"].as_str().unwrap(), 1);
     assert!(!llm.app.python_tool.registry.session_status(&stream_id).live);
     assert!(llm.app.chat.sessions.read().await.get(&stream_id).is_none());
     let next = llm.run("outer-still-live", "caller_secret").await;
@@ -411,29 +446,56 @@ async fn tool_capable_llm_uses_the_callers_project_not_the_fresh_chat_default() 
     let admitted = llm.dir.path().join("project");
     let fresh = llm.dir.path().join("other-project");
     std::fs::create_dir_all(fresh.join(".refact")).unwrap();
-    *llm.app.gcx.documents_state.workspace_folders.lock().unwrap() = vec![fresh.clone(), admitted.clone()];
-    assert_eq!(crate::yaml_configs::mode_scope::ModeScope::for_new_chat(&llm.app.gcx).root(), Some(fresh.as_path()));
+    *llm.app
+        .gcx
+        .documents_state
+        .workspace_folders
+        .lock()
+        .unwrap() = vec![fresh.clone(), admitted.clone()];
+    assert_eq!(
+        crate::yaml_configs::mode_scope::ModeScope::for_new_chat(&llm.app.gcx).root(),
+        Some(fresh.as_path())
+    );
     crate::python_tool::workspace::arm_save_fault(&fresh, "ready_timeout");
-    llm.reply(vec![
-        requested_tools(&[("root", "python", json!({"code": "PROJECT_ROOT"}))], 2, 1),
-        answer("done", 4, 1),
-    ], None);
-    let python = llm.run("project-bound", "await llm('What is the current project?')").await;
+    llm.reply(
+        vec![
+            requested_tools(&[("root", "python", json!({"code": "PROJECT_ROOT"}))], 2, 1),
+            answer("done", 4, 1),
+        ],
+        None,
+    );
+    let python = llm
+        .run("project-bound", "await llm('What is the current project?')")
+        .await;
     // If admission used the fresh project's worker, it would consume the armed failure
     // and never send the first request. Consume the fault before making other assertions.
     let unused_fresh_fault = crate::python_tool::workspace::interrupted(&fresh, "ready_timeout");
-    assert!(unused_fresh_fault, "fresh-project Python worker was contacted: {python}");
+    assert!(
+        unused_fresh_fault,
+        "fresh-project Python worker was contacted: {python}"
+    );
     assert_eq!(result(&python)["ok"], true, "{python}");
     let sent = llm.requests();
     assert_eq!(sent.len(), 2);
-    let root = sent[1].messages.iter().find(|m| m.role == "tool" && m.tool_call_id == "root").unwrap();
+    let root = sent[1]
+        .messages
+        .iter()
+        .find(|m| m.role == "tool" && m.tool_call_id == "root")
+        .unwrap();
     let content = root.content.content_text_only();
     assert_ne!(root.tool_failed, Some(true), "{content}");
     let expected = refact_python_kernel::hostfs::virtual_path(
         &std::fs::canonicalize(admitted).unwrap(),
-        if cfg!(windows) { refact_python_kernel::hostfs::Platform::Windows } else { refact_python_kernel::hostfs::Platform::Unix },
+        if cfg!(windows) {
+            refact_python_kernel::hostfs::Platform::Windows
+        } else {
+            refact_python_kernel::hostfs::Platform::Unix
+        },
     );
-    assert!(content.contains(&expected), "expected {expected:?}: {content}");
+    assert!(
+        content.contains(&expected),
+        "expected {expected:?}: {content}"
+    );
 }
 
 #[tokio::test]
@@ -441,19 +503,28 @@ async fn tool_capable_llm_uses_the_callers_project_not_the_fresh_chat_default() 
 async fn tool_capable_llm_fails_if_its_last_turn_is_not_an_answer() {
     let llm = llm_fixture("pyllm-terminal-tool-call", "").await;
     llm.enable_light_tools().await;
-    llm.reply(vec![
-        requested_tools(&[("first", "python", json!({"code": "2 + 2"}))], 5, 1),
-        requested_tools(&[("last", "python", json!({"code": "5 + 5"}))], 7, 2),
-    ], None);
+    llm.reply(
+        vec![
+            requested_tools(&[("first", "python", json!({"code": "2 + 2"}))], 5, 1),
+            requested_tools(&[("last", "python", json!({"code": "5 + 5"}))], 7, 2),
+        ],
+        None,
+    );
     let python = llm.run("bounded-python", "await llm('Compute.')").await;
     let value = result(&python);
     assert_eq!(value["ok"], false, "{value}");
     assert_eq!(value["usage"], json!({"input_tokens":12,"output_tokens":3}));
-    assert!(value["error"].as_str().unwrap().contains("instead of a final answer"));
+    assert!(value["error"]
+        .as_str()
+        .unwrap()
+        .contains("instead of a final answer"));
     assert_eq!(llm.requests().len(), 2);
-    let stream_id = crate::python_tool::llm::llm_stream_id(&llm.chat, python["run_id"].as_str().unwrap(), 1);
+    let stream_id =
+        crate::python_tool::llm::llm_stream_id(&llm.chat, python["run_id"].as_str().unwrap(), 1);
     let jobs = llm.app.runtime.tool_jobs.list(Some(&stream_id));
-    assert!(jobs.iter().all(|(job, _)| job.receipt.binding.tool_call_id != "last"));
+    assert!(jobs
+        .iter()
+        .all(|(job, _)| job.receipt.binding.tool_call_id != "last"));
 }
 
 #[tokio::test]
@@ -462,7 +533,15 @@ async fn stopping_nested_python_drains_the_foreground_job_before_returning() {
     let llm = llm_fixture("pyllm-stop-nested-python", "").await;
     llm.enable_light_tools().await;
     let gate = Arc::new(tokio::sync::Semaphore::new(0));
-    llm.replies(vec![Ok(requested_tools(&[("slow", "python", json!({"code": "2 + 2"}))], 5, 1))], None, Some(gate.clone()));
+    llm.replies(
+        vec![Ok(requested_tools(
+            &[("slow", "python", json!({"code": "2 + 2"}))],
+            5,
+            1,
+        ))],
+        None,
+        Some(gate.clone()),
+    );
     let worker = llm.spawn_run("stop-nested", "await llm('Compute.')");
     until("the first provider request", || llm.concurrency().0 == 1).await;
     let root = llm.dir.path().join("project");
@@ -477,9 +556,16 @@ async fn stopping_nested_python_drains_the_foreground_job_before_returning() {
     assert_eq!(python["llm"]["input_tokens"], 5);
     assert_eq!(python["llm"]["output_tokens"], 1);
     assert_eq!(llm.requests().len(), 1);
-    let stream_id = crate::python_tool::llm::llm_stream_id(&llm.chat, python["run_id"].as_str().unwrap(), 1);
+    let stream_id =
+        crate::python_tool::llm::llm_stream_id(&llm.chat, python["run_id"].as_str().unwrap(), 1);
     assert!(!llm.app.python_tool.registry.session_status(&stream_id).live);
-    assert!(llm.app.runtime.tool_jobs.list(Some(&stream_id)).iter().all(|(job, _)| job.status.is_terminal()));
+    assert!(llm
+        .app
+        .runtime
+        .tool_jobs
+        .list(Some(&stream_id))
+        .iter()
+        .all(|(job, _)| job.status.is_terminal()));
 }
 
 #[tokio::test]
@@ -666,7 +752,6 @@ async fn model_slots_resolve_to_their_own_models() {
     .await
     .unwrap();
 }
-
 
 /// Each reply waits for a permit; the fixture counts the requests it holds at once.
 async fn max_parallel_requests(chat: &str, settings: &str, calls: usize, expected: usize) -> usize {
@@ -951,8 +1036,6 @@ async fn zone_a_policy(dir: &tempfile::TempDir, app: &AppState) -> std::path::Pa
         .unwrap();
     file
 }
-
-
 
 #[tokio::test]
 #[serial_test::serial(python_llm_backend)]

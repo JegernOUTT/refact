@@ -39,11 +39,7 @@ async fn regenerate_queues_a_turn_and_its_card_says_what_that_chat_may_do() {
         Class::Change,
         "auto rules for tools that change nothing do not make it risky"
     );
-    let (_, out) = approve(
-        &app,
-        "await engine('chats.regenerate', chat_id='zone-rg')",
-    )
-    .await;
+    let (_, out) = approve(&app, "await engine('chats.regenerate', chat_id='zone-rg')").await;
     assert_eq!(out["ok"], true, "{out}");
     assert_eq!(out["data"]["opened"], false, "{out}");
     let s = target.lock().await;
@@ -114,8 +110,7 @@ async fn regenerate_is_risky_for_a_chat_that_runs_tools_without_asking_and_refus
         &app,
         "await engine('chats.regenerate', chat_id='zone-rg-auto')",
     )
-    .await
-    ;
+    .await;
     assert_eq!(card.class, Class::Risky);
     assert!(card.warning.unwrap().contains("without asking"));
     let target = other(&app, "zone-rg-mv", hold_queue).await;
@@ -172,8 +167,7 @@ async fn send_reports_delivered_or_queued_truthfully_and_describes_a_preempt() {
         &app,
         "await engine('chats.send', chat_id='zone-sd-busy', text='zone stop', push='preempt')",
     )
-    .await
-    ;
+    .await;
     assert!(
         card.items.iter().any(|i| i.label == "running turn"),
         "a preempt card says what it interrupts: {:?}",
@@ -333,8 +327,7 @@ async fn cancel_queued_removes_one_item_of_another_chat() {
         &app,
         "await engine('chats.cancel_queued', chat_id='zone-cq', id='zone-cq-cmd')",
     )
-    .await
-    ;
+    .await;
     assert_eq!(card.class, Class::Destructive);
     assert_eq!(
         target.lock().await.command_queue.len(),
@@ -368,8 +361,7 @@ async fn cancel_queued_removes_one_item_of_another_chat() {
         &app,
         &format!("await engine('chats.cancel_queued', chat_id='zone-cq', id='{delivery_id}')"),
     )
-    .await
-    ;
+    .await;
     assert_eq!(card.class, Class::Destructive, "a queued user delivery");
 }
 
@@ -386,13 +378,19 @@ async fn goal_control_adopts_retained_work_without_dispatching() {
     origin.install_goal("agent", "Preserve original goal", true, Default::default());
     super::chats_risky::save(&app, &origin).await;
     let response = trajectories::handle_v1_trajectories_remove(
-        axum::extract::State(app.clone()), axum::extract::Path(origin.chat_id.clone()),
+        axum::extract::State(app.clone()),
+        axum::extract::Path(origin.chat_id.clone()),
         axum::extract::Query(serde_json::from_value(json!({"mode": "keep_work"})).unwrap()),
-    ).await.unwrap();
+    )
+    .await
+    .unwrap();
     let bytes = hyper::body::to_bytes(response.into_body()).await.unwrap();
     let payload: Value = serde_json::from_slice(&bytes).unwrap();
-    let key: refact_work_core::WorkKey = serde_json::from_value(payload["retained_goal"].clone()).unwrap();
-    let (store, access) = goal_retention::open_store(&std::fs::canonicalize(&root).unwrap()).await.unwrap();
+    let key: refact_work_core::WorkKey =
+        serde_json::from_value(payload["retained_goal"].clone()).unwrap();
+    let (store, access) = goal_retention::open_store(&std::fs::canonicalize(&root).unwrap())
+        .await
+        .unwrap();
     let prior = store.get_goal_work(&access, &key).await.unwrap().unwrap();
     let target = other(&app, "adopt-receiver", |s| s.thread.root_chat_id = None).await;
     let code = format!(
@@ -401,9 +399,15 @@ async fn goal_control_adopts_retained_work_without_dispatching() {
     );
     let (_, receipt) = approve(&app, &code).await;
     assert_eq!(receipt["adoption"]["status"], "adopted", "{receipt}");
-    assert_eq!(receipt["adoption"]["custody"]["controller_chat_id"], "adopt-receiver");
+    assert_eq!(
+        receipt["adoption"]["custody"]["controller_chat_id"],
+        "adopt-receiver"
+    );
     let current = store.get_goal_work(&access, &key).await.unwrap().unwrap();
-    assert_eq!(current.controller_chat_id.as_deref(), Some("adopt-receiver"));
+    assert_eq!(
+        current.controller_chat_id.as_deref(),
+        Some("adopt-receiver")
+    );
     assert_eq!(current.state["goal"]["status"], "paused");
     let code = format!(
         "(await engine('chats.goal_control', chat_id='adopt-receiver', action='stop', work_id={:?}, custody_revision={}, state_revision={}))['data']",
@@ -419,7 +423,9 @@ async fn goal_control_adopts_retained_work_without_dispatching() {
     assert!(live.command_queue.is_empty());
     assert!(live.goal.is_none());
     assert_eq!(live.messages.len(), 5);
-    assert!(!live.queue_processor_running.load(std::sync::atomic::Ordering::Acquire));
+    assert!(!live
+        .queue_processor_running
+        .load(std::sync::atomic::Ordering::Acquire));
 }
 
 #[tokio::test]
@@ -469,8 +475,7 @@ async fn goal_control_and_budget_of_another_chat_are_checked_and_queued() {
         &app,
         "await engine('chats.goal_control', chat_id='zone-gc', action='resume')",
     )
-    .await
-    ;
+    .await;
     assert_eq!(card.class, Class::Risky);
     assert!(card.warning.unwrap().contains("without you"));
     assert!(target.lock().await.command_queue.is_empty(), "deny queued");
@@ -727,8 +732,7 @@ async fn a_paused_goal_is_not_pursued_in_saved_and_loaded_chats() {
         &app,
         "await engine('chats.send', chat_id='zone-pz-loaded', text='zone x')",
     )
-    .await
-    ;
+    .await;
     let goal = card.items.iter().find(|i| i.label == "goal").unwrap();
     let goal = goal.new.as_ref().unwrap().as_str().unwrap();
     assert!(goal.contains("has a paused goal"), "{goal}");
@@ -800,9 +804,12 @@ async fn turn_cards_judge_risk_from_the_tools_that_chat_has() {
         &app,
         "await engine('chats.regenerate', chat_id='zone-rk-explore')",
     )
-    .await
-    ;
-    assert_eq!(card.class, Class::Change, "explore cannot change modes on its own");
+    .await;
+    assert_eq!(
+        card.class,
+        Class::Change,
+        "explore cannot change modes on its own"
+    );
     other(&app, "zone-rk-flag", |s| {
         hold_queue(s);
         s.thread.mode = "ask".into();
@@ -813,8 +820,7 @@ async fn turn_cards_judge_risk_from_the_tools_that_chat_has() {
         &app,
         "await engine('chats.regenerate', chat_id='zone-rk-flag')",
     )
-    .await
-    ;
+    .await;
     assert_eq!(
         card.class,
         Class::Change,
@@ -822,7 +828,6 @@ async fn turn_cards_judge_risk_from_the_tools_that_chat_has() {
         card.warning
     );
 }
-
 
 /// T13: a target title that looks like a secret is masked on the card instead of refusing it.
 #[tokio::test]
@@ -839,8 +844,7 @@ async fn a_secret_looking_title_is_masked_on_the_card() {
         &app,
         "await engine('chats.send', chat_id='zone-st', text='zone hi')",
     )
-    .await
-    ;
+    .await;
     let chat = card.items.iter().find(|i| i.label == "chat").unwrap();
     let shown = chat.new.as_ref().unwrap().as_str().unwrap();
     assert!(shown.contains("fix DATABASE_URL"), "{shown}");
@@ -896,7 +900,6 @@ async fn chat_send_words_its_result_from_the_receipt() {
         "{out}"
     );
 }
-
 
 /// T15: a fork keeps the delivery stamp of copied user messages, so text a script wrote stays
 /// literal in the copy.

@@ -241,7 +241,9 @@ impl LlmWireAdapter for AnthropicAdapter {
                     let current_max = req.params.max_tokens;
                     if current_max <= budget {
                         let adjusted_max = budget.saturating_add(current_max.max(1024));
-                        let adjusted_max = req.output_token_room.map_or(adjusted_max, |room| room.min(adjusted_max));
+                        let adjusted_max = req
+                            .output_token_room
+                            .map_or(adjusted_max, |room| room.min(adjusted_max));
                         if adjusted_max <= budget {
                             return Err(format!("Thinking budget of {budget} tokens leaves no output room in the context window"));
                         }
@@ -648,7 +650,8 @@ fn convert_anthropic_history(
                 };
                 if append_only {
                     flush_tool_results(&mut result, &mut pending_tool_results);
-                    result.push(json!({"role": "user", "content": [{"type": "text", "text": text}]}));
+                    result
+                        .push(json!({"role": "user", "content": [{"type": "text", "text": text}]}));
                 } else if !pending_tool_results.is_empty() {
                     // Keep supplemental context/events with the pending tool-result turn.
                     // Delaying them until a later assistant turn rewrites Anthropic message
@@ -1648,17 +1651,11 @@ mod tests {
         let original = request.messages.clone();
         let mut config = settings();
         config.native_web_search_enabled = true;
-        let on = AnthropicAdapter
-            .build_http(&request, &config)
-            .unwrap()
-            .body;
+        let on = AnthropicAdapter.build_http(&request, &config).unwrap().body;
         let (_, expected) = convert_to_anthropic(&request.messages, None);
         assert_eq!(on["messages"], json!(expected));
         config.native_web_search_enabled = false;
-        let off = AnthropicAdapter
-            .build_http(&request, &config)
-            .unwrap()
-            .body;
+        let off = AnthropicAdapter.build_http(&request, &config).unwrap().body;
         let blocks = off["messages"][1]["content"].as_array().unwrap();
         assert_eq!(blocks[0], on["messages"][1]["content"][0]);
         assert_eq!(blocks[3], on["messages"][1]["content"][3]);
@@ -1724,10 +1721,7 @@ mod tests {
                     let mut config = settings();
                     config.native_web_search_enabled = enabled;
                     config.supports_tools = supports_tools;
-                    let body = AnthropicAdapter
-                        .build_http(&request, &config)
-                        .unwrap()
-                        .body;
+                    let body = AnthropicAdapter.build_http(&request, &config).unwrap().body;
                     let count = body
                         .get("tools")
                         .and_then(Value::as_array)
@@ -1798,9 +1792,13 @@ mod tests {
         let mut settings = settings();
         settings.api_key = "test-key".into();
         settings.endpoint = "https://opencode.ai/inference/go/anthropic/v1/messages".into();
-        let req = LlmRequest::new("opencode/claude-haiku-5-5".into(), vec![
-            refact_core::chat_types::ChatMessage::new("user".into(), "hello".into()),
-        ]);
+        let req = LlmRequest::new(
+            "opencode/claude-haiku-5-5".into(),
+            vec![refact_core::chat_types::ChatMessage::new(
+                "user".into(),
+                "hello".into(),
+            )],
+        );
         let http = AnthropicAdapter.build_http(&req, &settings).unwrap();
         assert_eq!(http.headers[AUTHORIZATION], "Bearer test-key");
         assert!(!http.headers.contains_key("x-api-key"));
@@ -1814,9 +1812,7 @@ mod tests {
             .insert("privacy".to_string(), json!({"files": []}));
         let request = LlmRequest::new("claude-3-sonnet".to_string(), vec![message]);
 
-        let http = AnthropicAdapter
-            .build_http(&request, &settings())
-            .unwrap();
+        let http = AnthropicAdapter.build_http(&request, &settings()).unwrap();
 
         assert!(!http.body.to_string().contains("\"privacy\""));
     }
@@ -2071,9 +2067,7 @@ mod tests {
         )
         .with_claude_code_identity(Some(identity.clone()));
 
-        let http = adapter
-            .build_http(&req, &claude_code_settings())
-            .unwrap();
+        let http = adapter.build_http(&req, &claude_code_settings()).unwrap();
 
         assert_eq!(
             http.headers.get("x-claude-code-session-id").unwrap(),
@@ -2423,7 +2417,10 @@ mod tests {
             ChatMessage::new(role.into(), format!("message {i}"))
         }));
         let next = adapter.build_http(&req, &settings()).unwrap().body;
-        assert_eq!(next["system"], json!([{"type": "text", "text": "stable system"}]));
+        assert_eq!(
+            next["system"],
+            json!([{"type": "text", "text": "stable system"}])
+        );
         assert_eq!(count_cache_control_markers(&next), 4);
     }
 
@@ -2578,9 +2575,7 @@ mod tests {
             None,
         );
 
-        let http = adapter
-            .build_http(&req, &claude_code_settings())
-            .unwrap();
+        let http = adapter.build_http(&req, &claude_code_settings()).unwrap();
 
         assert!(http.body.get("cache_control").is_none());
         let system = http.body["system"].as_array().unwrap();
@@ -3045,9 +3040,7 @@ mod tests {
         req_low_max.reasoning = ReasoningIntent::High; // Will use DEFAULT_THINKING_BUDGET
         req_low_max.stream = true;
 
-        let http = adapter
-            .build_http(&req_low_max, &settings())
-            .unwrap();
+        let http = adapter.build_http(&req_low_max, &settings()).unwrap();
         // Should be adjusted: budget + max(current_max, 1024)
         assert_eq!(http.body["max_tokens"], DEFAULT_THINKING_BUDGET + 4096);
         assert_eq!(
@@ -3064,9 +3057,7 @@ mod tests {
         req_high_max.reasoning = ReasoningIntent::High;
         req_high_max.stream = true;
 
-        let http2 = adapter
-            .build_http(&req_high_max, &settings())
-            .unwrap();
+        let http2 = adapter.build_http(&req_high_max, &settings()).unwrap();
         // Should remain unchanged
         assert_eq!(http2.body["max_tokens"], 20000);
 
@@ -3079,9 +3070,7 @@ mod tests {
         req_no_thinking.reasoning = ReasoningIntent::Off;
         req_no_thinking.stream = true;
 
-        let http3 = adapter
-            .build_http(&req_no_thinking, &settings())
-            .unwrap();
+        let http3 = adapter.build_http(&req_no_thinking, &settings()).unwrap();
         assert_eq!(http3.body["max_tokens"], 4096);
         assert!(http3.body.get("thinking").is_none());
     }
@@ -3472,9 +3461,7 @@ mod tests {
             vec![ChatMessage::new("user".to_string(), "hi".to_string())],
         )
         .with_reasoning(ReasoningIntent::Medium);
-        let http = adapter
-            .build_http(&req, &effort_settings())
-            .unwrap();
+        let http = adapter.build_http(&req, &effort_settings()).unwrap();
         assert_eq!(http.body["thinking"]["type"], "adaptive");
         assert_eq!(http.body["thinking"]["display"], "summarized");
         assert!(http.body["thinking"].get("budget_tokens").is_none());
@@ -3498,9 +3485,7 @@ mod tests {
         )
         .with_reasoning(ReasoningIntent::Medium)
         .with_extra_body(extra);
-        let http = adapter
-            .build_http(&req, &effort_settings())
-            .unwrap();
+        let http = adapter.build_http(&req, &effort_settings()).unwrap();
         assert_eq!(http.body["thinking"]["type"], "enabled");
         let beta = http
             .headers

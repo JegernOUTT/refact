@@ -210,8 +210,7 @@ fn check<'a>(
             .zip(&absolute)
             .zip(&zones)
             .map(|((shown, _), zone)| {
-                let sendable =
-                    zone.name != "blocked" && destination.matches_send_to(&zone.send_to);
+                let sendable = zone.name != "blocked" && destination.matches_send_to(&zone.send_to);
                 let mut row = json!({"path":shown,"zone":zone.name,"send_to":zone.send_to});
                 blocked += usize::from(zone.name == "blocked");
                 sendable_count += usize::from(sendable);

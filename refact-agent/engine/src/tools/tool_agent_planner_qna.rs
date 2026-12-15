@@ -334,7 +334,10 @@ fn validate_reply_envelope(
             != serde_json::to_value(expected).map_err(|error| error.to_string())?
         || envelope_hash(envelope)? != receipt.envelope_hash
     {
-        return Err("Reply envelope does not match its canonical receipt; inspect instead of replaying".into());
+        return Err(
+            "Reply envelope does not match its canonical receipt; inspect instead of replaying"
+                .into(),
+        );
     }
     Ok(())
 }
@@ -1487,10 +1490,8 @@ impl Tool for ToolPlannerReply {
                             CardGuard::doing_with_live_session(),
                             receipt.envelope.clone(),
                             async {
-                                validate_reply_destination(
-                                    &facade, &task_id, &card_id, &receipt,
-                                )
-                                .await?;
+                                validate_reply_destination(&facade, &task_id, &card_id, &receipt)
+                                    .await?;
                                 storage::update_board_atomic_with_owner_guard(
                                     gcx.clone(),
                                     &task_id,
@@ -2265,8 +2266,11 @@ mod tests {
                 .contains("different answer"));
             let mut session = ChatSession::new("agent-chat-T-1".into());
             session.thread.model = "provider/model".into();
-            session.work_project_root =
-                Some(crate::files_correction::get_project_dirs(gcx.clone()).await.remove(0));
+            session.work_project_root = Some(
+                crate::files_correction::get_project_dirs(gcx.clone())
+                    .await
+                    .remove(0),
+            );
             session.thread.task_meta = Some(ThreadTaskMeta {
                 task_id: "task-1".into(),
                 role: "agents".into(),
@@ -2386,7 +2390,11 @@ mod tests {
                     recipient.add_message(message);
                 }
             }
-            crate::chat::trajectories::wait_live_writer_for_test(&AppState::from_gcx(gcx.clone()).await, &session).await;
+            crate::chat::trajectories::wait_live_writer_for_test(
+                &AppState::from_gcx(gcx.clone()).await,
+                &session,
+            )
+            .await;
             let durable =
                 crate::chat::trajectories::load_trajectory_for_chat(gcx.clone(), "agent-chat-T-1")
                     .await
@@ -2693,8 +2701,11 @@ mod tests {
         let ccx = task_ccx(gcx.clone(), "planner", None).await;
         let mut agent = ChatSession::new("agent-chat-T-1".into());
         agent.thread.model = "provider/model".into();
-        agent.work_project_root =
-            Some(crate::files_correction::get_project_dirs(gcx.clone()).await.remove(0));
+        agent.work_project_root = Some(
+            crate::files_correction::get_project_dirs(gcx.clone())
+                .await
+                .remove(0),
+        );
         agent.thread.task_meta = Some(ThreadTaskMeta {
             task_id: "task-1".into(),
             role: "agents".into(),
@@ -2726,10 +2737,13 @@ mod tests {
                 .unwrap(),
         );
         assert!(output.contains("Reply message delivered"), "{output}");
-        gcx.task_card_states.wait_execution_board(&gcx.config_dir, temp.path(), "task-1", |board| {
-            board.and_then(|board| reply_receipt(board, "T-1", "1234abcd").ok().flatten())
-                .is_some_and(|receipt| receipt.version == 2)
-        }).await;
+        gcx.task_card_states
+            .wait_execution_board(&gcx.config_dir, temp.path(), "task-1", |board| {
+                board
+                    .and_then(|board| reply_receipt(board, "T-1", "1234abcd").ok().flatten())
+                    .is_some_and(|receipt| receipt.version == 2)
+            })
+            .await;
         let terminal_board = storage::load_board(gcx.clone(), "task-1").await.unwrap();
         let terminal = reply_receipt(&terminal_board, "T-1", "1234abcd")
             .unwrap()

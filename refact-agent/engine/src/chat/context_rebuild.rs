@@ -50,7 +50,9 @@ fn migrate_model_contract<'a>(
     Box::pin(async move {
         let version = {
             let session = session.lock().await;
-            if session.thread.model_contract_version >= refact_chat_api::CURRENT_MODEL_CONTRACT_VERSION {
+            if session.thread.model_contract_version
+                >= refact_chat_api::CURRENT_MODEL_CONTRACT_VERSION
+            {
                 return Ok(());
             }
             session.trajectory_version
@@ -58,11 +60,16 @@ fn migrate_model_contract<'a>(
         rebuild_session_checked(
             gcx,
             session,
-            PendingContextRebuild { model: None, trigger: MODEL_CONTRACT_MIGRATION.into() },
+            PendingContextRebuild {
+                model: None,
+                trigger: MODEL_CONTRACT_MIGRATION.into(),
+            },
             Some(version),
             true,
             None,
-            Some(ContractMigration { runner_lease }),
+            Some(ContractMigration {
+                runner_lease,
+            }),
         )
         .await
         .map(|_| ())
@@ -270,9 +277,10 @@ fn rebuild_context_ready(
     runner_lease: Option<&str>,
 ) -> bool {
     if let Some(token) = runner_lease {
-        session.runner_lease.as_ref().is_some_and(|(owner, abort)| {
-            owner == token && !abort.load(Ordering::Acquire)
-        })
+        session
+            .runner_lease
+            .as_ref()
+            .is_some_and(|(owner, abort)| owner == token && !abort.load(Ordering::Acquire))
             && context_stream_idle(session)
             && !session.abort_flag.load(Ordering::Acquire)
     } else if explicit {
@@ -603,11 +611,15 @@ fn pending_user_messages(messages: &[ChatMessage]) -> Vec<ChatMessage> {
 }
 
 fn migration_continuation(messages: &[ChatMessage]) -> Vec<ChatMessage> {
-    let last_reply = messages.iter().rposition(|message| message.role == "assistant");
+    let last_reply = messages
+        .iter()
+        .rposition(|message| message.role == "assistant");
     let assistant = last_reply.map(|index| &messages[index]);
     let tool_ids: std::collections::HashSet<_> = assistant
-        .into_iter().flat_map(|message| message.tool_calls.iter().flatten())
-        .map(|call| call.id.as_str()).collect();
+        .into_iter()
+        .flat_map(|message| message.tool_calls.iter().flatten())
+        .map(|call| call.id.as_str())
+        .collect();
     let mut carries_results = false;
     let mut pending = Vec::new();
     for message in &messages[last_reply.map_or(0, |index| index + 1)..] {
@@ -617,7 +629,8 @@ fn migration_continuation(messages: &[ChatMessage]) -> Vec<ChatMessage> {
             && !message.extra.contains_key("legacy_summary_context")
             && !message.extra.contains_key("reconstruction_summary");
         let attached_context = matches!(message.role.as_str(), "context_file" | "plain_text")
-            && (message.tool_call_id.is_empty() || message.tool_call_id == "manual_memory_enrichment")
+            && (message.tool_call_id.is_empty()
+                || message.tool_call_id == "manual_memory_enrichment")
             && !refact_chat_api::diagnostics::is_ui_only_message(message);
         if tool_result || pending_turn || attached_context {
             carries_results |= tool_result;
@@ -778,7 +791,11 @@ impl RebuildSource {
         Self::capture_for(session, false, None)
     }
 
-    fn capture_for(session: &ChatSession, migrate_model_contract: bool, runner_lease: Option<&str>) -> Result<Self, String> {
+    fn capture_for(
+        session: &ChatSession,
+        migrate_model_contract: bool,
+        runner_lease: Option<&str>,
+    ) -> Result<Self, String> {
         Ok(Self {
             migrate_model_contract,
             runner_lease: runner_lease.map(str::to_owned),
@@ -798,8 +815,12 @@ impl RebuildSource {
     }
 
     fn matches(&self, session: &ChatSession) -> bool {
-        Self::capture_for(session, self.migrate_model_contract, self.runner_lease.as_deref())
-            .is_ok_and(|current| current == *self)
+        Self::capture_for(
+            session,
+            self.migrate_model_contract,
+            self.runner_lease.as_deref(),
+        )
+        .is_ok_and(|current| current == *self)
     }
 }
 
@@ -1113,7 +1134,10 @@ enum AutoBudgetFence {
 impl AutoBudgetFence {
     fn matches(&self, session: &ChatSession) -> bool {
         match self {
-            Self::ProviderUsage { thread, provider_context_tokens } => {
+            Self::ProviderUsage {
+                thread,
+                provider_context_tokens,
+            } => {
                 let mut effective = session.effective_thread();
                 effective.model = super::generation::effective_generation_model(
                     &effective.model,
@@ -1279,7 +1303,8 @@ async fn rebuild_session_reserved(
         if session.pending_mode_handoff.is_some() || session.pending_context_rebuild.is_some() {
             return Err(SKIP_OTHER_PENDING.into());
         }
-        if !rebuild_context_ready(&session, explicit, runner_lease) || compression_attempt_active(&session)
+        if !rebuild_context_ready(&session, explicit, runner_lease)
+            || compression_attempt_active(&session)
         {
             return Err(SKIP_NOT_IDLE.into());
         }
@@ -1416,20 +1441,44 @@ async fn rebuild_session_reserved(
     let mut migrated_preamble = Vec::new();
     if migrate_model_contract {
         let app = crate::app_state::AppState::from_gcx(gcx.clone()).await;
-        let scope = mode_scope.as_ref().ok_or("Missing migrated chat mode scope")?;
+        let scope = mode_scope
+            .as_ref()
+            .ok_or("Missing migrated chat mode scope")?;
         let template = super::prompts::resolve_mode_system_prompt(
-            app.clone(), Some(scope), &thread.mode, Some(&target_model),
-        ).await?;
-        let execution_scope = thread.worktree.as_ref().map(|worktree| worktree.root.to_string_lossy());
+            app.clone(),
+            Some(scope),
+            &thread.mode,
+            Some(&target_model),
+        )
+        .await?;
+        let execution_scope = thread
+            .worktree
+            .as_ref()
+            .map(|worktree| worktree.root.to_string_lossy());
         let intent = super::generation::tool_catalog_intent_for_thread(&app, &thread).await;
-        let catalog = app.tool_registry.acquire_tool_catalog_in_scope(
-            &thread.mode, Some(&record.base.id), execution_scope.as_deref(), intent,
-            Some(&scope.to_catalog()),
-        ).await;
+        let catalog = app
+            .tool_registry
+            .acquire_tool_catalog_in_scope(
+                &thread.mode,
+                Some(&record.base.id),
+                execution_scope.as_deref(),
+                intent,
+                Some(&scope.to_catalog()),
+            )
+            .await;
         let catalog = crate::tools::tools_list::filter_tool_catalog_for_chat_with(
-            &app, &thread.id, &allowed_tools, catalog,
-        ).await;
-        let tool_names = catalog.index.tools.iter().map(|tool| tool.name.clone()).collect();
+            &app,
+            &thread.id,
+            &allowed_tools,
+            catalog,
+        )
+        .await;
+        let tool_names = catalog
+            .index
+            .tools
+            .iter()
+            .map(|tool| tool.name.clone())
+            .collect();
         let meta = crate::call_validation::ChatMeta {
             chat_id: thread.id.clone(),
             chat_mode: thread.mode.clone(),
@@ -1441,16 +1490,24 @@ async fn rebuild_session_reserved(
             worktree: thread.worktree.clone(),
         };
         let pinned = super::prompts::PinnedPrompt {
-            thread: &thread, scope, allowed_tools: &allowed_tools, template: Some(&template),
+            thread: &thread,
+            scope,
+            allowed_tools: &allowed_tools,
+            template: Some(&template),
         };
         let mut base = super::prompts::base_system_message();
-        if let Some(startup) = crate::ext::skill_activation::StartupWorkflow::for_prompt(&thread.mode, &template) {
+        if let Some(startup) =
+            crate::ext::skill_activation::StartupWorkflow::for_prompt(&thread.mode, &template)
+        {
             startup.mark_preamble(&mut base);
         }
         migrated_preamble.push(base);
-        migrated_preamble.extend(super::prompts::render_mode_runtime_context(
-            &app, &meta, &template, tool_names, &pinned,
-        ).await);
+        migrated_preamble.extend(
+            super::prompts::render_mode_runtime_context(
+                &app, &meta, &template, tool_names, &pinned,
+            )
+            .await,
+        );
         for message in &mut migrated_preamble {
             if message.message_id.is_empty() {
                 message.message_id = uuid::Uuid::new_v4().to_string();
@@ -1517,9 +1574,10 @@ async fn rebuild_session_reserved(
     let mut output = with_abandoned_notes(outcome.messages, notes);
     if migrate_model_contract {
         output.retain(|message| {
-            message.role != "system" && !verbatim_continuation.iter().any(|pending| {
-                pending.message_id == message.message_id
-            })
+            message.role != "system"
+                && !verbatim_continuation
+                    .iter()
+                    .any(|pending| pending.message_id == message.message_id)
         });
     }
     output.extend(verbatim_continuation);
@@ -1701,19 +1759,23 @@ pub(super) async fn compact_after_provider_overflow(
     source: super::generation::ContextOverflowSource,
     version: u64,
 ) -> CompactionOutcome {
-    match super::stream_core::RECONSTRUCTION_DISPATCH.scope(
-        source.dispatch,
-        rebuild_session_checked(
-            gcx,
-            session,
-            PendingContextRebuild { model: None, trigger: "automatic".into() },
-            Some(version),
-            false,
-            Some(AutoBudgetFence::ProviderOverflow(source.settings)),
-            None,
-        ),
-    )
-    .await
+    match super::stream_core::RECONSTRUCTION_DISPATCH
+        .scope(
+            source.dispatch,
+            rebuild_session_checked(
+                gcx,
+                session,
+                PendingContextRebuild {
+                    model: None,
+                    trigger: "automatic".into(),
+                },
+                Some(version),
+                false,
+                Some(AutoBudgetFence::ProviderOverflow(source.settings)),
+                None,
+            ),
+        )
+        .await
     {
         Ok(outcome) => outcome,
         Err(error) => record_rebuild_failure(&mut *session.lock().await, &error),
@@ -1916,7 +1978,8 @@ mod tests {
                 &AtomicBool::new(false),
                 &tokio_util::sync::CancellationToken::new(),
                 |mut messages| async move {
-                    messages[1].content = refact_core::chat_types::ChatContent::SimpleText("artifact receipt".into());
+                    messages[1].content =
+                        refact_core::chat_types::ChatContent::SimpleText("artifact receipt".into());
                     Ok(messages)
                 },
                 |messages| {
@@ -2217,12 +2280,28 @@ mod tests {
 
         let (mut session, _, _, _) = fixture();
         session.thread.mode = "task_planner".into();
-        let goal = goal("task_planner", 1, "Coordinate the cards", None, true, Default::default());
-        let control = |text| event(EventSubkind::GoalPursuit, "test", serde_json::json!({}), text);
+        let goal = goal(
+            "task_planner",
+            1,
+            "Coordinate the cards",
+            None,
+            true,
+            Default::default(),
+        );
+        let control = |text| {
+            event(
+                EventSubkind::GoalPursuit,
+                "test",
+                serde_json::json!({}),
+                text,
+            )
+        };
         let canonical_only = control("canonical-only control");
         let canonical_tail = control("live-tail control");
         let mut stored_tail = canonical_tail.clone();
-        stored_tail.extra.insert("delivery".into(), serde_json::json!({"source": "test"}));
+        stored_tail
+            .extra
+            .insert("delivery".into(), serde_json::json!({"source": "test"}));
         let mut call = ChatMessage::new("assistant".into(), "pending batch".into());
         call.message_id = "question-call".into();
         call.tool_calls = Some(vec![serde_json::from_value(serde_json::json!({
@@ -2233,20 +2312,25 @@ mod tests {
         let mut result = ChatMessage::new("tool".into(), "Question registered".into());
         result.message_id = "question-registered".into();
         result.tool_call_id = "pending".into();
-        session.pending_questions.push(refact_chat_api::PendingQuestionSet {
-            tool_call_id: "pending".into(),
-            questions: vec![],
-            asked_at_ms: 0,
-            status: refact_chat_api::PendingQuestionStatus::Pending,
-            answers: vec![],
-            resolution_id: None,
-            response_protocol_version: refact_chat_api::QUESTION_RESPONSE_PROTOCOL_VERSION,
-            response: None,
-        });
+        session
+            .pending_questions
+            .push(refact_chat_api::PendingQuestionSet {
+                tool_call_id: "pending".into(),
+                questions: vec![],
+                asked_at_ms: 0,
+                status: refact_chat_api::PendingQuestionStatus::Pending,
+                answers: vec![],
+                resolution_id: None,
+                response_protocol_version: refact_chat_api::QUESTION_RESPONSE_PROTOCOL_VERSION,
+                response: None,
+            });
         session.confirmation_paused_at =
             Some((std::time::Instant::now(), ["pending".into()].into()));
-        session.messages.extend([goal.clone(), call, result, stored_tail.clone()]);
-        session.task_goal_messages = Some(vec![goal.clone(), canonical_only.clone(), canonical_tail]);
+        session
+            .messages
+            .extend([goal.clone(), call, result, stored_tail.clone()]);
+        session.task_goal_messages =
+            Some(vec![goal.clone(), canonical_only.clone(), canonical_tail]);
         let suffix = serde_json::to_value(&session.messages[2..]).unwrap();
         assert!(live_tool_call_ids(&session).contains("pending"));
 
@@ -2255,7 +2339,8 @@ mod tests {
         let before = serde_json::to_value(&session.messages).unwrap();
 
         let mut conflict = stored_tail.clone();
-        conflict.content = crate::call_validation::ChatContent::SimpleText("Different accepted control".into());
+        conflict.content =
+            crate::call_validation::ChatContent::SimpleText("Different accepted control".into());
         let controls = session.task_goal_messages.as_mut().unwrap();
         let last = controls.last_mut().unwrap();
         let canonical = std::mem::replace(last, conflict);
@@ -2264,8 +2349,10 @@ mod tests {
             SKIP_LIVE_CONTROL_BASE
         );
 
-        session.task_goal_messages.as_mut().unwrap()[0].extra.get_mut("goal").unwrap()["budget"] =
-            serde_json::json!({"max_turns": 10});
+        session.task_goal_messages.as_mut().unwrap()[0]
+            .extra
+            .get_mut("goal")
+            .unwrap()["budget"] = serde_json::json!({"max_turns": 10});
         let error = rebuild_prefix(&session, true).unwrap_err();
         assert_eq!(error, SKIP_LIVE_CONTROL_BASE);
         assert!(is_routine_rebuild_skip(&error));
@@ -2317,11 +2404,21 @@ mod tests {
         let source = RebuildSource::capture(&session).unwrap();
         commit_report(&mut session, report, &source, 1, &AtomicBool::new(false)).unwrap();
 
-        assert_eq!(serde_json::to_value(&session.messages[3..]).unwrap(), suffix);
+        assert_eq!(
+            serde_json::to_value(&session.messages[3..]).unwrap(),
+            suffix
+        );
         let active = active_context(&session.messages).unwrap();
         for expected in [goal, canonical_only, stored_tail] {
-            let actual = active.messages.iter().find(|m| m.message_id == expected.message_id).unwrap();
-            assert_eq!(serde_json::to_value(actual).unwrap(), serde_json::to_value(expected).unwrap());
+            let actual = active
+                .messages
+                .iter()
+                .find(|m| m.message_id == expected.message_id)
+                .unwrap();
+            assert_eq!(
+                serde_json::to_value(actual).unwrap(),
+                serde_json::to_value(expected).unwrap()
+            );
         }
     }
 

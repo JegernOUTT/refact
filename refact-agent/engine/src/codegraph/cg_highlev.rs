@@ -10,9 +10,7 @@ use refact_codegraph::{
     lang_from_path, CodeGraphService, Counts, DatabaseRecovery, QueuedPath, WalCheckpointMode,
 };
 
-use super::cg_projection::{
-    progress_bucket, publish_before_store_ready, IndexingProjection, Phase,
-};
+use super::cg_projection::{progress_bucket, publish_before_store_ready, IndexingProjection, Phase};
 use crate::global_context::GlobalContext;
 
 const CODEGRAPH_DB_FILE: &str = "codegraph.sqlite";
@@ -126,7 +124,10 @@ async fn prepare_index_entry_or_remove_path(
                 .await
                 .map(|_| None);
         }
-        warn!("codegraph: read {} failed for {}, keeping existing index: {err}", path.read_path, path.store_path);
+        warn!(
+            "codegraph: read {} failed for {}, keeping existing index: {err}",
+            path.read_path, path.store_path
+        );
         return Ok(None);
     }
     match crate::files_in_workspace::get_file_text_from_memory_or_disk(gcx, &read_path_buf).await {
@@ -140,7 +141,10 @@ async fn prepare_index_entry_or_remove_path(
                 .map(|_| None)
         }
         Err(err) => {
-            warn!("codegraph: read {} failed for {}, keeping existing index: {err}", path.read_path, path.store_path);
+            warn!(
+                "codegraph: read {} failed for {}, keeping existing index: {err}",
+                path.read_path, path.store_path
+            );
             Ok(None)
         }
     }
@@ -388,7 +392,13 @@ async fn recover_database_if_needed(
         DatabaseRecovery::Recovered => {
             info!("codegraph: database was replaced on disk, reopened both connections");
             gcx.codegraph_error.lock().unwrap().clear();
-            projection.observe(gcx, workspace, service, service.queue_len(), Phase::Indexing);
+            projection.observe(
+                gcx,
+                workspace,
+                service,
+                service.queue_len(),
+                Phase::Indexing,
+            );
             crate::files_in_workspace::enqueue_all_files_from_workspace_folders(gcx.clone(), false)
                 .await;
             match reconcile_deleted_paths(service.clone()).await {
@@ -416,7 +426,9 @@ pub async fn codegraph_background_task(gcx: Arc<GlobalContext>) {
         None => return,
     };
 
-    let store_workspace = gcx.client_state.indexing_origin()
+    let store_workspace = gcx
+        .client_state
+        .indexing_origin()
         .unwrap_or_else(|| gcx.client_state.workspace_generation());
     let queue_len_before_enqueue = service.queue_len();
     crate::files_in_workspace::enqueue_all_files_from_workspace_folders(gcx.clone(), false).await;
@@ -472,7 +484,13 @@ pub async fn codegraph_background_task(gcx: Arc<GlobalContext>) {
             reported_unprocessed = 0;
             let idle_phase = match service.has_dirty_usage_paths().await {
                 Ok(true) => {
-                    projection.observe(&gcx, workspace, &service, service.queue_len(), Phase::Indexing);
+                    projection.observe(
+                        &gcx,
+                        workspace,
+                        &service,
+                        service.queue_len(),
+                        Phase::Indexing,
+                    );
                     let linked = connect_usages(&gcx, &service).await;
                     batches_since_connect = 0;
                     last_connect = Instant::now();
@@ -506,12 +524,18 @@ pub async fn codegraph_background_task(gcx: Arc<GlobalContext>) {
                 projection.observe(&gcx, workspace, &service, service.queue_len(), idle_phase);
                 report_parse_failures(&service).await;
             }
-            if idle_phase == Phase::Working && gcx.client_state.workspace_generation() == workspace {
-                projection.measure(workspace, &service, force_measurement).await;
+            if idle_phase == Phase::Working && gcx.client_state.workspace_generation() == workspace
+            {
+                projection
+                    .measure(workspace, &service, force_measurement)
+                    .await;
                 force_measurement = false;
                 if initial_completion {
                     if let Some(stats) = projection.measured_stats() {
-                        info!("{}", completion_message(&stats.counts, service.run_parse_failures()));
+                        info!(
+                            "{}",
+                            completion_message(&stats.counts, service.run_parse_failures())
+                        );
                     }
                 }
             }
@@ -537,7 +561,13 @@ pub async fn codegraph_background_task(gcx: Arc<GlobalContext>) {
         }
         let batch = service.drain_batch_entries(DRAIN_BATCH);
         process_index_batch(gcx.clone(), service.clone(), batch).await;
-        projection.observe(&gcx, workspace, &service, service.queue_len(), Phase::Indexing);
+        projection.observe(
+            &gcx,
+            workspace,
+            &service,
+            service.queue_len(),
+            Phase::Indexing,
+        );
         batches_since_connect = batches_since_connect.saturating_add(1);
         idle_wal_checkpoint_pending = true;
         if gcx.shutdown_flag.load(Ordering::Relaxed) {
@@ -553,7 +583,13 @@ pub async fn codegraph_background_task(gcx: Arc<GlobalContext>) {
         {
             batches_since_connect = 0;
             last_connect = Instant::now();
-            projection.observe(&gcx, workspace, &service, service.queue_len(), Phase::Indexing);
+            projection.observe(
+                &gcx,
+                workspace,
+                &service,
+                service.queue_len(),
+                Phase::Indexing,
+            );
         }
     }
 }
@@ -602,7 +638,10 @@ mod tests {
         }
     }
 
-    async fn record_indexing(body: &mut BoxBody, frames: &mut Vec<(Option<String>, Value)>) -> Value {
+    async fn record_indexing(
+        body: &mut BoxBody,
+        frames: &mut Vec<(Option<String>, Value)>,
+    ) -> Value {
         let frame = next_axum_sse_frame(body, Duration::from_secs(5)).await;
         assert_eq!(frame.event, "change");
         let payload: Value = serde_json::from_str(&frame.data).unwrap();
@@ -680,16 +719,25 @@ mod tests {
         let before_caps = snapshot.id.unwrap();
         let snapshot_value: Value = serde_json::from_str(&snapshot.data).unwrap();
         assert_eq!(snapshot_value["sections"]["indexing"], measured);
-        assert_eq!(live_frames.last().unwrap().0.as_deref(), Some(before_caps.as_str()));
+        assert_eq!(
+            live_frames.last().unwrap().0.as_deref(),
+            Some(before_caps.as_str())
+        );
         drop(fresh);
 
         let mut replay = subscribe_indexing_from(gcx.clone(), Some(&initial_id)).await;
         for (offset, (id, payload)) in live_frames.iter().enumerate() {
-            assert_eq!(id.as_deref(), Some(format!("{initial_epoch}:{}", initial_seq + offset as u64 + 1).as_str()));
+            assert_eq!(
+                id.as_deref(),
+                Some(format!("{initial_epoch}:{}", initial_seq + offset as u64 + 1).as_str())
+            );
             let replayed = next_axum_sse_frame(&mut replay, Duration::from_secs(5)).await;
             assert_eq!(replayed.event, "change");
             assert_eq!(&replayed.id, id);
-            assert_eq!(&serde_json::from_str::<Value>(&replayed.data).unwrap(), payload);
+            assert_eq!(
+                &serde_json::from_str::<Value>(&replayed.data).unwrap(),
+                payload
+            );
         }
         drop(replay);
 
@@ -697,15 +745,25 @@ mod tests {
         let before_seq: u64 = before_seq.parse().unwrap();
         assert_eq!(before_epoch, initial_epoch);
         for caps_version in 0..65 {
-            let caps = crate::caps::CodeAssistantCaps { caps_version, ..Default::default() };
+            let caps = crate::caps::CodeAssistantCaps {
+                caps_version,
+                ..Default::default()
+            };
             let projection = crate::client_state::CapsMetadata::from_caps(&caps);
             let expected = serde_json::to_value(&projection).unwrap();
-            gcx.client_state.publish(crate::client_state::SectionUpdate::Caps(projection));
+            gcx.client_state
+                .publish(crate::client_state::SectionUpdate::Caps(projection));
             let frame = next_axum_sse_frame(&mut events, Duration::from_secs(5)).await;
             assert_eq!(frame.event, "change");
-            assert_eq!(frame.id.as_deref(), Some(format!("{initial_epoch}:{}", before_seq + caps_version as u64 + 1).as_str()));
+            assert_eq!(
+                frame.id.as_deref(),
+                Some(format!("{initial_epoch}:{}", before_seq + caps_version as u64 + 1).as_str())
+            );
             let payload: Value = serde_json::from_str(&frame.data).unwrap();
-            assert_eq!(payload, serde_json::json!({"schema_version": 1, "section": "caps", "value": expected}));
+            assert_eq!(
+                payload,
+                serde_json::json!({"schema_version": 1, "section": "caps", "value": expected})
+            );
         }
         let mut current_body = subscribe_indexing(gcx.clone()).await;
         let current = next_axum_sse_frame(&mut current_body, Duration::from_secs(5)).await;
@@ -783,7 +841,10 @@ mod tests {
 
         let new_workspace = gcx.client_state.workspace_generation();
         // Simulate a last old-generation batch committing after the epoch was reset.
-        service.index_file("old/malformed.rs", "fn broken( { ; ) } !!!\n", "rust").await.unwrap();
+        service
+            .index_file("old/malformed.rs", "fn broken( { ; ) } !!!\n", "rust")
+            .await
+            .unwrap();
         projection.observe(&gcx, workspace, &service, 0, Phase::Error);
         assert_eq!(service.parse_failure_count().await.unwrap(), 1);
         projection.measure(new_workspace, &service, true).await;
@@ -802,7 +863,12 @@ mod tests {
         std::fs::write(&file, malformed).unwrap();
         let db_path = dir.path().join("persisted.sqlite");
         let persisted = CodeGraphService::open(db_path.clone()).unwrap();
-        assert!(persisted.index_file(&path, malformed, "rust").await.unwrap().parse_failure.is_some());
+        assert!(persisted
+            .index_file(&path, malformed, "rust")
+            .await
+            .unwrap()
+            .parse_failure
+            .is_some());
         drop(persisted);
         let service = Arc::new(CodeGraphService::open(db_path).unwrap());
         *gcx.codegraph.lock().await = Some(service.clone());
@@ -815,20 +881,35 @@ mod tests {
         assert_eq!(service.run_parse_failures(), 0);
         let failure = next_indexing(&mut events, "snapshot").await;
         assert_eq!(failure["parse_failures"], 1);
-        assert!(failure["parse_failure_note"].as_str().unwrap().contains("symbols may be missing"));
+        assert!(failure["parse_failure_note"]
+            .as_str()
+            .unwrap()
+            .contains("symbols may be missing"));
         assert!(failure.get("parse_failure_paths").is_none());
         assert!(!failure.to_string().contains(&path));
 
         let changed_malformed = format!("{malformed}\n");
         for text in [malformed, changed_malformed.as_str()] {
-            assert!(service.index_file(&path, text, "rust").await.unwrap().parse_failure.is_some());
+            assert!(service
+                .index_file(&path, text, "rust")
+                .await
+                .unwrap()
+                .parse_failure
+                .is_some());
         }
         assert_eq!(service.run_parse_failures(), 2);
         projection.measure(workspace, &service, false).await;
         projection.observe(&gcx, workspace, &service, 0, Phase::Working);
-        assert_eq!(next_indexing(&mut subscribe_indexing(gcx.clone()).await, "snapshot").await["parse_failures"], 1);
+        assert_eq!(
+            next_indexing(&mut subscribe_indexing(gcx.clone()).await, "snapshot").await
+                ["parse_failures"],
+            1
+        );
 
-        service.index_file(&path, "fn fixed() {}\n", "rust").await.unwrap();
+        service
+            .index_file(&path, "fn fixed() {}\n", "rust")
+            .await
+            .unwrap();
         projection.measure(workspace, &service, false).await;
         projection.observe(&gcx, workspace, &service, 0, Phase::Working);
         assert_eq!(service.run_parse_failures(), 2);
@@ -868,7 +949,8 @@ mod tests {
         gcx.client_state_refresh.workspace_changed(&gcx);
         let boundary = next_indexing(&mut events, "snapshot").await;
         assert!(boundary["file_index"].is_null());
-        gcx.file_index.upsert(&file, crate::file_index::facts_for(&file).unwrap());
+        gcx.file_index
+            .upsert(&file, crate::file_index::facts_for(&file).unwrap());
         assert!(gcx.file_index.status().entries > 0);
         std::fs::remove_file(file).unwrap();
         crate::file_index::build_blocking(&gcx.file_index, &[new_root], &gcx.shutdown_flag);

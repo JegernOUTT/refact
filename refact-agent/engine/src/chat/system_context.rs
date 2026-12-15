@@ -799,16 +799,22 @@ fn discover_workspace_instruction_files(project_dirs: &[PathBuf]) -> Vec<Instruc
 
 pub async fn find_instruction_files(project_dirs: &[PathBuf]) -> Vec<InstructionFile> {
     let roots = project_dirs.to_vec();
-    let discovered = tokio::task::spawn_blocking(move || discover_workspace_instruction_files(&roots))
-        .await.unwrap_or_default();
+    let discovered =
+        tokio::task::spawn_blocking(move || discover_workspace_instruction_files(&roots))
+            .await
+            .unwrap_or_default();
     complete_instruction_files(project_dirs, &discovered).await
 }
 
-async fn complete_instruction_files(project_dirs: &[PathBuf], discovered: &[InstructionFile]) -> Vec<InstructionFile> {
+async fn complete_instruction_files(
+    project_dirs: &[PathBuf],
+    discovered: &[InstructionFile],
+) -> Vec<InstructionFile> {
     let roots = project_dirs.to_vec();
     let discovered = discovered.to_vec();
     tokio::task::spawn_blocking(move || complete_instruction_files_blocking(&roots, discovered))
-        .await.unwrap_or_default()
+        .await
+        .unwrap_or_default()
 }
 
 fn complete_instruction_files_blocking(
@@ -819,7 +825,10 @@ fn complete_instruction_files_blocking(
     let mut seen_paths = HashSet::new();
     let mut discovered = discovered.into_iter().peekable();
     for project_dir in project_dirs {
-        while discovered.peek().is_some_and(|f| Path::new(&f.file_path).starts_with(project_dir)) {
+        while discovered
+            .peek()
+            .is_some_and(|f| Path::new(&f.file_path).starts_with(project_dir))
+        {
             let file = discovered.next().unwrap();
             if seen_paths.insert(file.file_path.clone()) {
                 files.push(file);
@@ -1522,7 +1531,8 @@ async fn gather_context_instruction_files(
             Some(discovery) => complete_instruction_files(&project_dirs, &discovery.files).await,
             None => find_instruction_files(&project_dirs).await,
         };
-        files.into_iter()
+        files
+            .into_iter()
             .filter(|f| {
                 overrides
                     .get(&override_key(&f.file_path, project_dirs))
@@ -1548,18 +1558,15 @@ fn committed_context_memories(
     // A read carries the generation sampled under the index's guard, so it is never labelled
     // with a generation its records do not reflect.
     let scope_key = crate::memories::context_memory_roots(gcx, project_dirs);
-    let (generation, read) = match crate::memories::try_load_standing_memories_from_index(
-        gcx,
-        &scope_key,
-        max_items,
-    ) {
-        Some((generation, read)) => (generation, Some(read)),
-        None => (
-            gcx.knowledge_generation
-                .load(std::sync::atomic::Ordering::Acquire),
-            None,
-        ),
-    };
+    let (generation, read) =
+        match crate::memories::try_load_standing_memories_from_index(gcx, &scope_key, max_items) {
+            Some((generation, read)) => (generation, Some(read)),
+            None => (
+                gcx.knowledge_generation
+                    .load(std::sync::atomic::Ordering::Acquire),
+                None,
+            ),
+        };
     let memories = gcx.preamble_cache.memories(&scope_key, generation, read)?;
     Some(context_memories(config, project_dirs, memories))
 }

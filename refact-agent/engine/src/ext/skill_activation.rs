@@ -210,7 +210,9 @@ impl StartupWorkflow {
     const PREAMBLE_KEY: &str = "refact_builtin_workflow";
 
     pub(crate) fn mark_preamble(self, system: &mut ChatMessage) {
-        system.extra.insert(Self::PREAMBLE_KEY.into(), serde_json::json!(self.id()));
+        system
+            .extra
+            .insert(Self::PREAMBLE_KEY.into(), serde_json::json!(self.id()));
     }
 
     /// The effective system message already carries the single rendered copy.
@@ -228,7 +230,8 @@ impl StartupWorkflow {
     pub(crate) fn pin(self) -> Result<ActiveSkill, String> {
         let unavailable = || format!("Shipped workflow '{}' is unavailable", self.0);
         let pack = builtin::load_pack(self.0).ok_or_else(unavailable)?;
-        let body = builtin::load_reference(self.0, "references/prompt.md").ok_or_else(unavailable)?;
+        let body =
+            builtin::load_reference(self.0, "references/prompt.md").ok_or_else(unavailable)?;
         Ok(ActiveSkill {
             id: self.0.into(),
             revision: activation_revision(self.0.as_bytes(), pack, body),
@@ -241,7 +244,9 @@ impl StartupWorkflow {
         let pack = resolve_skill(&SkillRoots::default(), self.0)
             .await
             .ok_or_else(|| format!("Shipped workflow '{}' is unavailable", self.0))?;
-        activate_pack(&pack, Origin::BuiltinStartup, "", "", None).await.map_err(Into::into)
+        activate_pack(&pack, Origin::BuiltinStartup, "", "", None)
+            .await
+            .map_err(Into::into)
     }
 }
 
@@ -261,11 +266,14 @@ pub async fn activate(
         resolve_skill(roots, id).await.ok_or(Rejection::INVALID)?
     } else {
         let mut result = super::skills::resolve_skill_candidates(roots, id).await;
-        result.winners.remove(id).ok_or(if result.candidates.is_empty() {
-            Rejection::NOT_FOUND
-        } else {
-            Rejection::INVALID
-        })?
+        result
+            .winners
+            .remove(id)
+            .ok_or(if result.candidates.is_empty() {
+                Rejection::NOT_FOUND
+            } else {
+                Rejection::INVALID
+            })?
     };
     activate_resolved(&pack, origin, arguments, chat_id, root).await
 }
@@ -281,12 +289,19 @@ pub(crate) async fn activate_resolved(
     activate_pack(pack, origin, arguments, chat_id, root).await
 }
 
-fn validate_resolved_origin(skill: &SkillFull, origin: Origin, arguments: &str) -> Result<(), Rejection> {
+fn validate_resolved_origin(
+    skill: &SkillFull,
+    origin: Origin,
+    arguments: &str,
+) -> Result<(), Rejection> {
     if origin == Origin::BuiltinStartup {
         return Err(Rejection::STARTUP);
     }
     if matches!(skill.index.source, CommandSource::BuiltinRefact) {
-        if !matches!(builtin::get(&skill.index.name).map(|entry| entry.kind), Some(BuiltinSkillKind::Capability)) {
+        if !matches!(
+            builtin::get(&skill.index.name).map(|entry| entry.kind),
+            Some(BuiltinSkillKind::Capability)
+        ) {
             return Err(Rejection::STARTUP);
         }
         if origin != Origin::Model || !arguments.is_empty() {
@@ -305,18 +320,25 @@ fn activation_revision(identity: &[u8], raw: &str, body: &str) -> String {
     format!("{:x}", digest.finalize())
 }
 
-fn validate_activation(skill: &SkillFull, origin: Origin, arguments: &str) -> Result<(), Rejection> {
+fn validate_activation(
+    skill: &SkillFull,
+    origin: Origin,
+    arguments: &str,
+) -> Result<(), Rejection> {
     if origin == Origin::Slash && !skill.index.user_invocable {
         return Err(Rejection::SLASH_DISABLED);
     }
-    if !matches!(origin, Origin::Slash | Origin::BuiltinStartup) && skill.index.disable_model_invocation {
+    if !matches!(origin, Origin::Slash | Origin::BuiltinStartup)
+        && skill.index.disable_model_invocation
+    {
         return Err(Rejection::MANUAL);
     }
     if arguments.len() > MAX_ARGUMENT_BYTES {
         return Err(Rejection::ARGUMENTS);
     }
     if matches!(skill.index.source, CommandSource::BuiltinRefact)
-        && (!skill.allowed_tools.is_empty() || !skill.disallowed_tools.is_empty()) {
+        && (!skill.allowed_tools.is_empty() || !skill.disallowed_tools.is_empty())
+    {
         return Err(Rejection::INVALID);
     }
     Ok(())
@@ -353,11 +375,17 @@ pub fn supports_fixture_workflow(mode: &str) -> bool {
 /// Exercise the production matcher/activation rules without pins, file includes,
 /// project paths, settings, tools, or chat state. Workflow cases test the trusted
 /// startup selector, not an attempt to replay a builtin startup pin in a chat.
-pub fn fixture_activation(skill: &SkillFull, prompt: &str, workflow_mode: Option<&str>) -> Result<Option<String>, String> {
+pub fn fixture_activation(
+    skill: &SkillFull,
+    prompt: &str,
+    workflow_mode: Option<&str>,
+) -> Result<Option<String>, String> {
     let origin = if let Some(mode) = workflow_mode {
         let startup = StartupWorkflow::for_mode(mode)
             .ok_or_else(|| "Mode has no shipped startup skill".to_owned())?;
-        if !matches!(skill.index.source, CommandSource::BuiltinRefact) || startup.id() != skill.index.name {
+        if !matches!(skill.index.source, CommandSource::BuiltinRefact)
+            || startup.id() != skill.index.name
+        {
             return Ok(None);
         }
         Origin::BuiltinStartup
@@ -383,7 +411,10 @@ pub fn fixture_activation(skill: &SkillFull, prompt: &str, workflow_mode: Option
     render_activation(body, skill, "", "", None, None).map(Some)
 }
 
-fn select_automatic_prompt_skills(indices: &[refact_skills::SkillIndex], text: &str) -> Vec<String> {
+fn select_automatic_prompt_skills(
+    indices: &[refact_skills::SkillIndex],
+    text: &str,
+) -> Vec<String> {
     let text = &text[..text.floor_char_boundary(text.len().min(8192))];
     super::skills_matcher::select_relevant_skills(indices, text, 2, 0.5)
 }
@@ -410,9 +441,16 @@ async fn activate_pack(
     };
     let (fork_agent, background) = invocation_route(skill)?;
     let (body, mut context_paths) = if origin == Origin::BuiltinStartup {
-        (startup_prompt(id).map_err(|_| Rejection::INSTRUCTIONS)?.to_owned(), Vec::new())
+        (
+            startup_prompt(id)
+                .map_err(|_| Rejection::INSTRUCTIONS)?
+                .to_owned(),
+            Vec::new(),
+        )
     } else {
-        expand_skill_includes(&skill.body, companions).await.map_err(|_| Rejection::INSTRUCTIONS)?
+        expand_skill_includes(&skill.body, companions)
+            .await
+            .map_err(|_| Rejection::INSTRUCTIONS)?
     };
     if !embedded {
         context_paths.push(pack.path.clone());
@@ -431,8 +469,15 @@ async fn activate_pack(
             origin,
             arguments: arguments.into(),
         },
-        instructions: render_activation(&body, skill, arguments, chat_id, companion_dir.as_deref(), root)
-            .map_err(|_| Rejection::INSTRUCTIONS)?,
+        instructions: render_activation(
+            &body,
+            skill,
+            arguments,
+            chat_id,
+            companion_dir.as_deref(),
+            root,
+        )
+        .map_err(|_| Rejection::INSTRUCTIONS)?,
         companion_dir,
         raw_sha256: Sha256::digest(pack.raw_content.as_bytes()).into(),
         retain_after_update_in_run: None,
@@ -461,7 +506,11 @@ async fn activate_pack(
 }
 
 pub(crate) async fn activate_remote(
-    app: &AppState, model: &str, scope: Option<&ExecutionScope>, id: &str, arguments: &str,
+    app: &AppState,
+    model: &str,
+    scope: Option<&ExecutionScope>,
+    id: &str,
+    arguments: &str,
 ) -> Result<Activation, String> {
     if arguments.len() > MAX_ARGUMENT_BYTES {
         return Err("Skill arguments exceed size limit".into());
@@ -469,8 +518,10 @@ pub(crate) async fn activate_remote(
     let (remote, instructions) = mcp_skills::load(app, model, scope, id).await?;
     Ok(Activation {
         pin: ActiveSkill {
-            id: id.into(), revision: mcp_skills::pin_revision(&remote).into(),
-            origin: Origin::Slash, arguments: arguments.into(),
+            id: id.into(),
+            revision: mcp_skills::pin_revision(&remote).into(),
+            origin: Origin::Slash,
+            arguments: arguments.into(),
         },
         companion_dir: None,
         raw_sha256: Sha256::digest(instructions.as_bytes()).into(),
@@ -504,7 +555,12 @@ pub(crate) async fn activate_temporary(
 fn requested_effort(skill: &SkillFull) -> Option<&str> {
     ["reasoning-effort", "reasoning_effort", "effort"]
         .into_iter()
-        .find_map(|key| skill.frontmatter.get(key).and_then(serde_yaml::Value::as_str))
+        .find_map(|key| {
+            skill
+                .frontmatter
+                .get(key)
+                .and_then(serde_yaml::Value::as_str)
+        })
 }
 
 fn requires_invocation(skill: &SkillFull, fork: bool) -> bool {
@@ -512,17 +568,29 @@ fn requires_invocation(skill: &SkillFull, fork: bool) -> bool {
 }
 
 fn invocation_route(skill: &SkillFull) -> Result<(Option<String>, bool), Rejection> {
-    let get = |key| skill.frontmatter.get(key).and_then(serde_yaml::Value::as_str);
+    let get = |key| {
+        skill
+            .frontmatter
+            .get(key)
+            .and_then(serde_yaml::Value::as_str)
+    };
     let fork_agent = match get("context") {
-        Some("fork") => Some(match get("agent").unwrap_or("subagent") {
-            "Explore" => "explore",
-            "general-purpose" => "subagent",
-            agent => agent,
-        }.to_owned()),
+        Some("fork") => Some(
+            match get("agent").unwrap_or("subagent") {
+                "Explore" => "explore",
+                "general-purpose" => "subagent",
+                agent => agent,
+            }
+            .to_owned(),
+        ),
         None | Some("inline") if get("agent").is_none() => None,
         _ => return Err(Rejection::ROUTING),
     };
-    let background = skill.frontmatter.get("background").and_then(serde_yaml::Value::as_bool) == Some(true);
+    let background = skill
+        .frontmatter
+        .get("background")
+        .and_then(serde_yaml::Value::as_bool)
+        == Some(true);
     if background && fork_agent.is_none() {
         return Err(Rejection::ROUTING);
     }
@@ -530,7 +598,12 @@ fn invocation_route(skill: &SkillFull) -> Result<(Option<String>, bool), Rejecti
         return Err(Rejection::HOOKS);
     }
     // Inspect only the source manifest body, never arguments or included data.
-    if skill.body.contains("!`") || skill.body.lines().any(|line| line.trim_start().starts_with("```!")) {
+    if skill.body.contains("!`")
+        || skill
+            .body
+            .lines()
+            .any(|line| line.trim_start().starts_with("```!"))
+    {
         return Err(match get("shell").unwrap_or("bash") {
             "bash" | "sh" | "powershell" | "pwsh" => Rejection::DYNAMIC_CONTEXT,
             _ => Rejection::UNSUPPORTED_SHELL,
@@ -563,7 +636,8 @@ impl Activation {
     }
 
     pub fn same_binding(&self, other: &Self) -> bool {
-        self.pin == other.pin && self.temporary_snapshot == other.temporary_snapshot
+        self.pin == other.pin
+            && self.temporary_snapshot == other.temporary_snapshot
             && match (&self.remote, &other.remote) {
                 (Some(old), Some(new)) => old.same_binding(new),
                 (None, None) => true,
@@ -632,7 +706,9 @@ pub(super) async fn retain_in_flight_for_update(app: &AppState, root: &Path) {
     let sessions: Vec<_> = app.chat.sessions.read().await.values().cloned().collect();
     for session in sessions {
         let mut live = session.lock().await;
-        if live.closed || live.turn_depth == 0 { continue; }
+        if live.closed || live.turn_depth == 0 {
+            continue;
+        }
         let serial = live.run_serial;
         for skill in &mut live.active_skill_instances {
             if skill.companion_dir.as_deref() == Some(root) {
@@ -663,13 +739,17 @@ pub async fn refresh_chat_skills_for_generation(
     use super::skills_context::{load_skills_config, SkillsAutoTrigger};
     use crate::yaml_configs::mode_scope::ScopeBinding;
     use refact_chat_api::SkillsStatus;
-    let extension_generation = app.integrations.ext_cache_generation.load(std::sync::atomic::Ordering::Acquire);
+    let extension_generation = app
+        .integrations
+        .ext_cache_generation
+        .load(std::sync::atomic::Ordering::Acquire);
     let (thread, observed_pins, message, user_id, lease, scheduled, known, run, mode_scope) = {
         let live = session.lock().await;
         let user = live.messages.iter().rfind(|msg| msg.role == "user");
-        let scheduled = live.scheduled_skill_job.clone().filter(|(_, id)| {
-            user.is_some_and(|m| m.message_id == *id)
-        });
+        let scheduled = live
+            .scheduled_skill_job
+            .clone()
+            .filter(|(_, id)| user.is_some_and(|m| m.message_id == *id));
         let message = user.map(|msg| msg.content.content_text_only());
         (
             live.effective_thread(),
@@ -680,8 +760,12 @@ pub async fn refresh_chat_skills_for_generation(
             scheduled,
             live.active_skill_instances
                 .iter()
-                .filter(|skill| skill.remote.is_some() || skill.temporary_snapshot.is_some()
-                    || (live.turn_depth > 0 && skill.retain_after_update_in_run == Some(live.run_serial)))
+                .filter(|skill| {
+                    skill.remote.is_some()
+                        || skill.temporary_snapshot.is_some()
+                        || (live.turn_depth > 0
+                            && skill.retain_after_update_in_run == Some(live.run_serial))
+                })
                 .cloned()
                 .collect::<Vec<_>>(),
             (live.turn_depth > 0).then_some(live.run_serial),
@@ -693,9 +777,15 @@ pub async fn refresh_chat_skills_for_generation(
     let remote_model = dispatch_model.unwrap_or(&thread.model);
     let remote_allowed = mcp_skills::eligible(&thread)
         && match &mode_scope {
-            Some(binding) => mcp_skills::mode_allowed_in_scope(
-                app, &thread.mode, remote_model, &binding.resolve(&app.gcx),
-            ).await,
+            Some(binding) => {
+                mcp_skills::mode_allowed_in_scope(
+                    app,
+                    &thread.mode,
+                    remote_model,
+                    &binding.resolve(&app.gcx),
+                )
+                .await
+            }
             None => mcp_skills::mode_allowed(app, &thread.mode, remote_model).await,
         };
     let config = load_skills_config(app, &projects).await;
@@ -705,13 +795,17 @@ pub async fn refresh_chat_skills_for_generation(
     // A Refact-owned route gets only its embedded startup activation. Users
     // and models can still explicitly activate other skills in that chat.
     let configured_startup = startup.is_none() && *mode != SkillsAutoTrigger::Off;
-    let scheduled_ids = scheduled.as_ref().and_then(|(job, _)| config.workflows.get(job));
+    let scheduled_ids = scheduled
+        .as_ref()
+        .and_then(|(job, _)| config.workflows.get(job));
     let workflow = if configured_startup {
-        scheduled_ids.or_else(|| thread
-            .buddy_meta
-            .as_ref()
-            .and_then(|meta| meta.workflow_id.as_ref())
-            .and_then(|id| config.workflows.get(id)))
+        scheduled_ids.or_else(|| {
+            thread
+                .buddy_meta
+                .as_ref()
+                .and_then(|meta| meta.workflow_id.as_ref())
+                .and_then(|id| config.workflows.get(id))
+        })
     } else {
         None
     };
@@ -750,7 +844,17 @@ pub async fn refresh_chat_skills_for_generation(
             if remote_allowed {
                 if let Some(existing) = known.iter().find(|skill| skill.pin == *pin) {
                     if let Some(remote) = &existing.remote {
-                        if mcp_skills::verify(app, remote_model, scope.as_ref(), &projects, &pin.id, remote).await.is_ok() {
+                        if mcp_skills::verify(
+                            app,
+                            remote_model,
+                            scope.as_ref(),
+                            &projects,
+                            &pin.id,
+                            remote,
+                        )
+                        .await
+                        .is_ok()
+                        {
                             active.push(existing.clone());
                             continue;
                         }
@@ -758,7 +862,10 @@ pub async fn refresh_chat_skills_for_generation(
                 }
             }
             rejected.push((pin.id.clone(), pin.origin, Rejection::REMOTE));
-            status.diagnostics.push(format!("{}: MCP activation revoked; invoke it again to approve the connected version", pin.id));
+            status.diagnostics.push(format!(
+                "{}: MCP activation revoked; invoke it again to approve the connected version",
+                pin.id
+            ));
             continue;
         }
         if pin.id.starts_with("temporary:") {
@@ -766,7 +873,10 @@ pub async fn refresh_chat_skills_for_generation(
                 Ok(activation) => active.push(activation),
                 Err(_) => {
                     rejected.push((pin.id.clone(), pin.origin, Rejection::TEMPORARY));
-                    status.diagnostics.push(format!("{}: temporary activation expired or unavailable", pin.id));
+                    status.diagnostics.push(format!(
+                        "{}: temporary activation expired or unavailable",
+                        pin.id
+                    ));
                 }
             }
             continue;
@@ -774,11 +884,14 @@ pub async fn refresh_chat_skills_for_generation(
         let configured = match pin.origin {
             Origin::Automatic => *mode == SkillsAutoTrigger::InjectFull,
             Origin::Preload => *mode != SkillsAutoTrigger::Off && config.preload.contains(&pin.id),
-            Origin::Automation => configured_startup && if thread.buddy_meta.is_some() {
-                workflow.is_some_and(|ids| ids.contains(&pin.id))
-            } else {
-                config.workflows.values().any(|ids| ids.contains(&pin.id))
-            },
+            Origin::Automation => {
+                configured_startup
+                    && if thread.buddy_meta.is_some() {
+                        workflow.is_some_and(|ids| ids.contains(&pin.id))
+                    } else {
+                        config.workflows.values().any(|ids| ids.contains(&pin.id))
+                    }
+            }
             Origin::Slash | Origin::Model => true,
             Origin::BuiltinStartup => unreachable!(), // Derived from the startup route above.
         };
@@ -810,25 +923,40 @@ pub async fn refresh_chat_skills_for_generation(
             result => {
                 let reason = result.err().unwrap_or(Rejection::CHANGED);
                 rejected.push((pin.id.clone(), pin.origin, reason));
-                status.diagnostics.push(format!("{}: {}", pin.id, String::from(reason)));
+                status
+                    .diagnostics
+                    .push(format!("{}: {}", pin.id, String::from(reason)));
             }
         }
     }
     // Saving a temporary snapshot must not introduce a second activation of
     // the same name via preload or matching in the enabling chat.
-    let temporary_names: std::collections::HashSet<String> = active.iter()
+    let temporary_names: std::collections::HashSet<String> = active
+        .iter()
         .filter(|skill| skill.temporary_snapshot.is_some())
-        .filter_map(|skill| skill.pin.id.strip_prefix(super::temporary_skills::SKILL_PREFIX).map(str::to_owned))
+        .filter_map(|skill| {
+            skill
+                .pin
+                .id
+                .strip_prefix(super::temporary_skills::SKILL_PREFIX)
+                .map(str::to_owned)
+        })
         .collect();
     if configured_startup {
         if let Some(ids) = scheduled_ids {
             // A new scheduled fire may invoke an already-pinned revision; a restored pin alone may not.
-            for skill in active.iter().filter(|skill| skill.pin.origin == Origin::Automation
-                && skill.requires_invocation() && ids.contains(&skill.pin.id)) {
+            for skill in active.iter().filter(|skill| {
+                skill.pin.origin == Origin::Automation
+                    && skill.requires_invocation()
+                    && ids.contains(&skill.pin.id)
+            }) {
                 if startup_invocation.is_none() {
                     startup_invocation = Some(skill.clone());
                 } else {
-                    status.diagnostics.push(format!("{}: only one extended skill can run per reply", skill.pin.id));
+                    status.diagnostics.push(format!(
+                        "{}: only one extended skill can run per reply",
+                        skill.pin.id
+                    ));
                 }
             }
         }
@@ -849,7 +977,9 @@ pub async fn refresh_chat_skills_for_generation(
                 Ok(skill) => {
                     if skill.requires_invocation() {
                         if startup_invocation.is_some() {
-                            status.diagnostics.push(format!("{id}: only one extended skill can run per reply"));
+                            status
+                                .diagnostics
+                                .push(format!("{id}: only one extended skill can run per reply"));
                             continue;
                         }
                         startup_invocation = Some(skill.clone());
@@ -858,7 +988,9 @@ pub async fn refresh_chat_skills_for_generation(
                 }
                 Err(reason) => {
                     rejected.push((id.to_owned(), origin, reason));
-                    status.diagnostics.push(format!("{id}: {}", String::from(reason)));
+                    status
+                        .diagnostics
+                        .push(format!("{id}: {}", String::from(reason)));
                 }
             }
         }
@@ -919,7 +1051,9 @@ pub async fn refresh_chat_skills_for_generation(
                     )),
                     Ok(skill) => active.push(skill),
                     Err(reason) => {
-                        status.diagnostics.push(format!("{id}: {}", String::from(reason)));
+                        status
+                            .diagnostics
+                            .push(format!("{id}: {}", String::from(reason)));
                         rejected.push((id, Origin::Automatic, reason));
                     }
                 }
@@ -932,8 +1066,12 @@ pub async fn refresh_chat_skills_for_generation(
         if !listed.is_empty() {
             index.push_str("\n## MCP skills (activate by typing the slash command)\nThese entries are remote metadata only. Ask the user to invoke the relevant skill; do not activate it yourself.\n");
             for skill in listed.into_iter().filter(|skill| skill.user_invocable()) {
-                let description = &skill.description[..skill.description.floor_char_boundary(skill.description.len().min(320))];
-                if index.len() + skill.id.len() + description.len() + 12 > 16 * 1024 { break; }
+                let description = &skill.description[..skill
+                    .description
+                    .floor_char_boundary(skill.description.len().min(320))];
+                if index.len() + skill.id.len() + description.len() + 12 > 16 * 1024 {
+                    break;
+                }
                 mcp_index_servers.insert(skill.server_name().to_owned());
                 index.push_str(&format!("- `/{}`: {}\n", skill.id, description));
                 status.available_count += 1;
@@ -942,31 +1080,54 @@ pub async fn refresh_chat_skills_for_generation(
     }
     // Do not publish a refresh that raced an engine-managed tree swap. The lock
     // covers only projection, not source reads or remote index discovery.
-    let _boundary = app.integrations.skill_review_stages.activation_boundary.lock().await;
+    let _boundary = app
+        .integrations
+        .skill_review_stages
+        .activation_boundary
+        .lock()
+        .await;
     let mut live = session.lock().await;
-    let known_text_only = known.iter().filter(|skill| {
-        skill.remote.is_some() || skill.temporary_snapshot.is_some()
-    });
-    let live_text_only = live.active_skill_instances.iter().filter(|skill| {
-        skill.remote.is_some() || skill.temporary_snapshot.is_some()
-    }).collect::<Vec<_>>();
+    let known_text_only = known
+        .iter()
+        .filter(|skill| skill.remote.is_some() || skill.temporary_snapshot.is_some());
+    let live_text_only = live
+        .active_skill_instances
+        .iter()
+        .filter(|skill| skill.remote.is_some() || skill.temporary_snapshot.is_some())
+        .collect::<Vec<_>>();
     let text_only_unchanged = live_text_only.len() == known_text_only.clone().count()
-        && live_text_only.into_iter().zip(known_text_only).all(|(current, old)| {
-            current.same_binding(old) && current.remote.as_ref().zip(old.remote.as_ref())
-                .is_none_or(|(current, old)| current.same_activation(old))
-        });
+        && live_text_only
+            .into_iter()
+            .zip(known_text_only)
+            .all(|(current, old)| {
+                current.same_binding(old)
+                    && current
+                        .remote
+                        .as_ref()
+                        .zip(old.remote.as_ref())
+                        .is_none_or(|(current, old)| current.same_activation(old))
+            });
     if live.closed
-        || app.integrations.ext_cache_generation.load(std::sync::atomic::Ordering::Acquire) != extension_generation
+        || app
+            .integrations
+            .ext_cache_generation
+            .load(std::sync::atomic::Ordering::Acquire)
+            != extension_generation
         || live.thread.mode != thread.mode
         || live.thread.worktree != thread.worktree
-        || mode_scope.as_ref().is_some_and(|scope| *scope != ScopeBinding::of(&live))
+        || mode_scope
+            .as_ref()
+            .is_some_and(|scope| *scope != ScopeBinding::of(&live))
         || Binding::of(&live.effective_thread()) != binding
         || mcp_skills::eligible(&live.thread) != mcp_skills::eligible(&thread)
         || live.thread.active_skills != observed_pins
         || (live.turn_depth > 0).then_some(live.run_serial) != run
         || live.active_skill_instances.iter().any(|skill| {
-            run.is_some() && skill.retain_after_update_in_run == run
-                && !known.iter().any(|old| old.pin == skill.pin && old.retain_after_update_in_run == run)
+            run.is_some()
+                && skill.retain_after_update_in_run == run
+                && !known
+                    .iter()
+                    .any(|old| old.pin == skill.pin && old.retain_after_update_in_run == run)
         })
         || !text_only_unchanged
         || live.runner_lease.as_ref().map(|(token, _)| token) != lease.as_ref()
@@ -975,7 +1136,10 @@ pub async fn refresh_chat_skills_for_generation(
     }
     if let Some(scheduled) = scheduled {
         if live.scheduled_skill_job.as_ref() != Some(&scheduled)
-            || !live.messages.iter().rfind(|m| m.role == "user")
+            || !live
+                .messages
+                .iter()
+                .rfind(|m| m.role == "user")
                 .is_some_and(|m| m.message_id == scheduled.1)
         {
             return;
@@ -989,7 +1153,11 @@ pub async fn refresh_chat_skills_for_generation(
     for skill in &active {
         live.skill_load_diagnostics.activated(&skill.pin.id);
     }
-    live.skill_load_diagnostics.catalog = diagnostics::NoticeFacts { offered, omitted, ..Default::default() };
+    live.skill_load_diagnostics.catalog = diagnostics::NoticeFacts {
+        offered,
+        omitted,
+        ..Default::default()
+    };
     live.skills_available_count = status.available_count;
     live.skill_model_index = index;
     live.tool_guide_mode = mode.clone();
@@ -997,11 +1165,14 @@ pub async fn refresh_chat_skills_for_generation(
     let pins: Vec<_> = active.iter().map(|skill| skill.pin.clone()).collect();
     live.skills_included = pins.iter().map(|pin| pin.id.clone()).collect();
     if let Some(invocation) = startup_invocation {
-        match user_id.filter(|_| live.pending_skill_invocation.is_none()
-            && live.skill_invocation.is_none() && live.runner_lease.is_none()) {
+        match user_id.filter(|_| {
+            live.pending_skill_invocation.is_none()
+                && live.skill_invocation.is_none()
+                && live.runner_lease.is_none()
+        }) {
             Some(user_id) => live.pending_skill_invocation = Some((invocation, user_id)),
             None => {
-            status.diagnostics.push(format!(
+                status.diagnostics.push(format!(
                 "{}: extended startup requires an admitted prompt and no other invocation or runner",
                 invocation.pin.id,
             ));
@@ -1123,27 +1294,38 @@ pub fn next_skill_update(
 }
 
 pub(crate) fn next_skill_update_with_facts(
-    messages: &[ChatMessage], active: &[Activation], index: Option<&str>, index_servers: &[String],
+    messages: &[ChatMessage],
+    active: &[Activation],
+    index: Option<&str>,
+    index_servers: &[String],
     mut facts: diagnostics::NoticeFacts,
 ) -> Option<ChatMessage> {
-    facts.active = active.iter().filter(|skill| skill.pin.origin != Origin::BuiltinStartup)
-        .map(|skill| skill.pin.id.clone()).collect();
+    facts.active = active
+        .iter()
+        .filter(|skill| skill.pin.origin != Origin::BuiltinStartup)
+        .map(|skill| skill.pin.id.clone())
+        .collect();
     if index.is_none() {
         facts.offered.clear();
         facts.omitted.clear();
     }
     // Startup is rendered in the system preamble (with mode variables expanded),
     // never in the generic skill snapshot. Only supplemental skill bodies go here.
-    let has_startup = active.iter().any(|skill| skill.pin.origin == Origin::BuiltinStartup);
-    let active = active.iter().filter(|skill| {
-        skill.pin.origin != Origin::BuiltinStartup && skill.fork_agent.is_none()
-    });
+    let has_startup = active
+        .iter()
+        .any(|skill| skill.pin.origin == Origin::BuiltinStartup);
+    let active = active
+        .iter()
+        .filter(|skill| skill.pin.origin != Origin::BuiltinStartup && skill.fork_agent.is_none());
     let has_supplements = active.clone().next().is_some();
-    let includes_temporary = active.clone().any(|skill| skill.temporary_snapshot.is_some());
+    let includes_temporary = active
+        .clone()
+        .any(|skill| skill.temporary_snapshot.is_some());
     let index = index.filter(|text| !text.is_empty());
-    let mut remote_servers: std::collections::BTreeSet<&str> = active.clone().filter_map(|skill| {
-        skill.remote.as_ref().map(RemoteSkill::server_name)
-    }).collect();
+    let mut remote_servers: std::collections::BTreeSet<&str> = active
+        .clone()
+        .filter_map(|skill| skill.remote.as_ref().map(RemoteSkill::server_name))
+        .collect();
     if index.is_some() {
         remote_servers.extend(index_servers.iter().map(String::as_str));
     }
@@ -1196,7 +1378,9 @@ pub(crate) fn next_skill_update_with_facts(
     let provenance = serde_json::json!(remote_servers);
     let mut digest = Sha256::new();
     digest.update(text.as_bytes());
-    if !remote_servers.is_empty() { digest.update(provenance.to_string().as_bytes()); }
+    if !remote_servers.is_empty() {
+        digest.update(provenance.to_string().as_bytes());
+    }
     let fingerprint = format!("{:x}", digest.finalize());
     if previous
         .and_then(|m| m.extra.get(skill_notice::SNAPSHOT))
@@ -1208,15 +1392,23 @@ pub(crate) fn next_skill_update_with_facts(
     let mut message = ChatMessage::new("cd_instruction".into(), text);
     message.message_id = uuid::Uuid::new_v4().to_string();
     message.tool_call_id = skill_notice::MARKER.into();
+    message.extra.insert(
+        skill_notice::SNAPSHOT.into(),
+        serde_json::json!(fingerprint),
+    );
     message
         .extra
-        .insert(skill_notice::SNAPSHOT.into(), serde_json::json!(fingerprint));
-    message.extra.insert(diagnostics::NOTICE_FACTS.into(), serde_json::json!(facts));
+        .insert(diagnostics::NOTICE_FACTS.into(), serde_json::json!(facts));
     if !remote_servers.is_empty() {
-        message.extra.insert(mcp_skills::PROVENANCE_KEY.into(), provenance);
+        message
+            .extra
+            .insert(mcp_skills::PROVENANCE_KEY.into(), provenance);
     }
     if includes_temporary {
-        message.extra.insert(skill_notice::PRIVATE_SNAPSHOT.into(), serde_json::Value::Bool(true));
+        message.extra.insert(
+            skill_notice::PRIVATE_SNAPSHOT.into(),
+            serde_json::Value::Bool(true),
+        );
     }
     Some(message)
 }
@@ -1315,20 +1507,39 @@ mod tests {
     async fn inline_activation_receipts_are_metadata_only_and_idempotent() {
         let app = AppState::from_gcx(crate::global_context::tests::make_test_gcx().await).await;
         let root = tempfile::tempdir().unwrap();
-        write_pack(root.path(), "receipt-skill", "", "PRIVATE-INSTRUCTIONS $ARGUMENTS");
+        write_pack(
+            root.path(),
+            "receipt-skill",
+            "",
+            "PRIVATE-INSTRUCTIONS $ARGUMENTS",
+        );
         let scope = ExecutionScope::from_worktree(&worktree(root.path()));
         let roots = get_skill_roots(app.clone(), Some(&scope)).await;
-        for (chat_id, origin) in [("receipt-slash", Origin::Slash), ("receipt-model", Origin::Model)] {
+        for (chat_id, origin) in [
+            ("receipt-slash", Origin::Slash),
+            ("receipt-model", Origin::Model),
+        ] {
             let session = insert_chat(&app, chat_id, root.path()).await;
-            let activation = activate(&roots, "receipt-skill", origin, "PRIVATE-ARGUMENT", chat_id, Some(root.path()))
-                .await.unwrap();
+            let activation = activate(
+                &roots,
+                "receipt-skill",
+                origin,
+                "PRIVATE-ARGUMENT",
+                chat_id,
+                Some(root.path()),
+            )
+            .await
+            .unwrap();
             let mut live = session.lock().await;
             live.add_message(ChatMessage::new("user".into(), "Use receipt-skill".into()));
             assert!(live.admit_skill_invocation(activation.clone()).unwrap());
             assert!(!live.admit_skill_invocation(activation.clone()).unwrap());
             live.active_skill_instances.clear();
             assert!(live.admit_skill_invocation(activation).unwrap());
-            assert_eq!(live.messages.len(), if origin == Origin::Slash { 2 } else { 1 });
+            assert_eq!(
+                live.messages.len(),
+                if origin == Origin::Slash { 2 } else { 1 }
+            );
             live.drain_post_tool_side_effects();
             live.drain_post_tool_side_effects();
             assert_eq!(live.messages.len(), 2);
@@ -1336,7 +1547,10 @@ mod tests {
             assert!(refact_core::chat_types::is_never_model_visible(receipt));
             let wire = serde_json::to_value(receipt).unwrap();
             assert_eq!(wire["event"]["source"], "skill.activation");
-            assert_eq!(wire["event"]["payload"], serde_json::json!({"id": "receipt-skill", "origin": origin}));
+            assert_eq!(
+                wire["event"]["payload"],
+                serde_json::json!({"id": "receipt-skill", "origin": origin})
+            );
             assert_eq!(wire["content"], "");
             assert!(!wire.to_string().contains("PRIVATE-"));
         }
@@ -1351,15 +1565,26 @@ mod tests {
         let roots = get_skill_roots(app.clone(), Some(&scope)).await;
         let session = insert_chat(&app, "skill-switch", root.path()).await;
         let active = activate(
-            &roots, "switch-skill", Origin::Model, "original", "skill-switch", Some(root.path()),
-        ).await.unwrap();
+            &roots,
+            "switch-skill",
+            Origin::Model,
+            "original",
+            "skill-switch",
+            Some(root.path()),
+        )
+        .await
+        .unwrap();
         let mut live = session.lock().await;
         live.add_message(ChatMessage::new("user".into(), "Use switch-skill".into()));
         assert!(live.admit_skill_invocation(active.clone()).unwrap());
         live.drain_post_tool_side_effects();
         let pins = live.thread.active_skills.clone();
-        let materialized = next_skill_update(&live.messages, &live.active_skill_instances, None).unwrap();
-        assert!(materialized.content.content_text_only().contains("INLINE BODY original"));
+        let materialized =
+            next_skill_update(&live.messages, &live.active_skill_instances, None).unwrap();
+        assert!(materialized
+            .content
+            .content_text_only()
+            .contains("INLINE BODY original"));
 
         // A pin and a prepared-but-unadmitted notice aren't evidence it was sent.
         let sanitize = crate::chat::trajectory_ops::sanitize_messages_for_model_switch;
@@ -1372,7 +1597,10 @@ mod tests {
             serde_json::from_value(serde_json::to_value(&live.messages).unwrap()).unwrap();
         sanitize(&mut reopened);
         let same = next_skill_update(&reopened, &live.active_skill_instances, None);
-        assert!(same.is_none(), "a model switch must not append the same admitted snapshot");
+        assert!(
+            same.is_none(),
+            "a model switch must not append the same admitted snapshot"
+        );
         assert_eq!(live.thread.active_skills, pins);
         assert_eq!(
             serde_json::to_value(reopened.last().unwrap()).unwrap(),
@@ -1383,7 +1611,10 @@ mod tests {
         changed.pin.revision = "new-revision".into();
         changed.instructions = "INLINE BODY changed".into();
         let update = next_skill_update(&reopened, &[changed], None).unwrap();
-        assert!(update.content.content_text_only().contains("INLINE BODY changed"));
+        assert!(update
+            .content
+            .content_text_only()
+            .contains("INLINE BODY changed"));
     }
 
     #[tokio::test]
@@ -1424,8 +1655,18 @@ mod tests {
             .instructions
             .contains("FIRST: 'file name' --key='$1' file name file name file name activation-a"));
         assert_eq!(activation.pin.origin, Origin::Slash);
-        let dir = activation.companion_dir.as_deref().unwrap().display().to_string();
-        let root = activation.base_dir.as_deref().unwrap().display().to_string();
+        let dir = activation
+            .companion_dir
+            .as_deref()
+            .unwrap()
+            .display()
+            .to_string();
+        let root = activation
+            .base_dir
+            .as_deref()
+            .unwrap()
+            .display()
+            .to_string();
         let authored_skill_paths = format!("Authored skill paths: {dir} | {dir}");
         let authored_project_paths = format!("Authored project paths: {root} | {root}");
         assert!(
@@ -1436,7 +1677,10 @@ mod tests {
         );
         {
             let mut live = chat.lock().await;
-            live.add_message(ChatMessage::new("user".into(), "Use the first skill".into()));
+            live.add_message(ChatMessage::new(
+                "user".into(),
+                "Use the first skill".into(),
+            ));
             assert!(live.apply_skill_activation(activation.clone()).unwrap());
             assert!(!live.apply_skill_activation(activation).unwrap());
         }
@@ -1475,19 +1719,29 @@ mod tests {
         assert!(tool
             .tool_execute(ccx.clone(), &"call-3".into(), &args("second-skill"))
             .await
-            .unwrap_err().contains("pending extended skill"));
+            .unwrap_err()
+            .contains("pending extended skill"));
         for _ in 0..2 {
             refresh_chat_skills(&app, &chat).await;
         }
         for (id, origin) in [("first-skill", "slash"), ("second-skill", "model")] {
-            let report = diagnostics::explain(&app, &chat, Some(&scope), id).await.unwrap();
+            let report = diagnostics::explain(&app, &chat, Some(&scope), id)
+                .await
+                .unwrap();
             let report = serde_json::to_value(report).unwrap();
-            assert!(report["diagnostics"].as_array().unwrap().iter().any(|row| {
-                row["code"] == "active_pin" && row["origin"] == origin
-            }), "{report}");
+            assert!(
+                report["diagnostics"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .any(|row| { row["code"] == "active_pin" && row["origin"] == origin }),
+                "{report}"
+            );
             assert!(!report.to_string().contains("file name"));
-            assert!(matches!(diagnostics::explain(&app, &other, Some(&scope), id).await,
-                Err(diagnostics::ReadError::Stale)));
+            assert!(matches!(
+                diagnostics::explain(&app, &other, Some(&scope), id).await,
+                Err(diagnostics::ReadError::Stale)
+            ));
         }
         let thread = {
             let live = chat.lock().await;
@@ -1498,7 +1752,16 @@ mod tests {
                 "pack restrictions must never become approval exemptions"
             );
             assert!(!live.skill_allows_tool("cat") && !live.skill_allows_tool("tree"));
-            assert_eq!(live.pending_skill_invocation.as_ref().unwrap().0.settings.requested_model.as_deref(), Some("other-model"));
+            assert_eq!(
+                live.pending_skill_invocation
+                    .as_ref()
+                    .unwrap()
+                    .0
+                    .settings
+                    .requested_model
+                    .as_deref(),
+                Some("other-model")
+            );
             let mut projected = vec![ChatMessage::new(
                 "user".into(),
                 "original sent input".into(),
@@ -1564,7 +1827,11 @@ mod tests {
 
     #[test]
     fn skill_activation_preamble_preserves_legacy_and_custom_histories() {
-        let yaml = crate::yaml_configs::project_configs_bootstrap::embedded_default("modes", "review.yaml").unwrap();
+        let yaml = crate::yaml_configs::project_configs_bootstrap::embedded_default(
+            "modes",
+            "review.yaml",
+        )
+        .unwrap();
         let shipped: serde_yaml::Value = serde_yaml::from_str(&yaml).unwrap();
         let prompt = shipped["prompt"].as_str().unwrap();
         let workflow = StartupWorkflow::for_prompt("REVIEW", prompt).unwrap();
@@ -1580,9 +1847,15 @@ mod tests {
         workflow.mark_preamble(&mut history[0]);
         let saved = serde_json::to_vec(&history).unwrap();
         let resumed: Vec<ChatMessage> = serde_json::from_slice(&saved).unwrap();
-        assert_eq!(StartupWorkflow::from_preamble("review", &resumed), Some(workflow));
+        assert_eq!(
+            StartupWorkflow::from_preamble("review", &resumed),
+            Some(workflow)
+        );
         // A fork can copy a preamble, but the old route cannot follow a mode change.
-        assert_eq!(StartupWorkflow::from_preamble("task_planner", &resumed), None);
+        assert_eq!(
+            StartupWorkflow::from_preamble("task_planner", &resumed),
+            None
+        );
         assert_eq!(StartupWorkflow::from_preamble("plan", &resumed), None);
     }
 
@@ -1594,7 +1867,12 @@ mod tests {
         let workspace = tempfile::tempdir().unwrap();
         let root = workspace.path();
         write_pack(root, "workspace-guide", "", "LOCAL BODY SENTINEL");
-        write_pack(root, "manual-guide", "disable-model-invocation: true", "MANUAL BODY");
+        write_pack(
+            root,
+            "manual-guide",
+            "disable-model-invocation: true",
+            "MANUAL BODY",
+        );
         for i in 0..64 {
             write_pack(root, &format!("z-guide-{i:02}"), "", "OTHER BODY");
         }
@@ -1673,7 +1951,11 @@ mod tests {
         let mut workflow_wire_pin = None;
         for (mode, expected, heading) in [
             ("review", REVIEW, "# How a review runs"),
-            ("task_planner", PLANNER, "## 1) Start: Read Board and Plan Artifacts"),
+            (
+                "task_planner",
+                PLANNER,
+                "## 1) Start: Read Board and Plan Artifacts",
+            ),
         ] {
             chat.lock().await.thread.mode = mode.into();
             let route = StartupWorkflow::for_mode(mode);
@@ -1838,22 +2120,45 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn skill_invocation_rejects_exec_directives_without_reinterpreting_arguments_or_includes() {
+    async fn skill_invocation_rejects_exec_directives_without_reinterpreting_arguments_or_includes()
+    {
         let app = AppState::from_gcx(crate::global_context::tests::make_test_gcx().await).await;
         let workspace = tempfile::tempdir().unwrap();
         let root = workspace.path();
         write_pack(root, "cmd", "shell: bash", "!`echo no`");
         write_pack(root, "hook", "hooks: {Stop: []}", "instruction");
         write_pack(root, "companion", "", "@include details.txt\n$ARGUMENTS");
-        std::fs::write(root.join(".refact/skills/companion/details.txt"), "!`companion content`").unwrap();
+        std::fs::write(
+            root.join(".refact/skills/companion/details.txt"),
+            "!`companion content`",
+        )
+        .unwrap();
         let scope = ExecutionScope::from_worktree(&worktree(root));
         let roots = get_skill_roots(app, Some(&scope)).await;
-        for origin in [Origin::Slash, Origin::Model, Origin::Preload, Origin::Automation] {
+        for origin in [
+            Origin::Slash,
+            Origin::Model,
+            Origin::Preload,
+            Origin::Automation,
+        ] {
             for (id, reason) in [("cmd", "human approval"), ("hook", "hook trust")] {
-                assert!(activate(&roots, id, origin, "", "fixture", Some(root)).await.map_err(String::from).unwrap_err().contains(reason));
+                assert!(activate(&roots, id, origin, "", "fixture", Some(root))
+                    .await
+                    .map_err(String::from)
+                    .unwrap_err()
+                    .contains(reason));
             }
         }
-        let activation = activate(&roots, "companion", Origin::Slash, "'!`argument content`'", "fixture", Some(root)).await.unwrap();
+        let activation = activate(
+            &roots,
+            "companion",
+            Origin::Slash,
+            "'!`argument content`'",
+            "fixture",
+            Some(root),
+        )
+        .await
+        .unwrap();
         assert!(activation.instructions.contains("!`companion content`"));
         assert!(activation.instructions.contains("!`argument content`"));
         assert_eq!(activation.context_paths.len(), 2);
@@ -1865,17 +2170,30 @@ mod tests {
         let workspace = tempfile::tempdir().unwrap();
         let root = workspace.path();
         write_pack(root, "fork", "context: fork\nagent: Explore", "CHILD ONLY");
-        std::fs::write(root.join(".refact/skills.yaml"), "preload: [fork]\nworkflows:\n  nightly: [fork]\n").unwrap();
+        std::fs::write(
+            root.join(".refact/skills.yaml"),
+            "preload: [fork]\nworkflows:\n  nightly: [fork]\n",
+        )
+        .unwrap();
         let chat = insert_chat(&app, "startup-fork", root).await;
-        chat.lock().await.add_message(ChatMessage::new("user".into(), "test startup".into()));
+        chat.lock()
+            .await
+            .add_message(ChatMessage::new("user".into(), "test startup".into()));
         chat.lock().await.thread.buddy_meta = Some(BuddyThreadMeta {
-            is_buddy_chat: true, buddy_chat_kind: "workflow".into(), workflow_id: Some("nightly".into()),
-            source_chat_id: None, source_project: None, source_created_at: None,
+            is_buddy_chat: true,
+            buddy_chat_kind: "workflow".into(),
+            workflow_id: Some("nightly".into()),
+            source_chat_id: None,
+            source_project: None,
+            source_created_at: None,
         });
         refresh_chat_skills(&app, &chat).await;
         let thread = {
             let mut live = chat.lock().await;
-            let (invocation, _) = live.pending_skill_invocation.take().expect("configured invocation");
+            let (invocation, _) = live
+                .pending_skill_invocation
+                .take()
+                .expect("configured invocation");
             assert_eq!(invocation.pin.origin, Origin::Automation);
             assert_eq!(invocation.fork_agent.as_deref(), Some("explore"));
             assert!(next_skill_update(&[], &live.active_skill_instances, None).is_none());
@@ -1884,7 +2202,13 @@ mod tests {
         refresh_chat_skills(&app, &chat).await;
         assert!(chat.lock().await.pending_skill_invocation.is_none());
         let restored = Arc::new(Mutex::new(ChatSession::new_with_trajectory(
-            "startup-fork".into(), vec![], thread, "2026-01-01T00:00:00Z".into(), None, vec![], None,
+            "startup-fork".into(),
+            vec![],
+            thread,
+            "2026-01-01T00:00:00Z".into(),
+            None,
+            vec![],
+            None,
         )));
         refresh_chat_skills(&app, &restored).await;
         let live = restored.lock().await;

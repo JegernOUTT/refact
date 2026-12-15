@@ -872,7 +872,8 @@ fn save<'a>(
             .map_err(|e| EngineError::Failed(format!("{kind}/{id} was not saved: {e}")))?;
         let gcx = ctx.app.gcx.clone();
         crate::yaml_configs::customization_registry::invalidate_customization_caches(
-            &gcx, plan.affects_modes,
+            &gcx,
+            plan.affects_modes,
         );
         let root = project_root(ctx).await;
         let registry = crate::yaml_configs::customization_registry::load_merged_registry(
@@ -897,7 +898,8 @@ fn save<'a>(
                 None => tokio::fs::remove_file(&plan.path).await.map_err(failed)?,
             }
             crate::yaml_configs::customization_registry::invalidate_customization_caches(
-                &gcx, plan.affects_modes,
+                &gcx,
+                plan.affects_modes,
             );
             return Err(EngineError::Failed(format!(
                 "{kind}/{id} does not load ({}); the previous file was restored",

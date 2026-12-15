@@ -36,9 +36,16 @@ static SECOND: Second = Second;
 fn installing_a_server_of_another_type_panics_and_keeps_the_first() {
     install(&FIRST);
     install(&FIRST);
-    let refused = std::panic::catch_unwind(|| install(&SECOND)).expect_err("a server of another type must be refused");
-    let message = refused.downcast_ref::<String>().cloned().unwrap_or_default();
-    assert!(message.contains("a different HTTP server is already installed"), "{message}");
+    let refused = std::panic::catch_unwind(|| install(&SECOND))
+        .expect_err("a server of another type must be refused");
+    let message = refused
+        .downcast_ref::<String>()
+        .cloned()
+        .unwrap_or_default();
+    assert!(
+        message.contains("a different HTTP server is already installed"),
+        "{message}"
+    );
     let key = TopicKey {
         topic: refact_runtime_api::event_bus::Topic::WorkOverview,
         scope: refact_runtime_api::event_bus::Scope::project("local"),

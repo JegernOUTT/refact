@@ -58,9 +58,7 @@ fn commit_message_input_fingerprint(diff: &str, prompt: &Option<String>) -> Stri
     format!("sha256:{:x}", digest.finalize())
 }
 
-fn commit_message_report(
-    result: &Result<String, String>,
-) -> crate::wiring::buddy::WorkflowReport {
+fn commit_message_report(result: &Result<String, String>) -> crate::wiring::buddy::WorkflowReport {
     use refact_buddy_core::workflows::{terminal_from_workflow_result, WorkflowTerminal};
 
     let (body, terminal) = match result {

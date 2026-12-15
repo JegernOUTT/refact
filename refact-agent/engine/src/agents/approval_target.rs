@@ -151,7 +151,10 @@ impl ApprovalTarget {
             return Err("board execution ownership expired".into());
         }
         if !app.chat.sessions.is_committed_owner(chat_id, &child_owner)
-            || !app.chat.sessions.is_committed_owner(parent_id, &parent_owner)
+            || !app
+                .chat
+                .sessions
+                .is_committed_owner(parent_id, &parent_owner)
         {
             return Err("board approval session ownership changed".into());
         }
@@ -177,7 +180,9 @@ impl ApprovalTarget {
 
     pub async fn set_waiting(&self, app: &AppState, waiting: bool) -> Result<(), String> {
         if let Some(expected_owner) = &self.board_owner {
-            let owner = expected_owner.upgrade().ok_or("board child session unavailable")?;
+            let owner = expected_owner
+                .upgrade()
+                .ok_or("board child session unavailable")?;
             let mut session = owner.lock().await;
             let _pin = app
                 .chat

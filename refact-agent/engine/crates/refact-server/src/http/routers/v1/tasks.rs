@@ -27,17 +27,16 @@ use crate::tasks::events::TaskEvent;
 use crate::tasks::storage;
 use crate::tools::tool_task_documents::{
     CreateDocumentRequest, TaskDocumentDetail, TaskDocumentHistoryResponse,
-    append_task_document_for_api, create_task_document_for_api,
-    delete_task_document_for_api, get_task_document_from_dir, history_task_document_from_dir,
-    pin_task_document_for_api,
+    append_task_document_for_api, create_task_document_for_api, delete_task_document_for_api,
+    get_task_document_from_dir, history_task_document_from_dir, pin_task_document_for_api,
     update_task_document_for_api_with_version, TaskDocumentUpdateError,
 };
 use crate::tools::tool_task_memory::{
     MemoryKind, MemoryNamespace, TaskMemoriesApiResponse, TaskMemoryArchiveApiResponse,
     TaskMemoryFacetsResponse, TaskMemoryListFilters, TaskMemoryMutationError,
     TaskMemoryPinApiResponse, TaskMemoryTriageApiResponse, archive_task_memory_for_api,
-    list_task_memories_from_dir, mark_task_memories_triaged_for_api, set_task_memory_pinned_for_api,
-    task_memory_facets_from_dir,
+    list_task_memories_from_dir, mark_task_memories_triaged_for_api,
+    set_task_memory_pinned_for_api, task_memory_facets_from_dir,
 };
 
 #[derive(Deserialize)]
@@ -265,7 +264,10 @@ async fn authorize_explicit_task_read(
     task_id: &str,
 ) -> Result<crate::event_bus::task_state::AuthorizedTaskRead, (StatusCode, String)> {
     if super::work::authorize(app, headers).is_err() {
-        return Err((StatusCode::FORBIDDEN, "Operator authorization required".into()));
+        return Err((
+            StatusCode::FORBIDDEN,
+            "Operator authorization required".into(),
+        ));
     }
     crate::event_bus::task_state::authorize_explicit_task(app, task_id)
         .await
@@ -313,7 +315,9 @@ pub async fn handle_list_task_memories(
     )
     .await
     .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e))?;
-    task.validate(&app).await.map_err(|_| (StatusCode::NOT_FOUND, "Task changed during read".into()))?;
+    task.validate(&app)
+        .await
+        .map_err(|_| (StatusCode::NOT_FOUND, "Task changed during read".into()))?;
     Ok(Json(result))
 }
 
@@ -374,7 +378,9 @@ pub async fn handle_task_memory_facets(
     let result = task_memory_facets_from_dir(task.dir(), &task_id)
         .await
         .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e))?;
-    task.validate(&app).await.map_err(|_| (StatusCode::NOT_FOUND, "Task changed during read".into()))?;
+    task.validate(&app)
+        .await
+        .map_err(|_| (StatusCode::NOT_FOUND, "Task changed during read".into()))?;
     Ok(Json(result))
 }
 
@@ -769,10 +775,10 @@ pub async fn update_task_meta(
     if old_status != meta.status {
         match meta.status {
             TaskStatus::Completed => {
-                crate::app_state::AppState::from_gcx(gcx.clone()).await
+                crate::app_state::AppState::from_gcx(gcx.clone())
+                    .await
                     .buddy_event_sink
-                    .apply_mutation(
-                    refact_buddy_core::types::BuddyMutation {
+                    .apply_mutation(refact_buddy_core::types::BuddyMutation {
                         runtime_event: Some(refact_buddy_core::types::make_runtime_event(
                             "task_completed",
                             &format!("Task done: {}", meta.name),
@@ -793,15 +799,14 @@ pub async fn update_task_meta(
                             failure_summary: None,
                         }),
                         mood: Some("excited".to_string()),
-                    },
-                )
-                .await;
+                    })
+                    .await;
             }
             TaskStatus::Abandoned => {
-                crate::app_state::AppState::from_gcx(gcx.clone()).await
+                crate::app_state::AppState::from_gcx(gcx.clone())
+                    .await
                     .buddy_event_sink
-                    .apply_mutation(
-                    refact_buddy_core::types::BuddyMutation {
+                    .apply_mutation(refact_buddy_core::types::BuddyMutation {
                         runtime_event: Some(refact_buddy_core::types::make_runtime_event(
                             "task_abandoned",
                             &format!("Task abandoned: {}", meta.name),
@@ -822,9 +827,8 @@ pub async fn update_task_meta(
                         }),
                         mood: Some("worried".to_string()),
                         ..Default::default()
-                    },
-                )
-                .await;
+                    })
+                    .await;
             }
             _ => {}
         }
@@ -1313,7 +1317,9 @@ pub async fn handle_get_task_document(
     let result = get_task_document_from_dir(task.dir(), &slug, query.version)
         .await
         .map_err(map_doc_error)?;
-    task.validate(&app).await.map_err(|_| (StatusCode::NOT_FOUND, "Task changed during read".into()))?;
+    task.validate(&app)
+        .await
+        .map_err(|_| (StatusCode::NOT_FOUND, "Task changed during read".into()))?;
     Ok(Json(result))
 }
 
@@ -1415,7 +1421,9 @@ pub async fn handle_history_task_document(
     let result = history_task_document_from_dir(task.dir(), &task_id, &slug)
         .await
         .map_err(map_doc_error)?;
-    task.validate(&app).await.map_err(|_| (StatusCode::NOT_FOUND, "Task changed during read".into()))?;
+    task.validate(&app)
+        .await
+        .map_err(|_| (StatusCode::NOT_FOUND, "Task changed during read".into()))?;
     Ok(Json(result))
 }
 
@@ -3288,9 +3296,10 @@ mod tests {
         assert_eq!(result.0.content, "v2");
         assert!(!result.0.pinned);
         assert_eq!(result.0.version, 2);
-        let history = history_task_document_for_api(gcx.clone(), "task-doc-update-pin", "combined-plan")
-            .await
-            .unwrap();
+        let history =
+            history_task_document_for_api(gcx.clone(), "task-doc-update-pin", "combined-plan")
+                .await
+                .unwrap();
         assert_eq!(history.history.len(), 1);
         assert_eq!(history.history[0].version, 1);
 

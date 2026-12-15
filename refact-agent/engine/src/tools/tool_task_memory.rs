@@ -1482,24 +1482,43 @@ pub async fn list_task_memories_from_dir(
 
 async fn verify_memory_subtree(task_dir: &Path) -> Result<(), String> {
     let cursor = task_memory_cursor_path(task_dir);
-    if fs::symlink_metadata(&cursor).await.is_ok() { crate::tasks::storage::require_regular_task_file(&cursor).await?; }
+    if fs::symlink_metadata(&cursor).await.is_ok() {
+        crate::tasks::storage::require_regular_task_file(&cursor).await?;
+    }
     let memories = task_dir.join(MEMORIES_DIR);
     match fs::symlink_metadata(&memories).await {
-        Ok(metadata) if !metadata.is_dir() || metadata.file_type().is_symlink() => return Err("Unsafe task memories directory".into()),
-        Ok(_) => {},
+        Ok(metadata) if !metadata.is_dir() || metadata.file_type().is_symlink() => {
+            return Err("Unsafe task memories directory".into())
+        }
+        Ok(_) => {}
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
         Err(error) => return Err(error.to_string()),
     }
-    let mut entries = fs::read_dir(&memories).await.map_err(|error| error.to_string())?;
-    while let Some(entry) = entries.next_entry().await.map_err(|error| error.to_string())? {
-        if is_memory_markdown_file(&entry.path()) && !entry.file_type().await.map_err(|err| err.to_string())?.is_dir() {
+    let mut entries = fs::read_dir(&memories)
+        .await
+        .map_err(|error| error.to_string())?;
+    while let Some(entry) = entries
+        .next_entry()
+        .await
+        .map_err(|error| error.to_string())?
+    {
+        if is_memory_markdown_file(&entry.path())
+            && !entry
+                .file_type()
+                .await
+                .map_err(|err| err.to_string())?
+                .is_dir()
+        {
             crate::tasks::storage::require_regular_task_file(&entry.path()).await?;
         }
     }
     Ok(())
 }
 
-pub async fn task_memory_facets_from_dir(task_dir: &Path, task_id: &str) -> Result<TaskMemoryFacetsResponse, String> {
+pub async fn task_memory_facets_from_dir(
+    task_dir: &Path,
+    task_id: &str,
+) -> Result<TaskMemoryFacetsResponse, String> {
     verify_memory_subtree(task_dir).await?;
     let (memories, _warnings) = load_task_memory_inbox_entries(
         &task_dir.join(MEMORIES_DIR),

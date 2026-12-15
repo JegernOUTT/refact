@@ -39,7 +39,10 @@ async fn reconnect_open_requires_the_current_worker_and_an_existing_chat() {
         if let Some(seed) = seed {
             malformed["seed"] = seed;
         }
-        assert_eq!(create_at(&app, &uri, malformed).await.0, StatusCode::BAD_REQUEST);
+        assert_eq!(
+            create_at(&app, &uri, malformed).await.0,
+            StatusCode::BAD_REQUEST
+        );
         assert!(app.chat.sessions.committed_session(&id).is_none());
         assert_eq!(thread_admission(&app, &id).await, Admission::Hidden);
     }
@@ -53,7 +56,10 @@ async fn reconnect_open_requires_the_current_worker_and_an_existing_chat() {
     assert_eq!(error["code"], "chat_not_found");
     let mut seeded = request.clone();
     seeded["seed"] = json!({"mode": "agent"});
-    assert_eq!(create_at(&app, &uri, seeded).await.0, StatusCode::BAD_REQUEST);
+    assert_eq!(
+        create_at(&app, &uri, seeded).await.0,
+        StatusCode::BAD_REQUEST
+    );
     assert!(app.chat.sessions.committed_session(&id).is_none());
     assert_eq!(thread_admission(&app, &id).await, Admission::Hidden);
     let thread = ThreadParams {
@@ -72,11 +78,17 @@ async fn reconnect_open_requires_the_current_worker_and_an_existing_chat() {
     assert_eq!(thread_admission(&app, &id).await, Admission::Visible);
     let session = app.chat.sessions.committed_session(&id).unwrap();
     assert_eq!(create_at(&app, &uri, request).await.1, receipt);
-    assert!(Arc::ptr_eq(&session, &app.chat.sessions.committed_session(&id).unwrap()));
+    assert!(Arc::ptr_eq(
+        &session,
+        &app.chat.sessions.committed_session(&id).unwrap()
+    ));
     let session = session.lock().await;
     assert_eq!(session.messages.len(), 1);
     assert_eq!(session.messages[0].content.content_text_only(), "original");
-    assert_eq!(receipt["settings_revision"], json!(session.settings_revision()));
+    assert_eq!(
+        receipt["settings_revision"],
+        json!(session.settings_revision())
+    );
 }
 
 #[tokio::test]
@@ -209,16 +221,25 @@ async fn skill_activation_new_review_is_pinned_before_create_returns() {
     let (_workspace, app) = app_with_workspace().await;
     let model = seed_model(&app).await;
     let endpoint = "/v1/review-chats";
-    let (status, _) = create_at(&app, endpoint, json!({
-        "client_request_id": "forged-review-policy", "seed": {"mode": "task_planner"}
-    })).await;
+    let (status, _) = create_at(
+        &app,
+        endpoint,
+        json!({
+            "client_request_id": "forged-review-policy", "seed": {"mode": "task_planner"}
+        }),
+    )
+    .await;
     assert_eq!(status, StatusCode::BAD_REQUEST);
-    let (status, body) = create_at(&app, endpoint, json!({"client_request_id": "new-review"})).await;
+    let (status, body) =
+        create_at(&app, endpoint, json!({"client_request_id": "new-review"})).await;
     assert_eq!(status, StatusCode::OK, "{body}");
     let id = body["chat_id"].as_str().unwrap();
     let live = app.chat.sessions.read().await[id].clone();
     let live = live.lock().await;
-    assert_eq!(live.thread.primary_skill(), Some("builtin:workflow:refact-workflow-review"));
+    assert_eq!(
+        live.thread.primary_skill(),
+        Some("builtin:workflow:refact-workflow-review")
+    );
     assert!(live.thread.task_meta.is_none());
     assert_eq!(live.thread.model, model);
     assert_eq!(
@@ -382,24 +403,37 @@ async fn create_chat_publishes_and_updates_while_storage_and_archive_are_blocked
     let writers = app.chat.sessions.3.block_writers().await;
     let (entered_tx, entered_rx) = tokio::sync::oneshot::channel();
     let (release_tx, release_rx) = tokio::sync::oneshot::channel();
-    let archive = tokio::spawn(crate::chat::trajectory_archive::with_trajectory_mutation_lock(async {
-        entered_tx.send(()).unwrap();
-        release_rx.await.unwrap();
-    }));
+    let archive = tokio::spawn(
+        crate::chat::trajectory_archive::with_trajectory_mutation_lock(async {
+            entered_tx.send(()).unwrap();
+            release_rx.await.unwrap();
+        }),
+    );
     let bound = Duration::from_secs(2);
     timeout(bound, entered_rx).await.unwrap().unwrap();
 
-    let (status, created) = timeout(bound, create(&app, json!({
-        "client_request_id": "correlation-only",
-        "title": "Seeded ordinary chat",
-        "seed": {"model": model, "mode": "ask", "temperature": 0.25},
-    }))).await.expect("creation must not wait for storage or the archive lock");
+    let (status, created) = timeout(
+        bound,
+        create(
+            &app,
+            json!({
+                "client_request_id": "correlation-only",
+                "title": "Seeded ordinary chat",
+                "seed": {"model": model, "mode": "ask", "temperature": 0.25},
+            }),
+        ),
+    )
+    .await
+    .expect("creation must not wait for storage or the archive lock");
     assert_eq!(status, StatusCode::OK, "{created}");
     let created: refact_chat_api::CreateChatResponse = serde_json::from_value(created).unwrap();
     assert_eq!(created.status, refact_chat_api::CreateChatStatus::Created);
     assert_eq!(created.client_request_id, "correlation-only");
     let chat_id = created.chat_id;
-    assert_eq!(uuid::Uuid::parse_str(&chat_id).unwrap().get_version_num(), 4);
+    assert_eq!(
+        uuid::Uuid::parse_str(&chat_id).unwrap().get_version_num(),
+        4
+    );
     assert_eq!(thread_admission(&app, &chat_id).await, Admission::Visible);
     let session = app.chat.sessions.read().await[&chat_id].clone();
     let (source, initial_version) = {
@@ -411,13 +445,20 @@ async fn create_chat_publishes_and_updates_while_storage_and_archive_are_blocked
         assert_eq!(session.thread.temperature, Some(0.25));
         assert_eq!(session.settings_revision(), created.settings_revision);
         assert!(session.trajectory_dirty);
-        let source = session.persistence_source.clone().expect("writer registered before reply");
+        let source = session
+            .persistence_source
+            .clone()
+            .expect("writer registered before reply");
         assert_eq!(source.status().live_version, session.trajectory_version);
         assert_eq!(source.status().state, ChatPersistenceState::Pending);
         assert!(session.trajectory_version > 0);
         (source, session.trajectory_version)
     };
-    let expected = workspace.path().join(".refact/trajectories").join(&chat_id).join(format!("{chat_id}.json"));
+    let expected = workspace
+        .path()
+        .join(".refact/trajectories")
+        .join(&chat_id)
+        .join(format!("{chat_id}.json"));
     assert!(!expected.exists(), "writer capacity is blocked");
 
     let applied = timeout(bound, handle_v1_chat_command(State(app.clone()), Path(chat_id.clone()), json!({
@@ -427,13 +468,25 @@ async fn create_chat_publishes_and_updates_while_storage_and_archive_are_blocked
     }).to_string().into())).await.expect("live SetParams must not wait for storage").unwrap();
     let status = applied.status();
     let applied = hyper::body::to_bytes(applied.into_body()).await.unwrap();
-    assert_eq!(status, StatusCode::OK, "{}", String::from_utf8_lossy(&applied));
+    assert_eq!(
+        status,
+        StatusCode::OK,
+        "{}",
+        String::from_utf8_lossy(&applied)
+    );
     let updated_version = session.lock().await.trajectory_version;
     assert!(updated_version > initial_version);
     assert_eq!(source.status().live_version, updated_version);
-    assert_eq!(session.lock().await.settings_revision(), created.settings_revision.checked_next().unwrap());
+    assert_eq!(
+        session.lock().await.settings_revision(),
+        created.settings_revision.checked_next().unwrap()
+    );
 
-    session.lock().await.queue_processor_running.store(true, Ordering::SeqCst);
+    session
+        .lock()
+        .await
+        .queue_processor_running
+        .store(true, Ordering::SeqCst);
     let queued = timeout(bound, handle_v1_chat_command(State(app.clone()), Path(chat_id.clone()), json!({
         "type": "user_message", "client_request_id": "first-send", "content": "hello from the new chat",
     }).to_string().into())).await.expect("first Send must not wait for storage").unwrap();
@@ -446,11 +499,19 @@ async fn create_chat_publishes_and_updates_while_storage_and_archive_are_blocked
     release_tx.send(()).unwrap();
     archive.await.unwrap();
     drop(writers);
-    timeout(bound, source.subscribe().wait_for(|status| status.saved_version == Some(latest)))
-        .await.unwrap().unwrap();
+    timeout(
+        bound,
+        source
+            .subscribe()
+            .wait_for(|status| status.saved_version == Some(latest)),
+    )
+    .await
+    .unwrap()
+    .unwrap();
     assert!(expected.is_file());
     let loaded = crate::chat::trajectories::load_trajectory_for_chat(app.gcx.clone(), &chat_id)
-        .await.expect("ordinary restore finds the fresh writer's snapshot");
+        .await
+        .expect("ordinary restore finds the fresh writer's snapshot");
     assert_eq!(loaded.thread.title, "Seeded ordinary chat");
     assert_eq!(loaded.thread.mode, "ask");
     assert_eq!(loaded.thread.temperature, Some(0.5));
@@ -471,16 +532,34 @@ async fn create_chat_reports_async_conflict_without_overwriting_destination() {
     let session = app.chat.sessions.read().await[&created.chat_id].clone();
     let (path, source) = {
         let session = session.lock().await;
-        (session.persistence_binding.as_ref().unwrap().0.clone(), session.persistence_source.clone().unwrap())
+        (
+            session.persistence_binding.as_ref().unwrap().0.clone(),
+            session.persistence_source.clone().unwrap(),
+        )
     };
     std::fs::create_dir_all(path.parent().unwrap()).unwrap();
     let external_snapshot = br#"{"untouched":true}"#;
     std::fs::write(&path, external_snapshot).unwrap();
     drop(writers);
-    timeout(Duration::from_secs(2), source.subscribe().wait_for(|status| matches!(status.state, ChatPersistenceState::Failed { reason: ChatPersistenceFailure::SourceConflict })
-    )).await.unwrap().unwrap();
+    timeout(
+        Duration::from_secs(2),
+        source.subscribe().wait_for(|status| {
+            matches!(
+                status.state,
+                ChatPersistenceState::Failed {
+                    reason: ChatPersistenceFailure::SourceConflict
+                }
+            )
+        }),
+    )
+    .await
+    .unwrap()
+    .unwrap();
     assert_eq!(std::fs::read(&path).unwrap(), external_snapshot);
-    assert_eq!(session.lock().await.settings_revision(), created.settings_revision);
+    assert_eq!(
+        session.lock().await.settings_revision(),
+        created.settings_revision
+    );
     assert!(session.lock().await.trajectory_dirty);
 }
 
@@ -494,17 +573,27 @@ async fn cold_create_never_loads_project_modes_and_recovers_on_publication() {
     let dir = root.path().join(".refact/modes");
     overfill_modes_dir(&dir);
     let shipped = json!({"client_request_id":"shipped","seed":{"model":model}});
-    let (status, body) = MODE_LOAD_COUNT.scope(Cell::new(0), async {
-        let result = create(&app, shipped).await;
-        assert_eq!(MODE_LOAD_COUNT.with(Cell::get), 0);
-        result
-    }).await;
+    let (status, body) = MODE_LOAD_COUNT
+        .scope(Cell::new(0), async {
+            let result = create(&app, shipped).await;
+            assert_eq!(MODE_LOAD_COUNT.with(Cell::get), 0);
+            result
+        })
+        .await;
     assert_eq!(status, StatusCode::OK, "{body}");
     refresh::publish_current_modes_for_test(&app.gcx).await;
-    assert!(app.gcx.client_state_refresh.modes_refresh_error(Some(&root.path().to_path_buf())).is_some());
+    assert!(app
+        .gcx
+        .client_state_refresh
+        .modes_refresh_error(Some(&root.path().to_path_buf()))
+        .is_some());
     std::fs::remove_dir_all(&dir).unwrap();
     std::fs::create_dir(&dir).unwrap();
-    std::fs::write(dir.join("repaired.yaml"), "schema_version: 1\nid: repaired\n").unwrap();
+    std::fs::write(
+        dir.join("repaired.yaml"),
+        "schema_version: 1\nid: repaired\n",
+    )
+    .unwrap();
     app.gcx.client_state_refresh.modes_changed();
     let custom = |id| json!({"client_request_id":id,"seed":{"model":model,"mode":"repaired"}});
     let (status, body) = create(&app, custom("not-yet-published")).await;
@@ -513,7 +602,11 @@ async fn cold_create_never_loads_project_modes_and_recovers_on_publication() {
     refresh::publish_current_modes_for_test(&app.gcx).await;
     let (status, body) = create(&app, custom("published")).await;
     assert_eq!(status, StatusCode::OK, "{body}");
-    assert!(app.gcx.client_state_refresh.modes_refresh_error(Some(&root.path().to_path_buf())).is_none());
+    assert!(app
+        .gcx
+        .client_state_refresh
+        .modes_refresh_error(Some(&root.path().to_path_buf()))
+        .is_none());
 }
 
 #[cfg(unix)]
@@ -547,7 +640,14 @@ async fn x1_r3_project_defaults_follow_symlinks_but_ignore_fifos() {
         .await
         .expect("defaults reader must not block opening a FIFO");
         let expected = (layout != "fifo").then_some("test/second");
-        assert_eq!(defaults.chat.as_ref().and_then(|slot| slot.model.as_deref()), expected, "{layout}");
+        assert_eq!(
+            defaults
+                .chat
+                .as_ref()
+                .and_then(|slot| slot.model.as_deref()),
+            expected,
+            "{layout}"
+        );
     }
 }
 
@@ -561,8 +661,11 @@ async fn x1_r3_create_does_not_reuse_modes_after_effective_secondary_changes() {
     for (root, mode) in [(first.path(), "mode-b"), (second.path(), "mode-c")] {
         let dir = root.join(".refact/modes");
         std::fs::create_dir_all(&dir).unwrap();
-        std::fs::write(dir.join(format!("{mode}.yaml")), format!("schema_version: 1\nid: {mode}\n"))
-            .unwrap();
+        std::fs::write(
+            dir.join(format!("{mode}.yaml")),
+            format!("schema_version: 1\nid: {mode}\n"),
+        )
+        .unwrap();
     }
     let switch = |root: &std::path::Path| {
         *app.gcx.documents_state.workspace_folders.lock().unwrap() =
@@ -572,18 +675,27 @@ async fn x1_r3_create_does_not_reuse_modes_after_effective_secondary_changes() {
     let model = seed_model(&app).await;
     crate::client_state::refresh::publish_current_modes_for_test(&app.gcx).await;
     switch(second.path());
-    let (status, body) = create(&app, json!({
-        "client_request_id":"unpublished-effective-root","seed":{"model":model,"mode":"mode-c"},
-    })).await;
+    let (status, body) = create(
+        &app,
+        json!({
+            "client_request_id":"unpublished-effective-root","seed":{"model":model,"mode":"mode-c"},
+        }),
+    )
+    .await;
     assert_eq!(status, StatusCode::CONFLICT, "{body}");
     assert_eq!(body["code"], "mode_unavailable");
     crate::client_state::refresh::publish_current_modes_for_test(&app.gcx).await;
     let (status, body) = create(
         &app,
         json!({"client_request_id":"new-effective-root","seed":{"model":model,"mode":"mode-c"}}),
-    ).await;
+    )
+    .await;
     assert_eq!(status, StatusCode::OK, "{body}");
-    let session = app.chat.sessions.committed_session(body["chat_id"].as_str().unwrap()).unwrap();
+    let session = app
+        .chat
+        .sessions
+        .committed_session(body["chat_id"].as_str().unwrap())
+        .unwrap();
     assert_eq!(session.lock().await.thread.mode, "mode-c");
 }
 
@@ -595,12 +707,18 @@ async fn x1_r2_create_uses_caps_published_before_the_commit() {
     let (_workspace, app) = app_with_workspace().await;
     configure_local_test_models(&app.gcx, "http://127.0.0.1:1/v1/chat/completions".into()).await;
     publish_startup_local_chat_caps(&app.gcx).await;
-    let (status, body) = BEFORE_FRESH_CHAT_COMMIT.scope(
-        crate::global_context::tests::republish_test_default_on_create,
-        create(&app, json!({"client_request_id":"reseed-on-commit"})),
-    ).await;
+    let (status, body) = BEFORE_FRESH_CHAT_COMMIT
+        .scope(
+            crate::global_context::tests::republish_test_default_on_create,
+            create(&app, json!({"client_request_id":"reseed-on-commit"})),
+        )
+        .await;
     assert_eq!(status, StatusCode::OK, "{body}");
-    let session = app.chat.sessions.committed_session(body["chat_id"].as_str().unwrap()).unwrap();
+    let session = app
+        .chat
+        .sessions
+        .committed_session(body["chat_id"].as_str().unwrap())
+        .unwrap();
     assert_eq!(session.lock().await.thread.model, "test/second");
 }
 
@@ -637,7 +755,10 @@ async fn x1_r2_missing_primary_defaults_do_not_leak_into_effective_secondary() {
     std::fs::write(modes.join("second.yaml"), "schema_version: 1\nid: second\n").unwrap();
     configure_local_test_models(&app.gcx, "http://127.0.0.1:1/v1/chat/completions".into()).await;
     ProjectModelDefaults {
-        chat: Some(ModelTypeDefaults { model: Some("test/second".into()), ..Default::default() }),
+        chat: Some(ModelTypeDefaults {
+            model: Some("test/second".into()),
+            ..Default::default()
+        }),
         ..Default::default()
     }
     .save(&first)
@@ -655,28 +776,47 @@ async fn x1_r2_missing_primary_defaults_do_not_leak_into_effective_secondary() {
         Path(draft_id.clone()),
         json!({"type":"resolve_draft_settings","client_request_id":"primary-preview",
             "patch":{"code_mode_enabled":false}})
-            .to_string().into(),
-    ).await.unwrap();
+        .to_string()
+        .into(),
+    )
+    .await
+    .unwrap();
     assert_eq!(preview.status(), StatusCode::OK);
-    let preview: Value = serde_json::from_slice(
-        &hyper::body::to_bytes(preview.into_body()).await.unwrap(),
-    ).unwrap();
+    let preview: Value =
+        serde_json::from_slice(&hyper::body::to_bytes(preview.into_body()).await.unwrap()).unwrap();
     assert_eq!(preview["settings"]["model"], "test/second");
     assert_eq!(preview["settings"]["code_mode_enabled"], true);
     std::fs::remove_dir_all(&first).unwrap();
     let secondary = dunce::canonicalize(second.path()).unwrap();
-    let (status, body) = create(&app, json!({
-        "client_request_id":"shipped-secondary","seed":{"mode":"ask","code_mode_enabled":false},
-    })).await;
+    let (status, body) = create(
+        &app,
+        json!({
+            "client_request_id":"shipped-secondary","seed":{"mode":"ask","code_mode_enabled":false},
+        }),
+    )
+    .await;
     assert_eq!(status, StatusCode::OK, "{body}");
-    let shipped = app.chat.sessions.committed_session(body["chat_id"].as_str().unwrap()).unwrap();
+    let shipped = app
+        .chat
+        .sessions
+        .committed_session(body["chat_id"].as_str().unwrap())
+        .unwrap();
     let baseline = {
         let session = shipped.lock().await;
         assert_eq!(session.thread.mode, "ask");
         assert_eq!(session.thread.code_mode_enabled, Some(true));
         assert_eq!(session.thread.model, "test/first");
-        assert_eq!(session.work_project_root.as_deref(), Some(secondary.as_path()));
-        let policy = session.settings.lock().unwrap().fresh_modes.clone().unwrap();
+        assert_eq!(
+            session.work_project_root.as_deref(),
+            Some(secondary.as_path())
+        );
+        let policy = session
+            .settings
+            .lock()
+            .unwrap()
+            .fresh_modes
+            .clone()
+            .unwrap();
         assert_eq!(policy.effective_project_root.as_ref(), Some(&secondary));
         policy
     };
@@ -687,12 +827,25 @@ async fn x1_r2_missing_primary_defaults_do_not_leak_into_effective_secondary() {
     crate::client_state::refresh::publish_current_modes_for_test(&app.gcx).await;
     let (status, body) = create(&app, request("effective-secondary")).await;
     assert_eq!(status, StatusCode::OK, "{body}");
-    let session = app.chat.sessions.committed_session(body["chat_id"].as_str().unwrap()).unwrap();
+    let session = app
+        .chat
+        .sessions
+        .committed_session(body["chat_id"].as_str().unwrap())
+        .unwrap();
     let session = session.lock().await;
     assert_eq!(session.thread.mode, "second");
     assert_eq!(session.thread.model, "test/first");
-    assert_eq!(session.work_project_root.as_deref(), Some(secondary.as_path()));
-    let policy = session.settings.lock().unwrap().fresh_modes.clone().unwrap();
+    assert_eq!(
+        session.work_project_root.as_deref(),
+        Some(secondary.as_path())
+    );
+    let policy = session
+        .settings
+        .lock()
+        .unwrap()
+        .fresh_modes
+        .clone()
+        .unwrap();
     assert_eq!(policy.effective_project_root.as_ref(), Some(&secondary));
     assert_ne!(policy.policy_id, baseline.policy_id);
     drop(session);
@@ -700,12 +853,15 @@ async fn x1_r2_missing_primary_defaults_do_not_leak_into_effective_secondary() {
         State(app.clone()),
         Path(draft_id),
         json!({"type":"user_message","client_request_id":"send","content":"hello",
-               "draft_settings_token":preview["draft_settings_token"]}).to_string().into(),
-    ).await.unwrap();
+               "draft_settings_token":preview["draft_settings_token"]})
+        .to_string()
+        .into(),
+    )
+    .await
+    .unwrap();
     assert_eq!(send.status(), StatusCode::CONFLICT);
-    let refusal: Value = serde_json::from_slice(
-        &hyper::body::to_bytes(send.into_body()).await.unwrap(),
-    ).unwrap();
+    let refusal: Value =
+        serde_json::from_slice(&hyper::body::to_bytes(send.into_body()).await.unwrap()).unwrap();
     assert_eq!(refusal["code"], "draft_settings_stale");
 }
 
@@ -733,7 +889,10 @@ async fn create_uses_current_root_defaults_and_only_committed_custom_modes() {
     let (first, app) = app_with_workspace().await;
     let second = tempfile::tempdir().unwrap();
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let endpoint = format!("http://{}/v1/chat/completions", listener.local_addr().unwrap());
+    let endpoint = format!(
+        "http://{}/v1/chat/completions",
+        listener.local_addr().unwrap()
+    );
     configure_local_test_models(&app.gcx, endpoint).await;
     for (root, id, model, temperature) in [
         (first.path(), "first-mode", "test/first", 0.2),
@@ -781,14 +940,19 @@ async fn create_uses_current_root_defaults_and_only_committed_custom_modes() {
     let (status, refused) = create(&app, request("removed-mode", "first-mode")).await;
     assert_eq!(status, StatusCode::CONFLICT, "{refused}");
     assert_eq!(refused["code"], "mode_unavailable");
-    assert!(Arc::ptr_eq(&committed, &app.gcx.published_chat_caps.load_full().unwrap()));
+    assert!(Arc::ptr_eq(
+        &committed,
+        &app.gcx.published_chat_caps.load_full().unwrap()
+    ));
     let (hits, provider) = serve_statuses(listener, vec![(200, None, "data: [DONE]\n\n")]).await;
     let mut provider = tokio_util::task::AbortOnDropHandle::new(provider);
     let response = handle_v1_chat_command(
         State(app.clone()),
         Path(chat_id.into()),
         json!({"type":"user_message", "client_request_id":"first-send", "content":"hello",
-               "suppress_auto_enrichment":true}).to_string().into(),
+               "suppress_auto_enrichment":true})
+        .to_string()
+        .into(),
     )
     .await
     .unwrap();
@@ -808,7 +972,12 @@ async fn x1_create_ignores_modes_error_committed_for_previous_root() {
     let model = seed_model(&app).await;
     overfill_modes_dir(&workspace.path().join(".refact/modes"));
     refresh::publish_current_modes_for_test(&app.gcx).await;
-    assert!(app.gcx.client_state_refresh.fresh_chat_modes().unwrap().is_err());
+    assert!(app
+        .gcx
+        .client_state_refresh
+        .fresh_chat_modes()
+        .unwrap()
+        .is_err());
     let second = tempfile::tempdir().unwrap();
     *app.gcx.documents_state.workspace_folders.lock().unwrap() = vec![second.path().to_owned()];
     let (status, body) = create(
@@ -825,10 +994,22 @@ async fn create_chat_rejects_invalid_seed_without_publishing() {
     let model = seed_model(&app).await;
     crate::client_state::refresh::publish_current_modes_for_test(&app.gcx).await;
     for (payload, expected) in [
-        (json!({"client_request_id":"id", "chat_id":"client-cannot-supply-identity"}), StatusCode::BAD_REQUEST),
-        (json!({"client_request_id":"permission", "seed":{"auto_approve_dangerous_commands":true}}), StatusCode::FORBIDDEN),
-        (json!({"client_request_id":"bad-mode", "seed":{"model":model, "mode":"not-a-real-mode"}}), StatusCode::CONFLICT),
-        (json!({"client_request_id":"bad-limit", "seed":{"model":model, "context_tokens_cap":65536}}), StatusCode::CONFLICT),
+        (
+            json!({"client_request_id":"id", "chat_id":"client-cannot-supply-identity"}),
+            StatusCode::BAD_REQUEST,
+        ),
+        (
+            json!({"client_request_id":"permission", "seed":{"auto_approve_dangerous_commands":true}}),
+            StatusCode::FORBIDDEN,
+        ),
+        (
+            json!({"client_request_id":"bad-mode", "seed":{"model":model, "mode":"not-a-real-mode"}}),
+            StatusCode::CONFLICT,
+        ),
+        (
+            json!({"client_request_id":"bad-limit", "seed":{"model":model, "context_tokens_cap":65536}}),
+            StatusCode::CONFLICT,
+        ),
     ] {
         let (status, body) = create(&app, payload).await;
         assert_eq!(status, expected, "{body}");
@@ -901,13 +1082,28 @@ async fn failed_mode_reload_keeps_the_last_committed_modes() {
     .unwrap();
     refresh::publish_current_modes_for_test(&app.gcx).await;
     let root = dunce::canonicalize(workspace.path()).unwrap();
-    let committed = app.gcx.client_state_refresh.committed_chat_modes(Some(&root)).unwrap();
+    let committed = app
+        .gcx
+        .client_state_refresh
+        .committed_chat_modes(Some(&root))
+        .unwrap();
     overfill_modes_dir(&modes_dir);
     app.gcx.client_state_refresh.workspace_changed(&app.gcx);
     refresh::publish_current_modes_for_test(&app.gcx).await;
     assert!(app.gcx.client_state_refresh.modes_publication_pending());
-    assert!(Arc::ptr_eq(&committed, &app.gcx.client_state_refresh.committed_chat_modes(Some(&root)).unwrap()));
-    assert!(app.gcx.client_state_refresh.modes_refresh_error(Some(&root)).unwrap().contains("entry limit"));
+    assert!(Arc::ptr_eq(
+        &committed,
+        &app.gcx
+            .client_state_refresh
+            .committed_chat_modes(Some(&root))
+            .unwrap()
+    ));
+    assert!(app
+        .gcx
+        .client_state_refresh
+        .modes_refresh_error(Some(&root))
+        .unwrap()
+        .contains("entry limit"));
     let (status, body) = create(
         &app,
         json!({"client_request_id":"kept","seed":{"model":model,"mode":mode}}),
@@ -1568,9 +1764,13 @@ async fn fresh_chat_first_send_with_committed_custom_mode_before_mode_worker_sta
         workspace.to_str().unwrap(),
     ])
     .unwrap();
-    let (gcx, _shutdown) = crate::global_context::create_global_context(cache, config, cmdline).await.unwrap();
+    let (gcx, _shutdown) = crate::global_context::create_global_context(cache, config, cmdline)
+        .await
+        .unwrap();
     let app = AppState::from_gcx(gcx.clone()).await;
-    crate::privacy::initialize_privacy(gcx.clone()).await.unwrap();
+    crate::privacy::initialize_privacy(gcx.clone())
+        .await
+        .unwrap();
     assert!(gcx.caps_state.read().await.caps.is_none());
 
     let server = tokio_util::task::AbortOnDropHandle::new(tokio::spawn(async move {
@@ -1660,28 +1860,44 @@ async fn fresh_chat_survives_other_model_edits_but_not_disabling_its_model() {
     ));
     crate::global_context::publish_startup_local_chat_caps(&app.gcx).await;
     crate::client_state::refresh::publish_current_modes_for_test(&app.gcx).await;
-    let request = |request_id: &str| json!({
-        "client_request_id": request_id,
-        "seed": {"model": model_id, "mode": "ask"},
-    });
+    let request = |request_id: &str| {
+        json!({
+            "client_request_id": request_id,
+            "seed": {"model": model_id, "mode": "ask"},
+        })
+    };
     // Published caps were captured before these edits to another model of the provider.
     {
         let mut registry = app.gcx.providers.write().await;
-        registry.get_mut_for_model_selection(provider_id).unwrap().set_model_enabled("other", false);
-        registry.get_mut(provider_id).unwrap().add_custom_model("unrelated".into(), Default::default());
+        registry
+            .get_mut_for_model_selection(provider_id)
+            .unwrap()
+            .set_model_enabled("other", false);
+        registry
+            .get_mut(provider_id)
+            .unwrap()
+            .add_custom_model("unrelated".into(), Default::default());
     }
     let (status, body) = create(&app, request("after-other-model-edits")).await;
     assert_eq!(status, StatusCode::OK, "{body}");
     let sessions = app.chat.sessions.read().await.len();
 
-    app.gcx.providers.write().await
-        .get_mut_for_model_selection(provider_id).unwrap()
+    app.gcx
+        .providers
+        .write()
+        .await
+        .get_mut_for_model_selection(provider_id)
+        .unwrap()
         .set_model_enabled("selected", false);
     let (status, body) = create(&app, request("after-disabling-the-model")).await;
     assert_eq!(status, StatusCode::CONFLICT, "{body}");
     assert_eq!(body["code"], "draft_model_unavailable", "{body}");
     assert!(body.to_string().contains(model_id), "{body}");
-    assert_eq!(app.chat.sessions.read().await.len(), sessions, "a refused chat was inserted");
+    assert_eq!(
+        app.chat.sessions.read().await.len(),
+        sessions,
+        "a refused chat was inserted"
+    );
 }
 
 async fn g_send_admission(app: &AppState, chat_id: &str, request_id: &str) -> (StatusCode, Value) {
@@ -1692,37 +1908,63 @@ async fn g_send_admission(app: &AppState, chat_id: &str, request_id: &str) -> (S
         .body(Body::from(json!({
             "type": "user_message", "client_request_id": request_id, "content": "Check mode authority",
         }).to_string())).unwrap();
-    let response = crate::http::routers::make_refact_http_server(app.clone()).oneshot(request).await.unwrap();
+    let response = crate::http::routers::make_refact_http_server(app.clone())
+        .oneshot(request)
+        .await
+        .unwrap();
     let status = response.status();
     let body = hyper::body::to_bytes(response.into_body()).await.unwrap();
     (status, serde_json::from_slice(&body).unwrap())
 }
 
-async fn g_admitted_custom_chat() -> (tempfile::TempDir, AppState, String, Arc<crate::client_state::refresh::FreshChatModes>) {
+async fn g_admitted_custom_chat() -> (
+    tempfile::TempDir,
+    AppState,
+    String,
+    Arc<crate::client_state::refresh::FreshChatModes>,
+) {
     use crate::client_state::refresh;
 
     let (workspace, app) = app_with_workspace().await;
     let model = seed_model(&app).await;
     let dir = workspace.path().join(".refact/modes");
     std::fs::create_dir_all(&dir).unwrap();
-    std::fs::write(dir.join("g-local.yaml"), "schema_version: 1\nid: g-local\nprompt: Project A policy\n").unwrap();
+    std::fs::write(
+        dir.join("g-local.yaml"),
+        "schema_version: 1\nid: g-local\nprompt: Project A policy\n",
+    )
+    .unwrap();
     refresh::publish_current_modes_for_test(&app.gcx).await;
     let root = dunce::canonicalize(workspace.path()).unwrap();
-    let policy = app.gcx.client_state_refresh.committed_project_modes(Some(&root)).unwrap();
-    let (status, body) = create(&app, json!({
-        "client_request_id": "g-boundary-create", "seed": {"model": model, "mode": "g-local"},
-    })).await;
+    let policy = app
+        .gcx
+        .client_state_refresh
+        .committed_project_modes(Some(&root))
+        .unwrap();
+    let (status, body) = create(
+        &app,
+        json!({
+            "client_request_id": "g-boundary-create", "seed": {"model": model, "mode": "g-local"},
+        }),
+    )
+    .await;
     assert_eq!(status, StatusCode::OK, "{body}");
     let id = body["chat_id"].as_str().unwrap().to_owned();
     let live = app.chat.sessions.committed_session(&id).unwrap();
-    live.lock().await.queue_processor_running.store(true, Ordering::SeqCst);
+    live.lock()
+        .await
+        .queue_processor_running
+        .store(true, Ordering::SeqCst);
     let (status, body) = g_send_admission(&app, &id, "initial").await;
     assert_eq!(status, StatusCode::ACCEPTED, "{body}");
     {
         let session = live.lock().await;
         let settings = session.settings.lock().unwrap();
         assert!(settings.fresh_modes.is_none());
-        assert!(Arc::ptr_eq(settings.queued["initial"].committed_modes.as_ref().unwrap(), &policy));
+        assert!(Arc::ptr_eq(
+            settings.queued["initial"].committed_modes.as_ref().unwrap(),
+            &policy
+        ));
     }
     (workspace, app, id, policy)
 }
@@ -1736,13 +1978,28 @@ async fn g_later_send_retains_custom_policy_when_only_foreign_publication_is_cur
     let root_b = dunce::canonicalize(foreign.path()).unwrap();
     let modes_b = root_b.join(".refact/modes");
     std::fs::create_dir_all(&modes_b).unwrap();
-    std::fs::write(modes_b.join("g-local.yaml"), "schema_version: 1\nid: g-local\nprompt: Foreign B policy\n").unwrap();
+    std::fs::write(
+        modes_b.join("g-local.yaml"),
+        "schema_version: 1\nid: g-local\nprompt: Foreign B policy\n",
+    )
+    .unwrap();
     *app.gcx.documents_state.workspace_folders.lock().unwrap() = vec![root_b.clone()];
     app.gcx.client_state_refresh.modes_changed();
     refresh::publish_current_modes_for_test(&app.gcx).await;
-    let policy_b = app.gcx.client_state_refresh.committed_project_modes(Some(&root_b)).unwrap();
-    assert_eq!(policy_b.registry.modes["g-local"].prompt, "Foreign B policy");
-    assert!(app.gcx.client_state_refresh.committed_project_modes(policy_a.effective_project_root.as_ref()).is_none());
+    let policy_b = app
+        .gcx
+        .client_state_refresh
+        .committed_project_modes(Some(&root_b))
+        .unwrap();
+    assert_eq!(
+        policy_b.registry.modes["g-local"].prompt,
+        "Foreign B policy"
+    );
+    assert!(app
+        .gcx
+        .client_state_refresh
+        .committed_project_modes(policy_a.effective_project_root.as_ref())
+        .is_none());
 
     let root_a = dunce::canonicalize(workspace.path()).unwrap();
     overfill_modes_dir(&root_a.join(".refact/modes"));
@@ -1765,16 +2022,26 @@ async fn g_later_send_retains_custom_policy_when_only_foreign_publication_is_cur
         let live = app.chat.sessions.committed_session(&id).unwrap();
         let session = live.lock().await;
         let settings = session.settings.lock().unwrap();
-        let queued = settings.queued["retain-a"].committed_modes.as_ref().unwrap();
+        let queued = settings.queued["retain-a"]
+            .committed_modes
+            .as_ref()
+            .unwrap();
         assert_eq!(queued.effective_project_root.as_ref(), Some(&root_a));
         assert_eq!(queued.storage_root, root_a);
         assert!(!Arc::ptr_eq(queued, &policy_b));
         assert_eq!(queued.registry.modes["g-local"].prompt, "Project A policy");
     }
-    assert_eq!(app.gcx.client_state_refresh.legacy_modes_load_count(), reads);
+    assert_eq!(
+        app.gcx.client_state_refresh.legacy_modes_load_count(),
+        reads
+    );
     release.cancel();
     worker.await.unwrap();
-    assert!(app.gcx.client_state_refresh.modes_refresh_error(Some(&root_a)).is_some());
+    assert!(app
+        .gcx
+        .client_state_refresh
+        .modes_refresh_error(Some(&root_a))
+        .is_some());
 }
 
 #[tokio::test]
@@ -1841,7 +2108,11 @@ async fn g_later_send_refuses_custom_mode_removed_by_same_root_republication() {
     std::fs::remove_file(&custom).unwrap();
     app.gcx.client_state_refresh.modes_changed();
     refresh::publish_current_modes_for_test(&app.gcx).await;
-    let current = app.gcx.client_state_refresh.committed_project_modes(Some(&root)).unwrap();
+    let current = app
+        .gcx
+        .client_state_refresh
+        .committed_project_modes(Some(&root))
+        .unwrap();
     assert!(!Arc::ptr_eq(&policy_a, &current));
     assert!(!current.registry.modes.contains_key("g-local"));
     // An unpublished repair cannot authorize a new Send.
@@ -1856,8 +2127,14 @@ async fn g_later_send_refuses_custom_mode_removed_by_same_root_republication() {
     let settings = session.settings.lock().unwrap();
     assert!(!settings.queued.contains_key("removed-custom"));
     assert_eq!(settings.queued.len(), 1);
-    assert!(Arc::ptr_eq(settings.queued["initial"].committed_modes.as_ref().unwrap(), &policy_a));
-    assert_eq!(app.gcx.client_state_refresh.legacy_modes_load_count(), reads);
+    assert!(Arc::ptr_eq(
+        settings.queued["initial"].committed_modes.as_ref().unwrap(),
+        &policy_a
+    ));
+    assert_eq!(
+        app.gcx.client_state_refresh.legacy_modes_load_count(),
+        reads
+    );
 }
 
 #[tokio::test]
@@ -1879,7 +2156,10 @@ async fn g_first_send_uses_shipped_policy_while_cold_modes_fail() {
             "g-provider",
             Box::new(crate::providers::custom::CustomProvider {
                 enabled: true,
-                chat_endpoint: format!("http://{}/v1/chat/completions", listener.local_addr().unwrap()),
+                chat_endpoint: format!(
+                    "http://{}/v1/chat/completions",
+                    listener.local_addr().unwrap()
+                ),
                 enabled_models: vec!["first-send".into()],
                 custom_models: std::collections::HashMap::from([(
                     "first-send".into(),
@@ -1912,9 +2192,17 @@ async fn g_first_send_uses_shipped_policy_while_cold_modes_fail() {
         "client_request_id": "g-create",
         "seed": {"model": "g-provider/first-send", "mode": "ask", "auto_enrichment_enabled": false},
     })).await;
-    assert_eq!(status, StatusCode::OK, "Create must not depend on the failed refresh: {body}");
+    assert_eq!(
+        status,
+        StatusCode::OK,
+        "Create must not depend on the failed refresh: {body}"
+    );
     let created: refact_chat_api::CreateChatResponse = serde_json::from_value(body).unwrap();
-    let live = app.chat.sessions.committed_session(&created.chat_id).unwrap();
+    let live = app
+        .chat
+        .sessions
+        .committed_session(&created.chat_id)
+        .unwrap();
     let mut events = live.lock().await.subscribe();
     let response = crate::http::routers::make_refact_http_server(app.clone()).oneshot(
         axum::http::Request::post(format!("/v1/chats/{}/commands", created.chat_id))
@@ -1943,10 +2231,16 @@ async fn g_first_send_uses_shipped_policy_while_cold_modes_fail() {
     let rejection = async {
         loop {
             let raw = events.recv().await.unwrap();
-            if let ChatEvent::MessageAdded { message, .. } =
-                serde_json::from_str::<EventEnvelope>(&raw).unwrap().event
+            if let ChatEvent::MessageAdded {
+                message, ..
+            } = serde_json::from_str::<EventEnvelope>(&raw).unwrap().event
             {
-                assert_ne!(message.role, "error", "{}", message.content.content_text_only());
+                assert_ne!(
+                    message.role,
+                    "error",
+                    "{}",
+                    message.content.content_text_only()
+                );
             }
         }
     };
@@ -1981,8 +2275,17 @@ async fn g_first_send_uses_shipped_policy_while_cold_modes_fail() {
     release.cancel();
     refresh.await.unwrap();
     held.close();
-    let diagnostic = app.gcx.client_state_refresh.modes_refresh_error(Some(&root)).unwrap();
-    assert!(app.gcx.client_state_refresh.fresh_chat_modes().unwrap().is_err());
+    let diagnostic = app
+        .gcx
+        .client_state_refresh
+        .modes_refresh_error(Some(&root))
+        .unwrap();
+    assert!(app
+        .gcx
+        .client_state_refresh
+        .fresh_chat_modes()
+        .unwrap()
+        .is_err());
     assert_eq!(
         diagnostic
             .strip_suffix(": config directory exceeds entry limit")
@@ -2005,9 +2308,11 @@ async fn g_queued_send_rebinds_policy_without_rewriting_sent_history() {
     std::fs::create_dir_all(&modes).unwrap();
     let path = modes.join("g-pinned.yaml");
     let publish = |prompt, tool| {
-        std::fs::write(&path, format!(
-            "schema_version: 1\nid: g-pinned\nprompt: {prompt}\ntools: [{tool}]\n",
-        )).unwrap();
+        std::fs::write(
+            &path,
+            format!("schema_version: 1\nid: g-pinned\nprompt: {prompt}\ntools: [{tool}]\n",),
+        )
+        .unwrap();
         app.gcx.client_state_refresh.modes_changed();
         refresh::publish_current_modes_for_test(&app.gcx)
     };
@@ -2017,7 +2322,10 @@ async fn g_queued_send_rebinds_policy_without_rewriting_sent_history() {
             "g-race",
             Box::new(crate::providers::custom::CustomProvider {
                 enabled: true,
-                chat_endpoint: format!("http://{}/v1/chat/completions", listener.local_addr().unwrap()),
+                chat_endpoint: format!(
+                    "http://{}/v1/chat/completions",
+                    listener.local_addr().unwrap()
+                ),
                 enabled_models: vec!["same-model".into()],
                 custom_models: std::collections::HashMap::from([(
                     "same-model".into(),
@@ -2035,7 +2343,11 @@ async fn g_queued_send_rebinds_policy_without_rewriting_sent_history() {
     *app.gcx.privacy_policy_load.write().unwrap() = refact_privacy::PolicyLoad::default();
     crate::global_context::publish_startup_local_chat_caps(&app.gcx).await;
     publish("Pinned prompt A", "set_trajectory_label").await;
-    let policy_a = app.gcx.client_state_refresh.committed_chat_modes(Some(&root)).unwrap();
+    let policy_a = app
+        .gcx
+        .client_state_refresh
+        .committed_chat_modes(Some(&root))
+        .unwrap();
     let (status, body) = create(&app, json!({
         "client_request_id": "g-race-create",
         "seed": {"model": "g-race/same-model", "mode": "g-pinned",
@@ -2046,13 +2358,20 @@ async fn g_queued_send_rebinds_policy_without_rewriting_sent_history() {
     let live = app.chat.sessions.committed_session(chat_id).unwrap();
     let mut events = live.lock().await.subscribe();
     publish("Current prompt B", "web_search").await;
-    let policy_b = app.gcx.client_state_refresh.committed_chat_modes(Some(&root)).unwrap();
+    let policy_b = app
+        .gcx
+        .client_state_refresh
+        .committed_chat_modes(Some(&root))
+        .unwrap();
     assert_ne!(policy_a.policy_id, policy_b.policy_id);
     let send = |id, content| {
         crate::http::routers::make_refact_http_server(app.clone()).oneshot(
             axum::http::Request::post(format!("/v1/chats/{chat_id}/commands"))
                 .header("content-type", "application/json")
-                .body(Body::from(json!({"type":"user_message","client_request_id":id,"content":content}).to_string()))
+                .body(Body::from(
+                    json!({"type":"user_message","client_request_id":id,"content":content})
+                        .to_string(),
+                ))
                 .unwrap(),
         )
     };
@@ -2067,15 +2386,25 @@ async fn g_queued_send_rebinds_policy_without_rewriting_sent_history() {
         loop {
             let raw = events.recv().await.unwrap();
             match serde_json::from_str::<EventEnvelope>(&raw).unwrap().event {
-                ChatEvent::MessageAdded { message, .. } if message.role == "error" => {
+                ChatEvent::MessageAdded {
+                    message, ..
+                } if message.role == "error" => {
                     panic!("{}", message.content.content_text_only());
                 }
-                ChatEvent::PauseRequired { reasons } => panic!("unexpected pause: {reasons:?}"),
+                ChatEvent::PauseRequired {
+                    reasons,
+                } => panic!("unexpected pause: {reasons:?}"),
                 _ => {}
             }
         }
     };
-    assert_eq!(send("g-race-first", "first queued question").await.unwrap().status(), StatusCode::ACCEPTED);
+    assert_eq!(
+        send("g-race-first", "first queued question")
+            .await
+            .unwrap()
+            .status(),
+        StatusCode::ACCEPTED
+    );
     let (mut first, first_wire) = tokio::time::timeout(std::time::Duration::from_secs(10), async {
         tokio::select! { wire = provider_request(&listener) => wire, _ = prior_events => unreachable!() }
     }).await.expect("first Send reaches the provider");
@@ -2110,9 +2439,19 @@ async fn g_queued_send_rebinds_policy_without_rewriting_sent_history() {
         session.thread.sent_provider_history.clone().unwrap()
     };
     let foreground_reads = app.gcx.client_state_refresh.legacy_modes_load_count();
-    assert_eq!(send("g-race-next", "second queued question").await.unwrap().status(), StatusCode::ACCEPTED);
+    assert_eq!(
+        send("g-race-next", "second queued question")
+            .await
+            .unwrap()
+            .status(),
+        StatusCode::ACCEPTED
+    );
     publish("Published prompt C", "get_goal").await;
-    let policy_c = app.gcx.client_state_refresh.committed_chat_modes(Some(&root)).unwrap();
+    let policy_c = app
+        .gcx
+        .client_state_refresh
+        .committed_chat_modes(Some(&root))
+        .unwrap();
     let (entered_tx, mut entered_rx) = tokio::sync::mpsc::unbounded_channel();
     let release = tokio_util::sync::CancellationToken::new();
     let held_refresh = tokio_util::task::AbortOnDropHandle::new(tokio::spawn({
@@ -2123,13 +2462,23 @@ async fn g_queued_send_rebinds_policy_without_rewriting_sent_history() {
         })
     }));
     entered_rx.recv().await.unwrap();
-    assert_eq!(send("g-race-third", "third queued question").await.unwrap().status(), StatusCode::ACCEPTED);
+    assert_eq!(
+        send("g-race-third", "third queued question")
+            .await
+            .unwrap()
+            .status(),
+        StatusCode::ACCEPTED
+    );
     {
         let session = live.lock().await;
         let settings = session.settings.lock().unwrap();
-        let b = settings.queued["g-race-next"].committed_modes.as_ref()
+        let b = settings.queued["g-race-next"]
+            .committed_modes
+            .as_ref()
             .expect("second admission must pin B before dispatch");
-        let c = settings.queued["g-race-third"].committed_modes.as_ref()
+        let c = settings.queued["g-race-third"]
+            .committed_modes
+            .as_ref()
             .expect("third admission must separately pin C before dispatch");
         assert!(Arc::ptr_eq(b, &policy_b));
         assert!(Arc::ptr_eq(c, &policy_c));
@@ -2184,7 +2533,10 @@ async fn g_queued_send_rebinds_policy_without_rewriting_sent_history() {
         let next = session.thread.sent_provider_history.as_ref().unwrap();
         assert!(next.len > checkpoint.len);
     }
-    assert_eq!(app.gcx.client_state_refresh.legacy_modes_load_count(), foreground_reads);
+    assert_eq!(
+        app.gcx.client_state_refresh.legacy_modes_load_count(),
+        foreground_reads
+    );
     app.gcx.shutdown.cancel();
     drop(second);
     release.cancel();
@@ -2226,22 +2578,46 @@ async fn g_restored_first_send_uses_its_scope_without_mode_reads() {
         let root = dunce::canonicalize(workspace.path()).unwrap();
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         crate::global_context::tests::configure_local_test_models(
-            &app.gcx, format!("http://{}/v1/chat/completions", listener.local_addr().unwrap()),
-        ).await;
+            &app.gcx,
+            format!(
+                "http://{}/v1/chat/completions",
+                listener.local_addr().unwrap()
+            ),
+        )
+        .await;
         *app.gcx.privacy_policy_load.write().unwrap() = refact_privacy::PolicyLoad::default();
         crate::global_context::publish_startup_local_chat_caps(&app.gcx).await;
-        let caps = app.gcx.published_chat_caps.load_full().unwrap().caps.clone();
+        let caps = app
+            .gcx
+            .published_chat_caps
+            .load_full()
+            .unwrap()
+            .caps
+            .clone();
         crate::global_context::tests::install_stamped_caps(
-            &app.gcx, caps, std::time::UNIX_EPOCH.elapsed().unwrap().as_secs(),
-        ).await;
+            &app.gcx,
+            caps,
+            std::time::UNIX_EPOCH.elapsed().unwrap().as_secs(),
+        )
+        .await;
         let id = uuid::Uuid::new_v4().to_string();
         // The loop below answers the title request whenever it arrives.
         let _title_waits = opened.then(|| TitleWaitsForProvider::register(&id));
-        super::super::trajectories::save_trajectory_as_checked(app.gcx.clone(), &ThreadParams {
-            id: id.clone(), model: "test/first".into(), mode: "ask".into(),
-            include_project_info: false, auto_enrichment_enabled: Some(false),
-            code_mode_enabled: Some(true), ..Default::default()
-        }, &[]).await.unwrap();
+        super::super::trajectories::save_trajectory_as_checked(
+            app.gcx.clone(),
+            &ThreadParams {
+                id: id.clone(),
+                model: "test/first".into(),
+                mode: "ask".into(),
+                include_project_info: false,
+                auto_enrichment_enabled: Some(false),
+                code_mode_enabled: Some(true),
+                ..Default::default()
+            },
+            &[],
+        )
+        .await
+        .unwrap();
         if opened {
             let (status, body) = open(&app, &id, "restore-first").await.unwrap();
             assert_eq!(status, StatusCode::OK, "{body}");
@@ -2255,13 +2631,22 @@ async fn g_restored_first_send_uses_its_scope_without_mode_reads() {
         if opened {
             let modes = foreign.path().join(".refact/modes");
             std::fs::create_dir_all(&modes).unwrap();
-            std::fs::write(modes.join("ask.yaml"), "schema_version: 1\nid: ask\nprompt: Foreign prompt\n").unwrap();
-            *app.gcx.documents_state.workspace_folders.lock().unwrap() = vec![foreign.path().to_owned()];
+            std::fs::write(
+                modes.join("ask.yaml"),
+                "schema_version: 1\nid: ask\nprompt: Foreign prompt\n",
+            )
+            .unwrap();
+            *app.gcx.documents_state.workspace_folders.lock().unwrap() =
+                vec![foreign.path().to_owned()];
             refresh::publish_current_modes_for_test(&app.gcx).await;
             *app.gcx.documents_state.workspace_folders.lock().unwrap() = vec![root.clone()];
             app.gcx.client_state_refresh.modes_changed();
         }
-        assert!(app.gcx.client_state_refresh.committed_chat_modes(Some(&root)).is_none());
+        assert!(app
+            .gcx
+            .client_state_refresh
+            .committed_chat_modes(Some(&root))
+            .is_none());
         // A matching cached title config is usable; its foreign counterpart is not.
         let title_registry = |template: &str| {
             let mut registry = crate::yaml_configs::customization_types::ProjectRegistry::default();
@@ -2270,8 +2655,15 @@ async fn g_restored_first_send_uses_its_scope_without_mode_reads() {
             registry
         };
         if opened {
-            app.gcx.project_registry_cache.write().unwrap().insert(root.clone(), title_registry("Same root title instructions"));
-            app.gcx.project_registry_cache.write().unwrap().insert(foreign.path().to_owned(), title_registry("Foreign title instructions"));
+            app.gcx
+                .project_registry_cache
+                .write()
+                .unwrap()
+                .insert(root.clone(), title_registry("Same root title instructions"));
+            app.gcx.project_registry_cache.write().unwrap().insert(
+                foreign.path().to_owned(),
+                title_registry("Foreign title instructions"),
+            );
         }
         overfill_modes_dir(&root.join(".refact/modes"));
         let held = crate::yaml_configs::customization_registry::tests::hold_registry_loads(
@@ -2287,12 +2679,19 @@ async fn g_restored_first_send_uses_its_scope_without_mode_reads() {
             })
         }));
         entered_rx.recv().await.unwrap();
-        let response = crate::http::routers::make_refact_http_server(app.clone()).oneshot(
-            axum::http::Request::post(format!("/v1/chats/{id}/commands"))
-                .header("content-type", "application/json")
-                .body(Body::from(json!({"type":"user_message", "client_request_id":"restored-send",
-                    "content":"Restored ordinary question"}).to_string())).unwrap(),
-        ).await.unwrap();
+        let response = crate::http::routers::make_refact_http_server(app.clone())
+            .oneshot(
+                axum::http::Request::post(format!("/v1/chats/{id}/commands"))
+                    .header("content-type", "application/json")
+                    .body(Body::from(
+                        json!({"type":"user_message", "client_request_id":"restored-send",
+                    "content":"Restored ordinary question"})
+                        .to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
         assert_eq!(response.status(), StatusCode::ACCEPTED);
         let live = app.chat.sessions.committed_session(&id).unwrap();
         let mut seen_prompt = false;
@@ -2317,7 +2716,12 @@ async fn g_restored_first_send_uses_its_scope_without_mode_reads() {
             match wire["model"].as_str() {
                 Some("first") => {
                     assert!(!seen_prompt);
-                    assert!(messages.contains("Today your job is to answer questions directly and concisely."), "{wire}");
+                    assert!(
+                        messages.contains(
+                            "Today your job is to answer questions directly and concisely."
+                        ),
+                        "{wire}"
+                    );
                     assert!(messages.contains("Restored ordinary question"), "{wire}");
                     assert!(!messages.contains("Foreign prompt"), "{wire}");
                     let session = live.lock().await;
@@ -2340,11 +2744,20 @@ async fn g_restored_first_send_uses_its_scope_without_mode_reads() {
             );
             socket.write_all(format!("HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len()).as_bytes()).await.unwrap();
         }
-        assert!(app.gcx.client_state_refresh.modes_refresh_error(Some(&root)).is_none());
+        assert!(app
+            .gcx
+            .client_state_refresh
+            .modes_refresh_error(Some(&root))
+            .is_none());
         release.cancel();
         worker.await.unwrap();
         held.close();
-        assert!(app.gcx.client_state_refresh.modes_refresh_error(Some(&root)).unwrap().contains("entry limit"));
+        assert!(app
+            .gcx
+            .client_state_refresh
+            .modes_refresh_error(Some(&root))
+            .unwrap()
+            .contains("entry limit"));
         app.gcx.tool_jobs.shutdown().await;
     }
 }
@@ -2358,21 +2771,46 @@ async fn g_implicit_restore_refuses_unpublished_custom_mode() {
     let id = uuid::Uuid::new_v4().to_string();
     let modes = workspace.path().join(".refact/modes");
     std::fs::create_dir_all(&modes).unwrap();
-    std::fs::write(modes.join("unpublished.yaml"), "schema_version: 1\nid: unpublished\n").unwrap();
-    super::super::trajectories::save_trajectory_as_checked(app.gcx.clone(), &ThreadParams {
-        id: id.clone(), model: model.into(), mode: "unpublished".into(), ..Default::default()
-    }, &[]).await.unwrap();
+    std::fs::write(
+        modes.join("unpublished.yaml"),
+        "schema_version: 1\nid: unpublished\n",
+    )
+    .unwrap();
+    super::super::trajectories::save_trajectory_as_checked(
+        app.gcx.clone(),
+        &ThreadParams {
+            id: id.clone(),
+            model: model.into(),
+            mode: "unpublished".into(),
+            ..Default::default()
+        },
+        &[],
+    )
+    .await
+    .unwrap();
     let reads = app.gcx.client_state_refresh.legacy_modes_load_count();
-    let response = crate::http::routers::make_refact_http_server(app.clone()).oneshot(
-        axum::http::Request::post(format!("/v1/chats/{id}/commands"))
-            .header("content-type", "application/json")
-            .body(Body::from(json!({"type":"user_message", "client_request_id":"unavailable-send",
-                "content":"Do not route under another policy"}).to_string())).unwrap(),
-    ).await.unwrap();
+    let response = crate::http::routers::make_refact_http_server(app.clone())
+        .oneshot(
+            axum::http::Request::post(format!("/v1/chats/{id}/commands"))
+                .header("content-type", "application/json")
+                .body(Body::from(
+                    json!({"type":"user_message", "client_request_id":"unavailable-send",
+                "content":"Do not route under another policy"})
+                    .to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
     assert_eq!(response.status(), StatusCode::CONFLICT);
-    let body: Value = serde_json::from_slice(&hyper::body::to_bytes(response.into_body()).await.unwrap()).unwrap();
+    let body: Value =
+        serde_json::from_slice(&hyper::body::to_bytes(response.into_body()).await.unwrap())
+            .unwrap();
     assert_eq!(body["code"], "mode_unavailable");
-    assert_eq!(app.gcx.client_state_refresh.legacy_modes_load_count(), reads);
+    assert_eq!(
+        app.gcx.client_state_refresh.legacy_modes_load_count(),
+        reads
+    );
     let live = app.chat.sessions.committed_session(&id).unwrap();
     let session = live.lock().await;
     assert!(session.messages.is_empty());
@@ -2393,7 +2831,10 @@ async fn fresh_chat_first_send_uses_committed_caps_during_legacy_refresh() {
             provider_id,
             Box::new(crate::providers::custom::CustomProvider {
                 enabled: true,
-                chat_endpoint: format!("http://{}/v1/chat/completions", listener.local_addr().unwrap()),
+                chat_endpoint: format!(
+                    "http://{}/v1/chat/completions",
+                    listener.local_addr().unwrap()
+                ),
                 enabled_models: vec!["first-send".into()],
                 custom_models: std::collections::HashMap::from([(
                     "first-send".into(),
@@ -2417,19 +2858,26 @@ async fn fresh_chat_first_send_uses_committed_caps_during_legacy_refresh() {
 
     let (hits, server) = crate::chat::generation_retry_tests::serve_statuses(
         listener,
-        vec![(200, None, concat!(
-            "data: {\"choices\":[{\"index\":0,\"delta\":{\"content\":\"first reply\"}}]}\n\n",
-            "data: {\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"stop\"}]}\n\n",
-            "data: [DONE]\n\n",
-        ))],
-    ).await;
+        vec![(
+            200,
+            None,
+            concat!(
+                "data: {\"choices\":[{\"index\":0,\"delta\":{\"content\":\"first reply\"}}]}\n\n",
+                "data: {\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"stop\"}]}\n\n",
+                "data: [DONE]\n\n",
+            ),
+        )],
+    )
+    .await;
     let _server = tokio_util::task::AbortOnDropHandle::new(server);
-    let create_request = |request_id: &str| json!({
-        "client_request_id": request_id,
-        "title": "First Send with committed settings",
-        "seed": {"model": model_id, "mode": "ask", "include_project_info": false,
-                 "auto_enrichment_enabled": false},
-    });
+    let create_request = |request_id: &str| {
+        json!({
+            "client_request_id": request_id,
+            "title": "First Send with committed settings",
+            "seed": {"model": model_id, "mode": "ask", "include_project_info": false,
+                     "auto_enrichment_enabled": false},
+        })
+    };
     tokio::time::timeout(Duration::from_secs(10), async {
         let (status, body) = create(&app, create_request("create")).await;
         assert_eq!(status, StatusCode::OK, "{body}");

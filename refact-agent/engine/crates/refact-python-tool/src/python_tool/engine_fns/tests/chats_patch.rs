@@ -40,7 +40,6 @@ async fn allowed_run(
     planned(app, code, true).await
 }
 
-
 const EDIT_REMOVE_INSERT: &str = "[{'op':'edit','message_id':'zone-pa-m2','text':'zone edited question'},{'op':'remove','message_id':'zone-pa-m3'},{'op':'insert','after':'zone-pa-m4','role':'assistant','text':'zone inserted answer'}]";
 
 #[tokio::test]
@@ -322,7 +321,10 @@ async fn patch_never_saves_over_a_file_another_engine_changed() {
     )
     .await;
     assert_eq!(out[0], true, "{out}");
-    assert_eq!(target.lock().await.messages[2].content.content_text_only(), "zone x");
+    assert_eq!(
+        target.lock().await.messages[2].content.content_text_only(),
+        "zone x"
+    );
     crate::chat::trajectories::wait_live_writer_conflict_for_test(&target).await;
     let saved = crate::chat::trajectories::load_trajectory_for_chat(app.gcx.clone(), "zone-pk")
         .await
@@ -531,7 +533,6 @@ async fn patch_refuses_a_chat_whose_processor_took_a_command_that_has_not_starte
     .await;
 }
 
-
 #[tokio::test]
 async fn patch_of_the_system_prompt_syncs_the_frozen_prefix_and_resets_provider_state() {
     let (_dir, app, _) = fixture().await;
@@ -701,7 +702,6 @@ async fn patch_warns_about_goals_and_keeps_text_off_the_call_summary() {
         .contains("#2 user: edit"));
 }
 
-
 /// A1 and A5 for the short forms: their previews plan from the saved file without opening the
 /// chat, a form that starts a turn shows what that chat may do, and the handler opens the chat
 /// only after approval and says so.
@@ -721,8 +721,7 @@ async fn short_forms_plan_a_saved_chat_without_opening_it() {
         &app,
         "await engine('chats.retry_from', chat_id='zone-sa', index=2, text='zone again')",
     )
-    .await
-    ;
+    .await;
     assert!(card.items.iter().any(|i| i.label == "approval flags"));
     assert!(card.items.iter().any(|i| i.label == "goal"));
     let cut = card
@@ -797,11 +796,19 @@ async fn a_live_patch_completes_while_the_writer_is_held() {
     assert_eq!(out["applied"], true);
     assert_eq!(out["persistence"], "pending");
     assert_eq!(std::fs::read(&path).unwrap(), before);
-    assert_eq!(target.lock().await.messages[2].content.content_text_only(), "zone applied while held");
+    assert_eq!(
+        target.lock().await.messages[2].content.content_text_only(),
+        "zone applied while held"
+    );
     drop(writer);
     wait_live_writer_for_test(&app, &target).await;
-    let saved = crate::chat::trajectories::load_trajectory_for_chat(app.gcx.clone(), "zone-pt1").await.unwrap();
-    assert_eq!(saved.messages[2].content.content_text_only(), "zone applied while held");
+    let saved = crate::chat::trajectories::load_trajectory_for_chat(app.gcx.clone(), "zone-pt1")
+        .await
+        .unwrap();
+    assert_eq!(
+        saved.messages[2].content.content_text_only(),
+        "zone applied while held"
+    );
 }
 
 #[tokio::test]
@@ -967,10 +974,7 @@ async fn an_oversized_saved_file_is_refused_before_it_is_parsed() {
         .await
         .unwrap();
     // On Windows, an append-only handle is not sufficient for set_len.
-    let file = std::fs::OpenOptions::new()
-        .write(true)
-        .open(&path)
-        .unwrap();
+    let file = std::fs::OpenOptions::new().write(true).open(&path).unwrap();
     file.set_len(97 * 1024 * 1024).unwrap();
     drop(file);
     let m = run(

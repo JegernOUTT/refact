@@ -55,7 +55,8 @@ pub fn descriptor(request: &ExecSpawnRequest, reason: &str) -> Result<ExecutionA
     let binding = serde_json::to_string(&serde_json::json!({
         "command":request.command, "argv":argv, "cwd":cwd, "env":env,
         "env_policy":format!("{:?}", request.env_policy),
-    })).map_err(|error| error.to_string())?;
+    }))
+    .map_err(|error| error.to_string())?;
     Ok(ExecutionApproval {
         command: request.command.clone(),
         argv,

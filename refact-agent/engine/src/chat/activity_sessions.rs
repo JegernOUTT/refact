@@ -121,8 +121,18 @@ impl ActivitySessions {
     pub fn publish(&self, session: &ChatSession) {
         self.publish_native(session);
         if session.goal.is_some() {
-            self.publish_goal_deadline_at(session, chrono::Utc::now().timestamp_millis().max(0) as u64, Instant::now());
-        } else if self.goals.lock().unwrap_or_else(|err| err.into_inner()).remove(&session.chat_id).is_some() {
+            self.publish_goal_deadline_at(
+                session,
+                chrono::Utc::now().timestamp_millis().max(0) as u64,
+                Instant::now(),
+            );
+        } else if self
+            .goals
+            .lock()
+            .unwrap_or_else(|err| err.into_inner())
+            .remove(&session.chat_id)
+            .is_some()
+        {
             self.goal_revisions.send_replace(());
         }
         let mut live = self.live.lock().unwrap_or_else(|err| err.into_inner());
@@ -161,12 +171,19 @@ impl ActivitySessions {
         if previous.is_none_or(|row| row.binding() != next.binding()) {
             self.topology.send_replace(());
         }
-        if !next.closed && !next.model.is_empty()
-            && previous.is_none_or(|row| row.incarnation != next.incarnation || row.model != next.model)
+        if !next.closed
+            && !next.model.is_empty()
+            && previous
+                .is_none_or(|row| row.incarnation != next.incarnation || row.model != next.model)
         {
-            let mut selected = self.model_selections.lock().unwrap_or_else(|err| err.into_inner());
+            let mut selected = self
+                .model_selections
+                .lock()
+                .unwrap_or_else(|err| err.into_inner());
             selected.retain(|id| id != &next.model);
-            if selected.len() == 32 { selected.remove(0); }
+            if selected.len() == 32 {
+                selected.remove(0);
+            }
             selected.push(next.model.clone());
             self.model_selected.notify_one();
         }
@@ -177,33 +194,48 @@ impl ActivitySessions {
     }
 
     pub fn take_model_selections(&self) -> Vec<String> {
-        std::mem::take(&mut *self.model_selections.lock().unwrap_or_else(|err| err.into_inner()))
+        std::mem::take(
+            &mut *self
+                .model_selections
+                .lock()
+                .unwrap_or_else(|err| err.into_inner()),
+        )
     }
 
     pub fn publish_goal_deadline_at(&self, session: &ChatSession, wall: u64, now: Instant) {
         let mut goals = self.goals.lock().unwrap_or_else(|err| err.into_inner());
         let previous = goals.get(&session.chat_id).copied();
-        let next = crate::chat::goal_monitor::goal_monitor_deadline(session, wall, now)
-            .map(|at| GoalDeadline {
+        let next = crate::chat::goal_monitor::goal_monitor_deadline(session, wall, now).map(|at| {
+            GoalDeadline {
                 incarnation: session.delivery_save_id,
                 at,
                 saved_version: session.trajectory_committed_version,
-            });
+            }
+        });
         let equivalent = previous.zip(next).is_some_and(|(previous, next)| {
             previous.incarnation == next.incarnation
                 && previous.saved_version == next.saved_version
-                && previous.at.max(next.at).duration_since(previous.at.min(next.at))
+                && previous
+                    .at
+                    .max(next.at)
+                    .duration_since(previous.at.min(next.at))
                     < Duration::from_millis(2)
         });
         if previous != next && !equivalent {
-            if let Some(next) = next { goals.insert(session.chat_id.clone(), next); }
-            else { goals.remove(&session.chat_id); }
+            if let Some(next) = next {
+                goals.insert(session.chat_id.clone(), next);
+            } else {
+                goals.remove(&session.chat_id);
+            }
             self.goal_revisions.send_replace(());
         }
     }
 
     pub fn goal_deadlines(&self) -> BTreeMap<String, GoalDeadline> {
-        self.goals.lock().unwrap_or_else(|err| err.into_inner()).clone()
+        self.goals
+            .lock()
+            .unwrap_or_else(|err| err.into_inner())
+            .clone()
     }
 
     pub fn subscribe_goal_deadlines(&self) -> watch::Receiver<()> {
@@ -215,10 +247,15 @@ impl ActivitySessions {
             let mut goals = self.goals.lock().unwrap_or_else(|err| err.into_inner());
             let count = goals.len();
             goals.retain(|id, _| keep(id));
-            if goals.len() != count { self.goal_revisions.send_replace(()); }
+            if goals.len() != count {
+                self.goal_revisions.send_replace(());
+            }
         }
         {
-            let mut native = self.native_fingerprints.lock().unwrap_or_else(|err| err.into_inner());
+            let mut native = self
+                .native_fingerprints
+                .lock()
+                .unwrap_or_else(|err| err.into_inner());
             let count = native.len();
             native.retain(|id, _| keep(id));
             if native.len() != count {
@@ -235,12 +272,20 @@ impl ActivitySessions {
     }
 
     pub fn bindings(&self) -> BTreeMap<String, ChatBinding> {
-        self.live.lock().unwrap_or_else(|err| err.into_inner())
-            .iter().map(|(id, row)| (id.clone(), row.binding())).collect()
+        self.live
+            .lock()
+            .unwrap_or_else(|err| err.into_inner())
+            .iter()
+            .map(|(id, row)| (id.clone(), row.binding()))
+            .collect()
     }
 
     pub fn binding(&self, id: &str) -> Option<ChatBinding> {
-        self.live.lock().unwrap_or_else(|err| err.into_inner()).get(id).map(LiveChat::binding)
+        self.live
+            .lock()
+            .unwrap_or_else(|err| err.into_inner())
+            .get(id)
+            .map(LiveChat::binding)
     }
 
     pub fn subscribe_topology(&self) -> watch::Receiver<()> {
@@ -260,31 +305,67 @@ impl ActivitySessions {
         let mut hasher = std::collections::hash_map::DefaultHasher::new();
         let approval_source = (!session.runtime.pause_reasons.is_empty())
             .then(|| crate::chat::native_decisions::source_version(session, ""));
-        let questions: Vec<_> = session.pending_questions.iter().map(|question| (
-            &question.tool_call_id, question.asked_at_ms, &question.status, &question.resolution_id,
-        )).collect();
+        let questions: Vec<_> = session
+            .pending_questions
+            .iter()
+            .map(|question| {
+                (
+                    &question.tool_call_id,
+                    question.asked_at_ms,
+                    &question.status,
+                    &question.resolution_id,
+                )
+            })
+            .collect();
         let goal = session.goal.as_ref().map(|goal| serde_json::json!({
             "version": goal.version, "content": goal.content, "active": goal.active,
             "status": goal.status, "turns": goal.progress.turns_used, "tokens": goal.progress.tokens_used,
             "max_turns": goal.budget.max_turns, "max_tokens": goal.budget.max_tokens,
             "verdict": goal.attempts.last().map(|attempt| (&attempt.verdict, &attempt.gaps)),
         }));
-        let agents: BTreeMap<_, _> = session.background_agents.iter().map(|(id, agent)| (
-            id, (&agent.title, &agent.status, &agent.model, &agent.progress),
-        )).collect();
+        let agents: BTreeMap<_, _> = session
+            .background_agents
+            .iter()
+            .map(|(id, agent)| {
+                (
+                    id,
+                    (&agent.title, &agent.status, &agent.model, &agent.progress),
+                )
+            })
+            .collect();
         serde_json::json!([
-            crate::coordination::scope::session_source_root(session), session.closed,
-            session.thread.title, session.thread.model, session.runtime.state, session.runtime.error,
-            session.runtime.paused, session.runtime.pause_reasons, session.runtime.accepted_tool_ids,
-            session.runtime.paused_message_index, approval_source,
-            session.pending_browser_message.as_ref().map(|browser| &browser.pending_message_id),
-            questions, goal, session.goal_verification_blocked_until_ms, agents,
-            session.trajectory_dirty, session.trajectory_committed_version,
-            session.trajectory_save_error.is_some(), session.provider_usage_stale,
+            crate::coordination::scope::session_source_root(session),
+            session.closed,
+            session.thread.title,
+            session.thread.model,
+            session.runtime.state,
+            session.runtime.error,
+            session.runtime.paused,
+            session.runtime.pause_reasons,
+            session.runtime.accepted_tool_ids,
+            session.runtime.paused_message_index,
+            approval_source,
+            session
+                .pending_browser_message
+                .as_ref()
+                .map(|browser| &browser.pending_message_id),
+            questions,
+            goal,
+            session.goal_verification_blocked_until_ms,
+            agents,
+            session.trajectory_dirty,
+            session.trajectory_committed_version,
+            session.trajectory_save_error.is_some(),
+            session.provider_usage_stale,
             session.abort_flag.load(std::sync::atomic::Ordering::SeqCst),
-        ]).to_string().hash(&mut hasher);
+        ])
+        .to_string()
+        .hash(&mut hasher);
         let next = hasher.finish();
-        let mut native = self.native_fingerprints.lock().unwrap_or_else(|err| err.into_inner());
+        let mut native = self
+            .native_fingerprints
+            .lock()
+            .unwrap_or_else(|err| err.into_inner());
         if native.get(&session.chat_id) != Some(&next) {
             native.insert(session.chat_id.clone(), next);
             self.native_inputs_changed();

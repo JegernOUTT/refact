@@ -45,9 +45,7 @@ pub async fn after_refusal(app: AppState, session_arc: Arc<Mutex<ChatSession>>, 
         {
             return;
         }
-        if receipt.engine_identity
-            != crate::chat::native_decisions::native_engine_identity()
-        {
+        if receipt.engine_identity != crate::chat::native_decisions::native_engine_identity() {
             return; // Restored pending evidence never authorizes automatic model dispatch.
         }
         if session.goal.as_ref().is_some_and(|g| {
@@ -191,7 +189,8 @@ pub async fn after_refusal(app: AppState, session_arc: Arc<Mutex<ChatSession>>, 
                     changed.as_mut().enable();
                     {
                         let session = session_arc.lock().await;
-                        if session.trajectory_version != source_version || !safe_boundary(&session) {
+                        if session.trajectory_version != source_version || !safe_boundary(&session)
+                        {
                             return;
                         }
                     }

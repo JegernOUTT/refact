@@ -193,7 +193,11 @@ impl CommitStamp {
     ) -> Option<Self> {
         #[cfg(unix)]
         {
-            Some(Self::from_identity(Self::identity_of(metadata)?, pin, verified_at))
+            Some(Self::from_identity(
+                Self::identity_of(metadata)?,
+                pin,
+                verified_at,
+            ))
         }
         #[cfg(not(unix))]
         {
@@ -206,7 +210,8 @@ impl CommitStamp {
     pub(super) fn same_state(before: &std::fs::Metadata, after: &std::fs::Metadata) -> bool {
         #[cfg(unix)]
         {
-            Self::identity_of(before).is_some() && Self::identity_of(before) == Self::identity_of(after)
+            Self::identity_of(before).is_some()
+                && Self::identity_of(before) == Self::identity_of(after)
         }
         #[cfg(not(unix))]
         {
@@ -245,7 +250,11 @@ impl CommitStamp {
                     racy_read_hook(RacyReadStage::BeforeRead);
                     let pin = pin_of_exact_len(&mut file, opened.2).ok()??;
                     let read = Self::identity_of(&file.metadata().ok()?)?;
-                    Some(HandleRead { opened, pin, read })
+                    Some(HandleRead {
+                        opened,
+                        pin,
+                        read,
+                    })
                 },
             )
         }
@@ -482,18 +491,23 @@ impl Registry {
 
     #[cfg(test)]
     pub(super) fn has_chat_binding(&self, chat_id: &str) -> bool {
-        self.0.slots.lock().unwrap().iter().any(|(key, slot)| {
-            key.chat_id == chat_id && slot.current.lock().unwrap().is_some()
-        })
+        self.0
+            .slots
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|(key, slot)| key.chat_id == chat_id && slot.current.lock().unwrap().is_some())
     }
 
     #[cfg(test)]
     pub(super) fn is_current_unrevoked(&self, source: &Source) -> bool {
         let slots = self.0.slots.lock().unwrap();
         slots.get(&source.0.key).is_some_and(|slot| {
-            slot.current.lock().unwrap().as_ref().is_some_and(|current| {
-                Arc::ptr_eq(&source.0, &current.0) && !source.is_revoked()
-            })
+            slot.current
+                .lock()
+                .unwrap()
+                .as_ref()
+                .is_some_and(|current| Arc::ptr_eq(&source.0, &current.0) && !source.is_revoked())
         })
     }
 
@@ -830,7 +844,8 @@ pub(super) fn verified_commit_stamp(path: &Path, pin: [u8; 32]) -> io::Result<Op
         return Ok(None);
     }
     let unchanged = CommitStamp::same_state(&before, &file.metadata()?)
-        && std::fs::symlink_metadata(path).is_ok_and(|after| CommitStamp::same_state(&before, &after));
+        && std::fs::symlink_metadata(path)
+            .is_ok_and(|after| CommitStamp::same_state(&before, &after));
     Ok(unchanged.then_some(stamp))
 }
 

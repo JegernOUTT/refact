@@ -7,7 +7,10 @@ use tokio::sync::Mutex as AMutex;
 use tokio::time::timeout;
 use tokio::time::Duration;
 use rmcp::{RoleClient, service::serve_client_with_lifecycle};
-use rmcp::model::{ClientJsonRpcMessage, ClientRequest, DiscoverRequestMethod, ErrorData, RequestId, ServerJsonRpcMessage};
+use rmcp::model::{
+    ClientJsonRpcMessage, ClientRequest, DiscoverRequestMethod, ErrorData, RequestId,
+    ServerJsonRpcMessage,
+};
 use rmcp::transport::Transport;
 use serde::{Deserialize, Serialize};
 use tempfile::NamedTempFile;
@@ -16,7 +19,10 @@ use crate::global_context::GlobalContext;
 use crate::integrations::integr_abstract::{IntegrationTrait, IntegrationCommon};
 use super::session_mcp::{McpClientHandler, McpRunningService, SessionMCP, add_log_entry};
 use super::mcp_path_resolution;
-use super::integr_mcp_common::{CommonMCPSettings, MCPTransportInitializer, impl_mcp_integration_trait, discovery_budget, modern_client_lifecycle};
+use super::integr_mcp_common::{
+    CommonMCPSettings, MCPTransportInitializer, impl_mcp_integration_trait, discovery_budget,
+    modern_client_lifecycle,
+};
 
 struct DiscoveryDeadline<T> {
     inner: T,
@@ -28,10 +34,16 @@ struct DiscoveryDeadline<T> {
 impl<T: Transport<RoleClient>> Transport<RoleClient> for DiscoveryDeadline<T> {
     type Error = T::Error;
 
-    fn send(&mut self, message: ClientJsonRpcMessage) -> impl std::future::Future<Output = Result<(), Self::Error>> + Send + 'static {
+    fn send(
+        &mut self,
+        message: ClientJsonRpcMessage,
+    ) -> impl std::future::Future<Output = Result<(), Self::Error>> + Send + 'static {
         if let ClientJsonRpcMessage::Request(request) = &message {
             if matches!(&request.request, ClientRequest::DiscoverRequest(_)) {
-                self.probe = Some((request.id.clone(), tokio::time::Instant::now() + self.budget));
+                self.probe = Some((
+                    request.id.clone(),
+                    tokio::time::Instant::now() + self.budget,
+                ));
             }
         }
         self.inner.send(message)
@@ -46,7 +58,8 @@ impl<T: Transport<RoleClient>> Transport<RoleClient> for DiscoveryDeadline<T> {
                         self.probe = None;
                         self.expired = Some(id.clone());
                         return Some(ServerJsonRpcMessage::error(
-                            ErrorData::method_not_found::<DiscoverRequestMethod>(), Some(id),
+                            ErrorData::method_not_found::<DiscoverRequestMethod>(),
+                            Some(id),
                         ));
                     }
                 }
@@ -213,7 +226,12 @@ impl MCPTransportInitializer for IntegrationMCPStdio {
             Duration::from_secs(init_timeout),
             serve_client_with_lifecycle(
                 handler,
-                DiscoveryDeadline { inner: transport, budget: discovery_budget(init_timeout), probe: None, expired: None },
+                DiscoveryDeadline {
+                    inner: transport,
+                    budget: discovery_budget(init_timeout),
+                    probe: None,
+                    expired: None,
+                },
                 lifecycle,
             ),
         )

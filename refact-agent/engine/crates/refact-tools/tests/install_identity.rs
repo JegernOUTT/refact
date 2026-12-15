@@ -41,8 +41,12 @@ impl BuiltinToolProvider for Second {
 static FIRST: First = First;
 
 fn refusal(install: impl FnOnce() + std::panic::UnwindSafe) -> String {
-    let refused = std::panic::catch_unwind(install).expect_err("a provider of another type must be refused");
-    refused.downcast_ref::<String>().cloned().unwrap_or_default()
+    let refused =
+        std::panic::catch_unwind(install).expect_err("a provider of another type must be refused");
+    refused
+        .downcast_ref::<String>()
+        .cloned()
+        .unwrap_or_default()
 }
 
 #[test]
@@ -57,7 +61,10 @@ fn installing_a_provider_of_another_type_panics_and_keeps_the_first() {
     let second: &'static Second = unsafe { &*std::ptr::addr_of!(FIRST).cast::<Second>() };
     assert!(std::ptr::addr_eq(&FIRST, second));
     let message = refusal(|| install(second));
-    assert!(message.contains("different builtin tool provider"), "{message}");
+    assert!(
+        message.contains("different builtin tool provider"),
+        "{message}"
+    );
     assert!(message.contains("Second"), "{message}");
 
     // The real provider is another type as well.

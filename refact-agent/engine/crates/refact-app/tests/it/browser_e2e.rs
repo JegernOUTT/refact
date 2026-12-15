@@ -16,10 +16,10 @@ use refact_integrations_rt::integrations::browser_models::{
     AccessibilitySnapshotOptions, BrowserActionRequest, BrowserComposeMode, BrowserConsoleLevel,
     BrowserElementState, BrowserExpectation, BrowserExpectedText, BrowserExpectedTextOrList,
     BrowserHttpRequest, BrowserLoadState, BrowserLocator, BrowserPseudoElement,
-    BrowserScreenshotOptions, BrowserStep, CdpTarget, ClockTicks, ClockTime,
-    ExecutionReport, FieldKind, FillStrategy, LocatorHandlerAction, LocatorRegex,
-    NetworkReportMode, PageContextMode, RouteHandler, SessionPolicy, TabTarget, UrlPattern,
-    WebSocketEventKind, WebSocketFrameDisposition, WebSocketMessageAction, WebSocketRouteMode,
+    BrowserScreenshotOptions, BrowserStep, CdpTarget, ClockTicks, ClockTime, ExecutionReport,
+    FieldKind, FillStrategy, LocatorHandlerAction, LocatorRegex, NetworkReportMode,
+    PageContextMode, RouteHandler, SessionPolicy, TabTarget, UrlPattern, WebSocketEventKind,
+    WebSocketFrameDisposition, WebSocketMessageAction, WebSocketRouteMode,
 };
 use refact_lsp::refact_browser::{
     BrowserLaunchOptions, BrowserRuntime, CdpKeyboardDispatcher, CdpMouseDispatcher, CheckedState,
@@ -224,7 +224,9 @@ fn text_step(selector: &str) -> BrowserStep {
     }
 }
 
-fn returned_text(report: &refact_integrations_rt::integrations::browser_models::ExecutionReport) -> &str {
+fn returned_text(
+    report: &refact_integrations_rt::integrations::browser_models::ExecutionReport,
+) -> &str {
     report
         .steps
         .last()
@@ -651,14 +653,21 @@ async fn navigated_fixture_context_contains_screenshot_image() {
         config_dir.path().to_path_buf(),
         command_line,
     )
-    .await.unwrap();
+    .await
+    .unwrap();
     refact_lsp::yaml_configs::create_configs::yaml_configs_try_create_all(gcx.clone())
         .await
         .unwrap();
-    refact_lsp::privacy::initialize_privacy(gcx.clone()).await.unwrap();
+    refact_lsp::privacy::initialize_privacy(gcx.clone())
+        .await
+        .unwrap();
     let app = refact_lsp::app_state::AppState::from_gcx(gcx.clone()).await;
     case.runtime.reattach(CHAT_ID);
-    refact_integrations_rt::integrations::browser_runtime::register_browser_runtime(app, case.runtime).await;
+    refact_integrations_rt::integrations::browser_runtime::register_browser_runtime(
+        app,
+        case.runtime,
+    )
+    .await;
 
     let (context, oversize) = maybe_insert_browser_context(gcx, CHAT_ID, true, true)
         .await
@@ -860,23 +869,30 @@ async fn dead_cdp_preflight_requires_current_generation_acknowledgement() {
         config_dir.path().to_path_buf(),
         command_line,
     )
-    .await.unwrap();
+    .await
+    .unwrap();
     refact_lsp::yaml_configs::create_configs::yaml_configs_try_create_all(gcx.clone())
         .await
         .unwrap();
-    refact_lsp::privacy::initialize_privacy(gcx.clone()).await.unwrap();
+    refact_lsp::privacy::initialize_privacy(gcx.clone())
+        .await
+        .unwrap();
     let app = refact_lsp::app_state::AppState::from_gcx(gcx.clone()).await;
     case.runtime.reattach(CHAT_ID);
-    let dead_runtime_id = refact_integrations_rt::integrations::browser_runtime::register_browser_runtime(
-        app.clone(),
-        case.runtime,
-    )
-    .await;
+    let dead_runtime_id =
+        refact_integrations_rt::integrations::browser_runtime::register_browser_runtime(
+            app.clone(),
+            case.runtime,
+        )
+        .await;
 
     let (_, runtime_arc) =
-        refact_integrations_rt::integrations::browser_runtime::find_runtime_by_chat_id(app.clone(), CHAT_ID)
-            .await
-            .expect("registered runtime must resolve by chat id");
+        refact_integrations_rt::integrations::browser_runtime::find_runtime_by_chat_id(
+            app.clone(),
+            CHAT_ID,
+        )
+        .await
+        .expect("registered runtime must resolve by chat id");
 
     let pid = runtime_arc
         .lock()
@@ -940,9 +956,12 @@ async fn dead_cdp_preflight_requires_current_generation_acknowledgement() {
         .expect("replacement generation");
 
     let (live_runtime_id, live_runtime) =
-        refact_integrations_rt::integrations::browser_runtime::find_runtime_by_chat_id(app.clone(), CHAT_ID)
-            .await
-            .expect("chat must own a live runtime after recovery");
+        refact_integrations_rt::integrations::browser_runtime::find_runtime_by_chat_id(
+            app.clone(),
+            CHAT_ID,
+        )
+        .await
+        .expect("chat must own a live runtime after recovery");
     assert_ne!(live_runtime_id, dead_runtime_id);
     {
         let mut rt = live_runtime.lock().await;
@@ -974,7 +993,11 @@ async fn dead_cdp_preflight_requires_current_generation_acknowledgement() {
         .unwrap()
         .get_url()
         .ends_with("delayed-button.html"));
-    refact_integrations_rt::integrations::browser_runtime::remove_browser_runtime(app, &live_runtime_id).await;
+    refact_integrations_rt::integrations::browser_runtime::remove_browser_runtime(
+        app,
+        &live_runtime_id,
+    )
+    .await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -5033,10 +5056,12 @@ async fn get_by_locators_match_playwright_semantics() {
     let regex = LocatorStrategy::Text {
         value: "does not matter".to_string(),
         exact: true,
-        regex: Some(refact_integrations_rt::integrations::browser_models::LocatorRegex {
-            source: "unique\\s+text".to_string(),
-            flags: "i".to_string(),
-        }),
+        regex: Some(
+            refact_integrations_rt::integrations::browser_models::LocatorRegex {
+                source: "unique\\s+text".to_string(),
+                flags: "i".to_string(),
+            },
+        ),
     };
     assert_eq!(
         resolve(
@@ -6414,12 +6439,15 @@ struct DesignToolCase {
 
 impl DesignToolCase {
     async fn set_viewport(&self, width: u32, height: u32, device_scale_factor: f64) {
-        let (_, runtime) = refact_integrations_rt::integrations::browser_runtime::find_runtime_for_chat(
-            self.app.clone(),
-            &refact_integrations_rt::integrations::browser_runtime::ChatRuntimeLookup::for_chat(&self.chat_id),
-        )
-        .await
-        .expect("the registered runtime must stay discoverable");
+        let (_, runtime) =
+            refact_integrations_rt::integrations::browser_runtime::find_runtime_for_chat(
+                self.app.clone(),
+                &refact_integrations_rt::integrations::browser_runtime::ChatRuntimeLookup::for_chat(
+                    &self.chat_id,
+                ),
+            )
+            .await
+            .expect("the registered runtime must stay discoverable");
         let mut runtime = runtime.lock().await;
         let report = execute_steps_with_runtime(
             &mut runtime,
@@ -6473,7 +6501,8 @@ async fn design_tool_context(case: BrowserCase, chat_id: &str) -> DesignToolCase
         config_dir.path().to_path_buf(),
         command_line,
     )
-    .await.unwrap();
+    .await
+    .unwrap();
     gcx.documents_state
         .workspace_folders
         .lock()
@@ -6482,11 +6511,16 @@ async fn design_tool_context(case: BrowserCase, chat_id: &str) -> DesignToolCase
     refact_lsp::yaml_configs::create_configs::yaml_configs_try_create_all(gcx.clone())
         .await
         .unwrap();
-    refact_lsp::privacy::initialize_privacy(gcx.clone()).await.unwrap();
+    refact_lsp::privacy::initialize_privacy(gcx.clone())
+        .await
+        .unwrap();
     let app = refact_lsp::app_state::AppState::from_gcx(gcx).await;
     case.runtime.reattach(chat_id);
-    refact_integrations_rt::integrations::browser_runtime::register_browser_runtime(app.clone(), case.runtime)
-        .await;
+    refact_integrations_rt::integrations::browser_runtime::register_browser_runtime(
+        app.clone(),
+        case.runtime,
+    )
+    .await;
     DesignToolCase {
         ccx: Arc::new(tokio::sync::Mutex::new(
             refact_lsp::at_commands::at_commands::AtCommandsContext::new_from_app(
@@ -6917,7 +6951,8 @@ async fn a_page_streaming_twelve_megabytes_of_sse_keeps_the_browser_alive() {
     .await;
     let mut rt = runtime.lock().await;
     let connected = tokio::task::block_in_place(|| rt.check_connection());
-    let pid_alive = pid.is_some_and(refact_integrations_rt::integrations::browser_runtime::pid_is_alive);
+    let pid_alive =
+        pid.is_some_and(refact_integrations_rt::integrations::browser_runtime::pid_is_alive);
     let report = report.expect("the streaming batch must not lose the browser");
     assert!(report.ok, "streaming batch failed: {report:?}");
     let result: serde_json::Value = serde_json::from_str(returned_eval_string(&report)).unwrap();

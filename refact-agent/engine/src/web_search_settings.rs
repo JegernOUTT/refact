@@ -519,12 +519,9 @@ mod tests {
         assert!(!loaded.providers.contains_key("bogus"));
         assert!(!loaded.providers["exa"].enabled);
         assert!(loaded.providers["parallel"].enabled);
-        crate::settings_files::atomic_write(
-            &path,
-            &serde_yaml::to_string(&loaded).expect("yaml"),
-        )
-        .await
-        .expect("atomic write");
+        crate::settings_files::atomic_write(&path, &serde_yaml::to_string(&loaded).expect("yaml"))
+            .await
+            .expect("atomic write");
         assert_eq!(load_from_path(&path).await.deadline_ms, 8000);
         #[cfg(unix)]
         {

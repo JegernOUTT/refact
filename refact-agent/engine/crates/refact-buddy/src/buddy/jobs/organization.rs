@@ -169,7 +169,10 @@ async fn review(
     });
     let messages = vec![
         ChatMessage::new("system".into(), system),
-        ChatMessage::new("user".into(), serde_json::to_string(&payload).map_err(|e| e.to_string())?),
+        ChatMessage::new(
+            "user".into(),
+            serde_json::to_string(&payload).map_err(|e| e.to_string())?,
+        ),
     ];
     if !live_allowed(app).await {
         return Err("organization review cancelled".into());

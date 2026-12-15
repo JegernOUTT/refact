@@ -493,7 +493,10 @@ impl<'de> serde::de::DeserializeSeed<'de> for ProjectionSeed {
                 let mut out = serde_json::Map::new();
                 while let Some(key) = map.next_key::<String>()? {
                     if key == "messages" {
-                        out.insert(key, serde_json::Value::Array(map.next_value_seed(MessagesSeed)?));
+                        out.insert(
+                            key,
+                            serde_json::Value::Array(map.next_value_seed(MessagesSeed)?),
+                        );
                     } else if matches!(
                         key.as_str(),
                         "id" | "title"
@@ -709,11 +712,7 @@ mod tests {
     }
 }
 
-pub async fn authorize(
-    app: &AppState,
-    caller: &WorkCaller,
-    items: &[Item],
-) -> Result<(), Error> {
+pub async fn authorize(app: &AppState, caller: &WorkCaller, items: &[Item]) -> Result<(), Error> {
     if items.len() > 200 {
         return Err(Error::invalid("at most 200 organization items"));
     }
@@ -725,8 +724,13 @@ pub async fn authorize(
             .filter(|s| s.item == *item)
             .ok_or_else(Error::denied)?;
         if let Some(model) = &caller.model {
-            resolve(app.gcx.clone(), caller.source_root.clone(), source.clone(), model.clone())
-                .await?;
+            resolve(
+                app.gcx.clone(),
+                caller.source_root.clone(),
+                source.clone(),
+                model.clone(),
+            )
+            .await?;
         }
     }
     Ok(())

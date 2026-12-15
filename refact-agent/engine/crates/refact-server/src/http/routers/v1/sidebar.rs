@@ -167,7 +167,9 @@ fn all_receivers_closed(
         && buddy_rx.is_none()
 }
 
-pub(crate) async fn fetch_workspace_roots(gcx: Arc<GlobalContext>) -> (Vec<String>, Option<String>) {
+pub(crate) async fn fetch_workspace_roots(
+    gcx: Arc<GlobalContext>,
+) -> (Vec<String>, Option<String>) {
     let mappings = crate::files_correction::registered_worktree_path_mappings(&gcx.cache_dir);
     let folders = gcx.documents_state.workspace_folders.lock().unwrap();
     let source_roots = folders
@@ -486,7 +488,10 @@ fn spawn_sidebar_recovery(
             _ = tx.closed() => return,
             part = load_section_part(gcx.clone(), section) => part,
         };
-        let _ = tx.send(InitialSidebarPartMessage { generation, part });
+        let _ = tx.send(InitialSidebarPartMessage {
+            generation,
+            part,
+        });
     });
 }
 

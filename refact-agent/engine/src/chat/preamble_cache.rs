@@ -28,7 +28,10 @@ struct DiscoveryKey {
 
 impl DiscoveryKey {
     fn for_scope(scope: &ModeScope) -> Self {
-        Self { scope: scope.clone(), roots: scope.root().map(PathBuf::from).into_iter().collect() }
+        Self {
+            scope: scope.clone(),
+            roots: scope.root().map(PathBuf::from).into_iter().collect(),
+        }
     }
 }
 
@@ -50,14 +53,22 @@ impl Revision {
         let workspace = Self::workspace(gcx);
         let registry = refact_worktrees::service::registry_revision(&gcx.cache_dir);
         let files = gcx.preamble_cache.files.load(Ordering::Acquire);
-        let discovery_roots = crate::files_correction::project_dirs_for_unscoped_paths(
-            &gcx.cache_dir, &workspace,
-        );
-        Self { workspace, discovery_roots, registry, files }
+        let discovery_roots =
+            crate::files_correction::project_dirs_for_unscoped_paths(&gcx.cache_dir, &workspace);
+        Self {
+            workspace,
+            discovery_roots,
+            registry,
+            files,
+        }
     }
 
     fn workspace(gcx: &GlobalContext) -> Vec<PathBuf> {
-        gcx.documents_state.workspace_folders.lock().unwrap_or_else(|e| e.into_inner()).clone()
+        gcx.documents_state
+            .workspace_folders
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
     }
 
     #[cfg(test)]
@@ -72,7 +83,10 @@ impl Revision {
     pub(super) fn try_pin_workspace<'a>(
         &'a self,
         gcx: &'a GlobalContext,
-    ) -> Option<(std::sync::MutexGuard<'a, Vec<PathBuf>>, tokio::sync::RwLockReadGuard<'a, ()>)> {
+    ) -> Option<(
+        std::sync::MutexGuard<'a, Vec<PathBuf>>,
+        tokio::sync::RwLockReadGuard<'a, ()>,
+    )> {
         let folders = &gcx.documents_state.workspace_folders;
         let roots = match folders.try_lock() {
             Ok(roots) => roots,
@@ -121,15 +135,25 @@ pub(super) fn model_is_current(
     // Preamble uses the resolved model identity to select tools and mode
     // overlays. Compare the selected model's capabilities, not another model's.
     if !std::ptr::eq(source, current)
-        && serde_json::to_value(selected).ok().zip(serde_json::to_value(&*model).ok())
+        && serde_json::to_value(selected)
+            .ok()
+            .zip(serde_json::to_value(&*model).ok())
             .is_none_or(|(selected, current)| selected != current)
     {
         return false;
     }
-    let Some((provider, _)) = id.split_once('/') else { return pin.is_none(); };
+    let Some((provider, _)) = id.split_once('/') else {
+        return pin.is_none();
+    };
     match pin {
-        Some(pin) => providers.model_authority(provider, crate::caps::provider_model_id(&selected.base)) == Some(pin),
-        None => providers.instance(provider).caps_revision == source.provider_revisions.get(provider).copied(),
+        Some(pin) => {
+            providers.model_authority(provider, crate::caps::provider_model_id(&selected.base))
+                == Some(pin)
+        }
+        None => {
+            providers.instance(provider).caps_revision
+                == source.provider_revisions.get(provider).copied()
+        }
     }
 }
 
@@ -210,10 +234,17 @@ impl PreambleCache {
         roots: Vec<PathBuf>,
         captured: Option<&Revision>,
     ) -> Result<Arc<WorkspaceInstructionDiscovery>, String> {
-        let key = DiscoveryKey { scope: scope.clone(), roots };
-        let current = captured.map_or_else(|| DiscoveryRevision::read(gcx), |revision| {
-            DiscoveryRevision { registry: revision.registry.clone(), files: revision.files }
-        });
+        let key = DiscoveryKey {
+            scope: scope.clone(),
+            roots,
+        };
+        let current = captured.map_or_else(
+            || DiscoveryRevision::read(gcx),
+            |revision| DiscoveryRevision {
+                registry: revision.registry.clone(),
+                files: revision.files,
+            },
+        );
         if let Some(value) = self.serve(gcx, &key, &current) {
             return Ok(value);
         }
@@ -256,10 +287,7 @@ impl PreambleCache {
         Some(entry.value.clone())
     }
 
-    async fn collect(
-        &self,
-        key: &DiscoveryKey,
-    ) -> Result<WorkspaceInstructionDiscovery, String> {
+    async fn collect(&self, key: &DiscoveryKey) -> Result<WorkspaceInstructionDiscovery, String> {
         #[cfg(test)]
         self.pass_collect_gate().await;
         WorkspaceInstructionDiscovery::collect(key.roots.clone())
@@ -468,7 +496,9 @@ mod tests {
             let gcx = gcx.clone();
             move || {
                 PIN_WAITING_FOR_FOLDERS.with(|signal| signal.replace(Some(waiting_tx)));
-                pinned_tx.send(revision.try_pin_workspace(&gcx).is_some()).unwrap();
+                pinned_tx
+                    .send(revision.try_pin_workspace(&gcx).is_some())
+                    .unwrap();
             }
         });
 
@@ -514,12 +544,18 @@ mod tests {
         let publishing = registry.hold_publication_for_test();
         let (pinned_tx, pinned_rx) = std::sync::mpsc::channel();
         let worker = std::thread::spawn(move || {
-            pinned_tx.send(revision.try_pin_workspace(&gcx).is_some()).unwrap();
+            pinned_tx
+                .send(revision.try_pin_workspace(&gcx).is_some())
+                .unwrap();
         });
 
         let pinned = pinned_rx.recv_timeout(Duration::from_secs(5));
         drop(publishing);
-        assert_eq!(pinned, Ok(false), "pin did not reject active registry publication");
+        assert_eq!(
+            pinned,
+            Ok(false),
+            "pin did not reject active registry publication"
+        );
         worker.join().unwrap();
     }
 
@@ -606,8 +642,12 @@ mod tests {
         let revision = DiscoveryRevision::read(gcx);
         for scope in &scopes {
             let sequence = gcx.preamble_cache.sequence.fetch_add(1, Ordering::AcqRel);
-            gcx.preamble_cache
-                .publish(&DiscoveryKey::for_scope(scope), sequence, revision.clone(), value.clone());
+            gcx.preamble_cache.publish(
+                &DiscoveryKey::for_scope(scope),
+                sequence,
+                revision.clone(),
+                value.clone(),
+            );
             std::thread::sleep(Duration::from_millis(2));
         }
         let evicted = |gcx: &GlobalContext| {
@@ -645,8 +685,12 @@ mod tests {
                 .unwrap(),
         );
         let sequence = gcx.preamble_cache.sequence.fetch_add(1, Ordering::AcqRel);
-        gcx.preamble_cache
-            .publish(&DiscoveryKey::for_scope(&scope), sequence, DiscoveryRevision::read(gcx), newer.clone());
+        gcx.preamble_cache.publish(
+            &DiscoveryKey::for_scope(&scope),
+            sequence,
+            DiscoveryRevision::read(gcx),
+            newer.clone(),
+        );
         gate.release();
         let returned = cold.await.unwrap();
         assert!(
@@ -683,7 +727,11 @@ mod tests {
             ..Default::default()
         };
         let workspace = workspace_folders(gcx);
-        assert_eq!(cache.memories(&workspace, 1, None), None, "nothing committed yet");
+        assert_eq!(
+            cache.memories(&workspace, 1, None),
+            None,
+            "nothing committed yet"
+        );
         assert_eq!(
             cache.memories(&workspace, 1, Some(vec![memo("one")])),
             Some(vec![memo("one")])
@@ -717,11 +765,25 @@ mod tests {
     async fn committed_memories_are_separate_for_same_workspace_root_sets() {
         let gcx = &crate::global_context::tests::make_test_gcx().await;
         let cache = &gcx.preamble_cache;
-        let a = vec![PathBuf::from("/project-a/knowledge"), PathBuf::from("/global/knowledge")];
-        let b = vec![PathBuf::from("/project-b/knowledge"), PathBuf::from("/global/knowledge")];
-        let memory = |content: &str| MemoRecord { memid: content.into(), content: content.into(), ..Default::default() };
+        let a = vec![
+            PathBuf::from("/project-a/knowledge"),
+            PathBuf::from("/global/knowledge"),
+        ];
+        let b = vec![
+            PathBuf::from("/project-b/knowledge"),
+            PathBuf::from("/global/knowledge"),
+        ];
+        let memory = |content: &str| MemoRecord {
+            memid: content.into(),
+            content: content.into(),
+            ..Default::default()
+        };
         cache.memories(&a, 7, Some(vec![memory("A")])).unwrap();
-        assert_eq!(cache.memories(&b, 7, None), None, "A's committed memories were served to B");
+        assert_eq!(
+            cache.memories(&b, 7, None),
+            None,
+            "A's committed memories were served to B"
+        );
         assert_eq!(cache.memories(&a, 7, None), Some(vec![memory("A")]));
     }
     #[tokio::test]
@@ -830,8 +892,14 @@ mod tests {
         assert!(writer.contains("writer-authority-v1") && writer.contains("set_trajectory_label"));
         assert!(!writer.contains("reader-authority") && !writer.contains("codegraph_overview"));
         assert!(shared.contains("shared-discovery-v1"));
-        let (reader, shared) =
-            assemble(&app, &hit, "reader-chat", "cache_reader", "codegraph_overview").await;
+        let (reader, shared) = assemble(
+            &app,
+            &hit,
+            "reader-chat",
+            "cache_reader",
+            "codegraph_overview",
+        )
+        .await;
         assert!(reader.contains("reader-authority") && reader.contains("codegraph_overview"));
         assert!(!reader.contains("writer-authority") && !reader.contains("set_trajectory_label"));
         assert!(shared.contains("shared-discovery-v1"));

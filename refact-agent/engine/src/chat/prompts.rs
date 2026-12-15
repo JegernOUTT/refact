@@ -60,19 +60,27 @@ pub(super) async fn scoped_tool_availability(
 ) -> crate::python_tool::catalog_binding::EffectiveTools {
     use crate::python_tool::catalog_binding::{effective_tools, BindOptions};
     let names = descriptions.iter().map(|tool| tool.name.clone()).collect();
-    let mut visible = crate::tools::tool_python::prompt_tool_names_in_scope(app, &names, thread, Some(scope)).await;
+    let mut visible =
+        crate::tools::tool_python::prompt_tool_names_in_scope(app, &names, thread, Some(scope))
+            .await;
     visible.retain(|name| allow(name));
     visible.insert("python".into());
     let options = BindOptions::for_bound_project(scope.root()).await;
     let mut effective = effective_tools(thread, descriptions, mcp_lazy, authority, options);
     effective.native.retain(|name| visible.contains(name));
-    effective.python.functions.retain(|item| visible.contains(&item.tool_name));
-    effective.python.helpers.retain(|item| match item.tool_name.as_str() {
-        "mcp_search" => visible.contains("mcp_tool_search"),
-        "mcp_call" => visible.contains("mcp_call"),
-        refact_python_catalog::RUN_HELPER => visible.contains(refact_python_catalog::RUN_TOOL),
-        _ => true,
-    });
+    effective
+        .python
+        .functions
+        .retain(|item| visible.contains(&item.tool_name));
+    effective
+        .python
+        .helpers
+        .retain(|item| match item.tool_name.as_str() {
+            "mcp_search" => visible.contains("mcp_tool_search"),
+            "mcp_call" => visible.contains("mcp_call"),
+            refact_python_catalog::RUN_HELPER => visible.contains(refact_python_catalog::RUN_TOOL),
+            _ => true,
+        });
     effective
 }
 
@@ -84,9 +92,22 @@ pub(crate) async fn effective_tool_availability_names(
     authority: &ProviderToolCeiling,
     scope: &ModeScope,
 ) -> HashSet<String> {
-    let inventory = scoped_tool_availability(app, thread, descriptions, mcp_lazy, authority, scope, |_| true)
-        .await.inventory();
-    inventory.native.into_iter().chain(inventory.python).collect()
+    let inventory = scoped_tool_availability(
+        app,
+        thread,
+        descriptions,
+        mcp_lazy,
+        authority,
+        scope,
+        |_| true,
+    )
+    .await
+    .inventory();
+    inventory
+        .native
+        .into_iter()
+        .chain(inventory.python)
+        .collect()
 }
 
 pub(crate) fn tool_availability_notice(tool_names: &HashSet<String>) -> ChatMessage {
@@ -113,10 +134,12 @@ struct BuddyPersonaCacheEntry {
     rendered: Arc<str>,
 }
 
-static BUDDY_PERSONA_CACHE: OnceLock<AMutex<HashMap<(Option<PathBuf>, String, String), BuddyPersonaCacheEntry>>> =
-    OnceLock::new();
+static BUDDY_PERSONA_CACHE: OnceLock<
+    AMutex<HashMap<(Option<PathBuf>, String, String), BuddyPersonaCacheEntry>>,
+> = OnceLock::new();
 
-fn buddy_persona_cache() -> &'static AMutex<HashMap<(Option<PathBuf>, String, String), BuddyPersonaCacheEntry>> {
+fn buddy_persona_cache(
+) -> &'static AMutex<HashMap<(Option<PathBuf>, String, String), BuddyPersonaCacheEntry>> {
     BUDDY_PERSONA_CACHE.get_or_init(|| AMutex::new(HashMap::new()))
 }
 
@@ -609,7 +632,10 @@ pub async fn system_prompt_add_extra_instructions(
 }
 
 /// The project a prompt describes: the turn's scope when pinned, else the workspace's.
-async fn prompt_project_dirs(app: &AppState, pinned: Option<&PinnedPrompt<'_>>) -> Vec<std::path::PathBuf> {
+async fn prompt_project_dirs(
+    app: &AppState,
+    pinned: Option<&PinnedPrompt<'_>>,
+) -> Vec<std::path::PathBuf> {
     match pinned {
         Some(pinned) => pinned
             .scope
@@ -654,12 +680,8 @@ pub(crate) async fn system_prompt_add_extra_instructions_for(
         expand_artifacts_instructions(&app, &system_prompt, &chat_meta.chat_id, &tool_names).await;
 
     if system_prompt.contains(BUDDY_PERSONALITY_MARKER) {
-        let buddy_block = buddy_persona_block(
-            app.clone(),
-            mode_id,
-            pinned.map(|pinned| pinned.scope),
-        )
-        .await;
+        let buddy_block =
+            buddy_persona_block(app.clone(), mode_id, pinned.map(|pinned| pinned.scope)).await;
         system_prompt = system_prompt.replace(BUDDY_PERSONALITY_MARKER, &buddy_block);
     }
 
@@ -923,13 +945,11 @@ pub(crate) async fn system_prompt_add_extra_instructions_for(
 
 /// The persona is a project-bound snapshot. Never wait for a live Buddy writer: use the latest
 /// rendered snapshot committed for this project and refresh opportunistically when available.
-async fn buddy_persona_block(
-    app: AppState,
-    mode_id: &str,
-    scope: Option<&ModeScope>,
-) -> Arc<str> {
+async fn buddy_persona_block(app: AppState, mode_id: &str, scope: Option<&ModeScope>) -> Arc<str> {
     let mode_id = map_legacy_mode_to_id(mode_id).to_string();
-    let project = scope.and_then(ModeScope::root).map(std::path::Path::to_path_buf);
+    let project = scope
+        .and_then(ModeScope::root)
+        .map(std::path::Path::to_path_buf);
     let known = &app.gcx.preamble_cache;
     let last = known.last_persona(&project);
     let Some(snapshot) = app.buddy_event_sink.snapshot_nowait() else {
@@ -997,7 +1017,9 @@ pub mod persona_buddy_fixture {
         LOCK.get_or_init(|| tokio::sync::Mutex::new(()))
     }
 
-    pub(in crate::chat::prompts) async fn task_memory_test_app(task_id: &str) -> (tempfile::TempDir, AppState, PathBuf) {
+    pub(in crate::chat::prompts) async fn task_memory_test_app(
+        task_id: &str,
+    ) -> (tempfile::TempDir, AppState, PathBuf) {
         let gcx = crate::global_context::tests::make_test_gcx().await;
         let temp = tempfile::tempdir().unwrap();
         {
@@ -1015,7 +1037,9 @@ pub mod persona_buddy_fixture {
         (temp, app, task_dir)
     }
 
-    pub async fn same_named_persona_snapshots_do_not_cross_project_cache(buddy: &dyn PreambleBuddy) {
+    pub async fn same_named_persona_snapshots_do_not_cross_project_cache(
+        buddy: &dyn PreambleBuddy,
+    ) {
         let _lock = prompt_test_lock().lock().await;
         clear_buddy_persona_cache_for_tests();
         let (_temp_a, app_a, project_a) = task_memory_test_app("persona-scope-a").await;
@@ -1028,7 +1052,9 @@ pub mod persona_buddy_fixture {
             state.personality.vibe = "Playful, quirky, helpful".to_string();
             state.personality.summary = "An energetic helper.".to_string();
             state.personality.prompt = "Use warm humor.".to_string();
-            buddy.install(&app, dunce::canonicalize(&root).unwrap(), Some(state)).await;
+            buddy
+                .install(&app, dunce::canonicalize(&root).unwrap(), Some(state))
+                .await;
         };
         install_buddy(app_a.clone(), project_a.clone(), "Project A Persona").await;
         install_buddy(app_b.clone(), project_b.clone(), "Project B Persona").await;
@@ -1038,7 +1064,10 @@ pub mod persona_buddy_fixture {
         let b = buddy_persona_block(app_b, "agent", Some(&scope_b)).await;
         assert!(a.contains("Project A Persona"), "{a}");
         assert!(b.contains("Project B Persona"), "{b}");
-        assert!(!b.contains("Project A Persona"), "cross-project persona leak: {b}");
+        assert!(
+            !b.contains("Project A Persona"),
+            "cross-project persona leak: {b}"
+        );
     }
 }
 
@@ -1046,9 +1075,7 @@ pub mod persona_buddy_fixture {
 mod tests {
     use super::*;
     use super::persona_buddy_fixture::task_memory_test_app;
-    use refact_privacy::{
-        PolicyLoad, PrivacyPolicy, ProviderToolAccess, ToolAccess, Zone,
-    };
+    use refact_privacy::{PolicyLoad, PrivacyPolicy, ProviderToolAccess, ToolAccess, Zone};
     use crate::call_validation::{ChatContent, ChatMeta};
     use crate::caps::{BaseModelRecord, ChatModelRecord, CodeAssistantCaps};
     use std::collections::BTreeMap;
@@ -1092,9 +1119,21 @@ mod tests {
             // Artifact retargeting remains available for contextual messages without changing
             // any non-text parts in a legacy message already in history.
             let mut contextual_content = messages[0].content.clone();
-            replace_artifacts_in_content(&mut contextual_content, "contextual artifact instructions");
-            let ChatContent::Multimodal(parts) = contextual_content else { panic!("lost multimodal content") };
-            assert_eq!(parts[0].m_content, if text == "no marker" { text } else { "contextual artifact instructions" });
+            replace_artifacts_in_content(
+                &mut contextual_content,
+                "contextual artifact instructions",
+            );
+            let ChatContent::Multimodal(parts) = contextual_content else {
+                panic!("lost multimodal content")
+            };
+            assert_eq!(
+                parts[0].m_content,
+                if text == "no marker" {
+                    text
+                } else {
+                    "contextual artifact instructions"
+                }
+            );
             assert_eq!(parts[1].m_type, "image");
             assert_eq!(parts[1].m_content, "opaque-image");
         }
@@ -1105,19 +1144,57 @@ mod tests {
         let (_temp, app, project) = task_memory_test_app("shared-base").await;
         let scope = ModeScope::Project(project.canonicalize().unwrap());
         for (mode, model, template) in [
-            ("agent", "model/a", "private custom workflow A\n%ARTIFACTS_INSTRUCTIONS%"),
+            (
+                "agent",
+                "model/a",
+                "private custom workflow A\n%ARTIFACTS_INSTRUCTIONS%",
+            ),
             ("ask", "model/b", "private custom workflow B"),
             ("agent", "model/c", ""),
         ] {
-            let thread = refact_chat_api::ThreadParams { mode: mode.into(), model: model.into(), ..Default::default() };
-            let pinned = PinnedPrompt { thread: &thread, scope: &scope, allowed_tools: &[], template: Some(template) };
+            let thread = refact_chat_api::ThreadParams {
+                mode: mode.into(),
+                model: model.into(),
+                ..Default::default()
+            };
+            let pinned = PinnedPrompt {
+                thread: &thread,
+                scope: &scope,
+                allowed_tools: &[],
+                template: Some(template),
+            };
             let prepared = prepend_with_workspace_discovery(
-                app.clone(), vec![ChatMessage::new("user".into(), "test question".into())],
-                &ChatMeta { chat_id: "shared-base".into(), chat_mode: mode.into(), include_project_info: false, ..Default::default() },
-                &None, &mut HasRagResults::new(), HashSet::new(), mode, model, None, Some(&scope), Some(&pinned),
-            ).await.unwrap();
-            assert_eq!(prepared.messages[0].content.content_text_only().as_bytes(), BASE_SYSTEM_PROMPT.as_bytes());
-            assert_eq!(prepared.messages.iter().filter(|message| message.role == "system").count(), 1);
+                app.clone(),
+                vec![ChatMessage::new("user".into(), "test question".into())],
+                &ChatMeta {
+                    chat_id: "shared-base".into(),
+                    chat_mode: mode.into(),
+                    include_project_info: false,
+                    ..Default::default()
+                },
+                &None,
+                &mut HasRagResults::new(),
+                HashSet::new(),
+                mode,
+                model,
+                None,
+                Some(&scope),
+                Some(&pinned),
+            )
+            .await
+            .unwrap();
+            assert_eq!(
+                prepared.messages[0].content.content_text_only().as_bytes(),
+                BASE_SYSTEM_PROMPT.as_bytes()
+            );
+            assert_eq!(
+                prepared
+                    .messages
+                    .iter()
+                    .filter(|message| message.role == "system")
+                    .count(),
+                1
+            );
             if let Some(workflow) = template.lines().next() {
                 let context = &prepared.messages[1];
                 assert_eq!(context.role, "cd_instruction");
@@ -1600,8 +1677,6 @@ mod tests {
             );
         }
     }
-
-
 }
 
 use crate::tools::tools_list::ProviderToolCeiling;
@@ -1635,7 +1710,9 @@ async fn python_instructions_for_tools(
             (&owned, scope)
         }
         PromptAuthority::Live => {
-            let Ok(Some(binding)) = crate::yaml_configs::mode_scope::provider_scope_binding(&app.gcx, thread) else {
+            let Ok(Some(binding)) =
+                crate::yaml_configs::mode_scope::provider_scope_binding(&app.gcx, thread)
+            else {
                 return String::new();
             };
             owned_scope = binding.resolve(&app.gcx);
@@ -1643,14 +1720,17 @@ async fn python_instructions_for_tools(
             (&owned, &owned_scope)
         }
     };
-    let options = crate::python_tool::catalog_binding::BindOptions::for_bound_project(scope.root()).await;
+    let options =
+        crate::python_tool::catalog_binding::BindOptions::for_bound_project(scope.root()).await;
     let engine = options.engine && !restricted && !provider_tools_restricted(authority);
     let names = tool_names
         .iter()
         .filter(|name| crate::tools::tools_list::provider_tool_allowed(authority, name))
         .cloned()
         .collect();
-    let names = crate::tools::tool_python::prompt_tool_names_in_scope(app, &names, thread, Some(scope)).await;
+    let names =
+        crate::tools::tool_python::prompt_tool_names_in_scope(app, &names, thread, Some(scope))
+            .await;
     if !names.contains("python") {
         return String::new();
     }
@@ -1677,7 +1757,14 @@ pub(crate) async fn refresh_code_mode_prompt(
     restricted: bool,
 ) {
     refresh_code_mode_prompt_with(
-        app, messages, thread, execution_tools, provider_tools, active, mcp_lazy, restricted,
+        app,
+        messages,
+        thread,
+        execution_tools,
+        provider_tools,
+        active,
+        mcp_lazy,
+        restricted,
         PromptAuthority::Live,
     )
     .await;
@@ -1783,22 +1870,36 @@ pub(super) async fn render_mode_runtime_context(
     let configurator = canonical == "configurator";
     let template = if setup {
         crate::wiring::integrations::expand_setup_prompt(app.gcx.clone(), template.to_owned()).await
-    } else if canonical == "agent" && crate::ext::skills::builtin::workflow_instructions("agent")
-        .is_some_and(|shipped| shipped.prompt == template) {
+    } else if canonical == "agent"
+        && crate::ext::skills::builtin::workflow_instructions("agent")
+            .is_some_and(|shipped| shipped.prompt == template)
+    {
         // Generic Agent behavior is already in the base prompt.
         "%ARTIFACTS_INSTRUCTIONS%\n\n%SYSTEM_INFO%\n\n%MODELS_INFO%\n\n%ENVIRONMENT_INFO%\n\n%WORKSPACE_INFO%\n\n%PROJECT_CONFIGS%\n\n%PROJECT_TREE%".into()
     } else {
         template.to_owned()
     };
     let content = system_prompt_add_extra_instructions_for(
-        app.clone(), template.replace("%CODE_MODE%", ""), tool_names, meta,
-        &pinned.thread.task_meta, mode_id, Some(pinned),
-    ).await;
+        app.clone(),
+        template.replace("%CODE_MODE%", ""),
+        tool_names,
+        meta,
+        &pinned.thread.task_meta,
+        mode_id,
+        Some(pinned),
+    )
+    .await;
     let mut context = if configurator {
         let mut scratch = vec![ChatMessage::new("user".into(), String::new())];
         crate::wiring::integrations::mix_config_messages(
-            app.gcx.clone(), meta, content, pinned.scope, &mut scratch, &mut HasRagResults::new(),
-        ).await;
+            app.gcx.clone(),
+            meta,
+            content,
+            pinned.scope,
+            &mut scratch,
+            &mut HasRagResults::new(),
+        )
+        .await;
         scratch.pop();
         scratch
     } else {
@@ -1852,7 +1953,8 @@ pub(super) async fn prepend_with_workspace_discovery(
             Some(template) => template.to_owned(),
             None => resolve_mode_system_prompt(app.clone(), scope, mode_id, Some(model_id)).await?,
         };
-        let startup = crate::ext::skill_activation::StartupWorkflow::for_prompt(&canonical_mode, &template);
+        let startup =
+            crate::ext::skill_activation::StartupWorkflow::for_prompt(&canonical_mode, &template);
         let mut base = base_system_message();
         if let Some(startup) = startup {
             startup.mark_preamble(&mut base);
@@ -1869,12 +1971,20 @@ pub(super) async fn prepend_with_workspace_discovery(
                     worktree: chat_meta.worktree.clone(),
                     ..Default::default()
                 };
-                owned_scope = scope.cloned().unwrap_or_else(|| ModeScope::for_new_chat(&app.gcx));
-                allowance = PinnedPrompt { thread: &owned_thread, scope: &owned_scope, allowed_tools: &[], template: None };
+                owned_scope = scope
+                    .cloned()
+                    .unwrap_or_else(|| ModeScope::for_new_chat(&app.gcx));
+                allowance = PinnedPrompt {
+                    thread: &owned_thread,
+                    scope: &owned_scope,
+                    allowed_tools: &[],
+                    template: None,
+                };
                 &allowance
             }
         };
-        let context = render_mode_runtime_context(&app, chat_meta, &template, tool_names, pinned).await;
+        let context =
+            render_mode_runtime_context(&app, chat_meta, &template, tool_names, pinned).await;
         for message in std::iter::once(&base).chain(&context) {
             stream_back_to_user.push_in_json(serde_json::json!(message));
         }
@@ -2760,9 +2870,9 @@ async fn gather_and_inject_system_context(
         let pulse = pulse.filter(|message| {
             pulse_project(message).is_none_or(|project| {
                 let project = std::fs::canonicalize(&project).unwrap_or(project);
-                roots
-                    .iter()
-                    .any(|root| std::fs::canonicalize(root).unwrap_or_else(|_| root.clone()) == project)
+                roots.iter().any(|root| {
+                    std::fs::canonicalize(root).unwrap_or_else(|_| root.clone()) == project
+                })
             })
         });
         if let Some(pulse_msg) = pulse {

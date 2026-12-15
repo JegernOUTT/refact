@@ -98,10 +98,15 @@ async fn actual_dispatch_review_activation_keeps_live_scope_and_does_not_replay(
         .write()
         .await
         .insert(thread.id.clone(), session.clone());
-    let context =
-        refact_lsp::chat::tools::build_tool_execution_context(app.clone(), 4096, &[], &thread, Some(abort.clone()))
-            .await
-            .unwrap();
+    let context = refact_lsp::chat::tools::build_tool_execution_context(
+        app.clone(),
+        4096,
+        &[],
+        &thread,
+        Some(abort.clone()),
+    )
+    .await
+    .unwrap();
     let mut call = deterministic_tool_call("review-activation", "review_open");
     call.function.arguments = serde_json::json!({
         "repository":session.lock().await.work_project_root,
@@ -179,14 +184,19 @@ async fn shell_schedule_asks_in_and_outside_git_projects() {
     let project = dir.path().join("project");
     std::fs::create_dir(&project).unwrap();
     let gcx = crate::global_context::tests::make_test_gcx_with_dirs(
-        dir.path().join("cache"), dir.path().join("config"),
-    ).await;
+        dir.path().join("cache"),
+        dir.path().join("config"),
+    )
+    .await;
     *gcx.documents_state.workspace_folders.lock().unwrap() = vec![project.clone()];
     let root = dunce::canonicalize(&project).unwrap();
-    crate::yaml_configs::customization_registry::tests::commit_project_registry(&gcx, &root)
-        .await;
+    crate::yaml_configs::customization_registry::tests::commit_project_registry(&gcx, &root).await;
     let app = AppState::from_gcx(gcx).await;
-    let thread = ThreadParams { id: "git-edit".into(), mode: "agent".into(), ..Default::default() };
+    let thread = ThreadParams {
+        id: "git-edit".into(),
+        mode: "agent".into(),
+        ..Default::default()
+    };
     let calls = [
         ("prompt", "schedule", serde_json::json!({"action":"create","every":"1h","prompt":"check status"})),
         ("command", "schedule", serde_json::json!({"action":"create","every":"1h","command":"echo test"})),
@@ -194,10 +204,21 @@ async fn shell_schedule_asks_in_and_outside_git_projects() {
         serde_json::from_value(serde_json::json!({"id":id,"type":"function","function":{"name":name,"arguments":args.to_string()}})).unwrap()
     });
     for git in [false, true] {
-        if git { git2::Repository::init(&project).unwrap(); }
+        if git {
+            git2::Repository::init(&project).unwrap();
+        }
         let (asks, denials) = check_tools_confirmation(
-            app.clone(), &calls, &[], &thread, None, "agent", None, &[], "test",
-        ).await;
+            app.clone(),
+            &calls,
+            &[],
+            &thread,
+            None,
+            "agent",
+            None,
+            &[],
+            "test",
+        )
+        .await;
         assert!(denials.is_empty(), "{denials:?}");
         let actual: Vec<_> = asks.iter().map(|ask| ask.tool_call_id.as_str()).collect();
         let expected: &[&str] = &["command"];

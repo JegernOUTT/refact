@@ -212,10 +212,7 @@ impl AcceptedAgentSource {
         Ok(self)
     }
 
-    pub fn task_binding(
-        &self,
-        task_id: &str,
-    ) -> Result<&storage::TaskDirectoryBinding, String> {
+    pub fn task_binding(&self, task_id: &str) -> Result<&storage::TaskDirectoryBinding, String> {
         let binding = self
             .task_dir
             .as_ref()
@@ -1287,16 +1284,24 @@ impl FirstLaunchWorkerSettings {
         };
         let planner = owner.lock().await;
         if planner.closed
-            || !app.chat.sessions.is_committed_owner(planner_chat_id, &owner)
-            || !planner.thread.task_meta.as_ref().is_some_and(|meta| {
-                meta.role == "planner" && meta.task_id == task_id
-            })
+            || !app
+                .chat
+                .sessions
+                .is_committed_owner(planner_chat_id, &owner)
+            || !planner
+                .thread
+                .task_meta
+                .as_ref()
+                .is_some_and(|meta| meta.role == "planner" && meta.task_id == task_id)
         {
             return Self::default();
         }
         Self {
             code_mode_enabled: planner.thread.code_mode_enabled,
-            module_grants: Some((planner.thread.allow_mcp_tools, planner.thread.allow_skills_tools)),
+            module_grants: Some((
+                planner.thread.allow_mcp_tools,
+                planner.thread.allow_skills_tools,
+            )),
         }
     }
 
@@ -1986,7 +1991,15 @@ mod tests {
 
     async fn test_gcx_with_privacy(blocked: Vec<String>) -> Arc<GlobalContext> {
         let gcx = crate::global_context::tests::make_test_gcx().await;
-        crate::privacy::save_privacy_policy(gcx.clone(), refact_privacy::PrivacyPolicy { blocked, ..Default::default() }).await.unwrap();
+        crate::privacy::save_privacy_policy(
+            gcx.clone(),
+            refact_privacy::PrivacyPolicy {
+                blocked,
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
         gcx
     }
 
@@ -2058,14 +2071,18 @@ mod tests {
         assert_eq!(params.frozen_request_prefix, None);
         assert_eq!(params.mode, "task_agent");
         assert_eq!(params.parent_id.as_deref(), Some("planner-chat-1"));
-        assert_eq!(params.model_contract_version, refact_chat_api::CURRENT_MODEL_CONTRACT_VERSION);
+        assert_eq!(
+            params.model_contract_version,
+            refact_chat_api::CURRENT_MODEL_CONTRACT_VERSION
+        );
         assert!(params.allow_mcp_tools);
         assert!(params.allow_skills_tools);
         let mut worker = params;
         FirstLaunchWorkerSettings {
             code_mode_enabled: None,
             module_grants: Some((false, true)),
-        }.apply(&mut worker);
+        }
+        .apply(&mut worker);
         assert!(!worker.allow_mcp_tools);
         assert!(worker.allow_skills_tools);
         assert_eq!(worker.mode, "task_agent");

@@ -114,7 +114,9 @@ fn source_label(source: &CommandSource) -> String {
         CommandSource::InstalledPlugin(name) => format!("plugin:{}", name),
         CommandSource::GlobalAgents => "global_agents".to_string(),
         CommandSource::ProjectAgents(_) => "project_agents".to_string(),
-        CommandSource::AdditionalSkills { .. } => "additional_skills".to_string(),
+        CommandSource::AdditionalSkills {
+            ..
+        } => "additional_skills".to_string(),
     }
 }
 
@@ -268,23 +270,43 @@ pub async fn handle_v1_command_completion(
                 load_slash_commands_and_skills(app.clone(), post.chat_id.as_deref()).await;
             let (mut raw_completions, mut details) =
                 slash_completions_for_prefix(&slash_cmds, &skills, &focused.value);
-            if let Some(session) = post.chat_id.as_deref().and_then(|id| app.chat.sessions.committed_session(id)) {
+            if let Some(session) = post
+                .chat_id
+                .as_deref()
+                .and_then(|id| app.chat.sessions.committed_session(id))
+            {
                 let (scope, model, mode, eligible) = {
                     let live = session.lock().await;
                     let effective = live.effective_thread();
-                    (crate::worktrees::scope::ExecutionScope::from_thread(&live.thread), effective.model, effective.mode,
-                        !live.closed && live.thread.browser_meta.is_none() && mcp_skills::eligible(&live.thread))
+                    (
+                        crate::worktrees::scope::ExecutionScope::from_thread(&live.thread),
+                        effective.model,
+                        effective.mode,
+                        !live.closed
+                            && live.thread.browser_meta.is_none()
+                            && mcp_skills::eligible(&live.thread),
+                    )
                 };
                 if eligible && mcp_skills::mode_allowed(&app, &mode, &model).await {
-                    let projects = crate::ext::config_dirs::skill_project_dirs(&app, scope.as_ref()).await;
-                    for skill in mcp_skills::list(&app, &model, &projects).await.into_iter().filter(|skill| skill.user_invocable()) {
+                    let projects =
+                        crate::ext::config_dirs::skill_project_dirs(&app, scope.as_ref()).await;
+                    for skill in mcp_skills::list(&app, &model, &projects)
+                        .await
+                        .into_iter()
+                        .filter(|skill| skill.user_invocable())
+                    {
                         let name = format!("/{}", skill.id);
                         if name.starts_with(&focused.value) {
                             raw_completions.push(name.clone());
-                            details.insert(name, CompletionDetail {
-                                description: skill.description, argument_hint: None,
-                                source: "mcp".into(), kind: "skill".into(),
-                            });
+                            details.insert(
+                                name,
+                                CompletionDetail {
+                                    description: skill.description,
+                                    argument_hint: None,
+                                    source: "mcp".into(),
+                                    kind: "skill".into(),
+                                },
+                            );
                         }
                     }
                     raw_completions.sort();

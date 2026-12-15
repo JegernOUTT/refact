@@ -632,8 +632,16 @@ async fn readiness_after_rebind_probes_the_new_root_without_resetting_variables(
     drop(lease);
     arm_save_fault(&b, "ready_timeout");
     registry.require_worker_ready("a", &a, 0).await.unwrap();
-    assert!(registry.require_worker_ready("a", &b, 0).await.unwrap_err().contains("gave no answer"));
-    let mut lease = registry.reserve_turn("a", "second").acquire().await.unwrap();
+    assert!(registry
+        .require_worker_ready("a", &b, 0)
+        .await
+        .unwrap_err()
+        .contains("gave no answer"));
+    let mut lease = registry
+        .reserve_turn("a", "second")
+        .acquire()
+        .await
+        .unwrap();
     assert_eq!(feed(&mut lease, "n").await, 7);
 }
 
@@ -1025,12 +1033,8 @@ async fn a_fork_that_races_two_publishes_copies_one_whole_generation() {
     let mut b = chat_lease(&app, "b").await;
     let start = b.ensure_ready(&app, false).await.unwrap();
     assert!(start.restored);
-    assert_eq!(
-        feed(&mut b, "x").await,
-        serde_json::json!(3)
-    );
+    assert_eq!(feed(&mut b, "x").await, serde_json::json!(3));
 }
-
 
 #[tokio::test]
 async fn a_slow_restore_does_not_hold_up_the_start_of_another_chat() {

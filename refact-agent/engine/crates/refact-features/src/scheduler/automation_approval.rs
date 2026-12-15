@@ -1,9 +1,5 @@
 //! Exact approval of automation revisions. Command automations additionally require a human receipt.
-use std::{
-    collections::HashMap,
-    path::PathBuf,
-    sync::Arc,
-};
+use std::{collections::HashMap, path::PathBuf, sync::Arc};
 use serde::Deserialize;
 use serde_json::{json, Value};
 use tokio::sync::Mutex;
@@ -169,9 +165,16 @@ fn check(
     Ok(is_command_definition(&doc.definitions[index]))
 }
 
-pub(crate) fn is_command_definition(definition: &refact_scheduler_core::automation::Definition) -> bool {
+pub(crate) fn is_command_definition(
+    definition: &refact_scheduler_core::automation::Definition,
+) -> bool {
     use refact_scheduler_core::{automation::AutomationAction, types::Action};
-    matches!(definition.action, AutomationAction::Legacy { action: Action::Command { .. } })
+    matches!(
+        definition.action,
+        AutomationAction::Legacy {
+            action: Action::Command { .. }
+        }
+    )
 }
 
 pub(crate) async fn inspect_automation_approval(
@@ -317,8 +320,7 @@ pub(crate) async fn execute_automation_approval(
         )
         .await?;
     }
-    let mut result =
-        json!({"id":parsed.id,"approval":if needs_human { "human" } else { "tool" },"security_digest":parsed.security_digest});
+    let mut result = json!({"id":parsed.id,"approval":if needs_human { "human" } else { "tool" },"security_digest":parsed.security_digest});
     if parsed.operation != "approve" {
         result["operation"] = json!(parsed.operation);
     }
@@ -331,7 +333,9 @@ mod tests {
     fn definition() -> refact_scheduler_core::automation::Definition {
         serde_json::from_value(json!({"schema_version":1,"id":"test","revision":1,"owner":{"kind":"project"},"description":"test","enabled":true,"trigger":{"kind":"continuous"},"action":{"kind":"collect","driver":{"type":"manual"}},"deliveries":[],"lifecycle":{"kind":"on_demand"},"policy":{"idempotent":false,"max_pending_events":10,"max_event_bytes":1024}})).unwrap()
     }
-    async fn fixture(command: bool) -> (
+    async fn fixture(
+        command: bool,
+    ) -> (
         crate::app_state::AppState,
         Arc<Mutex<AtCommandsContext>>,
         ChatToolCall,
@@ -399,7 +403,9 @@ mod tests {
                 action: refact_scheduler_core::types::Action::Command {
                     argv: vec!["echo".into(), "test".into()],
                     target: refact_scheduler_core::types::AgentTarget::Isolated,
-                    cwd: None, env: None, timeout_secs: None,
+                    cwd: None,
+                    env: None,
+                    timeout_secs: None,
                 },
             };
         }
@@ -583,8 +589,12 @@ mod tests {
         assert!(asks.is_empty(), "{asks:?}");
         let mut stale = args.clone();
         stale.insert("security_digest".into(), json!("stale"));
-        assert!(execute_automation_approval(&ccx, &call.id, &stale).await.is_err());
-        let result = execute_automation_approval(&ccx, &call.id, &args).await.unwrap();
+        assert!(execute_automation_approval(&ccx, &call.id, &stale)
+            .await
+            .is_err());
+        let result = execute_automation_approval(&ccx, &call.id, &args)
+            .await
+            .unwrap();
         assert_eq!(result["operation"], "approve_endpoint");
         assert_eq!(result["approval"], "tool");
         assert!(session.lock().await.automation_approval_receipts.is_empty());

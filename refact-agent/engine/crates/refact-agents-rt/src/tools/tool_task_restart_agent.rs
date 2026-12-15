@@ -114,7 +114,10 @@ impl RestartRecovery {
         }
         if let Some(chat) = old_chat.as_deref() {
             crate::tasks::admission::Attempt::verify_restart_admission(
-                app, chat, attempt.as_ref(), &crate::tasks::admission::board_scope(source.project(), planner),
+                app,
+                chat,
+                attempt.as_ref(),
+                &crate::tasks::admission::board_scope(source.project(), planner),
             )?;
         }
         let mut persisted = None;
@@ -476,7 +479,10 @@ impl RestartRecovery {
         }
         if let Some(chat) = self.old_chat.as_deref() {
             crate::tasks::admission::Attempt::verify_restart_admission(
-                app, chat, self.attempt.as_ref(), &crate::tasks::admission::board_scope(source.project(), planner),
+                app,
+                chat,
+                self.attempt.as_ref(),
+                &crate::tasks::admission::board_scope(source.project(), planner),
             )?;
         }
         if let Some(attempt) = &self.attempt {
@@ -531,11 +537,16 @@ impl RestartRecovery {
                 let session_busy = if let Some(session) = &self.session {
                     let session = session.lock().await;
                     Self::session_busy(&session)
-                        || session.queue_processor_running.load(std::sync::atomic::Ordering::SeqCst)
+                        || session
+                            .queue_processor_running
+                            .load(std::sync::atomic::Ordering::SeqCst)
                 } else {
                     false
                 };
-                let busy_execution = app.agent_executions.get(chat).filter(|execution| execution.active_operations() > 0);
+                let busy_execution = app
+                    .agent_executions
+                    .get(chat)
+                    .filter(|execution| execution.active_operations() > 0);
                 if !session_busy && busy_execution.is_none() {
                     return Ok(());
                 }
@@ -663,11 +674,17 @@ impl RestartRecovery {
         session.turn_depth > 0
             || session.commands_taken > 0
             || !session.command_queue.is_empty()
-            || session.native_commands_in_flight.load(std::sync::atomic::Ordering::SeqCst) > 0
+            || session
+                .native_commands_in_flight
+                .load(std::sync::atomic::Ordering::SeqCst)
+                > 0
             || session.has_runner_lease()
             || session.is_pending_wake_up()
-            || matches!(session.runtime.state,
-                refact_runtime_api::SessionState::Generating | refact_runtime_api::SessionState::ExecutingTools)
+            || matches!(
+                session.runtime.state,
+                refact_runtime_api::SessionState::Generating
+                    | refact_runtime_api::SessionState::ExecutingTools
+            )
     }
 
     fn session_state(session: &crate::chat::types::ChatSession) -> Result<Value, String> {
@@ -1182,14 +1199,22 @@ async fn rollback_resumed_checkout(
     old_chat: &str,
     error: String,
 ) -> Result<String, String> {
-    source.reconcile(gcx.clone(), true, &error).await.map_err(|reason| {
-        format!("{error}; replacement claim changed before rollback: {reason}")
-    })?;
+    source
+        .reconcile(gcx.clone(), true, &error)
+        .await
+        .map_err(|reason| {
+            format!("{error}; replacement claim changed before rollback: {reason}")
+        })?;
     let board = storage::load_board(gcx, task_id).await?;
     board.require_owner(planner)?;
-    ensure_restart_source_current(board.get_card(&original.id).ok_or("Restart card removed")?, original)?;
-    service.rebind_task_agent_attempt(rebound, new_chat, old_agent, old_chat)
-        .await.map_err(|reason| format!("{error}; checkout ownership rollback failed: {reason}"))?;
+    ensure_restart_source_current(
+        board.get_card(&original.id).ok_or("Restart card removed")?,
+        original,
+    )?;
+    service
+        .rebind_task_agent_attempt(rebound, new_chat, old_agent, old_chat)
+        .await
+        .map_err(|reason| format!("{error}; checkout ownership rollback failed: {reason}"))?;
     Err(error)
 }
 
@@ -1942,8 +1967,14 @@ impl ToolTaskRestartAgent {
         recovery: &RestartRecovery,
     ) -> Result<String, String> {
         let gcx = app.gcx.clone();
-        let old_chat = card.agent_chat_id.as_deref().ok_or("Previous worker chat missing")?;
-        let old_agent = card.assignee.as_deref().ok_or("Previous agent identity missing")?;
+        let old_chat = card
+            .agent_chat_id
+            .as_deref()
+            .ok_or("Previous worker chat missing")?;
+        let old_agent = card
+            .assignee
+            .as_deref()
+            .ok_or("Previous agent identity missing")?;
         let worktree_meta =
             get_worktree_meta_for_resume(gcx.clone(), source, task_id, card).await?;
         let card_id_owned = card_id.to_string();
@@ -1972,7 +2003,8 @@ impl ToolTaskRestartAgent {
         source.record_pre_session(&linked);
 
         let _ = storage::update_task_stats(gcx.clone(), task_id).await;
-        let service = WorktreeService::new_async(gcx.cache_dir.clone(), source.root().to_path_buf()).await?;
+        let service =
+            WorktreeService::new_async(gcx.cache_dir.clone(), source.root().to_path_buf()).await?;
         // The checkout's metadata and reference must identify the same attempt
         // as the board and new thread, including for the finish-time verifier.
         let rebound = service
@@ -1989,12 +2021,24 @@ impl ToolTaskRestartAgent {
                     Ok(view) if view.meta == worktree_meta => return Err(error),
                     Ok(view) if view.meta == replacement => {
                         return rollback_resumed_checkout(
-                            gcx, source, task_id, planner_chat_id, card, &service,
-                            &replacement, agent_chat_id, old_agent, old_chat, error,
-                        ).await;
+                            gcx,
+                            source,
+                            task_id,
+                            planner_chat_id,
+                            card,
+                            &service,
+                            &replacement,
+                            agent_chat_id,
+                            old_agent,
+                            old_chat,
+                            error,
+                        )
+                        .await;
                     }
                     _ => {
-                        let error = format!("{error}; checkout ownership is uncertain; inspect retained checkout");
+                        let error = format!(
+                            "{error}; checkout ownership is uncertain; inspect retained checkout"
+                        );
                         source.reconcile(gcx, false, &error).await?;
                         return Err(error);
                     }
@@ -2023,9 +2067,19 @@ impl ToolTaskRestartAgent {
             .await
         {
             return rollback_resumed_checkout(
-                gcx, source, task_id, planner_chat_id, card, &service,
-                &rebound, agent_chat_id, old_agent, old_chat, e,
-            ).await;
+                gcx,
+                source,
+                task_id,
+                planner_chat_id,
+                card,
+                &service,
+                &rebound,
+                agent_chat_id,
+                old_agent,
+                old_chat,
+                e,
+            )
+            .await;
         }
 
         Ok(format!(
@@ -2350,9 +2404,8 @@ mod tests {
         }
         async fn maybe_save_session(&self, id: &str) -> Result<(), String> {
             let session = self.app.chat.sessions.committed_session(id).unwrap();
-            let snapshot = crate::chat::trajectories::trajectory_snapshot_from_session(
-                &*session.lock().await,
-            );
+            let snapshot =
+                crate::chat::trajectories::trajectory_snapshot_from_session(&*session.lock().await);
             crate::chat::trajectories::save_trajectory_snapshot(self.app.gcx.clone(), snapshot)
                 .await?;
             self.saved.notify_one();
@@ -2370,12 +2423,16 @@ mod tests {
     #[test]
     fn idle_queue_listener_is_not_execution_but_taken_or_native_commands_are() {
         let mut worker = crate::chat::types::ChatSession::new("worker".into());
-        worker.queue_processor_running.store(true, std::sync::atomic::Ordering::SeqCst);
+        worker
+            .queue_processor_running
+            .store(true, std::sync::atomic::Ordering::SeqCst);
         assert!(!RestartRecovery::session_busy(&worker));
         worker.commands_taken = 1;
         assert!(RestartRecovery::session_busy(&worker));
         worker.commands_taken = 0;
-        worker.native_commands_in_flight.store(1, std::sync::atomic::Ordering::SeqCst);
+        worker
+            .native_commands_in_flight
+            .store(1, std::sync::atomic::Ordering::SeqCst);
         assert!(RestartRecovery::session_busy(&worker));
     }
 
@@ -2383,7 +2440,10 @@ mod tests {
         restart_response_with_force(ccx, false).await
     }
 
-    async fn restart_response_with_force(ccx: Arc<AMutex<AtCommandsContext>>, force: bool) -> Value {
+    async fn restart_response_with_force(
+        ccx: Arc<AMutex<AtCommandsContext>>,
+        force: bool,
+    ) -> Value {
         restart_response_with_args(ccx, restart_args("resume", force, None)).await
     }
 
@@ -3134,20 +3194,37 @@ mod tests {
             crate::tasks::admission::reserve(&app, old_chat, &project, "planner", 0)
                 .await
                 .unwrap();
-            crate::tasks::admission::wait_for_permit(old_chat).await.unwrap();
-            app.agent_executions.get(old_chat).unwrap().park_now().unwrap();
+            crate::tasks::admission::wait_for_permit(old_chat)
+                .await
+                .unwrap();
+            app.agent_executions
+                .get(old_chat)
+                .unwrap()
+                .park_now()
+                .unwrap();
             assert_eq!(app.work_scheduler.snapshot().parked, 1);
             let unforced = ToolTaskRestartAgent::new()
-                .tool_execute(ccx.clone(), &"unforced-parked".into(), &HashMap::from([
-                    ("card_id".into(), json!("T-1")), ("mode".into(), json!("resume")),
-                ]))
+                .tool_execute(
+                    ccx.clone(),
+                    &"unforced-parked".into(),
+                    &HashMap::from([
+                        ("card_id".into(), json!("T-1")),
+                        ("mode".into(), json!("resume")),
+                    ]),
+                )
                 .await;
             assert!(unforced.err().unwrap().contains("live owned work"));
             assert_eq!(app.work_scheduler.snapshot().parked, 1);
-            let holder = app.work_scheduler.reserve(refact_work_core::AdmissionRequest::new(
-                refact_work_core::WorkKey::background_agent("holder").run(2),
-                crate::tasks::admission::board_scope(&project, "planner"),
-            )).unwrap().acquire().await.unwrap();
+            let holder = app
+                .work_scheduler
+                .reserve(refact_work_core::AdmissionRequest::new(
+                    refact_work_core::WorkKey::background_agent("holder").run(2),
+                    crate::tasks::admission::board_scope(&project, "planner"),
+                ))
+                .unwrap()
+                .acquire()
+                .await
+                .unwrap();
             let response = restart_response_with_force(ccx.clone(), true).await;
             (response, holder)
         } else {
@@ -3175,7 +3252,8 @@ mod tests {
             response
         } else {
             let cancelled_chat = response["agent_chat_id"].as_str().unwrap().to_string();
-            let cancelled_attempt = crate::tasks::admission::current_attempt(&cancelled_chat).unwrap();
+            let cancelled_attempt =
+                crate::tasks::admission::current_attempt(&cancelled_chat).unwrap();
             cancelled_attempt
                 .cancel_setup_and_wait(std::time::Duration::from_secs(5))
                 .await
@@ -3198,9 +3276,10 @@ mod tests {
             crate::chat::trajectories::save_trajectory_snapshot(gcx.clone(), snapshot)
                 .await
                 .unwrap();
-            let previous_path = crate::chat::trajectories::find_trajectory_path(gcx.clone(), old_chat)
-                .await
-                .expect("old worker exists on disk");
+            let previous_path =
+                crate::chat::trajectories::find_trajectory_path(gcx.clone(), old_chat)
+                    .await
+                    .expect("old worker exists on disk");
             let previous_bytes = std::fs::read(&previous_path).unwrap();
             old_backing = Some((previous_path, previous_bytes));
             let response = restart_response(ccx.clone()).await;
@@ -3210,9 +3289,12 @@ mod tests {
             response
         };
         holder.release();
-        tokio::time::timeout(std::time::Duration::from_secs(10), recorder.saved.notified())
-            .await
-            .expect("replacement saved its trajectory before dispatch");
+        tokio::time::timeout(
+            std::time::Duration::from_secs(10),
+            recorder.saved.notified(),
+        )
+        .await
+        .expect("replacement saved its trajectory before dispatch");
         if let Some(expected) = &expected_handoff {
             let new_chat = response["agent_chat_id"].as_str().unwrap();
             let path = crate::chat::trajectories::find_trajectory_path(gcx.clone(), new_chat)
@@ -3237,21 +3319,29 @@ mod tests {
             let queued_bytes = std::fs::read(&board_path).unwrap();
             assert!(facade.started.lock().unwrap().is_empty());
             assert!(previous.lock().await.closed);
-            let open_old = || crate::chat::handle_v1_chat_command_http(
-                axum::extract::State(app.clone()),
-                axum::extract::Path(old_chat.into()),
-                axum::http::HeaderMap::new(),
-                axum::body::Bytes::from_static(
-                    br#"{"type":"open_chat","client_request_id":"old-open"}"#,
-                ),
-            );
+            let open_old = || {
+                crate::chat::handle_v1_chat_command_http(
+                    axum::extract::State(app.clone()),
+                    axum::extract::Path(old_chat.into()),
+                    axum::http::HeaderMap::new(),
+                    axum::body::Bytes::from_static(
+                        br#"{"type":"open_chat","client_request_id":"old-open"}"#,
+                    ),
+                )
+            };
             let probe = open_old().await;
             let owner_unchanged = app.chat.sessions.is_committed_owner(old_chat, &previous);
             let previous_unchanged = std::fs::read(&previous_path).unwrap() == previous_bytes;
             let board_unchanged = std::fs::read(&board_path).unwrap() == queued_bytes;
             recorder.continue_after_save.notify_one();
-            assert!(owner_unchanged, "stale HTTP open replaced the stopped worker session");
-            assert!(previous_unchanged, "stale HTTP open rewrote the old trajectory");
+            assert!(
+                owner_unchanged,
+                "stale HTTP open replaced the stopped worker session"
+            );
+            assert!(
+                previous_unchanged,
+                "stale HTTP open rewrote the old trajectory"
+            );
             assert!(board_unchanged, "stale HTTP open rewrote the queued board");
             assert_worker_history_open(probe.unwrap()).await;
             Some((open_old, previous_path, previous_bytes))
@@ -3262,19 +3352,33 @@ mod tests {
         await_started(&facade, 1).await;
         if let Some((open_old, previous_path, previous_bytes)) = custody_probe {
             // Simulate losing the in-memory worker after dispatch.
-            assert!(app.chat.sessions.write().await.remove_if_owner(old_chat, &previous).is_some());
+            assert!(app
+                .chat
+                .sessions
+                .write()
+                .await
+                .remove_if_owner(old_chat, &previous)
+                .is_some());
             let after_dispatch = std::fs::read(&board_path).unwrap();
             assert_worker_history_open(open_old().await.unwrap()).await;
-            let history = app.chat.sessions.committed_session(old_chat).expect("history restored");
-            assert_eq!(history.lock().await.worker_restore_authority,
-                crate::chat::types::WorkerRestoreAuthority::RetiredHistorical);
+            let history = app
+                .chat
+                .sessions
+                .committed_session(old_chat)
+                .expect("history restored");
+            assert_eq!(
+                history.lock().await.worker_restore_authority,
+                crate::chat::types::WorkerRestoreAuthority::RetiredHistorical
+            );
             assert_eq!(std::fs::read(&previous_path).unwrap(), previous_bytes);
             assert_eq!(std::fs::read(&board_path).unwrap(), after_dispatch);
         }
         if force_parked {
-            assert!(crate::tasks::admission::Attempt::capture_for_app(&app, old_chat)
-                .unwrap()
-                .is_none());
+            assert!(
+                crate::tasks::admission::Attempt::capture_for_app(&app, old_chat)
+                    .unwrap()
+                    .is_none()
+            );
             assert!(app.agent_executions.get(old_chat).is_none());
             assert_eq!(app.work_scheduler.snapshot().parked, 0);
         }
@@ -3317,15 +3421,31 @@ mod tests {
         assert!(target.check(&pending).is_err());
         assert_ne!(target.generation, pending.run_generation);
         assert_eq!(thread.worktree.as_ref().unwrap().root, old_root);
-        let replacement = thread.task_meta.as_ref().unwrap().agent_id.as_deref().unwrap();
+        let replacement = thread
+            .task_meta
+            .as_ref()
+            .unwrap()
+            .agent_id
+            .as_deref()
+            .unwrap();
         assert_ne!(replacement, "old-agent");
-        assert_eq!(thread.worktree.as_ref().unwrap().agent_id.as_deref(), Some(replacement));
+        assert_eq!(
+            thread.worktree.as_ref().unwrap().agent_id.as_deref(),
+            Some(replacement)
+        );
         let registered = WorktreeService::new_async(gcx.cache_dir.clone(), source.clone())
-            .await.unwrap().get_worktree(&thread.worktree.as_ref().unwrap().id).await.unwrap();
+            .await
+            .unwrap()
+            .get_worktree(&thread.worktree.as_ref().unwrap().id)
+            .await
+            .unwrap();
         assert_eq!(&registered.meta, thread.worktree.as_ref().unwrap());
         assert_eq!(registered.references.len(), 1);
         assert_eq!(registered.references[0].chat_id.as_deref(), Some(chat));
-        assert_eq!(registered.references[0].agent_id.as_deref(), Some(replacement));
+        assert_eq!(
+            registered.references[0].agent_id.as_deref(),
+            Some(replacement)
+        );
         assert_eq!(
             crate::chat::worktree_lifecycle::check_managed_attachment(&app, chat, &thread).await,
             Ok(())
@@ -3394,7 +3514,8 @@ mod tests {
                 live.task_agent_error,
             );
             assert!(live.messages.iter().any(|message| {
-                message.role == "assistant" && message.content.content_text_only() == "Replacement reply"
+                message.role == "assistant"
+                    && message.content.content_text_only() == "Replacement reply"
             }));
         };
         if let Some(change_mode) = goal_wake_change_mode {
@@ -3436,16 +3557,24 @@ mod tests {
                 .lock()
                 .await
                 .goal_set_status(refact_chat_api::GoalStatus::Stopped));
-            run_worker_generation_at_stream_claim(app.clone(), seeded.clone(), mutate_at_claim(false))
-                .await;
+            run_worker_generation_at_stream_claim(
+                app.clone(),
+                seeded.clone(),
+                mutate_at_claim(false),
+            )
+            .await;
             assert_initial_reply().await;
             assert!(!crate::agents::seal::is_sealed(&app, chat).await);
             seeded
                 .lock()
                 .await
                 .add_message(ChatMessage::new("user".into(), NEXT_TURN.into()));
-            run_worker_generation_at_stream_claim(app.clone(), seeded.clone(), mutate_at_claim(true))
-                .await;
+            run_worker_generation_at_stream_claim(
+                app.clone(),
+                seeded.clone(),
+                mutate_at_claim(true),
+            )
+            .await;
         }
         assert_eq!(
             refused_input_hits.load(Ordering::SeqCst),
@@ -3615,15 +3744,29 @@ mod tests {
     async fn interrupted_resume_without_a_replacement_trajectory_preserves_checkout() {
         use crate::tools::tool_spawn_ab::tests::setup_repo_task;
         let (gcx, _temp, root) = setup_repo_task().await;
-        let source = AcceptedAgentSource::capture(gcx.clone(), &root, None).await.unwrap();
+        let source = AcceptedAgentSource::capture(gcx.clone(), &root, None)
+            .await
+            .unwrap();
         let task = "task-1";
         let meta = storage::load_task_meta(gcx.clone(), task).await.unwrap();
         let old = prepare_agent_worktree(
-            gcx.clone(), &source, &meta, task, "old-worker", "T-1", "old-chat",
-        ).await.unwrap();
+            gcx.clone(),
+            &source,
+            &meta,
+            task,
+            "old-worker",
+            "T-1",
+            "old-chat",
+        )
+        .await
+        .unwrap();
         let checkout = old.worktree_path();
         std::fs::write(checkout.join("retained.txt"), "keep dirty edits").unwrap();
-        let mut original = failed_card("T-1", Some(checkout.to_string_lossy().into_owned()), old.branch_name());
+        let mut original = failed_card(
+            "T-1",
+            Some(checkout.to_string_lossy().into_owned()),
+            old.branch_name(),
+        );
         original.assignee = Some("old-worker".into());
         original.agent_chat_id = Some("old-chat".into());
         original.agent_worktree_name = Some(old.worktree_name());
@@ -3631,36 +3774,78 @@ mod tests {
             board.owner_chat_id = Some("planner".into());
             *board.get_card_mut("T-1").unwrap() = original.clone();
             Ok(())
-        }).await.unwrap();
-        let queued = crate::file_activity::TOOL_ACTOR.scope("planner".into(), claim_restart(
-            gcx.clone(), task, &original, "replacement-worker", "replacement-chat", "resume", None, None,
-        )).await.unwrap();
+        })
+        .await
+        .unwrap();
+        let queued = crate::file_activity::TOOL_ACTOR
+            .scope(
+                "planner".into(),
+                claim_restart(
+                    gcx.clone(),
+                    task,
+                    &original,
+                    "replacement-worker",
+                    "replacement-chat",
+                    "resume",
+                    None,
+                    None,
+                ),
+            )
+            .await
+            .unwrap();
         let task_dir = storage::find_task_dir(gcx.clone(), task).await.unwrap();
         let trajectory_dir = task_dir.join("trajectories/agents/replacement-worker");
         tokio::fs::create_dir_all(&trajectory_dir).await.unwrap();
         let board_path = task_dir.join("board.yaml");
         let claimed_bytes = tokio::fs::read(&board_path).await.unwrap();
-        let service = WorktreeService::new_async(gcx.cache_dir.clone(), root).await.unwrap();
+        let service = WorktreeService::new_async(gcx.cache_dir.clone(), root)
+            .await
+            .unwrap();
         let app = crate::app_state::AppState::from_gcx(gcx.clone()).await;
-        assert!(app.chat.sessions.read().await.get("replacement-chat").is_none());
+        assert!(app
+            .chat
+            .sessions
+            .read()
+            .await
+            .get("replacement-chat")
+            .is_none());
 
-        let mut expected = service.get_worktree(&old.worktree_name()).await.unwrap().meta;
+        let mut expected = service
+            .get_worktree(&old.worktree_name())
+            .await
+            .unwrap()
+            .meta;
         for expected_chat in ["old-chat", "replacement-chat"] {
             if expected_chat == "replacement-chat" {
-                expected = service.rebind_task_agent_attempt(
-                    &expected, "old-chat", "replacement-worker", "replacement-chat",
-                ).await.unwrap();
+                expected = service
+                    .rebind_task_agent_attempt(
+                        &expected,
+                        "old-chat",
+                        "replacement-worker",
+                        "replacement-chat",
+                    )
+                    .await
+                    .unwrap();
             }
             let result =
                 RestartRecovery::capture(&app, &source, task, "planner", &queued, true, None).await;
-            assert!(result.err().unwrap().contains("Previous trajectory unavailable"));
+            assert!(result
+                .err()
+                .unwrap()
+                .contains("Previous trajectory unavailable"));
             assert!(!trajectory_dir.join("replacement-chat.json").exists());
             assert_eq!(tokio::fs::read(&board_path).await.unwrap(), claimed_bytes);
             let current = service.get_worktree(&old.worktree_name()).await.unwrap();
             assert_eq!(current.meta, expected);
             assert_eq!(current.references.len(), 1);
-            assert_eq!(current.references[0].chat_id.as_deref(), Some(expected_chat));
-            assert_eq!(std::fs::read_to_string(checkout.join("retained.txt")).unwrap(), "keep dirty edits");
+            assert_eq!(
+                current.references[0].chat_id.as_deref(),
+                Some(expected_chat)
+            );
+            assert_eq!(
+                std::fs::read_to_string(checkout.join("retained.txt")).unwrap(),
+                "keep dirty edits"
+            );
         }
     }
 

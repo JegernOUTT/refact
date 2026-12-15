@@ -133,8 +133,19 @@ async fn make_gcx_with_privacy(
         let locked = gcx.clone();
         let workspace_files_lock = locked.documents_state.workspace_files.clone();
         drop(locked);
-        let settings = crate::privacy::PrivacySettings { privacy_rules: crate::privacy::FilePrivacySettings { only_send_to_servers_I_control: controlled, blocked }, loaded_ts: 0 };
-        crate::privacy::save_privacy_policy(gcx.clone(), refact_privacy::legacy_path_policy(&settings)).await.unwrap();
+        let settings = crate::privacy::PrivacySettings {
+            privacy_rules: crate::privacy::FilePrivacySettings {
+                only_send_to_servers_I_control: controlled,
+                blocked,
+            },
+            loaded_ts: 0,
+        };
+        crate::privacy::save_privacy_policy(
+            gcx.clone(),
+            refact_privacy::legacy_path_policy(&settings),
+        )
+        .await
+        .unwrap();
         *workspace_files_lock.lock().unwrap() = workspace_files;
     }
     gcx
@@ -361,15 +372,10 @@ async fn model_context_limited_scope_includes_controlled_but_omits_blocked() {
     .await;
     let scope = ExecutionScope::from_worktree(&fixture.worktree);
 
-    let strict = resolve_scope_with_execution_scope_limited(
-        gcx.clone(),
-        Some(&scope),
-        "src/",
-        100,
-        None,
-    )
-    .await
-    .unwrap();
+    let strict =
+        resolve_scope_with_execution_scope_limited(gcx.clone(), Some(&scope), "src/", 100, None)
+            .await
+            .unwrap();
     assert!(!strict
         .files
         .iter()
@@ -439,8 +445,7 @@ async fn worktree_scope_read_tools_search_pattern_drops_source_only_and_deleted_
             ("scope".to_string(), Value::String("workspace".to_string())),
         ]);
 
-        let (corrections, results) =
-            tool.tool_execute(ccx, &tool_call_id, &args).await.unwrap();
+        let (corrections, results) = tool.tool_execute(ccx, &tool_call_id, &args).await.unwrap();
         let text = tool_text(&results);
 
         assert!(!corrections);

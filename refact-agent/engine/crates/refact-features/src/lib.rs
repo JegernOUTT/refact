@@ -8,9 +8,9 @@
 
 // The moved code keeps its `crate::…` paths: core's modules are visible here under their names.
 pub(crate) use refact_lsp::{
-    agents, app_state, at_commands, call_validation, chat, coordination, custom_error,
-    daemon_auth, event_bus_core, exec, files_correction, host, privacy, scratchpads, test_mode,
-    tool_jobs, wiring, worktrees,
+    agents, app_state, at_commands, call_validation, chat, coordination, custom_error, daemon_auth,
+    event_bus_core, exec, files_correction, host, privacy, scratchpads, test_mode, tool_jobs,
+    wiring, worktrees,
 };
 // The integrations live in refact-integrations-rt, below this crate; production code reaches them
 // through `wiring::integrations`, tests set their test hooks directly.
@@ -22,10 +22,10 @@ pub(crate) use refact_lsp::{caps, test_paths, yaml_configs};
 pub mod apps;
 mod hooks;
 mod owned;
-pub mod review;
-pub mod scheduler;
 #[cfg(test)]
 mod relocated_tests;
+pub mod review;
+pub mod scheduler;
 #[cfg(test)]
 mod test_tools;
 

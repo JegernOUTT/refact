@@ -13,18 +13,17 @@ use axum::{routing::get, Router};
 use crate::app_state::AppState;
 
 pub fn router() -> Router<AppState> {
-    Router::new()
-        .route("/client-state/subscribe", get(subscribe))
+    Router::new().route("/client-state/subscribe", get(subscribe))
 }
 
-async fn subscribe(
-    State(app): State<AppState>,
-    headers: HeaderMap,
-) -> Result<Response, Response> {
+async fn subscribe(State(app): State<AppState>, headers: HeaderMap) -> Result<Response, Response> {
     crate::daemon_auth::authorize(&app, &headers).map_err(IntoResponse::into_response)?;
     let mut values = headers.get_all("last-event-id").iter();
     let resume = match (values.next(), values.next()) {
-        (Some(value), None) => value.to_str().ok().and_then(crate::client_state::Cursor::parse),
+        (Some(value), None) => value
+            .to_str()
+            .ok()
+            .and_then(crate::client_state::Cursor::parse),
         _ => None,
     };
     let stream = app.runtime.client_state.subscribe(resume).ok_or_else(|| {

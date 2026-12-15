@@ -36,7 +36,6 @@ async fn blocked_zone(app: &AppState, pattern: &str) {
         .unwrap();
 }
 
-
 fn memory(dir: &tempfile::TempDir, id: &str, body: &str) -> std::path::PathBuf {
     let knowledge = project(dir).join(".refact/knowledge");
     std::fs::create_dir_all(&knowledge).unwrap();
@@ -209,7 +208,6 @@ async fn knowledge_update_shows_full_new_content_and_quotes_no_memory_text_when_
     }
 }
 
-
 #[tokio::test]
 async fn knowledge_delete_archives_or_deletes_and_lists_incoming_links() {
     let (dir, app, _) = fixture().await;
@@ -309,7 +307,6 @@ async fn configured_enrichment_preview_needs_the_llm_budget() {
         "{}",
         result(&m)
     );
-
 }
 
 #[tokio::test]

@@ -5309,7 +5309,8 @@ mod tests {
     ) -> Result<Connection, ErrorCode> {
         let hub = &app.gcx.event_bus;
         let principal = Principal::new("engine-operator".into());
-        let mut connection = hub.open(principal.clone(), crate::event_bus_core::identity(&app.gcx))?;
+        let mut connection =
+            hub.open(principal.clone(), crate::event_bus_core::identity(&app.gcx))?;
         let Some(WireRecord::Control(ControlEnvelope {
             record: ControlRecord::Hello(hello),
             ..
@@ -5505,7 +5506,8 @@ mod tests {
         let key = bus_key(app, Topic::BrowserFrame, Some(tab));
         let hub = &app.gcx.event_bus;
         let principal = Principal::new("engine-operator".into());
-        let mut connection = hub.open(principal.clone(), crate::event_bus_core::identity(&app.gcx))?;
+        let mut connection =
+            hub.open(principal.clone(), crate::event_bus_core::identity(&app.gcx))?;
         let Some(WireRecord::Control(ControlEnvelope {
             record: ControlRecord::Hello(hello),
             ..
@@ -6201,14 +6203,20 @@ mod tests {
             "the fixture must use a wider-than-default painted scrollbar"
         );
 
-        assert_eq!(blocking(|| eval_string(&tab, "document.title")), "page spoof");
+        assert_eq!(
+            blocking(|| eval_string(&tab, "document.title")),
+            "page spoof"
+        );
         let gate = gate_of(rt, tab_id).await;
         let mut body = frame_stream(&live.app, tab_id).await.unwrap();
-        let (frame, decoded) = next_decoded_frame(&mut body, Duration::from_secs(10), |frame, _| {
-            current_spatial_frame(frame, &gate) && frame["title"] != ""
-        })
-        .await
-        .expect("the sampler must promote the painted frame with its isolated title and mapping");
+        let (frame, decoded) =
+            next_decoded_frame(&mut body, Duration::from_secs(10), |frame, _| {
+                current_spatial_frame(frame, &gate) && frame["title"] != ""
+            })
+            .await
+            .expect(
+                "the sampler must promote the painted frame with its isolated title and mapping",
+            );
         assert_eq!(frame["runtime_id"], runtime.as_str());
         assert_eq!(frame["tab_id"], tab_id);
         assert_eq!(
@@ -6323,7 +6331,11 @@ mod tests {
                 assert_eq!(utility("typeof globalThis.__frameMarker"), "undefined");
                 assert_eq!(utility("globalThis.__frameMarker = 2"), 2);
             } else {
-                assert_eq!(utility("globalThis.__frameMarker"), 2, "a fragment keeps its world");
+                assert_eq!(
+                    utility("globalThis.__frameMarker"),
+                    2,
+                    "a fragment keeps its world"
+                );
             }
         }
 
@@ -6670,7 +6682,8 @@ mod tests {
         });
         let gate = gate_of(&runtime, &stuck_id).await;
         let (recovered, _) = next_decoded_frame(&mut stalled, Duration::from_secs(10), |f, img| {
-            current_spatial_frame(f, &gate) && rgb_near(css_rgb(f, img, (200.0, 200.0)), [20, 80, 180])
+            current_spatial_frame(f, &gate)
+                && rgb_near(css_rgb(f, img, (200.0, 200.0)), [20, 80, 180])
         })
         .await
         .expect("the same viewer must receive a fresh, interactive paint after recovery");
@@ -7702,11 +7715,12 @@ mod tests {
             .expect("navigation must reach the held endpoint")
             .unwrap();
         release_tx.send(()).unwrap();
-        let (committed, _) = next_decoded_frame(&mut stream, Duration::from_secs(25), |frame, _| {
-            frame["url"] == hold_url && current_spatial_frame(frame, &gate)
-        })
-        .await
-        .expect("same subscription must recover after navigation");
+        let (committed, _) =
+            next_decoded_frame(&mut stream, Duration::from_secs(25), |frame, _| {
+                frame["url"] == hold_url && current_spatial_frame(frame, &gate)
+            })
+            .await
+            .expect("same subscription must recover after navigation");
         assert_ne!(committed["spatial_revision"], before["spatial_revision"]);
         drop(stream);
         let (status, navigated) = navigation.await.unwrap();
@@ -10578,5 +10592,4 @@ mod tests {
         assert_eq!(late_clock, "undefined");
         assert!(late_time.parse::<i64>().unwrap() > expected.parse::<i64>().unwrap());
     }
-
 }

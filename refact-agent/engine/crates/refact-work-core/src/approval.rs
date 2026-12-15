@@ -497,7 +497,9 @@ impl ApprovalRegistry {
             }
             self.notify.notify_waiters();
         }
-        if changed { self.revisions.send_replace(()); }
+        if changed {
+            self.revisions.send_replace(());
+        }
     }
 }
 

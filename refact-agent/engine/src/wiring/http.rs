@@ -26,9 +26,9 @@ impl Registry {
     }
 
     fn apply(&self, router: Router<AppState>, app_state: &AppState) -> Router<AppState> {
-        self.entries
-            .iter()
-            .fold(router, |router, (_, extension)| extension(router, app_state))
+        self.entries.iter().fold(router, |router, (_, extension)| {
+            extension(router, app_state)
+        })
     }
 
     fn names(&self) -> Vec<&'static str> {
@@ -36,7 +36,9 @@ impl Registry {
     }
 }
 
-static REGISTRY: Mutex<Registry> = Mutex::new(Registry { entries: Vec::new() });
+static REGISTRY: Mutex<Registry> = Mutex::new(Registry {
+    entries: Vec::new(),
+});
 
 /// Registers `extension` under `name`. Registering the same name again keeps the first one, so
 /// installers can be called more than once.

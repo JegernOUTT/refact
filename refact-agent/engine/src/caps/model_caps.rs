@@ -6,8 +6,7 @@ use crate::global_context::GlobalContext;
 
 pub use refact_core::model_caps::{
     CanonicalNameParts, ModelCapsSource, ModelCapabilities, ResolvedCaps, canonicalize_model_name,
-    model_caps_from_models_dev_catalog, resolve_model_caps,
-    validate_model_caps,
+    model_caps_from_models_dev_catalog, resolve_model_caps, validate_model_caps,
 };
 
 pub async fn get_model_caps(

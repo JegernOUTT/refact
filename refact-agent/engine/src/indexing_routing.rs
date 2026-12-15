@@ -78,10 +78,17 @@ mod tests {
         let gcx = crate::global_context::tests::make_test_gcx().await;
         let service = Arc::new(refact_codegraph::CodeGraphService::open_in_memory().unwrap());
         *gcx.codegraph.lock().await = Some(service.clone());
-        let store_path = gcx.cache_dir.join("source.rs").to_string_lossy().to_string();
+        let store_path = gcx
+            .cache_dir
+            .join("source.rs")
+            .to_string_lossy()
+            .to_string();
         let mapped = refact_codegraph::QueuedPath::new(
             store_path.clone(),
-            gcx.cache_dir.join("worktree.rs").to_string_lossy().to_string(),
+            gcx.cache_dir
+                .join("worktree.rs")
+                .to_string_lossy()
+                .to_string(),
         );
         service.enqueue_paths_with_read_paths(std::slice::from_ref(&mapped));
 

@@ -53,7 +53,11 @@ impl EventJournal {
     }
     pub(super) fn emit_source(&self, event: refact_scheduler_core::sources::SourceEvent) {
         let stamp = event.view_stamp();
-        self.push("source", serde_json::to_value(event).unwrap_or_default(), stamp);
+        self.push(
+            "source",
+            serde_json::to_value(event).unwrap_or_default(),
+            stamp,
+        );
     }
     fn push(
         &self,
@@ -138,7 +142,8 @@ impl Views {
         self.entries.iter().filter(move |(id, v)| match view_id {
             Some(wanted) => **id == wanted && v.key == key,
             None => {
-                crate::event_bus_core::keyed::chat_id(&v.key) == crate::event_bus_core::keyed::chat_id(&key)
+                crate::event_bus_core::keyed::chat_id(&v.key)
+                    == crate::event_bus_core::keyed::chat_id(&key)
             }
         })
     }
@@ -259,8 +264,17 @@ impl Views {
             .cloned()
             .ok_or("view expired or unavailable".into())
     }
-    pub(crate) fn remove_generation_without_signal(&mut self, key: &TopicKey, id: Uuid, generation: Uuid) -> bool {
-        if !self.entries.get(&id).is_some_and(|view| view.key == *key && view.generation == generation) {
+    pub(crate) fn remove_generation_without_signal(
+        &mut self,
+        key: &TopicKey,
+        id: Uuid,
+        generation: Uuid,
+    ) -> bool {
+        if !self
+            .entries
+            .get(&id)
+            .is_some_and(|view| view.key == *key && view.generation == generation)
+        {
             return false;
         }
         self.entries.remove(&id);

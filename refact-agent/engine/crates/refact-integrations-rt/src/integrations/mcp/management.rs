@@ -90,7 +90,9 @@ async fn reconnect_owned(gcx: Arc<GlobalContext>, config_path: &str) -> Result<(
                 return Err(busy());
             }
             mcp.launched_cfg = serde_json::Value::Null;
-            let epoch = mcp.begin_lifecycle(MCPConnectionStatus::Reconnecting { attempt: 0 });
+            let epoch = mcp.begin_lifecycle(MCPConnectionStatus::Reconnecting {
+                attempt: 0,
+            });
             (
                 epoch,
                 mcp.mcp_client.take(),

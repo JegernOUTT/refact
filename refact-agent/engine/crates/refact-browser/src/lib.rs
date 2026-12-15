@@ -359,7 +359,9 @@ impl BrowserBuffers {
                         );
                     }
                     // Toolbar clicks are not page actions, and nothing reads them from here.
-                    RecorderEvent::ToolbarAction { .. } => {}
+                    RecorderEvent::ToolbarAction {
+                        ..
+                    } => {}
                     _ => {
                         self.action_buffer.push(event);
                         enforce_buffer_limit_for(

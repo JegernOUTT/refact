@@ -254,7 +254,9 @@ fn status<'a>(
             let mut status = crate::codegraph::cg_status::get_codegraph_status(gcx.clone()).await;
             status.error = redact(&status.error);
             let filter = PathFilter::new(ctx).await?;
-            status.parse_failure_paths.retain(|path| filter.allows(path));
+            status
+                .parse_failure_paths
+                .retain(|path| filter.allows(path));
             text.push(format!(
                 "codegraph {} ({} queued)",
                 status.state, status.queued

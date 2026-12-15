@@ -226,13 +226,11 @@ impl AtCommandsContext {
                 .map(|config| config.tools)
                 .unwrap_or(crate::subchat::ToolsPolicy::None)
         });
-        let native_edit_scope =
-            crate::supervision::authority::native_edit_scope_for_chat(&chat_id);
+        let native_edit_scope = crate::supervision::authority::native_edit_scope_for_chat(&chat_id);
         let native_edit_required = chat_id.starts_with("subchat-supervised-")
             || native_edit_scope.is_some()
             || execution_scope.as_ref().is_some_and(|scope| {
-                scope.worktree().kind
-                    == crate::supervision::authority::SUPERVISED_WORKTREE_KIND
+                scope.worktree().kind == crate::supervision::authority::SUPERVISED_WORKTREE_KIND
             });
         AtCommandsContext {
             native_edit_scope,
