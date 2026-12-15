@@ -460,9 +460,13 @@ describe("App workspace page permissions", () => {
     });
     setEventBusAccount(memberAccount);
     store.dispatch(startEventBus());
-    const view = render(provideSessionPermissions(member, <InnerApp />), {
-      store,
-    });
+    const view = render(
+      provideSessionPermissions(
+        { ...member, workspaceSyncAllowed: true },
+        <InnerApp />,
+      ),
+      { store },
+    );
     try {
       const retry = await screen.findByRole("button", { name: "Retry" });
       expect(screen.queryByRole("toolbar")).toBeNull();

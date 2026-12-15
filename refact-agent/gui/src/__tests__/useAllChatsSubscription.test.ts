@@ -727,9 +727,14 @@ describe("chat.thread adapter", () => {
         `/v1/chats/${canonicalId}/commands`,
       ]);
       expect(JSON.stringify(f.bus.controls)).not.toContain(draftId);
-      expect(
-        f.bus.controls.flatMap(({ replace }) => replace ?? []),
-      ).toContainEqual(busKey(canonicalId));
+      expect(f.runtime(canonicalId)?.snapshot_received).toBe(false);
+      expect(f.bus.controls.at(-1)?.replace).toEqual(
+        expect.arrayContaining([
+          busKey(canonicalId),
+          { ...busKey(canonicalId), topic: "chat.settings" },
+          { ...busKey(canonicalId), topic: "chat.submission" },
+        ]),
+      );
     } finally {
       receipts.unmount();
       f.close();

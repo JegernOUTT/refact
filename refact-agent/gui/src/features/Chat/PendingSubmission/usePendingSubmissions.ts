@@ -39,11 +39,12 @@ export function useSubmissionReceiptSubscriptions() {
   const store = useAppStore();
   const currentChatId = useAppSelector((state) => {
     const runtime = selectCurrentRuntime(state);
-    return runtime?.snapshot_received ||
-      runtime?.fresh_settings_revision ||
-      runtime?.settings_revision
-      ? runtime.thread.id
-      : undefined;
+    if (!runtime) return undefined;
+    const admitted =
+      runtime.snapshot_received ||
+      Boolean(runtime.fresh_settings_revision) ||
+      Boolean(runtime.settings_revision);
+    return admitted ? runtime.thread.id : undefined;
   });
   const tracker = useMemo(() => {
     const { listeners } = pendingChatInterests(store);
