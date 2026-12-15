@@ -14,6 +14,7 @@ test("a workspace link follows project access and shares edits, not private draf
   const id = await startChat(owner, admin, question);
   const name = "Release review";
   await button(owner, "Workspaces").click();
+  await expect(button(owner, "Copy workspace link for Default")).toHaveCount(0);
   await button(owner, "Save layout as…").click();
   await owner.getByLabel("Workspace name").fill(name);
   await button(owner, "Save").click();
@@ -36,6 +37,18 @@ test("a workspace link follows project access and shares edits, not private draf
   ).toBeVisible();
   await expect(guest.getByTestId("chat-form-textarea")).toHaveValue("");
   await button(guest, "Workspaces").click();
+  await expect(button(guest, "Copy workspace link for Default")).toHaveCount(0);
+  await expect(button(guest, `Copy workspace link for ${name}`)).toBeVisible();
+  const personalTabs = async () => {
+    const response = await fetch("v1/workspaces", { cache: "no-store" });
+    if (!response.ok) throw new Error(`Workspace list: ${response.status}`);
+    const { workspaces } = (await response.json()) as {
+      workspaces: { id: string; layout: { tabs: string[] } }[];
+    };
+    return workspaces.find((item) => item.id === "default")?.layout.tabs;
+  };
+  expect(await owner.evaluate(personalTabs)).toContain(`chat:${id}`);
+  expect(await guest.evaluate(personalTabs)).toEqual([]);
   await button(guest, `Rename ${name}`).click();
   await guest.getByLabel("Workspace name").fill("Ready to ship");
   const [save] = await Promise.all([

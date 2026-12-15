@@ -72,7 +72,10 @@ describe("named workspaces", () => {
     const group = getState().workspace.groups["chat:alpha"];
     expect(group?.root.kind).toBe("split");
     expect(loadPersistedWorkspace().groups["chat:alpha"]).toEqual(group);
-    const shared = portableWorkspace(selectNamedWorkspaces(getState())[1]);
+    const shared = portableWorkspace(
+      selectNamedWorkspaces(getState())[1],
+      "/project/catalog",
+    );
     expect(shared.layout.groups["chat:alpha"]).toMatchObject({
       focusedLeafId: "n2",
       root: {
@@ -114,14 +117,18 @@ describe("named workspaces", () => {
   });
   it("round-trips two independent layouts and never repopulates a named layout with the union of open threads", () => {
     const { dispatch, getState } = setup();
+    dispatch(setDockOpen(true));
     dispatch(setDockWidth(342));
     dispatch(setDrawerHeight(271));
     dispatch(showBrowserTabForChat({ chatId: "alpha", tabId: "trail" }));
     const original = getState().workspace.groups;
     const second = createWorkspace({ name: "Review" });
     dispatch(second);
+    expect(getState().workspace.dock).toMatchObject({
+      open: false,
+      width: 342,
+    });
     dispatch(createChatWithId({ id: "beta" }));
-    dispatch(setDockOpen(false));
     expect(workspaceHasSurface(getState().workspace, "chat:alpha")).toBe(false);
     const saved = loadPersistedWorkspace();
     expect(saved.catalog?.inactive[0].layout.groups).toEqual(original);

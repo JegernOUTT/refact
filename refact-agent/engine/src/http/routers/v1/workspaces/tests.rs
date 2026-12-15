@@ -170,6 +170,33 @@ async fn project_storage_rejects_linked_metadata_directory_catalog_and_lock() {
     }
 }
 
+#[test]
+fn catalog_allows_multiple_defaults_only_for_distinct_owners_in_v2() {
+    let dir = crate::test_paths::tempdir();
+    let meta = dir.path().join(".refact");
+    std::fs::create_dir(&meta).unwrap();
+    let row = |id: &str, name: &str, creator: &str| {
+        json!({
+            "workspace":{"id":id, "name":name, "revision":1, "layout":sample()}, "creator":creator
+        })
+    };
+    let alice = row("default", "Default", "alice");
+    let bob = row("default", "Default", "bob");
+    let team = row("team", "Team", "alice");
+    for (version, records, valid) in [
+        (1, json!([alice, bob]), false),
+        (2, json!([alice, bob]), true),
+        (2, json!([alice, alice]), false),
+        (2, json!([team, row("team", "Other", "bob")]), false),
+        (2, json!([team, row("other", "TEAM", "bob")]), false),
+        (3, json!([alice]), false),
+    ] {
+        let catalog = json!({"version":version, "records":records, "retired":[]});
+        std::fs::write(meta.join("workspaces.json"), catalog.to_string()).unwrap();
+        assert_eq!(store::snapshot(dir.path()).is_ok(), valid, "{catalog}");
+    }
+}
+
 #[tokio::test]
 async fn corrupt_catalog_is_neither_returned_nor_reinitialized_under_lock() {
     let dir = crate::test_paths::tempdir();

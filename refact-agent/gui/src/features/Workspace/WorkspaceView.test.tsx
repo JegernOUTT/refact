@@ -13,6 +13,7 @@ import { setTabDragData } from "../ChatPanes/tabDrag";
 import {
   addSurfaceToPane,
   openTab,
+  setDockOpen,
   setDockSection,
   setPanelsForced,
   setActiveTab,
@@ -168,6 +169,7 @@ function setWorkspaceAvailability(
     updateConfig({ capabilities: { filesPanel, gitPanel, terminalPanel } }),
   );
   store.dispatch(setPanelsForced(panelsForced));
+  store.dispatch(setDockOpen(true));
 }
 
 function expectSurface(key: SurfaceKey) {
@@ -207,6 +209,7 @@ describe("WorkspaceView", () => {
   it("keeps the activity rail mounted for IDE hosts without forced panels", () => {
     const store = createWorkspaceStore();
     store.dispatch(updateConfig({ host: "vscode" }));
+    store.dispatch(setDockOpen(true));
     renderWorkspaceView(store);
 
     expect(
@@ -340,6 +343,7 @@ describe("WorkspaceView", () => {
   it("renders only the dock for an opted-in IDE host", async () => {
     const store = createWorkspaceStore();
     store.dispatch(updateConfig({ host: "vscode" }));
+    store.dispatch(setDockOpen(true));
     renderWorkspaceView(store);
 
     expect(screen.queryByLabelText("Workspace dock")).not.toBeInTheDocument();
@@ -414,7 +418,9 @@ describe("WorkspaceView", () => {
   });
 
   it("renders a single rail inside the shared workspace shell", () => {
-    renderWorkspaceView(createWorkspaceStore());
+    const store = createWorkspaceStore();
+    store.dispatch(setDockOpen(true));
+    renderWorkspaceView(store);
 
     expect(
       screen.getAllByRole("navigation", { name: "Workspace sections" }),
@@ -424,6 +430,7 @@ describe("WorkspaceView", () => {
 
   it("keeps the Files tree mounted in the dock while a chat is active", async () => {
     const store = createWorkspaceStore();
+    store.dispatch(setDockOpen(true));
     renderWorkspaceView(store);
 
     const mountedPanel = await screen.findByLabelText("File explorer");

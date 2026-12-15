@@ -168,7 +168,7 @@ export function updateCatalog(
           groups: {},
           activeTabId: null,
           panelsForced: state.panelsForced,
-          dock: state.dock,
+          dock: state.dock && { ...state.dock, open: false },
           drawer: state.drawer && { ...state.drawer, open: false },
         };
     items.push({ id, name, layout });

@@ -6,14 +6,17 @@ import {
 } from "../../utils/chatUiPersistence";
 import { isRestoringAppWorkspace } from "../Apps/appWorkspacePersistence";
 import { newOrdinaryChat } from "../Chat/Thread/actions";
+import { resolveProjectRoot } from "../Chat/currentProject";
 import { push } from "../Pages/pagesSlice";
 import {
   DEFAULT_WORKSPACE_ID,
+  DEFAULT_WORKSPACE_NAME,
   selectActiveWorkspaceId,
   selectNamedWorkspaces,
   switchWorkspace,
 } from "./namedWorkspaces";
 import {
+  isLocalWorkspaceFile,
   portableWorkspace,
   receiveCatalog,
   surfaces,
@@ -83,11 +86,13 @@ export function createWorkspaceSync(
 ) {
   const { dispatch } = store;
   const getState = () => store.getState();
+  const project = getState().current_project;
+  const root = resolveProjectRoot(project.projectRoot, project.workspaceRoots);
   const locals = (previous?: ReadonlyMap<string, SharedWorkspace>) =>
     new Map(
       selectNamedWorkspaces(getState()).map((entry) => [
         entry.id,
-        portableWorkspace(entry, previous?.get(entry.id)?.layout),
+        portableWorkspace(entry, root, previous?.get(entry.id)?.layout),
       ]),
     );
   let confirmed = new Map<string, SavedWorkspace>();
@@ -100,6 +105,19 @@ export function createWorkspaceSync(
   let unavailable = false;
   const cache = sharedWorkspaceCacheState();
   const { edits, detached, persist } = workspaceRecovery(scope);
+  for (const edit of [...edits.values(), ...detached]) {
+    if (
+      !edit.local ||
+      ![...surfaces(edit.local.layout)].some((key) =>
+        isLocalWorkspaceFile(key, root),
+      )
+    )
+      continue;
+    edit.local = portableWorkspace(edit.local, root, edit.base?.layout);
+    if (!matches(edit.local, edit.base)) continue;
+    if (edits.get(edit.local.id) === edit) edits.delete(edit.local.id);
+    else detached.delete(edit);
+  }
   let discard: PendingEdit | undefined;
   let failure: SyncFailure | undefined;
   let failedWriteId: string | undefined;
@@ -188,7 +206,7 @@ export function createWorkspaceSync(
   ) {
     applying = true;
     try {
-      dispatch(receiveCatalog(getState(), records, keep, previous));
+      dispatch(receiveCatalog(getState(), records, keep, root, previous));
       const state = getState();
       if (!state.workspace.tabs.length && state.pages.at(-1)?.name === "chat")
         dispatch(newOrdinaryChat());
@@ -235,23 +253,13 @@ export function createWorkspaceSync(
     if (!changed && !edits.size) return;
     unavailable = restricted;
     if (unavailable && wasLocal) keep.add(DEFAULT_WORKSPACE_ID);
-    if (first && !cache.imported) {
-      for (const [id, local] of observed) {
-        if (
-          !remote.has(id) &&
-          !edits.has(id) &&
-          !(unavailable && id === DEFAULT_WORKSPACE_ID)
-        )
-          edits.set(id, { base: null, local });
-      }
-    }
-    if (
-      !unavailable &&
-      !remote.has(DEFAULT_WORKSPACE_ID) &&
-      !edits.has(DEFAULT_WORKSPACE_ID)
-    ) {
-      const local = observed.get(DEFAULT_WORKSPACE_ID);
-      if (local) edits.set(local.id, { base: null, local });
+    for (const [id, local] of observed) {
+      const canImport =
+        id === DEFAULT_WORKSPACE_ID
+          ? wasLocal && !unavailable
+          : first && !cache.imported;
+      if (canImport && !remote.has(id) && !edits.has(id))
+        edits.set(id, { base: null, local });
     }
     if (discard) detached.delete(discard);
     const display = new Map<string, SharedWorkspace>(remote);
@@ -273,6 +281,12 @@ export function createWorkspaceSync(
       else display.delete(id);
       if (matches(observed.get(id), local)) keep.add(id);
     }
+    if (!unavailable && !display.has(DEFAULT_WORKSPACE_ID))
+      display.set(DEFAULT_WORKSPACE_ID, {
+        id: DEFAULT_WORKSPACE_ID,
+        name: DEFAULT_WORKSPACE_NAME,
+        layout: { tabs: [], activeTabId: null, groups: {} },
+      });
     discard = undefined;
     const previous = confirmed;
     confirmed = remote;
@@ -424,6 +438,7 @@ export function createWorkspaceSync(
       await flush(true, edit);
     },
     async open(id: string, cancelled: () => boolean) {
+      if (id === DEFAULT_WORKSPACE_ID) return false;
       if (running) await running;
       if (cancelled() || !alive()) return false;
       await flush(true);

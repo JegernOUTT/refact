@@ -261,7 +261,7 @@ describe("App workspace restore", () => {
         panelsForced: undefined,
         liveEditsByChat: undefined,
         liveEditsDefault: undefined,
-        dock: { open: true, width: 280, section: "files" },
+        dock: { open: false, width: 280, section: "files" },
         drawer: { open: false, height: 220 },
       });
       expect(store.getState().chat.current_thread_id).toBe("chat-a");
@@ -323,7 +323,7 @@ describe("App workspace restore", () => {
         panelsForced: undefined,
         liveEditsByChat: undefined,
         liveEditsDefault: undefined,
-        dock: { open: true, width: 280, section: "files" },
+        dock: { open: false, width: 280, section: "files" },
         drawer: { open: false, height: 220 },
       });
       expect(store.getState().tasksUI.openTasks).toEqual([
@@ -443,7 +443,7 @@ describe("App workspace restore", () => {
         panelsForced: undefined,
         liveEditsByChat: undefined,
         liveEditsDefault: undefined,
-        dock: { open: true, width: 280, section: "files" },
+        dock: { open: false, width: 280, section: "files" },
         drawer: { open: false, height: 220 },
       });
     });

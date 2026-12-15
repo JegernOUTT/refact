@@ -17,7 +17,12 @@ import {
   waitFor,
 } from "../../../utils/test-utils";
 import { server } from "../../../utils/mockServer";
-import { DOCK_MAX_WIDTH, setDockOpen, setDockSection } from "../workspaceSlice";
+import {
+  DOCK_MAX_WIDTH,
+  setDockOpen,
+  setDockSection,
+  workspaceSlice,
+} from "../workspaceSlice";
 import { updateConfig } from "../../Config/configSlice";
 import { activityTestConfig } from "../activitySse.fixture";
 import { Dock } from "./Dock";
@@ -26,6 +31,7 @@ import dockStyles from "./Dock.module.css";
 import type { BackgroundAgentSummary } from "../../../services/refact";
 import { openTab } from "../workspaceSlice";
 
+const workspace = workspaceSlice.reducer(undefined, setDockOpen(true));
 const originalMatchMedia = window.matchMedia;
 const dockCss = readFileSync(
   "src/features/Workspace/Dock/Dock.module.css",
@@ -76,7 +82,7 @@ describe("Dock", () => {
     ]);
     server.use(...bus.handlers);
     const view = render(<Dock />, {
-      preloadedState: { chat, config: activityTestConfig },
+      preloadedState: { workspace, chat, config: activityTestConfig },
     });
     try {
       view.store.dispatch(openTab(`chat:${chatId}`));
@@ -174,6 +180,7 @@ describe("Dock", () => {
     );
     const view = render(<Dock />, {
       preloadedState: {
+        workspace,
         chat,
         config: {
           host: "web",
@@ -229,7 +236,7 @@ describe("Dock", () => {
   it("clamps a persisted resize width to the dock maximum", () => {
     mockNarrow(false);
     stubFileTree();
-    const view = render(<Dock />);
+    const view = render(<Dock />, { preloadedState: { workspace } });
     const store = view.store;
 
     const dock = screen.getByTestId("workspace-dock");
@@ -257,7 +264,7 @@ describe("Dock", () => {
   it("clamps a persisted resize width to the dock minimum", () => {
     mockNarrow(false);
     stubFileTree();
-    const view = render(<Dock />);
+    const view = render(<Dock />, { preloadedState: { workspace } });
 
     const dock = screen.getByTestId("workspace-dock");
     vi.spyOn(dock, "getBoundingClientRect").mockReturnValue({
@@ -284,7 +291,7 @@ describe("Dock", () => {
   it("unmounts the wide dock once the collapse animation settles", async () => {
     mockNarrow(false);
     stubFileTree();
-    const view = render(<Dock />);
+    const view = render(<Dock />, { preloadedState: { workspace } });
 
     expect(screen.getByTestId("workspace-dock")).toBeInTheDocument();
     view.store.dispatch(setDockOpen(false));
@@ -306,7 +313,7 @@ describe("Dock", () => {
     ]);
     server.use(...bus.handlers);
     const view = render(<Dock />, {
-      preloadedState: { config: activityTestConfig },
+      preloadedState: { workspace, config: activityTestConfig },
     });
 
     view.store.dispatch(startEventBus());
@@ -353,6 +360,7 @@ describe("Dock", () => {
     stubFileTree();
     const view = render(<Dock />, {
       preloadedState: {
+        workspace,
         config: {
           host: "web",
           lspPort: 8001,
@@ -374,7 +382,7 @@ describe("Dock", () => {
   it("keeps agents and active chats available with no panel capabilities", async () => {
     mockNarrow(false);
     stubFileTree();
-    const view = render(<Dock />);
+    const view = render(<Dock />, { preloadedState: { workspace } });
     view.store.dispatch(
       updateConfig({
         capabilities: {
@@ -396,7 +404,7 @@ describe("Dock", () => {
   it("uses a Sheet on narrow viewports and follows explicit open state", async () => {
     mockNarrow(true);
     stubFileTree();
-    const view = render(<Dock />);
+    const view = render(<Dock />, { preloadedState: { workspace } });
     expect(await screen.findByRole("dialog")).toBeInTheDocument();
     view.store.dispatch(setDockOpen(false));
     await waitFor(() => expect(screen.queryByRole("dialog")).toBeNull());
@@ -406,6 +414,7 @@ describe("Dock", () => {
     mockNarrow(true);
     stubFileTree();
     const view = render(<Dock />);
+    expect(screen.queryByRole("dialog")).toBeNull();
     view.store.dispatch(setDockOpen(true));
     const close = await screen.findByRole("button", {
       name: "Close workspace panel",
@@ -423,6 +432,7 @@ describe("Dock", () => {
     mockNarrow(true);
     stubFileTree();
     const view = render(<Dock />);
+    expect(screen.queryByRole("dialog")).toBeNull();
     view.store.dispatch(setDockOpen(true));
     expect(await screen.findByRole("dialog")).toHaveClass(dockStyles.sheet);
     expect(document.querySelector(`.${sheetStyles.overlay}`)).toBeNull();

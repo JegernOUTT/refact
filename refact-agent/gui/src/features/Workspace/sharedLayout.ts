@@ -19,7 +19,12 @@ import {
   type NamedWorkspace,
 } from "./namedWorkspaces";
 import { sharedWorkspacesReceived } from "./sharedWorkspaceStatus";
-import { isAppSurface, isBrowserTabSurface, isChatSurface } from "./surfaceKey";
+import {
+  isAppSurface,
+  isBrowserTabSurface,
+  isChatSurface,
+  isFileSurface,
+} from "./surfaceKey";
 import {
   insertBrowserTabInWorkspace,
   selectBrowserWindows,
@@ -51,16 +56,33 @@ export const shareableSurface = (key: string) =>
   key === "buddy:home" ||
   /^file:(?:\/|[a-zA-Z]:[\\/])/u.test(key);
 
-const sharedByCaller = (key: string) =>
+export function isLocalWorkspaceFile(key: string, projectRoot: string) {
+  if (!isFileSurface(key)) return false;
+  const path = key.slice("file:".length).replace(/\\/gu, "/");
+  const prefix = projectRoot.endsWith("/") ? projectRoot : `${projectRoot}/`;
+  if (!projectRoot || !path.startsWith(prefix)) return true;
+  return path
+    .slice(prefix.length)
+    .split("/")
+    .some((part) => /^(?:\.refact|\.git|\.\.)$/iu.test(part));
+}
+
+const sharedByCaller = (key: string, projectRoot: string) =>
   shareableSurface(key) &&
+  !isLocalWorkspaceFile(key, projectRoot) &&
   (!isBrowserTabSurface(key) || getEventBusAccount() === null) &&
   (!isAppSurface(key) || canSubscribe("apps.views"));
 
 export function portableWorkspace(
   { id, name, layout }: NamedWorkspace,
+  projectRoot: string,
   previous?: SharedLayout,
 ): SharedWorkspace {
-  const projected = projectWorkspaceLayout(layout, sharedByCaller, previous);
+  const projected = projectWorkspaceLayout(
+    layout,
+    (key) => sharedByCaller(key, projectRoot),
+    previous,
+  );
   for (const [key, group] of Object.entries(projected.groups)) {
     if (!group) continue;
     let index = 0;
@@ -108,11 +130,12 @@ function chatIds(entries: NamedWorkspace[]) {
 
 function withLocalTabs(
   remote: SharedLayout,
+  projectRoot: string,
   local?: WorkspaceLayout,
 ): WorkspaceLayout {
   if (!local) return remote;
   const keys = [...surfaces(local)].filter(
-    (key) => !sharedByCaller(key) && !isBrowserTabSurface(key),
+    (key) => !sharedByCaller(key, projectRoot) && !isBrowserTabSurface(key),
   );
   const active = local.activeTabId
     ? local.groups[local.activeTabId]
@@ -158,6 +181,7 @@ export function receiveCatalog(
   state: RootState,
   records: SharedWorkspace[],
   keepLocal: ReadonlySet<string>,
+  projectRoot: string,
   previousCatalog: ReadonlyMap<string, SavedWorkspace>,
 ) {
   const local = selectNamedWorkspaces(state);
@@ -168,13 +192,15 @@ export function receiveCatalog(
     if (keepLocal.has(id)) return old ? [old] : [];
     const same =
       old &&
-      JSON.stringify(portableWorkspace(old, layout).layout) ===
+      JSON.stringify(portableWorkspace(old, projectRoot, layout).layout) ===
         JSON.stringify(layout);
     return [
       {
         id,
         name,
-        layout: same ? old.layout : withLocalTabs(layout, old?.layout),
+        layout: same
+          ? old.layout
+          : withLocalTabs(layout, projectRoot, old?.layout),
       },
     ];
   });

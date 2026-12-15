@@ -1,6 +1,7 @@
-import { createAction, createReducer } from "@reduxjs/toolkit";
+import { createAction, createReducer, createSelector } from "@reduxjs/toolkit";
 import type { RootState } from "../../app/store";
 import { accountChanged } from "../../services/refact/eventBus/account";
+import { DEFAULT_WORKSPACE_ID } from "./namedWorkspaces";
 import type { WorkspaceState } from "./workspaceSlice";
 
 export type SyncIssue = "load" | "save" | "conflict" | "denied";
@@ -31,7 +32,9 @@ export const workspaceSyncReducer = createReducer(initial, (builder) => {
     .addCase(workspaceSyncChanged, (_, action) => action.payload);
 });
 
-export const selectSharedWorkspaceIds = (state: RootState): readonly string[] =>
-  state.workspaceSync.savedIds;
+export const selectSharedWorkspaceIds = createSelector(
+  (state: RootState) => state.workspaceSync.savedIds,
+  (ids) => ids.filter((id) => id !== DEFAULT_WORKSPACE_ID),
+);
 export const selectWorkspaceSyncEnabled = (state: RootState) =>
   state.workspaceSync.enabled;

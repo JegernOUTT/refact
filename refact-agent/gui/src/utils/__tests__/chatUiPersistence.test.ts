@@ -451,7 +451,7 @@ describe("chatUiPersistence", () => {
       },
       panelsForced: undefined,
       liveEditsByChat: undefined,
-      dock: { open: true, width: 280, section: "files" },
+      dock: { open: false, width: 280, section: "files" },
       drawer: { open: true, height: 220 },
     });
   });
@@ -493,7 +493,7 @@ describe("chatUiPersistence", () => {
       panelsForced: undefined,
       liveEditsByChat: undefined,
       liveEditsDefault: undefined,
-      dock: { open: true, width: 280, section: "files" },
+      dock: { open: false, width: 280, section: "files" },
       drawer: { open: false, height: 220 },
     });
   });
@@ -536,7 +536,7 @@ describe("chatUiPersistence", () => {
       tabs: [chatSurface("chat-b")],
       activeTabId: chatSurface("chat-b"),
       groups: {},
-      dock: { open: true, width: 280, section: "files" },
+      dock: { open: false, width: 280, section: "files" },
       drawer: { open: false, height: 220 },
     });
   });
@@ -563,7 +563,7 @@ describe("chatUiPersistence", () => {
       tabs: [chatSurface("chat-b")],
       activeTabId: chatSurface("chat-b"),
       groups: {},
-      dock: { open: true, width: 280, section: "files" },
+      dock: { open: false, width: 280, section: "files" },
       drawer: { open: false, height: 220 },
     });
 
@@ -572,7 +572,7 @@ describe("chatUiPersistence", () => {
       tabs: [chatSurface("chat-b")],
       activeTabId: chatSurface("chat-b"),
       groups: {},
-      dock: { open: true, width: 280, section: "files" },
+      dock: { open: false, width: 280, section: "files" },
       drawer: { open: false, height: 220 },
     });
   });
@@ -609,7 +609,7 @@ describe("chatUiPersistence", () => {
       },
       panelsForced: undefined,
       liveEditsByChat: undefined,
-      dock: { open: true, width: 280, section: "files" },
+      dock: { open: false, width: 280, section: "files" },
       drawer: { open: false, height: 220 },
     });
   });
@@ -670,7 +670,7 @@ describe("chatUiPersistence", () => {
       },
       panelsForced: undefined,
       liveEditsByChat: undefined,
-      dock: { open: true, width: 280, section: "files" },
+      dock: { open: false, width: 280, section: "files" },
       drawer: { open: false, height: 220 },
     });
   });

@@ -5,14 +5,23 @@ import {
   accountChanged,
   setEventBusAccount,
 } from "../../services/refact/eventBus/account";
-import { setProjectStorageNamespace } from "../../utils/chatUiPersistence";
+import {
+  getProjectStorageNamespace,
+  setProjectStorageNamespace,
+} from "../../utils/chatUiPersistence";
+import { openLocalWorkspace } from "../../utils/contentRoutes";
 import { openRailApp } from "../Apps/appsSlice";
 import {
   applyChatEvent,
   createChatWithId,
   newOrdinaryChat,
 } from "../Chat/Thread";
+import {
+  selectCurrentThreadId,
+  selectOpenThreadIds,
+} from "../Chat/Thread/selectors";
 import { setCurrentProjectInfo } from "../Chat/currentProject";
+import { openFileInFilesPanel } from "./FilesPanel/filesPanelSlice";
 import {
   createWorkspace,
   removeWorkspace,
@@ -33,10 +42,14 @@ import {
   type WorkspaceApi,
 } from "./sharedWorkspaceApi";
 import { createWorkspaceSync } from "./sharedWorkspaceSync";
+import { workspaceRecovery } from "./workspaceRecovery";
 import {
   closePaneTab,
+  selectFocusedWorkspaceSurfaceKey,
   selectVisibleSurfaceKeys,
   selectVisibleThreadIds,
+  selectWorkspaceDock,
+  setDockOpen,
   showBrowserTabForChat,
   setDockWidth,
   splitPaneWithSurface,
@@ -123,10 +136,129 @@ afterEach(() => {
 });
 
 describe("shared workspaces", () => {
+  it("opens Default locally but not through the shared link opener, and saves a separate named copy", async () => {
+    const api = service(entry(), entry("team", "Team", "beta"));
+    const { store, sync } = client(api);
+    expect(await sync.open("team", () => false)).toBe(true);
+    expect(await sync.open("default", () => false)).toBe(false);
+    expect(selectActiveWorkspaceId(store.getState())).toBe("team");
+    store.dispatch(openLocalWorkspace("default"));
+    expect(selectVisibleThreadIds(store.getState())).toEqual(["alpha"]);
+    const copy = createWorkspace({ name: "Review", copy: true });
+    store.dispatch(openLocalWorkspace(copy));
+    await sync.save();
+    expect(api.data.get(copy.payload.id)).toEqual(
+      entry(copy.payload.id, "Review"),
+    );
+    store.dispatch(createChatWithId({ id: "extra" }));
+    await sync.save();
+    expect(api.data.get(copy.payload.id)?.revision).toBe(2);
+    expect(api.data.get("default")).toEqual(entry());
+  });
+
+  it("keeps drafts and artifacts without seeding personal Default from a shared cache", async () => {
+    const api = service(entry());
+    const a = client(api);
+    await a.sync.refresh();
+    a.store.dispatch(newOrdinaryChat());
+    const draft = selectCurrentThreadId(a.store.getState());
+    a.sync.stop();
+    api.data.clear();
+    setProjectStorageNamespace(undefined);
+    const b = client(api);
+    expect(selectOpenThreadIds(b.store.getState())).toContain("alpha");
+    await b.sync.refresh();
+    expect(selectOpenThreadIds(b.store.getState())).toEqual([draft]);
+    expect(api.save).not.toHaveBeenCalled();
+    const path =
+      "/project/alpha/.refact/trajectories/mine/python/mine/artifacts/report.html";
+    b.store.dispatch(openLocalWorkspace("default"));
+    b.store.dispatch(openFileInFilesPanel({ path }));
+    expect(selectFocusedWorkspaceSurfaceKey(b.store.getState())).toBe(
+      `file:${path}`,
+    );
+    api.data.set("team", entry("team", "Team", "beta"));
+    await b.sync.refresh();
+    expect(selectFocusedWorkspaceSurfaceKey(b.store.getState())).toBe(
+      `file:${path}`,
+    );
+    expect(api.save).not.toHaveBeenCalled();
+    b.store.dispatch(createChatWithId({ id: "mine" }));
+    await b.sync.save();
+    expect(api.data.get("default")?.layout.tabs).toEqual(["chat:mine"]);
+    expect(b.store.getState().workspaceSync.issue).toBeUndefined();
+  });
+
+  it("migrates a restricted user's private local Default once when personal sync becomes available", async () => {
+    setEventBusAccount({ id: "alice", role: "user" });
+    const api = service();
+    api.list.mockResolvedValueOnce({
+      workspaces: [],
+      defaultUnavailable: true,
+    });
+    const a = client(api);
+    await a.sync.refresh();
+    a.store.dispatch(createChatWithId({ id: "mine" }));
+    a.sync.stop();
+    setProjectStorageNamespace(undefined);
+    const b = client(api);
+    await b.sync.refresh();
+    expect(api.data.get("default")?.layout.tabs).toEqual(["chat:mine"]);
+    expect(api.save).toHaveBeenCalledTimes(1);
+    b.store.dispatch(createChatWithId({ id: "newer" }));
+    b.sync.stop();
+    setProjectStorageNamespace(undefined);
+    const c = client(api);
+    await c.sync.refresh();
+    expect(api.data.get("default")?.revision).toBe(2);
+    expect(selectOpenThreadIds(c.store.getState())).toContain("newer");
+    expect(c.store.getState().workspaceSync.issue).toBeUndefined();
+  });
+
+  it.each([true, false])(
+    "quarantines old Default edits without losing unrelated queued saves (existing: %s)",
+    async (existing) => {
+      const team = entry("team", "Team", "beta");
+      const api = service(entry(), team);
+      const a = client(api);
+      await a.sync.refresh();
+      a.sync.stop();
+      if (!existing) api.data.delete("default");
+      const key = `refact:workspace-edits:v1:${JSON.stringify([
+        getProjectStorageNamespace(),
+        "/",
+      ])}`;
+      const { id, name, layout } = entry("default", "Default", "legacy");
+      sessionStorage.setItem(
+        key,
+        JSON.stringify([
+          { base: existing ? entry() : null, local: { id, name, layout } },
+          {
+            base: team,
+            local: { id: "team", name: "Later", layout: team.layout },
+          },
+        ]),
+      );
+      setProjectStorageNamespace(undefined);
+      const b = client(api);
+      await b.sync.refresh();
+      expect(api.data.get("team")?.name).toBe("Later");
+      expect(JSON.stringify(api.save.mock.calls)).not.toContain("chat:legacy");
+      expect(selectOpenThreadIds(b.store.getState())).not.toContain("legacy");
+      expect(b.store.getState().workspaceSync.canSaveCopy).toBe(true);
+      expect(
+        [...workspaceRecovery("/").detached].map((e) => e.local?.layout.tabs),
+      ).toEqual([["chat:legacy"]]);
+      await b.sync.recover(true);
+      expect(b.store.getState().workspaceSync.issue).toBeUndefined();
+    },
+  );
+
   it("keeps the shared selection when the initial workspace draft is reselected", async () => {
     const api = service(entry());
     const { store, sync } = client(api);
-    await sync.open("default", () => false);
+    await sync.refresh();
+    store.dispatch(openLocalWorkspace("default"));
     const workspace = createWorkspace({ name: "Team" });
     store.dispatch(workspace);
     const draft = store.getState().chat.current_thread_id;
@@ -187,6 +319,111 @@ describe("shared workspaces", () => {
     },
   );
 
+  it("keeps a chat artifact open in Default without saving its private path or creating a draft", async () => {
+    const api = service(entry());
+    const { store, sync } = client(api);
+    await sync.refresh();
+    store.dispatch(openLocalWorkspace("default"));
+    store.dispatch(setDockOpen(false));
+    const path =
+      "/project/alpha/.refact/trajectories/alpha/python/alpha/artifacts/report.html";
+    api.save.mockRejectedValueOnce(new WorkspaceRequestError(403));
+    store.dispatch(openFileInFilesPanel({ path }));
+    await sync.save();
+
+    const state = store.getState();
+    expect(selectFocusedWorkspaceSurfaceKey(state)).toBe(`file:${path}`);
+    expect(selectCurrentThreadId(state)).toBe("alpha");
+    expect(selectOpenThreadIds(state)).toEqual(["alpha"]);
+    expect(selectWorkspaceDock(state).open).toBe(false);
+    expect(state.workspaceSync.issue).toBeUndefined();
+    expect(api.save).not.toHaveBeenCalled();
+  });
+
+  it("keeps Windows artifact paths local without hiding similarly named project directories", () => {
+    const project = "C:/Work/project/";
+    const file = String.raw`file:C:\Work\project\.refactor\report.md`;
+    const artifact = String.raw`file:C:\Work\project\.REFACT\trajectories\alpha\python\alpha\artifacts\report.md`;
+    const { layout } = portableWorkspace(
+      {
+        id: "default",
+        name: "Default",
+        layout: { tabs: [file, artifact], activeTabId: artifact, groups: {} },
+      },
+      project,
+    );
+    expect(layout).toEqual({ tabs: [file], activeTabId: file, groups: {} });
+  });
+
+  it("shares project files but keeps local files selected across a peer update", async () => {
+    const api = service(entry());
+    const { store, sync } = client(api);
+    await sync.refresh();
+    store.dispatch(openLocalWorkspace("default"));
+    const projectFile = "/project/alpha/artifacts/.gitignore";
+    store.dispatch(openFileInFilesPanel({ path: projectFile }));
+    const artifact =
+      "/project/alpha/.refact/tasks/one/python/child/artifacts/plot.png";
+    const local = [
+      "/project/alpha/.git/config",
+      "/project/alpha-other/report.html",
+      artifact,
+    ];
+    for (const path of local) store.dispatch(openFileInFilesPanel({ path }));
+    await sync.save();
+    const saved = api.data.get("default");
+    expect(saved?.layout.groups["chat:alpha"]?.root).toMatchObject({
+      tabIds: ["chat:alpha", `file:${projectFile}`],
+      activeTabId: `file:${projectFile}`,
+    });
+    api.data.set("default", { ...entry(), revision: 3 });
+    await sync.refresh();
+    expect(selectFocusedWorkspaceSurfaceKey(store.getState())).toBe(
+      `file:${artifact}`,
+    );
+    expect(api.save).toHaveBeenCalledTimes(1);
+  });
+
+  it.each([false, true])(
+    "recovers old artifact denials without discarding other layout edits (mixed: %s)",
+    async (mixed) => {
+      const api = service(entry(), entry("team", "Review", "beta"));
+      const first = client(api);
+      await first.sync.refresh();
+      first.sync.stop();
+      const pending = workspaceRecovery("/");
+      const { id, name, layout } = entry("team", "Review", "beta");
+      const root = layout.groups["chat:beta"]?.root;
+      if (root?.kind !== "leaf") throw new Error("Missing chat pane");
+      const artifact =
+        "file:/project/alpha/.refact/trajectories/beta/python/beta/artifacts/a.html";
+      root.tabIds.push(artifact);
+      root.activeTabId = artifact;
+      pending.detached.add({
+        base: entry(id, name, "beta"),
+        local: { id, name: mixed ? "Edited" : name, layout },
+        blocked: "denied",
+      });
+      expect(pending.persist()).toBe(true);
+      const { store, sync } = client(api);
+      await sync.refresh();
+      expect(api.save).not.toHaveBeenCalled();
+      expect(store.getState().workspaceSync.issue).toBe(
+        mixed ? "denied" : undefined,
+      );
+      if (mixed) {
+        await sync.saveCopy();
+        expect(api.save).toHaveBeenCalledExactlyOnceWith(
+          expect.objectContaining({
+            name: "Edited (copy)",
+            layout: entry(id, name, "beta").layout,
+          }),
+          0,
+        );
+      }
+    },
+  );
+
   const bindingId = "22222222-2222-4222-8222-222222222222";
   const appId = "11111111-1111-4111-8111-111111111111";
   const appKey = `app:${bindingId}`;
@@ -223,7 +460,8 @@ describe("shared workspaces", () => {
         store.dispatch(createChatWithId({ id: "alpha" }));
         store.dispatch(appSnapshot());
       }
-      await sync.open("default", () => false);
+      await sync.refresh();
+      store.dispatch(openLocalWorkspace("default"));
       if (first === "catalog") store.dispatch(appSnapshot());
       expect(store.getState().apps.views[appKey]).toMatchObject({
         chatId: "alpha",
@@ -252,7 +490,8 @@ describe("shared workspaces", () => {
           ? service(entry(), entry("team", "Team"))
           : service(entry());
       const { store, sync } = client(api);
-      await sync.open("default", () => false);
+      await sync.refresh();
+      store.dispatch(openLocalWorkspace("default"));
       store.dispatch(appSnapshot(kind !== "unpinned"));
       expect(store.getState().apps.views[appKey]?.chatId).toBe("alpha");
       expect(selectVisibleSurfaceKeys(store.getState())).toEqual([
@@ -281,7 +520,8 @@ describe("shared workspaces", () => {
       };
       const api = service(saved);
       const { store, sync } = client(api);
-      await sync.open("default", () => false);
+      await sync.refresh();
+      store.dispatch(openLocalWorkspace("default"));
       if (timing === "remote after") store.dispatch(appSnapshot());
       expect(store.getState().workspace.groups["chat:alpha"]).toEqual(group);
       if (timing === "local before") {
@@ -362,7 +602,8 @@ describe("shared workspaces", () => {
     };
     const api = service(saved);
     const { store, sync } = client(api);
-    await sync.open("default", () => false);
+    await sync.refresh();
+    store.dispatch(openLocalWorkspace("default"));
     store.dispatch(appSnapshot());
     expect(selectVisibleSurfaceKeys(store.getState())).toEqual([
       "chat:alpha",
@@ -381,7 +622,8 @@ describe("shared workspaces", () => {
   it("still saves the host's browser layout", async () => {
     const api = service(entry());
     const { store, sync } = client(api);
-    await sync.open("default", () => false);
+    await sync.refresh();
+    store.dispatch(openLocalWorkspace("default"));
     store.dispatch(showBrowserTabForChat({ chatId: "alpha", tabId: "tab-a" }));
     await sync.save();
     expect(
@@ -790,7 +1032,10 @@ describe("shared workspaces", () => {
         surfaceKey: "chat:beta",
       }),
     );
-    const local = portableWorkspace(selectNamedWorkspaces(store.getState())[0]);
+    const local = portableWorkspace(
+      selectNamedWorkspaces(store.getState())[0],
+      "/project/alpha",
+    );
     expect(local.layout.groups["chat:alpha"]?.root.kind).toBe("split");
     vi.spyOn(globalThis, "fetch").mockResolvedValueOnce(
       new Response(JSON.stringify({ workspaces: [{ ...local, revision: 2 }] })),
@@ -828,6 +1073,7 @@ describe("shared workspaces", () => {
     );
     const remote = portableWorkspace(
       selectNamedWorkspaces(store.getState())[0],
+      "/project/import",
     );
     expect(JSON.stringify(remote)).not.toMatch(
       /draft:|Private title|"id":"root|dock|liveEdits/,

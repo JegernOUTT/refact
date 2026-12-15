@@ -15,7 +15,7 @@ use super::layout::{valid_id, Object};
 const CATALOG: &str = "workspaces.json";
 const LOCK: &str = "workspaces.json.lock";
 const MAX_CATALOG_BYTES: usize = 32 * 1024 * 1024;
-const VERSION: u32 = 1;
+const VERSION: u32 = 2;
 
 #[derive(Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
@@ -46,7 +46,8 @@ impl Catalog {
     fn validate(&self) -> bool {
         let mut ids = BTreeSet::new();
         let mut names = BTreeSet::new();
-        self.version == VERSION
+        let mut defaults = BTreeSet::new();
+        matches!(self.version, 1 | VERSION)
             && self
                 .retired
                 .iter()
@@ -57,9 +58,12 @@ impl Catalog {
                     && valid_name(&row.id, &row.name)
                     && (1..=MAX_REVISION).contains(&row.revision)
                     && !self.retired.contains(&row.id)
-                    && ids.insert(row.id.as_str())
-                    && names.insert(row.name.to_lowercase())
                     && record.creator.as_deref().is_none_or(valid_id)
+                    && if self.version == VERSION && row.id == DEFAULT_ID {
+                        defaults.insert(record.creator.as_deref())
+                    } else {
+                        ids.insert(row.id.as_str()) && names.insert(row.name.to_lowercase())
+                    }
             })
     }
 }
@@ -131,11 +135,13 @@ fn read(folder: &Dir) -> io::Result<Catalog> {
     if bytes.len() > MAX_CATALOG_BYTES {
         return Err(invalid());
     }
-    let Object(catalog): Object<Catalog> =
+    let Object(mut catalog): Object<Catalog> =
         serde_json::from_slice(&bytes).map_err(io::Error::other)?;
     if !catalog.validate() {
         return Err(invalid());
     }
+    // A v1 Default belongs only to its recorded creator (None is the single-user host).
+    catalog.version = VERSION;
     Ok(catalog)
 }
 

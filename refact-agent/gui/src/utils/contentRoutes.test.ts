@@ -20,7 +20,6 @@ describe("content routes", () => {
   it.each<ContentRoute>([
     { type: "chat", id: "chat-1" },
     { type: "task", id: "task_1", cardId: "T-2" },
-    { type: "workspace", id: "default" },
     { type: "workspace", id: "workspace_QA-3" },
     { type: "file", path: "/workspace/my file #1?.ts" },
     { type: "file", path: "C:\\work\\日本語.ts" },
@@ -37,6 +36,8 @@ describe("content routes", () => {
     "#/chat/a/b",
     "#/task/a/chat/b",
     "#/workspace/",
+    "#/workspace/default",
+    "#/workspace/%64efault",
     "#/workspace/default/card/T-1",
     "#/workspace/%2Fdefault",
     "#/workspace/draft%3Afoo",
@@ -59,6 +60,13 @@ describe("content routes", () => {
     expect(routeFromContentLink("https://evil.example/#/chat/a")).toBeNull();
     expect(routeFromContentLink("/?token=secret#/chat/a")).toBeNull();
   });
+  it("never creates or resolves a link to the personal Default", () => {
+    const route = { type: "workspace", id: "default" } as const;
+    expect(buildContentRoute(route)).toBe("");
+    expect(contentRouteHref(route)).toBe("");
+    expect(routeFromContentLink("#/workspace/default")).toBeNull();
+    expect(routeFromContentLink("/#/workspace/%64efault")).toBeNull();
+  });
   it("uses the project mount for workspace links without accepting credentials or other routes", () => {
     const { origin, host, protocol } = window.location;
     window.history.replaceState(
@@ -66,16 +74,16 @@ describe("content routes", () => {
       "",
       "/p/project-a/?token=secret&apiKey=private#/chat/current",
     );
-    const route = { type: "workspace", id: "default" } as const;
-    const href = "/p/project-a/#/workspace/default";
+    const route = { type: "workspace", id: "review" } as const;
+    const href = "/p/project-a/#/workspace/review";
     expect(contentRouteHref(route)).toBe(href);
-    expect(contentRouteHref(route, "/")).toBe("/#/workspace/default");
+    expect(contentRouteHref(route, "/")).toBe("/#/workspace/review");
     expect(contentRouteHref(route, "/p/project-a/?token=secret")).toBe("");
     expect(routeFromContentLink(`${origin}${href}`)).toEqual(route);
     for (const link of [
       `${protocol}//name:password@${host}${href}`,
-      "/p/other/#/workspace/default",
-      "/p/project-a/?token=secret#/workspace/default",
+      "/p/other/#/workspace/review",
+      "/p/project-a/?token=secret#/workspace/review",
       "/p/project-a/#/sign-in",
       "/p/project-a/#/invite/test-code",
       "/p/project-a/#/reset/test-code",

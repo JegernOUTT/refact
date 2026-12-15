@@ -9,6 +9,7 @@ import {
 } from "../features/Pages/pagesSlice";
 import {
   createWorkspace,
+  DEFAULT_WORKSPACE_ID,
   selectActiveWorkspaceId,
   switchWorkspace,
 } from "../features/Workspace/namedWorkspaces";
@@ -74,7 +75,11 @@ export function parseContentRoute(hash: string): ContentRoute | null {
       return validPath(filePath) ? { type: "file", path: filePath } : null;
     }
     const id = decodeURIComponent(parts[1] ?? "");
-    if (!validId(id)) return null;
+    if (
+      !validId(id) ||
+      (parts[0] === "workspace" && id === DEFAULT_WORKSPACE_ID)
+    )
+      return null;
     if (
       parts.length === 2 &&
       (parts[0] === "chat" || parts[0] === "app" || parts[0] === "workspace")

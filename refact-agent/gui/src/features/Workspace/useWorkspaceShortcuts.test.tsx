@@ -29,6 +29,7 @@ import {
 
 function renderShortcuts() {
   const store = setUpStore();
+  store.dispatch(setDockOpen(true));
   store.dispatch(createChatWithId({ id: "chat-a" }));
   store.dispatch(openTab(makeSurfaceKey("chat", "chat-a")));
   const wrapper = ({ children }: { children: ReactNode }) => (

@@ -148,7 +148,7 @@ export const DRAWER_MIN_HEIGHT = 160;
 export const DRAWER_DEFAULT_HEIGHT = 220;
 
 export const DEFAULT_WORKSPACE_DOCK: WorkspaceDockState = {
-  open: true,
+  open: false,
   width: DOCK_DEFAULT_WIDTH,
   section: "files",
 };

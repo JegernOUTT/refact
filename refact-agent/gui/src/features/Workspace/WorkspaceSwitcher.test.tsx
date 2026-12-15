@@ -21,7 +21,7 @@ afterEach(() => {
 });
 
 describe("WorkspaceSwitcher", () => {
-  it("offers one icon-only copy control per saved rail row and copies the project URL without credentials", async () => {
+  it("offers one icon-only copy control per saved named rail row and copies the project URL without credentials", async () => {
     window.history.replaceState(
       null,
       "",
@@ -42,21 +42,24 @@ describe("WorkspaceSwitcher", () => {
     await user.click(button("Workspaces"));
     expect(
       screen.getAllByRole("button", { name: /^Copy workspace link for / }),
-    ).toHaveLength(2);
+    ).toHaveLength(1);
     expect(
       screen.queryByRole("button", {
         name: "Copy workspace link for Local only",
       }),
     ).toBeNull();
-    const copyDefault = button("Copy workspace link for Default");
-    expect(copyDefault).toHaveTextContent(/^$/u);
-    await user.click(copyDefault);
+    expect(
+      screen.queryByRole("button", { name: "Copy workspace link for Default" }),
+    ).toBeNull();
+    const copyReview = button("Copy workspace link for Review");
+    expect(copyReview).toHaveTextContent(/^$/u);
+    await user.click(copyReview);
     expect(await screen.findByText("Workspace link copied.")).toHaveAttribute(
       "role",
       "status",
     );
     expect(writeText).toHaveBeenCalledExactlyOnceWith(
-      `${window.location.origin}/p/project-a/#/workspace/default`,
+      `${window.location.origin}/p/project-a/#/workspace/${review.payload.id}`,
     );
     expect(selectActiveWorkspaceId(store.getState())).not.toBe("default");
     expect(window.location.hash).toBe("#/chat/current");
@@ -64,27 +67,37 @@ describe("WorkspaceSwitcher", () => {
 
   it("provides a selectable clean URL when copying is denied", async () => {
     const store = setUpStore();
+    const review = createWorkspace({ name: "Review" });
+    store.dispatch(review);
     store.dispatch(
-      workspaceSyncChanged({ enabled: true, savedIds: ["default"] }),
+      workspaceSyncChanged({
+        enabled: true,
+        savedIds: ["default", review.payload.id],
+      }),
     );
     const { user } = render(<WorkspaceSwitcher placement="rail" />, { store });
     vi.spyOn(navigator.clipboard, "writeText").mockRejectedValue(
       new Error("Clipboard unavailable"),
     );
     await user.click(button("Workspaces"));
-    await user.click(button("Copy workspace link for Default"));
+    await user.click(button("Copy workspace link for Review"));
     expect(await screen.findByRole("alert")).toHaveTextContent(
       "Clipboard unavailable. Copy the link manually.",
     );
     expect(screen.getByRole("textbox", { name: "Workspace link" })).toHaveValue(
-      `${window.location.origin}/#/workspace/default`,
+      `${window.location.origin}/#/workspace/${review.payload.id}`,
     );
   });
 
   it("never offers workspace link copy on Home or on IDE hosts", async () => {
     const store = setUpStore();
+    const review = createWorkspace({ name: "Review" });
+    store.dispatch(review);
     store.dispatch(
-      workspaceSyncChanged({ enabled: true, savedIds: ["default"] }),
+      workspaceSyncChanged({
+        enabled: true,
+        savedIds: ["default", review.payload.id],
+      }),
     );
     const home = render(<WorkspaceSwitcher placement="home" />, { store });
     expect(

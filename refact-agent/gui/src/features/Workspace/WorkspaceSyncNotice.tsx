@@ -4,7 +4,7 @@ import styles from "./WorkspaceSyncNotice.module.css";
 
 const messages: Record<SyncIssue, string> = {
   conflict:
-    "The shared workspace changed or its name is taken. Your edit wasn’t saved.",
+    "The workspace changed or its name is taken. Your edit wasn’t saved.",
   denied:
     "This workspace is unavailable or you don’t have permission to save this change.",
   load: "Couldn’t load shared workspaces. Changes aren’t syncing.",
@@ -31,7 +31,7 @@ export function WorkspaceSyncNotice({
       </span>
       {saveCopy && (
         <Button size="sm" variant="soft" onClick={saveCopy}>
-          Save as a copy
+          Save as a shareable copy
         </Button>
       )}
       <Button size="sm" variant="plain" onClick={() => recover(discard)}>

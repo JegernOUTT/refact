@@ -6,7 +6,7 @@ use axum::http::{header, HeaderMap, StatusCode};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, put};
 use axum::{Extension, Json, Router};
-use refact_runtime_api::caller::{AccountRole, Caller};
+use refact_runtime_api::caller::MultiUserMode;
 use serde::{Deserialize, Deserializer, Serialize};
 use sha2::{Digest, Sha256};
 
@@ -82,9 +82,17 @@ fn is_false(value: &bool) -> bool {
     !value
 }
 
-fn is_admin(identity: &RequestIdentity) -> bool {
-    matches!(&identity.caller, Caller::Owner)
-        || matches!(&identity.caller, Caller::Account(a) if a.role == AccountRole::Admin)
+fn workspace_owner(identity: &RequestIdentity) -> Result<Option<&str>, StatusCode> {
+    match identity.mode {
+        MultiUserMode::Off => Ok(None),
+        MultiUserMode::On => Ok(Some(identity.account().ok_or(DENIED)?.id().as_str())),
+    }
+}
+
+impl Record {
+    fn in_catalog_for(&self, owner: Option<&str>) -> bool {
+        self.workspace.0.id != DEFAULT_ID || self.creator.as_deref() == owner
+    }
 }
 
 fn valid_name(id: &str, name: &str) -> bool {
@@ -178,8 +186,9 @@ async fn list(
     headers: HeaderMap,
 ) -> Result<Response, StatusCode> {
     let root = identity.root.clone().ok_or(DENIED)?;
+    let owner = workspace_owner(&identity)?;
     let Catalog {
-        records, ..
+        mut records, ..
     } = tokio::task::spawn_blocking({
         let root = root.clone();
         move || store::snapshot(&root)
@@ -187,22 +196,15 @@ async fn list(
     .await
     .map_err(unavailable)?
     .map_err(unavailable)?;
+    records.retain(|Object(record)| record.in_catalog_for(owner));
     let references = records
         .iter()
-        .map(|Object(record)| {
-            record
-                .workspace
-                .0
-                .layout
-                .0
-                .references()
-                .ok_or(StatusCode::SERVICE_UNAVAILABLE)
-        })
+        .map(|Object(record)| refs(record))
         .collect::<Result<Vec<_>, _>>()?;
     let scope = Scope::load(&app, &identity, &root, &references, false).await?;
     let mut listing = Listing {
         workspaces: Vec::new(),
-        default_unavailable: !is_admin(&identity),
+        default_unavailable: false,
     };
     for (Object(record), refs) in records.iter().zip(&references) {
         let scope_for_record = record_scope(record, refs);
@@ -227,8 +229,11 @@ async fn list(
     }
     revalidate(&app, &identity).await?;
     let mut hash = Sha256::new();
-    hash.update(b"refact-workspaces-v1\0");
+    hash.update(b"refact-workspaces-v2\0");
     hash.update(identity.principal_id());
+    hash.update([0]);
+    hash.update(owner.unwrap_or_default());
+    hash.update([0]);
     if let Some(project) = &identity.project {
         hash.update(project.as_str());
     }
@@ -296,12 +301,13 @@ async fn save(
     if !valid_id(&id) || !valid_name(&id, &name) || revision > MAX_REVISION {
         return Err(BAD_REQUEST);
     }
+    let owner = workspace_owner(&identity)?;
     let proposed_refs = layout.0.references().ok_or(BAD_REQUEST)?;
     let (locker, mut catalog) = locked(&identity).await?;
     let index = catalog
         .records
         .iter()
-        .position(|row| row.0.workspace.0.id == id);
+        .position(|Object(row)| row.workspace.0.id == id && row.in_catalog_for(owner));
     let current = index.map(|index| &catalog.records[index].0);
     let old_refs = current.map(refs).transpose()?;
     let root = identity.root.as_deref().ok_or(DENIED)?;
@@ -310,7 +316,7 @@ async fn save(
         &identity,
         root,
         old_refs.iter().chain([&proposed_refs]),
-        current.is_some(),
+        current.is_some() && id != DEFAULT_ID,
     )
     .await?;
     let old_scope = current
@@ -323,17 +329,7 @@ async fn save(
     if !matches_revision || catalog.retired.contains(&id) || revision == MAX_REVISION {
         return Err(CONFLICT);
     }
-    if id == DEFAULT_ID && revision == 0 && !is_admin(&identity) {
-        return Err(DENIED);
-    }
-    let creator = current.map_or_else(
-        || {
-            identity
-                .account()
-                .map(|actor| actor.id().as_str().to_owned())
-        },
-        |row| row.creator.clone(),
-    );
+    let creator = current.map_or_else(|| owner.map(str::to_owned), |row| row.creator.clone());
     let next = Record {
         workspace: Object(Workspace {
             id,
@@ -354,11 +350,12 @@ async fn save(
         require_projection(record, refs, &scope, projection.as_deref())?;
     }
     let name_key = next.workspace.0.name.to_lowercase();
-    if catalog
-        .records
-        .iter()
-        .enumerate()
-        .any(|(i, row)| Some(i) != index && row.0.workspace.0.name.to_lowercase() == name_key)
+    if next.workspace.0.id != DEFAULT_ID
+        && catalog
+            .records
+            .iter()
+            .enumerate()
+            .any(|(i, row)| Some(i) != index && row.0.workspace.0.name.to_lowercase() == name_key)
     {
         return Err(CONFLICT);
     }

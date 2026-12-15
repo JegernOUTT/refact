@@ -280,6 +280,24 @@ they grant different things and are revoked differently.
   An empty selection lets a member start new work without opening existing chats or tasks.
   Each project stores its named grants in `.refact/access.json`.
 
+### Personal and named workspaces
+
+**Default** is private to one account in one project. Its saved layout follows you
+across browsers. The host and the first admin use the same account; other admins
+and people with **Everything** access do not see that layout. There is no link
+for Default. A chat or file address opens that item, not the whole layout.
+Unsent drafts, chat artifacts and the rail's open state stay local.
+
+To share a layout, choose **Workspaces → Save layout as…** and name the copy.
+The copy is a separate workspace. People who already have the required access
+can see and edit it, even before you send them its link. Copying a workspace
+link grants no access. Changes to the copy do not rearrange Default.
+
+On upgrade, the old project-wide Default stays with its recorded creator. A
+Default without an account stays with the single-user host while the mode is off.
+Other accounts start with their own layout. The project catalog upgrades on the
+next successful write; older engines cannot read the new format.
+
 ### Public links
 
 - A public link is a bearer secret. Treat it like a password: anyone who has

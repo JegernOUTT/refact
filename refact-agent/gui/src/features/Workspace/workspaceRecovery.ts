@@ -17,6 +17,7 @@ const pendingEdit = z
     local: workspaceRecord.refine(validWorkspace).nullable(),
     blocked: z.enum(["conflict", "denied"]).optional(),
     detached: z.boolean().optional(),
+    personal: z.literal(true).optional(),
   })
   .strict();
 export type PendingEdit = {
@@ -49,7 +50,12 @@ export function workspaceRecovery(scope: string) {
               (!local && id === DEFAULT_WORKSPACE_ID)
             )
               continue;
-            if (parsed.data.detached && parsed.data.blocked)
+            if (id === DEFAULT_WORKSPACE_ID && !parsed.data.personal)
+              detached.add({
+                ...parsed.data,
+                blocked: parsed.data.blocked ?? "conflict",
+              });
+            else if (parsed.data.detached && parsed.data.blocked)
               detached.add(parsed.data);
             else edits.set(id, parsed.data);
           }
@@ -66,7 +72,9 @@ export function workspaceRecovery(scope: string) {
         sessionStorage.setItem(
           key,
           JSON.stringify([
-            ...edits.values(),
+            ...[...edits].map(([id, edit]) =>
+              id === DEFAULT_WORKSPACE_ID ? { ...edit, personal: true } : edit,
+            ),
             ...[...detached].map((edit) => ({ ...edit, detached: true })),
           ]),
         );

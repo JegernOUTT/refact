@@ -117,6 +117,19 @@ function updateAgent(
 }
 
 describe("WorkspaceShell", () => {
+  it("starts with just the rail and toggles Files only on request", async () => {
+    const store = createStore();
+    goTo(store, { name: "chat" });
+    const { user } = renderShell(store);
+    const files = screen.getByRole("button", { name: "Files" });
+    expect(files).toHaveAttribute("aria-pressed", "false");
+    expect(screen.queryByLabelText("Workspace dock")).not.toBeInTheDocument();
+    await user.click(files);
+    expect(screen.getByLabelText("Workspace dock")).toBeVisible();
+    await user.click(files);
+    expect(files).toHaveAttribute("aria-pressed", "false");
+  });
+
   it.each(["files", "agents"] as const)(
     "keeps the closed %s dock closed when agents start and finish",
     (section) => {
@@ -220,6 +233,7 @@ describe("WorkspaceShell", () => {
           capabilities: { filesPanel: false, gitPanel: false },
         }),
       );
+      store.dispatch(setDockOpen(true));
       const width = store.getState().workspace.dock?.width;
       const view = renderShell(store);
       expect(store.getState().workspace.dock?.open).toBe(false);
@@ -244,6 +258,7 @@ describe("WorkspaceShell", () => {
   ] as const)("renders one rail and dock on the $name page", (page) => {
     const store = createStore();
     goTo(store, page);
+    store.dispatch(setDockOpen(true));
     renderShell(store);
 
     expect(
@@ -256,6 +271,7 @@ describe("WorkspaceShell", () => {
     const store = createStore();
     goTo(store, { name: "chat" });
     store.dispatch(setDockSection("agents"));
+    store.dispatch(setDockOpen(true));
     const view = renderShell(store);
     const dock = screen.getByLabelText("Workspace dock");
     const rail = screen.getByRole("navigation", { name: "Workspace sections" });

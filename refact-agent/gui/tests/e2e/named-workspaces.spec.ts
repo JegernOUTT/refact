@@ -425,13 +425,32 @@ test("one workspace URL opens the same editable split in two independent browser
   await setup(page);
   await page.goto(`${mount}?token=not-for-copying`);
   await button(page, "Default, 3 chats").click();
-  await expect(page).toHaveURL(/#\/workspace\/default$/);
+  await expect(page).toHaveURL(/#\/chat\/sample-0$/);
   await button(page, "Workspaces").click();
+  await expect(button(page, "Copy workspace link for Default")).toHaveCount(0);
   await button(page, "Save layout as…").click();
   await page.getByLabel("Workspace name").fill("Checkout review");
   await button(page, "Save").click();
   await expect(page).toHaveURL(/#\/workspace\/(?!default$)[\w-]+$/);
   const id = new URL(page.url()).hash.split("/").at(-1)!;
+  await page.goBack();
+  await expect(page).toHaveURL(/#\/chat\/sample-0$/);
+  await button(page, "Workspaces").click();
+  await expect(button(page, "Default, 3 chats")).toHaveAttribute(
+    "aria-current",
+    "true",
+  );
+  await page.keyboard.press("Escape");
+  await page.goForward();
+  await expect(page).toHaveURL(
+    new URL(`${mount}#/workspace/${id}`, baseURL).href,
+  );
+  await button(page, "Workspaces").click();
+  await expect(button(page, "Checkout review, 3 chats")).toHaveAttribute(
+    "aria-current",
+    "true",
+  );
+  await page.keyboard.press("Escape");
   await splitChat(page, "Review API changes", "Checkout flow", "right");
   await expect
     .poll(() => JSON.stringify(saved.get(id)?.layout))

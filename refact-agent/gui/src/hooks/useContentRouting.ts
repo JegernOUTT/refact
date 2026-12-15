@@ -24,6 +24,7 @@ import {
 import {
   DEFAULT_WORKSPACE_ID,
   selectActiveWorkspaceId,
+  switchWorkspace,
 } from "../features/Workspace/namedWorkspaces";
 import { selectWorkspaceSyncEnabled } from "../features/Workspace/sharedWorkspaceStatus";
 import { useAppSelector } from "./useAppSelector";
@@ -129,6 +130,14 @@ function navigationSource(state: ReturnType<AppStore["getState"]>) {
   ] as const;
 }
 
+function contentHistoryState(personal: boolean) {
+  const state: unknown = window.history.state;
+  return {
+    ...(state && typeof state === "object" ? state : {}),
+    refactDefault: personal,
+  };
+}
+
 function readLocation() {
   const route = parseContentRoute(window.location.hash);
   if (window.location.hash) return route;
@@ -151,6 +160,7 @@ export function useContentRouting(
   const [request, setRequest] = useState(() => ({
     route: readLocation(),
     revision: 0,
+    personal: false,
   }));
   const [initialTarget] = useState(
     () =>
@@ -191,13 +201,7 @@ export function useContentRouting(
   const activeWorkspaceId = useAppSelector(selectActiveWorkspaceId);
   const savedWorkspaceId = useAppSelector(selectWorkspaceRouteId);
   const canSaveWorkspace = useAppSelector(
-    (state) =>
-      selectWorkspaceSyncEnabled(state) &&
-      !state.workspaceSync.issue &&
-      !(
-        selectActiveWorkspaceId(state) === DEFAULT_WORKSPACE_ID &&
-        state.workspaceSync.defaultUnavailable
-      ),
+    (state) => selectWorkspaceSyncEnabled(state) && !state.workspaceSync.issue,
   );
   const inWorkspace = useAppSelector(
     (state) => state.pages.at(-1)?.name === "chat",
@@ -241,14 +245,25 @@ export function useContentRouting(
   useEffect(() => {
     if (!enabled) return;
     lastLocation.current = window.location.href;
-    const onLocation = () => {
+    const onLocation = (event: Event) => {
       if (lastLocation.current === window.location.href) return;
       lastLocation.current = window.location.href;
       revision.current += 1;
       endWait.current(true);
       suppress.current = true;
       setApplying(!isReservedContentHash(window.location.hash));
-      setRequest({ route: readLocation(), revision: revision.current });
+      const state: unknown =
+        event instanceof PopStateEvent ? event.state : null;
+      const personal =
+        state !== null &&
+        typeof state === "object" &&
+        "refactDefault" in state &&
+        state.refactDefault === true;
+      setRequest({
+        route: readLocation(),
+        revision: revision.current,
+        personal,
+      });
     };
     window.addEventListener("popstate", onLocation);
     window.addEventListener("hashchange", onLocation);
@@ -311,6 +326,14 @@ export function useContentRouting(
       let superseded = false;
       let reason: string | null = null;
       setFailure(null);
+      const personal =
+        request.personal &&
+        (route ? route.type !== "workspace" : !window.location.hash);
+      if (personal) {
+        store.dispatch(switchWorkspace(DEFAULT_WORKSPACE_ID));
+        if (store.getState().pages.at(-1)?.name !== "chat")
+          store.dispatch(push({ name: "chat" }));
+      }
       const focused = selectContentRoute(store.getState());
       if (route?.type === "workspace") {
         const sourcePage = store.getState().pages;
@@ -403,7 +426,7 @@ export function useContentRouting(
           };
         }
       } else if (!window.location.hash) {
-        if (request.revision !== 0 && !fromChatQuery)
+        if (request.revision !== 0 && !fromChatQuery && !personal)
           store.dispatch(popBackTo({ name: "history" }));
         opened = true;
       }
@@ -441,7 +464,10 @@ export function useContentRouting(
         );
       else if (canonical)
         window.history.replaceState(
-          window.history.state,
+          contentHistoryState(
+            state.pages.at(-1)?.name === "chat" &&
+              selectActiveWorkspaceId(state) === DEFAULT_WORKSPACE_ID,
+          ),
           "",
           `${window.location.pathname}${canonical}`,
         );
@@ -496,9 +522,12 @@ export function useContentRouting(
     )
       return;
     if (lastWritten.current === routeHash) return;
-    if (window.location.hash)
-      window.history.pushState(window.history.state, "", href);
-    else window.history.replaceState(window.history.state, "", href);
+    const historyState = contentHistoryState(
+      inWorkspace && activeWorkspaceId === DEFAULT_WORKSPACE_ID,
+    );
+    if (window.location.hash || workspaceHref)
+      window.history.pushState(historyState, "", href);
+    else window.history.replaceState(historyState, "", href);
     lastLocation.current = window.location.href;
     lastWritten.current = routeHash;
   }, [

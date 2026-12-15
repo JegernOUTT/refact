@@ -154,17 +154,17 @@ describe("workspace dock migration", () => {
 
   it("fills defaults for a partial persisted dock", () => {
     expect(normalizeWorkspaceDock({})).toEqual({
-      open: true,
+      open: false,
       width: 280,
       section: "files",
     });
     expect(normalizeWorkspaceDock(undefined)).toEqual({
-      open: true,
+      open: false,
       width: 280,
       section: "files",
     });
     expect(normalizeWorkspaceDock(null)).toEqual({
-      open: true,
+      open: false,
       width: 280,
       section: "files",
     });

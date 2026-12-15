@@ -288,6 +288,83 @@ async fn concurrent_workspace_clients_cannot_overwrite_resurrect_or_cross_projec
 }
 
 #[tokio::test]
+async fn legacy_default_follows_only_its_creator_across_sessions_and_projects() {
+    let first = refact_lsp::test_paths::tempdir();
+    let other = refact_lsp::test_paths::tempdir();
+    let app = project_app(first.path()).await;
+    let server = Server::start(app.clone());
+    let mut admin = server.client(false);
+    admin.account("auth/enable", "Admin").await;
+    let who = admin.get("auth/whoami").await;
+    let id = &who["caller"]["account"]["id"];
+    assert!(id.is_string());
+    let legacy = json!({"id":"default", "name":"Default", "revision":7, "layout":layout(&["git:main".into()])});
+    let named = json!({"id":"team", "name":"Team", "revision":4, "layout":layout(&[])});
+    for (project, creator) in [(first.path(), id), (other.path(), &Value::Null)] {
+        let dir = project.join(".refact");
+        std::fs::create_dir_all(&dir).unwrap();
+        let catalog = json!({"version":1, "records":[
+            {"workspace":legacy, "creator":creator}, {"workspace":named, "creator":null}
+        ], "retired":["retired"]});
+        std::fs::write(dir.join("workspaces.json"), catalog.to_string()).unwrap();
+    }
+    assert_eq!(
+        admin.get("workspaces").await,
+        json!({"workspaces":[legacy,named]})
+    );
+    let updated = ok(admin
+        .save("default", "Default", 7, &[])
+        .send()
+        .await
+        .unwrap())
+    .await;
+    assert_eq!(updated["revision"], 8);
+    drop(server);
+    let restarted = Server::start(app.clone());
+    let mut another_device = restarted.client(false);
+    another_device.account("auth/login", "Admin").await;
+    assert_eq!(
+        another_device.get("workspaces").await,
+        json!({"workspaces":[updated,named]})
+    );
+    assert_eq!(
+        another_device
+            .save("retired", "Retired", 0, &[])
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        StatusCode::CONFLICT
+    );
+    *app.gcx.documents_state.workspace_folders.lock().unwrap() = vec![other.path().into()];
+    assert_eq!(
+        another_device.get("workspaces").await,
+        json!({"workspaces":[named]})
+    );
+    let other_default = ok(another_device
+        .save("default", "Default", 0, &[])
+        .send()
+        .await
+        .unwrap())
+    .await;
+    assert_eq!(other_default["revision"], 1);
+    assert_eq!(
+        another_device.get("workspaces").await,
+        json!({"workspaces":[named,other_default]})
+    );
+    let single = Server::start(project_app(other.path()).await);
+    assert_eq!(
+        single.client(true).get("workspaces").await,
+        json!({"workspaces":[legacy,named]})
+    );
+    *app.gcx.documents_state.workspace_folders.lock().unwrap() = vec![first.path().into()];
+    assert_eq!(
+        another_device.get("workspaces").await,
+        json!({"workspaces":[updated,named]})
+    );
+}
+
+#[tokio::test]
 async fn workspace_visibility_and_mutations_follow_fresh_verified_accounts_and_resource_grants() {
     let project = refact_lsp::test_paths::tempdir();
     let server = Server::start(project_app(project.path()).await);
@@ -298,7 +375,10 @@ async fn workspace_visibility_and_mutations_follow_fresh_verified_accounts_and_r
     let admin_id = who["caller"]["account"]["id"].as_str().unwrap();
     let admin_fence = format!("on:admin:{admin_id}");
     let anonymous = server.client(false);
-    assert_eq!(anonymous.get("auth/whoami").await["workspaceSyncAllowed"], false);
+    assert_eq!(
+        anonymous.get("auth/whoami").await["workspaceSyncAllowed"],
+        false
+    );
     assert_eq!(
         anonymous
             .request(Method::GET, "workspaces?token=not-a-session")
@@ -345,30 +425,23 @@ async fn workspace_visibility_and_mutations_follow_fresh_verified_accounts_and_r
     assert_eq!(who["workspaceSyncAllowed"], true);
     let member_id = who["caller"]["account"]["id"].as_str().unwrap();
     let member_fence = format!("on:user:{member_id}");
-    assert_eq!(
-        member.get("workspaces").await,
-        json!({"workspaces":[], "defaultUnavailable":true})
-    );
-    assert_eq!(
-        member
-            .save("default", "Default", 0, &[])
-            .send()
-            .await
-            .unwrap()
-            .status(),
-        StatusCode::FORBIDDEN
-    );
-    let empty = ok(admin
+    assert_eq!(member.get("workspaces").await, json!({"workspaces":[]}));
+    let admin_default = ok(admin
+        .save("default", "Default", 0, std::slice::from_ref(shared))
+        .send()
+        .await
+        .unwrap())
+    .await;
+    assert_eq!(admin_default["revision"], 1);
+    assert_eq!(member.get("workspaces").await, json!({"workspaces":[]}));
+    let member_default = ok(member
         .save("default", "Default", 0, &[])
         .send()
         .await
         .unwrap())
     .await;
-    assert_eq!(empty["revision"], 1);
-    assert_eq!(
-        member.get("workspaces").await,
-        json!({"workspaces":[], "defaultUnavailable":true})
-    );
+    assert_eq!(member_default["revision"], 1);
+    let before = member.list().await.headers()[header::ETAG].clone();
     let private_default = ok(admin
         .save("default", "Default", 1, std::slice::from_ref(private))
         .send()
@@ -376,6 +449,41 @@ async fn workspace_visibility_and_mutations_follow_fresh_verified_accounts_and_r
         .unwrap())
     .await;
     assert_eq!(private_default["revision"], 2);
+    assert_eq!(
+        admin.get("workspaces").await,
+        json!({"workspaces":[private_default]})
+    );
+    assert_eq!(
+        member
+            .request(Method::GET, "workspaces")
+            .header(header::IF_NONE_MATCH, before)
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        StatusCode::NOT_MODIFIED
+    );
+    assert_eq!(
+        member
+            .save("default", "Default", 1, std::slice::from_ref(private))
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        StatusCode::FORBIDDEN
+    );
+    let member_default = ok(member
+        .save("default", "Default", 1, std::slice::from_ref(shared))
+        .send()
+        .await
+        .unwrap())
+    .await;
+    assert_eq!(member_default["revision"], 2);
+    assert_eq!(member.remove("default", 2).await, StatusCode::FORBIDDEN);
+    assert_eq!(
+        admin.get("workspaces").await,
+        json!({"workspaces":[private_default]})
+    );
 
     ok(admin
         .save("admin-empty", "Admin empty", 0, &[])
@@ -401,7 +509,7 @@ async fn workspace_visibility_and_mutations_follow_fresh_verified_accounts_and_r
     let tag = before.headers()[header::ETAG].clone();
     assert_eq!(
         ok(before).await,
-        json!({"workspaces":[shared_record], "defaultUnavailable":true})
+        json!({"workspaces":[member_default, shared_record]})
     );
 
     let get = || {
@@ -512,7 +620,7 @@ async fn workspace_visibility_and_mutations_follow_fresh_verified_accounts_and_r
     assert_eq!(admin.get("workspaces").await["workspaces"][2], changed);
     assert_eq!(
         member.get("workspaces").await,
-        json!({"workspaces":[changed, local], "defaultUnavailable":true})
+        json!({"workspaces":[member_default, changed, local]})
     );
     let member_tag = member.list().await.headers()[header::ETAG].clone();
     assert_eq!(
@@ -524,6 +632,15 @@ async fn workspace_visibility_and_mutations_follow_fresh_verified_accounts_and_r
             .unwrap()
             .status(),
         StatusCode::NO_CONTENT
+    );
+    assert_eq!(
+        member
+            .save("default", "Default", 2, &[])
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        StatusCode::FORBIDDEN
     );
     let revoked = member
         .request(Method::GET, "workspaces")
@@ -627,6 +744,63 @@ async fn workspace_surfaces_obey_host_role_project_paths_and_file_privacy() {
             "AnotherAdmin",
         )
         .await;
+    let personal = ok(host
+        .save("default", "Default", 0, &app_view)
+        .send()
+        .await
+        .unwrap())
+    .await;
+    let metadata = format!(
+        "file:{}",
+        project.path().join(".refact/workspaces.json").display()
+    );
+    assert_eq!(
+        admin
+            .save("default", "Default", 1, &[metadata])
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        StatusCode::FORBIDDEN
+    );
+    assert_eq!(
+        admin.get("workspaces").await,
+        json!({"workspaces":[personal]})
+    );
+    assert_eq!(
+        second_admin.get("workspaces").await,
+        json!({"workspaces":[]})
+    );
+    assert_eq!(
+        second_admin
+            .save("default", "Default", 1, &[])
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        StatusCode::CONFLICT
+    );
+    let second = ok(second_admin
+        .save("default", "Default", 0, &[])
+        .send()
+        .await
+        .unwrap())
+    .await;
+    assert_eq!(
+        admin.get("workspaces").await,
+        json!({"workspaces":[personal]})
+    );
+    let updated = ok(host
+        .save("default", "Default", 1, &browser)
+        .send()
+        .await
+        .unwrap())
+    .await;
+    assert_eq!(updated["revision"], 2);
+    assert_eq!(
+        admin.get("workspaces").await,
+        json!({"workspaces":[], "defaultUnavailable":true})
+    );
     let visible = ok(host
         .save("admin-visible", "Admin visible", 0, &app_view)
         .send()
@@ -635,7 +809,7 @@ async fn workspace_surfaces_obey_host_role_project_paths_and_file_privacy() {
     .await;
     assert_eq!(
         second_admin.get("workspaces").await,
-        json!({"workspaces":[visible]})
+        json!({"workspaces":[second, visible]})
     );
     assert_eq!(
         host.save("admin-visible", "Cannot make private", 1, &browser)
@@ -647,7 +821,7 @@ async fn workspace_surfaces_obey_host_role_project_paths_and_file_privacy() {
     );
     assert_eq!(
         second_admin.get("workspaces").await,
-        json!({"workspaces":[visible]})
+        json!({"workspaces":[second, visible]})
     );
 }
 

@@ -34,7 +34,10 @@ import {
   selectActiveWorkspaceId,
   selectNamedWorkspaces,
 } from "./namedWorkspaces";
-import { selectSharedWorkspaceIds } from "./sharedWorkspaceStatus";
+import {
+  selectSharedWorkspaceIds,
+  selectWorkspaceSyncEnabled,
+} from "./sharedWorkspaceStatus";
 import { isChatSurface } from "./surfaceKey";
 import styles from "./WorkspaceSwitcher.module.css";
 
@@ -118,6 +121,7 @@ function WorkspaceDialog({
   const dispatch = useAppDispatch();
   const workspaces = useAppSelector(selectNamedWorkspaces);
   const savedIds = useAppSelector(selectSharedWorkspaceIds);
+  const syncing = useAppSelector(selectWorkspaceSyncEnabled);
   const [value, setValue] = useState(edit.kind === "rename" ? edit.name : "");
   const name = value.trim();
   const duplicate = workspaces.some(
@@ -165,7 +169,11 @@ function WorkspaceDialog({
               will stay in history. Unsent drafts move to Default.
             </>
           ) : edit.kind === "copy" ? (
-            "Keep the same chats and panes in a separate workspace."
+            syncing ? (
+              "Default stays private. People with access to the chats and tasks can see and edit the named copy."
+            ) : (
+              "Keep the same chats and panes in a separate workspace."
+            )
           ) : edit.kind === "create" ? (
             "Start with a new chat in its own workspace."
           ) : (
