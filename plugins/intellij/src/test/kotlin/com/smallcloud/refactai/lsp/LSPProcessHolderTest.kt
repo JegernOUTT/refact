@@ -221,7 +221,7 @@ class LSPProcessHolderTest : BasePlatformTestCase() {
                 sharedPathGateEntered?.countDown()
                 gate.await(5, TimeUnit.SECONDS)
             }
-            return compatibleSharedBinaryPathResult ?: super.compatibleSharedBinaryPathOrNull(requiredVersion)
+            return compatibleSharedBinaryPathResult
         }
 
         override fun registerSharedBinaryPathForTerminal(resolvedPath: String) {
@@ -1095,6 +1095,7 @@ class LSPProcessHolderTest : BasePlatformTestCase() {
 
             assertEquals(1, fake.openProjectCalls.get())
             assertEquals(0, fake.ensureDaemonCalls.get())
+            assertTrue(holder.terminalRegistrationPaths.isEmpty())
             assertTrue(fake.statusCalls.get() >= 1)
             assertEquals(DaemonStatus(version = "8.1.0", port = 8488), fake.openedDaemons.single())
             assertEquals(URI("http://127.0.0.1:8488/p/project-123/"), holder.baseUrlOrNull())

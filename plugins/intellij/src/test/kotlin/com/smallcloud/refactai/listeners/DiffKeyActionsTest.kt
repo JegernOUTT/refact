@@ -6,14 +6,26 @@ import com.intellij.openapi.actionSystem.AnActionEvent
 import com.intellij.openapi.actionSystem.CommonDataKeys
 import com.intellij.openapi.actionSystem.DataContext
 import com.intellij.openapi.actionSystem.impl.SimpleDataContext
+import com.intellij.openapi.editor.Editor
 import com.intellij.testFramework.fixtures.BasePlatformTestCase
+import com.intellij.testFramework.replaceService
+import com.smallcloud.refactai.code_lens.CodeLensInlayService
+import com.smallcloud.refactai.lsp.LSPProcessHolder
 import com.smallcloud.refactai.modes.ModeProvider
 import com.smallcloud.refactai.modes.diff.DiffModeWithSideEffects
 import org.junit.Test
+import org.mockito.kotlin.mock
 
 class DiffKeyActionsTest : BasePlatformTestCase() {
     private class OtherAction : AnAction() {
         override fun actionPerformed(e: AnActionEvent) {}
+    }
+
+    private fun configureEditor(): Editor {
+        project.replaceService(CodeLensInlayService::class.java, mock(), testRootDisposable)
+        project.replaceService(LSPProcessHolder::class.java, mock(), testRootDisposable)
+        myFixture.configureByText("a.txt", "hello<caret>")
+        return myFixture.editor
     }
 
     private fun editorContext(): DataContext =
@@ -40,8 +52,7 @@ class DiffKeyActionsTest : BasePlatformTestCase() {
 
     @Test
     fun testTabAndEscAreInactiveOutsideRefactDiff() {
-        myFixture.configureByText("a.txt", "hello<caret>")
-        val editor = myFixture.editor
+        val editor = configureEditor()
         val caret = editor.caretModel.currentCaret
 
         assertFalse(isRefactDiffActive(editor))
@@ -53,8 +64,7 @@ class DiffKeyActionsTest : BasePlatformTestCase() {
 
     @Test
     fun testTabAndEscArePromotedDuringRefactDiffAndReleasedAfterExit() {
-        myFixture.configureByText("a.txt", "hello<caret>")
-        val editor = myFixture.editor
+        val editor = configureEditor()
         val provider = ModeProvider.getOrCreateModeProvider(editor)
         val mode: DiffModeWithSideEffects = provider.addSideEffects({ _, _, _ -> }, { _, _, _ -> })
         editor.selectionModel.setSelection(0, editor.document.textLength)
@@ -78,8 +88,7 @@ class DiffKeyActionsTest : BasePlatformTestCase() {
 
     @Test
     fun testTabAcceptAppliesDiffAndEndsRefactDiff() {
-        myFixture.configureByText("a.txt", "hello<caret>")
-        val editor = myFixture.editor
+        val editor = configureEditor()
         val provider = ModeProvider.getOrCreateModeProvider(editor)
         var tabCallbacks = 0
         val mode: DiffModeWithSideEffects = provider.addSideEffects({ _, _, _ -> tabCallbacks++ }, { _, _, _ -> })
