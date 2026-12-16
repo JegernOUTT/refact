@@ -27,6 +27,10 @@ repositories {
     intellijPlatform {
         defaultRepositories()
     }
+
+    withType<MavenArtifactRepository>().configureEach {
+        content { excludeModule("idea", "ideaIU") }
+    }
 }
 
 dependencies {
