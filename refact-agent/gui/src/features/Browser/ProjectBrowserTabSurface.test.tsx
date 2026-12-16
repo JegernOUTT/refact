@@ -442,13 +442,15 @@ describe("Project browser tab surface", () => {
         });
       });
       expect(waiting()).not.toBeInTheDocument();
-      await act(() => vi.advanceTimersByTimeAsync(350));
-      expect(waiting()).toBeInTheDocument();
+      await act(() => vi.advanceTimersByTimeAsync(1000));
+      expect(waiting()).not.toBeInTheDocument();
     } finally {
       vi.useRealTimers();
     }
     expect(image).toBeVisible();
-    expect(sink).toHaveAttribute("readonly");
+    expect(sink).toBeEnabled();
+    expect(sink).not.toHaveAttribute("readonly");
+    expect(screen.queryByText(spatialHint)).not.toBeInTheDocument();
     expect(screen.queryByRole("alert")).not.toBeInTheDocument();
     bus.frame(browserFrame({ url: "https://example.test/resumed" }));
     await waitFor(() => {
@@ -615,6 +617,16 @@ const pressAt = (image: HTMLElement, clientX = 400, clientY = 200) => {
 };
 const releaseAt = (clientX = 400, clientY = 200) =>
   fireEvent.mouseUp(window, { clientX, clientY, button: 0, buttons: 0 });
+const wheelAt = (target: HTMLElement, deltaY: number) => {
+  const event = new WheelEvent("wheel", {
+    bubbles: true,
+    cancelable: true,
+    deltaY,
+  });
+  Object.defineProperty(event, "clientX", { value: 400 });
+  Object.defineProperty(event, "clientY", { value: 200 });
+  fireEvent(target, event);
+};
 const clickInFrame = () => {
   const image = screen.getByRole("img", { name: "Browser page" });
   const bounds = vi
@@ -717,7 +729,7 @@ describe("Project browser input health", () => {
     fireEvent.compositionStart(sink);
     fireEvent.compositionEnd(sink, { data: "blocked composition" });
     clickInFrame();
-    fireEvent.wheel(image, { clientX: 400, clientY: 200, deltaY: 100 });
+    wheelAt(image, 100);
 
     await publishHealth(inputHealth(2), inputHealth(11));
     expect(sink).toHaveAttribute("readonly");
@@ -1111,6 +1123,9 @@ describe("Project browser live frame lifetime", () => {
     { spatial_revision: 1 },
     { spatial_input: true, spatial_revision: "" },
     { spatial_input: false, spatial_revision: "1" },
+    { mapping_id: "" },
+    { mapping_id: 42 },
+    { spatial_input: false, spatial_revision: "", mapping_id: "old" },
   ])("rejects a malformed spatial proof pair: %j", async (pair) => {
     controlledFrames();
     renderBrowser(paneView(true));
@@ -1140,7 +1155,7 @@ describe("Project browser live frame lifetime", () => {
     expect(sink).toBeEnabled();
     expect(resizes).toHaveLength(1);
     const bounds = clickInFrame();
-    fireEvent.wheel(image, { clientX: 400, clientY: 200, deltaY: 100 });
+    wheelAt(image, 100);
     expect(bounds).not.toHaveBeenCalled();
     fireEvent.pointerOver(image);
     fireEvent.focus(sink);
@@ -1193,10 +1208,12 @@ describe("Project browser live frame lifetime", () => {
       bus.frame(browserFrame({ spatial_input: false, spatial_revision: "" }));
       await waitFor(() => expect(first).not.toBeInTheDocument());
       const expired = screen.getByRole("img", { name: "Browser page" });
+      vi.spyOn(expired, "getBoundingClientRect").mockReturnValue(
+        new DOMRect(0, 0, 800, 400),
+      );
       expect(resizes).toHaveLength(1);
       if (gesture === "press") pressAt(expired);
-      else
-        fireEvent.wheel(expired, { clientX: 400, clientY: 200, deltaY: 100 });
+      else wheelAt(expired, 100);
       await waitFor(() => expect(resizes).toEqual([resizes[0], resizes[0]]));
       expect(gate.requests).toEqual([]);
       bus.frame(browserFrame({ spatial_revision: "after-expiry" }));
@@ -1211,7 +1228,7 @@ describe("Project browser live frame lifetime", () => {
         vi.spyOn(current, "getBoundingClientRect").mockReturnValue(
           new DOMRect(0, 0, 800, 400),
         );
-        fireEvent.wheel(current, { clientX: 400, clientY: 200, deltaY: 200 });
+        wheelAt(current, 200);
       }
       await waitFor(() =>
         expect(gate.requests).toMatchObject([
@@ -1342,7 +1359,7 @@ describe("Project browser live frame lifetime", () => {
     ["spatial input flag", { spatial_input: false, spatial_revision: "" }],
     ["spatial revision", { spatial_revision: "second" }],
   ] as const)(
-    "holds queued spatial input when a frame changes the %s before its pixels decode",
+    "checks whether queued gestures still have a mapping while a change to the %s decodes",
     async (_, next) => {
       controlledFrames();
       const gate = inputGate();
@@ -1353,7 +1370,7 @@ describe("Project browser live frame lifetime", () => {
       sendText("in flight");
       await waitFor(() => expect(gate.requests).toHaveLength(1));
       clickInFrame();
-      fireEvent.wheel(first, { clientX: 400, clientY: 200, deltaY: 100 });
+      wheelAt(first, 100);
       sendText("queued text");
       let finishDecode: () => void = () => {
         throw new Error("decode not held");
@@ -1368,30 +1385,28 @@ describe("Project browser live frame lifetime", () => {
       await waitFor(() => expect(decoder.decode).toHaveBeenCalledTimes(2));
       expect(first).toBeInTheDocument();
       gate.release();
-      await nextPaint();
-      expect(gate.requests).toHaveLength(1);
+      const displayOnly = "spatial_input" in next;
+      await waitFor(() =>
+        expect(gate.requests.at(-1)?.text).toBe("queued text"),
+      );
+      expect(gate.requests).toMatchObject([
+        { kind: "text", text: "in flight" },
+        ...(displayOnly
+          ? []
+          : [
+              { kind: "pointer", events: pointerClick(400, 200) },
+              { kind: "wheel", x: 400, y: 200, dy: 100 },
+            ]),
+        { kind: "text", text: "queued text" },
+      ]);
+      for (const request of gate.requests)
+        expect(request).not.toHaveProperty("spatial_revision");
       finishDecode();
       await waitFor(() => expect(first).not.toBeInTheDocument());
-      if ("spatial_input" in next) {
-        await screen.findByText("The page changed; click again");
-        await waitFor(() => expect(gate.requests).toHaveLength(2));
-        expect(gate.requests).toEqual([
-          { ...sentTarget, kind: "text", text: "in flight" },
-          { ...sentTarget, kind: "text", text: "queued text" },
-        ]);
-      } else {
-        await waitFor(() => expect(gate.requests).toHaveLength(4));
-        expect(gate.requests).toMatchObject([
-          { kind: "text", text: "in flight" },
-          {
-            kind: "pointer",
-            spatial_revision: "second",
-            events: pointerClick(400, 200),
-          },
-          { kind: "wheel", spatial_revision: "second" },
-          { kind: "text", text: "queued text" },
-        ]);
-      }
+      expect(
+        screen.queryByText("The page changed; click again"),
+      ).not.toBeInTheDocument();
+      expect(Boolean(screen.queryByText(spatialHint))).toBe(displayOnly);
     },
   );
 
@@ -1466,7 +1481,7 @@ describe("Project browser live frame lifetime", () => {
     await waitFor(() =>
       expect(bus.controls[controls]?.reset).toContainEqual(frameKey),
     );
-    expect(sinkByName()).toHaveAttribute("readonly");
+    expect(sinkByName()).not.toHaveAttribute("readonly");
     bus.disconnect();
     await screen.findByText("Reconnecting to browser…");
     expect(image).toBeVisible();
@@ -1494,13 +1509,13 @@ describe("Project browser live frame lifetime", () => {
     expect(gate.requests[0]).toMatchObject({ spatial_revision: "fresh" });
   });
 
-  it("holds a press made during a frame refresh and sends it with the next same-geometry token", async () => {
+  it("forwards keys, text, clicks and scrolling during a frame gap without replay on recovery", async () => {
     controlledFrames();
     const gate = inputGate();
     gate.release();
     renderBrowser(paneView(true));
     await waitForFrameInterest();
-    bus.frame(browserFrame({ spatial_revision: "old" }));
+    bus.frame(browserFrame({ spatial_revision: "old", mapping_id: "map-a" }));
     const image = await screen.findByRole("img", { name: "Browser page" });
     const sink = sinkByName();
     act(() => sink.focus());
@@ -1511,20 +1526,39 @@ describe("Project browser live frame lifetime", () => {
     );
     expect(image).toBeVisible();
     expect(sink).toHaveFocus();
-    expect(sink).toHaveAttribute("readonly");
+    expect(sink).not.toHaveAttribute("readonly");
     fireEvent.keyDown(sink, { key: "Backspace" });
-    sendText("ignored while paused");
+    sendText("during refresh");
     clickInFrame();
-    await nextPaint();
-    await act(() => new Promise((resolve) => setTimeout(resolve, 60)));
-    expect(gate.requests).toEqual([]);
+    wheelAt(image, 100);
+    await waitFor(() =>
+      expect(gate.requests).toMatchObject([
+        { ...sentTarget, kind: "key", key: "Backspace" },
+        { ...sentTarget, kind: "text", text: "during refresh" },
+        {
+          ...sentTarget,
+          kind: "pointer",
+          mapping_id: "map-a",
+          events: pointerClick(400, 200),
+        },
+        {
+          ...sentTarget,
+          kind: "wheel",
+          mapping_id: "map-a",
+          x: 400,
+          y: 200,
+          dy: 100,
+        },
+      ]),
+    );
+    for (const request of gate.requests)
+      expect(request).not.toHaveProperty("spatial_revision");
+    expect(screen.queryByText(spatialHint)).not.toBeInTheDocument();
     bus.frame(browserFrame({ spatial_revision: "new" }));
-    await waitFor(() => expect(gate.requests).toHaveLength(1));
-    expect(gate.requests[0]).toMatchObject({
-      kind: "pointer",
-      spatial_revision: "new",
-      events: pointerClick(400, 200),
-    });
+    await waitFor(() => expect(image).not.toBeInTheDocument());
+    sendText("after refresh");
+    await waitFor(() => expect(gate.requests).toHaveLength(5));
+    expect(gate.requests[4]).toMatchObject({ text: "after refresh" });
     expect(sink).toHaveFocus();
     expect(sink).not.toHaveAttribute("readonly");
     expect(
@@ -1532,21 +1566,83 @@ describe("Project browser live frame lifetime", () => {
     ).not.toBeInTheDocument();
   });
 
-  it("drops a held press with the quiet hint when the next frame has another geometry", async () => {
+  it("stops using old coordinates when a tool viewport change arrives during a gap", async () => {
     controlledFrames();
     const gate = inputGate();
     gate.release();
-    renderBrowser(paneView(true));
+    const { store } = renderBrowser(paneView(true));
     await waitForFrameInterest();
-    bus.frame(browserFrame({ spatial_revision: "old" }));
+    bus.frame(browserFrame());
     await screen.findByRole("img", { name: "Browser page" });
     const controls = bus.controls.length;
     bus.gap(frameKey);
     await waitFor(() =>
       expect(bus.controls[controls]?.reset).toContainEqual(frameKey),
     );
+    bus.status({
+      ...liveStatus,
+      active_tab: "tab-b",
+      tool_viewport_override: true,
+    });
+    await waitFor(() =>
+      expect(
+        selectProjectBrowserStatus(store.getState())?.tool_viewport_override,
+      ).toBe(true),
+    );
     clickInFrame();
-    await nextPaint();
+    sendText("after viewport change");
+    await waitFor(() =>
+      expect(gate.requests.at(-1)?.text).toBe("after viewport change"),
+    );
+    expect(gate.requests).toHaveLength(1);
+  });
+
+  it("never sends a refused click across a mapping change at the same URL and size", async () => {
+    controlledFrames();
+    const gate = inputGate((count) =>
+      count === 1
+        ? HttpResponse.json({ code: "stale_frame" }, { status: 409 })
+        : inputReceipt(),
+    );
+    renderBrowser(paneView(true));
+    await waitForFrameInterest();
+    bus.frame(browserFrame({ mapping_id: "first" }));
+    const first = await screen.findByRole("img", { name: "Browser page" });
+    clickInFrame();
+    await waitFor(() => expect(gate.requests).toHaveLength(1));
+    bus.frame(browserFrame({ mapping_id: "second", spatial_revision: "2" }));
+    await waitFor(() => expect(first).not.toBeInTheDocument());
+    gate.release();
+    clickInFrame();
+    sendText("after");
+    await waitFor(() => expect(gate.requests.at(-1)?.text).toBe("after"));
+    expect(gate.requests).toMatchObject([
+      { kind: "pointer", spatial_revision: "1" },
+      {
+        kind: "pointer",
+        spatial_revision: "2",
+        events: pointerClick(400, 200),
+      },
+      { kind: "text", text: "after" },
+    ]);
+  });
+
+  it("does not replay an old click on a different geometry when the engine refuses it", async () => {
+    controlledFrames();
+    const gate = inputGate((count) =>
+      count === 1
+        ? HttpResponse.json(
+            { code: "stale_frame", detail: "not sent" },
+            { status: 409 },
+          )
+        : inputReceipt(),
+    );
+    renderBrowser(paneView(true));
+    await waitForFrameInterest();
+    bus.frame(browserFrame({ spatial_revision: "old" }));
+    const first = await screen.findByRole("img", { name: "Browser page" });
+    clickInFrame();
+    await waitFor(() => expect(gate.requests).toHaveLength(1));
     vi.spyOn(HTMLImageElement.prototype, "naturalWidth", "get").mockReturnValue(
       640,
     );
@@ -1558,13 +1654,20 @@ describe("Project browser live frame lifetime", () => {
     bus.frame(
       browserFrame({ spatial_revision: "resized", width: 640, height: 240 }),
     );
-    await screen.findByText("The page changed; click again");
+    await waitFor(() => expect(first).not.toBeInTheDocument());
+    gate.release();
+    sendText("after resize");
+    await waitFor(() =>
+      expect(gate.requests.at(-1)?.text).toBe("after resize"),
+    );
+    expect(
+      screen.queryByText("The page changed; click again"),
+    ).not.toBeInTheDocument();
     expect(screen.queryByRole("alert")).not.toBeInTheDocument();
-    await act(() => new Promise((resolve) => setTimeout(resolve, 100)));
-    expect(gate.requests).toEqual([]);
+    expect(gate.requests).toHaveLength(2);
     clickInFrame();
-    await waitFor(() => expect(gate.requests).toHaveLength(1));
-    expect(gate.requests[0]).toMatchObject({
+    await waitFor(() => expect(gate.requests).toHaveLength(3));
+    expect(gate.requests[2]).toMatchObject({
       kind: "pointer",
       spatial_revision: "resized",
       events: pointerClick(400, 200),
@@ -1639,15 +1742,139 @@ describe("Project browser live frame lifetime", () => {
       events: [expect.objectContaining({ phase: "up", x: 400, y: 200 })],
     });
   });
+
+  it.each(["before", "after"])(
+    "keeps a new page painted %s an intermediate navigation status",
+    async (paint) => {
+      controlledFrames();
+      const gate = inputGate();
+      gate.release();
+      const { store } = renderBrowser(paneView(true));
+      await waitForFrameInterest();
+      bus.frame(browserFrame());
+      const first = await screen.findByRole("img", { name: "Browser page" });
+      const destination = "https://example.test/destination";
+      let finishDecode: () => void = () => {
+        throw new Error("decode not started");
+      };
+      decoder.decode.mockImplementationOnce(
+        () =>
+          new Promise<void>((resolve) => {
+            finishDecode = resolve;
+          }),
+      );
+      bus.frame(
+        browserFrame({ url: destination, spatial_revision: "destination" }),
+      );
+      await waitFor(() => expect(decoder.decode).toHaveBeenCalledTimes(2));
+      if (paint === "before") {
+        finishDecode();
+        await waitFor(() => expect(first).not.toBeInTheDocument());
+      }
+      for (const url of ["https://example.test/redirect", destination]) {
+        bus.status({
+          ...liveStatus,
+          tabs: [liveStatus.tabs[0], { ...liveStatus.tabs[1], url }],
+        });
+        await waitFor(() =>
+          expect(
+            selectProjectBrowserStatus(store.getState())?.tabs[1].url,
+          ).toBe(url),
+        );
+      }
+      if (paint === "after") finishDecode();
+      await waitFor(() => expect(first).not.toBeInTheDocument());
+      expect(sinkByName()).toBeEnabled();
+      clickInFrame();
+      await waitFor(() =>
+        expect(gate.requests).toMatchObject([
+          {
+            kind: "pointer",
+            spatial_revision: "destination",
+            events: pointerClick(400, 200),
+          },
+        ]),
+      );
+    },
+  );
+
+  it.each(["hidden", "refreshing", "decoding"])(
+    "waits for the new page if the tab navigated while the pane was %s",
+    async (state) => {
+      controlledFrames();
+      const gate = inputGate();
+      gate.release();
+      const { rerender, store } = renderBrowser(paneView(true));
+      await waitForFrameInterest();
+      bus.frame(browserFrame());
+      const first = await screen.findByRole("img", { name: "Browser page" });
+      let finishDecode: (() => void) | undefined;
+      if (state === "hidden") {
+        rerender(paneView(false));
+        await waitForFrameInterest(false);
+      } else if (state === "decoding") {
+        decoder.decode.mockImplementationOnce(
+          () =>
+            new Promise<void>((resolve) => {
+              finishDecode = resolve;
+            }),
+        );
+        bus.frame(browserFrame({ spatial_revision: "late" }));
+        await waitFor(() => expect(finishDecode).toBeDefined());
+      } else {
+        const controls = bus.controls.length;
+        bus.gap(frameKey);
+        await waitFor(() =>
+          expect(bus.controls[controls]?.reset).toContainEqual(frameKey),
+        );
+        expect(sinkByName()).toBeEnabled();
+      }
+      const url = "https://example.test/another";
+      bus.status({
+        ...liveStatus,
+        tabs: [liveStatus.tabs[0], { ...liveStatus.tabs[1], url }],
+      });
+      await waitFor(() =>
+        expect(selectProjectBrowserStatus(store.getState())?.tabs[1].url).toBe(
+          url,
+        ),
+      );
+      if (state === "hidden") {
+        rerender(paneView(true));
+        await waitForFrameInterest();
+      } else if (state === "decoding") {
+        await act(async () => {
+          finishDecode?.();
+          await Promise.resolve();
+        });
+        expect(first).toBeInTheDocument();
+      }
+      expect(sinkByName()).toBeDisabled();
+      expect(clickInFrame()).not.toHaveBeenCalled();
+      bus.frame(browserFrame({ url, spatial_revision: "another" }));
+      await waitFor(() => expect(first).not.toBeInTheDocument());
+      clickInFrame();
+      await waitFor(() =>
+        expect(gate.requests).toMatchObject([
+          {
+            kind: "pointer",
+            spatial_revision: "another",
+            events: pointerClick(400, 200),
+          },
+        ]),
+      );
+    },
+  );
+
   it.each(["deactivate", "hide"])(
-    "drops unsent input on %s and holds same-size resume input until decode",
+    "drops unsent input on %s and accepts new gestures on same-size resume before decode",
     async (action) => {
       controlledFrames();
       const gate = inputGate();
       const { rerender } = renderBrowser(paneView(true));
       await waitForFrameInterest();
       bus.frame(browserFrame({ spatial_revision: "first" }));
-      await screen.findByRole("img", { name: "Browser page" });
+      const previous = await screen.findByRole("img", { name: "Browser page" });
       sendText("sent");
       sendText("queued");
       await waitFor(() => expect(gate.requests).toHaveLength(1));
@@ -1666,8 +1893,11 @@ describe("Project browser live frame lifetime", () => {
       await waitForFrameInterest(false);
       activate(true);
       await waitForFrameInterest();
-      expect(sinkByName()).toBeDisabled();
+      expect(sinkByName()).toBeEnabled();
       clickInFrame();
+      await nextPaint();
+      gate.release();
+      await waitFor(() => expect(gate.requests).toHaveLength(2));
       let decode: () => void = () => undefined;
       decoder.decode.mockImplementationOnce(
         () =>
@@ -1678,23 +1908,24 @@ describe("Project browser live frame lifetime", () => {
       bus.frame(browserFrame({ spatial_revision: "resumed" }));
       await waitFor(() => expect(decoder.decode).toHaveBeenCalledTimes(2));
       clickInFrame();
-      gate.release();
+      await waitFor(() => expect(gate.requests).toHaveLength(3));
       decode();
-      await waitFor(() => expect(sinkByName()).toBeEnabled());
+      await waitFor(() => expect(previous).not.toBeInTheDocument());
+      expect(gate.requests[1]).not.toHaveProperty("spatial_revision");
+      expect(gate.requests[2]).not.toHaveProperty("spatial_revision");
       clickInFrame();
       await waitFor(() => expect(gate.requests).toHaveLength(4));
       expect(gate.requests).toMatchObject([
         { text: "sent" },
-        ...Array.from({ length: 3 }, () => ({
-          spatial_revision: "resumed",
-          events: pointerClick(400, 200),
-        })),
+        { events: pointerClick(400, 200) },
+        { events: pointerClick(400, 200) },
+        { spatial_revision: "resumed", events: pointerClick(400, 200) },
       ]);
     },
   );
 
   it.each(["displayed", "next"])(
-    "routes with the displayed proof, or holds for the next same-geometry proof (%s)",
+    "uses a revision only when it still matches the displayed frame (%s)",
     async (next) => {
       controlledFrames();
       const gate = inputGate();
@@ -1717,9 +1948,8 @@ describe("Project browser live frame lifetime", () => {
       if (next === "displayed") {
         await waitFor(() => expect(gate.requests).toHaveLength(1));
       } else {
-        fireEvent.wheel(image, { clientX: 400, clientY: 200, deltaY: 100 });
-        await nextPaint();
-        expect(gate.requests).toEqual([]);
+        wheelAt(image, 100);
+        await waitFor(() => expect(gate.requests).toHaveLength(2));
       }
       decode();
       await waitFor(() => expect(image).not.toBeInTheDocument());
@@ -1728,7 +1958,7 @@ describe("Project browser live frame lifetime", () => {
         expect(gate.requests.map((r) => r.spatial_revision)).toEqual(
           next === "displayed"
             ? ["displayed", "displayed"]
-            : ["next", "next", "next"],
+            : [undefined, undefined, "next"],
         ),
       );
     },

@@ -1725,6 +1725,7 @@ struct InputBody {
     tab_id: String,
     kind: String,
     spatial_revision: Option<String>,
+    mapping_id: Option<String>,
     viewer_id: Option<String>,
     #[serde(default)]
     x: Option<f64>,
@@ -1906,6 +1907,13 @@ pub(super) enum Gesture {
 }
 
 fn validate_input(post: &InputBody, mask: u32) -> Result<Gesture, String> {
+    if post.mapping_id.is_some()
+        && (post.spatial_revision.is_some()
+            || post.viewer_id.is_none()
+            || !matches!(post.kind.as_str(), "pointer" | "click" | "wheel"))
+    {
+        return Err("mapping_id requires viewer coordinates without spatial_revision".into());
+    }
     let key_v2 = post.code.is_some()
         || post.location.is_some()
         || post.auto_repeat.is_some()
@@ -3120,11 +3128,25 @@ async fn handle_input(
     {
         return Err(refusal);
     }
-    if let Some(expected) = post.spatial_revision.as_deref() {
-        if !guard.accepts_spatial(expected) {
-            return Err(stale_frame());
-        }
+    let spatial_current = || {
+        post.spatial_revision
+            .as_deref()
+            .is_none_or(|expected| guard.accepts_spatial(expected))
+            && post
+                .mapping_id
+                .as_deref()
+                .is_none_or(|id| guard.accepts_mapping(id))
+            && !(coordinates && coordinate_capture_state(&guard, tokened) != CaptureState::Clear)
+    };
+    if !spatial_current() {
+        return Err(stale_frame());
     }
+    let mapping_owner = post
+        .mapping_id
+        .as_ref()
+        .map(|_| viewers::fence_pane_write(&key, &tab, post.viewer_id.as_deref()))
+        .transpose()
+        .map_err(|_| stale_frame())?;
     if shutdown.load(Ordering::Relaxed) {
         return Ok(shutdown_input_response());
     }
@@ -3189,12 +3211,6 @@ async fn handle_input(
             )
         })
     });
-    let spatial_current = || {
-        post.spatial_revision
-            .as_deref()
-            .is_none_or(|expected| guard.accepts_spatial(expected))
-            && !(coordinates && coordinate_capture_state(&guard, tokened) != CaptureState::Clear)
-    };
     let mut dropped_pointer_events = 0;
     let mut sent = true;
     let result = if let Some(pointer) = &pointer {
@@ -3238,6 +3254,7 @@ async fn handle_input(
                 .record_human(&post.tab_id, activity);
         }
     }
+    drop(mapping_owner);
     let prevented = if result.is_ok() {
         match probe.as_mut() {
             Some(probe) => probe.report().await,
@@ -3479,7 +3496,7 @@ async fn handle_resize(
     // Mark the cache unknown until the runtime confirms it can commit the new size.
     guard.update_view(|view| view.applied_pane = None);
     let mut rt = fence.lock(&runtime, "; the pane size was applied").await?;
-    guard.update_view(|view| view.applied_pane = Some(size));
+    guard.confirm_applied_pane(size);
     rt.pane.remember(None, unzoomed);
     rt.pane.remember(Some(&tab_id), size);
     gate.request_frame_mapping();
@@ -8387,6 +8404,13 @@ mod tests {
         assert!(matches!(&plan.events[0], PlannedInput::Mouse(event)
             if event.event_type == MouseEventType::Pressed && event.click_count == Some(2)
             && event.buttons == Some(1) && event.modifiers == 8));
+        let mut mapped = data.clone();
+        mapped["mapping_id"] = "42".into();
+        assert!(validate_input(&parse(mapped.clone()), 8).is_err());
+        mapped["viewer_id"] = "viewer".into();
+        assert!(validate_input(&parse(mapped.clone()), 8).is_ok());
+        mapped["spatial_revision"] = "42".into();
+        assert!(validate_input(&parse(mapped), 8).is_err());
         data["events"][0]["buttons"] = 0.into();
         assert!(validate_input(&parse(data.clone()), 8).is_err());
         data["events"] = serde_json::json!([]);

@@ -102,6 +102,7 @@ struct GateState {
     spatial_revision: u64,
     spatial_since: Option<SystemTime>,
     published_revision: u64,
+    input_mapping: Option<u64>,
     mapping_until: Option<Instant>,
     spatial_write: bool,
     capture: Option<PendingCapture>,
@@ -116,6 +117,7 @@ struct GateState {
     overridden: bool,
     default_view: bool,
     reverify: bool,
+    check_navigated_pane: bool,
 }
 
 /// Polls Chrome's reply to a clipped capture; ready once Chrome answered it.
@@ -364,6 +366,18 @@ impl GateState {
         self.spatial_since = Some(SystemTime::now());
         self.published_revision = 0;
         self.mapping_until = None;
+        // Temporary loss of a frame or its proof need not change page coordinates.
+        if !matches!(
+            reason,
+            SpatialChange::StreamReserved
+                | SpatialChange::StreamReleased
+                | SpatialChange::ScreencastStopped
+                | SpatialChange::MappingExpired
+                | SpatialChange::CaptureStarted
+                | SpatialChange::CaptureFinished
+        ) {
+            self.input_mapping = None;
+        }
         if self.changes.len() == SPATIAL_CHANGE_LOG {
             self.changes.pop_front();
         }
@@ -391,6 +405,9 @@ impl GateState {
     }
 
     fn set_emulation(&mut self, emulation: EffectiveEmulation) {
+        if !matches!(emulation, EffectiveEmulation::Pane(_)) {
+            self.check_navigated_pane = false;
+        }
         if self.emulation != emulation {
             self.emulation = emulation;
             self.invalidate_spatial(SpatialChange::Emulation);
@@ -665,12 +682,11 @@ impl TabGate {
         self.state().post_commit.mint
     }
 
-    /// A frame showed the view at `revision` with this CSS size. After a late capture answer it
-    /// verifies the view for coordinates sent without a token, once the emulation was written
-    /// again and the size matches it.
+    /// Chrome can drop the pane even after the first matching navigation frame.
+    /// Wake pane sync once per document on a mismatch; never remap those pixels.
     pub(crate) fn verify_geometry(&self, revision: u64, size: (f64, f64)) {
         let mut state = self.state();
-        if !state.reverify
+        if (!state.reverify && !state.check_navigated_pane)
             || state.writing()
             || state.spatial_revision != revision
             || state.emulation_dirty
@@ -685,6 +701,13 @@ impl TabGate {
         };
         if shown {
             state.reverify = false;
+        } else if state.check_navigated_pane
+            && matches!(state.emulation, EffectiveEmulation::Pane(_))
+        {
+            state.reverify = true;
+            state.set_emulation(EffectiveEmulation::Unknown);
+            drop(state);
+            self.wake_spatial();
         }
     }
 
@@ -708,7 +731,7 @@ impl TabGate {
             spatial,
             true,
             Instant::now,
-            |authorized| Ok::<_, ()>(authorized == spatial),
+            |mapping| Ok::<_, ()>(mapping.is_some() == spatial),
         )
         .unwrap()
     }
@@ -879,7 +902,9 @@ impl TabGate {
         now: impl Fn() -> Instant,
         publish: impl FnOnce(bool) -> Result<bool, E>,
     ) -> Result<bool, E> {
-        self.publish_lane(revision, None, spatial, live, now, publish)
+        self.publish_lane(revision, None, spatial, live, now, |mapping| {
+            publish(mapping.is_some())
+        })
     }
 
     pub(crate) fn publish_lane<E>(
@@ -889,7 +914,7 @@ impl TabGate {
         spatial: bool,
         live: bool,
         now: impl Fn() -> Instant,
-        publish: impl FnOnce(bool) -> Result<bool, E>,
+        publish: impl FnOnce(Option<u64>) -> Result<bool, E>,
     ) -> Result<bool, E> {
         let mut state = self.state();
         if self.retired.load(Ordering::Acquire)
@@ -913,7 +938,8 @@ impl TabGate {
             && (opens || !state.post_commit.mint)
             && state.mapping_until.is_some_and(|until| now() < until)
             && (live || state.published_revision == revision);
-        if !publish(authorizing)? {
+        let mapping = authorizing.then_some(state.input_mapping.unwrap_or(revision));
+        if !publish(mapping)? {
             return Ok(false);
         }
         if live {
@@ -921,6 +947,7 @@ impl TabGate {
                 state.post_commit = PostCommitFence::default();
             }
             let authorized = authorizing && state.mapping_until.is_some_and(|until| now() < until);
+            state.input_mapping = mapping;
             state.published_revision = if authorized { revision } else { 0 };
             if authorized {
                 state.reverify = false;
@@ -931,7 +958,7 @@ impl TabGate {
 
     #[cfg(test)]
     pub(crate) fn publish_recent_spatial(&self, revision: u64) -> bool {
-        self.publish_lane(revision, None, true, true, Instant::now, |authorized| {
+        self.with_publication(revision, true, true, Instant::now, |authorized| {
             Ok::<_, ()>(authorized)
         })
         .unwrap()
@@ -1040,6 +1067,7 @@ impl TabGate {
         }
         let since = state.spatial_since;
         state.invalidate_spatial(SpatialChange::PageTransition);
+        state.check_navigated_pane = true;
         state.spatial_since = Some(since.map_or(cutoff, |since| since.max(cutoff)));
         drop(state);
         self.wake_spatial();
@@ -1359,6 +1387,16 @@ impl TabGateGuard {
         }
     }
 
+    pub fn accepts_mapping(&self, mapping: &str) -> bool {
+        let state = self.gate.state();
+        !self.gate.retired.load(Ordering::Acquire)
+            && !state.writing()
+            && state.tokenless_capture_state() == CaptureState::Clear
+            && state
+                .input_mapping
+                .is_some_and(|id| id.to_string() == mapping)
+    }
+
     pub fn accepts_spatial(&self, revision: &str) -> bool {
         self.accepts_spatial_with_clock(revision, Instant::now)
     }
@@ -1380,6 +1418,14 @@ impl TabGateGuard {
 
     pub fn view(&self) -> TabView {
         self.gate.state().view.clone()
+    }
+
+    /// A frame can disprove the acknowledged size while the resize waits for the runtime.
+    pub fn confirm_applied_pane(&self, pane: crate::PaneMetrics) {
+        let mut state = self.gate.state();
+        if !state.emulation_dirty && state.emulation == EffectiveEmulation::Pane(pane) {
+            state.view.applied_pane = Some(pane);
+        }
     }
 
     pub fn update_view(&self, update: impl FnOnce(&mut TabView)) {
@@ -1751,6 +1797,81 @@ mod tests {
         assert_ne!(first, second);
         assert!(!resize.accepts_spatial(&first.to_string()));
         assert!(!resize.accepts_spatial(&second.to_string()));
+    }
+
+    #[test]
+    fn retained_input_survives_a_frame_gap_but_not_a_resize_or_navigation() {
+        let gate = Arc::new(TabGate::default());
+        let now = Instant::now();
+        let publish = || {
+            let revision = gate.spatial_revision().unwrap();
+            assert!(gate.refresh_mapping(revision, now, now + Duration::from_secs(3)));
+            let mut published = None;
+            assert!(gate
+                .publish_lane(
+                    revision,
+                    None,
+                    true,
+                    true,
+                    || now,
+                    |mapping| {
+                        published = mapping;
+                        Ok::<_, ()>(true)
+                    }
+                )
+                .unwrap());
+            published.unwrap().to_string()
+        };
+        let resize = |width| {
+            let guard = gate.acquire(GateUse::Resize, now).unwrap();
+            guard.begin_pane_write().acknowledge(crate::PaneMetrics {
+                width,
+                height: 400,
+                device_scale_factor: Some(1.0),
+                zoom: 1.0,
+            });
+        };
+        let accepts = |id: &str| {
+            gate.acquire(GateUse::Input, now)
+                .unwrap()
+                .accepts_mapping(id)
+        };
+        resize(800);
+        let before = publish();
+        gate.invalidate_spatial_for(SpatialChange::MappingExpired);
+        gate.invalidate_spatial_for(SpatialChange::StreamReleased);
+        gate.invalidate_spatial_for(SpatialChange::StreamReserved);
+        assert!(accepts(&before));
+        assert_eq!(publish(), before);
+        resize(600);
+        assert!(
+            !accepts(&before),
+            "the resize has not reached the viewer yet"
+        );
+        let after = publish();
+        assert!(accepts(&after));
+        assert!(!accepts(&before));
+        gate.invalidate_spatial_at(SystemTime::now());
+        assert!(!accepts(&after));
+        let next = publish();
+        assert!(accepts(&next));
+        let revision = gate.spatial_revision().unwrap();
+        assert!(gate
+            .with_publication(
+                revision,
+                false,
+                true,
+                || now,
+                |allowed| {
+                    assert!(!allowed);
+                    Ok::<_, ()>(true)
+                }
+            )
+            .unwrap());
+        assert!(
+            !accepts(&next),
+            "display-only publication retires the mapping"
+        );
     }
 
     #[test]
@@ -2343,6 +2464,103 @@ mod tests {
         gate.acquire(GateUse::Input, Instant::now())
             .unwrap()
             .tokenless_capture_state()
+    }
+
+    #[test]
+    fn a_new_document_that_lost_the_pane_invalidates_the_resize_cache_once() {
+        let (gate, painted) = published_pane();
+        let pane = gate.applied_pane().unwrap();
+        gate.invalidate_spatial_at(SystemTime::now());
+        let current = gate.display_revision();
+        gate.verify_geometry(painted, (800.0, 457.0));
+        assert_eq!(gate.applied_pane(), Some(pane), "ignore a stale frame");
+        gate.verify_geometry(current, (800.0, 457.0));
+        assert_eq!(
+            gate.applied_pane(),
+            None,
+            "the cached resize is no longer true"
+        );
+        assert_eq!(tokenless(&gate), CaptureState::Pending);
+
+        let resize = gate.acquire(GateUse::Resize, Instant::now()).unwrap();
+        assert_eq!(resize.view().applied_pane, None);
+        resize.begin_pane_write().acknowledge(pane);
+        drop(resize);
+        let restored = gate.display_revision();
+        gate.verify_geometry(restored, (800.0, 457.0));
+        assert_eq!(
+            gate.applied_pane(),
+            Some(pane),
+            "do not loop on a bad surface"
+        );
+        assert_eq!(tokenless(&gate), CaptureState::Pending);
+        gate.verify_geometry(restored, (649.0, 499.0));
+        assert_eq!(tokenless(&gate), CaptureState::Clear);
+        let now = Instant::now();
+        assert!(gate.refresh_mapping(restored, now, now + Duration::from_secs(3)));
+        assert!(gate.publish_recent_spatial(restored));
+        let input = gate.acquire(GateUse::Input, now).unwrap();
+        assert!(input.accepts_mapping(&restored.to_string()));
+        assert!(input.accepts_spatial(&restored.to_string()));
+        assert!(!input.accepts_mapping(&painted.to_string()));
+        assert!(!input.accepts_spatial(&painted.to_string()));
+    }
+
+    #[test]
+    fn navigation_during_a_resize_still_checks_the_resulting_pane() {
+        let (gate, _) = published_pane();
+        let pane = gate.applied_pane().unwrap();
+        let resize = gate.acquire(GateUse::Resize, Instant::now()).unwrap();
+        let write = resize.begin_pane_write();
+        gate.invalidate_spatial_at(SystemTime::now());
+        write.acknowledge(pane);
+        drop(write);
+        resize.update_view(|view| view.applied_pane = None);
+        gate.verify_geometry(gate.display_revision(), (800.0, 457.0));
+        resize.confirm_applied_pane(pane);
+        assert_eq!(resize.view().applied_pane, None);
+        drop(resize);
+        assert_eq!(gate.applied_pane(), None);
+    }
+
+    #[test]
+    fn a_late_surface_change_after_a_matching_navigation_frame_wakes_pane_sync() {
+        let (gate, _) = published_pane();
+        gate.invalidate_spatial_at(SystemTime::now());
+        gate.verify_geometry(gate.display_revision(), (649.0, 499.0));
+        gate.invalidate_spatial_for(SpatialChange::FrameResized);
+        let wakes = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        gate.set_spatial_waker(Some(Arc::new({
+            let wakes = wakes.clone();
+            move || {
+                wakes.fetch_add(1, Ordering::Relaxed);
+            }
+        })));
+        let changed = gate.display_revision();
+        gate.verify_geometry(changed, (800.0, 457.0));
+        assert_eq!(gate.applied_pane(), None);
+        assert_eq!(wakes.load(Ordering::Relaxed), 1);
+        assert!(!gate.publish_recent_spatial(changed));
+    }
+
+    #[test]
+    fn navigation_keeps_a_matching_pane_and_never_replaces_a_tool_viewport() {
+        let (gate, _) = published_pane();
+        let pane = gate.applied_pane().unwrap();
+        gate.invalidate_spatial_at(SystemTime::now());
+        gate.verify_geometry(gate.display_revision(), (650.0, 498.0));
+        assert_eq!(gate.applied_pane(), Some(pane));
+        assert_eq!(tokenless(&gate), CaptureState::Clear);
+
+        let tool = EffectiveEmulation::ToolTabDevice {
+            dpr: 2.0,
+        };
+        gate.set_effective_emulation(tool);
+        gate.invalidate_spatial_at(SystemTime::now());
+        let current = gate.display_revision();
+        gate.verify_geometry(current, (800.0, 457.0));
+        assert_eq!(gate.effective_emulation(current), tool);
+        assert_eq!(tokenless(&gate), CaptureState::Clear);
     }
 
     #[test]

@@ -745,6 +745,7 @@ export type ProjectBrowserInputRequest = ProjectBrowserInputFence & {
     | {
         kind: "click";
         spatial_revision?: string;
+        mapping_id?: string;
         x: number;
         y: number;
         button: BrowserMouseButton;
@@ -752,6 +753,7 @@ export type ProjectBrowserInputRequest = ProjectBrowserInputFence & {
     | {
         kind: "pointer";
         spatial_revision?: string;
+        mapping_id?: string;
         modifiers: ProjectBrowserModifier[];
         events: ProjectBrowserPointerEvent[];
       }
@@ -760,6 +762,7 @@ export type ProjectBrowserInputRequest = ProjectBrowserInputFence & {
     | {
         kind: "wheel";
         spatial_revision?: string;
+        mapping_id?: string;
         x: number;
         y: number;
         dx: number;
@@ -797,6 +800,7 @@ export type ProjectBrowserFrame = {
   viewport: ProjectBrowserViewport & { device_scale_factor: number };
   spatial_input: boolean;
   spatial_revision: string;
+  mapping_id?: string;
   owner_viewer_id?: string;
   owner_epoch?: number;
 };
@@ -978,12 +982,14 @@ export function normalizeProjectBrowserFrame(
 ): ProjectBrowserFrame | null {
   if (!isRecord(value)) return null;
   const { runtime_id, mime, data, tab_id, url, title, width, height } = value;
-  const { viewport, spatial_input, spatial_revision } = value;
+  const { viewport, spatial_input, spatial_revision, mapping_id } = value;
   if (typeof runtime_id !== "string" || runtime_id.length === 0) return null;
   if (
     typeof spatial_input !== "boolean" ||
     typeof spatial_revision !== "string" ||
-    spatial_input !== spatial_revision.length > 0
+    spatial_input !== spatial_revision.length > 0 ||
+    (mapping_id !== undefined &&
+      (!spatial_input || typeof mapping_id !== "string" || !mapping_id))
   )
     return null;
   if (
@@ -1027,6 +1033,7 @@ export function normalizeProjectBrowserFrame(
     },
     spatial_input,
     spatial_revision,
+    ...(mapping_id !== undefined ? { mapping_id } : {}),
     ...(typeof owner_viewer_id === "string" ? { owner_viewer_id } : {}),
     ...(typeof owner_epoch === "number" ? { owner_epoch } : {}),
   };

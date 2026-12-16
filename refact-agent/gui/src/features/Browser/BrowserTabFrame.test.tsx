@@ -56,7 +56,6 @@ function setup({
   outcome = () => ({ status: "sent" }),
   clipboard = recordingClipboard(),
   commands = createShellCommandBus(),
-  keepInputFocus = false,
   onContextMenu,
   onClaim,
 }: {
@@ -64,7 +63,6 @@ function setup({
   outcome?: (request: BrowserInput) => Outcome;
   clipboard?: BrowserClipboardBridge;
   commands?: ReturnType<typeof createShellCommandBus>;
-  keepInputFocus?: boolean;
   onContextMenu?: (request: ShellContextMenuRequest) => boolean;
   onClaim?: () => void;
 } = {}) {
@@ -74,12 +72,13 @@ function setup({
     const result = outcome(request);
     return result === undefined ? undefined : Promise.resolve(result);
   };
-  const ui = (shown: DisplayedBrowserFrame, disabled = false) => (
+  const ui = (shown: DisplayedBrowserFrame, inputPaused = false) => (
     <div data-browser-shell="">
       <BrowserTabFrame
         frame={shown}
-        disabled={disabled}
-        keepInputFocus={keepInputFocus}
+        disabled={false}
+        spatialInputEnabled={shown.spatial_input}
+        inputPaused={inputPaused}
         readSpatialEpoch={() => 0}
         onInput={onInput}
         onContextMenu={onContextMenu}
@@ -97,10 +96,10 @@ function setup({
     sink,
     image,
     frame,
-    show: (shown: DisplayedBrowserFrame, disabled = false) =>
+    show: (shown: DisplayedBrowserFrame, inputPaused = false) =>
       view.rerender(
         <ShellCommandsContext.Provider value={commands}>
-          {ui(shown, disabled)}
+          {ui(shown, inputPaused)}
         </ShellCommandsContext.Provider>,
       ),
   };
@@ -732,14 +731,13 @@ describe("BrowserTabFrame keys", () => {
     expect(ran).toEqual([]);
   });
 
-  it("does not act on a declined page-first key from before a focused frame pause", async () => {
+  it("does not act on a declined page-first key from before an input stall", async () => {
     const commands = createShellCommandBus();
     const find = vi.fn();
     commands.register("find", find);
     let answer: (outcome: BrowserInputOutcome) => void = () => undefined;
     const { sink, frame, show } = setup({
       commands,
-      keepInputFocus: true,
       outcome: () =>
         new Promise<BrowserInputOutcome>((resolve) => {
           answer = resolve;

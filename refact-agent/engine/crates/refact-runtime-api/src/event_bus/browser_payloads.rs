@@ -166,6 +166,8 @@ pub struct BrowserFramePayload {
     pub viewport: BrowserFrameViewport,
     pub spatial_input: bool,
     pub spatial_revision: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mapping_id: Option<String>,
     pub data: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub owner_viewer_id: Option<String>,

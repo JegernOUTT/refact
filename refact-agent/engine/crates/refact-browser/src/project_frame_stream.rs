@@ -279,7 +279,7 @@ impl StreamIdentity {
         stamp: FrameStamp,
         spatial: bool,
         live: bool,
-        publish: impl FnOnce(bool) -> Result<(), StreamFailure>,
+        publish: impl FnOnce(Option<u64>) -> Result<(), StreamFailure>,
     ) -> Result<bool, StreamFailure> {
         self.check()?;
         let qualifies = self
@@ -295,9 +295,9 @@ impl StreamIdentity {
             qualifies,
             spatial,
             live,
-            |spatial| {
+            |mapping| {
                 self.check()?;
-                publish(spatial)?;
+                publish(mapping)?;
                 if live {
                     self.tab.seal_command_dispatch_recording();
                 }
@@ -316,7 +316,9 @@ fn with_raster_publication<E>(
     live: bool,
     publish: impl FnOnce(bool) -> Result<(), E>,
 ) -> Result<bool, E> {
-    with_qualified_publication(gate, raster, stamp, None, spatial, live, publish)
+    with_qualified_publication(gate, raster, stamp, None, spatial, live, |mapping| {
+        publish(mapping.is_some())
+    })
 }
 
 /// A frame of a capture that qualifies a same-document commit (`qualifies`) opens the commit's
@@ -328,7 +330,7 @@ fn with_qualified_publication<E>(
     qualifies: Option<u64>,
     spatial: bool,
     live: bool,
-    publish: impl FnOnce(bool) -> Result<(), E>,
+    publish: impl FnOnce(Option<u64>) -> Result<(), E>,
 ) -> Result<bool, E> {
     gate.publish_lane(
         stamp.revision,
@@ -336,12 +338,12 @@ fn with_qualified_publication<E>(
         spatial,
         live,
         Instant::now,
-        |spatial| {
+        |mapping| {
             let raster = raster.lock().unwrap_or_else(|e| e.into_inner());
             if *raster != stamp.raster {
                 return Ok(false);
             }
-            publish(spatial)?;
+            publish(mapping)?;
             Ok(true)
         },
     )
@@ -3909,8 +3911,8 @@ mod tests {
             Some(mark.generation()),
             true,
             true,
-            |spatial| {
-                assert!(spatial);
+            |mapping| {
+                assert_eq!(mapping, Some(answered));
                 Ok::<_, ()>(())
             }
         )

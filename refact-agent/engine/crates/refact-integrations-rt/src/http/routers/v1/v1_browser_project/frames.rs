@@ -70,6 +70,7 @@ fn frame_payload(frame: &Frame, runtime_id: &str, tab_id: &str) -> BrowserFrameP
         } else {
             String::new()
         },
+        mapping_id: None,
         data: base64::prelude::BASE64_STANDARD.encode(&frame.jpeg),
         owner_viewer_id: None,
         owner_epoch: None,
@@ -315,8 +316,9 @@ fn replace_frame(
     stamp_owner(payload);
     guard
         .identity
-        .with_publication(stamp, payload.spatial_input, live, |spatial| {
-            if !spatial {
+        .with_publication(stamp, payload.spatial_input, live, |mapping| {
+            payload.mapping_id = mapping.map(|id| id.to_string());
+            if mapping.is_none() {
                 payload.spatial_input = false;
                 payload.spatial_revision.clear();
             }
@@ -821,7 +823,6 @@ async fn sync_pane(
     match fence.lock(runtime, "").await {
         Ok(mut rt) => {
             rt.pane.keep_tab_size(tab_id, size);
-            guard.update_view(|view| view.applied_pane = Some(size));
             publish_zoom(fence, size.zoom);
             true
         }

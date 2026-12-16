@@ -2484,6 +2484,50 @@ test("remote input receives keys and Chromium insertText Unicode", async ({
         .poll(events)
         .toEqual([...releasedTrace, { kind: "input", value: "a漢🙂!?zc" }]);
       await expect.poll(sent).toEqual([...afterRecovery, accepted("text")]);
+
+      const repaint = await framePoint(image, remapped, 100, 170);
+      const presses: { spatial_revision?: string; mapping_id?: string }[] = [];
+      await page.route(`**${browserEndpoint}input`, async (route) => {
+        const body = route.request().postDataJSON() as {
+          events?: { phase: string }[];
+          spatial_revision?: string;
+          mapping_id?: string;
+        };
+        if (body.events?.some((event) => event.phase === "down")) {
+          presses.push(body);
+          if (presses.length === 1) {
+            await route.continue({
+              postData: JSON.stringify({
+                ...body,
+                spatial_revision: mapped.spatial_revision,
+              }),
+            });
+            return;
+          }
+        }
+        await route.continue();
+      });
+      await page.mouse.click(repaint.x, repaint.y);
+      await expect
+        .poll(events)
+        .toEqual([
+          ...releasedTrace,
+          { kind: "input", value: "a漢🙂!?zc" },
+          { kind: "click", value: expect.objectContaining({ id: "repaint" }) },
+          { kind: "repaint", value: "green" },
+        ]);
+      expect(presses).toHaveLength(2);
+      expect(presses[0].spatial_revision).toBeTruthy();
+      expect(presses[1]).not.toHaveProperty("spatial_revision");
+      expect(presses[1].mapping_id).toBeTruthy();
+      expect(
+        sent()
+          .filter(({ kind }) => kind === "left:down:1:1")
+          .slice(1),
+      ).toEqual([
+        { kind: "left:down:1:1", status: 409 },
+        accepted("left:down:1:1"),
+      ]);
     }
     await picture(page, info, "input-unicode");
   } catch (error) {

@@ -155,7 +155,7 @@ describe("Project browser tab surface notices and live frame budget", () => {
     Reflect.deleteProperty(document, "visibilityState");
   });
 
-  it("hides the frame and input-stall notices while a page dialog is open", async () => {
+  it("restores only the input-stall notice after a page dialog closes", async () => {
     const stalled = {
       state: "stalled",
       reason: "ack_timeout",
@@ -218,8 +218,8 @@ describe("Project browser tab surface notices and live frame budget", () => {
         by: "user",
       }),
     );
-    expect(await screen.findByText(WAITING)).toBeInTheDocument();
-    expect(screen.getByText(STALLED)).toBeInTheDocument();
+    expect(await screen.findByText(STALLED)).toBeInTheDocument();
+    expect(screen.queryByText(WAITING)).toBeNull();
   });
 
   it("keeps frame interest for two live tabs and resumes a paused pane by pausing the least recently used one", async () => {

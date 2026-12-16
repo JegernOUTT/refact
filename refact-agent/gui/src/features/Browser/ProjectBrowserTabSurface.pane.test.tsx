@@ -333,6 +333,8 @@ function paneEngine() {
         browserFrame({
           viewport,
           spatial_revision: `r-${viewport.width}x${viewport.height}@${viewport.device_scale_factor}`,
+          mapping_id:
+            overrides.spatial_input === false ? undefined : "pane-map",
           owner_viewer_id: owner,
           owner_epoch: ownerEpoch,
           ...overrides,
@@ -684,25 +686,74 @@ describe("Project browser pane: busy, stale and hidden causes", () => {
     expectFrameInterestUnchanged(engine);
   });
 
-  it("drops a stale-frame refusal quietly: a short hint, no sticky error and no frame topic reset", async () => {
-    const { engine } = await liveView();
-    engine.setInputReply(() =>
-      HttpResponse.json(
-        { detail: STALE, code: "stale_frame" },
-        { status: 409 },
-      ),
+  it("forwards stale clicks and wheels once without the expired revision, before later input", async () => {
+    const { engine, first } = await liveView();
+    engine.setInputReply((body) =>
+      body.spatial_revision
+        ? HttpResponse.json(
+            { detail: STALE, code: "stale_frame" },
+            { status: 409 },
+          )
+        : HttpResponse.json({ ok: true }),
     );
     clickIn();
-    await waitFor(() => expect(engine.inputs).toHaveLength(1));
-    expect(await screen.findByText(STALE_HINT)).toBeInTheDocument();
-    await sleep(600);
+    wheelOn(first, 80, { shiftKey: true });
+    sendText("after");
+    await waitFor(() => expect(engine.inputs.at(-1)?.text).toBe("after"));
+    expect(engine.inputs).toHaveLength(4);
+    const [refused, ...delivered] = engine.inputs;
+    expect(refused.spatial_revision).toBeTruthy();
+    expect(delivered).toMatchObject([
+      { kind: "pointer", events: pointerClick(400, 200) },
+      { kind: "wheel", x: 400, y: 200, dy: 80, modifiers: ["Shift"] },
+      { kind: "text", text: "after" },
+    ]);
+    for (const request of delivered)
+      expect(request).not.toHaveProperty("spatial_revision");
+    expect(refused).not.toHaveProperty("mapping_id");
+    expect(delivered[0]).toEqual({
+      ...refused,
+      spatial_revision: undefined,
+      mapping_id: "pane-map",
+    });
+    expect(delivered[1]).toHaveProperty("mapping_id", "pane-map");
+    expect(delivered[2]).not.toHaveProperty("mapping_id");
+    for (const request of engine.inputs)
+      expect(request).toMatchObject({
+        runtime_id: "runtime-a",
+        tab_id: "tab-b",
+        viewer_id: engine.resizes[0].viewer_id,
+      });
+    expect(screen.queryByText(STALE_HINT)).not.toBeInTheDocument();
+    expect(screen.queryByText(WAITING)).not.toBeInTheDocument();
     expect(screen.queryByRole("alert")).not.toBeInTheDocument();
     expectFrameInterestUnchanged(engine);
     expect(sink()).toBeEnabled();
-    await waitFor(
-      () => expect(screen.queryByText(STALE_HINT)).not.toBeInTheDocument(),
-      { timeout: 4000 },
-    );
+  });
+
+  it("reports an ambiguous error on the unrevisioned request even after another paint", async () => {
+    const { engine, first } = await liveView();
+    let release: () => void = () => {
+      throw new Error("retry was not held");
+    };
+    engine.setInputReply((body) => {
+      if (body.spatial_revision) {
+        release = engine.holdInputs();
+        return HttpResponse.json(
+          { code: "stale_frame", detail: STALE },
+          { status: 409 },
+        );
+      }
+      return HttpResponse.json({ detail: STALE }, { status: 409 });
+    });
+    clickIn();
+    await waitFor(() => expect(engine.inputs).toHaveLength(2));
+    expect(engine.inputs[1]).not.toHaveProperty("spatial_revision");
+    engine.publish({ spatial_revision: "next" });
+    await waitFor(() => expect(image()).not.toBe(first));
+    release();
+    expect(await screen.findByRole("alert")).toHaveTextContent(STALE);
+    expect(engine.inputs).toHaveLength(2);
   });
 
   it("matches the stale-frame refusal on its code, never on the message text", async () => {
@@ -716,8 +767,8 @@ describe("Project browser pane: busy, stale and hidden causes", () => {
     expect(screen.queryByText(STALE_HINT)).not.toBeInTheDocument();
   });
 
-  it("names the cause while the window is hidden and while waiting for the first resumed frame", async () => {
-    const { engine } = await liveView();
+  it("names the hidden window but never asks for a fresh frame on resume", async () => {
+    const { engine, first } = await liveView();
     Object.defineProperty(document, "visibilityState", {
       configurable: true,
       value: "hidden",
@@ -732,12 +783,11 @@ describe("Project browser pane: busy, stale and hidden causes", () => {
     });
     fireEvent(document, new Event("visibilitychange"));
     await engine.waitForFrameInterest();
-    expect(screen.getByText(WAITING)).toBeInTheDocument();
+    expect(screen.queryByText(WAITING)).not.toBeInTheDocument();
     expect(screen.queryByText(HIDDEN)).not.toBeInTheDocument();
     engine.publish();
-    await waitFor(() =>
-      expect(screen.queryByText(WAITING)).not.toBeInTheDocument(),
-    );
+    await waitFor(() => expect(image()).not.toBe(first));
+    expect(screen.queryByText(WAITING)).not.toBeInTheDocument();
     expect(sink()).toBeEnabled();
   });
 
@@ -1929,8 +1979,16 @@ describe("Project browser pane: pointer presses through the input queue", () => 
     lift();
     await sleep(100);
     release();
-    await sleep(300);
-    expect(pointerEvents(engine).map((event) => event.phase)).toEqual(["down"]);
+    sendText("after refusal");
+    await waitFor(() =>
+      expect(engine.inputs.at(-1)?.text).toBe("after refusal"),
+    );
+    expect(pointerEvents(engine).map((event) => event.phase)).toEqual([
+      "down",
+      "down",
+    ]);
+    expect(pointerInputs(engine)[1]).not.toHaveProperty("spatial_revision");
+    expect(screen.queryByText(STALE_HINT)).not.toBeInTheDocument();
   });
 
   it("never lets a late refused release end a newer press of the same button", async () => {

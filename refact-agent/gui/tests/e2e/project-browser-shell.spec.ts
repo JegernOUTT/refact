@@ -1,4 +1,5 @@
 import { expect, test, type Page } from "@playwright/test";
+import type { ProjectBrowserInputRequest } from "../../src/services/refact/browser";
 import type { fixture } from "./project-browser/shell-fixture";
 
 type ShellWindow = Window & { shellFixture: typeof fixture };
@@ -399,7 +400,7 @@ test("routes keyboard find, zoom, pointer and Copy image through the real frame 
     .toEqual(["image/png"]);
 });
 
-test("keeps keyboard focus when the browser frame briefly goes unavailable", async ({
+test("keeps the focused page interactive when frame updates go unavailable", async ({
   page,
 }) => {
   await open(page);
@@ -408,38 +409,70 @@ test("keeps keyboard focus when the browser frame briefly goes unavailable", asy
   const image = surface.getByRole("img", { name: "Browser page" });
   const reconnecting = surface.getByText("Reconnecting to browser…");
   const waiting = surface.getByText("Waiting for a fresh browser frame…");
+  const clickAgain = surface.getByText("The page changed; click again");
   await expect(surface).toHaveAttribute("data-spatial-input", "true");
   await sink.focus();
   await page.keyboard.insertText("before");
   await expect.poll(() => wire(page, "input")).toHaveLength(1);
 
-  for (const text of ["after first refresh", "after second refresh"]) {
+  const inputs = async () =>
+    (await wire(page, "input")).map(
+      ({ body }) => body as ProjectBrowserInputRequest,
+    );
+  const texts = ["before"];
+  for (const refresh of ["first", "second"]) {
+    const previous = await image.getAttribute("src");
     await page.evaluate(
       (id) =>
         (window as unknown as ShellWindow).shellFixture.unavailableFrame(id),
       tabId,
     );
-    await expect(surface).toHaveAttribute("data-spatial-input", "false");
-    await expect(sink).toBeFocused({ timeout: 2_000 });
-    await expect(sink).not.toBeEditable();
+    await expect(surface).toHaveAttribute("data-spatial-input", "true");
+    await expect(sink).toBeFocused();
+    await expect(sink).toBeEditable();
     await expect(image).toBeVisible();
     await expect(reconnecting).toBeHidden();
-    await expect(waiting).toBeVisible();
-    await page.keyboard.insertText("discard while paused");
+    const box = await image.boundingBox();
+    if (!box) throw new Error("Missing visible browser frame");
+    await page.mouse.click(box.x + 40, box.y + 40);
+    await page.mouse.wheel(0, 80);
+    const count = refresh === "first" ? 1 : 2;
+    const wheels = async () =>
+      (await inputs()).filter((request) => request.kind === "wheel");
+    await expect.poll(wheels).toHaveLength(count);
+    expect((await wheels()).at(-1)).not.toHaveProperty("spatial_revision");
+    const during = `during ${refresh} refresh`;
+    await page.keyboard.insertText(during);
+    texts.push(during);
+    await expect
+      .poll(async () => (await inputs()).at(-1))
+      .toMatchObject({ kind: "text", text: during });
+    const clicks = (await inputs())
+      .flatMap((request) => (request.kind === "pointer" ? request.events : []))
+      .filter((event) => event.phase !== "move");
+    expect(clicks.map((event) => event.phase)).toEqual(
+      Array.from({ length: count }, () => ["down", "up"]).flat(),
+    );
+    await expect(waiting).toBeHidden();
+    await expect(clickAgain).toBeHidden();
     await page.evaluate(
       (id) => (window as unknown as ShellWindow).shellFixture.publishFrame(id),
       tabId,
     );
+    await expect(image).not.toHaveAttribute("src", previous ?? "");
     await expect(surface).toHaveAttribute("data-spatial-input", "true");
     await expect(waiting).toBeHidden();
+    await expect(clickAgain).toBeHidden();
     await expect(sink).toBeFocused();
-    await page.keyboard.insertText(text);
+    const after = `after ${refresh} refresh`;
+    await page.keyboard.insertText(after);
+    texts.push(after);
   }
 
   await expect
-    .poll(async () => (await wire(page, "input")).map(({ body }) => body))
+    .poll(async () => (await inputs()).filter((body) => body.kind === "text"))
     .toEqual(
-      ["before", "after first refresh", "after second refresh"].map((text) =>
+      texts.map((text) =>
         expect.objectContaining({ tab_id: tabId, kind: "text", text }),
       ),
     );

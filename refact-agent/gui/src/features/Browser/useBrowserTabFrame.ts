@@ -34,11 +34,9 @@ import {
 } from "../../services/refact/browser";
 import { newBrowserViewerId } from "./browserPane";
 import {
-  frameGeometry,
   ledgerWireEvent,
   mergePointerSamples,
   PointerPressLedger,
-  SPATIAL_HOLD_MS,
   type BrowserInput,
   type BrowserInputOutcome,
   type BrowserPointerInput,
@@ -62,7 +60,6 @@ import {
   selectStableBrowserStatus,
 } from "./browserViews";
 import {
-  selectBrowserFrameRefreshing,
   useBrowserFrameStream,
   type DisplayedBrowserFrame,
   type FrameGeometry,
@@ -74,7 +71,6 @@ const MAX_PENDING_INPUTS = 32;
 const WHEEL_BUCKET_PX = 16;
 const MAX_WHEEL_DELTA = 10_000;
 const INPUT_HINT_MS = 2500;
-const FRAME_WAIT_NOTICE_MS = 350;
 const STALE_SPATIAL_INPUT = "stale browser frame; the input was not sent";
 const useAppStore = useStore.withTypes<AppStore>();
 
@@ -92,7 +88,6 @@ const NOTICES = {
   claiming: "Taking control of this tab here…",
   resizing: "Resizing the browser pane…",
   restoring: "Restoring this view's pane size…",
-  waiting: "Waiting for a fresh browser frame…",
   otherView: "Shown in another view - click to control it here",
   foreign:
     "This tab was resized elsewhere. Clicking and scrolling are paused until it matches this view.",
@@ -102,7 +97,6 @@ const NOTICES = {
     "The agent set this tab's viewport; the pane follows it until the agent resets it",
   toolViewportUnverified:
     "The agent set this tab's viewport; clicks are mapped to it once this frame is verified.",
-  staleFrame: "The page changed; click again",
   capturePending: "The page is being captured; try again",
   inputBusy: "This tab is busy; the input was not sent",
 } as const;
@@ -117,9 +111,7 @@ type QueuedInput = {
   epoch: number;
   owner: number;
   spatialEpoch: number | undefined;
-  /** Spatial input: the frame geometry it was mapped against and how long it may wait for a current token. */
-  geometry?: string;
-  holdUntil?: number;
+  mappingEpoch?: number;
   enqueued: ProjectBrowserInputHealth | undefined;
   done?: Promise<BrowserInputOutcome>;
 };
@@ -147,7 +139,7 @@ function sameQueueFence(a: QueuedInput, b: QueuedInput) {
     a.epoch === b.epoch &&
     a.owner === b.owner &&
     a.spatialEpoch === b.spatialEpoch &&
-    a.geometry === b.geometry
+    a.mappingEpoch === b.mappingEpoch
   );
 }
 
@@ -180,9 +172,7 @@ function coalesceWheel(queued: QueuedInput, next: QueuedInput) {
   if (
     a?.kind !== "wheel" ||
     b?.kind !== "wheel" ||
-    queued.epoch !== next.epoch ||
-    queued.owner !== next.owner ||
-    queued.spatialEpoch !== next.spatialEpoch ||
+    !sameQueueFence(queued, next) ||
     a.runtime_id !== b.runtime_id ||
     a.tab_id !== b.tab_id ||
     a.spatial_revision !== b.spatial_revision ||
@@ -220,9 +210,8 @@ function statusNotice(
   navigating: boolean,
   sized: boolean | undefined,
   resize: PaneResize | undefined,
-  fresh: boolean,
+  ready: boolean,
   role: PaneRole,
-  quietFrameWait: boolean,
 ) {
   if (!visible) return NOTICES.hidden;
   if (reconnecting) return NOTICES.reconnecting;
@@ -231,10 +220,9 @@ function statusNotice(
   if (resize?.blocked === "tab_busy") return NOTICES.tabBusy;
   if (resize?.blocked === "busy") return NOTICES.busy;
   if (resize?.kind === "resize") return NOTICES.resizing;
-  if (!fresh) {
+  if (!ready) {
     if (role === "claiming") return NOTICES.claiming;
     if (resize?.kind === "reassert") return NOTICES.restoring;
-    if (!quietFrameWait) return NOTICES.waiting;
   }
   return undefined;
 }
@@ -405,13 +393,12 @@ export function useBrowserTabFrame(
   const {
     frame,
     error: streamError,
-    fresh,
-    frameInterrupted,
+    ready,
     reconnecting,
     invalidateFrame,
     spatialInputEnabled,
     readSpatialEpoch,
-    readSpatialHoldable,
+    readMappingEpoch,
     readDisplayOnlyEpoch,
     rejectSpatialProof,
     retryToolViewport,
@@ -430,27 +417,15 @@ export function useBrowserTabFrame(
   });
   const unavailable = current?.health?.state === "unavailable";
   const stalled = current?.health?.state === "stalled";
-  const frameTargetReady =
+  const frameInputEnabled =
+    ready &&
     streamEnabled &&
     statusFresh &&
     !navigating &&
     Boolean(pane) &&
     !unavailable &&
     resize?.kind !== "resize";
-  const frameInputHoldable = frameTargetReady && frame?.spatial_input === true;
-  const frameInputEnabled = frameTargetReady && fresh;
-  const keepInputFocus =
-    frameTargetReady && role === "owner" && frameInterrupted;
-  const [showFrameWait, setShowFrameWait] = useState(false);
-  useLayoutEffect(() => {
-    setShowFrameWait(false);
-    if (!frameInterrupted) return;
-    const timer = window.setTimeout(
-      () => setShowFrameWait(true),
-      FRAME_WAIT_NOTICE_MS,
-    );
-    return () => window.clearTimeout(timer);
-  }, [frameInterrupted]);
+  const expiredEpoch = useRef<number>();
   const spatialFrame = useRef({ readSpatialEpoch, frame });
   spatialFrame.current = { readSpatialEpoch, frame };
   useLayoutEffect(
@@ -510,7 +485,7 @@ export function useBrowserTabFrame(
         request?.kind === "wheel" ||
         request?.kind === "pointer";
       const spatialEpoch = spatial ? readSpatialEpoch() : undefined;
-      const holdable = spatial && !release && !item.task && frameInputHoldable;
+      const mappingEpoch = spatial ? readMappingEpoch() : undefined;
       const unsent = () => {
         if (pointer) ledger.unsent(pointer.samples);
         if (release) ledger.releaseAll();
@@ -519,13 +494,12 @@ export function useBrowserTabFrame(
       if (
         ownership.role() !== "owner" ||
         (!release &&
-          ((!frameInputEnabled && !holdable) ||
-            (spatial && spatialEpoch === undefined && !holdable) ||
+          (!frameInputEnabled ||
+            (spatial && mappingEpoch === undefined) ||
             stalled ||
             (enqueued && enqueued.state !== "ready")))
       )
         return unsent();
-      const mapped = spatialFrame.current.frame;
       const queuedItem: QueuedInput = {
         fence,
         request,
@@ -535,12 +509,7 @@ export function useBrowserTabFrame(
         epoch: scope?.epoch ?? generation.current,
         owner: scope?.owner ?? lifetime.current,
         spatialEpoch,
-        ...(holdable && mapped
-          ? {
-              geometry: frameGeometry(mapped),
-              holdUntil: performance.now() + SPATIAL_HOLD_MS,
-            }
-          : {}),
+        mappingEpoch,
         enqueued,
       };
       const full = pendingInputs.current >= MAX_PENDING_INPUTS;
@@ -560,7 +529,7 @@ export function useBrowserTabFrame(
         return unsent();
       }
       pendingInputs.current += 1;
-      const send = async (
+      const post = async (
         posted: ProjectBrowserInputRequest,
       ): Promise<BrowserInputOutcome> => {
         const receipt = await input({
@@ -572,40 +541,61 @@ export function useBrowserTabFrame(
           ? { status: "sent", defaultPrevented: receipt.default_prevented }
           : { status: "sent" };
       };
-      const spatialToken = (stale?: string) =>
-        new Promise<{ epoch: number; revision: string } | undefined>(
-          (resolve) => {
-            const check = () => {
-              const { readSpatialEpoch: read, frame: shown } =
-                spatialFrame.current;
-              const current = read();
-              if (
-                current !== undefined &&
-                shown &&
-                shown.spatial_revision !== stale &&
-                !selectBrowserFrameRefreshing(store.getState(), tabId)
-              ) {
-                resolve(
-                  frameGeometry(shown) === queuedItem.geometry
-                    ? { epoch: current, revision: shown.spatial_revision }
-                    : undefined,
-                );
-                return;
-              }
-              if (
-                performance.now() >= (queuedItem.holdUntil ?? 0) ||
-                queuedItem.epoch !== generation.current ||
-                queuedItem.owner !== lifetime.current ||
-                document.visibilityState === "hidden"
-              ) {
-                resolve(undefined);
-                return;
-              }
-              window.setTimeout(check, 16);
-            };
-            check();
-          },
+      const canDeliver = () => {
+        const state = store.getState();
+        const snapshot = selectProjectBrowserStatus(state);
+        const target = readTarget();
+        if (
+          ownership.role() !== "owner" ||
+          target?.closed === true ||
+          !selectBrowserStatusFresh(state) ||
+          !snapshot?.connected ||
+          snapshot.runtime_id !== fence.runtime_id ||
+          fence.tab_id !== tabId ||
+          !snapshot.tabs.some((entry) => entry.tab_id === fence.tab_id)
+        )
+          return false;
+        if (release) return true;
+        return (
+          queuedItem.owner === lifetime.current &&
+          queuedItem.epoch === generation.current &&
+          (!spatial || queuedItem.mappingEpoch === readMappingEpoch()) &&
+          (!target?.health || target.health.state === "ready") &&
+          (!target?.lastBlocked ||
+            !isProjectBrowserInputNewer(
+              target.lastBlocked,
+              queuedItem.enqueued,
+            )) &&
+          document.visibilityState !== "hidden"
         );
+      };
+      let postedEpoch: number | undefined;
+      const send = async (request: ProjectBrowserInputRequest) => {
+        if (release || request.kind === "key" || request.kind === "text")
+          return post(request);
+        const { frame: shown, readSpatialEpoch: read } = spatialFrame.current;
+        const current = read();
+        postedEpoch = current === expiredEpoch.current ? undefined : current;
+        const sendMapped = () =>
+          post({
+            ...request,
+            spatial_revision: undefined,
+            mapping_id: shown?.mapping_id,
+          });
+        if (postedEpoch === undefined) return sendMapped();
+        try {
+          return await post({
+            ...request,
+            spatial_revision: shown?.spatial_revision,
+          });
+        } catch (error) {
+          // A coded stale_frame refusal happens before the first event in the batch.
+          if (!isProjectBrowserStaleFrame(error) || !canDeliver()) throw error;
+          expiredEpoch.current = postedEpoch;
+          postedEpoch = undefined;
+          return sendMapped();
+        }
+      };
       const deliver = async (): Promise<BrowserInputOutcome> => {
         const waiting = waitingInputs.current.indexOf(queuedItem);
         if (waiting >= 0) waitingInputs.current.splice(waiting, 1);
@@ -615,62 +605,8 @@ export function useBrowserTabFrame(
         const samples = queuedItem.pointer;
         let events: LedgerEvent[] = [];
         let sentEvents = 0;
-        let held: { epoch: number; revision: string } | undefined;
         try {
-          if (queuedItem.geometry !== undefined) {
-            held = await spatialToken();
-            if (!held) {
-              if (samples) ledger.unsent(samples.samples);
-              if (
-                !samples ||
-                samples.samples.some((sample) => sample.phase === "down")
-              )
-                showInputHint(NOTICES.staleFrame);
-              return DROPPED;
-            }
-          }
-          const resend = async <T>(attempt: () => Promise<T>): Promise<T> => {
-            for (;;) {
-              try {
-                return await attempt();
-              } catch (error) {
-                if (!held || !isProjectBrowserStaleFrame(error)) throw error;
-                const next = await spatialToken(held.revision);
-                if (!next) throw error;
-                held = next;
-              }
-            }
-          };
-          const state = store.getState();
-          const snapshot = selectProjectBrowserStatus(state);
-          const target = readTarget();
-          const health = target?.health;
-          const lastBlocked = target?.lastBlocked;
-          const targetGone =
-            target?.closed === true ||
-            !selectBrowserStatusFresh(state) ||
-            selectBrowserFrameRefreshing(state, tabId) ||
-            !snapshot?.connected ||
-            snapshot.runtime_id !== fence.runtime_id ||
-            fence.tab_id !== tabId ||
-            !snapshot.tabs.some((entry) => entry.tab_id === fence.tab_id);
-          if (
-            ownership.role() !== "owner" ||
-            targetGone ||
-            (!release &&
-              (owner !== lifetime.current ||
-                epoch !== generation.current ||
-                (spatial &&
-                  (held ? held.epoch : spatialEpoch) !==
-                    spatialFrame.current.readSpatialEpoch()) ||
-                (health !== undefined && health.state !== "ready") ||
-                (lastBlocked !== undefined &&
-                  isProjectBrowserInputNewer(
-                    lastBlocked,
-                    queuedItem.enqueued,
-                  )) ||
-                document.visibilityState === "hidden"))
-          ) {
+          if (!canDeliver()) {
             if (samples) ledger.unsent(samples.samples);
             return DROPPED;
           }
@@ -691,28 +627,19 @@ export function useBrowserTabFrame(
                 sentEvents,
                 sentEvents + PROJECT_BROWSER_POINTER_EVENTS_MAX,
               );
-              await resend(() => {
-                const revision = held?.revision ?? samples?.spatial_revision;
-                return send({
-                  ...fence,
-                  kind: "pointer",
-                  ...(!release && revision
-                    ? { spatial_revision: revision }
-                    : {}),
-                  modifiers: samples?.modifiers ?? [],
-                  events: chunk.map(ledgerWireEvent),
-                });
+              if (sentEvents > 0 && !canDeliver()) {
+                ledger.settle(events.slice(sentEvents), "refused");
+                return DROPPED;
+              }
+              await send({
+                ...fence,
+                kind: "pointer",
+                modifiers: samples?.modifiers ?? [],
+                events: chunk.map(ledgerWireEvent),
               });
               ledger.settle(chunk, "sent");
             }
-          } else if (queued)
-            outcome = await resend(() =>
-              send(
-                held && (queued.kind === "click" || queued.kind === "wheel")
-                  ? { ...queued, spatial_revision: held.revision }
-                  : queued,
-              ),
-            );
+          } else if (queued) outcome = await send(queued);
           const latest = readTarget()?.health;
           if (
             epoch === generation.current &&
@@ -745,33 +672,26 @@ export function useBrowserTabFrame(
             document.visibilityState === "hidden"
           )
             return outcome;
+          if (isProjectBrowserStaleFrame(error)) return outcome;
           if (
-            spatial &&
+            postedEpoch !== undefined &&
             isProjectBrowserConflict(error) &&
-            !isProjectBrowserStaleFrame(error) &&
             projectBrowserErrorMessage(error) === STALE_SPATIAL_INPUT
           ) {
-            if (spatialEpoch === readSpatialEpoch()) {
+            if (postedEpoch === spatialFrame.current.readSpatialEpoch()) {
               setInputError(STALE_SPATIAL_INPUT);
               rejectSpatialProof();
             }
             return outcome;
           }
-          const refusal = isProjectBrowserStaleFrame(error)
-            ? NOTICES.staleFrame
-            : isProjectBrowserCapturePending(error)
-              ? NOTICES.capturePending
-              : undefined;
+          const capturePending = isProjectBrowserCapturePending(error);
           const hoverOnly =
             events.length > 0 &&
             events.every((event) => event.phase === "move");
-          if (
-            hoverOnly &&
-            (refusal !== undefined || isProjectBrowserTabBusy(error))
-          )
+          if (hoverOnly && (capturePending || isProjectBrowserTabBusy(error)))
             return outcome;
-          if (refusal) {
-            showInputHint(refusal);
+          if (capturePending) {
+            showInputHint(NOTICES.capturePending);
             return outcome;
           }
           cancelInput();
@@ -798,7 +718,7 @@ export function useBrowserTabFrame(
     },
     [
       frameInputEnabled,
-      frameInputHoldable,
+      readMappingEpoch,
       readSpatialEpoch,
       stalled,
       input,
@@ -1009,9 +929,8 @@ export function useBrowserTabFrame(
       navigating,
       sized,
       resize,
-      fresh,
+      ready,
       role,
-      frameInterrupted && !showFrameWait,
     ),
     emptyNotice: emptyNotice({
       active,
@@ -1033,12 +952,9 @@ export function useBrowserTabFrame(
     navigationSucceeded,
     markClosed,
     frameInputEnabled,
-    keepInputFocus,
-    frameInputHoldable,
     spatialInputEnabled:
-      spatialInputEnabled && shownFrame?.spatial_input !== false,
+      spatialInputEnabled && shownFrame?.spatial_input === true,
     readSpatialEpoch,
-    readSpatialHoldable,
     recoverSpatialInput,
     viewportRetry,
     inputStallReason: stalled ? stallReason : undefined,

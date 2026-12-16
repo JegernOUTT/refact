@@ -83,9 +83,6 @@ export type BrowserInputSink = (
 let lastPress = 0;
 export const nextPointerPress = () => (lastPress += 1);
 
-/** How long spatial input made against a stale or refreshing frame waits for the next same-geometry frame. */
-export const SPATIAL_HOLD_MS = 500;
-
 /**
  * What maps a pointer position to page coordinates: the CSS viewport and the raster's aspect ratio (the raster
  * size itself does not matter; a capture can come at CSS or device pixels).
