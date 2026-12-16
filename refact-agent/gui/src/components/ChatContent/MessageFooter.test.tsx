@@ -136,7 +136,15 @@ describe("MessageFooter", () => {
       await user.tab();
       expect(getButton("Delete message")).toHaveFocus();
       await user.tab();
-      expect(getButton("Close message actions")).toHaveFocus();
+      const close = getButton("Close message actions");
+      expect(close).toHaveFocus();
+      const hint = screen.getByRole("tooltip", {
+        name: "Close message actions",
+      });
+      await user.keyboard("{Escape}");
+      expect(hint).not.toBeInTheDocument();
+      expect(close).toHaveFocus();
+      expect(trigger).toHaveAttribute("aria-expanded", "true");
       await user.keyboard("{Escape}");
       await waitFor(() => expect(trigger).toHaveFocus());
       expect(

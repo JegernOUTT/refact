@@ -48,13 +48,22 @@ export function TooltipInputProvider({ children }: React.PropsWithChildren) {
 
 type TooltipSession = {
   track: (node: Element | null) => void;
+  dismiss: (() => void) | undefined;
   surface: React.MutableRefObject<HTMLDivElement | null>;
 };
 const Session = React.createContext<TooltipSession | null>(null);
 
 const TooltipTrigger = React.forwardRef<HTMLButtonElement, TooltipTriggerProps>(
   (
-    { onFocus, onPointerDown, onPointerMove, onPointerLeave, onBlur, ...props },
+    {
+      onFocus,
+      onKeyDown,
+      onPointerDown,
+      onPointerMove,
+      onPointerLeave,
+      onBlur,
+      ...props
+    },
     ref,
   ) => {
     const pointer = React.useContext(PointerInput);
@@ -66,6 +75,21 @@ const TooltipTrigger = React.forwardRef<HTMLButtonElement, TooltipTriggerProps>(
         onFocus={(event) => {
           onFocus?.(event);
           if (pointer?.current && !event.relatedTarget) event.preventDefault();
+        }}
+        onKeyDown={(event) => {
+          onKeyDown?.(event);
+          if (
+            event.key === "Escape" &&
+            !event.defaultPrevented &&
+            event.target === event.currentTarget &&
+            event.currentTarget ===
+              event.currentTarget.ownerDocument.activeElement &&
+            session?.surface.current &&
+            session.dismiss
+          ) {
+            event.preventDefault();
+            session.dismiss();
+          }
         }}
         onPointerDown={(event) => {
           onPointerDown?.(event);
@@ -111,7 +135,6 @@ const TooltipRoot: React.FC<TooltipProps> = ({
   const shown = open ?? localOpen;
   const [trigger, track] = React.useState<Element | null>(null);
   const surface = React.useRef<HTMLDivElement | null>(null);
-  const session = React.useMemo(() => ({ track, surface }), []);
   const skipUntil = React.useRef(0);
   const change = React.useCallback(
     (next: boolean) => {
@@ -123,6 +146,14 @@ const TooltipRoot: React.FC<TooltipProps> = ({
       onOpenChange?.(next);
     },
     [open, onOpenChange, skipDelayDuration],
+  );
+  const session = React.useMemo(
+    () => ({
+      track,
+      surface,
+      dismiss: shown ? () => change(false) : undefined,
+    }),
+    [change, shown],
   );
 
   React.useLayoutEffect(() => {

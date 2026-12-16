@@ -1,6 +1,13 @@
 import type { PropsWithChildren } from "react";
 import type { act as DomAct } from "react-dom/test-utils";
-import { act as rtlAct, cleanup, renderHook } from "@testing-library/react";
+import {
+  act as rtlAct,
+  cleanup,
+  render,
+  renderHook,
+  screen,
+} from "@testing-library/react";
+import userEvent from "@testing-library/user-event";
 import { Provider } from "react-redux";
 import { http, HttpResponse } from "msw";
 import { afterEach, describe, expect, it, vi } from "vitest";
@@ -11,6 +18,7 @@ import {
   transcriptSnapshot,
 } from "../__fixtures__/voiceCapture";
 import { setUpStore, type AppStore } from "../app/store";
+import { MicrophoneButton } from "../components/ChatForm/MicrophoneButton";
 import { setApiKey } from "../features/Config/configSlice";
 import { startEventBus, stopEventBus } from "../services/refact/eventBus/store";
 import { server } from "../utils/mockServer";
@@ -342,6 +350,36 @@ describe("useStreamingVoiceRecording", () => {
     );
     await vi.waitFor(() => expect(subscribedSessions(bus)).toEqual([]));
     expect(mic.track.stop).toHaveBeenCalled();
+  });
+
+  it("cancels recording on the first Escape while the microphone hint is open", async () => {
+    const user = userEvent.setup();
+    const bus = catalogEventBus();
+    const mic = installFakeMicrophone();
+    microphone = mic;
+    const calls = mockVoiceApi();
+    const { wrapper, start } = createWrapper();
+    render(<MicrophoneButton onTranscript={vi.fn()} />, { wrapper });
+    start();
+    const button = await screen.findByRole("button", { name: "Voice input" });
+    await user.click(button);
+    await vi.waitFor(() =>
+      expect(button).toHaveAttribute("aria-pressed", "true"),
+    );
+    await vi.waitFor(() =>
+      expect(subscribedSessions(bus)).toEqual([calls[0].id]),
+    );
+    await user.tab();
+    await user.tab();
+    expect(button).toHaveFocus();
+    expect(screen.getByRole("tooltip")).toHaveTextContent("Voice input");
+    expect(mic.track.stop).not.toHaveBeenCalled();
+    await user.keyboard("{Escape}");
+    expect(mic.track.stop).toHaveBeenCalledOnce();
+    expect(button).toHaveAttribute("aria-pressed", "false");
+    expect(screen.queryByRole("tooltip")).toBeNull();
+    await vi.waitFor(() => expect(subscribedSessions(bus)).toEqual([]));
+    expect(chunksOf(calls)).toHaveLength(0);
   });
 
   it("cancels without sending anything further and drops the subscription", async () => {

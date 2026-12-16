@@ -62,7 +62,6 @@ test("Escape restores focus and keyboard reopening focuses Copy without scrollin
   expect(await top()).toBe(before);
   await page.keyboard.press("Enter");
   await expect(copy(page)).toBeFocused();
-  // Radix dismisses the keyboard focus tooltip before the popover.
   await expect(copyTip(page)).toBeVisible();
   await page.keyboard.press("Escape");
   await expect(copyTip(page)).toHaveCount(0);
@@ -71,6 +70,45 @@ test("Escape restores focus and keyboard reopening focuses Copy without scrollin
   await expect(actions(page)).toHaveCount(0);
   await expect(trigger).toBeFocused();
   expect(await top()).toBe(before);
+});
+
+test("Escape dismisses Copy on its first render without closing message actions", async ({
+  page,
+}) => {
+  await load(page);
+  const trigger = triggers(page).last();
+  await trigger.focus();
+  const escapes = await page.evaluateHandle(() => {
+    const handled: boolean[] = [];
+    const observer = new MutationObserver(() => {
+      const focused = document.activeElement;
+      if (focused?.getAttribute("aria-label") !== "Copy message") return;
+      const tip = document.getElementById(
+        focused.getAttribute("aria-describedby") ?? "",
+      );
+      if (tip?.role !== "tooltip" || !tip.getClientRects().length) return;
+      observer.disconnect();
+      const escape = new KeyboardEvent("keydown", {
+        key: "Escape",
+        bubbles: true,
+        cancelable: true,
+      });
+      handled.push(!focused.dispatchEvent(escape));
+    });
+    observer.observe(document.body, {
+      childList: true,
+      subtree: true,
+      attributeFilter: ["aria-describedby"],
+    });
+    return handled;
+  });
+  await page.keyboard.press("Enter");
+  await expect.poll(() => escapes.jsonValue()).toEqual([true]);
+  await expect(copyTip(page)).toHaveCount(0);
+  await expect(copy(page)).toBeFocused();
+  await page.keyboard.press("Escape");
+  await expect(actions(page)).toHaveCount(0);
+  await expect(trigger).toBeFocused();
 });
 
 test("Thread info is under the chat ellipsis and reflects the selected pane", async ({

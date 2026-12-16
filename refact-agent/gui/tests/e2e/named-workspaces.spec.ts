@@ -63,14 +63,21 @@ test("the workspace menu, model picker and action menu share compact gutters", a
     await expect(content).toHaveCSS("padding", inset);
     await expect(panel).toHaveCSS("padding", "0px");
     await expect(panel).toHaveCSS("row-gap", inset);
-    const heading = await panel.getByRole("heading").boundingBox();
-    const icon = await panel
+    const heading = panel.getByRole("heading");
+    const icon = panel
       .getByRole("button", { name: "Default, 3 chats" })
       .locator('[aria-hidden="true"]')
-      .first()
-      .boundingBox();
-    if (!heading || !icon) throw new Error("Missing workspace content");
-    expect(Math.abs(heading.x - icon.x)).toBeLessThanOrEqual(1);
+      .first();
+    await expect(heading).toBeVisible();
+    await expect(icon).toBeVisible();
+    // Compare the same animation frame while the sheet scales into place.
+    const positions = await heading
+      .or(icon)
+      .evaluateAll((nodes) =>
+        nodes.map((node) => node.getBoundingClientRect().x),
+      );
+    expect(positions).toHaveLength(2);
+    expect(Math.abs(positions[0] - positions[1])).toBeLessThanOrEqual(1);
     await page.keyboard.press("Escape");
     await expect(panel).toBeHidden();
   }
