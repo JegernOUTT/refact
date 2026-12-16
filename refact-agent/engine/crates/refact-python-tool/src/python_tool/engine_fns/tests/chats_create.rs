@@ -437,7 +437,10 @@ async fn a_save_that_fails_after_creation_leaves_the_chat_open_and_reports_failu
         failure,
         refact_runtime_api::event_bus::payload::ChatPersistenceFailure::Encode
     );
+    let writers = crate::chat::trajectories::block_live_writers_for_test(&app).await;
     let live = session.lock().await;
+    assert!(!live.closed);
+    assert!(live.trajectory_dirty);
     assert_eq!(live.messages[0].content.content_text_only(), "zone q");
     assert!(live.command_queue.is_empty());
     drop(live);
@@ -447,4 +450,24 @@ async fn a_save_that_fails_after_creation_leaves_the_chat_open_and_reports_failu
         .unwrap()
         .retain(|(key, _)| key != "create:zone doomed");
     crate::chat::trajectories::set_test_message_serialization_failure(None);
+    let id = out["data"]["chat_id"].as_str().unwrap();
+    let mut events = app.chat.trajectory_events_tx.subscribe();
+    drop(writers);
+    tokio::time::timeout(BUDGET, async {
+        loop {
+            let event = events.recv().await.unwrap();
+            if event.id == id
+                && event.event_type == "updated"
+                && event.persistence_pending == Some(false)
+            {
+                break;
+            }
+        }
+    })
+    .await
+    .expect("the writer did not publish the recovered chat after indexing");
+    let saved = crate::chat::trajectories::load_trajectory_for_chat(app.gcx.clone(), id)
+        .await
+        .expect("the open chat did not recover after encoding was restored");
+    assert_eq!(saved.messages[0].content.content_text_only(), "zone q");
 }

@@ -93,6 +93,36 @@ impl Gate {
 }
 
 #[tokio::test]
+async fn blocking_writers_waits_for_an_active_snapshot_and_holds_the_next_one() {
+    let dir = tempfile::tempdir().unwrap();
+    let key = key(dir.path(), "drain");
+    let relative = Path::new("chat.json");
+    let path = key.root.join(relative);
+    let registry = Registry::new(2);
+    let (source, mut gate) = Gate::bind(&registry, key, relative, 1);
+    let release = gate.entered(1).await;
+    let writers = registry.block_writers();
+    tokio::pin!(writers);
+    let pending = futures::poll!(&mut writers).is_pending();
+    release.send(()).unwrap();
+    assert!(pending, "an encoder still owns its temporary file");
+    let held = writers.await;
+    assert_eq!(disk_version(&path), 1);
+    assert_eq!(held.num_permits(), 2);
+    gate.dirty(&source, 2);
+    until(&mut source.subscribe(), |s| s.live_version == 2).await;
+    assert_eq!(disk_version(&path), 1);
+    assert!(matches!(
+        gate.entered.try_recv(),
+        Err(mpsc::error::TryRecvError::Empty)
+    ));
+    drop(held);
+    gate.entered(2).await.send(()).unwrap();
+    assert!(registry.close(Instant::now() + BOUND).await.is_empty());
+    assert_eq!(disk_version(&path), 2);
+}
+
+#[tokio::test]
 async fn pending_stays_visible_and_only_latest_successor_is_captured() {
     let dir = tempfile::tempdir().unwrap();
     let key = key(dir.path(), "coalesced");

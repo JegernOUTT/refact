@@ -468,6 +468,8 @@ pub(super) struct Registry(Arc<RegistryInner>);
 struct RegistryInner {
     slots: Mutex<HashMap<SourceKey, Arc<Slot>>>,
     capacity: Arc<Semaphore>,
+    #[cfg(any(test, feature = "test-support"))]
+    concurrency: u32,
     closing: AtomicBool,
     progress: Notify,
 }
@@ -484,6 +486,8 @@ impl Registry {
         Self(Arc::new(RegistryInner {
             slots: Mutex::new(HashMap::new()),
             capacity: Arc::new(Semaphore::new(concurrency)),
+            #[cfg(any(test, feature = "test-support"))]
+            concurrency: concurrency.try_into().unwrap(),
             closing: AtomicBool::new(false),
             progress: Notify::new(),
         }))
@@ -511,16 +515,18 @@ impl Registry {
         })
     }
 
-    #[cfg(test)]
+    #[cfg(any(test, feature = "test-support"))]
     pub(super) async fn block_writers(&self) -> tokio::sync::OwnedSemaphorePermit {
-        let capacity = self.0.capacity.available_permits();
-        assert!(capacity > 0);
-        self.0
-            .capacity
-            .clone()
-            .acquire_many_owned(capacity as u32)
-            .await
-            .unwrap()
+        tokio::time::timeout(
+            Duration::from_secs(10),
+            self.0
+                .capacity
+                .clone()
+                .acquire_many_owned(self.0.concurrency),
+        )
+        .await
+        .expect("trajectory writers did not drain")
+        .unwrap()
     }
 
     pub(super) fn bind(

@@ -7679,6 +7679,11 @@ pub fn live_trajectory_is_saved(session: &ChatSession) -> bool {
 }
 
 #[cfg(any(test, feature = "test-support"))]
+pub async fn block_live_writers_for_test(app: &AppState) -> tokio::sync::OwnedSemaphorePermit {
+    app.chat.sessions.3.block_writers().await
+}
+
+#[cfg(any(test, feature = "test-support"))]
 pub async fn wait_live_writer_failure_for_test(
     app: &AppState,
     session: &Arc<AMutex<ChatSession>>,
