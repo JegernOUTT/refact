@@ -117,30 +117,31 @@ test("web middle click closes without browser popup or activation", async ({
 
 async function split(
   page: Page,
-  surfaceKey: string,
+  surfaceKeys: string[],
   dir: "row" | "col" = "row",
-  leafId?: string,
 ) {
   await page.evaluate(
-    ({ surfaceKey, dir, leafId }) => {
+    ({ surfaceKeys, dir }) => {
       const store = (
         window as unknown as {
           __toolbarAlignmentStore: ReturnType<typeof setUpStore>;
         }
       ).__toolbarAlignmentStore;
-      store.dispatch({
-        type: leafId ? "workspace/splitPaneWithSurface" : "workspace/splitTab",
-        payload: { tabId: "chat:showcase-chat", surfaceKey, dir, leafId },
-      });
+      for (const surfaceKey of surfaceKeys) {
+        store.dispatch({
+          type: "workspace/splitTab",
+          payload: { tabId: "chat:showcase-chat", surfaceKey, dir },
+        });
+      }
     },
-    { surfaceKey, dir, leafId },
+    { surfaceKeys, dir },
   );
 }
 
 test("lower file actions do not overlap local tabs or close buttons", async ({
   page,
 }) => {
-  await split(page, "file:/workspace/example.ts", "col");
+  await split(page, ["file:/workspace/example.ts"], "col");
   const lower = page.locator("[data-workspace-leaf-id]").nth(1);
   const header = lower.locator("[data-pane-tab-header]");
   await expect(header.getByRole("tab")).toHaveCount(1);
@@ -162,7 +163,7 @@ test("lower file actions do not overlap local tabs or close buttons", async ({
 test("focused selected tab and close survive toolbar to local header resize without stealing content focus", async ({
   page,
 }) => {
-  await split(page, "chat:showcase-chat-b");
+  await split(page, ["chat:showcase-chat-b"]);
   const panes = page.locator("[data-workspace-leaf-id]");
   const id = await panes.nth(1).getAttribute("data-workspace-leaf-id");
   const projected = page.locator(`[data-toolbar-pane-id="${id}"]`);
@@ -202,14 +203,15 @@ for (const count of [4, 5]) {
   test(`${count} packed horizontal leaves and T split keep unique reachable per-pane headers`, async ({
     page,
   }) => {
-    for (const key of [
-      "chat:alignment-middle",
-      "chat:alignment-last",
-      "chat:showcase-chat-b",
-      "file:/workspace/example.ts",
-    ].slice(0, count - 1)) {
-      await split(page, key);
-    }
+    await split(
+      page,
+      [
+        "chat:alignment-middle",
+        "chat:alignment-last",
+        "chat:showcase-chat-b",
+        "file:/workspace/example.ts",
+      ].slice(0, count - 1),
+    );
     const verify = async (expected = count) => {
       await expect(page.locator("[data-workspace-leaf-id]")).toHaveCount(
         expected,

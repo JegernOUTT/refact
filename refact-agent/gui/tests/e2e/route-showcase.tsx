@@ -2889,14 +2889,10 @@ window.fetch = async (input: RequestInfo | URL, init?: RequestInit) => {
       payload: ack,
     });
     const requested = new Map<string, TopicKey>();
-    for (const { topic, scope, cursor } of replacement ?? []) {
-      const key = { topic, scope };
+    const retained = new Set(previous.map(topicKeyId));
+    for (const key of showcaseBusKeys) {
       const id = topicKeyId(key);
-      const newlySubscribed = !previous.some(
-        (previousKey) => topicKeyId(previousKey) === id,
-      );
-      if (newlySubscribed || (!cursor && !topic.startsWith("buddy.")))
-        requested.set(id, key);
+      if (!retained.has(id)) requested.set(id, key);
     }
     for (const key of request.reset ?? []) {
       const id = topicKeyId(key);
@@ -4403,13 +4399,12 @@ const BuddyShowcase = () => {
   return <BuddyHome />;
 };
 
+const defaultMarketplacePage = marketplaceTabToPage(marketplaceTab);
 const ShowcaseSurface = () => {
   const currentPage = useSelector((state: RootState) => {
     if (performanceRoute) return state.pages[state.pages.length - 1];
     const page = state.pages[state.pages.length - 1];
-    return page && isMarketplacePage(page)
-      ? page
-      : marketplaceTabToPage(marketplaceTab);
+    return page && isMarketplacePage(page) ? page : defaultMarketplacePage;
   });
 
   if (sharedLayouts)

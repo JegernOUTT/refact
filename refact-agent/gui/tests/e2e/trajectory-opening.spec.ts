@@ -305,6 +305,8 @@ for (const tall of [false, true])
       { waitUntil: "domcontentloaded" },
     );
     const latest = page.getByText("Latest report", { exact: true });
+    await expect(latest).toBeVisible();
+    await expect(page.getByTestId("chat-loading")).toHaveCount(0);
     await expect(latest).toBeInViewport();
     if (tall)
       await expect(

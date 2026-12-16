@@ -93,24 +93,73 @@ test("narrow entry closes once, manual reopen fills the viewport, widening stays
   expect(
     await sheet.evaluate((el) => getComputedStyle(el).animationName),
   ).toContain("dock-sheet-in");
-  await sheet.evaluate((el) => {
-    el.addEventListener("animationstart", (event) => {
-      document.documentElement.dataset.dockExitAnimation = (
-        event as AnimationEvent
-      ).animationName;
-    });
+  const exit = await sheet.evaluateHandle((el) => {
+    const events: string[] = [];
+    for (const type of ["animationstart", "animationend", "animationcancel"]) {
+      el.addEventListener(type, (event) => {
+        if (
+          event.target === el &&
+          (event as AnimationEvent).animationName.includes("dock-sheet-out")
+        )
+          events.push(event.type);
+      });
+    }
+    return events;
   });
   await close.click();
-  await expect
-    .poll(() =>
-      page.evaluate(() => document.documentElement.dataset.dockExitAnimation),
-    )
-    .toContain("dock-sheet-out");
   await expect(sheet).toHaveCount(0);
+  expect(await exit.jsonValue()).toEqual(["animationstart", "animationend"]);
   await page.setViewportSize({ width: 1280, height: 900 });
   await expect(page.getByTestId("workspace-dock")).toHaveCount(0);
   await page.getByRole("button", { name: "Files", exact: true }).click();
   await expect(page.getByTestId("workspace-dock")).toBeVisible();
+});
+
+test("Escape after reopening an exiting dock restores the new rail button", async ({
+  page,
+}) => {
+  await page.emulateMedia({ reducedMotion: "no-preference" });
+  await page.setViewportSize({ width: 600, height: 800 });
+  await page.goto(fixture);
+  const files = page.getByRole("button", { name: "Files", exact: true });
+  const git = page.getByRole("button", { name: "Git", exact: true });
+  await files.focus();
+  await page.keyboard.press("Enter");
+  const sheet = page.getByRole("dialog", { name: "Workspace dock" });
+  const close = sheet.getByRole("button", { name: "Close workspace panel" });
+  await expect(close).toBeFocused();
+  await expect.poll(async () => (await sheet.boundingBox())?.x).toBe(0);
+  const exiting = await sheet.evaluateHandle((el) => {
+    const observer = new MutationObserver(() => {
+      const motion = el
+        .getAnimations()
+        .find(
+          (a) =>
+            a instanceof CSSAnimation &&
+            a.animationName.includes("dock-sheet-out"),
+        );
+      if (!motion?.effect) return;
+      observer.disconnect();
+      motion.pause();
+      motion.currentTime =
+        Number(motion.effect.getComputedTiming().endTime) - 1;
+    });
+    observer.observe(el, { attributeFilter: ["class"] });
+    return el;
+  });
+  await page.keyboard.press("Escape");
+  await git.click();
+  await expect(page.getByTestId("workspace-dock-section")).toHaveAttribute(
+    "data-section",
+    "git",
+  );
+  expect(await sheet.evaluate((el, previous) => el === previous, exiting)).toBe(
+    true,
+  );
+  await close.focus();
+  await page.keyboard.press("Escape");
+  await expect(sheet).toHaveCount(0);
+  await expect(git).toBeFocused();
 });
 
 test("initial narrow hydration stays closed and reduced-motion reopen supports Escape", async ({

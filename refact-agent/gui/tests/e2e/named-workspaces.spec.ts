@@ -1,5 +1,30 @@
 import { expect, test, type Page } from "@playwright/test";
-import type { ControlRequest } from "../../src/services/refact/eventBus/protocol";
+import type { setUpStore } from "../../src/app/store";
+import {
+  topicKeyId,
+  type ControlRequest,
+} from "../../src/services/refact/eventBus/protocol";
+
+const appProjection = (page: Page, chatId?: string) =>
+  page.evaluate(
+    (key) => {
+      const { __layoutStore: store } = window as unknown as {
+        __layoutStore: ReturnType<typeof setUpStore>;
+      };
+      const entry = store.getState().eventBus.byKey[key];
+      if (!entry) return undefined;
+      const { frame } = entry;
+      return { type: frame?.type, epoch: frame?.epoch, seq: frame?.seq };
+    },
+    topicKeyId({
+      topic: "apps.views",
+      scope: {
+        kind: "project",
+        project_id: "showcase-project",
+        chat_id: chatId,
+      },
+    }),
+  );
 
 const appInterests = (page: Page) =>
   page.evaluate(() => {
@@ -207,6 +232,12 @@ test("search activates a distant tab without mounting every chat", async ({
   await page.goto(route + "&overflow");
   await button(page, "Default, 96 chats").click();
   await expect.poll(() => appInterests(page)).toEqual(["project", "sample-0"]);
+  await expect
+    .poll(() => appProjection(page, "sample-0"))
+    .toMatchObject({ type: "snapshot" });
+  const project = await appProjection(page);
+  expect(project).toMatchObject({ type: "snapshot" });
+  expect(await appProjection(page, "sample-95")).toBeUndefined();
   await page.locator("[data-pane-tab-overflow]").click();
   const search = page.getByRole("combobox", { name: "Search tabs" });
   await search.fill("#793");
@@ -216,6 +247,10 @@ test("search activates a distant tab without mounting every chat", async ({
   await expect(page.locator("[data-surface-key^='chat:']")).toHaveCount(1);
   expect(await page.getByRole("tab").count()).toBeLessThan(32);
   await expect.poll(() => appInterests(page)).toEqual(["project", "sample-95"]);
+  await expect
+    .poll(() => appProjection(page, "sample-95"))
+    .toMatchObject({ type: "snapshot" });
+  expect(await appProjection(page)).toEqual(project);
   await expect(page.getByText(/Event bus topic limit reached/)).toHaveCount(0);
 });
 

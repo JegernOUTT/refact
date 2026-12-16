@@ -250,9 +250,10 @@ for (const width of [360, 1440]) {
           requests.push(route);
         });
         await page.goto(`/tests/e2e/trajectory-large.html?case=${scenario}`);
-        await expect(
-          page.getByText("Recent turn 99", { exact: true }),
-        ).toBeInViewport();
+        const latest = page.getByText("Recent turn 99", { exact: true });
+        await expect(latest).toBeVisible();
+        await expect(page.getByTestId("chat-loading")).toHaveCount(0);
+        await expect(latest).toBeInViewport();
         await expect(
           page.getByText("Recent turn 0", { exact: true }),
         ).toHaveCount(0);

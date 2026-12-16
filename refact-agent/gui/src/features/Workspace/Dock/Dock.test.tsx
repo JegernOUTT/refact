@@ -7,6 +7,7 @@ import {
 import { readFileSync } from "node:fs";
 
 import { http, HttpResponse } from "msw";
+import { act } from "react-dom/test-utils";
 import { afterEach, describe, expect, it, vi } from "vitest";
 
 import {
@@ -408,6 +409,48 @@ describe("Dock", () => {
     expect(await screen.findByRole("dialog")).toBeInTheDocument();
     view.store.dispatch(setDockOpen(false));
     await waitFor(() => expect(screen.queryByRole("dialog")).toBeNull());
+  });
+
+  it("keeps the narrow dock through its exit and ignores a previous close after reopening", async () => {
+    mockNarrow(true);
+    stubFileTree();
+    const view = render(<Dock />, { preloadedState: { workspace } });
+    const sheet = await screen.findByRole("dialog");
+    const animation = () =>
+      Object.assign(new EventTarget(), {
+        animationName: dockStyles["dock-sheet-out"],
+        playState: "running",
+      });
+    const first = animation();
+    const second = animation();
+    let current = first;
+    Object.defineProperty(sheet, "getAnimations", { value: () => [current] });
+    const toggle = (open: boolean) => {
+      act(() => {
+        view.store.dispatch(setDockOpen(open));
+      });
+    };
+    vi.useFakeTimers();
+    try {
+      toggle(false);
+      act(() => {
+        vi.advanceTimersByTime(500);
+      });
+      expect(sheet).toBeInTheDocument();
+      toggle(true);
+      current = second;
+      toggle(false);
+      act(() => {
+        first.dispatchEvent(new Event("finish"));
+      });
+      expect(sheet).toBeInTheDocument();
+      act(() => {
+        second.dispatchEvent(new Event("cancel"));
+      });
+      expect(sheet).not.toBeInTheDocument();
+    } finally {
+      vi.useRealTimers();
+    }
   });
 
   it("offers a visible close control inside the narrow Sheet", async () => {

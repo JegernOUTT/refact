@@ -6,6 +6,7 @@ import {
   type PointerEvent as ReactPointerEvent,
   useCallback,
   useEffect,
+  useLayoutEffect,
   useMemo,
   useRef,
   useState,
@@ -50,13 +51,49 @@ export function Dock({ enteringNarrow = false }: { enteringNarrow?: boolean }) {
   const focusedChatId = useAppSelector(selectFocusedWorkspaceChatId);
   const navigation = useInternalNavigation({ scope: focusedChatId ?? "" });
   const isNarrow = useMediaQuery(WORKSPACE_NARROW_QUERY);
-  const { shouldRender: shouldRenderNarrow } = useDelayedUnmount(
-    isNarrow && !enteringNarrow && dock.open,
-    COLLAPSE_ANIMATION_MS,
-  );
-  const dockRef = useRef<HTMLElement>(null);
+  const sheetRef = useRef<HTMLDivElement>(null);
   const sheetOpenerRef = useRef<HTMLElement | null>(null);
   const sheetClosedByEscapeRef = useRef(false);
+  const [sheetMounted, setSheetMounted] = useState(false);
+  useLayoutEffect(() => {
+    if (!isNarrow || enteringNarrow) {
+      setSheetMounted(false);
+      return;
+    }
+    if (dock.open) {
+      const active = document.activeElement;
+      if (!sheetRef.current?.contains(active)) {
+        sheetOpenerRef.current =
+          active instanceof HTMLElement && active !== document.body
+            ? active
+            : null;
+      }
+      sheetClosedByEscapeRef.current = false;
+      setSheetMounted(true);
+      return;
+    }
+    const sheet: Partial<Animatable> | null = sheetRef.current;
+    const exit = sheet
+      ?.getAnimations?.()
+      .find(
+        (animation) =>
+          "animationName" in animation &&
+          animation.animationName === styles["dock-sheet-out"] &&
+          animation.playState === "running",
+      );
+    if (!exit) {
+      setSheetMounted(false);
+      return;
+    }
+    const finish = () => setSheetMounted(false);
+    exit.addEventListener("finish", finish);
+    exit.addEventListener("cancel", finish);
+    return () => {
+      exit.removeEventListener("finish", finish);
+      exit.removeEventListener("cancel", finish);
+    };
+  }, [dock.open, enteringNarrow, isNarrow]);
+  const dockRef = useRef<HTMLElement>(null);
   const liveWidthRef = useRef(dock.width);
   const dragCleanupRef = useRef<(() => void) | null>(null);
   const [dragging, setDragging] = useState(false);
@@ -203,27 +240,21 @@ export function Dock({ enteringNarrow = false }: { enteringNarrow?: boolean }) {
     return (
       <Sheet
         modal={false}
-        open={(dock.open || shouldRenderNarrow) && !enteringNarrow}
+        open={(dock.open || sheetMounted) && !enteringNarrow}
         onOpenChange={(open) => dispatch(setDockOpen(open))}
       >
         <Sheet.Content
+          ref={sheetRef}
           className={classNames(
             styles.sheet,
             !dock.open && styles.sheetClosing,
           )}
-          onOpenAutoFocus={() => {
-            const active = document.activeElement;
-            sheetOpenerRef.current =
-              active instanceof HTMLElement && active !== document.body
-                ? active
-                : null;
-            sheetClosedByEscapeRef.current = false;
-          }}
           onEscapeKeyDown={() => {
             sheetClosedByEscapeRef.current = true;
           }}
           onCloseAutoFocus={(event) => {
             event.preventDefault();
+            if (sheetRef.current && sheetRef.current !== event.target) return;
             const opener = sheetOpenerRef.current;
             sheetOpenerRef.current = null;
             if (
