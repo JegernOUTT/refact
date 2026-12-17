@@ -56,6 +56,60 @@ pub(super) fn keeps_native_marker(path: &std::path::Path) -> bool {
         .any(|window| window == NATIVE_NAME_MARKER)
 }
 
+/// Holds the workspace lease of `root` as a foreign engine with `holder_pid`, keeping engine
+/// locks in a temporary directory instead of the user's cache. Hold the guard under
+/// `serial(daemon)`: it overrides a process-wide environment variable.
+pub(super) struct ForeignWorkspaceLease {
+    root: std::path::PathBuf,
+    lease: Option<super::lock::WorkspaceLease>,
+    previous_locks_dir: Option<std::ffi::OsString>,
+    _locks: tempfile::TempDir,
+}
+
+impl ForeignWorkspaceLease {
+    pub(super) fn hold(root: &std::path::Path, holder_pid: u32) -> Self {
+        let locks = tempfile::tempdir().unwrap();
+        let previous_locks_dir = std::env::var_os(super::lock::ENGINE_LOCKS_DIR_ENV);
+        std::env::set_var(super::lock::ENGINE_LOCKS_DIR_ENV, locks.path());
+        let root = super::lock::normalize_workspace_roots(
+            &super::paths::cache_root(),
+            std::slice::from_ref(&root.to_path_buf()),
+        )
+        .into_iter()
+        .next()
+        .unwrap();
+        let mut guard = Self {
+            root,
+            lease: None,
+            previous_locks_dir,
+            _locks: locks,
+        };
+        guard.hand_over(holder_pid);
+        guard
+    }
+
+    pub(super) fn hand_over(&mut self, holder_pid: u32) {
+        self.lease = None;
+        let mut info =
+            super::lock::WorkspaceLeaseInfo::for_current_process(9101, 9102, "refact-lsp");
+        info.pid = holder_pid;
+        self.lease = Some(
+            super::lock::try_acquire_workspace_lease(&self.root, &info)
+                .expect("the test must be able to take the workspace lease"),
+        );
+    }
+}
+
+impl Drop for ForeignWorkspaceLease {
+    fn drop(&mut self) {
+        self.lease = None;
+        match self.previous_locks_dir.take() {
+            Some(value) => std::env::set_var(super::lock::ENGINE_LOCKS_DIR_ENV, value),
+            None => std::env::remove_var(super::lock::ENGINE_LOCKS_DIR_ENV),
+        }
+    }
+}
+
 /// Serves the daemon's router for worker callbacks, with every runtime the binary installs
 /// ([`crate::install_runtimes`]).
 pub(super) async fn serve_worker_callbacks(

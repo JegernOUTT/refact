@@ -34,6 +34,7 @@ type ReviewAdmission = {
   cutEpoch: number;
   nativeStarted: boolean;
   nativeBlocked: boolean;
+  nativeTarget?: string;
   awaitingWebReset: boolean;
   startingRead?: { owner: string; current: () => boolean };
   reads: Map<string, () => boolean>;
@@ -54,6 +55,13 @@ function targetChanged(
   );
 }
 
+const nativeTargetKey = (config: RootState["config"]) =>
+  JSON.stringify([
+    config.surface === "dashboard",
+    getEngineEndpointIdentity(config),
+    config.apiKey ?? "",
+  ]);
+
 export const reviewAdmissionMiddleware: Middleware<object, RootState> = ({
   getState,
 }) => {
@@ -72,7 +80,13 @@ export const reviewAdmissionMiddleware: Middleware<object, RootState> = ({
       const after = configReducer(before.config, action);
       if (targetChanged(before.config, after)) {
         ++admission.targetEpoch;
-        if (isNative(after) && admission.nativeStarted)
+        if (
+          isNative(after) &&
+          admission.nativeStarted &&
+          admission.nativeTarget !== undefined &&
+          hasUsableEngineEndpoint(after) &&
+          nativeTargetKey(after) !== admission.nativeTarget
+        )
           admission.nativeBlocked = true;
         if (!isNative(after) && before.eventBus.identity !== undefined)
           admission.awaitingWebReset = true;
@@ -134,6 +148,13 @@ export const reviewAdmissionMiddleware: Middleware<object, RootState> = ({
       admission.awaitingWebReset = false;
     if (isNative(state.config) && state.eventBus.status !== "idle")
       admission.nativeStarted = true;
+    if (
+      admission.nativeStarted &&
+      admission.nativeTarget === undefined &&
+      isNative(state.config) &&
+      hasUsableEngineEndpoint(state.config)
+    )
+      admission.nativeTarget = nativeTargetKey(state.config);
     return result;
   };
 };

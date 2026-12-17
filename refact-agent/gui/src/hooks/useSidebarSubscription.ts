@@ -757,6 +757,32 @@ export function useSidebarSubscription() {
     }
   });
 
+  const sections = useAppSelector((state) => state.sidebar.sections);
+  const refetchRoots = rootsState.refetch;
+  const refetchChats = chatsState.refetch;
+  const refetchTasks = tasksState.refetch;
+  const rootsCached = !rootsState.isFetching && !rootsState.isError;
+  const chatsCached = !chatsState.isFetching && !chatsState.isError;
+  const tasksCached = !tasksState.isFetching && !tasksState.isError;
+  // A reset that keeps the same bus subscription receives no new frame by itself.
+  useEffect(() => {
+    if (!hasEndpoint) return;
+    if (sections.workspace.status === "loading" && rootsCached) refetchRoots();
+    if (sections.chats.status === "loading" && chatsCached) refetchChats();
+    if (sections.tasks.status === "loading" && tasksCached) refetchTasks();
+  }, [
+    hasEndpoint,
+    sections.workspace.status,
+    sections.chats.status,
+    sections.tasks.status,
+    rootsCached,
+    chatsCached,
+    tasksCached,
+    refetchRoots,
+    refetchChats,
+    refetchTasks,
+  ]);
+
   useEffect(() => {
     if (!rootsState.isError || !hasEndpoint || busStatus === "reconnecting")
       return;

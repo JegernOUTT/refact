@@ -276,3 +276,53 @@ describe("mounted presence integrations", () => {
     },
   );
 });
+
+describe("BuddyWorld setup dock", () => {
+  afterEach(() => {
+    vi.unstubAllGlobals();
+    vi.restoreAllMocks();
+  });
+
+  it.each([
+    ["compact", true],
+    ["full", false],
+  ])(
+    "shows the %s setup dock beside a speech bubble only when there is room",
+    (_label, compact) => {
+      vi.stubGlobal("requestAnimationFrame", () => 0);
+      vi.stubGlobal("cancelAnimationFrame", () => undefined);
+      vi.spyOn(HTMLCanvasElement.prototype, "getContext").mockReturnValue(null);
+      const noop = () => undefined;
+      const world = (activeSpeech: { text: string; controls: [] } | null) => (
+        <BuddyWorld
+          compact={compact}
+          state={createInitialSemanticState()}
+          stage={STAGES[0]}
+          palette={PALETTES[0]}
+          pulse={null}
+          pet={undefined}
+          nowPlaying={null}
+          activeQuest={null}
+          activeSpeech={activeSpeech}
+          setupNeeded
+          onCanvasEvent={noop}
+          onCare={noop}
+          onOpenPage={noop}
+          onRunMode={noop}
+          onDismissSetup={noop}
+          onSpeechControl={noop}
+        />
+      );
+      const view = render(world(null));
+      expect(screen.queryByRole("button", { name: "Warm up" })).not.toBeNull();
+
+      view.rerender(world({ text: "One game?", controls: [] }));
+      expect(screen.queryByRole("button", { name: "Warm up" }) === null).toBe(
+        compact,
+      );
+
+      view.rerender(world(null));
+      expect(screen.queryByRole("button", { name: "Warm up" })).not.toBeNull();
+    },
+  );
+});

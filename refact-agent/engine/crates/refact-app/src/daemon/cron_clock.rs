@@ -208,8 +208,19 @@ impl CronClock {
         if worker_ready_or_starting {
             return;
         }
+        let busy_before = self.state.supervisor.workspace_busy(&project_id);
         match self.state.supervisor.ensure_worker_auto(&entry).await {
             Ok(worker) => {
+                let still_blocked = matches!(worker.state, WorkerState::Failed { .. })
+                    && busy_before.is_some_and(|before| {
+                        self.state
+                            .supervisor
+                            .workspace_busy(&project_id)
+                            .is_some_and(|now| now.same_holder(&before))
+                    });
+                if still_blocked {
+                    return;
+                }
                 let worker_state = worker.state.clone();
                 let _ = self
                     .state
@@ -1180,6 +1191,69 @@ mod tests {
         let worker = state.supervisor.worker_info(&project_id).await.unwrap();
         assert_eq!(worker.state, WorkerState::Crashed);
         assert_eq!(state.cron_pending(&project_id).await, Some(now));
+        state.supervisor.stop_all().await;
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    #[serial(daemon, scheduler_env)]
+    async fn tick_stays_quiet_while_the_same_foreign_engine_holds_the_workspace() {
+        let _env = EnvGuard::fake_worker().expect("python is required for the wake regression");
+        let dir = refact_lsp::test_paths::tempdir();
+        let root = std::fs::canonicalize(dir.path()).unwrap().join("project");
+        tokio::fs::create_dir_all(&root).await.unwrap();
+        let mut due = task("due-busy", "0 0 1 1 *", 0);
+        due.recurring = false;
+        due.auto_expire_after_ms = 0;
+        write_tasks(&root, &[due]).await;
+        let events = EventBus::new(dir.path().join("events.jsonl"));
+        let state = DaemonState::new_with_daemon_dir(
+            DaemonConfig::default(),
+            events.clone(),
+            None,
+            dir.path().join("daemon"),
+            0,
+        );
+        state.load_projects(dir.path().join("projects.json")).await;
+        let entry = {
+            let mut registry = state.projects.write().await;
+            registry.open(root.clone()).await.unwrap()
+        };
+        let mut lease = crate::daemon::test_support::ForeignWorkspaceLease::hold(&root, 424_242);
+        let mut clock = CronClock::new(state.clone());
+        let count = |kind: &'static str| {
+            let events = events.clone();
+            let project_id = entry.id.clone();
+            async move {
+                events
+                    .snapshot()
+                    .await
+                    .iter()
+                    .filter(|event| {
+                        event.kind == kind && event.project_id.as_deref() == Some(&project_id)
+                    })
+                    .count()
+            }
+        };
+        let now = now_ms();
+
+        for tick in 0..4 {
+            clock.tick_at(now + tick * 30_000).await;
+        }
+
+        let worker = state.supervisor.worker_info(&entry.id).await.unwrap();
+        assert!(
+            matches!(&worker.state, WorkerState::Failed { reason } if reason.contains(crate::daemon::lock::WORKSPACE_BUSY_MARKER)),
+            "worker was {:?}",
+            worker.state
+        );
+        assert_eq!(count("cron_wake").await, 1);
+        assert_eq!(count("worker_workspace_busy").await, 1);
+
+        lease.hand_over(424_243);
+        clock.tick_at(now + 150_000).await;
+
+        assert_eq!(count("cron_wake").await, 2);
+        assert_eq!(count("worker_workspace_busy").await, 2);
         state.supervisor.stop_all().await;
     }
 

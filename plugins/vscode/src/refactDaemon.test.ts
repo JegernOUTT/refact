@@ -54,6 +54,7 @@ import {
     resolveCompatibleSharedRefactBinaryOrNull,
     resolveRefactBinary,
     resolveRefactBinaryDetailed,
+    isIdeOwnedRefact,
     isSharedRefactBinaryPath,
     sharedRefactBinaryPath,
     sharedRefactBinaryDir,
@@ -178,6 +179,7 @@ export async function runRefactDaemonTests() {
     await runBundledRefactSpawnTests();
     await runStandaloneResolutionTests();
     await runFallbackVersionResolutionTests();
+    await runPreReceiptSharedInstallUpgradeTests();
     await runArchiveTraversalRejectedTest();
     await runDaemonUpgradeWaitsForExitTest();
     await runDaemonExecutableHashMismatchUpgradeTest();
@@ -706,7 +708,7 @@ async function runStandaloneResolutionTests() {
             },
             onDownloadStart: () => { shortcutDownloadStarts++; },
         });
-        assert.strictEqual(incompatibleSharedSkipped, homeRefact);
+        assert.strictEqual(incompatibleSharedSkipped, pathRefact);
         assert.strictEqual(fs.readFileSync(homeRefact, "utf8"), "refact 7.9.0");
         assert.strictEqual(shortcutDownloadStarts, 0);
 
@@ -881,6 +883,81 @@ async function runStandaloneResolutionTests() {
         archiveUrl: "https://github.com/JegernOUTT/refact/releases/download/engine/v8.1.0/refact-8.1.0-aarch64-pc-windows-msvc.zip",
         sha256Url: "https://github.com/JegernOUTT/refact/releases/download/engine/v8.1.0/refact-8.1.0-aarch64-pc-windows-msvc.zip.sha256",
     });
+}
+
+async function runPreReceiptSharedInstallUpgradeTests() {
+    const root = fs.mkdtempSync(path.join(os.tmpdir(), "refact-pre-receipt-upgrade-test-"));
+    try {
+        const readVersion = async (binPath: string) => fs.existsSync(binPath) ? fs.readFileSync(binPath, "utf8") : undefined;
+        const upgradeFrom = async (name: string, installed: string, linkIntoPath: boolean) => {
+            const homeDir = path.join(root, name);
+            const shared = path.join(homeDir, ".refact", "bin", "refact");
+            fs.mkdirSync(path.dirname(shared), { recursive: true });
+            fs.writeFileSync(shared, installed);
+            const pathDir = path.join(homeDir, ".local", "bin");
+            if (linkIntoPath) {
+                fs.mkdirSync(pathDir, { recursive: true });
+                fs.symlinkSync(shared, path.join(pathDir, "refact"));
+            }
+            const downloads: string[] = [];
+            const resolved = await resolveRefactBinaryDetailed({
+                minVersion: "8.9.0",
+                pinnedVersion: "8.9.0",
+                cacheDir: path.join(homeDir, "cache"),
+                pathEnv: linkIntoPath ? pathDir : "",
+                homeDir,
+                platform: "linux",
+                arch: "x64",
+                runVersion: readVersion,
+                downloadFile: async (url, destPath) => {
+                    downloads.push(url);
+                    fs.mkdirSync(path.dirname(destPath), { recursive: true });
+                    fs.writeFileSync(destPath, url.endsWith(".sha256")
+                        ? `${sha256FileSync(destPath.slice(0, -".sha256".length))}  archive\n`
+                        : "archive");
+                },
+                extractArchive: async (_archivePath, destDir) => {
+                    fs.writeFileSync(path.join(destDir, "refact"), "refact 8.9.0");
+                },
+                chmod: async () => undefined,
+            });
+            return { shared, resolved, downloads };
+        };
+
+        const plain = await upgradeFrom("plain", "refact 8.6.4", false);
+        assert.deepStrictEqual(plain.resolved, { binPath: plain.shared, version: "8.9.0" });
+        assert.strictEqual(fs.readFileSync(plain.shared, "utf8"), "refact 8.9.0");
+        assert.strictEqual(plain.downloads.length, 2);
+        assert.strictEqual(await isIdeOwnedRefact(plain.shared), true);
+
+        if (process.platform !== "win32") {
+            const linked = await upgradeFrom("linked", "refact 8.7.1-main-298-86d0dde2", true);
+            assert.deepStrictEqual(linked.resolved, { binPath: linked.shared, version: "8.9.0" });
+            assert.strictEqual(fs.readFileSync(linked.shared, "utf8"), "refact 8.9.0");
+        }
+
+        const currentHome = path.join(root, "current-external");
+        const currentShared = path.join(currentHome, ".refact", "bin", "refact");
+        fs.mkdirSync(path.dirname(currentShared), { recursive: true });
+        fs.writeFileSync(currentShared, "refact 8.9.0");
+        const kept = await resolveRefactBinaryDetailed({
+            minVersion: "9.0.0",
+            pinnedVersion: "9.0.0",
+            cacheDir: path.join(currentHome, "cache"),
+            pathEnv: "",
+            homeDir: currentHome,
+            platform: "linux",
+            arch: "x64",
+            runVersion: readVersion,
+            downloadFile: async () => {
+                throw new Error("an external install from the receipt era must not be replaced");
+            },
+        });
+        assert.deepStrictEqual(kept, { binPath: currentShared, version: "8.9.0" });
+        assert.strictEqual(fs.readFileSync(currentShared, "utf8"), "refact 8.9.0");
+    } finally {
+        fs.rmSync(root, { recursive: true, force: true });
+    }
 }
 
 function sha256FileSync(filePath: string): string {

@@ -1093,11 +1093,13 @@ describe("event-bus regressions", () => {
     },
   );
 
-  it("pins VS Code only on a matching opened from the validated parent and origin", async () => {
-    const iframe = document.createElement("iframe");
-    document.body.appendChild(iframe);
-    const parent = iframe.contentWindow;
-    if (!parent) throw new Error("Expected an iframe content window");
+  it("accepts VS Code host messages from the webview window or its host frame within one session", async () => {
+    const hostFrame = document.createElement("iframe");
+    const siblingFrame = document.createElement("iframe");
+    document.body.append(hostFrame, siblingFrame);
+    const parent = hostFrame.contentWindow;
+    const sibling = siblingFrame.contentWindow;
+    if (!parent || !sibling) throw new Error("Expected iframe content windows");
     Object.defineProperties(parent, {
       0: { value: window },
       length: { value: 1 },
@@ -1114,7 +1116,7 @@ describe("event-bus regressions", () => {
     const frame = { type: "eventBus/frame", ...tuple, payload: heartbeat };
     const send = (
       data: unknown,
-      source: MessageEventSource | null = parent,
+      source: MessageEventSource | null,
       origin = window.location.origin,
     ) => {
       window.dispatchEvent(
@@ -1122,21 +1124,25 @@ describe("event-bus regressions", () => {
       );
     };
     try {
-      send(frame);
+      send(frame, window);
       send(opened, null);
-      send(opened, window);
+      send(opened, sibling);
       send(opened, parent, "https://unexpected.invalid");
-      send({ ...opened, openId: 0 });
-      send(frame);
+      send(opened, window, "https://unexpected.invalid");
+      send({ ...opened, openId: 0 }, window);
+      send(frame, parent);
       expect(receive).not.toHaveBeenCalled();
-      send(opened);
-      send({ ...frame, sessionId: 2 });
-      send(frame);
-      expect(receive).toHaveBeenCalledExactlyOnceWith(heartbeat);
+      send(opened, window);
+      send({ ...frame, sessionId: 2 }, parent);
+      send(frame, sibling);
+      send(frame, parent);
+      send(frame, window);
+      expect(receive.mock.calls).toEqual([[heartbeat], [heartbeat]]);
     } finally {
       session.abort();
       await connected;
-      iframe.remove();
+      hostFrame.remove();
+      siblingFrame.remove();
     }
     expect(host.mock.calls).toEqual([
       [{ type: "eventBus/ready", openId }],

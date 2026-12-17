@@ -16,6 +16,7 @@ use tokio::sync::{broadcast, watch, Mutex, RwLock};
 use crate::daemon::config::DaemonConfig;
 use crate::daemon::events::EventBus;
 use crate::daemon::idle::{WorkerIdleSnapshot, STATUS_FRESH_MS};
+use crate::daemon::lock::WORKSPACE_BUSY_MARKER;
 use crate::daemon::projects::{ProjectEntry, ProjectSettings};
 use crate::daemon::supervisor::{WorkerInfo, WorkerState};
 use refact_lsp::daemon_link::WorkerStatusReport;
@@ -1134,7 +1135,10 @@ impl DaemonState {
                         WorkerState::Failed {
                             ..
                         } if for_bus => WorkerState::Failed {
-                            reason: "worker failed".into(),
+                            reason: match self.supervisor.workspace_busy(&entry.id) {
+                                Some(busy) => format!("{WORKSPACE_BUSY_MARKER}: {}", busy.holder),
+                                None => "worker failed".into(),
+                            },
                         },
                         state => state.clone(),
                     })
@@ -1739,6 +1743,96 @@ mod tests {
         assert_eq!(rows[0].busy_chats, 0);
         assert_eq!(rows[0].last_status_report_ms, None);
         assert_eq!(rows[0].idle_deadline_ms, None);
+    }
+
+    #[tokio::test]
+    #[serial_test::serial(daemon)]
+    async fn bus_rows_report_workspace_busy_and_repeat_probes_stay_quiet() {
+        let dir = tempfile::tempdir().unwrap();
+        let events = EventBus::new(dir.path().join("events.jsonl"));
+        let state = DaemonState::new_with_daemon_dir(
+            DaemonConfig::default(),
+            events.clone(),
+            None,
+            dir.path().join("daemon"),
+            0,
+        );
+        let project_root = std::fs::canonicalize(dir.path()).unwrap().join("project");
+        std::fs::create_dir_all(&project_root).unwrap();
+        let entry = {
+            let mut registry = state.projects.write().await;
+            registry.open(project_root.clone()).await.unwrap()
+        };
+        let mut lease =
+            crate::daemon::test_support::ForeignWorkspaceLease::hold(&project_root, 424_242);
+        async fn busy_events(events: &EventBus) -> usize {
+            events
+                .snapshot()
+                .await
+                .iter()
+                .filter(|event| event.kind == "worker_workspace_busy")
+                .count()
+        }
+
+        for _ in 0..3 {
+            state.supervisor.ensure_worker(&entry).await.unwrap();
+        }
+
+        let holder = state.supervisor.workspace_busy(&entry.id).unwrap().holder;
+        assert!(holder.contains("pid 424242"), "holder was {holder}");
+        let rows = state.bus_worker_rows().await;
+        assert_eq!(
+            rows[0].state,
+            WorkerState::Failed {
+                reason: format!("{WORKSPACE_BUSY_MARKER}: {holder}"),
+            }
+        );
+        assert_eq!(busy_events(&events).await, 1);
+
+        lease.hand_over(424_243);
+        state.supervisor.ensure_worker(&entry).await.unwrap();
+
+        let holder = state.supervisor.workspace_busy(&entry.id).unwrap().holder;
+        assert!(holder.contains("pid 424243"), "holder was {holder}");
+        assert_eq!(busy_events(&events).await, 2);
+    }
+
+    #[tokio::test]
+    async fn bus_rows_keep_other_failures_generic() {
+        let dir = tempfile::tempdir().unwrap();
+        let state = DaemonState::new_with_daemon_dir(
+            DaemonConfig::default(),
+            EventBus::new(dir.path().join("events.jsonl")),
+            None,
+            dir.path().join("daemon"),
+            0,
+        );
+        let project_root = dir.path().join("project");
+        std::fs::create_dir_all(&project_root).unwrap();
+        let entry = {
+            let mut registry = state.projects.write().await;
+            registry.open(project_root).await.unwrap()
+        };
+        state
+            .supervisor
+            .set_test_worker_info(
+                &entry.id,
+                8,
+                WorkerState::Failed {
+                    reason: format!("spawn failed in {}", dir.path().display()),
+                },
+                "token",
+            )
+            .await;
+
+        let rows = state.bus_worker_rows().await;
+
+        assert_eq!(
+            rows[0].state,
+            WorkerState::Failed {
+                reason: "worker failed".into(),
+            }
+        );
     }
 
     #[test]

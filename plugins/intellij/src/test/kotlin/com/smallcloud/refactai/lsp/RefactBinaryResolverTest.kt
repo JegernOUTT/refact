@@ -128,10 +128,10 @@ class RefactBinaryResolverTest {
                 options(
                     root = root,
                     pathEnv = pathBinary.parent.toString(),
-                    versionReader = { path -> if (path == pathBinary) "refact 8.1.0" else "refact 8.0.0" },
+                    versionReader = { path -> if (path == pathBinary) "refact 9.1.0" else "refact 9.0.0" },
                     onDownloadStart = { downloadStarts++ },
                     downloader = { _, _ -> throw AssertionError("download should not run") },
-                )
+                ).copy(minVersion = "9.1.0", pinnedVersion = "9.1.0")
             )
 
             assertEquals(shared.toAbsolutePath().normalize().toString(), resolved)
@@ -155,16 +155,56 @@ class RefactBinaryResolverTest {
                 options(
                     root = root,
                     versionReader = { path ->
-                        if (path == shared && sharedVersionReads++ == 0) "refact 8.0.0" else "refact 8.1.0"
+                        if (path == shared && sharedVersionReads++ == 0) "refact 9.0.0" else "refact 9.1.0"
                     },
                     onDownloadStart = { downloadStarts++ },
                     downloader = { _, _ -> throw AssertionError("download should not run") },
-                )
+                ).copy(minVersion = "9.1.0", pinnedVersion = "9.1.0")
             )
 
             assertEquals(shared.toAbsolutePath().normalize().toString(), resolved)
             assertEquals(0, downloadStarts)
             assertEquals(1, sharedVersionReads)
+        } finally {
+            root.deleteRecursively()
+        }
+    }
+
+    @Test
+    fun preReceiptSharedInstallIsUpgradedInPlace() {
+        val root = Files.createTempDirectory("refact-binary-resolver-pre-receipt")
+        val shared = sharedRefactBinaryPath(root.resolve("home"), "Linux")
+        try {
+            writeBinary(shared, "refact 8.6.4")
+
+            val downloads = mutableListOf<String>()
+            val resolved = RefactBinaryResolver.resolveDetailed(preReceiptUpgradeOptions(root, "", downloads))
+
+            assertEquals(ResolvedRefactBinary(shared.toString(), "8.9.0"), resolved)
+            assertEquals("refact 8.9.0", Files.readString(shared))
+            assertEquals(2, downloads.size)
+            assertTrue(isIdeOwnedRefact(shared))
+        } finally {
+            root.deleteRecursively()
+        }
+    }
+
+    @Test
+    fun preReceiptSharedInstallLinkedIntoPathIsUpgradedInPlace() {
+        val root = Files.createTempDirectory("refact-binary-resolver-pre-receipt-link")
+        val shared = sharedRefactBinaryPath(root.resolve("home"), "Linux")
+        val linkDir = root.resolve("home").resolve(".local").resolve("bin")
+        try {
+            writeBinary(shared, "refact 8.7.1-main-298-86d0dde2")
+            Files.createDirectories(linkDir)
+            Files.createSymbolicLink(linkDir.resolve("refact"), shared)
+
+            val resolved = RefactBinaryResolver.resolveDetailed(
+                preReceiptUpgradeOptions(root, linkDir.toString(), mutableListOf())
+            )
+
+            assertEquals(ResolvedRefactBinary(shared.toString(), "8.9.0"), resolved)
+            assertEquals("refact 8.9.0", Files.readString(shared))
         } finally {
             root.deleteRecursively()
         }
@@ -507,6 +547,25 @@ private fun options(
         releaseVersionsProvider = releaseVersionsProvider,
         onFallbackVersion = onFallbackVersion,
     )
+}
+
+private fun preReceiptUpgradeOptions(root: Path, pathEnv: String, downloads: MutableList<String>): RefactBinaryResolverOptions {
+    return options(
+        root = root,
+        pathEnv = pathEnv,
+        versionReader = { path -> if (Files.isRegularFile(path)) Files.readString(path) else null },
+        downloader = { uri, dest ->
+            downloads.add(uri.toString())
+            Files.createDirectories(dest.parent)
+            if (uri.toString().endsWith(".sha256")) {
+                val archive = dest.parent.resolve("refact-8.9.0-x86_64-unknown-linux-gnu.tar.gz")
+                Files.writeString(dest, "${sha256(archive)}  archive\n")
+            } else {
+                Files.writeString(dest, "archive")
+            }
+        },
+        extractor = { _, dest, _ -> Files.writeString(dest.resolve("refact"), "refact 8.9.0") },
+    ).copy(minVersion = "8.9.0", pinnedVersion = "8.9.0")
 }
 
 private fun writeBinary(path: Path, content: String = "binary") {

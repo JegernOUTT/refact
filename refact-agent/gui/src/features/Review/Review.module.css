@@ -47,6 +47,10 @@
   flex-direction: column;
 }
 
+.surface:not([data-review="true"]) .canvasSlot {
+  grid-area: auto;
+}
+
 @container (max-width: 1100px) {
   .surface[data-review="true"] {
     grid-template-columns: 272px minmax(0, 1fr);

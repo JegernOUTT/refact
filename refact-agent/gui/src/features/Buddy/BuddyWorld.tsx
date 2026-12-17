@@ -908,6 +908,8 @@ export const BuddyWorld: React.FC<BuddyWorldProps> = ({
   const speechOverride = speechResolution.text;
   const speechSource = speechResolution.source;
   const speechStyle = speechResolution.style;
+  const stageSpeechVisible =
+    !portrait && !presence.textOnly && Boolean(speechOverride);
   const dreamKind =
     careActivity?.action === "sleep"
       ? pickBuddyDream(careActivity.startedAtMs)
@@ -1995,7 +1997,7 @@ export const BuddyWorld: React.FC<BuddyWorldProps> = ({
           data-testid="buddy-world-foreground"
         />
 
-        {setupNeeded && !portrait && (
+        {setupNeeded && !portrait && !(compact && stageSpeechVisible) && (
           <div className={styles.setupDock}>
             {SETUP_MODE_ACTIONS.map((item) => (
               <Button

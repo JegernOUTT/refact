@@ -13,6 +13,8 @@ export const REFACT_RELEASES_API_URL = "https://api.github.com/repos/JegernOUTT/
 const USER_AGENT_HEADER = "User-Agent";
 const INSTALL_LOCK_NAME = ".install.lock";
 const OWNER_FILE = ".ide-engine-owner";
+// Releases before 8.9.0 installed the shared engine without an ownership receipt.
+const FIRST_RECEIPT_VERSION = "8.9.0";
 const INSTALL_LOCK_RETRY_MS = 100;
 const INSTALL_LOCK_TIMEOUT_MS = 120000;
 export const INSTALL_LOCK_STALE_MS = 15 * 60000;
@@ -332,7 +334,7 @@ async function downloadRefactVersionToSharedPath(
         if (!actualVersion) {
             throw new Error(`downloaded Refact binary is older than ${minAcceptableVersion}`);
         }
-        await promoteBinaryToSharedInstall(extractedBin, binPath, chmod);
+        await promoteBinaryToSharedInstall(extractedBin, binPath, chmod, minAcceptableVersion, options.runVersion);
         return actualVersion;
     } finally {
         await fs.promises.rm(tmpDir, { recursive: true, force: true }).catch(() => undefined);
@@ -562,6 +564,8 @@ async function promoteBinaryToSharedInstall(
     extractedBin: string,
     binPath: string,
     chmod: (binPath: string) => Promise<void>,
+    minVersion: string,
+    runVersion: (binPath: string) => Promise<string | undefined>,
 ): Promise<void> {
     const installDir = path.dirname(binPath);
     const tempTarget = path.join(installDir, `.${path.basename(binPath)}.tmp-${process.pid}-${Date.now()}-${Math.random().toString(16).slice(2)}`);
@@ -571,7 +575,7 @@ async function promoteBinaryToSharedInstall(
         await chmod(tempTarget);
         const identity = await installIdentity(tempTarget);
         if (await installationEntry(binPath)) {
-            if (!await isIdeOwnedRefact(binPath)) throw new Error("Refusing to replace Refact installed outside the IDE");
+            if (!await isReplaceableSharedRefact(binPath, minVersion, runVersion)) throw new Error("Refusing to replace Refact installed outside the IDE");
             await fs.promises.rename(tempTarget, binPath);
         } else {
             await fs.promises.link(tempTarget, binPath);
@@ -615,15 +619,44 @@ export async function isIdeOwnedRefact(binPath: string): Promise<boolean> {
     }
 }
 
+function isOutdatedPreReceiptInstall(version: string, minVersion: string): boolean {
+    return compareVersions(version, FIRST_RECEIPT_VERSION) < 0 && compareVersions(version, minVersion) < 0;
+}
+
+async function isReplaceableSharedRefact(
+    binPath: string, minVersion: string,
+    runVersion: (path: string) => Promise<string | undefined>,
+): Promise<boolean> {
+    if (await isIdeOwnedRefact(binPath)) {
+        return true;
+    }
+    if (!(await installationEntry(binPath))?.isFile()) {
+        return false;
+    }
+    const version = extractRefactVersion(await runVersion(binPath).catch(() => undefined));
+    return version !== undefined && isOutdatedPreReceiptInstall(version, minVersion);
+}
+
+async function realPathOrUndefined(candidate: string): Promise<string | undefined> {
+    return fs.promises.realpath(candidate).catch(() => undefined);
+}
+
 async function resolveExternalRefact(
     options: RefactBinaryResolverOptions, platform: string, homeDir: string,
     runVersion: (path: string) => Promise<string | undefined>,
 ): Promise<ResolvedRefactBinary | undefined> {
     const shared = sharedRefactBinaryPath(homeDir, platform);
+    const sharedIsFile = (await installationEntry(shared))?.isFile() === true;
+    const sharedRealPath = await realPathOrUndefined(shared);
     for (const binPath of systemRefactCandidates(options.pathEnv ?? process.env.PATH ?? "", homeDir, platform)) {
         if (!await installationEntry(binPath)) continue;
-        if (binPath === shared && await isIdeOwnedRefact(binPath)) continue;
+        const isShared = binPath === shared
+            || (sharedRealPath !== undefined && await realPathOrUndefined(binPath) === sharedRealPath);
+        if (isShared && await isIdeOwnedRefact(shared)) continue;
         const version = extractRefactVersion(await runVersion(binPath).catch(() => undefined));
+        if (isShared && sharedIsFile && version && isOutdatedPreReceiptInstall(version, options.minVersion)) {
+            continue;
+        }
         if (version) return { binPath, version };
         throw new Error(`Cannot read the version of externally installed Refact at ${binPath}; refusing to replace it`);
     }

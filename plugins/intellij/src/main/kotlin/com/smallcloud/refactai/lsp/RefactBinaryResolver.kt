@@ -26,6 +26,9 @@ internal const val REFACT_RELEASES_API_URL = "https://api.github.com/repos/Jeger
 
 private const val INSTALL_LOCK_NAME = ".install.lock"
 private const val OWNER_FILE = ".ide-engine-owner"
+
+// Releases before 8.9.0 installed the shared engine without an ownership receipt.
+private const val FIRST_RECEIPT_VERSION = "8.9.0"
 private const val INSTALL_LOCK_RETRY_MS = 100L
 private const val INSTALL_LOCK_TIMEOUT_MS = 120_000L
 private const val INSTALL_LOCK_STALE_MS = 15 * 60_000L
@@ -359,7 +362,7 @@ private fun downloadRefactVersionToSharedPath(
         }
         val actual = compatibleRefactBinaryVersion(extractedBin, minAcceptableVersion, options.versionReader)
             ?: throw IOException("downloaded Refact binary is older than $minAcceptableVersion")
-        promoteSharedBinary(extractedBin, sharedBinPath, options)
+        promoteSharedBinary(extractedBin, sharedBinPath, minAcceptableVersion, options)
         return actual
     } finally {
         deleteRecursively(tmpDir)
@@ -523,7 +526,12 @@ private fun lockFileIsOlderThan(lockPath: Path, nowMs: Long, staleMs: Long): Boo
     return nowMs - modifiedMs >= staleMs
 }
 
-private fun promoteSharedBinary(extractedBin: Path, sharedBinPath: Path, options: RefactBinaryResolverOptions) {
+private fun promoteSharedBinary(
+    extractedBin: Path,
+    sharedBinPath: Path,
+    minVersion: String,
+    options: RefactBinaryResolverOptions,
+) {
     val sharedDir = sharedBinPath.parent ?: throw IOException("shared Refact binary path has no parent: $sharedBinPath")
     Files.createDirectories(sharedDir)
     val tmpTarget = sharedDir.resolve(".${sharedBinPath.fileName}.tmp.${ProcessHandle.current().pid()}.${System.nanoTime()}")
@@ -534,7 +542,9 @@ private fun promoteSharedBinary(extractedBin: Path, sharedBinPath: Path, options
         }
         val identity = installIdentity(tmpTarget)
         if (!Files.notExists(sharedBinPath, NOFOLLOW_LINKS)) {
-            if (!isIdeOwnedRefact(sharedBinPath)) throw IOException("Refusing to replace Refact installed outside the IDE")
+            if (!isReplaceableSharedRefact(sharedBinPath, minVersion, options.versionReader)) {
+                throw IOException("Refusing to replace Refact installed outside the IDE")
+            }
             moveReplacingWithAtomicFallback(tmpTarget, sharedBinPath)
         } else {
             Files.createLink(sharedBinPath, tmpTarget)
@@ -562,12 +572,30 @@ internal fun isIdeOwnedRefact(path: Path): Boolean = runCatching {
         Files.readString(receipt) == installIdentity(path)
 }.getOrDefault(false)
 
+private fun isOutdatedPreReceiptInstall(version: String, minVersion: String): Boolean {
+    return compareRefactVersions(version, FIRST_RECEIPT_VERSION) < 0 && compareRefactVersions(version, minVersion) < 0
+}
+
+private fun isReplaceableSharedRefact(path: Path, minVersion: String, versionReader: (Path) -> String?): Boolean {
+    if (isIdeOwnedRefact(path)) return true
+    if (!Files.isRegularFile(path, NOFOLLOW_LINKS)) return false
+    val version = extractRefactVersion(runCatching { versionReader(path) }.getOrNull()) ?: return false
+    return isOutdatedPreReceiptInstall(version, minVersion)
+}
+
+private fun realPathOrNull(path: Path): Path? = runCatching { path.toRealPath() }.getOrNull()
+
 private fun resolveExternalRefact(options: RefactBinaryResolverOptions): ResolvedRefactBinary? {
     val shared = sharedRefactBinaryPath(options.homeDir, options.osName)
+    val sharedIsFile = Files.isRegularFile(shared, NOFOLLOW_LINKS)
+    val sharedRealPath = realPathOrNull(shared)
     for (candidate in systemRefactCandidates(options.pathEnv, options.homeDir, options.osName)) {
-        if (Files.notExists(candidate, NOFOLLOW_LINKS) || candidate == shared && isIdeOwnedRefact(candidate)) continue
+        if (Files.notExists(candidate, NOFOLLOW_LINKS)) continue
+        val isShared = candidate == shared || sharedRealPath != null && realPathOrNull(candidate) == sharedRealPath
+        if (isShared && isIdeOwnedRefact(shared)) continue
         val version = extractRefactVersion(runCatching { options.versionReader(candidate) }.getOrNull())
             ?: throw IOException("Cannot read the version of externally installed Refact; refusing to replace it")
+        if (isShared && sharedIsFile && isOutdatedPreReceiptInstall(version, options.minVersion)) continue
         return ResolvedRefactBinary(candidate.toString(), version)
     }
     return null

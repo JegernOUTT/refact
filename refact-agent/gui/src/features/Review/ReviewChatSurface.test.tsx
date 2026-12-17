@@ -1561,6 +1561,129 @@ describe("ReviewChatSurface", () => {
     }
   });
 
+  it("admits Review when the IDE engine first becomes ready after the relay opened", async () => {
+    const control = vi.fn<(message: Record<string, unknown>) => void>();
+    let receive: (message: unknown) => void = () => undefined;
+    vi.stubGlobal("refactIntellijEventBusV1", {
+      send: control,
+      subscribe: (callback: typeof receive) => {
+        receive = callback;
+        return () => {
+          receive = () => undefined;
+        };
+      },
+    });
+    const session = {
+      openId: undefined as unknown,
+      sessionId: 1,
+      attachmentGeneration: 0,
+    };
+    const publish = (payload: BusFrame) =>
+      receive({ type: "eventBus/frame", ...session, payload });
+    const hello = (id: string) =>
+      publish({
+        v: 1,
+        topic: "_bus",
+        type: "hello",
+        payload: {
+          connection_id: id,
+          identity: {
+            kind: "worker",
+            project_id: "fixture",
+            instance_id: "old-relay",
+          },
+          heartbeat_interval_ms: 15000,
+          heartbeat_deadline_ms: 45000,
+        },
+      });
+    const admit = async () => {
+      await waitFor(() =>
+        expect(control).toHaveBeenCalledWith(
+          expect.objectContaining({ type: "eventBus/control" }),
+        ),
+      );
+      publish({
+        v: 1,
+        topic: "_bus",
+        type: "subscription_ack",
+        payload: { request_id: 1, subscription_revision: 1 },
+      });
+      for (const variant of ["chat", "stack"] as const)
+        publish({
+          v: 1,
+          topic: "review.status",
+          type: "snapshot",
+          epoch: "fixture",
+          seq: "1",
+          subscription_revision: 1,
+          scope: {
+            kind: "project",
+            project_id: "fixture",
+            resource_id: "chat-1",
+            variant,
+          },
+          payload: variant === "chat" ? twoCandidateReview() : null,
+        });
+    };
+    const files = vi.fn();
+    server.use(
+      http.get("*/v1/reviews/r1/files", () => {
+        files();
+        return HttpResponse.json({
+          path: "src/a.ts",
+          base: bytes("base\n"),
+          head: bytes("head\n"),
+          diff: "",
+        });
+      }),
+      http.post("*/v1/reviews/r1/activity", () =>
+        HttpResponse.json({ ok: true }),
+      ),
+    );
+    const { store } = render(
+      <ReviewChatSurface chatId="chat-1">
+        <ChatProbe />
+      </ReviewChatSurface>,
+    );
+    try {
+      store.dispatch(
+        updateConfig({
+          host: "jetbrains",
+          lspPort: 0,
+          backendReady: false,
+          connectionStatus: "connecting",
+        }),
+      );
+      store.dispatch(startEventBus());
+      const ready = control.mock.calls.find(
+        ([message]) => message.type === "eventBus/ready",
+      )?.[0];
+      expect(ready?.openId).toEqual(expect.any(Number));
+      session.openId = ready?.openId;
+      receive({ type: "eventBus/opened", ...session });
+      hello("first-cut");
+      store.dispatch(
+        updateConfig({
+          lspPort: 24481,
+          backendReady: true,
+          connectionStatus: "ready",
+        }),
+      );
+      await admit();
+      expect(
+        await screen.findByRole("region", { name: "Review canvas" }),
+      ).toHaveAttribute("data-read-only", "false");
+      expect(screen.queryByText(/changed IDE connection/)).toBeNull();
+      store.dispatch(updateConfig({ lspPort: 24482 }));
+      expect(await screen.findByRole("alert")).toHaveTextContent(
+        "changed IDE connection",
+      );
+    } finally {
+      stopReviewBus(store);
+      vi.unstubAllGlobals();
+    }
+  });
+
   it("drops an in-flight reattach after the Review cut changes", async () => {
     const review = twoCandidateReview();
     review.threads.push({

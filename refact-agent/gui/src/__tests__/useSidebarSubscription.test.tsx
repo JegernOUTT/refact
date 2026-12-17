@@ -139,6 +139,37 @@ describe("Core sidebar bus projections", () => {
     await waitFor(() => expect(current().authors).toBeUndefined());
   });
 
+  it("re-requests cached projections when a config update resets the sidebar", async () => {
+    const bus = sidebarBus([
+      { topic: "tasks.list", payload: list() },
+      { topic: "history.list", payload: page() },
+      { topic: "workspace.roots", payload: roots() },
+    ]);
+    const { store } = mount(bus);
+    const sections = () => store.getState().sidebar.sections;
+    const settled = () =>
+      waitFor(() => {
+        expect(sections().workspace.status).toBe("ready");
+        expect(sections().chats.status).toBe("ready");
+        expect(sections().tasks.status).toBe("ready");
+        expect(store.getState().history.isLoading).toBe(false);
+        expect(store.getState().history.chats[chat.id].title).toBe("First");
+      });
+    await settled();
+
+    act(() => {
+      store.dispatch(updateConfig({ lspUrl: "http://127.0.0.1:8001/" }));
+    });
+    expect(sections().chats.status).toBe("loading");
+    await settled();
+
+    act(() => {
+      store.dispatch(updateConfig({ lspPort: 8002 }));
+    });
+    expect(store.getState().history.isLoading).toBe(true);
+    await settled();
+  });
+
   it("independently folds history, workspace and tasks; replayed duplicates do not replace siblings", async () => {
     const bus = sidebarBus([
       { topic: "tasks.list", payload: list([task, otherTask]) },

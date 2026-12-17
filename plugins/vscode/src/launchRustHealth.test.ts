@@ -17,9 +17,9 @@ async function runtimeMetadataSelectsBundledPrerelease() {
     const originalPanel = global.side_panel;
     const originalTabs = global.open_chat_tabs;
     const originalCaps = global.have_caps;
-    const runtimeVersion = "8.7.0-main-4053-d8e6abb9";
+    const runtimeVersion = "8.9.0-main-4053-d8e6abb9";
     let daemonVersion = runtimeVersion;
-    let metadata: Record<string, unknown> = { version: "8.7.0", refactRuntimeVersion: runtimeVersion };
+    let metadata: Record<string, unknown> = { version: "8.9.0", refactRuntimeVersion: runtimeVersion };
     let existing = true;
     let localMissing = false;
     let uncheckedVersion = false;
@@ -93,7 +93,7 @@ async function runtimeMetadataSelectsBundledPrerelease() {
     try {
         for (const candidate of [bundledPath, sharedPath, pathBinary]) {
             fs.mkdirSync(path.dirname(candidate), { recursive: true });
-            fs.writeFileSync(candidate, `refact ${candidate === bundledPath ? runtimeVersion : "8.7.0"}`);
+            fs.writeFileSync(candidate, `refact ${candidate === bundledPath ? runtimeVersion : "8.9.0"}`);
         }
         moduleLoader._load = function(request, parent, isMain) {
             return parent?.filename === modulePath && request in mocks ? mocks[request] : originalLoad.call(this, request, parent, isMain);
@@ -109,10 +109,10 @@ async function runtimeMetadataSelectsBundledPrerelease() {
         await blob.launch();
         assert.strictEqual(blob.connection_issue(), null);
         assert.deepStrictEqual(versionChecks, [sharedPath], "an external installation takes precedence over the bundled prerelease");
-        assert.strictEqual(blob.runtime_versions().plugin?.version, "8.7.0");
+        assert.strictEqual(blob.runtime_versions().plugin?.version, "8.9.0");
         assert.strictEqual(blob.runtime_versions().requestedVersion, runtimeVersion);
-        assert.strictEqual(blob.runtime_versions().selected?.version, "8.7.0");
-        assert.deepStrictEqual(requirements, ["8.7.0", runtimeVersion]);
+        assert.strictEqual(blob.runtime_versions().selected?.version, "8.9.0");
+        assert.deepStrictEqual(requirements, ["8.9.0", runtimeVersion]);
 
         existing = false;
         localMissing = true;
@@ -125,7 +125,7 @@ async function runtimeMetadataSelectsBundledPrerelease() {
         assert.deepStrictEqual(requirements, [runtimeVersion, runtimeVersion], "find and ensure must fall back to runtime requirement, not IDE version");
 
         const unrelatedRuntimeVersion = "9.2.1-rc.2";
-        metadata = { version: "8.7.0", refactRuntimeVersion: unrelatedRuntimeVersion };
+        metadata = { version: "8.9.0", refactRuntimeVersion: unrelatedRuntimeVersion };
         daemonVersion = unrelatedRuntimeVersion;
         existing = true;
         localMissing = false;
@@ -135,15 +135,15 @@ async function runtimeMetadataSelectsBundledPrerelease() {
         versionChecks.length = 0;
         await blob.settings_changed();
         assert.strictEqual(blob.connection_issue(), null);
-        assert.strictEqual(blob.runtime_versions().plugin?.version, "8.7.0");
+        assert.strictEqual(blob.runtime_versions().plugin?.version, "8.9.0");
         assert.strictEqual(blob.runtime_versions().requestedVersion, unrelatedRuntimeVersion);
-        assert.strictEqual(blob.runtime_versions().selected?.version, "8.7.0");
+        assert.strictEqual(blob.runtime_versions().selected?.version, "8.9.0");
         assert.strictEqual(blob.runtime_versions().daemon?.version, unrelatedRuntimeVersion);
         assert.deepStrictEqual(versionChecks, [sharedPath]);
-        assert.deepStrictEqual(requirements, ["8.7.0", unrelatedRuntimeVersion]);
+        assert.deepStrictEqual(requirements, ["8.9.0", unrelatedRuntimeVersion]);
 
-        for (const invalid of [undefined, null, "", "8.7", "v8.7.0", " 8.7.0", "8.7.0\n", "8.7.0-main_abc", "8.7.0-01", "08.7.0", "8.7.0/../../x", 870, {}, []]) {
-            metadata = { version: "8.7.0", refactRuntimeVersion: invalid };
+        for (const invalid of [undefined, null, "", "8.9", "v8.9.0", " 8.9.0", "8.9.0\n", "8.9.0-main_abc", "8.9.0-01", "08.9.0", "8.9.0/../../x", 890, {}, []]) {
+            metadata = { version: "8.9.0", refactRuntimeVersion: invalid };
             const before = resolutionCalls;
             requirements.length = 0;
             await blob.settings_changed();
@@ -153,8 +153,8 @@ async function runtimeMetadataSelectsBundledPrerelease() {
             assert.strictEqual(blob.get_port(), 0);
         }
 
-        metadata = { version: "8.7.0" };
-        daemonVersion = "8.7.0";
+        metadata = { version: "8.9.0" };
+        daemonVersion = "8.9.0";
         fs.writeFileSync(bundledPath, `refact ${runtimeVersion}`);
         existing = true;
         localMissing = false;
@@ -163,11 +163,11 @@ async function runtimeMetadataSelectsBundledPrerelease() {
         versionChecks.length = 0;
         await blob.settings_changed();
         assert.strictEqual(blob.connection_issue(), null);
-        assert.strictEqual(blob.runtime_versions().plugin?.version, "8.7.0");
-        assert.strictEqual(blob.runtime_versions().requestedVersion, "8.7.0");
-        assert.strictEqual(blob.runtime_versions().selected?.version, "8.7.0");
-        assert.strictEqual(blob.runtime_versions().daemon?.version, "8.7.0");
-        assert.deepStrictEqual(requirements, ["8.7.0", "8.7.0"]);
+        assert.strictEqual(blob.runtime_versions().plugin?.version, "8.9.0");
+        assert.strictEqual(blob.runtime_versions().requestedVersion, "8.9.0");
+        assert.strictEqual(blob.runtime_versions().selected?.version, "8.9.0");
+        assert.strictEqual(blob.runtime_versions().daemon?.version, "8.9.0");
+        assert.deepStrictEqual(requirements, ["8.9.0", "8.9.0"]);
         assert.deepStrictEqual(versionChecks, [sharedPath]);
         assert.strictEqual(unexpectedNetworkCalls, 0);
         console.log("Runtime metadata: external precedence, daemon requirement, and metadata validation passed");

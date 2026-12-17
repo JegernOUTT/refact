@@ -118,6 +118,7 @@ pub enum ProjectsCommand {
     Pin { target: String },
     Unpin { target: String },
     Forget { target: String },
+    Prune { apply: bool },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -698,6 +699,9 @@ fn parse_projects(args: &mut Vec<String>) -> Result<CliOptions, String> {
             },
             "forget" => ProjectsCommand::Forget {
                 target: take_one(args, "id|path")?,
+            },
+            "prune" => ProjectsCommand::Prune {
+                apply: take_flag(args, "--apply")?,
             },
             other => {
                 return Err(format!(
@@ -1346,6 +1350,47 @@ async fn run_projects(
                 .await
                 .map_err(client_error)?;
             print_value(out, json_output, &value, "forgotten")?;
+        }
+        ProjectsCommand::Prune {
+            apply,
+        } => {
+            let missing = list_projects(&daemon)
+                .await?
+                .into_iter()
+                .filter(|project| matches!(project.root.try_exists(), Ok(false)))
+                .collect::<Vec<_>>();
+            let mut forgotten = Vec::new();
+            if apply {
+                for project in &missing {
+                    let _: Value = client::delete_json(
+                        &daemon,
+                        &format!("/daemon/v1/projects/{}", project.id),
+                    )
+                    .await
+                    .map_err(client_error)?;
+                    forgotten.push(project.id.clone());
+                }
+            }
+            if json_output {
+                print_json(
+                    out,
+                    &json!({"apply": apply, "missing": missing, "forgotten": forgotten}),
+                )?;
+            } else if missing.is_empty() {
+                writeln!(out, "no registered projects have missing roots").map_err(write_error)?;
+            } else {
+                write_projects(out, &missing)?;
+                if apply {
+                    writeln!(out, "forgot {} projects with missing roots", forgotten.len())
+                } else {
+                    writeln!(
+                        out,
+                        "{} projects have missing roots; run `refact projects prune --apply` to forget them",
+                        missing.len()
+                    )
+                }
+                .map_err(write_error)?;
+            }
         }
     }
     Ok(0)
@@ -2303,7 +2348,10 @@ async fn doctor_report() -> DoctorReport {
                         if missing.is_empty() {
                             "all present".to_string()
                         } else {
-                            format!("missing: {}", missing.join(", "))
+                            format!(
+                                "missing: {}; run `refact projects prune` to review and forget them",
+                                missing.join(", ")
+                            )
                         },
                     ));
                 }
@@ -2683,7 +2731,7 @@ pub fn runtime_help_text() -> &'static str {
 }
 
 pub fn usage_text() -> &'static str {
-    "refact <SUBCOMMAND> [OPTIONS]\n\nSUBCOMMANDS:\n    --background [--json]\n    --status [--json]\n    --set-host=<IP> [--json]\n    ps [--json]\n    users <list|reset-password <name> --password-stdin|remove <name>> [--json]\n    multi-user <on|off|status> [--json]\n    projects [--json] [open <path>|pin <id|path>|unpin <id|path>|forget <id|path>]\n    cron [--json] <list|add|run|rm|pause|resume> [--project <id|path>]\n    restart [--json] (--daemon|<id|path>)\n    stop [--json] (--daemon|<id|path>)\n    logs [--json] [-f] [--daemon|<id|path>]\n    events [--json] [-f] [--kind <kind>]\n    status [--json]\n    doctor [--json]\n    version [--json]\n    runtime <status|select|resolve|stage|plan> [--json]"
+    "refact <SUBCOMMAND> [OPTIONS]\n\nSUBCOMMANDS:\n    --background [--json]\n    --status [--json]\n    --set-host=<IP> [--json]\n    ps [--json]\n    users <list|reset-password <name> --password-stdin|remove <name>> [--json]\n    multi-user <on|off|status> [--json]\n    projects [--json] [open <path>|pin <id|path>|unpin <id|path>|forget <id|path>|prune [--apply]]\n    cron [--json] <list|add|run|rm|pause|resume> [--project <id|path>]\n    restart [--json] (--daemon|<id|path>)\n    stop [--json] (--daemon|<id|path>)\n    logs [--json] [-f] [--daemon|<id|path>]\n    events [--json] [-f] [--kind <kind>]\n    status [--json]\n    doctor [--json]\n    version [--json]\n    runtime <status|select|resolve|stage|plan> [--json]"
 }
 
 pub fn subcommand_usage_text(subcommand: &str) -> Option<&'static str> {
@@ -2695,7 +2743,7 @@ pub fn subcommand_usage_text(subcommand: &str) -> Option<&'static str> {
         "runtime" => Some(runtime_help_text()),
         "update" => Some("refact update engine <version|local-build-path>\nrefact update <daemon|engine|all> <version|local-build-path> --check [--json]\n\nEngine installation uses the running local daemon and requires interactive approval and stopped project workers. With --check, only report candidate metadata; no executable is downloaded or installed."),
         "ps" => Some("refact ps [--json]\n\nList daemon workers."),
-        "projects" => Some("refact projects [--json] [open <path>|pin <id|path>|unpin <id|path>|forget <id|path>]\n\nManage daemon project registry."),
+        "projects" => Some("refact projects [--json] [open <path>|pin <id|path>|unpin <id|path>|forget <id|path>|prune [--apply]]\n\nManage daemon project registry."),
         "cron" => Some("refact cron [--json] <list|add|run|rm|pause|resume> [--project <id|path>]\n\nManage worker scheduler jobs through the daemon proxy."),
         "restart" => Some("refact restart [--json] (--daemon|<id|path>)\n\nRestart a project worker or the daemon."),
         "stop" => Some("refact stop [--json] (--daemon|<id|path>)\n\nStop a project worker or the daemon."),
@@ -3265,6 +3313,25 @@ mod tests {
             ),
             "http://127.0.0.1:8488/p/project-id/?daemon_token=secret+token%26more"
         );
+    }
+
+    #[test]
+    fn parse_projects_prune_previews_unless_applied() {
+        for (args, apply) in [
+            (vec!["projects", "prune"], false),
+            (vec!["projects", "--json", "prune", "--apply"], true),
+        ] {
+            let args = args.into_iter().map(Into::into).collect::<Vec<_>>();
+            assert_eq!(
+                parse_cli_args(&args).unwrap().command,
+                CliCommand::Projects {
+                    command: ProjectsCommand::Prune {
+                        apply,
+                    },
+                    json: apply,
+                }
+            );
+        }
     }
 
     #[test]
@@ -3884,6 +3951,89 @@ mod tests {
         assert_eq!(stop_daemon(false, &mut out).await.unwrap(), 0);
         assert_eq!(String::from_utf8(out).unwrap(), "daemon stopped\n");
         assert_eq!(task.await.unwrap(), 0);
+    }
+
+    #[tokio::test]
+    #[serial_test::serial(daemon)]
+    async fn projects_prune_previews_then_forgets_only_missing_roots() {
+        let cache_dir = tempfile::tempdir().unwrap();
+        let config_dir = tempfile::tempdir().unwrap();
+        let Some(_guard) = EnvGuard::set(cache_dir.path(), config_dir.path()) else {
+            return;
+        };
+        let kept_dir = tempfile::tempdir().unwrap();
+        let gone_dir = tempfile::tempdir().unwrap();
+        let (info, task) = start_test_daemon(&cache_dir).await;
+        wait_for_daemon_ready(&info).await;
+
+        async fn projects(command: ProjectsCommand) -> Value {
+            let mut out = Vec::new();
+            let code = run_inner(
+                CliOptions {
+                    command: CliCommand::Projects {
+                        command,
+                        json: true,
+                    },
+                },
+                &mut out,
+            )
+            .await
+            .unwrap();
+            assert_eq!(code, 0);
+            serde_json::from_slice(&out).unwrap()
+        }
+        let ids = |value: &Value, field: &str| {
+            value[field]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|item| item.get("id").unwrap_or(item).as_str().unwrap().to_string())
+                .collect::<Vec<_>>()
+        };
+        let kept = projects(ProjectsCommand::Open {
+            path: kept_dir.path().to_path_buf(),
+        })
+        .await["project_id"]
+            .as_str()
+            .unwrap()
+            .to_string();
+        let gone = projects(ProjectsCommand::Open {
+            path: gone_dir.path().to_path_buf(),
+        })
+        .await["project_id"]
+            .as_str()
+            .unwrap()
+            .to_string();
+        drop(gone_dir);
+
+        let preview = projects(ProjectsCommand::Prune {
+            apply: false,
+        })
+        .await;
+        assert_eq!(ids(&preview, "missing"), vec![gone.clone()]);
+        assert!(ids(&preview, "forgotten").is_empty());
+        let listed = ids(&projects(ProjectsCommand::List).await, "projects");
+        assert!(listed.contains(&gone) && listed.contains(&kept));
+
+        let applied = projects(ProjectsCommand::Prune {
+            apply: true,
+        })
+        .await;
+        assert_eq!(ids(&applied, "forgotten"), vec![gone.clone()]);
+        let listed = tokio::time::timeout(Duration::from_secs(10), async {
+            loop {
+                let listed = ids(&projects(ProjectsCommand::List).await, "projects");
+                if !listed.contains(&gone) {
+                    break listed;
+                }
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+        })
+        .await
+        .expect("the forgotten project must leave the published registry");
+        assert!(listed.contains(&kept));
+
+        shutdown_test_daemon(&info, task).await;
     }
 
     #[tokio::test]

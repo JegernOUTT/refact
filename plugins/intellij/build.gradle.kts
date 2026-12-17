@@ -164,6 +164,9 @@ tasks {
             into(pluginName.map { "$it/bin" })
         }
     }
+    buildPlugin {
+        useFileSystemPermissions()
+    }
 }
 
 fun runCommandOrNull(cmd: String): String? {

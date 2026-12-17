@@ -91,6 +91,14 @@ pub struct WorkspaceBusyInfo {
     pub holder_http_port: Option<u16>,
 }
 
+impl WorkspaceBusyInfo {
+    pub fn same_holder(&self, other: &Self) -> bool {
+        self.root == other.root
+            && self.lease_path == other.lease_path
+            && self.holder == other.holder
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct WorkerInfo {
     pub project_id: String,
@@ -455,11 +463,12 @@ impl Supervisor {
         self.busy_workspaces.write().remove(project_id);
     }
 
+    /// Returns whether the holder differs from the one already recorded for this project.
     fn record_workspace_busy(
         &self,
         project_id: &str,
         conflict: &WorkspaceLeaseConflict,
-    ) -> WorkspaceBusyInfo {
+    ) -> (WorkspaceBusyInfo, bool) {
         let info = WorkspaceBusyInfo {
             project_id: project_id.to_string(),
             root: conflict.root.clone(),
@@ -473,10 +482,12 @@ impl Supervisor {
                 .map(|holder| holder.http_port)
                 .filter(|port| *port != 0),
         };
-        self.busy_workspaces
+        let previous = self
+            .busy_workspaces
             .write()
             .insert(project_id.to_string(), info.clone());
-        info
+        let changed = previous.map_or(true, |previous| !previous.same_holder(&info));
+        (info, changed)
     }
 
     async fn mark_workspace_busy(
@@ -485,9 +496,13 @@ impl Supervisor {
         spec: &WorkerLaunchSpec,
         conflict: &WorkspaceLeaseConflict,
     ) -> WorkerInfo {
-        let busy = self.record_workspace_busy(&spec.project_id, conflict);
+        let (busy, changed) = self.record_workspace_busy(&spec.project_id, conflict);
         let reason = format!("{WORKSPACE_BUSY_MARKER}: {}", busy.holder);
         let info = self.mark_failed(slot, &spec.project_id, reason).await;
+        if !changed {
+            tracing::debug!("{} is still served by {}", busy.root.display(), busy.holder);
+            return info;
+        }
         let _ = self
             .events
             .emit(

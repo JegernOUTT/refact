@@ -1,9 +1,6 @@
 package com.smallcloud.refactai
 
-import com.fasterxml.jackson.core.type.TypeReference
-import com.fasterxml.jackson.databind.ObjectMapper
 import com.google.gson.Gson
-import com.intellij.ide.plugins.marketplace.IdeCompatibleUpdate
 import com.intellij.notification.Notification
 import com.intellij.notification.NotificationAction
 import com.intellij.notification.NotificationGroupManager
@@ -15,6 +12,7 @@ import com.intellij.openapi.options.ShowSettingsUtil
 import com.intellij.util.Urls
 import com.intellij.util.concurrency.AppExecutorUtil
 import com.intellij.util.io.HttpRequests
+import com.intellij.util.text.VersionComparatorUtil
 import com.smallcloud.refactai.utils.getLastUsedProject
 import java.util.concurrent.Future
 import java.util.concurrent.TimeUnit
@@ -35,8 +33,6 @@ class UpdateChecker : Disposable {
     }
 
     private fun checkNewVersion() {
-        val objectMapper = ObjectMapper()
-
         val data = Gson().toJson(
             mapOf(
                 "build" to ApplicationInfo.getInstance().build.asString(),
@@ -47,7 +43,7 @@ class UpdateChecker : Disposable {
         val thisPlugin = getThisPlugin() ?: return
 
         try {
-            val newVersions = HttpRequests
+            val response = HttpRequests
                 .post(
                     Urls.newFromEncoded("${DEFAULT_PLUGINS_HOST}/api/search/compatibleUpdates").toExternalForm(),
                     HttpRequests.JSON_CONTENT_TYPE
@@ -56,16 +52,9 @@ class UpdateChecker : Disposable {
                 .throwStatusCodeException(false)
                 .connect {
                     it.write(data)
-                    objectMapper.readValue(it.inputStream, object : TypeReference<List<IdeCompatibleUpdate>>() {})
+                    it.readString()
                 }
-            if (newVersions.isEmpty()) {
-                return
-            }
-            val thisNewPlugin = newVersions.find { it.pluginId == Resources.pluginId.idString } ?: return
-
-            if (thisNewPlugin.version > thisPlugin.version) {
-                emitUpdate(thisNewPlugin.version)
-            }
+            newerCompatibleVersion(response, Resources.pluginId.idString, thisPlugin.version)?.let(::emitUpdate)
         } catch (_: Exception) {
             // do nothing
         }
@@ -112,4 +101,12 @@ class UpdateChecker : Disposable {
         task?.cancel(true)
         scheduler.shutdown()
     }
+}
+
+private data class CompatibleUpdate(val pluginXmlId: String? = null, val version: String? = null)
+
+internal fun newerCompatibleVersion(response: String, pluginXmlId: String, currentVersion: String): String? {
+    val updates = Gson().fromJson(response, Array<CompatibleUpdate>::class.java) ?: return null
+    val version = updates.firstOrNull { it.pluginXmlId == pluginXmlId }?.version ?: return null
+    return version.takeIf { VersionComparatorUtil.compare(it, currentVersion) > 0 }
 }

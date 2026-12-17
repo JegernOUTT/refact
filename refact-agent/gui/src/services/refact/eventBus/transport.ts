@@ -1,4 +1,5 @@
 import { getHostPostMessage } from "../../../hooks/usePostMessage";
+import { isHostFrame } from "../../../utils/isHostMessage";
 import {
   BusProtocolError,
   MAX_RECORD_BYTES,
@@ -187,16 +188,6 @@ export function fetchBusTransport(
   };
 }
 
-function isWebviewParent(source: MessageEventSource | null): boolean {
-  if (!source || source === window) return false;
-  try {
-    if (!("frames" in source)) return false;
-    return Array.prototype.includes.call(source, window);
-  } catch {
-    return false;
-  }
-}
-
 type IntellijBusChannel = {
   subscribe(receive: (message: unknown) => void): () => void;
   send(message: Record<string, unknown>): void;
@@ -229,7 +220,6 @@ const isId = (value: unknown, min: number): value is number =>
 export function ideBusTransport(): BusTransport {
   const vscode = Boolean(window.acquireVsCodeApi);
   const hostOrigin = window.location.origin;
-  let hostSource: MessageEventSource | undefined;
   let current: NativeOpen | undefined;
   let generation: number | undefined;
   let unsubscribe: (() => void) | undefined;
@@ -245,7 +235,7 @@ export function ideBusTransport(): BusTransport {
     changed?.(retainPendingOpen);
   }
 
-  function receive(data: unknown, source?: MessageEventSource) {
+  function receive(data: unknown) {
     if (!data || typeof data !== "object") return;
     const message = data as Record<string, unknown>;
     const { type, openId, sessionId, attachmentGeneration } = message;
@@ -263,7 +253,6 @@ export function ideBusTransport(): BusTransport {
     if (!active || openId !== active.openId || !isId(sessionId, 1)) return;
     if (type === "eventBus/opened") {
       if (active.session) return;
-      if (source) hostSource = source;
       if (generation === undefined) generation = attachmentGeneration;
       else if (attachmentGeneration > generation) {
         advance(attachmentGeneration, true);
@@ -297,13 +286,8 @@ export function ideBusTransport(): BusTransport {
     if (unsubscribe) return;
     if (vscode) {
       const onMessage = ({ data, source, origin }: MessageEvent<unknown>) => {
-        if (
-          !source ||
-          origin !== hostOrigin ||
-          (hostSource ? source !== hostSource : !isWebviewParent(source))
-        )
-          return;
-        receive(data, source);
+        if (origin !== hostOrigin || !isHostFrame(source)) return;
+        receive(data);
       };
       window.addEventListener("message", onMessage);
       unsubscribe = () => window.removeEventListener("message", onMessage);
