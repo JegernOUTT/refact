@@ -39,6 +39,7 @@ import com.smallcloud.refactai.utils.CefLifecycleManager
 import com.smallcloud.refactai.utils.JSQueryManager
 import com.smallcloud.refactai.utils.AsyncMessageHandler
 import com.smallcloud.refactai.utils.OSRRenderer
+import com.smallcloud.refactai.utils.visibleOsrFps
 import com.smallcloud.refactai.utils.JavaScriptExecutor
 import com.smallcloud.refactai.utils.JavaScriptTemplate
 import com.intellij.ide.util.PropertiesComponent
@@ -799,7 +800,7 @@ class ChatWebView(
 
     private fun setupPlatformSpecificFeatures(): JComponent {
         val resultComponent = if (useOffscreenRendering) {
-            osrRenderer = OSRRenderer(targetFps = Registry.intValue(OSR_FRAME_RATE_REGISTRY_KEY, DEFAULT_OSR_FRAME_RATE)) { fps ->
+            osrRenderer = OSRRenderer(targetFps = visibleOsrFps(Registry.intValue(OSR_FRAME_RATE_REGISTRY_KEY, DEFAULT_OSR_FRAME_RATE))) { fps ->
                 runCatching { cefBrowser.setWindowlessFrameRate(fps) }
                     .onFailure { logger.warn("Could not set OSR frame rate to $fps", it) }
             }

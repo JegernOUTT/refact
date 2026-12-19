@@ -31,6 +31,14 @@ class OSRRendererTest {
     }
 
     @Test
+    fun capsVisibleFrameRateAtSixtyWithoutGoingBelowHidden() {
+        assertEquals(60, visibleOsrFps(120))
+        assertEquals(60, visibleOsrFps(60))
+        assertEquals(30, visibleOsrFps(30))
+        assertEquals(HIDDEN_OSR_FPS, visibleOsrFps(0))
+    }
+
+    @Test
     fun ignoresRepeatedAndUnrelatedChangesAndStopsAfterCleanup() {
         val rates = mutableListOf<Int>()
         val host = Host().apply { shown = true }

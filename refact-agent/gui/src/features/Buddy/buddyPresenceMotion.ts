@@ -8,6 +8,7 @@ import {
 import type { BuddyScenePose } from "./types";
 import type { WorkItem } from "./operatorTypes";
 import type { NativeWorkView } from "../../services/refact/buddyNativeWork";
+import { useHostLowPower } from "../../hooks/useHostIdleLowPower";
 
 export const BuddyPresencePreviewContext = createContext({
   enabled: false,
@@ -19,7 +20,8 @@ export const BuddyPresencePreviewContext = createContext({
 
 export function useBuddyPresencePreferences() {
   const input = useContext(BuddyPresencePreviewContext);
-  return input.enabled
+  const hostLowPower = useHostLowPower();
+  const preferences = input.enabled
     ? input
     : {
         enabled: false,
@@ -28,6 +30,9 @@ export function useBuddyPresencePreferences() {
         reducedMotion: undefined,
         workState: "idle" as BuddyWorkState,
       };
+  return hostLowPower && !preferences.lowPower
+    ? { ...preferences, lowPower: true }
+    : preferences;
 }
 
 /** Correctness, not polish: hidden surfaces own no animation-frame chain. */

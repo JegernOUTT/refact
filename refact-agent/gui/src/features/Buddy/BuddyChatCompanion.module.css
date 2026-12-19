@@ -133,3 +133,7 @@
     transition-duration: 0.01ms;
   }
 }
+
+:global(html[data-low-power="on"]) .idle {
+  animation-play-state: paused;
+}

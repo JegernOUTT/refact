@@ -8,6 +8,9 @@ import java.awt.event.HierarchyListener
 import javax.swing.JComponent
 
 const val HIDDEN_OSR_FPS = 1
+const val MAX_VISIBLE_OSR_FPS = 60
+
+fun visibleOsrFps(configured: Int): Int = configured.coerceIn(HIDDEN_OSR_FPS, MAX_VISIBLE_OSR_FPS)
 
 /**
  * OSR (Off-Screen Rendering) utilities for Linux systems.

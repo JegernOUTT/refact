@@ -29,3 +29,7 @@
     animation: none;
   }
 }
+
+:global(html[data-low-power="on"]) .pulse {
+  animation-play-state: paused;
+}

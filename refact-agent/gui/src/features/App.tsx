@@ -102,6 +102,7 @@ import { getIsAuthError } from "./Errors/errorsSlice";
 import { MCPInteractionCenter } from "../components/MCPInteractionCenter";
 import { hasUsableEngineEndpoint } from "../services/refact/apiUrl";
 import { isPointerDragHost } from "./ChatPanes/pointerDrag";
+import { useHostIdleLowPower } from "../hooks/useHostIdleLowPower";
 import { PointerDragGhost } from "./ChatPanes/PointerDragGhost";
 import { selectSurface } from "./Config/configSlice";
 import { DaemonDashboardShell } from "./DaemonDashboard";
@@ -861,6 +862,7 @@ export const App = ({
 }: {
   wrapWorkspace?: (children: React.ReactNode) => React.ReactNode;
 }) => {
+  useHostIdleLowPower();
   const workspace = (
     <>
       <BuildMismatchBanner />

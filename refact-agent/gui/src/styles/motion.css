@@ -258,6 +258,11 @@ html[data-reduced-motion="on"] .rf-pressable {
   transition: none;
 }
 
+html[data-low-power="on"] .rf-active-pulse,
+html[data-low-power="on"] .rf-status-pulse {
+  animation-play-state: paused;
+}
+
 html[data-reduced-motion="on"] .rf-pressable:hover,
 html[data-reduced-motion="on"] .rf-pressable:active {
   transform: translateY(var(--rf-motion-distance-none))

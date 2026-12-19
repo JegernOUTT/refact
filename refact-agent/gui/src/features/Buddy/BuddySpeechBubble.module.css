@@ -722,3 +722,8 @@
     animation-iteration-count: 1;
   }
 }
+
+:global(html[data-low-power="on"]) .anchor,
+:global(html[data-low-power="on"]) .singNote {
+  animation-play-state: paused;
+}
