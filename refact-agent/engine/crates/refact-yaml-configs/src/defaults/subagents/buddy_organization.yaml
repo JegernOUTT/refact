@@ -1,4 +1,4 @@
-schema_version: 1
+schema_version: 2
 id: buddy_organization
 title: Buddy Organization Review
 description: Quiet thematic metadata organization of project chats and tasks
@@ -8,8 +8,8 @@ subchat:
   stateful: false
   model_type: buddy
   max_steps: 1
-  n_ctx: 16000
-  max_new_tokens: 2400
+  n_ctx: 2000000
+  max_new_tokens: 128000
   temperature: 0.1
   tokens_for_rag: 0
 messages:

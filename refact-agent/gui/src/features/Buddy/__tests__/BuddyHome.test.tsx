@@ -91,7 +91,7 @@ describe("BuddyHome", () => {
     expect(
       within(overview).getByRole("button", { name: "Talk to Buddy" }),
     ).toBeInTheDocument();
-    expect(within(overview).getByText("Keeping watch")).toBeInTheDocument();
+    expect(within(overview).queryByText("Keeping watch")).toBeNull();
     expect(
       screen.queryByTestId("buddy-presence-avatar"),
     ).not.toBeInTheDocument();
@@ -128,10 +128,8 @@ describe("BuddyHome", () => {
       await screen.findByTestId("buddy-personality-panel"),
     ).toBeInTheDocument();
     expect(screen.getByText("Helper Sprite")).toBeInTheDocument();
-    expect(screen.getByText("Project setup")).toBeInTheDocument();
-    expect(
-      screen.getByRole("button", { name: "Run setup" }),
-    ).toBeInTheDocument();
+    expect(screen.queryByText("Project setup")).toBeNull();
+    expect(screen.queryByTestId("buddy-setup-strip")).toBeNull();
   });
 
   it("shows disabled state and enables Buddy through the settings mutation", async () => {

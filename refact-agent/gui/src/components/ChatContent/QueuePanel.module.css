@@ -268,13 +268,8 @@
   outline-offset: var(--rf-space-2xs);
 }
 
-/*
- * The shared SegmentedControl paints its indicator from --rf-color-accent;
- * retinting the token on this instance gives preempt a danger-toned selection
- * without forking the control.
- */
 .detailSegments[data-push="preempt"] {
-  --rf-color-accent: var(--rf-color-danger);
+  --rf-segment-selected-border: var(--rf-color-danger);
 }
 
 .detailHint {

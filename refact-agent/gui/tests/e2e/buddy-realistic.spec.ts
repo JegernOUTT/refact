@@ -28,6 +28,7 @@ const ENGINE_JARGON = [
 const REASSURING_EMPTY_COPY = [
   "No pending questions were found",
   "No approvals or warnings found",
+  "No questions or approvals are waiting for you",
 ];
 
 const VANITY_STAT_LABELS = ["Care", "Neglect", "Messages", "Tokens", "Success"];

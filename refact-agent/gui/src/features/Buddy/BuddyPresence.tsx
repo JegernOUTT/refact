@@ -1,7 +1,6 @@
 import React, { useEffect, useId, useRef, useState } from "react";
-import { Gamepad2, ToggleLeft, ToggleRight } from "lucide-react";
-import classNames from "classnames";
-import { Button, Text } from "../../components/ui";
+import { Gamepad2, Type } from "lucide-react";
+import { Button, IconButton, Text, Tooltip } from "../../components/ui";
 import { BuddyCanvas } from "./BuddyCanvas";
 import { BuddyErrorBoundary } from "./BuddyErrorBoundary";
 import type { BuddySceneSpeech } from "./buddySceneSpeech";
@@ -76,7 +75,7 @@ export function BuddyPresence({
             data-testid="buddy-presence-avatar"
           >
             <BuddyErrorBoundary>
-              <BuddyCanvas state={state} displaySize={76} />
+              <BuddyCanvas state={state} displaySize={56} />
             </BuddyErrorBoundary>
           </div>
         )}
@@ -100,6 +99,27 @@ export function BuddyPresence({
               {trait}
             </Text>
           )}
+        </div>
+        <div className={styles.actions}>
+          {primaryAction}
+          <Button
+            size="sm"
+            variant="ghost"
+            leftIcon={Gamepad2}
+            onClick={onToggleScene}
+          >
+            {sceneToggleLabel}
+          </Button>
+          <Tooltip content="Text-only presence">
+            <IconButton
+              size="sm"
+              variant="ghost"
+              icon={Type}
+              aria-label="Text-only presence"
+              aria-pressed={textOnly}
+              onClick={() => setTextOnly(!textOnly)}
+            />
+          </Tooltip>
         </div>
       </header>
       {mood && (
@@ -139,27 +159,6 @@ export function BuddyPresence({
           )}
         </div>
       )}
-      <div className={styles.actions}>
-        {primaryAction}
-        <Button
-          size="sm"
-          variant="ghost"
-          leftIcon={Gamepad2}
-          onClick={onToggleScene}
-        >
-          {sceneToggleLabel}
-        </Button>
-        <Button
-          size="sm"
-          variant="ghost"
-          leftIcon={textOnly ? ToggleRight : ToggleLeft}
-          aria-pressed={textOnly}
-          className={classNames(styles.toggle, textOnly && styles.toggleOn)}
-          onClick={() => setTextOnly(!textOnly)}
-        >
-          Text-only presence
-        </Button>
-      </div>
     </section>
   );
 }

@@ -1979,6 +1979,15 @@ async fn prune_buddy_conversations_in_dir_with_coordinator(
             Err(_) => continue,
             _ => continue,
         };
+        let path_for_read = path.clone();
+        if tokio::task::spawn_blocking(move || {
+            parsed_top_level_link_type_is_internal(path_for_read)
+        })
+        .await
+        .unwrap_or(false)
+        {
+            continue;
+        }
         let modified_ms = metadata
             .modified()
             .ok()
@@ -13912,6 +13921,41 @@ mod tests {
         assert_eq!(ids.len(), 2);
         assert!(ids.contains(&"new-a"));
         assert!(ids.contains(&"new-b"));
+    }
+
+    #[tokio::test]
+    async fn prune_buddy_conversations_leaves_internal_traces_to_their_own_budget() {
+        let temp = tempfile::tempdir().unwrap();
+        let dir = temp.path().join("conversations");
+        tokio::fs::create_dir_all(&dir).await.unwrap();
+        let older = write_conversation_file(&dir, "older", 4 * 86_400).await;
+        let old = write_conversation_file(&dir, "old", 3 * 86_400).await;
+        let mut voices = Vec::new();
+        for index in 0..3 {
+            let path = dir.join(format!("voice-{index}.json"));
+            tokio::fs::write(
+                &path,
+                serde_json::json!({
+                    "id": format!("voice-{index}"),
+                    "link_type": internal_trace_link_type("buddy_voice"),
+                    "messages": []
+                })
+                .to_string(),
+            )
+            .await
+            .unwrap();
+            let file = std::fs::OpenOptions::new().write(true).open(&path).unwrap();
+            file.set_modified(SystemTime::now() - std::time::Duration::from_secs(2 * 86_400))
+                .unwrap();
+            voices.push(path);
+        }
+
+        let removed = prune_buddy_conversations_in_dir(&dir, 1).await.unwrap();
+
+        assert_eq!(removed, 1);
+        assert!(!older.exists());
+        assert!(old.exists());
+        assert!(voices.iter().all(|path| path.exists()));
     }
 
     #[tokio::test]

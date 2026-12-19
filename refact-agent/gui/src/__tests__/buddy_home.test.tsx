@@ -45,7 +45,6 @@ import {
 import { useExecuteBuddyAction } from "../features/Buddy/hooks/useExecuteBuddyAction";
 import { executeBuddyNavigation } from "../features/Buddy/executeBuddyAction";
 import { PALETTES, STAGES } from "../features/Buddy/constants";
-import { SETUP_MODES } from "../features/Setup/setupModes";
 import { selectBuddyOperatorStatus } from "../features/Buddy/bus/operatorStatus";
 import type {
   BuddyRuntimeEvent,
@@ -688,7 +687,7 @@ describe("BuddyHome_operator_surface", () => {
     },
   );
 
-  it("stops rendering cached progress and blocks setup runs when work authority fails", async () => {
+  it("stops rendering cached progress when work authority fails", async () => {
     server.use(...surfaceHandlers);
     const store = setUpStore({
       config: withBuddyWebConfig(CONFIG_STATE.config),
@@ -720,11 +719,7 @@ describe("BuddyHome_operator_surface", () => {
     expect(screen.queryByText("View stats")).not.toBeInTheDocument();
 
     await user.click(screen.getByRole("tab", { name: "Settings" }));
-    const setupStrip = screen.getByTestId("buddy-setup-strip");
-    expect(setupStrip).toHaveAttribute("data-disabled", "true");
-    const setupButtons = within(setupStrip).getAllByRole("button");
-    expect(setupButtons).toHaveLength(SETUP_MODES.length);
-    for (const button of setupButtons) expect(button).toBeDisabled();
+    expect(screen.queryByTestId("buddy-setup-section")).toBeNull();
 
     const pill = screen.getByTestId("buddy-operator-status");
     expect(pill).toHaveAttribute("data-state", "unavailable");
@@ -757,11 +752,10 @@ describe("BuddyHome_operator_surface", () => {
     await user.click(screen.getByRole("tab", { name: "Play" }));
     expect(screen.getByTestId("buddy-summary-strip")).toBeInTheDocument();
     await user.click(screen.getByRole("tab", { name: "Settings" }));
-    for (const button of within(
-      screen.getByTestId("buddy-setup-strip"),
-    ).getAllByRole("button")) {
-      expect(button).toBeEnabled();
-    }
+    expect(
+      await screen.findByTestId("buddy-personality-panel"),
+    ).toBeInTheDocument();
+    expect(screen.queryByTestId("buddy-setup-section")).toBeNull();
   });
 });
 

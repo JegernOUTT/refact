@@ -1570,12 +1570,10 @@ async fn dispatch_chat_command(
         super::session::NativeMutationGuard::enter_locked(&session_arc, &mut session)
             .map_err(|error| ScratchError::new(StatusCode::CONFLICT, error))?;
 
-    if crate::chat::companion::is_companion(&session.thread)
-        && !crate::chat::companion::command_allowed(&request.command)
+    if let Some(error) =
+        crate::chat::companion::command_rejection(&session.thread, &request.command)
     {
-        let error =
-            "Companion conversations cannot change execution settings or restore another session"
-                .to_string();
+        let error = error.to_string();
         super::queue::reject_guard(&mut session, &request.client_request_id, error.clone());
         return Err(ScratchError::new(StatusCode::FORBIDDEN, error));
     }
@@ -2668,6 +2666,17 @@ async fn admit_send(
             payload,
         ));
     }
+    if let Some(error) =
+        crate::chat::companion::command_rejection(&session.thread, &request.command)
+    {
+        let payload = json!({"code":"read_only_chat", "error":error});
+        return Ok(reject_send(
+            &mut session,
+            &request_id,
+            StatusCode::FORBIDDEN,
+            payload,
+        ));
+    }
     if let Err(error) = super::queue::validate_guarded_command(&session, &request) {
         let payload = json!({"code":"authority_changed", "error":error});
         let response = reject_send(&mut session, &request_id, StatusCode::CONFLICT, payload);
@@ -2970,6 +2979,7 @@ async fn handle_versioned_settings_command(
             json_command_response(status, payload)
         };
         if crate::chat::companion::is_companion(&session.thread)
+            || crate::chat::companion::is_buddy_background_run(&session.thread)
             || !instant_settings::admission_scope_open(&session)
         {
             let payload = json!({"code":"settings_scope_not_allowed", "error":"Settings cannot be changed in this chat scope"});
@@ -4684,6 +4694,58 @@ mod tests {
         let session = session.lock().await;
         assert_eq!(serde_json::to_value(&session.thread).unwrap(), before);
         assert!(session.command_queue.is_empty());
+    }
+
+    #[tokio::test]
+    async fn finished_buddy_workflow_refuses_follow_ups_that_would_reuse_its_approvals() {
+        let workspace = tempfile::tempdir().unwrap();
+        let app = test_app_with_workspace(workspace.path()).await;
+        let chat_id = "buddy-workflow-follow-up";
+        let mut session = ChatSession::new(chat_id.into());
+        session.thread.mode = "buddy".into();
+        session.thread.tool_use = "buddy_speak,buddy_runtime_event".into();
+        session.thread.autonomous_no_confirm = true;
+        session.thread.buddy_meta = Some(crate::chat::types::BuddyThreadMeta {
+            is_buddy_chat: true,
+            buddy_chat_kind: "system".into(),
+            workflow_id: Some("buddy_daily_digest".into()),
+            source_chat_id: None,
+            source_project: Some(workspace.path().to_string_lossy().into_owned()),
+            source_created_at: None,
+        });
+        let before = serde_json::to_value(&session.thread).unwrap();
+        let revision = session.settings_revision();
+        let session = Arc::new(tokio::sync::Mutex::new(session));
+        app.chat
+            .sessions
+            .write()
+            .await
+            .insert(chat_id.into(), session.clone());
+        for body in [
+            json!({"type": "user_message", "client_request_id": "follow-up", "content": "Clean up the stale branches"}),
+            json!({"type": "set_params", "client_request_id": "settings", "patch": {"mode": "agent"}}),
+            json!({
+                "type": "set_params_versioned", "client_request_id": "versioned-settings",
+                "mutation": {"expected_revision": revision, "mutation_id": uuid::Uuid::new_v4(), "patch": {"mode": "agent", "tool_use": "agent"}},
+            }),
+            json!({"type": "regenerate", "client_request_id": "regenerate"}),
+        ] {
+            let status = match handle_v1_chat_command(
+                State(app.clone()),
+                Path(chat_id.into()),
+                serde_json::to_vec(&body).unwrap().into(),
+            )
+            .await
+            {
+                Ok(response) => response.status(),
+                Err(error) => error.status_code,
+            };
+            assert_eq!(status, StatusCode::FORBIDDEN, "{body}");
+        }
+        let session = session.lock().await;
+        assert_eq!(serde_json::to_value(&session.thread).unwrap(), before);
+        assert!(session.command_queue.is_empty());
+        assert!(session.messages.is_empty());
     }
 
     #[tokio::test]

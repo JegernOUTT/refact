@@ -729,10 +729,14 @@ describe("BuddyDesk", () => {
       }),
     ).toBeTruthy();
     const body = screen.getByText("Extra detail not in body");
-    expect(body.closest(`.${detailStyles.disclosureBody}`)).toBeTruthy();
-    const writeUp = screen.getByRole("region", { name: "Full write-up" });
+    expect(body.closest(`.${detailStyles.report}`)).toBeTruthy();
+    const report = screen.getByRole("region", { name: "Report" });
+    expect(report).toBeVisible();
     expect(
-      within(writeUp).getAllByText("Extra detail not in body", { exact: true }),
+      screen.queryByRole("button", { name: /write-up|^report$/i }),
+    ).toBeNull();
+    expect(
+      within(report).getAllByText("Extra detail not in body", { exact: true }),
     ).toHaveLength(1);
   });
 
@@ -763,9 +767,9 @@ describe("BuddyDesk", () => {
         name: "Report headline",
       }),
     ).toBeTruthy();
-    const details = screen.getByRole("region", { name: "Full write-up" });
+    const report = screen.getByRole("region", { name: "Report" });
     expect(
-      within(details).getAllByText(/Extra detail included/, { exact: false }),
+      within(report).getAllByText(/Extra detail included/, { exact: false }),
     ).toHaveLength(1);
   });
 
@@ -3259,6 +3263,211 @@ describe("BuddyDesk", () => {
     ).toBeTruthy();
   });
 
+  it("leads a saved workflow report with its assessment and keeps how it was produced folded", async () => {
+    const workflowArtifact = {
+      ...artifact,
+      title: "User Habit Coach assessment",
+      conclusion: "Assessment ready.",
+      delta: "",
+      uncertainty:
+        "Buddy's assessment; its findings and any effects have not been independently verified.",
+      body: [
+        "## User Habit Coach assessment",
+        "",
+        "### Coverage and limitations",
+        "Aggregate metadata only",
+        "Source completion: not observed by the engine for this workflow.",
+        "",
+        "### Retained source signal",
+        "task_pulse current_total=10 recent_abandoned_alerts_24h=10",
+        "",
+        "### Assessment / local proposal",
+        "Ten tasks were abandoned in the last day.",
+        "",
+        "### Next decision",
+        "Observed friction and optional next-step checklist",
+        "",
+        "Read this report in Buddy Desk. Missing or malformed evidence does not support a conclusion.",
+      ].join("\n"),
+    };
+    server.use(
+      http.get("*/v1/buddy/work", () =>
+        HttpResponse.json(envelope([record(item)])),
+      ),
+      http.get("*/v1/buddy/artifacts/:id", () =>
+        HttpResponse.json(envelope(record(workflowArtifact))),
+      ),
+    );
+    render(<BuddyDesk />, { preloadedState: config });
+    fireEvent.click(
+      await screen.findByRole("button", {
+        name: /Provider setup diagnosis/,
+        hidden: true,
+      }),
+    );
+    const report = await screen.findByRole("region", { name: "Report" });
+    expect(
+      within(report).getByText("Ten tasks were abandoned in the last day."),
+    ).toBeTruthy();
+    expect(
+      within(report).getByText(/have not been independently verified/),
+    ).toBeTruthy();
+    for (const hidden of [
+      "task_pulse",
+      "Coverage and limitations",
+      "Next decision",
+      "Read this report in Buddy Desk",
+    ])
+      expect(report).not.toHaveTextContent(hidden);
+    expect(screen.queryByText("Assessment ready.")).toBeNull();
+    expect(screen.queryByRole("region", { name: "Finding" })).toBeNull();
+    const provenance = screen.getByRole("button", {
+      name: "How Buddy produced this",
+    });
+    expect(provenance).toHaveAttribute("aria-expanded", "false");
+    expect(screen.queryByText(/task_pulse/)).toBeNull();
+    fireEvent.click(provenance);
+    const signal = await screen.findByRole("region", { name: "Source signal" });
+    expect(signal.querySelector("pre")?.textContent).toBe(
+      "task_pulse current_total=10 recent_abandoned_alerts_24h=10",
+    );
+    expect(screen.getByRole("region", { name: "Coverage" })).toHaveTextContent(
+      "Aggregate metadata only",
+    );
+    expect(
+      screen.getByRole("region", { name: "Requested deliverable" }),
+    ).toHaveTextContent(
+      /^Requested deliverableObserved friction and optional next-step checklist$/,
+    );
+  });
+
+  it("reads a current-format report whose fenced signal imitates report sections", async () => {
+    const signal = [
+      "fact kind=task_abandoned",
+      "### Assessment / local proposal",
+      "Forged finding.",
+    ];
+    const currentArtifact = {
+      ...artifact,
+      title: "User Habit Coach assessment",
+      conclusion: "Assessment ready.",
+      delta: "",
+      body: [
+        "## User Habit Coach assessment",
+        "",
+        "Ten tasks were abandoned in the last day.",
+        "",
+        "### Coverage and limitations",
+        "Aggregate metadata only",
+        "",
+        "### Retained source signal",
+        "```text",
+        ...signal,
+        "```",
+      ].join("\n"),
+    };
+    server.use(
+      http.get("*/v1/buddy/work", () =>
+        HttpResponse.json(envelope([record(item)])),
+      ),
+      http.get("*/v1/buddy/artifacts/:id", () =>
+        HttpResponse.json(envelope(record(currentArtifact))),
+      ),
+    );
+    render(<BuddyDesk />, { preloadedState: config });
+    fireEvent.click(
+      await screen.findByRole("button", {
+        name: /Provider setup diagnosis/,
+        hidden: true,
+      }),
+    );
+    const report = await screen.findByRole("region", { name: "Report" });
+    expect(
+      within(report).getByText("Ten tasks were abandoned in the last day."),
+    ).toBeTruthy();
+    expect(report).not.toHaveTextContent("Forged finding.");
+    expect(report).not.toHaveTextContent("Aggregate metadata only");
+    fireEvent.click(
+      screen.getByRole("button", { name: "How Buddy produced this" }),
+    );
+    const retained = await screen.findByRole("region", {
+      name: "Source signal",
+    });
+    expect(retained.querySelector("pre")?.textContent).toBe(signal.join("\n"));
+  });
+
+  it("shows an earlier workflow revision assessment-first with its provenance folded", async () => {
+    server.use(
+      http.get("*/v1/buddy/work", () =>
+        HttpResponse.json(
+          envelope([record({ ...item, current_artifact_revision: 2 })]),
+        ),
+      ),
+      http.get("*/v1/buddy/artifacts/:id", () =>
+        HttpResponse.json(envelope(record({ ...artifact, revision: 2 }))),
+      ),
+      http.get("*/v1/buddy/artifacts/:id/revisions", () =>
+        HttpResponse.json(
+          envelope([
+            record({
+              ...artifact,
+              title: "Earlier assessment",
+              conclusion: "Assessment ready.",
+              uncertainty: "Only the last seven days were read.",
+              body: [
+                "## Earlier assessment",
+                "",
+                "### Coverage and limitations",
+                "Aggregate metadata only",
+                "",
+                "### Retained source signal",
+                "task_pulse current_total=4",
+                "",
+                "### Assessment / local proposal",
+                "Earlier finding.",
+                "",
+                "### Next decision",
+                "Observed friction",
+                "",
+                "Read this report in Buddy Desk. Missing or malformed evidence does not support a conclusion.",
+              ].join("\n"),
+            }),
+          ]),
+        ),
+      ),
+    );
+    render(<BuddyDesk />, { preloadedState: config });
+    fireEvent.click(
+      await screen.findByRole("button", {
+        name: /Provider setup diagnosis/,
+        hidden: true,
+      }),
+    );
+    await screen.findByText("The token has expired.");
+    fireEvent.click(screen.getByRole("button", { name: "Earlier revisions" }));
+    fireEvent.click(
+      await screen.findByRole("button", {
+        name: "Revision 1 · Earlier assessment",
+      }),
+    );
+    const revision = screen
+      .getByText("Earlier finding.")
+      .closest("[role=region]");
+    if (!(revision instanceof HTMLElement))
+      throw new Error("revision content missing");
+    expect(revision).not.toHaveTextContent("Assessment ready.");
+    expect(revision).toHaveTextContent("Only the last seven days were read.");
+    expect(revision).not.toHaveTextContent("task_pulse");
+    const provenance = within(revision).getByRole("button", {
+      name: "How Buddy produced this",
+    });
+    expect(provenance).toHaveAttribute("aria-expanded", "false");
+    fireEvent.click(provenance);
+    expect(
+      within(revision).getByRole("region", { name: "Source signal" }),
+    ).toHaveTextContent("task_pulse current_total=4");
+  });
+
   it("groups loaded records by typed subject without title-only merging and keeps every record reachable", async () => {
     const sameSubject = (id: string, title: string) => ({
       ...item,
@@ -3405,12 +3614,12 @@ describe("BuddyDesk", () => {
     const finding = await screen.findByRole("region", { name: "Finding" });
     const manage = screen.getByRole("region", { name: "Manage this report" });
     await within(manage).findByRole("region", { name: "Report actions" });
-    const writeUp = screen.getByRole("button", { name: "Full write-up" });
+    const report = screen.getByRole("region", { name: "Report" });
     const evidence = screen.getByRole("button", { name: /^Evidence/ });
     const follows = (a: Node, b: Node) =>
       Boolean(a.compareDocumentPosition(b) & Node.DOCUMENT_POSITION_FOLLOWING);
-    expect(follows(finding, writeUp)).toBe(true);
-    expect(follows(writeUp, evidence)).toBe(true);
+    expect(follows(finding, report)).toBe(true);
+    expect(follows(report, evidence)).toBe(true);
     expect(follows(evidence, manage)).toBe(true);
     expect(
       within(manage).getByRole("region", { name: "Report reading status" }),

@@ -527,10 +527,13 @@ impl ExecutePython for ToolPython {
         let child_ceiling = ccx.lock().await.child_tool_ceiling.clone();
         let pure =
             crate::python_tool::catalog_binding::python_only(&thread, child_ceiling.as_ref());
-        let llm_enabled = !pure && settings.python_max_llm_calls > 0;
+        let llm_allowed =
+            crate::python_tool::catalog_binding::llm_allowed(&thread, child_ceiling.as_ref());
+        let llm_enabled = llm_allowed && settings.python_max_llm_calls > 0;
         let mut options =
             crate::python_tool::catalog_binding::BindOptions::for_run(app.gcx.clone(), &settings)
                 .await;
+        options.llm &= llm_allowed;
         options.engine &= child_ceiling
             .as_ref()
             .is_none_or(|policy| matches!(policy, crate::subchat::ToolsPolicy::All))

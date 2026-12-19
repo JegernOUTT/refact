@@ -212,7 +212,6 @@ const BuddyHomeContent: React.FC<BuddyHomeProps> = ({
     operatorMode === "unavailable" || operatorMode === "error"
       ? operatorMode
       : null;
-  const operatorNeedsRetry = degraded !== null;
   const statusPill = (
     <BuddyStatusPill operatorMode={operatorMode} degraded={degraded} />
   );
@@ -1196,7 +1195,6 @@ const BuddyHomeContent: React.FC<BuddyHomeProps> = ({
               degraded={degraded !== null}
               world={renderWorld(false)}
               state={state}
-              headline={snapshot.state.semantic.headline}
               vibe={personality?.vibe}
               heroSpeech={heroSpeech}
               onSelectSection={selectSection}
@@ -1268,11 +1266,8 @@ const BuddyHomeContent: React.FC<BuddyHomeProps> = ({
               activeQuest={activeQuest}
               name={name}
               settings={settings}
-              degraded={degraded !== null}
-              operatorNeedsRetry={operatorNeedsRetry}
               onQuestControl={handleQuestControl}
               onReroll={handleReroll}
-              onRunMode={handleRunMode}
             />
           </Tabs.Content>
         </main>

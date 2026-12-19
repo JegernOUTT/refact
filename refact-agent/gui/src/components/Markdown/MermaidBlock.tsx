@@ -6,7 +6,12 @@ import diagramStyles from "./DiagramBlock.module.css";
 import classNames from "classnames";
 import { useAppearance } from "../../hooks/useAppearance";
 import { reportBuddyFrontendError } from "../../features/Buddy/reportBuddyFrontendError";
-import { makeCrispSvg, parseSvgMeta, type SvgMeta } from "./renderUtils";
+import {
+  makeCrispSvg,
+  parseSvgMeta,
+  withoutLinks,
+  type SvgMeta,
+} from "./renderUtils";
 import {
   anchorHostIdentity,
   useAnchorHost,
@@ -151,13 +156,100 @@ function resolveAppFontFamily(): string {
   return family !== "" ? family : FALLBACK_FONT_STACK;
 }
 
-function createMermaidThemeVariables(theme: MermaidTheme) {
+type MermaidColorToken = { token: string; dark: string; light: string };
+
+const MERMAID_SERIES_TOKENS: readonly MermaidColorToken[] = [
+  { token: "--rf-chart-1", dark: "#7f93d8", light: "#5566c4" },
+  { token: "--rf-chart-2", dark: "#5fae8b", light: "#2f9e74" },
+  { token: "--rf-chart-3", dark: "#cda04e", light: "#b8862f" },
+  { token: "--rf-chart-4", dark: "#d8736d", light: "#cc5b54" },
+  { token: "--rf-chart-5", dark: "#6cb6c9", light: "#3f93a8" },
+  { token: "--rf-chart-6", dark: "#b08ad1", light: "#8f63b8" },
+  { token: "--rf-chart-7", dark: "#d39a6a", light: "#c07a3f" },
+  { token: "--rf-chart-8", dark: "#8fa3b8", light: "#5e7490" },
+];
+
+const MERMAID_PIE_TOKENS = {
+  pieTitleTextColor: MERMAID_THEME_TOKENS.titleColor,
+  pieLegendTextColor: MERMAID_THEME_TOKENS.primaryTextColor,
+  pieStrokeColor: MERMAID_THEME_TOKENS.tertiaryColor,
+  pieOuterStrokeColor: MERMAID_THEME_TOKENS.clusterBorder,
+} as const;
+
+// Mermaid colours up to twelve pie sections from pie1..pie12; past the chart palette they
+// repeat it, so every label keeps the ink contrast below.
+const MERMAID_PIE_SECTIONS = 12;
+
+// Slice labels sit on the slices, so they take dark ink in both themes: light-theme slices
+// keep Mermaid's 0.7 opacity over the light page, dark-theme slices are drawn opaque.
+const MERMAID_PIE_SLICES: Record<
+  MermaidTheme,
+  { ink: MermaidColorToken; opacity: string }
+> = {
+  dark: { ink: MERMAID_THEME_TOKENS.tertiaryColor, opacity: "1" },
+  light: { ink: MERMAID_THEME_TOKENS.primaryTextColor, opacity: "0.7" },
+};
+
+const MERMAID_XY_CHART_TOKENS = {
+  backgroundColor: MERMAID_THEME_TOKENS.mainBkg,
+  titleColor: MERMAID_THEME_TOKENS.titleColor,
+  xAxisTitleColor: MERMAID_THEME_TOKENS.lineColor,
+  xAxisLabelColor: MERMAID_THEME_TOKENS.lineColor,
+  xAxisTickColor: MERMAID_THEME_TOKENS.primaryBorderColor,
+  xAxisLineColor: MERMAID_THEME_TOKENS.primaryBorderColor,
+  yAxisTitleColor: MERMAID_THEME_TOKENS.lineColor,
+  yAxisLabelColor: MERMAID_THEME_TOKENS.lineColor,
+  yAxisTickColor: MERMAID_THEME_TOKENS.primaryBorderColor,
+  yAxisLineColor: MERMAID_THEME_TOKENS.primaryBorderColor,
+} as const;
+
+// Mermaid splits the chart palette on commas, so series colors are written as opaque hex.
+function hexColor(color: string, fallback: string): string {
+  const channels = /^rgba?\((\d+),\s*(\d+),\s*(\d+)(?:,\s*([\d.]+))?\)$/i.exec(
+    color,
+  );
+  if (!channels) return /^#[0-9a-f]{6}$/i.test(color) ? color : fallback;
+  const alpha = channels.at(4);
+  if (alpha !== undefined && Number(alpha) < 1) return fallback;
+  return `#${channels
+    .slice(1, 4)
+    .map((channel) => Number(channel).toString(16).padStart(2, "0"))
+    .join("")}`;
+}
+
+function resolveTokens(
+  tokens: Record<string, MermaidColorToken>,
+  theme: MermaidTheme,
+): Record<string, string> {
   return Object.fromEntries(
-    Object.entries(MERMAID_THEME_TOKENS).map(([key, config]) => [
+    Object.entries(tokens).map(([key, config]) => [
       key,
       resolveTokenColor(config.token, config[theme]),
     ]),
   );
+}
+
+function createMermaidThemeVariables(theme: MermaidTheme) {
+  const series = MERMAID_SERIES_TOKENS.map((config) =>
+    hexColor(resolveTokenColor(config.token, config[theme]), config[theme]),
+  );
+  const slices = MERMAID_PIE_SLICES[theme];
+  return {
+    ...resolveTokens(MERMAID_THEME_TOKENS, theme),
+    ...resolveTokens(MERMAID_PIE_TOKENS, theme),
+    pieSectionTextColor: resolveTokenColor(slices.ink.token, slices.ink[theme]),
+    pieOpacity: slices.opacity,
+    ...Object.fromEntries(
+      Array.from({ length: MERMAID_PIE_SECTIONS }, (_, index) => [
+        `pie${index + 1}`,
+        series[index % series.length],
+      ]),
+    ),
+    xyChart: {
+      ...resolveTokens(MERMAID_XY_CHART_TOKENS, theme),
+      plotColorPalette: series.join(","),
+    },
+  };
 }
 
 function shouldReportMermaidError(key: string): boolean {
@@ -344,9 +436,18 @@ function clampScale(s: number) {
 export type MermaidBlockProps = {
   code: string;
   onCopyClick?: (str: string) => void;
+  /** Send render failures with their source to Buddy diagnostics. */
+  reportErrors?: boolean;
+  /** Draw without links, for diagrams written from untrusted text. */
+  inert?: boolean;
 };
 
-const _MermaidBlock: React.FC<MermaidBlockProps> = ({ code, onCopyClick }) => {
+const _MermaidBlock: React.FC<MermaidBlockProps> = ({
+  code,
+  onCopyClick,
+  reportErrors = true,
+  inert = false,
+}) => {
   const [rawSvg, setRawSvg] = useState<string | null>(null);
   const [svgMeta, setSvgMeta] = useState<SvgMeta | null>(null);
   const [error, setError] = useState<string | null>(null);
@@ -368,11 +469,12 @@ const _MermaidBlock: React.FC<MermaidBlockProps> = ({ code, onCopyClick }) => {
 
     const renderDiagram = async () => {
       try {
-        const { svg } = await enqueueMermaidRender(
+        const rendered = await enqueueMermaidRender(
           theme,
           renderId,
           code.trim(),
         );
+        const svg = inert ? withoutLinks(rendered.svg) : rendered.svg;
 
         if (!cancelled) {
           const meta = parseSvgMeta(svg);
@@ -395,7 +497,7 @@ const _MermaidBlock: React.FC<MermaidBlockProps> = ({ code, onCopyClick }) => {
           const msg = err instanceof Error ? err.message : String(err);
           setError(msg);
           const reportKey = `${msg}\n${code}`.slice(0, 2000);
-          if (shouldReportMermaidError(reportKey)) {
+          if (reportErrors && shouldReportMermaidError(reportKey)) {
             void reportBuddyFrontendError({
               source: "mermaid_render",
               error: `${msg}\n\n${code}`,
@@ -416,7 +518,7 @@ const _MermaidBlock: React.FC<MermaidBlockProps> = ({ code, onCopyClick }) => {
       cancelled = true;
       clearTimeout(timer);
     };
-  }, [code, uniqueId, theme]);
+  }, [code, uniqueId, theme, reportErrors, inert]);
 
   const handleToggleSource = useCallback(() => {
     setShowSource((v) => !v);

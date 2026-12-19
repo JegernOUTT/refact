@@ -138,7 +138,7 @@ pub fn effective_context_window(model_n_ctx: usize, cap: Option<usize>) -> usize
 }
 
 /// Output budget for chats without a per-chat, model-slot or model default.
-pub(super) const DEFAULT_OUTPUT_TOKENS: usize = 32_768;
+pub(crate) const DEFAULT_OUTPUT_TOKENS: usize = 32_768;
 
 pub(super) fn requested_output_tokens(
     requested: usize,

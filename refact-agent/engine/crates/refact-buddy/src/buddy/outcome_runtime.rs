@@ -19,6 +19,8 @@ use super::work_items::{problem_summary_from_title, SubjectKey, WorkItemDraft};
 
 pub const MAX_OUTCOME_EVIDENCE: usize = 12;
 const CHANGE_HINT_CAP: usize = 64;
+/// Bytes of a published report body the store keeps after redacting it.
+pub(crate) const PUBLISHED_REPORT_CAP: usize = 8_000;
 
 /// Write-only change signal shared by every clone of one runtime. The watch value is
 /// the store's change high-water mark; it advances only when a write committed a new
@@ -1169,7 +1171,8 @@ impl OutcomeRuntime {
             Utc::now().to_rfc3339(),
         );
         let title = super::jobs::autonomous_chats::redact_and_cap_text(&title, 240);
-        let report = super::jobs::autonomous_chats::redact_and_cap_text(&report, 8_000);
+        let report =
+            super::jobs::autonomous_chats::redact_and_cap_text(&report, PUBLISHED_REPORT_CAP);
         let store = self.store.clone();
         let closed = self.closed.clone();
         let changes = self.changes.clone();

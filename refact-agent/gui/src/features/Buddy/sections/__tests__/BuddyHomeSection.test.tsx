@@ -399,6 +399,7 @@ describe("BuddyHome_operator_surface", () => {
     expect(screen.getByTestId("buddy-operator-status")).toHaveTextContent(
       "Enabled",
     );
+    expect(screen.queryByTestId("buddy-presence-mood")).toBeNull();
     store.dispatch(stopEventBus());
   });
 
@@ -418,6 +419,7 @@ describe("BuddyHome_operator_surface", () => {
 
     const merged = await screen.findByTestId("buddy-home-requests-error");
     expect(merged).toHaveTextContent("Couldn't load questions and approvals.");
+    expect(screen.queryByTestId("buddy-presence-mood")).toBeNull();
     const native = screen.getByTestId("buddy-home-native");
     expect(within(native).getAllByRole("alert")).toHaveLength(1);
     const seen = bus.controls.length;
@@ -429,6 +431,120 @@ describe("BuddyHome_operator_surface", () => {
           .flatMap(({ reset }) => reset?.map(({ topic }) => topic) ?? []),
       ).toEqual(expect.arrayContaining(["buddy.decisions", "buddy.approvals"]));
     });
+    store.dispatch(stopEventBus());
+  });
+
+  it("headlines waiting questions and approvals instead of the pet's needs", async () => {
+    const snapshot = makeSnapshot(makePulse());
+    snapshot.state.semantic.headline =
+      "Snack reserves are running low — I could use a nibble";
+    const common = {
+      project_root: "/scratch",
+      coverage: "loaded_native_sessions",
+    };
+    const tool = {
+      type: "confirmation",
+      tool_call_id: "tool-1",
+      tool_name: "shell",
+      command: "ls",
+      rule: "ask",
+    };
+    const session = (
+      chatId: string,
+      version: string,
+      tools: (typeof tool)[],
+    ) => ({
+      chat_id: chatId,
+      source_version: version.repeat(64),
+      browser_request_id: null,
+      warnings: [],
+      tools,
+    });
+    installNativeBuddyBus([
+      buddyStateFrame(snapshot),
+      nativeBuddySnapshot("buddy.decisions", {
+        ...common,
+        questions: [
+          {
+            project_root: "/scratch",
+            chat_id: "chat-a",
+            question: {
+              tool_call_id: "ask-1",
+              asked_at_ms: 1,
+              status: "pending",
+              questions: [{ id: "go", type: "yes_no", text: "Continue?" }],
+            },
+          },
+        ],
+      }),
+      nativeBuddySnapshot("buddy.approvals", {
+        ...common,
+        engine_identity: "engine-a",
+        warnings: [],
+        sessions: [session("chat-b", "b", []), session("chat-c", "c", [tool])],
+      }),
+      operatorFrame(operatorStatus("enabled"), {
+        home: { needs_you: envelope([]), delivered: envelope([]) },
+      }),
+    ]);
+    server.use(...surfaceHandlers);
+    const store = setUpStore({ config: nativeBuddyConfig });
+    render(<BuddyHomeWithBridge />, { store });
+    store.dispatch(startEventBus());
+
+    await waitFor(() =>
+      expect(screen.getByTestId("buddy-presence-mood")).toHaveTextContent(
+        "1 question and 1 approval are waiting for you.",
+      ),
+    );
+    expect(screen.queryByText(/Snack reserves/)).toBeNull();
+    const questions = screen.getByTestId("buddy-home-questions");
+    expect(
+      within(questions).getByRole("button", { name: "Answer" }),
+    ).toHaveAttribute("aria-expanded", "false");
+    store.dispatch(stopEventBus());
+  });
+
+  it("calls waiting counts a floor when a snapshot is truncated", async () => {
+    const common = {
+      project_root: "/scratch",
+      coverage: "loaded_native_sessions",
+    };
+    installNativeBuddyBus([
+      buddyStateFrame(makeSnapshot(makePulse())),
+      nativeBuddySnapshot("buddy.decisions", {
+        ...common,
+        truncated: true,
+        questions: [],
+      }),
+      nativeBuddySnapshot("buddy.approvals", {
+        ...common,
+        engine_identity: "engine-a",
+        warnings: [],
+        sessions: [
+          {
+            chat_id: "chat-c",
+            source_version: "c".repeat(64),
+            browser_request_id: "browser-1",
+            warnings: [],
+            tools: [],
+          },
+        ],
+      }),
+      operatorFrame(operatorStatus("enabled"), {
+        home: { needs_you: envelope([]), delivered: envelope([]) },
+      }),
+    ]);
+    server.use(...surfaceHandlers);
+    const store = setUpStore({ config: nativeBuddyConfig });
+    render(<BuddyHomeWithBridge />, { store });
+    store.dispatch(startEventBus());
+
+    await waitFor(() =>
+      expect(screen.getByTestId("buddy-presence-mood")).toHaveTextContent(
+        "At least 1 approval is waiting for you.",
+      ),
+    );
     store.dispatch(stopEventBus());
   });
 

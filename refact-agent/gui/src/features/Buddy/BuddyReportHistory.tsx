@@ -8,6 +8,11 @@ import type { ArtifactRevision, WorkItem } from "./operatorTypes";
 import { humanizeIdentifier } from "../../utils/displayNames";
 import { BuddyArtifactBody } from "./BuddyArtifactBody";
 import { stripLeadingTitleHeading } from "./BuddyArtifactBodyText";
+import {
+  isPlaceholderConclusion,
+  parseReportDocument,
+} from "./buddyReportDocument";
+import { ReportProvenanceDetails } from "./BuddyDeskWriteUp";
 import { BuddyReportRun } from "./BuddyReportRun";
 import {
   BuddyDisclosure,
@@ -17,6 +22,25 @@ import {
   BuddyTimestamp,
 } from "./ui";
 import styles from "./BuddyReportHistory.module.css";
+
+function EarlierRevision({ revision }: { revision: ArtifactRevision }) {
+  const report = parseReportDocument(revision.body);
+  const uncertainty = revision.uncertainty?.trim() ?? "";
+  return (
+    <>
+      {!isPlaceholderConclusion(revision.conclusion) && (
+        <p className={styles.text}>{revision.conclusion}</p>
+      )}
+      <BuddyArtifactBody
+        body={stripLeadingTitleHeading(report.main, revision.title)}
+      />
+      {uncertainty !== "" && <p className={styles.hint}>{uncertainty}</p>}
+      {report.provenance && (
+        <ReportProvenanceDetails provenance={report.provenance} />
+      )}
+    </>
+  );
+}
 
 export function BuddyReportHistory({
   item,
@@ -83,10 +107,7 @@ export function BuddyReportHistory({
                 lazy
                 contentClassName={styles.body}
               >
-                <p className={styles.text}>{value.conclusion}</p>
-                <BuddyArtifactBody
-                  body={stripLeadingTitleHeading(value.body, value.title)}
-                />
+                <EarlierRevision revision={value} />
                 <p className={styles.hint}>
                   Earlier revision. Actions apply to the current revision only.
                 </p>

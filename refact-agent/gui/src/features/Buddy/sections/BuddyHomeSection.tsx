@@ -29,6 +29,7 @@ import { useBuddyTextPresence } from "../useBuddyTextPresence";
 import type { BuddySceneSpeech } from "../buddySceneSpeech";
 import type { BuddyControl, BuddySemanticState } from "../types";
 import type { BuddyHomeSection as BuddyHomeSectionId } from "./shared";
+import { waitingApprovals, waitingSummary } from "./buddyHomeStatus";
 import styles from "./BuddyHomeSection.module.css";
 
 const EDITORIAL_CHOICES: { choice: EditorialFeedback; label: string }[] = [
@@ -55,7 +56,7 @@ const BuddyHomeRequests: React.FC = () => {
           testId="buddy-home-requests-error"
         />
       )}
-      <BuddyNativeDecisions hideError={bothFailed} />
+      <BuddyNativeDecisions compact hideError={bothFailed} />
       <BuddyNativeApprovals hideError={bothFailed} />
     </div>
   );
@@ -110,7 +111,6 @@ export const BuddyHomeSection: React.FC<{
   degraded: boolean;
   world: React.ReactNode;
   state: BuddySemanticState;
-  headline: string;
   vibe?: string | null;
   heroSpeech: BuddySceneSpeech | null;
   onSelectSection: (section: BuddyHomeSectionId) => void;
@@ -125,7 +125,6 @@ export const BuddyHomeSection: React.FC<{
   degraded,
   world,
   state,
-  headline,
   vibe,
   heroSpeech,
   onSelectSection: selectSection,
@@ -138,6 +137,19 @@ export const BuddyHomeSection: React.FC<{
 }) => {
   const [textOnly] = useBuddyTextPresence();
   const showPortrait = !degraded && !textOnly;
+  const questions = useBuddyNativeDecisions();
+  const approvals = useBuddyNativeApprovals();
+  const approvalSessions = approvals.error
+    ? undefined
+    : approvals.currentData?.body.sessions;
+  const status = waitingSummary(
+    questions.error ? undefined : questions.currentData?.body.questions.length,
+    approvalSessions === undefined
+      ? undefined
+      : waitingApprovals(approvalSessions),
+    questions.currentData?.body.truncated === true ||
+      approvals.currentData?.body.truncated === true,
+  );
   return (
     <div
       data-section-panel="home"
@@ -149,8 +161,8 @@ export const BuddyHomeSection: React.FC<{
         as="section"
         level="section"
         className={classNames(
-          styles.identityCard,
-          !showPortrait && styles.identityTextOnly,
+          styles.hero,
+          !showPortrait && styles.heroTextOnly,
         )}
         aria-label={`${name} summary`}
       >
@@ -163,10 +175,10 @@ export const BuddyHomeSection: React.FC<{
             {world}
           </div>
         )}
-        <div className={styles.identityBody}>
+        <div className={styles.heroBody}>
           <BuddyPresence
             state={state}
-            headline={headline}
+            headline={status}
             vibe={vibe}
             speech={heroSpeech}
             sceneMounted={!degraded}
@@ -180,8 +192,8 @@ export const BuddyHomeSection: React.FC<{
 
       <BuddyHomeEditorial name={name} editorial={editorial} />
 
-      <div className={styles.homeColumns}>
-        <div className={styles.homeMain}>
+      <div className={styles.columns}>
+        <div className={styles.main}>
           <BuddyHomeRequests />
           <BuddyHomeSavedWork
             mode={homeWorkMode}
@@ -190,7 +202,7 @@ export const BuddyHomeSection: React.FC<{
             onShowReports={handleShowReports}
           />
         </div>
-        <div className={styles.homeAside}>
+        <div className={styles.aside}>
           <BuddyHomeLatestReport
             mode={homeWorkMode}
             project={project}

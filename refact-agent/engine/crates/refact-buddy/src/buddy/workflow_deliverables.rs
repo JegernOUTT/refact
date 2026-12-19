@@ -166,6 +166,8 @@ impl ProposedCustomizationKind {
     }
 }
 
+const LOCAL_PROPOSAL_REPORT_MAX_BYTES: usize = 2_500;
+
 /// Parse only one bounded JSON proposal. Model prose is otherwise retained solely as prose.
 /// A fenced JSON block is accepted for readability, but malformed/extra fields are rejected.
 /// Only explicit proposal families whose native owner can bind and preview a candidate may cross
@@ -175,7 +177,7 @@ impl ProposedCustomizationKind {
 pub(crate) fn local_proposal_protocol_instruction(workflow_id: &str) -> Option<String> {
     use refact_buddy_core::autonomous_workflows::{workflow_action_family, WorkflowActionFamily};
 
-    let preamble = "If and only if your assessment supports it, end your response with exactly one fenced JSON object and no prose inside or after that fence:\n";
+    let preamble = format!("If and only if your assessment supports it, end your response with exactly one fenced JSON object and no prose inside or after that fence. A response that ends with a proposal must be at most {LOCAL_PROPOSAL_REPORT_MAX_BYTES} bytes in total; a longer one is kept as a report without the proposal:\n");
     let epilogue = "\nThe fenced JSON is a proposal only: it grants no authority, attaches no adapter arguments, applies nothing, verifies nothing, and cannot execute. The engine re-validates every field against its own owner before anything becomes a reviewable action.";
     let body = match workflow_action_family(workflow_id) {
         WorkflowActionFamily::MarkdownProjectApply => concat!(
@@ -219,7 +221,7 @@ pub(crate) fn parse_local_proposal(workflow_id: &str, report: &str) -> Option<Wo
     // The published assessment adds its own coverage/provenance text and is capped at 8 KiB.
     // Keep the embedded structured proposal comfortably below that cap so attachment can prove
     // it came from the immutable, readable artifact rather than an in-memory report.
-    if report.len() > 2_500 {
+    if report.len() > LOCAL_PROPOSAL_REPORT_MAX_BYTES {
         return None;
     }
     let candidate = report.trim();
@@ -919,41 +921,207 @@ async fn attach_prepared_proposal_action(
 
 /// Body of a model-written assessment for a workflow deliverable.
 ///
+/// The model's report leads so a reader meets the assessment first. Coverage notes and the
+/// retained source signal follow under fixed trailing headings; the signal is fenced so source
+/// text cannot add headings or other structure to the report.
+///
 /// `observed` is the engine's own typed observation of the source that fed the model, when the
 /// workflow has one. Its scope and completion are printed verbatim under coverage so the reader
 /// sees what was actually read, independent of whatever the model wrote about it. The model's
 /// prose never changes the recorded terminal: a successful assessment is always `Inconclusive`.
+///
+/// The store redacts the body again and keeps `PUBLISHED_REPORT_CAP` bytes of it, so the report
+/// and the signal are sized for what the store keeps: the coverage and a closed signal block
+/// always survive, and a long report leaves the signal at least `SIGNAL_FLOOR_BYTES`.
 pub(crate) fn assessment_body(
     workflow_id: &str,
     source_evidence: &str,
     report: &str,
     observed: Option<&SourceCheck>,
 ) -> String {
+    use super::outcome_runtime::PUBLISHED_REPORT_CAP;
     let Some(contract) = workflow_deliverable_contract(workflow_id) else {
         return redact_and_cap_text(report, 24_000);
     };
-    let evidence = redact_and_cap_text(source_evidence, 8_000);
-    let report = redact_and_cap_text(report, 24_000);
     let mut coverage = contract.coverage_limit.to_string();
     match observed {
         Some(check) => {
-            coverage.push_str("\nObserved scope: ");
-            coverage.push_str(&check.coverage());
-            coverage.push_str("\nSource completion: ");
-            coverage.push_str(&check.completion_summary());
+            coverage.push_str("\n\nObserved scope: ");
+            coverage.push_str(&sealed(
+                one_line(&check.coverage()),
+                "\n\nSource completion: ",
+            ));
+            coverage.push_str("\n\nSource completion: ");
+            coverage.push_str(&one_line(&check.completion_summary()));
         }
         None => coverage.push_str(
-            "\nSource completion: not observed by the engine for this workflow; the signal below was assembled without a typed source check.",
+            "\n\nSource completion: not observed by the engine for this workflow; the signal below was assembled without a typed source check.",
         ),
     }
-    format!(
-        "## {} assessment\n\n### Coverage and limitations\n{}\n\n### Retained source signal\n{}\n\n### Assessment / local proposal\n{}\n\n### Next decision\n{}\n\nRead this report in Buddy Desk. Missing or malformed evidence does not support a conclusion.",
-        super::outcome_runtime::workflow_display_title(workflow_id),
-        coverage,
-        if evidence.trim().is_empty() { "No source signal retained." } else { &evidence },
-        if report.trim().is_empty() { "No written assessment retained." } else { &report },
-        contract.local_proposal,
-    )
+    let head = format!(
+        "## {} assessment\n\n",
+        super::outcome_runtime::workflow_display_title(workflow_id)
+    );
+    let trailer = format!(
+        "{COVERAGE_HEADING}{}{SIGNAL_HEADING}",
+        sealed(coverage, SIGNAL_HEADING)
+    );
+    let compose = |room: usize| {
+        let (report, signal) = fit_report_and_signal(report, source_evidence, room);
+        format!("{head}{report}{trailer}{signal}")
+    };
+    let mut room = PUBLISHED_REPORT_CAP.saturating_sub(head.len() + trailer.len());
+    let mut body = compose(room);
+    for _ in 0..8 {
+        let kept = refact_core::string_utils::redact_sensitive(&body).len();
+        if kept <= PUBLISHED_REPORT_CAP {
+            break;
+        }
+        let used = body.len().saturating_sub(head.len() + trailer.len());
+        room = used
+            .min(room)
+            .saturating_sub((kept - PUBLISHED_REPORT_CAP).max(32));
+        body = compose(room);
+    }
+    body
+}
+
+const COVERAGE_HEADING: &str = "\n\n### Coverage and limitations\n";
+const SIGNAL_HEADING: &str = "\n\n### Retained source signal\n";
+const NO_SIGNAL: &str = "No source signal retained.";
+const SIGNAL_MAX_BYTES: usize = 8_000;
+const SIGNAL_FLOOR_BYTES: usize = 1_200;
+
+/// The report gets `room` first, less what the signal needs up to `SIGNAL_FLOOR_BYTES`; the
+/// signal then takes whatever the report left.
+fn fit_report_and_signal(report: &str, evidence: &str, room: usize) -> (String, String) {
+    let floor = signal_block(evidence, usize::MAX)
+        .len()
+        .min(SIGNAL_FLOOR_BYTES);
+    let report = fitted_report(report, room.saturating_sub(floor));
+    let report = if report.is_empty() {
+        "No written assessment retained.".to_string()
+    } else {
+        report
+    };
+    let signal = signal_block(evidence, room.saturating_sub(report.len()));
+    (report, signal)
+}
+
+/// The report within `budget` bytes as published: a fence it left open is closed and its end
+/// is sealed against the coverage heading that follows.
+fn fitted_report(report: &str, budget: usize) -> String {
+    let mut limit = budget;
+    loop {
+        let capped = with_visible_cut(redact_and_cap_text(report, limit));
+        let closed = close_open_fence(capped.trim());
+        let fitted = if closed.is_empty() {
+            closed
+        } else {
+            sealed(closed, COVERAGE_HEADING)
+        };
+        if fitted.len() <= budget || limit == 0 {
+            return fitted;
+        }
+        limit = capped
+            .len()
+            .min(limit)
+            .saturating_sub(fitted.len() - budget);
+    }
+}
+
+/// The retained signal as one literal block of at most `budget` bytes.
+fn signal_block(evidence: &str, budget: usize) -> String {
+    let full = with_visible_cut(redact_and_cap_text(evidence, SIGNAL_MAX_BYTES));
+    if full.trim().is_empty() {
+        return NO_SIGNAL.to_string();
+    }
+    let block = fenced_text(&full);
+    if block.len() <= budget {
+        return block;
+    }
+    let overhead = block.len() - full.trim_end().len();
+    fenced_text(&with_visible_cut(redact_and_cap_text(
+        evidence,
+        budget.saturating_sub(overhead),
+    )))
+}
+
+const TRUNCATION_MARKER: &str = "\n...[truncated]";
+
+/// Keeps the store's second redaction pass from reading the truncation marker as the value of
+/// a secret key the cut left dangling, so the reader still sees where the text was cut.
+fn with_visible_cut(text: String) -> String {
+    match text.strip_suffix(TRUNCATION_MARKER) {
+        Some(kept) => {
+            let kept = sealed(kept.to_string(), TRUNCATION_MARKER);
+            format!("{kept}{TRUNCATION_MARKER}")
+        }
+        None => text,
+    }
+}
+
+/// Source-derived coverage text on one line, so a path or error cannot start a heading or fence.
+fn one_line(text: &str) -> String {
+    text.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
+/// Keeps a secret key left dangling at the end of `part` (`token:`, `Bearer`) from taking the
+/// engine text that follows as its value when the store redacts the composed body again.
+fn sealed(part: String, next: &str) -> String {
+    let probe = refact_core::string_utils::redact_sensitive(&format!("{part}{next}"));
+    if probe.ends_with(next) {
+        part
+    } else {
+        format!("{part} [REDACTED]")
+    }
+}
+
+fn fence_run(line: &str) -> Option<&str> {
+    let trimmed = line.trim_start_matches(' ');
+    if line.len() - trimmed.len() > 3 {
+        return None;
+    }
+    let marker = trimmed
+        .chars()
+        .next()
+        .filter(|ch| matches!(ch, '`' | '~'))?;
+    let run = trimmed.len() - trimmed.trim_start_matches(marker).len();
+    let inline_code = marker == '`' && trimmed[run..].contains('`');
+    (run >= 3 && !inline_code).then(|| &trimmed[..run])
+}
+
+/// Closes a code fence the model left open (for example when its reply was capped), so the
+/// coverage and signal appended after the report are never read as part of that block.
+fn close_open_fence(report: &str) -> String {
+    let mut open: Option<&str> = None;
+    for line in report.lines() {
+        match (open, fence_run(line)) {
+            (Some(fence), Some(run))
+                if run.starts_with(&fence[..1])
+                    && run.len() >= fence.len()
+                    && line.trim() == run =>
+            {
+                open = None;
+            }
+            (None, Some(run)) => open = Some(run),
+            _ => {}
+        }
+    }
+    match open {
+        Some(fence) => {
+            let closing = format!("\n{fence}");
+            format!("{}{closing}", sealed(report.to_string(), &closing))
+        }
+        None => report.to_string(),
+    }
+}
+
+fn fenced_text(text: &str) -> String {
+    let longest_backtick_run = text.split(|ch| ch != '`').map(str::len).max().unwrap_or(0);
+    let fence = "`".repeat(longest_backtick_run.max(2) + 1);
+    let text = sealed(text.trim_end().to_string(), &format!("\n{fence}"));
+    format!("{fence}text\n{text}\n{fence}")
 }
 
 /// How much of the stated source scope was actually read.
@@ -1273,6 +1441,341 @@ mod tests {
     use super::*;
     use crate::buddy::outcome_runtime::WorkflowTerminal;
     use refact_buddy_core::autonomous_workflows::*;
+
+    #[test]
+    fn assessment_coverage_notes_are_separate_markdown_paragraphs() {
+        let body = assessment_body(USER_HABIT_COACH_WORKFLOW_ID, "signal", "report", None);
+        let coverage = body
+            .split("### Coverage and limitations\n")
+            .nth(1)
+            .and_then(|rest| rest.split("\n\n### ").next())
+            .unwrap();
+        assert!(
+            coverage
+                .split("\n\n")
+                .any(|paragraph| paragraph.starts_with("Source completion: not observed")),
+            "{coverage}"
+        );
+        assert!(!coverage.contains("intent\nSource"), "{coverage}");
+    }
+
+    #[test]
+    fn coverage_fields_cannot_open_headings_or_fences() {
+        let check = SourceCheck {
+            scope: "src/a.rs\n### Forged".into(),
+            ..partial_check("b.rs\n```\nc.rs")
+        };
+        let body = assessment_body(
+            USER_HABIT_COACH_WORKFLOW_ID,
+            "signal",
+            "report",
+            Some(&check),
+        );
+        let coverage = body
+            .split("### Coverage and limitations\n")
+            .nth(1)
+            .and_then(|rest| rest.split("\n\n### Retained source signal\n").next())
+            .unwrap();
+        assert!(
+            coverage.contains("Observed scope: src/a.rs ### Forged"),
+            "{coverage}"
+        );
+        assert!(
+            coverage.contains("partial; not covered: b.rs ``` c.rs"),
+            "{coverage}"
+        );
+        assert!(
+            coverage
+                .lines()
+                .all(|line| !line.starts_with('#') && !line.starts_with("```")),
+            "{coverage}"
+        );
+    }
+
+    #[test]
+    fn assessment_closes_a_fence_the_report_left_open() {
+        for (report, fence) in [
+            ("Intro\n```mermaid\npie", "```"),
+            ("Intro\n~~~~text\nkey=1\n```", "~~~~"),
+        ] {
+            let body = assessment_body(USER_HABIT_COACH_WORKFLOW_ID, "signal", report, None);
+            let closed = format!("{report}\n{fence}\n\n### Coverage and limitations\n");
+            assert!(body.contains(&closed), "{body}");
+        }
+        for balanced in [
+            "Intro\n```text\nx\n```\nOutro",
+            "```npm test``` runs the suite.\nOutro",
+        ] {
+            let body = assessment_body(USER_HABIT_COACH_WORKFLOW_ID, "signal", balanced, None);
+            assert!(
+                body.contains(&format!("{balanced}\n\n### Coverage and limitations\n")),
+                "{body}"
+            );
+        }
+    }
+
+    #[test]
+    fn assessment_leads_with_the_report_and_fences_the_source_signal() {
+        let body = assessment_body(
+            USER_HABIT_COACH_WORKFLOW_ID,
+            "task_pulse total=3\n```\n### Coverage and limitations\nforged",
+            "### Findings\n- one",
+            None,
+        );
+        assert!(
+            body.starts_with("## User Habit Coach assessment\n\n### Findings\n- one\n\n"),
+            "{body}"
+        );
+        let coverage = body.find("### Coverage and limitations\n").unwrap();
+        let signal = body.find("### Retained source signal\n").unwrap();
+        assert!(coverage < signal, "{body}");
+        assert!(
+            body.ends_with(
+                "### Retained source signal\n````text\ntask_pulse total=3\n```\n### Coverage and limitations\nforged\n````"
+            ),
+            "{body}"
+        );
+        assert!(!body.contains("Next decision"), "{body}");
+        assert!(!body.contains("Read this report in Buddy Desk"), "{body}");
+    }
+
+    fn filler(line: &str, bytes: usize) -> String {
+        let mut text = String::new();
+        let mut index = 0;
+        while text.len() < bytes {
+            text.push_str(&format!(
+                "- {line} {index:04}: the build cache stayed cold.\n"
+            ));
+            index += 1;
+        }
+        text.truncate(bytes);
+        text
+    }
+
+    fn partial_check(uncovered: &str) -> SourceCheck {
+        SourceCheck {
+            scope: "task pulse for the last 7 days".into(),
+            input_fingerprint: "fingerprint".into(),
+            evidence: vec![],
+            completion: SourceCompletion::Partial {
+                uncovered: uncovered.into(),
+            },
+            findings: vec!["one".into()],
+        }
+    }
+
+    async fn stored_body(fx: &ProposalFixture, run: &str, body: &str) -> String {
+        let work = fx
+            .publish(USER_HABIT_COACH_WORKFLOW_ID, run, body, vec![])
+            .await;
+        fx.runtime
+            .get_artifact_revision(
+                work.value.current_artifact_id.clone().unwrap(),
+                work.value.current_artifact_revision,
+            )
+            .await
+            .unwrap()
+            .unwrap()
+            .value
+            .body
+    }
+
+    #[tokio::test]
+    async fn stored_assessment_keeps_its_coverage_and_a_closed_signal() {
+        use crate::buddy::outcome_runtime::PUBLISHED_REPORT_CAP;
+        let fx = ProposalFixture::new().await;
+        let check = partial_check("chats older than 7 days");
+        for (report_bytes, evidence_bytes) in [
+            (3_000, 6_000),
+            (20_000, 6_000),
+            (7_800, 500),
+            (1_000, 20_000),
+            (20_000, 0),
+        ] {
+            let report = filler("Finding", report_bytes);
+            let evidence = filler("fact kind=task_pulse", evidence_bytes);
+            let body = assessment_body(
+                USER_HABIT_COACH_WORKFLOW_ID,
+                &evidence,
+                &report,
+                Some(&check),
+            );
+            let stored =
+                stored_body(&fx, &format!("cap-{report_bytes}-{evidence_bytes}"), &body).await;
+            let case = format!("{report_bytes}/{evidence_bytes}: {stored}");
+            assert_eq!(stored, body, "{case}");
+            assert!(stored.len() <= PUBLISHED_REPORT_CAP, "{case}");
+            assert!(
+                stored.starts_with("## User Habit Coach assessment\n\n- Finding 0000"),
+                "{case}"
+            );
+            assert!(
+                stored.contains(
+                    "\n\nSource completion: partial; not covered: chats older than 7 days\n\n### Retained source signal\n"
+                ),
+                "{case}"
+            );
+            if report_bytes <= 3_000 {
+                assert!(stored.contains(report.trim()), "{case}");
+            }
+            let signal = stored
+                .split("\n\n### Retained source signal\n")
+                .nth(1)
+                .unwrap();
+            if evidence_bytes == 0 {
+                assert_eq!(signal, "No source signal retained.", "{case}");
+                continue;
+            }
+            assert!(
+                signal.starts_with("```text\n- fact kind=task_pulse 0000"),
+                "{case}"
+            );
+            assert!(signal.ends_with("\n```"), "{case}");
+            assert_eq!(signal.matches("```").count(), 2, "{case}");
+            if evidence_bytes <= 500 {
+                assert!(signal.contains(evidence.trim()), "{case}");
+            } else {
+                assert!(signal.len() > 1_000, "{case}");
+                assert!(signal.ends_with("\n...[truncated]\n```"), "{case}");
+            }
+        }
+
+        let report = format!("Intro\n{}\nunclosed", "`".repeat(4_200));
+        let evidence = filler("fact kind=task_pulse", 6_000);
+        let body = assessment_body(
+            USER_HABIT_COACH_WORKFLOW_ID,
+            &evidence,
+            &report,
+            Some(&check),
+        );
+        let stored = stored_body(&fx, "cap-long-open-fence", &body).await;
+        assert_eq!(stored, body);
+        assert!(stored.len() <= PUBLISHED_REPORT_CAP, "{stored}");
+        let (report, trailer) = stored
+            .split_once("\n\n### Coverage and limitations\n")
+            .unwrap();
+        let run = report.lines().nth(3).unwrap();
+        assert!(
+            run.len() > 1_000 && run.chars().all(|ch| ch == '`'),
+            "{report}"
+        );
+        assert!(report.ends_with(&format!("\n{run}")), "{report}");
+        assert!(trailer.contains("Source completion: partial"), "{trailer}");
+        assert!(trailer.ends_with("\n...[truncated]\n```"), "{trailer}");
+    }
+
+    #[tokio::test]
+    async fn stored_assessment_survives_secret_keys_left_dangling_at_section_ends() {
+        let fx = ProposalFixture::new().await;
+        let check = partial_check("the deploy api_key:");
+        for (index, (report, evidence)) in [
+            ("Rotate the deploy token:", "fact kind=task_pulse total=3"),
+            (
+                "Clients still send Authorization:",
+                "log tail ends with password =",
+            ),
+            ("The proxy strips Bearer", "user_snippet=send it as Bearer"),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let body =
+                assessment_body(USER_HABIT_COACH_WORKFLOW_ID, evidence, report, Some(&check));
+            let stored = stored_body(&fx, &format!("seal-{index}"), &body).await;
+            assert!(
+                stored.contains("[REDACTED]\n\n### Coverage and limitations\n"),
+                "{stored}"
+            );
+            assert!(
+                stored.contains("[REDACTED]\n\n### Retained source signal\n```text\n"),
+                "{stored}"
+            );
+            assert!(stored.ends_with("\n```"), "{stored}");
+        }
+
+        let check = SourceCheck {
+            scope: "deploy logs up to the line token:".into(),
+            ..partial_check("nothing")
+        };
+        let body = assessment_body(
+            USER_HABIT_COACH_WORKFLOW_ID,
+            "fact kind=task_pulse total=3",
+            "Intro\n```text\nsecret:",
+            Some(&check),
+        );
+        let stored = stored_body(&fx, "seal-open-fence", &body).await;
+        assert!(
+            stored.contains("secret=[REDACTED]\n```\n\n### Coverage and limitations\n"),
+            "{stored}"
+        );
+        assert!(
+            stored.contains("token=[REDACTED]\n\nSource completion: partial"),
+            "{stored}"
+        );
+        assert!(stored.ends_with("\n```"), "{stored}");
+    }
+
+    #[tokio::test]
+    async fn stored_assessment_fits_when_the_cut_splits_a_redacted_token() {
+        use crate::buddy::outcome_runtime::PUBLISHED_REPORT_CAP;
+        let fx = ProposalFixture::new().await;
+        let check = partial_check("chats older than 7 days");
+        let evidence = filler("fact kind=task_pulse", 6_000);
+        for shift in 0..20 {
+            let report = format!("{}{}", "a".repeat(shift), "token=abc ".repeat(800));
+            let body = assessment_body(
+                USER_HABIT_COACH_WORKFLOW_ID,
+                &evidence,
+                &report,
+                Some(&check),
+            );
+            let kept = refact_core::string_utils::redact_sensitive(&body).len();
+            assert!(kept <= PUBLISHED_REPORT_CAP, "{shift}: {kept}");
+            let stored = stored_body(&fx, &format!("token-cut-{shift}"), &body).await;
+            let (report, trailer) = stored
+                .split_once("\n\n### Coverage and limitations\n")
+                .unwrap();
+            assert!(report.ends_with("\n...[truncated]"), "{shift}: {report}");
+            assert!(
+                trailer.contains(
+                    "\n\nSource completion: partial; not covered: chats older than 7 days\n\n### Retained source signal\n```text\n"
+                ),
+                "{shift}: {trailer}"
+            );
+            assert!(
+                trailer.ends_with("\n...[truncated]\n```"),
+                "{shift}: {trailer}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn stored_assessment_fits_when_redaction_grows_every_file_uri() {
+        use crate::buddy::outcome_runtime::PUBLISHED_REPORT_CAP;
+        let fx = ProposalFixture::new().await;
+        let check = partial_check("chats older than 7 days");
+        let evidence = (0..257)
+            .map(|index| format!("file:///srv/p/a{index:03}.rs"))
+            .collect::<Vec<_>>()
+            .join("\n");
+        for report_bytes in 1_540..1_600 {
+            let report = filler("Finding", report_bytes);
+            let body = assessment_body(
+                USER_HABIT_COACH_WORKFLOW_ID,
+                &evidence,
+                &report,
+                Some(&check),
+            );
+            let kept = refact_core::string_utils::redact_sensitive(&body).len();
+            assert!(kept <= PUBLISHED_REPORT_CAP, "{report_bytes}: {kept}");
+            let stored = stored_body(&fx, &format!("file-uri-{report_bytes}"), &body).await;
+            assert!(stored.ends_with("\n```"), "{report_bytes}: {stored}");
+            assert!(
+                stored.contains("\n\n### Retained source signal\n```text\nfile://"),
+                "{report_bytes}: {stored}"
+            );
+        }
+    }
 
     struct ProposalFixture {
         _temp: tempfile::TempDir,
@@ -1833,6 +2336,10 @@ mod tests {
                 .unwrap_or_else(|| panic!("{workflow_id} has no protocol"));
             assert!(instruction.contains(vocabulary), "{workflow_id}");
             assert!(instruction.contains("grants no authority"), "{workflow_id}");
+            assert!(
+                instruction.contains(&format!("at most {LOCAL_PROPOSAL_REPORT_MAX_BYTES} bytes")),
+                "{workflow_id}"
+            );
             assert!(
                 parse_local_proposal(workflow_id, report).is_some(),
                 "{workflow_id}"

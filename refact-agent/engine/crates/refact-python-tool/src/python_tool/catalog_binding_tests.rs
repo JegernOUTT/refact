@@ -108,6 +108,36 @@ fn mcp_flag_hides_lazy_and_eager_operations_but_keeps_ordinary_skills() {
         .any(|name| name == "fixture"));
 }
 
+#[test]
+fn buddy_workflow_runs_are_not_offered_llm() {
+    use refact_chat_api::{BuddyThreadMeta, ThreadParams};
+    let options = BindOptions {
+        max_chars: 10_000,
+        llm: true,
+        engine: false,
+    };
+    let offers_llm = |thread: &ThreadParams| {
+        effective_tools(thread, &descriptions(), false, &(vec![], None), options)
+            .inventory()
+            .python
+            .iter()
+            .any(|name| name == "llm")
+    };
+    assert!(offers_llm(&ThreadParams::default()));
+    let workflow = ThreadParams {
+        buddy_meta: Some(BuddyThreadMeta {
+            is_buddy_chat: true,
+            buddy_chat_kind: "system".into(),
+            workflow_id: Some("buddy_daily_digest".into()),
+            source_chat_id: None,
+            source_project: Some("/repo".into()),
+            source_created_at: None,
+        }),
+        ..Default::default()
+    };
+    assert!(!offers_llm(&workflow));
+}
+
 #[tokio::test]
 async fn legacy_project_opt_out_cannot_remove_python() {
     let dir = tempfile::tempdir().unwrap();
@@ -503,6 +533,42 @@ async fn run_in_worktree(project: &str, worktree: &str, code: &str) -> (bool, se
     .map(|bytes| serde_json::from_slice(&bytes).unwrap())
     .unwrap_or_else(|_| panic!("{python}"));
     (described, result)
+}
+
+#[tokio::test]
+async fn buddy_workflow_runs_leave_llm_unbound() {
+    let (_dir, app, _) = crate::tools::tool_python::tests::fixture().await;
+    app.chat.sessions.read().await["python-test"]
+        .lock()
+        .await
+        .thread
+        .buddy_meta = Some(refact_chat_api::BuddyThreadMeta {
+        is_buddy_chat: true,
+        buddy_chat_kind: "system".into(),
+        workflow_id: Some("buddy_daily_digest".into()),
+        source_chat_id: None,
+        source_project: Some("/repo".into()),
+        source_created_at: None,
+    });
+    let app = crate::tools::tool_python::tests::with_tools(app);
+    let probe = "try:\n    await llm('q')\n    out = 'called'\nexcept NameError as e:\n    out = 'NameError: ' + str(e)\nout";
+    let messages = crate::tools::tool_python::tests::execute(
+        app,
+        &[crate::tools::tool_python::tests::call("bind", probe, false)],
+    )
+    .await;
+    let python = messages[0].extra["python"].clone();
+    let result: serde_json::Value = std::fs::read(
+        std::path::Path::new(python["run_dir"].as_str().unwrap()).join("result.json"),
+    )
+    .map(|bytes| serde_json::from_slice(&bytes).unwrap())
+    .unwrap_or_else(|_| panic!("{python}"));
+    assert!(
+        result
+            .as_str()
+            .is_some_and(|text| text.starts_with("NameError") && text.contains("llm")),
+        "{result}"
+    );
 }
 
 #[tokio::test]

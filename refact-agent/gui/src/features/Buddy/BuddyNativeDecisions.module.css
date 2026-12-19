@@ -36,6 +36,48 @@
   color: var(--rf-color-muted);
 }
 
+.summary {
+  display: flex;
+  align-items: flex-start;
+  gap: var(--rf-space-3);
+  min-width: 0;
+}
+
+.summaryText {
+  display: flex;
+  flex: 1 1 auto;
+  flex-direction: column;
+  gap: var(--rf-space-1);
+  min-width: 0;
+}
+
+.preview {
+  display: -webkit-box;
+  min-width: 0;
+  margin: 0;
+  overflow: hidden;
+  color: var(--rf-color-fg);
+  -webkit-box-orient: vertical;
+  -webkit-line-clamp: 2;
+  line-clamp: 2;
+}
+
+.answerToggle {
+  flex: none;
+}
+
+.answerBody {
+  display: flex;
+  flex-direction: column;
+  gap: var(--rf-space-2);
+  min-width: 0;
+  padding-top: var(--rf-space-1);
+}
+
+.answerBody[hidden] {
+  display: none;
+}
+
 .questionList,
 .workList {
   display: flex;

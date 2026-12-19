@@ -71,6 +71,27 @@ fn every_shipped_mode_offers_python_with_code_mode_instructions() {
     }
 }
 
+#[test]
+fn buddy_workflow_defaults_request_the_model_maximum_budget() {
+    let workflows = embedded_defaults("subagents")
+        .into_iter()
+        .filter(|(file, _)| file.starts_with("buddy_") || file.starts_with("refact_"))
+        .collect::<Vec<_>>();
+    assert!(workflows.len() >= 20, "{}", workflows.len());
+    for (file, content) in workflows {
+        let config: serde_yaml::Value = serde_yaml::from_str(&content).unwrap();
+        let subchat = &config["subchat"];
+        assert!(
+            subchat["n_ctx"].as_u64().unwrap() >= 2_000_000,
+            "{file} n_ctx must clamp to the selected model window"
+        );
+        assert!(
+            subchat["max_new_tokens"].as_u64().unwrap() >= 128_000,
+            "{file} max_new_tokens must clamp to the selected model output limit"
+        );
+    }
+}
+
 #[derive(Deserialize)]
 struct SchemaVersion {
     schema_version: u32,

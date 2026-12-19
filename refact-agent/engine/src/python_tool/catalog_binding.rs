@@ -46,6 +46,10 @@ pub fn python_only(thread: &ThreadParams, child: Option<&ToolsPolicy>) -> bool {
     crate::chat::companion::is_companion(thread) || matches!(child, Some(ToolsPolicy::None))
 }
 
+pub fn llm_allowed(thread: &ThreadParams, child: Option<&ToolsPolicy>) -> bool {
+    !python_only(thread, child) && !crate::chat::companion::is_buddy_background_run(thread)
+}
+
 /// Build both inventories from the already scoped mode catalog and pinned turn authority.
 pub fn effective_tools(
     thread: &ThreadParams,
@@ -54,6 +58,7 @@ pub fn effective_tools(
     (commands, child): &(Vec<String>, Option<ToolsPolicy>),
     mut options: BindOptions,
 ) -> EffectiveTools {
+    options.llm &= !crate::chat::companion::is_buddy_background_run(thread);
     options.engine &= commands.is_empty()
         && child
             .as_ref()

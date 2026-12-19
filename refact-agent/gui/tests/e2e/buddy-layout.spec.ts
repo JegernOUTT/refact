@@ -19,6 +19,7 @@ const OPPORTUNITY_TITLE =
 const REASSURING_EMPTY_COPY = [
   "No pending questions were found",
   "No approvals or warnings found",
+  "No questions or approvals are waiting for you",
 ];
 
 const NATIVE_PANEL_LABELS = ["Questions", "Approvals", "Buddy supervision"];

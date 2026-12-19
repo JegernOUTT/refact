@@ -1264,8 +1264,9 @@ fn normalize_subchat_params_for_model(
     let requested_max_new_tokens = params.subchat_max_new_tokens;
     let requested_tokens_for_rag = params.subchat_tokens_for_rag;
 
-    if model_rec.base.n_ctx > 0 && params.subchat_n_ctx > model_rec.base.n_ctx {
-        params.subchat_n_ctx = model_rec.base.n_ctx;
+    let model_n_ctx = crate::chat::prepare::effective_context_window(model_rec.base.n_ctx, None);
+    if params.subchat_n_ctx > model_n_ctx {
+        params.subchat_n_ctx = model_n_ctx;
 
         if requested_tokens_for_rag > 0 {
             params.subchat_max_new_tokens = scale_subchat_budget(
@@ -1292,15 +1293,14 @@ fn normalize_subchat_params_for_model(
         );
     }
 
-    if let Some(max_output_tokens) = model_rec.max_output_tokens.filter(|v| *v > 0) {
-        if params.subchat_max_new_tokens > max_output_tokens {
-            params.subchat_max_new_tokens = max_output_tokens;
-        }
-    }
-
-    if params.subchat_n_ctx > 1 {
-        params.subchat_max_new_tokens = params.subchat_max_new_tokens.min(params.subchat_n_ctx - 1);
-    }
+    let output_limit = model_rec
+        .max_output_tokens
+        .filter(|v| *v > 0)
+        .unwrap_or(crate::chat::prepare::DEFAULT_OUTPUT_TOKENS);
+    params.subchat_max_new_tokens = params
+        .subchat_max_new_tokens
+        .min(output_limit)
+        .min((params.subchat_n_ctx / 2).max(1));
 
     let available_for_rag = params
         .subchat_n_ctx
@@ -1851,7 +1851,7 @@ async fn resolve_subchat_config_with_parent_inner(
                 .ok_or_else(|| crate::yaml_configs::mode_scope::CHAT_SCOPE_UNAVAILABLE.to_string())?
         }
     };
-    let params = resolve_subchat_params_in(gcx.clone(), tool_name, &scope).await?;
+    let mut params = resolve_subchat_params_in(gcx.clone(), tool_name, &scope).await?;
     let model = resolve_subchat_model_for_tool(gcx.clone(), tool_name, &params).await?;
     let cache_control = params.subchat_cache_control;
     let (autonomous_no_confirm, auto_approve_editing_tools, auto_approve_dangerous_commands) =
@@ -1862,12 +1862,7 @@ async fn resolve_subchat_config_with_parent_inner(
         .map_err(|e| format!("failed to load caps: {:?}", e))?;
 
     let model_rec = resolve_chat_model(caps, &model)?;
-    if params.subchat_n_ctx > model_rec.base.n_ctx && model_rec.base.n_ctx > 0 {
-        return Err(format!(
-            "subchat_n_ctx ({}) exceeds model '{}' n_ctx ({})",
-            params.subchat_n_ctx, model, model_rec.base.n_ctx
-        ));
-    }
+    normalize_subchat_params_for_model(tool_name, &mut params, &model_rec);
 
     let bound_scope = scope;
     let worktree = resolve_subchat_worktree(gcx.clone(), parent_id.as_deref(), worktree).await;
@@ -3973,7 +3968,7 @@ pub async fn expand_subchat_artifacts(
     };
     for message in messages
         .iter_mut()
-        .filter(|message| message.role == "system")
+        .filter(|message| matches!(message.role.as_str(), "system" | "cd_instruction"))
     {
         let text = message.content.content_text_only();
         if !text.contains(crate::chat::prompts::ARTIFACTS_INSTRUCTIONS_MARKER) {
@@ -5578,6 +5573,7 @@ pub async fn execute_pending_tool_calls(
             cgcx.abort_flag.clone(),
         )
     };
+    let inline_tool_jobs = foreground_python_only || agent_id.is_none();
     let native_pause = if let Some(agent_id) = agent_id {
         app.agents.pause_gate(&agent_id).await
     } else {
@@ -5655,12 +5651,12 @@ pub async fn execute_pending_tool_calls(
         });
         if let Some(denial) = denial {
             denied_msgs.push(crate::chat::tools::provider_tool_rejection_result(&denial));
-        } else if foreground_python_only
-            && python
-            && (crate::tools::tool_python::is_recovery_call(call)
-                || call.function.parse_args().is_ok_and(|args| {
-                    args.get("run_in_background").and_then(Value::as_bool) == Some(true)
-                }))
+        } else if python
+            && ((foreground_python_only && crate::tools::tool_python::is_recovery_call(call))
+                || (inline_tool_jobs
+                    && call.function.parse_args().is_ok_and(|args| {
+                        args.get("run_in_background").and_then(Value::as_bool) == Some(true)
+                    })))
         {
             denied_msgs.push(ChatMessage {
                 message_id: Uuid::new_v4().to_string(),
@@ -5786,7 +5782,7 @@ pub async fn execute_pending_tool_calls(
             native_pause,
             native_abort: Some(abort_flag.clone()),
             execution_context: Some(ccx.clone()),
-            wait_until_terminal: foreground_python_only,
+            wait_until_terminal: inline_tool_jobs,
             ..Default::default()
         },
     )
@@ -6299,6 +6295,25 @@ enum SubchatOutput {
     NewMessages,
 }
 
+fn background_run_meta(run: &ThreadParams) -> Option<crate::chat::types::BuddyThreadMeta> {
+    crate::chat::companion::is_buddy_background_run(run)
+        .then(|| run.buddy_meta.clone())
+        .flatten()
+}
+
+fn hide_unbound_llm_helper(
+    tools: &mut [ToolDesc],
+    thread: &ThreadParams,
+    ceiling: Option<&ToolsPolicy>,
+) {
+    if crate::python_tool::catalog_binding::llm_allowed(thread, ceiling) {
+        return;
+    }
+    for tool in tools.iter_mut().filter(|tool| tool.name == "python") {
+        tool.description = refact_python_catalog::without_llm_helper(&tool.description);
+    }
+}
+
 async fn subchat_stream_for_thread(
     ccx: Arc<AMutex<AtCommandsContext>>,
     model_id: &str,
@@ -6430,6 +6445,18 @@ async fn subchat_stream_for_thread(
     if live_thread.is_none() && thread.admission_scope.is_none() {
         thread.admission_scope = Some(prompt_scope.to_admission());
     }
+    if live_thread.is_none() && thread.buddy_meta.is_none() {
+        let run = app
+            .chat
+            .sessions
+            .read()
+            .await
+            .get(&context_chat_id)
+            .cloned();
+        if let Some(run) = run {
+            thread.buddy_meta = background_run_meta(&run.lock().await.thread);
+        }
+    }
     if live_thread.is_none() {
         crate::chat::collaboration::runner::constrain_fork_thread(
             &app,
@@ -6461,7 +6488,7 @@ async fn subchat_stream_for_thread(
         .is_some_and(|history| history.terminal_without_tools);
     let catalog =
         crate::tools::tools_list::chat_execution_catalog(&app, &thread, Some(model_id)).await;
-    let tools: Vec<_> = catalog
+    let mut tools: Vec<_> = catalog
         .index
         .tools
         .iter()
@@ -6472,6 +6499,7 @@ async fn subchat_stream_for_thread(
         })
         .cloned()
         .collect();
+    hide_unbound_llm_helper(&mut tools, &thread, authority.1.as_ref());
     let (mcp_lazy, _) =
         crate::tools::tools_list::code_mode_python_authority(&catalog.index, &authority);
     let mut wire_messages = messages.clone();
@@ -9039,6 +9067,207 @@ mod subchat_tests {
         }
     }
 
+    #[test]
+    fn maxed_subagent_budgets_clamp_to_the_selected_model() {
+        let maxed = || SubchatParameters {
+            subchat_model_type: ChatModelType::Buddy,
+            subchat_model: String::new(),
+            subchat_n_ctx: 2_000_000,
+            subchat_max_new_tokens: 128_000,
+            subchat_temperature: None,
+            subchat_tokens_for_rag: 0,
+            subchat_reasoning_effort: None,
+            subchat_cache_control: CacheControl::Ephemeral,
+        };
+        let model = |n_ctx: usize, max_output_tokens: Option<usize>| ChatModelRecord {
+            base: BaseModelRecord {
+                id: "model".into(),
+                n_ctx,
+                ..Default::default()
+            },
+            max_output_tokens,
+            ..Default::default()
+        };
+        let mut known = maxed();
+        super::normalize_subchat_params_for_model(
+            "workflow",
+            &mut known,
+            &model(800_000, Some(32_000)),
+        );
+        assert_eq!(
+            (known.subchat_n_ctx, known.subchat_max_new_tokens),
+            (800_000, 32_000)
+        );
+        let mut undeclared = maxed();
+        super::normalize_subchat_params_for_model(
+            "workflow",
+            &mut undeclared,
+            &model(200_000, None),
+        );
+        assert_eq!(
+            (undeclared.subchat_n_ctx, undeclared.subchat_max_new_tokens),
+            (200_000, crate::chat::prepare::DEFAULT_OUTPUT_TOKENS)
+        );
+        let mut small = SubchatParameters {
+            subchat_n_ctx: 24_000,
+            subchat_max_new_tokens: 800,
+            ..maxed()
+        };
+        super::normalize_subchat_params_for_model("workflow", &mut small, &model(200_000, None));
+        assert_eq!(
+            (small.subchat_n_ctx, small.subchat_max_new_tokens),
+            (24_000, 800)
+        );
+        for (n_ctx, declared, expected) in [
+            (32_768, None, (32_768, 16_384)),
+            (128_000, Some(128_000), (128_000, 64_000)),
+        ] {
+            let mut tight = maxed();
+            super::normalize_subchat_params_for_model(
+                "workflow",
+                &mut tight,
+                &model(n_ctx, declared),
+            );
+            assert_eq!(
+                (tight.subchat_n_ctx, tight.subchat_max_new_tokens),
+                expected,
+                "{n_ctx} {declared:?}"
+            );
+        }
+        let mut unknown = maxed();
+        super::normalize_subchat_params_for_model("workflow", &mut unknown, &model(0, None));
+        let default_n_ctx = crate::chat::config::tokens().default_n_ctx;
+        assert_eq!(unknown.subchat_n_ctx, default_n_ctx);
+        assert_eq!(
+            unknown.subchat_max_new_tokens,
+            crate::chat::prepare::DEFAULT_OUTPUT_TOKENS.min(default_n_ctx / 2)
+        );
+    }
+
+    #[test]
+    fn workflow_runs_describe_python_without_llm() {
+        use crate::tools::tools_description::Tool;
+        let workflow = ThreadParams {
+            buddy_meta: Some(crate::chat::types::BuddyThreadMeta {
+                is_buddy_chat: true,
+                buddy_chat_kind: "system".into(),
+                workflow_id: Some("buddy_daily_digest".into()),
+                source_chat_id: None,
+                source_project: Some("/repo".into()),
+                source_created_at: None,
+            }),
+            ..Default::default()
+        };
+        let companion = ThreadParams {
+            buddy_meta: workflow.buddy_meta.clone().map(|meta| {
+                crate::chat::types::BuddyThreadMeta {
+                    buddy_chat_kind: "companion".into(),
+                    workflow_id: None,
+                    source_chat_id: Some("source".into()),
+                    ..meta
+                }
+            }),
+            ..Default::default()
+        };
+        assert_eq!(super::background_run_meta(&workflow), workflow.buddy_meta);
+        assert_eq!(super::background_run_meta(&companion), None);
+        assert_eq!(super::background_run_meta(&ThreadParams::default()), None);
+
+        let described = |thread: &ThreadParams| {
+            let mut python = crate::tools::tool_python::ToolPython::default().tool_description();
+            python.description =
+                crate::python_tool::catalog_binding::catalog_with_llm(&[], false, 50_000, true)
+                    .description;
+            let mut tools = vec![python];
+            super::hide_unbound_llm_helper(&mut tools, thread, None);
+            tools.remove(0).description
+        };
+        assert!(described(&ThreadParams::default()).contains("async def llm("));
+        assert!(!described(&workflow).contains("async def llm("));
+    }
+
+    #[tokio::test]
+    async fn tool_subchat_without_agent_identity_keeps_python_in_the_foreground() {
+        let ccx = abort_test_ccx().await;
+        assert!(ccx.lock().await.background_agent_id.is_none());
+        let mut assistant = ChatMessage::new("assistant".into(), "".into());
+        assistant.tool_calls = Some(vec![serde_json::from_value(serde_json::json!({
+            "id": "background-python", "type": "function",
+            "function": {"name": "python", "arguments": r#"{"code":"print(1)","run_in_background":true}"#}
+        }))
+        .unwrap()]);
+        let result = super::execute_pending_tool_calls(
+            ccx,
+            "model",
+            "agent",
+            vec![assistant],
+            &ToolsPolicy::Only(vec!["cat".into(), "buddy_runtime_event".into()]),
+            0,
+            4,
+            false,
+            None,
+            true,
+            false,
+            false,
+            None,
+        )
+        .await
+        .unwrap();
+        let python = result
+            .iter()
+            .find(|message| message.role == "tool" && message.tool_call_id == "background-python")
+            .unwrap();
+        assert_eq!(python.tool_failed, Some(true));
+        assert_eq!(
+            python.content.content_text_only(),
+            "This subchat only supports foreground Python computation"
+        );
+    }
+
+    #[tokio::test]
+    async fn only_foreground_python_subchats_refuse_python_recovery() {
+        for (foreground_python_only, refused) in [(true, true), (false, false)] {
+            let ccx = abort_test_ccx().await;
+            let mut assistant = ChatMessage::new("assistant".into(), "".into());
+            assistant.tool_calls = Some(vec![serde_json::from_value(serde_json::json!({
+                "id": "restart", "type": "function",
+                "function": {"name": "python", "arguments": r#"{"action":"hard_restart"}"#}
+            }))
+            .unwrap()]);
+            let result = tokio::time::timeout(
+                std::time::Duration::from_secs(60),
+                super::execute_pending_tool_calls(
+                    ccx,
+                    "model",
+                    "agent",
+                    vec![assistant],
+                    &ToolsPolicy::Only(vec!["cat".into()]),
+                    0,
+                    4,
+                    foreground_python_only,
+                    None,
+                    true,
+                    false,
+                    false,
+                    None,
+                ),
+            )
+            .await
+            .expect("python recovery dispatch finished")
+            .unwrap();
+            let python = result
+                .iter()
+                .find(|message| message.role == "tool" && message.tool_call_id == "restart")
+                .unwrap();
+            assert_eq!(
+                python.content.content_text_only()
+                    == "This subchat only supports foreground Python computation",
+                refused,
+                "{foreground_python_only}"
+            );
+        }
+    }
+
     #[tokio::test]
     async fn runner_acknowledges_mail_and_job_results_only_after_their_snapshot_commits() {
         let chat = "runner-commit-fence";
@@ -11553,6 +11782,67 @@ mod subchat_tests {
             .join(".refact/trajectories")
             .join(child)
             .exists());
+    }
+
+    #[tokio::test]
+    async fn demoted_workflow_prompt_expands_artifacts_marker() {
+        let gcx = make_test_gcx().await;
+        let workspace = tempfile::tempdir().unwrap();
+        *gcx.documents_state.workspace_folders.lock().unwrap() =
+            vec![workspace.path().to_path_buf()];
+        let app = crate::app_state::AppState::from_gcx(gcx).await;
+        let child = "buddy-demoted-artifacts";
+        let mut config = super::test_support::minimal_config(child, "artifact-root");
+        config.stateful = false;
+        config.tools = ToolsPolicy::Only(vec!["cat".into(), "buddy_runtime_event".into()]);
+        let mut messages = vec![
+            ChatMessage::new(
+                "system".into(),
+                format!(
+                    "{}\n\nYou review model usage evidence.",
+                    crate::chat::prompts::ARTIFACTS_INSTRUCTIONS_MARKER
+                ),
+            ),
+            ChatMessage::new(
+                "user".into(),
+                format!(
+                    "Evidence quotes {}",
+                    crate::chat::prompts::ARTIFACTS_INSTRUCTIONS_MARKER
+                ),
+            ),
+        ];
+        let thread = trace_thread_from_config(child, &config);
+        crate::chat::trajectories::save_trajectory_as_checked(app.gcx.clone(), &thread, &messages)
+            .await
+            .unwrap();
+        let original = messages.clone();
+        super::install_auxiliary_base_prompt(&mut messages);
+        assert_eq!(messages[1].role, "cd_instruction");
+        super::expand_subchat_artifacts(&app, child, &config, &mut messages).await;
+        assert_eq!(
+            messages[0].content.content_text_only(),
+            crate::chat::prompts::BASE_SYSTEM_PROMPT
+        );
+        let workflow = messages[1].content.content_text_only();
+        assert!(!workflow.contains(crate::chat::prompts::ARTIFACTS_INSTRUCTIONS_MARKER));
+        assert!(workflow.contains(&format!("refact://artifact/{child}/")));
+        assert!(workflow.ends_with("You review model usage evidence."));
+        assert_eq!(
+            messages[2].content.content_text_only(),
+            original[1].content.content_text_only()
+        );
+
+        config.stateful = true;
+        let mut stateful = original;
+        super::install_auxiliary_base_prompt(&mut stateful);
+        super::expand_subchat_artifacts(&app, child, &config, &mut stateful).await;
+        let workflow = stateful[1].content.content_text_only();
+        assert!(!workflow.contains(crate::chat::prompts::ARTIFACTS_INSTRUCTIONS_MARKER));
+        assert!(workflow.ends_with("You review model usage evidence."));
+        assert!(stateful[2]
+            .content
+            .content_text_only()
+            .ends_with(crate::chat::prompts::ARTIFACTS_INSTRUCTIONS_MARKER));
     }
 
     #[tokio::test]

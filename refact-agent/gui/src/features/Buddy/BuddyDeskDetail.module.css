@@ -98,11 +98,40 @@
     var(--rf-font-ui);
 }
 
-.disclosureBody {
+.report {
   display: flex;
   flex-direction: column;
-  gap: var(--rf-space-2);
+  gap: var(--rf-space-3);
+  min-width: 0;
+  padding-block: var(--rf-space-2);
+}
+
+.lead {
+  margin: 0;
+  color: var(--rf-color-fg);
+  font-size: var(--rf-text-3);
+  line-height: var(--rf-line-3);
+}
+
+.footnote {
+  margin: 0;
+  color: var(--rf-color-muted);
+  font-size: var(--rf-text-1);
+  line-height: var(--rf-line-1);
+}
+
+.provenance {
+  display: flex;
+  flex-direction: column;
+  gap: var(--rf-space-3);
   padding-top: var(--rf-space-2);
+  min-width: 0;
+}
+
+.provenanceSection {
+  display: flex;
+  flex-direction: column;
+  gap: var(--rf-space-1);
   min-width: 0;
 }
 

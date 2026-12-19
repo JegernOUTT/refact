@@ -272,6 +272,12 @@ fn non_empty_string_field(val: &serde_json::Value, key: &str) -> Option<String> 
     (!trimmed.is_empty()).then(|| trimmed.to_string())
 }
 
+fn is_internal_trace(val: &serde_json::Value) -> bool {
+    val.get("link_type")
+        .and_then(serde_json::Value::as_str)
+        .is_some_and(|link_type| link_type.starts_with("internal:"))
+}
+
 fn conversation_id(val: &serde_json::Value) -> Option<String> {
     // Resolve aliases for the projection only. Rewriting a conversation here
     // invalidates the live trajectory writer's pin and can replace newer history.
@@ -310,6 +316,9 @@ pub async fn list_all_buddy_conversations_with_diagnostics(
                 }
                 LedgerReadOutcome::Skipped => continue,
             };
+            if is_internal_trace(&val) {
+                continue;
+            }
             let Some(id) = conversation_id(&val) else {
                 diagnostics.missing_id = diagnostics.missing_id.saturating_add(1);
                 quarantine_ledger_file(&path, "id-less conversation", &mut diagnostics).await;
@@ -497,10 +506,13 @@ pub async fn list_recent_buddy_conversations(
     }
 
     candidates.sort_by(|a, b| b.0.cmp(&a.0));
-    candidates.truncate(max_items.saturating_mul(4).max(max_items));
+    let wanted = max_items.saturating_mul(4).max(max_items);
 
     let mut entries = Vec::new();
     for (_, path, is_workflow) in candidates {
+        if entries.len() >= wanted {
+            break;
+        }
         let label = if is_workflow {
             "workflow"
         } else {
@@ -517,6 +529,8 @@ pub async fn list_recent_buddy_conversations(
                 .unwrap_or("")
                 .to_string();
             entries.push(workflow_entry_from_value(stem, &val));
+        } else if is_internal_trace(&val) {
+            continue;
         } else if let Some(id) = conversation_id(&val) {
             entries.push(conversation_entry_from_value(&val, id));
         }
@@ -722,5 +736,70 @@ mod tests {
         assert!(!entries
             .iter()
             .any(|entry| entry.id == "malformed_huge_workflow"));
+    }
+
+    fn set_mtime(path: &Path, secs: u64) {
+        std::fs::File::options()
+            .write(true)
+            .open(path)
+            .unwrap()
+            .set_modified(UNIX_EPOCH + std::time::Duration::from_secs(secs))
+            .unwrap();
+    }
+
+    #[tokio::test]
+    async fn internal_voice_traces_never_crowd_out_buddy_conversations() {
+        let dir = tempfile::tempdir().unwrap();
+        let conv_dir = dir.path().join(".refact/buddy/chats/conversations");
+        tokio::fs::create_dir_all(&conv_dir).await.unwrap();
+        write_valid_conversation(&conv_dir, "chat-valid", "2026-01-01T00:00:01Z").await;
+        set_mtime(&conv_dir.join("chat-valid.json"), 1_000);
+        let mut trace_paths = Vec::new();
+        for index in 0..12u64 {
+            let id = format!("buddy-voice-{index}");
+            let path = conv_dir.join(format!("{id}.json"));
+            tokio::fs::write(
+                &path,
+                serde_json::json!({
+                    "id": id,
+                    "title": "Buddy Voice",
+                    "link_type": "internal:buddy_voice",
+                    "root_chat_id": "internal",
+                    "created_at": "2026-01-02T00:00:00Z",
+                    "updated_at": "2026-01-02T00:00:00Z",
+                    "buddy_meta": {
+                        "is_buddy_chat": true,
+                        "buddy_chat_kind": "system",
+                        "workflow_id": "buddy_voice"
+                    },
+                    "messages": [
+                        {"role": "system", "content": "voice"},
+                        {"role": "user", "content": "event"}
+                    ]
+                })
+                .to_string(),
+            )
+            .await
+            .unwrap();
+            set_mtime(&path, 2_000 + index);
+            trace_paths.push(path);
+        }
+
+        let (entries, diagnostics) =
+            list_all_buddy_conversations_with_diagnostics(dir.path(), None).await;
+        let ids = entries
+            .iter()
+            .map(|entry| entry.id.as_str())
+            .collect::<Vec<_>>();
+        assert_eq!(ids, vec!["chat-valid"]);
+        assert_eq!(diagnostics, LedgerDiagnostics::default());
+
+        let recent = list_recent_buddy_conversations(dir.path(), 2).await;
+        let recent_ids = recent
+            .iter()
+            .map(|entry| entry.id.as_str())
+            .collect::<Vec<_>>();
+        assert_eq!(recent_ids, vec!["chat-valid"]);
+        assert!(trace_paths.iter().all(|path| path.exists()));
     }
 }

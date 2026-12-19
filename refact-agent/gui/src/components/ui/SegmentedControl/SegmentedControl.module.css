@@ -1,5 +1,4 @@
 .root {
-  --rf-segment-padding: var(--rf-space-2xs);
   --rf-segment-inline-padding: var(--rf-space-3);
   --rf-segment-icon-padding: var(--rf-space-1);
 
@@ -9,30 +8,22 @@
   grid-auto-flow: column;
   max-width: 100%;
   min-width: 0;
-
-  /* Fixed height (26px items + 2px insets = 30) so grid/stretch parents
-     cannot inflate the control off the ladder — the N-47 Button recipe. */
-  height: calc(var(--rf-control-h-sm) + 2 * var(--rf-segment-padding));
-  padding: var(--rf-segment-padding);
-  background: var(--rf-surface-1);
+  height: var(--rf-control-h);
+  padding: 0;
+  background: transparent;
   border: 0;
   border-radius: var(--rf-radius-ctl);
-  box-shadow: inset 0 0 0 var(--rf-hairline) var(--rf-border);
-  font-size: var(--rf-text-2);
 }
 
 .indicator {
   position: absolute;
-  top: var(--rf-segment-padding);
-  bottom: var(--rf-segment-padding);
-  left: var(--rf-segment-padding);
-  width: calc(
-    (100% - 2 * var(--rf-segment-padding)) / var(--rf-segment-count, 1)
-  );
-  background: var(--rf-surface-glass);
-  border: 0;
-  border-radius: var(--rf-radius-chip);
-  box-shadow: inset 0 0 0 var(--rf-hairline) var(--rf-color-accent);
+  top: 0;
+  bottom: 0;
+  left: 0;
+  width: calc(100% / var(--rf-segment-count, 1));
+  border: var(--rf-hairline) solid
+    var(--rf-segment-selected-border, var(--rf-border-strong));
+  border-radius: var(--rf-radius-ctl);
   pointer-events: none;
   transform: translateX(calc(var(--rf-segment-index, 0) * 100%));
 }
@@ -42,8 +33,23 @@
   z-index: 1;
   display: flex;
   min-width: 0;
-  min-height: var(--rf-control-h-sm);
-  border-radius: var(--rf-radius-chip);
+  height: 100%;
+}
+
+.segment + .segment::before {
+  position: absolute;
+  top: var(--rf-space-2);
+  bottom: var(--rf-space-2);
+  left: 0;
+  width: var(--rf-hairline);
+  background: var(--rf-border);
+  pointer-events: none;
+  content: "";
+}
+
+.segment:has(.input:checked)::before,
+.segment:has(.input:checked) + .segment::before {
+  opacity: var(--rf-motion-opacity-hidden);
 }
 
 .input {
@@ -59,14 +65,15 @@
   display: inline-flex;
   min-width: 0;
   width: 100%;
-  min-height: var(--rf-control-h-sm);
+  height: 100%;
   align-items: center;
   justify-content: center;
   overflow: hidden;
   padding: 0 var(--rf-segment-inline-padding);
   color: var(--rf-color-muted);
-  border-radius: var(--rf-radius-chip);
-  font: var(--rf-weight-semibold) var(--rf-text-2) / var(--rf-line)
+  border: var(--rf-hairline) solid transparent;
+  border-radius: var(--rf-radius-ctl);
+  font: var(--rf-weight-regular) var(--rf-text-2) / var(--rf-line-2)
     var(--rf-font-ui);
   text-overflow: ellipsis;
   white-space: nowrap;
@@ -107,19 +114,12 @@
   height: var(--rf-control-h-sm);
 }
 
-.size-sm .segment,
-.size-sm .label {
-  min-height: calc(var(--rf-control-h-sm) - 2 * var(--rf-segment-padding));
-}
-
 .size-sm .label {
   font-size: var(--rf-text-1);
+  line-height: var(--rf-line-1);
 }
 
-.size-md .label {
-  font-size: var(--rf-text-2);
-}
-
+.input:not(:disabled) + .label:hover,
 .input:checked + .label {
   color: var(--rf-color-fg);
 }
@@ -130,7 +130,7 @@
 
 .input:focus-visible + .label {
   outline: var(--rf-focus-ring-w) solid var(--rf-focus-ring);
-  outline-offset: var(--rf-focus-ring-offset);
+  outline-offset: calc(-1 * var(--rf-focus-ring-w));
 }
 
 .layout-content {
@@ -147,13 +147,18 @@
 }
 
 .layout-content .input:checked + .label {
-  background: var(--rf-surface-glass);
-  box-shadow: inset 0 0 0 var(--rf-hairline) var(--rf-color-accent);
+  border-color: var(--rf-segment-selected-border, var(--rf-border-strong));
 }
 
 @media (prefers-reduced-motion: no-preference) {
   .indicator {
     transition: transform var(--rf-dur-med) var(--rf-ease-standard);
     will-change: transform;
+  }
+
+  .label {
+    transition:
+      color var(--rf-dur-fast) var(--rf-ease-standard),
+      border-color var(--rf-dur-fast) var(--rf-ease-standard);
   }
 }

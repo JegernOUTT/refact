@@ -14,18 +14,18 @@
   flex-shrink: 0;
 }
 
-.identityCard.identityCard {
+.hero.hero {
   display: grid;
-  grid-template-columns: minmax(200px, 320px) minmax(0, 1fr);
-  align-items: start;
-  gap: var(--rf-space-3);
+  grid-template-columns: minmax(160px, 240px) minmax(0, 1fr);
+  align-items: center;
+  gap: var(--rf-space-4);
 }
 
-.identityCard.identityTextOnly {
+.hero.heroTextOnly {
   grid-template-columns: minmax(0, 1fr);
 }
 
-.identityBody {
+.heroBody {
   min-width: 0;
 }
 
@@ -36,8 +36,8 @@
 }
 
 .portrait.portrait [data-testid="buddy-world"] {
-  height: clamp(160px, 22vh, 200px);
-  min-height: 140px;
+  height: clamp(120px, 16vh, 150px);
+  min-height: 120px;
   margin: 0;
   padding: 0;
 }
@@ -58,16 +58,16 @@
   min-width: 0;
 }
 
-.homeColumns {
+.columns {
   display: grid;
-  grid-template-columns: minmax(0, 1.4fr) minmax(0, 1fr);
+  grid-template-columns: minmax(0, 3fr) minmax(0, 2fr);
   align-items: start;
   gap: var(--rf-space-3);
   min-width: 0;
 }
 
-.homeMain,
-.homeAside,
+.main,
+.aside,
 .requests {
   display: flex;
   flex-direction: column;
@@ -80,19 +80,19 @@
 }
 
 @container (max-width: 900px) {
-  .homeColumns {
+  .columns {
     grid-template-columns: minmax(0, 1fr);
   }
 }
 
 @container (max-width: 560px) {
-  .identityCard.identityCard {
+  .hero.hero {
     grid-template-columns: minmax(0, 1fr);
     gap: var(--rf-space-2);
   }
 
   .portrait.portrait [data-testid="buddy-world"] {
-    height: clamp(112px, 18vh, 140px);
-    min-height: 112px;
+    height: clamp(104px, 18vh, 128px);
+    min-height: 104px;
   }
 }

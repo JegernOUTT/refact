@@ -1,4 +1,4 @@
-schema_version: 6
+schema_version: 7
 id: buddy_docs_gardener
 title: Docs Gardener
 description: Find documentation gaps and make small safe doc improvements.
@@ -9,8 +9,8 @@ subchat:
   stateful: false
   max_steps: 8
   model_type: light
-  n_ctx: 32000
-  max_new_tokens: 1500
+  n_ctx: 2000000
+  max_new_tokens: 128000
   temperature: 0.4
   tokens_for_rag: 0
   autonomous_no_confirm: true

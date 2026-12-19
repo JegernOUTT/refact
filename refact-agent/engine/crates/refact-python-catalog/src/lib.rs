@@ -282,6 +282,22 @@ mod discovery_tests {
     use super::*;
 
     #[test]
+    fn stripping_llm_matches_a_description_built_without_it() {
+        let options = |llm| CatalogOptions {
+            mcp_lazy: false,
+            max_chars: usize::MAX,
+            llm,
+            engine: Vec::new(),
+        };
+        let with_llm = build_catalog(&[], &options(true)).description;
+        assert!(with_llm.contains("async def llm("));
+        assert_eq!(
+            without_llm_helper(&with_llm),
+            build_catalog(&[], &options(false)).description
+        );
+    }
+
+    #[test]
     fn compact_help_uses_bound_signatures_without_replacing_full_help() {
         let tool = serde_json::from_value(json!({
             "name":"lookup", "display_name":"lookup", "description":"Find a value.",
@@ -849,6 +865,12 @@ fn file_helpers() -> Vec<CatalogFunction> {
 
 pub const LLM_HELPER: &str = "llm";
 pub const LLM_POSITIONAL: &[&str] = &["prompt"];
+
+/// The python tool description without `llm()`, for runs that do not bind it.
+pub fn without_llm_helper(description: &str) -> String {
+    description.replace(LLM_STUB, "")
+}
+
 const LLM_STUB: &str = "async def llm(prompt: str, *, system: str | None = None, schema: dict[str, Any] | None = None, model: Literal[\"light\", \"default\", \"thinking\", \"chat\"] | None = None, max_tokens: int | None = None) -> LlmResult: ...  # one model question without tools or chat history; cheap model by default; budgeted per run. LlmResult = {ok: bool, text: str, data: Any | None, model: str, usage: {input_tokens: int, output_tokens: int}, error: str | None}\n";
 const LLM_HELP: &str = "llm(prompt, *, system=None, schema=None, model=None, max_tokens=None) asks a model one question from inside the script. The call has no tools, no chat history and no chat system prompt: the messages are the optional `system` text and one user message with `prompt`. `prompt` may be positional; every other argument is keyword-only.\n\nmodel: None uses the cheap `light` model when the data this run has read may be sent to its provider, otherwise this chat's model. \"light\", \"default\" and \"thinking\" name configured model slots (an unconfigured slot means this chat's model); \"chat\" is this chat's model. An explicit model is strict.\nschema: a JSON Schema dict (at most 16 KB). The model is asked for exactly one JSON value matching it; the answer is parsed and validated, retried once on mismatch, and returned in `data`.\n\nReturns {ok, text, data, model, usage: {input_tokens, output_tokens}, error}. max_tokens: output tokens for the answer; 8192 when omitted, capped at the model's output limit.\n\nProvider errors, timeouts (180 s for the whole call, retry included) and schema mismatches return ok=False with `error`. `prompt` plus `system` may have at most 400000 characters. Bad arguments raise TypeError, an exhausted per-run call or token budget raises RuntimeError (the token budget counts finished calls only, so calls already running in parallel can overshoot it), and data that the privacy policy does not allow to reach the model's provider raises PermissionError before anything is sent. Use asyncio.gather to run many calls in parallel.";
 

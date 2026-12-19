@@ -1,4 +1,4 @@
-schema_version: 5
+schema_version: 6
 id: buddy_idle_suggester
 title: Idle Suggester
 description: Gentle nudge when the user pauses with local work in progress
@@ -8,8 +8,8 @@ subchat:
   stateful: false
   max_steps: 3
   model_type: light
-  n_ctx: 24000
-  max_new_tokens: 800
+  n_ctx: 2000000
+  max_new_tokens: 128000
   temperature: 0.4
   tokens_for_rag: 0
   autonomous_no_confirm: true

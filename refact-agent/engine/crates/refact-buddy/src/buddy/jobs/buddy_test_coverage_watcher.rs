@@ -267,6 +267,29 @@ fn coverage_indicator_paths(project_root: &Path, rel: &str) -> Vec<String> {
     paths
 }
 
+fn is_test_support_source(rel: &str, source_content: &str) -> bool {
+    let rel = normalize_rel_path(rel);
+    let path = Path::new(&rel);
+    let stem = path
+        .file_stem()
+        .and_then(|stem| stem.to_str())
+        .unwrap_or_default();
+    let in_test_dir = path.parent().is_some_and(|parent| {
+        parent
+            .iter()
+            .any(|part| matches!(part.to_str(), Some("tests" | "fixtures" | "testdata")))
+    });
+    in_test_dir
+        || stem == "tests"
+        || ["_test", "_tests", "_fixture", "_fixtures"]
+            .iter()
+            .any(|suffix| stem.ends_with(suffix))
+        || source_content.lines().any(|line| {
+            let line = line.trim_start();
+            line.starts_with("#[test]") || line.starts_with("#[tokio::test")
+        })
+}
+
 fn missing_test_candidate(project_root: &Path, rel: &str) -> Option<CoverageCandidate> {
     let path = project_root.join(rel);
     let metadata = std::fs::symlink_metadata(&path).ok()?;
@@ -274,11 +297,13 @@ fn missing_test_candidate(project_root: &Path, rel: &str) -> Option<CoverageCand
         return None;
     }
     let source_content = std::fs::read_to_string(&path).unwrap_or_default();
-    if source_has_test_coverage(
-        rel,
-        &source_content,
-        &coverage_indicator_paths(project_root, rel),
-    ) {
+    if is_test_support_source(rel, &source_content)
+        || source_has_test_coverage(
+            rel,
+            &source_content,
+            &coverage_indicator_paths(project_root, rel),
+        )
+    {
         return None;
     }
     Some(CoverageCandidate {
@@ -487,6 +512,49 @@ mod tests {
                 assert!(result.workflow_failure.is_none());
             }
         }
+    }
+
+    #[test]
+    fn test_modules_and_fixtures_are_not_missing_test_candidates() {
+        let root = tempfile::tempdir().unwrap();
+        let src = root.path().join("refact-agent/engine/src");
+        let files = [
+            (
+                "chat/generation_retry_tests.rs",
+                "use super::*;\n#[tokio::test]\nasync fn retries() {}\n",
+            ),
+            ("chat/preamble_install_tests.rs", "use super::*;\nfn helper() {}\n"),
+            ("chat/preamble_buddy_fixture.rs", "pub async fn check() {}\n"),
+            ("chat/plain_helpers.rs", "#[test]\nfn inline() {}\n"),
+            (
+                "chat/attribute_docs.rs",
+                "/// Mark checks with #[test].\npub fn hint() -> &'static str { \"#[tokio::test]\" }\n",
+            ),
+            ("chat/fixtures/canned_replies.rs", "pub const REPLY: &str = \"ok\";\n"),
+            ("agents/tests/session_helpers.rs", "pub fn session() {}\n"),
+            ("chat/test_connection.rs", "pub fn probe() {}\n"),
+            ("chat/router.rs", "pub fn route() {}\n"),
+        ];
+        for (name, content) in files {
+            let path = src.join(name);
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(path, content).unwrap();
+        }
+        let candidates = files
+            .iter()
+            .filter_map(|(name, _)| {
+                missing_test_candidate(root.path(), &format!("refact-agent/engine/src/{name}"))
+            })
+            .map(|candidate| candidate.path)
+            .collect::<Vec<_>>();
+        assert_eq!(
+            candidates,
+            vec![
+                "refact-agent/engine/src/chat/attribute_docs.rs",
+                "refact-agent/engine/src/chat/test_connection.rs",
+                "refact-agent/engine/src/chat/router.rs",
+            ]
+        );
     }
 
     #[test]

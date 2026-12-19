@@ -12,11 +12,7 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use uuid::Uuid;
 
-use crate::buddy::actor::{
-    buddy_apply, make_runtime_event, render_buddy_activity_title, render_buddy_runtime_event,
-    validate_workflow_id, BuddyMutation,
-};
-use crate::buddy::voice_service::VoiceIntent;
+use crate::buddy::actor::{make_runtime_event, render_buddy_runtime_event, validate_workflow_id};
 use crate::buddy::autonomous_workflows::{
     autonomous_workflow_meta, is_autonomous_workflow_id, AutonomousWorkflowMeta,
     ARCHITECTURE_DRIFT_WORKFLOW_ID, BEHAVIOR_LEARNER_WORKFLOW_ID, DEPENDENCY_RADAR_WORKFLOW_ID,
@@ -48,6 +44,8 @@ const MAX_BEHAVIOR_TRAJECTORY_SCAN_FILES: usize = 5_000;
 const MAX_BEHAVIOR_TRAJECTORY_SCAN_ENTRIES: usize = 5_000;
 const MAX_BEHAVIOR_TASK_DIR_SCAN_ENTRIES: usize = 1_000;
 const MODEL_COST_RECENT_EVENT_LIMIT: usize = 500;
+const AUTONOMOUS_RUN_TIME_LIMIT: std::time::Duration = std::time::Duration::from_secs(20 * 60);
+const AUTONOMOUS_RUN_STOP_GRACE: std::time::Duration = std::time::Duration::from_secs(60);
 const MEMORY_KEY_SAVE_INSTRUCTION: &str = concat!(
     "When saving findings with buddy_memory_create, ",
     "set source_id exactly to this key."
@@ -565,37 +563,67 @@ fn build_spec(workflow_id: &str, evidence: AutonomousEvidence) -> AutonomousBudd
     )
 }
 
-async fn autonomous_activity(
-    gcx: AppState,
+struct WorkflowRunStop {
+    abort: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    cancel: tokio_util::sync::CancellationToken,
+}
+
+fn bind_workflow_subchat(
+    config: &mut crate::subchat::SubchatConfig,
+    spec: &AutonomousBuddyChatSpec,
+) -> WorkflowRunStop {
+    config.autonomous_no_confirm = true;
+    config.final_step_force_answer = true;
+    config.mode = "buddy".to_string();
+    config.buddy_meta = Some(BuddyThreadMeta {
+        is_buddy_chat: true,
+        buddy_chat_kind: "system".to_string(),
+        workflow_id: Some(spec.workflow_id.clone()),
+        source_chat_id: None,
+        source_project: (!spec.project_root.is_empty()).then(|| spec.project_root.clone()),
+        source_created_at: None,
+    });
+    let stop = WorkflowRunStop {
+        abort: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
+        cancel: tokio_util::sync::CancellationToken::new(),
+    };
+    config.abort_flag = Some(stop.abort.clone());
+    config.abort_token = Some(stop.cancel.clone());
+    config.soft_abort = true;
+    stop
+}
+
+async fn within_run_time_limit<T>(
+    run: impl std::future::Future<Output = Result<T, String>>,
+    limit: std::time::Duration,
+    stop: &WorkflowRunStop,
+) -> (Result<T, String>, bool) {
+    tokio::pin!(run);
+    tokio::select! {
+        result = &mut run => (result, false),
+        _ = tokio::time::sleep(limit) => {
+            stop.abort.store(true, std::sync::atomic::Ordering::SeqCst);
+            stop.cancel.cancel();
+            let result = tokio::time::timeout(AUTONOMOUS_RUN_STOP_GRACE, run)
+                .await
+                .unwrap_or_else(|_| Err("autonomous buddy run did not stop after its time limit".into()));
+            (result, true)
+        }
+    }
+}
+
+fn autonomous_activity(
     spec: &AutonomousBuddyChatSpec,
     chat_id: &str,
     identity_name: &str,
 ) -> BuddyActivity {
-    let fallback_title = format!("{} report saved", spec.title);
-    let description = format!(
-        "{} saved an autonomous {} report in chat {}.",
-        identity_name, spec.badge, chat_id
-    );
-    let title = match crate::buddy::actor::buddy_snapshot(gcx.clone()).await {
-        Some(snapshot) => {
-            render_buddy_activity_title(
-                gcx,
-                snapshot.state.personality,
-                snapshot.state.identity.name,
-                snapshot.pulse,
-                Some(spec.workflow_id.clone()),
-                spec.title.clone(),
-                VoiceIntent::AutonomousReportSaved,
-                fallback_title,
-            )
-            .await
-        }
-        None => fallback_title,
-    };
     BuddyActivity {
         icon: spec.icon.clone(),
-        title,
-        description,
+        title: format!("{} report saved", spec.title),
+        description: format!(
+            "{} saved an autonomous {} report in chat {}.",
+            identity_name, spec.badge, chat_id
+        ),
         timestamp: Utc::now().to_rfc3339(),
         activity_type: spec.workflow_id.clone(),
         chat_id: Some(chat_id.to_string()),
@@ -662,12 +690,6 @@ fn apply_autonomous_runtime_chat_notification(event: &mut BuddyRuntimeEvent, des
     event.duration_hint = Some(12);
 }
 
-fn called_buddy_runtime_report(messages: &[ChatMessage]) -> bool {
-    ["buddy_runtime_event", "buddy_log_activity"]
-        .iter()
-        .any(|name| assistant_tool_call_succeeded(messages, name))
-}
-
 fn last_assistant_text(messages: &[ChatMessage]) -> String {
     messages
         .iter()
@@ -685,29 +707,28 @@ fn last_assistant_text(messages: &[ChatMessage]) -> String {
         .unwrap_or_default()
 }
 
-fn assistant_tool_call_succeeded(messages: &[ChatMessage], tool_name: &str) -> bool {
-    let mut call_ids = HashSet::new();
-    for message in messages {
-        if message.role != "assistant" {
-            continue;
-        }
-        if let Some(tool_calls) = &message.tool_calls {
-            for tool_call in tool_calls {
-                if tool_call.function.name == tool_name {
-                    call_ids.insert(tool_call.id.as_str());
-                }
-            }
-        }
-    }
-    messages.iter().any(|message| {
-        matches!(message.role.as_str(), "tool" | "diff")
-            && message.tool_failed == Some(false)
-            && call_ids.contains(message.tool_call_id.as_str())
-    })
+fn final_reply_truncated(messages: &[ChatMessage]) -> bool {
+    messages
+        .iter()
+        .rev()
+        .find(|message| {
+            matches!(
+                message.role.as_str(),
+                "assistant" | "user" | "tool" | "diff"
+            )
+        })
+        .is_some_and(|message| {
+            message.role == "assistant"
+                && message
+                    .finish_reason
+                    .as_deref()
+                    .and_then(crate::chat::normalize_stop_reason)
+                    == Some(crate::chat::NormalizedStopReason::ProviderLengthStop)
+        })
 }
 
 fn autonomous_subchat_successful(messages: &[ChatMessage]) -> bool {
-    !last_assistant_text(messages).trim().is_empty()
+    !last_assistant_text(messages).trim().is_empty() && !final_reply_truncated(messages)
 }
 
 fn runner_superseded(error: &str) -> bool {
@@ -776,28 +797,6 @@ fn autonomous_failure_result(
     }
 }
 
-fn default_autonomous_activity(
-    spec: &AutonomousBuddyChatSpec,
-    chat_id: &str,
-    report_text: &str,
-) -> BuddyActivity {
-    let description = crate::llm::safe_truncate(report_text.trim(), 80).to_string();
-    BuddyActivity {
-        icon: spec.icon.clone(),
-        title: format!("Buddy ran {}", spec.workflow_id),
-        description: if description.is_empty() {
-            "Autonomous Buddy workflow completed without a final assistant summary.".to_string()
-        } else {
-            description
-        },
-        timestamp: Utc::now().to_rfc3339(),
-        activity_type: spec.workflow_id.clone(),
-        chat_id: Some(chat_id.to_string()),
-        failure_category: None,
-        failure_summary: None,
-    }
-}
-
 pub(crate) async fn execute_autonomous_spec(
     gcx: AppState,
     ctx: &BuddyJobContext,
@@ -858,7 +857,7 @@ async fn autonomous_success_result(
         .as_ref()
         .is_some_and(|svc| svc.operator_features.storage);
     let last = AutonomousLastResult::new(spec.signal_hash.clone(), chat_id.clone());
-    let activity = autonomous_activity(gcx.clone(), &spec, &chat_id, &ctx.identity_name).await;
+    let activity = autonomous_activity(&spec, &chat_id, &ctx.identity_name);
     let runtime_event = autonomous_runtime_event(gcx, &spec, &chat_id, &ctx.identity_name).await;
     BuddyJobResult {
         activity: Some(activity),
@@ -2271,6 +2270,7 @@ enum AutonomousRunStage {
     Blocked,
     Failed,
     Ran,
+    StoppedAtLimit,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -2282,7 +2282,6 @@ struct AutonomousRunObservation {
     aborted: bool,
     error: Option<String>,
     record_outcome: bool,
-    called_runtime_report: bool,
 }
 
 impl AutonomousRunObservation {
@@ -2295,7 +2294,6 @@ impl AutonomousRunObservation {
             aborted: false,
             error: Some(error),
             record_outcome,
-            called_runtime_report: false,
         }
     }
 
@@ -2308,7 +2306,6 @@ impl AutonomousRunObservation {
             aborted: false,
             error: Some(error),
             record_outcome: true,
-            called_runtime_report: false,
         }
     }
 }
@@ -2419,6 +2416,9 @@ fn autonomous_finalization(
         AutonomousRunStage::Ran => WorkflowTerminal::Failed {
             failure_class: Some("empty_output".to_string()),
         },
+        AutonomousRunStage::StoppedAtLimit => WorkflowTerminal::Failed {
+            failure_class: Some("time_limit".to_string()),
+        },
     };
 
     let mut lines = vec![format!("{} did not produce a complete report.", spec.title)];
@@ -2444,7 +2444,7 @@ fn autonomous_finalization(
     Some(AutonomousFinalization {
         title: crate::buddy::outcome_runtime::workflow_result_title(&spec.title, &terminal),
         terminal,
-        report: lines.join("\n"),
+        report: lines.join("\n\n"),
         evidence_chat_id: observation.chat_id.clone(),
         successful: false,
     })
@@ -2630,16 +2630,7 @@ async fn observe_autonomous_run(
         Err(err) => return AutonomousRunObservation::blocked(err, true),
     };
 
-    config.autonomous_no_confirm = true;
-    config.mode = "buddy".to_string();
-    config.buddy_meta = Some(BuddyThreadMeta {
-        is_buddy_chat: true,
-        buddy_chat_kind: "system".to_string(),
-        workflow_id: Some(spec.workflow_id.clone()),
-        source_chat_id: None,
-        source_project: (!spec.project_root.is_empty()).then(|| spec.project_root.clone()),
-        source_created_at: None,
-    });
+    let stop = bind_workflow_subchat(&mut config, spec);
 
     match autonomous_model_preflight(&gcx, &spec.workflow_id).await {
         Ok(model) if model == admitted_model && config.model == admitted_model => {}
@@ -2647,24 +2638,59 @@ async fn observe_autonomous_run(
             "Configured workflow model changed before dispatch; retry with the current configuration".into(), true,
         ),
     }
-    let result = match crate::subchat::run_subchat(gcx.gcx.clone(), messages, config).await {
+    let (result, timed_out) = within_run_time_limit(
+        crate::subchat::run_subchat(gcx.gcx.clone(), messages, config),
+        AUTONOMOUS_RUN_TIME_LIMIT,
+        &stop,
+    )
+    .await;
+    let result = match result {
         Ok(result) => result,
-        Err(err) => return AutonomousRunObservation::failed(err),
+        Err(err) => return failed_run_observation(err, timed_out),
     };
     let (llm_calls, tokens_in, tokens_out) = sum_llm_usage(&result.messages);
-    let successful = !result.aborted && autonomous_subchat_successful(&result.messages);
     crate::buddy::actor::buddy_record_workflow_telemetry(
         gcx.clone(),
         &spec.workflow_id,
         llm_calls,
         tokens_in,
         tokens_out,
-        successful,
+        !result.aborted && autonomous_subchat_successful(&result.messages),
     )
     .await;
-    let report = last_assistant_text(&result.messages);
-    let error = if result.aborted {
+    ran_observation(&result, timed_out)
+}
+
+fn run_time_limit_error() -> String {
+    format!(
+        "autonomous buddy run stopped at its {}-minute time limit",
+        AUTONOMOUS_RUN_TIME_LIMIT.as_secs() / 60
+    )
+}
+
+fn failed_run_observation(error: String, timed_out: bool) -> AutonomousRunObservation {
+    if !timed_out {
+        return AutonomousRunObservation::failed(error);
+    }
+    tracing::warn!(error = %error, "autonomous buddy run ended with an error after its time limit");
+    AutonomousRunObservation {
+        stage: AutonomousRunStage::StoppedAtLimit,
+        ..AutonomousRunObservation::failed(run_time_limit_error())
+    }
+}
+
+fn ran_observation(
+    result: &crate::subchat::SubchatResult,
+    timed_out: bool,
+) -> AutonomousRunObservation {
+    let stopped_at_limit = timed_out && result.aborted;
+    let successful = !result.aborted && autonomous_subchat_successful(&result.messages);
+    let error = if stopped_at_limit {
+        Some(run_time_limit_error())
+    } else if result.aborted {
         Some("autonomous buddy subchat cancelled".to_string())
+    } else if final_reply_truncated(&result.messages) {
+        Some("autonomous buddy report was cut off at the model's output limit".to_string())
     } else if !successful {
         Some("autonomous buddy subchat completed without a successful report".to_string())
     } else if result.chat_id.is_none() {
@@ -2673,14 +2699,17 @@ async fn observe_autonomous_run(
         None
     };
     AutonomousRunObservation {
-        stage: AutonomousRunStage::Ran,
+        stage: if stopped_at_limit {
+            AutonomousRunStage::StoppedAtLimit
+        } else {
+            AutonomousRunStage::Ran
+        },
         chat_id: result.chat_id.clone(),
-        report,
+        report: last_assistant_text(&result.messages),
         successful: successful && error.is_none(),
-        aborted: result.aborted,
+        aborted: result.aborted && !stopped_at_limit,
         error,
         record_outcome: true,
-        called_runtime_report: called_buddy_runtime_report(&result.messages),
     }
 }
 
@@ -2843,20 +2872,6 @@ pub async fn run_autonomous_buddy_chat(
             }
         }
     }
-    if !observation.called_runtime_report {
-        buddy_apply(
-            gcx,
-            BuddyMutation {
-                activity: Some(default_autonomous_activity(
-                    &spec,
-                    &chat_id,
-                    &observation.report,
-                )),
-                ..Default::default()
-            },
-        )
-        .await;
-    }
     Ok(chat_id)
 }
 
@@ -2933,6 +2948,7 @@ async fn build_autonomous_messages(
             "\nDeliverable: {}. Include: {}. Coverage limit: {}. Provide a directly readable local proposal, with observed evidence, uncertainty, and next checks. Do not claim no-change without a completed check of its stated scope. Do not claim application or verification from a summary or tool-call count. Issue-disabled runs must retain the local proposal without publication.",
             contract.kind, contract.local_proposal, contract.coverage_limit,
         ));
+        system_prompt.push_str(REPORT_FORMAT_NOTE);
     }
     if let Some(protocol) =
         crate::buddy::workflow_deliverables::local_proposal_protocol_instruction(&spec.workflow_id)
@@ -2946,6 +2962,7 @@ async fn build_autonomous_messages(
     ) {
         system_prompt.push_str(&memory_operation_instruction(spec));
     }
+    system_prompt.push_str(AUTONOMOUS_TOOL_CALL_NOTE);
     let user_prompt = render_autonomous_template(&user_template, spec);
     let messages = vec![
         ChatMessage::new("system".to_string(), system_prompt),
@@ -2953,6 +2970,10 @@ async fn build_autonomous_messages(
     ];
     Ok((messages, max_steps, subagent_config.tools))
 }
+
+const REPORT_FORMAT_NOTE: &str = "\nWrite the final assessment as a Markdown report for a person reading it in Buddy's report view: open with one or two sentences that state the outcome, then use `###` headings, short bullet lists and tables for the details. When the evidence has counts, proportions, a trend or a sequence of steps, add one small ```mermaid diagram (for example `pie`, `xychart-beta` or `flowchart LR`) built only from figures in the evidence. Do not paste the raw evidence or tool output; Buddy keeps the evidence with the report. If something could not be checked, say what was not checked rather than which tools were missing.";
+
+const AUTONOMOUS_TOOL_CALL_NOTE: &str = "\n\nThis workflow's tools are async Python functions: call them inside the `python` tool with keyword arguments, for example `await buddy_runtime_event(title=\"Review complete\", status=\"completed\", description=\"Review finished.\")`. The JSON examples above list the same arguments. Keep `title` within 80 characters and `description` within 240. Each `python` call runs to completion here, so do not pass `run_in_background`. Call only the tools this workflow lists (`tools()` shows them); `activate_skill` is not one of them unless listed.";
 
 const MEMORY_OPERATION_BATCH_LIMIT: usize = 32;
 const MEMORY_OPERATION_ID_MAX_BYTES: usize = 200;
@@ -4365,29 +4386,63 @@ fn diagnostic_security_findings(diagnostics: &[DiagnosticContext]) -> Vec<Securi
         .collect()
 }
 
+fn security_test_fixture_path(path: &str) -> bool {
+    let normalized = path.replace('\\', "/").to_ascii_lowercase();
+    let file = normalized.rsplit('/').next().unwrap_or_default();
+    normalized.split('/').any(|part| {
+        matches!(
+            part,
+            "test"
+                | "tests"
+                | "__tests__"
+                | "__mocks__"
+                | "fixtures"
+                | "__fixtures__"
+                | "e2e"
+                | "testdata"
+        )
+    }) || file.starts_with("test_")
+        || [".test.", "_test.", "_tests.", ".fixture.", "_fixture."]
+            .iter()
+            .any(|marker| file.contains(marker))
+        || (matches!(
+            file.rsplit('.').next(),
+            Some("ts" | "tsx" | "js" | "jsx" | "mjs" | "cjs" | "py" | "rb" | "go" | "rs" | "kt")
+        ) && [".spec.", "_spec."]
+            .iter()
+            .any(|marker| file.contains(marker)))
+}
+
 fn render_security_evidence(findings: &[SecurityFinding]) -> String {
     let mut lines = vec!["Redacted local security findings:".to_string()];
+    let mut has_test_fixture = false;
     for finding in findings.iter().take(MAX_SECURITY_FINDINGS) {
         let include_source = finding.source != "worktree"
             || findings
                 .iter()
                 .any(|other| other.path == finding.path && other.source != finding.source);
-        if include_source {
-            lines.push(format!(
-                "- path={} source={} kind={} preview={}",
-                clean_evidence_value(&finding.path),
-                clean_evidence_value(&finding.source),
-                clean_evidence_value(&finding.kind),
-                finding.preview
-            ));
+        let source = if include_source {
+            format!(" source={}", clean_evidence_value(&finding.source))
         } else {
-            lines.push(format!(
-                "- path={} kind={} preview={}",
-                clean_evidence_value(&finding.path),
-                clean_evidence_value(&finding.kind),
-                finding.preview
-            ));
-        }
+            String::new()
+        };
+        let context = if security_test_fixture_path(&finding.path) {
+            has_test_fixture = true;
+            " context=test_fixture"
+        } else {
+            ""
+        };
+        lines.push(format!(
+            "- path={}{} kind={}{} preview={}",
+            clean_evidence_value(&finding.path),
+            source,
+            clean_evidence_value(&finding.kind),
+            context,
+            finding.preview
+        ));
+    }
+    if has_test_fixture {
+        lines.push("context=test_fixture only says the file is a test, spec or fixture. The path does not prove a value is a placeholder, so do not lower a finding's severity for it; say it is in test code and never quote the value.".to_string());
     }
     lines.join("\n")
 }
@@ -5291,16 +5346,11 @@ mod tests {
             }]
         }))
         .unwrap();
-        assert!(!called_buddy_runtime_report(&[call.clone()]));
         for failed in [Some(true), None, Some(false)] {
             let mut answer = ChatMessage::new("tool".into(), "Runtime event enqueued".into());
             answer.tool_call_id = "report-call".into();
             answer.tool_failed = failed;
             let messages = vec![call.clone(), answer];
-            assert_eq!(
-                called_buddy_runtime_report(&messages),
-                failed == Some(false)
-            );
             assert!(!autonomous_subchat_successful(&messages));
         }
         let report = ChatMessage::new("assistant".into(), "Observed scope: manifests. Findings: one missing lockfile. Uncertainty: dependencies were not fetched. Next check: review locally.".into());
@@ -5325,6 +5375,213 @@ mod tests {
             "assistant".into(),
             "  ".into()
         )]));
+    }
+
+    #[test]
+    fn report_cut_by_output_limit_is_not_a_saved_assessment() {
+        let assistant = |text: &str, finish_reason: &str| {
+            let mut message = ChatMessage::new("assistant".into(), text.into());
+            message.finish_reason = Some(finish_reason.into());
+            message
+        };
+        for finish_reason in ["length", "max_tokens", "max_output_tokens"] {
+            let cut = assistant("I", finish_reason);
+            let trailing = [
+                vec![cut.clone()],
+                vec![
+                    cut.clone(),
+                    ChatMessage::new("error".into(), "stream ended".into()),
+                ],
+                vec![
+                    cut.clone(),
+                    ChatMessage::new("event".into(), "usage".into()),
+                ],
+            ];
+            for messages in trailing {
+                assert!(final_reply_truncated(&messages), "{finish_reason}");
+                assert!(!autonomous_subchat_successful(&messages), "{finish_reason}");
+            }
+        }
+        let complete = assistant(
+            "Diagnostic assessment: provider quota exhausted; retry after reset.",
+            "stop",
+        );
+        assert!(!final_reply_truncated(&[complete.clone()]));
+        assert!(autonomous_subchat_successful(&[complete.clone()]));
+        let mut answer = ChatMessage::new("tool".into(), "Read manifests".into());
+        answer.tool_call_id = "call".into();
+        assert!(!final_reply_truncated(&[assistant("I", "length"), answer]));
+
+        let observation = ran_observation(
+            &crate::subchat::SubchatResult {
+                messages: vec![assistant("I", "length")],
+                metering: Default::default(),
+                chat_id: Some("run".into()),
+                aborted: false,
+            },
+            false,
+        );
+        assert!(!observation.successful);
+        assert_eq!(
+            WorkflowFailureCategory::classify(observation.error.as_deref().unwrap()),
+            WorkflowFailureCategory::Unknown
+        );
+    }
+
+    #[test]
+    fn workflow_runs_are_bound_unattended_with_a_forced_final_answer() {
+        let mut spec = AutonomousBuddyChatSpec::new(
+            "buddy_daily_digest",
+            "Daily Digest",
+            "Summarize",
+            "evidence",
+        );
+        spec.project_root = "/repo".into();
+        let mut config = crate::subchat::test_support::minimal_config("run", "root");
+        let stop = bind_workflow_subchat(&mut config, &spec);
+        assert!(std::sync::Arc::ptr_eq(
+            config.abort_flag.as_ref().unwrap(),
+            &stop.abort
+        ));
+        stop.cancel.cancel();
+        assert!(config.abort_token.as_ref().unwrap().is_cancelled());
+        assert!(config.soft_abort);
+        assert!(config.final_step_force_answer);
+        assert!(config.autonomous_no_confirm);
+        assert_eq!(config.mode, "buddy");
+        let meta = config.buddy_meta.as_ref().unwrap();
+        assert_eq!(meta.buddy_chat_kind, "system");
+        assert_eq!(meta.workflow_id.as_deref(), Some("buddy_daily_digest"));
+        assert_eq!(meta.source_project.as_deref(), Some("/repo"));
+        let thread = crate::chat::types::ThreadParams {
+            buddy_meta: config.buddy_meta.clone(),
+            ..Default::default()
+        };
+        assert!(!crate::chat::companion::is_companion(&thread));
+        assert!(crate::chat::companion::is_buddy_background_run(&thread));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn workflow_runs_are_stopped_at_their_time_limit() {
+        let stop = || WorkflowRunStop {
+            abort: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            cancel: tokio_util::sync::CancellationToken::new(),
+        };
+        let limit = std::time::Duration::from_secs(60);
+
+        let quick = stop();
+        let (result, timed_out) =
+            within_run_time_limit(async { Ok::<_, String>("report") }, limit, &quick).await;
+        assert_eq!((result, timed_out), (Ok("report"), false));
+        assert!(!quick.abort.load(std::sync::atomic::Ordering::SeqCst));
+        assert!(!quick.cancel.is_cancelled());
+
+        let stuck = stop();
+        let token = stuck.cancel.clone();
+        let (result, timed_out) = within_run_time_limit(
+            async move {
+                token.cancelled().await;
+                Ok::<_, String>("stopped")
+            },
+            limit,
+            &stuck,
+        )
+        .await;
+        assert_eq!((result, timed_out), (Ok("stopped"), true));
+        assert!(stuck.abort.load(std::sync::atomic::Ordering::SeqCst));
+
+        let deaf = stop();
+        let started = tokio::time::Instant::now();
+        let (result, timed_out) =
+            within_run_time_limit(std::future::pending::<Result<(), String>>(), limit, &deaf).await;
+        assert!(timed_out);
+        assert!(result.unwrap_err().contains("did not stop"));
+        assert_eq!(started.elapsed(), limit + AUTONOMOUS_RUN_STOP_GRACE);
+    }
+
+    #[test]
+    fn time_limit_stops_are_failures_not_cancellations() {
+        use crate::buddy::outcome_runtime::WorkflowTerminal;
+        let spec = AutonomousBuddyChatSpec::new(
+            "buddy_daily_digest",
+            "Daily Digest",
+            "Summarize",
+            "evidence",
+        );
+        let terminal = |observation: &AutonomousRunObservation| {
+            autonomous_finalization(&spec, observation)
+                .unwrap()
+                .terminal
+        };
+        let partial = crate::subchat::SubchatResult {
+            messages: vec![ChatMessage::new(
+                "assistant".into(),
+                "Partial digest".into(),
+            )],
+            metering: Default::default(),
+            chat_id: Some("run".into()),
+            aborted: true,
+        };
+
+        let time_limit = WorkflowTerminal::Failed {
+            failure_class: Some("time_limit".into()),
+        };
+        let stopped = ran_observation(&partial, true);
+        assert_eq!(stopped.error, Some(run_time_limit_error()));
+        assert!(!stopped.aborted && !stopped.successful);
+        let finalization = autonomous_finalization(&spec, &stopped).unwrap();
+        assert_eq!(finalization.terminal, time_limit);
+        assert_eq!(finalization.evidence_chat_id.as_deref(), Some("run"));
+        assert!(finalization.report.contains("Partial digest"));
+        assert!(
+            finalization
+                .report
+                .contains("did not produce a complete report.\n\nError: "),
+            "{}",
+            finalization.report
+        );
+
+        for error in [
+            "Aborted",
+            "autonomous buddy run did not stop after its time limit",
+        ] {
+            let failed = failed_run_observation(error.into(), true);
+            assert_eq!(failed.error, Some(run_time_limit_error()), "{error}");
+            assert_eq!(terminal(&failed), time_limit, "{error}");
+        }
+
+        let cancelled = ran_observation(&partial, false);
+        assert!(cancelled.aborted);
+        assert!(matches!(
+            terminal(&cancelled),
+            WorkflowTerminal::Cancelled { .. }
+        ));
+        let user_abort = failed_run_observation("Aborted".into(), false);
+        assert!(matches!(
+            terminal(&user_abort),
+            WorkflowTerminal::Cancelled { .. }
+        ));
+    }
+
+    #[test]
+    fn workflow_completion_activity_has_fixed_wording() {
+        let spec = build_spec(
+            MODEL_COST_OPTIMIZER_WORKFLOW_ID,
+            AutonomousEvidence {
+                prompt: "Review model usage".into(),
+                evidence: "usage".into(),
+            },
+        );
+        let activity = autonomous_activity(&spec, "chat-1", "Pixel");
+        assert_eq!(activity.title, format!("{} report saved", spec.title));
+        assert_eq!(
+            activity.description,
+            format!(
+                "Pixel saved an autonomous {} report in chat chat-1.",
+                spec.badge
+            )
+        );
+        assert_eq!(activity.chat_id.as_deref(), Some("chat-1"));
     }
 
     #[test]
@@ -5819,6 +6076,51 @@ mod tests {
     }
 
     #[test]
+    fn security_evidence_marks_test_fixture_findings() {
+        let mut findings = scan_security_findings(
+            "refact-agent/gui/src/features/Workspace/Dock/Dock.test.tsx",
+            r#"expect(headers.get("authorization")).toBe("Bearer fixture-token-123");"#,
+            10,
+        );
+        findings.extend(scan_security_findings(
+            "src/config.ts",
+            "const token = \"ghp_abcdefghijklmnopqrstuvwxyz\";",
+            10,
+        ));
+        let rendered = render_security_evidence(&findings);
+        let fixture_line = rendered
+            .lines()
+            .find(|line| line.contains("Dock.test.tsx"))
+            .unwrap();
+        assert!(fixture_line.contains("context=test_fixture"), "{rendered}");
+        let real_line = rendered
+            .lines()
+            .find(|line| line.contains("src/config.ts"))
+            .unwrap();
+        assert!(!real_line.contains("context=test_fixture"), "{rendered}");
+        assert!(rendered.contains("do not lower a finding's severity"));
+        assert!(!rendered.contains("fixture-token-123"));
+        for path in [
+            "refact-agent/gui/tests/e2e/named-workspaces.spec.ts",
+            "src/Dock.spec.tsx",
+            "crates/x/src/fixtures/creds.json",
+            "pkg/test_settings.py",
+        ] {
+            assert!(security_test_fixture_path(path), "{path}");
+        }
+        for path in [
+            "src/config.ts",
+            "contest/main.rs",
+            "latest/settings.py",
+            "api/openapi.spec.yaml",
+        ] {
+            assert!(!security_test_fixture_path(path), "{path}");
+        }
+        assert!(!render_security_evidence(&findings[findings.len() - 1..])
+            .contains("context=test_fixture"));
+    }
+
+    #[test]
     fn staged_index_only_secret_is_detected_after_worktree_cleaned() {
         let (dir, repo) = init_temp_git_repo();
         let root = dir.path();
@@ -6227,6 +6529,10 @@ mod tests {
             .content
             .content_text_only()
             .contains(crate::chat::prompts::ARTIFACTS_INSTRUCTIONS_MARKER));
+        assert!(messages[0]
+            .content
+            .content_text_only()
+            .ends_with(AUTONOMOUS_TOOL_CALL_NOTE));
         let mut config = crate::subchat::test_support::minimal_config(run_chat_id, "buddy-root");
         config.tools = crate::subchat::ToolsPolicy::Only(tools);
         config.mode = "buddy".into();
@@ -6265,6 +6571,22 @@ mod tests {
             .path()
             .join(".refact/trajectories/buddy-artifacts-run")
             .exists());
+    }
+
+    #[tokio::test]
+    async fn contract_workflows_ask_for_a_readable_markdown_report() {
+        let app = AppState::from_gcx(crate::global_context::tests::make_test_gcx().await).await;
+        let spec =
+            AutonomousBuddyChatSpec::new("buddy_daily_digest", "Digest", "Prompt", "Evidence");
+        let (messages, _, _) = build_autonomous_messages(app, &spec, "buddy-format-run")
+            .await
+            .unwrap();
+        let system = messages[0].content.content_text_only();
+        assert_eq!(system.matches(REPORT_FORMAT_NOTE).count(), 1, "{system}");
+        assert!(
+            system.find(REPORT_FORMAT_NOTE) < system.find(AUTONOMOUS_TOOL_CALL_NOTE),
+            "{system}"
+        );
     }
 
     #[tokio::test]
@@ -6329,7 +6651,6 @@ mod tests {
                 aborted,
                 error: error.map(ToString::to_string),
                 record_outcome: true,
-                called_runtime_report: false,
             }
         }
 

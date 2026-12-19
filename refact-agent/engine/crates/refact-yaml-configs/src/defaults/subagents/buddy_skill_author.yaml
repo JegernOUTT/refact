@@ -1,4 +1,4 @@
-schema_version: 5
+schema_version: 6
 id: buddy_skill_author
 title: Skill Author
 description: Draft reusable skills from repeated trajectory patterns
@@ -9,8 +9,8 @@ subchat:
   stateful: false
   max_steps: 6
   model_type: light
-  n_ctx: 24000
-  max_new_tokens: 1200
+  n_ctx: 2000000
+  max_new_tokens: 128000
   temperature: 0.4
   tokens_for_rag: 0
   autonomous_no_confirm: true

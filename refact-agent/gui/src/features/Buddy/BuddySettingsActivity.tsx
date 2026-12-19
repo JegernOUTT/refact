@@ -14,10 +14,35 @@ import {
   speechIntentLabel,
   speechReasonLabel,
 } from "./BuddySettingsPanelLabels";
-import type { BuddyWorkflowSummary } from "./types";
+import type { BuddyWorkflowSummary, SpeechDecisionRecord } from "./types";
 import styles from "./BuddySettingsPanel.module.css";
 
 const SPEECH_LIMIT = 20;
+
+type SpeechRow = { decision: SpeechDecisionRecord; count: number };
+
+function sameDecision(
+  left: SpeechDecisionRecord,
+  right: SpeechDecisionRecord,
+): boolean {
+  return (
+    left.intent === right.intent &&
+    left.reason === right.reason &&
+    left.allowed === right.allowed &&
+    left.source === right.source &&
+    left.preview === right.preview
+  );
+}
+
+function foldRepeats(decisions: SpeechDecisionRecord[]): SpeechRow[] {
+  const rows: SpeechRow[] = [];
+  for (const decision of decisions) {
+    const last = rows.at(-1);
+    if (last && sameDecision(last.decision, decision)) last.count += 1;
+    else rows.push({ decision, count: 1 });
+  }
+  return rows;
+}
 
 function totalTokens(row: BuddyWorkflowSummary): number {
   return (row.tokens_in ?? 0) + (row.tokens_out ?? 0);
@@ -37,6 +62,7 @@ export const BuddySpeechDecisions: React.FC<{ name: string }> = ({ name }) => {
     () => [...(data ?? [])].reverse().slice(0, SPEECH_LIMIT),
     [data],
   );
+  const rows = useMemo(() => foldRepeats(decisions), [decisions]);
   return (
     <BuddySection
       title={`Why did ${name} say that?`}
@@ -53,7 +79,7 @@ export const BuddySpeechDecisions: React.FC<{ name: string }> = ({ name }) => {
         />
       ) : (
         <div className={styles.rowList}>
-          {decisions.map((decision) => (
+          {rows.map(({ decision, count }) => (
             <BuddyRow
               key={`${decision.at}-${decision.intent ?? ""}-${
                 decision.reason
@@ -67,7 +93,12 @@ export const BuddySpeechDecisions: React.FC<{ name: string }> = ({ name }) => {
               description={decision.preview}
               meta={[
                 speechReasonLabel(decision.reason, decision.allowed),
-                <BuddyTimestamp key="at" value={decision.at} />,
+                count > 1 ? `${count} times` : null,
+                <BuddyTimestamp
+                  key="at"
+                  value={decision.at}
+                  prefix={count > 1 ? "Latest" : undefined}
+                />,
               ]}
             />
           ))}

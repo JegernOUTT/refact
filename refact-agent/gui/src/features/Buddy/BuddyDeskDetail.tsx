@@ -9,6 +9,7 @@ import { BuddyReportHistory } from "./BuddyReportHistory";
 import { BuddyWorkSnooze } from "./BuddyWorkSnooze";
 import { BuddyDeskEvidence } from "./BuddyDeskEvidence";
 import { BuddyDeskWriteUp } from "./BuddyDeskWriteUp";
+import { isPlaceholderConclusion } from "./buddyReportDocument";
 import { headline, sameText } from "./buddyUtils";
 import {
   BuddyEmptyState,
@@ -94,9 +95,11 @@ export function BuddyDeskDetail({
     artifact?.project.project_id === item.project.project_id &&
     artifact.project.canonical_root === item.project.canonical_root;
   const title = artifact ? headline(artifact.title) : headline(item.title);
+  const conclusion = artifact?.conclusion.trim() ?? "";
   const showConclusion =
-    Boolean(artifact?.conclusion.trim()) &&
-    !sameText(artifact?.conclusion ?? "", title);
+    conclusion !== "" &&
+    !sameText(conclusion, title) &&
+    !isPlaceholderConclusion(conclusion);
   const backButton = useRef<HTMLButtonElement>(null);
   const subject = readableSubject(item);
   const remainder = artifact

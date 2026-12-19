@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useRef, useState } from "react";
+import { useEffect, useId, useMemo, useRef, useState } from "react";
 import { CircleHelp, RefreshCw } from "lucide-react";
 import { Button, IconButton, Text } from "../../components/ui";
 import { useAppSelector } from "../../hooks";
@@ -25,12 +25,50 @@ import {
   BuddyDisclosure,
   BuddyErrorCallout,
   BuddySection,
+  BuddyTimestamp,
   humanizeBuddyIdentifier,
 } from "./ui";
 import styles from "./BuddyNativeDecisions.module.css";
 
 const RETAINED_QUESTION_LIMIT = 20;
 const RENDERED_QUESTION_LIMIT = 100;
+const COMPACT_VISIBLE_QUESTIONS = 3;
+const PREVIEW_CHARS = 400;
+
+function unemphasize(text: string): string {
+  return text
+    .replace(/\*\*([^\s*](?:[^*]*[^\s*])?)\*\*/g, "$1")
+    .replace(/(^|[^\w*])\*([^\s*](?:[^*]*[^\s*])?)\*(?![\w*])/g, "$1$2");
+}
+
+const BLOCK_MARKER = /^\s{0,3}(?:#{1,6}|>|[-*+]|\d+\.)(?:\s+|$)/;
+
+function prose(text: string, startsLine: boolean): string {
+  return text
+    .split(/\r\n?|\n/)
+    .map((line, index) =>
+      index === 0 && !startsLine ? line : line.replace(BLOCK_MARKER, ""),
+    )
+    .join("\n")
+    .replace(/!?\[([^\]]*)\]\((?:[^()]|\([^()]*\))*\)/g, "$1")
+    .split(/(`[^`]*`)/)
+    .map((part, index) =>
+      index % 2 === 1 ? part.slice(1, -1) : unemphasize(part),
+    )
+    .join("");
+}
+
+function questionPreview(text: string): string {
+  return text
+    .split(/```(?:[\w-]+\n)?([\s\S]*?)```/)
+    .map((part, index) =>
+      index % 2 === 1 ? ` ${part} ` : prose(part, index === 0),
+    )
+    .join("")
+    .replace(/\s+/g, " ")
+    .trim()
+    .slice(0, PREVIEW_CHARS);
+}
 
 function chatTitleKey(projectRoot: string, chatId: string): string {
   return JSON.stringify([projectRoot, chatId]);
@@ -71,6 +109,7 @@ function QuestionForm({
   refreshing,
   refresh,
   snapshotToken,
+  compact,
 }: {
   current: NativeQuestionView | undefined;
   resolution: "answered" | "cancelled" | null;
@@ -80,8 +119,12 @@ function QuestionForm({
   initial: NativeQuestionView;
   identity: string;
   chatTitle?: string;
+  compact: boolean;
 }) {
   const [answerQuestion] = useAnswerBuddyNativeQuestionMutation();
+  const [open, setOpen] = useState(!compact);
+  const bodyId = useId();
+  const titleId = useId();
   const draftKey = JSON.stringify([identity, questionKey(initial)]);
   const [answers, setAnswers] = useState<Record<string, string | string[]>>({});
   const [drafts, setDrafts] = useState<Partial<Record<string, QuestionDraft>>>(
@@ -206,8 +249,8 @@ function QuestionForm({
     }
   };
   const chatLabel = humanizeBuddyIdentifier(initial.chat_id);
-  return (
-    <li className={styles.question} aria-label="Question">
+  const heading = (
+    <>
       <Text as="h3" size="2" weight="medium" className={styles.questionTitle}>
         {chatTitle ?? "Question from an untitled chat"}
       </Text>
@@ -221,6 +264,18 @@ function QuestionForm({
           {`Chat ${chatLabel.label}`}
         </Text>
       )}
+    </>
+  );
+  const askedCount = initial.question.questions.length;
+  const preview = compact
+    ? questionPreview(initial.question.questions[0]?.text ?? "")
+    : "";
+  const compactMeta = [
+    chatTitle ? null : `Chat ${chatLabel.label}`,
+    askedCount > 1 ? `${askedCount} parts` : null,
+  ].filter((part): part is string => part !== null);
+  const form = (
+    <>
       {initial.question.response_protocol_version === 2 ? (
         <QuestionResponseForm
           questions={initial.question.questions}
@@ -337,6 +392,10 @@ function QuestionForm({
           Refresh decision status
         </Button>
       </div>
+    </>
+  );
+  const notes = (
+    <>
       {sent && !resolution && (
         <Text as="p" size="1" role="status" className={styles.note}>
           Answer queued. Waiting for the chat to confirm; this is not yet
@@ -366,6 +425,59 @@ function QuestionForm({
           retrying.
         </Text>
       )}
+    </>
+  );
+  if (!compact)
+    return (
+      <li className={styles.question} aria-label="Question">
+        {heading}
+        {form}
+        {notes}
+      </li>
+    );
+  return (
+    <li className={styles.question} aria-label="Question">
+      <div className={styles.summary}>
+        <div className={styles.summaryText}>
+          <Text
+            as="h3"
+            size="2"
+            weight="medium"
+            id={titleId}
+            className={styles.questionTitle}
+            title={chatTitle ? undefined : chatLabel.full}
+          >
+            {chatTitle ?? "Untitled chat"}
+          </Text>
+          {preview && !open && (
+            <Text as="p" size="1" className={styles.preview}>
+              {preview}
+            </Text>
+          )}
+          <Text as="p" size="1" className={styles.questionMeta}>
+            {compactMeta.map((part) => `${part} · `)}
+            <BuddyTimestamp
+              value={initial.question.asked_at_ms}
+              prefix="Asked"
+            />
+          </Text>
+        </div>
+        <Button
+          size="sm"
+          className={styles.answerToggle}
+          variant={open || resolution !== null ? "ghost" : "soft"}
+          aria-expanded={open}
+          aria-controls={bodyId}
+          aria-describedby={titleId}
+          onClick={() => setOpen((value) => !value)}
+        >
+          {open ? "Hide" : resolution !== null ? "Details" : "Answer"}
+        </Button>
+      </div>
+      <div id={bodyId} className={styles.answerBody} hidden={!open}>
+        {form}
+      </div>
+      {notes}
     </li>
   );
 }
@@ -373,9 +485,11 @@ function QuestionForm({
 function Decisions({
   identity,
   hideError,
+  compact,
 }: {
   identity: string;
   hideError: boolean;
+  compact: boolean;
 }) {
   const query = useBuddyNativeDecisions();
   const work = useBuddyNativeWork();
@@ -412,8 +526,9 @@ function Decisions({
   const truncated = !failed && Boolean(snapshot?.truncated);
   if (!failed && !truncated && questions.length === 0) return null;
   const visibleQuestions = failed || !snapshot ? [] : questions;
-  const first = visibleQuestions.at(0);
-  const rest = visibleQuestions.slice(1);
+  const shown = compact ? COMPACT_VISIBLE_QUESTIONS : 1;
+  const head = visibleQuestions.slice(0, shown);
+  const rest = visibleQuestions.slice(shown);
   const renderQuestion = (question: NativeQuestionView) => (
     <QuestionForm
       key={`${questionKey(question)}:${JSON.stringify(
@@ -441,6 +556,7 @@ function Decisions({
       chatTitle={chatTitles.get(
         chatTitleKey(question.project_root, question.chat_id),
       )}
+      compact={compact}
     />
   );
   if (failed && hideError) return null;
@@ -475,8 +591,8 @@ function Decisions({
           questions.
         </Text>
       )}
-      {first && (
-        <ul className={styles.questionList}>{renderQuestion(first)}</ul>
+      {head.length > 0 && (
+        <ul className={styles.questionList}>{head.map(renderQuestion)}</ul>
       )}
       {rest.length > 0 && (
         <BuddyDisclosure
@@ -492,9 +608,18 @@ function Decisions({
 
 export function BuddyNativeDecisions({
   hideError = false,
+  compact = false,
 }: {
   hideError?: boolean;
+  compact?: boolean;
 }) {
   const identity = useAppSelector(buddyOperatorIdentity);
-  return <Decisions key={identity} identity={identity} hideError={hideError} />;
+  return (
+    <Decisions
+      key={identity}
+      identity={identity}
+      hideError={hideError}
+      compact={compact}
+    />
+  );
 }

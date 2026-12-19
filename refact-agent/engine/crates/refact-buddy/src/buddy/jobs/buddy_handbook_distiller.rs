@@ -1,6 +1,6 @@
 use crate::buddy::slot::BuddySlotExt;
 use chrono::Utc;
-use refact_core::knowledge_index::KnowledgeCard;
+use refact_core::knowledge_index::{meaningful_knowledge_tag, KnowledgeCard};
 
 use crate::app_state::AppState;
 use crate::buddy::scheduler::{BuddyJob, BuddyJobContext, BuddyJobResult};
@@ -16,6 +16,34 @@ const PRIORITY: u32 = 28;
 const MIN_CLUSTER_DOCS: usize = 3;
 const MAX_SOURCE_DOCS: usize = 12;
 const HANDBOOK_FRESH_DAYS: u64 = 7;
+const CANDIDATE_TOPICS: usize = 8;
+/// Memory kinds and origin labels the engine attaches on its own; a page per such tag would
+/// distil unrelated notes. Structural tags are already rejected by `meaningful_knowledge_tag`.
+const NON_TOPIC_TAGS: &[&str] = &[
+    "fact",
+    "bug",
+    "inferred",
+    "hotspot",
+    "cochange",
+    "code",
+    "process",
+    "research",
+    "task-report",
+    "completed",
+    "buddy",
+];
+
+fn topic_clusters(
+    clusters: Vec<(String, Vec<KnowledgeCard>)>,
+) -> impl Iterator<Item = (String, Vec<KnowledgeCard>)> {
+    clusters
+        .into_iter()
+        .filter(|(tag, _)| {
+            let tag = tag.to_lowercase();
+            meaningful_knowledge_tag(&tag) && !NON_TOPIC_TAGS.contains(&tag.as_str())
+        })
+        .take(CANDIDATE_TOPICS)
+}
 
 pub(crate) fn handbook_slug(tag: &str) -> String {
     let slug: String = tag
@@ -115,7 +143,7 @@ impl BuddyJob for BuddyHandbookDistillerJob {
             idx.tag_clusters(MIN_CLUSTER_DOCS)
         };
         let mut chosen: Option<(String, Vec<KnowledgeCard>)> = None;
-        for (tag, cards) in clusters.into_iter().take(8) {
+        for (tag, cards) in topic_clusters(clusters) {
             if !handbook_doc_is_fresh(&ctx.project_root, &tag).await {
                 chosen = Some((tag, cards));
                 break;
@@ -194,5 +222,35 @@ impl BuddyJob for BuddyHandbookDistillerJob {
             last_result: Some(format!("proposed:{}", tag)),
             ..Default::default()
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn handbook_topics_skip_kind_and_origin_tags() {
+        let clusters = [
+            "memory",
+            "Trajectory",
+            "completed",
+            "fact",
+            "inferred",
+            "hotspot",
+            "cochange",
+            "project",
+            "kind:lesson",
+            "protocol:sse",
+            "task-report",
+        ]
+        .into_iter()
+        .chain((0..10).map(|_| "language:rust"))
+        .map(|tag| (tag.to_string(), Vec::<KnowledgeCard>::new()))
+        .collect();
+        let topics: Vec<String> = topic_clusters(clusters).map(|(tag, _)| tag).collect();
+        assert_eq!(topics.len(), CANDIDATE_TOPICS);
+        assert_eq!(topics[0], "protocol:sse");
+        assert!(topics[1..].iter().all(|tag| tag == "language:rust"));
     }
 }

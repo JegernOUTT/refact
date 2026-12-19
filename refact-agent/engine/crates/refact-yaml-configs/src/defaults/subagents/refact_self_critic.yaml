@@ -1,4 +1,4 @@
-schema_version: 4
+schema_version: 5
 id: refact_self_critic
 title: Self-Critic
 description: Periodic critique of the engine's own subagent and mode prompt configs
@@ -8,8 +8,8 @@ subchat:
   stateful: false
   max_steps: 10
   model_type: buddy
-  n_ctx: 32000
-  max_new_tokens: 1800
+  n_ctx: 2000000
+  max_new_tokens: 128000
   temperature: 0.4
   tokens_for_rag: 0
   autonomous_no_confirm: true

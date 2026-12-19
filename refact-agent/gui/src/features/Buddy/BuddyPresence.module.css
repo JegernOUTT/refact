@@ -12,14 +12,14 @@
 }
 
 .identity {
-  flex: 1 1 auto;
+  flex: 1 1 10rem;
   gap: 0;
 }
 
 .speech {
   gap: var(--rf-space-2);
   padding-left: var(--rf-space-3);
-  border-left: var(--rf-focus-ring-w) solid var(--rf-border-strong);
+  border-left: var(--rf-focus-ring-w) solid var(--rf-color-accent);
 }
 
 .header,
@@ -32,6 +32,10 @@
   min-width: 0;
 }
 
+.header {
+  column-gap: var(--rf-space-3);
+}
+
 .name,
 .vibe,
 .mood,
@@ -41,6 +45,10 @@
   margin: 0;
 }
 
+.mood {
+  color: var(--rf-color-muted);
+}
+
 .alert {
   color: var(--rf-color-danger);
 }
@@ -48,14 +56,4 @@
 .avatar {
   flex: 0 0 auto;
   pointer-events: none;
-}
-
-.actions {
-  padding-top: var(--rf-space-1);
-}
-
-.toggle.toggleOn {
-  border-color: var(--rf-color-accent);
-  background: var(--rf-color-accent-soft);
-  color: var(--rf-color-fg);
 }

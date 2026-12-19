@@ -71,6 +71,25 @@ export function parseSvgMeta(svgStr: string): SvgMeta | null {
   return { viewBox, width: w, height: h };
 }
 
+// Unwraps every link and drops every href, so a drawing from untrusted text cannot
+// navigate. Parsed as HTML like Mermaid's own serialisation; DOMParser runs nothing.
+export function withoutLinks(svgStr: string): string {
+  const svg = new DOMParser()
+    .parseFromString(svgStr, "text/html")
+    .querySelector("svg");
+  if (!svg) throw new Error("Diagram output has no SVG root");
+  for (const link of Array.from(svg.querySelectorAll("a"))) {
+    link.replaceWith(...Array.from(link.childNodes));
+  }
+  for (const element of [svg, ...Array.from(svg.querySelectorAll("*"))]) {
+    for (const attribute of Array.from(element.attributes)) {
+      if (attribute.localName === "href")
+        element.removeAttributeNode(attribute);
+    }
+  }
+  return svg.outerHTML;
+}
+
 // Rewrites sizing attributes on the root <svg> element only. A regex-based
 // approach could strip width/height/style from the first matching child node
 // anywhere in the document, mangling the diagram.

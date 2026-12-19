@@ -1,4 +1,4 @@
-schema_version: 5
+schema_version: 6
 id: buddy_behavior_learner
 title: Behavior Learner
 description: Learn stable user preferences from repeated behavior signals.
@@ -9,8 +9,8 @@ subchat:
   stateful: false
   max_steps: 4
   model_type: light
-  n_ctx: 24000
-  max_new_tokens: 800
+  n_ctx: 2000000
+  max_new_tokens: 128000
   temperature: 0.4
   tokens_for_rag: 0
   autonomous_no_confirm: true

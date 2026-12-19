@@ -1,4 +1,4 @@
-schema_version: 5
+schema_version: 6
 id: buddy_knowledge_conflict_resolver
 title: Knowledge Conflict Resolver
 description: Resolve conflicting or obsolete memories with safe merges and archives.
@@ -9,8 +9,8 @@ subchat:
   stateful: false
   max_steps: 6
   model_type: light
-  n_ctx: 32000
-  max_new_tokens: 1200
+  n_ctx: 2000000
+  max_new_tokens: 128000
   temperature: 0.4
   tokens_for_rag: 0
   autonomous_no_confirm: true

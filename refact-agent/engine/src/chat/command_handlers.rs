@@ -121,10 +121,6 @@ pub(super) async fn add_user_messages_for_test(
     add_user_messages(context, prepared).await
 }
 
-fn companion_command_allowed(command: &ChatCommand) -> bool {
-    crate::chat::companion::command_allowed(command)
-}
-
 /// Latches who starts the turn this command starts (A2); whether a turn may raise engine change
 /// cards is decided from this latch, never from the transcript.
 pub fn latch_turn_origin(session: &mut ChatSession, request: &CommandRequest) {
@@ -167,7 +163,7 @@ mod companion_command_gate_tests {
             serde_json::json!({"type":"regenerate"}),
         ] {
             let command: ChatCommand = serde_json::from_value(value).unwrap();
-            assert!(!companion_command_allowed(&command));
+            assert!(!crate::chat::companion::command_allowed(&command));
         }
     }
 
@@ -309,10 +305,10 @@ pub(super) async fn handle_selected_command(
     };
     {
         let mut session = session_arc.lock().await;
-        if crate::chat::companion::is_companion(&session.thread)
-            && !companion_command_allowed(&request.command)
+        if let Some(error) =
+            crate::chat::companion::command_rejection(&session.thread, &request.command)
         {
-            reject_guard(&mut session, &request.client_request_id, "Companion conversations cannot change execution settings or restore another session".into());
+            reject_guard(&mut session, &request.client_request_id, error.into());
             return QueueCommandOutcome::Continue;
         }
         if !is_guarded_retry(&request.command) {

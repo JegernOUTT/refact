@@ -1,4 +1,4 @@
-schema_version: 6
+schema_version: 7
 id: buddy_security_whisperer
 title: Security Whisperer
 description: Review security-sensitive evidence and nudge the user toward safer defaults.
@@ -9,8 +9,8 @@ subchat:
   stateful: false
   max_steps: 10
   model_type: light
-  n_ctx: 32000
-  max_new_tokens: 1800
+  n_ctx: 2000000
+  max_new_tokens: 128000
   temperature: 0.4
   tokens_for_rag: 0
   autonomous_no_confirm: true

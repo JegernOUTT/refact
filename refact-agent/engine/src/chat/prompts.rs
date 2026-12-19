@@ -1722,6 +1722,7 @@ async fn python_instructions_for_tools(
     };
     let options =
         crate::python_tool::catalog_binding::BindOptions::for_bound_project(scope.root()).await;
+    let llm = options.llm && !crate::chat::companion::is_buddy_background_run(thread);
     let engine = options.engine && !restricted && !provider_tools_restricted(authority);
     let names = tool_names
         .iter()
@@ -1736,13 +1737,9 @@ async fn python_instructions_for_tools(
     }
     match controls {
         Some(controls) => super::prompt_snippets::code_mode_tool_instructions(
-            &names,
-            options.llm,
-            engine,
-            controls,
-            mcp_lazy,
+            &names, llm, engine, controls, mcp_lazy,
         ),
-        None => super::prompt_snippets::python_tool_instructions(&names, options.llm, engine),
+        None => super::prompt_snippets::python_tool_instructions(&names, llm, engine),
     }
 }
 

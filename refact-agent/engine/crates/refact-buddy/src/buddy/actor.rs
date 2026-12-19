@@ -33,7 +33,7 @@ use super::types::{
     BuddyPersonalityProfile, BuddyPulse, BuddyQuest, BuddyRuntimeEvent, BuddySpeechItem,
     BuddyState, BuddySuggestion, OpportunityStatus,
 };
-use super::voice_service::{SpeechIntent, SpeechIntentWireToken, VoiceCtx, VoiceIntent, voice_service};
+use super::voice_service::{SpeechIntent, SpeechIntentWireToken, VoiceCtx, voice_service};
 
 const SUGGESTION_RATE_LIMIT_SECS: u64 = 300;
 const SUGGESTION_EXPIRY_SECS: i64 = 300;
@@ -650,40 +650,6 @@ pub async fn render_buddy_runtime_event(
             BUDDY_STATIC_DESCRIPTION_FALLBACK,
             BUDDY_DESCRIPTION_MAX_CHARS,
         ),
-    )
-}
-
-pub async fn render_buddy_activity_title(
-    gcx: AppState,
-    persona: BuddyPersonalityProfile,
-    identity_name: String,
-    pulse: BuddyPulse,
-    workflow_id: Option<String>,
-    workflow_summary: String,
-    intent: VoiceIntent,
-    fallback_title: String,
-) -> String {
-    let pulse_one_liner = format!(
-        "{} pending ops, {} recent stuck task alerts",
-        pulse.memory.pending_ops,
-        pulse.tasks.recent_stuck_alert_count_1h()
-    );
-    let voice_ctx = VoiceCtx {
-        persona: &persona,
-        identity_name: identity_name.as_str(),
-        pulse_one_liner,
-        workflow_id: workflow_id.as_deref(),
-        workflow_summary: Some(workflow_summary.as_str()),
-    };
-    let title = voice_service()
-        .await
-        .render_activity_title(gcx, voice_ctx, intent)
-        .await;
-    safe_generated_buddy_text(
-        &title,
-        fallback_title,
-        BUDDY_STATIC_TITLE_FALLBACK,
-        BUDDY_TITLE_MAX_CHARS,
     )
 }
 

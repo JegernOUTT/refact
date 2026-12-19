@@ -7,8 +7,34 @@ import {
   normalizeLatexDelimiters,
   parseSvgMeta,
   stripExternalRefs,
+  withoutLinks,
   wrapArtifactHtml,
 } from "./renderUtils";
+
+describe("withoutLinks", () => {
+  test("unwraps every link and drops every href, keeping the drawing", () => {
+    const out = withoutLinks(
+      '<svg viewBox="0 0 10 10"><a xlink:href="#/settings"><g id="node"><rect width="4" height="4"></rect></g></a><use href="#node"></use><foreignObject><div><a href="/x">label</a></div></foreignObject></svg>',
+    );
+    const svg = new DOMParser()
+      .parseFromString(out, "text/html")
+      .querySelector("svg");
+    expect(svg?.querySelector("g#node rect")).not.toBeNull();
+    expect(svg?.querySelector("a")).toBeNull();
+    expect(svg?.textContent).toContain("label");
+    expect(
+      [svg, ...(svg?.querySelectorAll("*") ?? [])].some((element) =>
+        [...(element?.attributes ?? [])].some(
+          (attribute) => attribute.localName === "href",
+        ),
+      ),
+    ).toBe(false);
+  });
+
+  test("refuses output without an SVG root", () => {
+    expect(() => withoutLinks("<p>not a drawing</p>")).toThrow();
+  });
+});
 
 describe("normalizeLatexDelimiters", () => {
   test("keeps prose and code with lookalike characters unchanged", () => {
