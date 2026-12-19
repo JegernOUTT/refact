@@ -178,31 +178,6 @@ pub(crate) fn tree_descriptors(tree: &SourceTree) -> Vec<StagedFile<'_>> {
         .collect()
 }
 
-pub fn activation_preview(snapshot: &SnapshotReview) -> Result<String, String> {
-    let instruction = "Enable for this chat only. This adds untrusted instructions. No files are installed and no tools or permissions are granted. The reviewed invocation settings can apply on a normal chat turn. Host checks are observations, not sandbox guarantees.\n\n";
-    approval_preview(snapshot, instruction)
-}
-
-pub fn update_preview(snapshot: &SnapshotReview) -> Result<String, String> {
-    approval_preview(snapshot, "Replace the entire installed skill with the exact staged upstream revision. Local edits and paths absent upstream are removed. This does not activate the skill, run scripts or hooks, or authorize tools.\n\n")
-}
-
-pub fn install_preview(snapshot: &SnapshotReview) -> Result<String, String> {
-    approval_preview(snapshot, "Install these exact files at the reviewed destination. This does not activate the skill, run scripts or hooks, or authorize runtime tools. A replacement removes obsolete files.\n\n")
-}
-
-fn approval_preview(snapshot: &SnapshotReview, instruction: &str) -> Result<String, String> {
-    let mut text = instruction.to_owned();
-    text.push_str(
-        &serde_json::to_string_pretty(snapshot).map_err(|_| "Cannot display skill review")?,
-    );
-    // The normal approval broker caps its command text. Never request approval of a partial review.
-    if text.len() > 16_000 {
-        return Err("Skill review exceeds the chat approval display limit".into());
-    }
-    Ok(text)
-}
-
 pub(super) fn observe(
     req: &Requirements,
     os: &str,
@@ -348,7 +323,7 @@ async fn read_snapshot(base: &Path, relative: &str) -> Result<InstalledBaseline,
     })
 }
 
-// A person approves a one-shot token plus the full digest. No source I/O is needed at commit.
+// A stage is consumed once by token and digest. No source I/O is needed at commit.
 #[derive(Default)]
 pub(crate) struct InstallStages {
     pending: std::sync::Mutex<

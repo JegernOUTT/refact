@@ -206,6 +206,9 @@ impl RunSkillTools {
             let live = session.lock().await;
             live.active_skill_instances
                 .iter()
+                .filter(|activation| {
+                    activation.pin.origin != refact_chat_api::SkillActivationOrigin::BuiltinStartup
+                })
                 .take(skill_activation::MAX_ACTIVE_SKILLS)
                 .filter(|activation| {
                     live.thread

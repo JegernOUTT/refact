@@ -39,10 +39,10 @@ pub fn functions() -> Vec<EngineFn> {
         },
         EngineFn {
             name: "modes.skills",
-            summary: "Installed skills and slash commands, this chat's active skill and the skills auto-trigger setting.",
+            summary: "Project registry and slash commands, offered model headers (skills_available), ordered active_skills IDs, free slots and effective automatic context for this chat.",
             class: EngineClass::Read,
             input: || json!({"type":"object","additionalProperties":false,"properties":{}}),
-            output: || Some(json!({"type":"object","required":["skills","slash_commands","skills_available","auto_trigger"],"properties":{"skills":{"type":"array","items":{"type":"object","properties":{"name":{"type":"string"},"description":{"type":"string"},"source":{"type":"string"},"scope":{"type":"string"},"read_only":{"type":"boolean"}}}},"slash_commands":{"type":"array"},"active_skill":{"type":"string"},"skills_available":{"type":"integer"},"auto_trigger":{"enum":["index_only","inject_full","off"]}}})),
+            output: || Some(json!({"type":"object","required":["skills","slash_commands","skills_available","active_skills","skills_free_slots","skills_slot_limit","auto_trigger"],"properties":{"skills":{"type":"array","items":{"type":"object","properties":{"name":{"type":"string"},"description":{"type":"string"},"source":{"type":"string"},"scope":{"type":"string"},"read_only":{"type":"boolean"}}}},"slash_commands":{"type":"array"},"active_skill":{"type":"string"},"active_skills":{"type":"array","items":{"type":"string"}},"skills_free_slots":{"type":"integer"},"skills_slot_limit":{"type":"integer"},"skills_available":{"type":"integer"},"auto_trigger":{"enum":["index_only","inject_full","off"]}}})),
             handler: skills,
             preview: None,
             timeout: None,
@@ -259,25 +259,30 @@ fn skills<'a>(
             .iter()
             .map(|c| row(&c.name, &c.description, &c.source, &c.scope, c.read_only))
             .collect();
-        let (available, active) = {
-            let session = super::chat::this_session(ctx).await?;
-            let s = session.lock().await;
-            (s.skills_available_count, s.thread.active_skill.clone())
+        let session = super::chat::this_session(ctx).await?;
+        let mut status = serde_json::Map::new();
+        let thread = {
+            let live = session.lock().await;
+            super::chat::insert_skill_status(&mut status, &live);
+            live.effective_thread()
         };
-        let trigger = crate::http::routers::v1::settings_config::skills_auto_trigger(&ctx.app)
+        let scope = crate::worktrees::scope::ExecutionScope::from_thread(&thread);
+        let projects =
+            crate::ext::skill_activation::skill_projects(&ctx.app, &thread, scope.as_ref()).await;
+        let trigger = crate::ext::skills_context::load_skills_config(&ctx.app, &projects)
             .await
-            .map_err(EngineError::Failed)?;
-        let mut data = json!({"skills":skills,"slash_commands":commands,"skills_available":available,"auto_trigger":to_value(trigger)?});
-        if let Some(active) = &active {
-            data["active_skill"] = json!(active);
-        }
+            .auto_trigger;
+        let mut data = Value::Object(status);
+        data["auto_trigger"] = to_value(trigger)?;
         let text = format!(
-            "{} skills, {} slash commands, auto trigger {}{}",
-            skills.len(),
-            commands.len(),
+            "{} registered skills, {} slash commands, {} offered, {} active, {}/{} slots free, auto trigger {}",
+            skills.len(), commands.len(), data["skills_available"],
+            data["active_skills"].as_array().map_or(0, Vec::len),
+            data["skills_free_slots"], data["skills_slot_limit"],
             data["auto_trigger"].as_str().unwrap_or(""),
-            active.map(|a| format!(", active {a}")).unwrap_or_default()
         );
+        data["skills"] = Value::Array(skills);
+        data["slash_commands"] = Value::Array(commands);
         Ok(EngineOutput::new(data, text))
     })
 }

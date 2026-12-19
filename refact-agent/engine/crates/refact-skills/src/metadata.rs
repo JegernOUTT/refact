@@ -15,6 +15,8 @@ pub struct SkillIndex {
     pub name: String,
     pub description: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub when_to_use: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub argument_hint: Option<String>,
     pub user_invocable: bool,
     #[serde(default, skip_serializing_if = "is_false")]
@@ -127,7 +129,7 @@ pub(crate) fn parse_skill(
         return Err(field("compatibility", "must contain 1–500 characters"));
     }
     text(&fm, "license")?;
-    text(&fm, "when_to_use")?;
+    let when_to_use = text(&fm, "when_to_use")?.map(str::to_owned);
     if let Some(meta) = mapping(&fm, "metadata")? {
         if portable && meta.iter().any(|(k, v)| !k.is_string() || !v.is_string()) {
             return Err(field(
@@ -172,6 +174,7 @@ pub(crate) fn parse_skill(
         index: SkillIndex {
             name: candidate_id(source, dir_name),
             description: description.to_owned(),
+            when_to_use,
             argument_hint: (!argument_hint.is_empty())
                 .then(|| argument_hint.chars().take(256).collect()),
             user_invocable: boolean(&fm, "user-invocable", true)?,

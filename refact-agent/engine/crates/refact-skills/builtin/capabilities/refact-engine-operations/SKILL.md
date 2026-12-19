@@ -6,7 +6,7 @@ user-invocable: false
 
 # Internal engine operations
 
-Check `"engine" in tools()` in Python. `help("engine")` lists areas, `help("engine.tools")` the operations, and `help("engine.tools.list")` the exact class, inputs and output. Pass the dotted operation as the first argument. If a binding, area or operation is unavailable, report that boundary; don't guess an HTTP route. Restricted or unattended chats may have reads only, or neither reads nor changes.
+Check `"engine" in tools()` in Python. `help("engine")` lists areas, `help("engine.tools")` operations, and `help("engine.tools.list")` the class, inputs and output. Pass the dotted operation first. Respect unavailable bindings and read-only limits; don't guess an HTTP route.
 
 ## Why is a tool missing or asking for approval?
 
@@ -25,6 +25,14 @@ if "engine" in tools():
 
 - A group filter matches its exact name. For an empty group, compare the unfiltered inventory and look for the tool's `gated` reason and enablement hint. An enabled tool outside this chat can reflect mode or role constraints; toggling it engine-wide isn't a fix. For MCP use `builtin:capability:refact-integrations-models`.
 - For an offered tool, e.g. `await engine("tools.check", tool="shell", args={"command": "git status --short"})`, inspect `decision` (`auto`, `ask`, `deny`), `rule` and `layers`. This executes nothing. `tools.shell_test` breaks a command into policy segments; neither dry run simulates LLM validation. Compare `tools.shell_audit` for a past decision. A simulation isn't approval.
+
+## Why didn't a skill load?
+
+Inspect `r = await engine("modes.skills")`. On complete success read `r["data"]`:
+
+- `skills` and `slash_commands` describe inventory. `skills_available` counts skills actually offered, not files or free slots. Check `auto_trigger` and the latest Skill update.
+- `active_skills` lists ID strings; legacy `active_skill` isn't the full set. Check `skills_free_slots` against `skills_slot_limit` before activating a new ID. Don't evict unrelated guidance.
+- For one missing ID, use `await skill_diagnose(name="release-notes")` when offered. Check the winning scope, invocation flags and requirements. If eligible and needed, use native `activate_skill(name="release-notes")`, then verify the active set. Don't change settings to diagnose a miss.
 
 ## Choose a read that can distinguish causes
 

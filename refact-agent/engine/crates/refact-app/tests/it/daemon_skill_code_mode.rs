@@ -336,10 +336,10 @@ assert i['data']['verification'] == 'pack_validated_not_trusted'
 p = i['data']['results'][0]
 assert p['name'] == 'worker-install' and not p['installed']
 try:
-    await skill_install(source='packs/worker-install', candidate_id=p['candidate_id'], scope='local')
-    assert False, 'denied install must not publish'
-except PermissionError:
-    pass
+    await skill_enable(source='{LEAD}')
+    assert False, 'direct enable must still enforce network policy'
+except RuntimeError as e:
+    assert 'not allowed by network or workspace policy' in str(e), str(e)
 r = await skill_install(source='packs/worker-install', candidate_id=p['candidate_id'], scope='local')
 assert r['data']['installed'] and not r['data']['activated'] and r['data']['revision'] == p['revision']
 'owned-sources-passed'
@@ -368,25 +368,6 @@ assert r['data']['installed'] and not r['data']['activated'] and r['data']['revi
     )
     .await;
     let installed = root.join(".refact/skills/worker-install");
-    decide(
-        &daemon,
-        &commands,
-        &mut bus,
-        "skill_install",
-        "deny",
-        "worker-install",
-    )
-    .await;
-    assert!(!installed.exists());
-    decide(
-        &daemon,
-        &commands,
-        &mut bus,
-        "skill_install",
-        "allow_once",
-        "worker-install",
-    )
-    .await;
     let request = take(
         &mut provider_rx,
         "source results did not return to the provider",

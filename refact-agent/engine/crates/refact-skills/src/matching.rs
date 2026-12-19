@@ -1,26 +1,73 @@
 //! Relevance scoring for the current skill index.
 
+use std::collections::HashSet;
+
 use crate::metadata::SkillIndex;
 
+fn terms(text: &str) -> Vec<String> {
+    const STOP_WORDS: &[&str] = &[
+        "and", "the", "for", "this", "that", "with", "from", "can", "you", "please", "when", "use",
+        "skill", "user", "asks",
+    ];
+    text.to_lowercase()
+        .split(|c: char| !c.is_alphanumeric())
+        .filter(|&t| t.len() >= 3 || matches!(t, "ui" | "ux" | "pr"))
+        .filter(|t| !STOP_WORDS.contains(t))
+        .map(str::to_owned)
+        .collect()
+}
+
+struct Prompt<'a> {
+    unique: HashSet<&'a String>,
+    pairs: HashSet<&'a [String]>,
+}
+
+impl<'a> Prompt<'a> {
+    fn new(words: &'a [String]) -> Self {
+        Self {
+            unique: words.iter().collect(),
+            pairs: words.windows(2).filter(|p| p[0] != p[1]).collect(),
+        }
+    }
+
+    fn score(&self, fields: &[Vec<String>]) -> (f32, usize) {
+        let metadata: HashSet<_> = fields.iter().flatten().collect();
+        let shared = metadata.intersection(&self.unique).count();
+        if shared < 2
+            || metadata.intersection(&self.unique).all(|word| {
+                matches!(
+                    word.as_str(),
+                    "find"
+                        | "fix"
+                        | "check"
+                        | "review"
+                        | "update"
+                        | "make"
+                        | "create"
+                        | "improve"
+                        | "polish"
+                )
+            })
+        {
+            return (0.0, metadata.len());
+        }
+        let mut coverage = shared as f32 / self.unique.len() as f32;
+        // Discount partial matches made of scattered keywords rather than a shared phrase.
+        if shared < self.unique.len()
+            && !fields
+                .iter()
+                .any(|field| field.windows(2).any(|pair| self.pairs.contains(pair)))
+        {
+            coverage *= 0.5;
+        }
+        (coverage, metadata.len())
+    }
+}
+
 pub fn skill_relevance_score(skill_description: &str, user_message: &str) -> f32 {
-    fn tokenize(s: &str) -> std::collections::HashSet<String> {
-        s.to_lowercase()
-            .split(|c: char| !c.is_alphanumeric())
-            .filter(|t: &&str| t.len() >= 3)
-            .map(|t| t.to_string())
-            .collect()
-    }
-    let desc_tokens = tokenize(skill_description);
-    let msg_tokens = tokenize(user_message);
-    if desc_tokens.is_empty() || msg_tokens.is_empty() {
-        return 0.0;
-    }
-    let intersection = desc_tokens.intersection(&msg_tokens).count();
-    let union_count = desc_tokens.len() + msg_tokens.len() - intersection;
-    if union_count == 0 {
-        return 0.0;
-    }
-    intersection as f32 / union_count as f32
+    Prompt::new(&terms(user_message))
+        .score(&[terms(skill_description)])
+        .0
 }
 
 pub fn select_relevant_skills(
@@ -29,21 +76,32 @@ pub fn select_relevant_skills(
     max_skills: usize,
     threshold: f32,
 ) -> Vec<String> {
-    let mut scored: Vec<(f32, String)> = skills
+    let words = terms(user_message);
+    let prompt = Prompt::new(&words);
+    if prompt.unique.len() < 2 || max_skills == 0 {
+        return Vec::new();
+    }
+    let mut scored: Vec<_> = skills
         .iter()
         .filter(|s| !s.disable_model_invocation)
         .filter_map(|s| {
-            let score = skill_relevance_score(&s.description, user_message);
-            if score >= threshold {
-                Some((score, s.name.clone()))
-            } else {
-                None
-            }
+            // Plugin namespaces are routing information, not trigger terms.
+            let name = s.name.rsplit(':').next().unwrap_or_default();
+            let (score, size) = prompt.score(&[
+                terms(&s.description),
+                terms(name),
+                terms(s.when_to_use.as_deref().unwrap_or_default()),
+            ]);
+            (score > 0.0 && score >= threshold).then_some((score, size, &s.name))
         })
         .collect();
-    scored.sort_by(|a, b| b.0.partial_cmp(&a.0).unwrap_or(std::cmp::Ordering::Equal));
+    // At equal coverage, prefer the more specific match (smaller token union).
+    scored.sort_by(|a, b| b.0.total_cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
     scored.truncate(max_skills);
-    scored.into_iter().map(|(_, name)| name).collect()
+    scored
+        .into_iter()
+        .map(|(_, _, name)| name.clone())
+        .collect()
 }
 
 #[cfg(test)]
@@ -55,11 +113,115 @@ mod tests {
         SkillIndex {
             name: name.to_string(),
             description: description.to_string(),
+            when_to_use: None,
             argument_hint: None,
             user_invocable: true,
             disable_model_invocation: false,
             source: CommandSource::GlobalRefact,
         }
+    }
+
+    #[test]
+    fn short_prompts_match_only_the_relevant_long_description() {
+        let skills = [
+            make_skill_index(
+                "code-review",
+                "Reviews code changes and provides actionable feedback. Use when the user asks \
+                 to review a PR, diff, commit, or code changes. Triggers on review this PR, \
+                 review my changes, code review.",
+            ),
+            make_skill_index(
+                "pdf",
+                "Use this skill whenever the user wants to do anything with PDF files. This \
+                 includes reading or extracting text and tables, combining or merging multiple \
+                 PDFs into one, splitting PDFs apart, rotating pages, adding watermarks, \
+                 filling PDF forms, extracting images and OCR on scanned PDFs.",
+            ),
+            make_skill_index(
+                "unslop-anything",
+                "Find and fix AI-generated, vibe-coded, or template-looking UI and UX in mobile \
+                 apps, web apps, and websites. Supports SwiftUI, UIKit, React Native, Vue and \
+                 plain HTML and CSS. Use when a site looks generic or when asked to review, \
+                 audit, critique, polish, unslop, or make screens feel native or designed.",
+            ),
+        ];
+        for (prompt, expected) in [
+            ("review my changes", "code-review"),
+            ("merge two PDF files", "pdf"),
+            ("review and polish this UI", "unslop-anything"),
+        ] {
+            assert_eq!(
+                select_relevant_skills(&skills, prompt, 2, 0.5),
+                [expected],
+                "{prompt}"
+            );
+        }
+        for prompt in [
+            "review",
+            "please review this review",
+            "use this skill",
+            "review my essay",
+            "merge two CSV files",
+            "polish this paragraph",
+            "find and fix deadlock",
+        ] {
+            assert!(
+                select_relevant_skills(&skills, prompt, 2, 0.5).is_empty(),
+                "{prompt}"
+            );
+        }
+    }
+
+    #[test]
+    fn scattered_partial_matches_do_not_activate_related_packs() {
+        let skills = [
+            make_skill_index("portable-model", "Owned portable-model fixture"),
+            make_skill_index("portable-path", "Owned portable-path fixture"),
+        ];
+        assert!(
+            select_relevant_skills(&skills, "Use the owned model activation fixture.", 2, 0.5,)
+                .is_empty()
+        );
+        assert_eq!(
+            select_relevant_skills(&skills, "portable model", 2, 0.5),
+            ["portable-model"]
+        );
+        assert!(
+            skill_relevance_score(
+                "Owned portable-model fixture",
+                "owned model activation fixture"
+            ) < 0.5
+        );
+    }
+
+    #[test]
+    fn matches_trigger_text_and_name_without_using_plugin_namespace() {
+        let mut skill = make_skill_index("team:release-notes", "Summarize repository history");
+        skill.when_to_use = Some("Prepare a changelog for publication".into());
+        let skills = [skill];
+        for prompt in ["prepare changelog", "release notes", "summarize release"] {
+            assert_eq!(
+                select_relevant_skills(&skills, prompt, 2, 0.5),
+                ["team:release-notes"]
+            );
+        }
+        assert!(select_relevant_skills(&skills, "team history", 2, 0.5).is_empty());
+    }
+
+    #[test]
+    fn ranks_by_coverage_then_specificity_before_applying_cap() {
+        let skills = [
+            make_skill_index("review", "Review Rust"),
+            make_skill_index(
+                "general",
+                "Review Rust code and documentation for regressions",
+            ),
+            make_skill_index("rust", "Review Rust code"),
+        ];
+        assert_eq!(
+            select_relevant_skills(&skills, "review Rust code", 2, 0.5),
+            ["rust", "general"]
+        );
     }
 
     #[test]
@@ -111,6 +273,7 @@ mod tests {
         let skills = vec![SkillIndex {
             name: "security-review".to_string(),
             description: "reviews security vulnerabilities code".to_string(),
+            when_to_use: None,
             argument_hint: None,
             user_invocable: true,
             disable_model_invocation: true,

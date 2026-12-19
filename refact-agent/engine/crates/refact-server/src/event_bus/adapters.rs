@@ -431,6 +431,8 @@ fn skills_payload(session: &ChatSession) -> ChatSkillsPayload {
     use refact_runtime_api::event_bus::payload::ActiveSkillSummary;
     ChatSkillsPayload {
         skills_available: session.skills_available_count,
+        skills_free_slots: session.free_skill_slots(),
+        skills_slot_limit: crate::ext::skill_activation::MAX_ACTIVE_SKILLS,
         skills_enabled: session.skills_available_count > 0,
         skills_included: session.skills_included.clone(),
         active_skill: session.thread.active_skill.clone(),
@@ -1105,7 +1107,10 @@ mod tests {
         assert_eq!(initial.topic, key.topic);
         assert_eq!(initial.scope, key.scope);
         assert_eq!(initial.data_type, DataType::Snapshot);
+        let limit = crate::ext::skill_activation::MAX_ACTIVE_SKILLS;
         assert_eq!(initial.payload["skills_available"], 0);
+        assert_eq!(initial.payload["skills_free_slots"], limit);
+        assert_eq!(initial.payload["skills_slot_limit"], limit);
         assert_eq!(initial.payload["skills_included"], json!([]));
         assert_eq!(initial.payload["active_skill"], Value::Null);
 
@@ -1146,6 +1151,8 @@ mod tests {
             assert_eq!(update.epoch, initial.epoch);
             assert_eq!(update.seq.0, initial.seq.0 + offset as u64 + 1);
             assert_eq!(update.payload["automatic_context_off"], true);
+            assert_eq!(update.payload["skills_free_slots"], limit - summaries.len());
+            assert_eq!(update.payload["skills_slot_limit"], limit);
             if summaries.is_empty() {
                 assert_eq!(update.payload["active_skill"], Value::Null);
                 assert!(update.payload.get("active_skills").is_none());

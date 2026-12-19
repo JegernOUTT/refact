@@ -2734,6 +2734,17 @@ impl ChatSession {
         self.skill_load_diagnostics.rejected(id, origin, reason);
     }
 
+    pub fn free_skill_slots(&self) -> usize {
+        let occupied = self
+            .thread
+            .active_skills
+            .iter()
+            .flatten()
+            .filter(|pin| pin.origin != refact_chat_api::SkillActivationOrigin::BuiltinStartup)
+            .count();
+        crate::ext::skill_activation::MAX_ACTIVE_SKILLS.saturating_sub(occupied)
+    }
+
     pub fn apply_skill_activation(
         &mut self,
         activation: crate::ext::skill_activation::Activation,
@@ -2752,18 +2763,14 @@ impl ChatSession {
             }
             pins[index] = activation.pin.clone();
         } else {
-            let ordinary_pins = pins
-                .iter()
-                .filter(|pin| pin.origin != refact_chat_api::SkillActivationOrigin::BuiltinStartup)
-                .count();
-            if ordinary_pins >= crate::ext::skill_activation::MAX_ACTIVE_SKILLS {
+            if self.free_skill_slots() == 0 {
                 self.skill_load_diagnostics.rejected(
                     &activation.pin.id,
                     activation.pin.origin,
                     crate::ext::skill_load_diagnostics::Rejection::LIMIT,
                 );
                 return Err(format!(
-                    "This chat has reached the active skill limit ({ordinary_pins}/{}). Use the skills already active; do not retry new activations until a slot is available.",
+                    "This chat has reached the active skill limit ({0}/{0}). Use the skills already active; do not retry new activations until a slot is available.",
                     crate::ext::skill_activation::MAX_ACTIVE_SKILLS,
                 ));
             }

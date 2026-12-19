@@ -397,6 +397,8 @@ impl LiveDiagnostics {
 pub struct NoticeFacts {
     pub offered: Vec<String>,
     pub omitted: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub(super) sources: Vec<PathBuf>,
     pub(crate) active: Vec<String>,
 }
 
@@ -456,6 +458,14 @@ impl ProviderObservation {
             facts,
             can_activate,
             selected: Vec::new(),
+        }
+    }
+
+    pub(crate) fn offered_count(&self) -> usize {
+        if self.can_activate {
+            self.facts.offered.len()
+        } else {
+            0
         }
     }
 
@@ -842,6 +852,19 @@ mod tests {
             None,
         );
         let mut observation = ProviderObservation::from_request(Binding::of(&thread), &req);
+        assert_eq!(observation.offered_count(), 2);
+        let mut without_tools = req.clone();
+        without_tools.tools = None;
+        assert_eq!(
+            ProviderObservation::from_request(Binding::of(&thread), &without_tools).offered_count(),
+            0
+        );
+        let mut forced = req;
+        forced.tool_choice = Some(refact_llm::canonical::CanonicalToolChoice::None);
+        assert_eq!(
+            ProviderObservation::from_request(Binding::of(&thread), &forced).offered_count(),
+            0
+        );
         observation.record_selection(&[json!({"function": {"name": "activate_skill", "arguments":
             "{\"name\":\"first\",\"arguments\":\"SECRET ARGUMENT\"}"}})]);
         for (id, status, code) in [

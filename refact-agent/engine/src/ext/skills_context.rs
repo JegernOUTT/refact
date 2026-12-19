@@ -92,22 +92,35 @@ pub(crate) async fn expand_skill_includes(
 }
 
 pub(crate) fn model_index_text(
-    indices: &[crate::ext::skills::SkillIndex],
+    indices: &[&crate::ext::skills::SkillIndex],
 ) -> (String, Vec<String>) {
     let mut offered = Vec::new();
     let mut text =
-        "## Available skills\nBefore specialized work, choose the closest guide and call native `activate_skill` with its exact name. These are headers, not loaded instructions. Skip guides already supplied; add others only as the task changes.\n"
+        "## Available skills\nHeaders only. For a relevant inactive skill and a free slot, call native `activate_skill` by exact name now. If no domain skill fits, use `await skill_search(query=...)` when available before inventing a workflow. Inspect candidates; use `skill_enable` for one-off work or `skill_install` for reusable project skills when writes are in scope.\n"
             .to_string();
     for skill in indices
         .iter()
         .filter(|s| !s.disable_model_invocation)
         .take(64)
     {
-        let description: String = skill.description.chars().take(320).collect();
-        if text.len() + description.len() + skill.name.len() + 7 > 12 * 1024 {
+        let hint = skill.when_to_use.as_deref().unwrap_or_default().trim();
+        let mut description: String = skill.description.chars().take(320).collect();
+        if !hint.is_empty() {
+            description = format!(
+                "{} · When: {}",
+                description.chars().take(184).collect::<String>(),
+                hint.chars().take(128).collect::<String>()
+            );
+        }
+        let line = format!(
+            "- **{}**: {}\n",
+            skill.name,
+            description.replace(['\r', '\n'], " ")
+        );
+        if text.len() + line.len() > 12 * 1024 {
             break;
         }
-        text.push_str(&format!("- **{}**: {}\n", skill.name, description));
+        text.push_str(&line);
         offered.push(skill.name.clone());
     }
     (text, offered)

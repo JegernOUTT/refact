@@ -105,18 +105,10 @@ pub(super) fn for_results(
 ) -> Option<Guide> {
     let full = match session.tool_guide_mode {
         SkillsAutoTrigger::Off => return None,
-        SkillsAutoTrigger::IndexOnly => false,
+        SkillsAutoTrigger::IndexOnly => session.free_skill_slots() == 0,
         SkillsAutoTrigger::InjectFull => true,
     };
-    if !available.contains("activate_skill")
-        || (!full
-            && session
-                .active_skill_instances
-                .iter()
-                .filter(|s| s.pin.origin != refact_chat_api::SkillActivationOrigin::BuiltinStartup)
-                .count()
-                >= crate::ext::skill_activation::MAX_ACTIVE_SKILLS)
-    {
+    if !available.contains("activate_skill") {
         return None;
     }
     let visible = |m: &ChatMessage| !refact_core::chat_types::is_never_model_visible(m);
@@ -394,6 +386,38 @@ mod tests {
             "user".into(),
             "That was the old task".into(),
         ));
+        assert!(for_results(&history, &session, &available).is_none());
+    }
+
+    #[tokio::test]
+    async fn full_skill_slots_supply_unpinned_first_party_guidance_once() {
+        let mut session = ChatSession::new("full-slots".into());
+        session.tool_guide_mode = SkillsAutoTrigger::IndexOnly;
+        session.skill_load_diagnostics.catalog.offered = vec![PYTHON.into()];
+        session.thread.set_active_skills(
+            (0..crate::ext::skill_activation::MAX_ACTIVE_SKILLS)
+                .map(|i| refact_chat_api::ActiveSkill {
+                    id: format!("guide-{i}"),
+                    revision: "r1".into(),
+                    arguments: String::new(),
+                    origin: SkillActivationOrigin::Model,
+                })
+                .collect(),
+        );
+        let available = HashSet::from(["activate_skill".into(), "python".into()]);
+        let mut history = batch("python", json!([]));
+        let guide = for_results(&history, &session, &available)
+            .unwrap()
+            .render()
+            .await
+            .unwrap();
+        assert!(guide
+            .content
+            .content_text_only()
+            .contains("### Reading Code Mode results"));
+        assert_eq!(session.free_skill_slots(), 0);
+        history.push(guide);
+        history.extend(batch("python", json!([])));
         assert!(for_results(&history, &session, &available).is_none());
     }
 

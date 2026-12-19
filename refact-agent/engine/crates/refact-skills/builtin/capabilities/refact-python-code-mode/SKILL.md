@@ -6,19 +6,21 @@ user-invocable: false
 
 # Python Code Mode
 
-Use Python when the useful answer is smaller than the raw output: a shortlist of callers, a join across tool results, a checked report. Decide what constitutes success **before** collecting data. For example, “show three likely callers” needs a bounded sample; “find every caller” requires complete coverage and a way to detect omissions.
+Use Python to summarize or join tool results. Decide first whether a bounded sample is sufficient or you need complete coverage.
 
 ## Pick the right surface
 
-`available_tools()` shows the current inventory; `tools()` lists Python bindings only. Names depend on this run, mode and project. Use `help("name")` for the actual signature, output schema and limits. Python does not require skill activation.
-
-```python
-help("read") if "read" in tools() else help()
-```
+`available_tools()` shows the current inventory; `tools()` lists Python bindings only. Names depend on this run, mode and project. Use `help("name")` for the actual signature, output schema and limits. Python itself needs no guide. For specialized work, activate the best matching skill natively first; if none fits, try offline `await skill_search(query="release notes")` when offered.
 
 - Await ordinary bindings with keyword arguments, e.g. `await glob(pattern="**/Cargo.toml", max_results=10)`. Special helpers have their own signatures: `read`, `grep` and `replace` are synchronous; `git`, `run` and `engine` are async where offered. Don't `await` a string or treat a pending call as its result.
 - Call native-only controls like `wait`, `worktree_merge` and `get_goal` directly when offered. A Python binding missing from this run isn't proof that the native control exists or is absent. Neither surface grants authority to bypass a refusal.
 - Monty has a restricted standard library, no direct network, subprocesses or third-party packages. Use authorized bindings for external effects. Paths refer to scoped files in the current checkout. Prefer approved editors for project changes; direct project writes are policy-gated. Generated deliverables go under `ARTIFACTS_DIR`. Reads and derived files carry privacy restrictions.
+
+## Use an active skill's tools
+
+When `skill_tool_search` is present, look for a relevant operation before writing a substitute. For example, `s = await skill_tool_search(query="notes")`. On a complete success inspect `s["data"]["tools"]` for the exact versioned `tool_name`, description, `input_schema` and `output_schema`. These IDs aren't Python bindings.
+
+Select a fitting `row`, check its effects and build minimal `args`. If offered and in scope, use `r = await skill_tool_call(tool_name=row["tool_name"], args=args)` and verify the result. Activation and discovery grant nothing. Manifest grants and individual calls require separate approval. Don't run a pack script to bypass missing access.
 
 ## Worked example — inventory then inspect
 

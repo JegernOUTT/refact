@@ -115,6 +115,7 @@ fn builtin_index(entry: &BuiltinSkillIndex) -> SkillIndex {
     SkillIndex {
         name: entry.id.to_owned(),
         description: entry.description.to_owned(),
+        when_to_use: None,
         argument_hint: None,
         user_invocable: false,
         disable_model_invocation: !matches!(entry.kind, BuiltinSkillKind::Capability),

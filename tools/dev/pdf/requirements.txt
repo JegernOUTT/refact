@@ -1,0 +1,7 @@
+pypdf==7.3.0
+pdfplumber==0.11.11
+reportlab==5.1.3
+pytesseract==0.3.13
+pdf2image==1.17.1
+pandas==3.1.2
+openpyxl==3.1.5

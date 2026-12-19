@@ -12,7 +12,9 @@ export function useSkillsStatus(chatId: string) {
   return {
     status: query.isError ? "unavailable" : data ? "ready" : "pending",
     skillsEnabled: data?.skills_enabled ?? false,
-    skillsAvailable: data?.skills_available ?? 0,
+    skillsAvailable: data?.skills_available,
+    skillsFreeSlots: data?.skills_free_slots,
+    skillsSlotLimit: data?.skills_slot_limit,
     skillsIncluded: data?.skills_included ?? noSkills,
     activeSkill: data?.active_skill ?? null,
     activeSkills:

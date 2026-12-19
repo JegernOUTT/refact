@@ -1906,7 +1906,7 @@ async fn commit_skill(
     promote_skill(&app, stage).await
 }
 
-/// Consumers must obtain human approval of this exact reviewed snapshot before calling.
+/// Manual clients approve this exact snapshot; Code Mode rechecks live policy before publication.
 /// Dropping the request cannot cancel a publication in progress.
 pub async fn promote_skill(
     app: &AppState,

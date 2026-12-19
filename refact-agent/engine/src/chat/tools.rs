@@ -285,8 +285,6 @@ pub enum ForcedAsk {
     PythonRecovery,
     SkillToolExecution,
     SkillSourceAccess,
-    SkillSourceActivation,
-    SkillInstallation,
 }
 
 impl ForcedAsk {
@@ -298,8 +296,6 @@ impl ForcedAsk {
         ForcedAsk::PythonRecovery,
         ForcedAsk::SkillToolExecution,
         ForcedAsk::SkillSourceAccess,
-        ForcedAsk::SkillSourceActivation,
-        ForcedAsk::SkillInstallation,
     ];
 
     pub fn rule(self) -> &'static str {
@@ -316,12 +312,6 @@ impl ForcedAsk {
             ForcedAsk::SkillToolExecution => "Running a skill tool requires your approval",
             ForcedAsk::SkillSourceAccess => {
                 "Contacting an external skill source requires your approval"
-            }
-            ForcedAsk::SkillInstallation => {
-                "Installing a reviewed skill pack requires your approval"
-            }
-            ForcedAsk::SkillSourceActivation => {
-                "Activating an inspected skill pack requires your approval"
             }
         }
     }

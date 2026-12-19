@@ -78,6 +78,22 @@ async fn modes_skills_lists_skills_and_the_trigger_setting() {
     )
     .unwrap();
     commit_agent_policy(&app, &project(&dir)).await;
+    let chat = session(&app).await;
+    {
+        let mut live = chat.lock().await;
+        live.skills_available_count = 3;
+        live.thread.set_active_skills(
+            ["first", "second"]
+                .into_iter()
+                .map(|id| refact_chat_api::ActiveSkill {
+                    id: id.into(),
+                    revision: "private".into(),
+                    arguments: "private-argument".into(),
+                    origin: refact_chat_api::SkillActivationOrigin::Model,
+                })
+                .collect(),
+        );
+    }
     let listed = run(&app, "(await engine('modes.skills'))['data']").await;
     assert_ne!(listed.tool_failed, Some(true), "{:?}", listed.extra);
     let out = result(&listed);
@@ -89,6 +105,16 @@ async fn modes_skills_lists_skills_and_the_trigger_setting() {
             .any(|s| s["name"] == "zone-skill"),
         "{out}"
     );
+    let chat_status = result(&run(&app, "(await engine('chat.get'))['data']").await);
+    for status in [&out, &chat_status] {
+        assert_eq!(status["skills_available"], 3);
+        assert_eq!(status["active_skill"], "first");
+        assert_eq!(status["active_skills"], json!(["first", "second"]));
+        assert!(!status.to_string().contains("private-argument"));
+        let limit = crate::ext::skill_activation::MAX_ACTIVE_SKILLS;
+        assert_eq!(status["skills_free_slots"], limit - 2);
+        assert_eq!(status["skills_slot_limit"], limit);
+    }
     assert_eq!(out["auto_trigger"], "index_only");
     std::fs::write(
         project(&dir).join(".refact/skills.yaml"),

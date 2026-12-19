@@ -219,6 +219,10 @@ pub struct EngineIdentityPayload {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ChatSkillsPayload {
     pub skills_available: usize,
+    #[serde(default)]
+    pub skills_free_slots: usize,
+    #[serde(default)]
+    pub skills_slot_limit: usize,
     pub skills_included: Vec<String>,
     pub skills_enabled: bool,
     pub active_skill: Option<String>,

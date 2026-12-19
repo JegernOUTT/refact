@@ -8056,6 +8056,8 @@ fn apply_external_delete_to_session(
     session.temporary_skills.clear();
     session.active_skill_instances.clear();
     session.skill_model_index.clear();
+    session.skills_available_count = 0;
+    session.skills_included.clear();
     session.tool_guide_mode = crate::ext::skills_context::SkillsAutoTrigger::Off;
     session.skill_load_diagnostics = Default::default();
     session.mcp_skill_index_servers.clear();
@@ -8120,6 +8122,8 @@ fn apply_loaded_external_update_to_session(
     session.temporary_skills.clear();
     session.active_skill_instances.clear();
     session.skill_model_index.clear();
+    session.skills_available_count = 0;
+    session.skills_included.clear();
     session.tool_guide_mode = crate::ext::skills_context::SkillsAutoTrigger::Off;
     session.skill_load_diagnostics = Default::default();
     session.mcp_skill_index_servers.clear();

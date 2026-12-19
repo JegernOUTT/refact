@@ -16,6 +16,7 @@ fn skills() -> [SkillIndex; 3] {
     .map(|description| SkillIndex {
         name: "review".into(),
         description: description.into(),
+        when_to_use: None,
         argument_hint: None,
         user_invocable: true,
         disable_model_invocation: false,

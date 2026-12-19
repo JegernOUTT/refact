@@ -1,6 +1,6 @@
 # Code Mode skill tools
 
-An active pack may declare tools in `tools.json` (the `refact_skills::tool_manifest` V1 format). An entrypoint is a bounded UTF-8 `.py` regular file. It receives `ARGS` as a typed JSON object, and its last expression supplies the JSON result. It has no shell, stdout, host filesystem, network, ambient environment, native helpers, or persistent interpreter state.
+An active pack may declare tools in `tools.json` (the `refact_skills::tool_manifest` V1 format). Declare the unqualified `id` in the manifest, e.g. `fiction/echo@v1`; the runtime adds the pack prefix. An entrypoint is a bounded UTF-8 `.py` regular file. It receives `ARGS` as a typed JSON object, and its last expression supplies the JSON result. It has no shell, stdout, host filesystem, network, ambient environment, native helpers, or persistent interpreter state.
 
 An eligible Code Mode run discovers the helpers via `tools()` and `help(name)`. Use `await skill_tool_search(query="title")` (or `query=""`) to get up to 16 entries in `result["data"]["tools"]`, with input and optional output schemas. Pass the exact ID, such as `vendor:library/fiction/echo@v1`, to `await skill_tool_call(tool_name=..., args={...})`. A hit is not a grant. Every invocation requires a person to approve it once. As with other Python host calls, denied calls raise `PermissionError` and invalid arguments raise `TypeError`; results and failures appear in the run's call records. There is no native registration or alias for either helper or any skill tool.
 
@@ -54,34 +54,32 @@ The source accepts public HTTPS Git (optional ref/path), direct ZIP or raw SKILL
 (defaulting to HTTPS only), and authorized workspace packs. Format is determined
 by bytes; an HTML page is not a skill. A standalone SKILL.md does not fetch links.
 
-`skill_install` takes the same selector, the exact inspected `candidate_id`, and
-`scope="local"` or `scope="global"`. It stages the complete selected pack and
-shows its review before asking a person to approve publication. First installs
-never overwrite; `replace=true` is an explicit replacement request. Install does
-not activate the pack or grant execution permission. See `ext/SKILL_REVIEW.md`
-for exact review and receipt semantics.
+Remote `skill_inspect` requires source approval. In contrast, the three Code Mode
+operations below act immediately, including their own source fetch, without a
+built-in approval step. Explicit mode `ask` and `deny` rules still apply.
+Source validation, policy, hooks, scope and candidate
+checks still apply. None grants permission to execute a tool.
 
-`skill_update(skill_id=…, scope="local" | "global")` uses only the installed
-receipt's canonical upstream. It reports missing tracking, unavailable source,
-current or pinned content, cancellation, or replacement. Remote access and
-whole-pack replacement require separate person approvals. The review includes
-obsolete paths; approving removes local edits without activating the replacement
-or granting tools. To change the tracked selector, use an explicit new install
-review rather than an update.
+- `skill_install(source=…, candidate_id=…, scope="local")` publishes the exact
+  inspected candidate. Keep the same selector, `git_ref` and `path`. Prefer local
+  scope; use `"global"` only for an intended user-wide install. First installs never
+  overwrite. Only pass `replace=True` for intentional whole-pack replacement.
+  Verify the winner with `skill_diagnose(name=…)`; activate separately.
+- `skill_update(skill_id=…, scope="local")` follows only the recorded upstream.
+  An available update replaces the entire pack, **including local edits**. Do not
+  use it to preview changes. Missing tracking, unavailable source, current and
+  pinned content do not install a replacement. For manual review use Extensions.
+- `skill_enable(source_or_candidate_id=…)` accepts a `catalog_id`, an exact candidate
+  ID from this chat's inspection, or a supported direct source. For multiple packs,
+  inspect and choose the exact candidate. This enables a temporary snapshot in
+  this chat without installing it.
 
-`skill_enable(source_or_candidate_id=…)` accepts a `catalog_id` from search,
-an exact candidate ID from this chat's inspection, or a supported direct source
-such as a pack URL from ordinary `web_search`. If a source contains multiple packs,
-inspect first and choose the exact candidate. Remote reads and activation have
-separate person-only approvals. The activation review binds the whole staged
-pack and its invocation settings. No installation or tool authority is granted.
-
-The chat's **Add skills to this chat** panel and active cards can independently authorize lazy tool
-discovery for a reviewed snapshot. Each `skill_tool_call` still requires its own
-person-only approval. Tool helpers become available on the next eligible Code
-Mode run, not by changing the catalog of the current run. **Save to project**
-reviews the destination separately and copies the same files without a refetch.
-Saving does not change the active pin, its lifetime, or its tool authorization.
+Open **Skills → Temporary skills** in the composer. **Allow tool discovery**
+authorizes the selected snapshot for the next eligible Code Mode run, not the
+current catalog. Each `skill_tool_call` still needs a separate person-only
+approval. **Review for project → Save to project** reviews the destination and
+copies the snapshot without refetching. Saving does not change the active pin,
+its lifetime or its tool authorization. See [staged review and receipts](../../../../../src/ext/SKILL_REVIEW.md).
 
 Marketplace clients use `POST /v1/skills/marketplace/inspect` and then
 `POST /v1/skills/marketplace/stage`; post only the approved `{stage_id,digest}`

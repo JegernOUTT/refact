@@ -24,7 +24,7 @@ use crate::wiring::integrations::mcp_skills::{self, RemoteSkill};
 use std::sync::Arc;
 use tokio::sync::Mutex;
 
-pub(crate) const MAX_ACTIVE_SKILLS: usize = 8;
+pub const MAX_ACTIVE_SKILLS: usize = 8;
 const MAX_ARGUMENT_BYTES: usize = 8192;
 const MAX_INSTRUCTION_BYTES: usize = 96 * 1024;
 
@@ -998,53 +998,66 @@ pub async fn refresh_chat_skills_for_generation(
     let resolution = if *mode == SkillsAutoTrigger::Off {
         None
     } else {
-        Some(super::skills::resolve_skills(&roots).await)
+        let mut resolution = super::skills::resolve_skills(&roots).await;
+        if let Err(error) = filter_skill_sources(app, remote_model, &mut resolution) {
+            resolution.winners.clear();
+            status.diagnostics.push(error);
+        }
+        Some(resolution)
     };
-    let mut indices = resolution
+    let text = message.as_deref().unwrap_or_default();
+    let eligible = resolution
         .as_ref()
-        .map(|resolution| resolution.indices())
+        .map(eligible_indices)
         .unwrap_or_default();
-    indices.retain(|index| !temporary_names.contains(&index.name));
-    let available = resolution
+    let (mut index, catalog) = resolution
         .as_ref()
-        .map(|resolution| resolution.available_indices())
+        .map(|resolution| render_catalog(resolution, &eligible, text))
         .unwrap_or_default();
-    status.available_count = available
-        .iter()
-        .filter(|s| !s.disable_model_invocation)
-        .count();
-    let (mut index, offered, omitted) = resolution.as_ref().map(local_catalog).unwrap_or_default();
+    status.available_count = catalog.offered.len();
     if let Some(resolution) = resolution
         .as_ref()
         .filter(|_| configured_startup && *mode == SkillsAutoTrigger::InjectFull)
     {
-        let text = message.as_deref().unwrap_or_default();
         let paths = scoped_paths(project, scope.as_ref(), text);
-        let mut matched: Vec<_> = resolution
-            .winners
-            .values()
-            .filter(|pack| {
-                !pack.full.index.disable_model_invocation
-                    && !temporary_names.contains(&pack.full.index.name)
-                    && paths.iter().any(|path| matches_path(&pack.full, path))
-            })
-            .map(|pack| pack.full.index.name.clone())
-            .take(2)
-            .collect();
-        for id in select_automatic_prompt_skills(&indices, text) {
-            if matched.len() < 2 && !matched.contains(&id) {
-                matched.push(id);
-            }
-        }
-        status.matched = matched.clone();
-        for id in matched {
-            if active.len() == MAX_ACTIVE_SKILLS
-                || active.iter().any(|skill| skill.pin.id == id)
-                || observed_pins.iter().flatten().any(|pin| pin.id == id)
+        let mut candidates = Vec::new();
+        for index in &eligible {
+            let id = &index.name;
+            let Some(pack) = resolution.winners.get(id) else {
+                continue;
+            };
+            if temporary_names.contains(id)
+                || requires_invocation(&pack.full, pack.full.context.as_deref() == Some("fork"))
             {
                 continue;
             }
-            if let Some(pack) = resolution.winners.get(&id) {
+            if paths.iter().any(|path| matches_path(&pack.full, path)) {
+                status.matched.push(id.clone());
+                if status.matched.len() == 2 {
+                    break;
+                }
+            } else {
+                candidates.push(index.clone());
+            }
+        }
+        if status.matched.len() < 2 {
+            let remaining = 2 - status.matched.len();
+            status.matched.extend(
+                select_automatic_prompt_skills(&candidates, text)
+                    .into_iter()
+                    .take(remaining),
+            );
+        }
+        for id in &status.matched {
+            if active.len() >= MAX_ACTIVE_SKILLS {
+                break;
+            }
+            if active.iter().any(|skill| skill.pin.id == *id)
+                || observed_pins.iter().flatten().any(|pin| pin.id == *id)
+            {
+                continue;
+            }
+            if let Some(pack) = resolution.winners.get(id) {
                 match activate_resolved(pack, Origin::Automatic, "", &thread.id, project).await {
                     Ok(skill) if skill.requires_invocation() => status.diagnostics.push(format!(
                         "{id}: extended skills require explicit activation or startup configuration"
@@ -1054,7 +1067,7 @@ pub async fn refresh_chat_skills_for_generation(
                         status
                             .diagnostics
                             .push(format!("{id}: {}", String::from(reason)));
-                        rejected.push((id, Origin::Automatic, reason));
+                        rejected.push((id.clone(), Origin::Automatic, reason));
                     }
                 }
             }
@@ -1074,7 +1087,6 @@ pub async fn refresh_chat_skills_for_generation(
                 }
                 mcp_index_servers.insert(skill.server_name().to_owned());
                 index.push_str(&format!("- `/{}`: {}\n", skill.id, description));
-                status.available_count += 1;
             }
         }
     }
@@ -1153,11 +1165,7 @@ pub async fn refresh_chat_skills_for_generation(
     for skill in &active {
         live.skill_load_diagnostics.activated(&skill.pin.id);
     }
-    live.skill_load_diagnostics.catalog = diagnostics::NoticeFacts {
-        offered,
-        omitted,
-        ..Default::default()
-    };
+    live.skill_load_diagnostics.catalog = catalog;
     live.skills_available_count = status.available_count;
     live.skill_model_index = index;
     live.tool_guide_mode = mode.clone();
@@ -1193,11 +1201,24 @@ pub async fn refresh_chat_skills_for_generation(
     }
 }
 
-/// Share local catalog accounting between ordinary refresh and installer discovery-only refresh.
-pub fn local_catalog(
-    resolution: &refact_skills::SkillResolution,
-) -> (String, Vec<String>, Vec<String>) {
-    let mut eligible: Vec<_> = resolution
+pub fn filter_skill_sources(
+    app: &AppState,
+    model: &str,
+    resolution: &mut refact_skills::SkillResolution,
+) -> Result<(), String> {
+    let filter = crate::privacy::filename_filter::committed(&app.gcx)?;
+    let destination = crate::privacy::records::provider_destination(model);
+    resolution.winners.retain(|_, pack| {
+        pack.path.to_str().is_some()
+            && filter
+                .audit(&app.gcx, &destination, [pack.path.as_path()])
+                .is_ok()
+    });
+    Ok(())
+}
+
+fn eligible_indices(resolution: &refact_skills::SkillResolution) -> Vec<refact_skills::SkillIndex> {
+    resolution
         .available_indices()
         .into_iter()
         .filter(|index| {
@@ -1208,19 +1229,59 @@ pub fn local_catalog(
                             && invocation_route(&pack.full).is_ok()
                     }))
         })
-        .collect();
-    if eligible.is_empty() {
+        .collect()
+}
+
+pub fn local_catalog(
+    resolution: &refact_skills::SkillResolution,
+) -> (String, diagnostics::NoticeFacts) {
+    render_catalog(resolution, &eligible_indices(resolution), "")
+}
+
+fn render_catalog(
+    resolution: &refact_skills::SkillResolution,
+    indices: &[refact_skills::SkillIndex],
+    text: &str,
+) -> (String, diagnostics::NoticeFacts) {
+    if indices.is_empty() {
         return Default::default();
     }
-    eligible.sort_by_key(|index| !matches!(index.source, CommandSource::BuiltinRefact));
-    let (text, offered) = super::skills_context::model_index_text(&eligible);
-    let omitted = eligible
+    let mut ordered: Vec<_> = indices.iter().collect();
+    ordered.sort_by_key(|index| !matches!(index.source, CommandSource::BuiltinRefact));
+    let (mut catalog, mut offered) = super::skills_context::model_index_text(&ordered);
+    // Reordering alone would send a second snapshot of every active body.
+    if offered.len() < ordered.len() && !text.is_empty() {
+        let relevant = select_automatic_prompt_skills(indices, text);
+        if relevant.iter().any(|id| !offered.contains(id)) {
+            ordered.sort_by_key(|index| {
+                relevant
+                    .iter()
+                    .position(|id| *id == index.name)
+                    .unwrap_or(usize::MAX)
+            });
+            (catalog, offered) = super::skills_context::model_index_text(&ordered);
+        }
+    }
+    let omitted = ordered
         .iter()
         .skip(offered.len())
         .take(diagnostics::MAX_CATALOG_OMISSIONS)
         .map(|index| index.name.clone())
         .collect();
-    (text, offered, omitted)
+    let sources = offered
+        .iter()
+        .filter_map(|id| resolution.winners.get(id))
+        .map(|pack| pack.path.clone())
+        .collect();
+    (
+        catalog,
+        diagnostics::NoticeFacts {
+            offered,
+            omitted,
+            sources,
+            ..Default::default()
+        },
+    )
 }
 
 fn scoped_paths(
@@ -1308,12 +1369,14 @@ pub(crate) fn next_skill_update_with_facts(
     if index.is_none() {
         facts.offered.clear();
         facts.omitted.clear();
+        facts.sources.clear();
     }
     // Startup is rendered in the system preamble (with mode variables expanded),
     // never in the generic skill snapshot. Only supplemental skill bodies go here.
     let has_startup = active
         .iter()
         .any(|skill| skill.pin.origin == Origin::BuiltinStartup);
+    let free = MAX_ACTIVE_SKILLS.saturating_sub(facts.active.len());
     let active = active
         .iter()
         .filter(|skill| skill.pin.origin != Origin::BuiltinStartup && skill.fork_agent.is_none());
@@ -1372,7 +1435,14 @@ pub(crate) fn next_skill_update_with_facts(
         text.push('\n');
     }
     if let Some(index) = index {
-        text.push_str("\n");
+        text.push_str(&format!("\nFree skill slots: {free}/{MAX_ACTIVE_SKILLS}. "));
+        if free == 0 {
+            text.push_str(
+                "All slots are occupied. Use active guidance; do not request new activations.\n",
+            );
+        } else {
+            text.push_str("Use the best match before starting each specialized phase.\n");
+        }
         text.push_str(index);
     }
     let provenance = serde_json::json!(remote_servers);
@@ -1380,6 +1450,10 @@ pub(crate) fn next_skill_update_with_facts(
     digest.update(text.as_bytes());
     if !remote_servers.is_empty() {
         digest.update(provenance.to_string().as_bytes());
+    }
+    for path in &facts.sources {
+        digest.update(path.as_os_str().as_encoded_bytes());
+        digest.update([0]);
     }
     let fingerprint = format!("{:x}", digest.finalize());
     if previous
@@ -1491,6 +1565,12 @@ mod tests {
             assert!(chat.apply_skill_activation(skill.clone()).unwrap());
             assert!(!chat.apply_skill_activation(skill).unwrap());
         }
+        assert_eq!(chat.free_skill_slots(), 0);
+        let notice = next_skill_update(&[], &chat.active_skill_instances, Some("index")).unwrap();
+        assert!(notice
+            .content
+            .content_text_only()
+            .contains("All slots are occupied"));
         let before = chat.thread.active_skills.clone();
         let error = chat.apply_skill_activation(activation).unwrap_err();
         assert!(
@@ -1860,6 +1940,30 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn skill_ranking_does_not_reissue_a_catalog_that_already_fits() {
+        let app = AppState::from_gcx(crate::global_context::tests::make_test_gcx().await).await;
+        let workspace = tempfile::tempdir().unwrap();
+        write_pack(
+            workspace.path(),
+            "release-notes",
+            "when_to_use: summarize changes",
+            "BODY",
+        );
+        let chat = insert_chat(&app, "stable-index", workspace.path()).await;
+        refresh_chat_skills(&app, &chat).await;
+        let first = {
+            let mut live = chat.lock().await;
+            let index = live.skill_model_index.clone();
+            live.add_message(ChatMessage::new("user".into(), "summarize changes".into()));
+            index
+        };
+        refresh_chat_skills(&app, &chat).await;
+        let live = chat.lock().await;
+        assert!(first.contains("release-notes"));
+        assert_eq!(live.skill_model_index, first);
+    }
+
+    #[tokio::test]
     async fn model_catalog_offers_shipped_capability_headers_without_activating_them() {
         const PYTHON: &str = "builtin:capability:refact-python-code-mode";
         const WORKFLOW: &str = "builtin:workflow:refact-workflow-task-planner";
@@ -1867,6 +1971,17 @@ mod tests {
         let workspace = tempfile::tempdir().unwrap();
         let root = workspace.path();
         write_pack(root, "workspace-guide", "", "LOCAL BODY SENTINEL");
+        write_pack(root, "blocked-shell", "shell: bash", "BLOCKED");
+        write_pack(
+            root,
+            "blocked-platform",
+            if cfg!(target_os = "linux") {
+                "metadata: {openclaw: {os: [darwin]}}"
+            } else {
+                "metadata: {openclaw: {os: [linux]}}"
+            },
+            "BLOCKED",
+        );
         write_pack(
             root,
             "manual-guide",
@@ -1876,7 +1991,17 @@ mod tests {
         for i in 0..64 {
             write_pack(root, &format!("z-guide-{i:02}"), "", "OTHER BODY");
         }
+        write_pack(
+            root,
+            "zz-last",
+            "when_to_use: compare rainfall forecasts",
+            "LAST BODY",
+        );
         let chat = insert_chat(&app, "capability-headers", root).await;
+        chat.lock().await.add_message(ChatMessage::new(
+            "user".into(),
+            "compare rainfall forecasts".into(),
+        ));
         refresh_chat_skills(&app, &chat).await;
         let offered = {
             let live = chat.lock().await;
@@ -1893,7 +2018,13 @@ mod tests {
             let text = update.content.content_text_only();
             assert!(text.contains(PYTHON) && text.contains("workspace-guide"));
             assert!(!text.contains(WORKFLOW) && !text.contains("manual-guide"));
+            assert!(!text.contains("blocked-shell") && !text.contains("blocked-platform"));
+            assert_eq!(live.skills_available_count, facts.offered.len());
+            assert_eq!(live.skills_available_count, text.matches("- **").count());
+            assert_eq!(live.free_skill_slots(), MAX_ACTIVE_SKILLS);
             assert!(!text.contains("## Active skill:") && !text.contains("LOCAL BODY SENTINEL"));
+            assert_eq!(facts.offered.first().map(String::as_str), Some("zz-last"));
+            assert!(!text.contains("LAST BODY"));
             assert!(facts.offered.iter().any(|id| id == "workspace-guide"));
             assert!(facts.omitted.iter().any(|id| id == "z-guide-63"));
             assert!(!text.contains("z-guide-63"));
@@ -1923,6 +2054,7 @@ mod tests {
         let live = chat.lock().await;
         assert!(live.skill_model_index.is_empty());
         assert!(live.skill_load_diagnostics.catalog.offered.is_empty());
+        assert_eq!(live.skills_available_count, 0);
     }
 
     #[tokio::test]
@@ -1963,6 +2095,7 @@ mod tests {
             refresh_chat_skills_with_startup(&app, &chat, route).await;
             let live = chat.lock().await;
             assert_eq!(ids(&live.thread), [expected]);
+            assert_eq!(live.free_skill_slots(), MAX_ACTIVE_SKILLS);
             assert_eq!(live.thread.mode, mode);
             assert!(startup_matches(route, &live.active_skill_instances));
             assert!(next_skill_update(&[], &live.active_skill_instances, None).is_none());
@@ -2228,6 +2361,50 @@ mod tests {
             scoped_paths(Some(workspace.path()), None, relative.to_str().unwrap()),
             vec![relative]
         );
+    }
+
+    #[tokio::test]
+    async fn skill_trigger_hints_reach_the_index_and_only_eligible_auto_matches_take_slots() {
+        let app = AppState::from_gcx(crate::global_context::tests::make_test_gcx().await).await;
+        let workspace = tempfile::tempdir().unwrap();
+        let root = workspace.path();
+        for (id, extra) in [
+            ("a-manual", "disable-model-invocation: true"),
+            ("b-blocked", "shell: bash"),
+            ("c-fork", "context: fork"),
+            ("d-release", ""),
+        ] {
+            write_pack(
+                root,
+                id,
+                &format!("when_to_use: summarize release notes\n{extra}"),
+                "BODY",
+            );
+        }
+        let chat = insert_chat(&app, "trigger-hints", root).await;
+        chat.lock().await.add_message(ChatMessage::new(
+            "user".into(),
+            "summarize release notes".into(),
+        ));
+        refresh_chat_skills(&app, &chat).await;
+        {
+            let live = chat.lock().await;
+            assert!(live.active_skill_instances.is_empty());
+            assert!(live.skill_model_index.contains("summarize release notes"));
+            assert!(!live.skill_model_index.contains("a-manual"));
+            assert!(!live.skill_model_index.contains("b-blocked"));
+        }
+        std::fs::write(
+            root.join(".refact/skills.yaml"),
+            "auto_trigger: inject_full\n",
+        )
+        .unwrap();
+        refresh_chat_skills(&app, &chat).await;
+        let live = chat.lock().await;
+        assert_eq!(ids(&live.thread), ["d-release"]);
+        assert_eq!(live.active_skill_instances[0].pin.origin, Origin::Automatic);
+        assert_eq!(live.free_skill_slots(), MAX_ACTIVE_SKILLS - 1);
+        assert!(live.pending_skill_invocation.is_none());
     }
 
     #[tokio::test]

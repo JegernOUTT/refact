@@ -27,7 +27,7 @@ pub fn functions() -> Vec<EngineFn> {
             summary: "This chat's parameters, state, goal counters and what is pending (queue, pauses, Python approvals).",
             class: EngineClass::Read,
             input: none,
-            output: || Some(json!({"type":"object","required":["chat_id","model","mode","state"],"properties":{"chat_id":{"type":"string"},"alias":{"type":"string"},"title":{"type":"string"},"model":{"type":"string"},"mode":{"type":"string"},"tool_use":{"type":"string"},"reasoning":{"type":"object"},"sampling":{"type":"object"},"context":{"type":"object"},"flags":{"type":"object"},"approvals":{"type":"object"},"recovery_policy":{"type":"object"},"recovery_policy_source":{"enum":["global","project","thread"]},"active_skill":{"type":"string"},"worktree":{"type":"object"},"parent_id":{"type":"string"},"root_chat_id":{"type":"string"},"link_type":{"type":"string"},"state":{"type":"string"},"paused":{"type":"boolean"},"pause_reasons":{"type":"array","items":{"type":"object","properties":{"type":{"type":"string"},"tool_name":{"type":"string"},"rule":{"type":"string"}}}},"error":{"type":"string"},"queue_size":{"type":"integer"},"goal":{"type":"object"},"python":{"type":"object","properties":{"runs":{"type":"integer"},"pending_approvals":{"type":"integer"}}}}})),
+            output: || Some(json!({"type":"object","required":["chat_id","model","mode","state"],"properties":{"chat_id":{"type":"string"},"alias":{"type":"string"},"title":{"type":"string"},"model":{"type":"string"},"mode":{"type":"string"},"tool_use":{"type":"string"},"reasoning":{"type":"object"},"sampling":{"type":"object"},"context":{"type":"object"},"flags":{"type":"object"},"approvals":{"type":"object"},"recovery_policy":{"type":"object"},"recovery_policy_source":{"enum":["global","project","thread"]},"active_skill":{"type":"string"},"active_skills":{"type":"array","items":{"type":"string"}},"skills_available":{"type":"integer"},"skills_free_slots":{"type":"integer"},"skills_slot_limit":{"type":"integer"},"worktree":{"type":"object"},"parent_id":{"type":"string"},"root_chat_id":{"type":"string"},"link_type":{"type":"string"},"state":{"type":"string"},"paused":{"type":"boolean"},"pause_reasons":{"type":"array","items":{"type":"object","properties":{"type":{"type":"string"},"tool_name":{"type":"string"},"rule":{"type":"string"}}}},"error":{"type":"string"},"queue_size":{"type":"integer"},"goal":{"type":"object"},"python":{"type":"object","properties":{"runs":{"type":"integer"},"pending_approvals":{"type":"integer"}}}}})),
             handler: get,
             preview: None,
             timeout: None,
@@ -343,11 +343,7 @@ fn get<'a>(
             "recovery_policy_source".into(),
             to_value(s.recovery_policy_source)?,
         );
-        opt(
-            &mut data,
-            "active_skill",
-            t.active_skill.clone().map(Value::from),
-        );
+        insert_skill_status(&mut data, &s);
         opt(
             &mut data,
             "worktree",
@@ -647,6 +643,35 @@ fn usage<'a>(
             format!("{prompt} prompt + {completion} completion tokens{cost}"),
         ))
     })
+}
+
+pub(super) fn insert_skill_status(
+    data: &mut Map<String, Value>,
+    session: &crate::chat::types::ChatSession,
+) {
+    let thread = &session.thread;
+    if let Some(primary) = thread.primary_skill() {
+        data.insert("active_skill".into(), json!(primary));
+    }
+    let ids: Vec<_> = thread
+        .active_skills
+        .iter()
+        .flatten()
+        .map(|pin| &pin.id)
+        .collect();
+    data.insert("active_skills".into(), json!(ids));
+    data.insert(
+        "skills_available".into(),
+        json!(session.skills_available_count),
+    );
+    data.insert(
+        "skills_free_slots".into(),
+        json!(session.free_skill_slots()),
+    );
+    data.insert(
+        "skills_slot_limit".into(),
+        json!(crate::ext::skill_activation::MAX_ACTIVE_SKILLS),
+    );
 }
 
 fn tools<'a>(

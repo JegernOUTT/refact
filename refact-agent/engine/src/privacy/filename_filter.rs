@@ -596,6 +596,17 @@ pub(crate) fn artifact_sources(message: &ChatMessage) -> impl Iterator<Item = &P
         .filter_map(|path| path.as_str().map(Path::new))
 }
 
+fn skill_sources(message: &ChatMessage) -> impl Iterator<Item = &Path> {
+    message
+        .extra
+        .get(refact_chat_api::skill_notice::NOTICE_FACTS)
+        .and_then(|facts| facts.get("sources"))
+        .and_then(|sources| sources.as_array())
+        .into_iter()
+        .flatten()
+        .filter_map(|path| path.as_str().map(Path::new))
+}
+
 pub(crate) fn context_file_paths(messages: &[ChatMessage]) -> impl Iterator<Item = &Path> {
     messages
         .iter()
@@ -606,6 +617,7 @@ pub(crate) fn context_file_paths(messages: &[ChatMessage]) -> impl Iterator<Item
         .flatten()
         .map(|file| Path::new(&file.file_name))
         .chain(messages.iter().flat_map(artifact_sources))
+        .chain(messages.iter().flat_map(skill_sources))
 }
 
 pub fn check_path(gcx: &SharedGlobalContext, model: &str, path: &Path) -> Result<(), String> {
@@ -775,7 +787,7 @@ pub(crate) fn redact_chat_context(
     let mut compiled = None;
     for message in messages.iter_mut() {
         let mut denied = false;
-        for path in artifact_sources(message) {
+        for path in artifact_sources(message).chain(skill_sources(message)) {
             match snapshot.audit_path(gcx, &destination, path, &mut compiled) {
                 Ok(()) => (),
                 Err(PathCheckError::Denied(_) | PathCheckError::Refused(_)) => {
@@ -786,8 +798,14 @@ pub(crate) fn redact_chat_context(
             }
         }
         if denied {
-            message.content =
-                ChatContent::SimpleText("Privacy rules withheld this result artifact.".into());
+            use refact_chat_api::skill_notice;
+            let notice = if message.extra.remove(skill_notice::NOTICE_FACTS).is_some() {
+                message.extra.remove(skill_notice::SNAPSHOT);
+                "Privacy rules withheld this skill update."
+            } else {
+                "Privacy rules withheld this result artifact."
+            };
+            message.content = ChatContent::SimpleText(notice.into());
             message.extra.remove("result_artifact");
             message.extra.remove("result_references");
             message.extra.remove("result_sources");

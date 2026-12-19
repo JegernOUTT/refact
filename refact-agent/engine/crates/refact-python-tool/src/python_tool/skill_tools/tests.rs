@@ -72,6 +72,10 @@ async fn pack(
 }
 
 async fn await_ask(app: &AppState, name: &str) -> String {
+    pending_request(app, name, true).await
+}
+
+async fn pending_request(app: &AppState, name: &str, needs_person: bool) -> String {
     let session = app.chat.sessions.committed_session(CHAT).unwrap();
     tokio::time::timeout(Duration::from_secs(8), async {
         loop {
@@ -83,14 +87,14 @@ async fn await_ask(app: &AppState, name: &str) -> String {
                 .iter()
                 .find(|request| request.tool_name == name)
             {
-                assert!(request.needs_person);
+                assert_eq!(request.needs_person, needs_person);
                 return request.request_id.clone();
             }
             tokio::time::sleep(Duration::from_millis(10)).await;
         }
     })
     .await
-    .expect("expected a human approval request")
+    .expect("expected a pending approval request")
 }
 
 async fn decision(app: &AppState, name: &str, kind: Decision) {
@@ -109,6 +113,16 @@ fn launch(
 ) -> tokio::task::JoinHandle<Vec<crate::call_validation::ChatMessage>> {
     let app = app.clone();
     tokio::spawn(async move { execute(app, &[call(id, &code, false)]).await })
+}
+
+async fn without_approval(app: &AppState, id: &str, code: &str, expected: &str) {
+    let messages = tokio::time::timeout(
+        Duration::from_secs(15),
+        execute(app.clone(), &[call(id, code, false)]),
+    )
+    .await
+    .expect("pack management must complete without an approval decision");
+    payload(&messages, expected);
 }
 
 fn payload(messages: &[crate::call_validation::ChatMessage], expected: &str) {
@@ -436,6 +450,65 @@ async fn skill_tools_child_and_forged_native_are_closed() {
 }
 
 #[tokio::test]
+async fn skill_management_respects_explicit_mode_ask_and_deny() {
+    use crate::yaml_configs::customization_registry::{
+        commit_project_registry, invalidate_all_registry_caches,
+    };
+    let (dir, app, _) = fixture().await;
+    let app = with_tools(app);
+    let project = dir.path().join("project");
+    let modes = project.join(".refact/modes");
+    fs::create_dir_all(&modes).unwrap();
+    fs::write(modes.join("skill_policy.yaml"), "schema_version: 1\nid: skill_policy\ntools: [python]\ntool_confirm:\n  rules:\n    - match: python\n      action: auto\n    - match: skill_update\n      action: deny\n    - match: skill_enable\n      action: ask\n").unwrap();
+    invalidate_all_registry_caches(app.gcx.clone()).await;
+    commit_project_registry(&app.gcx, &project).await;
+    let session = app.chat.sessions.committed_session(CHAT).unwrap();
+    {
+        let mut live = session.lock().await;
+        live.thread.mode = "skill_policy".into();
+        live.thread.code_mode_enabled = Some(true);
+        live.thread.auto_approve_dangerous_commands = false;
+        live.thread.autonomous_no_confirm = false;
+    }
+    fs::create_dir_all(project.join("packs/notes")).unwrap();
+    fs::write(
+        project.join("packs/notes/SKILL.md"),
+        "---\nname: notes\ndescription: Prepare notes\n---\nBody",
+    )
+    .unwrap();
+    let mut run = launch(
+        &app,
+        "skill-policy",
+        r#"
+try:
+    await skill_update(skill_id='notes', scope='local')
+    assert False, 'an explicit deny must refuse before checking for a receipt'
+except PermissionError:
+    pass
+try:
+    await skill_enable(source='packs/notes')
+    assert False, 'mode approval was denied'
+except PermissionError:
+    pass
+'policy-respected'
+"#
+        .into(),
+    );
+    let id = tokio::select! {
+        done = &mut run => panic!("mode ask did not pause: {done:?}"),
+        id = pending_request(&app, "skill_enable", false) => id,
+    };
+    assert!(session.lock().await.active_skill_instances.is_empty());
+    app.python_tool
+        .approvals
+        .decide(&app, CHAT, &id, Decision::Deny)
+        .await
+        .unwrap();
+    payload(&run.await.unwrap(), "policy-respected");
+    assert!(session.lock().await.active_skill_instances.is_empty());
+}
+
+#[tokio::test]
 async fn skill_source_discovery_without_active_skill_tools() {
     use crate::ext::extensions_marketplace as market;
 
@@ -558,14 +631,7 @@ assert a['data']['revision'] == candidate['revision']
 assert not a['data']['tools_authorized'] and 'skill_tool_call' not in tools()
 'activation-ok'
 "#;
-    let mut handle = launch(&app, "activate-source", script.into());
-    tokio::select! {
-        result = &mut handle => panic!("Enable completed without review: {:?}", result.unwrap()),
-        _ = await_ask(&app, "skill_enable") => (),
-    }
-    assert!(session.lock().await.active_skill_instances.is_empty());
-    decision(&app, "skill_enable", Decision::AllowOnce).await;
-    payload(&handle.await.unwrap(), "activation-ok");
+    without_approval(&app, "activate-source", script, "activation-ok").await;
     skill_activation::refresh_chat_skills(&app, &session).await;
     let live = session.lock().await;
     let activation = live
@@ -594,7 +660,7 @@ assert not a['data']['tools_authorized'] and 'skill_tool_call' not in tools()
 }
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 #[tokio::test]
-async fn skill_update_requires_a_person_and_preserves_active_instructions() {
+async fn skill_update_without_approval_preserves_active_instructions() {
     use crate::ext::extensions_marketplace::{self as market, ApproveSkillRequest, StageSkillRequest};
     use refact_skills::pack_source::INSTALL_RECEIPT_FILE;
     let (dir, app, _) = fixture().await;
@@ -649,11 +715,9 @@ assert (await skill_update(skill_id='library-a', scope='local'))['data']['status
     fs::remove_file(source.join("echo.py")).unwrap();
     let upstream = "---\nname: library-a\ndescription: Updated title fixture\n---\nReview a title.";
     fs::write(source.join("SKILL.md"), upstream).unwrap();
-    fs::write(target.join("local-note.md"), "discard only if approved").unwrap();
+    fs::write(target.join("local-note.md"), "obsolete local file").unwrap();
     fs::create_dir(target.join("empty-local-directory")).unwrap();
     let code = r#"
-r = await skill_update(skill_id='library-a', scope='local')
-assert r['data']['status'] == 'cancelled'
 r = await skill_update(skill_id='library-a', scope='local')
 assert r['data']['status'] == 'updated'
 s = await skill_tool_search(query='echo')
@@ -663,33 +727,8 @@ assert s['data']['tools'] == []
     // Simulate the enclosing admitted generation, including another refresh after
     // the tool call, as happens before the next provider request of the same turn.
     session.lock().await.turn_depth = 1;
-    let mut update = launch(&app, "skill-update-replace", code.into());
-    let denied = tokio::select! {
-        result = &mut update => panic!("Update ended before approval: {:?}", result.unwrap()),
-        ask = await_ask(&app, "skill_update") => ask,
-    };
-    app.python_tool
-        .approvals
-        .decide(&app, CHAT, &denied, Decision::Deny)
-        .await
-        .unwrap();
-    let approved = tokio::select! {
-        result = &mut update => panic!("Update ended before approval: {:?}", result.unwrap()),
-        ask = await_ask(&app, "skill_update") => ask,
-    };
     assert!(!grant.is_cancelled());
-    assert_eq!(
-        fs::read(target.join(INSTALL_RECEIPT_FILE)).unwrap(),
-        old_receipt
-    );
-    assert!(target.join("local-note.md").exists());
-    fs::write(source.join("SKILL.md"), "changed after staging").unwrap();
-    app.python_tool
-        .approvals
-        .decide(&app, CHAT, &approved, Decision::AllowOnce)
-        .await
-        .unwrap();
-    payload(&update.await.unwrap(), "update-ok");
+    without_approval(&app, "skill-update-replace", code, "update-ok").await;
     assert_eq!(
         fs::read_to_string(target.join("SKILL.md")).unwrap(),
         upstream
@@ -735,7 +774,7 @@ assert s['data']['tools'] == []
 }
 
 #[tokio::test]
-async fn skill_install_requires_person_and_keeps_activation_separate() {
+async fn skill_install_without_approval_keeps_activation_separate() {
     let (dir, app, _) = fixture().await;
     let app = with_tools(app);
     let session = app.chat.sessions.committed_session(CHAT).unwrap();
@@ -768,44 +807,23 @@ i = await skill_inspect(source='packs')
 assert len(i['data']['results']) == 2
 p = [x for x in i['data']['results'] if x['name'] == 'meeting-review'][0]
 try:
-    await skill_install(source='packs', candidate_id=p['candidate_id'], scope='local')
-    assert False
-except PermissionError:
-    pass
+    await skill_install(source='packs', candidate_id='pack1_' + '0' * 64, scope='local')
+    assert False, 'a stale candidate must not publish'
+except RuntimeError as e:
+    assert 'candidate does not match' in str(e), str(e)
 r = await skill_install(source='packs', candidate_id=p['candidate_id'], scope='local')
 assert r['data']['installed'] and not r['data']['activated'] and r['data']['revision'] == p['revision']
+try:
+    await skill_install(source='packs', candidate_id=p['candidate_id'], scope='local')
+    assert False, 'existing installs require explicit replacement'
+except RuntimeError as e:
+    assert 'destination already exists' in str(e), str(e)
 s = await skill_search(query='meeting-review')
 assert any(x['name'] == 'meeting-review' and x['installed'] for x in s['data']['results'])
 'install-ok'
 "#;
-    let mut install = launch(&app, "install-snapshot", code.into());
-    let first = tokio::select! {
-        result = &mut install => panic!("Install ended before first approval: {:?}", result.unwrap()),
-        ask = await_ask(&app, "skill_install") => ask,
-    };
-    app.python_tool
-        .approvals
-        .decide(&app, CHAT, &first, Decision::Deny)
-        .await
-        .unwrap();
-    let ask = tokio::select! {
-        result = &mut install => panic!("Install ended before second approval: {:?}", result.unwrap()),
-        ask = await_ask(&app, "skill_install") => ask,
-    };
     assert!(!target.exists());
-    assert_eq!(
-        app.integrations
-            .ext_cache_generation
-            .load(std::sync::atomic::Ordering::Relaxed),
-        generation
-    );
-    fs::write(source.join("references/example.md"), "mutated after review").unwrap();
-    app.python_tool
-        .approvals
-        .decide(&app, CHAT, &ask, Decision::AllowOnce)
-        .await
-        .unwrap();
-    payload(&install.await.unwrap(), "install-ok");
+    without_approval(&app, "install-snapshot", code, "install-ok").await;
     assert_eq!(
         fs::read_to_string(target.join("references/example.md")).unwrap(),
         "approved companion"
@@ -823,20 +841,13 @@ assert any(x['name'] == 'meeting-review' and x['installed'] for x in s['data']['
             .load(std::sync::atomic::Ordering::Relaxed)
             > generation
     );
-    let activation = launch(&app, "activate-installed", r#"
+    let code = r#"
 i = await skill_inspect(source='.refact/skills/meeting-review')
 a = await skill_enable(source='.refact/skills/meeting-review', candidate_id=i['data']['results'][0]['candidate_id'])
 assert a['data']['scope'] == 'chat'
 'activation-is-separate'
-"#.into());
-    let ask = await_ask(&app, "skill_enable").await;
-    assert!(session.lock().await.active_skill_instances.is_empty());
-    app.python_tool
-        .approvals
-        .decide(&app, CHAT, &ask, Decision::AllowOnce)
-        .await
-        .unwrap();
-    payload(&activation.await.unwrap(), "activation-is-separate");
+"#;
+    without_approval(&app, "activate-installed", code, "activation-is-separate").await;
     assert!(!session.lock().await.active_skill_instances.is_empty());
 }
 
@@ -882,23 +893,9 @@ async fn skill_enable_composes_with_builtin_and_saves_exact_snapshot() {
     fs::write(source.join("tools.json"), json!({"schema_version":1,"tools":[{"id":"fiction/echo@v1","description":"Echo a title","entrypoint":"echo.py","input_schema":schema,"output_schema":schema,"limits":{"timeout_ms":3000,"max_input_bytes":256,"max_output_bytes":256}}]}).to_string()).unwrap();
     fs::write(source.join("echo.py"), "ARGS").unwrap();
     let code = "i = await skill_inspect(source='draft-pack')\na = await skill_enable(source_or_candidate_id=i['data']['results'][0]['candidate_id'])\nassert a['data']['scope'] == 'chat' and not a['data']['saved']\n'enabled'";
-    let mut job = launch(&app, "enable-direct", code.into());
-    let ask = tokio::select! {
-        messages = &mut job => panic!("Enable ended before review: {:?}", messages.unwrap()),
-        ask = await_ask(&app, "skill_enable") => ask,
-    };
     assert_eq!(session.lock().await.active_skill_instances.len(), 1);
-    assert_eq!(
-        session.lock().await.active_skill_instances[0].pin.id,
-        BUILTIN
-    );
+    without_approval(&app, "enable-direct", code, "enabled").await;
     fs::write(source.join("companion.md"), "source changed after review").unwrap();
-    app.python_tool
-        .approvals
-        .decide(&app, CHAT, &ask, Decision::AllowOnce)
-        .await
-        .unwrap();
-    payload(&job.await.unwrap(), "enabled");
     assert!(!project.join(".refact/skills").exists());
     assert!(!app.paths.config_dir.join("skills/temporary-notes").exists());
     let first = serde_json::to_value(&temp::list_for_user(&app, CHAT).await.unwrap()[0]).unwrap();

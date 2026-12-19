@@ -25,7 +25,7 @@ use super::{extensions_marketplace as market, skill_catalogs};
 pub struct SourceContext<'a> {
     pub app: &'a AppState,
     pub project: &'a Path,
-    /// Set only after a person explicitly approved this exact source operation.
+    /// Whether this caller permits a remote read under the normal transport policy.
     pub network: bool,
     /// Provider-destination audit for a model-visible workspace path.
     pub model: Option<&'a str>,
@@ -534,7 +534,7 @@ async fn marketplace_definition(
     Ok(definition)
 }
 
-/// Used for a distinct source-read approval. No transport or credentials are consulted here.
+/// Classify the tracked locator without consulting transport or credentials.
 pub(super) fn tracked_network_source(selector: &RequestedSelector) -> Option<&str> {
     match selector {
         RequestedSelector::Git {

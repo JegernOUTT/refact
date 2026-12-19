@@ -86,10 +86,14 @@ ordinary Python binding generation, not guaranteed to be shown in every chat.
 | [refact-shell-processes](refact-shell-processes/SKILL.md) | `run` |
 | [refact-engine-operations](refact-engine-operations/SKILL.md) | `engine` |
 | [refact-integrations-models](refact-integrations-models/SKILL.md) | `mcp_search`, `mcp_call` |
+| [refact-skill-authoring](refact-skill-authoring/SKILL.md) | `skill_search`, `skill_inspect`, `skill_diagnose`, `skill_enable`, `skill_install`, `skill_update`, `skill_tool_search`, `skill_tool_call` |
 
 `run` needs `shell`; `llm` depends on settings and budget; `engine` depends on
 settings and authority; the MCP helpers need lazy MCP and its proxy authority.
 The Python `mcp_call` helper and native `mcp_call` have different dispatch surfaces.
+Skill discovery and management need eligible Code Mode. `skill_enable`, `skill_install`
+and `skill_update` act without a built-in prompt; remote inspection and explicit
+network search still ask. Manifest tools require a separate grant and one approval per call.
 
 | Guide | Production engine registry areas |
 |---|---|

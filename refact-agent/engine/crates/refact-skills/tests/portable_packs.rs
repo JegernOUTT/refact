@@ -55,6 +55,14 @@ async fn resolves_foreign_fixtures_preserving_yaml_and_companion_files() {
     );
     let explain = &resolution.winners["explain-code"].full;
     assert_eq!(
+        explain.index.description,
+        "Explain code with diagrams and analogies."
+    );
+    assert_eq!(
+        explain.index.when_to_use.as_deref(),
+        Some("When a reader asks what a piece of code does.")
+    );
+    assert_eq!(
         explain.allowed_tools,
         ["Read", "Bash(git log:*)", "Grep(foo, bar)"]
     );

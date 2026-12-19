@@ -5693,6 +5693,7 @@ async fn run_llm_generation_with_progress(
     if let Some(hook) = preamble_hooks::at(&chat_id, preamble_hooks::Point::AfterPrepare) {
         hook().await;
     }
+    let skill_observation = ProviderObservation::from_request(skill_binding, &prepared.llm_request);
     let mut verified_identity = identity_now;
     let (history_revision, history_len) = loop {
         let mut session = session_arc.lock().await;
@@ -5720,6 +5721,14 @@ async fn run_llm_generation_with_progress(
                     .to_string()
                     .into(),
             );
+        }
+        let offered = skill_observation.offered_count();
+        if session.skills_available_count != offered {
+            session.skills_available_count = offered;
+            if let Some(status) = &mut session.thread.skills_status {
+                status.available_count = offered;
+            }
+            session.emit_skill_projection();
         }
         if let Some(update) = skill_update {
             if let Some(message) = prepared
@@ -5760,7 +5769,6 @@ async fn run_llm_generation_with_progress(
         break (session.ui_history_revision.clone(), session.messages.len());
     };
 
-    let skill_observation = ProviderObservation::from_request(skill_binding, &prepared.llm_request);
     check_aborted_before_stream(&abort_flag)?;
     let provider_governance =
         governance
@@ -8207,6 +8215,70 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn skill_catalog_respects_filename_privacy_on_offer_and_replay() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().join("project");
+        for (name, hint) in [
+            ("public-notes", "VISIBLE-HINT"),
+            ("private-notes", "WITHHELD-HINT"),
+        ] {
+            let dir = root.join(".refact/skills").join(name);
+            std::fs::create_dir_all(&dir).unwrap();
+            std::fs::write(dir.join("SKILL.md"), format!("---\nname: {name}\ndescription: {name} description\nwhen_to_use: {hint}\n---\nBODY")).unwrap();
+        }
+        let gcx = crate::global_context::tests::make_test_gcx_with_dirs(
+            temp.path().join("cache"),
+            temp.path().join("config"),
+        )
+        .await;
+        *gcx.documents_state.workspace_folders.lock().unwrap() = vec![root.clone()];
+        let app = AppState::from_gcx(gcx.clone()).await;
+        let set_policy = |pattern: &str| {
+            gcx.privacy_policy_load.write().unwrap().policy =
+                Arc::new(refact_privacy::PrivacyPolicy {
+                    enabled: Some(true),
+                    blocked: vec![pattern.to_owned()],
+                    ..Default::default()
+                });
+            crate::privacy::publish_test_filename_inputs(&gcx);
+        };
+        set_policy("**/private-notes/SKILL.md");
+        let provider = workflow_test_provider(&app, true).await;
+        crate::yaml_configs::customization_registry::commit_project_registry(&gcx, &root).await;
+        let session = crate::chat::get_or_create_session_with_trajectory(
+            app.clone(),
+            &app.chat.sessions,
+            "private-index",
+        )
+        .await
+        .unwrap();
+        {
+            let mut live = session.lock().await;
+            live.thread.mode = "agent".into();
+            live.thread.model = "test/review-iteration".into();
+            live.thread.include_project_info = false;
+            live.thread.auto_compact_enabled = Some(false);
+            live.thread.is_title_generated = true;
+            live.add_message(crate::chat::prompts::base_system_message());
+            live.add_message(make_user_msg("Draft a newsletter"));
+        }
+        let wire = run_workflow_first_iteration(&app, &session, provider).await;
+        assert!(wire.contains("VISIBLE-HINT"));
+        assert!(!wire.contains("WITHHELD-HINT") && !wire.contains("private-notes"));
+        assert!(!wire.contains("public-notes/SKILL.md"));
+        let mut history = session.lock().await.messages.clone();
+        crate::chat::trajectory_ops::sanitize_messages_for_model_switch(&mut history);
+        set_policy("**/public-notes/SKILL.md");
+        use crate::privacy::filename_filter::{check_messages, redact_chat_context};
+        assert!(check_messages(&gcx, &history, "test/other").is_err());
+        redact_chat_context(&gcx, &mut history, "test/other").unwrap();
+        assert!(!history
+            .iter()
+            .any(|msg| msg.content.content_text_only().contains("VISIBLE-HINT")));
+        check_messages(&gcx, &history, "test/other").unwrap();
+    }
+
+    #[tokio::test]
     async fn skill_catalog_on_first_agent_request_requires_provider_tools() {
         check_first_agent_request(true, true, None).await;
         check_first_agent_request(false, true, None).await;
@@ -8357,6 +8429,11 @@ mod tests {
             "show(rows,",
             "mcp_search(query=",
             "engine.chat.tools",
+            "skill_search(query=",
+            "skill_install",
+            "skill_enable",
+            "skill_tool_search(query=",
+            "skill_tool_call(tool_name=",
         ] {
             assert!(
                 request.contains(example),
@@ -8376,6 +8453,11 @@ mod tests {
         assert!(!request.contains("### Reading Code Mode results"));
         let live = session.lock().await;
         assert_eq!(live.thread.primary_skill(), None);
+        assert_eq!(live.skills_available_count > 0, expect_catalog);
+        assert_eq!(
+            live.thread.skills_status.as_ref().unwrap().available_count,
+            live.skills_available_count
+        );
     }
 
     #[tokio::test]

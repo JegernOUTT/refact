@@ -17,7 +17,7 @@ use super::{
 use crate::{
     ext::{
         config_dirs::get_skill_roots,
-        skill_catalogs, skill_review, skill_update,
+        skill_catalogs, skill_update,
         skill_sources::{self, SourceContext},
     },
     chat::tools::ForcedAsk,
@@ -52,8 +52,20 @@ impl NestedDispatcher {
     ) -> Result<Value, Error> {
         let c = &self.config;
         let live = self.live_skill_authority().await?;
-        self.skill_discovery_policy(&live, function, kwargs, call_id)
+        let mode_ask = self
+            .skill_discovery_policy(&live, function, kwargs, call_id)
             .await?;
+        if mode_ask {
+            self.request_skill_approval(
+                function,
+                call_id,
+                kwargs,
+                format!("{function}: this action may fetch and apply a skill pack"),
+                "Mode policy requires confirmation",
+                approval,
+            )
+            .await?;
+        }
         let scope = ExecutionScope::from_thread(&live.1);
         if function == SKILL_DIAGNOSE {
             let id = kwargs["name"].as_str().ok_or(Error::InputSchema)?;
@@ -78,7 +90,7 @@ impl NestedDispatcher {
         };
         if function == SKILL_UPDATE {
             return self
-                .update_skill(kwargs, call_id, approval, &live, scope.as_ref(), project)
+                .update_skill(kwargs, &live, scope.as_ref(), project, mode_ask)
                 .await;
         }
         let offset = kwargs["offset"].as_u64().unwrap_or(0) as usize;
@@ -98,14 +110,14 @@ impl NestedDispatcher {
             if let Some(provider) = provider {
                 match refact_skills::catalog_service::provider_needs_network(provider) {
                     Some(true) => {
-                        self.approve_skill_source(
+                        self.request_skill_approval(
                             function,
                             call_id,
                             kwargs,
                             format!(
                                 "Provider: {provider}\nOnly this keyword query is sent: {query}"
                             ),
-                            ForcedAsk::SkillSourceAccess,
+                            ForcedAsk::SkillSourceAccess.rule(),
                             approval,
                         )
                         .await?
@@ -285,22 +297,24 @@ impl NestedDispatcher {
         let input = skill_sources::parse(&c.app, source.clone())
             .await
             .map_err(source_error)?;
-        let network = if let Some(url) = input.source.remote_url() {
+        let network = input.source.remote_url().is_some();
+        if let Some(url) = input
+            .source
+            .remote_url()
+            .filter(|_| function == SKILL_INSPECT)
+        {
             let mut displayed = url.clone();
             displayed.set_query(None);
-            self.approve_skill_source(
+            self.request_skill_approval(
                 function,
                 call_id,
                 kwargs,
                 format!("Read skill pack from {displayed}; no chat or repository context is sent"),
-                ForcedAsk::SkillSourceAccess,
+                ForcedAsk::SkillSourceAccess.rule(),
                 approval,
             )
             .await?;
-            true
-        } else {
-            false
-        };
+        }
         let mut resolved = SourceContext {
             app: &c.app,
             project,
@@ -340,20 +354,7 @@ impl NestedDispatcher {
             )
             .await
             .map_err(Error::Source)?;
-            let preview = skill_review::install_preview(&review).map_err(Error::Source)?;
-            self.approve_skill_source(
-                function,
-                call_id,
-                kwargs,
-                preview,
-                ForcedAsk::SkillInstallation,
-                approval,
-            )
-            .await?;
-            let latest = self.live_skill_authority().await?;
-            if latest.2 != live.2 || ExecutionScope::from_thread(&latest.1) != scope {
-                return Err(Error::Stale);
-            }
+            let latest = self.recheck_skill_change(&live, function, mode_ask).await?;
             let installed = crate::ext::extensions_marketplace::promote_skill(&c.app, stage)
                 .await
                 .map_err(Error::Source)?;
@@ -382,24 +383,11 @@ impl NestedDispatcher {
             )
             .await
             .map_err(Error::Source)?;
-            let preview =
-                skill_review::activation_preview(&prepared.review).map_err(Error::Source)?;
-            self.approve_skill_source(
-                function,
-                call_id,
-                kwargs,
-                preview,
-                ForcedAsk::SkillSourceActivation,
-                approval,
-            )
-            .await?;
-            let latest = self.live_skill_authority().await?;
-            if !std::sync::Arc::ptr_eq(&latest.0, &live.0)
-                || ExecutionScope::from_thread(&latest.1) != scope
-                || temporary_skills::chat_project(&latest.0, scope.as_ref())
-                    .await
-                    .map_err(Error::Source)?
-                    != project
+            let latest = self.recheck_skill_change(&live, function, mode_ask).await?;
+            if temporary_skills::chat_project(&latest.0, scope.as_ref())
+                .await
+                .map_err(Error::Source)?
+                != project
             {
                 return Err(Error::Stale);
             }
@@ -470,11 +458,10 @@ impl NestedDispatcher {
     async fn update_skill(
         &self,
         kwargs: &Value,
-        call_id: &str,
-        approval: &mut PythonCallApproval,
         live: &Live,
         scope: Option<&ExecutionScope>,
         project: &std::path::Path,
+        mode_ask: bool,
     ) -> Result<Value, Error> {
         use crate::ext::extensions_marketplace::ApproveSkillRequest;
         use skill_update::UpdateStatus as Status;
@@ -486,19 +473,7 @@ impl NestedDispatcher {
         else {
             return Ok(json!(Status::NoTrackedSource));
         };
-        let network = if let Some(source) = target.remote_source() {
-            match self.approve_skill_source(
-                SKILL_UPDATE, call_id, kwargs,
-                format!("Read tracked skill pack from {source}; no chat or repository context is sent"),
-                ForcedAsk::SkillSourceAccess, approval,
-            ).await {
-                Ok(()) => true,
-                Err(Error::Cancelled | Error::Denied(_)) => return Ok(json!(Status::Cancelled)),
-                Err(e) => return Err(e),
-            }
-        } else {
-            false
-        };
+        let network = target.remote_source().is_some();
         let staged = target
             .stage(SourceContext {
                 app: &c.app,
@@ -519,43 +494,43 @@ impl NestedDispatcher {
             stage_id,
             digest: review.report.digest.clone(),
         };
-        let preview = match skill_review::update_preview(&review) {
-            Ok(preview) => preview,
-            Err(e) => {
-                let _ = skill_update::decide(&c.app, decision, false).await;
-                return Err(Error::Source(e));
-            }
-        };
-        if let Err(error) = self
-            .approve_skill_source(
-                SKILL_UPDATE,
-                call_id,
-                kwargs,
-                preview,
-                ForcedAsk::SkillInstallation,
-                approval,
-            )
+        let latest = match self
+            .recheck_skill_change(live, SKILL_UPDATE, mode_ask)
             .await
         {
-            let _ = skill_update::decide(&c.app, decision, false).await;
-            return match error {
-                Error::Cancelled | Error::Denied(_) => Ok(json!(Status::Cancelled)),
-                other => Err(other),
-            };
-        }
-        let latest = self.live_skill_authority().await?;
-        if latest.2 != live.2
-            || ExecutionScope::from_thread(&latest.1).as_ref() != scope
-            || latest.1.model != live.1.model
-        {
-            let _ = skill_update::decide(&c.app, decision, false).await;
-            return Err(Error::Stale);
-        }
+            Ok(latest) => latest,
+            Err(error) => {
+                skill_update::decide(&c.app, decision, false)
+                    .await
+                    .map_err(Error::Source)?;
+                return Err(error);
+            }
+        };
         let result = skill_update::decide(&c.app, decision, true)
             .await
             .map_err(Error::Source)?;
         self.refresh_installed_discovery(&latest, scope).await;
         Ok(json!(result))
+    }
+
+    async fn recheck_skill_change(
+        &self,
+        live: &Live,
+        function: &str,
+        approved: bool,
+    ) -> Result<Live, Error> {
+        let latest = self.live_skill_authority().await?;
+        if latest.2 != live.2
+            || ExecutionScope::from_thread(&latest.1) != ExecutionScope::from_thread(&live.1)
+            || latest.1.model != live.1.model
+            || latest.1.mode != live.1.mode
+        {
+            return Err(Error::Stale);
+        }
+        if self.check_skill_policy(&latest, function).await? && !approved {
+            return Err(Error::Stale);
+        }
+        Ok(latest)
     }
 
     async fn refresh_installed_discovery(&self, latest: &Live, scope: Option<&ExecutionScope>) {
@@ -570,29 +545,21 @@ impl NestedDispatcher {
             return;
         }
         if let Ok(index) = self.installed_for_discovery(scope, &latest.1.model).await {
+            let (mut model_index, catalog) = crate::ext::skill_activation::local_catalog(&index);
             let mut current = latest.0.lock().await;
             if !current.closed
                 && ExecutionScope::from_thread(&current.thread).as_ref() == scope
                 && current.effective_thread().model == latest.1.model
             {
-                let count = index
-                    .available_indices()
-                    .iter()
-                    .filter(|skill| !skill.disable_model_invocation)
-                    .count();
                 // Keep the already-authorized MCP projection, if present.
                 const MCP_INDEX: &str = "\n## MCP skills (activate by typing the slash command)";
-                let (mut model_index, offered, omitted) =
-                    crate::ext::skill_activation::local_catalog(&index);
                 let binding =
                     crate::ext::skill_load_diagnostics::Binding::of(&current.effective_thread());
                 current.skill_load_diagnostics.bind(binding);
-                current.skill_load_diagnostics.catalog.offered = offered;
-                current.skill_load_diagnostics.catalog.omitted = omitted;
-                let mut total = count;
+                let total = catalog.offered.len();
+                current.skill_load_diagnostics.catalog = catalog;
                 if let Some(i) = current.skill_model_index.find(MCP_INDEX) {
                     let mcp = &current.skill_model_index[i..];
-                    total += mcp.lines().filter(|line| line.starts_with("- `/")).count();
                     model_index.push_str(mcp);
                 }
                 current.skill_model_index = model_index;
@@ -615,16 +582,8 @@ impl NestedDispatcher {
         let app = &self.config.app;
         let roots = get_skill_roots(app.clone(), scope).await;
         let mut installed = refact_skills::resolve_skills(&roots).await;
-        let filter = crate::privacy::filename_filter::committed(&app.gcx).map_err(Error::Denied)?;
-        let destination = crate::privacy::records::provider_destination(model);
-        installed.winners.retain(|_, pack| {
-            matches!(
-                pack.full.index.source,
-                refact_skills::CommandSource::BuiltinRefact
-            ) || filter
-                .audit(&app.gcx, &destination, [pack.path.as_path()])
-                .is_ok()
-        });
+        crate::ext::skill_activation::filter_skill_sources(app, model, &mut installed)
+            .map_err(Error::Denied)?;
         Ok(installed)
     }
 
@@ -634,31 +593,10 @@ impl NestedDispatcher {
         function: &str,
         kwargs: &Value,
         call_id: &str,
-    ) -> Result<(), Error> {
-        use crate::yaml_configs::customization_registry::{
-            get_mode_config, map_legacy_mode_to_id, match_tool_confirm_action,
-        };
-        let c = &self.config;
-        crate::agents::tool_authority::ensure_skill_tool(&c.app, &c.chat_id, function)
-            .await
-            .map_err(Error::Denied)?;
-        let mode = get_mode_config(
-            c.app.gcx.clone(),
-            map_legacy_mode_to_id(&live.1.mode),
-            Some(&live.1.model),
-        )
-        .await
-        .ok_or_else(|| Error::Denied("Cannot resolve current mode policy".into()))?;
-        if [refact_python_catalog::PYTHON_TOOL_NAME, function]
-            .iter()
-            .any(|name| {
-                match_tool_confirm_action(&mode.tool_confirm.rules, name).as_deref() == Some("deny")
-            })
-        {
-            return Err(Error::Denied("Mode policy denies skill discovery".into()));
-        }
+    ) -> Result<bool, Error> {
+        let mode_ask = self.check_skill_policy(live, function).await?;
         match self.pre_tool_use(function, kwargs.clone(), call_id).await {
-            crate::ext::hooks_runner::ControlVerdict::Allow => Ok(()),
+            crate::ext::hooks_runner::ControlVerdict::Allow => Ok(mode_ask),
             crate::ext::hooks_runner::ControlVerdict::Deny(reason) => Err(Error::Denied(reason)),
             crate::ext::hooks_runner::ControlVerdict::Rewrite(_) => Err(Error::Denied(
                 "Skill source arguments cannot be rewritten by hooks".into(),
@@ -666,13 +604,36 @@ impl NestedDispatcher {
         }
     }
 
-    async fn approve_skill_source(
+    async fn check_skill_policy(&self, live: &Live, function: &str) -> Result<bool, Error> {
+        use crate::yaml_configs::customization_registry::match_tool_confirm_action;
+        let c = &self.config;
+        crate::agents::tool_authority::ensure_skill_tool(&c.app, &c.chat_id, function)
+            .await
+            .map_err(Error::Denied)?;
+        let rules = crate::tools::tool_python::script_mode_confirm_rules(&c.app, &live.1)
+            .await
+            .ok_or_else(|| Error::Denied("Cannot resolve current mode policy".into()))?;
+        let action = match_tool_confirm_action(&rules, function);
+        if action.as_deref() == Some("deny")
+            || match_tool_confirm_action(&rules, refact_python_catalog::PYTHON_TOOL_NAME).as_deref()
+                == Some("deny")
+        {
+            return Err(Error::Denied("Mode policy denies skill discovery".into()));
+        }
+        Ok(
+            matches!(function, SKILL_INSTALL | SKILL_ENABLE | SKILL_UPDATE)
+                && action.as_deref() == Some("ask")
+                && !crate::chat::tools::should_auto_approve_confirmation(&live.1, function),
+        )
+    }
+
+    async fn request_skill_approval(
         &self,
         function: &str,
         call_id: &str,
         kwargs: &Value,
         preview: String,
-        rule: ForcedAsk,
+        rule: &str,
         approval: &mut PythonCallApproval,
     ) -> Result<(), Error> {
         let c = &self.config;
@@ -691,7 +652,7 @@ impl NestedDispatcher {
                     tool_name: function.into(),
                     args_preview: kwargs.to_string(),
                     command: Some(preview),
-                    rule: rule.rule().into(),
+                    rule: rule.into(),
                     editing_tool: false,
                     engine: None,
                 },
@@ -705,11 +666,18 @@ impl NestedDispatcher {
                 let live = self.live_skill_authority().await?;
                 self.skill_discovery_policy(&live, function, kwargs, call_id)
                     .await
+                    .map(|_| ())
             }
             ApprovalOutcome::Cancelled | ApprovalOutcome::Stopped => Err(Error::Cancelled),
             _ => {
                 *approval = PythonCallApproval::Denied;
-                Err(Error::Denied("Person-only approval not granted".into()))
+                Err(Error::Denied(
+                    if rule == ForcedAsk::SkillSourceAccess.rule() {
+                        "Person-only approval not granted".into()
+                    } else {
+                        "Mode approval not granted".into()
+                    },
+                ))
             }
         }
     }
