@@ -191,6 +191,30 @@ fn acquire_startup_workspace_leases(
     }
 }
 
+/// Settles discussion-thread runs an earlier engine left unfinished in the projects this engine
+/// serves now. Runs a live engine still owns are the runner's to leave alone. A failure is
+/// logged and leaves those runs as they were: it never stops the engine, and a project without
+/// collaboration data has nothing to settle.
+pub(crate) async fn recover_collaboration_runs(app: &crate::app_state::AppState, origin: &str) {
+    #[cfg(test)]
+    if let Ok(origins) = RECOVERY_ORIGINS.try_with(Clone::clone) {
+        origins.lock().unwrap().push(origin.to_owned());
+        return;
+    }
+    match chat::collaboration::runner::recover(app).await {
+        Ok(0) => {}
+        Ok(settled) => info!("{origin}: settled {settled} interrupted discussion-thread runs"),
+        Err(error) => tracing::error!("{origin}: discussion-thread run recovery failed: {error}"),
+    }
+}
+
+// Records which engine events would recover thread runs, in place of the runner, so the
+// wiring can be tested without a collaboration store.
+#[cfg(test)]
+tokio::task_local! {
+    pub(crate) static RECOVERY_ORIGINS: std::sync::Arc<std::sync::Mutex<Vec<String>>>;
+}
+
 pub async fn run_foreground_workspace() -> Result<(), String> {
     wiring::require_installed()?;
     let root = std::env::current_dir().map_err(|e| format!("read current directory: {e}"))?;
@@ -400,6 +424,17 @@ async fn serve_engine(
     // Start or connect to mcp servers
     let _ = wiring::integrations::load_integrations(gcx.clone(), &["**/*".to_string()]).await;
 
+    // Before anything that could start or resume work, and only for the project this engine was
+    // started on: it holds that workspace's lease (or shares it on purpose). An IDE's roots arrive
+    // later and are recovered as the LSP accepts them.
+    if !cmdline.workspace_folder.is_empty() {
+        recover_collaboration_runs(
+            &crate::app_state::AppState::from_gcx(gcx.clone()).await,
+            "startup",
+        )
+        .await;
+    }
+
     let mut background_tasks = start_background_tasks(gcx.clone()).await;
 
     let should_start_http = foreground_workspace || cmdline.http_port != 0;
@@ -437,6 +472,12 @@ async fn serve_engine(
 
     gcx.request_shutdown();
     gcx.tool_jobs.scopes.begin_shutdown();
+    // Nothing serves new Asks now; stop the running thread forks (bounded by the runner) before
+    // tool jobs and chat sessions are drained under them.
+    chat::collaboration::runner::shutdown_all(
+        &crate::app_state::AppState::from_gcx(gcx.clone()).await,
+    )
+    .await;
     if let Err(error) = wiring::features::shutdown_review_readiness(gcx.clone()).await {
         tracing::warn!("review readiness shutdown failed: {error}");
         shutdown_result =

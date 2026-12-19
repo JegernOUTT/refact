@@ -1,4 +1,4 @@
-schema_version: 12
+schema_version: 13
 id: solo
 title: Solo
 description: Full coding workflow in one chat, without subagents or orchestration tools
@@ -39,6 +39,13 @@ tools:
   - app_inspect
   - app_screenshot
   - set_trajectory_label
+  - list_threads
+  - read_thread
+  - add_reaction
+  - remove_reaction
+  - list_decisions
+  - read_decision
+  - propose_decision
   - codegraph_overview
   - code_health
   - git_risk
@@ -137,4 +144,18 @@ tool_confirm:
     - match: "process_subscribe"
       action: auto
     - match: "process_write_stdin"
+      action: auto
+    - match: "list_threads"
+      action: auto
+    - match: "read_thread"
+      action: auto
+    - match: "add_reaction"
+      action: auto
+    - match: "remove_reaction"
+      action: auto
+    - match: "list_decisions"
+      action: auto
+    - match: "read_decision"
+      action: auto
+    - match: "propose_decision"
       action: auto

@@ -1514,6 +1514,12 @@ async fn dispatch_chat_command(
     } else {
         None
     };
+    // Read before the session lock (the store is never read under it); the queue re-checks
+    // under the history guard right before it changes anything.
+    let anchor_locks = match super::collaboration::history::HistoryEdit::of(&request.command) {
+        Some(_) => Some(super::collaboration::history::locked_ids(&app, &chat_id).await),
+        None => None,
+    };
     let attachment_error = match &request.command {
         ChatCommand::RetryFromIndex {
             attachments, ..
@@ -1624,6 +1630,28 @@ async fn dispatch_chat_command(
         if let Some((code, error)) = conflict {
             super::queue::reject_guard(&mut session, &request.client_request_id, error.clone());
             return Ok(command_error_response(StatusCode::CONFLICT, code, error));
+        }
+    }
+
+    if let (Some(Ok(locked)), Some(edit)) = (
+        &anchor_locks,
+        super::collaboration::history::HistoryEdit::of(&request.command),
+    ) {
+        if let Err(conflict) = super::collaboration::history::check_edit(
+            &session.messages,
+            &session.thread,
+            &edit,
+            locked,
+        ) {
+            super::queue::reject_locked_message(
+                &mut session,
+                &request.client_request_id,
+                &conflict,
+            );
+            return Ok(json_command_response(
+                StatusCode::CONFLICT,
+                conflict.to_json(),
+            ));
         }
     }
 
@@ -5069,5 +5097,74 @@ mod tests {
             .read()
             .await
             .contains_key(&unknown_chat_id));
+    }
+}
+
+#[cfg(test)]
+mod anchor_precheck_tests {
+    use super::*;
+    use crate::chat::collaboration::history::{test_locks, LOCKED_CODE};
+    use serde_json::json;
+
+    #[tokio::test]
+    async fn destructive_commands_on_a_locked_message_conflict_before_enqueue() {
+        let root = tempfile::tempdir().unwrap();
+        let app = test_app_with_workspace(root.path()).await;
+        let chat_id = uuid::Uuid::new_v4().to_string();
+        let mut live = ChatSession::new(chat_id.clone());
+        for (id, role) in [("u1", "user"), ("a1", "assistant"), ("u2", "user")] {
+            live.add_message(ChatMessage {
+                message_id: id.into(),
+                ..ChatMessage::new(role.into(), format!("{id} text"))
+            });
+        }
+        live.queue_processor_running.store(true, Ordering::SeqCst);
+        let session = Arc::new(tokio::sync::Mutex::new(live));
+        app.chat
+            .sessions
+            .write()
+            .await
+            .insert(chat_id.clone(), session.clone());
+        test_locks::set(&chat_id, ["a1"]);
+        let before = serde_json::to_value(&session.lock().await.messages).unwrap();
+        let send = |body: serde_json::Value| {
+            let app = app.clone();
+            let chat_id = chat_id.clone();
+            async move {
+                handle_v1_chat_command(
+                    State(app),
+                    Path(chat_id),
+                    serde_json::to_vec(&body).unwrap().into(),
+                )
+                .await
+                .unwrap()
+            }
+        };
+        for body in [
+            json!({"type":"update_message","client_request_id":"edit","message_id":"a1","content":"x"}),
+            json!({"type":"remove_message","client_request_id":"remove","message_id":"a1"}),
+            json!({"type":"retry_from_index","client_request_id":"retry","index":0,"content":"x"}),
+            json!({"type":"update_message","client_request_id":"regenerate","message_id":"u1","content":"x","regenerate":true}),
+        ] {
+            let response = send(body.clone()).await;
+            assert_eq!(response.status(), StatusCode::CONFLICT, "{body}");
+            let payload: serde_json::Value =
+                serde_json::from_slice(&hyper::body::to_bytes(response.into_body()).await.unwrap())
+                    .unwrap();
+            assert_eq!(payload["code"], LOCKED_CODE, "{payload}");
+            assert_eq!(payload["message_id"], "a1");
+            assert!(session.lock().await.command_queue.is_empty());
+        }
+        assert_eq!(
+            serde_json::to_value(&session.lock().await.messages).unwrap(),
+            before
+        );
+
+        let response = send(json!({
+            "type":"update_message","client_request_id":"edit-other","message_id":"u2","content":"x",
+        }))
+        .await;
+        assert_eq!(response.status(), StatusCode::ACCEPTED);
+        assert_eq!(session.lock().await.command_queue.len(), 1);
     }
 }

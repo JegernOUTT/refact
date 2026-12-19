@@ -2666,6 +2666,17 @@ async fn drain_generation_deliveries(
             enrichment.publish_at_boundary(app, session_arc, &mut session);
         }
         publish_knowledge_followups(app, &mut session);
+        // Reaction deltas wait for a request that was already going to be made; they land
+        // here, never at an idle or answered tail, and never count as a prompt turn.
+        if let Some(notice) = crate::chat::collaboration::notices::take_for_session(&session) {
+            if let Err(error) = queue_context_at_tail(
+                &mut session,
+                crate::chat::collaboration::notices::REACTION_SOURCE,
+                notice,
+            ) {
+                warn!(%error, "Could not queue collaboration reaction notice");
+            }
+        }
     }
     crate::chat::delivery::drain_deliveries_at_boundary(app.clone(), session_arc.clone()).await;
     true
@@ -2714,11 +2725,15 @@ pub fn append_prepared_context(session: &mut ChatSession, rag_results: &[serde_j
     }
 }
 
+/// Whether `message` asks for an answer. Collaboration notices (reaction deltas) are context
+/// landed at a boundary that already precedes a request: never a prompt turn of their own, so
+/// one at a history tail never schedules another answer.
 pub(super) fn is_prompt_turn_message(message: &ChatMessage) -> bool {
     (message.role == "user"
         || message.role == crate::chat::internal_roles::EVENT_ROLE
         || message.role == crate::chat::internal_roles::PLAN_ROLE)
         && !refact_chat_api::diagnostics::is_ui_only_message(message)
+        && !crate::chat::collaboration::notices::is_notice(message)
 }
 
 fn tail_needs_assistant(messages: &[ChatMessage]) -> bool {
@@ -11846,5 +11861,194 @@ mod tests {
         let session = session_arc.lock().await;
         assert_eq!(session.messages.len(), before_len);
         assert!(session.pending_max_new_tokens_boost.is_none());
+    }
+}
+
+#[cfg(test)]
+mod collaboration_notice_tests {
+    use super::*;
+    use crate::call_validation::{ChatToolCall, ChatToolFunction};
+    use crate::chat::collaboration::notices::{self, NOTICE_MARKER_KEY};
+    use crate::chat::collaboration::Actor;
+
+    fn message(role: &str, id: &str, text: &str) -> ChatMessage {
+        let mut message = ChatMessage::new(role.into(), text.into());
+        message.message_id = id.into();
+        message
+    }
+
+    fn tool_call(id: &str) -> ChatMessage {
+        let mut call = message("assistant", &format!("call-{id}"), "");
+        call.tool_calls = Some(vec![ChatToolCall {
+            id: id.to_string(),
+            index: Some(0),
+            function: ChatToolFunction {
+                name: "cat".to_string(),
+                arguments: "{}".to_string(),
+            },
+            tool_type: "function".to_string(),
+            extra_content: None,
+            started_at_ms: None,
+            completed_at_ms: None,
+        }]);
+        call
+    }
+
+    fn tool_result(id: &str) -> ChatMessage {
+        let mut result = message("tool", &format!("result-{id}"), "file contents");
+        result.tool_call_id = id.to_string();
+        result
+    }
+
+    async fn chat_with(history: Vec<ChatMessage>) -> (AppState, Arc<AMutex<ChatSession>>, String) {
+        let gcx = crate::global_context::tests::make_test_gcx().await;
+        let app = AppState::from_gcx(gcx).await;
+        let chat_id = format!("reaction-notice-{}", Uuid::new_v4());
+        let mut session = ChatSession::new(chat_id.clone());
+        for message in history {
+            session.add_message(message);
+        }
+        let session = Arc::new(AMutex::new(session));
+        app.chat
+            .sessions
+            .write()
+            .await
+            .insert(chat_id.clone(), session.clone());
+        (app, session, chat_id)
+    }
+
+    fn notices_in(messages: &[ChatMessage]) -> usize {
+        messages.iter().filter(|m| notices::is_notice(m)).count()
+    }
+
+    fn untouched(session: &ChatSession) {
+        assert!(session.pending_deliveries.is_empty());
+        assert!(session.command_queue.is_empty());
+        assert!(session.delivery_wake_sources.is_empty());
+        assert!(!session.queue_processor_running.load(Ordering::SeqCst));
+    }
+
+    #[tokio::test]
+    async fn an_idle_chat_reaction_lands_only_at_the_next_request_boundary_and_asks_for_no_answer()
+    {
+        let (app, session, chat_id) = chat_with(vec![
+            message("user", "question-1", "private question body"),
+            message("assistant", "answer-1", "private answer body"),
+        ])
+        .await;
+        let before = serde_json::to_value(&session.lock().await.messages).unwrap();
+        notices::reaction(
+            &app,
+            &chat_id,
+            &Actor::user("acct-alice", "Alice"),
+            "answer-1",
+            "👍",
+            true,
+        )
+        .await
+        .unwrap();
+        {
+            let live = session.lock().await;
+            assert_eq!(serde_json::to_value(&live.messages).unwrap(), before);
+            assert_eq!(live.runtime.state, SessionState::Idle);
+            untouched(&live);
+            assert!(!tail_needs_assistant(&live.messages));
+        }
+
+        // The next request's own boundary is the only place it lands.
+        assert!(drain_generation_deliveries(&app, &session, None, None).await);
+        let live = session.lock().await;
+        assert_eq!(notices_in(&live.messages), 1);
+        let notice = live.messages.last().unwrap();
+        assert!(notices::is_notice(notice));
+        let text = notice.content.content_text_only();
+        assert!(
+            text.contains("your message [answer-1], the latest: +👍 Alice"),
+            "{text}"
+        );
+        assert!(!text.contains("private"));
+        assert!(!is_prompt_turn_message(notice));
+        assert!(
+            !tail_needs_assistant(&live.messages),
+            "a notice after the final answer never schedules another turn"
+        );
+        let mut unmarked = live.messages.clone();
+        unmarked.last_mut().unwrap().extra.remove(NOTICE_MARKER_KEY);
+        assert!(
+            tail_needs_assistant(&unmarked),
+            "the same tail as an ordinary event would ask for an extra answer"
+        );
+        untouched(&live);
+        drop(live);
+        assert!(drain_generation_deliveries(&app, &session, None, None).await);
+        assert_eq!(
+            notices_in(&session.lock().await.messages),
+            1,
+            "delivered once"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_reaction_during_a_tool_loop_waits_for_the_next_request_and_none_lands_after_the_final_answer(
+    ) {
+        let (app, session, chat_id) = chat_with(vec![
+            message("user", "question-1", "private question body"),
+            tool_call("read"),
+        ])
+        .await;
+        session
+            .lock()
+            .await
+            .set_runtime_state(SessionState::ExecutingTools, None);
+        notices::reaction(
+            &app,
+            &chat_id,
+            &Actor::agent("fern-chat", "fern-27"),
+            "question-1",
+            "👀",
+            true,
+        )
+        .await
+        .unwrap();
+        {
+            let mut live = session.lock().await;
+            assert_eq!(
+                notices_in(&live.messages),
+                0,
+                "never inside an open tool window"
+            );
+            untouched(&live);
+            live.add_message(tool_result("read"));
+        }
+        // The boundary before the loop's already scheduled next request.
+        assert!(drain_generation_deliveries(&app, &session, None, None).await);
+        {
+            let mut live = session.lock().await;
+            let tail = &live.messages[live.messages.len() - 2..];
+            assert_eq!(tail[0].tool_call_id, "read");
+            assert!(notices::is_notice(&tail[1]));
+            assert!(tail[1]
+                .content
+                .content_text_only()
+                .contains("a user message [question-1], 1 message back: +👀 fern-27 (agent)"));
+            live.add_message(message("assistant", "answer-1", "done"));
+            assert!(!tail_needs_assistant(&live.messages));
+        }
+        // A reaction to the final answer waits for the chat's next turn; the loop ends.
+        notices::reaction(
+            &app,
+            &chat_id,
+            &Actor::user("acct-bob", "Bob"),
+            "answer-1",
+            "🎉",
+            true,
+        )
+        .await
+        .unwrap();
+        let live = session.lock().await;
+        assert_eq!(live.messages.last().unwrap().message_id, "answer-1");
+        assert!(!tail_needs_assistant(&live.messages));
+        assert_eq!(notices::pending_changes(&chat_id), 1);
+        untouched(&live);
     }
 }

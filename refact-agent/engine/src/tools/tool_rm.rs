@@ -275,6 +275,7 @@ impl Tool for ToolRm {
             }
         }
         let mut messages: Vec<ContextEnum> = Vec::new();
+        let mut write_notices = Vec::new();
         if !scope_warnings.is_empty() {
             messages.push(ContextEnum::ChatMessage(ChatMessage {
                 role: "tool".to_string(),
@@ -311,18 +312,29 @@ impl Tool for ToolRm {
                 );
                 return Ok((corrections, messages));
             }
-            let actor = ccx.lock().await.chat_id.clone();
-            let guard = crate::file_activity::begin_write(
-                Some(&actor),
-                &true_path,
-                crate::file_activity::WriteIntent::Tree,
-                "rm",
-            )
-            .await?;
-            fs::remove_dir_all(&true_path)
-                .await
-                .map_err(|e| format!("Failed to remove directory '{}': {}", corrected_path, e))?;
-            guard.commit(crate::file_activity::WriteKind::Deleted, None);
+            // The tool runner's actor (a collaboration participant keeps one
+            // across turns); a direct call is attributed to its chat.
+            let actor = match crate::file_activity::current_actor() {
+                Some(actor) => actor,
+                None => ccx.lock().await.chat_id.clone(),
+            };
+            let (removed, notices) = crate::file_activity::collect_write_notices(async {
+                let guard = crate::file_activity::begin_write(
+                    Some(&actor),
+                    &true_path,
+                    crate::file_activity::WriteIntent::Tree,
+                    "rm",
+                )
+                .await?;
+                fs::remove_dir_all(&true_path).await.map_err(|e| {
+                    format!("Failed to remove directory '{}': {}", corrected_path, e)
+                })?;
+                guard.commit(crate::file_activity::WriteKind::Deleted, None);
+                Ok::<(), String>(())
+            })
+            .await;
+            removed?;
+            write_notices.extend(notices);
             remove_memory_documents_under_path(gcx.clone(), &true_path).await;
             messages.push(ContextEnum::ChatMessage(ChatMessage {
                 role: "tool".to_string(),
@@ -352,24 +364,41 @@ impl Tool for ToolRm {
                 );
                 return Ok((corrections, messages));
             }
-            let actor = ccx.lock().await.chat_id.clone();
-            let guard = crate::file_activity::begin_write(
-                Some(&actor),
+            // The tool runner's actor (a collaboration participant keeps one
+            // across turns); a direct call is attributed to its chat.
+            let actor = match crate::file_activity::current_actor() {
+                Some(actor) => actor,
+                None => ccx.lock().await.chat_id.clone(),
+            };
+            crate::tools::file_edit::auxiliary::refuse_unsaved_editor_buffer(
+                gcx.clone(),
+                Some(actor.as_str()),
                 &true_path,
-                crate::file_activity::WriteIntent::Delete,
-                "rm",
             )
             .await?;
-            if let Ok(disk) = fs::read_to_string(&true_path).await {
-                if disk != file_content {
-                    return Err("delete preimage changed or buffer differs from disk; reread before retrying".into());
+            let (removed, notices) = crate::file_activity::collect_write_notices(async {
+                let guard = crate::file_activity::begin_write(
+                    Some(&actor),
+                    &true_path,
+                    crate::file_activity::WriteIntent::Delete,
+                    "rm",
+                )
+                .await?;
+                if let Ok(disk) = fs::read_to_string(&true_path).await {
+                    if disk != file_content {
+                        return Err("delete preimage changed or buffer differs from disk; reread before retrying".to_string());
+                    }
                 }
-            }
-            fs::remove_file(&true_path)
-                .await
-                .map_err(|e| format!("Failed to remove file '{}': {}", corrected_path, e))?;
-            remove_memory_document_for_path(gcx.clone(), &true_path).await;
-            guard.commit(crate::file_activity::WriteKind::Deleted, None);
+                fs::remove_file(&true_path)
+                    .await
+                    .map_err(|e| format!("Failed to remove file '{}': {}", corrected_path, e))?;
+                remove_memory_document_for_path(gcx.clone(), &true_path).await;
+                guard.commit(crate::file_activity::WriteKind::Deleted, None);
+                Ok::<(), String>(())
+            })
+            .await;
+            removed?;
+            write_notices.extend(notices);
             if !file_content.is_empty() {
                 let diff_chunk = DiffChunk {
                     file_name: corrected_path.clone(),
@@ -424,6 +453,11 @@ impl Tool for ToolRm {
             },
             None,
             &[],
+        );
+        crate::tools::file_edit::edit_output::push_write_notices(
+            &mut messages,
+            tool_call_id,
+            write_notices,
         );
         crate::tools::file_edit::edit_output::finish_edit_output(&mut messages, content);
         crate::tools::file_edit::output::attach(

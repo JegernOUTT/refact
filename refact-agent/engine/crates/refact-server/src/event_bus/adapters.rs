@@ -383,7 +383,10 @@ fn release_chat_waiters(gcx: &GlobalContext, id: &str) {
 /// The chat left this project's visibility: revoke exactly its keys on every connection.
 fn revoke_chat(gcx: &GlobalContext, id: &str) {
     super::task_state::forget_chat(gcx, id);
-    for topic in CHAT_TOPICS.into_iter().chain([Topic::AgentsStatus]) {
+    for topic in CHAT_TOPICS
+        .into_iter()
+        .chain([Topic::AgentsStatus, Topic::ChatCollaboration])
+    {
         gcx.event_bus.revoke_key(&chat_key(gcx, topic, id));
     }
     super::projections::recheck_visibility(gcx);

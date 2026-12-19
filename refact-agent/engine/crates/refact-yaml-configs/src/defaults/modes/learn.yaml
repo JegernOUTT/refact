@@ -1,4 +1,4 @@
-schema_version: 32
+schema_version: 33
 id: learn
 title: Learn
 description: Understand code with clear explanations
@@ -33,6 +33,13 @@ tools:
   - app_inspect
   - app_screenshot
   - set_trajectory_label
+  - list_threads
+  - read_thread
+  - add_reaction
+  - remove_reaction
+  - list_decisions
+  - read_decision
+  - propose_decision
   - codegraph_overview
   - code_health
   - git_risk
@@ -116,5 +123,19 @@ tool_confirm:
       action: auto
     - match: "agent_peer_grant"
       action: ask
+    - match: "list_threads"
+      action: auto
+    - match: "read_thread"
+      action: auto
+    - match: "add_reaction"
+      action: auto
+    - match: "remove_reaction"
+      action: auto
+    - match: "list_decisions"
+      action: auto
+    - match: "read_decision"
+      action: auto
+    - match: "propose_decision"
+      action: auto
     - match: "*"
       action: auto

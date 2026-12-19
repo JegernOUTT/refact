@@ -123,7 +123,9 @@ async fn generation_appends_one_capsule_without_rewriting_existing_messages() {
     );
     assert_eq!(serde_json::to_vec(&session.messages[..1]).unwrap(), before);
     let capsule = session.messages.last().unwrap().content.content_text_only();
-    assert!(capsule.contains("Permitted peer"));
+    // The peer is present by work id; its title (a chat's prompt-derived text) never is.
+    assert!(capsule.contains("\"work_id\":\"trajectory:capsule-peer\""));
+    assert!(!capsule.contains("Permitted peer"));
     assert!(capsule.contains("observed_at_ms"));
     assert!(capsule.contains("checkout"));
 }
@@ -370,10 +372,14 @@ async fn escaped_peer_titles_remain_bounded_after_provider_xml_rendering() {
         crate::tokens::count_text_tokens(None, &wire).unwrap()
             <= crate::file_activity::settings().capsule_token_budget
     );
-    assert!(message
-        .content
-        .content_text_only()
-        .contains("work_overview(cursor="));
+    // Titles never reach a capsule, so the escaped ones cannot inflate it: every peer fits,
+    // named by work id alone.
+    let text = message.content.content_text_only();
+    assert!(!text.contains("<&>"), "{text}");
+    assert!(!wire.contains("&lt;&amp;&gt;"), "{wire}");
+    for index in 0..10 {
+        assert!(text.contains(&format!("\"work_id\":\"trajectory:escaped-{index}\"")));
+    }
 }
 
 #[serial_test::serial(runtime_settings)]
@@ -428,11 +434,15 @@ async fn model_policy_changes_force_recheck_inside_debounce_and_never_disclose_d
     let first = prepare_work_context(&app, &mut state, "capsule-caller", "trusted/model")
         .await
         .unwrap();
-    assert!(first.content.content_text_only().contains("Permitted peer"));
+    let first = first.content.content_text_only();
+    assert!(first.contains("\"work_id\":\"trajectory:capsule-peer\""));
+    assert!(!first.contains("Permitted peer"));
     caller.lock().await.thread.model = "other/model".into();
     let second = prepare_work_context(&app, &mut state, "capsule-caller", "other/model")
         .await
         .unwrap();
+    // The denied peer is excluded as a row, not merely untitled.
+    assert!(!second.content.content_text_only().contains("capsule-peer"));
     assert!(!second
         .content
         .content_text_only()

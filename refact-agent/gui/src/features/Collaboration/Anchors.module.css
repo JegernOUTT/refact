@@ -1,0 +1,590 @@
+/* Artifact discussions: inline pickers (Mermaid, tables) and the Team view. */
+
+.summary {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: baseline;
+  gap: var(--rf-space-1) var(--rf-space-2);
+  min-width: 0;
+  padding: var(--rf-space-xs) var(--rf-space-2);
+  border: var(--rf-hairline) solid var(--rf-border);
+  border-radius: var(--rf-radius-ctl);
+  background: var(--rf-surface-1);
+  font-size: var(--rf-text-1);
+  line-height: var(--rf-line-1);
+  color: var(--rf-color-muted);
+}
+
+.summaryKind {
+  font-weight: var(--rf-weight-semibold);
+  color: var(--rf-color-fg);
+}
+
+.summaryLabel {
+  color: var(--rf-color-fg);
+}
+
+.excerpt {
+  min-width: 0;
+  overflow-wrap: anywhere;
+  font-style: italic;
+  color: var(--rf-color-muted);
+}
+
+.revision {
+  margin-inline-start: auto;
+  font-family: var(--rf-font-mono);
+  font-variant-numeric: tabular-nums;
+}
+
+/* Inline pickers */
+
+.inlineBar {
+  display: grid;
+  gap: var(--rf-space-xs);
+  margin-block-start: var(--rf-space-xs);
+  padding: var(--rf-space-xs) var(--rf-space-2);
+  border: var(--rf-hairline) solid var(--rf-border);
+  border-radius: var(--rf-radius-ctl);
+  background: var(--rf-surface-1);
+  font-size: var(--rf-text-1);
+  line-height: var(--rf-line-1);
+}
+
+.inlineRow {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: var(--rf-space-2);
+  min-width: 0;
+}
+
+.inlineLabel {
+  display: flex;
+  flex: 1 1 14rem;
+  align-items: center;
+  gap: var(--rf-space-2);
+  min-width: 0;
+  color: var(--rf-color-muted);
+}
+
+.inlineSelect {
+  flex: 1 1 auto;
+  min-width: 0;
+  max-width: 100%;
+  min-height: var(--rf-control-h-icon-sm, 24px);
+  padding-inline: var(--rf-space-1);
+  border: var(--rf-hairline) solid var(--rf-border-strong);
+  border-radius: var(--rf-radius-ctl);
+  background: var(--rf-surface-2);
+  color: var(--rf-color-fg);
+  font: inherit;
+}
+
+.inlineSelect:focus-visible,
+.chip:focus-visible,
+.pick:focus-visible,
+.line > button:focus-visible {
+  outline: var(--rf-focus-ring-w) solid var(--rf-focus-ring);
+  outline-offset: var(--rf-hairline);
+}
+
+.inlineHint {
+  margin: 0;
+  color: var(--rf-color-warning);
+}
+
+.inlineChips {
+  display: flex;
+  flex-wrap: wrap;
+  gap: var(--rf-space-1);
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
+
+.chip {
+  display: inline-flex;
+  align-items: center;
+  gap: var(--rf-space-1);
+  max-width: 100%;
+  padding: var(--rf-space-2xs) var(--rf-space-2);
+  border: var(--rf-hairline) solid var(--rf-border);
+  border-radius: var(--rf-radius-pill);
+  background: var(--rf-surface-2);
+  color: var(--rf-color-fg);
+  font: inherit;
+  cursor: pointer;
+}
+
+.chip:hover {
+  border-color: var(--rf-border-strong);
+}
+
+.chipCount {
+  color: var(--rf-color-muted);
+  font-variant-numeric: tabular-nums;
+}
+
+.unread {
+  padding-inline: var(--rf-space-1);
+  border-radius: var(--rf-radius-pill);
+  background: var(--rf-color-accent-soft);
+  color: var(--rf-color-accent);
+  font-weight: var(--rf-weight-medium);
+}
+
+/* Applied to the Mermaid canvas while picking. */
+.diagramPicking :global(g[data-anchor-node]) {
+  cursor: pointer;
+}
+
+.diagramPicking :global(g[data-anchor-node="discussed"] > rect),
+.diagramPicking :global(g[data-anchor-node="discussed"] > polygon),
+.diagramPicking :global(g[data-anchor-node="discussed"] > path),
+.diagramPicking :global(g[data-anchor-node="discussed"] > circle) {
+  stroke: var(--rf-color-warning) !important;
+  stroke-dasharray: 4 2;
+}
+
+.diagramPicking :global(g[data-anchor-node="selected"] > rect),
+.diagramPicking :global(g[data-anchor-node="selected"] > polygon),
+.diagramPicking :global(g[data-anchor-node="selected"] > path),
+.diagramPicking :global(g[data-anchor-node="selected"] > circle),
+.diagramPicking :global(rect[data-anchor-node="selected"]) {
+  stroke: var(--rf-color-accent) !important;
+  stroke-width: 2.5px !important;
+}
+
+.tableHost,
+.diagramHost {
+  min-width: 0;
+  max-width: 100%;
+}
+
+/*
+ * Discussion toggles live under their table or diagram, never in the
+ * MarkdownBlock action rail (which drops pointer events until hovered).
+ * They stay hit-testable and focusable at all times; idle ones are only
+ * de-emphasised on fine pointers. Never set pointer-events: none here.
+ */
+.blockTools {
+  display: grid;
+  justify-items: end;
+  gap: var(--rf-space-xs);
+  margin-block-start: var(--rf-space-2xs);
+}
+
+.blockTools:has(.inlineBar) {
+  justify-items: stretch;
+}
+
+@media (hover: hover) and (pointer: fine) and (not (any-pointer: coarse)) {
+  :is(.tableHost, .diagramHost):not(:hover, :focus-within)
+    .blockTools[data-open="false"] {
+    opacity: 0.6;
+  }
+}
+
+.tablePicking :global(tbody tr[data-anchor-row]) {
+  cursor: pointer;
+}
+
+.tablePicking :global(tbody tr[data-anchor-row]:hover) {
+  background: var(--rf-surface-2);
+}
+
+.tablePicking :global(tbody tr[data-anchor-row="discussed"]) {
+  box-shadow: inset 3px 0 0 var(--rf-color-warning);
+}
+
+.tablePicking :global(tbody tr[data-anchor-row="selected"]) {
+  background: var(--rf-color-accent-soft);
+  box-shadow: inset 3px 0 0 var(--rf-color-accent);
+}
+
+/* Team "artifacts" view */
+
+.root {
+  display: grid;
+  gap: var(--rf-space-3);
+  min-width: 0;
+  font-size: var(--rf-text-2);
+  line-height: var(--rf-line-2);
+}
+
+.header {
+  display: grid;
+  gap: var(--rf-space-2xs);
+}
+
+.title {
+  margin: 0;
+  font-size: var(--rf-text-3);
+  line-height: var(--rf-line-3);
+  font-weight: var(--rf-weight-semibold);
+}
+
+.muted {
+  margin: 0;
+  color: var(--rf-color-muted);
+}
+
+.alert {
+  margin: 0;
+  padding: var(--rf-space-xs) var(--rf-space-2);
+  border-radius: var(--rf-radius-ctl);
+  background: var(--rf-color-danger-soft);
+  color: var(--rf-color-danger);
+}
+
+.selectionBar {
+  position: sticky;
+  top: 0;
+  z-index: 1;
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: var(--rf-space-2);
+  padding: var(--rf-space-2);
+  border: var(--rf-hairline) solid var(--rf-border-strong);
+  border-radius: var(--rf-radius-card);
+  background: var(--rf-surface-2);
+}
+
+.selectionText {
+  display: grid;
+  flex: 1 1 12rem;
+  gap: var(--rf-space-2xs);
+  min-width: 0;
+  margin: 0;
+}
+
+.selectionLabel {
+  font-weight: var(--rf-weight-medium);
+}
+
+.actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: var(--rf-space-1);
+}
+
+.parts {
+  display: grid;
+  gap: var(--rf-space-3);
+  min-width: 0;
+}
+
+.part {
+  display: grid;
+  gap: var(--rf-space-2);
+  min-width: 0;
+  padding: var(--rf-space-2);
+  border: var(--rf-hairline) solid var(--rf-border);
+  border-radius: var(--rf-radius-card);
+  background: var(--rf-surface-1);
+}
+
+.partHeader {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: var(--rf-space-2);
+}
+
+.partTitle {
+  margin: 0;
+  font-size: var(--rf-text-2);
+  font-weight: var(--rf-weight-semibold);
+  overflow-wrap: anywhere;
+}
+
+.partBody {
+  min-width: 0;
+  max-height: clamp(200px, 50vh, 520px);
+  overflow: auto;
+}
+
+.lines {
+  margin: 0;
+  padding: 0;
+  list-style: none;
+  font-family: var(--rf-font-mono);
+  font-size: var(--rf-code-size, var(--rf-text-1));
+  line-height: var(--rf-line-1);
+}
+
+.line > button {
+  display: flex;
+  gap: var(--rf-space-2);
+  width: 100%;
+  min-width: max-content;
+  padding: 0 var(--rf-space-1);
+  border: 0;
+  background: transparent;
+  color: inherit;
+  font: inherit;
+  text-align: start;
+  cursor: pointer;
+}
+
+.line > button:hover {
+  background: var(--rf-surface-2);
+}
+
+.lineNo {
+  flex: 0 0 3ch;
+  color: var(--rf-color-muted);
+  text-align: end;
+  user-select: none;
+  font-variant-numeric: tabular-nums;
+}
+
+.lineText {
+  white-space: pre;
+}
+
+.added .lineText {
+  color: var(--rf-color-success);
+}
+
+.removed .lineText {
+  color: var(--rf-color-danger);
+}
+
+.discussed > button,
+.discussed.pick {
+  box-shadow: inset 3px 0 0 var(--rf-color-warning);
+}
+
+.selected > button,
+.selected.pick {
+  background: var(--rf-color-accent-soft);
+  box-shadow: inset 3px 0 0 var(--rf-color-accent);
+}
+
+.markCount {
+  margin-inline-start: auto;
+  padding-inline: var(--rf-space-1);
+  color: var(--rf-color-warning);
+  font-family: var(--rf-font-ui);
+  font-variant-numeric: tabular-nums;
+}
+
+.pickList {
+  display: grid;
+  gap: var(--rf-space-1);
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
+
+.pickRow {
+  display: flex;
+  flex-wrap: wrap;
+  gap: var(--rf-space-1);
+}
+
+.pick {
+  display: flex;
+  gap: var(--rf-space-2);
+  width: 100%;
+  padding: var(--rf-space-xs) var(--rf-space-2);
+  border: var(--rf-hairline) solid var(--rf-border);
+  border-radius: var(--rf-radius-ctl);
+  background: var(--rf-surface-1);
+  color: inherit;
+  font: inherit;
+  text-align: start;
+  cursor: pointer;
+}
+
+.pickRow > .pick {
+  width: auto;
+}
+
+.pick:hover {
+  border-color: var(--rf-border-strong);
+}
+
+.pickIndex {
+  flex: 0 0 auto;
+  color: var(--rf-color-muted);
+  font-variant-numeric: tabular-nums;
+}
+
+.pickText {
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+
+.table {
+  width: 100%;
+  border-collapse: collapse;
+  font-variant-numeric: tabular-nums;
+}
+
+.table :where(th, td) {
+  max-width: 40ch;
+  padding: var(--rf-space-2xs) var(--rf-space-2);
+  border-block-end: var(--rf-hairline) solid var(--rf-border);
+  text-align: start;
+  vertical-align: top;
+  overflow-wrap: anywhere;
+}
+
+.table tr.selected {
+  background: var(--rf-color-accent-soft);
+}
+
+.table tr.discussed td:first-child {
+  box-shadow: inset 3px 0 0 var(--rf-color-warning);
+}
+
+.imageFrame {
+  position: relative;
+  display: inline-block;
+  max-width: 100%;
+  line-height: 0;
+  touch-action: none;
+  user-select: none;
+  cursor: crosshair;
+}
+
+.image {
+  display: block;
+  max-width: 100%;
+  height: auto;
+  border-radius: var(--rf-radius-ctl);
+  pointer-events: none;
+}
+
+.region {
+  position: absolute;
+  box-sizing: border-box;
+  pointer-events: none;
+  border: 2px solid var(--rf-color-accent);
+  background: color-mix(in srgb, var(--rf-color-accent) 12%, transparent);
+}
+
+.regionDiscussed {
+  border: 2px dashed var(--rf-color-warning);
+  background: transparent;
+}
+
+.regionForm {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: end;
+  gap: var(--rf-space-2);
+  margin-block-start: var(--rf-space-2);
+}
+
+.regionForm label {
+  display: grid;
+  gap: var(--rf-space-2xs);
+  color: var(--rf-color-muted);
+  font-size: var(--rf-text-1);
+}
+
+.regionForm input {
+  width: 6ch;
+  min-height: var(--rf-control-h-icon-sm, 24px);
+  padding-inline: var(--rf-space-1);
+  border: var(--rf-hairline) solid var(--rf-border-strong);
+  border-radius: var(--rf-radius-ctl);
+  background: var(--rf-surface-2);
+  color: var(--rf-color-fg);
+  font: inherit;
+}
+
+.appToolbar {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: var(--rf-space-2);
+  margin-block-end: var(--rf-space-2);
+}
+
+.appFrame {
+  display: block;
+  width: 100%;
+  border: var(--rf-hairline) solid var(--rf-border);
+  border-radius: var(--rf-radius-ctl);
+  background: var(--rf-bg, transparent);
+}
+
+.discussions {
+  display: grid;
+  gap: var(--rf-space-2);
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
+
+.discussion {
+  display: grid;
+  gap: var(--rf-space-xs);
+  min-width: 0;
+  padding: var(--rf-space-2);
+  border: var(--rf-hairline) solid var(--rf-border);
+  border-radius: var(--rf-radius-ctl);
+  background: var(--rf-surface-1);
+}
+
+.discussionHead {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: baseline;
+  gap: var(--rf-space-1) var(--rf-space-2);
+  min-width: 0;
+}
+
+.kind {
+  font-weight: var(--rf-weight-semibold);
+}
+
+.where {
+  color: var(--rf-color-muted);
+  overflow-wrap: anywhere;
+}
+
+.status {
+  display: inline-flex;
+  align-items: center;
+  gap: var(--rf-space-1);
+  margin: 0;
+  font-size: var(--rf-text-1);
+}
+
+.statusCurrent {
+  color: var(--rf-color-success);
+}
+
+.statusMoved,
+.statusUnmapped {
+  color: var(--rf-color-warning);
+}
+
+.statusMissing {
+  color: var(--rf-color-muted);
+}
+
+.reason {
+  margin: 0;
+  color: var(--rf-color-muted);
+  font-size: var(--rf-text-1);
+}
+
+.meta {
+  color: var(--rf-color-muted);
+  font-size: var(--rf-text-1);
+}
+
+.sectionTitle {
+  margin: 0;
+  font-size: var(--rf-text-2);
+  font-weight: var(--rf-weight-semibold);
+}

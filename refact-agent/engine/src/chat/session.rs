@@ -1805,13 +1805,21 @@ impl ChatSession {
 
     pub(crate) fn insert_persistence_message(&mut self, index: usize, message: &ChatMessage) {
         if index < self.messages.len() {
-            self.invalidate_ui_history();
+            self.invalidate_ui_history_as(crate::chat::collaboration::history::Rewrite::Kept);
         }
         self.persistence_history.insert(index, message);
     }
 
     pub fn increment_version(&mut self) {
         self.verifier_trajectory_revision += 1;
+        self.mark_trajectory_dirty();
+    }
+
+    /// Publishes the unchanged history under a new trajectory version, so the live writer
+    /// rewrites the file and moves its pin. A first collaboration contribution does this while it
+    /// holds the history guard: another engine's save over the previous file then fails with
+    /// `SourceConflict` instead of erasing the message the discussion is anchored to.
+    pub(crate) fn republish_history_for_anchor(&mut self) {
         self.mark_trajectory_dirty();
     }
 
@@ -3270,11 +3278,38 @@ impl ChatSession {
     }
 
     fn invalidate_ui_history(&mut self) {
-        self.ui_history_revision = Uuid::new_v4().to_string();
+        self.invalidate_ui_history_as(crate::chat::collaboration::history::Rewrite::All);
+    }
+
+    /// Moves the UI history revision and records which kept rows the change rewrote, so a
+    /// discussion drafted against the previous revision can tell whether its anchor changed.
+    fn invalidate_ui_history_as(&mut self, rewrite: crate::chat::collaboration::history::Rewrite) {
+        let before = std::mem::replace(&mut self.ui_history_revision, Uuid::new_v4().to_string());
+        crate::chat::collaboration::history::note_rewrite(
+            &self.chat_id,
+            &before,
+            &self.ui_history_revision,
+            rewrite,
+        );
     }
 
     fn emit_history_change(&mut self, event: ChatEvent, index: Option<usize>) {
-        self.invalidate_ui_history();
+        use crate::chat::collaboration::history::Rewrite;
+        self.invalidate_ui_history_as(match &event {
+            ChatEvent::MessageUpdated {
+                message_id, ..
+            } => Rewrite::Rows(vec![message_id.clone()]),
+            ChatEvent::MessageAdded {
+                ..
+            }
+            | ChatEvent::MessageRemoved {
+                ..
+            }
+            | ChatEvent::MessagesTruncated {
+                ..
+            } => Rewrite::Kept,
+            _ => Rewrite::All,
+        });
         self.emit_with_history_change(
             event,
             super::ui_history::Change {

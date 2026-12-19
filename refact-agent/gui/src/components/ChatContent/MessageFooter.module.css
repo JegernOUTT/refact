@@ -107,3 +107,17 @@
   margin: var(--rf-space-2) 0;
   background: var(--rf-border);
 }
+
+.reactions {
+  display: flex;
+  flex-direction: column;
+  gap: var(--rf-space-1);
+  padding-block-start: var(--rf-space-2);
+  margin-block-start: var(--rf-space-2);
+  border-block-start: var(--rf-hairline) solid var(--rf-border);
+}
+
+.lockNote {
+  margin: var(--rf-space-2) 0 0;
+  color: var(--rf-color-muted);
+}

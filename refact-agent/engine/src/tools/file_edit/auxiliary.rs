@@ -672,6 +672,30 @@ pub async fn fast_enqueue_for_edit(
     Ok(())
 }
 
+/// An agent is shown an unsaved editor buffer instead of the disk bytes, so no
+/// reread could make its view match the disk and the freshness check would
+/// keep refusing the write as stale. Report the real cause first. Applies
+/// only to tracked actors; without buffer evidence it does not refuse.
+pub async fn refuse_unsaved_editor_buffer(
+    gcx: Arc<GlobalContext>,
+    actor: Option<&str>,
+    path: &Path,
+) -> Result<(), String> {
+    if actor.is_none_or(str::is_empty) {
+        return Ok(());
+    }
+    let Ok(disk) = tokio::fs::read_to_string(path).await else {
+        return Ok(());
+    };
+    match get_file_text_from_memory_or_disk(gcx, &path.to_path_buf()).await {
+        Ok(visible) if visible != disk => Err(format!(
+            "⚠️ {:?} has unsaved editor changes that differ from disk, so it cannot be changed safely. 💡 Ask the user to save or revert the editor buffer, then cat() the file again",
+            path
+        )),
+        _ => Ok(()),
+    }
+}
+
 pub async fn write_file(
     gcx: Arc<GlobalContext>,
     path: &PathBuf,
@@ -714,10 +738,13 @@ pub async fn write_file_with_intent(
         }
     }
 
+    let actor = crate::file_activity::current_actor();
+    if !dry {
+        refuse_unsaved_editor_buffer(gcx.clone(), actor.as_deref(), path).await?;
+    }
     let write_guard = if dry {
         None
     } else {
-        let actor = crate::file_activity::current_actor();
         Some(
             crate::file_activity::begin_write(
                 actor.as_deref(),
@@ -1252,6 +1279,37 @@ mod tests {
                 .writes
                 .is_empty()
         );
+    }
+
+    #[tokio::test]
+    async fn agent_write_over_an_unsaved_buffer_reports_the_buffer_not_a_stale_read() {
+        let gcx = crate::global_context::tests::make_test_gcx().await;
+        let temp = tempfile::tempdir().unwrap();
+        let path = temp.path().join("buffer.txt");
+        std::fs::write(&path, "disk").unwrap();
+        let key = crate::files_correction::canonical_path(path.to_string_lossy());
+        gcx.documents_state.memory_document_map.lock().await.insert(
+            key.clone(),
+            Arc::new(tokio::sync::RwLock::new(
+                crate::files_in_workspace::Document {
+                    doc_path: key,
+                    doc_text: Some(ropey::Rope::from_str("buffer")),
+                },
+            )),
+        );
+        let actor = format!("buffer-{}", uuid::Uuid::new_v4());
+        // What the agent was shown is the buffer, which no reread can change.
+        crate::file_activity::record_read(Some(&actor), &path, "buffer", 1, 1, 1, None);
+        let error = crate::file_activity::TOOL_ACTOR
+            .scope(
+                actor,
+                write_file(gcx, &path, &"after".into(), false, Some("buffer")),
+            )
+            .await
+            .unwrap_err();
+        assert!(error.contains("unsaved editor changes"), "{error}");
+        assert!(!error.contains("changed since this chat"), "{error}");
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "disk");
     }
 
     #[tokio::test]
@@ -1798,155 +1856,389 @@ mod tests {
             );
         }
 
-        #[tokio::test]
-        async fn every_text_mutation_family_uses_current_content_not_historical_reads() {
-            let f = fixture().await;
-            let path = f.root.join("src/stale.txt");
-            let actor = format!("mutation-{}", uuid::Uuid::new_v4());
-            let old = "head\nanchor\nbody\nend\n";
-            let new = "head\nanchor\nbody\nexternal\n";
-            fs::write(&path, old).unwrap();
-            crate::file_activity::record_read(Some(&actor), &path, old, 1, 4, 4, None);
-            fs::write(&path, new).unwrap();
-            let requests = [
-                args(vec![
-                    ("path", json!("src/stale.txt")),
-                    ("content", json!("replacement")),
-                ]),
-                args(vec![
-                    ("path", json!("src/stale.txt")),
+        /// Another actor's managed write: it reads the current bytes first, so
+        /// its own view is fresh, then records the change the way an edit tool
+        /// does. Creates the file when it is absent.
+        async fn peer_writes(peer: &str, path: &Path, content: &str) {
+            let existed = path.exists();
+            if existed {
+                let current = fs::read_to_string(path).unwrap();
+                let lines = current.lines().count();
+                crate::file_activity::record_read(
+                    Some(peer),
+                    path,
+                    &current,
+                    1,
+                    lines,
+                    lines,
+                    None,
+                );
+            }
+            let guard = crate::file_activity::begin_write(
+                Some(peer),
+                path,
+                if existed {
+                    crate::file_activity::WriteIntent::Contextual
+                } else {
+                    crate::file_activity::WriteIntent::Create
+                },
+                "peer_edit",
+            )
+            .await
+            .unwrap();
+            fs::write(path, content).unwrap();
+            guard.commit(
+                if existed {
+                    crate::file_activity::WriteKind::Modified
+                } else {
+                    crate::file_activity::WriteKind::Created
+                },
+                Some(content),
+            );
+        }
+
+        async fn run_mutation_family(f: &Fixture, actor: &str, kind: usize) -> Result<(), String> {
+            if kind >= 7 {
+                let context = ccx(f).await;
+                context.lock().await.chat_id = actor.to_string();
+                let result = if kind == 7 {
+                    let mut remove = ToolRm {
+                        config_path: String::new(),
+                    };
+                    remove
+                        .tool_execute(
+                            context,
+                            &"rm".into(),
+                            &args(vec![("path", json!("src/stale.txt"))]),
+                        )
+                        .await
+                } else {
+                    let mut mover = ToolMv {
+                        config_path: String::new(),
+                    };
+                    mover
+                        .tool_execute(
+                            context,
+                            &"mv".into(),
+                            &args(vec![
+                                ("source", json!("src/stale.txt")),
+                                ("destination", json!("src/destination.txt")),
+                            ]),
+                        )
+                        .await
+                };
+                return result.map(|_| ());
+            }
+            let path = ("path", json!("src/stale.txt"));
+            let request = match kind {
+                0 => args(vec![path, ("content", json!("replacement"))]),
+                1 => args(vec![
+                    path,
                     ("old_str", json!("body")),
                     ("replacement", json!("replacement")),
                 ]),
-                args(vec![
-                    ("path", json!("src/stale.txt")),
+                2 => args(vec![
+                    path,
                     ("pattern", json!("body")),
                     ("replacement", json!("replacement")),
                 ]),
-                args(vec![
-                    ("path", json!("src/stale.txt")),
+                3 => args(vec![
+                    path,
                     ("mode", json!("insert_after")),
                     ("anchor", json!("anchor")),
                     ("content", json!("replacement")),
                 ]),
-                args(vec![
-                    ("path", json!("src/stale.txt")),
+                4 => args(vec![
+                    path,
                     ("ranges", json!("3")),
                     ("content", json!("replacement")),
                 ]),
-            ];
-            for (kind, request) in requests.into_iter().enumerate() {
-                fs::write(&path, new).unwrap();
-                let result = crate::file_activity::TOOL_ACTOR
-                    .scope(actor.clone(), async {
-                        match kind {
-                            0 => {
-                                tool_create_text_doc_exec(
-                                    f.gcx.clone(),
-                                    &request,
-                                    false,
-                                    Some(&f.scope),
-                                    None,
-                                )
-                                .await
-                            }
-                            1 => {
-                                tool_update_text_doc_exec(
-                                    f.gcx.clone(),
-                                    &request,
-                                    false,
-                                    Some(&f.scope),
-                                    None,
-                                )
-                                .await
-                            }
-                            2 => {
-                                tool_update_text_doc_regex_exec(
-                                    f.gcx.clone(),
-                                    &request,
-                                    false,
-                                    Some(&f.scope),
-                                    None,
-                                )
-                                .await
-                            }
-                            3 => {
-                                tool_update_text_doc_anchored_exec(
-                                    f.gcx.clone(),
-                                    &request,
-                                    false,
-                                    Some(&f.scope),
-                                    None,
-                                )
-                                .await
-                            }
-                            _ => {
-                                tool_update_text_doc_by_lines_exec(
-                                    f.gcx.clone(),
-                                    &request,
-                                    false,
-                                    Some(&f.scope),
-                                    None,
-                                )
-                                .await
-                            }
-                        }
-                    })
-                    .await;
-                result.unwrap_or_else(|error| panic!("mutation kind {kind}: {error}"));
-                let expected = match kind {
-                    0 => "replacement\n",
-                    3 => "head\nanchorreplacement\nbody\nexternal\n",
-                    _ => "head\nanchor\nreplacement\nexternal\n",
-                };
-                assert_eq!(fs::read_to_string(&path).unwrap(), expected);
-            }
-            fs::write(&path, new).unwrap();
-            let patch = args(vec![("patch", json!("*** Begin Patch\n*** Update File: src/stale.txt\n@@\n-body\n+replacement\n*** End Patch"))]);
+                5 => args(vec![(
+                    "patch",
+                    json!("*** Begin Patch\n*** Update File: src/stale.txt\n@@\n-body\n+replacement\n*** End Patch"),
+                )]),
+                _ => args(vec![(
+                    "patch",
+                    json!("*** Begin Patch\n*** Delete File: src/stale.txt\n*** End Patch"),
+                )]),
+            };
+            crate::file_activity::TOOL_ACTOR
+                .scope(actor.to_string(), async {
+                    match kind {
+                        0 => tool_create_text_doc_exec(
+                            f.gcx.clone(),
+                            &request,
+                            false,
+                            Some(&f.scope),
+                            None,
+                        )
+                        .await
+                        .map(|_| ()),
+                        1 => tool_update_text_doc_exec(
+                            f.gcx.clone(),
+                            &request,
+                            false,
+                            Some(&f.scope),
+                            None,
+                        )
+                        .await
+                        .map(|_| ()),
+                        2 => tool_update_text_doc_regex_exec(
+                            f.gcx.clone(),
+                            &request,
+                            false,
+                            Some(&f.scope),
+                            None,
+                        )
+                        .await
+                        .map(|_| ()),
+                        3 => tool_update_text_doc_anchored_exec(
+                            f.gcx.clone(),
+                            &request,
+                            false,
+                            Some(&f.scope),
+                            None,
+                        )
+                        .await
+                        .map(|_| ()),
+                        4 => tool_update_text_doc_by_lines_exec(
+                            f.gcx.clone(),
+                            &request,
+                            false,
+                            Some(&f.scope),
+                            None,
+                        )
+                        .await
+                        .map(|_| ()),
+                        _ => tool_apply_patch_exec(
+                            f.gcx.clone(),
+                            &request,
+                            false,
+                            Some(&f.scope),
+                            None,
+                        )
+                        .await
+                        .map(|_| ()),
+                    }
+                })
+                .await
+        }
+
+        async fn update_as(
+            f: &Fixture,
+            actor: &str,
+            path: &str,
+            old: &str,
+            new: &str,
+        ) -> Result<(), String> {
+            let request = args(vec![
+                ("path", json!(path)),
+                ("old_str", json!(old)),
+                ("replacement", json!(new)),
+            ]);
             crate::file_activity::TOOL_ACTOR
                 .scope(
-                    actor.clone(),
-                    tool_apply_patch_exec(f.gcx.clone(), &patch, false, Some(&f.scope), None),
+                    actor.to_string(),
+                    tool_update_text_doc_exec(f.gcx.clone(), &request, false, Some(&f.scope), None),
                 )
                 .await
-                .unwrap();
-            assert_eq!(
-                fs::read_to_string(&path).unwrap(),
-                "head\nanchor\nreplacement\nexternal\n"
-            );
-            let context = ccx(&f).await;
-            context.lock().await.chat_id = actor;
-            let mut remove = ToolRm {
-                config_path: String::new(),
-            };
-            remove
-                .tool_execute(
-                    context.clone(),
-                    &"rm".into(),
-                    &args(vec![("path", json!("src/stale.txt"))]),
-                )
-                .await
-                .unwrap();
-            assert!(!path.exists());
-            fs::write(&path, new).unwrap();
-            let mut mover = ToolMv {
-                config_path: String::new(),
-            };
-            mover
-                .tool_execute(
-                    context,
-                    &"mv".into(),
-                    &args(vec![
-                        ("source", json!("src/stale.txt")),
-                        ("destination", json!("src/destination.txt")),
-                    ]),
-                )
-                .await
-                .unwrap();
-            assert!(!path.exists());
+                .map(|_| ())
+        }
+
+        /// The shared-workspace contract: once a file an agent has seen is
+        /// changed by someone else, every managed mutation family refuses that
+        /// agent's write — naming the other writer and leaving the newer bytes
+        /// in place — until the agent reads the file again.
+        #[tokio::test]
+        async fn every_mutation_family_refuses_a_stale_view_until_the_actor_rereads() {
+            let f = fixture().await;
+            let path = f.root.join("src/stale.txt");
+            let actor = format!("mutation-{}", uuid::Uuid::new_v4());
+            let peer = format!("peer-{}", uuid::Uuid::new_v4());
+            let old = "head\nanchor\nbody\nend\n";
+            let new = "head\nanchor\nbody\nexternal\n";
+            fs::write(&path, old).unwrap();
+            crate::file_activity::record_read(Some(&actor), &path, old, 1, 4, 4, None);
+            let names = [
+                "create_textdoc",
+                "update_textdoc",
+                "update_textdoc_regex",
+                "update_textdoc_anchored",
+                "update_textdoc_by_lines",
+                "apply_patch update",
+                "apply_patch delete",
+                "rm",
+                "mv",
+            ];
+            for (kind, name) in names.iter().enumerate() {
+                peer_writes(&peer, &path, new).await;
+                let refused = run_mutation_family(&f, &actor, kind)
+                    .await
+                    .err()
+                    .unwrap_or_else(|| panic!("{name} overwrote a change it never saw"));
+                assert!(
+                    refused.contains("changed since this chat last"),
+                    "{name}: {refused}"
+                );
+                assert!(
+                    refused.contains(&format!("written by {peer} using peer_edit")),
+                    "{name} must name the other writer: {refused}"
+                );
+                assert!(
+                    refused.contains("cat()"),
+                    "{name} must ask for a reread: {refused}"
+                );
+                assert_eq!(
+                    fs::read_to_string(&path).unwrap(),
+                    new,
+                    "{name} touched the file"
+                );
+                assert!(!f.root.join("src/destination.txt").exists());
+
+                crate::file_activity::record_read(Some(&actor), &path, new, 1, 4, 4, None);
+                run_mutation_family(&f, &actor, kind)
+                    .await
+                    .unwrap_or_else(|error| panic!("{name} after a reread: {error}"));
+                let expected = match kind {
+                    0 => Some("replacement\n"),
+                    3 => Some("head\nanchorreplacement\nbody\nexternal\n"),
+                    1 | 2 | 4 | 5 => Some("head\nanchor\nreplacement\nexternal\n"),
+                    _ => None,
+                };
+                assert_eq!(
+                    fs::read_to_string(&path).ok().as_deref(),
+                    expected,
+                    "{name}"
+                );
+            }
             assert_eq!(
                 fs::read_to_string(f.root.join("src/destination.txt")).unwrap(),
                 new
+            );
+        }
+
+        /// The actor's own edits keep it fresh, but undo cannot revert over a
+        /// collaborator's later change, and an agent that never saw a file or a
+        /// non-agent writer is not blocked.
+        #[tokio::test]
+        async fn self_edits_stay_fresh_and_undo_cannot_clobber_a_later_peer_change() {
+            let f = fixture().await;
+            let path = f.root.join("src/own.txt");
+            let actor = format!("own-{}", uuid::Uuid::new_v4());
+            let peer = format!("peer-{}", uuid::Uuid::new_v4());
+            fs::write(&path, "one\ntwo\n").unwrap();
+            crate::file_activity::record_read(Some(&actor), &path, "one\ntwo\n", 1, 2, 2, None);
+            update_as(&f, &actor, "src/own.txt", "one", "uno")
+                .await
+                .unwrap();
+            update_as(&f, &actor, "src/own.txt", "two", "dos")
+                .await
+                .unwrap();
+            assert_eq!(fs::read_to_string(&path).unwrap(), "uno\ndos\n");
+
+            peer_writes(&peer, &path, "uno\ndos\ntres\n").await;
+            let undo = crate::file_activity::TOOL_ACTOR
+                .scope(
+                    actor.clone(),
+                    tool_undo_text_doc_exec(
+                        f.gcx.clone(),
+                        &args(vec![("path", json!("src/own.txt"))]),
+                        Some(&f.scope),
+                    ),
+                )
+                .await
+                .unwrap_err();
+            assert!(
+                undo.contains("changed since this chat last wrote it"),
+                "{undo}"
+            );
+            assert_eq!(fs::read_to_string(&path).unwrap(), "uno\ndos\ntres\n");
+
+            let stranger = format!("stranger-{}", uuid::Uuid::new_v4());
+            update_as(&f, &stranger, "src/own.txt", "tres", "three")
+                .await
+                .unwrap();
+            fs::write(&path, "external\n").unwrap();
+            crate::tools::file_edit::auxiliary::write_file(
+                f.gcx.clone(),
+                &path,
+                &"human\n".to_string(),
+                false,
+                Some("external\n"),
+            )
+            .await
+            .unwrap();
+            assert_eq!(fs::read_to_string(&path).unwrap(), "human\n");
+        }
+
+        /// A successful write that makes other agents' copies stale tells the
+        /// writer who they are — actor ids, what they did and when, never the
+        /// content — inside the model-visible tool result.
+        #[tokio::test]
+        async fn overlap_warning_reaches_the_tool_result_and_names_only_other_viewers() {
+            let f = fixture().await;
+            let path = f.root.join("src/overlap.txt");
+            let reader = format!("reader-{}", uuid::Uuid::new_v4());
+            let writer = format!("writer-{}", uuid::Uuid::new_v4());
+            fs::write(&path, "secret-body\n").unwrap();
+            crate::file_activity::record_read(Some(&reader), &path, "secret-body\n", 1, 1, 1, None);
+            crate::file_activity::record_read(Some(&writer), &path, "secret-body\n", 1, 1, 1, None);
+            let context = ccx(&f).await;
+            context.lock().await.chat_id = writer.clone();
+            let mut tool = crate::tools::file_edit::tool_update_textdoc::ToolUpdateTextDoc {
+                config_path: String::new(),
+            };
+            let (_, messages) = crate::file_activity::TOOL_ACTOR
+                .scope(
+                    writer.clone(),
+                    tool.tool_execute(
+                        context,
+                        &"call".to_string(),
+                        &args(vec![
+                            ("path", json!("src/overlap.txt")),
+                            ("old_str", json!("secret-body")),
+                            ("replacement", json!("changed")),
+                        ]),
+                    ),
+                )
+                .await
+                .unwrap();
+            let notices: Vec<String> = messages
+                .iter()
+                .filter_map(|message| match message {
+                    ContextEnum::ChatMessage(message)
+                        if message.content.content_text_only().contains("Overlap") =>
+                    {
+                        Some(message.content.content_text_only())
+                    }
+                    _ => None,
+                })
+                .collect();
+            assert_eq!(notices.len(), 1, "{messages:?}");
+            assert!(notices[0].contains(&reader), "{}", notices[0]);
+            assert!(notices[0].contains("read it"), "{}", notices[0]);
+            assert!(!notices[0].contains(&writer), "{}", notices[0]);
+            assert!(!notices[0].contains("secret-body"), "{}", notices[0]);
+            let model_visible = messages.iter().any(|message| match message {
+                ContextEnum::ChatMessage(message) => message
+                    .extra
+                    .get("edit_result")
+                    .and_then(|result| result["model_content"].as_str())
+                    .is_some_and(|content| content.contains(&reader)),
+                _ => false,
+            });
+            assert!(
+                model_visible,
+                "the warning must reach the model: {messages:?}"
+            );
+
+            // The reader is now refused until it rereads; the writer stays fresh.
+            let refused = update_as(&f, &reader, "src/overlap.txt", "changed", "reader")
+                .await
+                .unwrap_err();
+            assert!(
+                refused.contains(&format!("written by {writer} using file_edit")),
+                "{refused}"
             );
         }
 

@@ -318,7 +318,7 @@ async fn agent_prompt_upgrade_replaces_the_shipped_v50_but_preserves_customizati
     let expected = crate::project_configs_bootstrap::embedded_default("modes", "agent.yaml")
         .expect("embedded Agent mode");
     let mode: serde_yaml::Value = serde_yaml::from_str(&expected).unwrap();
-    assert_eq!(mode["schema_version"].as_u64(), Some(51));
+    assert_eq!(mode["schema_version"].as_u64(), Some(52));
     assert!(mode["prompt"]
         .as_str()
         .unwrap()
@@ -765,6 +765,72 @@ fn audited_mode_semantic_workflows_and_confirmation_boundaries() {
     assert!(modes["setup_modes"]
         .prompt
         .contains("independently monotonic"));
+}
+
+#[test]
+fn collaboration_tools_follow_each_mode_write_policy() {
+    use crate::customization_types::ModeConfig;
+    const READS: [&str; 4] = [
+        "list_threads",
+        "read_thread",
+        "list_decisions",
+        "read_decision",
+    ];
+    const WRITES: [&str; 3] = ["add_reaction", "remove_reaction", "propose_decision"];
+    let modes: HashMap<String, ModeConfig> = embedded_defaults("modes")
+        .into_iter()
+        .map(|(_, text)| {
+            let mode: ModeConfig = serde_yaml::from_str(&text).unwrap();
+            (mode.id.clone(), mode)
+        })
+        .collect();
+    let has = |mode: &ModeConfig, tool: &str| mode.tools.iter().any(|name| name == tool);
+    // Rules match first-wins, so the explicit rule must decide before any catch-all.
+    let first_rule = |mode: &ModeConfig, tool: &str| {
+        mode.tool_confirm
+            .rules
+            .iter()
+            .find(|rule| rule.match_pattern == tool || rule.match_pattern == "*")
+            .map(|rule| (rule.match_pattern.clone(), rule.action.clone()))
+    };
+    let writing = [
+        "agent", "solo", "debug", "design", "learn", "review", "shell",
+    ];
+    let read_only = ["ask", "brainstorming", "explore", "past_work", "plan"];
+    for id in writing {
+        for tool in READS.iter().chain(&WRITES) {
+            assert!(has(&modes[id], tool), "{id} lacks {tool}");
+            assert_eq!(
+                first_rule(&modes[id], tool),
+                Some((tool.to_string(), "auto".to_string())),
+                "{id} {tool}"
+            );
+        }
+    }
+    for id in read_only {
+        for tool in READS {
+            assert!(has(&modes[id], tool), "{id} lacks {tool}");
+            assert_eq!(
+                first_rule(&modes[id], tool),
+                Some((tool.to_string(), "auto".to_string())),
+                "{id} {tool}"
+            );
+        }
+        for tool in WRITES {
+            assert!(
+                !has(&modes[id], tool),
+                "read-only {id} must not offer {tool}"
+            );
+        }
+    }
+    for (id, mode) in &modes {
+        if writing.contains(&id.as_str()) || read_only.contains(&id.as_str()) {
+            continue;
+        }
+        for tool in READS.iter().chain(&WRITES) {
+            assert!(!has(mode, tool), "restricted {id} must not offer {tool}");
+        }
+    }
 }
 
 #[test]

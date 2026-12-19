@@ -93,6 +93,7 @@ catalog! {
     ChatSubmission => "chat.submission": Chat,
     ChatPersistence => "chat.persistence": Chat,
     ChatSkills => "chat.skills": Chat,
+    ChatCollaboration => "chat.collaboration": Chat,
     HistoryList => "history.list": Project,
     ChatActivity => "chat.activity": Project,
     Notifications => "notifications": Project,

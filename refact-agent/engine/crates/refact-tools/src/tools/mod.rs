@@ -38,6 +38,7 @@ pub mod tool_causal_trace;
 mod tool_causal_trace_tests;
 pub mod tool_chrome;
 mod tool_clean_background_processes;
+mod tool_collaboration;
 mod tool_contrast_audit;
 mod tool_create_knowledge;
 mod tool_design_system;

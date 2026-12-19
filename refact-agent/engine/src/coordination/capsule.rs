@@ -253,6 +253,51 @@ pub fn decide(
     CapsuleDecision::Changed
 }
 
+/// Whose capsule is being built: an ordinary chat, or a collaboration thread-run participant
+/// acting as one per-turn chat of its runner.
+struct Subject<'a> {
+    /// The chat the capsule is for: a session's chat, or a participant's per-turn chat.
+    chat_id: &'a str,
+    /// A participant's work id (`collab:<run>:p<i>`).
+    participant: Option<&'a str>,
+    /// The chat a participant's run started from; its first ancestor.
+    origin: Option<&'a str>,
+}
+
+impl Subject<'_> {
+    /// Only the subject's own work is left out of its capsule; ancestors, children and siblings
+    /// are peers whose work it should know.
+    fn is_self(&self, row: &WorkRow) -> bool {
+        row.chat_id.as_deref() == Some(self.chat_id)
+            || self.participant.is_some_and(|id| row.key.id == id)
+    }
+}
+
+/// The participants fingerprint cached catalogs were last checked against; `None` until the
+/// first check, which compares against an empty participant set.
+fn participants_checked() -> &'static std::sync::Mutex<Option<u64>> {
+    static CHECKED: std::sync::OnceLock<std::sync::Mutex<Option<u64>>> = std::sync::OnceLock::new();
+    CHECKED.get_or_init(Default::default)
+}
+
+/// Thread-run participants live only in their runner's registry, which the catalog cache does
+/// not watch: rebuild cached catalogs when the set of participants or their status changed.
+async fn refresh_participants(app: &AppState) {
+    let fingerprint = super::catalog::participants_fingerprint(app).await;
+    let empty = DefaultHasher::new().finish();
+    let changed = {
+        let mut checked = participants_checked()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let changed = checked.unwrap_or(empty) != fingerprint;
+        *checked = Some(fingerprint);
+        changed
+    };
+    if changed {
+        super::catalog_cache::invalidate_sources();
+    }
+}
+
 pub async fn prepare_work_context(
     app: &AppState,
     state: &mut CapsuleState,
@@ -274,6 +319,62 @@ pub async fn prepare_work_context(
         }
     };
     caller_span.finish(PerfOutcome::Success, None, None, None, None);
+    let subject = Subject {
+        chat_id,
+        participant: None,
+        origin: None,
+    };
+    prepare_for(app, state, &subject, caller, model_id, settings).await
+}
+
+/// The work capsule of a collaboration thread-run participant at its runner's request boundary.
+///
+/// `chat_id` is the participant's per-turn chat, which has no session: project, checkout and
+/// lineage come from `origin_chat_id`, privacy clearance from the participant's own `model_id`.
+/// `state` is the participant's own cadence, never its origin chat's.
+pub async fn prepare_participant_work_context(
+    app: &AppState,
+    state: &mut CapsuleState,
+    chat_id: &str,
+    origin_chat_id: &str,
+    participant_id: &str,
+    model_id: &str,
+) -> Option<ChatMessage> {
+    let settings = crate::file_activity::settings();
+    if !settings.enabled || !settings.auto_inject_enabled {
+        return None;
+    }
+
+    use crate::chat::perf_diagnostics::{self, PerfComponent, PerfOutcome};
+    let caller_span = perf_diagnostics::span(PerfComponent::WorkContextCaller, None, None);
+    let caller =
+        match super::scope::participant_caller(app, origin_chat_id, participant_id, model_id).await
+        {
+            Ok(caller) => caller,
+            Err(_) => {
+                caller_span.finish(PerfOutcome::Failure, None, None, None, None);
+                return None;
+            }
+        };
+    caller_span.finish(PerfOutcome::Success, None, None, None, None);
+    let subject = Subject {
+        chat_id,
+        participant: Some(participant_id),
+        origin: Some(origin_chat_id),
+    };
+    prepare_for(app, state, &subject, caller, model_id, settings).await
+}
+
+async fn prepare_for(
+    app: &AppState,
+    state: &mut CapsuleState,
+    subject: &Subject<'_>,
+    caller: super::scope::WorkCaller,
+    model_id: &str,
+    settings: CoordinationSettings,
+) -> Option<ChatMessage> {
+    use crate::chat::perf_diagnostics::{self, PerfComponent, PerfOutcome};
+    let chat_id = subject.chat_id;
     let projection_span = perf_diagnostics::span(PerfComponent::WorkContextProjection, None, None);
     let privacy = match crate::privacy::classification_cache::privacy_key(&app.gcx) {
         Ok(privacy) => privacy,
@@ -282,6 +383,7 @@ pub async fn prepare_work_context(
             return None;
         }
     };
+    refresh_participants(app).await;
     let (catalog, disclosure) = match super::service::context_projection(app, &caller).await {
         Ok(projection) => projection,
         Err(_) => {
@@ -314,36 +416,52 @@ pub async fn prepare_work_context(
     let own = catalog
         .all_rows()
         .into_iter()
-        .find(|row| row.chat_id.as_deref() == Some(chat_id));
-    let mut lineage = std::collections::HashSet::from([chat_id.to_string()]);
-    let mut ancestor = chat_id.to_string();
+        .find(|row| subject.is_self(row));
+    // Ancestors are labelled, not hidden: a child, a thread-run participant and its origin chat
+    // each see the other's work. Only the subject's own row is left out.
+    let mut ancestors = std::collections::HashSet::new();
+    let mut cursor = chat_id.to_string();
+    if let Some(origin) = subject.origin {
+        ancestors.insert(origin.to_string());
+        cursor = origin.to_string();
+    }
     let lineage_span = perf_diagnostics::span(PerfComponent::WorkContextLineage, None, None);
     for _ in 0..128 {
-        let Some(Some(parent)) =
-            crate::chat::trajectories::find_trajectory_parent_id(app.gcx.clone(), &ancestor).await
-        else {
+        let parent = match catalog
+            .find(&cursor)
+            .and_then(|row| row.parent_chat_id.clone())
+        {
+            Some(parent) => Some(parent),
+            None => crate::chat::trajectories::find_trajectory_parent_id(app.gcx.clone(), &cursor)
+                .await
+                .flatten(),
+        };
+        let Some(parent) = parent else {
             break;
         };
-        if !lineage.insert(parent.clone()) {
+        if parent == chat_id || !ancestors.insert(parent.clone()) {
             break;
         }
-        ancestor = parent;
+        cursor = parent;
     }
     lineage_span.finish(PerfOutcome::Success, None, None, None, None);
     let recent = observed_at.saturating_sub(settings.recent_window_secs.saturating_mul(1000));
     let visible_rows = catalog
         .sorted_rows()
         .into_iter()
-        .filter(|row| row.chat_id.as_ref().is_none_or(|id| !lineage.contains(id)))
+        .filter(|row| !subject.is_self(row))
         .filter(|row| !row.state.is_terminal() || row.updated_at_ms >= recent)
         .collect::<Vec<_>>();
     let mut hasher = DefaultHasher::new();
     significant_fingerprint(&visible_rows).hash(&mut hasher);
     let overlap_span = perf_diagnostics::span(PerfComponent::WorkContextOverlap, None, None);
-    let overlapping = super::capsule_render::overlapping_work(&visible_rows, own.as_ref());
+    let overlapping =
+        super::capsule_render::overlapping_work(&visible_rows, own.as_ref(), chat_id, observed_at);
     let mut overlap_keys: Vec<_> = overlapping.iter().collect();
     overlap_keys.sort();
     overlap_keys.hash(&mut hasher);
+    // A peer writing a file this chat read is significant; what a peer reads right now is not.
+    overlapping.conflict_keys().hash(&mut hasher);
     overlap_span.finish(PerfOutcome::Success, None, None, None, None);
     let fingerprint = hasher.finish();
     let mut candidate = state.clone();
@@ -363,6 +481,15 @@ pub async fn prepare_work_context(
         *state = candidate;
         return None;
     }
+    let labels = row_labels(
+        &visible_rows,
+        &overlapping,
+        subject,
+        &ancestors,
+        &caller,
+        &settings,
+    )
+    .await;
     let mut render_settings = settings.clone();
     render_settings.capsule_token_budget = render_settings.capsule_token_budget.saturating_sub(128);
     let tokenizer_key = crate::caps::strip_model_from_finetune(model_id);
@@ -384,6 +511,7 @@ pub async fn prepare_work_context(
             &catalog.project,
             &visible_rows,
             &overlapping,
+            &labels,
             &caller,
             &render_settings,
             observed_at,
@@ -452,6 +580,71 @@ pub async fn prepare_work_context(
     };
     *state = candidate;
     Some(message)
+}
+
+/// Addressable names and lineage of the rows a capsule is likely to show. A chat's name is its
+/// project chat alias, which peers use to mail it, never its title (usually its first prompt);
+/// an alias registry that cannot be read leaves rows unnamed rather than withholding the capsule.
+async fn row_labels(
+    rows: &[WorkRow],
+    overlapping: &super::capsule_render::OverlappingWork,
+    subject: &Subject<'_>,
+    ancestors: &std::collections::HashSet<String>,
+    caller: &super::scope::WorkCaller,
+    settings: &CoordinationSettings,
+) -> std::collections::HashMap<String, super::capsule_render::RowLabels> {
+    let shown: Vec<&WorkRow> = super::capsule_render::presentation_order(rows, overlapping)
+        .into_iter()
+        .take(settings.capsule_max_rows)
+        .map(|(_, _, row)| row)
+        .collect();
+    let chats: Vec<String> = shown.iter().filter_map(|row| row.chat_id.clone()).collect();
+    let aliases = if chats.is_empty() {
+        Default::default()
+    } else {
+        match crate::chat::alias::aliases_for(&caller.source_root, &chats).await {
+            Ok(aliases) => aliases,
+            Err(error) => {
+                tracing::warn!(%error, "work capsule rows stay unnamed: chat aliases unavailable");
+                Default::default()
+            }
+        }
+    };
+    shown
+        .into_iter()
+        .filter_map(|row| {
+            let relation = if row
+                .chat_id
+                .as_ref()
+                .is_some_and(|id| ancestors.contains(id))
+            {
+                Some("ancestor")
+            } else if row.parent_chat_id.as_deref() == Some(subject.chat_id) {
+                Some("child")
+            } else {
+                None
+            };
+            let agent = match row.chat_id.as_ref() {
+                Some(id) => aliases
+                    .get(id)
+                    .filter(|alias| crate::chat::alias::looks_like_alias(alias))
+                    .cloned(),
+                // A thread-run participant's name is generated by its runner (model and seat),
+                // never taken from the question it answers.
+                None if super::catalog::is_participant_work(&row.key.id) => row.title.clone(),
+                None => None,
+            };
+            (relation.is_some() || agent.is_some()).then(|| {
+                (
+                    row.key.to_string(),
+                    super::capsule_render::RowLabels {
+                        agent,
+                        relation,
+                    },
+                )
+            })
+        })
+        .collect()
 }
 
 /// Whether a model-visible message may go to `destination`: any message but a work capsule, and
@@ -626,6 +819,225 @@ mod tests {
         ));
         state.last_fingerprint = Some(state.last_fingerprint.unwrap().wrapping_add(1));
         assert!(!state.unchanged_projection(&catalog, &caller, "capsule-caller", &settings, 2_000));
+    }
+
+    async fn add_peer(
+        app: &AppState,
+        dir: &std::path::Path,
+        id: &str,
+        title: &str,
+        parent: Option<&str>,
+    ) {
+        let mut peer = crate::chat::types::ChatSession::new(id.into());
+        peer.work_project_root = Some(dir.into());
+        peer.thread.title = title.into();
+        peer.thread.parent_id = parent.map(str::to_owned);
+        app.chat
+            .sessions
+            .write()
+            .await
+            .insert(id.into(), Arc::new(tokio::sync::Mutex::new(peer)));
+    }
+
+    fn capsule_rows(message: &ChatMessage) -> Vec<serde_json::Value> {
+        message
+            .content
+            .content_text_only()
+            .lines()
+            .filter_map(|line| line.strip_prefix("- "))
+            .map(|line| serde_json::from_str(line).unwrap())
+            .collect()
+    }
+
+    fn row_for<'a>(rows: &'a [serde_json::Value], chat_id: &str) -> &'a serde_json::Value {
+        let work_id = format!("trajectory:{chat_id}");
+        rows.iter()
+            .find(|row| row["work_id"] == work_id.as_str())
+            .unwrap_or_else(|| panic!("no row for {chat_id}: {rows:?}"))
+    }
+
+    #[serial_test::serial(runtime_settings)]
+    #[tokio::test]
+    async fn only_the_caller_is_left_out_and_ancestors_children_and_peers_are_named() {
+        if crate::coordination::catalog_cache::run_with_isolated_catalog().await {
+            return;
+        }
+        let (app, dir, caller) = super::super::capsule_tests::fixture().await;
+        caller.lock().await.thread.parent_id = Some("capsule-parent".into());
+        const SENTINEL: &str = "LINEAGE-SENTINEL-93d1";
+        add_peer(
+            &app,
+            dir.path(),
+            "capsule-parent",
+            &format!("Switch the training dataset to v3. {SENTINEL}"),
+            None,
+        )
+        .await;
+        add_peer(
+            &app,
+            dir.path(),
+            "capsule-child",
+            &format!("Child task: {SENTINEL}"),
+            Some("capsule-caller"),
+        )
+        .await;
+        let message = prepare_work_context(
+            &app,
+            &mut CapsuleState::default(),
+            "capsule-caller",
+            "trusted/model",
+        )
+        .await
+        .unwrap();
+        let rows = capsule_rows(&message);
+        assert!(rows.iter().all(|row| !row["work_id"]
+            .as_str()
+            .unwrap()
+            .ends_with(":capsule-caller")));
+        let text = message.content.content_text_only();
+        assert!(!text.contains(SENTINEL), "{text}");
+        assert!(!text.contains("training dataset"));
+        assert!(!text.contains("Permitted peer"));
+        assert_eq!(row_for(&rows, "capsule-parent")["relation"], "ancestor");
+        assert_eq!(row_for(&rows, "capsule-child")["relation"], "child");
+        let peer = row_for(&rows, "capsule-peer");
+        assert!(peer.get("relation").is_none());
+        assert!(peer.get("title").is_none());
+        assert_eq!(peer["kind"], "chat");
+        let aliases = crate::chat::alias::aliases_for(
+            dir.path(),
+            &[
+                "capsule-peer".to_owned(),
+                "capsule-parent".to_owned(),
+                "capsule-child".to_owned(),
+            ],
+        )
+        .await
+        .unwrap();
+        assert_eq!(peer["agent"], aliases["capsule-peer"].as_str());
+        assert_eq!(
+            row_for(&rows, "capsule-parent")["agent"],
+            aliases["capsule-parent"].as_str()
+        );
+        assert_eq!(
+            row_for(&rows, "capsule-child")["agent"],
+            aliases["capsule-child"].as_str()
+        );
+    }
+
+    #[serial_test::serial(runtime_settings)]
+    #[tokio::test]
+    async fn files_the_caller_and_a_peer_both_read_are_an_overlap_listed_first_with_the_peer_activity(
+    ) {
+        if crate::coordination::catalog_cache::run_with_isolated_catalog().await {
+            return;
+        }
+        let (app, dir, _caller) = super::super::capsule_tests::fixture().await;
+        add_peer(
+            &app,
+            dir.path(),
+            "capsule-elsewhere",
+            "Unrelated work",
+            None,
+        )
+        .await;
+        let path = dir.path().join("shared.rs");
+        std::fs::write(&path, "source").unwrap();
+        crate::file_activity::record_read(Some("capsule-caller"), &path, "source", 1, 1, 1, None);
+        crate::file_activity::record_read(Some("capsule-peer"), &path, "source", 1, 1, 1, None);
+        let message = prepare_work_context(
+            &app,
+            &mut CapsuleState::default(),
+            "capsule-caller",
+            "trusted/model",
+        )
+        .await
+        .unwrap();
+        let rows = capsule_rows(&message);
+        assert_eq!(rows[0]["work_id"], "trajectory:capsule-peer");
+        assert_eq!(rows[0]["physical_overlap"], true);
+        assert_eq!(rows[0]["paths"], serde_json::json!(["shared.rs"]));
+        assert_eq!(rows[0]["activity"], "reading shared.rs");
+        assert!(
+            rows[0].get("conflict").is_none(),
+            "two reads are no conflict"
+        );
+        assert_eq!(
+            row_for(&rows, "capsule-elsewhere")["physical_overlap"],
+            false
+        );
+        assert!(!message
+            .content
+            .content_text_only()
+            .contains(&*dir.path().to_string_lossy()));
+    }
+
+    #[serial_test::serial(runtime_settings)]
+    #[tokio::test]
+    async fn a_thread_participant_gets_its_own_cadence_its_origin_as_ancestor_and_its_own_model_clearance(
+    ) {
+        if crate::coordination::catalog_cache::run_with_isolated_catalog().await {
+            return;
+        }
+        let (app, _dir, caller) = super::super::capsule_tests::fixture().await;
+        let mut state = CapsuleState::default();
+        let message = prepare_participant_work_context(
+            &app,
+            &mut state,
+            "collab-run-7-p0-t1",
+            "capsule-caller",
+            "collab:run-7:p0",
+            "other/model",
+        )
+        .await
+        .expect("a participant's first boundary shows the current picture");
+        assert_eq!(
+            cleared_destination(&message),
+            Some(crate::privacy::records::provider_destination("other/model").id)
+        );
+        let rows = capsule_rows(&message);
+        let origin = rows
+            .iter()
+            .find(|row| {
+                row["work_id"]
+                    .as_str()
+                    .unwrap()
+                    .ends_with(":capsule-caller")
+            })
+            .expect("the origin chat is a peer of its participant");
+        assert_eq!(origin["relation"], "ancestor");
+        row_for(&rows, "capsule-peer");
+        assert_eq!(
+            caller.lock().await.work_capsule_state,
+            CapsuleState::default(),
+            "a participant never moves its origin chat's cadence"
+        );
+        assert!(prepare_participant_work_context(
+            &app,
+            &mut state,
+            "collab-run-7-p0-t1",
+            "capsule-caller",
+            "collab:run-7:p0",
+            "other/model",
+        )
+        .await
+        .is_none());
+        // The origin chat itself may not borrow another model; its participant may.
+        assert!(
+            super::super::scope::model_caller(&app, "capsule-caller", "other/model")
+                .await
+                .is_err()
+        );
+        assert!(prepare_participant_work_context(
+            &app,
+            &mut CapsuleState::default(),
+            "collab-run-7-p0-t1",
+            "capsule-caller",
+            "collab:run-7:p0\n",
+            "other/model",
+        )
+        .await
+        .is_none());
     }
 
     #[test]

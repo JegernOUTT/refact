@@ -63,6 +63,33 @@ pub struct Observations {
     pub writes_dropped: u64,
 }
 
+/// Where an actor's last-seen revision of a file came from.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ViewOrigin {
+    /// A read whose content was actually delivered to the actor.
+    Read,
+    /// The bytes the actor's own committed write left behind.
+    Write,
+}
+
+/// The newest revision of one file that one actor is known to have seen.
+///
+/// This is the basis of the shared-workspace freshness rule: a tracked actor
+/// that has seen a file may not overwrite, edit, delete or move it once the
+/// bytes on disk differ from `digest`, until it reads the file again.
+/// `digest` is `None` when the actor's own write deleted the file.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+pub struct ActorView {
+    pub actor: String,
+    pub key: String,
+    pub path: String,
+    pub digest: Option<String>,
+    pub origin: ViewOrigin,
+    pub tool: String,
+    pub at_ms: u64,
+}
+
 #[derive(Default)]
 struct Registry {
     alias_to_key: HashMap<String, String>,
@@ -72,6 +99,16 @@ struct Registry {
     writes: Vec<WriteObservation>,
     reads_dropped: u64,
     writes_dropped: u64,
+    /// Last-seen revision per `(actor, file key)`, with an insertion sequence
+    /// used to evict the oldest entries first.
+    views: HashMap<(String, String), (u64, ActorView)>,
+    view_sequence: u64,
+    views_dropped: u64,
+    /// Actors that lost at least one view to eviction, with the count. Such an
+    /// actor cannot prove what it saw, so its unviewed writes fail closed.
+    forgotten_actors: HashMap<String, u64>,
+    /// Set once too many actors lost views to track them one by one.
+    forgot_all_views: bool,
 }
 
 fn registry() -> &'static RwLock<Registry> {
@@ -169,6 +206,7 @@ pub fn resolve_key(path: &Path) -> (String, Option<String>) {
                 .iter()
                 .map(|read| read.key.clone())
                 .chain(reg.writes.iter().map(|write| write.key.clone()))
+                .chain(reg.views.values().map(|(_, view)| view.key.clone()))
                 .collect();
             reg.alias_to_key.retain(|_, key| retained.contains(key));
             reg.key_to_alias.retain(|key, _| retained.contains(key));
@@ -735,14 +773,22 @@ pub struct WriteGuard {
     alias: Option<String>,
     path: PathBuf,
     tool: String,
+    intent: WriteIntent,
     digest_before: Option<String>,
     committed: bool,
+    overlap: Option<String>,
     _locks: Arc<Vec<HeldLock>>,
 }
 
 impl WriteGuard {
     pub fn key(&self) -> &str {
         &self.key
+    }
+
+    /// The overlap warning produced by the last recorded write, if other
+    /// actors had seen this file. Also delivered to [`collect_write_notices`].
+    pub fn overlap_notice(&self) -> Option<&str> {
+        self.overlap.as_deref()
     }
 
     pub fn commit(self, kind: WriteKind, after: Option<&str>) {
@@ -770,7 +816,8 @@ impl WriteGuard {
             digest_after: digest_after.clone(),
             at_ms,
         };
-        let max_writes = settings().max_write_records.max(1);
+        let cfg = settings();
+        let max_writes = cfg.max_write_records.max(1);
         crate::coordination::file_provenance::observe(
             crate::coordination::file_provenance::ObservedActivity {
                 file_key: self.key.clone(),
@@ -780,11 +827,74 @@ impl WriteGuard {
                 tool: self.tool.clone(),
                 access: refact_work_core::AccessKind::Write,
                 digest_before: self.digest_before.clone(),
-                digest_after,
+                digest_after: digest_after.clone(),
                 at_ms: at_ms as i64,
             },
         );
-        write_registry(move |reg| {
+        let actor = self.actor.clone().filter(|actor| !actor.is_empty());
+        let tree = matches!(self.intent, WriteIntent::Tree);
+        // A write that leaves the bytes exactly as they were cannot make
+        // anybody's copy stale, so it is not reported as an overlap.
+        let changed = tree || kind == WriteKind::Deleted || digest_after != self.digest_before;
+        let path = self.path.clone();
+        let key = self.key.clone();
+        let tool = self.tool.clone();
+        let window_ms = cfg.recent_window_secs.saturating_mul(1000);
+        let view_cap = view_capacity(&cfg);
+        let overlap = write_registry(move |reg| {
+            let overlap = if changed {
+                overlap_notice(
+                    reg,
+                    &OverlapQuery {
+                        key: &key,
+                        path: &path,
+                        tree,
+                        actor: actor.as_deref(),
+                        digest_after: digest_after.as_deref(),
+                        now: at_ms,
+                        window_ms,
+                    },
+                )
+            } else {
+                None
+            };
+            if let Some(actor) = actor.filter(|_| !tree) {
+                // What this actor's own write left is what it has now seen, so
+                // its next edit of the same file needs no reread. Bytes the
+                // write did not report are not knowledge: drop the basis
+                // rather than invent one.
+                match (kind, digest_after) {
+                    (WriteKind::Deleted, _) => remember_view(
+                        reg,
+                        view_cap,
+                        ActorView {
+                            actor,
+                            key: key.clone(),
+                            path: path.to_string_lossy().to_string(),
+                            digest: None,
+                            origin: ViewOrigin::Write,
+                            tool,
+                            at_ms,
+                        },
+                    ),
+                    (_, Some(digest)) => remember_view(
+                        reg,
+                        view_cap,
+                        ActorView {
+                            actor,
+                            key: key.clone(),
+                            path: path.to_string_lossy().to_string(),
+                            digest: Some(digest),
+                            origin: ViewOrigin::Write,
+                            tool,
+                            at_ms,
+                        },
+                    ),
+                    (_, None) => {
+                        reg.views.remove(&(actor, key.clone()));
+                    }
+                }
+            }
             reg.writes.push(observation);
             while reg.writes.len() > max_writes {
                 reg.writes.remove(0);
@@ -792,7 +902,12 @@ impl WriteGuard {
             }
             OBSERVATIONS_REVISION.fetch_add(1, Ordering::Release);
             crate::event_bus_core::signals::work::WORK_CHANGED.bump();
+            overlap
         });
+        if let Some(notice) = &overlap {
+            push_write_notice(notice);
+        }
+        self.overlap = overlap;
     }
 }
 
@@ -808,6 +923,9 @@ pub async fn begin_write(
         .ok_or_else(|| "missing file write guard".into())
 }
 
+/// Acquires the cooperative locks for every path and, while they are held,
+/// refuses the whole transaction when a tracked actor's view of any file it
+/// would mutate is provably out of date (see [`ActorView`]).
 pub async fn begin_writes(
     actor: Option<&str>,
     paths: &[(PathBuf, WriteIntent)],
@@ -820,6 +938,8 @@ pub async fn begin_writes(
     for (path, _) in paths {
         crate::coordination::scope::canonical_candidate(path).map_err(|error| error.to_string())?;
     }
+    // Read-after-flush: every write this process committed is durable before
+    // a refusal looks up who wrote the file last.
     crate::coordination::file_provenance::flush().await;
     let deadline = Instant::now() + Duration::from_secs(cfg.lock_timeout_secs.max(1));
     let poll = Duration::from_millis(cfg.lock_poll_interval_ms.clamp(1, 5_000));
@@ -859,17 +979,129 @@ pub async fn begin_writes(
 
     let locks = Arc::new(locks);
     let mut guards = Vec::with_capacity(paths.len());
+    let mut refusal = None;
     for (path, intent) in paths {
-        guards.push(validate_write(
-            actor,
-            path,
-            *intent,
-            tool,
-            locks.clone(),
-            &cfg,
-        )?);
+        match validate_write(actor, path, *intent, tool, locks.clone(), &cfg) {
+            Ok(guard) => guards.push(guard),
+            Err(error) => {
+                refusal = Some(error);
+                break;
+            }
+        }
     }
-    Ok(guards)
+    let Some(refusal) = refusal else {
+        return Ok(guards);
+    };
+    // Nothing was written. Release every lock before naming the other writer:
+    // that lookup may touch the store and must never hold up other writers.
+    drop(guards);
+    drop(locks);
+    Err(match refusal {
+        Refusal::Message(message) => message,
+        Refusal::Stale(stale) => {
+            let attribution = stale_attribution(&stale).await;
+            stale.message(&attribution)
+        }
+    })
+}
+
+/// Why a write may not proceed. A stale refusal is rendered only after the
+/// locks are released, because naming the other writer may query the store.
+enum Refusal {
+    Message(String),
+    Stale(StaleWrite),
+}
+
+impl From<String> for Refusal {
+    fn from(message: String) -> Refusal {
+        Refusal::Message(message)
+    }
+}
+
+/// A tracked actor tried to mutate `target` although `changed` — the file
+/// itself, or a file under a directory being removed or moved — no longer
+/// holds the bytes the actor last saw.
+#[derive(Clone, Debug)]
+struct StaleWrite {
+    tool: String,
+    target: PathBuf,
+    changed: PathBuf,
+    view: ActorView,
+    current_digest: String,
+}
+
+impl StaleWrite {
+    fn message(&self, attribution: &str) -> String {
+        let seen = match (&self.view.digest, self.view.origin) {
+            (None, _) => "deleted it".to_string(),
+            (Some(digest), ViewOrigin::Read) => {
+                format!("read it (seen {})", short_digest(digest))
+            }
+            (Some(digest), ViewOrigin::Write) => {
+                format!("wrote it (left {})", short_digest(digest))
+            }
+        };
+        let subject = if self.changed == self.target {
+            format!("{:?}", self.target)
+        } else {
+            format!("{:?} inside {:?}", self.changed, self.target)
+        };
+        format!(
+            "⚠️ {subject} changed since this chat last {seen}; it now holds {}.{attribution} \
+             The {} write was refused so the newer content is not overwritten. \
+             💡 cat() {:?} again and redo the change against its current content.",
+            short_digest(&self.current_digest),
+            self.tool,
+            self.changed,
+        )
+    }
+}
+
+/// Names the writer that made the actor's view stale, only as far as the
+/// evidence goes. A local record is named outright when its bytes are the
+/// bytes on disk now; one whose bytes differ is reported together with the
+/// fact that an unrecorded writer came after it. Without a local record the
+/// durable provenance store is asked, which is the only source that can see
+/// another engine process; with no record anywhere nothing is invented.
+async fn stale_attribution(stale: &StaleWrite) -> String {
+    use crate::coordination::file_provenance::{render, WriterAttribution};
+    let actor = stale.view.actor.as_str();
+    let since = stale.view.at_ms;
+    let local = read_registry(|reg| {
+        reg.writes
+            .iter()
+            .rev()
+            .find(|write| {
+                write.key == stale.view.key
+                    && write.at_ms >= since
+                    && write.actor.as_deref() != Some(actor)
+            })
+            .cloned()
+    });
+    if let Some(write) = local {
+        let named = render(&WriterAttribution::Named {
+            actor: write.actor.clone(),
+            tool: write.tool.clone(),
+            instance_id: "this engine".to_string(),
+            at_ms: write.at_ms as i64,
+        });
+        if write.digest_after.as_deref() == Some(stale.current_digest.as_str()) {
+            return named;
+        }
+        return format!(
+            "{named} The bytes on disk also differ from that write, so something this \
+             project does not record (a shell command, an editor, a formatter or another \
+             process) changed it afterwards."
+        );
+    }
+    render(
+        &crate::coordination::file_provenance::last_writer(
+            &stale.view.key,
+            Some(actor),
+            since as i64,
+        )
+        .await,
+    )
 }
 
 fn validate_write(
@@ -879,22 +1111,32 @@ fn validate_write(
     tool: &str,
     locks: Arc<Vec<HeldLock>>,
     cfg: &refact_work_core::CoordinationSettings,
-) -> Result<WriteGuard, String> {
+) -> Result<WriteGuard, Refusal> {
     let (key, alias) = resolve_key(path);
     let before = match intent {
         WriteIntent::Tree => None,
         _ => current_state(path)?,
     };
+    let actor = actor.filter(|actor| !actor.is_empty());
     let guard = WriteGuard {
         actor: actor.map(|a| a.to_string()),
         key: key.clone(),
         alias,
         path: path.to_path_buf(),
         tool: tool.to_string(),
+        intent,
         digest_before: before.as_ref().map(|(digest, _)| digest.clone()),
         committed: false,
+        overlap: None,
         _locks: locks,
     };
+
+    // The freshness rule protects collaborators' work, so it holds whatever
+    // the coordination switch says: only the bookkeeping checks below it are
+    // part of the optional coordination feature.
+    if let Some(actor) = actor {
+        check_fresh(actor, path, &key, intent, before.as_ref(), tool)?;
+    }
 
     if !cfg.enabled {
         return Ok(guard);
@@ -914,14 +1156,323 @@ fn validate_write(
             return Err(format!(
                 "⚠️ {:?} already exists. 💡 cat() it first, then edit it instead of creating it.",
                 path
-            ));
+            )
+            .into());
         }
         WriteIntent::Delete | WriteIntent::Rename if before.is_none() => {
-            return Err(format!("⚠️ {:?} does not exist.", path));
+            return Err(format!("⚠️ {:?} does not exist.", path).into());
         }
         _ => {}
     }
     Ok(guard)
+}
+
+/// The shared-workspace freshness rule, evaluated under the cooperative lock.
+///
+/// A tracked actor that has seen a file — through a delivered read or its
+/// own write — may not replace, edit, delete or move it, nor remove or move a
+/// directory containing it, once the bytes on disk differ from what it last
+/// saw. Creating an absent file, touching a file the actor never saw, writing
+/// over bytes identical to its view, and an explicitly authorized
+/// regeneration (`Overwrite { authorized: true }`) are never refused.
+///
+/// The bounded view table can forget a view. An actor that lost any view
+/// cannot prove what it saw, so it must read an existing file before
+/// mutating it; a directory it removes or moves is allowed with a warning,
+/// because there is no file it could reread to recover.
+///
+/// Coverage: only writes that pass through [`begin_writes`] are gated. Shell
+/// commands, external editors, git, MCP servers, the Python sandbox's own
+/// file IO and other processes are not; what they change is only noticed as
+/// a digest mismatch at the next managed write, including the acting
+/// agent's own unmediated changes. Views live in this process: after a
+/// restart an actor has no basis until it reads again.
+fn check_fresh(
+    actor: &str,
+    path: &Path,
+    key: &str,
+    intent: WriteIntent,
+    current: Option<&(String, u64)>,
+    tool: &str,
+) -> Result<(), Refusal> {
+    match intent {
+        WriteIntent::Create
+        | WriteIntent::Overwrite {
+            authorized: true,
+        } => Ok(()),
+        WriteIntent::Tree => check_fresh_tree(actor, path, tool),
+        WriteIntent::Overwrite {
+            authorized: false,
+        }
+        | WriteIntent::Contextual
+        | WriteIntent::Delete
+        | WriteIntent::Rename => {
+            // Nothing on disk means nothing a collaborator wrote can be lost.
+            let Some((current, _)) = current else {
+                return Ok(());
+            };
+            let (view, forgotten) = read_registry(|reg| {
+                (
+                    reg.views
+                        .get(&(actor.to_string(), key.to_string()))
+                        .map(|(_, view)| view.clone()),
+                    reg.forgot_all_views || reg.forgotten_actors.contains_key(actor),
+                )
+            });
+            match view {
+                Some(view) if view.digest.as_deref() == Some(current.as_str()) => Ok(()),
+                Some(view) => Err(Refusal::Stale(StaleWrite {
+                    tool: tool.to_string(),
+                    target: path.to_path_buf(),
+                    changed: path.to_path_buf(),
+                    view,
+                    current_digest: current.clone(),
+                })),
+                None if forgotten => Err(Refusal::Message(format!(
+                    "⚠️ {:?} cannot be verified as current for this chat: the bounded file-activity \
+                     registry evicted some of what this chat read earlier, so the {tool} write was \
+                     refused rather than risk overwriting newer content. 💡 cat() {:?} and redo the \
+                     change against its current content.",
+                    path, path
+                ))),
+                None => Ok(()),
+            }
+        }
+    }
+}
+
+fn check_fresh_tree(actor: &str, directory: &Path, tool: &str) -> Result<(), Refusal> {
+    let canonical = PathBuf::from(canonical_string(directory));
+    let (views, forgotten) = read_registry(|reg| {
+        (
+            reg.views
+                .values()
+                .filter(|(_, view)| view.actor == actor)
+                .filter_map(|(_, view)| {
+                    descendant_path(view, directory, &canonical).map(|path| (path, view.clone()))
+                })
+                .collect::<Vec<_>>(),
+            reg.forgot_all_views || reg.forgotten_actors.contains_key(actor),
+        )
+    });
+    for (path, view) in views {
+        let Some((current, _)) = current_state(&path)? else {
+            continue;
+        };
+        if view.digest.as_deref() != Some(current.as_str()) {
+            return Err(Refusal::Stale(StaleWrite {
+                tool: tool.to_string(),
+                target: directory.to_path_buf(),
+                changed: path,
+                view,
+                current_digest: current,
+            }));
+        }
+    }
+    if forgotten {
+        push_write_notice(&format!(
+            "⚠️ Freshness of files under {:?} could not be fully verified: the bounded \
+             file-activity registry evicted some of what this chat read earlier.",
+            directory
+        ));
+    }
+    Ok(())
+}
+
+/// The on-disk path of a view that lies under `directory`, by either the
+/// spelling the actor used or the canonical identity.
+fn descendant_path(view: &ActorView, directory: &Path, canonical: &Path) -> Option<PathBuf> {
+    [Path::new(&view.key), Path::new(&view.path)]
+        .into_iter()
+        .find(|path| {
+            *path != directory
+                && *path != canonical
+                && (path.starts_with(directory) || path.starts_with(canonical))
+        })
+        .map(Path::to_path_buf)
+}
+
+fn view_capacity(cfg: &refact_work_core::CoordinationSettings) -> usize {
+    cfg.max_read_stamps
+        .saturating_add(cfg.max_write_records)
+        .max(1)
+}
+
+/// Records what one actor has now seen of one file. Over capacity the least
+/// recently refreshed views are evicted in one batch, and every actor that
+/// lost a view is remembered as such so its unverifiable writes fail closed.
+fn remember_view(reg: &mut Registry, capacity: usize, view: ActorView) {
+    reg.view_sequence = reg.view_sequence.wrapping_add(1);
+    let sequence = reg.view_sequence;
+    reg.views
+        .insert((view.actor.clone(), view.key.clone()), (sequence, view));
+    if reg.views.len() <= capacity {
+        return;
+    }
+    let keep = capacity.saturating_sub(capacity / 16).max(1);
+    let mut order: Vec<_> = reg
+        .views
+        .iter()
+        .map(|(slot, (sequence, _))| (*sequence, slot.clone()))
+        .collect();
+    order.sort_unstable_by_key(|(sequence, _)| *sequence);
+    let excess = reg.views.len().saturating_sub(keep);
+    for (_, slot) in order.into_iter().take(excess) {
+        if let Some((_, evicted)) = reg.views.remove(&slot) {
+            reg.views_dropped = reg.views_dropped.saturating_add(1);
+            *reg.forgotten_actors.entry(evicted.actor).or_insert(0) += 1;
+        }
+    }
+    if reg.forgotten_actors.len() > capacity {
+        // Past this bound individual actors can no longer be told apart, so
+        // every tracked actor is treated as having forgotten something.
+        reg.forgotten_actors.clear();
+        reg.forgot_all_views = true;
+    }
+}
+
+/// One committed write, as the overlap warning sees it.
+struct OverlapQuery<'a> {
+    key: &'a str,
+    path: &'a Path,
+    tree: bool,
+    actor: Option<&'a str>,
+    digest_after: Option<&'a str>,
+    now: u64,
+    window_ms: u64,
+}
+
+/// The bounded, content-free overlap warning for a write: which other actors
+/// had seen this file (or, for a directory, a file under it) within the
+/// recent window and now hold an out-of-date copy. Only actor ids, what they
+/// did and how long ago are named.
+fn overlap_notice(reg: &Registry, query: &OverlapQuery<'_>) -> Option<String> {
+    const SHOWN: usize = 3;
+    let OverlapQuery {
+        key,
+        path,
+        tree,
+        actor,
+        digest_after,
+        now,
+        window_ms,
+    } = *query;
+    let canonical = PathBuf::from(key);
+    let mut peers: HashMap<&str, &ActorView> = HashMap::new();
+    for (_, view) in reg.views.values() {
+        if Some(view.actor.as_str()) == actor || now.saturating_sub(view.at_ms) > window_ms {
+            continue;
+        }
+        let touches = if tree {
+            descendant_path(view, path, &canonical).is_some()
+        } else {
+            view.key == key && view.digest.as_deref() != digest_after
+        };
+        if !touches {
+            continue;
+        }
+        let slot = peers.entry(view.actor.as_str()).or_insert(view);
+        if view.at_ms > slot.at_ms {
+            *slot = view;
+        }
+    }
+    if peers.is_empty() {
+        return None;
+    }
+    let mut peers: Vec<_> = peers.into_values().collect();
+    peers.sort_by(|a, b| b.at_ms.cmp(&a.at_ms).then_with(|| a.actor.cmp(&b.actor)));
+    let mut described: Vec<String> = peers
+        .iter()
+        .take(SHOWN)
+        .map(|view| {
+            format!(
+                "{} ({} {} ago)",
+                view.actor,
+                match view.origin {
+                    ViewOrigin::Read => "read it",
+                    ViewOrigin::Write => "wrote it",
+                },
+                age(now.saturating_sub(view.at_ms))
+            )
+        })
+        .collect();
+    if peers.len() > SHOWN {
+        described.push(format!("{} more", peers.len() - SHOWN));
+    }
+    let subject = if tree {
+        format!("files under {:?}", path)
+    } else {
+        format!("{:?}", path)
+    };
+    Some(format!(
+        "⚠️ Overlap: {subject} also seen by other agents: {}. Your change makes their copy \
+         out of date; they must reread before they can overwrite it. Coordinate with them if \
+         your changes may conflict.",
+        described.join(", ")
+    ))
+}
+
+fn age(ms: u64) -> String {
+    let secs = ms / 1000;
+    match secs {
+        0..=59 => format!("{secs}s"),
+        60..=3599 => format!("{}m", secs / 60),
+        _ => format!("{}h", secs / 3600),
+    }
+}
+
+tokio::task_local! {
+    static WRITE_NOTICES: Arc<std::sync::Mutex<Vec<String>>>;
+}
+
+/// Runs `future` and returns, next to its output, every overlap or
+/// freshness warning the managed writes inside it produced, in order and
+/// without duplicates. Writes outside such a scope still enforce the
+/// freshness rule; only the warnings go uncollected.
+pub async fn collect_write_notices<F: std::future::Future>(future: F) -> (F::Output, Vec<String>) {
+    let sink = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let output = WRITE_NOTICES.scope(sink.clone(), future).await;
+    let notices =
+        std::mem::take(&mut *sink.lock().unwrap_or_else(|poisoned| poisoned.into_inner()));
+    (output, notices)
+}
+
+fn push_write_notice(notice: &str) {
+    let _ = WRITE_NOTICES.try_with(|sink| {
+        let mut notices = sink.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        if !notices.iter().any(|existing| existing == notice) {
+            notices.push(notice.to_string());
+        }
+    });
+}
+
+/// What `actor` is currently known to have seen of `path`, if anything.
+pub fn actor_view(actor: &str, path: &Path) -> Option<ActorView> {
+    let (key, _) = resolve_key(path);
+    read_registry(|reg| {
+        reg.views
+            .get(&(actor.to_string(), key))
+            .map(|(_, view)| view.clone())
+    })
+}
+
+/// Every actor's current view of `path`, newest first. No file content.
+pub fn file_views(path: &Path) -> Vec<ActorView> {
+    let (key, _) = resolve_key(path);
+    let mut views = read_registry(|reg| {
+        reg.views
+            .values()
+            .filter(|(_, view)| view.key == key)
+            .map(|(_, view)| view.clone())
+            .collect::<Vec<_>>()
+    });
+    views.sort_by(|a, b| b.at_ms.cmp(&a.at_ms).then_with(|| a.actor.cmp(&b.actor)));
+    views
+}
+
+/// Views evicted from the bounded table since this process started.
+pub fn dropped_views() -> u64 {
+    read_registry(|reg| reg.views_dropped)
 }
 
 pub(crate) fn visible_read(
@@ -1031,8 +1582,21 @@ pub fn publish_visible_reads(messages: &mut [refact_core::chat_types::ChatMessag
 }
 
 pub fn publish_read(observation: &ReadObservation) {
-    let max_reads = settings().max_read_stamps.max(1);
+    let cfg = settings();
+    let max_reads = cfg.max_read_stamps.max(1);
+    let view_cap = view_capacity(&cfg);
     let stored = observation.clone();
+    // Only a read actually delivered to an actor becomes its view: callers
+    // publish exactly the reads whose content reached the model or script.
+    let view = (!observation.actor.is_empty()).then(|| ActorView {
+        actor: observation.actor.clone(),
+        key: observation.key.clone(),
+        path: observation.path.clone(),
+        digest: Some(observation.digest.clone()),
+        origin: ViewOrigin::Read,
+        tool: "read".to_string(),
+        at_ms: observation.at_ms,
+    });
 
     crate::coordination::file_provenance::observe(
         crate::coordination::file_provenance::ObservedActivity {
@@ -1048,6 +1612,9 @@ pub fn publish_read(observation: &ReadObservation) {
         },
     );
     write_registry(move |reg| {
+        if let Some(view) = view {
+            remember_view(reg, view_cap, view);
+        }
         reg.reads.push(stored);
         while reg.reads.len() > max_reads {
             reg.reads.remove(0);
@@ -1137,18 +1704,39 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn directory_mutation_accepts_changed_descendant_read() {
+    async fn directory_mutation_refuses_a_changed_descendant_until_it_is_reread() {
         let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("file");
+        let tree = dir.path().join("tree");
+        let other = dir.path().join("other");
+        std::fs::create_dir_all(&tree).unwrap();
+        std::fs::create_dir_all(&other).unwrap();
+        let path = tree.join("file");
         std::fs::write(&path, "before").unwrap();
-        record_read(Some("tree-writer"), &path, "before", 1, 1, 1, None);
+        let actor = unique("tree-writer");
+        record_read(Some(&actor), &path, "before", 1, 1, 1, None);
         std::fs::write(&path, "changed").unwrap();
+        let error = begin_write(Some(&actor), &tree, WriteIntent::Tree, "rm")
+            .await
+            .err()
+            .expect("removing a directory must not discard a changed file the actor saw");
         assert!(
-            begin_write(Some("tree-writer"), dir.path(), WriteIntent::Tree, "delete")
-                .await
-                .is_ok()
+            error.contains("changed since this chat last read it"),
+            "{error}"
         );
-        assert_eq!(std::fs::read_to_string(path).unwrap(), "changed");
+        assert!(error.contains("inside"), "{error}");
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "changed");
+        // A directory holding nothing the actor saw is not affected.
+        drop(
+            begin_write(Some(&actor), &other, WriteIntent::Tree, "rm")
+                .await
+                .unwrap(),
+        );
+        record_read(Some(&actor), &path, "changed", 1, 1, 1, None);
+        drop(
+            begin_write(Some(&actor), &tree, WriteIntent::Tree, "rm")
+                .await
+                .unwrap(),
+        );
     }
     use super::*;
 
@@ -1438,7 +2026,7 @@ mod tests {
 
     #[serial_test::serial(file_provenance)]
     #[test]
-    fn cooperating_processes_record_both_writes() {
+    fn cooperating_processes_serialize_and_refuse_a_stale_visible_read() {
         let dir = tempfile::tempdir().unwrap();
         let store_path = dir.path().join("coordination.sqlite");
         std::fs::write(dir.path().join("shared"), "before").unwrap();
@@ -1489,10 +2077,26 @@ mod tests {
         );
         let a = std::fs::read_to_string(dir.path().join("result-a")).unwrap();
         let b = std::fs::read_to_string(dir.path().join("result-b")).unwrap();
-        assert_eq!(a, "won");
-        assert_eq!(b, "won");
-        let winner = std::fs::read_to_string(dir.path().join("shared")).unwrap();
-        assert!(matches!(winner.as_str(), "a" | "b"));
+        // Both processes saw "before". The first to take the cooperative lock
+        // wins; the second sees bytes it never read and must not overwrite them.
+        let (winner, refusal) = match (a.as_str(), b.as_str()) {
+            ("won", refusal) => ("a", refusal.to_string()),
+            (refusal, "won") => ("b", refusal.to_string()),
+            _ => panic!("expected exactly one winner: {a} / {b}"),
+        };
+        assert!(refusal.starts_with("stale:"), "{refusal}");
+        assert!(
+            refusal.contains("changed since this chat last read it"),
+            "{refusal}"
+        );
+        assert!(
+            refusal.contains(&format!("written by {winner} using subprocess-test")),
+            "a cross-process stale write must name the cooperating writer: {refusal}"
+        );
+        assert_eq!(
+            std::fs::read_to_string(dir.path().join("shared")).unwrap(),
+            winner
+        );
         let runtime = tokio::runtime::Builder::new_current_thread()
             .enable_all()
             .build()
@@ -1516,17 +2120,437 @@ mod tests {
                 record.file_key == key && record.access == refact_work_core::AccessKind::Write
             })
             .collect();
-        assert_eq!(writes.len(), 2);
-        for actor in ["a", "b"] {
-            let record = writes
-                .iter()
-                .find(|record| record.work.id == actor)
-                .unwrap_or_else(|| panic!("missing write from {actor}: {writes:?}"));
-            assert_eq!(record.tool_call.as_deref(), Some("subprocess-test"));
-            assert_eq!(
-                record.content_hash.as_deref(),
-                Some(digest_of(actor).as_str())
+        assert_eq!(
+            writes.len(),
+            1,
+            "the refused write must not be recorded: {writes:?}"
+        );
+        assert_eq!(writes[0].work.id, winner);
+        assert_eq!(writes[0].tool_call.as_deref(), Some("subprocess-test"));
+        assert_eq!(
+            writes[0].content_hash.as_deref(),
+            Some(digest_of(winner).as_str())
+        );
+    }
+
+    fn unique(prefix: &str) -> String {
+        format!("{prefix}-{}", uuid::Uuid::new_v4())
+    }
+
+    /// One managed write by `actor`, recorded the way an edit tool records it.
+    async fn managed_write(actor: &str, path: &Path, content: &str) -> Result<(), String> {
+        let mut guard =
+            begin_write(Some(actor), path, WriteIntent::Contextual, "test_edit").await?;
+        std::fs::write(path, content).map_err(|error| error.to_string())?;
+        guard.record_bytes(WriteKind::Modified, Some(content.as_bytes()));
+        Ok(())
+    }
+
+    const STALE_INTENTS: [WriteIntent; 4] = [
+        WriteIntent::Contextual,
+        WriteIntent::Overwrite {
+            authorized: false,
+        },
+        WriteIntent::Delete,
+        WriteIntent::Rename,
+    ];
+
+    #[tokio::test]
+    async fn another_actors_write_makes_every_destructive_intent_stale_until_reread() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("shared.txt");
+        std::fs::write(&path, "v1").unwrap();
+        let reader = unique("reader");
+        let writer = unique("writer");
+        record_read(Some(&reader), &path, "v1", 1, 1, 1, None);
+        record_read(Some(&writer), &path, "v1", 1, 1, 1, None);
+        managed_write(&writer, &path, "v2").await.unwrap();
+
+        for intent in STALE_INTENTS {
+            let error = begin_write(Some(&reader), &path, intent, "edit")
+                .await
+                .err()
+                .unwrap_or_else(|| panic!("{intent:?} accepted a stale view"));
+            assert!(
+                error.contains("changed since this chat last read it"),
+                "{error}"
+            );
+            assert!(
+                error.contains(&format!("written by {writer} using test_edit")),
+                "{error}"
+            );
+            assert!(error.contains(&short_digest(&digest_of("v1"))), "{error}");
+            assert!(error.contains(&short_digest(&digest_of("v2"))), "{error}");
+            assert!(error.contains("cat()"), "{error}");
+        }
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "v2");
+
+        // Creating an absent file, an explicitly authorized regeneration, a
+        // non-agent writer and an agent that never saw the file have nothing
+        // stale to protect.
+        drop(
+            begin_write(
+                Some(&reader),
+                &dir.path().join("absent.txt"),
+                WriteIntent::Create,
+                "create",
+            )
+            .await
+            .unwrap(),
+        );
+        drop(
+            begin_write(
+                Some(&reader),
+                &path,
+                WriteIntent::Overwrite {
+                    authorized: true,
+                },
+                "baseline",
+            )
+            .await
+            .unwrap(),
+        );
+        drop(
+            begin_write(None, &path, WriteIntent::Contextual, "files.write")
+                .await
+                .unwrap(),
+        );
+        drop(
+            begin_write(
+                Some(&unique("stranger")),
+                &path,
+                WriteIntent::Contextual,
+                "edit",
+            )
+            .await
+            .unwrap(),
+        );
+
+        record_read(Some(&reader), &path, "v2", 1, 1, 1, None);
+        for intent in STALE_INTENTS {
+            drop(
+                begin_write(Some(&reader), &path, intent, "edit")
+                    .await
+                    .unwrap_or_else(|error| panic!("{intent:?} after a reread: {error}")),
             );
         }
+    }
+
+    #[tokio::test]
+    async fn own_writes_and_identical_bytes_keep_an_actor_fresh() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("own.txt");
+        std::fs::write(&path, "v1").unwrap();
+        let actor = unique("self");
+        record_read(Some(&actor), &path, "v1", 1, 1, 1, None);
+        managed_write(&actor, &path, "v2").await.unwrap();
+        managed_write(&actor, &path, "v3").await.unwrap();
+        let view = actor_view(&actor, &path).unwrap();
+        assert_eq!(view.digest, Some(digest_of("v3")));
+        assert_eq!(view.origin, ViewOrigin::Write);
+
+        // Another writer that leaves the same bytes loses nothing the actor saw.
+        let peer = unique("peer");
+        record_read(Some(&peer), &path, "v3", 1, 1, 1, None);
+        managed_write(&peer, &path, "v3").await.unwrap();
+        std::fs::write(&path, "v3").unwrap();
+        managed_write(&actor, &path, "v4").await.unwrap();
+        // Changed and restored is still exactly what the actor saw.
+        std::fs::write(&path, "detour").unwrap();
+        std::fs::write(&path, "v4").unwrap();
+        managed_write(&actor, &path, "v5").await.unwrap();
+
+        // The actor's own delete is remembered: a file someone recreates
+        // afterwards is content it has never seen.
+        let mut guard = begin_write(Some(&actor), &path, WriteIntent::Delete, "rm")
+            .await
+            .unwrap();
+        std::fs::remove_file(&path).unwrap();
+        guard.record_bytes(WriteKind::Deleted, None);
+        drop(guard);
+        assert_eq!(actor_view(&actor, &path).unwrap().digest, None);
+        std::fs::write(&path, "recreated").unwrap();
+        let error = begin_write(
+            Some(&actor),
+            &path,
+            WriteIntent::Overwrite {
+                authorized: false,
+            },
+            "create_textdoc",
+        )
+        .await
+        .err()
+        .expect("a recreated file is unseen content");
+        assert!(
+            error.contains("changed since this chat last deleted it"),
+            "{error}"
+        );
+        std::fs::remove_file(&path).unwrap();
+        drop(
+            begin_write(Some(&actor), &path, WriteIntent::Create, "create")
+                .await
+                .unwrap(),
+        );
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn symlinks_and_hard_links_share_one_view() {
+        let dir = tempfile::tempdir().unwrap();
+        let target = dir.path().join("target.txt");
+        let hard = dir.path().join("hard.txt");
+        let link = dir.path().join("link.txt");
+        std::fs::write(&target, "v1").unwrap();
+        std::fs::hard_link(&target, &hard).unwrap();
+        std::os::unix::fs::symlink(&target, &link).unwrap();
+        let reader = unique("alias-reader");
+        let writer = unique("alias-writer");
+        record_read(Some(&reader), &link, "v1", 1, 1, 1, None);
+        record_read(Some(&writer), &hard, "v1", 1, 1, 1, None);
+        managed_write(&writer, &hard, "v2").await.unwrap();
+        for spelling in [&target, &hard, &link] {
+            let error = begin_write(Some(&reader), spelling, WriteIntent::Contextual, "edit")
+                .await
+                .err()
+                .unwrap_or_else(|| panic!("{spelling:?} bypassed the stale view"));
+            assert!(
+                error.contains(&format!("written by {writer} using test_edit")),
+                "{error}"
+            );
+        }
+        record_read(Some(&reader), &hard, "v2", 1, 1, 1, None);
+        managed_write(&reader, &link, "v3").await.unwrap();
+        assert_eq!(std::fs::read_to_string(&target).unwrap(), "v3");
+    }
+
+    #[tokio::test]
+    async fn the_coordination_switch_does_not_disable_the_freshness_rule() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("switch.txt");
+        std::fs::write(&path, "v1").unwrap();
+        let actor = unique("switch");
+        record_read(Some(&actor), &path, "v1", 1, 1, 1, None);
+        std::fs::write(&path, "v2").unwrap();
+        let mut cfg = settings();
+        cfg.enabled = false;
+        let locks = Arc::new(Vec::new());
+        let refused = validate_write(
+            Some(&actor),
+            &path,
+            WriteIntent::Contextual,
+            "edit",
+            locks.clone(),
+            &cfg,
+        );
+        assert!(matches!(refused, Err(Refusal::Stale(_))));
+        // Only the optional bookkeeping checks follow the switch.
+        assert!(validate_write(
+            Some(&actor),
+            &path,
+            WriteIntent::Create,
+            "create",
+            locks,
+            &cfg
+        )
+        .is_ok());
+    }
+
+    #[test]
+    fn eviction_is_oldest_first_and_remembers_who_lost_a_view() {
+        let view = |index: usize| ActorView {
+            actor: format!("actor-{index}"),
+            key: format!("key-{index}"),
+            path: format!("/tmp/key-{index}"),
+            digest: Some(digest_of("x")),
+            origin: ViewOrigin::Read,
+            tool: "read".into(),
+            at_ms: index as u64,
+        };
+        let mut reg = Registry::default();
+        for index in 0..4 {
+            remember_view(&mut reg, 2, view(index));
+        }
+        assert_eq!(reg.views.len(), 2);
+        assert_eq!(reg.views_dropped, 2);
+        assert!(reg
+            .views
+            .contains_key(&("actor-3".to_string(), "key-3".to_string())));
+        assert!(reg.forgotten_actors.contains_key("actor-0"));
+        assert!(reg.forgotten_actors.contains_key("actor-1"));
+        assert!(!reg.forgot_all_views);
+        remember_view(&mut reg, 2, view(4));
+        assert!(
+            reg.forgot_all_views,
+            "losing track of who forgot must fail closed for everybody"
+        );
+    }
+
+    #[tokio::test]
+    async fn an_actor_that_lost_views_must_read_before_mutating_an_unseen_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("evicted.txt");
+        std::fs::write(&path, "current").unwrap();
+        let actor = unique("forgetful");
+        write_registry(|reg| {
+            reg.forgotten_actors.insert(actor.clone(), 1);
+        });
+        let error = begin_write(Some(&actor), &path, WriteIntent::Contextual, "edit")
+            .await
+            .err()
+            .expect("an evicted view must not silently allow the write");
+        assert!(error.contains("cannot be verified as current"), "{error}");
+        drop(
+            begin_write(
+                Some(&actor),
+                &dir.path().join("new.txt"),
+                WriteIntent::Create,
+                "create",
+            )
+            .await
+            .unwrap(),
+        );
+        let (result, notices) = collect_write_notices(begin_write(
+            Some(&actor),
+            dir.path(),
+            WriteIntent::Tree,
+            "rm",
+        ))
+        .await;
+        drop(result.unwrap());
+        assert!(
+            notices
+                .iter()
+                .any(|notice| notice.contains("could not be fully verified")),
+            "{notices:?}"
+        );
+        record_read(Some(&actor), &path, "current", 1, 1, 1, None);
+        managed_write(&actor, &path, "next").await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn overlap_notice_names_other_viewers_without_content_and_skips_no_op_writes() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("overlap.txt");
+        std::fs::write(&path, "secret contents").unwrap();
+        let reader = unique("overlap-reader");
+        let writer = unique("overlap-writer");
+        record_read(Some(&reader), &path, "secret contents", 1, 1, 1, None);
+        record_read(Some(&writer), &path, "secret contents", 1, 1, 1, None);
+
+        let (result, notices) =
+            collect_write_notices(managed_write(&writer, &path, "secret contents")).await;
+        result.unwrap();
+        assert!(
+            notices.is_empty(),
+            "identical bytes stale nobody: {notices:?}"
+        );
+
+        let (result, notices) =
+            collect_write_notices(managed_write(&writer, &path, "rewritten")).await;
+        result.unwrap();
+        assert_eq!(notices.len(), 1, "{notices:?}");
+        assert!(notices[0].contains(&reader), "{}", notices[0]);
+        assert!(notices[0].contains("read it"), "{}", notices[0]);
+        assert!(!notices[0].contains(&writer), "{}", notices[0]);
+        assert!(!notices[0].contains("secret contents"), "{}", notices[0]);
+
+        // Callers that do not collect notices still get them from the guard.
+        let mut guard = begin_write(Some(&writer), &path, WriteIntent::Contextual, "edit")
+            .await
+            .unwrap();
+        std::fs::write(&path, "third").unwrap();
+        guard.record_bytes(WriteKind::Modified, Some(b"third"));
+        assert!(guard
+            .overlap_notice()
+            .is_some_and(|notice| notice.contains(&reader)));
+        let viewers: Vec<_> = file_views(&path)
+            .into_iter()
+            .map(|view| view.actor)
+            .collect();
+        assert_eq!(viewers.len(), 2, "{viewers:?}");
+        assert!(viewers.contains(&reader) && viewers.contains(&writer));
+    }
+
+    #[tokio::test]
+    async fn attribution_never_invents_a_writer_and_reports_later_unrecorded_changes() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("formatted.txt");
+        std::fs::write(&path, "before").unwrap();
+        let actor = unique("attributed");
+        record_read(Some(&actor), &path, "before", 1, 1, 1, None);
+        std::fs::write(&path, "reformatted").unwrap();
+        let error = begin_write(Some(&actor), &path, WriteIntent::Contextual, "edit")
+            .await
+            .err()
+            .unwrap();
+        assert!(
+            error.contains(crate::coordination::file_provenance::EXTERNAL_OR_UNKNOWN.trim()),
+            "an editor, a shell or a formatter must never be given a fabricated name: {error}"
+        );
+
+        let peer = unique("peer");
+        record_read(Some(&peer), &path, "reformatted", 1, 1, 1, None);
+        managed_write(&peer, &path, "peer").await.unwrap();
+        std::fs::write(&path, "formatter").unwrap();
+        let error = begin_write(Some(&actor), &path, WriteIntent::Contextual, "edit")
+            .await
+            .err()
+            .unwrap();
+        assert!(error.contains(&format!("written by {peer}")), "{error}");
+        assert!(error.contains("does not record"), "{error}");
+    }
+
+    #[serial_test::serial(file_provenance)]
+    #[tokio::test]
+    async fn a_stale_refusal_names_the_writer_another_engine_recorded() {
+        crate::coordination::file_provenance::reset_for_tests();
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("shared-with-a-peer");
+        std::fs::write(&path, "before").unwrap();
+        let key = resolve_key(&path).0;
+        let store = Arc::new(
+            refact_work_core::CoordinationStore::open_in_memory(
+                &refact_work_core::CoordinationSettings::default(),
+            )
+            .await
+            .unwrap(),
+        );
+        crate::coordination::file_provenance::install_sink(
+            store,
+            refact_work_core::ProjectKey::new("alpha"),
+            "engine-peer",
+            None,
+        );
+        let actor = unique("named-case");
+        record_read(Some(&actor), &path, "before", 1, 1, 1, None);
+        crate::coordination::file_provenance::observe(
+            crate::coordination::file_provenance::ObservedActivity {
+                file_key: key,
+                file_alias: None,
+                path: path.to_string_lossy().into_owned(),
+                actor: Some("peer-chat".to_string()),
+                tool: "patch".to_string(),
+                access: refact_work_core::AccessKind::Write,
+                digest_before: Some(digest_of("before")),
+                digest_after: Some(digest_of("peer wrote this")),
+                at_ms: now_ms() as i64,
+            },
+        );
+        std::fs::write(&path, "peer wrote this").unwrap();
+
+        let error = begin_write(Some(&actor), &path, WriteIntent::Contextual, "patch")
+            .await
+            .err()
+            .expect("a file changed underneath a visible read must be refused");
+        crate::coordination::file_provenance::reset_for_tests();
+
+        assert!(
+            error.contains("changed since this chat last read it"),
+            "{error}"
+        );
+        assert!(
+            error.contains("written by peer-chat using patch"),
+            "a recorded cooperating writer has to be named: {error}"
+        );
     }
 }

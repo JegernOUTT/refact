@@ -216,6 +216,12 @@ async fn restored_bytes_are_returned_again_and_authorize_a_fresh_edit() {
     let fixture = Fixture::new().await;
     let history = fixture.modified_history().await;
     std::fs::write(&fixture.path, A).unwrap();
+    let error = fixture.edit("original", "recovered").await.unwrap_err();
+    assert!(
+        error.contains("changed since this chat last read it"),
+        "{error}"
+    );
+    assert_eq!(std::fs::read_to_string(&fixture.path).unwrap(), A);
     let reread = fixture.cat(&history, "").await;
     assert!(!was_deduplicated(&reread));
     assert_eq!(
@@ -371,7 +377,60 @@ async fn rejected_prefilled_dedup_never_stamps_unseen_current_bytes() {
     file_activity::publish_visible_reads(&mut reread);
     assert!(!was_deduplicated(&reread));
     assert_eq!(fixture.stamp().digest, file_activity::digest_of(B));
+    let error = fixture.edit("unseen", "not authorized").await.unwrap_err();
+    assert!(
+        error.contains("changed since this chat last read it"),
+        "{error}"
+    );
     let reread = fixture.cat(&history, "").await;
     assert!(files(&reread)[0].file_content.contains("unseen"));
     assert_eq!(fixture.stamp().digest, file_activity::digest_of(C));
+}
+
+#[tokio::test]
+async fn undelivered_failed_and_internal_reads_never_refresh_the_view() {
+    let fixture = Fixture::new().await;
+    fixture.modified_history().await;
+    std::fs::write(&fixture.path, C).unwrap();
+
+    // A cat that fails delivers nothing and so refreshes nothing.
+    let mut cat = ToolCat {
+        config_path: String::new(),
+    };
+    let missing = HashMap::from([(
+        "paths".to_string(),
+        json!(fixture
+            .path
+            .with_file_name("absent.txt")
+            .display()
+            .to_string()),
+    )]);
+    let _ = cat
+        .tool_execute(fixture.ccx.clone(), &"cat-missing".to_string(), &missing)
+        .await;
+    // A read that was prepared but never delivered to the model is not a view.
+    let mut pending = fixture.pending_cat(&[], "", None).await;
+    assert!(pending
+        .iter()
+        .any(|message| !message.pending_reads.is_empty()));
+    assert_eq!(fixture.stamp().digest, file_activity::digest_of(B));
+
+    // The edit tool reads the current bytes itself; that internal read must not
+    // authorize the write, now or on a retry.
+    for _ in 0..2 {
+        let error = fixture.edit("unseen", "blind").await.unwrap_err();
+        assert!(
+            error.contains("changed since this chat last read it"),
+            "{error}"
+        );
+        assert_eq!(std::fs::read_to_string(&fixture.path).unwrap(), C);
+    }
+
+    file_activity::publish_visible_reads(&mut pending);
+    assert_eq!(fixture.stamp().digest, file_activity::digest_of(C));
+    fixture.edit("unseen", "seen").await.unwrap();
+    assert_eq!(
+        std::fs::read_to_string(&fixture.path).unwrap(),
+        "first\nseen\nlast\n"
+    );
 }

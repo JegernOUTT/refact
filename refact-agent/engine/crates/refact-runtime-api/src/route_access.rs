@@ -2,7 +2,7 @@ pub mod role_policy;
 
 use crate::event_bus::topic_access::AccessClass;
 use crate::event_bus::topic_access::AccessClass::{
-    AdminOnly, Chat, Host, Open, ReadOnly, Task, Workspace,
+    AdminOnly, Chat, Host, Open, OwnList, ReadOnly, Task, Workspace,
 };
 use RouteMethod::{Delete, Get, Patch, Post, Put};
 
@@ -53,7 +53,7 @@ pub const PROVIDER_MANAGEMENT_ROUTES: [(RouteMethod, &str); 29] = [
     (RouteMethod::Post, "/project-defaults"),
 ];
 
-pub const ROUTE_CLASSES: [(RouteMethod, &str, AccessClass); 467] = [
+pub const ROUTE_CLASSES: [(RouteMethod, &str, AccessClass); 470] = [
     (Post, "/access/check", Host),
     (Get, "/access/items/:key", AdminOnly),
     (Put, "/access/items/:key/users/:id", AdminOnly),
@@ -272,6 +272,8 @@ pub const ROUTE_CLASSES: [(RouteMethod, &str, AccessClass); 467] = [
     (Post, "/chats/:chat_id/app-workspace", Chat),
     (Post, "/chats/:chat_id/attachments", Chat),
     (Get, "/chats/:chat_id/attachments/:path", Chat),
+    (Get, "/chats/:chat_id/collaboration", Chat),
+    (Post, "/chats/:chat_id/collaboration", Chat),
     (Post, "/chats/:chat_id/commands", Chat),
     (Get, "/chats/:chat_id/history", Chat),
     (Get, "/chats/:chat_id/history/message", Chat),
@@ -304,6 +306,7 @@ pub const ROUTE_CLASSES: [(RouteMethod, &str, AccessClass); 467] = [
     (Post, "/code-intel/security-scan", ReadOnly),
     (Post, "/code-lens", ReadOnly),
     (Post, "/codegraph-search", ReadOnly),
+    (Get, "/collaboration/inbox", OwnList),
     (Get, "/commands/marketplace", AdminOnly),
     (Post, "/commands/marketplace/install", AdminOnly),
     (Get, "/commands_marketplace", AdminOnly),
@@ -1043,6 +1046,94 @@ mod tests {
             "/project-defaults/:name",
         ] {
             assert_unclassified_for_every_method(template);
+        }
+    }
+
+    #[test]
+    fn collaboration_routes_are_chat_scoped_and_the_inbox_is_an_own_list() {
+        use super::role_policy::RoleDecision::{Allow, Deny, RequireScope};
+        use super::role_policy::{decide_route_access, ItemDecision, ScopeEvidence, ScopeKind};
+        use crate::caller::{Account, AccountId, AccountRole, Caller, MultiUserMode};
+        use crate::event_bus::topic_access::AccessClass::OwnList;
+
+        let thread = "/chats/:chat_id/collaboration";
+        let inbox = "/collaboration/inbox";
+        for method in METHODS {
+            let expected = matches!(method, Get | Head | Post).then_some(Chat);
+            assert_eq!(route_access_class(method, thread), expected, "{method:?}");
+            let expected = matches!(method, Get | Head).then_some(OwnList);
+            assert_eq!(route_access_class(method, inbox), expected, "{method:?}");
+        }
+        for template in [
+            "/collaboration",
+            "/collaboration/inbox/:item_id",
+            "/collaboration/members",
+            "/chats/:chat_id/collaboration/:thread_id",
+            "/chats/:chat_id/collaboration/inbox",
+            "/chats/:id/collaboration",
+            "/v1/collaboration/inbox",
+            "/v1/chats/:chat_id/collaboration",
+            "/shared/:code/collaboration",
+        ] {
+            assert_unclassified_for_every_method(template);
+        }
+        let account = |id: &str, role| {
+            Caller::Account(Account {
+                id: AccountId::new(id).unwrap(),
+                role,
+            })
+        };
+        let user = account("acct-bob", AccountRole::User);
+        let admin = account("acct-alice", AccountRole::Admin);
+        let decide = |caller: &Caller, method, template, scope: Option<ScopeEvidence>| {
+            decide_route_access(
+                MultiUserMode::On,
+                caller,
+                Some(method),
+                route_access_class(method, template),
+                scope.as_ref(),
+            )
+        };
+        let granted = || Some(ScopeEvidence::Chat(ItemDecision::Granted));
+        let refused = || Some(ScopeEvidence::Chat(ItemDecision::Refused));
+        let own = |id: &str| Some(ScopeEvidence::OwnList(AccountId::new(id).unwrap()));
+        for method in [Get, Head, Post] {
+            assert_eq!(
+                decide(&user, method, thread, None),
+                RequireScope(ScopeKind::Chat)
+            );
+            assert_eq!(decide(&user, method, thread, granted()), Allow);
+            assert_eq!(decide(&user, method, thread, refused()), Deny);
+            assert_eq!(decide(&user, method, thread, own("acct-bob")), Deny);
+            assert_eq!(decide(&admin, method, thread, None), Allow);
+            assert_eq!(decide(&Caller::Owner, method, thread, None), Allow);
+            assert_eq!(
+                decide(&Caller::Unauthenticated, method, thread, granted()),
+                Deny
+            );
+        }
+        for method in [Put, Patch, Delete, Options, Trace] {
+            assert_eq!(decide(&user, method, thread, granted()), Deny);
+            assert_eq!(decide(&admin, method, thread, None), Deny);
+        }
+        for method in [Get, Head] {
+            assert_eq!(
+                decide(&user, method, inbox, None),
+                RequireScope(ScopeKind::OwnList)
+            );
+            assert_eq!(decide(&user, method, inbox, own("acct-bob")), Allow);
+            assert_eq!(decide(&user, method, inbox, own("acct-alice")), Deny);
+            assert_eq!(decide(&user, method, inbox, own("ACCT-BOB")), Deny);
+            assert_eq!(decide(&user, method, inbox, granted()), Deny);
+            assert_eq!(decide(&admin, method, inbox, None), Allow);
+            assert_eq!(
+                decide(&Caller::Unauthenticated, method, inbox, own("acct-bob")),
+                Deny
+            );
+        }
+        for method in [Post, Put, Patch, Delete] {
+            assert_eq!(decide(&user, method, inbox, own("acct-bob")), Deny);
+            assert_eq!(decide(&admin, method, inbox, None), Deny);
         }
     }
 

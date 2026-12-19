@@ -146,6 +146,11 @@ import {
   selectStagedAppContextsById,
 } from "./appContext";
 import { appContextRemoved } from "../../features/Apps/appsSlice";
+import {
+  ComposerMentionNotice,
+  useCollaborationContext,
+} from "../../features/Collaboration/Collaboration";
+import { isAnchorLockError } from "../../features/Collaboration/shared";
 type ComposerHelpProps = {
   children: React.ReactNode;
 };
@@ -187,6 +192,8 @@ const outcomeLabels: Partial<Record<TurnProgressStage, string>> = {
 
 export type ComposerHistoryEdit = {
   key: number;
+  /** The historical message being edited, for lock refusals. */
+  messageId?: string;
   value: string;
   onChange: (value: string) => void;
   onSubmit: (choice?: UploadChoice) => void;
@@ -232,6 +239,7 @@ export const ChatForm: React.FC<ChatFormProps> = ({
   quoteRef,
 }) => {
   const editingHistory = historyEdit !== undefined;
+  const collaboration = useCollaborationContext();
   const dispatch = useAppDispatch();
   const store = useAppStore();
   const chatId = useThreadId();
@@ -1341,6 +1349,9 @@ export const ChatForm: React.FC<ChatFormProps> = ({
 
       <div className={styles.composerStack}>
         {!editingHistory && helpInfo && <ComposerHelp>{helpInfo}</ComposerHelp>}
+        {!editingHistory && !isCompanionChat && (
+          <ComposerMentionNotice text={value} onMoved={clearInput} />
+        )}
         <Form
           disabled={disableSend}
           className={classNames(
@@ -1384,6 +1395,23 @@ export const ChatForm: React.FC<ChatFormProps> = ({
               {historyEdit.error && (
                 <Text size="1" color="red" role="alert">
                   {historyEdit.error}
+                  {collaboration &&
+                    historyEdit.messageId &&
+                    isAnchorLockError(historyEdit.error) && (
+                      <RadixButton
+                        type="button"
+                        size="1"
+                        variant="soft"
+                        ml="2"
+                        onClick={() => {
+                          if (historyEdit.messageId)
+                            collaboration.branch(historyEdit.messageId);
+                          historyEdit.onCancel();
+                        }}
+                      >
+                        Branch from here
+                      </RadixButton>
+                    )}
                 </Text>
               )}
               {!historyEdit.pending && historyEdit.blockReason && (

@@ -95,6 +95,19 @@ fn chat_routes() -> Router<AppState> {
             "/chats/:chat_id/queue/:client_request_id",
             delete(handle_v1_chat_cancel_queued).patch(handle_v1_chat_reprioritize_queued),
         )
+        .merge(collaboration_routes())
+}
+
+/// Thread collaboration: a chat's snapshot and commands, and the caller's own inbox. Their
+/// handlers authorize again inside (`crate::chat::collaboration::http`).
+fn collaboration_routes() -> Router<AppState> {
+    use crate::chat::collaboration::http;
+    Router::new()
+        .route(
+            "/chats/:chat_id/collaboration",
+            get(http::handle_get).post(http::handle_post),
+        )
+        .route("/collaboration/inbox", get(http::handle_inbox))
 }
 
 fn task_chats_routes() -> Router<AppState> {

@@ -64,6 +64,7 @@ const memberTopics: ReadonlySet<Topic> = new Set<Topic>([
   "chat.submission",
   "chat.persistence",
   "chat.skills",
+  "chat.collaboration",
   "jobs.status",
   "python.workspace",
   "task.detail",

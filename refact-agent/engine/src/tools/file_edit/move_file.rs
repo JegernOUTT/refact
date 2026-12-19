@@ -24,6 +24,10 @@ pub async fn move_file(
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
         Err(error) => return Err(error.to_string()),
     };
+    super::auxiliary::refuse_unsaved_editor_buffer(gcx.clone(), actor, source).await?;
+    if prior_destination.is_some() {
+        super::auxiliary::refuse_unsaved_editor_buffer(gcx.clone(), actor, destination).await?;
+    }
     let destination_intent = if prior_destination.is_none() {
         WriteIntent::Create
     } else if actor.is_some() {
@@ -99,7 +103,7 @@ mod tests {
     use crate::file_activity::{record_read, observations};
 
     #[tokio::test]
-    async fn historical_reads_do_not_block_moves() {
+    async fn stale_source_or_destination_refuses_until_reread() {
         let gcx = crate::global_context::tests::make_test_gcx().await;
         let dir = tempfile::tempdir().unwrap();
         let source = dir.path().join("source");
@@ -107,6 +111,22 @@ mod tests {
         std::fs::write(&source, "old").unwrap();
         record_read(Some("stale-mover"), &source, "old", 1, 1, 1, None);
         std::fs::write(&source, "new").unwrap();
+        let error = move_file(
+            gcx.clone(),
+            Some("stale-mover"),
+            &source,
+            &destination,
+            false,
+        )
+        .await
+        .unwrap_err();
+        assert!(
+            error.contains("changed since this chat last read it"),
+            "{error}"
+        );
+        assert!(!destination.exists());
+        assert_eq!(std::fs::read_to_string(&source).unwrap(), "new");
+        record_read(Some("stale-mover"), &source, "new", 1, 1, 1, None);
         move_file(
             gcx.clone(),
             Some("stale-mover"),
@@ -118,10 +138,21 @@ mod tests {
         .unwrap();
         assert!(!source.exists());
         assert_eq!(std::fs::read_to_string(&destination).unwrap(), "new");
+
         std::fs::write(&source, "new").unwrap();
         std::fs::write(&destination, "other").unwrap();
         record_read(Some("dest-mover"), &destination, "other", 1, 1, 1, None);
         std::fs::write(&destination, "external").unwrap();
+        let error = move_file(gcx.clone(), Some("dest-mover"), &source, &destination, true)
+            .await
+            .unwrap_err();
+        assert!(
+            error.contains("changed since this chat last read it"),
+            "{error}"
+        );
+        assert_eq!(std::fs::read_to_string(&destination).unwrap(), "external");
+        assert_eq!(std::fs::read_to_string(&source).unwrap(), "new");
+        record_read(Some("dest-mover"), &destination, "external", 1, 1, 1, None);
         move_file(gcx, Some("dest-mover"), &source, &destination, true)
             .await
             .unwrap();

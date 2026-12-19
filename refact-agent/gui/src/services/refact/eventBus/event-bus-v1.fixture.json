@@ -171,6 +171,11 @@
       "payload": "ChatSkillsPayload"
     },
     {
+      "topic": "chat.collaboration",
+      "scope": "chat",
+      "payload": "ChatCollaborationPayload"
+    },
+    {
       "topic": "history.list",
       "scope": "project",
       "payload": "HistoryListPayload"
@@ -699,6 +704,23 @@
         "skills_included": ["rust"],
         "skills_enabled": true,
         "active_skill": "rust"
+      }
+    },
+    {
+      "v": 1,
+      "topic": "chat.collaboration",
+      "scope": {
+        "kind": "project",
+        "project_id": "project-fixture",
+        "chat_id": "chat-fixture"
+      },
+      "epoch": "a",
+      "seq": "0",
+      "subscription_revision": 1,
+      "type": "snapshot",
+      "payload": {
+        "revision": 7,
+        "presence": 0
       }
     },
     {

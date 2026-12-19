@@ -5,6 +5,7 @@ import {
   useMemo,
   useRef,
   useState,
+  type ReactNode,
 } from "react";
 import {
   Activity,
@@ -95,6 +96,8 @@ type Props = {
     value: TranscriptPresentation;
     onChange: (mode: TranscriptPresentation) => void;
   };
+  /** Extra header controls, e.g. the collaboration Team entry. */
+  actions?: ReactNode;
 };
 const RESULT_PAGE = 60;
 
@@ -418,6 +421,7 @@ export function TrajectoryBar({
   terminalAvailable,
   partial,
   presentation,
+  actions,
 }: Props) {
   const [panel, setPanel] = useState<Panel>();
   const companion = useAppSelector((state) =>
@@ -622,6 +626,7 @@ export function TrajectoryBar({
               onChange={presentation.onChange}
             />
           )}
+          {!nav.trace && actions}
           <ChatSharing chatId={chatId} inline />
           <Menu modal={false}>
             <Menu.Trigger asChild>

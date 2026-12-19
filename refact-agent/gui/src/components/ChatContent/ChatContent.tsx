@@ -139,6 +139,18 @@ import type {
   CompressionPhase,
   CompressionReason,
 } from "../../services/refact/chatSubscription";
+import {
+  CommittedAnchor,
+  MessageCollaborationBar,
+  TeamEntry,
+  useCollaborationContext,
+  usePublishCommitted,
+  useRegisterBranch,
+} from "../../features/Collaboration/Collaboration";
+import {
+  createRewindGuard,
+  isAnchorLockError,
+} from "../../features/Collaboration/shared";
 
 const RawMessage = React.memo(function RawMessage({
   message,
@@ -546,12 +558,65 @@ export const ChatContent: React.FC<ChatContentProps> = ({
         messageId,
         config,
         apiKey ?? undefined,
-      ).catch((err) => {
+      ).catch((err: unknown) => {
         // eslint-disable-next-line no-console
         console.error("Failed to delete message:", err);
+        const text = err instanceof Error ? err.message : String(err);
+        if (isAnchorLockError(text))
+          dispatch(
+            setError(
+              "This message anchors a discussion, so it can’t be deleted. Use Branch from here to continue from an earlier point in a new chat.",
+            ),
+          );
       });
     },
-    [renderChatId, config, apiKey],
+    [renderChatId, config, apiKey, dispatch],
+  );
+
+  // Collaboration: publish committed rows (never the streaming turn) and
+  // refuse rewrites that would change or erase a discussion anchor.
+  const collaboration = useCollaborationContext();
+  const lockedAnchors = collaboration?.locked;
+  const committedIds = useMemo(() => {
+    let end = messages.length;
+    if (isStreaming) {
+      end = 0;
+      for (let i = messages.length - 1; i >= 0; i--) {
+        if (messages[i].role === "user") {
+          end = i + 1;
+          break;
+        }
+      }
+    }
+    return messages
+      .slice(0, end)
+      .flatMap((message) =>
+        (message.role === "user" || message.role === "assistant") &&
+        message.message_id
+          ? [message.message_id]
+          : [],
+      );
+  }, [messages, isStreaming]);
+  usePublishCommitted(committedIds);
+  useRegisterBranch(handleBranch);
+  // Keyed by ids, not content, so streaming deltas keep rows memoized.
+  let lastUserIndex = -1;
+  messages.forEach((message, index) => {
+    if (message.role === "user") lastUserIndex = index;
+  });
+  const orderedIdsKey = messages
+    .map((message) => message.message_id ?? "")
+    .join("\n");
+  const rewindGuard = useMemo(
+    () =>
+      lockedAnchors && lockedAnchors.size > 0
+        ? createRewindGuard(
+            orderedIdsKey.split("\n"),
+            lockedAnchors,
+            lastUserIndex,
+          )
+        : null,
+    [orderedIdsKey, lockedAnchors, lastUserIndex],
   );
 
   const handleReturnToConfigurationClick = useCallback(() => {
@@ -825,7 +890,8 @@ export const ChatContent: React.FC<ChatContentProps> = ({
                 onRetryGeneration={
                   historyOffset === undefined &&
                   item.messageIndex >= 0 &&
-                  item.messageIndex === retryErrorIndex
+                  item.messageIndex === retryErrorIndex &&
+                  !rewindGuard?.retryBlocked
                     ? onRetryGeneration
                     : undefined
                 }
@@ -862,6 +928,8 @@ export const ChatContent: React.FC<ChatContentProps> = ({
 
         case "assistant": {
           const result = childResultDialog(item.message, renderChatId);
+          const assistantId = item.message.message_id;
+          const archived = historyOffset !== undefined;
           return (
             <>
               {isInterruptedAssistant(item.message) && (
@@ -869,37 +937,51 @@ export const ChatContent: React.FC<ChatContentProps> = ({
                   Interrupted output — not included in the next request
                 </Text>
               )}
-              <AssistantInput
-                message={item.message.content}
-                agentName={agentName}
-                atMs={messageTime(item.message)}
-                resultDialog={result ?? undefined}
-                bodyContent={
-                  isRichReviewContribution(item.message.extra) ? (
-                    <ReviewChatContribution
-                      extra={item.message.extra}
-                      chatId={renderChatId}
-                      fallback={<Markdown>{item.message.content}</Markdown>}
-                    />
-                  ) : undefined
-                }
-                reasoningContent={item.message.reasoning_content}
-                thinkingBlocks={item.message.thinking_blocks}
-                view={item.view}
-                toolCalls={item.message.tool_calls}
-                serverExecutedTools={item.message.server_executed_tools}
-                serverContentBlocks={item.message.server_content_blocks}
-                citations={item.message.citations}
-                messageId={item.message.message_id}
-                onBranch={isCompanionChat ? undefined : handleBranch}
-                onDelete={isCompanionChat ? undefined : handleDelete}
-                contextFilesByToolId={item.contextFilesByToolId}
-                diffsByToolId={item.diffsByToolId}
-                jobResultsByToolId={item.jobResultsByToolId}
-                usage={item.message.usage}
-                isStreaming={item.isStreaming}
-                threadId={renderChatId}
-              />
+              <CommittedAnchor messageId={assistantId} archived={archived}>
+                <AssistantInput
+                  message={item.message.content}
+                  agentName={agentName}
+                  atMs={messageTime(item.message)}
+                  resultDialog={result ?? undefined}
+                  bodyContent={
+                    isRichReviewContribution(item.message.extra) ? (
+                      <ReviewChatContribution
+                        extra={item.message.extra}
+                        chatId={renderChatId}
+                        fallback={<Markdown>{item.message.content}</Markdown>}
+                      />
+                    ) : undefined
+                  }
+                  reasoningContent={item.message.reasoning_content}
+                  thinkingBlocks={item.message.thinking_blocks}
+                  view={item.view}
+                  toolCalls={item.message.tool_calls}
+                  serverExecutedTools={item.message.server_executed_tools}
+                  serverContentBlocks={item.message.server_content_blocks}
+                  citations={item.message.citations}
+                  messageId={item.message.message_id}
+                  onBranch={isCompanionChat ? undefined : handleBranch}
+                  onDelete={
+                    isCompanionChat ||
+                    (assistantId !== undefined &&
+                      rewindGuard?.anchored(assistantId))
+                      ? undefined
+                      : handleDelete
+                  }
+                  contextFilesByToolId={item.contextFilesByToolId}
+                  diffsByToolId={item.diffsByToolId}
+                  jobResultsByToolId={item.jobResultsByToolId}
+                  usage={item.message.usage}
+                  isStreaming={item.isStreaming}
+                  threadId={renderChatId}
+                />
+              </CommittedAnchor>
+              {!item.isStreaming && (
+                <MessageCollaborationBar
+                  messageId={assistantId}
+                  archived={archived}
+                />
+              )}
             </>
           );
         }
@@ -910,49 +992,74 @@ export const ChatContent: React.FC<ChatContentProps> = ({
             job?.chat_id === renderChatId && isTerminalToolJob(job.status)
               ? job
               : null;
+          const userId = item.message.message_id;
+          const archived = historyOffset !== undefined;
+          // Editing rewrites this row and everything after it: refuse when
+          // that would change or erase a discussion anchor; Branch instead.
+          const rewindLocked =
+            userId !== undefined && rewindGuard?.rewindBlocked(userId) === true;
           return (
-            <UserInput
-              chatId={renderChatId}
-              author={item.message.author}
-              onEdit={
-                isCompanionChat || completion !== null || !onEditMessage
-                  ? undefined
-                  : (messageId) =>
-                      onEditMessage(messageId, item.message.content)
-              }
-              editing={
-                editingMessageId === item.message.message_id &&
-                editingMessageId !== undefined
-              }
-              bodyContent={
-                completion && typeof item.message.content === "string" ? (
-                  <>
-                    {isRichReviewContribution(item.message.extra) ? (
+            <>
+              <CommittedAnchor messageId={userId} archived={archived}>
+                <UserInput
+                  chatId={renderChatId}
+                  author={item.message.author}
+                  onEdit={
+                    isCompanionChat ||
+                    completion !== null ||
+                    !onEditMessage ||
+                    rewindLocked
+                      ? undefined
+                      : (messageId) =>
+                          onEditMessage(messageId, item.message.content)
+                  }
+                  editing={
+                    editingMessageId === item.message.message_id &&
+                    editingMessageId !== undefined
+                  }
+                  bodyContent={
+                    completion && typeof item.message.content === "string" ? (
+                      <>
+                        {isRichReviewContribution(item.message.extra) ? (
+                          <ReviewChatContribution
+                            extra={item.message.extra}
+                            chatId={renderChatId}
+                            fallback={
+                              <Markdown>{item.message.content}</Markdown>
+                            }
+                          />
+                        ) : (
+                          <Markdown>{item.message.content}</Markdown>
+                        )}
+                        <ToolJobCompletionCard receipt={completion} />
+                      </>
+                    ) : typeof item.message.content === "string" &&
+                      isRichReviewContribution(item.message.extra) ? (
                       <ReviewChatContribution
                         extra={item.message.extra}
                         chatId={renderChatId}
                         fallback={<Markdown>{item.message.content}</Markdown>}
                       />
-                    ) : (
-                      <Markdown>{item.message.content}</Markdown>
-                    )}
-                    <ToolJobCompletionCard receipt={completion} />
-                  </>
-                ) : typeof item.message.content === "string" &&
-                  isRichReviewContribution(item.message.extra) ? (
-                  <ReviewChatContribution
-                    extra={item.message.extra}
-                    chatId={renderChatId}
-                    fallback={<Markdown>{item.message.content}</Markdown>}
-                  />
-                ) : undefined
-              }
-              messageId={item.message.message_id}
-              onBranch={isCompanionChat ? undefined : handleBranch}
-              onDelete={isCompanionChat ? undefined : handleDelete}
-            >
-              {item.message.content}
-            </UserInput>
+                    ) : undefined
+                  }
+                  messageId={item.message.message_id}
+                  onBranch={isCompanionChat ? undefined : handleBranch}
+                  onDelete={
+                    isCompanionChat ||
+                    (userId !== undefined && rewindGuard?.anchored(userId))
+                      ? undefined
+                      : handleDelete
+                  }
+                >
+                  {item.message.content}
+                </UserInput>
+              </CommittedAnchor>
+              <MessageCollaborationBar
+                messageId={userId}
+                align="end"
+                archived={archived}
+              />
+            </>
           );
         }
 
@@ -1062,6 +1169,7 @@ export const ChatContent: React.FC<ChatContentProps> = ({
       archivedEpisodeRecords,
       submissionKey,
       isCompanionChat,
+      rewindGuard,
     ],
   );
 
@@ -1197,6 +1305,7 @@ export const ChatContent: React.FC<ChatContentProps> = ({
       terminalAvailable={terminalAvailable}
       partial={historyWindow.partial}
       presentation={presentation}
+      actions={collaboration ? <TeamEntry /> : undefined}
     />
   );
   const glance = <AgentGlanceStrip chatId={renderChatId} />;

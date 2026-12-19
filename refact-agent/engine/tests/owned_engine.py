@@ -8,6 +8,7 @@ import sys
 import os
 from pathlib import Path
 import socket
+import stat
 import subprocess
 import tempfile
 import time
@@ -109,11 +110,13 @@ class StubProvider:
 
 
 class Engine:
-    def __init__(self, binary: Path, workspace: Path, cache: Path, config: Path, port=None, scheduler=False, *, multiuser=False, daemon=False):
+    def __init__(self, binary: Path, workspace: Path, cache: Path, config: Path, port=None, scheduler=False, *, multiuser=False, daemon=False, reuse_daemon_dir=False):
         self.port = port or ephemeral_port()
         self.scheduler = scheduler
         self.multiuser = multiuser
         self.daemon = daemon
+        # A graceful restart of the same owned project keeps its accounts and sessions.
+        self.reuse_daemon_dir = reuse_daemon_dir
         self.binary, self.workspace, self.cache, self.config = binary, workspace, cache, config
         self.process = None
 
@@ -135,13 +138,19 @@ class Engine:
                     "all_proxy": "http://127.0.0.1:9", "no_proxy": "127.0.0.1,localhost"})
         if self.multiuser or self.daemon:
             daemon = self.workspace.parent / "daemon"
-            daemon.mkdir(mode=0o700)
+            if self.reuse_daemon_dir:
+                info = daemon.lstat()
+                assert stat.S_ISDIR(info.st_mode), "restart expects this fixture's own daemon directory"
+                assert info.st_uid == os.getuid() and stat.S_IMODE(info.st_mode) == 0o700, \
+                    "owned daemon directory changed ownership or permissions"
+            else:
+                daemon.mkdir(mode=0o700)
             env["REFACT_DAEMON_DIR"] = str(daemon)
             if self.daemon:
                 (daemon / "daemon.yaml").write_text(
                     "bind: 127.0.0.1\nmdns: {enabled: false}\nscheduler: {enabled: false}\n")
         self.log_path = self.workspace.parent / "engine.log"
-        self.log = self.log_path.open("wb")
+        self.log = self.log_path.open("ab" if self.reuse_daemon_dir else "wb")
         args = (["daemon", "--foreground", "--port", str(self.port)] if self.daemon else [
             "--http-port", str(self.port), "--workspace-folder", str(self.workspace),
             *([] if self.scheduler else ["--no-scheduler"]), "--logs-stderr"])

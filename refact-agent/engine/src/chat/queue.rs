@@ -150,6 +150,23 @@ pub(crate) fn reject_guard(session: &mut ChatSession, request_id: &str, error: S
     session.emit(snapshot);
 }
 
+/// Refuses a destructive history command because it would change or erase a message that has
+/// a discussion thread. The `result` names the locked message and the branch alternative.
+pub(crate) fn reject_locked_message(
+    session: &mut ChatSession,
+    request_id: &str,
+    locked: &crate::chat::collaboration::history::LockedMessage,
+) {
+    crate::chat::decision_receipts::transition(session, request_id, "stale", Some(locked.error()));
+    session.emit(ChatEvent::Ack {
+        client_request_id: request_id.to_string(),
+        accepted: false,
+        result: Some(locked.to_json()),
+    });
+    let snapshot = session.snapshot();
+    session.emit(snapshot);
+}
+
 pub(super) fn is_guarded_retry(command: &ChatCommand) -> bool {
     matches!(
         command,

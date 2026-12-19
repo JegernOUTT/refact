@@ -104,6 +104,8 @@ mod code_edit;
 pub mod code_intel;
 pub mod code_lens;
 pub mod codegraph_search;
+#[cfg(test)]
+mod collaboration_integration;
 mod commands_marketplace;
 pub mod customization;
 pub mod customization_editor;

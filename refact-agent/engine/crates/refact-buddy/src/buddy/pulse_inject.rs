@@ -463,10 +463,20 @@ async fn build_recent_reports(project_root: &Path) -> Vec<PulseReport> {
         .collect()
 }
 
+/// A Buddy conversation or workflow as the project-wide pulse names it: by its static badge or
+/// its kind, never by its free-form title, which for a conversation can carry the user's own
+/// words from that chat.
 fn report_from_entry(entry: BuddyConversationEntry) -> PulseReport {
+    let label = entry
+        .badge
+        .as_deref()
+        .map(str::trim)
+        .filter(|badge| !badge.is_empty())
+        .unwrap_or(&entry.kind)
+        .to_string();
     PulseReport {
-        workflow_id: redact(entry.kind),
-        title: redact(entry.title),
+        workflow_id: redact(&entry.kind),
+        title: redact(truncate_inline(&label, 32)),
         preview: redact(format!(
             "{}; {} messages; updated {}",
             entry.status, entry.message_count, entry.updated_at
@@ -521,6 +531,11 @@ fn group_activity(actions: &[UserAction]) -> Vec<PulseActivityGroup> {
     groups
 }
 
+/// What the project-wide pulse may say about one action. The pulse reaches every chat of the
+/// project, so it never repeats one chat's content in another: a chat start is only counted
+/// (its preview is that chat's raw first prompt), a command contributes its program name alone
+/// and a task failure is counted without its card text. Historic activity records that still
+/// carry such text are projected the same way, since this is the only path that reads them.
 fn action_summary(action: &UserAction) -> (String, Option<String>) {
     match action {
         UserAction::FileOpened {
@@ -542,7 +557,10 @@ fn action_summary(action: &UserAction) -> (String, Option<String>) {
         } => ("tool_rejected".to_string(), Some(redact(tool_name))),
         UserAction::CommandRun {
             command_preview, ..
-        } => ("command_run".to_string(), Some(redact(command_preview))),
+        } => (
+            "command_run".to_string(),
+            command_program(command_preview).map(redact),
+        ),
         UserAction::WorkspaceChanged {
             folders_added,
             folders_removed,
@@ -568,21 +586,26 @@ fn action_summary(action: &UserAction) -> (String, Option<String>) {
             ))),
         ),
         UserAction::TaskFailed {
-            task_id,
-            reason_short,
             ..
-        } => (
-            "task_failed".to_string(),
-            Some(redact(format!("{}: {}", task_id, reason_short))),
-        ),
+        } => ("task_failed".to_string(), None),
         UserAction::ChatStarted {
-            first_user_text_preview,
             ..
-        } => (
-            "chat_started".to_string(),
-            Some(redact(first_user_text_preview)),
-        ),
+        } => ("chat_started".to_string(), None),
     }
+}
+
+/// The program a command ran, without its arguments or environment: a short plain name, or
+/// nothing when the command does not start with one.
+fn command_program(command: &str) -> Option<String> {
+    let token = command
+        .split_whitespace()
+        .find(|token| !token.contains('='))?;
+    let name = token.rsplit(['/', '\\']).next()?;
+    let plain = (1..=32).contains(&name.len())
+        && name
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-' | '+'));
+    plain.then(|| name.to_string())
 }
 
 fn payload_is_empty(payload: &BuddyPulsePayload) -> bool {
@@ -596,4 +619,148 @@ fn payload_is_empty(payload: &BuddyPulsePayload) -> bool {
 
 fn redact(text: impl AsRef<str>) -> String {
     redact_sensitive(text.as_ref())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const SENTINEL: &str = "PULSE-SENTINEL-7f3a";
+
+    fn leaky_activity() -> Vec<UserAction> {
+        let ts = Utc::now();
+        vec![
+            UserAction::ChatStarted {
+                chat_id: "chat-a".into(),
+                first_user_text_preview: format!("please look at {SENTINEL} before the demo"),
+                ts,
+            },
+            UserAction::ChatStarted {
+                chat_id: "chat-c".into(),
+                first_user_text_preview: format!("{SENTINEL} again"),
+                ts,
+            },
+            UserAction::CommandRun {
+                command_preview: format!("RUST_LOG=debug /usr/bin/cargo test -- {SENTINEL}"),
+                chat_id: "chat-a".into(),
+                ts,
+            },
+            UserAction::CommandRun {
+                command_preview: format!("\"{SENTINEL}\" --verbose"),
+                chat_id: "chat-a".into(),
+                ts,
+            },
+            UserAction::TaskFailed {
+                task_id: format!("task-{SENTINEL}"),
+                reason_short: format!("the user asked: {SENTINEL}"),
+                ts,
+            },
+            UserAction::ToolApproved {
+                tool_name: "shell".into(),
+                chat_id: "chat-a".into(),
+                ts,
+            },
+        ]
+    }
+
+    fn markdown_of(message: &ChatMessage) -> String {
+        match &message.content {
+            ChatContent::ContextFiles(files) => files[0].file_content.clone(),
+            other => panic!("unexpected pulse content {other:?}"),
+        }
+    }
+
+    #[test]
+    fn another_chats_raw_prompt_never_reaches_the_project_pulse() {
+        let section = activity_section(&leaky_activity());
+        let group = |kind: &str| {
+            section
+                .grouped
+                .iter()
+                .find(|group| group.action_type == kind)
+                .unwrap_or_else(|| panic!("no {kind} group"))
+                .clone()
+        };
+        assert_eq!(group("chat_started").count, 2);
+        assert!(group("chat_started").details.is_empty());
+        assert_eq!(group("command_run").count, 2);
+        assert_eq!(group("command_run").details, vec!["cargo".to_string()]);
+        assert_eq!(group("task_failed").count, 1);
+        assert!(group("task_failed").details.is_empty());
+        assert_eq!(group("tool_approved").details, vec!["shell".to_string()]);
+
+        let payload = BuddyPulsePayload {
+            user_activity: section,
+            generated_at: "2026-01-01T00:00:00Z".into(),
+            ..Default::default()
+        };
+        let message = pulse_message(Path::new("/project"), &payload);
+        let markdown = markdown_of(&message);
+        assert!(markdown.contains("- chat_started: 2\n"), "{markdown}");
+        assert!(markdown.contains("- command_run: 2 (cargo)"), "{markdown}");
+        assert!(markdown.contains("- task_failed: 1"), "{markdown}");
+        // Neither the model-visible file nor the payload kept beside it carries the prompt.
+        let whole = serde_json::to_string(&message).unwrap();
+        assert!(!whole.contains(SENTINEL), "{whole}");
+        assert!(!whole.contains("before the demo"));
+    }
+
+    #[test]
+    fn buddy_reports_are_named_by_badge_or_kind_never_by_their_free_title() {
+        let entry = BuddyConversationEntry {
+            id: "conversation-1".into(),
+            kind: "companion".into(),
+            flow: None,
+            title: format!("{SENTINEL}: what I asked Buddy"),
+            created_at: "2026-01-01T00:00:00Z".into(),
+            updated_at: "2026-01-01T00:00:00Z".into(),
+            status: "completed".into(),
+            message_count: 3,
+            icon: "x".into(),
+            badge: None,
+        };
+        let report = report_from_entry(entry.clone());
+        assert_eq!(report.title, "companion");
+        assert_eq!(
+            report.preview,
+            "completed; 3 messages; updated 2026-01-01T00:00:00Z"
+        );
+        let badged = report_from_entry(BuddyConversationEntry {
+            badge: Some(" Refactor ".into()),
+            ..entry
+        });
+        assert_eq!(badged.title, "Refactor");
+        let rendered = render_pulse_as_markdown(&BuddyPulsePayload {
+            recent_reports: vec![report, badged],
+            generated_at: "2026-01-01T00:00:00Z".into(),
+            ..Default::default()
+        });
+        assert!(!rendered.contains(SENTINEL), "{rendered}");
+        assert!(rendered.contains("- Refactor: completed"), "{rendered}");
+    }
+
+    #[test]
+    fn a_command_contributes_only_a_plain_program_name() {
+        assert_eq!(
+            command_program("cargo test --all").as_deref(),
+            Some("cargo")
+        );
+        assert_eq!(
+            command_program("  /usr/local/bin/python3.12 x.py").as_deref(),
+            Some("python3.12")
+        );
+        assert_eq!(
+            command_program("FOO=1 BAR=2 g++ main.cpp").as_deref(),
+            Some("g++")
+        );
+        assert_eq!(
+            command_program(r"C:\tools\rg.exe pattern").as_deref(),
+            Some("rg.exe")
+        );
+        assert_eq!(command_program("\"quoted text\" arg"), None);
+        assert_eq!(command_program("echo$(whoami)"), None);
+        assert_eq!(command_program(&"x".repeat(33)), None);
+        assert_eq!(command_program(""), None);
+        assert_eq!(command_program("A=1"), None);
+    }
 }

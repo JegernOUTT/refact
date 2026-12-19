@@ -1,4 +1,4 @@
-schema_version: 51
+schema_version: 52
 id: agent
 title: Agent
 description: Full multi-step workflow with tools and editing capabilities
@@ -39,6 +39,13 @@ tools:
   - app_inspect
   - app_screenshot
   - set_trajectory_label
+  - list_threads
+  - read_thread
+  - add_reaction
+  - remove_reaction
+  - list_decisions
+  - read_decision
+  - propose_decision
   - codegraph_overview
   - code_health
   - git_risk
@@ -222,3 +229,17 @@ tool_confirm:
       action: auto
     - match: "schedule"
       action: ask
+    - match: "list_threads"
+      action: auto
+    - match: "read_thread"
+      action: auto
+    - match: "add_reaction"
+      action: auto
+    - match: "remove_reaction"
+      action: auto
+    - match: "list_decisions"
+      action: auto
+    - match: "read_decision"
+      action: auto
+    - match: "propose_decision"
+      action: auto

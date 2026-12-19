@@ -510,7 +510,7 @@ fn validate_complete_groups(selected: &[ChatMessage]) -> Result<(), String> {
     Ok(())
 }
 
-fn completed_prefix(messages: &[ChatMessage]) -> Result<usize, String> {
+pub(crate) fn completed_prefix(messages: &[ChatMessage]) -> Result<usize, String> {
     let mut pending = std::collections::HashSet::new();
     let mut calls = std::collections::HashSet::new();
     let mut end = 0;

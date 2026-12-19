@@ -311,51 +311,61 @@ impl Tool for ToolMv {
         }
 
         let overwritten = dst_true_path.exists();
-        let (src_file_content, dst_file_content) = if src_is_dir {
-            let actor = ccx.lock().await.chat_id.clone();
-            let mut guards = crate::file_activity::begin_writes(
-                Some(&actor),
-                &[
-                    (
-                        src_true_path.clone(),
-                        crate::file_activity::WriteIntent::Tree,
-                    ),
-                    (
-                        dst_true_path.clone(),
-                        crate::file_activity::WriteIntent::Tree,
-                    ),
-                ],
-                "mv",
-            )
-            .await?;
-            if dst_true_path.exists() {
-                return Err("directory move destination exists; merge files explicitly without discarding either tree".into());
-            }
-            fs::rename(&src_true_path, &dst_true_path)
+        let (moved, write_notices) = crate::file_activity::collect_write_notices(async {
+            if src_is_dir {
+                let actor = match crate::file_activity::current_actor() {
+                    Some(actor) => actor,
+                    None => ccx.lock().await.chat_id.clone(),
+                };
+                let mut guards = crate::file_activity::begin_writes(
+                    Some(&actor),
+                    &[
+                        (
+                            src_true_path.clone(),
+                            crate::file_activity::WriteIntent::Tree,
+                        ),
+                        (
+                            dst_true_path.clone(),
+                            crate::file_activity::WriteIntent::Tree,
+                        ),
+                    ],
+                    "mv",
+                )
+                .await?;
+                if dst_true_path.exists() {
+                    return Err("directory move destination exists; merge files explicitly without discarding either tree".to_string());
+                }
+                fs::rename(&src_true_path, &dst_true_path)
+                    .await
+                    .map_err(|e| e.to_string())?;
+                guards
+                    .pop()
+                    .ok_or("missing destination guard")?
+                    .commit(crate::file_activity::WriteKind::Renamed, None);
+                guards
+                    .pop()
+                    .ok_or("missing source guard")?
+                    .commit(crate::file_activity::WriteKind::Deleted, None);
+                remove_memory_documents_under_path(gcx.clone(), &src_true_path).await;
+                remove_memory_documents_under_path(gcx.clone(), &dst_true_path).await;
+                Ok::<_, String>((String::new(), String::new()))
+            } else {
+                let actor = match crate::file_activity::current_actor() {
+                    Some(actor) => actor,
+                    None => ccx.lock().await.chat_id.clone(),
+                };
+                crate::tools::file_edit::move_file::move_file(
+                    gcx.clone(),
+                    Some(&actor),
+                    &src_true_path,
+                    &dst_true_path,
+                    overwrite,
+                )
                 .await
-                .map_err(|e| e.to_string())?;
-            guards
-                .pop()
-                .ok_or("missing destination guard")?
-                .commit(crate::file_activity::WriteKind::Renamed, None);
-            guards
-                .pop()
-                .ok_or("missing source guard")?
-                .commit(crate::file_activity::WriteKind::Deleted, None);
-            remove_memory_documents_under_path(gcx.clone(), &src_true_path).await;
-            remove_memory_documents_under_path(gcx.clone(), &dst_true_path).await;
-            (String::new(), String::new())
-        } else {
-            let actor = ccx.lock().await.chat_id.clone();
-            crate::tools::file_edit::move_file::move_file(
-                gcx.clone(),
-                Some(&actor),
-                &src_true_path,
-                &dst_true_path,
-                overwrite,
-            )
-            .await?
-        };
+            }
+        })
+        .await;
+        let (src_file_content, dst_file_content) = moved?;
 
         let mut messages = vec![];
         if !scope_warnings.is_empty() {
@@ -468,6 +478,11 @@ impl Tool for ToolMv {
                 Some(src_file_content.as_str())
             },
             &[],
+        );
+        crate::tools::file_edit::edit_output::push_write_notices(
+            &mut messages,
+            tool_call_id,
+            write_notices,
         );
         crate::tools::file_edit::edit_output::finish_edit_output(&mut messages, content);
         crate::tools::file_edit::output::attach(

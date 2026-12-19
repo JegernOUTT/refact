@@ -14,6 +14,7 @@ pub mod cache_guard;
 pub mod cache_stability_tests;
 pub mod cloud_token_count;
 pub(crate) mod codex_modes;
+pub mod collaboration;
 #[cfg(test)]
 mod compaction_hook_tests;
 pub mod companion;

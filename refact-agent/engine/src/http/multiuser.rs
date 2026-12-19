@@ -344,7 +344,7 @@ async fn resolve_session(
         .map_err(|_| UNAVAILABLE)?
 }
 
-fn account_store(app: &AppState) -> Result<Arc<AccountStore>, StatusCode> {
+pub(crate) fn account_store(app: &AppState) -> Result<Arc<AccountStore>, StatusCode> {
     let fixture = crate::test_mode::active();
     #[cfg(feature = "test-support")]
     let fixture = fixture || app.paths.use_config_dir_for_test_accounts;

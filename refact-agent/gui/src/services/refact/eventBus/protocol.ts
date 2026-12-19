@@ -43,6 +43,7 @@ const scopes = {
   "chat.submission": "chat",
   "chat.persistence": "chat",
   "chat.skills": "chat",
+  "chat.collaboration": "chat",
   "history.list": "project",
   "chat.activity": "project",
   notifications: "project",
@@ -283,6 +284,21 @@ export function isChatPersistence(value: unknown): value is ChatPersistence {
     persistenceFailures.some((reason) => value.reason === reason)
   );
 }
+// An invalidation only: no content, actors or inbox recipients ever cross the bus.
+export type ChatCollaborationSignal = {
+  revision: number | null;
+  presence: number;
+};
+export function isChatCollaborationSignal(
+  value: unknown,
+): value is ChatCollaborationSignal {
+  return (
+    record(value) &&
+    keys(value, ["revision", "presence"]) &&
+    (value.revision === null || integer(value.revision, 0)) &&
+    integer(value.presence, 0)
+  );
+}
 export function isTopic(value: unknown): value is Topic {
   return typeof value === "string" && hasOwn(scopes, value);
 }
@@ -508,7 +524,10 @@ export function parseBusFrame(value: unknown): BusFrame {
       validData(value.type, value.payload) &&
       (value.topic !== "chat.persistence" ||
         (value.type !== "snapshot" && value.type !== "delta") ||
-        isChatPersistence(value.payload))
+        isChatPersistence(value.payload)) &&
+      (value.topic !== "chat.collaboration" ||
+        (value.type !== "snapshot" && value.type !== "delta") ||
+        isChatCollaborationSignal(value.payload))
     )
       return value as DataEnvelope;
   }

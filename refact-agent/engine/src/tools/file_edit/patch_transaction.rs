@@ -36,6 +36,12 @@ pub(super) async fn apply(gcx: Arc<GlobalContext>, plan: &ApplyPatchResult) -> R
         return Ok(());
     }
     let actor = crate::file_activity::current_actor();
+    for (path, before) in &initial {
+        if before.is_some() {
+            super::auxiliary::refuse_unsaved_editor_buffer(gcx.clone(), actor.as_deref(), path)
+                .await?;
+        }
+    }
     let paths: Vec<_> = initial
         .iter()
         .map(|(path, before)| {

@@ -5,7 +5,7 @@ use axum::body::Body;
 use axum::http::{Request, StatusCode};
 use refact_runtime_api::caller::{AccountRole, Caller, MultiUserMode};
 use refact_runtime_api::resource_access::{
-    resource_access, Access, CreatedBy, Grant, Resource, ResourceKey,
+    resource_access, Access, CreatedBy, Grant, Resource, ResourceId, ResourceKey,
 };
 use serde::Serialize;
 
@@ -58,6 +58,11 @@ impl AccessSnapshot {
 
     pub fn has_project_access(&self) -> bool {
         self.project
+    }
+
+    /// Every chat this snapshot lets its caller open.
+    pub fn chat_ids(&self) -> impl Iterator<Item = &str> + '_ {
+        self.chats.keys().map(String::as_str)
     }
 }
 
@@ -176,6 +181,35 @@ pub async fn access_for(
     let inventory = Inventory::load(app, root).await?;
     let grant = grant_for(caller, root).await?;
     Ok(inventory.snapshot(caller, grant.as_ref()))
+}
+
+/// The resource governing access to one chat of the project under `root`, resolved the way a
+/// REST lookup is: from the committed live owner or the stored metadata, creating no session or
+/// trajectory. `DENIED` when the chat does not belong to this project.
+pub async fn project_chat(
+    app: &AppState,
+    root: &Path,
+    chat_id: &str,
+) -> Result<ResourceChoice, StatusCode> {
+    let key = ResourceKey::Chat(ResourceId::new(chat_id).ok_or(DENIED)?);
+    let mut inventory = Inventory::default();
+    inventory.resolve(app, root, key).await?;
+    let key = inventory.key_for(chat_id).ok_or(DENIED)?;
+    inventory.choices.get(key).cloned().ok_or(DENIED)
+}
+
+/// Whether each of `callers` may open `choice` now, each judged with its current grant.
+pub async fn readers(
+    choice: &ResourceChoice,
+    root: &Path,
+    callers: &[Caller],
+) -> Result<Vec<bool>, StatusCode> {
+    let mut allowed = Vec::with_capacity(callers.len());
+    for caller in callers {
+        let grant = grant_for(caller, root).await?;
+        allowed.push(choice.allowed(caller, grant.as_ref()));
+    }
+    Ok(allowed)
 }
 
 pub async fn authorize_request(

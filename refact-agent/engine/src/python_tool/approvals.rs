@@ -212,6 +212,34 @@ impl PythonToolRuntime {
     }
 }
 
+/// Lets [`ApprovalBroker::cancel_run_requests`] stop a nested request waiting outside the chat's
+/// cards, for as long as that request waits.
+struct ChildRun<'a> {
+    broker: &'a ApprovalBroker,
+    key: (String, String),
+}
+
+impl<'a> ChildRun<'a> {
+    fn register(broker: &'a ApprovalBroker, ask: &ApprovalAsk, token: &CancellationToken) -> Self {
+        let key = (ask.chat_id.clone(), ask.run_id.clone());
+        broker
+            .child_runs
+            .lock()
+            .unwrap()
+            .insert(key.clone(), token.clone());
+        Self {
+            broker,
+            key,
+        }
+    }
+}
+
+impl Drop for ChildRun<'_> {
+    fn drop(&mut self) {
+        self.broker.child_runs.lock().unwrap().remove(&self.key);
+    }
+}
+
 struct RequestGuard {
     app: AppState,
     chat_id: String,
@@ -368,10 +396,49 @@ impl ApprovalBroker {
         {
             return ApprovalOutcome::Denied;
         }
+        if crate::chat::collaboration::runner::is_fork(&chat_id) {
+            return self.request_fork(app, ask, context, call).await;
+        }
         if child {
             self.request_child(app, ask, context, call).await
         } else {
             self.request(app, ask).await
+        }
+    }
+
+    /// A nested call inside a discussion-thread run asks that thread, once, for this call only:
+    /// no pending card in any chat, no run or chat permit, and no fallback to a user or parent
+    /// chat. Stopping the Python run or the fork, or engine shutdown, ends it as `Cancelled`; any
+    /// other error from the thread, such as a run that is no longer live, is a denial.
+    async fn request_fork(
+        &self,
+        app: &AppState,
+        ask: ApprovalAsk,
+        context: &Arc<AsyncMutex<AtCommandsContext>>,
+        call: &ChatToolCall,
+    ) -> ApprovalOutcome {
+        let Some(token) = app
+            .python_tool
+            .token(&ask)
+            .filter(|token| !token.is_cancelled())
+        else {
+            return ApprovalOutcome::Cancelled;
+        };
+        let _registered = ChildRun::register(self, &ask, &token);
+        let outcome = tokio::select! {
+            biased;
+            _ = token.cancelled() => ApprovalOutcome::Cancelled,
+            answer = crate::agents::approval::thread_fork_approval(app, context, call, &ask.rule) => match answer {
+                Some(Ok(true)) => ApprovalOutcome::Allowed { for_chat: false },
+                Some(Err(error)) if crate::agents::approval::is_approval_cancelled(&error) => ApprovalOutcome::Cancelled,
+                Some(_) => ApprovalOutcome::Denied,
+                None => ApprovalOutcome::Cancelled,
+            },
+        };
+        if token.is_cancelled() {
+            ApprovalOutcome::Cancelled
+        } else {
+            outcome
         }
     }
 
@@ -690,5 +757,332 @@ mod args_preview_tests {
             assert!(v.get("key00").is_some());
             assert!(v.get("key19").is_none());
         }
+    }
+}
+
+#[cfg(test)]
+mod thread_fork_tests {
+    use super::*;
+    use crate::agents::approval::{ThreadApprovalStub, THREAD_APPROVAL_STUB};
+    use crate::chat::collaboration::runner::is_fork;
+
+    const FORK: &str = "collab-run1-p0-t1";
+
+    async fn app() -> AppState {
+        AppState::from_gcx(crate::global_context::tests::make_test_gcx().await).await
+    }
+
+    async fn context(app: &AppState, chat_id: &str) -> Arc<AsyncMutex<AtCommandsContext>> {
+        Arc::new(AsyncMutex::new(
+            AtCommandsContext::new_from_app(
+                app.clone(),
+                8192,
+                10,
+                false,
+                vec![],
+                chat_id.into(),
+                Some("main".into()),
+                "test/model".into(),
+                None,
+                None,
+            )
+            .await,
+        ))
+    }
+
+    fn call(name: &str) -> ChatToolCall {
+        serde_json::from_value(
+            serde_json::json!({"id":"nested","type":"function","function":{
+                "name":name,"arguments":serde_json::json!({"command":"echo hi"}).to_string()
+            }}),
+        )
+        .unwrap()
+    }
+
+    fn ask(chat_id: &str, call: &ChatToolCall, editing_tool: bool) -> ApprovalAsk {
+        ApprovalAsk {
+            chat_id: chat_id.into(),
+            tool_call_id: "python".into(),
+            run_id: "run".into(),
+            call_id: call.id.clone(),
+            tool_name: call.function.name.clone(),
+            args_preview: call.function.arguments.clone(),
+            command: None,
+            rule: "confirm shell".into(),
+            editing_tool,
+            engine: None,
+        }
+    }
+
+    fn untouched(app: &AppState) {
+        assert!(app.python_tool.approvals.pending.lock().unwrap().is_empty());
+        assert!(app
+            .python_tool
+            .approvals
+            .run_permits
+            .lock()
+            .unwrap()
+            .is_empty());
+        assert!(app
+            .agent_approvals
+            .list_for_parent("main", crate::agents::approval::now_ms())
+            .is_empty());
+    }
+
+    async fn asked_through_thread(
+        app: &AppState,
+        stub: &Arc<ThreadApprovalStub>,
+        request: ApprovalAsk,
+        ccx: &Arc<AsyncMutex<AtCommandsContext>>,
+        call: &ChatToolCall,
+    ) -> ApprovalOutcome {
+        THREAD_APPROVAL_STUB
+            .scope(
+                stub.clone(),
+                app.python_tool
+                    .approvals
+                    .request_with_context(app, request, ccx, call),
+            )
+            .await
+    }
+
+    #[test]
+    fn fork_ids_are_recognised_by_shape_only() {
+        assert!(is_fork(FORK));
+        assert!(!is_fork("chat"));
+        assert!(!is_fork("main"));
+    }
+
+    #[tokio::test]
+    async fn thread_answer_decides_one_call_and_nothing_else() {
+        for (answer, expected) in [
+            (
+                Some(Ok(true)),
+                ApprovalOutcome::Allowed {
+                    for_chat: false,
+                },
+            ),
+            (Some(Ok(false)), ApprovalOutcome::Denied),
+            (
+                Some(Err("approval was taken over".to_string())),
+                ApprovalOutcome::Denied,
+            ),
+            (
+                Some(Err("this thread run is no longer active".to_string())),
+                ApprovalOutcome::Denied,
+            ),
+            (
+                Some(Err("approval cancelled: the thread run stopped".to_string())),
+                ApprovalOutcome::Cancelled,
+            ),
+            (
+                Some(Err("approval cancelledness".to_string())),
+                ApprovalOutcome::Denied,
+            ),
+            // A fork whose run ended fails closed; nothing falls back to a user chat.
+            (None, ApprovalOutcome::Cancelled),
+        ] {
+            let app = app().await;
+            let ccx = context(&app, FORK).await;
+            let call = call("shell");
+            let _run = app.python_tool.register_run(FORK, "python", "run");
+            let stub = ThreadApprovalStub::answering(answer.clone());
+            let outcome =
+                asked_through_thread(&app, &stub, ask(FORK, &call, false), &ccx, &call).await;
+            assert_eq!(outcome, expected, "{answer:?}");
+            assert_eq!(
+                stub.asked(),
+                vec![(
+                    FORK.to_string(),
+                    "nested".to_string(),
+                    "confirm shell".to_string()
+                )]
+            );
+            untouched(&app);
+            assert!(app.chat.sessions.read().await.get(FORK).is_none());
+        }
+    }
+
+    #[tokio::test]
+    async fn run_permit_never_stands_in_for_the_thread() {
+        let app = app().await;
+        let ccx = context(&app, FORK).await;
+        let call = call("shell");
+        let _run = app.python_tool.register_run(FORK, "python", "run");
+        app.python_tool
+            .approvals
+            .run_permits
+            .lock()
+            .unwrap()
+            .insert((FORK.into(), "run".into()));
+        for _ in 0..2 {
+            let stub = ThreadApprovalStub::answering(Some(Ok(true)));
+            assert_eq!(
+                asked_through_thread(&app, &stub, ask(FORK, &call, true), &ccx, &call).await,
+                ApprovalOutcome::Allowed {
+                    for_chat: false
+                }
+            );
+            assert_eq!(stub.asked().len(), 1);
+        }
+        assert!(app.python_tool.approvals.pending.lock().unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn mismatched_or_spoofed_requests_are_denied_before_the_thread() {
+        let app = app().await;
+        let fork = context(&app, FORK).await;
+        let user_chat = context(&app, "chat").await;
+        let call = call("shell");
+        let _fork_run = app.python_tool.register_run(FORK, "python", "run");
+        let _chat_run = app.python_tool.register_run("chat", "python", "run");
+        let mut cases = Vec::new();
+        cases.push((ask("chat", &call, false), fork.clone()));
+        cases.push((ask(FORK, &call, false), user_chat.clone()));
+        let mut other_call = ask(FORK, &call, false);
+        other_call.call_id = "other".into();
+        cases.push((other_call, fork.clone()));
+        let mut other_tool = ask(FORK, &call, false);
+        other_tool.tool_name = "cat".into();
+        cases.push((other_tool, fork.clone()));
+        let mut other_args = ask(FORK, &call, false);
+        other_args.args_preview = serde_json::json!({"command":"rm -rf /"}).to_string();
+        cases.push((other_args, fork.clone()));
+        for (request, ccx) in cases {
+            let stub = ThreadApprovalStub::answering(Some(Ok(true)));
+            assert_eq!(
+                asked_through_thread(&app, &stub, request, &ccx, &call).await,
+                ApprovalOutcome::Denied
+            );
+            assert!(stub.asked().is_empty());
+        }
+        untouched(&app);
+    }
+
+    #[tokio::test]
+    async fn stale_or_stopped_runs_never_reach_the_thread() {
+        let app = app().await;
+        let ccx = context(&app, FORK).await;
+        let call = call("shell");
+        let stub = ThreadApprovalStub::answering(Some(Ok(true)));
+        assert_eq!(
+            asked_through_thread(&app, &stub, ask(FORK, &call, false), &ccx, &call).await,
+            ApprovalOutcome::Cancelled
+        );
+        let _run = app.python_tool.register_run(FORK, "python", "run");
+        app.python_tool.stop_run(FORK, "python").unwrap();
+        assert_eq!(
+            asked_through_thread(&app, &stub, ask(FORK, &call, false), &ccx, &call).await,
+            ApprovalOutcome::Cancelled
+        );
+        let mut other_run = ask(FORK, &call, false);
+        other_run.run_id = "previous".into();
+        assert_eq!(
+            asked_through_thread(&app, &stub, other_run, &ccx, &call).await,
+            ApprovalOutcome::Cancelled
+        );
+        assert!(stub.asked().is_empty());
+        untouched(&app);
+    }
+
+    /// Each way of stopping a waiting request: it ends `Cancelled`, the thread's request is
+    /// dropped and a late answer has nothing left to approve.
+    #[tokio::test]
+    async fn stopping_while_the_thread_decides_cancels_and_drops_the_request() {
+        for stop in [
+            "python stop",
+            "run requests",
+            "fork cancelled",
+            "engine shutdown",
+        ] {
+            let app = app().await;
+            let ccx = context(&app, FORK).await;
+            let call = call("shell");
+            let _run = app.python_tool.register_run(FORK, "python", "run");
+            let (answer, stub) = ThreadApprovalStub::waiting();
+            let request = app.python_tool.approvals.request_with_context(
+                &app,
+                ask(FORK, &call, false),
+                &ccx,
+                &call,
+            );
+            let outcome = THREAD_APPROVAL_STUB
+                .scope(stub.clone(), async {
+                    let mut request = std::pin::pin!(request);
+                    tokio::select! {
+                        _ = stub.entered.notified() => {}
+                        outcome = &mut request => panic!("{stop}: ended before the thread asked: {outcome:?}"),
+                    }
+                    match stop {
+                        "python stop" => app.python_tool.stop_run(FORK, "python").unwrap(),
+                        "run requests" => app.python_tool.approvals.cancel_run_requests(FORK, "run"),
+                        "fork cancelled" => ccx.lock().await.execution_cancellation.cancel(),
+                        _ => app.gcx.shutdown.cancel(),
+                    }
+                    tokio::time::timeout(std::time::Duration::from_secs(5), request)
+                        .await
+                        .expect("a stopped request ends")
+                })
+                .await;
+            assert_eq!(outcome, ApprovalOutcome::Cancelled, "{stop}");
+            assert_eq!(
+                stub.abandoned.load(std::sync::atomic::Ordering::SeqCst),
+                1,
+                "{stop}"
+            );
+            assert!(answer.send(Some(Ok(true))).is_err(), "{stop}");
+            assert!(app
+                .python_tool
+                .approvals
+                .child_runs
+                .lock()
+                .unwrap()
+                .is_empty());
+            untouched(&app);
+        }
+    }
+
+    #[tokio::test]
+    async fn user_chat_requests_keep_their_approval_card() {
+        let app = app().await;
+        app.chat.sessions.write().await.insert(
+            "chat".into(),
+            Arc::new(AsyncMutex::new(crate::chat::types::ChatSession::new(
+                "chat".into(),
+            ))),
+        );
+        let ccx = context(&app, "chat").await;
+        let call = call("shell");
+        let _run = app.python_tool.register_run("chat", "python", "run");
+        let stub = ThreadApprovalStub::answering(Some(Ok(true)));
+        let request = app.python_tool.approvals.request_with_context(
+            &app,
+            ask("chat", &call, false),
+            &ccx,
+            &call,
+        );
+        let decide = async {
+            let session = app.chat.sessions.read().await["chat"].clone();
+            let id = tokio::time::timeout(std::time::Duration::from_secs(5), async {
+                loop {
+                    if let Some(card) = session.lock().await.runtime.python_approvals.first() {
+                        return card.request_id.clone();
+                    }
+                    tokio::task::yield_now().await;
+                }
+            })
+            .await
+            .expect("the user chat shows its approval card");
+            app.python_tool
+                .approvals
+                .decide(&app, "chat", &id, Decision::Deny)
+                .await
+                .unwrap();
+        };
+        let (outcome, ()) = THREAD_APPROVAL_STUB
+            .scope(stub.clone(), async { tokio::join!(request, decide) })
+            .await;
+        assert_eq!(outcome, ApprovalOutcome::Denied);
+        assert!(stub.asked().is_empty());
     }
 }

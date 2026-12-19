@@ -7,6 +7,12 @@ import classNames from "classnames";
 import { useAppearance } from "../../hooks/useAppearance";
 import { reportBuddyFrontendError } from "../../features/Buddy/reportBuddyFrontendError";
 import { makeCrispSvg, parseSvgMeta, type SvgMeta } from "./renderUtils";
+import {
+  anchorHostIdentity,
+  useAnchorHost,
+} from "../../features/Collaboration/AnchorsHost";
+import { DiagramAnchors } from "../../features/Collaboration/AnchorsInline";
+import anchorStyles from "../../features/Collaboration/Anchors.module.css";
 
 type MermaidTheme = "dark" | "light";
 type FlowchartRenderer = "dagre-wrapper" | "elk";
@@ -352,6 +358,8 @@ const _MermaidBlock: React.FC<MermaidBlockProps> = ({ code, onCopyClick }) => {
 
   const uniqueId = useId().replace(/:/g, "_");
   const { appearance } = useAppearance();
+  // Node discussions exist only inside a committed message's anchoring scope.
+  const anchorHost = useAnchorHost();
   const theme: MermaidTheme = appearance === "dark" ? "dark" : "light";
 
   useEffect(() => {
@@ -457,6 +465,26 @@ const _MermaidBlock: React.FC<MermaidBlockProps> = ({ code, onCopyClick }) => {
   const displayW = svgMeta ? svgMeta.width * scale : 0;
   const displayH = svgMeta ? svgMeta.height * scale : 0;
 
+  const canvas = crispSvg ? (
+    <div
+      data-testid="mermaid-canvas"
+      ref={canvasRef}
+      tabIndex={0}
+      aria-label="Mermaid diagram"
+      className={classNames("scrollX", diagramStyles.diagram_canvas)}
+    >
+      <div
+        className={diagramStyles.diagram_render}
+        style={{
+          width: displayW,
+          maxWidth: `${scale * 100}%`,
+          aspectRatio: `${displayW} / ${displayH}`,
+        }}
+        dangerouslySetInnerHTML={{ __html: crispSvg }}
+      />
+    </div>
+  ) : null;
+
   return (
     <MarkdownBlock
       previewHeight={showSource ? undefined : svgMeta?.height}
@@ -506,23 +534,22 @@ const _MermaidBlock: React.FC<MermaidBlockProps> = ({ code, onCopyClick }) => {
       {showSource || error ? (
         <SourceCode code={code} />
       ) : crispSvg ? (
-        <div
-          data-testid="mermaid-canvas"
-          ref={canvasRef}
-          tabIndex={0}
-          aria-label="Mermaid diagram"
-          className={classNames("scrollX", diagramStyles.diagram_canvas)}
-        >
-          <div
-            className={diagramStyles.diagram_render}
-            style={{
-              width: displayW,
-              maxWidth: `${scale * 100}%`,
-              aspectRatio: `${displayW} / ${displayH}`,
-            }}
-            dangerouslySetInnerHTML={{ __html: crispSvg }}
-          />
-        </div>
+        anchorHost ? (
+          // The discussion control sits under the diagram, outside the
+          // block's hover-gated action rail, so it is always hit-testable.
+          <div data-anchor-host="diagram" className={anchorStyles.diagramHost}>
+            {canvas}
+            <DiagramAnchors
+              key={anchorHostIdentity(anchorHost)}
+              host={anchorHost}
+              code={code}
+              canvasRef={canvasRef}
+              renderKey={crispSvg}
+            />
+          </div>
+        ) : (
+          canvas
+        )
       ) : rawSvg ? (
         <div
           className={diagramStyles.diagram_fallback}

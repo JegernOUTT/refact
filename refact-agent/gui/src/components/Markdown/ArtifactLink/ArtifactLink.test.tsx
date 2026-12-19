@@ -37,6 +37,8 @@ function resolveHandler(
 ) {
   return http.get("*/v1/artifacts/resolve", ({ request }) => {
     const url = new URL(request.url);
+    // Content reads (`preview=true`) are answered by `readHandler`.
+    if (url.searchParams.get("preview") === "true") return undefined;
     const chatId = url.searchParams.get("chat_id") ?? "";
     const relPath = url.searchParams.get("path") ?? "";
     requests.push(`${chatId}:${relPath}`);
@@ -53,23 +55,37 @@ function resolveHandler(
   });
 }
 
+/** Answers chat-scoped content reads: `/v1/artifacts/resolve?…&preview=true`. */
 function readHandler(content: Record<string, string>, requests: URL[] = []) {
-  return http.get("*/v1/files/read", ({ request }) => {
+  return http.get("*/v1/artifacts/resolve", ({ request }) => {
     const url = new URL(request.url);
+    if (url.searchParams.get("preview") !== "true") return undefined;
     requests.push(url);
-    const path = url.searchParams.get("path") ?? "";
-    const relPath = path.slice(ARTIFACTS_DIR.length + 1);
+    const chatId = url.searchParams.get("chat_id") ?? "";
+    const relPath = url.searchParams.get("path") ?? "";
     if (!(relPath in content))
       return HttpResponse.json({ detail: "missing" }, { status: 404 });
     return HttpResponse.json({
-      path,
-      content: content[relPath],
-      language: null,
-      size: content[relPath].length,
-      truncated: false,
-      line_start: null,
-      line_end: null,
-      mtime_ms: 1,
+      chat_id: chatId,
+      rel_path: relPath,
+      path: `${ARTIFACTS_DIR}/${relPath}`,
+      artifacts_dir: ARTIFACTS_DIR,
+      exists: true,
+      bytes: content[relPath].length,
+      modified_at_ms: 1,
+      preview: {
+        content: content[relPath],
+        language: null,
+        size: content[relPath].length,
+        truncated: false,
+        line_start: null,
+        line_end: null,
+        mtime_ms: 1,
+        digest: "0123456789abcdef0123456789abcdef",
+        binary: false,
+        image_mime: null,
+        image_data: null,
+      },
     });
   });
 }
@@ -439,6 +455,71 @@ describe("artifact links in Markdown", () => {
     ).toBeInTheDocument();
     expect(reads[0].searchParams.get("line_start")).toBe("1");
     expect(reads[0].searchParams.get("line_end")).toBe("24");
+  });
+
+  it("reads previews only through the chat-scoped artifact route", async () => {
+    stubVisibleIntersectionObserver();
+    const reads: URL[] = [];
+    const rawReads: string[] = [];
+    server.use(
+      resolveHandler(),
+      readHandler({ "notes.txt": "alpha\nbeta" }, reads),
+      http.get("*/v1/files/read", ({ request }) => {
+        rawReads.push(request.url);
+        return HttpResponse.json({ detail: "forbidden" }, { status: 403 });
+      }),
+    );
+    render(<Markdown canHaveInteractiveElements>{link("notes.txt")}</Markdown>);
+    const card = await screen.findByTestId("artifact-card");
+    await within(card).findByText(/alpha/);
+    expect(reads).toHaveLength(1);
+    expect(reads[0].searchParams.get("chat_id")).toBe("chat-1");
+    expect(reads[0].searchParams.get("path")).toBe("notes.txt");
+    expect(reads[0].searchParams.has("manual")).toBe(false);
+    expect(rawReads).toEqual([]);
+  });
+
+  it("previews a published thread answer's preserved artifact by its fork link", async () => {
+    stubVisibleIntersectionObserver();
+    const reads: URL[] = [];
+    server.use(
+      resolveHandler(),
+      readHandler({ "report.html": "<h1>Fork</h1>" }, reads),
+    );
+    render(
+      <Markdown canHaveInteractiveElements>
+        {"[r](refact://artifact/collab-run_1-p0-t1/report.html)"}
+      </Markdown>,
+    );
+    const frame = await screen.findByTitle("Preview of r");
+    expect(frame.getAttribute("srcdoc")).toContain("<h1>Fork</h1>");
+    expect(reads[0].searchParams.get("chat_id")).toBe("collab-run_1-p0-t1");
+  });
+
+  it("fails a preview whose response does not echo the request", async () => {
+    stubVisibleIntersectionObserver();
+    server.use(
+      resolveHandler(),
+      http.get("*/v1/artifacts/resolve", ({ request }) => {
+        const url = new URL(request.url);
+        if (url.searchParams.get("preview") !== "true") return undefined;
+        return HttpResponse.json({
+          chat_id: "other-chat",
+          rel_path: "notes.txt",
+          path: `${ARTIFACTS_DIR}/notes.txt`,
+          artifacts_dir: ARTIFACTS_DIR,
+          exists: true,
+          bytes: 5,
+          modified_at_ms: 1,
+          preview: { content: "stolen" },
+        });
+      }),
+    );
+    render(<Markdown canHaveInteractiveElements>{link("notes.txt")}</Markdown>);
+    const card = await screen.findByTestId("artifact-card");
+    await waitFor(() => expect(card).toHaveAttribute("aria-busy", "false"));
+    expect(card).toHaveAttribute("data-state", "ready");
+    expect(within(card).queryByText(/stolen/)).not.toBeInTheDocument();
   });
 
   it("renders markdown excerpts inertly without nested cards or requests", async () => {

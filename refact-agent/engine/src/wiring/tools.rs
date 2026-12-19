@@ -652,6 +652,20 @@ pub mod core_test_tools {
                 category: ToolGroupCategory::Builtin,
                 tools: review_tools,
             },
+            ToolGroup {
+                name: "Collaboration".to_string(),
+                description: "Threads, reactions and decisions of the current chat".to_string(),
+                category: ToolGroupCategory::Builtin,
+                tools: vec![
+                    moved("list_threads"),
+                    moved("read_thread"),
+                    moved("add_reaction"),
+                    moved("remove_reaction"),
+                    moved("list_decisions"),
+                    moved("read_decision"),
+                    moved("propose_decision"),
+                ],
+            },
         ]
     }
 }

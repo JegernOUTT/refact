@@ -465,10 +465,10 @@ pub(super) fn change_functions() -> Vec<EngineFn> {
         },
         EngineFn {
             name: "chats.mail",
-            summary: "Mail another chat of this project as this chat: a note lands without starting a turn; a request or an assignment asks for work, starts a turn when that chat is idle and returns an id to wait on (chats.wait) and to answer (chats.reply). It is shown as mail from this chat, never as a user message. Accepting an assignment does not replace that chat's own goal.",
+            summary: "Mail any chat or agent of this project as this chat (communication only, never control): an ordinary chat, a branch, a background worker or task worker (chat_id, alias or agent id) or a live thread agent (collab:<run>:p<i>). A note lands without starting a turn; a request, assignment, review, handoff, challenge or blocker asks for work, starts a turn when the recipient is idle and returns an id to wait on (chats.wait) and to answer (chats.reply or agent_message reply_to). It is shown as mail from this chat, never as a user message, and carries no authority over the recipient. Accepting an assignment does not replace that chat's own goal.",
             class: EngineClass::Change,
-            input: || json!({"type":"object","additionalProperties":false,"required":["chat_id","text"],"properties":{"chat_id":{"type":"string","minLength":1},"text":{"type":"string","minLength":1,"maxLength":20000},"kind":{"enum":["note","request","assignment"],"description":"note by default."},"work":{"type":"string","minLength":6,"maxLength":520,"description":"Address a request or assignment to, or send it for, goal work (goal:<id> from get_goal or work_inspect) that this chat or the recipient directs. Work mail follows whichever chat directs that work later: it can answer requests to the work, withdraw requests sent for it and receives their answers."}}}),
-            output: || Some(json!({"type":"object","required":["chat_id","kind","outcome"],"properties":{"chat_id":{"type":"string"},"kind":{"type":"string"},"request_id":{"type":"string"},"outcome":{"type":"string"}}})),
+            input: || json!({"type":"object","additionalProperties":false,"required":["chat_id","text"],"properties":{"chat_id":{"type":"string","minLength":1,"description":"Chat id, chat alias, background agent id or thread agent id (collab:<run>:p<i>) of this project."},"text":{"type":"string","minLength":1,"maxLength":20000},"kind":{"enum":["note","request","assignment","review","handoff","challenge","blocker"],"description":"note by default."},"key":{"type":"string","minLength":1,"maxLength":128,"description":"Idempotency key: repeating a send with the same key returns the original mail and sends nothing new."},"in_reply_to":{"type":"string","minLength":1,"maxLength":64,"description":"Mail id this mail continues; reply chains are bounded."},"work":{"type":"string","minLength":6,"maxLength":520,"description":"Address a request or assignment to, or send it for, goal work (goal:<id> from get_goal or work_inspect) that this chat or the recipient directs. Work mail follows whichever chat directs that work later: it can answer requests to the work, withdraw requests sent for it and receives their answers."}}}),
+            output: || Some(json!({"type":"object","required":["chat_id","kind","outcome"],"properties":{"chat_id":{"type":"string"},"alias":{"type":"string"},"kind":{"type":"string"},"request_id":{"type":"string"},"outcome":{"type":"string"},"duplicate":{"type":"boolean"}}})),
             handler: mail,
             preview: Some(mail_preview),
             timeout: None,
@@ -1581,11 +1581,30 @@ async fn deliver_mail(
 }
 
 fn mail_kind(args: &Value) -> Result<Option<crate::chat::mail::MailKind>, EngineError> {
-    match args.get("kind").and_then(Value::as_str).unwrap_or("note") {
-        "note" => Ok(None),
-        "request" => Ok(Some(crate::chat::mail::MailKind::Request)),
-        "assignment" => Ok(Some(crate::chat::mail::MailKind::Assignment)),
-        other => Err(EngineError::Type(format!("unknown mail kind {other}"))),
+    crate::chat::collaboration::directory::kind_of(
+        args.get("kind").and_then(Value::as_str).unwrap_or("note"),
+    )
+    .map_err(EngineError::Type)
+}
+
+/// The sender of mail from this run: this chat (and its worker, for a background agent), with
+/// the run's project for a chat that names none itself.
+async fn mail_sender(ctx: &EngineCtx) -> crate::chat::collaboration::directory::MailSender {
+    let agent_id = ctx.ccx.lock().await.background_agent_id.clone();
+    crate::chat::collaboration::directory::MailSender {
+        chat_id: ctx.chat_id.clone(),
+        agent_id,
+        project: ctx.project_root.clone(),
+    }
+}
+
+/// A refusal of the mail-only path: an unreachable or self recipient is the caller's mistake,
+/// anything else failed.
+fn mail_error(error: String) -> EngineError {
+    if error.contains("is not reachable from this chat") || error.contains("mail goes to another") {
+        EngineError::Permission(error)
+    } else {
+        EngineError::Failed(error)
     }
 }
 
@@ -1604,27 +1623,40 @@ fn mail_preview<'a>(
             .unwrap_or("note")
             .to_string();
         let recorded = mail_kind(args)?;
-        let view = target_view(ctx, &id).await?;
         let text = args["text"].as_str().unwrap_or_default();
         let mut items = vec![super::mask::item(
             "text",
             None,
             Some(json!(shown_text(text))),
         )];
-        if let Some(work) = args.get("work").and_then(Value::as_str) {
+        let scope = if let Some(work) = args.get("work").and_then(Value::as_str) {
             if recorded.is_none() {
                 return Err(EngineError::Type(
                     "a note keeps no record; name work on a request or an assignment".into(),
                 ));
             }
+            let view = target_view(ctx, &id).await?;
             let root = project_root(ctx).await?;
             mail_work_side(ctx, &root, work, &view).await?;
             items.push(super::mask::item("work", None, Some(json!(work))));
-        }
+            chat_scope(&view.thread.title, &id)
+        } else {
+            // Mail is communication only: any chat, worker or thread agent of this project is
+            // reachable, and its card names the recipient by alias, never by a title this chat
+            // may not see.
+            use crate::chat::collaboration::directory;
+            let from = directory::origin(&ctx.app, &mail_sender(ctx).await)
+                .await
+                .map_err(EngineError::Failed)?;
+            let to = directory::resolve(&ctx.app, &from, &id)
+                .await
+                .map_err(mail_error)?;
+            format!("agent {} ({})", to.alias, to.id)
+        };
         Ok(Preview {
             title: format!("send a {kind} to another chat"),
             items,
-            scope: Some(chat_scope(&view.thread.title, &id)),
+            scope: Some(scope),
             class: EngineClass::Change,
             warning: recorded.is_some().then(|| {
                 "That chat starts a turn on it when idle; the mail is shown as from this chat."
@@ -1648,56 +1680,65 @@ fn mail<'a>(
             .to_string();
         let kind = mail_kind(args)?;
         ctx.take_plan::<()>("chats.mail", &json!({"chat":id,"kind":kind_name}))?;
+        let text = args["text"].as_str().unwrap_or_default().to_string();
+        let Some(work) = args.get("work").and_then(Value::as_str) else {
+            use crate::chat::collaboration::directory;
+            let sent = directory::send(
+                &ctx.app,
+                &mail_sender(ctx).await,
+                directory::Outgoing {
+                    to: &id,
+                    label: &kind_name,
+                    text: &text,
+                    key: args.get("key").and_then(Value::as_str),
+                    push: None,
+                    ttl_secs: None,
+                    in_reply_to: args.get("in_reply_to").and_then(Value::as_str),
+                },
+            )
+            .await
+            .map_err(mail_error)?;
+            let mut receipt = sent.receipt.clone();
+            receipt["text"] = json!(super::mask::scrub_text(&text));
+            return Ok(EngineOutput::new(
+                json!({"chat_id":sent.to.id,"alias":sent.to.alias,"kind":kind_name,"request_id":sent.mail_id,"outcome":sent.outcome,"duplicate":!sent.created}),
+                sent.text(),
+            )
+            .with_mail_receipt(Some(receipt)));
+        };
+        let Some(kind) = kind else {
+            return Err(EngineError::Type(
+                "a note keeps no record; name work on a request or an assignment".into(),
+            ));
+        };
         let view = target_view(ctx, &id).await?;
         let root = project_root(ctx).await?;
-        let text = args["text"].as_str().unwrap_or_default().to_string();
-        let work = match args.get("work").and_then(Value::as_str) {
-            Some(_) if kind.is_none() => {
-                return Err(EngineError::Type(
-                    "a note keeps no record; name work on a request or an assignment".into(),
-                ))
-            }
-            Some(work) => Some((work, mail_work_side(ctx, &root, work, &view).await?)),
-            None => None,
-        };
-        let record = match kind {
-            Some(kind) => Some(
-                crate::chat::mail::create(&root, kind, &ctx.chat_id, &id, &text, work)
-                    .await
-                    .map_err(EngineError::Failed)?,
-            ),
-            None => None,
-        };
+        let side = mail_work_side(ctx, &root, work, &view).await?;
+        let mut new = crate::chat::mail::NewMail::new(kind, &ctx.chat_id, &id, &text);
+        new.label = Some(kind_name.clone());
+        new.work = Some((work.to_owned(), side));
         let alias = sender_alias(ctx, &root).await;
+        new.from_alias = Some(alias.clone());
+        let record = crate::chat::mail::submit(&root, new)
+            .await
+            .map_err(EngineError::Failed)?
+            .record;
         let mut body = format!("[{kind_name} from {alias}] {text}");
-        if let Some(record) = &record {
-            body.push_str(&format!(
-                "\nAnswer with chats.reply(request_id=\"{}\", text=...).",
-                record.id
-            ));
-        }
-        let payload = json!({"mail":{"from_chat":ctx.chat_id,"from_alias":alias,"kind":kind_name,"request_id":record.as_ref().map(|record| &record.id),"work":work.map(|(work, _)| work)}});
-        let (outcome, receipt) = deliver_mail(
-            ctx,
-            &root,
-            &id,
-            payload,
-            body,
-            Some(&text),
-            record.is_some(),
-        )
-        .await?;
+        body.push_str(&format!(
+            "\nAnswer with chats.reply(request_id=\"{}\", text=...) or agent_message(to=\"sender\", reply_to=\"{}\", text=...).",
+            record.id, record.id
+        ));
+        let payload = json!({"mail":{"from_chat":ctx.chat_id,"from_alias":alias,"kind":kind_name,"request_id":record.id,"id":record.id,"work":work}});
+        let (outcome, receipt) =
+            deliver_mail(ctx, &root, &id, payload, body, Some(&text), true).await?;
         Ok(EngineOutput::new(
-            json!({"chat_id":id,"kind":kind_name,"request_id":record.as_ref().map(|record| &record.id),"outcome":outcome}),
+            json!({"chat_id":id,"kind":kind_name,"request_id":record.id,"outcome":outcome}),
             format!(
-                "{kind_name} sent to {}{}",
-                view.thread.title,
-                record
-                    .as_ref()
-                    .map(|record| format!("; wait on or follow {}", record.id))
-                    .unwrap_or_default()
+                "{kind_name} sent to {}; wait on or follow {}",
+                view.thread.title, record.id
             ),
-        ).with_mail_receipt(Some(receipt)))
+        )
+        .with_mail_receipt(Some(receipt)))
     })
 }
 
@@ -1705,25 +1746,21 @@ fn reply_outcome(
     record: &crate::chat::mail::MailRecord,
     args: &Value,
 ) -> Result<crate::chat::mail::MailStatus, EngineError> {
-    use crate::chat::mail::{MailKind, MailStatus};
-    let requested = args.get("outcome").and_then(Value::as_str);
-    let status = match (record.kind, requested) {
-        (MailKind::Request, None | Some("replied")) => MailStatus::Replied,
-        (MailKind::Assignment, None | Some("done")) => MailStatus::Done,
-        (MailKind::Assignment, Some("accepted")) => MailStatus::Accepted,
-        (_, Some("declined")) => MailStatus::Declined,
-        (_, Some(other)) => {
-            return Err(EngineError::Type(format!(
-                "outcome {other} does not apply to this {}",
-                if record.kind == MailKind::Request {
-                    "request"
-                } else {
-                    "assignment"
-                }
-            )))
-        }
-    };
-    Ok(status)
+    crate::chat::collaboration::directory::status_of(
+        record,
+        args.get("outcome").and_then(Value::as_str),
+    )
+    .map_err(EngineError::Type)
+}
+
+/// Mail whose answer the directory routes: answers that return to a discussion (a thread run or
+/// an assignment), and mail exchanged with a worker or a thread agent.
+fn routed_mail(record: &crate::chat::mail::MailRecord) -> bool {
+    record.destination.is_some()
+        || record.from_participant.is_some()
+        || record.to_participant.is_some()
+        || record.from_agent.is_some()
+        || record.to_agent.is_some()
 }
 
 fn reply_preview<'a>(
@@ -1770,7 +1807,6 @@ fn reply<'a>(
     args: &'a Value,
 ) -> BoxFuture<'a, Result<EngineOutput, EngineError>> {
     Box::pin(async move {
-        use crate::chat::mail::{MailKind, MailStatus};
         let root = project_root(ctx).await?;
         let id = args["request_id"].as_str().unwrap_or_default().to_string();
         let text = args["text"].as_str().unwrap_or_default().to_string();
@@ -1789,6 +1825,27 @@ fn reply<'a>(
             return Err(EngineError::Permission(
                 "only the chat it was sent to, or the chat directing the work it was sent to now, can answer it".into(),
             ));
+        }
+        if routed_mail(&current) {
+            let answered = crate::chat::collaboration::directory::answer(
+                &ctx.app,
+                &mail_sender(ctx).await,
+                &id,
+                args.get("outcome").and_then(Value::as_str),
+                &text,
+            )
+            .await
+            .map_err(EngineError::Failed)?;
+            let status_name = answered.record.status.as_str();
+            let mut receipt = answered.receipt.clone();
+            if let Some(receipt) = receipt.as_mut() {
+                receipt["text"] = json!(super::mask::scrub_text(&text));
+            }
+            return Ok(EngineOutput::new(
+                json!({"request_id":id,"status":status_name,"delivered_to":answered.returned_to,"not_delivered":answered.not_delivered}),
+                answered.text(),
+            )
+            .with_mail_receipt(receipt));
         }
         // An answer to mail sent for a goal work goes to whichever chat directs that work now, and
         // only when this chat may write to it; the answer is kept on the request either way.
@@ -1809,29 +1866,18 @@ fn reply<'a>(
             },
             None => Ok(current.from_chat.clone()),
         };
-        crate::chat::mail::transition(&root, &id, status, Some(text.clone()), |record| {
-            let allowed = match (record.kind, record.status, status) {
-                (
-                    MailKind::Request,
-                    MailStatus::Open,
-                    MailStatus::Replied | MailStatus::Declined,
-                ) => true,
-                (
-                    MailKind::Assignment,
-                    MailStatus::Open,
-                    MailStatus::Accepted | MailStatus::Declined | MailStatus::Done,
-                ) => true,
-                (
-                    MailKind::Assignment,
-                    MailStatus::Accepted,
-                    MailStatus::Done | MailStatus::Declined,
-                ) => true,
-                _ => false,
-            };
-            allowed
-                .then_some(())
-                .ok_or_else(|| format!("it is already {:?}", record.status).to_lowercase())
-        })
+        crate::chat::mail::answer(
+            &root,
+            &id,
+            status,
+            Some(text.clone()),
+            Some(me.clone()),
+            |record| {
+                crate::chat::mail::answer_allowed(record.kind, record.status, status)
+                    .then_some(())
+                    .ok_or_else(|| format!("it is already {}", record.status.as_str()))
+            },
+        )
         .await
         .map_err(EngineError::Failed)?;
         let alias = sender_alias(ctx, &root).await;
@@ -1888,6 +1934,11 @@ fn withdraw_preview<'a>(
                 "{id} was not sent by this chat or for the work it directs"
             )));
         }
+        if record.destination.is_some() {
+            return Err(EngineError::Type(format!(
+                "{id} belongs to a discussion; cancel its run or assignment there instead"
+            )));
+        }
         Ok(Preview {
             title: "withdraw a request or assignment".into(),
             items: vec![super::mask::item(
@@ -1923,6 +1974,19 @@ fn withdraw<'a>(
         if !acts_for(ctx, &root, &current.from_chat, current.from_work.as_deref()).await? {
             return Err(EngineError::Permission(
                 "only the chat that sent it, or the chat directing the work it was sent for now, can withdraw it".into(),
+            ));
+        }
+        if routed_mail(&current) {
+            let withdrawn = crate::chat::collaboration::directory::withdraw(
+                &ctx.app,
+                &mail_sender(ctx).await,
+                &id,
+            )
+            .await
+            .map_err(EngineError::Failed)?;
+            return Ok(EngineOutput::new(
+                json!({"request_id":id,"status":"withdrawn","notified":withdrawn.returned_to,"not_notified":withdrawn.not_delivered}),
+                withdrawn.text(),
             ));
         }
         // The notice follows the work to whichever chat directs it now, and only when this chat may
@@ -2005,6 +2069,8 @@ fn requests<'a>(
         let rows = records
             .into_iter()
             .filter(|record| !open_only || record.status.is_open())
+            // A discussion's requests belong to that discussion, not to this chat's own work.
+            .filter(|record| record.destination.is_none() || record.to_chat == ctx.chat_id)
             .map(|record| {
                 // Mail for work goes to whoever directs that work now: a chat that no longer
                 // directs it does not answer it.
@@ -5105,6 +5171,12 @@ async fn apply_patch(
     };
     #[cfg(test)]
     pass_test_gate(&PATCH_LOCK_GATE, &view.id).await;
+    // A message that anchors a discussion is immutable. The history guard is taken first (it is
+    // outermost, before any session lock) and held through the commit, so a first reply on a
+    // message and this rewrite never interleave; the locked set is read under it.
+    let edit_lock = crate::chat::collaboration::history::EditLock::acquire(&ctx.app, &view.id)
+        .await
+        .map_err(|error| EngineError::Failed(format!("chats.patch: {error}")))?;
     let transition =
         crate::chat::worktree_lifecycle::try_transition_lock(session).map_err(|e| {
             EngineError::Failed(format!(
@@ -5131,6 +5203,16 @@ async fn apply_patch(
     if items_digest(&planned.items) != expected_items {
         return Err(moved());
     }
+    crate::chat::collaboration::history::check_rewrite(
+        edit_lock.locked(),
+        &s.messages,
+        &planned.messages,
+    )
+    .map_err(|error| {
+        EngineError::Permission(format!(
+            "chats.patch: {error}; nothing was applied{opened_note}"
+        ))
+    })?;
     let guard = crate::chat::NativeMutationGuard::enter_locked(session, &mut s)
         .map_err(EngineError::Permission)?;
     let (commit, summary, inserted) = PatchCommit::of(&s, planned);
@@ -5141,6 +5223,7 @@ async fn apply_patch(
     s.emit(event);
     drop(s);
     drop((transition, guard));
+    drop(edit_lock);
     crate::chat::trajectories::maybe_save_trajectory_background(ctx.app.clone(), session.clone());
     Ok(AppliedPatch {
         summary,
@@ -6862,4 +6945,311 @@ fn create<'a>(
             ),
         ))
     })
+}
+
+#[cfg(test)]
+mod collaboration_tests {
+    //! Cross-chat changes and mail under collaboration: discussed messages stay immutable for
+    //! `chats.patch`, and the mail-only path reaches chats it cannot control.
+
+    use std::sync::Arc;
+
+    use serde_json::json;
+
+    use super::super::tests::{fixture, planned, result, run};
+    use crate::app_state::AppState;
+    use crate::call_validation::ChatMessage;
+    use crate::chat::types::ChatSession;
+
+    async fn install(app: &AppState) {
+        let mut caps = crate::caps::CodeAssistantCaps::default();
+        for id in ["model", "zone/model-a"] {
+            caps.chat_models.insert(
+                id.into(),
+                Arc::new(crate::caps::ChatModelRecord {
+                    base: crate::caps::BaseModelRecord {
+                        id: id.into(),
+                        n_ctx: 64_000,
+                        enabled: true,
+                        ..Default::default()
+                    },
+                    supports_tools: true,
+                    supports_agent: true,
+                    ..Default::default()
+                }),
+            );
+        }
+        caps.defaults.chat_default_model = "model".into();
+        crate::global_context::tests::install_stamped_caps(
+            &app.gcx,
+            Arc::new(caps),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_secs()
+                + 3600,
+        )
+        .await;
+    }
+
+    fn message(id: &str, role: &str, text: &str) -> ChatMessage {
+        let mut m = ChatMessage::new(role.into(), text.into());
+        m.message_id = id.into();
+        m
+    }
+
+    fn project_root(dir: &tempfile::TempDir) -> std::path::PathBuf {
+        dunce::simplified(&std::fs::canonicalize(dir.path().join("project")).unwrap()).to_path_buf()
+    }
+
+    /// A saved, loaded chat of the test project with four messages and a held queue.
+    async fn chat(
+        app: &AppState,
+        dir: &tempfile::TempDir,
+        id: &str,
+        f: impl FnOnce(&mut ChatSession),
+    ) -> Arc<tokio::sync::Mutex<ChatSession>> {
+        let mut s = ChatSession::new(id.into());
+        s.thread.title = format!("{id} title");
+        s.thread.model = "zone/model-a".into();
+        s.thread.mode = "explore".into();
+        s.work_project_root = Some(project_root(dir));
+        s.messages = vec![
+            message(&format!("{id}-m0"), "user", "zone first question"),
+            message(&format!("{id}-m1"), "assistant", "zone first answer"),
+            message(&format!("{id}-m2"), "user", "zone second question"),
+            message(&format!("{id}-m3"), "assistant", "zone second answer"),
+        ];
+        s.trajectory_version = 1;
+        s.queue_processor_running
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+        f(&mut s);
+        crate::chat::trajectories::save_trajectory_snapshot(
+            app.gcx.clone(),
+            crate::chat::trajectories::trajectory_snapshot_from_session(&s),
+        )
+        .await
+        .unwrap();
+        let arc = Arc::new(tokio::sync::Mutex::new(s));
+        app.chat
+            .sessions
+            .write()
+            .await
+            .insert(id.into(), arc.clone());
+        crate::chat::trajectories::bind_saved_live_writer_for_test(app, &arc).await;
+        arc
+    }
+
+    fn outcome(code: &str) -> String {
+        format!(
+            "try:\n    r = {code}\n    out = [r['ok'], r.get('error'), r.get('data')]\nexcept Exception as e:\n    out = [False, type(e).__name__ + ': ' + str(e), None]\nout"
+        )
+    }
+
+    fn texts(s: &ChatSession) -> Vec<String> {
+        s.messages
+            .iter()
+            .map(|m| m.content.content_text_only())
+            .collect()
+    }
+
+    #[tokio::test]
+    async fn cross_chat_patch_never_changes_a_message_that_anchors_a_discussion() {
+        let (dir, app, _) = fixture().await;
+        install(&app).await;
+        let target = chat(&app, &dir, "zone-anchor", |s| {
+            s.thread.root_chat_id = Some("python-test".into());
+        })
+        .await;
+        crate::chat::collaboration::command(
+            &app,
+            "zone-anchor",
+            // The local owner: a member of every chat while multi-user mode is off.
+            &crate::chat::collaboration::http::local_owner(),
+            json!({"type":"reply","request_id":"anchor-1","message_id":"zone-anchor-m1","body":"why this answer?"}),
+        )
+        .await
+        .expect("the first reply locks its message");
+        let before = texts(&*target.lock().await);
+
+        for ops in [
+            "[{'op':'remove','message_id':'zone-anchor-m1'}]",
+            "[{'op':'edit','message_id':'zone-anchor-m1','text':'rewritten answer'}]",
+        ] {
+            let (_, refused) = planned(
+                &app,
+                &outcome(&format!(
+                    "await engine('chats.patch', chat_id='zone-anchor', ops={ops})"
+                )),
+                true,
+            )
+            .await;
+            let refused = result(&refused);
+            assert_eq!(refused[0], false, "{refused}");
+            assert!(
+                refused[1]
+                    .as_str()
+                    .unwrap_or_default()
+                    .contains("discussion thread"),
+                "the refusal names the locked message: {refused}"
+            );
+            assert_eq!(
+                texts(&*target.lock().await),
+                before,
+                "a refused patch changes nothing"
+            );
+        }
+
+        // Messages without a discussion stay editable.
+        let (_, edited) = planned(
+            &app,
+            &outcome("await engine('chats.patch', chat_id='zone-anchor', ops=[{'op':'edit','message_id':'zone-anchor-m3','text':'zone revised answer'}])"),
+            true,
+        )
+        .await;
+        let edited = result(&edited);
+        assert_eq!(edited[0], true, "{edited}");
+        let after = texts(&*target.lock().await);
+        assert_eq!(after[1], "zone first answer");
+        assert_eq!(after[3], "zone revised answer");
+    }
+
+    #[tokio::test]
+    async fn review_mail_is_keyed_answered_as_replied_and_never_sent_twice() {
+        let (dir, app, _) = fixture().await;
+        install(&app).await;
+        let peer = chat(&app, &dir, "zone-reviewer", |_| {}).await;
+        let alias = crate::chat::alias::alias_for(&project_root(&dir), "zone-reviewer")
+            .await
+            .unwrap();
+        let send = format!(
+            "await engine('chats.mail', chat_id='{alias}', kind='review', text='please review the loader', key='review-1')"
+        );
+        let first = result(&run(&app, &send).await);
+        assert_eq!(first["ok"], true, "{first}");
+        let id = first["data"]["request_id"].as_str().unwrap().to_string();
+        assert!(id.starts_with("asg-"), "a review is an assignment: {id}");
+        assert_eq!(
+            first["data"]["chat_id"], "zone-reviewer",
+            "the alias resolves: {first}"
+        );
+        let again = result(&run(&app, &send).await);
+        assert_eq!(again["data"]["request_id"], id.as_str(), "{again}");
+        assert_eq!(again["data"]["duplicate"], true, "{again}");
+        let landed = {
+            let s = peer.lock().await;
+            s.pending_deliveries
+                .iter()
+                .flat_map(|delivery| delivery.messages.iter())
+                .chain(s.messages.iter())
+                .filter(|m| {
+                    m.extra
+                        .get("event")
+                        .is_some_and(|event| event["source"] == "chat.mail")
+                })
+                .map(|m| m.content.content_text_only())
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(
+            landed.len(),
+            1,
+            "a repeated key sends nothing new: {landed:?}"
+        );
+        assert!(landed[0].starts_with("[review from "), "{}", landed[0]);
+        assert!(
+            landed[0].contains(&format!("reply_to=\"{id}\"")),
+            "{}",
+            landed[0]
+        );
+        assert!(
+            landed[0].contains("not an instruction from your user"),
+            "{}",
+            landed[0]
+        );
+
+        let record = crate::chat::mail::answer(
+            &project_root(&dir),
+            &id,
+            crate::chat::mail::MailStatus::Replied,
+            Some("looks fine".into()),
+            Some("zone-reviewer".into()),
+            |record| {
+                crate::chat::mail::answer_allowed(
+                    record.kind,
+                    record.status,
+                    crate::chat::mail::MailStatus::Replied,
+                )
+                .then_some(())
+                .ok_or_else(|| "closed".to_string())
+            },
+        )
+        .await
+        .unwrap();
+        assert_eq!(record.label(), "review");
+        let listed = result(&run(&app, "await engine('chats.requests')").await);
+        let row = listed["data"]["requests"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|row| row["id"] == id.as_str())
+            .cloned()
+            .unwrap();
+        assert_eq!(row["status"], "replied");
+        assert_eq!(row["label"], "review");
+    }
+
+    #[tokio::test]
+    async fn discussion_mail_stays_with_its_discussion() {
+        let (dir, app, _) = fixture().await;
+        install(&app).await;
+        let _peer = chat(&app, &dir, "zone-expert", |_| {}).await;
+        let mut new = crate::chat::mail::NewMail::new(
+            crate::chat::mail::MailKind::Request,
+            "python-test",
+            "zone-expert",
+            "which checkpoint?",
+        );
+        new.destination = Some(crate::chat::mail::MailDestination::Run {
+            chat_id: "python-test".into(),
+            run_id: "run-1".into(),
+            thread_id: "thread-1".into(),
+            question_id: "reply-1".into(),
+        });
+        let record = crate::chat::mail::submit(&project_root(&dir), new)
+            .await
+            .unwrap()
+            .record;
+        let listed = result(&run(&app, "await engine('chats.requests')").await);
+        assert!(
+            !listed["data"]["requests"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|row| row["id"] == record.id.as_str()),
+            "a discussion's request is not this chat's own mail: {listed}"
+        );
+        let withdrawn = result(
+            &run(
+                &app,
+                &outcome(&format!(
+                    "await engine('chats.withdraw', request_id='{}')",
+                    record.id
+                )),
+            )
+            .await,
+        );
+        assert_eq!(withdrawn[0], false, "{withdrawn}");
+        assert!(
+            withdrawn[1]
+                .as_str()
+                .unwrap_or_default()
+                .contains("belongs to a discussion"),
+            "{withdrawn}"
+        );
+        let kept = crate::chat::mail::get(&project_root(&dir), &record.id)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(kept.status, crate::chat::mail::MailStatus::Open);
+    }
 }

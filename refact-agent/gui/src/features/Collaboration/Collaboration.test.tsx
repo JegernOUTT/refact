@@ -1,0 +1,766 @@
+import { readFileSync } from "node:fs";
+import { join } from "node:path";
+import { afterEach, describe, expect, it, vi } from "vitest";
+import {
+  act as testingAct,
+  cleanup,
+  screen,
+  waitFor,
+  within,
+} from "@testing-library/react";
+import type { act as domAct } from "react-dom/test-utils";
+import { applyChatEvent } from "../Chat/Thread/actions";
+import { setEventBusAccount } from "../../services/refact/eventBus/account";
+import { createDefaultChatState, render } from "../../utils/test-utils";
+import { setUpStore } from "../../app/store";
+import {
+  CollaborationPanel,
+  CollaborationProvider,
+  useCollaborationContext,
+  useRegisterBranch,
+} from "./Collaboration";
+import {
+  createRewindGuard,
+  findThread,
+  liveMentions,
+  maskInertText,
+  reactionGroups,
+  referencedParticipants,
+  sameAnchor,
+} from "./shared";
+import type { Snapshot } from "./types";
+
+const act = testingAct as typeof domAct;
+
+// The setup file already loaded the app graph; mock fresh copies.
+vi.hoisted(() => vi.resetModules());
+vi.mock("../../hooks/useCapsForToolUse", () => ({
+  useCapsForToolUse: () => ({
+    usableModels: ["gpt-a", "gpt-b"],
+    currentModel: "gpt-a",
+  }),
+}));
+
+// The reference picker has its own suite; keep this one about threads.
+vi.mock("./ReferencePicker", () => ({
+  ReferencePicker: () => null,
+}));
+
+const ALICE = { id: "alice", name: "Alice", kind: "user" as const };
+const BOB = { id: "bob", name: "Bob", kind: "user" as const };
+
+function baseSnapshot(chatId: string, extra: Partial<Snapshot> = {}): Snapshot {
+  return {
+    chat_id: chatId,
+    revision: 1,
+    me: ALICE,
+    members: [ALICE, BOB],
+    agents: [
+      {
+        id: "agent-fern",
+        name: "fern-27",
+        kind: "agent",
+        status: "running",
+        summary: "inspecting eval.py",
+      },
+    ],
+    threads: [],
+    reactions: [],
+    decisions: [],
+    questions: [],
+    assignments: [],
+    presence: [],
+    runs: [],
+    ...extra,
+  };
+}
+
+type Posted = Record<string, unknown>;
+
+function json(body: unknown, status = 200) {
+  return new Response(JSON.stringify(body), {
+    status,
+    headers: { "Content-Type": "application/json" },
+  });
+}
+
+function installServer(chatId: string, initial: Snapshot) {
+  const state = { snapshot: initial };
+  const posts: Posted[] = [];
+  const presence: Posted[] = [];
+  const respond: { next?: (command: Posted) => Response | Snapshot } = {};
+  vi.stubGlobal(
+    "fetch",
+    vi.fn((input: RequestInfo | URL, init?: RequestInit) => {
+      const url = String(input);
+      if (!url.endsWith(`/v1/chats/${chatId}/collaboration`))
+        return new Promise<Response>(() => undefined);
+      if ((init?.method ?? "GET") === "GET")
+        return Promise.resolve(json(state.snapshot));
+      const command = JSON.parse(String(init?.body)) as Posted;
+      if (command.type === "presence") {
+        presence.push(command);
+        return Promise.resolve(json(state.snapshot));
+      }
+      posts.push(command);
+      const answer = respond.next?.(command) ?? state.snapshot;
+      if (answer instanceof Response) return Promise.resolve(answer);
+      state.snapshot = answer;
+      return Promise.resolve(json(answer));
+    }),
+  );
+  return { state, posts, presence, respond };
+}
+
+function setup(snapshot?: (chatId: string) => Snapshot) {
+  const chat = createDefaultChatState();
+  const chatId = chat.current_thread_id;
+  const runtime = chat.threads[chatId];
+  runtime.thread.messages = [
+    { role: "user", content: "Change the dataset", message_id: "m1" },
+    { role: "assistant", content: "Restarted training", message_id: "m2" },
+  ] as typeof runtime.thread.messages;
+  runtime.thread.title = "Heavy2";
+  runtime.history = { start: 0, revision: "rev-7" };
+  const store = setUpStore({
+    chat,
+    config: { ...setUpStore().getState().config, host: "web", dev: true },
+  });
+  const server = installServer(
+    chatId,
+    snapshot ? snapshot(chatId) : baseSnapshot(chatId),
+  );
+  const quote = vi.fn(() => true);
+  const branch = vi.fn();
+  function Harness() {
+    const ctx = useCollaborationContext();
+    useRegisterBranch(branch);
+    return (
+      <div>
+        <button
+          type="button"
+          disabled={!ctx?.snapshot}
+          onClick={() => ctx?.openThread("m1")}
+        >
+          open m1
+        </button>
+        <CollaborationPanel />
+      </div>
+    );
+  }
+  const view = render(
+    <CollaborationProvider chatId={chatId} enabled quote={quote} canQuote>
+      <Harness />
+    </CollaborationProvider>,
+    { store },
+  );
+  return { ...view, chatId, server, quote, branch };
+}
+
+async function openThread(user: ReturnType<typeof setup>["user"]) {
+  const open = await screen.findByRole("button", { name: "open m1" });
+  await waitFor(() => expect(open).toBeEnabled());
+  await user.click(open);
+  return screen.findByRole("region", { name: "Thread" });
+}
+
+function threadWith(
+  chatId: string,
+  replies: Snapshot["threads"][number]["replies"],
+  extra: Partial<Snapshot> = {},
+): Snapshot {
+  return baseSnapshot(chatId, {
+    revision: 2,
+    threads: [
+      {
+        id: "t1",
+        message_id: "m1",
+        anchor: null,
+        replies,
+        following: true,
+        unread: 0,
+      },
+    ],
+    ...extra,
+  });
+}
+
+describe("thread pane", () => {
+  afterEach(() => {
+    cleanup();
+    vi.unstubAllGlobals();
+  });
+
+  it("posts a reply with request and history revision, then shows it", async () => {
+    const { user, server, chatId } = setup();
+    server.respond.next = (command) =>
+      threadWith(chatId, [
+        {
+          id: "r1",
+          author: ALICE,
+          body: String(command.body),
+          created_at_ms: 1,
+          mentions: [],
+        },
+      ]);
+    const pane = await openThread(user);
+    expect(within(pane).getByText("Change the dataset")).toBeInTheDocument();
+    const box = within(pane).getByRole("combobox", { name: "Thread reply" });
+    await user.type(box, "Which **checkpoint**?");
+    await user.click(within(pane).getByRole("button", { name: "Send reply" }));
+    await within(pane).findByRole("article", { name: "Reply from Alice" });
+    expect(server.posts).toHaveLength(1);
+    expect(server.posts[0]).toMatchObject({
+      type: "reply",
+      message_id: "m1",
+      body: "Which **checkpoint**?",
+      mentions: [],
+      history_revision: "rev-7",
+    });
+    expect(server.posts[0].request_id).toEqual(expect.any(String));
+    expect(box).toHaveValue("");
+    // Markdown renders through the shared renderer.
+    expect(within(pane).getByText("checkpoint").tagName).toBe("STRONG");
+  });
+
+  it("previews exactly what an existing agent receives before asking it", async () => {
+    const { user, server } = setup();
+    const pane = await openThread(user);
+    const box = within(pane).getByRole("combobox", { name: "Thread reply" });
+    await user.type(box, "@fer");
+    const listbox = within(pane).getByRole("listbox", { name: "Mention" });
+    expect(
+      within(listbox).getByRole("option", { name: /fern-27/ }),
+    ).toBeInTheDocument();
+    await user.keyboard("{Enter}");
+    expect(box).toHaveValue("@fern-27 ");
+    await user.type(box, "which checkpoint?");
+    await user.click(within(pane).getByRole("button", { name: "Send reply" }));
+
+    const dialog = await screen.findByRole("dialog", {
+      name: "Send request to fern-27",
+    });
+    expect(server.posts).toHaveLength(0);
+    expect(within(dialog).getByText(/Heavy2/)).toBeInTheDocument();
+    expect(within(dialog).getByText("m1")).toBeInTheDocument();
+    expect(within(dialog).getByText(/visible to everyone/)).toBeInTheDocument();
+    await user.click(
+      within(dialog).getByRole("button", { name: "Send request" }),
+    );
+    await waitFor(() => expect(server.posts).toHaveLength(1));
+    expect(server.posts[0]).toMatchObject({
+      type: "ask",
+      message_id: "m1",
+      agent_id: "agent-fern",
+      body: "@fern-27 which checkpoint?",
+      mentions: [],
+      history_revision: "rev-7",
+    });
+    await waitFor(() => expect(box).toHaveValue(""));
+  });
+
+  it("asks several models in discussion mode with the default turn limit", async () => {
+    const { user, server } = setup();
+    const pane = await openThread(user);
+    await user.type(
+      within(pane).getByRole("combobox", { name: "Thread reply" }),
+      "Compare both runs",
+    );
+    await user.click(within(pane).getByRole("button", { name: "Ask options" }));
+    expect(within(pane).getByRole("checkbox", { name: "gpt-a" })).toBeChecked();
+    await user.click(within(pane).getByRole("checkbox", { name: "gpt-b" }));
+    await user.click(within(pane).getByRole("radio", { name: "Discussion" }));
+    expect(
+      within(pane).getByRole("spinbutton", { name: "Turn limit" }),
+    ).toHaveValue(100);
+    await user.click(within(pane).getByRole("button", { name: "Ask agent" }));
+    await waitFor(() => expect(server.posts).toHaveLength(1));
+    expect(server.posts[0]).toMatchObject({
+      type: "ask",
+      message_id: "m1",
+      body: "Compare both runs",
+      models: ["gpt-a", "gpt-b"],
+      mode: "discussion",
+      turn_cap: 100,
+    });
+    expect(server.posts[0]).not.toHaveProperty("agent_id");
+  });
+
+  it("shows run status on the question and routes approval controls", async () => {
+    const question = {
+      id: "q1",
+      author: ALICE,
+      body: "Which checkpoint are we evaluating?",
+      created_at_ms: 1,
+      mentions: [],
+      ask: true,
+      run_id: "run-1",
+    };
+    const run = {
+      id: "run-1",
+      thread_id: "t1",
+      question_id: "q1",
+      requester_id: "alice",
+      status: "waiting" as const,
+      mode: "independent",
+      models: ["gpt-a"],
+      turns: 3,
+      turn_cap: 100,
+      detail: "inspecting eval.py",
+      approval: {
+        id: "ap-1",
+        text: "Run shell: python eval.py",
+        owner_id: "alice",
+        can_take_over: false,
+      },
+    };
+    const { user, server } = setup((chatId) =>
+      threadWith(chatId, [question], { runs: [run] }),
+    );
+    const pane = await openThread(user);
+    const article = within(pane).getByRole("article", {
+      name: "Reply from Alice",
+    });
+    expect(within(article).getByLabelText("working")).toHaveTextContent("⏳");
+    expect(within(article).getByRole("status")).toHaveTextContent(
+      "Waiting for approval",
+    );
+    expect(within(article).getByText(/3\/\s*100 turns/)).toBeInTheDocument();
+    const approval = within(article).getByRole("group", {
+      name: "Approval required",
+    });
+    expect(
+      within(approval).queryByRole("button", { name: "Take over" }),
+    ).not.toBeInTheDocument();
+    await user.click(within(approval).getByRole("button", { name: "Approve" }));
+    await waitFor(() => expect(server.posts).toHaveLength(1));
+    expect(server.posts[0]).toMatchObject({
+      type: "approve",
+      run_id: "run-1",
+      approval_id: "ap-1",
+    });
+    await user.click(within(article).getByRole("button", { name: "Stop run" }));
+    await waitFor(() => expect(server.posts).toHaveLength(2));
+    expect(server.posts[1]).toMatchObject({
+      type: "cancel_run",
+      run_id: "run-1",
+    });
+  });
+
+  it("offers takeover, not approval, to another eligible member", async () => {
+    const { user, server } = setup((chatId) =>
+      threadWith(
+        chatId,
+        [
+          {
+            id: "q1",
+            author: BOB,
+            body: "Run eval",
+            created_at_ms: 1,
+            mentions: [],
+            ask: true,
+          },
+        ],
+        {
+          runs: [
+            {
+              id: "run-1",
+              thread_id: "t1",
+              question_id: "q1",
+              requester_id: "bob",
+              status: "waiting",
+              mode: "independent",
+              models: ["gpt-a"],
+              turns: 1,
+              turn_cap: 100,
+              approval: {
+                id: "ap-1",
+                text: "Run shell",
+                owner_id: "bob",
+                can_take_over: true,
+              },
+            },
+          ],
+        },
+      ),
+    );
+    const pane = await openThread(user);
+    const approval = within(pane).getByRole("group", {
+      name: "Approval required",
+    });
+    expect(within(approval).getByText(/Waiting for Bob/)).toBeInTheDocument();
+    expect(
+      within(approval).queryByRole("button", { name: "Approve" }),
+    ).not.toBeInTheDocument();
+    await user.click(
+      within(approval).getByRole("button", { name: "Take over" }),
+    );
+    await waitFor(() => expect(server.posts).toHaveLength(1));
+    expect(server.posts[0]).toMatchObject({
+      type: "takeover",
+      run_id: "run-1",
+      approval_id: "ap-1",
+    });
+  });
+
+  it("quotes into the main draft without sending, reacts and follows", async () => {
+    const reply = {
+      id: "r1",
+      author: BOB,
+      body: "Use checkpoint 12",
+      created_at_ms: 1,
+      mentions: [],
+    };
+    const { user, server, quote } = setup((chatId) =>
+      threadWith(chatId, [reply], {
+        reactions: [{ message_id: "r1", emoji: "👍", actor: BOB }],
+      }),
+    );
+    const pane = await openThread(user);
+    const article = within(pane).getByRole("article", {
+      name: "Reply from Bob",
+    });
+    await user.click(
+      within(article).getByRole("button", { name: "Quote to draft" }),
+    );
+    expect(quote).toHaveBeenCalledWith(
+      expect.stringContaining("Use checkpoint 12"),
+    );
+    expect(server.posts).toHaveLength(0);
+
+    const chip = within(article).getByRole("button", { name: "👍 1" });
+    expect(chip).toHaveAttribute("aria-pressed", "false");
+    expect(chip).toHaveAttribute("title", expect.stringContaining("Bob"));
+    await user.click(chip);
+    await waitFor(() => expect(server.posts).toHaveLength(1));
+    expect(server.posts[0]).toMatchObject({
+      type: "react",
+      message_id: "r1",
+      emoji: "👍",
+      add: true,
+    });
+
+    await user.click(
+      within(pane).getByRole("button", { name: "Unfollow thread" }),
+    );
+    await waitFor(() => expect(server.posts).toHaveLength(2));
+    expect(server.posts[1]).toMatchObject({
+      type: "follow",
+      thread_id: "t1",
+      following: false,
+    });
+  });
+
+  it("keeps the draft and offers Branch when the anchor lock refuses", async () => {
+    const { user, server, branch } = setup();
+    server.respond.next = () =>
+      json(
+        {
+          error:
+            "Message m1 has a discussion thread, so it cannot be edited. Discussed messages are immutable; use Branch from here to continue from an earlier point in a new chat.",
+        },
+        409,
+      );
+    const pane = await openThread(user);
+    const box = within(pane).getByRole("combobox", { name: "Thread reply" });
+    await user.type(box, "late reply");
+    await user.click(within(pane).getByRole("button", { name: "Send reply" }));
+    const alert = await within(pane).findByRole("alert");
+    expect(alert).toHaveTextContent("Branch from here");
+    expect(box).toHaveValue("late reply");
+    await user.click(
+      within(alert).getByRole("button", { name: "Branch from here" }),
+    );
+    expect(branch).toHaveBeenCalledWith("m1");
+  });
+
+  it("closes on Escape and keeps a separate draft per thread", async () => {
+    const { user } = setup();
+    let pane = await openThread(user);
+    const box = within(pane).getByRole("combobox", { name: "Thread reply" });
+    await user.type(box, "unsent thought");
+    await user.keyboard("{Escape}");
+    expect(screen.queryByRole("region", { name: "Thread" })).toBeNull();
+    pane = await openThread(user);
+    expect(
+      within(pane).getByRole("combobox", { name: "Thread reply" }),
+    ).toHaveValue("unsent thought");
+  });
+});
+
+describe("presence", () => {
+  afterEach(() => {
+    cleanup();
+    vi.unstubAllGlobals();
+  });
+
+  it("beats presence for the open thread and reports typing", async () => {
+    const { user, server } = setup();
+    await waitFor(() =>
+      expect(server.presence).toContainEqual(
+        expect.objectContaining({ type: "presence", typing: false }),
+      ),
+    );
+    const pane = await openThread(user);
+    await user.type(
+      within(pane).getByRole("combobox", { name: "Thread reply" }),
+      "hi",
+    );
+    await waitFor(() =>
+      expect(server.presence).toContainEqual(
+        expect.objectContaining({ typing: true, message_id: "m1" }),
+      ),
+    );
+    // Keystrokes are throttled to one typing beat, never streamed.
+    expect(
+      server.presence.filter((entry) => entry.typing === true),
+    ).toHaveLength(1);
+    expect(JSON.stringify(server.presence)).not.toContain("hi");
+  });
+});
+
+describe("collaboration projections", () => {
+  it("counts typed mentions only outside code and quotes", () => {
+    const fern = { id: "agent-fern", name: "fern-27", kind: "agent" as const };
+    expect(liveMentions("ask @fern-27 now", [fern])).toEqual([fern]);
+    expect(liveMentions("run `@fern-27` here", [fern])).toEqual([]);
+    expect(liveMentions("```\n@fern-27\n```", [fern])).toEqual([]);
+    expect(liveMentions("> @fern-27 said so", [fern])).toEqual([]);
+    expect(liveMentions("email@fern-27", [fern])).toEqual([]);
+    expect(maskInertText("a `b` c")).toBe("a     c");
+    const snapshot = baseSnapshot("c1");
+    expect(
+      referencedParticipants("cc @Bob and `@fern-27`", snapshot).map(
+        (entry) => entry.id,
+      ),
+    ).toEqual(["bob"]);
+    // The viewer is never offered as a mention.
+    expect(referencedParticipants("@Alice", snapshot)).toEqual([]);
+  });
+
+  it("locks anchors and earlier rewinds but not later rows", () => {
+    const guard = createRewindGuard(
+      ["m1", "m2", "m3", "m4"],
+      new Set(["m2"]),
+      2,
+    );
+    expect(guard.anchored("m2")).toBe(true);
+    expect(guard.rewindBlocked("m1")).toBe(true);
+    expect(guard.rewindBlocked("m2")).toBe(true);
+    expect(guard.rewindBlocked("m3")).toBe(false);
+    expect(guard.rewindBlocked("m4")).toBe(false);
+    expect(guard.retryBlocked).toBe(false);
+    // Rows outside the loaded window are older: any anchor may follow them.
+    expect(guard.rewindBlocked("archived")).toBe(true);
+    const tail = createRewindGuard(["m1", "m2", "m3"], new Set(["m3"]), 1);
+    expect(tail.retryBlocked).toBe(true);
+    const none = createRewindGuard(["m1"], new Set(), 0);
+    expect(none.rewindBlocked("archived")).toBe(false);
+  });
+
+  it("matches all anchor fields and dedupes reactions per actor", () => {
+    const anchor = {
+      kind: "code",
+      resource: "eval.py",
+      revision: "r1",
+      selection: "lines=3-5",
+    };
+    expect(sameAnchor(anchor, { ...anchor })).toBe(true);
+    expect(sameAnchor(anchor, { ...anchor, revision: "r2" })).toBe(false);
+    expect(sameAnchor(null, undefined)).toBe(true);
+    const snapshot = baseSnapshot("c1", {
+      threads: [
+        {
+          id: "plain",
+          message_id: "m1",
+          replies: [],
+          following: false,
+          unread: 0,
+        },
+        {
+          id: "code",
+          message_id: "m1",
+          anchor,
+          replies: [],
+          following: false,
+          unread: 0,
+        },
+      ],
+      reactions: [
+        { message_id: "m1", emoji: "👍", actor: ALICE },
+        { message_id: "m1", emoji: "👍", actor: ALICE },
+        { message_id: "m1", emoji: "👍", actor: BOB },
+        { message_id: "m2", emoji: "🎉", actor: BOB },
+      ],
+    });
+    expect(findThread(snapshot, "m1")?.id).toBe("plain");
+    expect(findThread(snapshot, "m1", anchor)?.id).toBe("code");
+    expect(
+      findThread(snapshot, "m1", { ...anchor, selection: "lines=9" }),
+    ).toBeUndefined();
+    expect(reactionGroups(snapshot.reactions, "m1", "alice")).toEqual([
+      { emoji: "👍", count: 2, mine: true, actors: [ALICE, BOB] },
+    ]);
+  });
+});
+
+function setVisibility(state: DocumentVisibilityState) {
+  Object.defineProperty(document, "visibilityState", {
+    configurable: true,
+    get: () => state,
+  });
+  document.dispatchEvent(new Event("visibilitychange"));
+}
+
+describe("thread pane review fixes", () => {
+  afterEach(() => {
+    cleanup();
+    setVisibility("visible");
+    setEventBusAccount(null);
+    vi.unstubAllGlobals();
+  });
+
+  it("marks seen through the last rendered reply only while visible", async () => {
+    setVisibility("hidden");
+    const replies = [
+      { id: "r1", author: BOB, body: "one", created_at_ms: 1, mentions: [] },
+      { id: "r2", author: BOB, body: "two", created_at_ms: 2, mentions: [] },
+    ];
+    const { user, server } = setup((chatId) => {
+      const snapshot = threadWith(chatId, replies);
+      snapshot.threads[0].unread = 2;
+      return snapshot;
+    });
+    const pane = await openThread(user);
+    expect(within(pane).getAllByRole("article")).toHaveLength(2);
+    const seen = () => server.posts.filter((post) => post.type === "seen");
+    expect(seen()).toHaveLength(0);
+
+    act(() => setVisibility("visible"));
+    await waitFor(() => expect(seen()).toHaveLength(1));
+    expect(seen()[0]).toMatchObject({
+      type: "seen",
+      thread_id: "t1",
+      through_reply_id: "r2",
+    });
+    expect(seen()[0]).not.toHaveProperty("all");
+
+    await user.click(
+      within(pane).getByRole("button", { name: "Mark thread read" }),
+    );
+    await waitFor(() => expect(seen()).toHaveLength(2));
+    expect(seen()[1]).toMatchObject({
+      type: "seen",
+      thread_id: "t1",
+      all: true,
+    });
+    expect(seen()[1]).not.toHaveProperty("through_reply_id");
+  });
+
+  it("keeps the re-review guard when the anchor changes while closed", async () => {
+    const { user, server, store, chatId } = setup();
+    let pane = await openThread(user);
+    await user.type(
+      within(pane).getByRole("combobox", { name: "Thread reply" }),
+      "draft reply",
+    );
+    await user.keyboard("{Escape}");
+    act(() => {
+      store.dispatch(
+        applyChatEvent({
+          chat_id: chatId,
+          seq: "1",
+          type: "message_updated",
+          message_id: "m1",
+          message: {
+            role: "user",
+            content: "Change the dataset to v2",
+            message_id: "m1",
+          },
+        }),
+      );
+    });
+    pane = await openThread(user);
+    await within(pane).findByText("Change the dataset to v2");
+    await user.click(within(pane).getByRole("button", { name: "Send reply" }));
+    expect(await within(pane).findByRole("alert")).toHaveTextContent(
+      /changed after you started/,
+    );
+    expect(server.posts).toHaveLength(0);
+    await user.click(
+      within(pane).getByRole("button", { name: "I reviewed it" }),
+    );
+    await user.click(within(pane).getByRole("button", { name: "Send reply" }));
+    await waitFor(() => expect(server.posts).toHaveLength(1));
+    expect(server.posts[0]).toMatchObject({
+      type: "reply",
+      body: "draft reply",
+    });
+  });
+
+  it("drops a pending agent preview when the account changes", async () => {
+    const { user, server } = setup();
+    const pane = await openThread(user);
+    const box = within(pane).getByRole("combobox", { name: "Thread reply" });
+    await user.type(box, "@fer");
+    await user.keyboard("{Enter}");
+    await user.type(box, "which checkpoint?");
+    await user.click(within(pane).getByRole("button", { name: "Send reply" }));
+    await screen.findByRole("dialog", { name: "Send request to fern-27" });
+    act(() => setEventBusAccount({ id: "mallory", role: "user" }));
+    await waitFor(() => expect(screen.queryByRole("dialog")).toBeNull());
+    expect(server.posts.filter((post) => post.type === "ask")).toHaveLength(0);
+  });
+
+  it("renders validated artifact chips inside replies", async () => {
+    const { user } = setup((chatId) =>
+      threadWith(chatId, [
+        {
+          id: "r1",
+          author: BOB,
+          body: `See [report](refact://artifact/${chatId}/report.md).`,
+          created_at_ms: 1,
+          mentions: [],
+        },
+      ]),
+    );
+    const pane = await openThread(user);
+    const article = within(pane).getByRole("article", {
+      name: "Reply from Bob",
+    });
+    expect(within(article).getByTestId("artifact-chip")).toHaveTextContent(
+      "report",
+    );
+  });
+});
+
+describe("collaboration panel layout", () => {
+  const css = (path: string) =>
+    readFileSync(join(process.cwd(), "src", path), "utf8");
+  const rule = (source: string, selector: string) => {
+    const start = source.indexOf(`\n${selector} {`);
+    expect(start).toBeGreaterThanOrEqual(0);
+    return source.slice(start, source.indexOf("}", start));
+  };
+
+  it("keeps Thread and Team header controls clear of workspace pane controls", () => {
+    // The workspace reserves this inset for its floating chat pane controls.
+    expect(
+      rule(
+        css("features/Workspace/GroupSplitView.module.css"),
+        ".chatPane:has(> [data-chat-pin])",
+      ),
+    ).toContain("--chat-pane-actions-width:");
+    for (const path of [
+      "features/Collaboration/ThreadPane.module.css",
+      "features/Collaboration/Team.module.css",
+    ]) {
+      const header = rule(css(path), ".header");
+      expect(header).toMatch(
+        /padding-inline:[^;]*var\(--chat-pane-actions-width,[^;]*\);/,
+      );
+      // No shorthand afterwards may override the reserved inline end.
+      expect(header).not.toMatch(/\n\s*padding:/);
+    }
+  });
+});

@@ -1487,7 +1487,8 @@ pub fn scoped_list(key: &TopicKey) -> bool {
 }
 
 fn latest_only(key: &TopicKey) -> bool {
-    key.topic == Topic::BrowserFrame || scoped_list(key)
+    // A collaboration lane is an invalidation: only its newest cut matters to a reader.
+    matches!(key.topic, Topic::BrowserFrame | Topic::ChatCollaboration) || scoped_list(key)
 }
 
 pub fn wire_id(s: &str, max: usize) -> bool {
@@ -2791,6 +2792,84 @@ mod tests {
                 .reason,
             GapReason::SourceLag
         );
+    }
+
+    #[tokio::test]
+    async fn collaboration_invalidations_keep_no_replay_and_never_resume_an_old_lane() {
+        let hub = Arc::new(Hub::new());
+        let lane = TopicKey {
+            topic: Topic::ChatCollaboration,
+            scope: Scope::Project {
+                project_id: "project".into(),
+                chat_id: Some("chat".into()),
+                resource_id: None,
+                variant: None,
+            },
+        };
+        hub.reset(
+            Partition::Project,
+            lane.clone(),
+            &json!({"revision": null, "presence": 0}),
+        )
+        .unwrap();
+        let p = principal("viewer");
+        let (mut conn, id) = open(&hub, &p).await;
+        hub.commit(&p, req(&id, 1, vec![(lane.clone(), None)]), |_| {
+            Ok(Partition::Project)
+        })
+        .unwrap();
+        ack(&mut conn, 1).await;
+        let first = next(&mut conn).await;
+        assert_eq!(first.data_type, DataType::Snapshot);
+        for revision in 1..=4 {
+            hub.replace(
+                Partition::Project,
+                lane.clone(),
+                &json!({"revision": revision, "presence": 0}),
+            )
+            .unwrap();
+        }
+        assert!(hub
+            .state
+            .lock()
+            .topics
+            .values()
+            .all(|topic| topic.replay.is_empty()));
+        let latest = next(&mut conn).await;
+        assert_eq!(
+            (latest.data_type, latest.seq, latest.payload.clone()),
+            (
+                DataType::Snapshot,
+                Seq(4),
+                json!({"revision": 4, "presence": 0})
+            )
+        );
+        // A reader resuming the forgotten lane's cursor gets a fresh cut, not that lane's history.
+        let old = Cursor {
+            epoch: latest.epoch.clone(),
+            seq: latest.seq,
+        };
+        hub.forget(Partition::Project, &lane);
+        hub.reset(
+            Partition::Project,
+            lane.clone(),
+            &json!({"revision": 4, "presence": 0}),
+        )
+        .unwrap();
+        let q = principal("reconnected");
+        let (mut again, again_id) = open(&hub, &q).await;
+        hub.commit(
+            &q,
+            req(&again_id, 1, vec![(lane.clone(), Some(old))]),
+            |_| Ok(Partition::Project),
+        )
+        .unwrap();
+        ack(&mut again, 1).await;
+        let resumed = next(&mut again).await;
+        assert_eq!(resumed.data_type, DataType::Gap);
+        let fresh = next(&mut again).await;
+        assert_eq!(fresh.data_type, DataType::Snapshot);
+        assert_ne!(fresh.epoch, latest.epoch);
     }
 
     #[tokio::test]

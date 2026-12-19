@@ -139,6 +139,7 @@ fn task(id: &str) -> Result<ResourceKey, StatusCode> {
 #[derive(Deserialize)]
 struct ArtifactQuery {
     chat_id: String,
+    path: Option<String>,
 }
 
 async fn body_selected(
@@ -229,6 +230,14 @@ pub(super) async fn authorize(
         }
         Some(AccessClass::Open)
             if matches!(template, "/at-command-completion" | "/at-command-preview") => {}
+        // An account-scoped list: its handler projects only the caller's own rows, filtered by
+        // the caller's current access. Admission needs project membership and nothing else.
+        Some(AccessClass::OwnList) => {
+            return match template {
+                "/collaboration/inbox" => member(app, caller, root).await,
+                _ => Err(DENIED),
+            };
+        }
         Some(AccessClass::Chat | AccessClass::Task) => {}
         _ => return Err(DENIED),
     }
@@ -271,9 +280,20 @@ pub(super) async fn authorize(
     }
     match template {
         "/artifacts/resolve" => {
-            inventory
-                .resolve(app, root, chat(&query::<ArtifactQuery>(request)?.chat_id)?)
-                .await?;
+            let query = query::<ArtifactQuery>(request)?;
+            // A thread fork has no trajectory or grants of its own. Its preserved artifacts are
+            // readable by exactly the current readers of the chat a committed answer linking
+            // them was published in; that chat comes from the engine's records, never the URL.
+            let chat_id = if crate::chat::collaboration::runner::is_fork(&query.chat_id) {
+                let path = query.path.as_deref().ok_or(DENIED)?;
+                crate::chat::collaboration::published::origin_chat(app, &query.chat_id, path)
+                    .await
+                    .map_err(|_| super::UNAVAILABLE)?
+                    .ok_or(DENIED)?
+            } else {
+                query.chat_id
+            };
+            inventory.resolve(app, root, chat(&chat_id)?).await?;
         }
         "/chats/:chat_id/commands" => {
             let json = body(request).await?;

@@ -50,13 +50,39 @@ pub async fn model_caller(
     model_id: &str,
 ) -> Result<WorkCaller, WorkError> {
     use futures::FutureExt;
-    model_caller_body(app, chat_id, model_id).boxed().await
+    model_caller_body(app, chat_id, model_id, None)
+        .boxed()
+        .await
+}
+
+/// The caller view of a collaboration thread-run participant, which has no chat session of its
+/// own: the project, checkout and root of the chat its run started from, and the participant's
+/// own model. A run may use several models, none of them the origin chat's, so the origin's
+/// model is not required to match; the model is still resolved and cleared like any caller's.
+/// The principal names the participant, never the origin chat.
+pub async fn participant_caller(
+    app: &AppState,
+    origin_chat_id: &str,
+    participant_id: &str,
+    model_id: &str,
+) -> Result<WorkCaller, WorkError> {
+    use futures::FutureExt;
+    if participant_id.trim().is_empty()
+        || participant_id.len() > 256
+        || participant_id.chars().any(char::is_control)
+    {
+        return Err(WorkError::invalid("participant id is malformed"));
+    }
+    model_caller_body(app, origin_chat_id, model_id, Some(participant_id))
+        .boxed()
+        .await
 }
 
 async fn model_caller_body(
     app: &AppState,
     chat_id: &str,
     model_id: &str,
+    participant: Option<&str>,
 ) -> Result<WorkCaller, WorkError> {
     let session = app
         .chat
@@ -74,7 +100,10 @@ async fn model_caller_body(
         })?;
     let (source, checkout, root, worktree_id) = {
         let session = session.lock().await;
-        if !session.thread.model.is_empty() && session.thread.model != model_id {
+        if participant.is_none()
+            && !session.thread.model.is_empty()
+            && session.thread.model != model_id
+        {
             return Err(WorkError::new(
                 "policy_unavailable",
                 "caller model changed; request a new launch",
@@ -154,7 +183,10 @@ async fn model_caller_body(
         source_root,
         checkout_root: checkout,
         root_chat_id: Some(root),
-        principal: format!("chat:{chat_id}"),
+        principal: match participant {
+            Some(participant) => format!("participant:{participant}"),
+            None => format!("chat:{chat_id}"),
+        },
         model: Some(model),
     })
 }
@@ -316,6 +348,58 @@ mod tests {
         assert_eq!(error.code, "policy_unavailable");
         assert_eq!(error.message, "caller model changed; request a new launch");
         assert!(!error.retryable);
+    }
+
+    #[tokio::test]
+    async fn participant_caller_uses_its_origin_scope_and_its_own_model() {
+        let (app, parent, workspace) = caller_fixture().await;
+        parent.lock().await.thread.model = "origin/model".into();
+        assert_eq!(
+            model_caller(&app, "parent", "test/model")
+                .await
+                .err()
+                .unwrap()
+                .code,
+            "policy_unavailable"
+        );
+        let caller = participant_caller(&app, "parent", "collab:run-1:p0", "test/model")
+            .await
+            .unwrap();
+        assert_eq!(
+            caller.source_root,
+            dunce::canonicalize(workspace.path()).unwrap()
+        );
+        assert_eq!(caller.checkout_root, workspace.path());
+        assert_eq!(caller.root_chat_id.as_deref(), Some("parent"));
+        assert_eq!(caller.principal, "participant:collab:run-1:p0");
+        assert_eq!(caller.model.unwrap().id, "test/model");
+        // The participant's own model is still resolved against the catalog.
+        assert_eq!(
+            participant_caller(&app, "parent", "collab:run-1:p0", "missing/model")
+                .await
+                .err()
+                .unwrap()
+                .code,
+            "policy_unavailable"
+        );
+        for malformed in ["", " ", "collab:run-1:p0\n"] {
+            assert_eq!(
+                participant_caller(&app, "parent", malformed, "test/model")
+                    .await
+                    .err()
+                    .unwrap()
+                    .code,
+                "invalid_argument"
+            );
+        }
+        assert_eq!(
+            participant_caller(&app, "missing-origin", "collab:run-1:p0", "test/model")
+                .await
+                .err()
+                .unwrap()
+                .code,
+            "not_found_or_not_visible"
+        );
     }
 
     #[test]

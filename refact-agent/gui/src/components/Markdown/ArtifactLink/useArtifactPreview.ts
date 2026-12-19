@@ -1,17 +1,15 @@
 import { useEffect, useMemo, useState } from "react";
 import { skipToken } from "@reduxjs/toolkit/query/react";
 
-import { useAppSelector } from "../../../hooks/useAppSelector";
 import { useIsIntersecting } from "../../ScrollArea/useIsIntersecting";
-import { isPathWithinWorkspaceRoots } from "../../../features/Workspace/FilesPanel/filesPanelSlice";
 import {
   imageDataUrl,
-  useReadFileQuery,
-  type ReadFileRequest,
   type ReadFileResponse,
 } from "../../../services/refact/files";
 import {
+  useReadArtifactQuery,
   useResolveArtifactQuery,
+  type ArtifactReadRequest,
   type ArtifactResolveResponse,
 } from "../../../services/refact/artifacts";
 import type { ArtifactLink } from "../../../utils/artifactLinks";
@@ -39,7 +37,6 @@ export type ArtifactPreviewStatus =
   | "ready"
   | "failed";
 
-const EMPTY_ROOTS: string[] = [];
 const VISIBILITY_OPTIONS: IntersectionObserverInit = { rootMargin: "200px" };
 
 export function useResolvedArtifact(link: ArtifactLink, visible: boolean) {
@@ -104,36 +101,38 @@ function previewFromFile(
   }
 }
 
+/**
+ * Previews read the artifact through its chat-scoped route (`useReadArtifactQuery`),
+ * never by filesystem path: every reader of the chat can preview its artifacts,
+ * including ones kept under `.refact` and preserved copies of published thread
+ * answers, and nobody else can.
+ */
 export function useArtifactPreview(
   resolved: ArtifactResolveResponse | undefined,
   kind: ArtifactKind,
   visible: boolean,
 ): { preview: ArtifactPreviewData | null; status: ArtifactPreviewStatus } {
-  const workspaceRoots = useAppSelector(
-    (state) => state.current_project.workspaceRoots ?? EMPTY_ROOTS,
-  );
   const eligible =
     resolved !== undefined &&
     resolved.exists &&
     kind !== "none" &&
     (resolved.bytes === null || resolved.bytes <= previewByteLimit(kind));
 
-  const request = useMemo((): ReadFileRequest | null => {
+  const request = useMemo((): ArtifactReadRequest | null => {
     if (!resolved || !eligible) return null;
     const revision = `${String(resolved.modified_at_ms)}:${String(
       resolved.bytes,
     )}`;
-    const manual =
-      workspaceRoots.length > 0 &&
-      !isPathWithinWorkspaceRoots(resolved.path, workspaceRoots);
-    if (manual) return { path: resolved.path, manual: true, revision };
+    const base = {
+      chatId: resolved.chat_id,
+      relPath: resolved.rel_path,
+      revision,
+    };
     const lines = previewLineCount(kind);
-    return lines === null
-      ? { path: resolved.path, revision }
-      : { path: resolved.path, lineStart: 1, lineEnd: lines, revision };
-  }, [eligible, kind, resolved, workspaceRoots]);
+    return lines === null ? base : { ...base, lineStart: 1, lineEnd: lines };
+  }, [eligible, kind, resolved]);
 
-  const { currentData: data, isError } = useReadFileQuery(
+  const { currentData: data, isError } = useReadArtifactQuery(
     request && visible ? request : skipToken,
   );
 

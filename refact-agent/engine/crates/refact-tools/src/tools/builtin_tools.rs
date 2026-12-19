@@ -490,6 +490,17 @@ pub(crate) fn generic_builtin_tool_groups(config_path: String) -> Vec<ToolGroup>
         .map(|kind| Box::new(super::tool_review::ToolReview(kind)) as Box<dyn Tool + Send>)
         .collect();
 
+    let collaboration_tools: Vec<Box<dyn Tool + Send>> =
+        crate::tools::tool_collaboration::CollaborationTool::ALL
+            .into_iter()
+            .map(|kind| {
+                Box::new(crate::tools::tool_collaboration::ToolCollaboration {
+                    kind,
+                    config_path: config_path.clone(),
+                }) as Box<dyn Tool + Send>
+            })
+            .collect();
+
     vec![
         ToolGroup {
             name: "Apps".into(),
@@ -589,6 +600,12 @@ pub(crate) fn generic_builtin_tool_groups(config_path: String) -> Vec<ToolGroup>
             category: ToolGroupCategory::Builtin,
             tools: review_tools,
         },
+        ToolGroup {
+            name: "Collaboration".to_string(),
+            description: "Threads, reactions and decisions of the current chat".to_string(),
+            category: ToolGroupCategory::Builtin,
+            tools: collaboration_tools,
+        },
     ]
 }
 
@@ -617,7 +634,8 @@ mod tests {
         "add_workspace_folder",
     ];
 
-    /// Every builtin group at 19da55039: name, description, category and tool names in order.
+    /// Every builtin group at 19da55039, plus the Collaboration group added since: name,
+    /// description, category and tool names in order.
     const GROUPS: &[(&str, &str, &str, &[&str])] = &[
         (
             "Apps",
@@ -894,6 +912,20 @@ mod tests {
                 "review_outbox",
                 "review_prepare_execution",
                 "review_record_evidence",
+            ],
+        ),
+        (
+            "Collaboration",
+            "Threads, reactions and decisions of the current chat",
+            "builtin",
+            &[
+                "list_threads",
+                "read_thread",
+                "add_reaction",
+                "remove_reaction",
+                "list_decisions",
+                "read_decision",
+                "propose_decision",
             ],
         ),
     ];

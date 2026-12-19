@@ -109,14 +109,16 @@ impl Tool for ToolCreateTextDoc {
             .await?
             .0
             .exists();
-        let (before, after, chunks, summary) = tool_create_text_doc_exec(
-            gcx.clone(),
-            args,
-            false,
-            execution_scope.as_ref(),
-            Some(&ccx),
-        )
-        .await?;
+        let (result, write_notices) =
+            crate::file_activity::collect_write_notices(tool_create_text_doc_exec(
+                gcx.clone(),
+                args,
+                false,
+                execution_scope.as_ref(),
+                Some(&ccx),
+            ))
+            .await;
+        let (before, after, chunks, summary) = result?;
 
         let related_section = {
             let idx_arc = { gcx.knowledge_index.clone() };
@@ -191,6 +193,7 @@ impl Tool for ToolCreateTextDoc {
                 &after,
             )],
         };
+        super::edit_output::push_write_notices(&mut out, tool_call_id, write_notices);
         super::edit_output::finish_edit_output(&mut out, model_content);
         super::output::attach(&mut out, &output);
         Ok((false, out))

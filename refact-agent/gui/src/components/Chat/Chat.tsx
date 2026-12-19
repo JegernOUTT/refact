@@ -2,7 +2,13 @@ import type {
   DraftAttachment,
   UploadChoice,
 } from "../../utils/attachmentFiles";
-import React, { useCallback, useEffect, useRef, useState } from "react";
+import React, {
+  useCallback,
+  useEffect,
+  useMemo,
+  useRef,
+  useState,
+} from "react";
 import { ChatForm, ChatFormProps } from "../ChatForm";
 import { ChatContent } from "../ChatContent";
 import {
@@ -38,6 +44,7 @@ import {
   selectQueuedItemsById,
   selectIsBuddyChat,
   selectIsCompanionChat,
+  selectHasMessagesById,
   useThreadId,
 } from "../../features/Chat/Thread";
 import { DropzoneProvider } from "../Dropzone";
@@ -59,6 +66,10 @@ import { resolveWorkspaceDockAvailability } from "../../features/Workspace/works
 import { selectPanelsForced } from "../../features/Workspace/workspaceSlice";
 import { useBottomDockClearance } from "./useBottomDockClearance";
 import { useComposerActivity } from "../ChatForm/useComposerActivity";
+import {
+  CollaborationPanel,
+  CollaborationProvider,
+} from "../../features/Collaboration/Collaboration";
 
 export type ChatProps = {
   host: Config["host"];
@@ -180,6 +191,24 @@ const ChatSurface: React.FC<
   });
   const historyEdit = useHistoryEditDraft(chatId, historyEditDraft);
   const [quoteTarget, setQuoteTarget] = useState<ChatQuoteTarget | null>(null);
+  const hasMessages = useAppSelector((state) =>
+    selectHasMessagesById(state, chatId),
+  );
+  // Discussions need a persisted chat with committed history; companion and
+  // buddy chats never carry them.
+  const collaborative = hasMessages && !isCompanionChat && !isBuddyChat;
+  const quoteToDraft = useCallback(
+    (text: string) => quoteTarget?.insert(text) ?? false,
+    [quoteTarget],
+  );
+  const composerHistoryEdit = useMemo(
+    () =>
+      historyEdit.composer && {
+        ...historyEdit.composer,
+        messageId: historyEdit.messageId,
+      },
+    [historyEdit.composer, historyEdit.messageId],
+  );
 
   const preventSend = useAppSelector((state) =>
     selectPreventSendById(state, chatId),
@@ -214,104 +243,117 @@ const ChatSurface: React.FC<
   }, [regenerate]);
 
   return (
-    <DropzoneProvider asChild attachments={historyEdit.attachments}>
-      <Flex
-        className={styles.chatShell}
-        style={{
-          ...style,
-          minHeight: 0,
-          minWidth: 0,
-          maxWidth: "100%",
-          height: "100%",
-          overflow: "hidden",
-        }}
-      >
+    <CollaborationProvider
+      chatId={chatId}
+      enabled={collaborative}
+      quote={quoteToDraft}
+      canQuote={quoteTarget !== null}
+    >
+      <DropzoneProvider asChild attachments={historyEdit.attachments}>
         <Flex
-          className={styles.chatRoot}
-          direction="column"
-          flexGrow="1"
-          width="100%"
+          className={styles.chatShell}
+          style={{
+            ...style,
+            minHeight: 0,
+            minWidth: 0,
+            maxWidth: "100%",
+            height: "100%",
+            overflow: "hidden",
+          }}
         >
           <Flex
+            className={styles.chatRoot}
             direction="column"
-            className={styles.transcriptArea}
-            style={{
-              flex: "1 1 auto",
-              minHeight: 0,
-              minWidth: 0,
-              maxWidth: "100%",
-              overflow: "hidden",
-            }}
+            flexGrow="1"
+            width="100%"
           >
-            <ChatQuoteContext.Provider value={quoteTarget}>
-              <ChatContent
-                terminalAvailable={showTerminalWorkbench}
-                onEditMessage={historyEdit.onEditMessage}
-                editingMessageId={historyEdit.messageId}
-                onStopStreaming={handleAbort}
-                onRetryGeneration={
-                  isCompanionChat ? undefined : handleRetryGeneration
-                }
-              />
-            </ChatQuoteContext.Provider>
-          </Flex>
+            <Flex
+              direction="column"
+              className={styles.transcriptArea}
+              style={{
+                flex: "1 1 auto",
+                minHeight: 0,
+                minWidth: 0,
+                maxWidth: "100%",
+                overflow: "hidden",
+              }}
+            >
+              <ChatQuoteContext.Provider value={quoteTarget}>
+                <ChatContent
+                  terminalAvailable={showTerminalWorkbench}
+                  onEditMessage={historyEdit.onEditMessage}
+                  editingMessageId={historyEdit.messageId}
+                  onStopStreaming={handleAbort}
+                  onRetryGeneration={
+                    isCompanionChat ? undefined : handleRetryGeneration
+                  }
+                />
+              </ChatQuoteContext.Provider>
+            </Flex>
 
-          <Flex
-            ref={bottomDockRef}
-            direction="column"
-            className={styles.bottomDock}
-          >
-            {browserOversizeInfo && (
+            <Flex
+              ref={bottomDockRef}
+              direction="column"
+              className={styles.bottomDock}
+            >
+              {browserOversizeInfo && (
+                <Container>
+                  <BrowserContextGuard chatId={chatId} />
+                </Container>
+              )}
+
+              {!isStreaming && preventSend && unCalledTools && (
+                <Flex py="4">
+                  <Card className={styles.dockPanel} style={{ width: "100%" }}>
+                    <Flex
+                      direction="column"
+                      align="center"
+                      gap="2"
+                      width="100%"
+                    >
+                      Chat was interrupted with uncalled tools calls.
+                      <Button onClick={onEnableSend}>Resume</Button>
+                    </Flex>
+                  </Card>
+                </Flex>
+              )}
+
               <Container>
-                <BrowserContextGuard chatId={chatId} />
-              </Container>
-            )}
-
-            {!isStreaming && preventSend && unCalledTools && (
-              <Flex py="4">
-                <Card className={styles.dockPanel} style={{ width: "100%" }}>
-                  <Flex direction="column" align="center" gap="2" width="100%">
-                    Chat was interrupted with uncalled tools calls.
-                    <Button onClick={onEnableSend}>Resume</Button>
-                  </Flex>
-                </Card>
-              </Flex>
-            )}
-
-            <Container>
-              <div className={styles.dockColumn}>
-                <div
-                  className={styles.dockGroup}
-                  data-composer-surface=""
-                  data-activity={composerActivity ?? undefined}
-                >
-                  {showTerminalWorkbench ? (
-                    <div className={styles.dockTerminal}>
-                      <TerminalPanel chatId={chatId} />
-                    </div>
-                  ) : null}
-                  {queuedItems.length > 0 && (
-                    <div className={styles.dockRow}>
-                      <QueuePanel
-                        queuedItems={queuedItems}
-                        isBusy={isStreaming || isWaiting}
-                      />
-                    </div>
-                  )}
-                  {!isCompanionChat && <TaskProgressWidget />}
-                  <ChatForm
-                    embedded
-                    historyEdit={historyEdit.composer}
-                    quoteRef={setQuoteTarget}
-                    onSubmit={handleSubmit}
-                    onClose={maybeSendToSidebar}
-                  />
+                <div className={styles.dockColumn}>
+                  <div
+                    className={styles.dockGroup}
+                    data-composer-surface=""
+                    data-activity={composerActivity ?? undefined}
+                  >
+                    {showTerminalWorkbench ? (
+                      <div className={styles.dockTerminal}>
+                        <TerminalPanel chatId={chatId} />
+                      </div>
+                    ) : null}
+                    {queuedItems.length > 0 && (
+                      <div className={styles.dockRow}>
+                        <QueuePanel
+                          queuedItems={queuedItems}
+                          isBusy={isStreaming || isWaiting}
+                        />
+                      </div>
+                    )}
+                    {!isCompanionChat && <TaskProgressWidget />}
+                    <ChatForm
+                      embedded
+                      historyEdit={composerHistoryEdit}
+                      quoteRef={setQuoteTarget}
+                      onSubmit={handleSubmit}
+                      onClose={maybeSendToSidebar}
+                    />
+                  </div>
                 </div>
-              </div>
-            </Container>
+              </Container>
+            </Flex>
           </Flex>
+          <CollaborationPanel />
         </Flex>
-      </Flex>
-    </DropzoneProvider>
+      </DropzoneProvider>
+    </CollaborationProvider>
   );
 };

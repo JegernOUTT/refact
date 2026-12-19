@@ -26,6 +26,7 @@ impl Topic {
             | Self::ChatSubmission
             | Self::ChatPersistence
             | Self::ChatSkills
+            | Self::ChatCollaboration
             | Self::JobsStatus
             | Self::PythonWorkspace => AccessClass::Chat,
             Self::TaskDetail
@@ -120,7 +121,7 @@ mod tests {
     use super::AccessClass::{self, AdminOnly, Chat, Host, Open, OwnList, ReadOnly, Task, Workspace};
     use crate::event_bus::{ScopeKind, Topic};
 
-    const CATALOG: [(&str, ScopeKind, AccessClass); 92] = [
+    const CATALOG: [(&str, ScopeKind, AccessClass); 93] = [
         ("engine.identity", ScopeKind::Project, AdminOnly),
         ("worker.health", ScopeKind::Project, AdminOnly),
         ("workspace.roots", ScopeKind::Project, Workspace),
@@ -159,6 +160,7 @@ mod tests {
         ("chat.submission", ScopeKind::Chat, Chat),
         ("chat.persistence", ScopeKind::Chat, Chat),
         ("chat.skills", ScopeKind::Chat, Chat),
+        ("chat.collaboration", ScopeKind::Chat, Chat),
         ("history.list", ScopeKind::Project, OwnList),
         ("chat.activity", ScopeKind::Project, OwnList),
         ("notifications", ScopeKind::Project, OwnList),
@@ -281,6 +283,7 @@ mod tests {
     fn critical_boundaries_are_classified_on_both_sides() {
         for (inside, inside_class, outside, outside_class) in [
             ("chat.thread", Chat, "chat.activity", OwnList),
+            ("chat.collaboration", Chat, "notifications", OwnList),
             ("jobs.status", Chat, "exec.process", AdminOnly),
             ("python.workspace", Chat, "exec.list", AdminOnly),
             ("task.board", Task, "tasks.list", OwnList),

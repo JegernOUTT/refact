@@ -186,6 +186,33 @@ fn runner_tool_window_closed(messages: &[ChatMessage]) -> bool {
     crate::chat::delivery::pending_tool_call_ids(messages, 0).is_empty()
 }
 
+/// Collaboration context for background agents and thread forks, appended at
+/// a model boundary whose tool window is closed: bounded notices (reactions,
+/// work updates) and mail addressed to a fork participant. They are context
+/// for the turn that is about to run, never a prompt or wake of their own.
+async fn append_boundary_notices(
+    ccx: &Arc<AMutex<AtCommandsContext>>,
+    config: &SubchatConfig,
+    messages: &mut Vec<ChatMessage>,
+) {
+    let (app, chat_id) = {
+        let context = ccx.lock().await;
+        (context.app.clone(), context.chat_id.clone())
+    };
+    let fork = crate::chat::collaboration::runner::is_fork(&chat_id);
+    if (!fork && config.background_agent_id.is_none()) || !runner_tool_window_closed(messages) {
+        return;
+    }
+    messages.extend(
+        crate::chat::collaboration::notices::boundary_messages(&app, &chat_id, &config.model).await,
+    );
+    if fork {
+        messages.extend(crate::chat::collaboration::runner::boundary_inbox(
+            &app, &chat_id,
+        ));
+    }
+}
+
 async fn import_runner_local_deliveries(
     app: &AppState,
     agent_id: &str,
@@ -2223,7 +2250,22 @@ fn trace_thread_from_config(chat_id: &str, config: &SubchatConfig) -> ThreadPara
     thread
 }
 
+/// Collaboration thread forks write no trajectory, trace, progress snapshot or
+/// persistence topic on any path (success, failure, abort): their only durable
+/// output is the answer the run publishes to the thread, with its captured
+/// artifacts. Their stateless Python workspace keeps its scoped location.
+fn is_collaboration_fork(config: &SubchatConfig) -> bool {
+    config.tool_name == crate::chat::collaboration::runner::protocol::FORK_TOOL_NAME
+        || config
+            .chat_id
+            .as_deref()
+            .is_some_and(crate::chat::collaboration::runner::is_fork)
+}
+
 fn should_persist_subchat_trajectory(config: &SubchatConfig) -> bool {
+    if is_collaboration_fork(config) {
+        return false;
+    }
     config.stateful || !matches!(config.tool_name.as_str(), "mode_transition" | "skill_fork")
 }
 
@@ -3975,6 +4017,31 @@ pub async fn expand_subchat_artifacts(
     }
 }
 
+/// The Python workspace a stateless subchat of `config` uses, resolved exactly
+/// as its own Python tool resolved it (under the same trace thread).
+pub(crate) async fn stateless_python_workspace(
+    app: &AppState,
+    config: &SubchatConfig,
+) -> Result<crate::python_tool::workspace::PythonWorkspace, String> {
+    if config.stateful {
+        return Err("a stateful subchat owns a chat workspace".into());
+    }
+    let chat_id = config
+        .chat_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|id| !id.is_empty())
+        .ok_or("the subchat has no stable chat id")?
+        .to_string();
+    let thread = trace_thread_from_config(&chat_id, config);
+    crate::chat::trajectories::SUBCHAT_TRACE_THREAD
+        .scope(
+            Some(thread),
+            crate::python_tool::workspace::PythonWorkspace::for_chat(app, &chat_id),
+        )
+        .await
+}
+
 pub async fn install_stateful_subchat_session(
     app: &AppState,
     chat_id: &str,
@@ -4890,6 +4957,7 @@ async fn run_subchat_loop(
         stamp_activity(&config.activity_stamp);
         emit_subchat_progress(config, SubchatProgress::Step(step + 1));
         drain_background_agent_inbox(&ccx, &mut messages).await;
+        append_boundary_notices(&ccx, config, &mut messages).await;
         persist_subchat_progress(&ccx, config, progress, &messages).await?;
         if maybe_auto_compact_subchat(&ccx, config, &mut messages).await? {
             persist_subchat_progress(&ccx, config, progress, &messages).await?;
@@ -5552,6 +5620,7 @@ pub async fn execute_pending_tool_calls(
     if let Some(scope) = ccx.lock().await.subchat_scope.as_ref() {
         thread.admission_scope = Some(scope.to_admission());
     }
+    crate::chat::collaboration::runner::constrain_fork_thread(&app, &chat_id, &mut thread);
     let catalog =
         crate::tools::tools_list::chat_execution_catalog(&app, &thread, Some(model_id)).await;
     let tool_calls =
@@ -5650,8 +5719,20 @@ pub async fn execute_pending_tool_calls(
             .find(|call| call.id == confirmation.tool_call_id)
             .cloned()
         {
-            let result =
-                crate::agents::approval::request(&app, &ccx, &call, &confirmation.rule).await;
+            // A thread fork routes approvals to its thread, never to a parent.
+            let result = match crate::chat::collaboration::runner::thread_approval(
+                &app,
+                &ccx,
+                &call,
+                &confirmation.rule,
+            )
+            .await
+            {
+                Some(result) => result,
+                None => {
+                    crate::agents::approval::request(&app, &ccx, &call, &confirmation.rule).await
+                }
+            };
             if !matches!(result, Ok(true)) {
                 allowed.retain(|candidate| candidate.id != call.id);
                 denied_msgs.push(ChatMessage {
@@ -6348,6 +6429,13 @@ async fn subchat_stream_for_thread(
     let app = context_app;
     if live_thread.is_none() && thread.admission_scope.is_none() {
         thread.admission_scope = Some(prompt_scope.to_admission());
+    }
+    if live_thread.is_none() {
+        crate::chat::collaboration::runner::constrain_fork_thread(
+            &app,
+            &context_chat_id,
+            &mut thread,
+        );
     }
     let supports_tools = model_rec.supports_tools && !tool_free_skill_fork;
     crate::python_tool::require_provider_runtime_in_scope(
@@ -10637,6 +10725,16 @@ mod subchat_tests {
         assert!(!should_persist_subchat_trajectory(&config));
 
         config.stateful = true;
+        assert!(should_persist_subchat_trajectory(&config));
+
+        // A collaboration fork never writes a trace, by tool name or by chat id.
+        config.stateful = false;
+        config.tool_name = crate::chat::collaboration::runner::protocol::FORK_TOOL_NAME.into();
+        assert!(!should_persist_subchat_trajectory(&config));
+        config.tool_name = "title_generation".to_string();
+        config.chat_id = Some("collab-run_abc-p0-t1".into());
+        assert!(!should_persist_subchat_trajectory(&config));
+        config.chat_id = Some("collab-notes".into());
         assert!(should_persist_subchat_trajectory(&config));
     }
 

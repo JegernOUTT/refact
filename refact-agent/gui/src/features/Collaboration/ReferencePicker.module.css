@@ -1,0 +1,98 @@
+.root {
+  position: relative;
+  display: inline-flex;
+  min-width: 0;
+}
+
+.popover {
+  position: absolute;
+  bottom: calc(100% + var(--rf-space-1));
+  left: 0;
+  z-index: var(--rf-z-popover);
+  display: flex;
+  flex-direction: column;
+  gap: var(--rf-space-2);
+  width: min(360px, calc(100vw - 2 * var(--rf-space-3)));
+  max-height: min(420px, calc(100dvh - var(--rf-space-5)));
+  padding: var(--rf-space-2);
+  color: var(--rf-color-fg);
+  background: var(--rf-surface-overlay);
+  border: var(--rf-hairline) solid var(--rf-border-strong);
+  border-radius: var(--rf-radius-card);
+  box-shadow: var(--rf-elev-overlay);
+}
+
+.search {
+  width: 100%;
+  min-width: 0;
+  padding: var(--rf-space-1) var(--rf-space-2);
+  color: var(--rf-color-fg);
+  font: inherit;
+  background: var(--rf-surface-1);
+  border: var(--rf-hairline) solid var(--rf-border-strong);
+  border-radius: var(--rf-radius-ctl);
+}
+
+.search:focus-visible {
+  outline: var(--rf-focus-ring-w) solid var(--rf-focus-ring);
+  outline-offset: 0;
+}
+
+.list {
+  display: flex;
+  flex: 1 1 auto;
+  flex-direction: column;
+  gap: var(--rf-space-1);
+  min-height: 0;
+  overflow-y: auto;
+}
+
+.group {
+  display: flex;
+  flex-direction: column;
+  min-width: 0;
+}
+
+.groupLabel {
+  padding: var(--rf-space-1) var(--rf-space-2) 0;
+  color: var(--rf-color-muted);
+  font-size: 0.75em;
+  font-weight: 600;
+  text-transform: uppercase;
+  letter-spacing: 0.04em;
+}
+
+.option {
+  display: flex;
+  flex-direction: column;
+  gap: var(--rf-space-2xs);
+  min-width: 0;
+  padding: var(--rf-space-1) var(--rf-space-2);
+  border-radius: var(--rf-radius-ctl);
+  cursor: pointer;
+}
+
+.option:hover,
+.active {
+  background: var(--rf-color-accent-soft);
+}
+
+.optionLabel {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.optionDetail {
+  overflow: hidden;
+  color: var(--rf-color-muted);
+  font-size: 0.85em;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.note {
+  margin: 0;
+  color: var(--rf-color-muted);
+  font-size: 0.85em;
+}

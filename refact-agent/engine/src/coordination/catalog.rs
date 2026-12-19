@@ -18,7 +18,17 @@ use crate::app_state::AppState;
 use crate::chat::types::ChatSession;
 
 use super::roots::{self, ProjectRoots};
-use super::types::{Disclosure, WorkKindTag, WorkRow, WorkStateTag, WorkMetadata, Freshness};
+use super::types::{
+    Disclosure, WorkKindTag, WorkRootRef, WorkRow, WorkStateTag, WorkMetadata, Freshness,
+};
+
+/// Work-id prefix of a collaboration thread-run participant: `collab:<run>:p<i>`.
+const PARTICIPANT_PREFIX: &str = "collab:";
+/// Files kept from one participant's runner-declared list.
+const PARTICIPANT_MAX_FILES: usize = 64;
+/// Characters kept from a participant's runner-reported name and summary.
+const PARTICIPANT_MAX_NAME_CHARS: usize = 48;
+const PARTICIPANT_MAX_SUMMARY_CHARS: usize = 160;
 
 /// Everything discovered for one project, before filtering/paging/privacy.
 #[derive(Clone)]
@@ -231,6 +241,218 @@ fn row_from_agent(agent: &BackgroundAgent, roots: &ProjectRoots) -> WorkRow {
     }
 }
 
+/// Whether `work_id` names a collaboration thread-run participant (`collab:<run>:p<i>`).
+pub(crate) fn is_participant_work(work_id: &str) -> bool {
+    work_id.starts_with(PARTICIPANT_PREFIX)
+}
+
+/// Whether file-activity `actor` is the thread-run participant `work_id` (`collab:<run>:p<i>`)
+/// acting as one of its per-turn chats (`collab-<run>-p<i>-t<turn>`).
+pub(crate) fn transient_actor_matches(work_id: &str, actor: &str) -> bool {
+    let Some((run, participant)) = work_id
+        .strip_prefix(PARTICIPANT_PREFIX)
+        .and_then(|rest| rest.rsplit_once(':'))
+    else {
+        return false;
+    };
+    let digits = |text: &str| !text.is_empty() && text.bytes().all(|byte| byte.is_ascii_digit());
+    if run.is_empty() || !participant.strip_prefix('p').is_some_and(digits) {
+        return false;
+    }
+    // The runner names a turn's chat after a slug of the run id (`runner::drive::run_slug`).
+    let slug: String = run
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || c == '_' {
+                c
+            } else {
+                '-'
+            }
+        })
+        .take(64)
+        .collect();
+    actor
+        .strip_prefix(&format!("collab-{slug}-{participant}-t"))
+        .is_some_and(digits)
+}
+
+/// A runner participant's status (contract run statuses, plus the ordinary agent ones).
+fn participant_state(status: &str) -> WorkStateTag {
+    match status {
+        "queued" | "pending" => WorkStateTag::Queued,
+        "running" | "active" | "working" => WorkStateTag::Running,
+        "waiting" | "waiting_approval" | "waiting_user" => WorkStateTag::WaitingApproval,
+        "idle" => WorkStateTag::Idle,
+        "completed" | "limited" | "done" => WorkStateTag::Completed,
+        "failed" => WorkStateTag::Failed,
+        "cancelled" => WorkStateTag::Cancelled,
+        "interrupted" => WorkStateTag::Interrupted,
+        _ => WorkStateTag::Unknown,
+    }
+}
+
+/// A participant's runner summary as peers read it: its activity alone. A leading label naming
+/// the thread machinery (`thread fork · …`) is dropped, so an awareness row never tells a chat
+/// that a thread exists.
+fn participant_summary(summary: &str) -> Option<String> {
+    let summary = summary.trim();
+    let separator = |c: char| c.is_whitespace() || matches!(c, '\u{00B7}' | '-' | ':' | '\u{2014}');
+    let activity = match summary.strip_prefix("thread fork") {
+        Some(rest) if rest.is_empty() || rest.starts_with(separator) => {
+            rest.trim_start_matches(separator)
+        }
+        _ => summary,
+    };
+    super::capsule_render::one_line(activity, PARTICIPANT_MAX_SUMMARY_CHARS)
+}
+
+/// The row for one live thread-run participant reported by its runner. It has neither a chat
+/// session nor a background-agent record. Only the runner's own short fields are used: a
+/// neutral name, status, summary and declared files, bounded here. Nothing links it to the
+/// thread, question or run that started it: its parent and root stay empty.
+fn row_from_participant(
+    agent: &crate::chat::collaboration::Agent,
+    root: WorkRootRef,
+    now: u64,
+) -> Option<WorkRow> {
+    let id = agent.id.trim();
+    if id.is_empty() || id.len() > 256 || id.chars().any(char::is_control) {
+        return None;
+    }
+    let state = participant_state(agent.status.trim());
+    let attention = matches!(
+        state,
+        WorkStateTag::WaitingApproval | WorkStateTag::Failed | WorkStateTag::Interrupted
+    );
+    let mut declared_files: Vec<String> = agent
+        .files
+        .iter()
+        .flatten()
+        .map(|file| file.trim())
+        .filter(|file| !file.is_empty() && !file.chars().any(char::is_control))
+        .map(str::to_owned)
+        .collect();
+    declared_files.sort();
+    declared_files.dedup();
+    declared_files.truncate(PARTICIPANT_MAX_FILES);
+    let activity = agent.summary.as_deref().and_then(participant_summary);
+    // The runner reports a participant's activity as its current tool's name.
+    let current_tool = activity.clone().filter(|activity| {
+        activity.len() <= 64
+            && activity
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || c == '_')
+    });
+    Some(WorkRow {
+        key: WorkKey::background_agent(id),
+        metadata: WorkMetadata {
+            runtime_status: Some(state.as_str().into()),
+            freshness: Freshness::Live,
+            last_activity_at: Some(now),
+            ..Default::default()
+        },
+        kind: WorkKindTag::Subagent,
+        state,
+        attention,
+        title: super::capsule_render::one_line(&agent.name, PARTICIPANT_MAX_NAME_CHARS)
+            .or_else(|| Some("agent".into())),
+        summary: activity,
+        root,
+        parent_chat_id: None,
+        root_chat_id: None,
+        chat_id: None,
+        model: None,
+        current_tool,
+        declared_files,
+        observed_files: Vec::new(),
+        queue_size: 0,
+        step_count: 0,
+        open_questions: 0,
+        updated_at_ms: now,
+        stale: false,
+        disclosure: Disclosure::Full,
+        provenance_complete: false,
+    })
+}
+
+/// Live thread-run participants whose runs started from `origins`, the loaded chats of this
+/// project, each placed in its origin chat's checkout. A run never leaves its origin's
+/// project, so a chat of another project never contributes a participant here.
+async fn collect_participant_rows(
+    app: &AppState,
+    origins: &[(String, WorkRootRef)],
+) -> Vec<WorkRow> {
+    let now = now_ms();
+    let mut rows = Vec::new();
+    for (chat_id, root) in origins {
+        for agent in crate::chat::collaboration::runner::live_agents(app, chat_id).await {
+            rows.extend(row_from_participant(&agent, root.clone(), now));
+        }
+    }
+    rows
+}
+
+/// A fingerprint of the live thread-run participants of every loaded chat: their ids, statuses
+/// and declared files. A cached catalog built before one started, changed status or ended is
+/// stale; summaries are left out so their wording never forces a rebuild.
+pub(super) async fn participants_fingerprint(app: &AppState) -> u64 {
+    use std::hash::{Hash, Hasher};
+    let mut chat_ids: Vec<String> = app.chat.sessions.read().await.keys().cloned().collect();
+    chat_ids.sort();
+    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+    for chat_id in chat_ids {
+        let mut agents = crate::chat::collaboration::runner::live_agents(app, &chat_id).await;
+        if agents.is_empty() {
+            continue;
+        }
+        agents.sort_by(|a, b| a.id.cmp(&b.id));
+        chat_id.hash(&mut hasher);
+        for agent in agents {
+            agent.id.hash(&mut hasher);
+            agent.status.hash(&mut hasher);
+            agent.files.hash(&mut hasher);
+        }
+    }
+    hasher.finish()
+}
+
+/// Observations a participant made as its per-turn chats; ones made as the participant id
+/// itself were already applied by [`apply_observations`].
+fn apply_participant_observations(
+    rows: &mut BTreeMap<String, WorkRow>,
+    observations: &crate::file_activity::Observations,
+) {
+    for row in rows
+        .values_mut()
+        .filter(|row| row.chat_id.is_none() && row.key.id.starts_with(PARTICIPANT_PREFIX))
+    {
+        let id = row.key.id.clone();
+        row.metadata.observed_reads.extend(
+            observations
+                .reads
+                .iter()
+                .filter(|read| transient_actor_matches(&id, &read.actor))
+                .map(|read| read.path.clone()),
+        );
+        row.observed_files.extend(
+            observations
+                .writes
+                .iter()
+                .filter(|write| {
+                    write
+                        .actor
+                        .as_deref()
+                        .is_some_and(|actor| transient_actor_matches(&id, actor))
+                })
+                .map(|write| write.path.clone()),
+        );
+        row.observed_files.sort();
+        row.observed_files.dedup();
+        row.metadata.observed_reads.sort();
+        row.metadata.observed_reads.dedup();
+    }
+}
+
 /// Collect live chat rows without ever awaiting a session lock.
 ///
 /// The outer sessions map is read under its async lock (cheap, never held
@@ -323,8 +545,16 @@ pub(super) async fn build_catalog_for_destination(
         }
         rows.insert(row.key.to_string(), row);
     }
-    for row in collect_session_rows(app, &roots, &mut degraded).await {
+    let session_rows = collect_session_rows(app, &roots, &mut degraded).await;
+    let origins: Vec<(String, WorkRootRef)> = session_rows
+        .iter()
+        .filter_map(|row| Some((row.chat_id.clone()?, row.root.clone())))
+        .collect();
+    for row in session_rows {
         rows.insert(row.key.to_string(), row);
+    }
+    for row in collect_participant_rows(app, &origins).await {
+        rows.entry(row.key.to_string()).or_insert(row);
     }
 
     // Background agents come second so they win the dedup for their own key
@@ -387,6 +617,16 @@ pub(super) async fn build_catalog_for_destination(
     // foreign project (e.g. a chat scoped to another checkout) are excluded.
     let project = roots.project.clone();
     rows.retain(|_, row| row.root.project == project);
+    // A thread-run participant is known by its live participant row alone. The per-turn chats
+    // its runner acts as (and any trace they leave) are not separate work, and their titles
+    // would tell other chats that a thread exists.
+    rows.retain(|_, row| {
+        !row.chat_id
+            .as_deref()
+            .is_some_and(crate::chat::collaboration::runner::is_fork)
+            && !(row.key.runtime == refact_work_core::identity::RuntimeKind::Trajectory
+                && crate::chat::collaboration::runner::is_fork(&row.key.id))
+    });
 
     for ticket in tickets
         .iter()
@@ -432,6 +672,7 @@ pub(super) async fn build_catalog_for_destination(
         perf_diagnostics::span(PerfComponent::WorkCatalogObservations, None, None);
     let observations = crate::file_activity::observations(None);
     apply_observations(&mut rows, &observations);
+    apply_participant_observations(&mut rows, &observations);
     observations_span.finish(PerfOutcome::Success, None, None, None, None);
 
     // Both adapters use the same admission source. A parked runner can still
@@ -962,5 +1203,176 @@ mod tests {
         assert!(catalog.find("local").is_some());
         assert!(catalog.find("foreign").is_none());
         assert!(catalog.find("unknown").is_none());
+    }
+
+    #[tokio::test]
+    async fn thread_run_turn_chats_are_not_separate_work() {
+        let project =
+            tempfile::tempdir_in(dunce::canonicalize(std::env::temp_dir()).unwrap()).unwrap();
+        let gcx = crate::global_context::tests::make_test_gcx().await;
+        *gcx.documents_state.workspace_folders.lock().unwrap() = vec![project.path().into()];
+        let app = AppState::from_gcx(gcx).await;
+        for id in ["ordinary", "collab-run-1-p0-t1"] {
+            let mut session = ChatSession::new(id.into());
+            session.work_project_root = Some(project.path().into());
+            session.thread.title = "Thread run · model #1".into();
+            app.chat
+                .sessions
+                .write()
+                .await
+                .insert(id.into(), Arc::new(tokio::sync::Mutex::new(session)));
+        }
+        let catalog = build_catalog(&app, None).await.unwrap();
+        assert!(catalog.find("ordinary").is_some());
+        assert!(catalog.find("collab-run-1-p0-t1").is_none());
+        assert_eq!(catalog.len(), 1);
+    }
+
+    fn participant(id: &str, status: &str) -> crate::chat::collaboration::Agent {
+        crate::chat::collaboration::Agent {
+            id: id.into(),
+            name: "fern-27\n".into(),
+            kind: "agent".into(),
+            status: status.into(),
+            summary: Some(format!("inspecting\teval.py {}", "x".repeat(400))),
+            files: Some(vec!["src/eval.py".into(), " ".into(), "src/eval.py".into()]),
+        }
+    }
+
+    #[test]
+    fn participant_rows_carry_only_bounded_runner_fields_and_no_thread_linkage() {
+        let root = roots::project_root_ref(std::path::Path::new("/project"));
+        let row = row_from_participant(&participant("collab:run-1:p0", "waiting"), root.clone(), 5)
+            .unwrap();
+        assert_eq!(row.key, WorkKey::background_agent("collab:run-1:p0"));
+        assert_eq!(row.kind, WorkKindTag::Subagent);
+        assert_eq!(row.state, WorkStateTag::WaitingApproval);
+        assert!(row.attention);
+        assert_eq!(row.title.as_deref(), Some("fern-27"));
+        let summary = row.summary.as_deref().unwrap();
+        assert!(summary.starts_with("inspecting eval.py x"));
+        assert_eq!(summary.chars().count(), PARTICIPANT_MAX_SUMMARY_CHARS);
+        assert_eq!(row.declared_files, vec!["src/eval.py".to_owned()]);
+        assert_eq!(row.root, root);
+        assert!(row.parent_chat_id.is_none());
+        assert!(row.root_chat_id.is_none());
+        assert!(row.chat_id.is_none());
+        assert_eq!(row.metadata.freshness, Freshness::Live);
+        for (status, state) in [
+            ("running", WorkStateTag::Running),
+            ("completed", WorkStateTag::Completed),
+            ("limited", WorkStateTag::Completed),
+            ("cancelled", WorkStateTag::Cancelled),
+            ("failed", WorkStateTag::Failed),
+            ("mystery", WorkStateTag::Unknown),
+        ] {
+            assert_eq!(
+                row_from_participant(&participant("collab:r:p1", status), root.clone(), 5)
+                    .unwrap()
+                    .state,
+                state
+            );
+        }
+        let mut tooling = participant("collab:r:p4", "running");
+        tooling.summary = Some("thread fork \u{00B7} update_textdoc".into());
+        let tooling = row_from_participant(&tooling, root.clone(), 5).unwrap();
+        assert_eq!(tooling.current_tool.as_deref(), Some("update_textdoc"));
+        assert_eq!(tooling.summary.as_deref(), Some("update_textdoc"));
+        assert!(row.current_tool.is_none(), "free text is never a tool name");
+        for (summary, expected) in [
+            (
+                "thread fork \u{00B7} cat src/eval.py",
+                Some("cat src/eval.py"),
+            ),
+            ("thread fork", None),
+            (
+                "thread forking is not a label",
+                Some("thread forking is not a label"),
+            ),
+        ] {
+            let mut labelled = participant("collab:r:p3", "running");
+            labelled.summary = Some(summary.into());
+            assert_eq!(
+                row_from_participant(&labelled, root.clone(), 5)
+                    .unwrap()
+                    .summary
+                    .as_deref(),
+                expected
+            );
+        }
+        let mut unnamed = participant("collab:r:p2", "running");
+        unnamed.name = " ".into();
+        unnamed.summary = None;
+        let row = row_from_participant(&unnamed, root.clone(), 5).unwrap();
+        assert_eq!(row.title.as_deref(), Some("agent"));
+        assert!(row.summary.is_none());
+        assert!(row_from_participant(&participant("", "running"), root.clone(), 5).is_none());
+        assert!(row_from_participant(&participant("a\nb", "running"), root, 5).is_none());
+    }
+
+    #[test]
+    fn participants_match_only_their_own_turn_chats() {
+        assert!(transient_actor_matches(
+            "collab:run-1:p0",
+            "collab-run-1-p0-t0"
+        ));
+        assert!(transient_actor_matches(
+            "collab:run-1:p0",
+            "collab-run-1-p0-t42"
+        ));
+        assert!(!transient_actor_matches(
+            "collab:run-1:p0",
+            "collab-run-1-p0-t"
+        ));
+        assert!(!transient_actor_matches(
+            "collab:run-1:p0",
+            "collab-run-1-p01-t1"
+        ));
+        assert!(!transient_actor_matches(
+            "collab:run-1:p0",
+            "collab-run-2-p0-t1"
+        ));
+        assert!(!transient_actor_matches(
+            "collab:run-1:p0",
+            "collab:run-1:p0"
+        ));
+        assert!(!transient_actor_matches(
+            "collab:run-1:px",
+            "collab-run-1-px-t1"
+        ));
+        assert!(!transient_actor_matches("chat-1", "collab-chat-1-t1"));
+        assert!(!transient_actor_matches("collab::p0", "collab--p0-t1"));
+    }
+
+    #[test]
+    fn participant_observations_join_its_turn_chats_without_touching_other_rows() {
+        let mut row = observation_row("collab:run-1:p0", None);
+        row.metadata.observed_reads.clear();
+        row.observed_files.clear();
+        let mut rows: BTreeMap<_, _> = [row, observation_row("unrelated", Some("chat"))]
+            .into_iter()
+            .map(|row| (row.key.to_string(), row))
+            .collect();
+        let before_unrelated = rows[&WorkKey::background_agent("unrelated").to_string()].clone();
+        let observations = crate::file_activity::Observations {
+            reads: vec![
+                read_observation("collab-run-1-p0-t2", "/a"),
+                read_observation("collab-run-1-p1-t2", "/other"),
+            ],
+            writes: vec![
+                write_observation(Some("collab-run-1-p0-t3"), "/b"),
+                write_observation(Some("collab-run-1-p0-t4"), "/b"),
+                write_observation(Some("collab-run-1-p1-t3"), "/c"),
+            ],
+            ..Default::default()
+        };
+        apply_participant_observations(&mut rows, &observations);
+        let joined = &rows[&WorkKey::background_agent("collab:run-1:p0").to_string()];
+        assert_eq!(joined.metadata.observed_reads, ["/a"]);
+        assert_eq!(joined.observed_files, ["/b"]);
+        assert_eq!(
+            rows[&WorkKey::background_agent("unrelated").to_string()],
+            before_unrelated
+        );
     }
 }

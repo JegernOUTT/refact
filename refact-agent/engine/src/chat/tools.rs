@@ -2292,6 +2292,34 @@ pub(super) mod tests {
                 vec![result("t-ask", false, "asked")],
                 (SessionState::WaitingUserInput, None),
             ),
+            // A team ballot returns its outcome to the agent, which continues.
+            (
+                vec![ask.clone()],
+                vec![result(
+                    "ask",
+                    false,
+                    r#"{"type":"team_ballot","outcome":"decided"}"#,
+                )],
+                (SessionState::Idle, None),
+            ),
+            (
+                vec![ask.clone()],
+                vec![result(
+                    "ask",
+                    false,
+                    r#"{"type":"ask_questions","tool_call_id":"ask"}"#,
+                )],
+                (SessionState::WaitingUserInput, None),
+            ),
+            // Another call's ballot result does not exempt a user question.
+            (
+                vec![ask.clone()],
+                vec![
+                    result("ask", false, "asked"),
+                    result("other", false, r#"{"type":"team_ballot"}"#),
+                ],
+                (SessionState::WaitingUserInput, None),
+            ),
         ];
         for (calls, results, expected) in cases {
             assert_eq!(tool_requested_stop(&calls, &results), expected, "{calls:?}");
@@ -5277,11 +5305,23 @@ pub(crate) fn tool_requested_stop(
                         .is_ok_and(|body| body["outcome"] == "parked"))
             })
         };
+        // A team ballot answers the agent itself; only a user question parks the turn.
+        let team_ballot = || {
+            results.iter().any(|message| {
+                message.role == "tool"
+                    && message.tool_call_id == call.id
+                    && crate::chat::collaboration::workflow::ballot::is_team_ballot_result(
+                        &message.content.content_text_only(),
+                    )
+            })
+        };
         let name = crate::llm::adapters::claude_code_compat::cc_normalize_internal_tool_name(
             &call.function.name,
         );
         match name.as_str() {
-            "ask_questions" if succeeded(false) => final_state = SessionState::WaitingUserInput,
+            "ask_questions" if succeeded(false) && !team_ballot() => {
+                final_state = SessionState::WaitingUserInput
+            }
             "wait" if succeeded(true) => final_state = SessionState::WaitingUserInput,
             "agent_finish" if succeeded(false) => {
                 final_state = SessionState::Completed;
@@ -7854,9 +7894,16 @@ async fn execute_admitted_tool(
         }
         let mut messages = match ToolBudget::try_from_n_ctx(n_ctx) {
             Ok(budget) => {
+                // A collaboration participant keeps one file-activity actor
+                // across its per-turn fork chats; every other chat is itself.
+                let file_actor =
+                    match crate::chat::collaboration::runner::participant(&app, &chat_id).await {
+                        Some((_, _, actor)) => actor.id,
+                        None => chat_id.clone(),
+                    };
                 crate::file_activity::TOOL_ACTOR
                     .scope(
-                        chat_id.clone(),
+                        file_actor,
                         postprocess_tool_results(
                             app.gcx.clone(),
                             None,
@@ -8183,8 +8230,15 @@ async fn execute_single_tool_owned(
         return (idx, false, Vec::new(), Vec::new());
     }
     let started = std::time::Instant::now();
+    // The same actor reads and writes: a collaboration participant's stable
+    // id across its per-turn fork chats, otherwise the chat itself.
+    let file_actor = match crate::chat::collaboration::runner::participant(&app, &session_id).await
+    {
+        Some((_, _, actor)) => actor.id,
+        None => session_id.clone(),
+    };
     let execution_future = crate::file_activity::TOOL_ACTOR.scope(
-        session_id.clone(),
+        file_actor,
         app.tool_registry.execute_tool_with_catalog_and_pool(
             &ccx,
             &catalog,
@@ -9012,9 +9066,13 @@ async fn execute_tools_inner(
             .await;
     }
     let output_budget = budget.tokens_for_code;
+    let file_actor = match crate::chat::collaboration::runner::participant(&app, &chat_id).await {
+        Some((_, _, actor)) => actor.id,
+        None => chat_id.clone(),
+    };
     let mut results = crate::file_activity::TOOL_ACTOR
         .scope(
-            chat_id.clone(),
+            file_actor,
             postprocess_tool_results(
                 app.gcx.clone(),
                 None,

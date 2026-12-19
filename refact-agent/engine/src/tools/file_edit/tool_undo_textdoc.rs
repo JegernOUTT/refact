@@ -63,6 +63,12 @@ pub async fn tool_undo_text_doc_exec(
     let a = parse_args(gcx.clone(), args, execution_scope).await?;
 
     let actor = crate::file_activity::current_actor();
+    crate::tools::file_edit::auxiliary::refuse_unsaved_editor_buffer(
+        gcx.clone(),
+        actor.as_deref(),
+        &a.path,
+    )
+    .await?;
     let write_guard = crate::file_activity::begin_write(
         actor.as_deref(),
         &a.path,
@@ -185,8 +191,11 @@ impl Tool for ToolUndoTextDoc {
         };
         let resolved = parse_args(gcx.clone(), args, execution_scope.as_ref()).await?;
         crate::tools::file_edit::auxiliary::check_scope_guard(&ccx, &resolved.path).await?;
-        let (before, after, chunks, summary) =
-            tool_undo_text_doc_exec(gcx.clone(), args, execution_scope.as_ref()).await?;
+        let (result, write_notices) = crate::file_activity::collect_write_notices(
+            tool_undo_text_doc_exec(gcx.clone(), args, execution_scope.as_ref()),
+        )
+        .await;
+        let (before, after, chunks, summary) = result?;
 
         let related_section = {
             let idx_arc = { gcx.knowledge_index.clone() };
@@ -269,6 +278,7 @@ impl Tool for ToolUndoTextDoc {
                 &after,
             )],
         };
+        super::edit_output::push_write_notices(&mut out, tool_call_id, write_notices);
         super::edit_output::finish_edit_output(&mut out, model_content);
         super::output::attach(&mut out, &output);
         Ok((false, out))

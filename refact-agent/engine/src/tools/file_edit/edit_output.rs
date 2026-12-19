@@ -8,6 +8,19 @@ pub fn attach_edit_result(message: &mut ChatMessage, content: &str) {
     );
 }
 
+/// Overlap and freshness warnings raised by this call's managed writes, added
+/// as tool notes so [`finish_edit_output`] folds them into the model result.
+pub fn push_write_notices(out: &mut Vec<ContextEnum>, tool_call_id: &str, notices: Vec<String>) {
+    for notice in notices {
+        out.push(ContextEnum::ChatMessage(ChatMessage {
+            role: "tool".to_string(),
+            content: crate::call_validation::ChatContent::SimpleText(notice),
+            tool_call_id: tool_call_id.to_string(),
+            ..Default::default()
+        }));
+    }
+}
+
 pub fn finish_edit_output(out: &mut Vec<ContextEnum>, mut content: String) {
     let mut notes = Vec::new();
     for item in out.iter() {

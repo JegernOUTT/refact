@@ -69,6 +69,7 @@ export function cacheBusProjection({ topic, scope }: TopicKey): boolean {
     "chat.settings",
     "chat.submission",
     "chat.persistence",
+    "chat.collaboration",
     "agents.status",
     "tasks.list",
     "notifications",
@@ -338,8 +339,10 @@ export class EventBusClient {
   private clearConnection() {
     if (this.pending) clearTimeout(this.pending.timeout);
     this.healthyAfter = undefined;
+    // Each connection takes a fresh thread and collaboration cut; their cursors never carry over.
     for (const [id, key] of this.desired)
-      if (key.topic === "chat.thread") this.cursors.delete(id);
+      if (key.topic === "chat.thread" || key.topic === "chat.collaboration")
+        this.cursors.delete(id);
     this.pending = undefined;
     this.hello = undefined;
     this.admitted = false;

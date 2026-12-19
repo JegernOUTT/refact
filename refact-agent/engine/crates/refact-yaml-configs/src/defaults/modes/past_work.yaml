@@ -1,4 +1,4 @@
-schema_version: 21
+schema_version: 22
 id: past_work
 title: Past Work
 description: Search conversation history and project knowledge
@@ -33,6 +33,10 @@ tools:
   - app_inspect
   - app_screenshot
   - set_trajectory_label
+  - list_threads
+  - read_thread
+  - list_decisions
+  - read_decision
   - codegraph_overview
   - code_health
   - git_risk
@@ -89,5 +93,13 @@ tool_confirm:
       action: auto
     - match: "agent_peer_grant"
       action: ask
+    - match: "list_threads"
+      action: auto
+    - match: "read_thread"
+      action: auto
+    - match: "list_decisions"
+      action: auto
+    - match: "read_decision"
+      action: auto
     - match: "*"
       action: auto

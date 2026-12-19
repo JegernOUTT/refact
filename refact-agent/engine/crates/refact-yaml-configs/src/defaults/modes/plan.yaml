@@ -1,4 +1,4 @@
-schema_version: 31
+schema_version: 32
 id: plan
 title: Plan
 description: Turn approved designs or requirements into precise implementation plans
@@ -36,6 +36,10 @@ tools:
   - update_goal
   - get_goal
   - set_trajectory_label
+  - list_threads
+  - read_thread
+  - list_decisions
+  - read_decision
   - codegraph_overview
   - code_health
   - git_risk
@@ -107,5 +111,13 @@ tool_confirm:
       action: auto
     - match: "agent_peer_grant"
       action: ask
+    - match: "list_threads"
+      action: auto
+    - match: "read_thread"
+      action: auto
+    - match: "list_decisions"
+      action: auto
+    - match: "read_decision"
+      action: auto
     - match: "*"
       action: auto

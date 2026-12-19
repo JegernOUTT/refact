@@ -33,6 +33,7 @@ use crate::global_context::GlobalContext;
 pub(crate) mod account_lists;
 pub mod adapters;
 pub(crate) mod agent_rosters;
+pub(crate) mod collaboration_topics;
 pub(crate) mod device;
 pub(crate) mod exec_topics;
 pub(crate) mod insight_topics;
@@ -66,6 +67,7 @@ pub(crate) async fn start(gcx: &Arc<GlobalContext>) {
     let app = crate::app_state::AppState::from_gcx(gcx.clone()).await;
     adapters::start(app.clone());
     agent_rosters::start(app.clone());
+    collaboration_topics::start(app.clone());
     task_state::start(app.clone());
     metadata::start(gcx);
     gcx.event_bus.keep_producer(provider_state::start(gcx));

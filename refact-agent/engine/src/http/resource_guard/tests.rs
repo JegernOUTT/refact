@@ -295,6 +295,86 @@ async fn canonical_choices_and_snapshots_cover_disk_live_task_ancestry_and_revoc
 }
 
 #[tokio::test]
+async fn collaboration_lookups_resolve_one_project_chat_and_judge_each_reader() {
+    let f = Fixture::new().await;
+    let mine = f.id().as_str();
+    f.save("root", Some(OTHER), None, Some("root"));
+    f.save("child", Some(mine), Some("root"), None);
+    f.save("own", Some(mine), None, None);
+    let choice = project_chat(&f.app, &f.root, "child").await.unwrap();
+    assert_eq!(choice.key.to_string(), "chat:root");
+    assert_eq!(choice.owner_account_id.as_deref(), Some(OTHER));
+    for missing in ["missing", "../root", ""] {
+        assert_eq!(
+            project_chat(&f.app, &f.root, missing).await.unwrap_err(),
+            DENIED,
+            "{missing}"
+        );
+    }
+    assert!(f.app.chat.sessions.read().await.is_empty());
+    let admin = Caller::Account(Account {
+        id: AccountId::new(OTHER).unwrap(),
+        role: AccountRole::Admin,
+    });
+    let callers = [
+        f.user.caller.clone(),
+        admin,
+        Caller::Owner,
+        Caller::Unauthenticated,
+    ];
+    assert_eq!(
+        readers(&choice, &f.root, &callers).await.unwrap(),
+        [false, true, true, false]
+    );
+    let own = project_chat(&f.app, &f.root, "own").await.unwrap();
+    assert_eq!(readers(&own, &f.root, &callers[..1]).await.unwrap(), [true]);
+    f.grants
+        .replace(f.id(), Some(selected(&["chat:root"])))
+        .unwrap();
+    assert_eq!(
+        readers(&choice, &f.root, &callers).await.unwrap(),
+        [true, true, true, false]
+    );
+    let mut visible: Vec<_> = f.access().await.chat_ids().map(str::to_owned).collect();
+    visible.sort();
+    assert_eq!(visible, ["child", "own", "root"]);
+    f.grants.replace(f.id(), Some(selected(&[]))).unwrap();
+    let visible: Vec<_> = f.access().await.chat_ids().map(str::to_owned).collect();
+    assert_eq!(visible, ["own"]);
+}
+
+#[tokio::test]
+async fn the_inbox_admits_project_members_only() {
+    let f = Fixture::new().await;
+    let inbox = "/collaboration/inbox";
+    assert_eq!(
+        f.check("GET", inbox, "/v1/collaboration/inbox", Value::Null)
+            .await,
+        Ok(())
+    );
+    f.grants.replace(f.id(), None).unwrap();
+    assert_eq!(
+        f.check("GET", inbox, "/v1/collaboration/inbox", Value::Null)
+            .await,
+        Err(DENIED)
+    );
+    f.save("own", Some(f.id().as_str()), None, None);
+    assert_eq!(
+        f.check("GET", inbox, "/v1/collaboration/inbox", Value::Null)
+            .await,
+        Ok(())
+    );
+    for verb in ["POST", "DELETE"] {
+        assert_eq!(
+            f.check(verb, inbox, "/v1/collaboration/inbox", json!({}))
+                .await,
+            Err(DENIED),
+            "{verb}"
+        );
+    }
+}
+
+#[tokio::test]
 async fn ambiguous_archives_are_denied_for_member_rest_and_snapshots_only() {
     let f = Fixture::new().await;
     let mine = f.id().as_str();

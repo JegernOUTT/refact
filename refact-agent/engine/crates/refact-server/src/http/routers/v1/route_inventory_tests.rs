@@ -435,6 +435,50 @@ async fn mounted_host_routes_are_owner_only() {
 }
 
 #[tokio::test]
+async fn collaboration_routes_are_mounted_only_with_their_classified_methods() {
+    let mounted = mounted_routes(engine_router().await).await;
+    let thread = "/v1/chats/:chat_id/collaboration";
+    let inbox = "/v1/collaboration/inbox";
+    let found: BTreeSet<Pair> = mounted
+        .iter()
+        .filter(|(_, template)| template.contains("collaboration"))
+        .cloned()
+        .collect();
+    assert_eq!(
+        found,
+        BTreeSet::from([
+            pair(RouteMethod::Get, thread),
+            pair(RouteMethod::Head, thread),
+            pair(RouteMethod::Post, thread),
+            pair(RouteMethod::Get, inbox),
+            pair(RouteMethod::Head, inbox),
+        ])
+    );
+    let user = account(AccountRole::User);
+    for (method, template) in &found {
+        let (class, scope) = if template == thread {
+            (AccessClass::Chat, ScopeKind::Chat)
+        } else {
+            (AccessClass::OwnList, ScopeKind::OwnList)
+        };
+        assert_eq!(mounted_v1_class(method, template), Some(class));
+        assert_eq!(
+            decide(&user, method, template, None),
+            RoleDecision::RequireScope(scope),
+            "{method} {template}"
+        );
+        assert_eq!(
+            decide(&Caller::Unauthenticated, method, template, None),
+            RoleDecision::Deny
+        );
+        assert_eq!(
+            decide(&account(AccountRole::Admin), method, template, None),
+            RoleDecision::Allow
+        );
+    }
+}
+
+#[tokio::test]
 async fn representative_mounted_routes_refuse_users_outside_their_class() {
     let mounted = mounted_routes(engine_router().await).await;
     let user = account(AccountRole::User);
@@ -577,6 +621,34 @@ async fn representative_mounted_routes_refuse_users_outside_their_class() {
             "GET",
             "/v1/event-bus",
             None,
+            RoleDecision::Deny,
+            RoleDecision::Allow,
+        ),
+        (
+            "GET",
+            "/v1/chats/:chat_id/collaboration",
+            None,
+            RoleDecision::RequireScope(ScopeKind::Chat),
+            RoleDecision::Allow,
+        ),
+        (
+            "POST",
+            "/v1/chats/:chat_id/collaboration",
+            Some(ScopeEvidence::Chat(ItemDecision::Refused)),
+            RoleDecision::Deny,
+            RoleDecision::Allow,
+        ),
+        (
+            "GET",
+            "/v1/collaboration/inbox",
+            None,
+            RoleDecision::RequireScope(ScopeKind::OwnList),
+            RoleDecision::Allow,
+        ),
+        (
+            "GET",
+            "/v1/collaboration/inbox",
+            Some(ScopeEvidence::Chat(ItemDecision::Granted)),
             RoleDecision::Deny,
             RoleDecision::Allow,
         ),

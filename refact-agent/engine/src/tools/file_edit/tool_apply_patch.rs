@@ -444,14 +444,16 @@ impl Tool for ToolApplyPatch {
             )
         };
 
-        let result = tool_apply_patch_exec(
-            gcx.clone(),
-            args,
-            false,
-            execution_scope.as_ref(),
-            Some(&ccx),
-        )
-        .await?;
+        let (result, write_notices) =
+            crate::file_activity::collect_write_notices(tool_apply_patch_exec(
+                gcx.clone(),
+                args,
+                false,
+                execution_scope.as_ref(),
+                Some(&ccx),
+            ))
+            .await;
+        let result = result?;
 
         let related_section = {
             let idx_arc = { gcx.knowledge_index.clone() };
@@ -572,6 +574,7 @@ impl Tool for ToolApplyPatch {
                 })
                 .collect(),
         };
+        super::edit_output::push_write_notices(&mut out, tool_call_id, write_notices);
         super::edit_output::finish_edit_output(&mut out, model_content);
         super::output::attach(&mut out, &output);
         Ok((false, out))

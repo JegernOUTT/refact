@@ -639,6 +639,11 @@ pub async fn handle_transform_apply(
         &chat_id,
     )
     .await?;
+    // Messages that anchor a discussion are immutable: take the history guard before the
+    // session lock, read the locked set under it and hold it through the rewrite.
+    let anchors = crate::chat::collaboration::history::EditLock::acquire(&app, &chat_id)
+        .await
+        .map_err(|error| ScratchError::new(StatusCode::SERVICE_UNAVAILABLE, error))?;
 
     let stats = {
         let mut session = session_arc.lock().await;
@@ -669,6 +674,17 @@ pub async fn handle_transform_apply(
         let (messages, stats) =
             compress_preserving_live(&session.messages, &live_ids, &req.options)
                 .map_err(|e| ScratchError::new(StatusCode::INTERNAL_SERVER_ERROR, e))?;
+        if let Err(locked) = crate::chat::collaboration::history::rewrite_refusal(
+            anchors.locked(),
+            &session.messages,
+            &messages,
+        ) {
+            return Response::builder()
+                .status(StatusCode::CONFLICT)
+                .header("Content-Type", "application/json")
+                .body(Body::from(locked.to_json().to_string()))
+                .map_err(|e| ScratchError::new(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()));
+        }
         let added_at = messages.iter().position(|m| {
             m.role == "compression_report"
                 && !session
@@ -698,6 +714,7 @@ pub async fn handle_transform_apply(
 
         stats
     };
+    drop(anchors);
 
     crate::chat::trajectories::maybe_save_trajectory_background(
         AppState::from_gcx(gcx.clone()).await,
@@ -3817,5 +3834,66 @@ mod tests {
             raw["worktree"]["root"],
             dir.path().join("worktree").display().to_string()
         );
+    }
+}
+
+#[cfg(test)]
+mod anchor_transform_tests {
+    use super::*;
+    use crate::chat::collaboration::history::test_locks;
+
+    #[tokio::test]
+    async fn transform_refuses_to_rewrite_a_locked_row_and_keeps_anchors_otherwise() {
+        let app = AppState::from_gcx(crate::global_context::tests::make_test_gcx().await).await;
+        let chat_id = format!("transform-anchor-{}", Uuid::new_v4());
+        let mut live = ChatSession::new(chat_id.clone());
+        for (id, role, text) in [
+            ("u1", "user", "question"),
+            ("ctx", "context_file", "file body"),
+            ("a1", "assistant", "answer"),
+        ] {
+            live.add_message(ChatMessage {
+                message_id: id.into(),
+                ..ChatMessage::new(role.into(), text.into())
+            });
+        }
+        let live = Arc::new(tokio::sync::Mutex::new(live));
+        app.gcx
+            .chat_sessions
+            .write()
+            .await
+            .insert(chat_id.clone(), live.clone());
+        let before = serde_json::to_value(&live.lock().await.messages).unwrap();
+        let apply = || {
+            handle_transform_apply(
+                State(app.clone()),
+                Path(chat_id.clone()),
+                r#"{"options":{"drop_all_context":true}}"#.into(),
+            )
+        };
+
+        test_locks::set(&chat_id, ["ctx"]);
+        let response = apply().await.unwrap();
+        assert_eq!(response.status(), StatusCode::CONFLICT);
+        let body: Value =
+            serde_json::from_slice(&hyper::body::to_bytes(response.into_body()).await.unwrap())
+                .unwrap();
+        assert_eq!(body["code"], "message_locked");
+        assert_eq!(body["message_id"], "ctx");
+        assert_eq!(
+            serde_json::to_value(&live.lock().await.messages).unwrap(),
+            before
+        );
+
+        test_locks::set(&chat_id, ["u1", "a1"]);
+        let response = apply().await.unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        let session = live.lock().await;
+        for (id, text) in [("u1", "question"), ("a1", "answer")] {
+            assert!(session
+                .messages
+                .iter()
+                .any(|m| m.message_id == id && m.content.content_text_only() == text));
+        }
     }
 }

@@ -81,6 +81,12 @@ export type MarkdownProps = Pick<
   Pick<ShikiCodeBlockProps, "showLineNumbers" | "color" | "isStreaming"> & {
     canHaveInteractiveElements?: boolean;
     /**
+     * Render validated artifact cards and chips even when other interactive
+     * elements (puzzle links) are off, e.g. for collaboration replies.
+     * Ignored for `inert` content.
+     */
+    artifacts?: boolean;
+    /**
      * Untrusted text (script output): no puzzle links, images as plain
      * "alt (url)" text, artifact and diagram fences as plain code.
      */
@@ -269,10 +275,12 @@ export const MarkdownRenderer: React.FC<
   inert = false,
   linkPolicy = "navigate",
   toolOutput = false,
+  artifacts,
 }) => {
   const urlTransform = toolOutput ? toolUrlTransform : transformMarkdownUrl;
   const [linkError, setLinkError] = useState<string | null>(null);
-  const artifactsEnabled = !inert && canHaveInteractiveElements !== false;
+  const artifactsEnabled =
+    !inert && (artifacts ?? canHaveInteractiveElements !== false);
 
   const components: Partial<Components> = useMemo(() => {
     return {

@@ -24,12 +24,17 @@ async def main():
         worker = None
         provider = None
         engine = None
-        multiuser = '--multiuser' in sys.argv
+        collaboration = '--collaboration' in sys.argv
+        multiuser = '--multiuser' in sys.argv or collaboration
         dialog = '--dialog' in sys.argv
         app_tools = '--app-tools' in sys.argv
         try:
             if '--chat-settings' in sys.argv or multiuser or dialog or app_tools:
-                if app_tools:
+                if collaboration:
+                    from collaboration_provider import MODELS, CollaborationProvider
+                    provider = CollaborationProvider(root / 'release', root / 'count')
+                    models = MODELS
+                elif app_tools:
                     from apps_provider import AppsProvider
                     provider = AppsProvider(root / 'release', root / 'count')
                     models = ()
@@ -48,8 +53,10 @@ async def main():
                 await provider.start()
                 write_fixture(workspace, config, cache, provider.port,
                               extra_models=models, max_output_tokens=4096,
-                              model_context=131072 if dialog or app_tools else 32768)
+                              model_context=131072 if dialog or app_tools or collaboration else 32768)
                 (workspace / '.refact/model_defaults.yaml').write_text(f'chat:\n  model: {MODEL}\n')
+                if collaboration:
+                    provider.prepare(workspace)
             else:
                 write_fixture(workspace, config, cache, 9)
             subprocess.run(['git', 'init', '--template=', '--quiet'], cwd=workspace,
@@ -74,7 +81,23 @@ async def main():
                 mount = f"/p/{project['project_id']}/"
             print(json.dumps({'origin': origin, 'mount': mount, 'bundle': bundle, 'pid': engine.process.pid,
                               'callsUrl': f'http://127.0.0.1:{provider.port}/test/calls' if provider else None}), flush=True)
-            await asyncio.to_thread(sys.stdin.buffer.read)
+            if not collaboration:
+                await asyncio.to_thread(sys.stdin.buffer.read)
+                return
+            # Collaboration lanes may ask for a graceful restart of the same project state
+            # (workspace, accounts, chats, collaboration store); EOF still ends the worker.
+            while (command := await asyncio.to_thread(sys.stdin.readline)):
+                assert command.strip() == 'restart', f'unknown harness command: {command!r}'
+                engine.stop()
+                assert not engine.stop_evidence['killed'], 'engine did not stop gracefully'
+                assert not owns_listener(engine.process.pid, engine.port), 'old engine still listening'
+                engine = Engine(binary, workspace, cache, config, multiuser=True, reuse_daemon_dir=True)
+                engine.start()
+                origin = f'http://127.0.0.1:{engine.port}'
+                with local.open(origin + '/dist/chat/index.umd.cjs', timeout=20) as response:
+                    assert hashlib.sha256(response.read()).hexdigest() == bundle, 'restarted GUI changed'
+                print(json.dumps({'origin': origin, 'mount': mount, 'bundle': bundle, 'pid': engine.process.pid,
+                                  'callsUrl': f'http://127.0.0.1:{provider.port}/test/calls'}), flush=True)
         finally:
             if engine:
                 engine.stop()

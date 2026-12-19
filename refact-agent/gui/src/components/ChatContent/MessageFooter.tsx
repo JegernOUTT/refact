@@ -1,11 +1,14 @@
-import React, { useRef } from "react";
+import React, { useRef, useState } from "react";
 import { Flex, Text } from "@radix-ui/themes";
 import {
   BarChart3,
+  Bot,
   Copy,
   Ellipsis,
   GitBranch,
+  MessageSquareReply,
   Pencil,
+  SmilePlus,
   Trash2,
   X,
   type LucideIcon,
@@ -21,6 +24,10 @@ import { formatUsd } from "../../utils/getMetering";
 import { ChatThreadContext } from "../../features/Chat/Thread/ChatThreadContext";
 import { PublicLinkButton } from "../../features/Sharing/PublicLinkDialog/PublicLinkButton";
 import { Icon, IconButton, Popover, Tooltip } from "../ui";
+import {
+  ReactionPicker,
+  useMessageCollaboration,
+} from "../../features/Collaboration/Collaboration";
 import styles from "./MessageFooter.module.css";
 
 type MessageFooterProps = {
@@ -92,6 +99,9 @@ export const MessageFooter = React.memo(function MessageFooter({
   overlay = false,
 }: MessageFooterProps) {
   const chatId = React.useContext(ChatThreadContext);
+  const collaboration = useMessageCollaboration(messageId);
+  const [picking, setPicking] = useState(false);
+  const [reactionError, setReactionError] = useState<string>();
   const editing = useRef(false);
   const pointerActivation = useRef(false);
   const outputTokens = calculateUsageInputTokens({
@@ -115,7 +125,7 @@ export const MessageFooter = React.memo(function MessageFooter({
   const hasUsageInfo = Boolean(usage && contextTokens > 0) || hasUsd;
 
   const hasActions = Boolean(
-    onCopy ?? onEdit ?? (messageId && (onBranch ?? onDelete)),
+    onCopy ?? onEdit ?? collaboration ?? (messageId && (onBranch ?? onDelete)),
   );
   if (!hasActions && !hasUsageInfo) return null;
 
@@ -125,7 +135,15 @@ export const MessageFooter = React.memo(function MessageFooter({
       data-testid="message-footer"
       data-overlay={overlay}
     >
-      <Popover responsive={false}>
+      <Popover
+        responsive={false}
+        onOpenChange={(open) => {
+          if (!open) {
+            setPicking(false);
+            setReactionError(undefined);
+          }
+        }}
+      >
         <Tooltip content="Message actions">
           <Popover.Trigger asChild>
             <IconButton
@@ -175,6 +193,31 @@ export const MessageFooter = React.memo(function MessageFooter({
                 target={{ kind: "message", id: messageId, chatId }}
               />
             )}
+            {collaboration && (
+              <>
+                <Action
+                  label="Reply in thread"
+                  icon={MessageSquareReply}
+                  onClick={collaboration.openThread}
+                />
+                <Action
+                  label="Ask agent"
+                  icon={Bot}
+                  onClick={collaboration.ask}
+                />
+                <Tooltip content="Add reaction" delayDuration={150}>
+                  <IconButton
+                    aria-label="Add reaction"
+                    aria-expanded={picking}
+                    icon={SmilePlus}
+                    variant="plain"
+                    size="sm"
+                    className={styles.action}
+                    onClick={() => setPicking((open) => !open)}
+                  />
+                </Tooltip>
+              </>
+            )}
             {onEdit && (
               <Action
                 label="Edit message"
@@ -201,6 +244,36 @@ export const MessageFooter = React.memo(function MessageFooter({
             )}
             <Action label="Close message actions" icon={X} />
           </div>
+          {collaboration && picking && (
+            <div className={styles.reactions}>
+              <ReactionPicker
+                mine={collaboration.mine}
+                onPick={(emoji) => {
+                  setReactionError(undefined);
+                  collaboration
+                    .react(emoji)
+                    .catch((error: unknown) =>
+                      setReactionError(
+                        error instanceof Error
+                          ? error.message
+                          : "The reaction was not saved.",
+                      ),
+                    );
+                }}
+              />
+              {reactionError && (
+                <Text size="1" color="red" role="alert">
+                  {reactionError}
+                </Text>
+              )}
+            </div>
+          )}
+          {collaboration?.locked && (
+            <Text as="p" size="1" className={styles.lockNote} role="note">
+              Anchors a discussion — editing or deleting it is locked.
+              {onBranch ? " Use Branch from here to continue elsewhere." : ""}
+            </Text>
+          )}
           {hasUsageInfo && (
             <Flex direction="column" gap="2" className={styles.usage}>
               <Flex align="center" gap="1">

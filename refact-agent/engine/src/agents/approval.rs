@@ -216,6 +216,143 @@ pub async fn request(
     request_with_parking(app, ccx, call, reason, true).await
 }
 
+/// The error of an approval that ended without a decision: its run, chat or engine stopped.
+pub(crate) const APPROVAL_CANCELLED: &str = "approval cancelled";
+
+/// Whether `error` is [`APPROVAL_CANCELLED`], alone or followed by `: ` and who stopped it (as
+/// the thread runner reports a stopped run).
+pub(crate) fn is_approval_cancelled(error: &str) -> bool {
+    error
+        .strip_prefix(APPROVAL_CANCELLED)
+        .is_some_and(|rest| rest.is_empty() || rest.starts_with(": "))
+}
+
+/// Approval for a call made inside a discussion-thread run (a collaboration fork).
+///
+/// `None` unless `ccx` belongs to a fork. A fork's approval goes only to its thread (the
+/// requester, or a member who takes it over) and answers this one call. It never falls back to a
+/// parent, a user chat or a chat-wide or run-wide permit. A cancelled execution or engine
+/// shutdown ends it as [`APPROVAL_CANCELLED`] and a fork that is no longer live is refused:
+/// nothing is approved either way.
+pub(crate) async fn thread_fork_approval(
+    app: &AppState,
+    ccx: &Arc<Mutex<AtCommandsContext>>,
+    call: &ChatToolCall,
+    reason: &str,
+) -> Option<Result<bool, String>> {
+    let (chat_id, cancellation) = {
+        let context = ccx.lock().await;
+        (
+            context.chat_id.clone(),
+            context.execution_cancellation.clone(),
+        )
+    };
+    if !crate::chat::collaboration::runner::is_fork(&chat_id) {
+        return None;
+    }
+    let stopped = || cancellation.is_cancelled() || app.gcx.shutdown.is_cancelled();
+    if stopped() {
+        return Some(Err(APPROVAL_CANCELLED.into()));
+    }
+    let asked = async {
+        #[cfg(test)]
+        if let Ok(stub) = THREAD_APPROVAL_STUB.try_with(Clone::clone) {
+            return stub.ask(&chat_id, call, reason).await;
+        }
+        crate::chat::collaboration::runner::thread_approval(app, ccx, call, reason).await
+    };
+    let answer = tokio::select! {
+        biased;
+        _ = cancellation.cancelled() => Err(APPROVAL_CANCELLED.to_string()),
+        _ = app.gcx.shutdown.cancelled() => Err(APPROVAL_CANCELLED.to_string()),
+        answer = asked => answer.unwrap_or_else(|| {
+            tracing::warn!(chat_id = %chat_id, call_id = %call.id, "thread run is no longer live; approval refused");
+            Err(APPROVAL_CANCELLED.to_string())
+        }),
+    };
+    // A decision that raced the run's own stop does not let the call through.
+    Some(if stopped() {
+        Err(APPROVAL_CANCELLED.into())
+    } else {
+        answer
+    })
+}
+
+// Stands in for the thread runner's answer in routing tests; the fork check stays real.
+#[cfg(test)]
+tokio::task_local! {
+    pub(crate) static THREAD_APPROVAL_STUB: Arc<ThreadApprovalStub>;
+}
+
+#[cfg(test)]
+#[derive(Default)]
+pub(crate) struct ThreadApprovalStub {
+    /// `(chat_id, call_id, reason)` of every request that reached the thread.
+    pub(crate) asked: std::sync::Mutex<Vec<(String, String, String)>>,
+    /// Requests dropped before their answer, as a cancelled caller drops them.
+    pub(crate) abandoned: std::sync::atomic::AtomicUsize,
+    pub(crate) entered: tokio::sync::Notify,
+    answer: std::sync::Mutex<Option<tokio::sync::oneshot::Receiver<Option<Result<bool, String>>>>>,
+}
+
+#[cfg(test)]
+impl ThreadApprovalStub {
+    /// A thread that answers `answer` at once.
+    pub(crate) fn answering(answer: Option<Result<bool, String>>) -> Arc<Self> {
+        let (sender, stub) = Self::waiting();
+        let _ = sender.send(answer);
+        stub
+    }
+
+    /// A thread that answers when the returned sender does.
+    pub(crate) fn waiting() -> (
+        tokio::sync::oneshot::Sender<Option<Result<bool, String>>>,
+        Arc<Self>,
+    ) {
+        let (sender, receiver) = tokio::sync::oneshot::channel();
+        let stub = Self {
+            answer: std::sync::Mutex::new(Some(receiver)),
+            ..Default::default()
+        };
+        (sender, Arc::new(stub))
+    }
+
+    pub(crate) fn asked(&self) -> Vec<(String, String, String)> {
+        self.asked.lock().unwrap().clone()
+    }
+
+    async fn ask(
+        &self,
+        chat_id: &str,
+        call: &ChatToolCall,
+        reason: &str,
+    ) -> Option<Result<bool, String>> {
+        struct Waiting<'a>(&'a ThreadApprovalStub, bool);
+        impl Drop for Waiting<'_> {
+            fn drop(&mut self) {
+                if !self.1 {
+                    self.0
+                        .abandoned
+                        .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                }
+            }
+        }
+        self.asked
+            .lock()
+            .unwrap()
+            .push((chat_id.into(), call.id.clone(), reason.into()));
+        let mut waiting = Waiting(self, false);
+        self.entered.notify_one();
+        let receiver = self.answer.lock().unwrap().take();
+        let answer = match receiver {
+            Some(receiver) => receiver.await.unwrap_or(None),
+            None => None,
+        };
+        waiting.1 = true;
+        answer
+    }
+}
+
 /// `park=false` is for requests raised inside a running tool (a nested Python call):
 /// that tool holds an operation on the execution, so parking would wait on itself.
 pub async fn request_with_parking(
@@ -225,6 +362,10 @@ pub async fn request_with_parking(
     reason: &str,
     park: bool,
 ) -> Result<bool, String> {
+    // A discussion-thread run has no parent to ask: its approvals belong to the thread.
+    if let Some(answer) = thread_fork_approval(app, ccx, call, reason).await {
+        return answer;
+    }
     let target = super::approval_target::ApprovalTarget::from_context(app, ccx).await?;
     let (abort, abort_token, child_worktree) = {
         let context = ccx.lock().await;
@@ -2450,5 +2591,171 @@ pub mod tests {
             );
         }
         assert!(!fixture.dir.path().join("approval.txt").exists());
+    }
+}
+
+#[cfg(test)]
+mod thread_fork_tests {
+    use super::*;
+
+    const FORK: &str = "collab-run1-p0-t1";
+
+    async fn app_with_main() -> AppState {
+        let app = AppState::from_gcx(crate::global_context::tests::make_test_gcx().await).await;
+        let mut main = crate::chat::types::ChatSession::new("main".into());
+        main.set_runtime_state(crate::chat::types::SessionState::Generating, None);
+        app.chat
+            .sessions
+            .write()
+            .await
+            .insert("main".into(), Arc::new(Mutex::new(main)));
+        app
+    }
+
+    async fn context(app: &AppState, chat_id: &str) -> Arc<Mutex<AtCommandsContext>> {
+        Arc::new(Mutex::new(
+            AtCommandsContext::new_from_app(
+                app.clone(),
+                8192,
+                10,
+                false,
+                vec![],
+                chat_id.into(),
+                Some("main".into()),
+                "test/model".into(),
+                None,
+                None,
+            )
+            .await,
+        ))
+    }
+
+    fn call() -> ChatToolCall {
+        serde_json::from_value(
+            serde_json::json!({"id":"native","type":"function","function":{
+                "name":"shell","arguments":serde_json::json!({"command":"echo hi"}).to_string()
+            }}),
+        )
+        .unwrap()
+    }
+
+    /// The main chat a fork was asked from hears nothing of the fork's approvals.
+    async fn main_untouched(app: &AppState) {
+        let main = app.chat.sessions.read().await["main"].clone();
+        let main = main.lock().await;
+        assert!(main.messages.is_empty());
+        assert!(main.runtime.python_approvals.is_empty());
+        assert_eq!(
+            main.runtime.state,
+            crate::chat::types::SessionState::Generating
+        );
+        assert!(app
+            .agent_approvals
+            .list_for_parent("main", now_ms())
+            .is_empty());
+        assert!(app.chat.sessions.read().await.get(FORK).is_none());
+    }
+
+    #[tokio::test]
+    async fn fork_confirmations_are_answered_by_the_thread_only() {
+        for (answer, expected) in [
+            (Some(Ok(true)), Ok(true)),
+            (Some(Ok(false)), Ok(false)),
+            (
+                Some(Err("approval was taken over".to_string())),
+                Err("approval was taken over".to_string()),
+            ),
+            (None, Err(APPROVAL_CANCELLED.to_string())),
+        ] {
+            let app = app_with_main().await;
+            let ccx = context(&app, FORK).await;
+            // A spoofed agent identity on a fork still cannot reach a parent.
+            ccx.lock().await.background_agent_id = Some("agent-of-main".into());
+            let stub = ThreadApprovalStub::answering(answer.clone());
+            let result = THREAD_APPROVAL_STUB
+                .scope(stub.clone(), request(&app, &ccx, &call(), "confirm shell"))
+                .await;
+            assert_eq!(result, expected, "{answer:?}");
+            assert_eq!(
+                stub.asked(),
+                vec![(
+                    FORK.to_string(),
+                    "native".to_string(),
+                    "confirm shell".to_string()
+                )]
+            );
+            assert!(ccx.lock().await.approved_executions.is_empty());
+            main_untouched(&app).await;
+        }
+    }
+
+    #[tokio::test]
+    async fn cancelled_forks_drop_their_thread_request() {
+        for stop in ["already cancelled", "fork cancelled", "engine shutdown"] {
+            let app = app_with_main().await;
+            let ccx = context(&app, FORK).await;
+            let (answer, stub) = ThreadApprovalStub::waiting();
+            if stop == "already cancelled" {
+                ccx.lock().await.execution_cancellation.cancel();
+            }
+            let call = call();
+            let result = THREAD_APPROVAL_STUB
+                .scope(stub.clone(), async {
+                    let mut waiting = std::pin::pin!(request_with_parking(
+                        &app,
+                        &ccx,
+                        &call,
+                        "confirm shell",
+                        false
+                    ));
+                    if stop != "already cancelled" {
+                        tokio::select! {
+                            _ = stub.entered.notified() => {}
+                            result = &mut waiting => panic!("{stop}: ended before the thread asked: {result:?}"),
+                        }
+                        if stop == "fork cancelled" {
+                            ccx.lock().await.execution_cancellation.cancel();
+                        } else {
+                            app.gcx.shutdown.cancel();
+                        }
+                    }
+                    tokio::time::timeout(std::time::Duration::from_secs(5), waiting)
+                        .await
+                        .expect("a cancelled approval ends")
+                })
+                .await;
+            assert_eq!(result, Err(APPROVAL_CANCELLED.to_string()), "{stop}");
+            if stop == "already cancelled" {
+                assert!(stub.asked().is_empty());
+            } else {
+                assert_eq!(
+                    stub.abandoned.load(std::sync::atomic::Ordering::SeqCst),
+                    1,
+                    "{stop}"
+                );
+                assert!(answer.send(Some(Ok(true))).is_err(), "{stop}");
+            }
+            main_untouched(&app).await;
+        }
+    }
+
+    #[tokio::test]
+    async fn other_chats_keep_their_own_approval_route() {
+        let app = app_with_main().await;
+        let ccx = context(&app, "main").await;
+        let stub = ThreadApprovalStub::answering(Some(Ok(true)));
+        assert!(THREAD_APPROVAL_STUB
+            .scope(
+                stub.clone(),
+                thread_fork_approval(&app, &ccx, &call(), "confirm shell")
+            )
+            .await
+            .is_none());
+        // Without an agent or board identity the usual route refuses as it always did.
+        let result = THREAD_APPROVAL_STUB
+            .scope(stub.clone(), request(&app, &ccx, &call(), "confirm shell"))
+            .await;
+        assert!(result.is_err());
+        assert!(stub.asked().is_empty());
     }
 }

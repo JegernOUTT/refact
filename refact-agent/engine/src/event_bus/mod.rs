@@ -143,6 +143,7 @@ pub fn validate_project_key(key: &TopicKey, expected: &str) -> Result<(), ErrorC
         | ChatSubmission
         | ChatPersistence
         | ChatSkills
+        | ChatCollaboration
         | HistoryList
         | ChatActivity
         | Notifications

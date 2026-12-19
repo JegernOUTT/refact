@@ -8,6 +8,7 @@ use crate::chat::handlers::instant_settings::{
     published_caps, verify_session_locked, PinnedOrdinary, SendPin,
 };
 use crate::chat::{browser_decisions, delivery, session, trajectories, types};
+use crate::chat::collaboration::history::{EditLock, HistoryEdit};
 use crate::ext::hooks::HookEvent;
 use crate::ext::hooks_runner::{
     ControlVerdict, HookPayload, PromptHookCaptureError, PromptHookCheck, PromptHookView,
@@ -1036,9 +1037,16 @@ async fn handle_retry_from_index(
 ) -> QueueCommandOutcome {
     let app = context.app.clone();
     let session_arc = context.session_arc.clone();
+    let anchors = match lock_history_for_edit(context).await {
+        Ok(anchors) => anchors,
+        Err(error) => {
+            reject_guard(&mut *session_arc.lock().await, &context.request_id, error);
+            return QueueCommandOutcome::Continue;
+        }
+    };
     let mut session = session_arc.lock().await;
     let guarded = is_guarded_retry(&retry);
-    let mut pin = if guarded {
+    if guarded {
         if guarded_retry_blocked_at_dispatch(&session) {
             reject_guard(&mut session, &context.request_id, RETRY_BUSY.into());
             return QueueCommandOutcome::Continue;
@@ -1047,6 +1055,14 @@ async fn handle_retry_from_index(
             reject_guard(&mut session, &context.request_id, error);
             return QueueCommandOutcome::Continue;
         }
+    }
+    if let Some(edit) = HistoryEdit::of(&retry) {
+        if let Err(locked) = anchors.check(&session.messages, &session.thread, &edit) {
+            reject_locked_message(&mut session, &context.request_id, &locked);
+            return QueueCommandOutcome::Continue;
+        }
+    }
+    let mut pin = if guarded {
         latch_command_turn_origin(&mut session, &context.request_id, &retry);
         session.set_runtime_state(SessionState::Idle, None);
         session.drop_turn_settings();
@@ -1120,6 +1136,7 @@ async fn handle_retry_from_index(
         });
     }
     drop(session);
+    drop(anchors);
 
     maybe_save_trajectory_background(app.clone(), session_arc.clone());
     context.release_board_operation().await;
@@ -1693,7 +1710,22 @@ async fn handle_update_message(
 ) -> QueueCommandOutcome {
     let app = context.app.clone();
     let session_arc = context.session_arc.clone();
+    let anchors = match lock_history_for_edit(context).await {
+        Ok(anchors) => anchors,
+        Err(error) => {
+            reject_guard(&mut *session_arc.lock().await, &context.request_id, error);
+            return QueueCommandOutcome::Continue;
+        }
+    };
     let mut session = session_arc.lock().await;
+    let edit = HistoryEdit::Update {
+        message_id: &message_id,
+        regenerate,
+    };
+    if let Err(locked) = anchors.check(&session.messages, &session.thread, &edit) {
+        reject_locked_message(&mut session, &context.request_id, &locked);
+        return QueueCommandOutcome::Continue;
+    }
     let parsed_content = parse_content_with_attachments(&content, &attachments);
     let Some(idx) = session.update_message_with(&message_id, regenerate, |latest| {
         let mut updated_msg = latest.clone();
@@ -1730,6 +1762,7 @@ async fn handle_update_message(
         session.set_runtime_state(SessionState::Idle, None);
         session.reactivate_goal_stopped_by_manual_abort();
         drop(session);
+        drop(anchors);
         maybe_save_trajectory_background(app.clone(), session_arc.clone());
         context.release_board_operation().await;
         let enrichment =
@@ -1749,7 +1782,22 @@ async fn handle_remove_message(
 ) -> QueueCommandOutcome {
     let app = context.app.clone();
     let session_arc = context.session_arc.clone();
+    let anchors = match lock_history_for_edit(context).await {
+        Ok(anchors) => anchors,
+        Err(error) => {
+            reject_guard(&mut *session_arc.lock().await, &context.request_id, error);
+            return QueueCommandOutcome::Continue;
+        }
+    };
     let mut session = session_arc.lock().await;
+    let edit = HistoryEdit::Remove {
+        message_id: &message_id,
+        regenerate,
+    };
+    if let Err(locked) = anchors.check(&session.messages, &session.thread, &edit) {
+        reject_locked_message(&mut session, &context.request_id, &locked);
+        return QueueCommandOutcome::Continue;
+    }
     let Some(idx) = session.remove_message(&message_id) else {
         reject_guard(
             &mut session,
@@ -1766,6 +1814,7 @@ async fn handle_remove_message(
         session.set_runtime_state(SessionState::Idle, None);
         session.reactivate_goal_stopped_by_manual_abort();
         drop(session);
+        drop(anchors);
         maybe_save_trajectory_background(app.clone(), session_arc.clone());
         context.release_board_operation().await;
         let enrichment =
@@ -1784,8 +1833,28 @@ async fn handle_patch_messages(
     context: &QueueCommandContext,
     patch: refact_chat_api::QueuedPatch,
 ) -> QueueCommandOutcome {
+    let anchors = match lock_history_for_edit(context).await {
+        Ok(anchors) => anchors,
+        Err(error) => {
+            let mut session = context.session_arc.lock().await;
+            session.append_error_message_deduped(&format!("chat.patch was not applied: {error}"));
+            reject_guard(&mut session, &context.request_id, error);
+            return QueueCommandOutcome::Continue;
+        }
+    };
     {
         let mut session = context.session_arc.lock().await;
+        let edit = HistoryEdit::Patch {
+            ops: &patch.ops,
+        };
+        if let Err(locked) = anchors.check(&session.messages, &session.thread, &edit) {
+            session.append_error_message_deduped(&format!(
+                "chat.patch was not applied: {}",
+                locked.error()
+            ));
+            reject_locked_message(&mut session, &context.request_id, &locked);
+            return QueueCommandOutcome::Continue;
+        }
         let applied = match crate::wiring::python::hooks() {
             Some(runtime) => runtime.apply_queued_patch(&mut session, &patch),
             None => Err(crate::wiring::python::PYTHON_TOOL_NOT_INSTALLED.to_string()),
@@ -1797,8 +1866,17 @@ async fn handle_patch_messages(
             return QueueCommandOutcome::Continue;
         }
     }
+    drop(anchors);
     maybe_save_trajectory_background(context.app.clone(), context.session_arc.clone());
     QueueCommandOutcome::Finished
+}
+
+/// Takes the chat's history guard and reads its locked messages, before the session lock (see
+/// `collaboration::history` for the lock order). Hold the result from the check through the
+/// history change and drop it before generation starts.
+async fn lock_history_for_edit(context: &QueueCommandContext) -> Result<EditLock, String> {
+    let chat_id = context.session_arc.lock().await.chat_id.clone();
+    EditLock::acquire(&context.app, &chat_id).await
 }
 
 async fn handle_regenerate(
@@ -5390,5 +5468,304 @@ mod recovery_acceptance_regressions {
         assert!(text.contains("last valid"), "{text}");
         drop(session);
         crate::runtime_settings::reset_for_test();
+    }
+}
+
+#[cfg(test)]
+mod anchor_lock_tests {
+    use super::*;
+    use crate::chat::collaboration::history::{self, test_locks, BRANCH_ALTERNATIVE, LOCKED_CODE};
+
+    fn row(id: &str, role: &str, text: &str) -> ChatMessage {
+        ChatMessage {
+            message_id: id.into(),
+            ..ChatMessage::new(role.into(), text.into())
+        }
+    }
+
+    fn rows() -> Vec<ChatMessage> {
+        vec![
+            row("sys", "system", "test system"),
+            row("u1", "user", "first"),
+            row("a1", "assistant", "answer"),
+            row("u2", "user", "second"),
+            row("a2", "assistant", "second answer"),
+        ]
+    }
+
+    async fn context(name: &str, locked: &[&str]) -> (QueueCommandContext, String) {
+        let chat_id = format!("{name}-{}", uuid::Uuid::new_v4());
+        let app = AppState::from_gcx(crate::global_context::tests::make_test_gcx().await).await;
+        let mut session = ChatSession::new(chat_id.clone());
+        session.thread.mode = "chat".into();
+        session.thread.include_project_info = false;
+        session.thread.auto_enrichment_enabled = Some(false);
+        for message in rows() {
+            session.add_message(message);
+        }
+        // An accepted edit stops before generation.
+        session.user_interrupt_flag.store(true, Ordering::SeqCst);
+        test_locks::set(&chat_id, locked.iter().copied());
+        let session_arc = Arc::new(AMutex::new(session));
+        app.chat
+            .sessions
+            .write()
+            .await
+            .insert(chat_id.clone(), session_arc.clone());
+        (
+            QueueCommandContext::for_test(app, session_arc, "anchor-edit"),
+            chat_id,
+        )
+    }
+
+    async fn history(context: &QueueCommandContext) -> serde_json::Value {
+        serde_json::to_value(&context.session_arc.lock().await.messages).unwrap()
+    }
+
+    /// The refusal of the last command; panics if anything rewrote history first.
+    fn refusal(events: &mut tokio::sync::broadcast::Receiver<Arc<String>>) -> serde_json::Value {
+        let mut refused = None;
+        while let Ok(raw) = events.try_recv() {
+            match serde_json::from_str::<EventEnvelope>(&raw).unwrap().event {
+                ChatEvent::Ack {
+                    accepted: false,
+                    result: Some(result),
+                    ..
+                } => refused = Some(result),
+                ChatEvent::MessagesTruncated {
+                    ..
+                }
+                | ChatEvent::MessageRemoved {
+                    ..
+                }
+                | ChatEvent::MessageUpdated {
+                    ..
+                } => panic!("a refused edit changed history"),
+                _ => {}
+            }
+        }
+        refused.expect("the command was refused")
+    }
+
+    fn retry(index: usize, guard: Option<(&str, String)>) -> ChatCommand {
+        ChatCommand::RetryFromIndex {
+            index,
+            content: serde_json::json!("retried"),
+            attachments: vec![],
+            expected_message_id: guard.as_ref().map(|(id, _)| id.to_string()),
+            expected_settings_revision: guard.map(|(_, revision)| revision),
+        }
+    }
+
+    #[tokio::test]
+    async fn retry_from_an_older_message_is_refused_before_any_change() {
+        let (context, _) = context("anchor-retry", &["a2"]).await;
+        let (mut events, before, revision) = {
+            let session = context.session_arc.lock().await;
+            (
+                session.subscribe(),
+                serde_json::to_value(&session.messages).unwrap(),
+                String::from(session.settings_revision()),
+            )
+        };
+        for command in [retry(1, None), retry(1, Some(("u1", revision)))] {
+            let outcome = handle_retry_from_index(&context, command).await;
+            assert!(matches!(outcome, QueueCommandOutcome::Continue));
+            let refused = refusal(&mut events);
+            assert_eq!(refused["code"], LOCKED_CODE);
+            assert_eq!(refused["message_id"], "a2");
+            assert_eq!(refused["alternative"], BRANCH_ALTERNATIVE);
+            assert!(refused["error"]
+                .as_str()
+                .unwrap()
+                .contains("Branch from here"));
+        }
+        let session = context.session_arc.lock().await;
+        assert_eq!(serde_json::to_value(&session.messages).unwrap(), before);
+        assert!(session.settings.lock().unwrap().turn_settings.is_none());
+    }
+
+    #[tokio::test]
+    async fn retry_after_the_anchor_still_rewinds() {
+        let (context, _) = context("anchor-retry-later", &["a1"]).await;
+        handle_retry_from_index(&context, retry(3, None)).await;
+        let session = context.session_arc.lock().await;
+        let ids: Vec<_> = session
+            .messages
+            .iter()
+            .map(|m| m.message_id.as_str())
+            .collect();
+        assert_eq!(&ids[..3], ["sys", "u1", "a1"]);
+        assert_eq!(session.messages.len(), 4);
+        assert_eq!(session.messages[3].content.content_text_only(), "retried");
+    }
+
+    #[tokio::test]
+    async fn edits_and_removals_keep_locked_rows_and_allow_unrelated_changes() {
+        let (context, _) = context("anchor-edit", &["a1"]).await;
+        let mut events = context.session_arc.lock().await.subscribe();
+        let before = history(&context).await;
+        let text = || serde_json::json!("rewritten");
+        let mut refused = |outcome: QueueCommandOutcome, action: &str| {
+            assert!(matches!(outcome, QueueCommandOutcome::Continue));
+            let refused = refusal(&mut events);
+            assert_eq!(refused["message_id"], "a1");
+            assert!(
+                refused["error"].as_str().unwrap().contains(action),
+                "{refused}"
+            );
+        };
+        refused(
+            handle_update_message(&context, "a1".into(), text(), vec![], false).await,
+            "edited",
+        );
+        refused(
+            handle_update_message(&context, "u1".into(), text(), vec![], true).await,
+            "rewinding",
+        );
+        refused(
+            handle_remove_message(&context, "a1".into(), false).await,
+            "deleted",
+        );
+        refused(
+            handle_remove_message(&context, "u1".into(), true).await,
+            "rewinding",
+        );
+        assert_eq!(history(&context).await, before);
+
+        assert!(matches!(
+            handle_update_message(&context, "u2".into(), text(), vec![], false).await,
+            QueueCommandOutcome::Finished
+        ));
+        assert!(matches!(
+            handle_remove_message(&context, "a2".into(), false).await,
+            QueueCommandOutcome::Finished
+        ));
+        let session = context.session_arc.lock().await;
+        let ids: Vec<_> = session
+            .messages
+            .iter()
+            .map(|m| m.message_id.as_str())
+            .collect();
+        assert_eq!(ids, ["sys", "u1", "a1", "u2"]);
+        assert_eq!(session.messages[2].content.content_text_only(), "answer");
+        assert_eq!(session.messages[3].content.content_text_only(), "rewritten");
+    }
+
+    #[tokio::test]
+    async fn chat_patch_of_a_locked_message_is_refused_and_shown() {
+        let (context, _) = context("anchor-patch", &["a1"]).await;
+        let before = history(&context).await;
+        let patch = refact_chat_api::QueuedPatch {
+            ops: vec![serde_json::json!({"op":"edit","message_id":"a1","text":"rewritten"})],
+            prefix: String::new(),
+            tail: 0,
+            turn_at_ms: 0,
+            boundary: None,
+            items: String::new(),
+        };
+        let outcome = handle_patch_messages(&context, patch).await;
+        assert!(matches!(outcome, QueueCommandOutcome::Continue));
+        let session = context.session_arc.lock().await;
+        assert_eq!(
+            serde_json::to_value(&session.messages[..5]).unwrap(),
+            before
+        );
+        let notice = session.messages.last().unwrap().content.content_text_only();
+        assert!(
+            notice.contains("chat.patch was not applied") && notice.contains("Message a1"),
+            "{notice}"
+        );
+    }
+
+    #[tokio::test]
+    async fn an_unreadable_store_refuses_destructive_edits() {
+        let (context, chat_id) = context("anchor-store-down", &[]).await;
+        test_locks::fail(&chat_id, "store offline");
+        let mut events = context.session_arc.lock().await.subscribe();
+        let before = history(&context).await;
+        let outcome = handle_remove_message(&context, "a2".into(), false).await;
+        assert!(matches!(outcome, QueueCommandOutcome::Continue));
+        let refused = refusal(&mut events);
+        assert!(refused["error"].as_str().unwrap().contains("store offline"));
+        assert_eq!(history(&context).await, before);
+    }
+
+    #[tokio::test]
+    async fn a_first_reply_holding_the_guard_wins_over_a_concurrent_rewind() {
+        let (context, chat_id) = context("anchor-race-reply", &[]).await;
+        let before = history(&context).await;
+        let store = history::guard(&chat_id).await;
+        let mut rewind = Box::pin(handle_retry_from_index(&context, retry(1, None)));
+        assert!(futures::poll!(&mut rewind).is_pending());
+        assert_eq!(
+            history(&context).await,
+            before,
+            "the rewind waits for the reply"
+        );
+        test_locks::set(&chat_id, ["a1"]);
+        drop(store);
+        assert!(matches!(rewind.await, QueueCommandOutcome::Continue));
+        assert_eq!(history(&context).await, before);
+    }
+
+    #[tokio::test]
+    async fn an_edit_that_wins_makes_the_first_reply_stale() {
+        let (context, chat_id) = context("anchor-race-edit", &[]).await;
+        assert!(matches!(
+            handle_remove_message(&context, "a2".into(), false).await,
+            QueueCommandOutcome::Finished
+        ));
+        let _store = history::guard(&chat_id).await;
+        let error = history::validate_anchor(&context.app, &chat_id, "a2")
+            .await
+            .unwrap_err();
+        assert!(error.is_stale(), "{error}");
+    }
+
+    #[tokio::test]
+    async fn branching_from_a_locked_message_stays_available() {
+        let dir = tempfile::tempdir().unwrap();
+        let gcx = crate::global_context::tests::make_test_gcx_with_dirs(
+            dir.path().join("cache"),
+            dir.path().join("config"),
+        )
+        .await;
+        gcx.documents_state
+            .workspace_folders
+            .lock()
+            .unwrap()
+            .push(dir.path().to_path_buf());
+        let app = AppState::from_gcx(gcx).await;
+        let source_id = format!("anchor-branch-source-{}", uuid::Uuid::new_v4());
+        let destination_id = format!("anchor-branch-destination-{}", uuid::Uuid::new_v4());
+        test_locks::set(&source_id, ["a1"]);
+        test_locks::set(&destination_id, Vec::<String>::new());
+        let source = Arc::new(AMutex::new(ChatSession::new(source_id.clone())));
+        for message in rows() {
+            source.lock().await.add_message(message);
+        }
+        let destination = Arc::new(AMutex::new(ChatSession::new(destination_id.clone())));
+        {
+            let mut sessions = app.chat.sessions.write().await;
+            sessions.insert(source_id.clone(), source.clone());
+            sessions.insert(destination_id.clone(), destination.clone());
+        }
+        let before = serde_json::to_value(&source.lock().await.messages).unwrap();
+        let context = QueueCommandContext::for_test(app, destination.clone(), "anchor-branch");
+        let outcome = handle_branch_from_chat(&context, source_id, "a1".into(), None).await;
+        assert!(matches!(outcome, QueueCommandOutcome::Finished));
+        let copied: Vec<_> = destination
+            .lock()
+            .await
+            .messages
+            .iter()
+            .map(|m| m.content.content_text_only())
+            .collect();
+        assert_eq!(&copied[..3], ["test system", "first", "answer"]);
+        assert_eq!(
+            serde_json::to_value(&source.lock().await.messages).unwrap(),
+            before
+        );
     }
 }

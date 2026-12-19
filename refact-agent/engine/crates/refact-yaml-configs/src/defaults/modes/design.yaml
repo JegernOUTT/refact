@@ -1,4 +1,4 @@
-schema_version: 37
+schema_version: 38
 id: design
 title: Design
 description: Evidence-driven UI implementation using the live design system and browser measurements
@@ -35,6 +35,13 @@ tools:
   - app_inspect
   - app_screenshot
   - set_trajectory_label
+  - list_threads
+  - read_thread
+  - add_reaction
+  - remove_reaction
+  - list_decisions
+  - read_decision
+  - propose_decision
   - design_system
   - ui_probe
   - mark_elements
@@ -128,3 +135,17 @@ tool_confirm:
       action: auto
     - match: "agent_peer_grant"
       action: ask
+    - match: "list_threads"
+      action: auto
+    - match: "read_thread"
+      action: auto
+    - match: "add_reaction"
+      action: auto
+    - match: "remove_reaction"
+      action: auto
+    - match: "list_decisions"
+      action: auto
+    - match: "read_decision"
+      action: auto
+    - match: "propose_decision"
+      action: auto

@@ -390,6 +390,13 @@ impl LanguageServer for LspBackend {
         .collect::<Vec<_>>();
         release_workspace_leases(&self.gcx, &dropped);
         drop(lease_change);
+        if changed && !folders.is_empty() {
+            crate::recover_collaboration_runs(
+                &crate::app_state::AppState::from_gcx(self.gcx.clone()).await,
+                "LSP initialize",
+            )
+            .await;
+        }
 
         if changed {
             let gcx_clone = self.gcx.clone();
@@ -577,6 +584,13 @@ impl LanguageServer for LspBackend {
         };
         release_workspace_leases(&self.gcx, &removed);
         drop(lease_change);
+        if changed && !added.is_empty() {
+            crate::recover_collaboration_runs(
+                &crate::app_state::AppState::from_gcx(self.gcx.clone()).await,
+                "LSP workspace folders",
+            )
+            .await;
+        }
         if changed {
             files_in_workspace::on_workspaces_init(self.gcx.clone()).await;
             notify_workspace_changed(&self.gcx).await;
@@ -1048,6 +1062,80 @@ mod tests {
             .read()
             .unwrap()
             .project_paths
+            .is_empty());
+        notifications.abort();
+    }
+
+    /// An IDE that connects after startup brings its own roots: thread runs an earlier engine
+    /// left there are recovered once the roots are accepted, and only when new roots arrive.
+    #[tokio::test]
+    #[serial_test::serial(daemon)]
+    async fn late_ide_roots_recover_thread_runs_when_new_roots_are_accepted() {
+        use futures::StreamExt;
+
+        let _locks = LspLocksDirGuard::set();
+        let gcx = make_lease_test_gcx(false).await;
+        let first = tempfile::tempdir().unwrap();
+        let second = tempfile::tempdir().unwrap();
+        let folder = |dir: &tempfile::TempDir, name: &str| WorkspaceFolder {
+            uri: Url::from_directory_path(dir.path()).unwrap(),
+            name: name.into(),
+        };
+        let (service, mut socket) = LspService::new(|client| LspBackend {
+            gcx: gcx.clone(),
+            client,
+            transport: LspTransport::Stdio,
+        });
+        let notifications = tokio::spawn(async move { while socket.next().await.is_some() {} });
+        let backend = service.inner();
+        let origins = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let initialize = |folders: Vec<WorkspaceFolder>| InitializeParams {
+            workspace_folders: Some(folders),
+            ..Default::default()
+        };
+        let change = |added: Vec<WorkspaceFolder>, removed: Vec<WorkspaceFolder>| {
+            DidChangeWorkspaceFoldersParams {
+                event: WorkspaceFoldersChangeEvent {
+                    added,
+                    removed,
+                },
+            }
+        };
+        crate::RECOVERY_ORIGINS
+            .scope(origins.clone(), async {
+                backend
+                    .initialize(initialize(vec![folder(&first, "first")]))
+                    .await
+                    .unwrap();
+                assert_eq!(*origins.lock().unwrap(), ["LSP initialize"]);
+                // A second client with the same roots changes nothing to recover.
+                backend
+                    .initialize(initialize(vec![folder(&first, "first")]))
+                    .await
+                    .unwrap();
+                backend
+                    .did_change_workspace_folders(change(vec![folder(&second, "second")], vec![]))
+                    .await;
+                assert_eq!(
+                    *origins.lock().unwrap(),
+                    ["LSP initialize", "LSP workspace folders"]
+                );
+                // Removing a root or clearing every root brings no project to recover.
+                backend
+                    .did_change_workspace_folders(change(vec![], vec![folder(&second, "second")]))
+                    .await;
+                backend.initialize(initialize(vec![])).await.unwrap();
+            })
+            .await;
+        assert_eq!(
+            *origins.lock().unwrap(),
+            ["LSP initialize", "LSP workspace folders"]
+        );
+        assert!(gcx
+            .documents_state
+            .workspace_folders
+            .lock()
+            .unwrap()
             .is_empty());
         notifications.abort();
     }

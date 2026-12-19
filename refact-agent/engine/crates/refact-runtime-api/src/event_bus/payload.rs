@@ -240,6 +240,18 @@ pub struct ActiveSkillSummary {
     pub origin: refact_chat_api::SkillActivationOrigin,
 }
 
+/// `chat.collaboration` is an invalidation lane: it never carries thread content, actors or inbox
+/// recipients. A subscriber refetches the authorized collaboration snapshot over HTTP.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ChatCollaborationPayload {
+    /// The latest collaboration revision this worker observed for the chat; `None` before the
+    /// lane saw its first change.
+    pub revision: Option<u64>,
+    /// Presence-only invalidations of this lane. Presence can repeat a revision.
+    pub presence: u64,
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct HistoryPagination {
     pub next_cursor: Option<String>,
@@ -307,4 +319,33 @@ pub struct QuotaRefreshRequest {
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
 pub struct QuotaRefreshAck {
     pub accepted: bool,
+}
+
+#[cfg(test)]
+mod tests {
+    use serde_json::{from_value, json, to_value};
+
+    use super::ChatCollaborationPayload;
+
+    #[test]
+    fn collaboration_invalidation_has_only_revision_and_presence() {
+        let payload = ChatCollaborationPayload {
+            revision: Some(7),
+            presence: 2,
+        };
+        assert_eq!(
+            to_value(payload).unwrap(),
+            json!({"revision": 7, "presence": 2})
+        );
+        assert_eq!(
+            to_value(ChatCollaborationPayload::default()).unwrap(),
+            json!({"revision": null, "presence": 0})
+        );
+        for leaked in [
+            json!({"revision": 1, "presence": 0, "inbox_accounts": ["acct"]}),
+            json!({"revision": 1, "presence": 0, "body": "secret"}),
+        ] {
+            assert!(from_value::<ChatCollaborationPayload>(leaked).is_err());
+        }
+    }
 }

@@ -436,6 +436,7 @@ fn authorize(
                     | Topic::ChatSubmission
                     | Topic::ChatPersistence
                     | Topic::ChatSkills
+                    | Topic::ChatCollaboration
                     | Topic::ChatActivity
                     | Topic::HistoryList
                     | Topic::Notifications
