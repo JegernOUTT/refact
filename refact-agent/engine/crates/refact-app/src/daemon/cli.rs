@@ -4020,17 +4020,11 @@ mod tests {
         })
         .await;
         assert_eq!(ids(&applied, "forgotten"), vec![gone.clone()]);
-        let listed = tokio::time::timeout(Duration::from_secs(10), async {
-            loop {
-                let listed = ids(&projects(ProjectsCommand::List).await, "projects");
-                if !listed.contains(&gone) {
-                    break listed;
-                }
-                tokio::time::sleep(Duration::from_millis(50)).await;
-            }
-        })
-        .await
-        .expect("the forgotten project must leave the published registry");
+        let listed = ids(&projects(ProjectsCommand::List).await, "projects");
+        assert!(
+            !listed.contains(&gone),
+            "the next listing must not serve the pre-prune registry"
+        );
         assert!(listed.contains(&kept));
 
         shutdown_test_daemon(&info, task).await;

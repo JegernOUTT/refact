@@ -17,6 +17,7 @@ import com.intellij.openapi.keymap.KeymapManager
 import com.intellij.openapi.keymap.KeymapUtil
 import com.intellij.openapi.project.Project
 import com.intellij.openapi.util.SystemInfo
+import com.intellij.openapi.util.registry.Registry
 import com.intellij.ui.jcef.JBCefBrowser
 import com.intellij.ui.jcef.JBCefBrowserBase
 import com.intellij.ui.jcef.JBCefClient
@@ -78,6 +79,9 @@ internal enum class ChatStartupMode {
     BOOTSTRAP,
     DAEMON_GUI,
 }
+
+private const val OSR_FRAME_RATE_REGISTRY_KEY = "ide.browser.jcef.osr.framerate"
+private const val DEFAULT_OSR_FRAME_RATE = 120
 
 internal fun canonicalizeDaemonGuiUrl(rawUrl: String?): String? {
     if (rawUrl.isNullOrBlank()) return null
@@ -795,7 +799,10 @@ class ChatWebView(
 
     private fun setupPlatformSpecificFeatures(): JComponent {
         val resultComponent = if (useOffscreenRendering) {
-            osrRenderer = OSRRenderer(targetFps = 30)
+            osrRenderer = OSRRenderer(targetFps = Registry.intValue(OSR_FRAME_RATE_REGISTRY_KEY, DEFAULT_OSR_FRAME_RATE)) { fps ->
+                runCatching { cefBrowser.setWindowlessFrameRate(fps) }
+                    .onFailure { logger.warn("Could not set OSR frame rate to $fps", it) }
+            }
             val browserComponent = jbcefBrowser.component
             osrRenderer!!.attach(browserComponent)
             browserComponent

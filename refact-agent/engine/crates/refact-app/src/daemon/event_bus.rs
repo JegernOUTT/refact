@@ -1225,6 +1225,15 @@ pub(super) fn start_local_sources(state: Arc<DaemonState>, port: u16) {
                 .iter()
                 .filter_map(|(part, key)| (*part == Partition::Daemon).then_some(key.topic))
                 .collect();
+            let unwatched: Vec<_> = cached
+                .keys()
+                .filter(|topic| !topics.contains(*topic))
+                .copied()
+                .collect();
+            for topic in unwatched {
+                cached.remove(&topic);
+                hub.forget(Partition::Daemon, &local_key(topic));
+            }
             for topic in topics {
                 let value = match topic {
                     Topic::DaemonIdentity => continue,
