@@ -165,6 +165,153 @@ mod tests {
                 .seq,
             seq
         );
+        let run = |revision| crate::scheduler::automation_api::ControlRequest {
+            operation: crate::scheduler::automation_api::DesiredControl::RunWithReceipt,
+            expected_catalog_revision: catalog.revision,
+            expected_revision: revision,
+        };
+        let receipt =
+            crate::scheduler::automation_api::control(&host.generic, &definition.id, run(1))
+                .await
+                .unwrap();
+        assert_eq!(receipt["definition_id"], "collector_bridge");
+        assert_eq!(receipt["outcome"], json!({"kind":"collect","state":"data"}));
+        assert!(receipt["run_id"].as_str().is_some_and(|id| !id.is_empty()));
+        assert!(receipt.get("data").is_none());
+        assert!(
+            crate::scheduler::automation_api::control(&host.generic, &definition.id, run(2))
+                .await
+                .unwrap_err()
+                .contains("conflict")
+        );
+        host.generic
+            .revoke_exact(&definition.id, catalog.revision, 1)
+            .await
+            .unwrap();
+        assert!(
+            crate::scheduler::automation_api::control(&host.generic, &definition.id, run(1))
+                .await
+                .unwrap_err()
+                .contains("conflict")
+        );
+        crate::apps::runtimes(&gcx).shutdown().await;
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn test_explorer_command_receipt_is_separate_from_the_granted_report() {
+        use crate::scheduler::automation_api::{control, ControlRequest, DesiredControl};
+        let temp = crate::test_paths::tempdir();
+        let gcx = crate::global_context::tests::make_test_gcx().await;
+        *gcx.documents_state.workspace_folders.lock().unwrap() = vec![temp.path().to_path_buf()];
+        let host = crate::apps::runtimes(&gcx)
+            .get(temp.path().into(), gcx.clone())
+            .await
+            .unwrap();
+        let explorer =
+            refact_apps_core::test_explorer_manifest(uuid::Uuid::new_v4(), "Tests").unwrap();
+        let app_id = explorer.app_id.to_string();
+        host.automation
+            .configure(&app_id, "1".into(), explorer.sources)
+            .await
+            .unwrap();
+        host.automation
+            .set_demand(&app_id, "results", "view", true)
+            .await
+            .unwrap();
+        host.automation
+            .set_grant(&app_id, "results", true)
+            .await
+            .unwrap();
+        let report = json!([{"id":"cart", "name":"checkout", "status":"failed"}]);
+        let command = |id: &str, argv: Value| -> refact_scheduler_core::automation::Definition {
+            serde_json::from_value(json!({
+                "schema_version":1,"id":id,"revision":1,"owner":{"kind":"project"},
+                "description":"report fixture","enabled":true,
+                "trigger":{"kind":"schedule","schedule":{"kind":"manual"}},
+                "action":{"kind":"legacy","action":{"kind":"command","argv":argv,"timeout_secs":10}},
+                "deliveries":[{"id":"report","channel":"tests.results"}],
+                "lifecycle":{"kind":"on_demand"},
+                "policy":{"idempotent":false,"max_pending_events":16,"max_event_bytes":8192}
+            })).unwrap()
+        };
+        let catalog = host
+            .generic
+            .save(
+                0,
+                vec![
+                    command("tests.run", json!(["printf", "%s", report.to_string()])),
+                    command("failing", json!(["sh", "-c", "echo private >&2; exit 7"])),
+                    command("raw", json!(["sh", "-c", "exit 7"])),
+                ],
+            )
+            .await
+            .unwrap();
+        let run = |operation| ControlRequest {
+            operation,
+            expected_catalog_revision: catalog.revision,
+            expected_revision: 1,
+        };
+        assert!(control(
+            &host.generic,
+            "tests.run",
+            run(DesiredControl::RunWithReceipt)
+        )
+        .await
+        .is_err());
+        for d in &catalog.definitions {
+            host.generic
+                .apply_exact(&d.id, catalog.revision, 1, &d.security_digest().unwrap())
+                .await
+                .unwrap();
+        }
+        let receipt = control(
+            &host.generic,
+            "tests.run",
+            run(DesiredControl::RunWithReceipt),
+        )
+        .await
+        .unwrap();
+        let run_id = uuid::Uuid::parse_str(receipt["run_id"].as_str().unwrap()).unwrap();
+        assert_eq!(
+            receipt,
+            json!({"definition_id":"tests.run", "catalog_revision":catalog.revision,
+            "revision":1, "run_id":run_id, "outcome":{"kind":"command", "exit_code":0}})
+        );
+        host.generic.drain_deliveries().await.unwrap();
+        let snapshot = host.automation.snapshot(&app_id).await;
+        let delivered = snapshot.iter().find(|s| s.source_id == "results").unwrap();
+        let envelope = delivered.data.as_ref().unwrap();
+        assert_eq!(envelope["channel"], "tests.results");
+        assert_eq!(envelope["provenance"]["namespace"], "project_automation");
+        assert_eq!(envelope["provenance"]["producer"], "tests.run");
+        assert_eq!(envelope["data"]["stdout"], report.to_string());
+        let raw = control(&host.generic, "raw", run(DesiredControl::RunNow))
+            .await
+            .unwrap_err();
+        assert!(raw.contains("command exited with code 7"), "{raw}");
+        let failure = control(
+            &host.generic,
+            "failing",
+            run(DesiredControl::RunWithReceipt),
+        )
+        .await
+        .unwrap();
+        let failed_run = uuid::Uuid::parse_str(failure["run_id"].as_str().unwrap()).unwrap();
+        assert_ne!(run_id, failed_run);
+        assert_eq!(
+            failure,
+            json!({"definition_id":"failing", "catalog_revision":catalog.revision,
+            "revision":1, "run_id":failed_run, "outcome":{"kind":"command", "exit_code":7}})
+        );
+        assert_eq!(host.generic.wake().unwrap().pending_delivery, 0);
+        assert!(control(
+            &host.generic,
+            "failing",
+            run(DesiredControl::RunWithReceipt)
+        )
+        .await
+        .is_err());
         crate::apps::runtimes(&gcx).shutdown().await;
     }
 

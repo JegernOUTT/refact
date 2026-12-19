@@ -1,10 +1,14 @@
 import { isRecord } from "../../utils/isRecord";
+import { appUiKitRuntime } from "./appUiKit";
 export const APP_MESSAGE_TYPE = "refact-app";
 export const APP_PROTOCOL_VERSION = 1;
-export const APP_SDK_VERSION = "1.0.0";
+export const APP_SDK_VERSION = "1.1.0";
 export const APP_MAX_CAPTURE_MESSAGE_CHARS = 12_000_000;
 export const APP_MAX_INFLIGHT = 16;
 export const APP_MAX_SEEN_IDS = 4096;
+/** Serialized JSON size of one capability `params` object or subscription options. */
+export const APP_MAX_CAPABILITY_CHARS = 1_048_576;
+export const APP_MAX_AGENT_REQUEST_CHARS = 8192;
 
 export type AppAppearance = "light" | "dark";
 export type AppEnvelopeKind = "request" | "response" | "notification";
@@ -24,6 +28,25 @@ export type AppEnvelope = {
   error?: AppErrorPayload;
 };
 
+export const APP_CAPABILITY_OPS = [
+  "query",
+  "upsert",
+  "delete",
+  "call",
+  "resource",
+  "describe",
+] as const;
+export type AppCapabilityOp = (typeof APP_CAPABILITY_OPS)[number];
+export function isAppCapabilityOp(value: unknown): value is AppCapabilityOp {
+  return (
+    typeof value === "string" &&
+    (APP_CAPABILITY_OPS as readonly string[]).includes(value)
+  );
+}
+export type AppCapabilityRequest = {
+  op: AppCapabilityOp;
+  params: Record<string, unknown>;
+};
 export type AppChildRequestParams = {
   ready: { sdkVersion: string };
   "state.get": Record<string, never>;
@@ -31,6 +54,14 @@ export type AppChildRequestParams = {
   "event.emit": { name: string; payload: unknown };
   "context.stage": { text: string; label?: string };
   "action.request": { name: string; payload: unknown };
+  capability: AppCapabilityRequest;
+  subscribe: {
+    resource: string;
+    options: Record<string, unknown>;
+    intervalMs?: number;
+  };
+  unsubscribe: { subscription: string };
+  "agent.request": { prompt: string; context?: string; label?: string };
 };
 export type AppChildMethod = keyof AppChildRequestParams;
 export const APP_CHILD_METHODS: readonly AppChildMethod[] = [
@@ -40,6 +71,10 @@ export const APP_CHILD_METHODS: readonly AppChildMethod[] = [
   "event.emit",
   "context.stage",
   "action.request",
+  "capability",
+  "subscribe",
+  "unsubscribe",
+  "agent.request",
 ];
 
 export type AppChildRequest = {
@@ -58,10 +93,14 @@ export type AppReadyResult = {
   data?: Record<string, unknown>;
 };
 
+export type AppSubscriptionUpdate =
+  | { type: "data"; data: unknown }
+  | { type: "error" | "end"; error: AppErrorPayload };
 export type AppHostNotificationParams = {
   theme: { appearance: AppAppearance; tokens?: Record<string, string> };
   state: { state: unknown; revision?: number };
   data: { name: string; payload: unknown };
+  subscription: { subscription: string } & AppSubscriptionUpdate;
 };
 export type AppHostNotificationMethod = keyof AppHostNotificationParams;
 
@@ -77,9 +116,60 @@ export type AppHostRequestMethod = keyof AppHostRequestParams;
 export type AppBinding = { channel: string; generation: number };
 
 const NAME_RE = /^[A-Za-z0-9_.:-]{1,128}$/;
+const RESOURCE_RE = /^[A-Za-z0-9_.:/@#-]{1,256}$/;
+const SUBSCRIPTION_RE = /^s[0-9]{1,12}$/;
 const ID_RE = /^[ch][0-9]{1,15}$/;
 const MAX_TEXT = 200_000;
 const MAX_LABEL = 200;
+
+/** A JSON object copy within `maxChars`; non-JSON values are dropped. */
+export function toJsonRecord(
+  value: unknown,
+  maxChars = APP_MAX_CAPABILITY_CHARS,
+): Record<string, unknown> | null {
+  if (value === undefined) return {};
+  if (!isRecord(value)) return null;
+  let json: string;
+  try {
+    json = JSON.stringify(value);
+  } catch {
+    return null;
+  }
+  if (json.length > maxChars) return null;
+  const copy: unknown = JSON.parse(json);
+  return isRecord(copy) ? copy : null;
+}
+
+function sanitizeCapability(p: Record<string, unknown>) {
+  if (!isAppCapabilityOp(p.op)) return null;
+  const op = p.op;
+  const params = toJsonRecord(p.params);
+  if (!params) return null;
+  switch (op) {
+    case "query":
+    case "upsert":
+    case "delete":
+      if (typeof params.dataset !== "string" || !NAME_RE.test(params.dataset))
+        return null;
+      return { op, params };
+    case "call": {
+      if (typeof params.tool !== "string" || !NAME_RE.test(params.tool))
+        return null;
+      const args = toJsonRecord(params.arguments);
+      if (!args) return null;
+      return { op, params: { tool: params.tool, arguments: args } };
+    }
+    case "resource":
+      if (
+        typeof params.resource !== "string" ||
+        !RESOURCE_RE.test(params.resource)
+      )
+        return null;
+      return { op, params };
+    case "describe":
+      return { op, params: {} };
+  }
+}
 
 function isAppError(value: unknown): value is AppErrorPayload {
   return (
@@ -192,6 +282,52 @@ export function sanitizeChildRequest(env: AppEnvelope): AppChildRequest | null {
         method: "action.request",
         params: { name: p.name, payload: p.payload },
       };
+    case "capability": {
+      const params = sanitizeCapability(p);
+      return params && { kind: "request", id, method: "capability", params };
+    }
+    case "subscribe": {
+      if (typeof p.resource !== "string" || !RESOURCE_RE.test(p.resource))
+        return null;
+      const options = toJsonRecord(p.options);
+      if (!options) return null;
+      const params: AppChildRequestParams["subscribe"] = {
+        resource: p.resource,
+        options,
+      };
+      if (p.intervalMs !== undefined) {
+        if (typeof p.intervalMs !== "number" || !Number.isFinite(p.intervalMs))
+          return null;
+        params.intervalMs = p.intervalMs;
+      }
+      return { kind: "request", id, method: "subscribe", params };
+    }
+    case "unsubscribe":
+      if (
+        typeof p.subscription !== "string" ||
+        !SUBSCRIPTION_RE.test(p.subscription)
+      )
+        return null;
+      return {
+        kind: "request",
+        id,
+        method: "unsubscribe",
+        params: { subscription: p.subscription },
+      };
+    case "agent.request": {
+      if (typeof p.prompt !== "string" || p.prompt.trim().length === 0)
+        return null;
+      if (p.context !== undefined && typeof p.context !== "string") return null;
+      const length = p.prompt.length + (p.context ? 2 + p.context.length : 0);
+      if (length > APP_MAX_AGENT_REQUEST_CHARS) return null;
+      const params: AppChildRequestParams["agent.request"] = {
+        prompt: p.prompt,
+      };
+      if (p.context) params.context = p.context;
+      if (typeof p.label === "string")
+        params.label = p.label.slice(0, MAX_LABEL);
+      return { kind: "request", id, method: "agent.request", params };
+    }
     default:
       return null;
   }
@@ -527,10 +663,16 @@ export type AppCaptureRuntime = (
   env: { contextTypes: WeakMap<HTMLCanvasElement, string> },
 ) => Promise<unknown>;
 
-/* Serialized into the sandboxed document; must stay self-contained. */
-export function appSdkRuntime(
+export type AppSubscriptionEvent =
+  | { type: "data"; data: unknown }
+  | { type: "error" | "end"; code: string; message: string };
+
+/* Serialized into the sandboxed document; must stay self-contained. The UI kit
+   is passed in so both parts stay testable; `appSdkRuntime.toString()` binds them. */
+function appSdkRuntimeMain(
   config: AppSdkRuntimeConfig,
   capture: AppCaptureRuntime,
+  createUi: typeof appUiKitRuntime,
 ): void {
   const T = "refact-app";
   const parentWin = window.parent;
@@ -539,6 +681,10 @@ export function appSdkRuntime(
     { resolve: (v: unknown) => void; reject: (e: Error) => void }
   >();
   const listeners = new Map<string, Set<(payload: unknown) => void>>();
+  const subscriptions = new Map<
+    string,
+    (update: AppSubscriptionEvent) => void
+  >();
   const contextTypes = new WeakMap<HTMLCanvasElement, string>();
   let seq = 0;
   let appearance = config.appearance;
@@ -546,6 +692,7 @@ export function appSdkRuntime(
   let stateRevision = -1;
   let stateEpoch = 0;
   let readyPromise: Promise<unknown> | null = null;
+  let features: string[] = [];
 
   const proto = HTMLCanvasElement.prototype;
   // eslint-disable-next-line @typescript-eslint/unbound-method
@@ -700,6 +847,26 @@ export function appSdkRuntime(
         if (typeof params.name === "string") {
           emitLocal("data", { name: params.name, payload: params.payload });
           emitLocal("data:" + params.name, params.payload);
+          if (params.name === "present") emitLocal("present", params.payload);
+        }
+      } else if (d.method === "subscription") {
+        const deliver =
+          typeof params.subscription === "string"
+            ? subscriptions.get(params.subscription)
+            : undefined;
+        if (deliver && params.type === "data")
+          deliver({ type: "data", data: params.data });
+        else if (
+          deliver &&
+          (params.type === "error" || params.type === "end")
+        ) {
+          const e = isObj(params.error) ? params.error : {};
+          deliver({
+            type: params.type,
+            code: typeof e.code === "string" ? e.code : "failed",
+            message:
+              typeof e.message === "string" ? e.message : "subscription failed",
+          });
         }
       }
       return;
@@ -747,12 +914,135 @@ export function appSdkRuntime(
             }
             if ("tokens" in r) applyTokens(r.tokens);
             if ("state" in r) acceptState(r.state, r.revision, epoch);
+            if (Array.isArray(r.features))
+              features = r.features.filter(
+                (f: unknown): f is string => typeof f === "string",
+              );
           }
           return r;
         },
       );
     }
     return readyPromise;
+  };
+
+  const failure = (code: string, message: string) => {
+    const err = new Error(message) as Error & { code?: string };
+    err.code = code;
+    return err;
+  };
+  const attempt = (fn: () => Promise<unknown>): Promise<unknown> => {
+    try {
+      return fn();
+    } catch (err) {
+      return Promise.reject(err);
+    }
+  };
+  const nameOf = (value: unknown, what: string): string => {
+    if (typeof value !== "string" || value.length === 0)
+      throw failure("invalid_request", what + " must be a non-empty string");
+    return value;
+  };
+  const optionsOf = (value: unknown): Record<string, unknown> => {
+    if (value === undefined || value === null) return {};
+    if (!isObj(value))
+      throw failure("invalid_request", "options must be a plain object");
+    return value;
+  };
+  const withKey = (
+    options: Record<string, unknown>,
+    key: string,
+    value: string,
+  ) => {
+    const out: Record<string, unknown> = {};
+    for (const k of Object.keys(options)) out[k] = options[k];
+    out[key] = value;
+    return out;
+  };
+  const capability = (op: string, params: Record<string, unknown>) =>
+    ready().then(() => request("capability", { op, params }));
+  const describe = () => capability("describe", {});
+  const dataset =
+    (op: "query" | "upsert" | "delete") => (name: unknown, options?: unknown) =>
+      attempt(() =>
+        capability(
+          op,
+          withKey(optionsOf(options), "dataset", nameOf(name, "dataset")),
+        ),
+      );
+  const on = (name: string, handler: (payload: unknown) => void) => {
+    let set = listeners.get(name);
+    if (!set) {
+      set = new Set();
+      listeners.set(name, set);
+    }
+    set.add(handler);
+    return () => {
+      set.delete(handler);
+    };
+  };
+  const subscribe = (
+    resource: unknown,
+    options: unknown,
+    handler: (update: AppSubscriptionEvent) => void,
+  ) => {
+    if (typeof handler !== "function")
+      throw failure("invalid_request", "handler must be a function");
+    const opts = optionsOf(options);
+    const rest: Record<string, unknown> = {};
+    for (const k of Object.keys(opts))
+      if (k !== "intervalMs") rest[k] = opts[k];
+    const params: Record<string, unknown> = {
+      resource: nameOf(resource, "resource"),
+      options: rest,
+    };
+    if (typeof opts.intervalMs === "number")
+      params.intervalMs = opts.intervalMs;
+    let id: string | null = null;
+    let closed = false;
+    const deliver = (update: AppSubscriptionEvent) => {
+      if (closed) return;
+      if (update.type === "end") {
+        closed = true;
+        if (id !== null) subscriptions.delete(id);
+      }
+      try {
+        handler(update);
+      } catch (err) {
+        setTimeout(() => {
+          throw err;
+        });
+      }
+    };
+    ready()
+      .then(() => request("subscribe", params))
+      .then((r) => {
+        if (!isObj(r) || typeof r.subscription !== "string")
+          throw failure("invalid_response", "invalid subscription response");
+        id = r.subscription;
+        if (closed) {
+          request("unsubscribe", { subscription: id }).catch(() => undefined);
+          return;
+        }
+        subscriptions.set(id, deliver);
+        if ("data" in r) deliver({ type: "data", data: r.data });
+      })
+      .catch((err: unknown) => {
+        const code =
+          isObj(err) && typeof err.code === "string" ? err.code : "failed";
+        const message =
+          err instanceof Error && err.message
+            ? err.message
+            : "subscription failed";
+        deliver({ type: "end", code, message });
+      });
+    return () => {
+      if (closed) return;
+      closed = true;
+      if (id === null) return;
+      subscriptions.delete(id);
+      request("unsubscribe", { subscription: id }).catch(() => undefined);
+    };
   };
 
   const api = Object.freeze({
@@ -763,6 +1053,9 @@ export function appSdkRuntime(
     },
     get state() {
       return state;
+    },
+    get features() {
+      return features.slice();
     },
     getState: () =>
       ready().then(() => {
@@ -796,17 +1089,48 @@ export function appSdkRuntime(
       ),
     requestAction: (name: string, payload?: unknown) =>
       ready().then(() => request("action.request", { name, payload })),
-    on: (name: string, handler: (payload: unknown) => void) => {
-      let set = listeners.get(name);
-      if (!set) {
-        set = new Set();
-        listeners.set(name, set);
-      }
-      set.add(handler);
-      return () => {
-        set.delete(handler);
-      };
-    },
+    describe,
+    data: Object.freeze({
+      query: dataset("query"),
+      upsert: dataset("upsert"),
+      delete: dataset("delete"),
+    }),
+    tools: Object.freeze({
+      list: () =>
+        describe().then((r): unknown[] =>
+          isObj(r) && Array.isArray(r.tools) ? (r.tools as unknown[]) : [],
+        ),
+      call: (name: unknown, args?: unknown) =>
+        attempt(() =>
+          capability("call", {
+            tool: nameOf(name, "tool"),
+            arguments: optionsOf(args),
+          }),
+        ),
+    }),
+    query: (resource: unknown, options?: unknown) =>
+      attempt(() =>
+        capability(
+          "resource",
+          withKey(optionsOf(options), "resource", nameOf(resource, "resource")),
+        ),
+      ),
+    subscribe,
+    agent: Object.freeze({
+      request: (options: unknown) =>
+        attempt(() => {
+          const o = optionsOf(options);
+          const params: Record<string, unknown> = {
+            prompt: nameOf(o.prompt, "prompt"),
+          };
+          if (typeof o.context === "string") params.context = o.context;
+          if (typeof o.label === "string") params.label = o.label;
+          return ready().then(() => request("agent.request", params));
+        }),
+    }),
+    onPresent: (handler: (payload: unknown) => void) => on("present", handler),
+    ui: createUi(document),
+    on,
     off: (name: string, handler: (payload: unknown) => void) => {
       listeners.get(name)?.delete(handler);
     },
@@ -819,3 +1143,19 @@ export function appSdkRuntime(
   });
   void ready().catch(() => undefined);
 }
+
+/* `toString` yields one self-contained source binding the UI kit, which is what
+   `buildAppSdkScript` serializes into the sandboxed document. */
+export const appSdkRuntime = Object.defineProperty(
+  function appSdkRuntime(
+    config: AppSdkRuntimeConfig,
+    capture: AppCaptureRuntime,
+  ): void {
+    appSdkRuntimeMain(config, capture, appUiKitRuntime);
+  },
+  "toString",
+  {
+    value: () =>
+      `function(config,capture){(${appSdkRuntimeMain.toString()})(config,capture,${appUiKitRuntime.toString()});}`,
+  },
+);

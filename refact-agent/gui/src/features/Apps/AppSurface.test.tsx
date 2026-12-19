@@ -288,6 +288,8 @@ function mockApp(
   onCommand?: (command: Record<string, unknown>) => void,
   admitViews = true,
   appId = "board",
+  reply?: (command: Record<string, unknown>, url: URL) => Response | undefined,
+  sources: unknown[] = [],
 ) {
   const bus = surfaceBus(admitViews, appId);
   let activeRevision = "published";
@@ -302,7 +304,7 @@ function mockApp(
         app_id: appId,
         revision: new URL(request.url).searchParams.get("revision"),
         html: "<style>:root{--rf-color-accent:red}</style><p>Board</p>",
-        sources: [],
+        sources,
         state: { revision: 0, value: { count: 3 } },
       });
     }),
@@ -337,6 +339,8 @@ function mockApp(
           revision: activeRevision,
         });
       }
+      const custom = reply?.(command, new URL(request.url));
+      if (custom) return custom;
       if (command.action === "state_get")
         return HttpResponse.json({ revision: 1, value: { fresh: true } });
       return HttpResponse.json([]);
@@ -984,4 +988,569 @@ it("renders catalog and a ready surface without any recurring HTTP for five simu
   } finally {
     server.events.removeListener("request:start", track);
   }
+});
+
+const frameMessages = (post: { mock: { calls: unknown[][] } }) =>
+  post.mock.calls.map(([data]) => data).filter(isAppRecord);
+
+it("brokers capability ops with host-held view credentials and the published revision", async () => {
+  const commands: Record<string, unknown>[] = [];
+  const chats: (string | null)[] = [];
+  const { bus, viewId } = mockApp(
+    (command) => commands.push(command),
+    true,
+    "board",
+    (command, url) => {
+      if (command.action !== "capability") return;
+      chats.push(url.searchParams.get("chat_id"));
+      return command.op === "describe"
+        ? HttpResponse.json({
+            tools: [{ name: "search" }],
+            datasets: [{ name: "builds" }],
+          })
+        : HttpResponse.json({ rows: [{ id: 1 }] });
+    },
+  );
+  render(<AppSurface appId="board" bindingId="binding" chatId="owner" />, {
+    store: startSurface(bus),
+  });
+  const { post, send, response } = await readySurface();
+  expect(await response("c1")).toMatchObject({
+    result: {
+      features: expect.arrayContaining([
+        "data",
+        "tools",
+        "resources",
+        "subscribe",
+        "present",
+        "agent",
+      ]) as unknown,
+    },
+  });
+  send({
+    id: "c2",
+    method: "capability",
+    params: {
+      op: "query",
+      params: { dataset: "builds", limit: 5 },
+      view_token: "forged",
+      view_id: "forged",
+      app_id: "other",
+      expected_revision: "old",
+    },
+  });
+  expect(await response("c2")).toMatchObject({
+    ok: true,
+    result: { rows: [{ id: 1 }] },
+  });
+  send({
+    id: "c3",
+    method: "capability",
+    params: { op: "describe", params: {} },
+  });
+  expect(await response("c3")).toMatchObject({
+    ok: true,
+    result: { tools: [{ name: "search" }], datasets: [{ name: "builds" }] },
+  });
+  expect(commands.filter(({ action }) => action === "capability")).toEqual([
+    {
+      action: "capability",
+      app_id: "board",
+      expected_revision: "published",
+      view_id: viewId(),
+      view_token: "secret-1",
+      binding_id: "binding",
+      op: "query",
+      params: { dataset: "builds", limit: 5 },
+    },
+    {
+      action: "capability",
+      app_id: "board",
+      expected_revision: "published",
+      view_id: viewId(),
+      view_token: "secret-1",
+      binding_id: "binding",
+      op: "describe",
+      params: {},
+    },
+  ]);
+  expect(chats).toEqual(["owner", "owner"]);
+  expect(JSON.stringify(frameMessages(post))).not.toContain("secret-1");
+});
+
+it("keeps resource review outside the frame and binds decisions to the live registration", async () => {
+  const decisions: Record<string, unknown>[] = [];
+  const { bus, viewId } = mockApp(
+    undefined,
+    true,
+    "board",
+    (command) => {
+      if (command.action !== "view_resource") return;
+      decisions.push(command);
+      return HttpResponse.json({
+        resource: command.resource,
+        allowed: command.allow,
+        generation: "uuid",
+      });
+    },
+    [
+      {
+        driver: { type: "internal", topic: "refact.agents" },
+        permissions: [{ type: "internal", topic: "refact.agents" }],
+      },
+      { driver: { type: "internal", topic: "refact.goal" }, permissions: [] },
+    ],
+  );
+  const { user } = render(
+    <AppSurface appId="board" bindingId="binding" chatId="owner" />,
+    { store: startSurface(bus) },
+  );
+  const { send, post, response } = await readySurface();
+  send({
+    id: "c2",
+    method: "view_resource",
+    params: { resource: "agents", allow: true },
+  });
+  expect(await response("c2")).toMatchObject({
+    ok: false,
+    error: { code: "invalid_request" },
+  });
+  await user.click(
+    screen.getByRole("button", { name: "Review chat access (0/1)" }),
+  );
+  expect(screen.queryByText("Allow goal")).toBeNull();
+  expect(decisions).toEqual([]);
+  await user.click(screen.getByRole("button", { name: "Allow agents" }));
+  await user.click(
+    await screen.findByRole("button", { name: "Revoke agents" }),
+  );
+  await screen.findByRole("button", { name: "Allow agents" });
+  expect(decisions).toEqual(
+    [true, false].map((allow) => ({
+      action: "view_resource",
+      resource: "agents",
+      expected_revision: "published",
+      view_id: viewId(),
+      view_token: "secret-1",
+      allow,
+    })),
+  );
+  expect(JSON.stringify(frameMessages(post))).not.toContain("secret-1");
+});
+
+it("ends active subscriptions locally and refuses new reads even if revoke cannot reach the engine", async () => {
+  let queries = 0;
+  const { bus } = mockApp(
+    undefined,
+    true,
+    "board",
+    (command) => {
+      if (command.action === "capability") {
+        queries++;
+        return HttpResponse.json({ data: { items: [] } });
+      }
+      if (command.action !== "view_resource") return;
+      return command.allow
+        ? HttpResponse.json({
+            resource: "agents",
+            allowed: true,
+            generation: "uuid",
+          })
+        : HttpResponse.error();
+    },
+    [
+      {
+        driver: { type: "internal", topic: "refact.agents" },
+        permissions: [{ type: "internal", topic: "refact.agents" }],
+      },
+    ],
+  );
+  const { user } = render(
+    <AppSurface appId="board" bindingId="binding" chatId="owner" />,
+    { store: startSurface(bus) },
+  );
+  const { send, post, response } = await readySurface();
+  await user.click(screen.getByRole("button", { name: /Review chat access/ }));
+  await user.click(screen.getByRole("button", { name: "Allow agents" }));
+  const revoke = await screen.findByRole("button", { name: "Revoke agents" });
+  send({
+    id: "c2",
+    method: "subscribe",
+    params: { resource: "refact.agents" },
+  });
+  expect(await response("c2")).toMatchObject({ ok: true });
+  await user.click(revoke);
+  await screen.findByText(/Access was not confirmed/);
+  expect(frameMessages(post)).toContainEqual(
+    expect.objectContaining({
+      method: "subscription",
+      params: expect.objectContaining({ type: "end" }) as unknown,
+    }),
+  );
+  send({
+    id: "c3",
+    method: "capability",
+    params: { op: "resource", params: { resource: "agents" } },
+  });
+  expect(await response("c3")).toMatchObject({
+    ok: false,
+    error: { code: "denied" },
+  });
+  expect(queries).toBe(1);
+});
+
+it("surfaces broker denials to the frame and in the native surface", async () => {
+  const { bus } = mockApp(undefined, true, "board", (command) =>
+    command.action === "capability"
+      ? HttpResponse.json(
+          { error: "dataset secrets is not approved" },
+          { status: 403 },
+        )
+      : undefined,
+  );
+  render(<AppSurface appId="board" bindingId="binding" chatId="owner" />, {
+    store: startSurface(bus),
+  });
+  const { send, response } = await readySurface();
+  send({
+    id: "c2",
+    method: "capability",
+    params: { op: "query", params: { dataset: "secrets" } },
+  });
+  expect(await response("c2")).toMatchObject({
+    ok: false,
+    error: { code: "denied", message: "dataset secrets is not approved" },
+  });
+  expect(
+    await screen.findByText(
+      "App request denied: dataset secrets is not approved",
+    ),
+  ).toBeInTheDocument();
+});
+
+it("routes recipe replies to native review as proposals and never runs them", async () => {
+  const commands: Record<string, unknown>[] = [];
+  const scheduler: string[] = [];
+  server.use(
+    http.all("*/v1/scheduler/*", ({ request }) => {
+      scheduler.push(`${request.method} ${new URL(request.url).pathname}`);
+      return HttpResponse.json({ detail: "not found" }, { status: 404 });
+    }),
+  );
+  const { bus } = mockApp(
+    (command) => commands.push(command),
+    true,
+    "board",
+    (command) =>
+      command.action === "capability"
+        ? HttpResponse.json({
+            kind: "recipe_request",
+            recipe_id: "nightly-build",
+            arguments: { branch: "main" },
+          })
+        : undefined,
+  );
+  render(<AppSurface appId="board" bindingId="binding" chatId="owner" />, {
+    store: startSurface(bus),
+  });
+  const { frame, send, response } = await readySurface();
+  send({
+    id: "c2",
+    method: "capability",
+    params: {
+      op: "call",
+      params: { tool: "run_recipe", arguments: { branch: "main" } },
+    },
+  });
+  expect(await response("c2")).toMatchObject({
+    ok: true,
+    result: {
+      kind: "recipe_request",
+      recipe_id: "nightly-build",
+      arguments: { branch: "main" },
+      status: "proposed",
+      executed: false,
+    },
+  });
+  expect(
+    await screen.findByRole("button", { name: "Review recipe" }),
+  ).toBeInTheDocument();
+  expect(screen.getByText("nightly-build")).toBeInTheDocument();
+  expect(frame.srcdoc).not.toContain("Review recipe");
+  send({
+    id: "c3",
+    method: "capability",
+    params: {
+      op: "call",
+      params: { tool: "run_recipe", arguments: { branch: "dev" } },
+    },
+  });
+  expect(await response("c3")).toMatchObject({
+    ok: false,
+    error: { code: "busy" },
+  });
+  expect(scheduler.filter((entry) => !entry.startsWith("GET"))).toEqual([]);
+  expect(commands.filter(({ action }) => action === "capability")).toEqual([
+    expect.objectContaining({
+      op: "call",
+      params: { tool: "run_recipe", arguments: { branch: "main" } },
+    }),
+    expect.objectContaining({
+      op: "call",
+      params: { tool: "run_recipe", arguments: { branch: "dev" } },
+    }),
+  ]);
+});
+
+it("routes agent presentation only from tool events and drops malformed payloads", async () => {
+  const { bus } = mockApp();
+  render(<AppSurface appId="board" bindingId="binding" chatId="owner" />, {
+    store: startSurface(bus),
+  });
+  const { post } = await readySurface();
+  const event = (seq: number, data: Record<string, unknown>) => ({
+    generation: "stream",
+    seq,
+    kind: "app_event",
+    data: {
+      app_id: "board",
+      binding_id: "binding",
+      chat_id: "owner",
+      channel: "present",
+      ...data,
+    },
+  });
+  act(() =>
+    bus.pushViews(
+      appViews([
+        event(1, {
+          data: {
+            view: "timeline",
+            selection: { id: 3 },
+            view_token: "never",
+          },
+        }),
+        event(2, { view_id: "other-view", data: { view: "spoofed" } }),
+        event(3, { data: { view: "bad view" } }),
+        event(4, { channel: "update", data: { view: "ignored" } }),
+      ]),
+      "owner",
+    ),
+  );
+  const data = () =>
+    frameMessages(post).filter((message) => message.method === "data");
+  await waitFor(() => expect(data()).toHaveLength(5));
+  expect(
+    data()
+      .map(({ params }) => params)
+      .filter((params) => isAppRecord(params) && params.name === "present"),
+  ).toEqual([
+    { name: "present", payload: { view: "timeline", selection: { id: 3 } } },
+  ]);
+});
+
+it("stages agent requests for the user's review without sending them", async () => {
+  const commands: Record<string, unknown>[] = [];
+  const paths: string[] = [];
+  const track = ({ request }: { request: Request }) =>
+    paths.push(new URL(request.url).pathname);
+  server.events.on("request:start", track);
+  try {
+    const { bus } = mockApp(
+      (command) => commands.push(command),
+      true,
+      "board",
+      (command) =>
+        command.action === "context_stage"
+          ? HttpResponse.json({
+              context_id: "ctx-1",
+              label: command.label,
+              text: command.text,
+              captured_at: "2024-01-01T00:00:00Z",
+              app_id: "board",
+              binding_id: "binding",
+              revision: "published",
+            })
+          : undefined,
+    );
+    const store = startSurface(bus);
+    render(<AppSurface appId="board" bindingId="binding" chatId="owner" />, {
+      store,
+    });
+    const { send, response } = await readySurface();
+    send({
+      id: "c2",
+      method: "agent.request",
+      params: {
+        prompt: "Explain build 42",
+        context: "rows: 3",
+        label: "Builds",
+      },
+    });
+    expect(await response("c2")).toMatchObject({
+      ok: true,
+      result: { staged: true, sent: false },
+    });
+    expect(
+      commands.find(({ action }) => action === "context_stage"),
+    ).toMatchObject({
+      text: "Explain build 42\n\nrows: 3",
+      label: "Builds",
+      view_token: "secret-1",
+    });
+    expect(store.getState().apps.stagedByChat.owner).toEqual([
+      expect.objectContaining({
+        id: "ctx-1",
+        title: "Builds",
+        text: "Explain build 42\n\nrows: 3",
+      }),
+    ]);
+    expect(paths.filter((path) => path.startsWith("/v1/chats"))).toEqual([]);
+  } finally {
+    server.events.removeListener("request:start", track);
+  }
+});
+
+it("refuses agent requests and context from a standalone surface", async () => {
+  const commands: Record<string, unknown>[] = [];
+  const { bus } = mockApp((command) => commands.push(command));
+  render(<AppSurface appId="board" />, { store: startSurface(bus) });
+  const { send, response } = await readySurface();
+  const ready = await response("c1");
+  const features =
+    isAppRecord(ready) && isAppRecord(ready.result)
+      ? ready.result.features
+      : [];
+  expect(features).toContain("data");
+  expect(features).not.toContain("agent");
+  send({ id: "c2", method: "agent.request", params: { prompt: "Help" } });
+  expect(await response("c2")).toMatchObject({
+    ok: false,
+    error: { code: "unsupported" },
+  });
+  expect(commands.some(({ action }) => action === "context_stage")).toBe(false);
+});
+
+it("polls subscriptions through the broker and ends them on denial", async () => {
+  const commands: Record<string, unknown>[] = [];
+  let polls = 0;
+  const { bus } = mockApp(
+    (command) => commands.push(command),
+    true,
+    "board",
+    (command) => {
+      if (command.action !== "capability") return;
+      polls++;
+      return polls === 1
+        ? HttpResponse.json({ clean: true })
+        : HttpResponse.json({ detail: "resource revoked" }, { status: 403 });
+    },
+  );
+  render(<AppSurface appId="board" bindingId="binding" chatId="owner" />, {
+    store: startSurface(bus),
+  });
+  const { post, send, response } = await readySurface();
+  send({
+    id: "c2",
+    method: "subscribe",
+    params: {
+      resource: "git.status",
+      options: { path: "src" },
+      intervalMs: 2000,
+    },
+  });
+  expect(await response("c2")).toMatchObject({
+    ok: true,
+    result: { subscription: "s1", data: { clean: true } },
+  });
+  expect(commands.filter(({ action }) => action === "capability")).toEqual([
+    expect.objectContaining({
+      op: "resource",
+      view_token: "secret-1",
+      params: { path: "src", resource: "git.status" },
+    }),
+  ]);
+  const ends = () =>
+    frameMessages(post)
+      .filter((message) => message.method === "subscription")
+      .map(({ params }) => params);
+  await waitFor(
+    () =>
+      expect(ends()).toEqual([
+        {
+          subscription: "s1",
+          type: "end",
+          error: { code: "denied", message: "resource revoked" },
+        },
+      ]),
+    { timeout: 5000 },
+  );
+  expect(polls).toBe(2);
+  expect(
+    screen.getByText("App request denied: resource revoked"),
+  ).toBeInTheDocument();
+});
+
+it("ends subscriptions when the view is replaced and never fetches with the old token", async () => {
+  const commands: Record<string, unknown>[] = [];
+  const { bus } = mockApp(
+    (command) => commands.push(command),
+    false,
+    "board",
+    (command) =>
+      command.action === "capability"
+        ? HttpResponse.json({ token: command.view_token })
+        : undefined,
+  );
+  const store = startSurface(bus);
+  render(<AppSurface appId="board" />, { store });
+  await waitFor(() => expect(bus.viewInterest()).toBeDefined());
+  act(() => bus.pushViews(emptyViews));
+  const { post, send, response } = await readySurface();
+  send({
+    id: "c2",
+    method: "subscribe",
+    params: { resource: "git.status", intervalMs: 2000 },
+  });
+  expect(await response("c2")).toMatchObject({
+    ok: true,
+    result: { subscription: "s1", data: { token: "secret-1" } },
+  });
+  act(() => bus.close());
+  await waitFor(() => expect(bus.requests).toHaveLength(2));
+  await waitFor(() =>
+    expect(store.getState().eventBus.status).toBe("connected"),
+  );
+  act(() => bus.pushViews(emptyViews));
+  await waitFor(() =>
+    expect(commands).toContainEqual(
+      expect.objectContaining({
+        action: "view_presence",
+        view_token: "secret-2",
+      }),
+    ),
+  );
+  const updates = () =>
+    frameMessages(post)
+      .filter((message) => message.method === "subscription")
+      .map(({ params }) => params);
+  await waitFor(
+    () =>
+      expect(updates()).toEqual([
+        {
+          subscription: "s1",
+          type: "end",
+          error: {
+            code: "view_replaced",
+            message: "The app view was replaced",
+          },
+        },
+      ]),
+    { timeout: 5000 },
+  );
+  expect(
+    commands
+      .filter(({ action }) => action === "capability")
+      .map(({ view_token }) => view_token),
+  ).toEqual(["secret-1"]);
 });

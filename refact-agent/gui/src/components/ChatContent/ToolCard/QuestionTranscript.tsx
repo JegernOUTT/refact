@@ -139,7 +139,19 @@ export interface QuestionTranscriptProps {
   error?: React.ReactNode;
   actions?: React.ReactNode;
   unrecorded?: UnrecordedResultState;
+  /**
+   * The native pending question set this card answers, while it is still
+   * pending. Rendered as data anchors so supervision surfaces can scroll to
+   * the exact prompt a waiting question was delivered to.
+   */
+  pendingQuestion?: PendingQuestionAnchor;
 }
+
+export type PendingQuestionAnchor = {
+  chatId: string;
+  toolCallId: string;
+  askedAtMs: number;
+};
 
 export function QuestionTranscript({
   toolCall,
@@ -150,6 +162,7 @@ export function QuestionTranscript({
   error,
   actions,
   unrecorded,
+  pendingQuestion,
 }: QuestionTranscriptProps) {
   const [liveOpen, setLiveOpen] = useState(true);
   const view = stateView(state, questions.length);
@@ -172,6 +185,11 @@ export function QuestionTranscript({
       className="rf-enter"
       data-status={view.tone}
       data-testid="ask-questions-tool"
+      data-pending-question-chat-id={pendingQuestion?.chatId}
+      data-pending-question-tool-call-id={pendingQuestion?.toolCallId}
+      data-pending-question-asked-at={
+        pendingQuestion ? String(pendingQuestion.askedAtMs) : undefined
+      }
       error={error}
       icon={icon}
       input={input}

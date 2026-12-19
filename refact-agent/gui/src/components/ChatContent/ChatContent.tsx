@@ -93,6 +93,15 @@ import { selectConfig, selectApiKey } from "../../features/Config/configSlice";
 import { ArchivedResults } from "./ArchivedResults";
 import { ShowInTraceContext } from "./ShowInTraceContext";
 import { TrajectoryBar } from "./TrajectoryBar";
+import { AgentGlanceStrip } from "./AgentGlanceStrip";
+import { PresentationScrollAnchor } from "./TranscriptPresentationMenu";
+import type { PreserveScrollAnchor } from "./useChatScrollAnchor";
+import {
+  TranscriptPresentationContext,
+  useTranscriptPresentationPreference,
+  useTranscriptPresentationState,
+  type TranscriptPresentation,
+} from "./transcriptPresentation";
 import { messageTime } from "./trajectoryIndex";
 import { capture, useTrajectoryNavigation } from "./useTrajectoryNavigation";
 import { useChatReadingPosition } from "./useChatReadingPosition";
@@ -278,6 +287,25 @@ export const ChatContent: React.FC<ChatContentProps> = ({
   const [following, setFollowing] = useState(true);
   const reading = useChatReadingPosition(renderChatId, historyStart);
   const { trace, setTrace, sessionKey } = reading;
+  const [presentationMode, setPresentationMode] =
+    useTranscriptPresentationPreference();
+  const presentationState = useTranscriptPresentationState(
+    presentationMode,
+    sessionKey,
+  );
+  const presentationAnchor = useRef<PreserveScrollAnchor | null>(null);
+  const presentation = useMemo(
+    () => ({
+      value: presentationMode,
+      onChange: (mode: TranscriptPresentation) => {
+        const apply = () => setPresentationMode(mode);
+        const preserve = presentationAnchor.current;
+        if (preserve) preserve(apply);
+        else apply();
+      },
+    }),
+    [presentationMode, setPresentationMode],
+  );
   const project = useMemo(
     () => createTranscriptProjection(trace, historyStart),
     [trace, historyStart],
@@ -661,6 +689,7 @@ export const ChatContent: React.FC<ChatContentProps> = ({
   const virtuosoHeader = useMemo(
     () => (
       <Flex direction="column" gap="2">
+        <PresentationScrollAnchor target={presentationAnchor} />
         <ContextRebuildBanner chatId={renderChatId} />
         <PlanBanner threadId={renderChatId} />
       </Flex>
@@ -1167,8 +1196,10 @@ export const ChatContent: React.FC<ChatContentProps> = ({
       nav={navigation}
       terminalAvailable={terminalAvailable}
       partial={historyWindow.partial}
+      presentation={presentation}
     />
   );
+  const glance = <AgentGlanceStrip chatId={renderChatId} />;
   if (
     messages.length === 0 &&
     !hasOlderHistory &&
@@ -1183,6 +1214,7 @@ export const ChatContent: React.FC<ChatContentProps> = ({
         data-element="ChatContent"
       >
         {bar}
+        {glance}
         {!trace && preload}
         {!trace && (
           <Container flexGrow="1" minHeight="0">
@@ -1203,10 +1235,12 @@ export const ChatContent: React.FC<ChatContentProps> = ({
           data-stream-phase={
             isStreaming && !visibleCompression ? phase : undefined
           }
+          data-presentation={trace ? undefined : presentationMode}
           className={styles.chatRoot}
           data-element="ChatContent"
         >
           {bar}
+          {glance}
           {/* Keep the startup row visible even when only the history tail is mounted. */}
           {!trace && preload && (
             <Box px="2" pt="2" pb="1" flexShrink="0">
@@ -1219,35 +1253,41 @@ export const ChatContent: React.FC<ChatContentProps> = ({
             >
               <InlineActivityContext.Provider value={report}>
                 <LatestScript.Provider value={latestScript}>
-                  <VirtualizedChatList
-                    key={`${disclosures.sessionKey}:${
-                      trace ? "trace" : "conversation"
-                    }`}
-                    onLeave={(wrapper) =>
-                      reading.save(
-                        capture(wrapper, chatListItems, trace),
-                        disclosures.values,
-                      )
-                    }
-                    onUserInput={reading.position ? reading.finish : undefined}
-                    jump={reveal?.jump}
-                    items={chatListItems}
-                    hasOlderHistory={hasOlderHistory}
-                    alignToBottom={historyWindow.hasUnloadedOlder}
-                    firstItemIndex={historyWindow.firstItemIndex}
-                    onRangeChanged={historyWindow.onRangeChanged}
-                    onStartReached={historyWindow.onStartReached}
-                    onHistoryEdge={historyWindow.onHistoryEdge}
-                    onItemMeasured={historyWindow.onItemMeasured}
-                    renderItem={renderTranscriptItem}
-                    estimateItemHeight={estimateChatListRowHeight}
-                    initialScrollIndex={initialScrollIndex}
-                    onFollowingChange={setFollowing}
-                    renderFollow={trace ? undefined : renderFollow}
-                    footer={trace ? undefined : virtuosoFooter}
-                    header={trace ? undefined : virtuosoHeader}
-                    isStreaming={isStreaming}
-                  />
+                  <TranscriptPresentationContext.Provider
+                    value={presentationState}
+                  >
+                    <VirtualizedChatList
+                      key={`${disclosures.sessionKey}:${
+                        trace ? "trace" : "conversation"
+                      }`}
+                      onLeave={(wrapper) =>
+                        reading.save(
+                          capture(wrapper, chatListItems, trace),
+                          disclosures.values,
+                        )
+                      }
+                      onUserInput={
+                        reading.position ? reading.finish : undefined
+                      }
+                      jump={reveal?.jump}
+                      items={chatListItems}
+                      hasOlderHistory={hasOlderHistory}
+                      alignToBottom={historyWindow.hasUnloadedOlder}
+                      firstItemIndex={historyWindow.firstItemIndex}
+                      onRangeChanged={historyWindow.onRangeChanged}
+                      onStartReached={historyWindow.onStartReached}
+                      onHistoryEdge={historyWindow.onHistoryEdge}
+                      onItemMeasured={historyWindow.onItemMeasured}
+                      renderItem={renderTranscriptItem}
+                      estimateItemHeight={estimateChatListRowHeight}
+                      initialScrollIndex={initialScrollIndex}
+                      onFollowingChange={setFollowing}
+                      renderFollow={trace ? undefined : renderFollow}
+                      footer={trace ? undefined : virtuosoFooter}
+                      header={trace ? undefined : virtuosoHeader}
+                      isStreaming={isStreaming}
+                    />
+                  </TranscriptPresentationContext.Provider>
                 </LatestScript.Provider>
               </InlineActivityContext.Provider>
             </ShowInTraceContext.Provider>

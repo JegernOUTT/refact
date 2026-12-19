@@ -5,7 +5,16 @@ import {
   useState,
   type RefObject,
 } from "react";
-import { ArrowLeft, ArrowUpRight, Info, RefreshCw, Trash2 } from "lucide-react";
+import {
+  ArrowLeft,
+  ArrowUpRight,
+  Info,
+  PencilRuler,
+  Plus,
+  RefreshCw,
+  Store,
+  Trash2,
+} from "lucide-react";
 import {
   Button,
   IconButton,
@@ -35,6 +44,9 @@ import {
   setDockOpen,
 } from "../Workspace/workspaceSlice";
 import { WORKSPACE_NARROW_QUERY } from "../Workspace/workspaceBreakpoints";
+import { AppStudio, AppStudioCreate } from "./AppStudio";
+import { AppMarketplace } from "./AppMarketplace";
+import { catalogAppFromRecord } from "./appStudioCommands";
 
 type Props = {
   onNavigate: () => void;
@@ -55,7 +67,70 @@ function safeEndpoint(value: unknown): string | undefined {
     return undefined;
   }
 }
-type Selection = { type: "details" | "remove"; app: CatalogApp };
+type Selection =
+  | { type: "details" | "remove" | "studio"; app: CatalogApp }
+  | { type: "create"; template?: string }
+  | { type: "marketplace" };
+const SELECTION_LABEL = {
+  details: "Details",
+  remove: "Remove",
+  studio: "Studio",
+} as const;
+const CREATE_KEY = "studio:create";
+const MARKETPLACE_KEY = "studio:marketplace";
+type Declared = { id: string; description: string; detail?: string };
+/** Declared manifest entries projected by `details`; ids only, never payloads. */
+function declared(
+  manifest: unknown,
+  field: "tools" | "datasets",
+  idKey: "tool_id" | "dataset_id",
+): Declared[] {
+  if (!isAppRecord(manifest) || !Array.isArray(manifest[field])) return [];
+  return (manifest[field] as unknown[]).flatMap((entry) => {
+    if (!isAppRecord(entry) || typeof entry[idKey] !== "string") return [];
+    const operation = isAppRecord(entry.operation) ? entry.operation : {};
+    return [
+      {
+        id: String(entry[idKey]),
+        description:
+          typeof entry.description === "string" ? entry.description : "",
+        ...(typeof operation.type === "string" && {
+          detail: humanizeIdentifier(operation.type),
+        }),
+      },
+    ];
+  });
+}
+function DeclaredSection({
+  label,
+  items,
+  empty,
+}: {
+  label: string;
+  items: Declared[];
+  empty: string;
+}) {
+  return (
+    <section aria-label={label}>
+      <h3>{label}</h3>
+      {items.length ? (
+        <ul>
+          {items.map((item, index) => (
+            <li key={`${item.id}:${index}`}>
+              <strong>{item.id}</strong>
+              {item.detail && <span> · {item.detail}</span>}
+              {item.description.trim() && (
+                <span className={styles.muted}> — {item.description}</span>
+              )}
+            </li>
+          ))}
+        </ul>
+      ) : (
+        <p>{empty}</p>
+      )}
+    </section>
+  );
+}
 
 function AppDetails({
   app,
@@ -161,6 +236,16 @@ function AppDetails({
           <p>No files reported.</p>
         )}
       </section>
+      <DeclaredSection
+        label="Tools"
+        items={declared(record.manifest, "tools", "tool_id")}
+        empty="No tools declared."
+      />
+      <DeclaredSection
+        label="Datasets"
+        items={declared(record.manifest, "datasets", "dataset_id")}
+        empty="No datasets declared."
+      />
       <section aria-label="Connectors">
         <h3>Connectors</h3>
         {connectors.length ? (
@@ -346,10 +431,15 @@ export function AppsCatalog({
   const returnFocus = useRef<{ key: string; removedId?: string }>();
   const closeSelection = (removed = false) => {
     if (selection) {
-      returnFocus.current = {
-        key: `${selection.app.manifest.app_id}:${selection.type}`,
-        removedId: removed ? selection.app.manifest.app_id : undefined,
-      };
+      returnFocus.current =
+        selection.type === "create"
+          ? { key: CREATE_KEY }
+          : selection.type === "marketplace"
+            ? { key: MARKETPLACE_KEY }
+            : {
+                key: `${selection.app.manifest.app_id}:${selection.type}`,
+                removedId: removed ? selection.app.manifest.app_id : undefined,
+              };
     }
     setSelection(undefined);
   };
@@ -409,19 +499,93 @@ export function AppsCatalog({
             />
           </Tooltip>
         )}
+        {!selection && !unavailable && manageApps && (
+          <Tooltip content="Browse published apps and built-in templates">
+            <IconButton
+              ref={(node) => {
+                if (node) actionRefs.current.set(MARKETPLACE_KEY, node);
+                else actionRefs.current.delete(MARKETPLACE_KEY);
+              }}
+              icon={Store}
+              size="sm"
+              aria-label="Browse packages"
+              data-testid="apps-marketplace-open"
+              onClick={() => setSelection({ type: "marketplace" })}
+            />
+          </Tooltip>
+        )}
+        {!selection && !unavailable && manageApps && (
+          <Tooltip content="New app from a template or package">
+            <IconButton
+              ref={(node) => {
+                if (node) actionRefs.current.set(CREATE_KEY, node);
+                else actionRefs.current.delete(CREATE_KEY);
+              }}
+              icon={Plus}
+              size="sm"
+              aria-label="New app"
+              data-testid="apps-studio-new"
+              onClick={() => setSelection({ type: "create" })}
+            />
+          </Tooltip>
+        )}
       </header>
       {selection && (
-        <h3 className={styles.selectionHeading}>{`${
-          selection.type === "details" ? "Details" : "Remove"
-        } — ${selection.app.manifest.name}`}</h3>
+        <h3 className={styles.selectionHeading}>
+          {selection.type === "create"
+            ? "New app"
+            : selection.type === "marketplace"
+              ? "Browse packages"
+              : `${SELECTION_LABEL[selection.type]} — ${
+                  selection.app.manifest.name
+                }`}
+        </h3>
       )}
       {selection ? (
         <div
           key={`${chatId ?? "standalone"}:${selection.type}:${
-            selection.app.manifest.app_id
+            selection.type === "create"
+              ? `new:${selection.template ?? ""}`
+              : selection.type === "marketplace"
+                ? "local"
+                : selection.app.manifest.app_id
           }`}
         >
-          {selection.type === "details" ? (
+          {selection.type === "create" ? (
+            <AppStudioCreate
+              chatId={chatId}
+              existing={apps}
+              initialTemplate={selection.template}
+              onCreated={(record) =>
+                setSelection({
+                  type: "studio",
+                  app: catalogAppFromRecord(record),
+                })
+              }
+            />
+          ) : selection.type === "marketplace" ? (
+            <AppMarketplace
+              apps={apps}
+              chatId={chatId}
+              onUseTemplate={(template) =>
+                setSelection({ type: "create", template: template.id })
+              }
+              onCloned={(record) =>
+                setSelection({
+                  type: "studio",
+                  app: catalogAppFromRecord(record),
+                })
+              }
+            />
+          ) : selection.type === "studio" ? (
+            <AppStudio
+              app={selection.app}
+              latest={apps.find(
+                (app) => app.manifest.app_id === selection.app.manifest.app_id,
+              )}
+              chatId={chatId}
+            />
+          ) : selection.type === "details" ? (
             <AppDetails
               app={selection.app}
               chatId={chatId}
@@ -451,8 +615,8 @@ export function AppsCatalog({
             <p>No published apps yet.</p>
           ) : apps.length === 0 ? (
             <p>
-              No apps yet. Ask your assistant to create a project app, then find
-              it here.
+              No apps yet. Ask your assistant to create a project app, or use
+              New app to start a draft from a template or package.
             </p>
           ) : (
             <ul className={styles.grid} aria-label="Apps">
@@ -523,6 +687,25 @@ export function AppsCatalog({
                             onClick={() =>
                               setSelection({
                                 type: "details",
+                                app: structuredClone(app),
+                              })
+                            }
+                          />
+                        </Tooltip>
+                        <Tooltip content={`Studio for ${app.manifest.name}`}>
+                          <IconButton
+                            ref={(node) => {
+                              const key = `${app.manifest.app_id}:studio`;
+                              if (node) actionRefs.current.set(key, node);
+                              else actionRefs.current.delete(key);
+                            }}
+                            icon={PencilRuler}
+                            size="sm"
+                            aria-label={`Studio for ${app.manifest.name}`}
+                            data-testid="apps-studio-open"
+                            onClick={() =>
+                              setSelection({
+                                type: "studio",
                                 app: structuredClone(app),
                               })
                             }

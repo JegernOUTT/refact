@@ -24,6 +24,20 @@ pub async fn known_privacy_paths(
         .chain(bundle.files.keys())
         .map(|f| dir.join(f))
         .collect();
+    let scope = binding_id
+        .map(|binding_id| refact_apps_core::DatasetScope::Binding {
+            binding_id,
+        })
+        .unwrap_or(refact_apps_core::DatasetScope::Standalone);
+    for dataset in &bundle.manifest.datasets {
+        paths.push(
+            dir.join(".local")
+                .join(refact_apps_core::dataset_document_path(
+                    &scope,
+                    &dataset.dataset_id,
+                )?),
+        );
+    }
     paths.push(dir.join(".local/state/shared.json"));
     paths.push(dir.join(".local/state/standalone.json"));
     if let Some(binding_id) = binding_id {

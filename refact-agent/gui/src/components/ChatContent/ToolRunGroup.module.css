@@ -184,3 +184,44 @@
 .member [data-assistant-lead] {
   margin-bottom: 0;
 }
+
+.hiddenToggle {
+  display: inline-flex;
+  align-items: center;
+  gap: var(--rf-space-1);
+  justify-self: start;
+  min-width: 0;
+  max-width: 100%;
+  min-height: var(--rf-transcript-row-h);
+  padding: 0 var(--rf-space-1) 0 0;
+  border: 0;
+  border-radius: var(--rf-radius-ctl);
+  background: none;
+  color: var(--rf-color-muted);
+  font: inherit;
+  font-size: var(--rf-transcript-meta-size);
+  text-align: start;
+  cursor: pointer;
+}
+
+.hiddenToggle:hover {
+  background: var(--rf-surface-1);
+  color: var(--rf-color-fg);
+}
+
+.hiddenToggle:focus-visible {
+  outline: var(--rf-focus-ring-w) solid var(--rf-focus-ring);
+  outline-offset: calc(-1 * var(--rf-focus-ring-w));
+}
+
+.hiddenSummary {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.hiddenHint {
+  flex: none;
+  color: var(--rf-color-faint);
+}

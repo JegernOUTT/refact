@@ -1,0 +1,32 @@
+.trigger[data-presentation="focus"],
+.trigger[data-presentation="detailed"] {
+  color: var(--rf-color-accent);
+}
+
+.triggerLabel {
+  font-size: var(--rf-text-2);
+}
+
+.item {
+  align-items: start;
+  gap: var(--rf-space-2);
+}
+
+.text {
+  display: grid;
+  flex: 1;
+  min-width: 0;
+  gap: var(--rf-space-2xs);
+}
+
+.text small {
+  color: var(--rf-color-muted);
+  font-size: var(--rf-text-1);
+  white-space: normal;
+}
+
+@container trajectory (max-width: 500px) {
+  .triggerLabel {
+    display: none;
+  }
+}

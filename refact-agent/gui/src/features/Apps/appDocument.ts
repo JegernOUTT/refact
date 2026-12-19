@@ -43,6 +43,11 @@ export type BuildAppDocumentOptions = {
   themeTokens?: AppThemeTokens;
   initialState?: unknown;
   title?: string;
+  /**
+   * Host-authored preview diagnostics (App studio only). Runs before the SDK
+   * and the app inside the same sandbox and CSP; never app-supplied.
+   */
+  diagnosticsScript?: string;
 };
 
 export class AppDocumentError extends Error {
@@ -104,6 +109,10 @@ export function buildAppDocument(options: BuildAppDocumentOptions): string {
   if (/[<>]/.test(tokens) || /[<>]/.test(APP_THEME_BASE_CSS)) {
     throw new AppDocumentError("theme styles contain unsafe sequence");
   }
+  const diagnostics = options.diagnosticsScript;
+  if (diagnostics !== undefined && /<\/script|<!--/i.test(diagnostics)) {
+    throw new AppDocumentError("diagnostics contain unsafe sequence");
+  }
   return (
     `<!doctype html><html data-refact-appearance="${appearance}" style="color-scheme:${appearance}"><head>` +
     `<meta http-equiv="Content-Security-Policy" content="${APP_DOCUMENT_CSP}">` +
@@ -114,6 +123,7 @@ export function buildAppDocument(options: BuildAppDocumentOptions): string {
     title +
     `<style id="${APP_THEME_BASE_STYLE_ID}">${APP_THEME_BASE_CSS}</style>` +
     `<style id="${APP_THEME_TOKENS_STYLE_ID}">${tokens}</style>` +
+    (diagnostics !== undefined ? `<script>${diagnostics}</script>` : "") +
     `<script>${script}</script>` +
     `</head>` +
     body

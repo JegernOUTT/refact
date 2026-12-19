@@ -226,7 +226,7 @@ async fn compute(gcx: Arc<GlobalContext>, key: TopicKey) -> Projection {
         return Projection::Unavailable;
     };
     if matches!(selector, Selector::Attention) {
-        return Projection::of(&app.attention().queue(chrono::Utc::now()));
+        return Projection::of(&app.attention().operator_queue(chrono::Utc::now()));
     }
     let chat = keyed::chat_id(&key);
     let (caller, model) = match chat {

@@ -31,6 +31,7 @@ pub enum DesiredControl {
     Enable,
     Disable,
     RunNow,
+    RunWithReceipt,
     Revoke,
 }
 
@@ -173,12 +174,13 @@ pub async fn control(
     request: ControlRequest,
 ) -> Result<Value, String> {
     match request.operation {
-        DesiredControl::RunNow => {
+        DesiredControl::RunNow | DesiredControl::RunWithReceipt => {
             return rt
-                .run_exact(
+                .run_manual(
                     id,
                     request.expected_catalog_revision,
                     request.expected_revision,
+                    matches!(request.operation, DesiredControl::RunWithReceipt),
                 )
                 .await;
         }

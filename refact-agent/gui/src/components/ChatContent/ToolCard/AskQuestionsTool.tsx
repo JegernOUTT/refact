@@ -580,6 +580,15 @@ export const AskQuestionsTool: React.FC<AskQuestionsToolProps> = ({
         questions={questions}
         state={state}
         toolCall={toolCall}
+        pendingQuestion={
+          nativeQuestionSet.status === "pending"
+            ? {
+                chatId: threadId,
+                toolCallId: nativeQuestionSet.tool_call_id,
+                askedAtMs: nativeQuestionSet.asked_at_ms,
+              }
+            : undefined
+        }
       />
     );
   }

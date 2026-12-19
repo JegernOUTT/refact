@@ -1,0 +1,133 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <style>
+      body {
+        margin: 0;
+        color: var(--rf-color-fg);
+        background: var(--rf-bg);
+        font: inherit;
+      }
+      main {
+        display: grid;
+        gap: var(--rf-space-3);
+        min-width: 0;
+        overflow-wrap: anywhere;
+      }
+      h2,
+      p,
+      pre {
+        margin: 0;
+      }
+      .bar {
+        display: flex;
+        flex-wrap: wrap;
+        gap: var(--rf-space-2);
+        align-items: center;
+      }
+      pre,
+      textarea {
+        white-space: pre-wrap;
+        overflow-wrap: anywhere;
+        font-family: var(--rf-font-mono);
+        max-width: 100%;
+        box-sizing: border-box;
+      }
+      small,
+      [role="status"] {
+        color: var(--rf-color-muted);
+      }
+      [role="alert"] {
+        color: var(--rf-color-danger);
+      }
+      button,
+      select,
+      input,
+      textarea {
+        max-width: 100%;
+        font: inherit;
+        color: inherit;
+        background: var(--rf-surface-1);
+        border: 1px solid var(--rf-border);
+        border-radius: var(--rf-radius-card);
+        padding: var(--rf-space-2);
+      }
+      button {
+        cursor: pointer;
+      }
+      button:disabled {
+        opacity: 0.65;
+        cursor: default;
+      }
+      button[aria-pressed="true"] {
+        color: var(--rf-color-accent);
+        border-color: currentColor;
+      }
+    </style>
+    <title>Work Monitor</title>
+  </head>
+  <body>
+    <main class="refact-app-content">
+      <h2>Work Monitor</h2>
+      <p id="status" role="status">
+        Attach this App to a chat and grant its work source to see activity.
+      </p>
+      <div id="rows"></div>
+    </main>
+    <script>
+      const app = window.refactApp,
+        info = document.querySelector("#status"),
+        list = document.querySelector("#rows");
+      function show(event) {
+        list.replaceChildren();
+        if (event.type !== "data") {
+          info.textContent = event.message || "Work unavailable";
+          return;
+        }
+        const rows = event.data?.data?.items;
+        if (!Array.isArray(rows)) {
+          info.textContent = "Unexpected work response";
+          return;
+        }
+        info.textContent = rows.length
+          ? `${rows.length} visible work items`
+          : "No work reported";
+        for (const row of rows) {
+          const p = document.createElement("p");
+          p.textContent = [
+            row.title || row.kind,
+            row.status,
+            row.current_tool,
+            row.pending_questions ? `${row.pending_questions} pending` : null,
+          ]
+            .filter(Boolean)
+            .join(" · ");
+          list.append(p);
+        }
+      }
+      if (app)
+        app
+          .ready()
+          .then((ready) => {
+            if (!ready.binding_id) return;
+            let stop;
+            app.on("data:access", ({ resource, allow }) => {
+              if (resource !== "agents") return;
+              stop?.();
+              list.replaceChildren();
+              info.textContent = allow
+                ? "Loading agents…"
+                : "Chat access revoked.";
+              if (allow) stop = app.subscribe("agents", {}, show);
+            });
+            info.textContent =
+              "Use Review chat access above to allow this view to read agents. The published work source must also be granted.";
+          })
+          .catch((e) => {
+            info.textContent = e.message;
+          });
+    </script>
+  </body>
+</html>

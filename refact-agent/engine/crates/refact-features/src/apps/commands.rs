@@ -18,6 +18,50 @@ pub enum Caller {
 #[serde(tag = "action", rename_all = "snake_case", deny_unknown_fields)]
 pub enum Command {
     Help {},
+    Templates {},
+    Scaffold {
+        app_id: Uuid,
+        expected_revision: String,
+        template: String,
+    },
+    Batch {
+        app_id: Uuid,
+        expected_revision: String,
+        edits: Vec<refact_apps_core::DraftEdit>,
+    },
+    Validate {
+        app_id: Uuid,
+        expected_revision: String,
+    },
+    Preview {
+        app_id: Uuid,
+        expected_revision: String,
+    },
+    Diff {
+        app_id: Uuid,
+        expected_revision: String,
+    },
+    ExportPackage {
+        app_id: Uuid,
+        expected_revision: String,
+    },
+    ImportPackage {
+        app_id: Uuid,
+        expected_revision: String,
+        package: refact_apps_core::AppExport,
+    },
+    ToolSearch {
+        query: String,
+    },
+    Capability {
+        app_id: Uuid,
+        expected_revision: String,
+        view_id: Option<Uuid>,
+        view_token: Option<String>,
+        binding_id: Option<Uuid>,
+        op: String,
+        params: Value,
+    },
     Inspect {
         app_id: Uuid,
     },
@@ -139,6 +183,13 @@ pub enum Command {
         chat_id: Option<String>,
         binding_id: Option<Uuid>,
     },
+    ViewResource {
+        view_id: Uuid,
+        view_token: String,
+        expected_revision: String,
+        resource: String,
+        allow: bool,
+    },
     ViewUnregister {
         view_id: Uuid,
         view_token: String,
@@ -177,7 +228,7 @@ pub enum Command {
         confirmed: bool,
     },
 }
-async fn checked_view(
+pub(super) async fn checked_view(
     app: &AppState,
     runtime: &super::AppRuntime,
     id: Uuid,
@@ -288,6 +339,124 @@ pub async fn execute(app: &AppState, caller: Caller, command: Command) -> Result
     };
     let output = match command {
         Command::Help {} => return Ok(super::protocol::authoring_contract()),
+        Command::Templates {} => return Ok(super::studio::templates()),
+        Command::Scaffold {
+            app_id,
+            expected_revision,
+            template,
+        } => {
+            let record = runtime.store.get_by_id(app_id).await?;
+            let edits = super::studio::scaffold(&record, &template)?;
+            serial(
+                runtime
+                    .store
+                    .edit_draft(&record.slug, edits, &expected_revision)
+                    .await?,
+            )?
+        }
+        Command::Batch {
+            app_id,
+            expected_revision,
+            edits,
+        } => {
+            let record = runtime.store.get_by_id(app_id).await?;
+            serial(
+                runtime
+                    .store
+                    .edit_draft(&record.slug, edits, &expected_revision)
+                    .await?,
+            )?
+        }
+        Command::Validate {
+            app_id,
+            expected_revision,
+        } => {
+            let record = runtime.store.get_by_id(app_id).await?;
+            let validation = runtime.store.validate_draft(&record.slug).await?;
+            if validation.revision.as_deref() != Some(expected_revision.as_str())
+                || validation.app_id != Some(app_id)
+            {
+                return Err("draft validation revision conflict".into());
+            }
+            return serial(validation);
+        }
+        Command::Preview {
+            app_id,
+            expected_revision,
+        } => {
+            let record = runtime.store.get_by_id(app_id).await?;
+            let bundle = runtime
+                .store
+                .draft_snapshot(&record.slug, Some(&expected_revision))
+                .await?;
+            if bundle.manifest.app_id != app_id {
+                return Err("draft identity conflict".into());
+            }
+            let html = super::document::inline(&bundle)?;
+            return Ok(json!({"html":html,"revision":bundle.revision}));
+        }
+        Command::Diff {
+            app_id,
+            expected_revision,
+        } => {
+            let record = runtime.store.get_by_id(app_id).await?;
+            let diff = runtime.store.draft_diff(&record.slug).await?;
+            if diff.draft_revision != expected_revision || diff.app_id != app_id {
+                return Err("draft diff revision conflict".into());
+            }
+            return serial(diff);
+        }
+        Command::ExportPackage {
+            app_id,
+            expected_revision,
+        } => {
+            let record = runtime.store.get_by_id(app_id).await?;
+            let package = runtime
+                .store
+                .export_app(&record.slug, refact_apps_core::AppExportSource::Draft)
+                .await?;
+            if package.source_revision.as_deref() != Some(expected_revision.as_str()) {
+                return Err("draft export revision conflict".into());
+            }
+            return serial(package);
+        }
+        Command::ImportPackage {
+            app_id,
+            expected_revision,
+            package,
+        } => {
+            let record = runtime.store.get_by_id(app_id).await?;
+            serial(
+                runtime
+                    .store
+                    .import_into(&record.slug, package, &expected_revision)
+                    .await?,
+            )?
+        }
+        Command::ToolSearch {
+            query,
+        } => return super::capabilities::search(app, &runtime, &caller, &query).await,
+        Command::Capability {
+            app_id,
+            expected_revision,
+            view_id,
+            view_token,
+            binding_id,
+            op,
+            params,
+        } => {
+            let request = super::capabilities::Request {
+                app_id,
+                expected_revision,
+                view_id,
+                view_token,
+                binding_id,
+                op,
+                params,
+            };
+            return request.execute(app, &runtime, &caller).await;
+        }
+
         Command::Details {
             app_id,
         } => {
@@ -526,9 +695,6 @@ pub async fn execute(app: &AppState, caller: Caller, command: Command) -> Result
         } => {
             let _activation = runtime.activation.lock().await;
             let record = runtime.store.get_by_id(app_id).await?;
-            if record.manifest.sources.len() > 128 {
-                return Err("source definition limit exceeded".into());
-            }
             let bundle = runtime
                 .store
                 .publish(&record.slug, &expected_revision)
@@ -727,6 +893,46 @@ pub async fn execute(app: &AppState, caller: Caller, command: Command) -> Result
                 runtime.events.watermark(),
                 &app.gcx.event_bus,
             );
+        }
+        Command::ViewResource {
+            view_id,
+            view_token,
+            expected_revision,
+            resource,
+            allow,
+        } => {
+            let Caller::HostChat {
+                chat_id,
+            } = &caller
+            else {
+                return Err(super::VIEW_DENIED.into());
+            };
+            let _activation = runtime.activation.lock().await;
+            let view = checked_view(app, &runtime, view_id, Some(&view_token))
+                .await
+                .map_err(|_| super::VIEW_DENIED)?;
+            if view.chat_id.as_ref() != Some(chat_id) || view.binding_id.is_none() {
+                return Err(super::VIEW_DENIED.into());
+            }
+            if view.revision != expected_revision {
+                return Err("published revision conflict".into());
+            }
+            let stamp = if allow {
+                Some(
+                    super::resources::review_stamp(&runtime, &view, &resource)
+                        .await
+                        .map_err(|_| super::VIEW_DENIED)?,
+                )
+            } else {
+                None
+            };
+            runtime.views.lock().await.review_resource(
+                view_id,
+                view.generation,
+                resource.clone(),
+                stamp,
+            )?;
+            return Ok(json!({"resource":resource,"allowed":allow,"generation":view.generation}));
         }
         Command::ViewUnregister {
             view_id,

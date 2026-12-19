@@ -1473,6 +1473,43 @@ const chatRuntime: ChatThreadRuntime = {
   manual_preview_ran: false,
 };
 
+const supervisionAskedAt = Date.now();
+if (queueParams.has("supervision")) {
+  const question = {
+    id: "first",
+    type: "yes_no" as const,
+    text: "Keep existing date formats?",
+  };
+  chatRuntime.thread.pending_questions = [
+    {
+      tool_call_id: "call-expiry",
+      asked_at_ms: supervisionAskedAt,
+      status: "pending",
+      response_protocol_version: 2,
+      questions: [question],
+    },
+  ];
+  chatRuntime.thread.messages = [
+    ...showcaseMessages,
+    {
+      role: "assistant",
+      message_id: "showcase-decision",
+      content: "",
+      tool_calls: [
+        {
+          id: "call-expiry",
+          index: 0,
+          type: "function",
+          function: {
+            name: "ask_questions",
+            arguments: JSON.stringify({ questions: [question] }),
+          },
+        },
+      ],
+    },
+  ];
+}
+
 const queueChatRuntime: ChatThreadRuntime = {
   ...chatRuntime,
   thread: {
@@ -2649,6 +2686,62 @@ function publishShowcaseKey(key: TopicKey) {
     sendShowcaseProjection(key, "snapshot", {
       catalog_revision: 0,
       definitions: [],
+    });
+    return;
+  }
+  if (
+    key.topic === "attention" &&
+    new URLSearchParams(location.search).has("supervision")
+  ) {
+    const now = supervisionAskedAt;
+    const common = {
+      kind: "question",
+      state: "waiting",
+      waiters: ["parent"],
+      asked_by: "parent",
+      merged_waiters: [],
+      presented: true,
+      irreversible: false,
+      project: showcaseBusProject,
+      asked_at_ms: now,
+    };
+    sendShowcaseProjection(key, "snapshot", {
+      waiting: [
+        {
+          ...common,
+          question_id: "later",
+          text: "Which theme?",
+          priority: "low",
+          rank: 2,
+          blocked_runs: 0,
+          rank_reason: "No dependent work",
+          deliveries: [],
+        },
+        {
+          ...common,
+          question_id: "first",
+          text: "Keep existing date formats?",
+          priority: "blocking",
+          rank: 1,
+          blocked_runs: 2,
+          rank_reason: "Two tasks cannot continue",
+          deliveries: [
+            {
+              chat_id: chatId,
+              tool_call_id: "call-expiry",
+              question_id: "first",
+              asked_at_ms: now,
+            },
+          ],
+        },
+      ],
+      settled: [],
+      outstanding: 2,
+      cap: 5,
+      batch_window_ms: 500,
+      default_timeout_secs: 30,
+      silent_defaults: 0,
+      generated_at_ms: now,
     });
     return;
   }

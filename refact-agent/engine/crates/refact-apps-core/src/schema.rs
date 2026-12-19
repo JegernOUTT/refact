@@ -21,6 +21,13 @@ pub struct AppManifest {
     /// Declarations only. Runtime authorization must come from separate user grants.
     #[serde(default)]
     pub permissions: Vec<Permission>,
+    /// Typed tables stored per binding or standalone view, apart from UI state.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub datasets: Vec<crate::DatasetDefinition>,
+    /// Typed query, transform and recipe-reference tools over the datasets. Declaring a
+    /// tool grants nothing; calls are authorized by the host.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub tools: Vec<crate::ToolDefinition>,
 }
 
 fn entrypoint() -> String {
@@ -137,6 +144,9 @@ impl AppManifest {
         {
             return Err("invalid manifest identity, schema version or description".into());
         }
+        if self.sources.len() > 128 {
+            return Err("source definition limit exceeded".into());
+        }
         crate::validate_resource_path(&self.entrypoint)?;
         if let Some(icon) = &self.icon {
             if let Some(name) = icon.strip_prefix("lucide:") {
@@ -212,6 +222,31 @@ impl AppManifest {
             }
             if !ids.insert(&action.action_id) {
                 return Err("duplicate action_id".into());
+            }
+        }
+        self.validate_datasets_and_tools()
+    }
+
+    fn validate_datasets_and_tools(&self) -> Result<(), String> {
+        if self.datasets.len() > crate::MAX_DATASETS || self.tools.len() > crate::MAX_TOOLS {
+            return Err(format!(
+                "at most {} datasets and {} tools are allowed",
+                crate::MAX_DATASETS,
+                crate::MAX_TOOLS
+            ));
+        }
+        let mut ids = BTreeSet::new();
+        for dataset in &self.datasets {
+            dataset.validate()?;
+            if !ids.insert(&dataset.dataset_id) {
+                return Err("duplicate dataset_id".into());
+            }
+        }
+        ids.clear();
+        for tool in &self.tools {
+            tool.validate(self)?;
+            if !ids.insert(&tool.tool_id) {
+                return Err("duplicate tool_id".into());
             }
         }
         Ok(())

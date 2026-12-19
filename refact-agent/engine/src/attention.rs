@@ -408,6 +408,19 @@ impl AttentionEntryState {
     }
 }
 
+/// Where a waiting question can be answered: the chat holding the native
+/// pending question set the engine delivered it to. Only the operator queue
+/// carries these, and only for waiters still waiting, so a settled question or
+/// a waiter that left never hands out a route to a prompt that is gone.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AttentionDeliveryRef {
+    pub chat_id: String,
+    pub tool_call_id: String,
+    /// The id of this question inside the chat's pending question set.
+    pub question_id: String,
+    pub asked_at_ms: u64,
+}
+
 /// One prompt as the human should see it: where it ranks, why it ranks there,
 /// who was merged into it, and what settled it when they never got to it.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -434,6 +447,11 @@ pub struct AttentionQueueEntry {
     pub project: String,
     pub asked_at_ms: i64,
     pub settled_at_ms: Option<i64>,
+    /// Live prompts holding this question. Absent from the default queue, which
+    /// reaches models; present only in the operator queue, and always empty
+    /// there for settled questions.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub deliveries: Option<Vec<AttentionDeliveryRef>>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -471,6 +489,7 @@ fn queue_entry(
     waiters: Vec<String>,
     presented: bool,
     settled_at_ms: Option<i64>,
+    deliveries: Option<Vec<AttentionDeliveryRef>>,
 ) -> AttentionQueueEntry {
     let blocked_runs = waiters.len();
     AttentionQueueEntry {
@@ -496,7 +515,33 @@ fn queue_entry(
         project: scope.project.clone(),
         asked_at_ms: question.asked_at.timestamp_millis(),
         settled_at_ms,
+        deliveries,
     }
+}
+
+/// The prompts a tracked question can still be answered in: one per delivery
+/// whose waiter has not left, in a stable order.
+fn live_routes(tracked: &Tracked) -> Vec<AttentionDeliveryRef> {
+    let mut routes: Vec<AttentionDeliveryRef> = tracked
+        .deliveries
+        .iter()
+        .filter(|(waiter, _)| tracked.waiters.contains(waiter))
+        .map(|(_, delivery)| AttentionDeliveryRef {
+            chat_id: delivery.chat_id.clone(),
+            tool_call_id: delivery.tool_call_id.clone(),
+            question_id: delivery.question.id.clone(),
+            asked_at_ms: delivery.asked_at_ms,
+        })
+        .collect();
+    routes.sort_by(|left, right| {
+        left.asked_at_ms
+            .cmp(&right.asked_at_ms)
+            .then_with(|| left.chat_id.cmp(&right.chat_id))
+            .then_with(|| left.tool_call_id.cmp(&right.tool_call_id))
+            .then_with(|| left.question_id.cmp(&right.question_id))
+    });
+    routes.dedup();
+    routes
 }
 
 /// Governs what reaches the human. Wraps the one question service rather than
@@ -645,6 +690,7 @@ impl AttentionBudget {
             .get_mut(question_id)
             .ok_or(AttentionError::NotTracked)?;
         if tracked.waiters.remove(waiter) {
+            tracked.deliveries.retain(|(owner, _)| owner != waiter);
             crate::event_bus_core::signals::work::ATTENTION_CHANGED.bump();
         }
         let remaining = tracked.waiters.len();
@@ -721,8 +767,19 @@ impl AttentionBudget {
     }
 
     /// Everything waiting on the human right now, ranked with the reason for
-    /// the rank, plus what was settled without them.
+    /// the rank, plus what was settled without them. Carries no routes to the
+    /// chats holding the prompts, so it is safe to hand to a model.
     pub fn queue(&self, now: DateTime<Utc>) -> AttentionQueue {
+        self.snapshot(now, false)
+    }
+
+    /// The queue as the operator sees it: each waiting question also names the
+    /// live prompts it can be answered in. Settled questions carry none.
+    pub fn operator_queue(&self, now: DateTime<Utc>) -> AttentionQueue {
+        self.snapshot(now, true)
+    }
+
+    fn snapshot(&self, now: DateTime<Utc>, routes: bool) -> AttentionQueue {
         let mut state = self.guard();
         self.sweep(&mut state, now);
         let mut waiting: Vec<AttentionQueueEntry> = state
@@ -738,6 +795,7 @@ impl AttentionBudget {
                     tracked.waiters.iter().cloned().collect(),
                     tracked.presented,
                     None,
+                    routes.then(|| live_routes(tracked)),
                 ))
             })
             .collect();
@@ -764,6 +822,7 @@ impl AttentionBudget {
                     retired.waiters.clone(),
                     retired.presented,
                     Some(retired.retired_at_ms),
+                    routes.then(Vec::new),
                 )
             })
             .collect();
@@ -1241,5 +1300,191 @@ mod tests {
                 now,
             )
             .unwrap_err();
+    }
+
+    fn delivery(
+        chat_id: &str,
+        tool_call_id: &str,
+        question: &str,
+        asked_at_ms: u64,
+    ) -> PromptDelivery {
+        PromptDelivery {
+            chat_id: chat_id.into(),
+            tool_call_id: tool_call_id.into(),
+            asked_at_ms,
+            question: PromptDeliveryQuestion {
+                id: question.into(),
+                question_type: "yes_no".into(),
+                text: "Ship it?".into(),
+                options: None,
+            },
+        }
+    }
+
+    fn route(
+        chat_id: &str,
+        tool_call_id: &str,
+        question: &str,
+        asked_at_ms: u64,
+    ) -> AttentionDeliveryRef {
+        AttentionDeliveryRef {
+            chat_id: chat_id.into(),
+            tool_call_id: tool_call_id.into(),
+            question_id: question.into(),
+            asked_at_ms,
+        }
+    }
+
+    #[test]
+    fn the_operator_queue_routes_a_shared_question_to_every_live_prompt() {
+        let budget = new_budget(limits());
+        let now = Utc::now();
+        budget
+            .join(
+                request("Ship it?").with_delivery(Some(delivery("chat-b", "call-2", "q-2", 20))),
+                "agent-two",
+                now,
+            )
+            .unwrap();
+        budget
+            .join(
+                request("Ship it?").with_delivery(Some(delivery("chat-a", "call-1", "q-1", 10))),
+                "agent-one",
+                now,
+            )
+            .unwrap();
+        budget
+            .join(request("Ship it?"), "agent-three", now)
+            .unwrap();
+        let queue = budget.operator_queue(now);
+        assert_eq!(queue.waiting.len(), 1);
+        assert_eq!(
+            queue.waiting[0].deliveries,
+            Some(vec![
+                route("chat-a", "call-1", "q-1", 10),
+                route("chat-b", "call-2", "q-2", 20),
+            ])
+        );
+        let value = serde_json::to_value(&queue).unwrap();
+        assert_eq!(value["waiting"][0]["deliveries"][0]["chat_id"], "chat-a");
+        assert_eq!(
+            value["waiting"][0]["deliveries"][0]["tool_call_id"],
+            "call-1"
+        );
+        assert_eq!(value["waiting"][0]["deliveries"][0]["question_id"], "q-1");
+        assert_eq!(value["waiting"][0]["deliveries"][0]["asked_at_ms"], 10);
+    }
+
+    #[test]
+    fn the_default_queue_never_hands_out_a_route() {
+        let budget = new_budget(limits());
+        let now = Utc::now();
+        budget
+            .join(
+                request("Ship it?").with_delivery(Some(delivery("chat-a", "call-1", "q-1", 10))),
+                "agent-one",
+                now,
+            )
+            .unwrap();
+        let queue = budget.queue(now);
+        assert_eq!(queue.waiting[0].deliveries, None);
+        let text = serde_json::to_string(&queue).unwrap();
+        assert!(!text.contains("deliveries"), "{text}");
+        assert!(!text.contains("chat-a"), "{text}");
+        assert!(!text.contains("call-1"), "{text}");
+    }
+
+    #[test]
+    fn a_waiter_that_left_takes_its_route_with_it() {
+        let budget = new_budget(limits());
+        let now = Utc::now();
+        let admission = budget
+            .join(
+                request("Ship it?").with_delivery(Some(delivery("chat-a", "call-1", "q-1", 10))),
+                "agent-one",
+                now,
+            )
+            .unwrap();
+        budget
+            .join(
+                request("Ship it?").with_delivery(Some(delivery("chat-b", "call-2", "q-2", 20))),
+                "agent-two",
+                now,
+            )
+            .unwrap();
+        assert_eq!(
+            budget.leave(&admission.question_id, "agent-one", now),
+            Ok(1)
+        );
+        assert_eq!(
+            budget.operator_queue(now).waiting[0].deliveries,
+            Some(vec![route("chat-b", "call-2", "q-2", 20)])
+        );
+        let joined = budget
+            .join(
+                request("Ship it?").with_delivery(Some(delivery("chat-a", "call-3", "q-3", 30))),
+                "agent-one",
+                now,
+            )
+            .unwrap();
+        assert_eq!(joined.question_id, admission.question_id);
+        assert_eq!(
+            budget.operator_queue(now).waiting[0].deliveries,
+            Some(vec![
+                route("chat-b", "call-2", "q-2", 20),
+                route("chat-a", "call-3", "q-3", 30),
+            ])
+        );
+    }
+
+    #[test]
+    fn a_waiter_without_a_prompt_is_reported_as_unroutable_rather_than_guessed() {
+        let budget = new_budget(limits());
+        let now = Utc::now();
+        budget
+            .join(request("Ship it?"), "chat-a:call-1", now)
+            .unwrap();
+        assert_eq!(
+            budget.operator_queue(now).waiting[0].deliveries,
+            Some(vec![])
+        );
+    }
+
+    #[test]
+    fn a_settled_question_never_carries_a_route() {
+        let budget = new_budget(limits());
+        let now = Utc::now();
+        let admission = budget
+            .join(
+                request("Ship it?").with_delivery(Some(delivery("chat-a", "call-1", "q-1", 10))),
+                "agent-one",
+                now,
+            )
+            .unwrap();
+        let cancelled = budget
+            .join(
+                request("Rename?").with_delivery(Some(delivery("chat-b", "call-2", "q-2", 20))),
+                "agent-two",
+                now,
+            )
+            .unwrap();
+        budget
+            .questions()
+            .answer(&admission.question_id, "user", "yes".into(), now)
+            .unwrap();
+        assert_eq!(
+            budget.leave(&cancelled.question_id, "agent-two", now),
+            Ok(0)
+        );
+        let queue = budget.operator_queue(now);
+        assert!(queue.waiting.is_empty());
+        assert_eq!(queue.settled.len(), 2);
+        for entry in &queue.settled {
+            assert_eq!(entry.deliveries, Some(vec![]), "{entry:?}");
+        }
+        let text = serde_json::to_string(&queue).unwrap();
+        for leaked in ["chat-a", "call-1", "chat-b", "call-2"] {
+            assert!(!text.contains(leaked), "{leaked} leaked: {text}");
+        }
     }
 }

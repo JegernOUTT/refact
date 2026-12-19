@@ -1,6 +1,6 @@
 import { act } from "react-dom/test-utils";
 import { describe, expect, it } from "vitest";
-import { screen, fireEvent } from "../../../utils/test-utils";
+import { screen, fireEvent, within } from "../../../utils/test-utils";
 import { encodeVariant } from "../../../services/refact/eventBus/variant";
 import {
   coordinationBusFixture,
@@ -96,17 +96,117 @@ describe("Causal trace panel", () => {
     );
   });
 
-  it("renders one event and its resolved and unknown edges", async () => {
+  it("renders one event and its resolved and unknown edges in words", async () => {
     traceHandler(causalPageFixture);
     trace();
-    expect(await screen.findByText("decision:d")).toBeInTheDocument();
+    expect(await screen.findByText("Decision made")).toBeInTheDocument();
     expect(screen.getByLabelText("Causes of decision:d")).toHaveTextContent(
-      "caused by evidence:f",
+      "Caused by Evidence recorded evidence:f",
     );
     expect(screen.getByLabelText("Causes of evidence:f")).toHaveTextContent(
       "the producer did not record what caused this",
     );
+    expect(screen.getByText("Evidence recorded")).toBeInTheDocument();
     expect(screen.getByText("Evidence")).toBeInTheDocument();
+    expect(screen.getByText(/Chat parent · step 4/)).toBeInTheDocument();
+    expect(
+      screen.getByText(/Background agent child · step 3/),
+    ).toBeInTheDocument();
+  });
+
+  it("re-roots the trace at a cause the operator picks", async () => {
+    const bus = coordinationBusFixture([
+      {
+        topic: "work.causal",
+        variant: encodeVariant("work-trace", { root: "decision:d" }),
+        payload: causalPageFixture,
+      },
+      {
+        topic: "work.causal",
+        variant: encodeVariant("work-trace", { root: "evidence:f" }),
+        payload: {
+          ...causalPageFixture,
+          root: "evidence:f",
+          events: [causalPageFixture.events[1]],
+          total: 1,
+          returned: 1,
+          replay: { ...causalPageFixture.replay, root: "evidence:f", steps: 1 },
+        },
+      },
+    ]);
+    trace();
+    fireEvent.click(
+      await screen.findByRole("button", { name: "Trace from evidence:f" }),
+    );
+    expect(await screen.findByText("1 recorded step · 1 shown")).toBeVisible();
+    expect(screen.getByText("Tracing")).toHaveTextContent("Tracing evidence:f");
+    expect(screen.queryByText("Decision made")).toBeNull();
+    expect(
+      bus.controls.flatMap((control) => control.replace ?? []),
+    ).toContainEqual(
+      expect.objectContaining({
+        topic: "work.causal",
+        scope: expect.objectContaining({
+          variant: encodeVariant("work-trace", { root: "evidence:f" }),
+        }) as unknown,
+      }),
+    );
+  });
+
+  it("traces a contextual target immediately and keeps the manual id as an advanced option", async () => {
+    coordinationBusFixture([
+      {
+        topic: "work.causal",
+        chatId: "chat-a",
+        variant: encodeVariant("work-trace", { root: "decision:d" }),
+        payload: causalPageFixture,
+      },
+    ]);
+    renderOnBus(
+      <CausalTracePanel
+        chatId="chat-a"
+        target={{ eventId: "decision:d", id: 1 }}
+      />,
+    );
+    expect(await screen.findByText("Decision made")).toBeInTheDocument();
+    expect(screen.getByLabelText("Root event id")).toHaveValue("decision:d");
+    const advanced = screen
+      .getByText("Advanced: trace an event id")
+      .closest("details");
+    expect(advanced).not.toHaveAttribute("open");
+  });
+
+  it("offers to trace the chat from the step that started it, and shows a missing start as a gap", async () => {
+    coordinationBusFixture([
+      {
+        topic: "work.causal",
+        chatId: "chat-a",
+        variant: encodeVariant("work-trace", { root: "spawn:chat-a" }),
+        payload: {
+          ...causalPageFixture,
+          root: "spawn:chat-a",
+          events: [],
+          total: 0,
+          returned: 0,
+          gaps: ["spawn:chat-a"],
+          gap_count: 1,
+          complete: false,
+        },
+      },
+    ]);
+    renderPanel("chat-a");
+    expect(await screen.findByText("No event selected")).toBeInTheDocument();
+    fireEvent.click(screen.getByRole("button", { name: "Trace this chat" }));
+    expect(
+      await screen.findByText("Nothing recorded for this event"),
+    ).toBeInTheDocument();
+    expect(screen.getByLabelText("Trace completeness")).toHaveTextContent(
+      "This trace is incomplete",
+    );
+    fireEvent.click(
+      screen.getByRole("button", { name: "Stop tracing this event" }),
+    );
+    expect(await screen.findByText("No event selected")).toBeInTheDocument();
   });
 
   it("shows a cause the trace does not carry as a gap instead of an edge", async () => {
@@ -167,8 +267,14 @@ describe("Causal trace panel", () => {
     };
     traceHandler(page, "event:10000");
     trace("event:10000");
-    expect(await screen.findByText("event:10000")).toBeInTheDocument();
-    expect(screen.getAllByText(/^event:\d+$/)).toHaveLength(50);
+    const steps = await screen.findByRole("list", { name: "Recorded steps" });
+    expect(
+      within(steps)
+        .getAllByText(/^event:\d+$/, { selector: "li > code" })
+        .map((node) => node.textContent),
+    ).toEqual(
+      Array.from({ length: 50 }, (_, index) => `event:${10_000 - index}`),
+    );
     expect(screen.getByText(/10000 recorded steps/)).toBeInTheDocument();
     expect(screen.getByRole("button", { name: "Next page" })).toBeEnabled();
   });

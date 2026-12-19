@@ -4,12 +4,25 @@ export const attentionStates = [
   "defaulted",
   "rejected",
   "cancelled",
+  "withdrawn",
   "expired",
 ] as const;
 export type AttentionState = (typeof attentionStates)[number];
 
 export const attentionPriorities = ["low", "normal", "blocking"] as const;
 export type AttentionPriority = (typeof attentionPriorities)[number];
+
+/**
+ * A live prompt the engine delivered a waiting question to: the chat and the
+ * native pending question set it can be answered in. Only the operator queue
+ * reports these, and only while the question is still waiting.
+ */
+export type AttentionDelivery = {
+  chat_id: string;
+  tool_call_id: string;
+  question_id: string;
+  asked_at_ms: number;
+};
 
 export type AttentionEntry = {
   question_id: string;
@@ -30,6 +43,11 @@ export type AttentionEntry = {
   project: string;
   asked_at_ms: number;
   settled_at_ms?: number | null;
+  /**
+   * Undefined when the engine does not report routes at all; an empty list
+   * when it does but no live prompt holds the question.
+   */
+  deliveries?: AttentionDelivery[];
 };
 
 export type AttentionQueue = {
@@ -51,6 +69,20 @@ const integer = (value: unknown): value is number =>
   typeof value === "number" && Number.isSafeInteger(value) && value >= 0;
 const optionalString = (value: unknown): value is string | null | undefined =>
   value === undefined || value === null || typeof value === "string";
+const nonempty = (value: unknown): value is string =>
+  typeof value === "string" && value.trim().length > 0;
+
+export function isAttentionDelivery(
+  value: unknown,
+): value is AttentionDelivery {
+  return (
+    object(value) &&
+    nonempty(value.chat_id) &&
+    nonempty(value.tool_call_id) &&
+    nonempty(value.question_id) &&
+    integer(value.asked_at_ms)
+  );
+}
 
 export function isAttentionEntry(value: unknown): value is AttentionEntry {
   return (
@@ -75,7 +107,11 @@ export function isAttentionEntry(value: unknown): value is AttentionEntry {
     integer(value.asked_at_ms) &&
     (value.settled_at_ms === undefined ||
       value.settled_at_ms === null ||
-      integer(value.settled_at_ms))
+      integer(value.settled_at_ms)) &&
+    (value.deliveries === undefined ||
+      value.deliveries === null ||
+      (Array.isArray(value.deliveries) &&
+        value.deliveries.every(isAttentionDelivery)))
   );
 }
 
@@ -108,12 +144,50 @@ export function parseAttentionQueue(value: unknown): AttentionQueue | null {
     default_answer: entry.default_answer ?? undefined,
     default_used: entry.default_used ?? undefined,
     settled_at_ms: entry.settled_at_ms ?? undefined,
+    deliveries: entry.deliveries ?? undefined,
   });
+  // A settled question has no prompt left to open: whatever route a snapshot
+  // names for it is dropped rather than offered.
+  const settle = (entry: AttentionEntry): AttentionEntry => {
+    const normalized = normalize(entry);
+    return normalized.deliveries === undefined
+      ? normalized
+      : { ...normalized, deliveries: [] };
+  };
   return {
     ...(value as AttentionQueue),
     waiting: value.waiting.map(normalize),
-    settled: value.settled.map(normalize),
+    settled: value.settled.map(settle),
   };
+}
+
+/** Waiting questions in the engine's rank order, ties kept stable. */
+export function rankedWaiting(queue: AttentionQueue): AttentionEntry[] {
+  return queue.waiting
+    .map((entry, index) => ({ entry, index }))
+    .sort(
+      (left, right) =>
+        left.entry.rank - right.entry.rank || left.index - right.index,
+    )
+    .map(({ entry }) => entry);
+}
+
+/** Approvals and permission escalations: decisions, not plain questions. */
+export function isApprovalKind(kind: string): boolean {
+  return kind === "plan_approval" || kind === "permission_escalation";
+}
+
+/**
+ * When a waiting question will settle into its default if nobody answers.
+ * Only a question carrying a default ever times out into one.
+ */
+export function defaultDeadlineMs(
+  entry: AttentionEntry,
+  queue: Pick<AttentionQueue, "default_timeout_secs">,
+): number | undefined {
+  if (entry.default_answer === undefined || entry.default_answer === null)
+    return undefined;
+  return entry.asked_at_ms + queue.default_timeout_secs * 1_000;
 }
 
 /** Settled questions nobody consented to: a default was applied instead. */

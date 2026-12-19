@@ -11,6 +11,12 @@ use crate::{
 };
 type Error = (StatusCode, Json<Value>);
 fn error(message: String) -> Error {
+    if message == apps::VIEW_DENIED {
+        return (
+            StatusCode::FORBIDDEN,
+            Json(json!({"error":message,"code":"denied"})),
+        );
+    }
     (
         if message.contains("conflict") {
             StatusCode::CONFLICT
@@ -20,6 +26,22 @@ fn error(message: String) -> Error {
         Json(json!({"error":message})),
     )
 }
+#[cfg(test)]
+#[test]
+fn app_view_authority_is_distinct_from_conflicts_and_invalid_parameters() {
+    let (status, Json(body)) = error(apps::VIEW_DENIED.into());
+    assert_eq!(status, StatusCode::FORBIDDEN);
+    assert_eq!(body["code"], "denied");
+    assert_eq!(
+        error("dataset revision conflict".into()).0,
+        StatusCode::CONFLICT
+    );
+    assert_eq!(
+        error("invalid resource query: limit".into()).0,
+        StatusCode::BAD_REQUEST
+    );
+}
+
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct PublishedQuery {

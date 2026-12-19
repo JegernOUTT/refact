@@ -307,6 +307,15 @@ function ResponseInstance({
       questions={set.questions}
       state={state}
       toolCall={toolCall}
+      pendingQuestion={
+        pending
+          ? {
+              chatId: threadId,
+              toolCallId: set.tool_call_id,
+              askedAtMs: set.asked_at_ms,
+            }
+          : undefined
+      }
     />
   );
 }

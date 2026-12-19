@@ -2,6 +2,8 @@ import { createApi, fetchBaseQuery } from "@reduxjs/toolkit/query/react";
 import type { RootState } from "../../app/store";
 import { buildApiUrlFromState } from "./apiUrl";
 import { useBusProjection } from "./eventBus/store";
+import type { AppStudioCommand } from "../../features/Apps/appStudioCommands";
+import type { AppCapabilityOp } from "../../features/Apps/appSdk";
 
 export type AppManifest = {
   schema_version: 1;
@@ -13,6 +15,8 @@ export type AppManifest = {
   sources: unknown[];
   actions: unknown[];
   permissions: unknown[];
+  tools?: unknown[];
+  datasets?: unknown[];
 };
 export type AppIconGeometry = {
   tag:
@@ -143,7 +147,28 @@ export type AppStateScope =
   | { type: "shared" }
   | { type: "binding"; binding_id: string }
   | { type: "standalone" };
+/** Broker request; the GUI attaches the view credentials, never the frame. */
+export type AppCapabilityCommand = {
+  action: "capability";
+  app_id: string;
+  expected_revision: string;
+  view_id: string;
+  view_token: string;
+  binding_id?: string;
+  op: AppCapabilityOp;
+  params: Record<string, unknown>;
+};
 export type AppCommand =
+  | AppStudioCommand
+  | AppCapabilityCommand
+  | {
+      action: "view_resource";
+      resource: string;
+      allow: boolean;
+      expected_revision: string;
+      view_id: string;
+      view_token: string;
+    }
   | { action: "get" | "details"; app_id: string }
   | { action: "remove"; app_id: string; expected_revision: string }
   | {
@@ -228,7 +253,9 @@ export function isAppManifest(value: unknown): value is AppManifest {
       typeof value.icon === "string") &&
     Array.isArray(value.sources) &&
     Array.isArray(value.actions) &&
-    Array.isArray(value.permissions)
+    Array.isArray(value.permissions) &&
+    (value.tools === undefined || Array.isArray(value.tools)) &&
+    (value.datasets === undefined || Array.isArray(value.datasets))
   );
 }
 export function isAppCatalog(value: unknown): value is AppCatalog {

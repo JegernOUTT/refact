@@ -208,6 +208,45 @@ export const schedulerApi = createApi({
         return { data: { catalog_revision: result.data.catalog_revision } };
       },
     }),
+    runWithReceipt: builder.mutation<
+      { runId: string; outcome: Record<string, unknown> },
+      {
+        id: string;
+        expected_catalog_revision: number;
+        expected_revision: number;
+      }
+    >({
+      queryFn: async ({ id, ...revisions }, api, _opts, baseQuery) => {
+        const result = await baseQuery({
+          url: buildApiUrlFromState(
+            api.getState() as RootState,
+            `/v1/scheduler/automation/${encodeURIComponent(id)}/control`,
+          ),
+          method: "POST",
+          body: { ...revisions, operation: "run_with_receipt" },
+        });
+        if (result.error) return { error: result.error };
+        const receipt = result.data;
+        if (
+          !isRecord(receipt) ||
+          receipt.definition_id !== id ||
+          receipt.revision !== revisions.expected_revision ||
+          receipt.catalog_revision !== revisions.expected_catalog_revision ||
+          typeof receipt.run_id !== "string" ||
+          !receipt.run_id ||
+          !isRecord(receipt.outcome)
+        ) {
+          return {
+            error: {
+              status: "CUSTOM_ERROR",
+              error:
+                "Missing or mismatched execution receipt. Check Automations before requesting another run.",
+            },
+          };
+        }
+        return { data: { runId: receipt.run_id, outcome: receipt.outcome } };
+      },
+    }),
     controlAutomation: builder.mutation<
       { catalog_revision: number },
       {
@@ -307,6 +346,7 @@ export const schedulerApi = createApi({
 export const {
   useSaveAutomationMutation,
   useControlAutomationMutation,
+  useRunWithReceiptMutation,
   useCreateCronMutation,
   useUpdateCronMutation,
   useRunCronMutation,

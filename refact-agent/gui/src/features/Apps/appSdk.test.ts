@@ -1,6 +1,9 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
 import {
+  APP_MAX_AGENT_REQUEST_CHARS,
+  APP_MAX_CAPABILITY_CHARS,
   AppBridgeHost,
+  appSdkRuntime,
   createAppChannel,
   makeAppEnvelope,
   parseAppMessage,
@@ -444,5 +447,179 @@ describe("appSdkRuntime theme tokens", () => {
     expect(stateChanged).toHaveBeenCalledTimes(2);
     frame.remove();
     posted.mockRestore();
+  });
+});
+
+describe("sanitizeChildRequest broker methods", () => {
+  const parse = (method: string, params: unknown) => {
+    const e = parseAppMessage(env({ id: "c9", method, params }), binding);
+    return e && sanitizeChildRequest(e);
+  };
+
+  it("normalizes capability requests and never takes credentials from the frame", () => {
+    expect(
+      parse("capability", {
+        op: "query",
+        params: { dataset: "builds", limit: 2 },
+        view_token: "forged",
+        app_id: "other",
+        expected_revision: "old",
+      }),
+    ).toEqual({
+      kind: "request",
+      id: "c9",
+      method: "capability",
+      params: { op: "query", params: { dataset: "builds", limit: 2 } },
+    });
+    expect(
+      parse("capability", {
+        op: "call",
+        params: { tool: "search", arguments: { q: 1 }, view_token: "forged" },
+      }),
+    ).toMatchObject({
+      params: {
+        op: "call",
+        params: { tool: "search", arguments: { q: 1 } },
+      },
+    });
+    expect(
+      parse("capability", { op: "call", params: { tool: "search" } }),
+    ).toMatchObject({ params: { params: { tool: "search", arguments: {} } } });
+    expect(
+      parse("capability", { op: "describe", params: { anything: 1 } }),
+    ).toMatchObject({ params: { op: "describe", params: {} } });
+    expect(
+      parse("capability", {
+        op: "resource",
+        params: { resource: "workspace.files:src/app", depth: 1 },
+      }),
+    ).toMatchObject({
+      params: {
+        op: "resource",
+        params: { resource: "workspace.files:src/app", depth: 1 },
+      },
+    });
+    for (const params of [
+      { op: "exec", params: {} },
+      { op: "query", params: {} },
+      { op: "upsert", params: { dataset: "bad name" } },
+      { op: "delete", params: [] },
+      { op: "call", params: { arguments: {} } },
+      { op: "call", params: { tool: "t", arguments: [1] } },
+      { op: "resource", params: { resource: "has space" } },
+      { op: "query", params: { dataset: "d", n: BigInt(1) } },
+      {
+        op: "upsert",
+        params: { dataset: "d", rows: ["x".repeat(APP_MAX_CAPABILITY_CHARS)] },
+      },
+    ])
+      expect(parse("capability", params)).toBeNull();
+  });
+
+  it("validates subscriptions and agent requests", () => {
+    expect(
+      parse("subscribe", {
+        resource: "git.status",
+        options: { path: "src" },
+        intervalMs: 3000,
+        extra: 1,
+      }),
+    ).toEqual({
+      kind: "request",
+      id: "c9",
+      method: "subscribe",
+      params: {
+        resource: "git.status",
+        options: { path: "src" },
+        intervalMs: 3000,
+      },
+    });
+    expect(parse("subscribe", { resource: "git.status" })).toMatchObject({
+      params: { resource: "git.status", options: {} },
+    });
+    expect(parse("subscribe", { resource: "r", intervalMs: "1" })).toBeNull();
+    expect(parse("subscribe", { resource: "bad resource" })).toBeNull();
+    expect(parse("unsubscribe", { subscription: "s12" })).toMatchObject({
+      params: { subscription: "s12" },
+    });
+    expect(parse("unsubscribe", { subscription: "x1" })).toBeNull();
+    expect(
+      parse("agent.request", {
+        prompt: "Summarize",
+        context: "rows",
+        label: "L".repeat(300),
+        chat_id: "forged",
+      }),
+    ).toEqual({
+      kind: "request",
+      id: "c9",
+      method: "agent.request",
+      params: { prompt: "Summarize", context: "rows", label: "L".repeat(200) },
+    });
+    expect(parse("agent.request", { prompt: "  " })).toBeNull();
+    expect(parse("agent.request", { prompt: "p", context: 1 })).toBeNull();
+    expect(
+      parse("agent.request", {
+        prompt: "p",
+        context: "x".repeat(APP_MAX_AGENT_REQUEST_CHARS - 3),
+      }),
+    ).not.toBeNull();
+    expect(
+      parse("agent.request", {
+        prompt: "p",
+        context: "x".repeat(APP_MAX_AGENT_REQUEST_CHARS - 2),
+      }),
+    ).toBeNull();
+    expect(
+      parse("agent.request", {
+        prompt: "p",
+        context: "x".repeat(APP_MAX_AGENT_REQUEST_CHARS),
+      }),
+    ).toBeNull();
+  });
+
+  it("answers broker methods a host did not grant as unsupported", async () => {
+    const posted: AppEnvelope[] = [];
+    const frame = {
+      contentWindow: { postMessage: (m: AppEnvelope) => posted.push(m) },
+    } as unknown as HTMLIFrameElement;
+    const target = new EventTarget() as unknown as Window;
+    const host = new AppBridgeHost({
+      ...binding,
+      getFrame: () => frame,
+      handlers: { ready: () => ({ appearance: "light", features: [] }) },
+    });
+    host.attach(target);
+    const send = (data: unknown) =>
+      target.dispatchEvent(
+        new MessageEvent("message", {
+          data,
+          source: frame.contentWindow,
+          origin: "null",
+        }),
+      );
+    send(env({ id: "c1", method: "ready", params: {} }));
+    await new Promise((r) => setTimeout(r, 0));
+    send(
+      env({
+        id: "c2",
+        method: "capability",
+        params: { op: "describe", params: {} },
+      }),
+    );
+    await new Promise((r) => setTimeout(r, 0));
+    expect(posted.find((m) => m.id === "c2")?.error).toEqual({
+      code: "unsupported",
+      message: "capability not granted",
+    });
+  });
+});
+
+describe("appSdkRuntime serialization", () => {
+  it("serializes the runtime and UI kit as one self-contained script", () => {
+    const source = appSdkRuntime.toString();
+    expect(source.startsWith("function(config,capture){")).toBe(true);
+    expect(source).toContain("rf-ui-table");
+    expect(source).not.toMatch(/<\/script|<!--/i);
   });
 });

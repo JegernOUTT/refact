@@ -1,0 +1,149 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <style>
+      body {
+        margin: 0;
+        color: var(--rf-color-fg);
+        background: var(--rf-bg);
+        font: inherit;
+      }
+      main {
+        display: grid;
+        gap: var(--rf-space-3);
+        min-width: 0;
+        overflow-wrap: anywhere;
+      }
+      h2,
+      p,
+      pre {
+        margin: 0;
+      }
+      .bar {
+        display: flex;
+        flex-wrap: wrap;
+        gap: var(--rf-space-2);
+        align-items: center;
+      }
+      pre,
+      textarea {
+        white-space: pre-wrap;
+        overflow-wrap: anywhere;
+        font-family: var(--rf-font-mono);
+        max-width: 100%;
+        box-sizing: border-box;
+      }
+      small,
+      [role="status"] {
+        color: var(--rf-color-muted);
+      }
+      [role="alert"] {
+        color: var(--rf-color-danger);
+      }
+      button,
+      select,
+      input,
+      textarea {
+        max-width: 100%;
+        font: inherit;
+        color: inherit;
+        background: var(--rf-surface-1);
+        border: 1px solid var(--rf-border);
+        border-radius: var(--rf-radius-card);
+        padding: var(--rf-space-2);
+      }
+      button {
+        cursor: pointer;
+      }
+      button:disabled {
+        opacity: 0.65;
+        cursor: default;
+      }
+      button[aria-pressed="true"] {
+        color: var(--rf-color-accent);
+        border-color: currentColor;
+      }
+    </style>
+    <title>Session Notebook</title>
+  </head>
+  <body>
+    <main class="refact-app-content">
+      <h2>Session Notebook</h2>
+      <label for="note">Notes for this workspace</label
+      ><textarea id="note" rows="12" disabled></textarea>
+      <div class="bar">
+        <button disabled id="save">Save</button
+        ><button disabled id="share">Stage selection</button>
+      </div>
+      <p id="status" role="status">Connecting…</p>
+    </main>
+    <script>
+      const app = window.refactApp,
+        note = document.querySelector("#note"),
+        save = document.querySelector("#save"),
+        share = document.querySelector("#share"),
+        info = document.querySelector("#status");
+      let dirty = false,
+        version = 0;
+      function fail(e) {
+        info.setAttribute("role", "alert");
+        info.textContent = e.message;
+      }
+      function load(state) {
+        if (!dirty)
+          note.value = typeof state?.text === "string" ? state.text : "";
+      }
+      async function start() {
+        const ready = await app.ready();
+        load(await app.getState());
+        note.disabled = false;
+        app.on("state", ({ state }) => load(state));
+        info.textContent = ready.binding_id
+          ? "Select text to stage for review."
+          : "Attach to a chat to share a selection.";
+        note.oninput = () => {
+          dirty = true;
+          version++;
+          save.disabled = false;
+          info.textContent = "Unsaved changes";
+        };
+        note.onselect = () => {
+          share.disabled =
+            !ready.binding_id || note.selectionStart === note.selectionEnd;
+        };
+        save.onclick = async () => {
+          const n = version;
+          save.disabled = true;
+          note.readOnly = true;
+          try {
+            await app.setState({ text: note.value });
+            if (version === n) {
+              dirty = false;
+              info.setAttribute("role", "status");
+              info.textContent = "Saved";
+            }
+          } catch (e) {
+            fail(e);
+          } finally {
+            note.readOnly = false;
+            save.disabled = !dirty;
+          }
+        };
+        share.onclick = async () => {
+          const text = note.value.slice(note.selectionStart, note.selectionEnd);
+          if (!text) return;
+          try {
+            await app.stageContext(text, "Notebook selection");
+            info.textContent = "Staged for review. Nothing sent.";
+          } catch (e) {
+            fail(e);
+          }
+        };
+      }
+      if (app) start().catch(fail);
+      else info.textContent = "Preview only. Open a published App to save.";
+    </script>
+  </body>
+</html>

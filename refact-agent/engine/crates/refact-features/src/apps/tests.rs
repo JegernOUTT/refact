@@ -1818,3 +1818,640 @@ async fn a_source_grant_refuses_a_policy_applied_before_its_snapshot() {
         "the replaced policy was granted on the approval of the one it replaced"
     );
 }
+
+// Agent capability layer: a bound chat calls a published App's typed tools without a view.
+
+#[cfg(unix)]
+const AGENT_MODEL: &str = "test/model";
+
+/// A project whose chats run a registered model, so they can call App tools as agents.
+#[cfg(unix)]
+async fn agent_project(chats: &[&str]) -> (crate::app_state::AppState, tempfile::TempDir) {
+    let dir = tempfile::tempdir().unwrap();
+    let gcx = crate::global_context::tests::make_test_gcx().await;
+    let root = dunce::canonicalize(dir.path()).unwrap();
+    *gcx.documents_state.workspace_folders.lock().unwrap() = vec![root.clone()];
+    crate::yaml_configs::customization_registry::tests::commit_project_registry(&gcx, &root).await;
+    let mut caps = crate::caps::CodeAssistantCaps::default();
+    caps.chat_models.insert(
+        AGENT_MODEL.into(),
+        Arc::new(crate::caps::ChatModelRecord {
+            base: crate::caps::BaseModelRecord {
+                id: AGENT_MODEL.into(),
+                ..Default::default()
+            },
+            ..Default::default()
+        }),
+    );
+    crate::global_context::tests::install_stamped_caps(
+        &gcx,
+        Arc::new(caps),
+        chrono::Utc::now().timestamp() as u64,
+    )
+    .await;
+    let app = crate::app_state::AppState::from_gcx(gcx).await;
+    for chat in chats {
+        let mut session = crate::chat::types::ChatSession::new((*chat).into());
+        session.thread.model = AGENT_MODEL.into();
+        session.work_project_root = Some(root.clone());
+        app.chat
+            .sessions
+            .write()
+            .await
+            .insert((*chat).into(), Arc::new(Mutex::new(session)));
+    }
+    (app, dir)
+}
+
+#[cfg(unix)]
+fn agent(chat: &str) -> Caller {
+    Caller::Tool {
+        chat_id: chat.into(),
+        model: Some(AGENT_MODEL.into()),
+    }
+}
+
+/// Binds the App in the chat's workspace, as attach does, and returns the new binding.
+#[cfg(unix)]
+async fn bind_app(app: &crate::app_state::AppState, chat: &str, app_id: uuid::Uuid) -> uuid::Uuid {
+    let binding = uuid::Uuid::new_v4();
+    let session = app.chat.sessions.read().await[chat].clone();
+    session.lock().await.thread.app_workspace = Some(
+        serde_json::from_value(json!({
+            "schema_version":1,"revision":1,"bindings":[{"binding_id":binding,"app_id":app_id}],
+            "layout":{"kind":"leaf","tabs":[{"kind":"chat","ref":"self"},{"kind":"app","binding_id":binding}],"active":0}
+        }))
+        .unwrap(),
+    );
+    binding
+}
+
+/// Creates an App from the shipped Test Explorer template and publishes it.
+/// Returns the App and its published revision.
+#[cfg(unix)]
+async fn publish_test_explorer(app: &crate::app_state::AppState) -> (uuid::Uuid, String) {
+    let created = execute(
+        app,
+        Caller::Host,
+        Command::Create {
+            slug: "tests".into(),
+            name: "Test Explorer".into(),
+        },
+    )
+    .await
+    .unwrap();
+    let id = serde_json::from_value(created["manifest"]["app_id"].clone()).unwrap();
+    let draft = execute(
+        app,
+        Caller::Host,
+        Command::Scaffold {
+            app_id: id,
+            expected_revision: created["revision"].as_str().unwrap().into(),
+            template: "test-explorer".into(),
+        },
+    )
+    .await
+    .unwrap();
+    let revision = draft["revision"].as_str().unwrap().to_owned();
+    execute(
+        app,
+        Caller::Host,
+        Command::Publish {
+            app_id: id,
+            expected_revision: revision.clone(),
+        },
+    )
+    .await
+    .unwrap();
+    (id, revision)
+}
+
+/// An agent capability request: a binding and a published revision, never view credentials.
+#[cfg(unix)]
+fn capability(
+    app_id: uuid::Uuid,
+    revision: &str,
+    binding_id: Option<uuid::Uuid>,
+    op: &str,
+    params: serde_json::Value,
+) -> Command {
+    Command::Capability {
+        app_id,
+        expected_revision: revision.into(),
+        view_id: None,
+        view_token: None,
+        binding_id,
+        op: op.into(),
+        params,
+    }
+}
+
+#[cfg(unix)]
+fn search(query: &str) -> Command {
+    Command::ToolSearch {
+        query: query.into(),
+    }
+}
+
+/// The `app_event` payloads the runtime journaled on one channel.
+#[cfg(unix)]
+fn app_events(runtime: &AppRuntime, channel: &str) -> Vec<serde_json::Value> {
+    runtime
+        .events
+        .snapshot()
+        .into_iter()
+        .filter(|e| e.kind == "app_event" && e.data["channel"] == channel)
+        .map(|e| e.data)
+        .collect()
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn published_test_explorer_tools_reach_a_bound_agent_but_never_its_draft() {
+    let (app, _dir) = agent_project(&["explorer"]).await;
+    let (id, published) = publish_test_explorer(&app).await;
+    let read = |path: &str| Command::ReadFile {
+        app_id: id,
+        path: path.into(),
+    };
+    let ui = execute(&app, Caller::Host, read("ui/index.html"))
+        .await
+        .unwrap();
+    assert_eq!(
+        ui["content"],
+        include_str!("templates/test-explorer.html"),
+        "the published UI is not the shipped Test Explorer template"
+    );
+    let manifest = execute(&app, Caller::Host, read("app.json")).await.unwrap();
+    let mut manifest: serde_json::Value =
+        serde_json::from_str(manifest["content"].as_str().unwrap()).unwrap();
+    assert_eq!(manifest["datasets"][0]["dataset_id"], "tests");
+    assert_eq!(
+        execute(&app, agent("explorer"), search("")).await.unwrap()["tools"],
+        json!([]),
+        "an unbound chat discovered published tools"
+    );
+    let binding = bind_app(&app, "explorer", id).await;
+    let tool_ids = |tools: &serde_json::Value, pointer: &str| -> Vec<String> {
+        tools
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|t| t.pointer(pointer).unwrap().as_str().unwrap().to_owned())
+            .collect()
+    };
+    let described = execute(
+        &app,
+        agent("explorer"),
+        capability(id, &published, Some(binding), "describe", json!({})),
+    )
+    .await
+    .unwrap();
+    let published_tools = tool_ids(&described["tools"], "/tool_id");
+    for tool in [
+        "list_tests",
+        "slowest_tests",
+        "test_summary",
+        "record_results",
+        "replace_results",
+        "run_tests",
+    ] {
+        assert!(
+            published_tools.iter().any(|t| t == tool),
+            "{tool} missing from {published_tools:?}"
+        );
+    }
+    // No view is registered anywhere in this test: discovery only needs the chat's binding.
+    let everything = execute(&app, agent("explorer"), search("")).await.unwrap();
+    assert_eq!(everything["truncated"], false);
+    assert_eq!(
+        tool_ids(&everything["tools"], "/tool/tool_id"),
+        published_tools
+    );
+    for hit in everything["tools"].as_array().unwrap() {
+        assert_eq!(hit["app_id"], json!(id));
+        assert_eq!(hit["binding_id"], json!(binding));
+        assert_eq!(hit["expected_revision"], json!(published));
+    }
+
+    // Draft a new tool and UI without publishing them.
+    let mut probe = manifest["tools"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|t| t["tool_id"] == "list_tests")
+        .unwrap()
+        .clone();
+    probe["tool_id"] = json!("draft_probe");
+    probe["description"] = json!("Unpublished probe of the draft.");
+    manifest["tools"].as_array_mut().unwrap().push(probe);
+    let write = |path: &str, text: String| refact_apps_core::DraftEdit::Write {
+        path: path.into(),
+        content: refact_apps_core::ResourceContent::Text(text),
+    };
+    let draft = execute(
+        &app,
+        Caller::Host,
+        Command::Batch {
+            app_id: id,
+            expected_revision: published.clone(),
+            edits: vec![
+                write("app.json", serde_json::to_string_pretty(&manifest).unwrap()),
+                write("ui/index.html", "<main>draft-only-marker</main>".into()),
+            ],
+        },
+    )
+    .await
+    .unwrap();
+    let drafted = draft["revision"].as_str().unwrap().to_owned();
+    assert_ne!(drafted, published);
+    assert_eq!(
+        execute(&app, agent("explorer"), search("draft_probe"))
+            .await
+            .unwrap()["tools"],
+        json!([]),
+        "a draft tool is discoverable"
+    );
+    let call = |revision: &str, tool: &str| {
+        capability(
+            id,
+            revision,
+            Some(binding),
+            "call",
+            json!({"tool":tool,"arguments":{}}),
+        )
+    };
+    assert!(
+        execute(&app, agent("explorer"), call(&published, "draft_probe"))
+            .await
+            .is_err(),
+        "a draft tool ran against the published revision"
+    );
+    assert!(
+        execute(
+            &app,
+            agent("explorer"),
+            capability(id, &drafted, Some(binding), "describe", json!({}))
+        )
+        .await
+        .is_err(),
+        "an unpublished revision is addressable"
+    );
+    let published_document = document(&app, id, Some("explorer".into()), Some(binding))
+        .await
+        .unwrap();
+    assert!(!published_document["html"]
+        .as_str()
+        .unwrap()
+        .contains("draft-only-marker"));
+    let listed = execute(&app, agent("explorer"), call(&published, "list_tests"))
+        .await
+        .unwrap();
+    assert_eq!(listed["kind"], "query_result");
+    assert_eq!(listed["total"], 0);
+
+    // Publishing moves discovery and calls to the new revision and retires the old one.
+    execute(
+        &app,
+        Caller::Host,
+        Command::Publish {
+            app_id: id,
+            expected_revision: drafted.clone(),
+        },
+    )
+    .await
+    .unwrap();
+    let found = execute(&app, agent("explorer"), search("draft_probe"))
+        .await
+        .unwrap();
+    assert_eq!(tool_ids(&found["tools"], "/tool/tool_id"), ["draft_probe"]);
+    assert_eq!(found["tools"][0]["expected_revision"], json!(drafted));
+    assert!(
+        execute(&app, agent("explorer"), call(&published, "list_tests"))
+            .await
+            .is_err(),
+        "a superseded revision still runs"
+    );
+    execute(&app, agent("explorer"), call(&drafted, "draft_probe"))
+        .await
+        .unwrap();
+    crate::apps::runtimes(&app.gcx).shutdown().await;
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn agent_capabilities_and_present_stay_within_the_callers_own_binding() {
+    let (app, _dir) = agent_project(&["owner", "intruder"]).await;
+    let (id, revision) = publish_test_explorer(&app).await;
+    let binding = bind_app(&app, "owner", id).await;
+    let runtime = runtime(&app, &Caller::Host).await.unwrap();
+    assert!(
+        execute(&app, Caller::Host, search("")).await.is_err(),
+        "tool discovery without an agent chat"
+    );
+    assert_eq!(
+        execute(&app, agent("intruder"), search("")).await.unwrap()["tools"],
+        json!([]),
+        "another chat's binding is discoverable"
+    );
+    let write = |binding_id| {
+        capability(
+            id,
+            &revision,
+            binding_id,
+            "upsert",
+            json!({"dataset":"tests","expected_revision":0,"rows":[{"id":"x","name":"x","status":"failed"}]}),
+        )
+    };
+    assert!(
+        execute(&app, agent("intruder"), write(Some(binding)))
+            .await
+            .is_err(),
+        "another chat's binding accepted"
+    );
+    assert!(
+        execute(&app, agent("owner"), write(None)).await.is_err(),
+        "an agent capability ran without a binding"
+    );
+    let mut with_view = write(Some(binding));
+    let Command::Capability {
+        view_id, ..
+    } = &mut with_view
+    else {
+        unreachable!()
+    };
+    *view_id = Some(uuid::Uuid::new_v4());
+    assert!(
+        execute(&app, agent("owner"), with_view).await.is_err(),
+        "an agent capability accepted view credentials"
+    );
+    assert!(
+        execute(
+            &app,
+            Caller::HostChat {
+                chat_id: "owner".into()
+            },
+            write(Some(binding))
+        )
+        .await
+        .is_err(),
+        "a host chat wrote without a registered view"
+    );
+    let present = |chat: &str, binding_id| Command::ToolEventEmit {
+        app_id: id,
+        chat_id: Some(chat.into()),
+        binding_id: Some(binding_id),
+        channel: "present".into(),
+        data: json!({"filters":{"status":"failed"}}),
+    };
+    for (caller, command) in [
+        (agent("intruder"), present("owner", binding)),
+        (agent("intruder"), present("intruder", binding)),
+        (Caller::Host, present("owner", binding)),
+    ] {
+        assert!(execute(&app, caller, command).await.is_err());
+    }
+    assert!(
+        app_events(&runtime, "present").is_empty()
+            && app_events(&runtime, "dataset_changed").is_empty(),
+        "a refused request emitted an event"
+    );
+    assert_eq!(
+        execute(&app, agent("owner"), present("owner", binding))
+            .await
+            .unwrap()["accepted"],
+        true
+    );
+    let presented = app_events(&runtime, "present");
+    assert_eq!(presented.len(), 1);
+    assert_eq!(presented[0]["app_id"], json!(id));
+    assert_eq!(presented[0]["chat_id"], "owner");
+    assert_eq!(presented[0]["binding_id"], json!(binding));
+    assert_eq!(presented[0]["data"], json!({"filters":{"status":"failed"}}));
+
+    // A chat's own binding of the same App keeps separate dataset rows.
+    let own = bind_app(&app, "intruder", id).await;
+    assert_eq!(
+        execute(&app, agent("intruder"), write(Some(own)))
+            .await
+            .unwrap()["revision"],
+        1
+    );
+    let owner_rows = execute(
+        &app,
+        agent("owner"),
+        capability(
+            id,
+            &revision,
+            Some(binding),
+            "query",
+            json!({"dataset":"tests"}),
+        ),
+    )
+    .await
+    .unwrap();
+    assert_eq!(owner_rows["revision"], 0, "bindings share dataset rows");
+    assert_eq!(owner_rows["total"], 0, "bindings share dataset rows");
+    let changed = app_events(&runtime, "dataset_changed");
+    assert_eq!(changed.len(), 1);
+    assert_eq!(changed[0]["chat_id"], "intruder");
+    assert_eq!(changed[0]["binding_id"], json!(own));
+    crate::apps::runtimes(&app.gcx).shutdown().await;
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn test_explorer_dataset_writes_are_compare_and_swap_and_queries_see_them() {
+    let (app, _dir) = agent_project(&["agent"]).await;
+    let (id, revision) = publish_test_explorer(&app).await;
+    let binding = bind_app(&app, "agent", id).await;
+    let runtime = runtime(&app, &Caller::Host).await.unwrap();
+    let app = &app;
+    let revision = revision.as_str();
+    let request = move |op: &str, params: serde_json::Value| {
+        execute(
+            app,
+            agent("agent"),
+            capability(id, revision, Some(binding), op, params),
+        )
+    };
+    let first = request(
+        "upsert",
+        json!({"dataset":"tests","expected_revision":0,"rows":[
+            {"id":"cart::total","suite":"cart","name":"total","status":"failed","duration_ms":30,"message":"expected 3"},
+            {"id":"cart::empty","suite":"cart","name":"empty","status":"passed","duration_ms":5}
+        ]}),
+    )
+    .await
+    .unwrap();
+    assert_eq!(first["kind"], "mutation_result");
+    assert_eq!(first["revision"], 1);
+    assert_eq!(first["inserted"], 2);
+    let record = first["source_records"][0]["path"].as_str().unwrap();
+    assert!(record.contains(".local"), "{record}");
+    let stale = request(
+        "upsert",
+        json!({"dataset":"tests","expected_revision":0,"rows":[{"id":"cart::lost","name":"lost","status":"failed"}]}),
+    )
+    .await
+    .unwrap_err();
+    assert!(stale.contains("conflict"), "{stale}");
+    let merged = request(
+        "upsert",
+        json!({"dataset":"tests","expected_revision":1,"merge":true,"rows":[{"id":"cart::empty","status":"failed","message":"flaky"}]}),
+    )
+    .await
+    .unwrap();
+    assert_eq!(merged["revision"], 2);
+    assert_eq!(merged["updated"], 1);
+    let failed = request(
+        "query",
+        json!({"dataset":"tests","filter":{"op":"eq","field":"status","value":"failed"},"sort":[{"field":"id"}]}),
+    )
+    .await
+    .unwrap();
+    assert_eq!(failed["kind"], "query_result");
+    assert_eq!(failed["revision"], 2);
+    assert_eq!(failed["total"], 2);
+    assert_eq!(failed["rows"][0]["id"], "cart::empty");
+    assert_eq!(failed["rows"][0]["message"], "flaky");
+    assert_eq!(
+        failed["rows"][0]["duration_ms"], 5,
+        "merge dropped untouched fields"
+    );
+    assert_eq!(failed["rows"][1]["id"], "cart::total");
+    let summary = request(
+        "call",
+        json!({"tool":"test_summary","arguments":{"suite":"cart"}}),
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        summary["rows"],
+        json!([{"status":"failed","tests":2,"total_duration_ms":35,"slowest_ms":30}])
+    );
+    let results = |expected: u64| {
+        json!({"tool":"record_results","arguments":{
+            "expected_revision":expected,"reported_at":1700000000000_i64,
+            "rows":[{"id":"cart::tax","suite":"cart","name":"tax","status":"ok","duration_ms":7}]
+        }})
+    };
+    let recorded = request("call", results(2)).await.unwrap();
+    assert_eq!(recorded["kind"], "mutation_result");
+    assert_eq!(recorded["revision"], 3);
+    assert_eq!(recorded["inserted"], 1);
+    assert!(request("call", results(2))
+        .await
+        .unwrap_err()
+        .contains("conflict"));
+    let passed = request(
+        "call",
+        json!({"tool":"list_tests","arguments":{"status":"passed"}}),
+    )
+    .await
+    .unwrap();
+    assert_eq!(passed["revision"], 3);
+    assert_eq!(passed["total"], 1);
+    assert_eq!(passed["rows"][0]["id"], "cart::tax");
+    assert_eq!(passed["rows"][0]["status"], "passed");
+    assert_eq!(passed["rows"][0]["updated_at"], 1700000000000_i64);
+    let changed: Vec<_> = app_events(&runtime, "dataset_changed")
+        .into_iter()
+        .map(|event| {
+            assert_eq!(event["app_id"], json!(id));
+            assert_eq!(event["chat_id"], "agent");
+            assert_eq!(event["binding_id"], json!(binding));
+            assert_eq!(event["data"]["dataset"], "tests");
+            event["data"]["revision"].clone()
+        })
+        .collect();
+    assert_eq!(
+        changed,
+        [json!(1), json!(2), json!(3)],
+        "refused writes emitted"
+    );
+    crate::apps::runtimes(&app.gcx).shutdown().await;
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn test_explorer_run_tests_is_a_proposal_that_executes_nothing() {
+    let (app, dir) = agent_project(&["runner"]).await;
+    let (id, revision) = publish_test_explorer(&app).await;
+    let binding = bind_app(&app, "runner", id).await;
+    let runtime = runtime(&app, &Caller::Host).await.unwrap();
+    let mut spawned = app.gcx.exec_registry.subscribe_spawn();
+    let before = app
+        .gcx
+        .exec_registry
+        .list(crate::exec::ExecProcessFilter::default())
+        .await
+        .len();
+    let run = |binding_id: Option<uuid::Uuid>, arguments: serde_json::Value| {
+        capability(
+            id,
+            &revision,
+            binding_id,
+            "call",
+            json!({"tool":"run_tests","arguments":arguments}),
+        )
+    };
+    let proposal = execute(&app, agent("runner"), run(Some(binding), json!({})))
+        .await
+        .unwrap();
+    assert_eq!(proposal["kind"], "recipe_request");
+    assert_eq!(proposal["status"], "proposed");
+    assert_eq!(proposal["executed"], false);
+    assert_eq!(proposal["tool_id"], "run_tests");
+    assert_eq!(
+        proposal["recipe_id"],
+        refact_apps_core::TEST_EXPLORER_RECIPE_ID
+    );
+    assert_eq!(proposal["output_tool"], "record_results");
+    for (binding_id, arguments) in [
+        (Some(binding), json!({"command":"touch pwned"})),
+        (None, json!({})),
+        (Some(uuid::Uuid::new_v4()), json!({})),
+    ] {
+        assert!(
+            execute(&app, agent("runner"), run(binding_id, arguments))
+                .await
+                .is_err(),
+            "run_tests accepted a command or a foreign binding"
+        );
+    }
+    assert_eq!(
+        app.gcx
+            .exec_registry
+            .list(crate::exec::ExecProcessFilter::default())
+            .await
+            .len(),
+        before,
+        "a proposal registered a process"
+    );
+    assert!(
+        matches!(
+            spawned.try_recv(),
+            Err(tokio::sync::broadcast::error::TryRecvError::Empty)
+        ),
+        "a proposal spawned a process"
+    );
+    assert!(!dir.path().join("pwned").exists());
+    let untouched = execute(
+        &app,
+        agent("runner"),
+        capability(
+            id,
+            &revision,
+            Some(binding),
+            "query",
+            json!({"dataset":"tests"}),
+        ),
+    )
+    .await
+    .unwrap();
+    assert_eq!(untouched["revision"], 0);
+    assert_eq!(untouched["total"], 0);
+    assert!(app_events(&runtime, "dataset_changed").is_empty());
+    crate::apps::runtimes(&app.gcx).shutdown().await;
+}

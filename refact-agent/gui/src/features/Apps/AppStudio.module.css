@@ -1,0 +1,261 @@
+.studio {
+  display: flex;
+  min-width: 0;
+  flex-direction: column;
+  gap: var(--rf-space-2);
+  overflow-wrap: anywhere;
+}
+
+.summary {
+  display: flex;
+  min-width: 0;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: var(--rf-space-1);
+}
+
+.panel {
+  display: flex;
+  min-width: 0;
+  flex-direction: column;
+  gap: var(--rf-space-2);
+}
+
+.panel[data-state="inactive"] {
+  display: none;
+}
+
+.group {
+  display: flex;
+  min-width: 0;
+  flex-direction: column;
+  gap: var(--rf-space-1);
+}
+
+.group h4 {
+  margin: 0;
+  font-size: var(--rf-text-2);
+  line-height: var(--rf-line-2);
+  font-weight: var(--rf-weight-semibold);
+}
+
+.stack {
+  display: flex;
+  min-width: 0;
+  flex-direction: column;
+  gap: var(--rf-space-1);
+}
+
+.actions {
+  display: flex;
+  min-width: 0;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: var(--rf-space-2);
+}
+
+.muted {
+  color: var(--rf-color-muted);
+  font-size: var(--rf-text-1);
+  line-height: var(--rf-line-1);
+}
+
+p.muted,
+.studio > p,
+.panel > p {
+  margin: 0;
+}
+
+.callout,
+.alert {
+  display: flex;
+  min-width: 0;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: var(--rf-space-1);
+  padding: var(--rf-space-1) var(--rf-space-2);
+  border: var(--rf-hairline) solid var(--rf-border);
+  border-radius: var(--rf-radius-ctl);
+}
+
+.callout {
+  background: var(--rf-color-warning-soft);
+}
+
+.alert {
+  background: var(--rf-color-danger-soft);
+}
+
+.alert p {
+  margin: 0;
+}
+
+.notice {
+  margin: 0;
+  color: var(--rf-color-success);
+}
+
+.list,
+.checks,
+.messages {
+  display: flex;
+  min-width: 0;
+  flex-direction: column;
+  gap: var(--rf-space-1);
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
+
+.messages {
+  padding-inline-start: var(--rf-space-2);
+  border-inline-start: var(--rf-hairline) solid var(--rf-border);
+  color: var(--rf-color-muted);
+  font-size: var(--rf-text-1);
+  line-height: var(--rf-line-1);
+}
+
+.row {
+  display: flex;
+  min-width: 0;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: var(--rf-space-1);
+}
+
+.check {
+  display: flex;
+  min-width: 0;
+  align-items: flex-start;
+  gap: var(--rf-space-1);
+}
+
+.check > svg {
+  flex: 0 0 auto;
+  margin-top: var(--rf-space-2xs);
+}
+
+.checkBody {
+  display: flex;
+  min-width: 0;
+  flex: 1 1 auto;
+  flex-direction: column;
+}
+
+.checkLabel {
+  font-weight: var(--rf-weight-medium);
+}
+
+.code {
+  font-family: var(--rf-font-mono);
+  font-size: var(--rf-text-1);
+  line-height: var(--rf-line-1);
+  overflow-wrap: anywhere;
+}
+
+.frame,
+.smokeFrame {
+  display: block;
+  max-width: none;
+  min-width: 0;
+  box-sizing: content-box;
+  border: var(--rf-hairline) solid var(--rf-border);
+  border-radius: var(--rf-radius-ctl);
+  background: var(--rf-bg);
+}
+
+.viewport {
+  max-width: 100%;
+  min-width: 0;
+  overflow-x: auto;
+}
+
+.viewport iframe:not([width]) {
+  box-sizing: border-box;
+  width: 100%;
+}
+
+.frame {
+  height: calc(var(--rf-space-6) * 12);
+}
+
+.smokeFrame {
+  height: calc(var(--rf-space-6) * 6);
+}
+
+.field {
+  display: flex;
+  min-width: 0;
+  flex-direction: column;
+  gap: var(--rf-space-1);
+}
+
+.fieldLabel {
+  padding: 0;
+  font-size: var(--rf-text-1);
+  line-height: var(--rf-line-1);
+  font-weight: var(--rf-weight-medium);
+}
+
+.file {
+  max-width: 100%;
+  min-width: 0;
+  font-size: var(--rf-text-1);
+  line-height: var(--rf-line-1);
+}
+
+.paste {
+  font-family: var(--rf-font-mono);
+}
+
+.templates {
+  display: flex;
+  min-width: 0;
+  flex-direction: column;
+  gap: var(--rf-space-1);
+  margin: 0;
+  padding: 0;
+  border: 0;
+}
+
+.template {
+  display: flex;
+  min-width: 0;
+  align-items: flex-start;
+  gap: var(--rf-space-2);
+  padding: var(--rf-space-1) var(--rf-space-2);
+  border: var(--rf-hairline) solid var(--rf-border);
+  border-radius: var(--rf-radius-ctl);
+  cursor: pointer;
+}
+
+.template:hover {
+  background: var(--rf-surface-1);
+  border-color: var(--rf-border-strong);
+}
+
+.template[data-selected] {
+  background: var(--rf-color-accent-soft);
+  border-color: var(--rf-selected-border);
+}
+
+.template input,
+.confirm input {
+  flex: 0 0 auto;
+  margin: var(--rf-space-2xs) 0 0;
+  accent-color: var(--rf-color-accent);
+}
+
+.templateText {
+  display: flex;
+  min-width: 0;
+  flex-direction: column;
+}
+
+.confirm {
+  display: flex;
+  min-width: 0;
+  align-items: flex-start;
+  gap: var(--rf-space-2);
+  cursor: pointer;
+}

@@ -1,6 +1,13 @@
 import classNames from "classnames";
 import { Bot } from "lucide-react";
-import { useLayoutEffect, useMemo, useState } from "react";
+import {
+  useCallback,
+  useEffect,
+  useLayoutEffect,
+  useMemo,
+  useRef,
+  useState,
+} from "react";
 
 import {
   Badge,
@@ -24,24 +31,44 @@ import {
   buildBackgroundAgentsTree,
   flattenBackgroundAgentTree,
   reconcileBackgroundAgents,
+  selectMessagesById,
+  selectThreadById,
+  type AgentTreeNode as AgentTreeNodeModel,
 } from "../Chat/Thread";
+import type { ChatMessages } from "../../services/refact/types";
 import {
   agentRecoveryRequested,
   agentRosterClosed,
   selectAgentRoster,
   selectAgentRosterSource,
+  selectAgentsTimelineFilter,
   selectDisclosedAgentPool,
   selectAgentsPanelTab,
   tabChanged,
+  timelineFilterChanged,
   type AgentRosterSource,
 } from "./agentsPanelSlice";
-import { AgentTreeNode } from "./AgentTreeNode";
+import { formatCostUsd } from "./agentActivity";
+import { buildAgentCommunication } from "./agentCommunication";
+import { selectAgentDigestScope, useDigestCursor } from "./agentDigestCursor";
+import { buildAgentDigest, buildAgentTimeline } from "./agentTimeline";
+import { AgentCommunication } from "./AgentCommunication";
+import { AgentDigest } from "./AgentDigest";
+import { AgentTimeline } from "./AgentTimeline";
+import { AgentTreeNode, type AgentReveal } from "./AgentTreeNode";
+import {
+  useAgentChatNavigation,
+  useAgentRosterGuard,
+} from "./useAgentRosterGuard";
 import styles from "./AgentsPanel.module.css";
 
 export type AgentsSectionProps = {
   chatId: string | null;
   onNavigate?: (chatId: string) => void;
 };
+
+const RELATIVE_TIME_TICK_MS = 60_000;
+const NO_MESSAGES: ChatMessages = [];
 
 function formatTokens(tokens: number): string {
   if (tokens < 1000) return `${tokens} tokens`;
@@ -51,9 +78,29 @@ function formatTokens(tokens: number): string {
   return `${(tokens / 1_000_000).toFixed(1)}M tokens`;
 }
 
-function formatCost(cost: number | null): string | null {
-  if (cost === null || !Number.isFinite(cost) || cost <= 0) return null;
-  return `$${cost.toFixed(cost < 0.01 ? 4 : 2)}`;
+/** Wall clock for relative times; re-renders once a minute, never fetches. */
+function useNow(): number {
+  const [now, setNow] = useState(() => Date.now());
+  useEffect(() => {
+    const timer = window.setInterval(
+      () => setNow(Date.now()),
+      RELATIVE_TIME_TICK_MS,
+    );
+    return () => window.clearInterval(timer);
+  }, []);
+  return now;
+}
+
+function findAgentPath(
+  nodes: readonly AgentTreeNodeModel[],
+  agentId: string,
+): string[] | null {
+  for (const node of nodes) {
+    if (node.agent.agent_id === agentId) return [agentId];
+    const nested = findAgentPath(node.children, agentId);
+    if (nested) return [node.agent.agent_id, ...nested];
+  }
+  return null;
 }
 
 function AgentsSectionContents({
@@ -67,6 +114,7 @@ function AgentsSectionContents({
 }) {
   const dispatch = useAppDispatch();
   const tab = useAppSelector(selectAgentsPanelTab);
+  const timelineFilter = useAppSelector(selectAgentsTimelineFilter);
   const agentPool = useAppSelector(selectDisclosedAgentPool);
   const fetchedAgents = useAppSelector((state) =>
     selectAgentRoster(state, chatId),
@@ -78,11 +126,25 @@ function AgentsSectionContents({
     hasUsableEngineEndpoint(state.config),
   );
   const busStatus = useAppSelector((state) => state.eventBus.status);
+  const digestScope = useAppSelector(selectAgentDigestScope);
+  const { cursor, persistent, markRead } = useDigestCursor(digestScope, chatId);
+  const { store, isCurrent } = useAgentRosterGuard(chatId, source);
+  const navigateToChat = useAgentChatNavigation(chatId, source, onNavigate);
+  const now = useNow();
+  // Only this chat's already-loaded transcript, read while the timeline is
+  // shown; never another chat's thread and no extra fetch or subscription.
+  const messages = useAppSelector((state) =>
+    tab === "timeline" && selectThreadById(state, chatId)?.id === chatId
+      ? selectMessagesById(state, chatId)
+      : NO_MESSAGES,
+  );
   const interest = useMemo(
     () => ({ topic: "agents.status", chat_id: chatId }),
     [chatId],
   );
   const [unavailable, setUnavailable] = useState(false);
+  const [reveal, setReveal] = useState<AgentReveal | null>(null);
+  const revealToken = useRef(0);
 
   useLayoutEffect(() => {
     if (!ready || denied) return;
@@ -118,9 +180,12 @@ function AgentsSectionContents({
   );
   const roster = useMemo(() => flattenBackgroundAgentTree(tree), [tree]);
   const activeAgents = useMemo(() => activeBackgroundAgents(roster), [roster]);
+  const activeIds = useMemo(
+    () => new Set(activeAgents.map((agent) => agent.agent_id)),
+    [activeAgents],
+  );
   const visibleTree = useMemo(() => {
     if (tab === "all") return tree;
-    const activeIds = new Set(activeAgents.map((agent) => agent.agent_id));
     const filter = (nodes: typeof tree): typeof tree =>
       nodes.flatMap((node) => {
         const children = filter(node.children);
@@ -129,10 +194,56 @@ function AgentsSectionContents({
           : [];
       });
     return filter(tree);
-  }, [activeAgents, tab, tree]);
+  }, [activeIds, tab, tree]);
   const visibleCount = flattenBackgroundAgentTree(visibleTree).length;
   const aggregate = aggregateBackgroundAgentUsage(roster);
-  const cost = formatCost(aggregate.costTotal);
+  const cost = formatCostUsd(aggregate.costTotal);
+  const milestones = useMemo(() => buildAgentTimeline(roster), [roster]);
+  const digest = useMemo(
+    () => buildAgentDigest(roster, milestones, cursor),
+    [roster, milestones, cursor],
+  );
+  const rosterShown = fetchedAgents !== undefined;
+  const communication = useMemo(
+    () =>
+      rosterShown ? buildAgentCommunication(messages, chatId, roster) : [],
+    [rosterShown, messages, chatId, roster],
+  );
+  const stale = isError || transportStale;
+  const showDigest =
+    rosterShown && (digest.unseen.length > 0 || digest.waiting.length > 0);
+
+  const handleMarkRead = () => {
+    const watermark = digest.watermark;
+    if (
+      watermark === null ||
+      stale ||
+      !isCurrent() ||
+      selectAgentDigestScope(store.getState()) !== digestScope
+    )
+      return;
+    markRead(watermark);
+  };
+
+  const handleReveal = useCallback(
+    (agentId: string) => {
+      if (!isCurrent()) return;
+      const path = findAgentPath(tree, agentId);
+      if (!path) return;
+      const nextTab =
+        tab === "active" && activeIds.has(agentId) ? "active" : "all";
+      if (tab !== nextTab) dispatch(tabChanged(nextTab));
+      revealToken.current += 1;
+      setReveal({ agentId, path, token: revealToken.current });
+    },
+    [activeIds, dispatch, isCurrent, tab, tree],
+  );
+  const handleRevealed = useCallback((token: number) => {
+    setReveal((current) => (current?.token === token ? null : current));
+  }, []);
+  const openTimeline = useCallback(() => {
+    if (isCurrent()) dispatch(tabChanged("timeline"));
+  }, [dispatch, isCurrent]);
 
   return (
     <>
@@ -147,6 +258,17 @@ function AgentsSectionContents({
             >
               {aggregate.runningCount}
             </Badge>
+            {digest.waiting.length > 0 && (
+              <Badge
+                tone="warning"
+                aria-label={`${digest.waiting.length} ${
+                  digest.waiting.length === 1 ? "agent" : "agents"
+                } waiting for you`}
+                title="Waiting for your answer or approval"
+              >
+                {digest.waiting.length}
+              </Badge>
+            )}
           </div>
           <div
             className={styles.aggregateUsage}
@@ -170,11 +292,12 @@ function AgentsSectionContents({
               value: "all",
               label: `All (${roster.length})`,
             },
+            { value: "timeline", label: "Timeline" },
           ]}
           size="sm"
           value={tab}
           onValueChange={(value) => {
-            if (value === "active" || value === "all")
+            if (value === "active" || value === "all" || value === "timeline")
               dispatch(tabChanged(value));
           }}
         />
@@ -208,7 +331,44 @@ function AgentsSectionContents({
           />
         )}
         {isFetching && <LoadingState label="Loading agents…" />}
-        {visibleCount === 0 && !isError && !failure && ready && !isFetching ? (
+        {showDigest && (
+          <AgentDigest
+            digest={digest}
+            now={now}
+            canMarkRead={!stale && digest.watermark !== null}
+            persistent={persistent}
+            onMarkRead={handleMarkRead}
+            onReveal={handleReveal}
+            onOpenTimeline={openTimeline}
+          />
+        )}
+        {tab === "timeline" ? (
+          rosterShown && (
+            <>
+              <AgentTimeline
+                milestones={milestones}
+                filter={timelineFilter}
+                onFilterChange={(value) =>
+                  dispatch(timelineFilterChanged(value))
+                }
+                cursor={cursor}
+                now={now}
+                onReveal={handleReveal}
+                onOpenChat={navigateToChat}
+              />
+              <AgentCommunication
+                entries={communication}
+                now={now}
+                onReveal={handleReveal}
+                onOpenChat={navigateToChat}
+              />
+            </>
+          )
+        ) : visibleCount === 0 &&
+          !isError &&
+          !failure &&
+          ready &&
+          !isFetching ? (
           <EmptyState
             description={
               tab === "active"
@@ -228,6 +388,10 @@ function AgentsSectionContents({
                 key={node.agent.agent_id}
                 node={node}
                 onNavigate={onNavigate}
+                now={now}
+                reveal={reveal}
+                onRevealed={handleRevealed}
+                unseenAgentIds={digest.unseenAgentIds}
               />
             ))}
           </ul>

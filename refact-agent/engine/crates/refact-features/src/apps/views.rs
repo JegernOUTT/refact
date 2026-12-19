@@ -102,6 +102,7 @@ pub struct View {
     token: String,
     pub key: TopicKey,
     pub source_ids: Vec<String>,
+    pub(super) resource_grants: HashMap<String, refact_scheduler_core::sources::SourceViewStamp>,
     pub events_after: u64,
     hub: Weak<Hub>,
 }
@@ -216,6 +217,7 @@ impl Views {
                 token: token.clone(),
                 key,
                 source_ids,
+                resource_grants: HashMap::new(),
                 events_after,
                 hub: Arc::downgrade(hub),
             },
@@ -233,6 +235,26 @@ impl Views {
             return Err("invalid view credential".into());
         }
         Ok(view.clone())
+    }
+    pub(super) fn review_resource(
+        &mut self,
+        id: Uuid,
+        generation: Uuid,
+        name: String,
+        stamp: Option<refact_scheduler_core::sources::SourceViewStamp>,
+    ) -> Result<(), String> {
+        self.prune();
+        let view = self
+            .entries
+            .get_mut(&id)
+            .filter(|v| v.generation == generation)
+            .ok_or(super::VIEW_DENIED)?;
+        if let Some(stamp) = stamp {
+            view.resource_grants.insert(name, stamp);
+        } else {
+            view.resource_grants.remove(&name);
+        }
+        Ok(())
     }
     pub fn presence(
         &mut self,

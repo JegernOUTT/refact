@@ -12,6 +12,11 @@ use std::{
 use base64::Engine as _;
 use uuid::Uuid;
 
+mod authoring;
+mod portable;
+pub use authoring::*;
+pub use portable::*;
+
 pub type AppResult<T> = Result<T, String>;
 const MAX_PROVENANCE_BYTES: usize = 4 * 1024 * 1024;
 const MANIFEST: &str = "app.json";
@@ -317,22 +322,47 @@ fn digest(files: &BTreeMap<String, Vec<u8>>) -> String {
     }
     hex::encode(hash.finalize())
 }
+/// Every draft resource file, refusing symlinks, hard links and unsafe paths.
+fn draft_files(dir: &Dir) -> AppResult<BTreeMap<String, Vec<u8>>> {
+    let mut files = BTreeMap::new();
+    walk(dir, "", &mut files)?;
+    Ok(files)
+}
+/// The manifest of a complete draft file set, with the resource path of a failed check.
+fn checked_manifest(
+    files: &BTreeMap<String, Vec<u8>>,
+) -> Result<AppManifest, (Option<String>, String)> {
+    let at_manifest = |message: String| (Some(MANIFEST.to_owned()), message);
+    let manifest: AppManifest = serde_json::from_slice(
+        files
+            .get(MANIFEST)
+            .ok_or_else(|| at_manifest("missing app.json".into()))?,
+    )
+    .map_err(|e| at_manifest(err(e)))?;
+    manifest.validate().map_err(at_manifest)?;
+    let missing_icon = manifest
+        .icon
+        .as_ref()
+        .filter(|p| !p.starts_with("lucide:") && !files.contains_key(*p));
+    if !files.contains_key(&manifest.entrypoint) {
+        return Err((
+            Some(manifest.entrypoint.clone()),
+            "missing entrypoint or icon".into(),
+        ));
+    }
+    if let Some(icon) = missing_icon {
+        return Err((Some(icon.clone()), "missing entrypoint or icon".into()));
+    }
+    Ok(manifest)
+}
+fn manifest_of(files: &BTreeMap<String, Vec<u8>>) -> AppResult<AppManifest> {
+    checked_manifest(files).map_err(|(_, message)| message)
+}
 fn bundle(dir: &Dir) -> AppResult<PublishedBundle> {
     #[cfg(test)]
     count_full_load(0);
-    let mut files = BTreeMap::new();
-    walk(dir, "", &mut files)?;
-    let manifest: AppManifest =
-        serde_json::from_slice(files.get(MANIFEST).ok_or("missing app.json")?).map_err(err)?;
-    manifest.validate()?;
-    if !files.contains_key(&manifest.entrypoint)
-        || manifest
-            .icon
-            .as_ref()
-            .is_some_and(|p| !p.starts_with("lucide:") && !files.contains_key(p))
-    {
-        return Err("missing entrypoint or icon".into());
-    }
+    let files = draft_files(dir)?;
+    let manifest = manifest_of(&files)?;
     Ok(PublishedBundle {
         revision: digest(&files),
         manifest,
@@ -374,6 +404,7 @@ fn record_projected<T>(
 fn record_and_bundle(root: &Dir, slug: &str) -> AppResult<(AppRecord, PublishedBundle)> {
     slug_ok(slug)?;
     let dir = child(root, slug, false)?;
+    authoring::recover_interrupted_edit(&dir)?;
     let b = bundle(&dir)?;
     if b.manifest.app_id != identity(root, slug)? {
         return Err("draft app_id differs from published identity".into());
@@ -553,6 +584,18 @@ fn unique(root: &Dir, slug: &str) -> AppResult<AppRecord> {
 /// The catalog record of one app, read without loading any other app's bundle. Other apps
 /// are checked only by identity, which still quarantines a duplicated app_id.
 fn unique_with_bundle(root: &Dir, slug: &str) -> AppResult<(AppRecord, PublishedBundle)> {
+    let others = other_slugs(root, slug)?;
+    let (record, b) = record_and_bundle(root, slug)?;
+    if others
+        .iter()
+        .any(|name| identity(root, name).ok() == Some(record.manifest.app_id))
+    {
+        return Err("duplicate app_id".into());
+    }
+    Ok((record, b))
+}
+/// Every catalog entry except `slug`, failing when `slug` itself is absent.
+fn other_slugs(root: &Dir, slug: &str) -> AppResult<Vec<String>> {
     let mut found = false;
     let mut others = Vec::new();
     for entry in root.entries().map_err(err)? {
@@ -573,14 +616,35 @@ fn unique_with_bundle(root: &Dir, slug: &str) -> AppResult<(AppRecord, Published
     if !found {
         return Err("app not found".into());
     }
-    let (record, b) = record_and_bundle(root, slug)?;
-    if others
-        .iter()
-        .any(|name| identity(root, name).ok() == Some(record.manifest.app_id))
-    {
-        return Err("duplicate app_id".into());
+    Ok(others)
+}
+/// The active published revision of one app, checked against its catalog identity.
+fn published_bundle(root: &Dir, slug: &str) -> AppResult<PublishedBundle> {
+    let id = published_identity(root, slug)?;
+    let dir = child(root, slug, false)?;
+    let b = load_revision(&dir, &active(&dir)?.ok_or("app not published")?)?;
+    if b.manifest.app_id != id {
+        return Err("published identity mismatch".into());
     }
-    Ok((record, b))
+    Ok(b)
+}
+fn guard_dataset(
+    root: &Dir,
+    slug: &str,
+    app_id: Uuid,
+    revision: &str,
+    dataset_id: &str,
+) -> AppResult<()> {
+    let bundle = published_bundle(root, slug)?;
+    if bundle.manifest.app_id != app_id {
+        return Err("dataset app identity conflict".into());
+    }
+    expect(&bundle.revision, revision)?;
+    bundle
+        .manifest
+        .dataset(dataset_id)
+        .ok_or("undeclared dataset")?;
+    Ok(())
 }
 fn expect(actual: &str, expected: &str) -> AppResult<()> {
     if actual != expected {
@@ -738,7 +802,14 @@ impl AppStore {
         let name = name.to_owned();
         self.transaction(move |root| {
             slug_ok(&slug)?;
-            let manifest = AppManifest { schema_version: 1, app_id: Uuid::new_v4(), name, description: String::new(), icon: None, entrypoint: "ui/index.html".into(), sources: vec![], actions: vec![], permissions: vec![] };
+            // Built from JSON so every optional manifest field takes its declared default.
+            let manifest: AppManifest = serde_json::from_value(serde_json::json!({
+                "schema_version": 1,
+                "app_id": Uuid::new_v4(),
+                "name": name,
+                "entrypoint": "ui/index.html",
+            }))
+            .map_err(err)?;
             manifest.validate()?;
             let files = BTreeMap::from([
                 (MANIFEST.into(), serde_json::to_vec_pretty(&manifest).map_err(err)?),
@@ -912,16 +983,8 @@ impl AppStore {
     }
     pub async fn published(&self, slug: &str) -> AppResult<PublishedBundle> {
         let slug = slug.to_owned();
-        self.transaction(move |root| {
-            let id = published_identity(root, &slug)?;
-            let dir = child(root, &slug, false)?;
-            let b = load_revision(&dir, &active(&dir)?.ok_or("app not published")?)?;
-            if b.manifest.app_id != id {
-                return Err("published identity mismatch".into());
-            }
-            Ok(b)
-        })
-        .await
+        self.transaction(move |root| published_bundle(root, &slug))
+            .await
     }
     pub async fn rollback(
         &self,
@@ -986,6 +1049,54 @@ impl AppStore {
             }
             atomic(&local, "provenance.json", &bytes)?;
             Ok(next)
+        })
+        .await
+    }
+
+    /// One dataset document; a dataset never written reads as the empty revision 0.
+    pub async fn read_dataset(
+        &self,
+        slug: &str,
+        app_id: Uuid,
+        published_revision: &str,
+        scope: crate::DatasetScope,
+        dataset_id: &str,
+    ) -> AppResult<crate::DatasetDocument> {
+        let (slug, dataset_id) = (slug.to_owned(), dataset_id.to_owned());
+        let revision = published_revision.to_owned();
+        self.transaction(move |root| {
+            guard_dataset(root, &slug, app_id, &revision, &dataset_id)?;
+            let path = crate::dataset_document_path(&scope, &dataset_id)?;
+            dataset_document(&child(root, &slug, false)?, &path)
+        })
+        .await
+    }
+    /// Read one dataset document and, when `op` returns a successor, write it under the same
+    /// transaction. The successor must advance the document revision by exactly one.
+    pub async fn update_dataset<T: Send + 'static>(
+        &self,
+        slug: &str,
+        app_id: Uuid,
+        published_revision: &str,
+        scope: crate::DatasetScope,
+        dataset_id: &str,
+        op: impl FnOnce(&crate::DatasetDocument) -> AppResult<(Option<crate::DatasetDocument>, T)>
+            + Send
+            + 'static,
+    ) -> AppResult<T> {
+        let (slug, dataset_id) = (slug.to_owned(), dataset_id.to_owned());
+        let revision = published_revision.to_owned();
+        self.transaction(move |root| {
+            guard_dataset(root, &slug, app_id, &revision, &dataset_id)?;
+            let path = crate::dataset_document_path(&scope, &dataset_id)?;
+            let dir = child(root, &slug, false)?;
+            let old = dataset_document(&dir, &path)?;
+            let (next, output) = op(&old)?;
+            if let Some(next) = next {
+                let bytes = next.encode_successor(&old)?;
+                atomic(&child(&dir, ".local", true)?, &path, &bytes)?;
+            }
+            Ok(output)
         })
         .await
     }
@@ -1075,6 +1186,16 @@ fn load_revision(dir: &Dir, revision: &str) -> AppResult<PublishedBundle> {
         return Err("invalid revision bundle".into());
     }
     Ok(b)
+}
+fn dataset_document(dir: &Dir, path: &str) -> AppResult<crate::DatasetDocument> {
+    if !dir.try_exists(".local").map_err(err)? {
+        return Ok(Default::default());
+    }
+    let local = child(dir, ".local", false)?;
+    if !local.try_exists(path).map_err(err)? {
+        return Ok(Default::default());
+    }
+    crate::DatasetDocument::decode(&read(&local, path, crate::MAX_DATASET_DOCUMENT_BYTES)?)
 }
 fn state_path(scope: &StateScope) -> String {
     match scope {
@@ -1315,6 +1436,125 @@ mod tests {
             store.published("icons").await.unwrap().revision,
             published.revision
         );
+    }
+
+    #[tokio::test]
+    async fn dataset_documents_persist_only_direct_successors() {
+        use crate::{DatasetDocument, DatasetScope, StoredRow};
+        let project = tempfile::tempdir().unwrap();
+        let store = AppStore::open(project.path()).await.unwrap();
+        let draft = store.create("data", "Data").await.unwrap();
+        let id = draft.manifest.app_id;
+        let manifest = crate::test_explorer_manifest(id, "Data").unwrap();
+        let draft = store
+            .write_file(
+                "data",
+                "app.json",
+                serde_json::to_vec(&manifest).unwrap(),
+                &draft.revision,
+            )
+            .await
+            .unwrap();
+        let published = store.publish("data", &draft.revision).await.unwrap();
+        let rev = published.revision.as_str();
+        let scope = DatasetScope::Standalone;
+        assert!(store
+            .read_dataset("data", Uuid::new_v4(), rev, scope, "tests")
+            .await
+            .unwrap_err()
+            .contains("identity conflict"));
+        assert!(store
+            .read_dataset("data", id, rev, scope, "other")
+            .await
+            .unwrap_err()
+            .contains("undeclared"));
+        let stale = store
+            .update_dataset(
+                "data",
+                id,
+                "outdated",
+                scope,
+                "tests",
+                |_| -> AppResult<(Option<DatasetDocument>, ())> { panic!("stale writer admitted") },
+            )
+            .await;
+        assert_eq!(stale.unwrap_err(), "revision conflict");
+        let empty = store
+            .read_dataset("data", id, rev, scope, "tests")
+            .await
+            .unwrap();
+        assert_eq!(empty, DatasetDocument::default());
+        let successor = |previous: &DatasetDocument, revision: u64| {
+            let mut next = previous.clone();
+            next.revision = revision;
+            let row = serde_json::json!({"title": format!("row {revision}")});
+            next.rows.insert(
+                format!("r{revision}"),
+                StoredRow {
+                    revision,
+                    value: row.as_object().unwrap().clone(),
+                },
+            );
+            next
+        };
+        let written = store
+            .update_dataset("data", id, rev, scope, "tests", move |old| {
+                Ok((Some(successor(old, old.revision + 1)), old.revision))
+            })
+            .await
+            .unwrap();
+        assert_eq!(written, 0);
+        let stored = store
+            .read_dataset("data", id, rev, scope, "tests")
+            .await
+            .unwrap();
+        assert_eq!(stored.revision, 1);
+        assert_eq!(stored.rows["r1"].value["title"], "row 1");
+        let path = project
+            .path()
+            .join(".refact/apps/data/.local/datasets/standalone/tests.json");
+        let bytes = std::fs::read(&path).unwrap();
+
+        let skipped = store
+            .update_dataset("data", id, rev, scope, "tests", |old| {
+                Ok((None, old.revision + 41))
+            })
+            .await
+            .unwrap();
+        assert_eq!(skipped, 42);
+        let stale = store
+            .update_dataset("data", id, rev, scope, "tests", move |old| {
+                Ok((Some(successor(old, old.revision + 2)), ()))
+            })
+            .await
+            .unwrap_err();
+        assert_eq!(stale, "dataset revision conflict");
+        assert_eq!(std::fs::read(&path).unwrap(), bytes);
+        assert!(store
+            .read_dataset("data", id, rev, scope, "../escape")
+            .await
+            .is_err());
+        let other = store
+            .read_dataset(
+                "data",
+                id,
+                rev,
+                DatasetScope::Binding {
+                    binding_id: Uuid::new_v4(),
+                },
+                "tests",
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            other.revision, 0,
+            "binding scope read the standalone document"
+        );
+        let export = store
+            .export_app("data", AppExportSource::Draft)
+            .await
+            .unwrap();
+        assert!(export.files.keys().all(|path| !path.contains("datasets")));
     }
 
     #[tokio::test]

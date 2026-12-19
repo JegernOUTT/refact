@@ -693,6 +693,17 @@ impl GenericAutomationRuntime {
         expected_catalog_revision: u64,
         expected_revision: u64,
     ) -> Result<Value, String> {
+        self.run_manual(id, expected_catalog_revision, expected_revision, false)
+            .await
+    }
+
+    pub(super) async fn run_manual(
+        self: &Arc<Self>,
+        id: &str,
+        expected_catalog_revision: u64,
+        expected_revision: u64,
+        receipt_only: bool,
+    ) -> Result<Value, String> {
         let definition = {
             let _gate = self.gate.lock().await;
             let document = self.list()?;
@@ -709,12 +720,40 @@ impl GenericAutomationRuntime {
             }
             definition
         };
-        self.execute(
-            &definition,
-            &format!("manual:{}", uuid::Uuid::new_v4()),
-            None,
+        let occurrence = format!("manual:{}", uuid::Uuid::new_v4());
+        let (run, value) = self
+            .execute_recorded(&definition, &occurrence, None, receipt_only)
+            .await?;
+        if !receipt_only {
+            return Ok(value);
+        }
+        let run_id = run.ok_or("automation run was not admitted")?;
+        let outcome = match &definition.action {
+            AutomationAction::Legacy {
+                action: super::Action::Command {
+                    ..
+                },
+            } => {
+                json!({"kind":"command", "exit_code":value["exit_code"].as_i64()})
+            }
+            AutomationAction::Legacy {
+                action: super::Action::AgentTurn {
+                    ..
+                },
+            } => {
+                json!({"kind":"agent_turn", "accepted":value["accepted"].as_bool()})
+            }
+            AutomationAction::Collect {
+                ..
+            } => json!({"kind":"collect", "state":value["status"]}),
+            AutomationAction::Transform {
+                ..
+            } => return Err("transform requires an input event".into()),
+        };
+        Ok(
+            json!({"catalog_revision":expected_catalog_revision,"definition_id":id,
+            "revision":expected_revision,"run_id":run_id,"outcome":outcome}),
         )
-        .await
     }
 
     pub async fn revoke_exact(
@@ -863,6 +902,18 @@ impl GenericAutomationRuntime {
         occurrence: &str,
         payload: Option<&Value>,
     ) -> Result<Value, String> {
+        self.execute_recorded(definition, occurrence, payload, false)
+            .await
+            .map(|(_, value)| value)
+    }
+
+    async fn execute_recorded(
+        self: &Arc<Self>,
+        definition: &Definition,
+        occurrence: &str,
+        payload: Option<&Value>,
+        receipt_only: bool,
+    ) -> Result<(Option<String>, Value), String> {
         let gcx = self.gcx.upgrade().ok_or("automation runtime unavailable")?;
         if !super::runner::runner_enabled(&gcx.scheduler_config) {
             return Err("scheduler disabled".into());
@@ -877,7 +928,7 @@ impl GenericAutomationRuntime {
             self.journal
                 .claim_definition_run(&definition.id, occurrence, self.lease.epoch())?
         else {
-            return Ok(json!({"admitted":false}));
+            return Ok((None, json!({"admitted":false})));
         };
         let mut effect = Effect {
             journal: &self.journal,
@@ -894,12 +945,18 @@ impl GenericAutomationRuntime {
         }
         effect.started = true;
         automation_changed();
+        let mut failed_exit = None;
         let result = match &definition.action {
             AutomationAction::Legacy {
                 action,
             } => {
                 let job = legacy_job(definition, action.clone(), Trigger::Manual, &definition.id)?;
-                super::CronRunner::execute_definition_legacy(gcx, &job, occurrence).await
+                super::CronRunner::execute_definition_legacy(gcx, &job, occurrence)
+                    .await
+                    .map_err(|failure| {
+                        failed_exit = failure.exit_code;
+                        failure.summary
+                    })
             }
             AutomationAction::Collect {
                 ..
@@ -960,7 +1017,7 @@ impl GenericAutomationRuntime {
             refact_scheduler_core::automation::RunStatus::Failed
         };
         let delivery = result.as_ref().ok().map(|value| json!({"definition_id":definition.id,"digest":effect.claim.config_digest,"run_id":effect.claim.run_id,"occurrence":occurrence,"value":value,"deliveries":definition.deliveries}));
-        self.journal.complete_run_and_enqueue_delivery(
+        let recorded = self.journal.complete_run_and_enqueue_delivery(
             &effect.claim,
             status,
             result.as_ref().ok(),
@@ -975,7 +1032,15 @@ impl GenericAutomationRuntime {
         )?;
         effect.finished = true;
         automation_changed();
-        result
+        if !recorded {
+            return Err("automation run completion was not recorded".into());
+        }
+        // Keep the journal's replay hold and raw run error. Only the operator receipt
+        // reports a known exit; failed output never enters the delivery outbox.
+        if let (true, Some(code)) = (receipt_only, failed_exit) {
+            return Ok((Some(effect.claim.run_id.clone()), json!({"exit_code":code})));
+        }
+        result.map(|value| (Some(effect.claim.run_id.clone()), value))
     }
 
     pub async fn drain_deliveries(self: &Arc<Self>) -> Result<(), String> {

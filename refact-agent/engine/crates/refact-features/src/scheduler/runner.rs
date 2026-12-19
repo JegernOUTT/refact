@@ -48,6 +48,20 @@ impl DueFireOutcome {
     }
 }
 
+pub(super) struct DefinitionFailure {
+    pub summary: String,
+    pub exit_code: Option<i32>,
+}
+
+impl From<String> for DefinitionFailure {
+    fn from(summary: String) -> Self {
+        Self {
+            summary,
+            exit_code: None,
+        }
+    }
+}
+
 pub struct CronRunner {
     pub store: Arc<dyn CronStore>,
     pub gcx: SharedGlobalContext,
@@ -90,17 +104,20 @@ impl CronRunner {
     }
 
     /// The generic runtime already holds exact-definition durable admission and capacity.
-    pub(crate) async fn execute_definition_legacy(
+    pub(super) async fn execute_definition_legacy(
         gcx: SharedGlobalContext,
         task: &Job,
         occurrence: &str,
-    ) -> Result<Value, String> {
+    ) -> Result<Value, DefinitionFailure> {
         let app = AppState::from_gcx(gcx.clone()).await;
         if let Some(cmd) = task.command_spec() {
             runnable_command_job(task).map_err(str::to_string)?;
             let result = run_command(&app, task, &cmd).await;
             if result.status != "fired" {
-                return Err(command_error_summary(&result));
+                return Err(DefinitionFailure {
+                    summary: command_error_summary(&result),
+                    exit_code: result.exit_code,
+                });
             }
             return Ok(
                 json!({"stdout":result.stdout.chars().take(32768).collect::<String>(),"exit_code":result.exit_code}),
@@ -115,7 +132,8 @@ impl CronRunner {
             return runner
                 .fire_isolated_with_missed(&task, false, now, false)
                 .await
-                .map(|accepted| json!({"accepted":accepted}));
+                .map(|accepted| json!({"accepted":accepted}))
+                .map_err(Into::into);
         }
         let chat = runnable_chat_id(task).map_err(str::to_string)?;
         let outcome = deliver_scheduled_turn(

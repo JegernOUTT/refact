@@ -7,9 +7,7 @@ import {
   MessageSquare,
   Send,
 } from "lucide-react";
-import { useEffect, useId, useRef, useState } from "react";
-import { useStore } from "react-redux";
-import type { AppStore } from "../../app/store";
+import { useEffect, useId, useRef, useState, type ReactNode } from "react";
 
 import {
   Badge,
@@ -18,13 +16,13 @@ import {
   Popover,
   StatusDot,
   Tooltip,
+  type StatusDotStatus,
 } from "../../components/ui";
 import {
   COLLAPSE_ANIMATION_MS,
   useDelayedUnmount,
 } from "../../components/shared/useDelayedUnmount";
 import { useCopyToClipboard } from "../../hooks";
-import { useInternalLinkHandler } from "../../contexts/internalLinkUtils";
 import {
   useCancelBackgroundAgentMutation,
   useMessageBackgroundAgentMutation,
@@ -34,14 +32,31 @@ import type { AgentTreeNode as AgentTreeNodeModel } from "../Chat/Thread";
 import { useAppDispatch } from "../../hooks/useAppDispatch";
 import { setError } from "../Errors/errorsSlice";
 import { setInformation } from "../Errors/informationSlice";
-import { stripAgentKindPrefix } from "../../utils/displayNames";
 import { backgroundAgentErrorText } from "../../services/refact/backgroundAgentErrors";
 import {
-  isCurrentAgentRosterSource,
-  selectAgentRoster,
-  type AgentRosterSource,
-} from "./agentsPanelSlice";
+  firstLine,
+  formatCostUsd,
+  formatRelativeTime,
+  formatTokenCount,
+  isTerminalAgent,
+  parseRecordedTime,
+  summarizeAgent,
+  type AgentTone,
+  type EvidenceBasis,
+} from "./agentActivity";
+import { type AgentRosterSource } from "./agentsPanelSlice";
+import {
+  useAgentChatNavigation,
+  useAgentRosterGuard,
+} from "./useAgentRosterGuard";
 import styles from "./AgentsPanel.module.css";
+
+/** A request to expand `path` (root first) and focus its last agent. */
+export type AgentReveal = {
+  agentId: string;
+  path: readonly string[];
+  token: number;
+};
 
 export type AgentTreeNodeProps = {
   chatId: string;
@@ -49,53 +64,80 @@ export type AgentTreeNodeProps = {
   node: AgentTreeNodeModel;
   depth?: number;
   onNavigate?: (chatId: string) => void;
+  /** Clock used for relative times; omit to hide them. */
+  now?: number;
+  reveal?: AgentReveal | null;
+  onRevealed?: (token: number) => void;
+  /** Agents with milestones newer than the chat's last-seen cursor. */
+  unseenAgentIds?: ReadonlySet<string>;
 };
 
-const useAppStore = useStore.withTypes<AppStore>();
+const MAX_COLLAPSED_EVIDENCE = 3;
 
-function isTerminal(agent: BackgroundAgentSummary): boolean {
-  return ["completed", "failed", "cancelled", "interrupted"].includes(
-    agent.status,
+const STATUS_DOT: Record<BackgroundAgentSummary["status"], StatusDotStatus> = {
+  queued: "idle",
+  running: "running",
+  waiting_for_approval: "warning",
+  completed: "success",
+  failed: "error",
+  cancelled: "idle",
+  interrupted: "warning",
+};
+
+export function BasisTag({ basis }: { basis: EvidenceBasis }) {
+  return (
+    <span
+      className={styles.basisTag}
+      data-basis={basis}
+      title={
+        basis === "reported"
+          ? "Reported by the agent; not verified by the engine"
+          : "Recorded by the engine"
+      }
+    >
+      {basis === "reported" ? "Reported" : "Observed"}
+    </span>
   );
 }
 
-function statusFor(agent: BackgroundAgentSummary) {
-  if (agent.status === "running") return "running" as const;
-  if (agent.status === "completed") return "success" as const;
-  if (agent.status === "failed") return "error" as const;
-  if (agent.status === "waiting_for_approval") return "warning" as const;
-  return "idle" as const;
-}
-
-function displayAgentTitle(agent: BackgroundAgentSummary): string {
-  const raw = agent.title || agent.agent_id;
-  const stripped = stripAgentKindPrefix(raw);
-  return stripped || raw;
-}
-
-function formatTokens(tokens: number | undefined): string {
-  if (!tokens) return "—";
-  if (tokens < 1000) return `${tokens}`;
-  if (tokens < 1_000_000) {
-    return `${(tokens / 1000).toFixed(tokens >= 10_000 ? 0 : 1)}k`;
-  }
-  return `${(tokens / 1_000_000).toFixed(1)}M`;
-}
-
-function formatCost(cost: number | null | undefined): string | null {
-  if (
-    cost === null ||
-    cost === undefined ||
-    !Number.isFinite(cost) ||
-    cost <= 0
-  ) {
-    return null;
-  }
-  return `$${cost.toFixed(cost < 0.01 ? 4 : 2)}`;
+function DetailBlock({
+  label,
+  basis,
+  tone,
+  children,
+}: {
+  label: string;
+  basis?: EvidenceBasis;
+  tone?: AgentTone;
+  children: ReactNode;
+}) {
+  return (
+    <section className={styles.detailBlock} aria-label={label}>
+      <div className={styles.detailLabel} data-tone={tone}>
+        <span>{label}</span>
+        {basis && <BasisTag basis={basis} />}
+      </div>
+      {children}
+    </section>
+  );
 }
 
 function detailFiles(agent: BackgroundAgentSummary): string[] {
   return [...new Set([...agent.edited_files, ...agent.target_files])];
+}
+
+function relativeAnchor(
+  agent: BackgroundAgentSummary,
+): { at: number; iso: string; prefix: string } | null {
+  if (isTerminalAgent(agent)) {
+    const finished = parseRecordedTime(agent.finished_at);
+    if (finished !== null && agent.finished_at)
+      return { at: finished, iso: agent.finished_at, prefix: "Finished" };
+  }
+  const active = parseRecordedTime(agent.last_activity);
+  if (active !== null && agent.last_activity)
+    return { at: active, iso: agent.last_activity, prefix: "Last active" };
+  return null;
 }
 
 export function AgentTreeNode({
@@ -104,40 +146,36 @@ export function AgentTreeNode({
   node,
   depth = 0,
   onNavigate,
+  now,
+  reveal = null,
+  onRevealed,
+  unseenAgentIds,
 }: AgentTreeNodeProps) {
   const { agent, children } = node;
   const dispatch = useAppDispatch();
-  const store = useAppStore();
-  const mounted = useRef(true);
-  useEffect(() => {
-    mounted.current = true;
-    return () => {
-      mounted.current = false;
-    };
-  }, []);
-  const isCurrent = () => {
-    const state = store.getState();
-    return (
-      mounted.current &&
-      isCurrentAgentRosterSource(state, source) &&
-      selectAgentRoster(state, chatId) !== undefined
-    );
-  };
+  const { store, isCurrent, isSourceCurrent } = useAgentRosterGuard(
+    chatId,
+    source,
+  );
+  const navigateToChat = useAgentChatNavigation(chatId, source, onNavigate);
   const copyToClipboard = useCopyToClipboard();
-  const internalLinks = useInternalLinkHandler();
   const [expanded, setExpanded] = useState(false);
   const [messageOpen, setMessageOpen] = useState(false);
   const [message, setMessage] = useState("");
   const [copied, setCopied] = useState<"id" | "branch" | null>(null);
+  const [revealed, setRevealed] = useState(false);
+  const rowRef = useRef<HTMLDivElement>(null);
   const detailsId = useId();
   const messageId = useId();
   const [cancelAgent, cancelState] = useCancelBackgroundAgentMutation();
   const [messageAgent, messageState] = useMessageBackgroundAgentMutation();
-  const terminal = isTerminal(agent);
+  const terminal = isTerminalAgent(agent);
   const hasChildren = children.length > 0;
-  const cost = formatCost(agent.cost_usd);
+  const summary = summarizeAgent(agent);
+  const { headline, blocker, activity, usage } = summary;
   const files = detailFiles(agent);
   const questions = agent.questions ?? [];
+  const cost = formatCostUsd(usage.costUsd);
   const hasDetails = [
     hasChildren,
     agent.progress,
@@ -153,10 +191,28 @@ export function AgentTreeNode({
     agent.started_at,
     agent.finished_at,
     agent.last_activity,
+    activity,
+    summary.evidence.length,
+    usage.model,
+    usage.tokens,
+    cost,
   ].some(Boolean);
-  const title = displayAgentTitle(agent);
+  const title = summary.title;
   const rawTitle = agent.title || agent.agent_id;
   const showMessageForm = messageOpen && !terminal;
+  const unseen = unseenAgentIds?.has(agent.agent_id) ?? false;
+  const outcome = terminal ? summary.reportedResult : summary.reportedProgress;
+  const collapsedEvidence = summary.evidence
+    .filter(
+      (fact) =>
+        fact.basis === "observed" &&
+        !(fact.key === "questions" && blocker?.kind === "question") &&
+        !(
+          fact.key === "steps" && headline.detail === `step ${agent.step_count}`
+        ),
+    )
+    .slice(0, MAX_COLLAPSED_EVIDENCE);
+  const anchor = relativeAnchor(agent);
 
   const expandedMotion = useDelayedUnmount(expanded, COLLAPSE_ANIMATION_MS);
   const messageMotion = useDelayedUnmount(
@@ -166,16 +222,22 @@ export function AgentTreeNode({
   const renderDetails = expanded || expandedMotion.shouldRender;
   const renderMessageForm = showMessageForm || messageMotion.shouldRender;
 
-  const navigate = () => {
-    if (!isCurrent() || !agent.child_chat_id) return;
-    if (onNavigate) {
-      onNavigate(agent.child_chat_id);
+  const revealIndex = reveal ? reveal.path.indexOf(agent.agent_id) : -1;
+  useEffect(() => {
+    if (!reveal || revealIndex === -1) return;
+    if (revealIndex < reveal.path.length - 1) {
+      setExpanded(true);
       return;
     }
-    void internalLinks?.handleInternalLink(
-      `refact://chat/${agent.child_chat_id}`,
-    );
-  };
+    const row = rowRef.current;
+    if (row) {
+      if (typeof row.scrollIntoView === "function")
+        row.scrollIntoView({ block: "nearest" });
+      row.focus({ preventScroll: true });
+    }
+    setRevealed(true);
+    onRevealed?.(reveal.token);
+  }, [reveal, revealIndex, onRevealed]);
 
   const handleCopy = (target: "id" | "branch", value: string) => {
     if (!isCurrent()) return;
@@ -201,10 +263,7 @@ export function AgentTreeNode({
         setInformation("Cancellation requested for this agent subtree."),
       );
     } catch (error) {
-      if (
-        mounted.current &&
-        isCurrentAgentRosterSource(store.getState(), source)
-      )
+      if (isSourceCurrent())
         dispatch(
           setError(
             backgroundAgentErrorText(error, store.getState().config.apiKey),
@@ -228,10 +287,7 @@ export function AgentTreeNode({
       setMessageOpen(false);
       dispatch(setInformation("Message accepted for delivery to agent."));
     } catch (error) {
-      if (
-        mounted.current &&
-        isCurrentAgentRosterSource(store.getState(), source)
-      )
+      if (isSourceCurrent())
         dispatch(
           setError(
             backgroundAgentErrorText(error, store.getState().config.apiKey),
@@ -243,22 +299,35 @@ export function AgentTreeNode({
   return (
     <li className={classNames(styles.node, "rf-enter-rise")} data-depth={depth}>
       <div
+        ref={rowRef}
         className={styles.nodeRow}
         data-testid={`agent-row-${agent.agent_id}`}
+        data-revealed={revealed || undefined}
+        tabIndex={-1}
+        onBlur={(event) => {
+          if (
+            revealed &&
+            !(
+              event.relatedTarget instanceof Node &&
+              event.currentTarget.contains(event.relatedTarget)
+            )
+          )
+            setRevealed(false);
+        }}
       >
         <div className={styles.titleLine}>
           <StatusDot
-            aria-label={agent.status}
+            aria-hidden="true"
             pulse={!terminal && agent.status === "running"}
             size="small"
-            status={statusFor(agent)}
+            status={STATUS_DOT[agent.status]}
           />
           <button
             type="button"
             className={styles.nodeTitle}
             disabled={!agent.child_chat_id}
             title={rawTitle}
-            onClick={navigate}
+            onClick={() => navigateToChat(agent.child_chat_id)}
           >
             {title}
           </button>
@@ -343,26 +412,60 @@ export function AgentTreeNode({
             )}
           </div>
         </div>
-        <div className={styles.metaLine}>
-          <Badge
-            className={styles.modelChip}
-            tone="muted"
-            title={agent.model_type ?? agent.kind}
-          >
-            {agent.model_type ?? agent.kind}
-          </Badge>
-          <span className={styles.nodeUsage}>
-            {formatTokens(agent.tokens_used)}
-            {cost ? ` · ${cost}` : ""}
+        <div
+          className={styles.stateLine}
+          data-testid={`agent-state-${agent.agent_id}`}
+        >
+          <span className={styles.stateLabel} data-tone={headline.tone}>
+            {headline.label}
           </span>
-          {(agent.pending_questions ?? 0) > 0 && (
-            <Badge
-              className={styles.questionsBadge}
-              tone="warning"
-              title="Pending questions"
+          {headline.detail && (
+            <span
+              className={styles.stateDetail}
+              title={headline.title ?? headline.detail}
             >
-              {agent.pending_questions}
+              {headline.detail}
+            </span>
+          )}
+        </div>
+        {outcome && (
+          <div className={styles.outcomeLine}>
+            <BasisTag basis="reported" />
+            <span className={styles.outcomeText} title={outcome}>
+              {firstLine(outcome) ?? outcome}
+            </span>
+          </div>
+        )}
+        <div className={styles.metaLine}>
+          {unseen && (
+            <Badge
+              className={styles.metaChip}
+              size="xs"
+              tone="accent"
+              title="New since you last marked agents read"
+            >
+              New
             </Badge>
+          )}
+          {collapsedEvidence.map((fact) => (
+            <Badge
+              key={fact.key}
+              className={styles.metaChip}
+              size="xs"
+              tone={fact.tone}
+              title={[fact.label, fact.title].filter(Boolean).join(": ")}
+            >
+              {fact.value}
+            </Badge>
+          ))}
+          {anchor && now !== undefined && (
+            <time
+              className={styles.relativeTime}
+              dateTime={anchor.iso}
+              title={`${anchor.prefix} ${new Date(anchor.at).toLocaleString()}`}
+            >
+              {formatRelativeTime(anchor.at, now)}
+            </time>
           )}
           {hasDetails && (
             <button
@@ -385,11 +488,6 @@ export function AgentTreeNode({
             </button>
           )}
         </div>
-        {!terminal && agent.current_tool && (
-          <div className={styles.toolTicker} title={agent.current_tool}>
-            {agent.current_tool}
-          </div>
-        )}
       </div>
       {renderMessageForm && (
         <div
@@ -437,15 +535,80 @@ export function AgentTreeNode({
           {...(!expanded ? { inert: "" } : {})}
         >
           <div>
-            <div className={styles.nodeDetails}>
-              {agent.progress && <p>{agent.progress}</p>}
-              {agent.goal_summary && <p>{agent.goal_summary}</p>}
-              {agent.error && (
-                <p className={styles.errorSummary}>{agent.error}</p>
+            <div
+              className={styles.nodeDetails}
+              data-testid={`agent-details-${agent.agent_id}`}
+            >
+              {agent.goal_summary && (
+                <DetailBlock label="Goal">
+                  <p>{agent.goal_summary}</p>
+                </DetailBlock>
               )}
-              {agent.result_summary && <p>{agent.result_summary}</p>}
-              {agent.diff_summary && <p>{agent.diff_summary}</p>}
-              {agent.conflict_summary && <p>{agent.conflict_summary}</p>}
+              {blocker?.detail && (
+                <DetailBlock label={blocker.label} tone={blocker.tone}>
+                  <p
+                    className={classNames(
+                      (blocker.kind === "failed" || blocker.kind === "error") &&
+                        styles.errorSummary,
+                    )}
+                  >
+                    {blocker.detail}
+                  </p>
+                </DetailBlock>
+              )}
+              {activity && (
+                <DetailBlock label="Now">
+                  <p>
+                    {[activity.label, activity.fullDetail]
+                      .filter(Boolean)
+                      .join(" · ")}
+                  </p>
+                  <code className={styles.rawTool} title="Raw tool call">
+                    {activity.raw}
+                  </code>
+                </DetailBlock>
+              )}
+              {summary.reportedProgress && (
+                <DetailBlock label="Progress" basis="reported">
+                  <p>{summary.reportedProgress}</p>
+                </DetailBlock>
+              )}
+              {summary.reportedResult && (
+                <DetailBlock label="Result" basis="reported">
+                  <p>{summary.reportedResult}</p>
+                </DetailBlock>
+              )}
+              {agent.error && blocker?.detail !== agent.error.trim() && (
+                <DetailBlock label="Error" basis="observed" tone="danger">
+                  <p className={styles.errorSummary}>{agent.error}</p>
+                </DetailBlock>
+              )}
+              {summary.evidence.length > 0 && (
+                <DetailBlock label="Evidence">
+                  <ul className={styles.evidenceList}>
+                    {summary.evidence.map((fact) => (
+                      <li key={fact.key} title={fact.title}>
+                        <BasisTag basis={fact.basis} />
+                        <span className={styles.evidenceLabel}>
+                          {fact.label}
+                        </span>
+                        <span data-tone={fact.tone}>{fact.value}</span>
+                      </li>
+                    ))}
+                  </ul>
+                </DetailBlock>
+              )}
+              {agent.diff_summary && (
+                <DetailBlock label="Diff" basis="observed">
+                  <pre className={styles.diffStat}>{agent.diff_summary}</pre>
+                </DetailBlock>
+              )}
+              {agent.conflict_summary &&
+                blocker?.detail !== agent.conflict_summary.trim() && (
+                  <DetailBlock label="Conflicts" basis="observed" tone="danger">
+                    <p>{agent.conflict_summary}</p>
+                  </DetailBlock>
+                )}
               {files.length > 0 && (
                 <div className={styles.fileList}>
                   {files.map((file) => (
@@ -455,14 +618,9 @@ export function AgentTreeNode({
                   ))}
                 </div>
               )}
-              {(agent.worktree_branch ?? agent.merge_status) && (
+              {agent.worktree_branch && (
                 <div className={styles.branchRow}>
-                  {agent.worktree_branch && (
-                    <span>{agent.worktree_branch}</span>
-                  )}
-                  {agent.merge_status && (
-                    <Badge tone="muted">{agent.merge_status}</Badge>
-                  )}
+                  <span>{agent.worktree_branch}</span>
                 </div>
               )}
               {(agent.started_at ??
@@ -496,6 +654,19 @@ export function AgentTreeNode({
                   ))}
                 </div>
               )}
+              {(usage.model ?? usage.tokens ?? cost) && (
+                <div className={styles.usageRow} aria-label="Usage">
+                  {usage.model && (
+                    <span className={styles.usageModel} title={usage.model}>
+                      {usage.model}
+                    </span>
+                  )}
+                  {usage.tokens !== null && (
+                    <span>{formatTokenCount(usage.tokens)} tokens</span>
+                  )}
+                  {cost && <span>{cost}</span>}
+                </div>
+              )}
             </div>
             {hasChildren && (
               <ul className={classNames(styles.children, "rf-stagger")}>
@@ -507,6 +678,10 @@ export function AgentTreeNode({
                     depth={depth + 1}
                     node={child}
                     onNavigate={onNavigate}
+                    now={now}
+                    reveal={reveal}
+                    onRevealed={onRevealed}
+                    unseenAgentIds={unseenAgentIds}
                   />
                 ))}
               </ul>

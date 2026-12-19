@@ -2,7 +2,7 @@ import { readFileSync } from "node:fs";
 
 import { afterEach, describe, expect, test, vi } from "vitest";
 import { act } from "react-dom/test-utils";
-import { screen, waitFor } from "@testing-library/react";
+import { screen, waitFor, within } from "@testing-library/react";
 import { http, HttpResponse } from "msw";
 import { coreBusFixture } from "../../__tests__/coreBusFixture";
 import {
@@ -13,6 +13,7 @@ import {
 import type { AppStore } from "../../app/store";
 
 import type { BackgroundAgentSummary } from "../../services/refact";
+import type { ChatMessages } from "../../services/refact/types";
 import {
   receiveAgentRosterEvent,
   rejectAgentRosterStream,
@@ -252,7 +253,11 @@ describe("AgentsSection", () => {
     );
     await user.click(screen.getByRole("radio", { name: /^All/ }));
     expect(screen.getByText("Worker")).toBeInTheDocument();
-    expect(screen.getAllByLabelText("completed")).toHaveLength(3);
+    expect(
+      screen
+        .getAllByTestId(/^agent-state-/u)
+        .filter((line) => line.textContent === "Completed"),
+    ).toHaveLength(3);
     expect(store.getState().agentsPanel.tab).toBe("all");
     expect(screen.queryByText("cat")).not.toBeInTheDocument();
     expect(screen.queryByLabelText("Message Worker")).not.toBeInTheDocument();
@@ -271,18 +276,29 @@ describe("AgentsSection", () => {
     });
     const active = await screen.findByRole("radio", { name: "Active (1)" });
     const all = screen.getByRole("radio", { name: "All (2)" });
+    const timeline = screen.getByRole("radio", { name: "Timeline" });
     expect(
       screen.getByRole("radiogroup", { name: "Agents filter" }),
     ).toHaveAttribute("data-layout", "content");
     expect(screen.getByLabelText("1 running agents")).toBeInTheDocument();
     expect(active).toBeChecked();
-    active.focus();
-    await user.keyboard("{ArrowRight}");
+    // user-event walks every following radio on an arrow key, so drive the
+    // native radios with Space, which selects exactly the focused option.
+    all.focus();
+    await user.keyboard(" ");
     expect(all).toHaveFocus();
     expect(all).toBeChecked();
     expect(store.getState().agentsPanel.tab).toBe("all");
     expect(screen.getByText("finished")).toBeInTheDocument();
-    await user.keyboard("{ArrowLeft}");
+    timeline.focus();
+    await user.keyboard(" ");
+    expect(timeline).toBeChecked();
+    expect(store.getState().agentsPanel.tab).toBe("timeline");
+    expect(
+      screen.getByRole("region", { name: "Agent timeline" }),
+    ).toBeVisible();
+    active.focus();
+    await user.keyboard(" ");
     expect(active).toBeChecked();
     expect(store.getState().agentsPanel.tab).toBe("active");
     expect(screen.queryByText("finished")).not.toBeInTheDocument();
@@ -889,22 +905,26 @@ describe("AgentsSection", () => {
     expand.focus();
     await user.keyboard("{Enter}");
     expect(onNavigate).not.toHaveBeenCalled();
-    expect(screen.getByText("Checking the source")).toBeInTheDocument();
-    expect(screen.getByText("Repair the sidebar")).toBeInTheDocument();
-    expect(screen.getByText("Safe failure detail")).toBeInTheDocument();
-    expect(screen.getByText("Result remains inspectable")).toBeInTheDocument();
-    expect(screen.getByText("Five files changed")).toBeInTheDocument();
-    expect(screen.getByText("Merge conflict detail")).toBeInTheDocument();
-    expect(screen.getByText("five.ts")).toBeInTheDocument();
-    expect(screen.getByText("Which model?")).toBeInTheDocument();
-    expect(screen.getByText("Awaiting answer")).toBeInTheDocument();
-    expect(screen.getByText(/^Started /)).toBeInTheDocument();
-    expect(screen.getByText(/^Active \d/)).toBeInTheDocument();
-    expect(screen.getByText(/^Finished /)).toBeInTheDocument();
-    expect(screen.getByText("conflict")).toBeInTheDocument();
     const details = document.getElementById(
       expand.getAttribute("aria-controls") ?? "",
     );
+    if (!details) throw new Error("details region missing");
+    const inDetails = within(details);
+    expect(inDetails.getByText("Checking the source")).toBeInTheDocument();
+    expect(inDetails.getByText("Repair the sidebar")).toBeInTheDocument();
+    expect(inDetails.getByText("Safe failure detail")).toBeInTheDocument();
+    expect(
+      inDetails.getByText("Result remains inspectable"),
+    ).toBeInTheDocument();
+    expect(inDetails.getByText("Five files changed")).toBeInTheDocument();
+    expect(inDetails.getByText("Merge conflict detail")).toBeInTheDocument();
+    expect(inDetails.getByText("five.ts")).toBeInTheDocument();
+    expect(inDetails.getAllByText("Which model?").length).toBeGreaterThan(0);
+    expect(inDetails.getByText("Awaiting answer")).toBeInTheDocument();
+    expect(inDetails.getByText(/^Started /)).toBeInTheDocument();
+    expect(inDetails.getByText(/^Active \d/)).toBeInTheDocument();
+    expect(inDetails.getByText(/^Finished /)).toBeInTheDocument();
+    expect(inDetails.getByText("Merge conflict")).toBeInTheDocument();
     await user.keyboard("{Enter}");
     expect(details).toHaveAttribute("aria-hidden", "true");
     expect(details).toHaveAttribute("inert");
@@ -1101,7 +1121,7 @@ describe("AgentsSection", () => {
       title: "Heavy agent",
       tokens_used: 4_996_000,
     });
-    render(<AgentsSection chatId={chatId} />, {
+    const { user } = render(<AgentsSection chatId={chatId} />, {
       preloadedState: panelState([heavy]),
     });
 
@@ -1110,7 +1130,12 @@ describe("AgentsSection", () => {
         "5.0M tokens",
       ),
     );
-    expect(screen.getByText("5.0M")).toBeInTheDocument();
+    const row = screen.getByTestId("agent-row-heavy");
+    expect(row).not.toHaveTextContent("5.0M");
+    await user.click(screen.getByLabelText("Expand Heavy agent"));
+    expect(
+      within(screen.getByTestId("agent-details-heavy")).getByLabelText("Usage"),
+    ).toHaveTextContent("5.0M tokens");
   });
 
   test("hides terminal tool state and costs without a positive finite value", async () => {
@@ -1147,6 +1172,773 @@ describe("AgentsSection", () => {
     );
     expect(agentsPanelCss).toMatch(
       /html\[data-reduced-motion="on"\] \.nodeRow/u,
+    );
+  });
+});
+
+describe("AgentsSection supervision", () => {
+  afterEach(() => {
+    for (const store of stores.splice(0)) store.dispatch(stopEventBus());
+    for (const bus of buses.splice(0)) bus.close();
+    localStorage.clear();
+    vi.useRealTimers();
+    vi.restoreAllMocks();
+  });
+
+  const project = { name: "supervised", projectRoot: "/private/repo" };
+  const time = (minute: number) =>
+    `2026-08-31T10:${String(minute).padStart(2, "0")}:00Z`;
+
+  test("leads collapsed rows with activity, blockers, claims and observed evidence while demoting raw tool, model and cost", async () => {
+    const editing = agent("editing", chatId, "editing-chat", {
+      title: "Subagent: Redesign rows",
+      current_tool:
+        "update_textdoc: src/features/AgentsPanel/AgentTreeNode.tsx",
+      progress: "Rewriting the row",
+      model: "opus-model-x",
+      tokens_used: 1500,
+      cost_usd: 0.25,
+      step_count: 4,
+    });
+    const blocked = agent("blocked", chatId, null, {
+      title: "Port probe",
+      current_tool: "shell: npm test",
+      questions: [{ id: "q1", text: "Which port should I use?" }],
+    });
+    const finished = agent("finished", chatId, "finished-chat", {
+      title: "Flaky fix",
+      status: "completed",
+      result_summary: "Fixed the flaky test\nLong explanation",
+      edited_files: ["a.ts", "b.ts"],
+      diff_summary: " 2 files changed, 5 insertions(+), 1 deletion(-)",
+      merge_status: "merged",
+      current_tool: "shell: stale",
+    });
+    const { user } = render(<AgentsSection chatId={chatId} />, {
+      preloadedState: panelState([editing, blocked, finished]),
+    });
+
+    const row = await screen.findByTestId("agent-row-editing");
+    const state = within(row).getByTestId("agent-state-editing");
+    expect(within(state).getByText("Editing")).toHaveAttribute(
+      "data-tone",
+      "accent",
+    );
+    expect(within(state).getByText("AgentTreeNode.tsx")).toHaveAttribute(
+      "title",
+      "src/features/AgentsPanel/AgentTreeNode.tsx",
+    );
+    expect(within(row).getByText("Rewriting the row")).toBeInTheDocument();
+    expect(within(row).getByText("Reported")).toHaveAttribute(
+      "title",
+      "Reported by the agent; not verified by the engine",
+    );
+    expect(within(row).getByText("4 steps")).toBeInTheDocument();
+    for (const demoted of ["update_textdoc", "opus-model-x", "$0.25", "1.5k"])
+      expect(row).not.toHaveTextContent(demoted);
+
+    await user.click(screen.getByLabelText("Expand Subagent: Redesign rows"));
+    const details = screen.getByTestId("agent-details-editing");
+    expect(within(details).getByTitle("Raw tool call")).toHaveTextContent(
+      "update_textdoc: src/features/AgentsPanel/AgentTreeNode.tsx",
+    );
+    const usage = within(details).getByLabelText("Usage");
+    expect(within(usage).getByText("opus-model-x")).toBeInTheDocument();
+    expect(within(usage).getByText("1.5k tokens")).toBeInTheDocument();
+    expect(within(usage).getByText("$0.25")).toBeInTheDocument();
+
+    const blockedState = screen.getByTestId("agent-state-blocked");
+    expect(
+      within(blockedState).getByText("Waiting for your answer"),
+    ).toHaveAttribute("data-tone", "warning");
+    expect(
+      within(blockedState).getByText("Which port should I use?"),
+    ).toBeInTheDocument();
+    expect(blockedState).not.toHaveTextContent("npm test");
+    expect(
+      screen.getByLabelText("1 agent waiting for you"),
+    ).toBeInTheDocument();
+
+    await user.click(screen.getByRole("radio", { name: /^All/ }));
+    const done = screen.getByTestId("agent-row-finished");
+    expect(within(done).getByTestId("agent-state-finished")).toHaveTextContent(
+      /^Completed$/u,
+    );
+    expect(within(done).getByText("Fixed the flaky test")).toHaveAttribute(
+      "title",
+      "Fixed the flaky test\nLong explanation",
+    );
+    expect(within(done).getByText("2 files · +5 −1")).toBeInTheDocument();
+    expect(within(done).getByText("Merged")).toBeInTheDocument();
+    expect(done).not.toHaveTextContent("stale");
+  });
+
+  test("summarizes unseen milestones, persists an explicit mark-read as a hashed cursor, and resurfaces later milestones", async () => {
+    const done = agent("done", chatId, "done-chat", {
+      title: "Finished work",
+      status: "completed",
+      started_at: time(1),
+      finished_at: time(5),
+      last_activity: time(5),
+    });
+    const running = agent("running", chatId, "running-chat", {
+      title: "Still going",
+      started_at: time(2),
+      last_activity: time(6),
+    });
+    const { user, store, rerender } = render(
+      <AgentsSection chatId={chatId} />,
+      {
+        preloadedState: {
+          ...panelState([done, running]),
+          current_project: project,
+        },
+      },
+      installRosterBus([roster([done, running]), roster([], "other-chat")]),
+    );
+
+    const digest = await screen.findByRole("region", { name: "Agent digest" });
+    expect(digest).toHaveTextContent("Not marked read yet");
+    expect(digest).toHaveTextContent("1 finished · 2 started");
+    expect(within(digest).getAllByRole("listitem")).toHaveLength(3);
+    expect(
+      within(screen.getByTestId("agent-row-running")).getByText("New"),
+    ).toBeInTheDocument();
+    expect(localStorage.length).toBe(0);
+
+    await user.click(within(digest).getByRole("button", { name: "Mark read" }));
+    await waitFor(() =>
+      expect(
+        screen.queryByRole("region", { name: "Agent digest" }),
+      ).not.toBeInTheDocument(),
+    );
+    expect(screen.queryByText("New")).not.toBeInTheDocument();
+    const stored = JSON.stringify(
+      Array.from({ length: localStorage.length }, (_, index) => {
+        const key = localStorage.key(index) ?? "";
+        return [key, localStorage.getItem(key)];
+      }),
+    );
+    expect(stored).toContain("refact:agents-panel:last-seen:v1:");
+    expect(stored).toContain(String(Date.parse(time(6))));
+    for (const secret of [chatId, "Finished work", "/private/repo", "done"])
+      expect(stored).not.toContain(secret);
+
+    rerender(<AgentsSection chatId="other-chat" />);
+    await screen.findByText("No agents");
+    rerender(<AgentsSection chatId={chatId} />);
+    await screen.findByTestId("agent-row-running");
+    expect(
+      screen.queryByRole("region", { name: "Agent digest" }),
+    ).not.toBeInTheDocument();
+
+    act(() => {
+      store.dispatch(
+        receiveAgentRosterEvent(selectAgentRosterSource(store.getState()), {
+          type: "background_agent_updated",
+          chat_id: chatId,
+          seq: "2",
+          agent: {
+            ...running,
+            status: "failed",
+            error: "Exit code 1",
+            finished_at: time(9),
+            change_seq: 2,
+          },
+        }),
+      );
+    });
+    const resurfaced = await screen.findByRole("region", {
+      name: "Agent digest",
+    });
+    expect(resurfaced).toHaveTextContent("Since you last marked read");
+    expect(resurfaced).toHaveTextContent("1 failed");
+    expect(within(resurfaced).getAllByRole("listitem")).toHaveLength(1);
+    expect(resurfaced).toHaveTextContent("FailedStill going");
+  });
+
+  test("does not advance read state while agent data may be stale", async () => {
+    const done = agent("done", chatId, null, {
+      status: "completed",
+      finished_at: time(5),
+    });
+    const { user, store } = render(<AgentsSection chatId={chatId} />, {
+      preloadedState: {
+        ...panelState([done]),
+        current_project: project,
+      },
+    });
+    const digest = await screen.findByRole("region", { name: "Agent digest" });
+    act(() => {
+      store.dispatch(
+        rejectAgentRosterStream(
+          selectAgentRosterSource(store.getState()),
+          new Error("SSE idle timeout"),
+        ),
+      );
+    });
+    expect(await screen.findByRole("alert")).toHaveTextContent(
+      "Showing last known agent data",
+    );
+    const markRead = within(digest).getByRole("button", { name: "Mark read" });
+    expect(markRead).toBeDisabled();
+    await user.click(markRead);
+    expect(localStorage.length).toBe(0);
+    expect(digest).toHaveTextContent("Not marked read yet");
+  });
+
+  test("filters the recorded timeline and drills into the nested agent or its chat", async () => {
+    const onNavigate = vi.fn();
+    const root = agent("root", chatId, "root-chat", {
+      title: "Coordinator",
+      started_at: time(1),
+      last_activity: time(8),
+    });
+    const child = agent("child", "root-chat", "child-chat", {
+      title: "Broken worker",
+      status: "failed",
+      error: "Exit code 2\nstack",
+      started_at: time(2),
+      finished_at: time(7),
+    });
+    const winner = agent("winner", chatId, null, {
+      title: "Good worker",
+      status: "completed",
+      started_at: time(3),
+      finished_at: time(6),
+      result_summary: "Shipped it",
+    });
+    const { user, store } = render(
+      <AgentsSection chatId={chatId} onNavigate={onNavigate} />,
+      { preloadedState: panelState([root, child, winner]) },
+    );
+
+    await user.click(await screen.findByRole("radio", { name: "Timeline" }));
+    const timeline = screen.getByRole("region", { name: "Agent timeline" });
+    const filters = within(timeline).getByRole("group", {
+      name: "Timeline filter",
+    });
+    expect(
+      within(filters).getByRole("button", { name: "All 6" }),
+    ).toHaveAttribute("aria-pressed", "true");
+    const entries = within(timeline).getAllByRole("listitem");
+    expect(entries.map((entry) => entry.textContent)).toEqual([
+      expect.stringMatching(/^Last active.*Coordinator/u),
+      expect.stringMatching(/^Failed.*Broken worker.*Exit code 2$/u),
+      expect.stringMatching(/^Completed.*Good worker.*ReportedShipped it$/u),
+      expect.stringMatching(/^Started.*Good worker/u),
+      expect.stringMatching(/^Started.*Broken worker/u),
+      expect.stringMatching(/^Started.*Coordinator/u),
+    ]);
+
+    await user.click(
+      within(filters).getByRole("button", { name: "Problems 1" }),
+    );
+    expect(store.getState().agentsPanel.timelineFilter).toBe("problems");
+    const [problem] = within(timeline).getAllByRole("listitem");
+    expect(within(timeline).getAllByRole("listitem")).toHaveLength(1);
+
+    await user.click(
+      within(problem).getByRole("button", {
+        name: "Open chat for Broken worker",
+      }),
+    );
+    expect(onNavigate).toHaveBeenCalledExactlyOnceWith("child-chat");
+
+    await user.click(within(problem).getByTitle("Show in agent tree"));
+    expect(store.getState().agentsPanel.tab).toBe("all");
+    expect(screen.getByLabelText("Collapse Coordinator")).toHaveAttribute(
+      "aria-expanded",
+      "true",
+    );
+    const revealed = await screen.findByTestId("agent-row-child");
+    await waitFor(() => expect(revealed).toHaveFocus());
+    expect(revealed).toHaveAttribute("data-revealed", "true");
+    await user.click(screen.getByRole("radio", { name: "Timeline" }));
+    expect(
+      within(screen.getByRole("region", { name: "Agent timeline" })).getByRole(
+        "button",
+        { name: "Problems 1" },
+      ),
+    ).toHaveAttribute("aria-pressed", "true");
+  });
+
+  test("drills from a waiting digest entry and fences stale timeline controls", async () => {
+    const onNavigate = vi.fn();
+    const waiting = agent("asker", chatId, "asker-chat", {
+      title: "Asking agent",
+      started_at: time(1),
+      questions: [{ id: "q", text: "Proceed?", asked_at: time(2) }],
+    });
+    const bus = installRosterBus([roster([waiting])]);
+    const { user } = render(
+      <AgentsSection chatId={chatId} onNavigate={onNavigate} />,
+      { preloadedState: panelState([]) },
+      bus,
+    );
+    const digest = await screen.findByRole("region", { name: "Agent digest" });
+    await user.click(
+      within(
+        within(digest).getByRole("list", { name: "Waiting for you" }),
+      ).getByRole("button"),
+    );
+    await waitFor(() =>
+      expect(screen.getByTestId("agent-row-asker")).toHaveFocus(),
+    );
+
+    await user.click(screen.getByRole("radio", { name: "Timeline" }));
+    const needsYou = within(
+      screen.getByRole("region", { name: "Agent timeline" }),
+    ).getByRole("button", { name: "Needs you 1" });
+    await user.click(needsYou);
+    const openChat = screen.getByRole("button", {
+      name: "Open chat for Asking agent",
+    });
+    bus.send({
+      v: 1,
+      topic: "_bus",
+      type: "closing",
+      payload: { code: "revoked" },
+    });
+    expect(await screen.findByRole("alert")).toBeInTheDocument();
+    expect(
+      screen.queryByRole("region", { name: "Agent timeline" }),
+    ).not.toBeInTheDocument();
+    await user.click(openChat);
+    expect(onNavigate).not.toHaveBeenCalled();
+  });
+
+  test("keeps digest and timeline usable in a narrow IDE pane", () => {
+    expect(agentsPanelCss).toMatch(/container: agents-panel \/ inline-size/u);
+    expect(agentsPanelCss).toMatch(
+      /@container agents-panel \(max-width: 260px\)[\s\S]*\.digestHeader,[\s\S]*flex-wrap: wrap/u,
+    );
+    expect(agentsPanelCss).toMatch(
+      /\.timelineFilters\s*\{[^}]*flex-wrap: wrap/u,
+    );
+    expect(agentsPanelCss).not.toMatch(/min-width:\s*\d+px/u);
+    expect(agentsPanelCss).toMatch(
+      /html\[data-reduced-motion="on"\] \.timelineMain/u,
+    );
+  });
+});
+
+describe("AgentsSection communication", () => {
+  afterEach(() => {
+    for (const store of stores.splice(0)) store.dispatch(stopEventBus());
+    for (const bus of buses.splice(0)) bus.close();
+    localStorage.clear();
+    vi.restoreAllMocks();
+  });
+
+  const at = (minute: number) =>
+    Date.parse(`2026-08-31T10:${String(minute).padStart(2, "0")}:00Z`);
+  const self = { chat_id: chatId, alias: "fern-27" };
+  const worker = {
+    chat_id: "worker-chat",
+    agent_id: "worker",
+    alias: "otter-41",
+  };
+  const stranger = {
+    chat_id: "stranger-chat",
+    agent_id: "stranger",
+    alias: "ghost-1",
+  };
+  type Endpoint = { chat_id: string; alias: string; agent_id?: string };
+  const route = (
+    kind: string,
+    from: Endpoint,
+    to: Endpoint,
+    extra: Record<string, string> = {},
+  ) => ({ kind, from, to, ...extra });
+
+  function call(
+    id: string,
+    name: string,
+    args: Record<string, unknown>,
+    result: Record<string, unknown>,
+    startedAt?: number,
+  ): ChatMessages {
+    return [
+      {
+        role: "assistant",
+        message_id: `assistant-${id}`,
+        content: `ASSISTANT-PROSE ${id}`,
+        reasoning_content: `PRIVATE-REASONING ${id}`,
+        tool_calls: [
+          {
+            id,
+            index: 0,
+            type: "function",
+            function: { name, arguments: JSON.stringify(args) },
+            ...(startedAt === undefined ? {} : { started_at_ms: startedAt }),
+          },
+        ],
+      },
+      {
+        role: "tool",
+        tool_call_id: id,
+        content: `TOOL-OUTPUT ${id}`,
+        ...result,
+      },
+    ];
+  }
+
+  function message(
+    id: string,
+    to: Endpoint,
+    args: Record<string, unknown>,
+    outcome: string,
+    kind = "agent_message",
+    toolFailed = false,
+  ) {
+    return call(id, "agent_message", args, {
+      tool_failed: toolFailed,
+      extra: {
+        delivery_receipt: {
+          kind: "agent_message",
+          route: route(kind, self, to, {
+            ...(typeof args.reply_to === "string"
+              ? { question_id: args.reply_to }
+              : {}),
+          }),
+          to,
+          delivery_id: `delivery-${id}`,
+          outcome,
+          accepted: outcome === "duplicate" ? false : true,
+        },
+      },
+    });
+  }
+
+  function notice(
+    source: string,
+    content: string | { m_type: string; m_content: string }[],
+    noticeRoute: ReturnType<typeof route>,
+    payload: Record<string, unknown> = {},
+  ) {
+    const metadata = { source, subkind: "system_notice", payload };
+    return {
+      role: "event" as const,
+      content,
+      ...metadata,
+      event: metadata,
+      route: noticeRoute,
+    };
+  }
+
+  const assignment = call(
+    "launch",
+    "subagent",
+    { task: "Check the palette.\nUse design tokens only." },
+    {
+      background_agent_id: worker.agent_id,
+      background_agent_kind: "subagent",
+      background_agent_status: "queued",
+      background_agent_parent_chat_id: chatId,
+      child_chat_id: worker.chat_id,
+      extra: {
+        delivery_receipt: {
+          kind: "subagent",
+          route: route("subagent_brief", self, worker),
+          to: worker,
+          outcome: "queued",
+          accepted: true,
+        },
+      },
+    },
+    at(2),
+  );
+  const question = notice(
+    "agents.notice",
+    [
+      {
+        m_type: "text",
+        m_content: `[subagent question] agent worker (otter-41, chat_id worker-chat) asks: Which swatch should I use? — answer with agent_message(to="worker", reply_to="q-1", text=...)`,
+      },
+      { m_type: "image/png", m_content: "aW1hZ2U=" },
+    ],
+    route("subagent_question", worker, self, { question_id: "q-1" }),
+    { created_at_ms: at(5) },
+  );
+  const answer = message(
+    "answer",
+    worker,
+    { to: worker.agent_id, text: "Use the cobalt swatch.", reply_to: "q-1" },
+    "queued",
+    "agent_answer",
+  );
+  const nudge = message(
+    "nudge",
+    worker,
+    { to: worker.agent_id, text: "Ping" },
+    "consumed",
+  );
+  const result = notice(
+    "agents.spawn",
+    "[background subagent finished]\nagent_id: worker\nsmall_name: otter-41\nstatus: completed\n\nSummary:\nCobalt confirmed.",
+    route("subagent_finished", worker, self, { status: "completed" }),
+    {
+      agent_id: worker.agent_id,
+      parent_chat_id: chatId,
+      child_chat_id: worker.chat_id,
+      status: "completed",
+      created_at_ms: 1e30,
+      at_ms: -5,
+      timestamp: "not a date",
+      ts: 1e300,
+    },
+  );
+  const excluded: ChatMessages = [
+    ...message(
+      "stray",
+      stranger,
+      { to: stranger.agent_id, text: "STRANGER-BODY" },
+      "delivered",
+    ),
+    ...message(
+      "failed",
+      worker,
+      { to: worker.agent_id, text: "FAILED-BODY" },
+      "queued",
+      "agent_message",
+      true,
+    ),
+    ...message(
+      "duplicate",
+      worker,
+      { to: worker.agent_id, text: "DUPLICATE-BODY" },
+      "duplicate",
+    ),
+    notice(
+      "agents.notice",
+      "[subagent question] agent stranger (ghost-1, chat_id stranger-chat) asks: STRANGER-QUESTION",
+      route("subagent_question", stranger, self, { question_id: "q-9" }),
+    ),
+    { role: "user", content: "USER-PROMPT" },
+  ];
+
+  function stateWith(
+    agents: BackgroundAgentSummary[],
+    messages: ChatMessages,
+    threadId = chatId,
+  ) {
+    const state = panelState(agents);
+    const runtime = state.chat.threads[chatId];
+    state.chat.threads = {
+      [threadId]: {
+        ...runtime,
+        thread: { ...runtime.thread, id: threadId, messages },
+      },
+    };
+    return state;
+  }
+
+  const workerAgent = agent("worker", chatId, "worker-chat", {
+    title: "Palette worker",
+    started_at: "2026-08-31T10:01:00Z",
+  });
+  const strangerAgent = agent("stranger", "other-chat", "stranger-chat");
+
+  test("lists recorded exchanges with participants, previews, replies, receipts and attachments, newest first", async () => {
+    const onNavigate = vi.fn();
+    const { user, store } = render(
+      <AgentsSection chatId={chatId} onNavigate={onNavigate} />,
+      {
+        preloadedState: stateWith(
+          [workerAgent],
+          [...assignment, question, ...answer, ...excluded, ...nudge, result],
+        ),
+      },
+    );
+
+    await user.click(await screen.findByRole("radio", { name: "Timeline" }));
+    const section = screen.getByRole("region", { name: "Agent messages" });
+    expect(within(section).getByRole("heading")).toHaveTextContent("Messages5");
+    const entries = within(section).getAllByRole("article");
+    expect(entries.map((entry) => entry.getAttribute("aria-label"))).toEqual([
+      "Result from Palette worker to This chat",
+      "Message from This chat to Palette worker",
+      "Answer from This chat to Palette worker",
+      "Question from Palette worker to This chat",
+      "Assignment from This chat to Palette worker",
+    ]);
+    const [done, ping, reply, asked, brief] = entries;
+
+    expect(done).toHaveTextContent("Cobalt confirmed.");
+    expect(within(done).queryByRole("list")).not.toBeInTheDocument();
+    expect(done.querySelector("time")).toBeNull();
+    expect(
+      within(ping).getByRole("list", { name: "Message details" }),
+    ).toHaveTextContent("Consumed by the recipient");
+
+    expect(reply).toHaveTextContent(
+      "In reply to question: Which swatch should I use?",
+    );
+    expect(reply).toHaveTextContent("Use the cobalt swatch.");
+    expect(reply).toHaveTextContent("Queued · not yet delivered");
+    expect(reply).not.toHaveTextContent(/Delivered|Consumed/u);
+
+    expect(asked).toHaveTextContent("Which swatch should I use?");
+    expect(asked).not.toHaveTextContent("answer with agent_message");
+    expect(asked).toHaveTextContent("1 reply recorded");
+    expect(asked).toHaveTextContent("1 attachment");
+    expect(asked.querySelector("time")).toHaveAttribute(
+      "dateTime",
+      new Date(at(5)).toISOString(),
+    );
+    for (const entry of [done, ping, reply, brief])
+      expect(entry).not.toHaveTextContent(/attachment/u);
+
+    expect(brief).toHaveTextContent(
+      "Check the palette. Use design tokens only.",
+    );
+    expect(brief).toHaveTextContent("Queued · not yet delivered");
+    expect(brief.querySelector("time")).toHaveAttribute(
+      "dateTime",
+      new Date(at(2)).toISOString(),
+    );
+    await user.click(within(brief).getByText("Full message"));
+    expect(
+      within(brief).getByText((_, node) =>
+        node?.tagName === "P"
+          ? node.textContent === "Check the palette.\nUse design tokens only."
+          : false,
+      ),
+    ).toBeVisible();
+
+    for (const text of [
+      "PRIVATE-REASONING",
+      "ASSISTANT-PROSE",
+      "TOOL-OUTPUT",
+      "USER-PROMPT",
+      "STRANGER",
+      "ghost-1",
+      "FAILED-BODY",
+      "DUPLICATE-BODY",
+      "reply_to",
+      "fern-27",
+    ])
+      expect(section).not.toHaveTextContent(text);
+
+    await user.click(
+      within(ping.closest("li") as HTMLElement).getByRole("button", {
+        name: "Open chat for Palette worker",
+      }),
+    );
+    expect(onNavigate).toHaveBeenCalledExactlyOnceWith("worker-chat");
+    await user.click(
+      within(asked).getByRole("button", {
+        name: "Show Palette worker in agent tree",
+      }),
+    );
+    expect(store.getState().agentsPanel.tab).toBe("all");
+    await waitFor(() =>
+      expect(screen.getByTestId("agent-row-worker")).toHaveFocus(),
+    );
+  });
+
+  test("shows nothing recorded for other chats, unlisted agents, or unproven sends", async () => {
+    const { user } = render(<AgentsSection chatId={chatId} />, {
+      preloadedState: stateWith(
+        [workerAgent, strangerAgent],
+        [...excluded, ...assignment, question],
+        "other-chat",
+      ),
+    });
+
+    await user.click(await screen.findByRole("radio", { name: "Timeline" }));
+    const section = screen.getByRole("region", { name: "Agent messages" });
+    expect(section).toHaveTextContent("No agent messages");
+    expect(within(section).queryByRole("article")).not.toBeInTheDocument();
+  });
+
+  test("claims no delivery without a receipt and drops unrecognized results and agents outside this chat's roster", async () => {
+    const approval = call(
+      "approve",
+      "agent_approval",
+      { action: "approve", request_id: "req-1" },
+      {
+        content: JSON.stringify({
+          request_id: "req-1",
+          agent_id: "worker",
+          decision: "approved",
+        }),
+      },
+    );
+    const unrecognized = call(
+      "continue",
+      "agent_lifecycle",
+      { action: "continue", agent_id: "worker", instruction: "Keep going." },
+      { content: "not a recognized receipt" },
+    );
+    const { user } = render(<AgentsSection chatId={chatId} />, {
+      preloadedState: stateWith(
+        [workerAgent],
+        [
+          ...approval,
+          ...unrecognized,
+          ...message(
+            "peer",
+            stranger,
+            { to: stranger.agent_id, text: "STRANGER-BODY" },
+            "delivered",
+          ),
+          ...nudge,
+        ],
+      ),
+    });
+
+    await user.click(await screen.findByRole("radio", { name: "Timeline" }));
+    const section = screen.getByRole("region", { name: "Agent messages" });
+    const entries = within(section).getAllByRole("article");
+    expect(entries.map((entry) => entry.getAttribute("aria-label"))).toEqual([
+      "Message from This chat to Palette worker",
+      "Approved from This chat to Palette worker",
+    ]);
+    expect(entries[1]).toHaveTextContent("Approved request req-1");
+    expect(
+      within(entries[1]).queryByRole("list", { name: "Message details" }),
+    ).not.toBeInTheDocument();
+    expect(entries[1]).not.toHaveTextContent(/Queued|Delivered|Consumed/u);
+    expect(section).not.toHaveTextContent(/Keep going|STRANGER/u);
+  });
+
+  test("hides exchanges and fences their controls once agent access is revoked", async () => {
+    const onNavigate = vi.fn();
+    const bus = installRosterBus([roster([workerAgent])]);
+    const { user } = render(
+      <AgentsSection chatId={chatId} onNavigate={onNavigate} />,
+      { preloadedState: stateWith([], [...nudge]) },
+      bus,
+    );
+
+    await user.click(await screen.findByRole("radio", { name: "Timeline" }));
+    const openChat = within(
+      screen.getByRole("region", { name: "Agent messages" }),
+    ).getByRole("button", { name: "Open chat for Palette worker" });
+    bus.send({
+      v: 1,
+      topic: "_bus",
+      type: "closing",
+      payload: { code: "revoked" },
+    });
+    expect(await screen.findByRole("alert")).toBeInTheDocument();
+    expect(
+      screen.queryByRole("region", { name: "Agent messages" }),
+    ).not.toBeInTheDocument();
+    await user.click(openChat);
+    expect(onNavigate).not.toHaveBeenCalled();
+  });
+
+  test("keeps exchanges readable in a narrow IDE pane", () => {
+    expect(agentsPanelCss).toMatch(
+      /@container agents-panel \(max-width: 260px\)[\s\S]*\.commHead\s*\{[\s\S]*flex-wrap: wrap/u,
+    );
+    expect(agentsPanelCss).toMatch(/\.commParties\s*\{[^}]*flex-wrap: wrap/u);
+    expect(agentsPanelCss).toMatch(/\.commMeta\s*\{[^}]*flex-wrap: wrap/u);
+    expect(agentsPanelCss).toMatch(
+      /\.commBody\s*\{[^}]*overflow-wrap: anywhere/u,
     );
   });
 });

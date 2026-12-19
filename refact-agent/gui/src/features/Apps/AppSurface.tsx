@@ -31,7 +31,21 @@ import type {
 } from "../../services/refact/apps";
 import { appContextStaged, canStageAppContext } from "./appsSlice";
 import { buildAppDocument, APP_IFRAME_SANDBOX } from "./appDocument";
-import { AppBridgeHost, createAppChannel } from "./appSdk";
+import {
+  APP_MAX_AGENT_REQUEST_CHARS,
+  AppBridgeError,
+  AppBridgeHost,
+  createAppChannel,
+  type AppCapabilityOp,
+} from "./appSdk";
+import {
+  AppSubscriptions,
+  appCapabilityFailure,
+  parseAppPresentation,
+  parseAppRecipeProposal,
+} from "./appCapabilities";
+import { ResourceReview } from "./ResourceReview";
+import { useAppRecipe } from "./useAppRecipe";
 import {
   readAppThemeTokens,
   sameAppThemeTokens,
@@ -179,6 +193,7 @@ function PublishedFrame({ appId, html }: { appId: string; html: string }) {
           ...current,
           appearance: theme.current,
           tokens: readAppThemeTokens(frame.current),
+          features: ["state"],
         }),
         "state.get": () => current,
         "state.set": ({ state }) => {
@@ -228,6 +243,12 @@ function AppSurfaceView({
   const { appearance } = useAppearance();
   const theme = useRef(appearance);
   theme.current = appearance;
+  const { requestRecipe, recipePrompt } = useAppRecipe(appId, revision);
+  // A ref, not an effect dependency: the panel scope behind this callback
+  // changes with the focused chat, and rebuilding the bridge would strand the
+  // frame's completed ready handshake.
+  const recipe = useRef(requestRecipe);
+  recipe.current = requestRecipe;
   const root = useRef<HTMLDivElement>(null);
   const tokens = useRef<AppThemeTokens | null>(null);
   const readTokens = () => readAppThemeTokens(root.current);
@@ -265,6 +286,10 @@ function AppSurfaceView({
   const [command] = useAppCommandMutation();
   const iframe = useRef<HTMLIFrameElement>(null);
   const identity = useRef<AppViewIdentity | null>(null);
+  const [reviewGeneration, setReviewGeneration] = useState<string>();
+  const accessEpoch = useRef(new Map<string, number>());
+  const deniedLocally = useRef(new Set<string>());
+  const endResource = useRef<(name: string) => void>();
   const lease = useRef({
     epoch: "",
     rowGeneration: undefined as string | undefined,
@@ -428,6 +453,7 @@ function AppSurfaceView({
           throw new Error("Invalid app view registration");
         if (!disposed && admissionSequence.current === admission) {
           identity.current = response;
+          setReviewGeneration(response.generation);
           restoreLease.current?.();
         }
       })
@@ -471,11 +497,8 @@ function AppSurfaceView({
     let stateRevision = stateRecord.current?.revision ?? 0;
     let requestedStateRevision = stateRevision;
     let lastPresence = "";
-    const syncPresence = () => {
-      const current = activeIdentity();
-      if (!current) return;
-      const frame = iframe.current;
-      let visible = window.document.visibilityState !== "hidden";
+    const isVisible = () => {
+      if (window.document.visibilityState === "hidden") return false;
       for (
         let node: HTMLElement | null = root.current;
         node;
@@ -488,8 +511,15 @@ function AppSurfaceView({
           style.visibility === "hidden" ||
           style.visibility === "collapse"
         )
-          visible = false;
+          return false;
       }
+      return true;
+    };
+    const syncPresence = () => {
+      const current = activeIdentity();
+      if (!current) return;
+      const frame = iframe.current;
+      const visible = isVisible();
       const presence = {
         ready: bridge.isReady,
         visible,
@@ -581,6 +611,119 @@ function AppSurfaceView({
           setNotice({ text: "App state refresh failed." });
       });
     };
+    const liveIdentity = () => {
+      const current = activeIdentity();
+      if (!current)
+        throw new AppBridgeError(
+          "unavailable",
+          "App view connection is not ready",
+        );
+      return current;
+    };
+    // The frame names the operation; the view credentials and the published
+    // revision are attached here and never cross into the frame.
+    const callCapability = async (
+      op: AppCapabilityOp,
+      params: Record<string, unknown>,
+      current: AppViewIdentity = liveIdentity(),
+    ) => {
+      if (activeIdentity() !== current || current.revision !== revision)
+        throw new AppBridgeError("view_replaced", "The app view was replaced");
+      const resource =
+        op === "resource" && typeof params.resource === "string"
+          ? params.resource.replace(/^refact\./, "")
+          : undefined;
+      if (resource && deniedLocally.current.has(resource))
+        throw new AppBridgeError("denied", "Chat access revoked");
+      const epoch = resource ? accessEpoch.current.get(resource) : undefined;
+      let result: unknown;
+      try {
+        result = await command({
+          action: "capability",
+          app_id: appId,
+          expected_revision: revision,
+          view_id: current.view_id,
+          view_token: current.view_token,
+          ...(bindingId !== undefined && { binding_id: bindingId }),
+          op,
+          params,
+          hostChatId: hostChatId ?? null,
+        }).unwrap();
+      } catch (error) {
+        const failure = appCapabilityFailure(error);
+        if (failure.code === "denied" && activeIdentity() === current)
+          setNotice({ text: `App request denied: ${failure.message}` });
+        throw failure;
+      }
+      if (resource && accessEpoch.current.get(resource) !== epoch)
+        throw new AppBridgeError("denied", "Chat access changed");
+      const after = activeIdentity();
+      if (after === null)
+        throw new AppBridgeError("unavailable", "App view connection was lost");
+      if (after !== current)
+        throw new AppBridgeError("view_replaced", "The app view was replaced");
+      return result;
+    };
+    const stageForReview = async (text: string, label?: string) => {
+      if (!chatId || !bindingId)
+        throw new AppBridgeError(
+          "unsupported",
+          "Attach this app to a chat before staging context",
+        );
+      if (text.length > APP_MAX_AGENT_REQUEST_CHARS)
+        throw new AppBridgeError("invalid_request", "Invalid selected context");
+      const result = await command({
+        action: "context_stage",
+        ...viewCredentials(),
+        text,
+        label: label?.slice(0, 80),
+      }).unwrap();
+      if (
+        !isAppRecord(result) ||
+        typeof result.context_id !== "string" ||
+        typeof result.label !== "string" ||
+        typeof result.text !== "string" ||
+        typeof result.captured_at !== "string" ||
+        result.app_id !== appId ||
+        result.binding_id !== bindingId ||
+        typeof result.revision !== "string"
+      )
+        throw new Error("Invalid staged context response");
+      const context = {
+        id: result.context_id,
+        app_id: appId,
+        binding_id: bindingId,
+        revision: result.revision,
+        view_id: viewId,
+        captured_at: result.captured_at,
+        title: result.label,
+        text: result.text,
+      };
+      if (!canStageAppContext(staged.current ?? [], context))
+        throw new Error("Selected app context limit reached");
+      dispatch(appContextStaged({ chatId, context }));
+    };
+    const subscriptions = new AppSubscriptions<AppViewIdentity>({
+      identity: activeIdentity,
+      visible: isVisible,
+      fetch: (current, resource, options) =>
+        callCapability("resource", { ...options, resource }, current),
+      deliver: (subscription, update) =>
+        bridge.notify("subscription", { subscription, ...update }),
+    });
+    endResource.current = (name) => subscriptions.revoke(name);
+    const features = [
+      "state",
+      "events",
+      "actions",
+      "capture",
+      "data",
+      "tools",
+      "resources",
+      "subscribe",
+      "present",
+      ...(chatId && bindingId ? ["context", "agent"] : []),
+    ];
     const bridge = new AppBridgeHost({
       getFrame: () => iframe.current,
       channel,
@@ -599,6 +742,7 @@ function AppSurfaceView({
           tokens: tokens.current ?? readTokens(),
           state: stateRecord.current?.value,
           revision: stateRevision,
+          features,
         }),
         "state.get": async () => readScopedState(),
         "state.set": async (params: unknown) => {
@@ -639,55 +783,56 @@ function AppSurfaceView({
             payload: params.payload,
           }).unwrap();
         },
-        "context.stage": async (params: unknown) => {
-          if (!chatId || !bindingId)
-            throw new Error("Attach this app to a chat before staging context");
-          if (
-            !isAppRecord(params) ||
-            typeof params.text !== "string" ||
-            params.text.length > 8192
-          )
-            throw new Error("Invalid selected context");
-          const result = await command({
-            action: "context_stage",
-            ...viewCredentials(),
-            text: params.text,
-            label:
-              typeof params.label === "string"
-                ? params.label.slice(0, 80)
-                : undefined,
-          }).unwrap();
-          if (
-            !isAppRecord(result) ||
-            typeof result.context_id !== "string" ||
-            typeof result.label !== "string" ||
-            typeof result.text !== "string" ||
-            typeof result.captured_at !== "string" ||
-            result.app_id !== appId ||
-            result.binding_id !== bindingId ||
-            typeof result.revision !== "string"
-          )
-            throw new Error("Invalid staged context response");
-          const context = {
-            id: result.context_id,
-            app_id: appId,
-            binding_id: bindingId,
-            revision: result.revision,
-            view_id: viewId,
-            captured_at: result.captured_at,
-            title: result.label,
-            text: result.text,
-          };
-          if (!canStageAppContext(staged.current ?? [], context))
-            throw new Error("Selected app context limit reached");
-          dispatch(
-            appContextStaged({
-              chatId,
-              context,
-            }),
-          );
-          return Promise.resolve({ staged: true });
+        "context.stage": async ({ text, label }) => {
+          await stageForReview(text, label);
+          return { staged: true };
         },
+        // Staged for the user's review in the composer; never sent by the app.
+        "agent.request": async ({ prompt, context, label }) => {
+          await stageForReview(
+            context ? `${prompt}\n\n${context}` : prompt,
+            label ?? "Agent request",
+          );
+          return { staged: true, sent: false };
+        },
+        capability: async ({ op, params }) => {
+          const result = await callCapability(op, params);
+          if (op !== "call") return result;
+          const proposal = parseAppRecipeProposal(result);
+          if (!proposal) {
+            if (isAppRecord(result) && result.kind === "recipe_request")
+              throw new AppBridgeError(
+                "invalid_response",
+                "Invalid recipe proposal",
+              );
+            return result;
+          }
+          // A proposal only: the native review dialog decides; the frame never runs it.
+          try {
+            const current = liveIdentity();
+            recipe.current(
+              proposal.recipe_id,
+              Object.keys(proposal.arguments).length > 0,
+              () => activeIdentity() === current,
+            );
+          } catch (error) {
+            if (error instanceof AppBridgeError) throw error;
+            throw new AppBridgeError(
+              "unsupported",
+              error instanceof Error ? error.message : "Recipes unavailable",
+            );
+          }
+          return {
+            ...proposal,
+            status: "proposed",
+            executed: false,
+          };
+        },
+        subscribe: ({ resource, options, intervalMs }) =>
+          subscriptions.open(resource, options, intervalMs),
+        unsubscribe: ({ subscription }) => ({
+          closed: subscriptions.close(subscription),
+        }),
       },
     });
     bridgeRef.current = bridge;
@@ -792,8 +937,18 @@ function AppSurfaceView({
         event.kind === "app_event" &&
         event.data.app_id === appId &&
         (event.data.binding_id ?? undefined) === bindingId
-      )
+      ) {
         bridge.notify("data", { name: "event", payload: event.data });
+        // Agent presentation arrives as a tool event (no originating view).
+        if (
+          event.data.channel === "present" &&
+          (event.data.view_id ?? null) === null
+        ) {
+          const presentation = parseAppPresentation(event.data.data);
+          if (presentation)
+            bridge.notify("data", { name: "present", payload: presentation });
+        }
+      }
     };
     receive.current = (snapshot) => {
       if (!bridge.isReady || !activeIdentity()) return;
@@ -810,6 +965,8 @@ function AppSurfaceView({
     refreshReplacementState.current();
     return () => {
       active = false;
+      endResource.current = undefined;
+      subscriptions.dispose();
       presenceObserver.disconnect();
       window.document.removeEventListener("visibilitychange", syncPresence);
       window.removeEventListener("focus", syncPresence, true);
@@ -833,6 +990,7 @@ function AppSurfaceView({
     denied,
     store,
     viewId,
+    revision,
   ]);
   let content;
   if (error !== undefined || failure !== null || denied || !variant)
@@ -866,6 +1024,56 @@ function AppSurfaceView({
             </Button>
           </Flex>
         )}
+        {bindingId && chatId && reviewGeneration && document && (
+          <ResourceReview
+            key={reviewGeneration}
+            sources={document.sources}
+            revision={revision}
+            chatId={chatId}
+            change={async (resource, allow) => {
+              if (!allow) {
+                deniedLocally.current.add(resource);
+                accessEpoch.current.set(
+                  resource,
+                  (accessEpoch.current.get(resource) ?? 0) + 1,
+                );
+                endResource.current?.(resource);
+              }
+              const current = identity.current;
+              if (
+                !current ||
+                current.generation !== reviewGeneration ||
+                lease.current.suspended ||
+                store.getState().eventBus.status !== "connected"
+              )
+                throw new Error("App view unavailable");
+              const response = await command({
+                action: "view_resource",
+                resource,
+                allow,
+                expected_revision: revision,
+                view_id: current.view_id,
+                view_token: current.view_token,
+                hostChatId: hostChatId ?? null,
+              }).unwrap();
+              if (
+                identity.current !== current ||
+                !isAppRecord(response) ||
+                response.generation !== current.generation ||
+                response.allowed !== allow ||
+                response.resource !== resource
+              )
+                throw new Error("App view changed");
+              if (allow) deniedLocally.current.delete(resource);
+              setNotice(null);
+              bridgeRef.current?.notify("data", {
+                name: "access",
+                payload: { resource, allow },
+              });
+            }}
+          />
+        )}
+        {recipePrompt}
         <iframe
           ref={iframe}
           title={appId}

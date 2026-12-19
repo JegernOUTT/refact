@@ -72,6 +72,8 @@ import {
   type TrajectoryRow,
 } from "./trajectoryIndex";
 import type { TrajectoryNavigation } from "./useTrajectoryNavigation";
+import type { TranscriptPresentation } from "./transcriptPresentation";
+import { TranscriptPresentationMenu } from "./TranscriptPresentationMenu";
 import styles from "./TrajectoryBar.module.css";
 
 const PANELS = {
@@ -89,6 +91,10 @@ type Props = {
   nav: TrajectoryNavigation;
   terminalAvailable: boolean;
   partial: boolean;
+  presentation?: {
+    value: TranscriptPresentation;
+    onChange: (mode: TranscriptPresentation) => void;
+  };
 };
 const RESULT_PAGE = 60;
 
@@ -411,6 +417,7 @@ export function TrajectoryBar({
   nav,
   terminalAvailable,
   partial,
+  presentation,
 }: Props) {
   const [panel, setPanel] = useState<Panel>();
   const companion = useAppSelector((state) =>
@@ -609,6 +616,12 @@ export function TrajectoryBar({
             <span>Find or jump</span>
             <kbd>/</kbd>
           </Button>
+          {presentation && !nav.trace && (
+            <TranscriptPresentationMenu
+              value={presentation.value}
+              onChange={presentation.onChange}
+            />
+          )}
           <ChatSharing chatId={chatId} inline />
           <Menu modal={false}>
             <Menu.Trigger asChild>

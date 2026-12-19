@@ -18,6 +18,7 @@ export async function restrictToEngine(
 
 // REFACT_TEST_BINARY, REFACT_TEST_BINARY_SHA256, REFACT_TEST_GUI_SHA256 are mandatory.
 export const live = test.extend<{
+  appTools: boolean;
   chatSettings: boolean;
   dialog: boolean;
   daemon: boolean;
@@ -25,15 +26,20 @@ export const live = test.extend<{
   engine: OwnedEngine;
   origin: string;
 }>({
+  appTools: [false, { option: true }],
   chatSettings: [false, { option: true }],
   multiuser: [false, { option: true }],
   dialog: [false, { option: true }],
   daemon: [false, { option: true }],
-  engine: async ({ context, chatSettings, multiuser, dialog, daemon }, use) => {
+  engine: async (
+    { context, appTools, chatSettings, multiuser, dialog, daemon },
+    use,
+  ) => {
     const child = spawn(
       "python3",
       [
         resolve("tests/live/planner_engine.py"),
+        ...(appTools ? ["--app-tools"] : []),
         ...(chatSettings ? ["--chat-settings"] : []),
         ...(multiuser ? ["--multiuser"] : []),
         ...(dialog ? ["--dialog"] : []),

@@ -1,0 +1,17 @@
+.notice {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: var(--rf-space-2);
+  padding: var(--rf-space-2);
+  overflow-wrap: anywhere;
+  background: var(--rf-surface-2);
+  color: var(--rf-color-fg);
+}
+.definition {
+  max-inline-size: 100%;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  font-family: var(--rf-font-mono);
+  font-size: var(--rf-text-1);
+}

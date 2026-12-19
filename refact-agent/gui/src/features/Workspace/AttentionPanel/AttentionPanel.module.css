@@ -7,6 +7,7 @@
   gap: var(--rf-space-2);
   padding: var(--rf-panel-pad);
 }
+
 .heading {
   display: flex;
   flex-wrap: wrap;
@@ -15,31 +16,37 @@
   gap: var(--rf-space-2);
   min-width: 0;
 }
+
 .heading h2 {
   margin: 0;
   font-size: var(--rf-text-3);
   line-height: var(--rf-line-3);
 }
+
 .muted {
   color: var(--rf-color-muted);
   margin: 0;
 }
+
 .warning {
   color: var(--rf-color-warning);
   margin: 0;
   overflow-wrap: anywhere;
 }
+
 .body {
   flex: 1;
   min-height: 0;
   overflow-y: auto;
   scrollbar-gutter: stable;
 }
+
 .list {
   list-style: none;
   padding: 0;
   margin: 0;
 }
+
 .item {
   display: flex;
   flex-direction: column;
@@ -48,14 +55,117 @@
   border-bottom: var(--rf-hairline) solid var(--rf-border);
   min-width: 0;
 }
+
 .text {
   margin: 0;
   overflow-wrap: anywhere;
 }
+
+.summary {
+  margin: 0;
+  overflow-wrap: anywhere;
+}
+
+.scope {
+  display: flex;
+  flex-direction: column;
+  gap: var(--rf-space-xs);
+  min-width: 0;
+  color: var(--rf-color-muted);
+  font-size: var(--rf-text-1);
+  line-height: var(--rf-line-1);
+}
+
+.scopeRow {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: var(--rf-space-xs) var(--rf-space-2);
+  margin: 0;
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+
+.scopeRow > span {
+  flex: 1 1 12rem;
+  min-width: 0;
+}
+
+.scopeRow > button {
+  max-width: 100%;
+}
+
+.meta {
+  margin: 0;
+  color: var(--rf-color-muted);
+  font-size: var(--rf-text-1);
+  line-height: var(--rf-line-1);
+  overflow-wrap: anywhere;
+}
+
+.badges {
+  display: inline-flex;
+  flex-wrap: wrap;
+  gap: var(--rf-space-1);
+  min-width: 0;
+}
+
+.focused {
+  box-shadow: inset var(--rf-space-2xs) 0 0 var(--rf-color-accent);
+  padding-inline-start: var(--rf-space-2);
+  background: var(--rf-color-accent-soft);
+}
+
 .merged {
+  min-width: 0;
+  color: var(--rf-color-muted);
+  overflow-wrap: anywhere;
+}
+
+.merged summary {
+  cursor: pointer;
+}
+
+.mergedList {
   list-style: none;
   padding-inline-start: var(--rf-space-3);
-  margin: 0;
+  margin: var(--rf-space-xs) 0 0;
   border-inline-start: var(--rf-hairline) solid var(--rf-border);
   overflow-wrap: anywhere;
+}
+
+.actions {
+  display: flex;
+  flex-direction: column;
+  gap: var(--rf-space-xs);
+  min-width: 0;
+}
+
+.routes {
+  display: flex;
+  flex-direction: column;
+  gap: var(--rf-space-xs);
+  list-style: none;
+  padding: 0;
+  margin: 0;
+  min-width: 0;
+}
+
+.route {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  gap: var(--rf-space-2xs);
+  min-width: 0;
+}
+
+.route > button {
+  max-width: 100%;
+}
+
+.routeChat {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
 }

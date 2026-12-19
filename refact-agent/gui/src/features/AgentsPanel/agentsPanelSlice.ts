@@ -10,8 +10,9 @@ import {
 } from "../../services/refact/apiUrl";
 import type { BackgroundAgentSummary } from "../../services/refact/types";
 import type { FetchBaseQueryError } from "@reduxjs/toolkit/query";
+import type { TimelineFilter } from "./agentTimeline";
 
-export type AgentsPanelTab = "active" | "all";
+export type AgentsPanelTab = "active" | "all" | "timeline";
 
 export type AgentRosterSource = {
   identity: string;
@@ -26,6 +27,7 @@ type AgentRosterState = Pick<
 
 export type AgentsPanelState = {
   tab: AgentsPanelTab;
+  timelineFilter: TimelineFilter;
   generation: number;
   disclosure: number;
   rosters: Record<string, BackgroundAgentSummary[] | undefined>;
@@ -39,6 +41,7 @@ export type AgentsPanelState = {
 
 const initialState: AgentsPanelState = {
   tab: "active",
+  timelineFilter: "all",
   generation: 0,
   disclosure: 0,
   rosters: {},
@@ -179,6 +182,9 @@ export const agentsPanelSlice = createSlice({
     tabChanged: (state, action: PayloadAction<AgentsPanelTab>) => {
       state.tab = action.payload;
     },
+    timelineFilterChanged: (state, action: PayloadAction<TimelineFilter>) => {
+      state.timelineFilter = action.payload;
+    },
   },
   extraReducers: (builder) => {
     builder.addCase("eventBus/projectionsCleared", (state) => {
@@ -204,6 +210,7 @@ export const {
   agentRosterReceived,
   agentRosterTransportFailed,
   tabChanged,
+  timelineFilterChanged,
 } = agentsPanelSlice.actions;
 
 type AgentsPanelRootState = {
@@ -212,6 +219,9 @@ type AgentsPanelRootState = {
 
 export const selectAgentsPanelTab = (state: AgentsPanelRootState) =>
   state.agentsPanel.tab;
+
+export const selectAgentsTimelineFilter = (state: AgentsPanelRootState) =>
+  state.agentsPanel.timelineFilter;
 
 export const agentRosterIdentity = (state: AgentRosterState): string =>
   JSON.stringify([

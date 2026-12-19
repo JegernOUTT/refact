@@ -1,5 +1,7 @@
 mod actions;
 pub(crate) mod automation_channels;
+mod capabilities;
+pub(crate) use capabilities::VIEW_DENIED;
 mod commands;
 pub mod context;
 pub mod details;
@@ -8,6 +10,8 @@ mod icon;
 pub mod privacy;
 pub mod process_sources;
 pub mod protocol;
+mod resources;
+mod studio;
 #[cfg(test)]
 mod tests;
 mod views;

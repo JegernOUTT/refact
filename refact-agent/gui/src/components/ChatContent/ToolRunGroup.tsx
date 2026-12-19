@@ -24,6 +24,8 @@ import {
 import { useTranscriptAnchoredToggle } from "./TranscriptItem/useTranscriptAnchoredToggle";
 import { useCollapsedFocusGuard } from "./TranscriptItem/useCollapsedFocusGuard";
 import { selectFoldedEventIndexById } from "./foldedEventSelectors";
+import { eventMessageTone } from "./EventRow/eventSubkind";
+import { useTranscriptPresentation } from "./transcriptPresentation";
 import { processIdFromStartResult } from "./ToolCard/execToolModel";
 import {
   pythonDisplayProps,
@@ -155,7 +157,25 @@ const _ToolRunGroup: React.FC<ToolRunGroupProps> = ({
     group.members.some((member) => member.key === revealKey)
       ? revealKey
       : undefined;
-  const [isOpen, , setOpen] = useStoredOpen(group.key, target !== undefined);
+  const [storedOpen, , setStoredOpen] = useStoredOpen(
+    group.key,
+    target !== undefined,
+  );
+  // Focus and Detailed are views over the same history: their per-group
+  // choices never touch the persisted Standard disclosure.
+  const { mode, groupOpen, setGroupOpen } = useTranscriptPresentation();
+  const override = mode === "standard" ? undefined : groupOpen(group.key);
+  const isOpen =
+    mode === "standard" ? storedOpen : override ?? mode === "detailed";
+  const setOpen = React.useCallback(
+    (open: boolean) => {
+      if (mode === "standard") setStoredOpen(open);
+      else setGroupOpen(group.key, open);
+    },
+    [mode, setStoredOpen, setGroupOpen, group.key],
+  );
+  const shownMode = React.useRef(mode);
+  const modeSwitched = shownMode.current !== mode;
   React.useLayoutEffect(() => {
     if (target !== undefined) setOpen(true);
   }, [target, revealNonce, setOpen]);
@@ -216,7 +236,15 @@ const _ToolRunGroup: React.FC<ToolRunGroupProps> = ({
       summarizeToolRun(calls, flags, group.diffsByToolId, group.cards, group),
     [group, calls, flags],
   );
-  const collapse = useTranscriptCollapse(isOpen, target === undefined);
+  // A display switch folds or opens every group at once; animating each one
+  // would only delay the reader, so the switch lands without a transition.
+  const collapse = useTranscriptCollapse(
+    isOpen,
+    target === undefined && !modeSwitched,
+  );
+  React.useLayoutEffect(() => {
+    shownMode.current = mode;
+  }, [mode]);
   const livePython = useAppSelector(
     (state) =>
       group.owners.map(({ call, owner }) =>
@@ -230,43 +258,56 @@ const _ToolRunGroup: React.FC<ToolRunGroupProps> = ({
       ),
     shallowEqual,
   );
+  const pinCandidates = group.owners.flatMap<{
+    key: string;
+    render: () => React.ReactNode;
+  }>(({ call, owner }, index) => {
+    const id = call.id ?? "";
+    const flag = flags.get(call);
+    const live = livePython[index];
+    if (
+      !archived &&
+      !owner.archivedResults &&
+      (flag?.attention === true ||
+        ((group.merged || live?.status === "running") &&
+          live &&
+          live.status !== "finished" &&
+          !flag?.python))
+    ) {
+      const item = pinnedToolRunItem(owner, call);
+      return [{ key: item.key, render: () => renderMember(item) }];
+    }
+    if (normalizeToolName(call.function.name) === "python") {
+      const displays = pythonDisplayProps(id, flag?.python, live?.displays);
+      return displays
+        ? [
+            {
+              key: `${owner.key}:display:${call.id ?? call.index}`,
+              render: () => <ScriptDisplays {...displays} />,
+            },
+          ]
+        : [];
+    }
+    return [];
+  });
+  // Focus hides the group body, so warnings and failure notices folded into
+  // it stay pinned on the summary row instead of disappearing with it.
+  const focusNotices =
+    mode === "focus"
+      ? group.members.flatMap((member) => {
+          if (member.type !== "event" || member.dialog) return [];
+          const tone = eventMessageTone(member.event);
+          return tone === "warning" || tone === "danger"
+            ? [{ key: member.key, render: () => renderMember(member) }]
+            : [];
+        })
+      : [];
   const pinned = collapse.mounted
     ? []
-    : group.owners.flatMap<{ key: string; content: React.ReactNode }>(
-        ({ call, owner }, index) => {
-          const id = call.id ?? "";
-          const flag = flags.get(call);
-          const live = livePython[index];
-          if (
-            !archived &&
-            !owner.archivedResults &&
-            (flag?.attention === true ||
-              ((group.merged || live?.status === "running") &&
-                live &&
-                live.status !== "finished" &&
-                !flag?.python))
-          ) {
-            const item = pinnedToolRunItem(owner, call);
-            return [{ key: item.key, content: renderMember(item) }];
-          }
-          if (normalizeToolName(call.function.name) === "python") {
-            const displays = pythonDisplayProps(
-              id,
-              flag?.python,
-              live?.displays,
-            );
-            return displays
-              ? [
-                  {
-                    key: `${owner.key}:display:${call.id ?? call.index}`,
-                    content: <ScriptDisplays {...displays} />,
-                  },
-                ]
-              : [];
-          }
-          return [];
-        },
-      );
+    : [...pinCandidates, ...focusNotices].map(({ key, render }) => ({
+        key,
+        content: render(),
+      }));
   const [panelNode, setPanelNode] = React.useState<HTMLDivElement | null>(null);
   const panelRef = collapse.panelRef;
   const setPanelRef = React.useCallback(
@@ -370,12 +411,59 @@ const _ToolRunGroup: React.FC<ToolRunGroupProps> = ({
     summary.durationMs !== null
       ? formatToolRunDuration(summary.durationMs)
       : null;
+  // Focus folds only settled, uneventful work. Anything that needs the reader,
+  // failed, warned, is live, was just folded from the stream or is a jump
+  // target keeps its summary row.
+  const quiet =
+    mode === "focus" &&
+    override === undefined &&
+    target === undefined &&
+    requested === undefined &&
+    revealTarget === null &&
+    !folding &&
+    summary.failed === 0 &&
+    pinCandidates.length === 0 &&
+    focusNotices.length === 0;
+
+  if (quiet) {
+    const label = `Show hidden work: ${summaryText}`;
+    return (
+      <section
+        className={styles.root}
+        data-hidden="true"
+        data-presentation={mode}
+        data-testid="tool-run-group"
+        data-transcript-item="true"
+      >
+        <button
+          aria-expanded={false}
+          aria-label={label}
+          className={styles.hiddenToggle}
+          data-testid="tool-run-hidden"
+          title={label}
+          type="button"
+          onClick={(event) =>
+            anchoredToggle.run(event.currentTarget, () => setOpen(true))
+          }
+          onKeyDown={anchoredToggle.prepare}
+          onPointerDown={anchoredToggle.prepare}
+        >
+          <span className={styles.icon}>
+            <Layers aria-hidden focusable="false" strokeWidth={1.5} />
+          </span>
+          <span className={styles.hiddenSummary}>{summaryText}</span>
+          <span className={styles.hiddenHint}>hidden in Focus</span>
+        </button>
+      </section>
+    );
+  }
 
   return (
     <section
       className={styles.root}
       data-open={isOpen}
       data-merged={group.merged}
+      data-presentation={mode}
       data-testid="tool-run-group"
       data-transcript-item="true"
     >

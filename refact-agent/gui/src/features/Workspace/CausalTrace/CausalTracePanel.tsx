@@ -1,5 +1,5 @@
 import { useState } from "react";
-import { GitBranch, RefreshCw } from "lucide-react";
+import { GitBranch, RefreshCw, X } from "lucide-react";
 import {
   Badge,
   Button,
@@ -21,6 +21,13 @@ import {
 import { humanizeIdentifier } from "../../../utils/displayNames";
 import { panelErrorDescription } from "../panelError";
 import { usePanelScope } from "../usePanelScope";
+import {
+  causeTitle,
+  chatStartEvent,
+  eventTitle,
+  runtimeLabel,
+  shortId,
+} from "./causalLabels";
 import styles from "./CausalTracePanel.module.css";
 
 function describeDivergence(divergence: ReplayDivergence): string {
@@ -106,32 +113,55 @@ function TraceEvent({
   event,
   page,
   onNavigate,
+  onTrace,
 }: {
   event: CausalEvent;
   page: CausalPage;
   onNavigate?: (id: string) => void;
+  onTrace: (id: string) => void;
 }) {
   const missing = missingCauses(page, event);
   const resolved = causeIds(event).filter((id) => !missing.includes(id));
   return (
-    <li className={styles.item}>
+    <li className={styles.item} data-event-id={event.event_id}>
       <div className={styles.heading}>
-        <strong className="rf-wrap-anywhere">{event.event_id}</strong>
+        <strong className="rf-wrap-anywhere">{eventTitle(event)}</strong>
         <Badge tone="muted">{humanizeIdentifier(event.kind)}</Badge>
       </div>
-      <span className={styles.muted}>
-        {event.scope} · {humanizeIdentifier(event.work.runtime)} · step{" "}
+      <span className={styles.muted} title={event.work.id}>
+        {runtimeLabel(event.work.runtime)} {shortId(event.work.id)} · step{" "}
         {event.seq}
+        {event.event_id === page.root ? " · traced from here" : ""}
       </span>
+      <code className={styles.eventId}>{event.event_id}</code>
       <ul className={styles.edges} aria-label={`Causes of ${event.event_id}`}>
         {resolved.map((id) => (
           <li className={styles.edge} key={id}>
-            caused by {id}
+            <span>
+              Caused by {causeTitle(page, id) ?? "a recorded step"}{" "}
+              <code className={styles.eventId}>{id}</code>
+            </span>
+            <Button
+              size="sm"
+              variant="ghost"
+              aria-label={`Trace from ${id}`}
+              onClick={() => onTrace(id)}
+            >
+              Trace from here
+            </Button>
           </li>
         ))}
         {missing.map((id) => (
-          <li className={styles.gap} key={id}>
-            Gap: {id} is not in this trace
+          <li className={styles.gapEdge} key={id}>
+            <span className={styles.gap}>Gap: {id} is not in this trace</span>
+            <Button
+              size="sm"
+              variant="ghost"
+              aria-label={`Trace from ${id}`}
+              onClick={() => onTrace(id)}
+            >
+              Trace this cause
+            </Button>
           </li>
         ))}
         {hasUnknownCause(event) && (
@@ -153,12 +183,17 @@ function TraceEvent({
   );
 }
 
+/** An event to trace as soon as the panel shows it; `id` makes repeats distinct. */
+export type CausalTarget = { eventId: string; id: number };
+
 export function CausalTracePanel({
   chatId,
   onNavigate,
+  target,
 }: {
   chatId?: string;
   onNavigate?: (id: string) => void;
+  target?: CausalTarget;
 }) {
   const endpoint = usePanelScope();
   return (
@@ -167,6 +202,7 @@ export function CausalTracePanel({
       endpoint={endpoint}
       chatId={chatId}
       onNavigate={onNavigate}
+      target={target}
     />
   );
 }
@@ -175,14 +211,25 @@ function CausalTraceContents({
   endpoint,
   chatId,
   onNavigate,
+  target,
 }: {
   endpoint: string;
   chatId?: string;
   onNavigate?: (id: string) => void;
+  target?: CausalTarget;
 }) {
-  const [draft, setDraft] = useState("");
-  const [root, setRoot] = useState("");
+  const initial = target?.eventId.trim() ?? "";
+  const [draft, setDraft] = useState(initial);
+  const [root, setRoot] = useState(initial);
+  const [appliedTarget, setAppliedTarget] = useState(target?.id);
+  const [manualOpen, setManualOpen] = useState(!chatId && !initial);
   const [cursor, setCursor] = useState<string>();
+  if (target && target.id !== appliedTarget) {
+    setAppliedTarget(target.id);
+    setRoot(target.eventId.trim());
+    setDraft(target.eventId.trim());
+    setCursor(undefined);
+  }
   const first = useGetCausalTraceQuery({ endpoint, root, chatId });
   const later = useGetCausalTraceQuery(
     { endpoint, root, chatId, cursor },
@@ -192,6 +239,17 @@ function CausalTraceContents({
   const refresh = () => {
     setCursor(undefined);
     first.refetch();
+  };
+  const trace = (id: string) => {
+    const next = id.trim();
+    if (next === "") return;
+    setCursor(undefined);
+    setDraft(next);
+    setRoot(next);
+  };
+  const clear = () => {
+    setCursor(undefined);
+    setRoot("");
   };
   return (
     <section className={styles.panel} aria-label="Causal trace">
@@ -209,25 +267,45 @@ function CausalTraceContents({
       <p className={styles.muted}>
         What caused what, across agents and runtimes, as it was recorded.
       </p>
-      <form
-        className={styles.rootForm}
-        onSubmit={(submit) => {
-          submit.preventDefault();
-          setCursor(undefined);
-          setRoot(draft.trim());
-        }}
+      {root !== "" && (
+        <div className={styles.tracing}>
+          <span className={styles.muted}>
+            Tracing <code className={styles.eventId}>{root}</code>
+          </span>
+          <IconButton
+            aria-label="Stop tracing this event"
+            icon={X}
+            variant="ghost"
+            size="sm"
+            onClick={clear}
+          />
+        </div>
+      )}
+      <details
+        className={styles.manual}
+        open={manualOpen}
+        onToggle={(toggle) => setManualOpen(toggle.currentTarget.open)}
       >
-        <input
-          aria-label="Root event id"
-          className={styles.rootInput}
-          placeholder="Event id, e.g. delivery:abc"
-          value={draft}
-          onChange={(change) => setDraft(change.target.value)}
-        />
-        <Button size="sm" type="submit" disabled={draft.trim() === ""}>
-          Trace
-        </Button>
-      </form>
+        <summary>Advanced: trace an event id</summary>
+        <form
+          className={styles.rootForm}
+          onSubmit={(submit) => {
+            submit.preventDefault();
+            trace(draft);
+          }}
+        >
+          <input
+            aria-label="Root event id"
+            className={styles.rootInput}
+            placeholder="Event id, e.g. delivery:abc"
+            value={draft}
+            onChange={(change) => setDraft(change.target.value)}
+          />
+          <Button size="sm" type="submit" disabled={draft.trim() === ""}>
+            Trace
+          </Button>
+        </form>
+      </details>
       {isFetching && page && (
         <p role="status">
           Refreshing snapshot. Previously loaded data may be stale.
@@ -237,7 +315,18 @@ function CausalTraceContents({
         <EmptyState
           icon={GitBranch}
           title="No event selected"
-          description="Enter a recorded event id to reconstruct what caused it."
+          description={
+            chatId
+              ? "Trace this chat from the step that started it, or open Causality from a work item to trace that item."
+              : "Open Causality from a work item to trace it, or enter a recorded event id under Advanced."
+          }
+          action={
+            chatId ? (
+              <Button size="sm" onClick={() => trace(chatStartEvent(chatId))}>
+                Trace this chat
+              </Button>
+            ) : undefined
+          }
           variant="compact"
         />
       ) : error !== undefined || (!isLoading && !page) ? (
@@ -265,13 +354,14 @@ function CausalTraceContents({
                 variant="compact"
               />
             ) : (
-              <ul className={styles.list}>
+              <ul className={styles.list} aria-label="Recorded steps">
                 {page.events.map((event) => (
                   <TraceEvent
                     key={event.event_id}
                     event={event}
                     page={page}
                     onNavigate={onNavigate}
+                    onTrace={trace}
                   />
                 ))}
               </ul>

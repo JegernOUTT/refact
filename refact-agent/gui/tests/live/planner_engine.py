@@ -26,9 +26,14 @@ async def main():
         engine = None
         multiuser = '--multiuser' in sys.argv
         dialog = '--dialog' in sys.argv
+        app_tools = '--app-tools' in sys.argv
         try:
-            if '--chat-settings' in sys.argv or multiuser or dialog:
-                if dialog:
+            if '--chat-settings' in sys.argv or multiuser or dialog or app_tools:
+                if app_tools:
+                    from apps_provider import AppsProvider
+                    provider = AppsProvider(root / 'release', root / 'count')
+                    models = ()
+                elif dialog:
                     from dialog_provider import DialogProvider
                     provider = DialogProvider(root / 'release', root / 'count')
                     models = ('dialog-child',)
@@ -43,7 +48,7 @@ async def main():
                 await provider.start()
                 write_fixture(workspace, config, cache, provider.port,
                               extra_models=models, max_output_tokens=4096,
-                              model_context=131072 if dialog else 32768)
+                              model_context=131072 if dialog or app_tools else 32768)
                 (workspace / '.refact/model_defaults.yaml').write_text(f'chat:\n  model: {MODEL}\n')
             else:
                 write_fixture(workspace, config, cache, 9)

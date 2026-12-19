@@ -1,0 +1,1018 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <style>
+      body {
+        margin: 0;
+        color: var(--rf-color-fg);
+        background: var(--rf-bg);
+        font: inherit;
+      }
+      main {
+        display: grid;
+        gap: var(--rf-space-3);
+        min-width: 0;
+        overflow-wrap: anywhere;
+      }
+      h2,
+      h3,
+      p,
+      pre,
+      ul {
+        margin: 0;
+      }
+      h3 {
+        font-size: inherit;
+      }
+      ul {
+        padding-inline-start: var(--rf-space-4);
+      }
+      section,
+      details {
+        display: grid;
+        gap: var(--rf-space-2);
+        min-width: 0;
+      }
+      .bar {
+        display: flex;
+        flex-wrap: wrap;
+        gap: var(--rf-space-2);
+        align-items: center;
+        min-width: 0;
+      }
+      .card {
+        border: 1px solid var(--rf-border);
+        border-radius: var(--rf-radius-card);
+        padding: var(--rf-space-2);
+      }
+      .row {
+        display: flex;
+        gap: var(--rf-space-2);
+        align-items: flex-start;
+        min-width: 0;
+      }
+      .row > details {
+        flex: 1;
+      }
+      .row input[type="checkbox"] {
+        margin-top: 0.3em;
+        flex: none;
+      }
+      .delta {
+        color: var(--rf-color-accent);
+      }
+      pre,
+      textarea {
+        white-space: pre-wrap;
+        overflow-wrap: anywhere;
+        font-family: var(--rf-font-mono);
+        max-width: 100%;
+        box-sizing: border-box;
+      }
+      small,
+      [role="status"] {
+        color: var(--rf-color-muted);
+      }
+      [role="alert"] {
+        color: var(--rf-color-danger);
+      }
+      button,
+      select,
+      input,
+      textarea {
+        max-width: 100%;
+        font: inherit;
+        color: inherit;
+        background: var(--rf-surface-1);
+        border: 1px solid var(--rf-border);
+        border-radius: var(--rf-radius-card);
+        padding: var(--rf-space-2);
+      }
+      button {
+        cursor: pointer;
+      }
+      button:disabled {
+        opacity: 0.65;
+        cursor: default;
+      }
+      button[aria-pressed="true"] {
+        color: var(--rf-color-accent);
+        border-color: currentColor;
+      }
+    </style>
+    <title>Test Explorer</title>
+  </head>
+  <body>
+    <main class="refact-app-content">
+      <h2>Test Explorer</h2>
+      <p id="message" role="status">Connecting to the test dataset…</p>
+      <p id="provenance">
+        <small
+          >Source: imported reports stored in this App. They are not verified by
+          a run here; a test run request only proposes the project recipe for
+          your review.</small
+        >
+      </p>
+      <div class="bar" id="filters">
+        <label
+          >Result
+          <select disabled id="status">
+            <option value="">All tests</option>
+            <option value="failed">Failed</option>
+            <option value="error">Errors</option>
+            <option value="passed">Passed</option>
+            <option value="skipped">Skipped</option>
+          </select></label
+        >
+        <button id="refresh" disabled>Refresh</button
+        ><button id="run" disabled>Request test run</button>
+      </div>
+      <div id="counts" hidden></div>
+      <section
+        id="incoming"
+        class="card"
+        aria-label="Incoming test reports"
+        hidden
+      >
+        <h3>Incoming test reports</h3>
+        <small
+          >Reported by project automation. Reports, not proof: recording stores
+          them like imported results.</small
+        >
+        <div id="incoming-list"></div>
+      </section>
+      <section
+        id="suggestion"
+        class="card"
+        aria-label="Agent suggestion"
+        hidden
+      >
+        <h3>Agent suggestion</h3>
+        <p id="selection"></p>
+        <p id="suggestion-detail"></p>
+        <div class="bar">
+          <button id="apply">Apply suggestion</button
+          ><button id="ignore">Ignore suggestion</button>
+        </div>
+      </section>
+      <section id="picked" class="card" aria-label="Selected tests" hidden>
+        <div class="bar">
+          <strong id="picked-count"></strong
+          ><button id="clear">Clear selection</button>
+        </div>
+        <div id="compare"></div>
+        <div class="bar">
+          <label
+            >Review request
+            <select id="ask">
+              <option value="investigate">Investigate failures</option>
+              <option value="baseline">Explain changes from baseline</option>
+              <option value="fix">Propose minimal fixes</option>
+              <option value="flaky">Assess flakiness</option>
+            </select></label
+          ><button id="stage" disabled>Stage review</button>
+        </div>
+        <small id="stage-note"></small>
+      </section>
+      <div id="rows" aria-label="Test cases"></div>
+      <button hidden id="more">Load more</button>
+      <details id="baseline">
+        <summary>Baseline comparison</summary>
+        <p id="baseline-info">No baseline loaded.</p>
+        <div class="bar">
+          <button id="base-save" disabled>Save results as baseline</button
+          ><button id="base-compare" disabled>Compare with latest</button
+          ><button id="base-forget" disabled>Forget baseline</button>
+        </div>
+        <div id="diff" hidden>
+          <ul id="diff-summary"></ul>
+          <p id="diff-coverage"></p>
+          <ul id="diff-regressions" aria-label="Regressed tests"></ul>
+          <button id="pick-regressions" hidden>Select regressions</button>
+        </div>
+      </details>
+      <details id="input">
+        <summary>Import results</summary>
+        <p>
+          Paste a JSON array of tests. Each needs an id, suite, name and status.
+          Results are stored in this App, not attested by the runner.
+        </p>
+        <textarea
+          rows="5"
+          cols="56"
+          aria-label="Results JSON"
+          placeholder='[{"id":"id","suite":"suite","name":"case","status":"failed"}]'
+        ></textarea>
+        <button id="save" disabled>Import tests</button>
+      </details>
+      <small
+        >Imported results are reports. Check the original run before
+        merging.</small
+      >
+    </main>
+    <script>
+      const app = window.refactApp,
+        el = (id) => document.getElementById(id),
+        info = el("message"),
+        filter = el("status"),
+        list = el("rows");
+      const PAGE = 50,
+        SCAN = 500,
+        MAX_PICK = 20,
+        MAX_BASE = 2000,
+        MAX_BASE_CHARS = 200000,
+        MAX_REQUEST = 8000,
+        MAX_OFFERS = 5,
+        MAX_SEEN = 50,
+        MAX_ROWS = 5000,
+        NORMAL = {
+          pass: "passed",
+          passed: "passed",
+          ok: "passed",
+          success: "passed",
+          fail: "failed",
+          failed: "failed",
+          failure: "failed",
+          skip: "skipped",
+          skipped: "skipped",
+          ignored: "skipped",
+          error: "error",
+          errored: "error",
+        },
+        STATUSES = ["failed", "error", "passed", "skipped"],
+        BAD = new Set(["failed", "error"]),
+        SORT = [
+          { field: "status" },
+          { field: "suite" },
+          { field: "name" },
+          { field: "id" },
+        ];
+      let revision,
+        cursor,
+        epoch = 0,
+        syncEpoch = 0,
+        search = "",
+        bound = false,
+        picked = new Map(),
+        opened = new Set(),
+        pending = null,
+        baseline = null,
+        baseMap = null,
+        diffRevision = null,
+        regressions = [],
+        compareTable,
+        chart,
+        toolIds = null,
+        offers = [],
+        recorded = [];
+      function report(text, error = false) {
+        info.setAttribute("role", error ? "alert" : "status");
+        info.textContent = text;
+      }
+      function fail(e) {
+        report(e.message || String(e), true);
+      }
+      const name = (t) => [t.suite, t.name].filter(Boolean).join(" · ") || t.id;
+      const plural = (n, one) => n + " " + one + (n === 1 ? "" : "s");
+      const when = (ms) => new Date(ms).toLocaleString();
+      function readBaseline(state) {
+        const b = state && typeof state === "object" ? state.baseline : null;
+        if (!b || b.v !== 1 || !Array.isArray(b.tests)) return null;
+        return b;
+      }
+      const stamp = (b) => (b ? b.saved_at + ":" + b.revision : "none");
+      function setBaseline(next) {
+        baseline = next;
+        baseMap = next
+          ? new Map(
+              next.tests.filter(
+                (p) => Array.isArray(p) && typeof p[0] === "string",
+              ),
+            )
+          : null;
+        el("baseline-info").textContent = next
+          ? `Saved ${when(next.saved_at)} from dataset revision ${
+              next.revision
+            }: ` +
+            `${next.tests.length}/${next.total} tests` +
+            (next.complete
+              ? "."
+              : `, partial (bounded to ${MAX_BASE} tests or ${MAX_BASE_CHARS} characters).`) +
+            ` Stored for ${
+              bound ? "this chat's App binding" : "the standalone App"
+            }.`
+          : `No baseline saved for ${
+              bound ? "this chat's App binding" : "the standalone App"
+            }.`;
+        el("base-compare").disabled = el("base-forget").disabled = !next;
+        el("diff").hidden = true;
+        diffRevision = null;
+        renderPicked();
+      }
+      function deltaOf(test) {
+        if (!baseMap) return "";
+        const was = baseMap.get(test.id);
+        if (was === undefined)
+          return baseline.complete ? "new since baseline" : "not in baseline";
+        return was === test.status ? "" : "was " + was;
+      }
+      function addTest(test) {
+        const row = document.createElement("div"),
+          box = document.createElement("input"),
+          detail = document.createElement("details"),
+          summary = document.createElement("summary"),
+          meta = document.createElement("small"),
+          message = document.createElement("pre"),
+          delta = deltaOf(test);
+        row.className = "row";
+        box.type = "checkbox";
+        box.dataset.id = test.id;
+        box.checked = picked.has(test.id);
+        box.setAttribute("aria-label", "Select " + name(test));
+        box.onchange = () => {
+          if (box.checked && picked.size >= MAX_PICK) {
+            box.checked = false;
+            report(`Select at most ${MAX_PICK} tests to compare.`, true);
+            return;
+          }
+          if (box.checked) picked.set(test.id, test);
+          else picked.delete(test.id);
+          renderPicked();
+        };
+        summary.textContent = [test.status, test.suite, test.name]
+          .filter(Boolean)
+          .join(" · ");
+        if (delta) {
+          const tag = document.createElement("span");
+          tag.className = "delta";
+          tag.textContent = delta;
+          summary.append(" ", tag);
+        }
+        detail.open = opened.has(test.id);
+        meta.textContent = [
+          test.file
+            ? test.file + (test.line == null ? "" : ":" + test.line)
+            : "",
+          test.duration_ms == null ? "" : test.duration_ms + " ms",
+          "imported report",
+        ]
+          .filter(Boolean)
+          .join(" · ");
+        message.textContent = test.message || "No details reported";
+        detail.append(summary, meta, message);
+        if (bound) {
+          const button = document.createElement("button");
+          button.textContent = "Stage investigation";
+          button.onclick = () =>
+            app.agent
+              .request({
+                label: "Test Explorer",
+                prompt:
+                  "Investigate the selected test failure. It is an imported report, not a verified run.",
+                context: JSON.stringify(test).slice(0, 4000),
+              })
+              .then(() => report("Staged for review. Nothing sent."))
+              .catch(fail);
+          detail.append(button);
+        }
+        row.append(box, detail);
+        list.append(row);
+      }
+      function renderPicked() {
+        if (!compareTable) return;
+        const tests = [...picked.values()];
+        el("picked").hidden = !tests.length;
+        el("picked-count").textContent =
+          plural(tests.length, "test") + " selected";
+        compareTable.update(
+          tests.map((t) => ({
+            test: name(t),
+            now: t.gone ? "not in latest results" : t.status,
+            base: baseMap ? baseMap.get(t.id) ?? "not in baseline" : "none",
+            ms: t.duration_ms ?? null,
+            where: t.file
+              ? t.file + (t.line == null ? "" : ":" + t.line)
+              : null,
+          })),
+        );
+        el("stage").disabled = !bound || !tests.length;
+        el("stage-note").textContent = bound
+          ? "Stages a draft for your review in the chat. Nothing is sent."
+          : "Open this App from a chat to stage review requests.";
+        for (const box of list.querySelectorAll("input[type=checkbox]"))
+          box.checked = picked.has(box.dataset.id);
+      }
+      async function syncPicked() {
+        const ids = [...picked.keys()],
+          request = ++syncEpoch;
+        if (!ids.length) return renderPicked();
+        try {
+          const page = await app.data.query("tests", {
+            filter: { op: "in", field: "id", values: ids },
+            limit: MAX_PICK,
+          });
+          if (request !== syncEpoch) return;
+          const found = new Map(page.rows.map((r) => [r.id, r]));
+          for (const id of ids)
+            if (picked.has(id))
+              picked.set(
+                id,
+                found.get(id) || { ...picked.get(id), gone: true },
+              );
+          renderPicked();
+        } catch (e) {
+          if (request === syncEpoch) fail(e);
+        }
+      }
+      async function loadCounts(request) {
+        try {
+          const page = await app.data.query("tests", {
+            aggregate: {
+              group_by: ["status"],
+              metrics: [{ op: "count", as: "count" }],
+            },
+          });
+          if (request !== epoch) return;
+          const counts = new Map(page.rows.map((r) => [r.status, r.count]));
+          chart.update(
+            STATUSES.map((s) => ({ label: s, value: counts.get(s) || 0 })),
+          );
+          el("counts").hidden = !page.rows.length;
+        } catch (e) {
+          if (request === epoch) {
+            el("counts").hidden = true;
+            fail(e);
+          }
+        }
+      }
+      function currentQuery() {
+        const all = [];
+        if (filter.value)
+          all.push({ op: "eq", field: "status", value: filter.value });
+        if (search)
+          all.push({
+            op: "or",
+            filters: [
+              { op: "contains", field: "name", value: search },
+              { op: "contains", field: "suite", value: search },
+            ],
+          });
+        if (!all.length) return {};
+        return {
+          filter: all.length === 1 ? all[0] : { op: "and", filters: all },
+        };
+      }
+      async function refresh(next = false) {
+        const request = ++epoch;
+        el("more").disabled = true;
+        el("save").disabled = true;
+        try {
+          const page = await app.data.query("tests", {
+            limit: PAGE,
+            sort: SORT,
+            ...currentQuery(),
+            ...(next ? { cursor } : {}),
+          });
+          if (request !== epoch) return;
+          if (next && page.revision !== revision) {
+            report("Results changed while paging. Reloading from the start.");
+            return void refresh();
+          }
+          if (!next) list.replaceChildren();
+          revision = page.revision;
+          cursor = page.next_cursor;
+          page.rows.forEach(addTest);
+          el("more").hidden = !cursor;
+          el("save").disabled = false;
+          el("base-save").disabled = false;
+          const odd = page.nonconforming_rows
+            ? ` · ${plural(page.nonconforming_rows, "row")} outside the schema`
+            : "";
+          report(
+            page.total
+              ? `${list.childElementCount} of ${page.total} tests · dataset revision ${revision}${odd}`
+              : "No matching tests. Import results or change the filter.",
+          );
+          if (diffRevision !== null && diffRevision !== revision)
+            el("diff-coverage").textContent =
+              `Results changed since this comparison (revision ${diffRevision} → ${revision}). Compare again.`;
+          if (!next) {
+            void loadCounts(request);
+            if (picked.size) void syncPicked();
+          }
+        } catch (e) {
+          if (request === epoch) {
+            list.replaceChildren();
+            el("more").hidden = true;
+            fail(e);
+          }
+        } finally {
+          if (request === epoch) el("more").disabled = false;
+        }
+      }
+      async function scanAll(fields, maxChars = Infinity) {
+        const rows = [];
+        let next,
+          rev,
+          total = 0,
+          chars = 0,
+          full = true;
+        do {
+          const page = await app.data.query("tests", {
+            limit: SCAN,
+            fields,
+            sort: [{ field: "id" }],
+            ...(next ? { cursor: next } : {}),
+          });
+          if (rev === undefined) {
+            rev = page.revision;
+            total = page.total;
+          } else if (page.revision !== rev)
+            throw Error("Results changed while reading them. Try again.");
+          for (const r of page.rows) {
+            chars += String(r.id).length + String(r.status).length + 8;
+            if (rows.length >= MAX_BASE || chars > maxChars) {
+              full = false;
+              break;
+            }
+            rows.push(r);
+          }
+          next = page.next_cursor;
+        } while (next && full);
+        return { rows, revision: rev, total, complete: full && !next };
+      }
+      // Merge into the latest stored state so keys written elsewhere survive;
+      // the host's revision check rejects a write that races another view.
+      async function updateState(change) {
+        const latest = await app.getState(),
+          base =
+            latest && typeof latest === "object" && !Array.isArray(latest)
+              ? latest
+              : {};
+        await app.setState(change(base));
+      }
+      async function writeBaseline(next) {
+        await updateState((base) => {
+          const current = readBaseline(base);
+          if (stamp(current) !== stamp(baseline)) {
+            setBaseline(current);
+            throw Error(
+              "The baseline changed in another view and was reloaded. Review it, then try again.",
+            );
+          }
+          return { ...base, baseline: next };
+        });
+        setBaseline(next);
+      }
+      function applyState(state, quiet) {
+        const ids = state && Array.isArray(state.recorded_events);
+        recorded = ids
+          ? state.recorded_events.filter((x) => typeof x === "string")
+          : [];
+        offers = offers.filter((o) => !recorded.includes(o.event));
+        renderOffers();
+        const next = readBaseline(state);
+        if (stamp(next) === stamp(baseline)) return;
+        setBaseline(next);
+        if (!quiet) report("Baseline updated in another view.");
+      }
+      function readReport(update) {
+        const envelope = update?.data,
+          origin = envelope?.provenance;
+        if (
+          update?.status !== "data" ||
+          origin?.namespace !== "project_automation" ||
+          origin.producer !== "tests.run" ||
+          typeof origin.event_id !== "string"
+        )
+          return null;
+        const offer = { event: origin.event_id, rows: null, error: "" };
+        let body = envelope.data;
+        try {
+          if (body && typeof body === "object" && !Array.isArray(body)) {
+            offer.exit = body.exit_code;
+            if (typeof body.stdout !== "string")
+              throw Error("The report has no stdout.");
+            body = JSON.parse(body.stdout);
+          }
+          if (!Array.isArray(body) || !body.length)
+            throw Error("The report holds no test results.");
+          if (body.length > MAX_ROWS)
+            throw Error(`The report holds over ${MAX_ROWS} results.`);
+          if (
+            !body.every((r) => r && typeof r === "object" && !Array.isArray(r))
+          )
+            throw Error("Each reported result must be an object.");
+          offer.rows = body;
+        } catch (e) {
+          offer.error = e.message || String(e);
+        }
+        return offer;
+      }
+      function renderOffers() {
+        el("incoming").hidden = !offers.length;
+        const canRecord = !toolIds || toolIds.has("record_results");
+        el("incoming-list").replaceChildren(
+          ...offers.map((offer) => {
+            const item = document.createElement("div"),
+              text = document.createElement("p"),
+              bar = document.createElement("div"),
+              discard = document.createElement("button");
+            bar.className = "bar";
+            discard.textContent = "Discard";
+            discard.onclick = () => {
+              offers = offers.filter((o) => o !== offer);
+              renderOffers();
+            };
+            if (offer.rows) {
+              const counts = new Map();
+              for (const r of offer.rows) {
+                const s =
+                  NORMAL[String(r.status).toLowerCase()] || "unrecognized";
+                counts.set(s, (counts.get(s) || 0) + 1);
+              }
+              text.textContent =
+                `tests.run reported ${plural(offer.rows.length, "result")}: ` +
+                [...counts].map(([s, n]) => `${n} ${s}`).join(", ") +
+                (offer.exit === undefined ? "" : ` · exit code ${offer.exit}`) +
+                ". Recording updates tests by id and keeps all others.";
+              const record = document.createElement("button");
+              record.textContent = "Record results";
+              record.disabled = !canRecord;
+              if (!canRecord)
+                record.title = "This App declares no record_results tool.";
+              record.onclick = () => recordOffer(offer, record);
+              bar.append(record);
+            } else
+              text.textContent = `A tests.run report could not be read: ${offer.error}`;
+            bar.append(discard);
+            item.append(text, bar);
+            return item;
+          }),
+        );
+      }
+      async function recordOffer(offer, button) {
+        button.disabled = true;
+        try {
+          if (revision === undefined) throw Error("Load the results first.");
+          await app.tools.call("record_results", {
+            expected_revision: revision,
+            rows: offer.rows,
+          });
+        } catch (e) {
+          fail(e);
+          button.disabled = false;
+          return;
+        }
+        recorded = [...recorded, offer.event].slice(-MAX_SEEN);
+        offers = offers.filter((o) => o.event !== offer.event);
+        renderOffers();
+        report(
+          `Recorded ${plural(
+            offer.rows.length,
+            "reported result",
+          )} from tests.run. They remain reports, not proof.`,
+        );
+        void refresh();
+        try {
+          await updateState((base) => ({
+            ...base,
+            recorded_events: [
+              ...(Array.isArray(base.recorded_events)
+                ? base.recorded_events.filter((x) => x !== offer.event)
+                : []),
+              offer.event,
+            ].slice(-MAX_SEEN),
+          }));
+        } catch (e) {
+          report(
+            `Recorded, but this view could not remember the report: ${
+              e.message || e
+            }`,
+            true,
+          );
+        }
+      }
+      function baselineBusy(busy) {
+        for (const id of ["base-save", "base-compare", "base-forget"])
+          el(id).disabled = busy || (id !== "base-save" && !baseline);
+      }
+      async function guarded(work) {
+        baselineBusy(true);
+        try {
+          await work();
+        } catch (e) {
+          fail(e);
+        } finally {
+          baselineBusy(false);
+        }
+      }
+      const saveBaseline = () =>
+        guarded(async () => {
+          const scan = await scanAll(["id", "status"], MAX_BASE_CHARS);
+          if (!scan.total) throw Error("There are no results to save.");
+          await writeBaseline({
+            v: 1,
+            saved_at: Date.now(),
+            revision: scan.revision,
+            total: scan.total,
+            complete: scan.complete,
+            tests: scan.rows.map((r) => [r.id, r.status]),
+          });
+          report(
+            `Baseline saved from revision ${scan.revision}: ${scan.rows.length}/${scan.total} imported results.`,
+          );
+        });
+      const forgetBaseline = () =>
+        guarded(async () => {
+          await writeBaseline(null);
+          report("Baseline removed.");
+        });
+      const compareBaseline = () =>
+        guarded(async () => {
+          if (!baseline) return;
+          const scan = await scanAll(["id", "status", "suite", "name"]),
+            now = new Map(scan.rows.map((r) => [r.id, r])),
+            out = { fixed: 0, changed: 0, added: 0, same: 0 };
+          regressions = [];
+          for (const [id, r] of now) {
+            const was = baseMap.get(id);
+            if (was === undefined) out.added++;
+            else if (was === r.status) out.same++;
+            else if (BAD.has(r.status) && !BAD.has(was))
+              regressions.push({ ...r, was });
+            else if (BAD.has(was) && r.status === "passed") out.fixed++;
+            else out.changed++;
+          }
+          let missing = 0;
+          if (scan.complete)
+            for (const id of baseMap.keys()) if (!now.has(id)) missing++;
+          const lines = [
+            `Regressed: ${regressions.length}`,
+            `Fixed: ${out.fixed}`,
+            `Other status changes: ${out.changed}`,
+            `Unchanged: ${out.same}`,
+            `${baseline.complete ? "New since baseline" : "Not in baseline"}: ${
+              out.added
+            }`,
+            scan.complete
+              ? `No longer reported: ${missing}`
+              : "No longer reported: not computed (latest scan is partial)",
+          ];
+          el("diff-summary").replaceChildren(
+            ...lines.map((text) => {
+              const li = document.createElement("li");
+              li.textContent = text;
+              return li;
+            }),
+          );
+          el("diff-coverage").textContent =
+            `Compared ${now.size}/${scan.total} latest tests (revision ${scan.revision}) ` +
+            `with ${baseMap.size}/${baseline.total} baseline tests (revision ${
+              baseline.revision
+            }, saved ${when(baseline.saved_at)}).` +
+            (scan.complete
+              ? ""
+              : ` The latest scan stops at ${MAX_BASE} tests.`) +
+            (baseline.complete
+              ? ""
+              : " The baseline is partial, so unseen tests are not counted as new.") +
+            " Both sides are imported reports, not verified runs.";
+          el("diff-regressions").replaceChildren(
+            ...regressions.slice(0, 10).map((r) => {
+              const li = document.createElement("li");
+              li.textContent = `${name(r)}: ${r.was} → ${r.status}`;
+              return li;
+            }),
+          );
+          el("pick-regressions").hidden = !regressions.length;
+          diffRevision = scan.revision;
+          el("diff").hidden = false;
+        });
+      function reviewRequest() {
+        const prompts = {
+          investigate:
+            "Investigate why these selected tests fail or error. Read the referenced code before concluding and ask before changing files.",
+          baseline:
+            "Explain what changed between the saved baseline and the latest results for these selected tests, and the likely cause.",
+          fix: "Propose the smallest fix for these failing tests and describe how a real test run would verify it.",
+          flaky:
+            "Assess whether these selected tests look flaky or environment-dependent and say what evidence would confirm it.",
+        };
+        const prompt = prompts[el("ask").value] || prompts.investigate,
+          head =
+            `Source: imported test reports in the Test Explorer App (dataset revision ${revision}). Not verified by a test run.\n` +
+            (baseline
+              ? `Baseline: revision ${baseline.revision}, ${
+                  baseline.tests.length
+                }/${baseline.total} tests${
+                  baseline.complete ? "" : " (partial)"
+                }.\n`
+              : "Baseline: none.\n"),
+          items = [...picked.values()].map((t) => ({
+            id: t.id,
+            suite: t.suite,
+            name: t.name,
+            status: t.gone ? "not in latest results" : t.status,
+            ...(baseMap ? { baseline: baseMap.get(t.id) ?? null } : {}),
+            duration_ms: t.duration_ms,
+            file: t.file,
+            line: t.line,
+            message:
+              typeof t.message === "string"
+                ? t.message.slice(0, 400)
+                : undefined,
+          }));
+        let shown = items.length,
+          context;
+        do {
+          const left = items.length - shown;
+          context =
+            head +
+            JSON.stringify(items.slice(0, shown)) +
+            (left
+              ? `\n${plural(left, "more selected test")} omitted for size.`
+              : "");
+        } while (prompt.length + context.length > MAX_REQUEST && --shown > 0);
+        return {
+          label: "Test Explorer review",
+          prompt,
+          context: context.slice(0, MAX_REQUEST - prompt.length),
+        };
+      }
+      function showSuggestion(p) {
+        const ids = Array.isArray(p.selection)
+            ? p.selection
+                .filter((x) => typeof x === "string")
+                .slice(0, MAX_PICK)
+            : [],
+          status = p.filters?.status,
+          next = {
+            ids,
+            status: ["", ...STATUSES].includes(status) ? status : undefined,
+            annotation: typeof p.annotation === "string" ? p.annotation : "",
+          };
+        if (!ids.length && next.status === undefined && !next.annotation)
+          return;
+        pending = next;
+        el("selection").textContent = next.annotation;
+        el("selection").hidden = !next.annotation;
+        el("suggestion-detail").textContent = [
+          ids.length ? `Selects ${plural(ids.length, "test")}` : "",
+          next.status !== undefined
+            ? `filters to ${next.status || "all tests"}`
+            : "",
+          picked.size && ids.length
+            ? `replaces your ${plural(picked.size, "selected test")}`
+            : "",
+        ]
+          .filter(Boolean)
+          .join(" · ");
+        el("apply").hidden = !ids.length && next.status === undefined;
+        el("suggestion").hidden = false;
+      }
+      async function applySuggestion() {
+        const p = pending;
+        pending = null;
+        el("suggestion").hidden = true;
+        if (!p) return;
+        if (p.ids.length) {
+          picked = new Map(p.ids.map((id) => [id, { id }]));
+          opened = new Set(p.ids);
+        }
+        if (p.status !== undefined) filter.value = p.status;
+        await refresh();
+      }
+      async function start() {
+        const ready = await app.ready();
+        bound = !!ready.binding_id;
+        const ui = app.ui,
+          finder = ui.filterInput({
+            label: "Name or suite contains",
+            debounceMs: 250,
+            onChange: (value) => {
+              search = value.trim();
+              void refresh();
+            },
+          });
+        chart = ui.barChart({ label: "All imported results by status" });
+        el("counts").append(chart.el);
+        compareTable = ui.table({
+          caption: "Selected tests, latest imported results",
+          columns: [
+            { key: "test", label: "Test" },
+            { key: "now", label: "Latest" },
+            { key: "base", label: "Baseline" },
+            { key: "ms", label: "ms", align: "end" },
+            { key: "where", label: "Location" },
+          ],
+          empty: "Select tests to compare them.",
+          maxRows: MAX_PICK,
+        });
+        el("compare").append(compareTable.el);
+        el("filters").insertBefore(finder.el, el("refresh"));
+        filter.disabled = el("refresh").disabled = el("run").disabled = false;
+        filter.onchange = el("refresh").onclick = () => refresh();
+        el("more").onclick = () => refresh(true);
+        el("clear").onclick = () => {
+          picked.clear();
+          renderPicked();
+        };
+        el("stage").onclick = () =>
+          app.agent
+            .request(reviewRequest())
+            .then(() => report("Review request staged for you. Nothing sent."))
+            .catch(fail);
+        el("apply").onclick = () => void applySuggestion().catch(fail);
+        el("ignore").onclick = () => {
+          pending = null;
+          el("suggestion").hidden = true;
+        };
+        el("base-save").onclick = saveBaseline;
+        el("base-compare").onclick = compareBaseline;
+        el("base-forget").onclick = forgetBaseline;
+        el("pick-regressions").onclick = () => {
+          for (const r of regressions)
+            if (picked.size < MAX_PICK) picked.set(r.id, r);
+          void syncPicked();
+        };
+        el("run").onclick = async () => {
+          try {
+            const proposal = await app.tools.call("run_tests", {});
+            if (proposal.kind !== "recipe_request")
+              throw Error("No run request received");
+            report(
+              "Project recipe requested. Review it outside the App. Nothing has run yet.",
+            );
+          } catch (e) {
+            fail(e);
+          }
+        };
+        el("save").onclick = async () => {
+          const input = document.querySelector("textarea");
+          let rows;
+          try {
+            rows = JSON.parse(input.value);
+            if (!Array.isArray(rows) || !rows.length)
+              throw Error("Provide a non-empty JSON array.");
+          } catch (e) {
+            fail(e);
+            return;
+          }
+          const draft = input.value;
+          el("save").disabled = true;
+          try {
+            await app.data.upsert("tests", {
+              expected_revision: revision,
+              rows,
+            });
+            if (draft === input.value) input.value = "";
+            await refresh();
+          } catch (e) {
+            fail(e);
+            el("save").disabled = false;
+          }
+        };
+        app.onPresent(showSuggestion);
+        app.on("state", (s) => applyState(s?.state, false));
+        app.on("data:test_reports", (update) => {
+          const offer = readReport(update);
+          if (
+            !offer ||
+            recorded.includes(offer.event) ||
+            offers.some((o) => o.event === offer.event)
+          )
+            return;
+          offers = [...offers, offer].slice(-MAX_OFFERS);
+          renderOffers();
+        });
+        app.on("data:event", (e) => {
+          if (
+            e?.channel === "dataset_changed" &&
+            e.data?.dataset === "tests" &&
+            e.data.revision !== revision
+          )
+            void refresh();
+        });
+        app.describe().then((d) => {
+          toolIds = new Set(
+            (Array.isArray(d?.tools) ? d.tools : []).map((t) => t?.tool_id),
+          );
+          if (!toolIds.has("run_tests")) {
+            el("run").disabled = true;
+            el("run").title = "This App declares no run_tests tool.";
+          }
+          renderOffers();
+        }, fail);
+        setBaseline(readBaseline(app.state));
+        applyState(app.state, true);
+        await refresh();
+        app.getState().then((s) => applyState(s, true), fail);
+      }
+      if (app) start().catch(fail);
+      else report("Preview only. Live data requires a published App.");
+    </script>
+  </body>
+</html>
