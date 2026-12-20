@@ -694,6 +694,16 @@ fn requires_worker_authorization(method: &reqwest::Method, path: &str) -> bool {
         return true;
     }
     if matches!(method.as_str(), "GET" | "HEAD") {
+        if let Some((chat, rest)) = path
+            .strip_prefix("/v1/chats/")
+            .and_then(|tail| tail.split_once('/'))
+        {
+            return !chat.is_empty()
+                && (matches!(rest, "history" | "history/message")
+                    || rest
+                        .strip_prefix("messages/")
+                        .is_some_and(|id| !id.is_empty() && !id.contains('/')));
+        }
         if let Some((task, rest)) = path
             .strip_prefix("/v1/task/")
             .and_then(|tail| tail.split_once('/'))
@@ -1608,6 +1618,20 @@ mod tests {
                 (Method::POST, "/v1/browser-settings/reveal-launch", true),
                 (Method::POST, "/v1/catalog/caps/refresh", true),
                 (Method::POST, "/v1/mcp/server/detail", true),
+                (Method::GET, "/v1/chats/chat/history", true),
+                (Method::HEAD, "/v1/chats/chat/history", true),
+                (Method::GET, "/v1/chats/chat/history/message", true),
+                (Method::HEAD, "/v1/chats/chat/history/message", true),
+                (Method::GET, "/v1/chats/chat/messages/msg-1", true),
+                (Method::HEAD, "/v1/chats/chat/messages/msg-1", true),
+                (Method::POST, "/v1/chats/chat/history", false),
+                (Method::POST, "/v1/chats/chat/history/message", false),
+                (Method::DELETE, "/v1/chats/chat/messages/msg-1", false),
+                (Method::GET, "/v1/chats//history", false),
+                (Method::GET, "/v1/chats/chat/nested/history", false),
+                (Method::GET, "/v1/chats/chat/history/message/extra", false),
+                (Method::GET, "/v1/chats/chat/messages/", false),
+                (Method::GET, "/v1/chats/chat/messages/msg-1/extra", false),
                 (Method::GET, "/v1/chats/chat/tool-jobs/job/result", true),
                 (Method::POST, "/v1/chats/chat/tool-jobs/job/cancel", true),
                 (Method::GET, "/v1/chats/chat/tool-jobs/job", false),

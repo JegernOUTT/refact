@@ -420,19 +420,24 @@ export function useChatHistoryWindow(
       setWindow({ ...window, pages: ready, reserve: restored });
   }
   let reload: Page | undefined;
+  let failedPage: number | undefined;
   for (const page of pages) {
-    if (page.status === "loaded" || window.failed.has(page.before)) continue;
+    if (page.status === "loaded") continue;
     const bounds = projection.projected.get(page);
-    if (range && bounds && intersects(bounds, range, 0)) {
+    const visible = range && bounds && intersects(bounds, range, 0);
+    if (
+      large &&
+      page.before <= pinnedFrom &&
+      !(range && bounds && intersects(bounds, range, PREFETCH_ROWS))
+    )
+      continue;
+    if (window.failed.has(page.before)) {
+      if (visible) failedPage = page.before;
+      else failedPage ??= page.before;
+    } else if (visible) {
       reload = page;
       break;
-    }
-    if (
-      !large ||
-      page.before > pinnedFrom ||
-      (range && bounds && intersects(bounds, range, PREFETCH_ROWS))
-    )
-      reload ??= page;
+    } else reload ??= page;
   }
   const restoring =
     restoreIndex !== undefined && restoreIndex >= 0 && restoreIndex < start;
@@ -728,7 +733,35 @@ export function useChatHistoryWindow(
     target,
   ]);
 
+  const retryBefore =
+    restoreBefore !== undefined && window.failed.has(restoreBefore)
+      ? restoreBefore
+      : failedPage ?? (window.failed.has(before) ? before : undefined);
+  const retryHistory = () => {
+    setWindow((old) => {
+      if (
+        old.scope !== scope ||
+        old.revision !== revision ||
+        old.conflict ||
+        retryBefore === undefined ||
+        !old.failed.has(retryBefore)
+      )
+        return old;
+      const failed = new Set(old.failed);
+      failed.delete(retryBefore);
+      return {
+        ...old,
+        failed,
+        fetchingOlder: retryBefore === before ? before : old.fetchingOlder,
+      };
+    });
+  };
+
   return {
+    retryHistory:
+      !window.conflict && target === undefined && retryBefore !== undefined
+        ? retryHistory
+        : undefined,
     loadingRestore,
     onHistoryEdge,
     loadingOlder:

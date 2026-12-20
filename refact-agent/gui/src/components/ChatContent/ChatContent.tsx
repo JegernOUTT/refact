@@ -1370,6 +1370,29 @@ export const ChatContent: React.FC<ChatContentProps> = ({
               {preload}
             </Box>
           )}
+          {historyWindow.retryHistory && (
+            <Flex
+              role="alert"
+              align="center"
+              justify="center"
+              gap="2"
+              px="2"
+              py="1"
+              flexShrink="0"
+            >
+              <Text size="2" className="rf-min-w-0 rf-wrap-anywhere">
+                Could not load earlier messages.
+              </Text>
+              <Button
+                size="sm"
+                variant="soft"
+                aria-label="Retry loading history"
+                onClick={historyWindow.retryHistory}
+              >
+                Retry
+              </Button>
+            </Flex>
+          )}
           <Box className={styles.transcriptScrollRegion}>
             <ShowInTraceContext.Provider
               value={trace ? null : navigation.showInTrace}

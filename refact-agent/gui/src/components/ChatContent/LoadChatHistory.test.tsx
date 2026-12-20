@@ -662,6 +662,51 @@ describe("automatic chat history pagination", () => {
     await waitFor(() => expect(requests).toEqual([600, 540, 480, 600]));
   });
 
+  it("only offers to retry a failed archive reload while its page is in range", async () => {
+    const requests: string[] = [];
+    server.use(
+      http.get("*/v1/chats/:chatId/history", ({ request }) => {
+        const params = new URL(request.url).searchParams;
+        const before = Number(params.get("before"));
+        const revision = params.get("revision");
+        requests.push(`${revision}:${before}`);
+        if (requests.length === 2)
+          return new HttpResponse(null, { status: 401 });
+        return HttpResponse.json({
+          start: before - 60,
+          revision,
+          messages: Array.from({ length: 60 }, (_, i) =>
+            message(`${revision}-${i}`),
+          ),
+        });
+      }),
+    );
+    const { result, store, chatId } = setup(300, 80);
+    const origin = result.current.firstItemIndex;
+    act(() => result.current.onStartReached());
+    await waitFor(() => expect(result.current.archivedRows).toHaveLength(60));
+    const move = (offset: number) =>
+      act(() =>
+        result.current.onRangeChanged({
+          startIndex: origin + offset,
+          endIndex: origin + offset + 5,
+        }),
+      );
+    move(-35);
+    changeRevision(store, chatId);
+    await waitFor(() => expect(result.current.retryHistory).toBeDefined());
+    move(60);
+    expect(result.current.retryHistory).toBeUndefined();
+    move(-35);
+    expect(result.current.retryHistory).toBeDefined();
+    act(() => result.current.retryHistory?.());
+    await waitFor(() =>
+      expect(result.current.archivedRows[0].item?.key).toBe("fresh-0"),
+    );
+    expect(requests).toEqual(["chat-rev:300", "fresh:300", "fresh:300"]);
+    expect(result.current.retryHistory).toBeUndefined();
+  });
+
   it("keeps measured placeholders and reloads the visible revision before adjacent pages", async () => {
     const requests: string[] = [];
     server.use(
@@ -888,6 +933,7 @@ describe("automatic chat history pagination", () => {
     );
     act(() => result.current.onStartReached());
     expect(requests).toBe(1);
+    expect(result.current.retryHistory).toBeUndefined();
     expect(result.current.archivedRows).toEqual([]);
   });
 });
