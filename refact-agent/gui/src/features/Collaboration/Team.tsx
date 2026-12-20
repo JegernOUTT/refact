@@ -59,6 +59,13 @@ import { selectHost } from "../Config/configSlice";
 import { push } from "../Pages/pagesSlice";
 import { openTask } from "../Tasks/tasksSlice";
 import { useAccountNavigation } from "../Users/AccountNavigation";
+import {
+  AgentSearch,
+  DirectoryFooter,
+  PageFooter,
+  useAgentDirectory,
+  usePage,
+} from "./AgentList";
 import { Anchors } from "./Anchors";
 import { Inbox } from "./Inbox";
 import {
@@ -73,6 +80,7 @@ import {
   ACTIVE_RUN_STATUSES,
   type Actor,
   type Agent,
+  type Anchor,
   type Assignment,
   type AssignmentKind,
   type Decision,
@@ -88,6 +96,7 @@ import styles from "./Team.module.css";
 
 export type TeamProps = CollaborationProps & {
   view: string;
+  anchor?: Anchor | null;
   /** Reply, thread message or decision ids preselected as decision sources. */
   sources?: string[];
 };
@@ -363,6 +372,8 @@ const GOAL_MODES: ReadonlySet<string> = new Set([
   "task_planner",
 ]);
 const NEW_WORKER = "worker";
+/** Agent chips the overview mounts per page, after the workflows. */
+const OVERVIEW_AGENTS = 12;
 
 // ---------------------------------------------------------------------------
 // Pure helpers
@@ -474,9 +485,11 @@ function resolveSource(
   return index.get(id) ?? { id, kind: "message", messageId: id, text: "" };
 }
 
-function messageLabel(messageId: string, thread?: Thread): string {
-  const anchor = thread?.anchor;
-  if (anchor) return `${humanize(anchor.kind)} in ${anchor.resource}`;
+function messageLabel(messageId: string, anchor?: Anchor | null): string {
+  if (anchor)
+    return `${humanize(anchor.kind)} in ${anchor.resource} @ ${
+      anchor.revision
+    } · ${anchor.selection}`;
   return `Main message ${shortId(messageId)}`;
 }
 
@@ -487,12 +500,12 @@ function sourceLabel(source: SourceInfo): string {
   if (source.kind === "decision") {
     return `Decision: ${excerpt(source.text, 90)}`;
   }
-  return messageLabel(source.id, source.thread);
+  return messageLabel(source.id, source.thread?.anchor);
 }
 
 function threadLabel(thread: Thread): string {
   const first = thread.replies.length > 0 ? thread.replies[0] : undefined;
-  const base = messageLabel(thread.message_id, thread);
+  const base = messageLabel(thread.message_id, thread.anchor);
   return first ? `${base} — ${excerpt(first.body, 60)}` : base;
 }
 
@@ -908,7 +921,7 @@ type AssignDraft = {
   target: string;
   kind: AssignmentKind;
   body: string;
-  anchor: string;
+  threadId: string;
   previewing: boolean;
 };
 
@@ -925,7 +938,7 @@ const EMPTY_ASSIGN: AssignDraft = {
   target: "",
   kind: "assignment",
   body: "",
-  anchor: "",
+  threadId: "",
   previewing: false,
 };
 
@@ -1000,11 +1013,8 @@ function TeamSurface(props: TeamProps) {
   const [assign, setAssign] = useState<AssignDraft>(EMPTY_ASSIGN);
 
   const headingRef = useRef<HTMLHeadingElement>(null);
-  const shownView = useRef(view);
   useEffect(() => {
-    if (shownView.current === view) return;
-    shownView.current = view;
-    headingRef.current?.focus();
+    headingRef.current?.focus({ preventScroll: true });
   }, [view]);
 
   const go = useCallback<Go>((next) => {
@@ -1074,6 +1084,7 @@ function TeamSurface(props: TeamProps) {
         <HomeView
           snapshot={snapshot}
           messageId={messageId}
+          anchor={props.anchor}
           go={go}
           openThread={openThread}
         />
@@ -1150,6 +1161,7 @@ function TeamSurface(props: TeamProps) {
         <AssignView
           snapshot={snapshot}
           messageId={messageId}
+          selectedAnchor={props.anchor}
           draft={assign}
           setDraft={setAssign}
           actions={actions}
@@ -1242,20 +1254,19 @@ function plural(count: number, one: string, many: string): string {
 function HomeView({
   snapshot,
   messageId,
+  anchor,
   go,
   openThread,
 }: {
   snapshot: Snapshot;
   messageId: string;
+  anchor?: Anchor | null;
   go: Go;
   openThread: CollaborationProps["openThread"];
 }) {
   const needsId = useId();
   const peopleId = useId();
   const needs = needsMe(snapshot);
-  const anchor =
-    snapshot.threads.find((thread) => thread.message_id === messageId)
-      ?.anchor ?? undefined;
   const items: { key: string; label: string; view: TeamView }[] = [];
   if (needs.approvals.length > 0) {
     items.push({
@@ -1304,6 +1315,9 @@ function HomeView({
   const people = snapshot.members.filter(
     (actor) => actor.id !== snapshot.me.id,
   );
+  // Projects can list thousands of agents: the workflows come first and the
+  // overview mounts one page of agent chips at a time.
+  const agentPage = usePage(snapshot.agents, "", OVERVIEW_AGENTS);
 
   return (
     <div className={styles.stack}>
@@ -1329,6 +1343,21 @@ function HomeView({
           <p className={styles.muted}>Nothing needs you right now.</p>
         )}
       </section>
+      <ul className={styles.workflowGrid} aria-label="Collaboration workflows">
+        {TEAM_WORKFLOWS.map((workflow) => (
+          <WorkflowCard
+            key={workflow.id}
+            workflow={workflow}
+            onOpen={() => {
+              const target = workflow.target;
+              if (target === "thread")
+                openThread(messageId, anchor ?? undefined);
+              else go(target);
+            }}
+            needsMessage={workflow.target === "thread" && !messageId}
+          />
+        ))}
+      </ul>
 
       <section aria-labelledby={peopleId} className={styles.panel}>
         <h3 id={peopleId} className={styles.sectionTitle}>
@@ -1342,27 +1371,14 @@ function HomeView({
               {actor.kind === "agent" ? " · agent" : ""}
             </li>
           ))}
-          {snapshot.agents.map((agent) => (
+          {agentPage.shown.map((agent) => (
             <li key={agent.id} className={styles.chip}>
               <Icon icon={Bot} size="sm" /> {agent.name} · {agent.status}
             </li>
           ))}
         </ul>
+        <PageFooter page={agentPage} noun="agents" />
       </section>
-      <ul className={styles.workflowGrid} aria-label="Collaboration workflows">
-        {TEAM_WORKFLOWS.map((workflow) => (
-          <WorkflowCard
-            key={workflow.id}
-            workflow={workflow}
-            onOpen={() => {
-              const target = workflow.target;
-              if (target === "thread") openThread(messageId, anchor);
-              else go(target);
-            }}
-            needsMessage={workflow.target === "thread" && !messageId}
-          />
-        ))}
-      </ul>
     </div>
   );
 }
@@ -1969,21 +1985,22 @@ function Field({
 function AnchorField({
   snapshot,
   messageId,
+  anchor,
+  valueKey = "message_id",
   value,
   onChange,
 }: {
   snapshot: Snapshot;
   messageId: string;
+  anchor?: Anchor | null;
+  valueKey?: "id" | "message_id";
   value: string;
   onChange: (value: string) => void;
 }) {
   if (messageId) {
-    const thread = snapshot.threads.find(
-      (item) => item.message_id === messageId,
-    );
     return (
       <p className={styles.meta}>
-        Anchored to {messageLabel(messageId, thread)}.
+        Anchored to {messageLabel(messageId, anchor)}.
       </p>
     );
   }
@@ -2005,7 +2022,7 @@ function AnchorField({
         >
           <option value="">Choose a discussion…</option>
           {snapshot.threads.map((thread) => (
-            <option key={thread.id} value={thread.message_id}>
+            <option key={thread.id} value={thread[valueKey]}>
               {threadLabel(thread)}
             </option>
           ))}
@@ -2178,7 +2195,10 @@ function ProposeView({
         {messageId ? (
           <div className={styles.sourceGroup}>
             <h4 className={styles.groupTitle}>This discussion</h4>
-            {sourceOption(messageId, messageLabel(messageId, currentThread))}
+            {sourceOption(
+              messageId,
+              messageLabel(messageId, currentThread?.anchor),
+            )}
             {currentThread?.replies.map((reply) => sourceOption(reply.id))}
           </div>
         ) : null}
@@ -2813,11 +2833,16 @@ function WorkSection({
   title,
   empty,
   count,
+  before,
+  after,
   children,
 }: {
   title: string;
   empty: string;
   count: number;
+  /** Shown above and below the cards when there are any. */
+  before?: React.ReactNode;
+  after?: React.ReactNode;
   children: React.ReactNode;
 }) {
   const id = useId();
@@ -2834,7 +2859,11 @@ function WorkSection({
         ) : null}
       </div>
       {count > 0 ? (
-        <ul className={styles.cards}>{children}</ul>
+        <>
+          {before}
+          <ul className={styles.cards}>{children}</ul>
+          {after}
+        </>
       ) : (
         <p className={styles.empty}>{empty}</p>
       )}
@@ -2861,6 +2890,7 @@ function WorkView({
 }) {
   const me = snapshot.me;
   const track = useTrackingTask();
+  const agents = useAgentDirectory(snapshot.agents);
   const sorted = [...snapshot.assignments].sort(
     (a, b) => b.created_at_ms - a.created_at_ms,
   );
@@ -2948,8 +2978,12 @@ function WorkView({
         title="Project agents"
         empty="No other agents are visible in this project."
         count={snapshot.agents.length}
+        before={
+          <AgentSearch directory={agents} label="Search project agents" />
+        }
+        after={<DirectoryFooter directory={agents} />}
       >
-        {snapshot.agents.map((agent) => (
+        {agents.page.shown.map((agent) => (
           <li key={agent.id}>
             <AgentRow agent={agent} onRequest={onRequestAgent} />
           </li>
@@ -2984,9 +3018,6 @@ function AssignmentCard({
   const responses = answerable ? assignmentResponses(assignment.status) : [];
   const canReply = answerable && canReplyToAssignment(assignment.status);
   const label = kindLabel(assignment.kind);
-  const thread = snapshot.threads.find(
-    (item) => item.message_id === assignment.message_id,
-  );
   const trimmed = reply.trim();
 
   const respond = (status: ResponseStatus) => {
@@ -3096,7 +3127,7 @@ function AssignmentCard({
           variant="ghost"
           leftIcon={MessageSquare}
           onClick={() =>
-            openThread(assignment.message_id, thread?.anchor ?? undefined)
+            openThread(assignment.message_id, assignment.anchor ?? undefined)
           }
         >
           Open discussion
@@ -3351,6 +3382,7 @@ function resolveTarget(snapshot: Snapshot, value: string): AssignTarget | null {
 function AssignView({
   snapshot,
   messageId,
+  selectedAnchor,
   draft,
   setDraft,
   actions,
@@ -3359,6 +3391,7 @@ function AssignView({
 }: {
   snapshot: Snapshot;
   messageId: string;
+  selectedAnchor?: Anchor | null;
   draft: AssignDraft;
   setDraft: React.Dispatch<React.SetStateAction<AssignDraft>>;
   actions: TeamActions;
@@ -3374,9 +3407,11 @@ function AssignView({
   const people = snapshot.members.filter(
     (member) => member.kind === "user" && member.id !== me.id,
   );
+  const agents = useAgentDirectory(snapshot.agents);
   const target = resolveTarget(snapshot, draft.target);
-  const anchorId = messageId || draft.anchor;
-  const thread = snapshot.threads.find((item) => item.message_id === anchorId);
+  const chosen = snapshot.threads.find((item) => item.id === draft.threadId);
+  const anchorId = messageId || (chosen?.message_id ?? "");
+  const anchor = messageId ? selectedAnchor : chosen?.anchor;
   const body = draft.body.trim();
   const busy = actions.busy !== null;
 
@@ -3396,6 +3431,32 @@ function AssignView({
   const choose = (value: string) => {
     setDraft((current) => ({ ...current, target: value, previewing: false }));
   };
+  // The chosen agent stays visible and checked even when it is past the
+  // mounted page or outside the current search.
+  const chosenAgent = target?.kind === "agent" ? target.agent : null;
+  const pinned =
+    chosenAgent &&
+    !agents.page.shown.some((agent) => agent.id === chosenAgent.id)
+      ? chosenAgent
+      : null;
+  const agentOption = (agent: Agent, held: boolean) => {
+    const state = agent.summary
+      ? `${humanize(agent.status)} · ${agent.summary}`
+      : humanize(agent.status);
+    return (
+      <RadioOption
+        key={agent.id}
+        name={groupName}
+        option={{
+          value: `agent:${agent.id}`,
+          label: agent.name,
+          hint: held ? `Selected · ${state}` : state,
+        }}
+        checked={draft.target === `agent:${agent.id}`}
+        onSelect={choose}
+      />
+    );
+  };
 
   // Forms reset only the draft that was submitted; edits made while the
   // request was in flight are kept.
@@ -3408,6 +3469,7 @@ function AssignView({
       await send({
         type: "assign",
         message_id: anchorId,
+        ...(anchor ? { anchor } : {}),
         body,
         assignee_id: assigneeId,
         kind: draft.kind,
@@ -3420,7 +3482,12 @@ function AssignView({
   const startWorker = () => {
     const submitted = draft;
     void actions.run("view:assign", async () => {
-      await send({ type: "ask", message_id: anchorId, body });
+      await send({
+        type: "ask",
+        message_id: anchorId,
+        body,
+        ...(anchor ? { anchor } : {}),
+      });
       clearSubmitted(submitted);
       go("work");
       return "Worker started in this checkout with this chat's tool permissions. Its answer returns to the discussion.";
@@ -3454,7 +3521,7 @@ function AssignView({
       question: draft.body,
       chatAlias: chatTitle || snapshot.chat_id,
       messageId: anchorId,
-      anchor: thread?.anchor ?? null,
+      anchor,
       members: snapshot.members,
     });
     return (
@@ -3485,8 +3552,12 @@ function AssignView({
       <AnchorField
         snapshot={snapshot}
         messageId={messageId}
-        value={draft.anchor}
-        onChange={(anchor) => setDraft((current) => ({ ...current, anchor }))}
+        anchor={anchor}
+        valueKey="id"
+        value={draft.threadId}
+        onChange={(threadId) =>
+          setDraft((current) => ({ ...current, threadId }))
+        }
       />
       <fieldset
         role="radiogroup"
@@ -3514,21 +3585,10 @@ function AssignView({
         {snapshot.agents.length > 0 ? (
           <div className={styles.sourceGroup}>
             <h4 className={styles.groupTitle}>Existing agents</h4>
-            {snapshot.agents.map((agent) => (
-              <RadioOption
-                key={agent.id}
-                name={groupName}
-                option={{
-                  value: `agent:${agent.id}`,
-                  label: agent.name,
-                  hint: agent.summary
-                    ? `${humanize(agent.status)} · ${agent.summary}`
-                    : humanize(agent.status),
-                }}
-                checked={draft.target === `agent:${agent.id}`}
-                onSelect={choose}
-              />
-            ))}
+            <AgentSearch directory={agents} label="Search existing agents" />
+            {pinned ? agentOption(pinned, true) : null}
+            {agents.page.shown.map((agent) => agentOption(agent, false))}
+            <DirectoryFooter directory={agents} />
           </div>
         ) : null}
         <div className={styles.sourceGroup}>

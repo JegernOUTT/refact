@@ -3,14 +3,22 @@
 //!
 //! Handshake: `pending -> accepted | declined | replied`,
 //! `accepted -> done | replied`, `replied -> done | replied`; `done` and
-//! `declined` are terminal. Only the assignee responds and `replied` carries
-//! a body. Assigning never transfers the parent's goal, approvals or
-//! cancellation authority; an agent assignee is reached by the store through
-//! `directory::dispatch_assignment` after the record is persisted.
+//! `declined` are terminal. An agent, answering through mail, may also move
+//! `pending -> done` and `accepted -> declined`. Only the assignee responds
+//! and `replied` carries a body. Assigning never transfers the parent's goal,
+//! approvals or cancellation authority; an agent assignee is reached by the
+//! store through `directory::dispatch_assignment` after the record is
+//! persisted.
+//!
+//! An assignment belongs to one discussion of its message: the typed one its
+//! `anchor` names, else the plain one, never another typed discussion. An
+//! agent assignee's response with a body is also its reply in that
+//! discussion; the reply id derives from the response, so a repeated
+//! response is published once.
 
 use serde_json::Value;
 
-use super::super::types::{Assignment, Snapshot};
+use super::super::types::{Assignment, Reply, Snapshot};
 use super::{
     body_field, display_name, id_field, main_message_id, optional_body_field, required_str,
     snippet, Ctx, Delivery, Outbox, ASSIGNMENT_ACCEPTED, ASSIGNMENT_DECLINED, ASSIGNMENT_DONE,
@@ -40,7 +48,8 @@ pub(super) fn assign(
 ) -> Result<Vec<Delivery>, String> {
     let id = super::record_id("asg", snapshot, ctx, cmd)?;
     let message_id = main_message_id(snapshot, cmd)?;
-    let thread_id = super::anchored_thread(snapshot, cmd, &message_id)?;
+    let anchor = super::anchor_field(cmd)?;
+    let thread_id = super::exact_thread(snapshot, &message_id, anchor.as_ref())?;
     let body = body_field(cmd)?;
     let kind = required_str(cmd, "kind")?;
     if !ASSIGNMENT_KINDS.contains(&kind) {
@@ -63,6 +72,7 @@ pub(super) fn assign(
         .find(|assignment| assignment.id == id)
     {
         let same = existing.message_id == message_id
+            && existing.anchor == anchor
             && existing.body == body
             && existing.kind == kind
             && existing.assignee.id == assignee.id;
@@ -76,6 +86,7 @@ pub(super) fn assign(
     let assignment = Assignment {
         id,
         message_id,
+        anchor,
         body,
         author: ctx.actor.clone(),
         assignee,
@@ -135,12 +146,44 @@ pub(super) fn respond(
             assignment.kind
         ));
     }
-    if !assignment_transition_allowed(&assignment.status, status) {
+    // An agent answers through mail, which may also finish a pending
+    // assignment or decline an accepted one (`mail::answer_allowed`).
+    let by_mail = assignment.assignee.is_agent()
+        && matches!(
+            (assignment.status.as_str(), status),
+            (ASSIGNMENT_PENDING, ASSIGNMENT_DONE) | (ASSIGNMENT_ACCEPTED, ASSIGNMENT_DECLINED)
+        );
+    if !by_mail && !assignment_transition_allowed(&assignment.status, status) {
         return Err(format!(
             "{} {assignment_id} is {}; it cannot become {status}",
             assignment.kind, assignment.status
         ));
     }
+
+    let at = super::thread_at(snapshot, &assignment.message_id, assignment.anchor.as_ref());
+    let answer = match (&body, assignment.assignee.is_agent()) {
+        (Some(body), true) => {
+            if assignment.author.is_user()
+                && !super::is_user_member(snapshot, &assignment.author.id)
+            {
+                return Err("the person who assigned this work no longer has access".into());
+            }
+            let at = at.ok_or_else(|| {
+                format!(
+                    "the discussion of {} {assignment_id} is missing",
+                    assignment.kind
+                )
+            })?;
+            let reply = agent_reply(snapshot, ctx, assignment, status, body);
+            let fresh = snapshot.threads[at]
+                .replies
+                .iter()
+                .all(|existing| existing.id != reply.id);
+            fresh.then_some((at, reply))
+        }
+        _ => None,
+    };
+    let thread_id = at.map(|at| snapshot.threads[at].id.clone());
 
     let detail = body.as_deref().unwrap_or(&assignment.body);
     let title = format!(
@@ -154,7 +197,7 @@ pub(super) fn respond(
         "{status}:{}",
         super::digest(&[body.as_deref().unwrap_or_default()])
     );
-    let mut outbox = Outbox::new(snapshot, ctx);
+    let mut outbox = Outbox::new(snapshot, ctx).in_thread(thread_id);
     outbox.notify(
         &assignment.author.id,
         INBOX_ASSIGNMENT_RESPONSE,
@@ -170,7 +213,34 @@ pub(super) fn respond(
     if let Some(body) = body {
         assignment.reply = Some(body);
     }
+    if let Some((at, reply)) = answer {
+        snapshot.threads[at].replies.push(reply);
+    }
     Ok(deliveries)
+}
+
+/// An agent assignee's response as its reply in the assignment's discussion.
+fn agent_reply(
+    snapshot: &Snapshot,
+    ctx: &Ctx,
+    assignment: &Assignment,
+    status: &str,
+    body: &str,
+) -> Reply {
+    let id = super::digest(&[
+        "assignment_response",
+        &snapshot.chat_id,
+        &assignment.id,
+        status,
+        body,
+    ]);
+    Reply {
+        id: format!("rep_{id}"),
+        author: ctx.actor.clone(),
+        body: body.to_string(),
+        created_at_ms: ctx.now_ms,
+        ..Default::default()
+    }
 }
 
 fn response_verb(status: &str) -> &'static str {

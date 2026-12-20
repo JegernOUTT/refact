@@ -29,6 +29,7 @@ pub use endpoint::{
     EndpointKind, MailSender, Origin, PARTICIPANT_PREFIX,
 };
 pub use listing::{Listed, MAX_FILES};
+pub(crate) use post::recover_assignments;
 pub use post::{
     answer, close_run_mail, dispatch_assignment, kind_of, reconcile_run, request_agent, send,
     status_of, withdraw, withdraw_run, AnswerReceipt, MailReceipt, Outgoing, LABELS, MAIL_SOURCE,

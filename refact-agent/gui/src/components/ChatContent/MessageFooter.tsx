@@ -23,10 +23,11 @@ import {
 import { formatUsd } from "../../utils/getMetering";
 import { ChatThreadContext } from "../../features/Chat/Thread/ChatThreadContext";
 import { PublicLinkButton } from "../../features/Sharing/PublicLinkDialog/PublicLinkButton";
-import { Icon, IconButton, Popover, Tooltip } from "../ui";
+import { Button, Icon, IconButton, Popover, Tooltip } from "../ui";
 import {
   ReactionPicker,
   useMessageCollaboration,
+  type MessageCollaboration,
 } from "../../features/Collaboration/Collaboration";
 import styles from "./MessageFooter.module.css";
 
@@ -89,6 +90,95 @@ function Action({
   );
 }
 
+function reactionFailure(error: unknown) {
+  return error instanceof Error ? error.message : "The reaction was not saved.";
+}
+
+/**
+ * Reply and react without opening Message actions. A closed thread may return
+ * focus to the Reply trigger (`data-collab-reply`); its visible label shows
+ * only while the message has no discussion and the lane has room.
+ */
+function DirectActions({
+  messageId,
+  collaboration,
+  labelled,
+}: {
+  messageId: string;
+  collaboration: MessageCollaboration;
+  labelled: boolean;
+}) {
+  const [picking, setPicking] = useState(false);
+  const [failure, setFailure] = useState<string>();
+  return (
+    <>
+      <Tooltip content="Reply in thread" delayDuration={150}>
+        <Button
+          aria-label="Reply in thread"
+          leftIcon={MessageSquareReply}
+          size="sm"
+          variant="plain"
+          className={styles.reply}
+          data-collab-trigger=""
+          data-collab-reply={messageId}
+          data-labelled={labelled ? "" : undefined}
+          onClick={() => collaboration.openThread()}
+        >
+          {labelled && (
+            <span className={styles.replyLabel}>Reply in thread</span>
+          )}
+        </Button>
+      </Tooltip>
+      <Popover
+        responsive={false}
+        open={picking && collaboration.ready}
+        onOpenChange={(open) => {
+          setPicking(open);
+          setFailure(undefined);
+        }}
+      >
+        <Tooltip content="Add reaction" delayDuration={150}>
+          <Popover.Trigger asChild>
+            <IconButton
+              aria-label="Add reaction"
+              icon={SmilePlus}
+              size="sm"
+              variant="plain"
+              className={styles.direct}
+              disabled={!collaboration.ready}
+              data-collab-react={messageId}
+            />
+          </Popover.Trigger>
+        </Tooltip>
+        <Popover.Content align="end" sideOffset={4} maxWidth="280px">
+          <ReactionPicker
+            mine={collaboration.mine}
+            onPick={(emoji) => {
+              setFailure(undefined);
+              collaboration.react(emoji).then(
+                // Closing returns focus to the trigger; the chip shows below.
+                () => setPicking(false),
+                (error: unknown) => setFailure(reactionFailure(error)),
+              );
+            }}
+          />
+          {failure && (
+            <Text
+              as="p"
+              size="1"
+              color="red"
+              role="alert"
+              className={styles.reactionAlert}
+            >
+              {failure}
+            </Text>
+          )}
+        </Popover.Content>
+      </Popover>
+    </>
+  );
+}
+
 export const MessageFooter = React.memo(function MessageFooter({
   messageId,
   onCopy,
@@ -133,8 +223,17 @@ export const MessageFooter = React.memo(function MessageFooter({
     <div
       className={overlay ? styles.footerLaneOverlay : styles.footerLane}
       data-testid="message-footer"
+      data-message-footer=""
       data-overlay={overlay}
+      data-collab-direct={collaboration ? "" : undefined}
     >
+      {collaboration && messageId && (
+        <DirectActions
+          messageId={messageId}
+          collaboration={collaboration}
+          labelled={!overlay && !collaboration.locked}
+        />
+      )}
       <Popover
         responsive={false}
         onOpenChange={(open) => {
@@ -213,6 +312,7 @@ export const MessageFooter = React.memo(function MessageFooter({
                     variant="plain"
                     size="sm"
                     className={styles.action}
+                    disabled={!collaboration.ready}
                     onClick={() => setPicking((open) => !open)}
                   />
                 </Tooltip>
@@ -244,7 +344,7 @@ export const MessageFooter = React.memo(function MessageFooter({
             )}
             <Action label="Close message actions" icon={X} />
           </div>
-          {collaboration && picking && (
+          {collaboration?.ready && picking && (
             <div className={styles.reactions}>
               <ReactionPicker
                 mine={collaboration.mine}
@@ -253,11 +353,7 @@ export const MessageFooter = React.memo(function MessageFooter({
                   collaboration
                     .react(emoji)
                     .catch((error: unknown) =>
-                      setReactionError(
-                        error instanceof Error
-                          ? error.message
-                          : "The reaction was not saved.",
-                      ),
+                      setReactionError(reactionFailure(error)),
                     );
                 }}
               />

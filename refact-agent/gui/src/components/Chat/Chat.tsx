@@ -215,6 +215,7 @@ const ChatSurface: React.FC<
   );
   const onEnableSend = () => dispatch(enableSend({ id: chatId }));
 
+  const chatRoot = useRef<HTMLDivElement>(null);
   const bottomDockRef = useRef<HTMLDivElement>(null);
   useBottomDockClearance(bottomDockRef);
 
@@ -262,6 +263,7 @@ const ChatSurface: React.FC<
           }}
         >
           <Flex
+            ref={chatRoot}
             className={styles.chatRoot}
             direction="column"
             flexGrow="1"
@@ -351,7 +353,7 @@ const ChatSurface: React.FC<
               </Container>
             </Flex>
           </Flex>
-          <CollaborationPanel />
+          <CollaborationPanel chatRoot={chatRoot} />
         </Flex>
       </DropzoneProvider>
     </CollaborationProvider>

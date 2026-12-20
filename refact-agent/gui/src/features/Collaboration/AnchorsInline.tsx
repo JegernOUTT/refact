@@ -1,7 +1,14 @@
-import React, { useEffect, useMemo, useState } from "react";
+import React, {
+  useCallback,
+  useEffect,
+  useMemo,
+  useRef,
+  useState,
+} from "react";
+import classNames from "classnames";
 import { MessageSquare, X } from "lucide-react";
 import type { Element as HastElement } from "hast";
-import { Button, IconButton } from "../../components/ui";
+import { Button, Icon, IconButton } from "../../components/ui";
 import type { Anchor, Thread } from "./types";
 import type { AnchorHost } from "./AnchorsHost";
 import {
@@ -11,11 +18,13 @@ import {
   describeAnchor,
   mermaidNodeIdOf,
   messagePartResource,
+  messageTableTarget,
   nodeAnchor,
   parseMermaidOutline,
   rowAnchor,
+  tableAnchor,
+  tableBodyRowCount,
   tableFromHast,
-  tableSignature,
   threadsOnResource,
   WHOLE_DIAGRAM,
   type AnchorTarget,
@@ -304,186 +313,240 @@ export function DiagramAnchors({
   );
 }
 
-function bodyRowsOf(table: HTMLTableElement): HTMLTableRowElement[] {
-  return Array.from(
-    table.querySelectorAll<HTMLTableRowElement>("tbody > tr"),
-  ).filter((row) => row.closest("table") === table);
+// ---------------------------------------------------------------------------
+// Tables
+
+type DecoratableProps = {
+  children?: React.ReactNode;
+  className?: string;
+  [data: `data-${string}`]: string | undefined;
+};
+type Decoratable = React.ReactElement<DecoratableProps>;
+
+function elementOf(node: React.ReactNode): Decoratable | null {
+  return React.isValidElement<DecoratableProps>(node) ? node : null;
 }
 
-function rowOption(cells: readonly string[], index: number): string {
-  const text = cells.join(" | ");
-  const short = text.length > 60 ? `${text.slice(0, 59)}…` : text;
-  return `Row ${String(index)}${short ? ` · ${short}` : ""}`;
+function isNodeList(
+  nodes: React.ReactNode,
+): nodes is readonly React.ReactNode[] {
+  return Array.isArray(nodes);
 }
 
-function TableAnchorBar({
-  host,
-  node,
-  scrollRef,
-  onClose,
+/** Maps rendered children, keeping react-markdown's own keys. */
+function mapNodes(
+  nodes: React.ReactNode,
+  map: (node: React.ReactNode) => React.ReactNode,
+): React.ReactNode {
+  return isNodeList(nodes) ? nodes.map(map) : map(nodes);
+}
+
+/** Replaces the first cell (`td`/`th`) of a rendered row. */
+function withFirstCell(
+  row: Decoratable,
+  decorate: (cell: Decoratable) => React.ReactNode,
+  props?: Partial<DecoratableProps>,
+): Decoratable {
+  let found = false;
+  return React.cloneElement(
+    row,
+    props,
+    mapNodes(row.props.children, (node) => {
+      const cell = elementOf(node);
+      if (found || !cell || (cell.type !== "td" && cell.type !== "th"))
+        return node;
+      found = true;
+      return decorate(cell);
+    }),
+  );
+}
+
+/** Icon-only button opening the discussion of one body row. */
+const RowDiscussButton = React.memo(function RowDiscussButton({
+  index,
+  onOpen,
 }: {
-  host: AnchorHost;
-  node: HastElement;
-  scrollRef: React.RefObject<HTMLDivElement | null>;
-  onClose: () => void;
+  index: number;
+  onOpen: (index: number) => void;
 }) {
-  const data = useMemo(() => tableFromHast(node), [node]);
-  const target = useMemo<AnchorTarget>(() => {
-    const signature = tableSignature(data);
-    return {
-      kind: "table",
-      resource: messagePartResource(host.messageId, "table", signature),
-      revision: contentHash(signature),
-    };
-  }, [data, host.messageId]);
-  const [selected, setSelected] = useState(data.rows.length > 0 ? 1 : 0);
-  const discussions = useMemo(
-    () => threadsOnResource(host.threads, host.messageId, target.resource),
-    [host.threads, host.messageId, target.resource],
-  );
-  const discussed = useMemo(
-    () => selectionKeys(discussions, "row"),
-    [discussions],
-  );
-
-  useEffect(() => {
-    const wrapper = scrollRef.current;
-    const table = wrapper?.querySelector("table");
-    if (!wrapper || !table) return;
-    wrapper.classList.add(styles.tablePicking);
-    const onClick = (event: MouseEvent) => {
-      if (!(event.target instanceof Element)) return;
-      const row = event.target.closest("tr");
-      const index = row ? bodyRowsOf(table).indexOf(row) + 1 : 0;
-      if (index > 0) setSelected(index);
-    };
-    wrapper.addEventListener("click", onClick);
-    return () => {
-      wrapper.removeEventListener("click", onClick);
-      wrapper.classList.remove(styles.tablePicking);
-    };
-  }, [scrollRef]);
-
-  useEffect(() => {
-    const table = scrollRef.current?.querySelector("table");
-    if (!table) return;
-    const rows = bodyRowsOf(table);
-    rows.forEach((row, position) => {
-      const index = String(position + 1);
-      row.setAttribute(
-        "data-anchor-row",
-        position + 1 === selected
-          ? "selected"
-          : discussed.has(index)
-            ? "discussed"
-            : "row",
-      );
-    });
-    return () => {
-      for (const row of rows) row.removeAttribute("data-anchor-row");
-    };
-  }, [scrollRef, selected, discussed]);
-
-  const anchor = selected > 0 ? rowAnchor(target, data.rows, selected) : null;
-
   return (
-    <div
-      role="group"
-      aria-label="Table row discussion"
-      className={styles.inlineBar}
-      onKeyDown={stopOnEscape(onClose)}
+    <button
+      type="button"
+      className={styles.rowDiscuss}
+      aria-label={`Discuss row ${String(index)}`}
+      onClick={() => onOpen(index)}
     >
-      <div className={styles.inlineRow}>
-        <label className={styles.inlineLabel}>
-          <span>Click a row or choose</span>
-          <select
-            aria-label="Table row"
-            className={styles.inlineSelect}
-            value={String(selected)}
-            disabled={data.rows.length === 0}
-            onChange={(event) => setSelected(Number(event.target.value))}
-          >
-            {data.rows.map((cells, position) => (
-              <option key={position} value={String(position + 1)}>
-                {rowOption(cells, position + 1)}
-              </option>
-            ))}
-          </select>
-        </label>
-        <Button
-          size="sm"
-          variant="soft"
-          leftIcon={MessageSquare}
-          disabled={!anchor}
-          onClick={() => {
-            if (anchor) host.openThread(host.messageId, anchor);
-          }}
-        >
-          Discuss row
-        </Button>
-        <IconButton
-          size="sm"
-          variant="ghost"
-          icon={X}
-          aria-label="Close row picker"
-          onClick={onClose}
-        />
-      </div>
-      {discussions.length > 0 && (
-        <DiscussionChips host={host} threads={discussions} />
-      )}
-    </div>
+      <Icon icon={MessageSquare} size="sm" />
+    </button>
   );
+});
+
+type TableDecoration = {
+  children: React.ReactNode;
+  header: boolean;
+  rows: number;
+};
+
+/**
+ * Adds the discussion gutter to a table as react-markdown rendered it: the
+ * header row's first cell keeps room for the table button and each body row
+ * gets its number and a row button in its first cell. Rows are numbered like
+ * `tableFromHast` (the first `thead` row is the header, every other row is a
+ * body row in document order), so a button names the row its anchor selects.
+ */
+function decorateTable(
+  children: React.ReactNode,
+  onOpenRow: (index: number) => void,
+): TableDecoration {
+  let header = false;
+  let rows = 0;
+  let theadSeen = false;
+  const bodyRow = (row: Decoratable) => {
+    rows += 1;
+    const index = rows;
+    return withFirstCell(
+      row,
+      (cell) =>
+        React.cloneElement(
+          cell,
+          { className: classNames(cell.props.className, styles.gutterCell) },
+          <RowDiscussButton index={index} onOpen={onOpenRow} />,
+          cell.props.children,
+        ),
+      { "data-anchor-row": String(index) },
+    );
+  };
+  const headerRow = (row: Decoratable) => {
+    header = true;
+    return withFirstCell(row, (cell) =>
+      React.cloneElement(cell, {
+        className: classNames(cell.props.className, styles.gutterHead),
+      }),
+    );
+  };
+  const section = (node: React.ReactNode) => {
+    const element = elementOf(node);
+    if (!element) return node;
+    if (element.type === "tr") return bodyRow(element);
+    if (
+      element.type !== "thead" &&
+      element.type !== "tbody" &&
+      element.type !== "tfoot"
+    )
+      return node;
+    let first = element.type === "thead" && !theadSeen;
+    if (element.type === "thead") theadSeen = true;
+    return React.cloneElement(
+      element,
+      undefined,
+      mapNodes(element.props.children, (child) => {
+        const row = elementOf(child);
+        if (!row || row.type !== "tr") return child;
+        if (!first) return bodyRow(row);
+        first = false;
+        return headerRow(row);
+      }),
+    );
+  };
+  const decorated = mapNodes(children, section);
+  return { children: decorated, header, rows };
 }
 
-/** "Discuss a table row" control plus its picker for one Markdown table. */
+/**
+ * Discussions for one Markdown table in an anchoring scope: an icon-only
+ * "Discuss table" over the header row's leading gutter and a "Discuss row N"
+ * in each body row's gutter. Both stay focusable and hit-testable; CSS only
+ * fades them in on table or row hover/focus (or a tap on the row), and the
+ * gutter is reserved, so nothing moves or is covered. Anchors are built when
+ * a button is used, so rendering does no per-row work beyond the buttons.
+ */
 export function TableAnchors({
   host,
   node,
-  scrollRef,
+  region,
+  table,
 }: {
   host: AnchorHost;
   node: HastElement;
-  scrollRef: React.RefObject<HTMLDivElement | null>;
+  /** Props of the plain table's scroll region (class, role, name, tab stop). */
+  region: React.ComponentPropsWithoutRef<"div">;
+  /** The plain table's props as react-markdown rendered them, with children. */
+  table: React.ComponentPropsWithoutRef<"table">;
 }) {
-  const [open, setOpen] = useState(false);
-  const resource = useMemo(
-    () =>
-      messagePartResource(
-        host.messageId,
-        "table",
-        tableSignature(tableFromHast(node)),
-      ),
-    [host.messageId, node],
+  const tableRef = useRef<HTMLTableElement>(null);
+  const touched = useRef<Element | null>(null);
+  const latest = useRef({ host, node });
+  latest.current = { host, node };
+
+  const openRow = useCallback((index: number) => {
+    const current = latest.current;
+    const data = tableFromHast(current.node);
+    const anchor = rowAnchor(
+      messageTableTarget(current.host.messageId, data),
+      data.rows,
+      index,
+    );
+    if (anchor) current.host.openThread(current.host.messageId, anchor);
+  }, []);
+  const openTable = useCallback(() => {
+    const current = latest.current;
+    const anchor = tableAnchor(
+      messageTableTarget(current.host.messageId, tableFromHast(current.node)),
+    );
+    if (anchor) current.host.openThread(current.host.messageId, anchor);
+  }, []);
+
+  const { children } = table;
+  const decoration = useMemo(() => {
+    const decorated = decorateTable(children, openRow);
+    // Never offer a row button whose number could differ from its anchor.
+    return decorated.header && decorated.rows === tableBodyRowCount(node)
+      ? decorated
+      : null;
+  }, [children, node, openRow]);
+
+  // Touch has no hover: a tap on a row reveals its button (see CSS) without
+  // a re-render; tapping the revealed button opens the discussion.
+  const onPointerDown = useCallback(
+    (event: React.PointerEvent<HTMLDivElement>) => {
+      if (event.pointerType === "mouse") return;
+      const row =
+        event.target instanceof Element
+          ? event.target.closest("tr[data-anchor-row]")
+          : null;
+      const own = row?.closest("table") === tableRef.current ? row : null;
+      if (own === touched.current) return;
+      touched.current?.removeAttribute("data-anchor-touched");
+      own?.setAttribute("data-anchor-touched", "");
+      touched.current = own;
+    },
+    [],
   );
-  const count = threadsOnResource(
-    host.threads,
-    host.messageId,
-    resource,
-  ).length;
+
+  if (!decoration)
+    return (
+      <div {...region}>
+        <table {...table} />
+      </div>
+    );
   return (
-    <div className={styles.blockTools} data-open={open || count > 0}>
-      <Button
-        size="sm"
-        variant="ghost"
-        leftIcon={MessageSquare}
-        aria-label="Discuss a table row"
-        aria-pressed={open}
-        onClick={() => setOpen((value) => !value)}
+    <div
+      {...region}
+      className={classNames(region.className, styles.tableRegion)}
+      data-anchor-host="table"
+      onPointerDown={onPointerDown}
+    >
+      <button
+        type="button"
+        className={styles.tableDiscuss}
+        aria-label="Discuss table"
+        onClick={openTable}
       >
-        Discuss row
-        {count > 0 && (
-          <span className={styles.chipCount}>· {String(count)}</span>
-        )}
-      </Button>
-      {open && (
-        <TableAnchorBar
-          host={host}
-          node={node}
-          scrollRef={scrollRef}
-          onClose={() => setOpen(false)}
-        />
-      )}
+        <Icon icon={MessageSquare} size="sm" />
+      </button>
+      <table {...table} ref={tableRef}>
+        {decoration.children}
+      </table>
     </div>
   );
 }

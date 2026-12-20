@@ -4,7 +4,7 @@ import { render, renderHook, screen, within } from "../../utils/test-utils";
 import type { ChatHistoryItem, HistoryState } from "../History/historySlice";
 import { Inbox, useInboxJumpConsumer } from "./Inbox";
 import type { CollaborationSend } from "./shared";
-import type { Actor, InboxItem, Reply, Snapshot, Thread } from "./types";
+import type { Actor, Agent, InboxItem, Reply, Snapshot, Thread } from "./types";
 
 // The shared setup file already loads the app graph (including the real
 // collaboration client and navigation hook); start this file from a fresh
@@ -585,12 +585,105 @@ describe("Inbox view", () => {
     expect(openThread).toHaveBeenCalledWith("m-2", undefined);
   });
 
+  it("tags statuses with their tone for the scoped contrast styles", () => {
+    mocks.inbox.items = [
+      item({ id: "i-review", kind: "review", title: "Check eval.py" }),
+    ];
+    setup("inbox", snapshot());
+
+    const region = screen.getByRole("region", { name: "Inbox" });
+    expect(within(region).getByText("1 unread")).toHaveAttribute(
+      "data-tone",
+      "accent",
+    );
+    expect(within(region).getByText("Review")).toHaveAttribute(
+      "data-tone",
+      "accent",
+    );
+  });
+
   it("shows inbox errors with a retry instead of stale certainty", async () => {
     mocks.inbox.error = "Inbox request failed";
     const { user } = setup("inbox", snapshot());
     expect(screen.getByRole("alert")).toHaveTextContent("Inbox request failed");
     await user.click(screen.getByRole("button", { name: "Retry" }));
     expect(mocks.refresh).toHaveBeenCalled();
+  });
+
+  it("shows a timed-out read as unavailable, not as an empty inbox", async () => {
+    mocks.inbox.error = "Loading the inbox timed out after 60 s.";
+    const { user } = setup(
+      "inbox",
+      snapshot({
+        threads: [
+          thread("t-1", "m-1", [reply("r-1", ann, "Which checkpoint?", T0)], {
+            unread: 1,
+          }),
+        ],
+      }),
+    );
+    const region = screen.getByRole("region", { name: "Inbox" });
+
+    expect(within(region).getByRole("alert")).toHaveTextContent(
+      "Inbox unavailable",
+    );
+    expect(within(region).queryByText("0 unread")).toBeNull();
+    expect(within(region).queryByText("No unread items")).toBeNull();
+    await user.click(screen.getByRole("radio", { name: "All" }));
+    expect(within(region).queryByText("Inbox is empty")).toBeNull();
+    expect(
+      within(
+        screen.getByRole("region", { name: "Followed and unread threads" }),
+      ).getByText("1 unread"),
+    ).toBeInTheDocument();
+    await user.click(within(region).getByRole("button", { name: "Retry" }));
+    expect(mocks.refresh).toHaveBeenCalledTimes(1);
+  });
+
+  it("shows a pending read as loading, not as zero unread", () => {
+    mocks.inbox.loading = true;
+    setup("inbox", snapshot());
+    const region = screen.getByRole("region", { name: "Inbox" });
+
+    expect(within(region).getByText("Loading inbox")).toBeInTheDocument();
+    expect(within(region).queryByText("0 unread")).toBeNull();
+    expect(within(region).queryByText("No unread items")).toBeNull();
+  });
+
+  it("keeps cached rows after a failed refresh without calling filtered views empty", async () => {
+    mocks.inbox.error = "504 Gateway Timeout";
+    mocks.inbox.items = [
+      item({
+        id: "i-old",
+        chat_id: "chat-b",
+        title: "Old elsewhere",
+        read: true,
+      }),
+    ];
+    const { user } = setup("inbox", snapshot());
+    const region = screen.getByRole("region", { name: "Inbox" });
+
+    expect(within(region).queryByText("0 unread")).toBeNull();
+    expect(within(region).queryByText("No unread items")).toBeNull();
+    await user.click(screen.getByRole("radio", { name: "All" }));
+    expect(
+      within(region).getByRole("button", { name: "Open: Old elsewhere" }),
+    ).toBeInTheDocument();
+    await user.click(screen.getByRole("radio", { name: "This chat" }));
+    expect(within(region).queryByText("Inbox is empty")).toBeNull();
+    expect(
+      within(region).getByRole("button", { name: "Retry" }),
+    ).toBeInTheDocument();
+  });
+
+  it("still reports a genuinely empty inbox after a successful read", async () => {
+    const { user } = setup("inbox", snapshot());
+    const region = screen.getByRole("region", { name: "Inbox" });
+
+    expect(within(region).getByText("0 unread")).toBeInTheDocument();
+    expect(within(region).getByText("No unread items")).toBeInTheDocument();
+    await user.click(screen.getByRole("radio", { name: "All" }));
+    expect(within(region).getByText("Inbox is empty")).toBeInTheDocument();
   });
 });
 
@@ -872,6 +965,49 @@ describe("Catch up", () => {
     expect(openThread).toHaveBeenCalledTimes(3);
   });
 
+  it("opens assignment entries in the artifact thread they were made on", async () => {
+    const { user, openThread } = setup(
+      "recap",
+      snapshot({
+        assignments: [
+          {
+            id: "a-code",
+            message_id: "m-5",
+            anchor: codeAnchor,
+            body: "Fix the eval loop",
+            author: ann,
+            assignee: me,
+            kind: "review",
+            status: "pending",
+            created_at_ms: T0 + 1_000,
+          },
+          {
+            id: "a-plain",
+            message_id: "m-6",
+            body: "GPU quota exhausted",
+            author: ann,
+            assignee: bob,
+            kind: "blocker",
+            status: "pending",
+            created_at_ms: T0 + 2_000,
+          },
+        ],
+      }),
+    );
+
+    const blockers = screen.getByRole("region", { name: "Blockers" });
+    await user.click(
+      within(blockers).getByRole("button", { name: "Open: Fix the eval loop" }),
+    );
+    expect(openThread).toHaveBeenLastCalledWith("m-5", codeAnchor);
+    await user.click(
+      within(blockers).getByRole("button", {
+        name: "Open: GPU quota exhausted",
+      }),
+    );
+    expect(openThread).toHaveBeenLastCalledWith("m-6");
+  });
+
   it("reports caught up when nothing is unread or open", () => {
     setup(
       "recap",
@@ -885,6 +1021,105 @@ describe("Catch up", () => {
     expect(
       screen.getByRole("button", { name: "Mark caught up" }),
     ).toBeDisabled();
+  });
+
+  it("does not claim caught up while the inbox is loading", () => {
+    mocks.inbox.loading = true;
+    setup("recap", snapshot());
+    const region = screen.getByRole("region", { name: "Catch up" });
+
+    expect(within(region).getByText("Loading catch-up")).toBeInTheDocument();
+    expect(
+      within(region).queryByText(/You're caught up|Nothing new/),
+    ).toBeNull();
+  });
+
+  it("does not claim nothing new when the inbox read fails", () => {
+    mocks.inbox.error = "Loading the inbox timed out after 60 s.";
+    setup(
+      "recap",
+      snapshot({
+        assignments: [
+          {
+            id: "a-block",
+            message_id: "m-2",
+            body: "GPU quota exhausted",
+            author: ann,
+            assignee: bob,
+            kind: "blocker",
+            status: "pending",
+            created_at_ms: T0,
+          },
+        ],
+      }),
+    );
+    const region = screen.getByRole("region", { name: "Catch up" });
+
+    expect(
+      within(region).queryByText(/You're caught up|Nothing new/),
+    ).toBeNull();
+    const alert = within(region).getByRole("alert");
+    expect(alert).toHaveTextContent("Loading the inbox timed out after 60 s.");
+    expect(alert).toHaveTextContent(/thread activity/);
+    expect(
+      within(screen.getByRole("region", { name: "Blockers" })).getByText(
+        "GPU quota exhausted",
+      ),
+    ).toBeInTheDocument();
+  });
+
+  it("retries a failed inbox read from catch up", async () => {
+    mocks.inbox.error = "Loading the inbox timed out after 60 s.";
+    const { user } = setup("recap", snapshot());
+
+    await user.click(screen.getByRole("button", { name: "Retry" }));
+    expect(mocks.refresh).toHaveBeenCalledTimes(1);
+  });
+
+  it("keeps thread activity and cached items on a failed read without a thread-only claim", () => {
+    mocks.inbox.error = "504 Gateway Timeout";
+    mocks.inbox.items = [
+      item({
+        id: "i-q",
+        kind: "question",
+        title: "Vote: which eval set?",
+        created_at_ms: T0 + 30_000,
+      }),
+    ];
+    setup(
+      "recap",
+      snapshot({
+        threads: [
+          thread(
+            "t-1",
+            "m-1",
+            [
+              reply("r-1", ann, "Start training", T0),
+              reply("r-2", bob, "Restarted", T0 + 60_000),
+            ],
+            { unread: 1 },
+          ),
+        ],
+      }),
+    );
+    const region = screen.getByRole("region", { name: "Catch up" });
+
+    expect(within(region).getByRole("status")).toHaveTextContent(
+      /^Since .+: 1 new reply in 1 thread/,
+    );
+    expect(
+      within(screen.getByRole("region", { name: "New replies" })).getByText(
+        "1 new reply",
+      ),
+    ).toBeInTheDocument();
+    expect(
+      within(screen.getByRole("region", { name: "For you" })).getByText(
+        "Vote: which eval set?",
+      ),
+    ).toBeInTheDocument();
+    const alert = within(region).getByRole("alert");
+    expect(alert).toHaveTextContent("504 Gateway Timeout");
+    expect(alert).not.toHaveTextContent(/thread activity/);
   });
 });
 
@@ -1154,6 +1389,57 @@ describe("Experts", () => {
     expect(within(directory).queryByText("otter-41")).toBeNull();
   });
 
+  it("opens completed assignment evidence in its artifact thread", async () => {
+    const { user, openThread } = setup(
+      "experts",
+      snapshot({
+        assignments: [
+          {
+            id: "a-table",
+            message_id: "m-5",
+            anchor: tableAnchor,
+            body: "Recheck the eval table",
+            author: me,
+            assignee: ann,
+            kind: "review",
+            status: "done",
+            created_at_ms: T0 + 1_000,
+          },
+          {
+            id: "a-plain",
+            message_id: "m-6",
+            body: "Summarize eval results",
+            author: me,
+            assignee: bob,
+            kind: "request",
+            status: "replied",
+            created_at_ms: T0 + 2_000,
+            reply: "Heldout looks fine",
+          },
+        ],
+      }),
+      { chats: expertHistory },
+    );
+    await user.type(
+      screen.getByRole("searchbox", { name: "Search experts and prior work" }),
+      "eval",
+    );
+
+    const ranked = screen.getByRole("list", { name: "Ranked experts" });
+    await user.click(
+      within(ranked).getByRole("button", {
+        name: "Open evidence: Completed review: Recheck the eval table",
+      }),
+    );
+    expect(openThread).toHaveBeenLastCalledWith("m-5", tableAnchor);
+    await user.click(
+      within(ranked).getByRole("button", {
+        name: "Open evidence: Answered request: Summarize eval results",
+      }),
+    );
+    expect(openThread).toHaveBeenLastCalledWith("m-6");
+  });
+
   it("previews exactly what an agent request sends, then returns to the thread", async () => {
     const { user, send, openThread } = setup("experts", expertSnapshot(), {
       chats: expertHistory,
@@ -1359,6 +1645,105 @@ describe("Experts", () => {
       screen.queryByRole("textbox", { name: "Question for fern-27" }),
     ).toBeNull();
     expect(screen.queryByDisplayValue("Private draft")).toBeNull();
+  });
+});
+
+describe("Thousands of project agents", () => {
+  const COUNT = 3000;
+  const LATE = "worker-2999";
+
+  /** Synthetic directory: pairs share a file, so overlaps scale with it. */
+  function manyAgents(): Agent[] {
+    return Array.from({ length: COUNT }, (_, index) => ({
+      id: `agent-${index}`,
+      name: `worker-${String(index).padStart(4, "0")}`,
+      kind: "agent" as const,
+      status: index % 5 === 0 ? "running" : "idle",
+      summary:
+        index === COUNT - 1 ? "tuning the warmup schedule" : `task ${index}`,
+      files: [
+        `src/module_${index}.py`,
+        `shared/pair_${Math.floor(index / 2)}.py`,
+      ],
+    }));
+  }
+
+  it("mounts one page of agent work and overlaps and searches the rest", async () => {
+    const { user, container } = setup(
+      "presence",
+      snapshot({ agents: manyAgents() }),
+    );
+    const overlaps = screen.getByRole("region", { name: "Overlap warnings" });
+    expect(
+      within(overlaps).getByText(`Overlapping files (${COUNT / 2})`),
+    ).toBeInTheDocument();
+    expect(within(overlaps).getAllByRole("listitem")).toHaveLength(20);
+    await user.click(
+      within(overlaps).getByRole("button", { name: "Show more files" }),
+    );
+    expect(within(overlaps).getAllByRole("listitem")).toHaveLength(40);
+
+    const work = screen.getByRole("region", { name: "Agent work" });
+    const rows = () =>
+      within(within(work).getByRole("list", { name: "Agents" })).getAllByRole(
+        "listitem",
+      );
+    expect(rows()).toHaveLength(20);
+    expect(
+      within(work).getByText(`Showing 20 of ${COUNT} agents`),
+    ).toBeInTheDocument();
+    await user.click(
+      within(work).getByRole("button", { name: "Show more agents" }),
+    );
+    expect(rows()).toHaveLength(40);
+    expect(within(work).queryByText(LATE)).toBeNull();
+    expect(container.querySelectorAll("li").length).toBeLessThan(100);
+
+    const search = within(work).getByRole("searchbox", {
+      name: "Search agent work",
+    });
+    await user.type(search, LATE);
+    expect(rows()).toHaveLength(1);
+    expect(within(work).getByText("1 matching agent")).toBeInTheDocument();
+    expect(within(work).getByText("tuning the warmup schedule")).toBeVisible();
+    await user.clear(search);
+    await user.type(search, "no such agent");
+    expect(
+      within(work).getByText("No agent matches “no such agent”."),
+    ).toBeInTheDocument();
+  });
+
+  it("mounts one page of the expert directory and asks a late agent found by search", async () => {
+    const { user, container } = setup(
+      "experts",
+      snapshot({ agents: manyAgents() }),
+    );
+    const directory = screen.getByRole("region", { name: "Project agents" });
+    const rows = () =>
+      within(
+        within(directory).getByRole("list", { name: "Agent directory" }),
+      ).getAllByRole("listitem");
+    expect(rows()).toHaveLength(20);
+    expect(
+      within(directory).getByText(`Showing 20 of ${COUNT} agents`),
+    ).toBeInTheDocument();
+    await user.click(
+      within(directory).getByRole("button", { name: "Show more agents" }),
+    );
+    expect(rows()).toHaveLength(40);
+    expect(container.querySelectorAll("li").length).toBeLessThan(100);
+
+    await user.type(
+      screen.getByRole("searchbox", { name: "Search experts and prior work" }),
+      "warmup",
+    );
+    expect(rows()).toHaveLength(1);
+    await user.click(
+      within(directory).getByRole("button", { name: `Ask ${LATE}` }),
+    );
+    expect(
+      screen.getByRole("region", { name: `Request to ${LATE}` }),
+    ).toBeInTheDocument();
   });
 });
 

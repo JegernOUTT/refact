@@ -9,6 +9,7 @@
   display: inline-flex;
   flex: none;
   align-items: center;
+  gap: var(--rf-space-2xs);
   cursor: default;
 }
 
@@ -21,6 +22,15 @@
 .messageWrapper:has(> .footerLaneOverlay)
   > :first-child:not(.footerLaneOverlay) {
   margin-inline-end: var(--rf-trajectory-action, var(--rf-control-h-sm));
+}
+
+/* Direct Reply and React precede the menu: reserve all three targets. */
+.messageWrapper:has(> .footerLaneOverlay[data-collab-direct])
+  > :first-child:not(.footerLaneOverlay) {
+  margin-inline-end: calc(
+    3 * var(--rf-trajectory-action, var(--rf-control-h-sm)) + 2 *
+      var(--rf-space-2xs)
+  );
 }
 
 [data-element="ChatContent"]
@@ -48,6 +58,21 @@
 }
 
 [data-element="ChatContent"]
+  .messageWrapper:has(> .footerLaneOverlay[data-collab-direct])
+  > [data-transcript-item]:first-child
+  > [data-transcript-row],
+[data-element="ChatContent"]
+  .messageWrapper:has(> .footerLaneOverlay[data-collab-direct])
+  > [data-assistant-lead]:first-child
+  > [data-transcript-item]:first-child
+  > [data-transcript-row] {
+  --rf-message-action: calc(
+    3 * var(--rf-trajectory-action) + 2 * var(--rf-space-2xs) +
+      var(--rf-trajectory-tick)
+  );
+}
+
+[data-element="ChatContent"]
   .messageWrapper
   > :is(
     [data-transcript-item],
@@ -63,12 +88,43 @@
 }
 
 .trigger,
-.action {
+.action,
+.direct,
+.reply {
   color: var(--rf-color-muted);
 }
 
 .danger {
   color: var(--rf-color-danger);
+}
+
+/* A collaboration lane is muted as a whole and tints on hover. */
+[data-collab-direct] > :is(.direct, .reply, .trigger) svg {
+  color: inherit;
+}
+
+.footerLane .reply,
+.footerLaneOverlay .reply {
+  height: var(--rf-control-h-icon-sm);
+}
+
+.replyLabel {
+  font-size: var(--rf-text-1);
+  font-weight: var(--rf-weight-medium);
+  line-height: var(--rf-line-1);
+}
+
+/* IDE widths: icon-only targets; the name stays on aria-label and tooltip. */
+@container trajectory (max-width: 500px) {
+  .footerLane .reply[data-labelled] {
+    width: var(--rf-control-h-icon-sm);
+    min-width: var(--rf-control-h-icon-sm);
+    padding: 0;
+  }
+
+  .footerLane .reply[data-labelled] > :not(:first-child) {
+    display: none;
+  }
 }
 
 @media (hover: hover) and (pointer: fine) {
@@ -78,7 +134,8 @@
 
   .messageWrapper:hover .trigger,
   .messageWrapper:focus-within .trigger,
-  .messageWrapper .trigger[aria-expanded="true"] {
+  .messageWrapper .trigger[aria-expanded="true"],
+  .messageWrapper [data-collab-direct] > .trigger {
     opacity: 1;
   }
 }
@@ -115,6 +172,10 @@
   padding-block-start: var(--rf-space-2);
   margin-block-start: var(--rf-space-2);
   border-block-start: var(--rf-hairline) solid var(--rf-border);
+}
+
+.reactionAlert {
+  margin: var(--rf-space-2) 0 0;
 }
 
 .lockNote {

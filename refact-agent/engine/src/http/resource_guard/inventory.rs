@@ -12,10 +12,18 @@ use crate::tasks::storage::{self, PinnedTaskRead};
 
 use super::{grant_for, AccessSnapshot, ResourceChoice, DENIED, UNAVAILABLE};
 
+#[derive(Clone, Copy, Default)]
+pub(super) enum LiveAccess {
+    #[default]
+    Session,
+    Published,
+}
+
 #[derive(Default)]
 pub(super) struct Inventory {
     pub(super) choices: BTreeMap<ResourceKey, ResourceChoice>,
     chats: BTreeMap<String, ResourceKey>,
+    live_access: LiveAccess,
 }
 
 struct Chat {
@@ -74,6 +82,13 @@ impl Chat {
 }
 
 impl Inventory {
+    pub(super) fn for_list() -> Self {
+        Self {
+            live_access: LiveAccess::Published,
+            ..Default::default()
+        }
+    }
+
     fn insert(&mut self, chat: Chat) -> Option<ResourceKey> {
         trajectories::validate_trajectory_id(&chat.id).ok()?;
         let key = if let Some(task) = chat.task {
@@ -199,11 +214,17 @@ impl Inventory {
             }
             trajectories::validate_trajectory_id(id).map_err(|_| DENIED)?;
             let chat = if let Some(owner) = app.chat.sessions.committed_session(id) {
-                let session = owner.lock().await;
-                if !app.chat.sessions.is_committed_owner(id, &owner) {
-                    return Err(DENIED);
-                }
-                SessionAccessBinding::of(&session).and_then(|binding| Chat::live(root, id, binding))
+                let binding = match self.live_access {
+                    LiveAccess::Session => {
+                        let session = owner.lock().await;
+                        if !app.chat.sessions.is_committed_owner(id, &owner) {
+                            return Err(DENIED);
+                        }
+                        SessionAccessBinding::of(&session)
+                    }
+                    LiveAccess::Published => app.chat.sessions.access_binding(id, &owner),
+                };
+                binding.and_then(|binding| Chat::live(root, id, binding))
             } else {
                 let data = trajectories::load_chat_access_metadata(app.gcx.clone(), id)
                     .await

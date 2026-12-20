@@ -980,19 +980,54 @@ describe("Team delegation and handshakes", () => {
     ).toBeInTheDocument();
   });
 
+  it("distinguishes two selections on one message when assigning from the picker", async () => {
+    const snapshot = makeSnapshot();
+    const anchor = {
+      kind: "table",
+      resource: "eval",
+      revision: "v3",
+      selection: "row=2",
+    };
+    snapshot.threads = ["row=1", "row=2"].map((selection) => ({
+      ...snapshot.threads[0],
+      id: `thread-${selection}`,
+      anchor: { ...anchor, selection },
+    }));
+    const { user, send } = setup({ view: "assign", snapshot, messageId: "" });
+    const form = within(
+      screen.getByRole("form", { name: "Assign or delegate" }),
+    );
+    await user.selectOptions(
+      form.getByRole("combobox", { name: "Anchor message" }),
+      form.getByRole("option", { name: /eval @ v3 · row=2/ }),
+    );
+    await user.click(form.getByRole("radio", { name: "Bob" }));
+    await user.type(
+      form.getByRole("textbox", { name: "Instructions" }),
+      "Check this row",
+    );
+    await user.click(form.getByRole("button", { name: "Assign" }));
+    expect(send).toHaveBeenCalledWith(
+      expect.objectContaining({
+        message_id: "msg-1",
+        assignee_id: BOB.id,
+        anchor,
+      }),
+    );
+  });
+
   it("previews exactly what an existing agent receives before sending", async () => {
     const snapshot = makeSnapshot();
-    snapshot.threads[0] = {
-      ...snapshot.threads[0],
-      anchor: {
-        kind: "code_range",
-        resource: "eval.py",
-        revision: "abc123",
-        selection: "L10-L20",
-      },
+    const anchor = {
+      kind: "code",
+      resource: "eval.py",
+      revision: "abc123",
+      selection: "L10-L20",
     };
-    const { user, send } = setup({ view: "assign", snapshot });
+    snapshot.threads.push({ ...snapshot.threads[0], id: "typed", anchor });
+    const { user, send } = setup({ view: "assign", snapshot, anchor });
     const form = screen.getByRole("form", { name: "Assign or delegate" });
+    expect(form).toHaveTextContent("eval.py @ abc123 · L10-L20");
     await user.click(within(form).getByRole("radio", { name: "fern-27" }));
     await user.click(within(form).getByRole("radio", { name: "Request" }));
     await user.type(
@@ -1029,7 +1064,52 @@ describe("Team delegation and handshakes", () => {
       body: "Which checkpoint are we evaluating?",
       assignee_id: FERN.id,
       kind: "request",
+      anchor,
     });
+  });
+
+  it("opens the assignment's exact discussion even when another selection is first", async () => {
+    const snapshot = makeSnapshot();
+    const anchor = {
+      kind: "table",
+      resource: "eval",
+      revision: "v3",
+      selection: "row=2",
+    };
+    const other = { ...anchor, selection: "row=1" };
+    snapshot.threads.unshift({
+      ...snapshot.threads[0],
+      id: "other",
+      anchor: other,
+    });
+    snapshot.threads.push({ ...snapshot.threads[0], id: "selected", anchor });
+    const handoff: Assignment = {
+      id: "hand-off",
+      message_id: "msg-1",
+      author: ALICE,
+      assignee: { id: FERN.id, name: FERN.name, kind: "agent" },
+      kind: "handoff",
+      body: "Compare row two",
+      status: "replied",
+      created_at_ms: T0,
+      anchor,
+    };
+    snapshot.assignments = [
+      handoff,
+      { ...handoff, id: "plain", body: "Compare all", anchor: null },
+    ];
+    const { user, openThread } = setup({ view: "work", snapshot });
+    for (const item of snapshot.assignments) {
+      await user.click(
+        within(card(`Handoff: ${item.body}`)).getByRole("button", {
+          name: "Open discussion",
+        }),
+      );
+      expect(openThread).toHaveBeenLastCalledWith(
+        "msg-1",
+        item.anchor ?? undefined,
+      );
+    }
   });
 
   it("starts a new worker through a real ask", async () => {
@@ -1317,5 +1397,178 @@ describe("Team identity", () => {
     );
     rerenderWith({ snapshot: makeSnapshot({ me: BOB }) });
     expect(screen.getByRole("textbox", { name: "Decision" })).toHaveValue("");
+  });
+});
+
+describe("Team with thousands of project agents", () => {
+  const COUNT = 3000;
+  const LATE = "worker-2999";
+
+  /** Synthetic directory; the last agent is never on a first page. */
+  function manyAgents(): Agent[] {
+    return Array.from({ length: COUNT }, (_, index) => ({
+      id: `agent-${index}`,
+      name: `worker-${String(index).padStart(4, "0")}`,
+      kind: "agent" as const,
+      status: index % 5 === 0 ? "running" : "idle",
+      summary: `task ${index}`,
+      files: [`src/module_${index}.py`],
+    }));
+  }
+
+  it("puts the workflows first and mounts one page of agent chips", async () => {
+    const { user, container } = setup({
+      snapshot: makeSnapshot({ agents: manyAgents() }),
+    });
+    const workflows = screen.getByRole("list", {
+      name: "Collaboration workflows",
+    });
+    const people = screen.getByRole("region", { name: "People and agents" });
+    expect(
+      workflows.compareDocumentPosition(people) &
+        Node.DOCUMENT_POSITION_FOLLOWING,
+    ).toBeTruthy();
+    // You, Bob, Carol and the first twelve agents.
+    expect(within(people).getAllByRole("listitem")).toHaveLength(15);
+    expect(
+      within(people).getByText(`Showing 12 of ${COUNT} agents`),
+    ).toBeInTheDocument();
+
+    await user.click(
+      within(people).getByRole("button", { name: "Show more agents" }),
+    );
+    expect(within(people).getAllByRole("listitem")).toHaveLength(27);
+    expect(
+      within(people).getByText(`Showing 24 of ${COUNT} agents`),
+    ).toBeInTheDocument();
+    expect(container.querySelectorAll("li").length).toBeLessThan(100);
+  });
+
+  it("pages and searches the project agents to request a late agent", async () => {
+    const { user, container } = setup({
+      view: "work",
+      snapshot: makeSnapshot({ agents: manyAgents() }),
+    });
+    const region = screen.getByRole("region", { name: "Project agents" });
+    expect(within(region).getAllByRole("article")).toHaveLength(20);
+    expect(
+      within(region).getByText(`Showing 20 of ${COUNT} agents`),
+    ).toBeInTheDocument();
+    await user.click(
+      within(region).getByRole("button", { name: "Show more agents" }),
+    );
+    expect(within(region).getAllByRole("article")).toHaveLength(40);
+    expect(
+      within(region).queryByRole("article", { name: `Agent ${LATE}` }),
+    ).toBeNull();
+
+    await user.type(
+      within(region).getByRole("searchbox", { name: "Search project agents" }),
+      LATE,
+    );
+    expect(within(region).getAllByRole("article")).toHaveLength(1);
+    await user.click(
+      within(region).getByRole("button", { name: `Send request to ${LATE}` }),
+    );
+
+    const form = screen.getByRole("form", { name: "Assign or delegate" });
+    const targets = within(form).getByRole("radiogroup", { name: "Assign to" });
+    expect(within(targets).getByRole("radio", { name: LATE })).toBeChecked();
+    expect(within(form).getByRole("radio", { name: "Request" })).toBeChecked();
+    // Bob, Carol, the request target pinned above the first page of twenty
+    // agents, and the new worker.
+    expect(within(targets).getAllByRole("radio")).toHaveLength(24);
+    expect(container.querySelectorAll("input").length).toBeLessThan(60);
+  });
+
+  it("finds a late agent to assign and keeps the selection visible across searches", async () => {
+    const { user, send } = setup({
+      view: "assign",
+      snapshot: makeSnapshot({ agents: manyAgents() }),
+    });
+    const form = screen.getByRole("form", { name: "Assign or delegate" });
+    const targets = within(form).getByRole("radiogroup", { name: "Assign to" });
+    // Bob, Carol, one page of agents and the new worker; instructions follow.
+    expect(within(targets).getAllByRole("radio")).toHaveLength(23);
+    expect(
+      within(targets).getByRole("radio", { name: "New worker" }),
+    ).toBeInTheDocument();
+    expect(
+      within(form).getByRole("textbox", { name: "Instructions" }),
+    ).toBeInTheDocument();
+    expect(within(targets).queryByRole("radio", { name: LATE })).toBeNull();
+
+    const search = within(targets).getByRole("searchbox", {
+      name: "Search existing agents",
+    });
+    await user.type(search, LATE);
+    expect(within(targets).getAllByRole("radio")).toHaveLength(4);
+    await user.click(within(targets).getByRole("radio", { name: LATE }));
+
+    // Neither another search nor a cleared one drops or hides the selection.
+    await user.clear(search);
+    await user.type(search, "worker-0001");
+    expect(within(targets).getByRole("radio", { name: LATE })).toBeChecked();
+    expect(
+      within(targets).getByRole("radio", { name: "worker-0001" }),
+    ).not.toBeChecked();
+    // Escape clears the search first and keeps the form open.
+    await user.keyboard("{Escape}");
+    expect(search).toHaveValue("");
+    expect(
+      screen.getByRole("heading", { level: 2, name: "Assign or delegate" }),
+    ).toBeInTheDocument();
+    expect(within(targets).getByRole("radio", { name: LATE })).toBeChecked();
+    expect(within(targets).getAllByRole("radio")).toHaveLength(24);
+
+    await user.type(
+      within(form).getByRole("textbox", { name: "Instructions" }),
+      "Tune the warmup",
+    );
+    // Enter in the search filters; it never submits the request.
+    await user.type(search, "{Enter}");
+    expect(
+      screen.queryByRole("region", { name: "Outgoing request preview" }),
+    ).toBeNull();
+    await user.click(
+      within(form).getByRole("button", { name: "Preview request" }),
+    );
+    await user.click(screen.getByRole("button", { name: `Send to ${LATE}` }));
+    expect(send).toHaveBeenCalledWith({
+      type: "assign",
+      message_id: "msg-1",
+      body: "Tune the warmup",
+      assignee_id: "agent-2999",
+      kind: "assignment",
+    });
+  });
+
+  it("keeps one-page directories compact, without search or paging", () => {
+    setup({
+      view: "work",
+      snapshot: makeSnapshot({ agents: manyAgents().slice(0, 20) }),
+    });
+    const region = screen.getByRole("region", { name: "Project agents" });
+    expect(within(region).getAllByRole("article")).toHaveLength(20);
+    expect(within(region).queryByRole("searchbox")).toBeNull();
+    expect(
+      within(region).queryByRole("button", { name: /Show more/ }),
+    ).toBeNull();
+    expect(within(region).queryByText(/Showing/)).toBeNull();
+  });
+
+  it("moves focus to the count when the last page is revealed", async () => {
+    const { user } = setup({
+      snapshot: makeSnapshot({ agents: manyAgents().slice(0, 20) }),
+    });
+    const people = screen.getByRole("region", { name: "People and agents" });
+    await user.click(
+      within(people).getByRole("button", { name: "Show more agents" }),
+    );
+    expect(
+      within(people).queryByRole("button", { name: "Show more agents" }),
+    ).toBeNull();
+    expect(within(people).getByText("Showing 20 of 20 agents")).toHaveFocus();
+    expect(within(people).getAllByRole("listitem")).toHaveLength(23);
   });
 });

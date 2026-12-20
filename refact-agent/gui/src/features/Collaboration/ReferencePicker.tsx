@@ -401,6 +401,7 @@ export function ReferencePicker({
   }, [activeIndex, optionId]);
 
   const onKeyDown = (event: React.KeyboardEvent<HTMLInputElement>) => {
+    if (event.nativeEvent.isComposing) return;
     if (event.key === "ArrowDown") {
       event.preventDefault();
       if (options.length)
@@ -411,11 +412,15 @@ export function ReferencePicker({
     } else if (event.key === "Enter") {
       event.preventDefault();
       if (activeIndex >= 0) pick(options[activeIndex]);
-    } else if (event.key === "Escape") {
-      event.preventDefault();
-      event.stopPropagation();
-      close(true);
     }
+  };
+
+  // Escape closes only the picker, wherever focus sits inside it.
+  const onRootKeyDown = (event: React.KeyboardEvent<HTMLDivElement>) => {
+    if (!open || event.key !== "Escape") return;
+    event.preventDefault();
+    event.stopPropagation();
+    close(true);
   };
 
   const onBlur = (event: React.FocusEvent<HTMLDivElement>) => {
@@ -430,7 +435,12 @@ export function ReferencePicker({
 
   let index = -1;
   return (
-    <div className={styles.root} ref={rootRef} onBlur={onBlur}>
+    <div
+      className={styles.root}
+      ref={rootRef}
+      onBlur={onBlur}
+      onKeyDown={onRootKeyDown}
+    >
       <Button
         ref={buttonRef}
         type="button"
@@ -441,9 +451,10 @@ export function ReferencePicker({
         aria-expanded={open}
         aria-controls={open ? dialogId : undefined}
         disabled={disabled}
+        title="Insert reference"
         onClick={() => (open ? close(false) : setOpen(true))}
       >
-        Insert reference
+        <span className={styles.triggerLabel}>Insert reference</span>
       </Button>
       {open && (
         <div
@@ -451,6 +462,10 @@ export function ReferencePicker({
           role="dialog"
           aria-label="Insert reference"
           className={styles.popover}
+          onMouseDown={(event) => {
+            // Clicks on notes or padding keep focus in the search field.
+            if (event.target !== inputRef.current) event.preventDefault();
+          }}
         >
           <input
             ref={inputRef}

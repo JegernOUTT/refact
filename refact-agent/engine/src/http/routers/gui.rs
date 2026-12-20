@@ -6,8 +6,9 @@ use std::sync::{OnceLock, RwLock};
 
 use axum::body::{boxed, Bytes, Full};
 use axum::extract::Path;
-use axum::http::{header, HeaderMap, HeaderValue, Response, StatusCode};
+use axum::http::{header, HeaderMap, HeaderValue, Request, Response, StatusCode};
 use axum::Extension;
+use axum::middleware::Next;
 use axum::response::IntoResponse;
 use flate2::write::GzEncoder;
 use flate2::Compression;
@@ -24,10 +25,17 @@ pub const INDEX_PATH: &str = "index.html";
 pub const ASSET_PREFIX: &str = "dist/chat/";
 const CACHE_CONTROL: &str = "no-cache";
 const MIN_GZIP_BYTES: usize = 1024;
+/// The request header an asset's body depends on.
+const VARY_ENCODING: &str = "Accept-Encoding";
 const ORIGIN_CANDIDATES_PLACEHOLDER: &str =
     "/*__REFACT_ORIGIN_CANDIDATES__*/ window.__REFACT_ENGINE_ORIGIN_CANDIDATES__ || []";
 
-static GZIP_CACHE: OnceLock<RwLock<HashMap<String, Option<Bytes>>>> = OnceLock::new();
+struct CachedGzip {
+    hash: [u8; 32],
+    body: Option<Bytes>,
+}
+
+static GZIP_CACHE: OnceLock<RwLock<HashMap<String, CachedGzip>>> = OnceLock::new();
 
 pub async fn handle_gui_index(
     Extension(candidates): Extension<GuiPublicOriginCandidates>,
@@ -96,12 +104,12 @@ pub fn embedded_asset_response(
     if etag_matches(request_headers, &etag) {
         let mut response = Response::new(boxed(Full::from(Bytes::new())));
         *response.status_mut() = StatusCode::NOT_MODIFIED;
-        apply_validation_headers(response.headers_mut(), &etag);
+        apply_validation_headers(&mut response, &etag);
         return response;
     }
 
     let compressed = if accepts_gzip(request_headers) {
-        gzip_asset(embedded_path, asset.data.as_ref())
+        gzip_asset(embedded_path, &asset)
     } else {
         None
     };
@@ -116,15 +124,62 @@ pub fn embedded_asset_response(
             .headers_mut()
             .insert(header::CONTENT_ENCODING, HeaderValue::from_static("gzip"));
     }
-    apply_validation_headers(response.headers_mut(), &etag);
+    apply_validation_headers(&mut response, &etag);
     response
 }
 
-fn apply_validation_headers(headers: &mut HeaderMap, etag: &str) {
+/// Test seam for routers that serve GUI assets: the response for the asset at `embedded_path`
+/// whose bytes are read from `file`, exactly as an embedded asset is answered.
+#[cfg(any(test, feature = "test-support"))]
+pub fn file_asset_response(
+    embedded_path: &str,
+    file: &std::path::Path,
+    request_headers: &HeaderMap,
+) -> std::io::Result<Response<BoxBody>> {
+    let asset = rust_embed::utils::read_file_from_fs(file)?;
+    Ok(embedded_asset_response(
+        embedded_path,
+        asset,
+        request_headers,
+    ))
+}
+
+/// Marks a response whose body depends on `Accept-Encoding`.
+#[derive(Clone, Copy, Debug)]
+struct VariesByEncoding;
+
+/// The validator and the request header the body depends on. The mark lets
+/// [`vary_by_encoding`] keep that header in `Vary` once `CorsLayer` has rewritten it.
+fn apply_validation_headers(response: &mut Response<BoxBody>, etag: &str) {
+    let headers = response.headers_mut();
     if let Ok(value) = HeaderValue::from_str(etag) {
         headers.insert(header::ETAG, value);
     }
-    headers.insert(header::VARY, HeaderValue::from_static("Accept-Encoding"));
+    headers.insert(header::VARY, HeaderValue::from_static(VARY_ENCODING));
+    response.extensions_mut().insert(VariesByEncoding);
+}
+
+/// Middleware for the layer just outside `CorsLayer`. tower-http 0.4's `CorsLayer` replaces the
+/// `Vary` a handler set with its own names (`Origin` and the preflight request headers), so a
+/// cache could answer with an asset in an encoding the client never accepted. This puts
+/// `Accept-Encoding` back on every marked asset response, 200 and 304 alike, keeping the names
+/// CORS set. Other responses pass through unchanged.
+pub async fn vary_by_encoding<B>(request: Request<B>, next: Next<B>) -> Response<BoxBody> {
+    let mut response = next.run(request).await;
+    if response.extensions().get::<VariesByEncoding>().is_some() {
+        let headers = response.headers_mut();
+        let listed = headers
+            .get_all(header::VARY)
+            .iter()
+            .filter_map(|value| value.to_str().ok())
+            .flat_map(|value| value.split(','))
+            .map(str::trim)
+            .any(|name| name == "*" || name.eq_ignore_ascii_case(VARY_ENCODING));
+        if !listed {
+            headers.append(header::VARY, HeaderValue::from_static(VARY_ENCODING));
+        }
+    }
+    response
 }
 
 fn asset_etag(asset: &EmbeddedFile) -> String {
@@ -169,18 +224,22 @@ fn accepts_gzip(request_headers: &HeaderMap) -> bool {
         })
 }
 
-fn gzip_cache() -> &'static RwLock<HashMap<String, Option<Bytes>>> {
+fn gzip_cache() -> &'static RwLock<HashMap<String, CachedGzip>> {
     GZIP_CACHE.get_or_init(|| RwLock::new(HashMap::new()))
 }
 
-fn gzip_asset(embedded_path: &str, data: &[u8]) -> Option<Bytes> {
+fn gzip_asset(embedded_path: &str, asset: &EmbeddedFile) -> Option<Bytes> {
+    let data = asset.data.as_ref();
     if data.len() < MIN_GZIP_BYTES {
         return None;
     }
 
+    let hash = asset.metadata.sha256_hash();
     if let Ok(cache) = gzip_cache().read() {
         if let Some(cached) = cache.get(embedded_path) {
-            return cached.clone();
+            if cached.hash == hash {
+                return cached.body.clone();
+            }
         }
     }
 
@@ -193,7 +252,13 @@ fn gzip_asset(embedded_path: &str, data: &[u8]) -> Option<Bytes> {
         .map(Bytes::from);
 
     if let Ok(mut cache) = gzip_cache().write() {
-        cache.insert(embedded_path.to_string(), compressed.clone());
+        cache.insert(
+            embedded_path.to_string(),
+            CachedGzip {
+                hash,
+                body: compressed.clone(),
+            },
+        );
     }
     compressed
 }
@@ -311,6 +376,33 @@ mod tests {
             .expect("an embedded text asset is required to verify asset negotiation")
     }
 
+    #[tokio::test]
+    async fn gzip_serves_new_bytes_when_an_asset_is_republished_at_the_same_path() {
+        use std::io::Read;
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("bundle.js");
+        let mut headers = headers_with(header::ACCEPT_ENCODING, "gzip");
+        for version in ["previous", "current", "previous"] {
+            let content = format!("const version = '{version}';\n").repeat(100);
+            std::fs::write(&path, &content).unwrap();
+            let asset = rust_embed::utils::read_file_from_fs(&path).unwrap();
+            let response = embedded_asset_response("dist/test/republished.js", asset, &headers);
+            assert_eq!(response.status(), StatusCode::OK);
+            assert_eq!(response.headers()[header::CONTENT_ENCODING], "gzip");
+            headers.insert(
+                header::IF_NONE_MATCH,
+                response.headers()[header::ETAG].clone(),
+            );
+            let body = hyper::body::to_bytes(response.into_body()).await.unwrap();
+            let mut decoded = String::new();
+            flate2::read::GzDecoder::new(body.as_ref())
+                .read_to_string(&mut decoded)
+                .unwrap();
+            assert_eq!(decoded, content);
+        }
+    }
+
     #[test]
     fn embedded_asset_response_negotiates_gzip_and_revalidation() {
         let path = largest_embedded_text_asset();
@@ -338,7 +430,7 @@ mod tests {
         );
 
         let compressed = ChatGuiAsset::get(&path)
-            .and_then(|asset| gzip_asset(&path, asset.data.as_ref()))
+            .and_then(|asset| gzip_asset(&path, &asset))
             .expect("text asset compresses");
         assert!(compressed.len() < raw_len);
 

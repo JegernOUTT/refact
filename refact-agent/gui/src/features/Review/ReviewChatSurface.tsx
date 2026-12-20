@@ -23,6 +23,7 @@ import {
 import { canSubscribe } from "../../services/refact/eventBus/account";
 import { useBusConnection } from "../../services/refact/eventBus/store";
 import { useAppSelector } from "../../hooks";
+import { isLocalDraftChatId } from "../Chat/Thread/draftSettings";
 import {
   selectRuntimeById,
   selectThreadModeById,
@@ -76,9 +77,10 @@ export function ReviewChatSurface({
   );
   const { status } = useBusConnection();
   const targetBlocked = useReviewNativeTargetBlocked();
-  const reviewQuery = useGetReviewByChatQuery({ chatId });
+  const skip = isLocalDraftChatId(chatId);
+  const reviewQuery = useGetReviewByChatQuery({ chatId }, { skip });
   const mode = useAppSelector((state) => selectThreadModeById(state, chatId));
-  const stackQuery = useGetReviewStackByChatQuery({ chatId });
+  const stackQuery = useGetReviewStackByChatQuery({ chatId }, { skip });
   const stack =
     stackQuery.data?.owner_chat_id === chatId ? stackQuery.data : null;
   const stackCut = stackQuery.data === null ? null : stack ?? undefined;

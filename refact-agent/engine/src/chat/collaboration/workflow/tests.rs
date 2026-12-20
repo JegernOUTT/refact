@@ -5,7 +5,7 @@
 use serde_json::{json, Value};
 
 use super::super::types::{
-    Actor, Agent, Anchor, Approval, Decision, Question, Reply, Run, Snapshot, Thread,
+    Actor, Agent, Anchor, Approval, Assignment, Decision, Question, Reply, Run, Snapshot, Thread,
     DECISION_ACCEPTED, DECISION_PROPOSED, DECISION_REJECTED, DECISION_SUPERSEDED,
 };
 use super::ballot::{self, BallotWait, TeamBallot};
@@ -1536,6 +1536,234 @@ fn records_created_in_an_anchored_discussion_point_the_inbox_there() {
     let mut malformed = propose_cmd("p-1", "Pin rev-3", json!(["r-9"]), "thread");
     malformed["anchor"] = json!("chart");
     rejected(&mut snap, &alice(), malformed, "`anchor` must be an object");
+}
+
+/// Bodies of the replies `author` has in `thread_id`, oldest first.
+fn bodies<'a>(snap: &'a Snapshot, thread_id: &str, author: &Actor) -> Vec<&'a str> {
+    snap.thread(thread_id)
+        .expect("thread exists")
+        .replies
+        .iter()
+        .filter(|reply| reply.author == *author)
+        .map(|reply| reply.body.as_str())
+        .collect()
+}
+
+#[test]
+fn an_agent_answer_is_published_once_in_its_assignment_discussion() {
+    let mut snap = snapshot();
+    let id = assign(
+        &mut snap,
+        &alice(),
+        "a-1",
+        "agent-fern",
+        ASSIGNMENT_KIND_REVIEW,
+    );
+    let impostor = Actor::user("agent-fern", "fern-27");
+    let hijack = respond_cmd(&id, ASSIGNMENT_REPLIED, Some("hijack"));
+    rejected(&mut snap, &impostor, hijack.clone(), "only fern-27");
+    rejected(&mut snap, &bob(), hijack, "only fern-27");
+    let blank = respond_cmd(&id, ASSIGNMENT_REPLIED, Some("  "));
+    rejected(&mut snap, &fern(), blank, "needs a `body`");
+
+    // Mail's default answer finishes a pending assignment with its text.
+    let done = ok(
+        &mut snap,
+        &fern(),
+        respond_cmd(&id, ASSIGNMENT_DONE, Some("LGTM, one nit")),
+    );
+    assert_eq!(snap.assignments[0].status, ASSIGNMENT_DONE);
+    assert_eq!(snap.assignments[0].reply.as_deref(), Some("LGTM, one nit"));
+    assert_eq!(recipients(&done), vec!["u-alice"]);
+    assert_eq!(done[0].1.thread_id.as_deref(), Some("t-1"));
+    let published = snap.threads[0].replies.last().unwrap();
+    assert_eq!(published.author, fern());
+    assert_eq!(published.body, "LGTM, one nit");
+    assert_eq!((published.run_id.as_deref(), published.ask), (None, None));
+    assert_eq!(bodies(&snap, "t-2", &fern()), Vec::<&str>::new());
+    let terminal = respond_cmd(&id, ASSIGNMENT_DONE, Some("LGTM, one nit"));
+    rejected(&mut snap, &fern(), terminal, "is done");
+
+    // No body, no reply; the same answer again is the same reply; a new one is new.
+    let request = assign(
+        &mut snap,
+        &alice(),
+        "a-2",
+        "agent-fern",
+        ASSIGNMENT_KIND_REQUEST,
+    );
+    let count = snap.threads[0].replies.len();
+    ok(
+        &mut snap,
+        &fern(),
+        respond_cmd(&request, ASSIGNMENT_ACCEPTED, None),
+    );
+    assert_eq!(snap.threads[0].replies.len(), count);
+    let answer = respond_cmd(&request, ASSIGNMENT_REPLIED, Some("Checkpoint 4"));
+    let first = ok(&mut snap, &fern(), answer.clone());
+    let again = ok(&mut snap, &fern(), answer);
+    assert_eq!(first[0].1.id, again[0].1.id);
+    assert_eq!(snap.threads[0].replies.len(), count + 1);
+    let changed = respond_cmd(&request, ASSIGNMENT_REPLIED, Some("Checkpoint 5"));
+    ok(&mut snap, &fern(), changed);
+    let replies = &snap.threads[0].replies[count..];
+    let answers: Vec<&str> = replies.iter().map(|reply| reply.body.as_str()).collect();
+    assert_eq!(answers, ["Checkpoint 4", "Checkpoint 5"]);
+    assert_ne!(replies[0].id, replies[1].id);
+}
+
+#[test]
+fn an_agent_response_is_not_published_after_the_requester_loses_access() {
+    let mut snap = snapshot();
+    let id = assign(
+        &mut snap,
+        &alice(),
+        "handoff",
+        "agent-fern",
+        ASSIGNMENT_KIND_HANDOFF,
+    );
+    snap.members.retain(|member| member.id != alice().id);
+    rejected(
+        &mut snap,
+        &fern(),
+        respond_cmd(&id, ASSIGNMENT_DONE, Some("Review complete")),
+        "no longer has access",
+    );
+}
+
+#[test]
+fn only_agents_answering_by_mail_finish_pending_or_decline_accepted_work() {
+    let mut snap = snapshot();
+    let to_bob = assign(&mut snap, &alice(), "a-1", "u-bob", ASSIGNMENT_KIND_REVIEW);
+    let finish = respond_cmd(&to_bob, ASSIGNMENT_DONE, Some("Done"));
+    rejected(&mut snap, &bob(), finish, "cannot become done");
+    ok(
+        &mut snap,
+        &bob(),
+        respond_cmd(&to_bob, ASSIGNMENT_ACCEPTED, None),
+    );
+    let decline = respond_cmd(&to_bob, ASSIGNMENT_DECLINED, Some("No"));
+    rejected(&mut snap, &bob(), decline, "cannot become declined");
+    ok(
+        &mut snap,
+        &bob(),
+        respond_cmd(&to_bob, ASSIGNMENT_REPLIED, Some("Halfway")),
+    );
+    assert_eq!(
+        bodies(&snap, "t-1", &bob()),
+        Vec::<&str>::new(),
+        "a person's answer stays on the assignment"
+    );
+
+    let to_fern = assign(
+        &mut snap,
+        &alice(),
+        "a-2",
+        "agent-fern",
+        ASSIGNMENT_KIND_REVIEW,
+    );
+    ok(
+        &mut snap,
+        &fern(),
+        respond_cmd(&to_fern, ASSIGNMENT_ACCEPTED, Some("On it")),
+    );
+    let declined = ok(
+        &mut snap,
+        &fern(),
+        respond_cmd(&to_fern, ASSIGNMENT_DECLINED, Some("Out of scope")),
+    );
+    assert_eq!(snap.assignments[1].status, ASSIGNMENT_DECLINED);
+    assert!(
+        declined[0].1.title.contains("fern-27 declined your review"),
+        "{}",
+        declined[0].1.title
+    );
+    assert_eq!(
+        bodies(&snap, "t-1", &fern()),
+        [
+            "Checkpoint 4 is the latest restart",
+            "On it",
+            "Out of scope"
+        ]
+    );
+}
+
+#[test]
+fn assignments_answer_in_the_exact_discussion_they_name_and_never_guess_one() {
+    let mut snap = snapshot_with_chart_thread();
+    let mut cmd = assign_cmd("a-1", "agent-fern", ASSIGNMENT_KIND_REVIEW);
+    cmd["anchor"] = json!(chart_anchor());
+    ok(&mut snap, &alice(), cmd.clone());
+    assert_eq!(snap.assignments[0].anchor, Some(chart_anchor()));
+    assert!(
+        ok(&mut snap, &alice(), cmd).is_empty(),
+        "a retry is a no-op"
+    );
+    let unanchored = assign_cmd("a-1", "agent-fern", ASSIGNMENT_KIND_REVIEW);
+    rejected(&mut snap, &alice(), unanchored, "already used");
+    let mut other = chart_anchor();
+    other.selection = "series=train;x=4".to_string();
+    let mut unknown = assign_cmd("a-2", "agent-fern", ASSIGNMENT_KIND_REVIEW);
+    unknown["anchor"] = json!(other);
+    rejected(
+        &mut snap,
+        &alice(),
+        unknown,
+        "no discussion with that `anchor`",
+    );
+
+    let id = snap.assignments[0].id.clone();
+    let answer = respond_cmd(&id, ASSIGNMENT_REPLIED, Some("The jump is the restart"));
+    let deliveries = ok(&mut snap, &fern(), answer);
+    assert_eq!(deliveries[0].1.thread_id.as_deref(), Some("t-chart"));
+    assert_eq!(
+        bodies(&snap, "t-chart", &fern()),
+        ["The jump is the restart"]
+    );
+    assert_eq!(
+        bodies(&snap, "t-1", &fern()),
+        ["Checkpoint 4 is the latest restart"]
+    );
+
+    // Without an anchor, and for assignments stored before anchors, the
+    // plain discussion answers even though a typed one is listed first.
+    let legacy: Assignment = serde_json::from_value(json!({
+        "id": "asg_legacy",
+        "message_id": "m-1",
+        "body": "Review the restart",
+        "author": alice(),
+        "assignee": fern(),
+        "kind": "review",
+        "status": "pending",
+        "created_at_ms": 1,
+        "reply": null,
+    }))
+    .unwrap();
+    assert_eq!(legacy.anchor, None);
+    snap.assignments.push(legacy);
+    let done = respond_cmd("asg_legacy", ASSIGNMENT_DONE, Some("Reviewed"));
+    let deliveries = ok(&mut snap, &fern(), done);
+    assert_eq!(deliveries[0].1.thread_id.as_deref(), Some("t-1"));
+    assert_eq!(bodies(&snap, "t-1", &fern()).last(), Some(&"Reviewed"));
+    assert_eq!(bodies(&snap, "t-chart", &fern()).len(), 1);
+
+    // A message with only a typed discussion has no plain one to guess.
+    snap.threads.retain(|thread| thread.id != "t-1");
+    let to_bob = ok(
+        &mut snap,
+        &alice(),
+        assign_cmd("a-3", "u-bob", ASSIGNMENT_KIND_REQUEST),
+    );
+    assert_eq!(to_bob[0].1.thread_id, None);
+    let to_fern = assign(
+        &mut snap,
+        &alice(),
+        "a-4",
+        "agent-fern",
+        ASSIGNMENT_KIND_REQUEST,
+    );
+    let lost = respond_cmd(&to_fern, ASSIGNMENT_REPLIED, Some("Where does this go?"));
+    rejected(&mut snap, &fern(), lost, "discussion of request");
 }
 
 // ------------------------------------------------------------------ ballots

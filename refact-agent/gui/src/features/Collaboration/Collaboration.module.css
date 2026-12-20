@@ -11,13 +11,19 @@
   background: var(--rf-surface-glass);
 }
 
+/* Covers the transcript: the overlay tone is laid over the solid app
+   background, so no host or theme shows the transcript through it. */
 .takeover {
   position: absolute;
   z-index: var(--rf-z-overlay);
   display: flex;
   flex-direction: column;
   min-height: 0;
-  background: var(--rf-surface-overlay);
+  background-color: var(--rf-bg);
+  background-image: linear-gradient(
+    var(--rf-surface-overlay),
+    var(--rf-surface-overlay)
+  );
   inset: 0;
 }
 
@@ -25,6 +31,15 @@
   .side {
     background: var(--rf-surface-1);
   }
+}
+
+.pending {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  gap: var(--rf-space-3);
+  padding: var(--rf-space-2);
+  overflow: auto;
 }
 
 .teamEntry {

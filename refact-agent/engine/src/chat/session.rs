@@ -567,7 +567,7 @@ impl SessionStore {
             .collect()
     }
 
-    fn access_binding(
+    pub(crate) fn access_binding(
         &self,
         id: &str,
         session: &Arc<AMutex<ChatSession>>,

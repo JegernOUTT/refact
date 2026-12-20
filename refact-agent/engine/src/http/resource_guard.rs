@@ -191,8 +191,26 @@ pub async fn project_chat(
     root: &Path,
     chat_id: &str,
 ) -> Result<ResourceChoice, StatusCode> {
+    resolve_chat(Inventory::default(), app, root, chat_id).await
+}
+
+/// Read-only list projection: a live owner masks disk even if its access
+/// binding is not yet published. Never wait for the chat's session lock.
+pub(crate) async fn listed_chat(
+    app: &AppState,
+    root: &Path,
+    chat_id: &str,
+) -> Result<ResourceChoice, StatusCode> {
+    resolve_chat(Inventory::for_list(), app, root, chat_id).await
+}
+
+async fn resolve_chat(
+    mut inventory: Inventory,
+    app: &AppState,
+    root: &Path,
+    chat_id: &str,
+) -> Result<ResourceChoice, StatusCode> {
     let key = ResourceKey::Chat(ResourceId::new(chat_id).ok_or(DENIED)?);
-    let mut inventory = Inventory::default();
     inventory.resolve(app, root, key).await?;
     let key = inventory.key_for(chat_id).ok_or(DENIED)?;
     inventory.choices.get(key).cloned().ok_or(DENIED)

@@ -1,3 +1,5 @@
+import { readFileSync } from "node:fs";
+import { join } from "node:path";
 import type { ComponentProps } from "react";
 import { act } from "react-dom/test-utils";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
@@ -596,6 +598,64 @@ describe("ReferencePicker", () => {
     expect(
       screen.getByRole("option", { name: /^Message 2 \(assistant\)/ }),
     ).toBeVisible();
+  });
+
+  it("closes on Escape from the trigger without reaching the surrounding pane", async () => {
+    const outer = vi.fn<(key: string) => void>();
+    const store = setUpStore();
+    store.dispatch(applyChatEvent(chatSnapshot()));
+    const { user } = render(
+      <div onKeyDown={(event) => outer(event.key)}>
+        <ReferencePicker
+          snapshot={snapshot()}
+          chatId={CHAT}
+          messageId="m-1"
+          onPick={vi.fn()}
+        />
+      </div>,
+      { store },
+    );
+    await openPicker(user);
+    await user.keyboard("{Shift>}{Tab}{/Shift}");
+    const trigger = screen.getByRole("button", { name: "Insert reference" });
+    expect(trigger).toHaveFocus();
+    expect(screen.getByRole("dialog")).toBeInTheDocument();
+    await user.keyboard("{Escape}");
+    expect(screen.queryByRole("dialog")).toBeNull();
+    expect(trigger).toHaveFocus();
+    expect(outer).not.toHaveBeenCalledWith("Escape");
+  });
+
+  it("keeps focus in the search field when the dialog body is clicked", async () => {
+    const { user, onPick } = setup();
+    const dialog = await openPicker(user);
+    const search = screen.getByRole("combobox", { name: "Search references" });
+    await user.click(
+      within(dialog).getByText(/Inserts a link into your draft/),
+    );
+    expect(search).toHaveFocus();
+    expect(screen.getByRole("dialog")).toBeInTheDocument();
+    expect(onPick).not.toHaveBeenCalled();
+  });
+
+  it("fits its container and uses readable type tokens", () => {
+    const source = readFileSync(
+      join(
+        process.cwd(),
+        "src/features/Collaboration/ReferencePicker.module.css",
+      ),
+      "utf8",
+    );
+    const popover = source.slice(
+      source.indexOf("\n.popover {"),
+      source.indexOf("}", source.indexOf("\n.popover {")),
+    );
+    // Sized by the thread pane, not the viewport, so it never overflows it.
+    expect(popover).toContain("calc(100cqi - 2 * var(--rf-space-3))");
+    expect(popover).toContain("var(--reference-picker-room");
+    expect(popover).not.toContain("100vw");
+    expect(source).not.toMatch(/font-size:\s*[\d.]+em/);
+    expect(source).not.toMatch(/font-weight:\s*\d/);
   });
 
   it("cannot be opened while disabled", () => {

@@ -6,7 +6,7 @@
 
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock, Weak};
 use std::time::{Duration, Instant};
 
 use crate::app_state::AppState;
@@ -180,8 +180,15 @@ pub fn rows_from_catalog(
     listed
 }
 
-fn cache() -> &'static Mutex<HashMap<PathBuf, (Instant, Arc<Vec<Listed>>)>> {
-    static CACHE: OnceLock<Mutex<HashMap<PathBuf, (Instant, Arc<Vec<Listed>>)>>> = OnceLock::new();
+struct CachedRows {
+    at: Instant,
+    sessions: Weak<crate::coordination::catalog_cache::SessionPublications>,
+    revision: u64,
+    rows: Arc<Vec<Listed>>,
+}
+
+fn cache() -> &'static Mutex<HashMap<PathBuf, CachedRows>> {
+    static CACHE: OnceLock<Mutex<HashMap<PathBuf, CachedRows>>> = OnceLock::new();
     CACHE.get_or_init(Default::default)
 }
 
@@ -211,13 +218,18 @@ async fn loaded_excluded(app: &AppState) -> HashSet<String> {
 
 /// The directory rows of the project at `root`, with aliases, reused for [`CACHE_TTL`].
 pub async fn rows(app: &AppState, root: &Path) -> Result<Arc<Vec<Listed>>, String> {
-    if let Some((at, rows)) = cache()
+    let sessions = Arc::downgrade(&app.chat.sessions.1);
+    let revision = app.chat.sessions.access_revision();
+    if let Some(cached) = cache()
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner())
         .get(root)
     {
-        if at.elapsed() < CACHE_TTL {
-            return Ok(rows.clone());
+        if cached.revision == revision
+            && cached.sessions.ptr_eq(&sessions)
+            && cached.at.elapsed() < CACHE_TTL
+        {
+            return Ok(cached.rows.clone());
         }
     }
     let catalog = crate::coordination::catalog::build_catalog(
@@ -255,6 +267,14 @@ pub async fn rows(app: &AppState, root: &Path) -> Result<Arc<Vec<Listed>>, Strin
     cache()
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner())
-        .insert(root.to_path_buf(), (Instant::now(), listed.clone()));
+        .insert(
+            root.to_path_buf(),
+            CachedRows {
+                at: Instant::now(),
+                sessions,
+                revision,
+                rows: listed.clone(),
+            },
+        );
     Ok(listed)
 }

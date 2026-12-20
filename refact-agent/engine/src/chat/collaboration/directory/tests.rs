@@ -1108,6 +1108,7 @@ async fn an_assignment_to_an_agent_is_sent_once_and_attributed_to_its_author() {
     let assignment = Assignment {
         id: "asg-collab-1".into(),
         message_id: "msg-1".into(),
+        anchor: None,
         body: "Review the loader change".into(),
         author: Actor::user("acct-alice", "Alice"),
         assignee: Actor::agent("chat-b", "wren-04"),
@@ -1145,6 +1146,259 @@ async fn an_assignment_to_an_agent_is_sent_once_and_attributed_to_its_author() {
         &records[0].destination,
         Some(MailDestination::Assignment { assignment_id, .. }) if assignment_id == "asg-collab-1"
     ));
+}
+
+/// An assignment on `MESSAGE` from `owner` of chat-a to agent chat-b about the previewed
+/// `anchor()`, committed by the real workflow exactly as the store commits it.
+async fn stored_assignment(app: &AppState, owner: &Actor) -> Assignment {
+    let owner = owner.clone();
+    with_store(app, move |db| {
+        let ctx = Ctx {
+            chat_id: "chat-a".into(),
+            actor: owner.clone(),
+            cmd: json!({"type": "assign", "request_id": "assign", "message_id": MESSAGE,
+                        "body": "Review the loader change", "assignee_id": "chat-b",
+                        "kind": "review", "anchor": anchor()}),
+            roster: Roster {
+                members: vec![owner],
+                agents: vec![Agent {
+                    id: "chat-b".into(),
+                    name: "chat-b".into(),
+                    kind: ACTOR_AGENT.into(),
+                    status: "idle".into(),
+                    ..Default::default()
+                }],
+            },
+            validated: Some(MESSAGE.into()),
+            frozen: None,
+            reaction_digest: None,
+            now: crate::chat::collaboration::runner::now_ms(),
+            workflow: crate::chat::collaboration::workflow::apply,
+        };
+        db.with(|conn| execute(conn, &ctx))?
+            .post
+            .into_iter()
+            .find_map(|post| match post {
+                Post::Dispatch {
+                    assignment, ..
+                } => Some(assignment),
+                _ => None,
+            })
+            .ok_or_else(|| "the assignment was not dispatched".to_owned())
+    })
+    .await
+}
+
+/// `(author kind, body)` of every reply in the only discussion of chat-a.
+async fn discussion(app: &AppState, owner: &Actor) -> (Thread, Vec<(String, String)>) {
+    let snapshot = crate::chat::collaboration::snapshot(app, "chat-a", owner)
+        .await
+        .unwrap();
+    assert_eq!(snapshot.threads.len(), 1, "{:?}", snapshot.threads);
+    let thread = snapshot.threads[0].clone();
+    let replies = thread
+        .replies
+        .iter()
+        .map(|reply| (reply.author.kind.clone(), reply.body.clone()))
+        .collect();
+    (thread, replies)
+}
+
+#[tokio::test]
+async fn an_agent_answer_to_an_assignment_is_published_once_in_its_typed_discussion() {
+    let (app, _dir, root) = app_with_project().await;
+    let source = project_chat(&app, "chat-a", &root, |_| {}).await;
+    let reviewer = project_chat(&app, "chat-b", &root, |_| {}).await;
+    let owner = crate::chat::collaboration::http::local_owner();
+    let assignment = stored_assignment(&app, &owner).await;
+    dispatch_assignment(&app, "chat-a", assignment.clone())
+        .await
+        .unwrap();
+    let landed = mail_in(&reviewer).await;
+    assert_eq!(landed.len(), 1, "{landed:?}");
+    assert!(
+        landed[0].contains(&format!(
+            "about code message:{MESSAGE}/code-0:abc123 at revision r3 (selection: L10-L20)"
+        )),
+        "the previewed anchor is sent: {}",
+        landed[0]
+    );
+    let mail_id = crate::chat::mail::all(&root).await.unwrap()[0].id.clone();
+
+    // Mail's default answer completes the assignment and is its reply in the typed thread.
+    let answered = answer(
+        &app,
+        &MailSender::chat("chat-b"),
+        &mail_id,
+        None,
+        "Looks right",
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        answered.returned_to.as_deref(),
+        Some("assignment"),
+        "{}",
+        answered.text()
+    );
+    let snapshot = crate::chat::collaboration::snapshot(&app, "chat-a", &owner)
+        .await
+        .unwrap();
+    assert_eq!(snapshot.assignments[0].status, "done");
+    assert_eq!(
+        snapshot.assignments[0].reply.as_deref(),
+        Some("Looks right")
+    );
+    let (thread, replies) = discussion(&app, &owner).await;
+    assert_eq!(thread.anchor, assignment.anchor);
+    assert_eq!(replies, [("agent".to_owned(), "Looks right".to_owned())]);
+    assert_eq!(thread.replies[0].author.id, "chat-b");
+
+    // Answering again publishes nothing more, and the source chat is never woken.
+    let again = answer(
+        &app,
+        &MailSender::chat("chat-b"),
+        &mail_id,
+        None,
+        "Looks right",
+    )
+    .await
+    .unwrap_err();
+    assert!(again.contains("already done"), "{again}");
+    assert_eq!(discussion(&app, &owner).await.1.len(), 1);
+    assert!(mail_in(&source).await.is_empty());
+    assert!(!woken(&source).await, "the source chat is not woken");
+}
+
+#[tokio::test]
+async fn an_oversized_assignment_answer_does_not_close_mail_or_prevent_a_shorter_answer() {
+    use crate::chat::collaboration::workflow::MAX_BODY_CHARS;
+
+    let (app, _dir, root) = app_with_project().await;
+    project_chat(&app, "chat-a", &root, |_| {}).await;
+    project_chat(&app, "chat-b", &root, |_| {}).await;
+    let owner = crate::chat::collaboration::http::local_owner();
+    let assignment = stored_assignment(&app, &owner).await;
+    dispatch_assignment(&app, "chat-a", assignment)
+        .await
+        .unwrap();
+    let id = crate::chat::mail::all(&root).await.unwrap()[0].id.clone();
+    let sender = MailSender::chat("chat-b");
+    let body = "ä".repeat(MAX_BODY_CHARS);
+    let refused = answer(&app, &sender, &id, None, &format!("{body}!"))
+        .await
+        .unwrap_err();
+    assert!(refused.contains(&MAX_BODY_CHARS.to_string()), "{refused}");
+    let record = crate::chat::mail::get(&root, &id).await.unwrap().unwrap();
+    assert_eq!(record.status, MailStatus::Open);
+    assert!(record.reply.is_none());
+    assert!(discussion(&app, &owner).await.1.is_empty());
+
+    let sent = answer(&app, &sender, &id, None, &body).await.unwrap();
+    assert_eq!(sent.returned_to.as_deref(), Some("assignment"));
+    assert_eq!(discussion(&app, &owner).await.1, [("agent".into(), body)]);
+}
+
+async fn recorded_assignment(app: &AppState, root: &Path, owner: &Actor) -> String {
+    project_chat(app, "chat-a", root, |_| {}).await;
+    project_chat(app, "chat-b", root, |_| {}).await;
+    let assignment = stored_assignment(app, owner).await;
+    dispatch_assignment(app, "chat-a", assignment)
+        .await
+        .unwrap();
+    let mail_id = crate::chat::mail::all(root).await.unwrap()[0].id.clone();
+    assert!(discussion(app, owner).await.1.is_empty());
+    // The answer reached the mail, but recording it on the assignment did not happen.
+    crate::chat::mail::answer(
+        root,
+        &mail_id,
+        MailStatus::Done,
+        Some("Recorded answer".into()),
+        Some("chat-b".into()),
+        |_| Ok(()),
+    )
+    .await
+    .unwrap();
+    mail_id
+}
+
+#[tokio::test]
+async fn opening_the_discussion_recovers_its_stored_assignment_answer_once_without_another_turn() {
+    let (app, _dir, root) = app_with_project().await;
+    let owner = crate::chat::collaboration::http::local_owner();
+    recorded_assignment(&app, &root, &owner).await;
+    let snapshot = crate::chat::collaboration::snapshot(&app, "chat-a", &owner)
+        .await
+        .unwrap();
+    assert_eq!(snapshot.assignments[0].status, "done");
+    assert_eq!(
+        snapshot.assignments[0].reply.as_deref(),
+        Some("Recorded answer")
+    );
+    let thread = &snapshot.threads[0];
+    assert_eq!(thread.replies.len(), 1);
+    assert_eq!(thread.replies[0].author.id, "chat-b");
+    assert_eq!(thread.replies[0].body, "Recorded answer");
+    assert_eq!(discussion(&app, &owner).await.0, *thread);
+}
+
+#[tokio::test]
+async fn an_assignment_answer_kept_only_on_its_mail_is_recorded_when_answered_again() {
+    let (app, _dir, root) = app_with_project().await;
+    let owner = crate::chat::collaboration::http::local_owner();
+    let mail_id = recorded_assignment(&app, &root, &owner).await;
+
+    let recovered = answer(
+        &app,
+        &MailSender::chat("chat-b"),
+        &mail_id,
+        Some("done"),
+        "Another text",
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        recovered.returned_to.as_deref(),
+        Some("assignment"),
+        "{}",
+        recovered.text()
+    );
+    assert!(recovered.text().contains("earlier recorded answer"));
+    assert_eq!(
+        discussion(&app, &owner).await.1,
+        [("agent".to_owned(), "Recorded answer".to_owned())],
+        "the recorded answer is the answer"
+    );
+    let again = answer(
+        &app,
+        &MailSender::chat("chat-b"),
+        &mail_id,
+        Some("done"),
+        "Recorded answer",
+    )
+    .await
+    .unwrap_err();
+    assert!(again.contains("already done"), "{again}");
+    assert_eq!(discussion(&app, &owner).await.1.len(), 1);
+}
+
+#[tokio::test]
+async fn a_new_chat_and_a_replaced_session_are_visible_without_expiring_the_directory() {
+    let (app, _dir, root) = app_with_project().await;
+    let viewer = Actor::agent("chat-a", "self");
+    project_chat(&app, "chat-a", &root, |_| {}).await;
+    assert!(agents(&app, "chat-a", &viewer).await.is_empty());
+    project_chat(&app, "chat-b", &root, |_| {}).await;
+    let listed = agents(&app, "chat-a", &viewer).await;
+    assert!(
+        listed.iter().any(|agent| agent.id == "chat-b"),
+        "{listed:?}"
+    );
+    project_chat(&app, "chat-b", &root, |s| s.thread.mode = "buddy".into()).await;
+    assert!(!agents(&app, "chat-a", &viewer)
+        .await
+        .iter()
+        .any(|agent| agent.id == "chat-b"));
 }
 
 #[tokio::test]

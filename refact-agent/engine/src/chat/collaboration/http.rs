@@ -68,6 +68,8 @@ const DECISION_KEY_PREFIX: &str = "collaboration-decision";
 /// Upper bound on reusing a cached access computation whose recorded sources did not change.
 const CACHE_TTL: Duration = Duration::from_secs(10);
 const CACHE_ENTRIES: usize = 256;
+/// Chats whose access is checked at once while reading an inbox.
+const INBOX_ACCESS_BATCH: usize = 8;
 
 #[derive(Debug, PartialEq)]
 pub struct ApiError {
@@ -404,15 +406,72 @@ async fn read_inbox(
     let identity = identity_of(identity)?;
     let actor = actor_for(&identity)?;
     let roots = request_roots(app, &identity).await;
-    let allowed = chats_for(app, &identity.caller, &roots)
-        .await
-        .map_err(|_| ApiError::unavailable("chat access could not be read"))?;
+    let allowed = readable_inbox_chats(app, &identity.caller, &actor, &roots).await?;
     let items = super::inbox(app, &actor, &allowed)
         .await
         .map_err(store_error)?;
     Ok(InboxResponse {
         items,
     })
+}
+
+/// The chats of the caller's own inbox rows that the caller may open now. Only the chats of the
+/// rows the inbox scans are checked, newest first and only until their items fill the inbox, each
+/// the way a request for that chat is. The project's other chats and tasks are never read: on a
+/// large project that took longer than a client waits, even for an empty inbox.
+async fn readable_inbox_chats(
+    app: &AppState,
+    caller: &Caller,
+    actor: &Actor,
+    roots: &[PathBuf],
+) -> Result<HashSet<String>, ApiError> {
+    if *caller == Caller::Unauthenticated || roots.is_empty() {
+        return Ok(HashSet::new());
+    }
+    let rows = super::store::inbox_chats(app, actor)
+        .await
+        .map_err(store_error)?;
+    let mut decided = HashMap::new();
+    loop {
+        let next = super::store::inbox_chats_to_check(&rows, &decided, INBOX_ACCESS_BATCH);
+        if next.is_empty() {
+            break;
+        }
+        let readable = futures::future::try_join_all(
+            next.iter()
+                .map(|chat_id| may_open(app, caller, roots, chat_id)),
+        )
+        .await
+        .map_err(|_| ApiError::unavailable("chat access could not be read"))?;
+        decided.extend(next.into_iter().zip(readable));
+    }
+    Ok(decided
+        .into_iter()
+        .filter_map(|(chat_id, readable)| readable.then_some(chat_id))
+        .collect())
+}
+
+/// Whether `caller` may open `chat_id` now, decided the way a request for the chat is: the chat
+/// must belong to one of `roots` (a missing or deleted chat belongs to none) and the root chat or
+/// task governing it must admit the caller under the caller's current grant.
+async fn may_open(
+    app: &AppState,
+    caller: &Caller,
+    roots: &[PathBuf],
+    chat_id: &str,
+) -> Result<bool, StatusCode> {
+    for root in roots {
+        let choice = match resource_guard::listed_chat(app, root, chat_id).await {
+            Ok(choice) => choice,
+            Err(StatusCode::FORBIDDEN) => continue,
+            Err(status) => return Err(status),
+        };
+        let allowed = resource_guard::readers(&choice, root, std::slice::from_ref(caller)).await?;
+        if allowed.first() == Some(&true) {
+            return Ok(true);
+        }
+    }
+    Ok(false)
 }
 
 /// Whether the caller may write project knowledge, by the policy of the knowledge write route.
@@ -929,6 +988,7 @@ mod tests {
     use tempfile::TempDir;
 
     use super::*;
+    use crate::chat::collaboration::types::InboxItem;
     use crate::event_bus_core::grant_store::GrantStore;
     use crate::event_bus_core::project_access::ProjectAccess;
 
@@ -1017,16 +1077,45 @@ mod tests {
         }
 
         fn save(&self, id: &str, owner: Option<&str>) {
-            let dir = self.root.join(".refact/trajectories");
+            self.save_in(".refact/trajectories", id, owner, None);
+        }
+
+        /// Saves chat `id` in `dir` of the project. Its `root` chat, or the task whose
+        /// trajectories hold it, governs access to it.
+        fn save_in(&self, dir: &str, id: &str, owner: Option<&str>, root: Option<&str>) {
+            let dir = self.root.join(dir);
             fs::create_dir_all(&dir).unwrap();
-            let data = json!({"id":id, "title":format!("Title {id}"), "created_by":owner,
+            let mut data = json!({"id":id, "title":format!("Title {id}"), "created_by":owner,
                 "model":"test", "mode":"agent", "tool_use":"agent", "messages":[],
                 "created_at":"2025-01-01T00:00:00Z", "updated_at":"2025-01-01T00:00:00Z"});
+            if let Some(root) = root {
+                data["root_chat_id"] = json!(root);
+            }
             fs::write(
                 dir.join(format!("{id}.json")),
                 serde_json::to_vec(&data).unwrap(),
             )
             .unwrap();
+        }
+
+        /// Delivers `items` to the inbox of `account`, oldest first.
+        async fn deliver(&self, account: &str, items: &[InboxItem]) {
+            for item in items {
+                crate::chat::collaboration::store::deliver(&self.app, account, item.clone())
+                    .await
+                    .unwrap();
+            }
+        }
+
+        /// Ids of the items the inbox route returns to `identity`, in order.
+        async fn inbox(&self, identity: &RequestIdentity) -> Vec<String> {
+            read_inbox(&self.app, Some(Extension(identity.clone())))
+                .await
+                .unwrap()
+                .items
+                .into_iter()
+                .map(|item| item.id)
+                .collect()
         }
     }
 
@@ -1042,6 +1131,17 @@ mod tests {
 
     fn set(ids: &[&str]) -> HashSet<String> {
         ids.iter().map(|id| id.to_string()).collect()
+    }
+
+    fn item(id: &str, chat_id: &str, kind: &str) -> InboxItem {
+        InboxItem {
+            id: id.into(),
+            chat_id: chat_id.into(),
+            message_id: "m1".into(),
+            kind: kind.into(),
+            title: format!("In {chat_id}"),
+            ..Default::default()
+        }
     }
 
     #[test]
@@ -1437,6 +1537,179 @@ mod tests {
                 .unwrap(),
             set(&["bobs"])
         );
+    }
+
+    #[tokio::test]
+    async fn inbox_uses_the_busy_live_owner_even_for_an_archived_child() {
+        use crate::chat::types::{ChatOwnerId, ChatSession};
+        use tokio::sync::Mutex;
+
+        let f = Fixture::new().await;
+        let (_, bob, carol) = f.accounts_on().await;
+        let bob_id = account_id(&bob);
+        f.save("parent", Some(&bob_id));
+        f.save_in(".refact/trajectories", "child", None, Some("parent"));
+        f.deliver(&bob_id, &[item("mention", "child", "mention")])
+            .await;
+        let owner = || {
+            let mut session = ChatSession::new("parent".into());
+            session.work_project_root = Some(f.root.clone());
+            session.thread.created_by = ChatOwnerId::parse(&bob_id);
+            Arc::new(Mutex::new(session))
+        };
+        let live = owner();
+        let sessions = &f.app.chat.sessions;
+        sessions.write().await.insert("parent".into(), live.clone());
+        let held = live.lock().await;
+        let read = || tokio::time::timeout(Duration::from_secs(3), f.inbox(&bob));
+        assert_eq!(
+            read().await.expect("busy parent blocked inbox"),
+            ["mention"]
+        );
+        drop(held);
+
+        let replacement = owner();
+        let mut held = replacement.lock().await;
+        held.thread.created_by = ChatOwnerId::parse(&account_id(&carol));
+        sessions
+            .write()
+            .await
+            .insert("parent".into(), replacement.clone());
+        assert!(read()
+            .await
+            .expect("unpublished owner blocked inbox")
+            .is_empty());
+        drop(held);
+        assert!(f.inbox(&bob).await.is_empty());
+    }
+
+    #[tokio::test]
+    async fn the_inbox_checks_only_the_chats_of_its_rows_never_the_whole_project() {
+        let f = Fixture::new().await;
+        let (alice, bob, carol) = f.accounts_on().await;
+        let (alice_id, bob_id) = (account_id(&alice), account_id(&bob));
+        f.save("shared", Some(&alice_id));
+        f.save("bobs", Some(&bob_id));
+        for n in 0..20 {
+            f.save(&format!("unrelated-{n}"), Some(&alice_id));
+        }
+        f.grants()
+            .replace(
+                &AccountId::new(&bob_id).unwrap(),
+                Some(selected(&["chat:shared".to_owned()])),
+            )
+            .unwrap();
+        // A part of the project no inbox row points at is unreadable, so the access inventory of
+        // the whole project, which every inbox read once built (too slowly on a large project,
+        // even for an empty inbox), cannot be built at all.
+        fs::write(f.root.join(".refact/tasks"), "not a directory").unwrap();
+        assert_eq!(
+            resource_guard::access_for(&f.app, &bob.caller, &f.root)
+                .await
+                .unwrap_err(),
+            StatusCode::SERVICE_UNAVAILABLE
+        );
+
+        let store = crate::chat::collaboration::store::store_file(&f.app).await;
+        for identity in [&alice, &bob, &carol] {
+            assert!(f.inbox(identity).await.is_empty());
+        }
+        assert!(
+            !store.exists(),
+            "reading an empty inbox never creates the store"
+        );
+
+        f.deliver(
+            &bob_id,
+            &[item("b1", "bobs", "mention"), item("s1", "shared", "reply")],
+        )
+        .await;
+        f.deliver(&alice_id, &[item("a1", "shared", "mention")])
+            .await;
+        assert_eq!(f.inbox(&bob).await, ["s1", "b1"]);
+        assert_eq!(f.inbox(&alice).await, ["a1"]);
+        assert!(f.inbox(&carol).await.is_empty());
+    }
+
+    #[tokio::test]
+    async fn the_inbox_follows_current_access_to_each_chat_its_root_and_its_task() {
+        let f = Fixture::new().await;
+        let (alice, bob, carol) = f.accounts_on().await;
+        let (alice_id, bob_id, carol_id) =
+            (account_id(&alice), account_id(&bob), account_id(&carol));
+        f.save("shared", Some(&alice_id));
+        f.save("private", Some(&alice_id));
+        f.save("bobs", Some(&bob_id));
+        // Bob's thread of Alice's chat and his chat in a task: the root chat and the task decide
+        // who reads them, not their author.
+        f.save_in(
+            ".refact/trajectories",
+            "aside",
+            Some(&bob_id),
+            Some("shared"),
+        );
+        let task = crate::tasks::storage::create_task(f.app.gcx.clone(), "Project task")
+            .await
+            .unwrap();
+        let planner = format!(".refact/tasks/{}/trajectories/planner", task.id);
+        f.save_in(&planner, "planning", Some(&bob_id), None);
+        f.deliver(
+            &bob_id,
+            &[
+                item("s1", "shared", "reply"),
+                item("p1", "private", "mention"),
+                item("b1", "bobs", "approval"),
+                item("a1", "aside", "mention"),
+                item("t1", "planning", "mention"),
+                item("g1", "gone", "mention"),
+                item("s2", "shared", "mention"),
+            ],
+        )
+        .await;
+        f.deliver(
+            &alice_id,
+            &[
+                item("x1", "private", "mention"),
+                item("x2", "gone", "reply"),
+            ],
+        )
+        .await;
+        f.deliver(&carol_id, &[item("c1", "shared", "mention")])
+            .await;
+        let bob_account = AccountId::new(&bob_id).unwrap();
+        f.grants()
+            .replace(&bob_account, Some(selected(&["chat:shared".to_owned()])))
+            .unwrap();
+
+        // Unread approvals first, then the rest newest first; a chat that is gone shows nothing.
+        assert_eq!(f.inbox(&bob).await, ["b1", "s2", "a1", "s1"]);
+        assert_eq!(f.inbox(&alice).await, ["x1"]);
+        assert!(f.inbox(&carol).await.is_empty());
+        let both = ["chat:shared".to_owned(), format!("task:{}", task.id)];
+        f.grants()
+            .replace(&bob_account, Some(selected(&both)))
+            .unwrap();
+        assert_eq!(f.inbox(&bob).await, ["b1", "s2", "t1", "a1", "s1"]);
+
+        // A revocation applies to the very next read: Bob keeps only the chat he owns.
+        f.grants()
+            .replace(&bob_account, Some(selected(&[])))
+            .unwrap();
+        assert_eq!(f.inbox(&bob).await, ["b1"]);
+        fs::remove_file(f.root.join(".refact/trajectories/bobs.json")).unwrap();
+        assert!(f.inbox(&bob).await.is_empty(), "a deleted chat drops out");
+        f.grants()
+            .replace(&bob_account, Some(selected(&both)))
+            .unwrap();
+        assert_eq!(f.inbox(&bob).await, ["s2", "t1", "a1", "s1"]);
+
+        // Access that cannot be read fails the read closed instead of showing anything.
+        fs::write(f.root.join(".refact/access.json"), "not json").unwrap();
+        let refused = read_inbox(&f.app, Some(Extension(bob.clone())))
+            .await
+            .unwrap_err();
+        assert_eq!(refused.status, StatusCode::SERVICE_UNAVAILABLE);
+        assert_eq!(f.inbox(&alice).await, ["x1"], "the owner needs no grant");
     }
 
     #[tokio::test]

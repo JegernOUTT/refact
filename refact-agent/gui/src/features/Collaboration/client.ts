@@ -42,6 +42,12 @@ export const ACTIVE_POLL_MS = 2_000;
 /** Poll cadence for an idle chat until the collaboration bus topic lands. */
 export const IDLE_POLL_MS = 8_000;
 export const INBOX_POLL_MS = 15_000;
+/**
+ * Longest a snapshot or inbox read may stay unanswered. A read may outlast
+ * every poll interval (a large project's inbox took over 24 s), so this only
+ * bounds a hang: the read is aborted and reported as a retryable error.
+ */
+export const READ_TIMEOUT_MS = 60_000;
 
 export class CollaborationRequestError extends Error {
   readonly status: number;
@@ -53,6 +59,14 @@ export class CollaborationRequestError extends Error {
   /** Access was revoked or the chat is not visible to this account. */
   get revoked(): boolean {
     return this.status === 401 || this.status === 403 || this.status === 404;
+  }
+}
+
+/** A read that stayed unanswered for {@link READ_TIMEOUT_MS}; retrying is safe. */
+export class CollaborationTimeoutError extends Error {
+  constructor(what: string, timeoutMs: number) {
+    super(`${what} timed out after ${Math.round(timeoutMs / 1000)} s.`);
+    this.name = "CollaborationTimeoutError";
   }
 }
 
@@ -265,6 +279,7 @@ function parseAssignment(item: Json): Assignment | null {
   return {
     id,
     message_id: str(item.message_id),
+    anchor: parseAnchor(item.anchor),
     body: str(item.body),
     author,
     assignee,
@@ -518,6 +533,70 @@ function isAbort(error: unknown) {
   return error instanceof DOMException && error.name === "AbortError";
 }
 
+// ---------------------------------------------------------------------------
+// Single-flight reads. A hook never aborts its read for a newer request: a
+// read slower than the poll interval would never land and the engine would
+// keep computing abandoned answers. Poll ticks meanwhile are duplicates and
+// are skipped; any other request may follow a change the read missed, so it
+// is owed one follow-up read once the read settles.
+
+type Flight = {
+  key: string;
+  seq: number;
+  controller: AbortController;
+  timer: number;
+};
+
+type ReadSlot = { flight: Flight | null; owed: boolean };
+
+type ReadOutcome<T> = { ok: true; value: T } | { ok: false; error: unknown };
+
+/** Abort the read in flight and forget its owed follow-up. */
+function cancelRead(slot: ReadSlot) {
+  const flight = slot.flight;
+  slot.flight = null;
+  slot.owed = false;
+  if (!flight) return;
+  window.clearTimeout(flight.timer);
+  flight.controller.abort();
+}
+
+/**
+ * Start read `seq` for `key` in `slot`. `settled` runs once, and only while
+ * the read is still the slot's current one: with its answer, or with a
+ * {@link CollaborationTimeoutError} after {@link READ_TIMEOUT_MS}, which also
+ * aborts it. A cancelled or timed-out read reports nothing later.
+ */
+function startRead<T>(
+  slot: ReadSlot,
+  key: string,
+  seq: number,
+  what: string,
+  read: (signal: AbortSignal) => Promise<T>,
+  settled: (outcome: ReadOutcome<T>) => void,
+) {
+  const controller = new AbortController();
+  const flight: Flight = { key, seq, controller, timer: 0 };
+  const finish = (outcome: ReadOutcome<T>) => {
+    if (slot.flight !== flight) return;
+    slot.flight = null;
+    window.clearTimeout(flight.timer);
+    settled(outcome);
+  };
+  flight.timer = window.setTimeout(() => {
+    finish({
+      ok: false,
+      error: new CollaborationTimeoutError(what, READ_TIMEOUT_MS),
+    });
+    controller.abort();
+  }, READ_TIMEOUT_MS);
+  slot.flight = flight;
+  read(controller.signal).then(
+    (value) => finish({ ok: true, value }),
+    (error: unknown) => finish({ ok: false, error }),
+  );
+}
+
 export function hasActiveWork(snapshot: Snapshot | undefined, now: number) {
   if (!snapshot) return false;
   return (
@@ -569,7 +648,9 @@ function sameSnapshot(previous: SnapshotState, key: string, next: Snapshot) {
  * whatever was issued before a key change, a revocation or a reconnect, so a
  * late response can never rehydrate a snapshot the account lost. Fresher
  * revisions win; an equal revision (presence only) keeps the newest request.
- * A disabled hook exposes no snapshot.
+ * One read runs at a time (see `startRead`): polls meanwhile are skipped,
+ * other refreshes get one follow-up, and a hung read ends in a retryable
+ * error instead of loading forever. A disabled hook exposes no snapshot.
  */
 export function useCollaboration(
   chatId: string,
@@ -592,7 +673,7 @@ export function useCollaboration(
   const seq = useRef(0);
   const fence = useRef(0);
   const applied = useRef({ seq: 0, revision: -1 });
-  const inflight = useRef<AbortController | null>(null);
+  const reads = useRef<ReadSlot>({ flight: null, owed: false });
 
   const raiseFence = useCallback(() => {
     fence.current = seq.current;
@@ -601,7 +682,7 @@ export function useCollaboration(
   // Nothing issued for a previous chat or account may land on this one.
   useLayoutEffect(() => {
     raiseFence();
-    inflight.current?.abort();
+    cancelRead(reads.current);
   }, [key, raiseFence]);
 
   const accept = useCallback(
@@ -633,8 +714,12 @@ export function useCollaboration(
         return;
       const revoked =
         error instanceof CollaborationRequestError && error.revoked;
-      // Fence every request already in flight, including commands.
-      if (revoked) raiseFence();
+      // Fence every request already in flight, including commands, and owe
+      // no follow-up read to an account that lost access.
+      if (revoked) {
+        raiseFence();
+        cancelRead(reads.current);
+      }
       const message =
         error instanceof Error ? error.message : "Collaboration request failed";
       setState((previous) => ({
@@ -652,23 +737,48 @@ export function useCollaboration(
     [raiseFence],
   );
 
-  const refresh = useCallback(() => {
-    if (!live) return;
-    const requestKey = keyRef.current;
-    const requestSeq = ++seq.current;
-    inflight.current?.abort();
-    const controller = new AbortController();
-    inflight.current = controller;
-    fetchCollaboration(connectionRef.current, chatId, controller.signal).then(
-      (snapshot) => accept(requestKey, requestSeq, snapshot),
-      (error: unknown) => reject(requestKey, requestSeq, error),
-    );
-  }, [live, chatId, accept, reject]);
+  const read = useCallback(
+    (poll: boolean) => {
+      // A closure kept from another chat or identity never reads into this
+      // one; the current surface reads for itself.
+      if (!live || key !== keyRef.current) return;
+      const slot = reads.current;
+      const flight = slot.flight;
+      if (flight && flight.key === key && flight.seq > fence.current) {
+        if (!poll) slot.owed = true;
+        return;
+      }
+      // Whatever is still in flight was fenced: its answer would be dropped.
+      cancelRead(slot);
+      const start = () => {
+        const requestSeq = ++seq.current;
+        startRead(
+          slot,
+          key,
+          requestSeq,
+          "Loading collaboration",
+          (signal) => fetchCollaboration(connectionRef.current, chatId, signal),
+          (outcome) => {
+            if (outcome.ok) accept(key, requestSeq, outcome.value);
+            else reject(key, requestSeq, outcome.error);
+            if (!slot.owed || key !== keyRef.current) return;
+            slot.owed = false;
+            start();
+          },
+        );
+      };
+      start();
+    },
+    [live, key, chatId, accept, reject],
+  );
+  const refresh = useCallback(() => read(false), [read]);
+  const poll = useCallback(() => read(true), [read]);
 
   useEffect(() => {
     if (!live) return;
     refresh();
-    return () => inflight.current?.abort();
+    const slot = reads.current;
+    return () => cancelRead(slot);
   }, [live, key, refresh]);
 
   // A reconnect may follow an engine restart: fence older answers and accept
@@ -688,11 +798,11 @@ export function useCollaboration(
   useEffect(() => {
     if (!live || !visible || revoked) return;
     const timer = window.setInterval(
-      refresh,
+      poll,
       active ? ACTIVE_POLL_MS : IDLE_POLL_MS,
     );
     return () => window.clearInterval(timer);
-  }, [live, visible, active, revoked, refresh]);
+  }, [live, visible, active, revoked, poll]);
 
   // Catch up as soon as the window is visible again.
   const wasVisible = useRef(visible);
@@ -751,7 +861,9 @@ type InboxState = {
 /**
  * Account-scoped inbox across every chat this account can access. `chatId`
  * keys the surface that shows it; filter by `item.chat_id` for a local view.
- * An identity change or revoked access drops every previous item.
+ * An identity change or revoked access drops every previous item. Reads are
+ * single-flight like the snapshot's (see `startRead`): a slow inbox is never
+ * restarted by a poll, and a hung one ends in a retryable error.
  */
 export function useCollaborationInbox(chatId: string): {
   items: InboxItem[];
@@ -773,40 +885,62 @@ export function useCollaborationInbox(chatId: string): {
   const connectionRef = useRef(connection);
   connectionRef.current = connection;
   const seq = useRef(0);
-  const inflight = useRef<AbortController | null>(null);
+  const reads = useRef<ReadSlot>({ flight: null, owed: false });
 
-  const refresh = useCallback(() => {
+  const read = useCallback((poll: boolean) => {
     const requestKey = keyRef.current;
-    const requestSeq = ++seq.current;
-    inflight.current?.abort();
-    const controller = new AbortController();
-    inflight.current = controller;
-    const stale = () =>
-      requestKey !== keyRef.current || requestSeq !== seq.current;
-    fetchCollaborationInbox(connectionRef.current, controller.signal).then(
-      (items) => {
-        if (!stale()) setState({ key: requestKey, items, loaded: true });
-      },
-      (error: unknown) => {
-        if (stale() || isAbort(error)) return;
-        const revoked =
-          error instanceof CollaborationRequestError && error.revoked;
-        setState((previous) => ({
-          key: requestKey,
-          items: revoked || previous.key !== requestKey ? [] : previous.items,
-          error:
-            error instanceof Error ? error.message : "Inbox request failed",
-          loaded: true,
-        }));
-      },
-    );
+    const slot = reads.current;
+    if (slot.flight?.key === requestKey) {
+      if (!poll) slot.owed = true;
+      return;
+    }
+    cancelRead(slot);
+    const start = () => {
+      startRead(
+        slot,
+        requestKey,
+        ++seq.current,
+        "Loading the inbox",
+        (signal) => fetchCollaborationInbox(connectionRef.current, signal),
+        (outcome) => {
+          if (requestKey !== keyRef.current) return;
+          if (outcome.ok) {
+            setState({ key: requestKey, items: outcome.value, loaded: true });
+          } else if (!isAbort(outcome.error)) {
+            const { error } = outcome;
+            const revoked =
+              error instanceof CollaborationRequestError && error.revoked;
+            setState((previous) => ({
+              key: requestKey,
+              items:
+                revoked || previous.key !== requestKey ? [] : previous.items,
+              error:
+                error instanceof Error ? error.message : "Inbox request failed",
+              loaded: true,
+            }));
+          }
+          if (!slot.owed) return;
+          slot.owed = false;
+          start();
+        },
+      );
+    };
+    start();
   }, []);
+  const refresh = useCallback(() => read(false), [read]);
+  const poll = useCallback(() => read(true), [read]);
+  // An outage may have killed the read in flight: start over.
+  const reconnect = useCallback(() => {
+    cancelRead(reads.current);
+    refresh();
+  }, [refresh]);
 
   useEffect(() => {
     refresh();
-    return () => inflight.current?.abort();
+    const slot = reads.current;
+    return () => cancelRead(slot);
   }, [key, refresh]);
-  useReconnectRefresh(busStatus, refresh);
+  useReconnectRefresh(busStatus, reconnect);
   useEffect(() => {
     inboxListeners.add(refresh);
     return () => {
@@ -818,9 +952,9 @@ export function useCollaborationInbox(chatId: string): {
   });
   useEffect(() => {
     if (!visible) return;
-    const timer = window.setInterval(refresh, INBOX_POLL_MS);
+    const timer = window.setInterval(poll, INBOX_POLL_MS);
     return () => window.clearInterval(timer);
-  }, [visible, refresh]);
+  }, [visible, poll]);
 
   return {
     items: current?.items ?? [],

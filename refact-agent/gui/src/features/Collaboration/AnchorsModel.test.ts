@@ -12,6 +12,8 @@ import {
   encodeSelection,
   lineAnchor,
   mermaidNodeIdOf,
+  messagePartResource,
+  messageTableTarget,
   nodeAnchor,
   parseMermaidOutline,
   parseResource,
@@ -20,8 +22,11 @@ import {
   readAppPick,
   regionAnchor,
   rowAnchor,
+  tableAnchor,
+  tableBodyRowCount,
   tableFromHast,
   tableSignature,
+  WHOLE_TABLE,
   type AnchorTarget,
 } from "./AnchorsModel";
 
@@ -211,6 +216,77 @@ describe("remapping anchors across revisions", () => {
     expect(
       regionAnchor(image, { x: 0.1, y: 0.1, w: 0.001, h: 0.5 }),
     ).toBeNull();
+  });
+});
+
+describe("whole-table anchors", () => {
+  const table: AnchorTarget = { ...CODE, kind: "table" };
+  const rows = [
+    ["a", "1"],
+    ["b", "2"],
+  ];
+
+  it("selects the whole table with a reserved selection disjoint from rows", () => {
+    const whole = tableAnchor(table);
+    if (!whole) throw new Error("expected a table anchor");
+    expect(whole).toEqual({ ...table, selection: "row=*" });
+    expect(decodeSelection(whole.selection).get("row")).toBe(WHOLE_TABLE);
+    const rowSelections = rows.map(
+      (_, position) => rowAnchor(table, rows, position + 1)?.selection,
+    );
+    expect(rowSelections).not.toContain(whole.selection);
+    // Another table is another resource, so another discussion.
+    expect(
+      tableAnchor({ ...table, resource: "artifact:chat-1/other.csv" }),
+    ).not.toEqual(whole);
+    // Always typed as a table, whatever kind the target carried.
+    expect(tableAnchor(CODE)?.kind).toBe("table");
+    expect(describeAnchor(whole)).toEqual({
+      kindLabel: "Table",
+      label: "Whole table",
+      excerpt: null,
+    });
+  });
+
+  it("stays current on its revision and moves as a whole on a new one", () => {
+    const whole = tableAnchor(table);
+    if (!whole) throw new Error("expected a table anchor");
+    expect(placeAnchor(whole, "rev-1", { type: "rows", rows })).toEqual({
+      status: "current",
+      anchor: whole,
+    });
+    expect(placeAnchor(whole, "rev-2", { type: "rows", rows: [] })).toEqual({
+      status: "moved",
+      anchor: tableAnchor({ ...table, revision: "rev-2" }),
+    });
+    for (const content of [
+      { type: "lines", lines: ["a | 1"] },
+      { type: "paragraphs", paragraphs: ["a 1"] },
+      { type: "nodes", nodes: [{ id: "a", label: "a" }] },
+    ] as const)
+      expect(placeAnchor(whole, "rev-2", content)).toEqual({
+        status: "unmapped",
+        reason: "This content can no longer be shown the same way.",
+      });
+    // A row stays a row; an unreadable row selection is never guessed.
+    const row = rowAnchor(table, rows, 1);
+    const reordered = [["x"], ["a", "1"]];
+    if (!row) throw new Error("expected a row anchor");
+    expect(
+      placeAnchor(row, "rev-2", { type: "rows", rows: reordered }),
+    ).toEqual({
+      status: "moved",
+      anchor: rowAnchor({ ...table, revision: "rev-2" }, reordered, 2),
+    });
+    expect(
+      placeAnchor({ ...whole, selection: "row=all" }, "rev-1", {
+        type: "rows",
+        rows,
+      }),
+    ).toEqual({
+      status: "unmapped",
+      reason: "The original selection cannot be read.",
+    });
   });
 });
 
@@ -410,5 +486,15 @@ describe("tables from rendered hast", () => {
       ],
     });
     expect(tableSignature(data)).toContain("loss\u241Fx^2");
+    expect(tableBodyRowCount(table)).toBe(2);
+    const signature = tableSignature(data);
+    expect(messageTableTarget("m1", data)).toEqual({
+      kind: "table",
+      resource: messagePartResource("m1", "table", signature),
+      revision: contentHash(signature),
+    });
+    expect(messageTableTarget("m1", { ...data, rows: [] }).resource).not.toBe(
+      messageTableTarget("m1", data).resource,
+    );
   });
 });

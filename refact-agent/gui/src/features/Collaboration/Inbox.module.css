@@ -54,6 +54,10 @@
   background: var(--rf-color-warning-soft);
 }
 
+.warning .owners {
+  color: color-mix(in oklab, var(--rf-color-warning) 70%, var(--rf-color-fg));
+}
+
 .list {
   display: flex;
   flex-direction: column;
@@ -110,6 +114,36 @@
   align-items: center;
   gap: var(--rf-space-1) var(--rf-space-2);
   min-width: 0;
+}
+
+/* Tone text mixed 70/30 with the foreground stays above 5:1 on its tint and
+   on unread rows in both themes; the scope outranks per-theme badge colors. */
+.tag[data-tone="accent"] {
+  --inbox-tag-tone: var(--rf-color-accent);
+}
+
+.tag[data-tone="success"] {
+  --inbox-tag-tone: var(--rf-color-success);
+}
+
+.tag[data-tone="warning"] {
+  --inbox-tag-tone: var(--rf-color-warning);
+}
+
+.tag[data-tone="danger"] {
+  --inbox-tag-tone: var(--rf-color-danger);
+}
+
+.tag[data-tone="muted"] {
+  --inbox-tag-tone: var(--rf-color-muted);
+}
+
+.root .view .tag[data-tone] {
+  color: color-mix(
+    in oklab,
+    var(--inbox-tag-tone, var(--rf-color-fg)) 70%,
+    var(--rf-color-fg)
+  );
 }
 
 .rowActions {
@@ -179,8 +213,9 @@
 }
 
 .search:focus-within {
-  border-color: var(--rf-border-strong);
-  box-shadow: var(--rf-focus-ring);
+  border-color: var(--rf-focus-ring);
+  outline: var(--rf-focus-ring-w) solid var(--rf-focus-ring);
+  outline-offset: var(--rf-focus-ring-offset-inset);
 }
 
 .input {
@@ -250,8 +285,8 @@
 
 .link:focus-visible {
   border-radius: var(--rf-radius-chip);
-  outline: none;
-  box-shadow: var(--rf-focus-ring);
+  outline: var(--rf-focus-ring-w) solid var(--rf-focus-ring);
+  outline-offset: var(--rf-focus-ring-offset);
 }
 
 .link:disabled {
@@ -285,9 +320,9 @@
 }
 
 .textarea:focus-visible {
-  border-color: var(--rf-border-strong);
-  outline: none;
-  box-shadow: var(--rf-focus-ring);
+  border-color: var(--rf-focus-ring);
+  outline: var(--rf-focus-ring-w) solid var(--rf-focus-ring);
+  outline-offset: var(--rf-focus-ring-offset-inset);
 }
 
 .composerActions {
@@ -350,7 +385,7 @@
 }
 
 .select:focus-visible {
-  border-color: var(--rf-border-strong);
-  outline: none;
-  box-shadow: var(--rf-focus-ring);
+  border-color: var(--rf-focus-ring);
+  outline: var(--rf-focus-ring-w) solid var(--rf-focus-ring);
+  outline-offset: var(--rf-focus-ring-offset-inset);
 }

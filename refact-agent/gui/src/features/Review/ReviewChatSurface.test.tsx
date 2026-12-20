@@ -558,6 +558,26 @@ describe("ReviewChatSurface", () => {
     );
   });
 
+  it("subscribes only the saved chat when a local New Chat draft is also open", async () => {
+    serveReview({ review: null });
+    render(
+      <>
+        <ReviewChatSurface chatId="draft:local">
+          <ChatProbe />
+        </ReviewChatSurface>
+        <ReviewChatSurface chatId="chat-1">
+          <ChatProbe />
+        </ReviewChatSurface>
+      </>,
+    );
+    await waitFor(() => expect(bus?.controls[0]?.replace).toBeDefined());
+    const topics = bus?.controls[0]?.replace?.map((key) => topicKeyId(key));
+    expect(topics?.sort()).toEqual(
+      [chatReviewKey("chat"), chatReviewKey("stack")].sort(),
+    );
+    expect(screen.getAllByLabelText("Chat composer")).toHaveLength(2);
+  });
+
   it("renders only the chat when the chat owns no review", async () => {
     serveReview({ review: null });
     render(

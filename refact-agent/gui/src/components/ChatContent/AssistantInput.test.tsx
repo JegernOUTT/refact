@@ -1,4 +1,4 @@
-import { beforeEach, describe, expect, test, vi } from "vitest";
+import { beforeEach, describe, expect, onTestFinished, test, vi } from "vitest";
 const mermaidMock = vi.hoisted(() => ({
   render: vi.fn(() =>
     Promise.resolve({
@@ -36,12 +36,45 @@ import {
   waitFor,
   within,
 } from "../../utils/test-utils";
+import * as collaborationModule from "../../features/Collaboration/Collaboration";
+import type { MessageCollaboration } from "../../features/Collaboration/Collaboration";
 import { AssistantInput } from "./AssistantInput";
 import type {
   DiffChunk,
   ThinkingBlock,
   ToolCall,
 } from "../../services/refact/types";
+
+/** Collaboration actions for the rendered message, restored after the test. */
+function withCollaboration(): MessageCollaboration {
+  const value: MessageCollaboration = {
+    ready: true,
+    locked: false,
+    openThread: vi.fn(),
+    ask: vi.fn(),
+    react: vi.fn(() => Promise.resolve()),
+    mine: new Set<string>(),
+  };
+  const spy = vi
+    .spyOn(collaborationModule, "useMessageCollaboration")
+    .mockReturnValue(value);
+  onTestFinished(() => spy.mockRestore());
+  return value;
+}
+
+const LANE = ["Reply in thread", "Add reaction", "Message actions"];
+
+function laneOf(footer: HTMLElement) {
+  return within(footer)
+    .getAllByRole("button")
+    .map((button) => button.getAttribute("aria-label"));
+}
+
+function follows(first: Node, second: Node) {
+  return Boolean(
+    first.compareDocumentPosition(second) & Node.DOCUMENT_POSITION_FOLLOWING,
+  );
+}
 
 function expandReasoning() {
   fireEvent.click(screen.getByRole("button", { name: /Thought/i }));
@@ -206,6 +239,77 @@ describe("AssistantInput", () => {
       ).toBeDefined();
     },
   );
+
+  test("puts Reply and React in the assistant action lane after the clock", async () => {
+    const collaboration = withCollaboration();
+    const view = render(
+      <AssistantInput message="Answer" atMs={1234} messageId="m1" />,
+    );
+    const footer = screen.getByTestId("message-footer");
+    const time = view.container.querySelector("time");
+    if (!time) throw new Error("Missing message timestamp");
+    expect(footer).toHaveAttribute("data-overlay", "false");
+    expect(footer.parentElement).toBe(time.parentElement);
+    expect(follows(time, footer)).toBe(true);
+    expect(laneOf(footer)).toEqual(LANE);
+    const reply = within(footer).getByRole("button", {
+      name: "Reply in thread",
+    });
+    expect(reply).toHaveTextContent("Reply in thread");
+    await view.user.click(reply);
+    expect(collaboration.openThread).toHaveBeenCalledExactlyOnceWith();
+  });
+
+  test("keeps the tool-row overlay lane icon-only", () => {
+    withCollaboration();
+    const toolCall: ToolCall = {
+      id: "overlay-read",
+      index: 0,
+      function: {
+        name: "cat",
+        arguments: JSON.stringify({ paths: "src/main.rs" }),
+      },
+    };
+    render(
+      <AssistantInput message={null} toolCalls={[toolCall]} messageId="m1" />,
+    );
+    const footer = screen.getByTestId("message-footer");
+    expect(footer).toHaveAttribute("data-overlay", "true");
+    expect(footer).toHaveAttribute("data-collab-direct");
+    expect(laneOf(footer)).toEqual(LANE);
+    expect(
+      within(footer).getByRole("button", { name: "Reply in thread" }),
+    ).toHaveTextContent("");
+  });
+
+  test("keeps the agent-result controls next to the inert article, after its clock", () => {
+    withCollaboration();
+    render(
+      <AssistantInput
+        message="Review finished"
+        atMs={1234}
+        messageId="m1"
+        resultDialog={{
+          variant: "bubble",
+          ariaLabel: "Result from otter-41",
+          direction: "incoming",
+          sender: { id: "chat-2", name: "otter-41", kind: "agent" },
+          label: "Result",
+          body: "Review finished",
+        }}
+      />,
+    );
+    const article = screen.getByRole("article", {
+      name: "Result from otter-41",
+    });
+    const footer = screen.getByTestId("message-footer");
+    const time = article.querySelector("time");
+    if (!time) throw new Error("Missing message timestamp");
+    expect(article.querySelector("button, a, img")).toBeNull();
+    expect(article.nextElementSibling).toBe(footer);
+    expect(follows(time, footer)).toBe(true);
+    expect(laneOf(footer)).toEqual(LANE);
+  });
 
   test("keeps incomplete streaming mermaid fence as raw code until the fence closes", async () => {
     const { rerender } = render(

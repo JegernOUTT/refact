@@ -1,4 +1,7 @@
-/* Artifact discussions: inline pickers (Mermaid, tables) and the Team view. */
+/* Artifact discussions: the Mermaid node picker, table hover buttons and the
+   Team view.
+   Tone text mixes its hue 70/30 with the foreground to stay at AA on tints,
+   selected and hovered rows in both themes. */
 
 .summary {
   display: flex;
@@ -91,7 +94,7 @@
 
 .inlineHint {
   margin: 0;
-  color: var(--rf-color-warning);
+  color: color-mix(in oklab, var(--rf-color-warning) 70%, var(--rf-color-fg));
 }
 
 .inlineChips {
@@ -130,7 +133,7 @@
   padding-inline: var(--rf-space-1);
   border-radius: var(--rf-radius-pill);
   background: var(--rf-color-accent-soft);
-  color: var(--rf-color-accent);
+  color: color-mix(in oklab, var(--rf-color-accent) 70%, var(--rf-color-fg));
   font-weight: var(--rf-weight-medium);
 }
 
@@ -156,16 +159,15 @@
   stroke-width: 2.5px !important;
 }
 
-.tableHost,
 .diagramHost {
   min-width: 0;
   max-width: 100%;
 }
 
 /*
- * Discussion toggles live under their table or diagram, never in the
+ * The diagram discussion toggle lives under its diagram, never in the
  * MarkdownBlock action rail (which drops pointer events until hovered).
- * They stay hit-testable and focusable at all times; idle ones are only
+ * It stays hit-testable and focusable at all times; an idle one is only
  * de-emphasised on fine pointers. Never set pointer-events: none here.
  */
 .blockTools {
@@ -180,27 +182,87 @@
 }
 
 @media (hover: hover) and (pointer: fine) and (not (any-pointer: coarse)) {
-  :is(.tableHost, .diagramHost):not(:hover, :focus-within)
-    .blockTools[data-open="false"] {
-    opacity: 0.6;
+  .diagramHost:not(:hover, :focus-within) .blockTools[data-open="false"] {
+    opacity: var(--rf-motion-opacity-soft);
   }
 }
 
-.tablePicking :global(tbody tr[data-anchor-row]) {
+/*
+ * Table discussions: an icon-only "Discuss table" over the header row's
+ * leading gutter and a "Discuss row N" in each body row's leading gutter.
+ * The gutter is padding reserved on the first cells of anchored tables only,
+ * so showing a button never moves or covers content and nothing overflows.
+ * The buttons always stay focusable and hit-testable (never
+ * pointer-events: none); only their opacity follows hover, focus or a tap.
+ */
+.tableRegion {
+  --anchor-button: 20px;
+  --anchor-gutter: calc(var(--anchor-button) + 2 * var(--rf-space-2xs));
+
+  position: relative;
+}
+
+:is(th, td).gutterHead,
+:is(th, td).gutterCell {
+  padding-inline-start: calc(var(--anchor-gutter) + var(--rf-space-2xs));
+}
+
+:is(th, td).gutterCell {
+  position: relative;
+}
+
+/* Top-aligned with the first text line: cells pad their block start by xs. */
+.tableDiscuss,
+.rowDiscuss {
+  position: absolute;
+  inset-block-start: var(--rf-space-xs);
+  inset-inline-start: var(--rf-space-2xs);
+  display: inline-grid;
+  place-items: center;
+  width: var(--anchor-button);
+  height: var(--anchor-button);
+  padding: 0;
+  border: 0;
+  border-radius: var(--rf-radius-chip);
+  background: transparent;
+  color: var(--rf-color-muted);
+  font: inherit;
+  line-height: 0;
   cursor: pointer;
+  user-select: none;
+  opacity: var(--rf-motion-opacity-hidden);
+  transition:
+    opacity var(--rf-dur-fast) var(--rf-ease-standard),
+    background-color var(--rf-dur-fast) var(--rf-ease-standard),
+    color var(--rf-dur-fast) var(--rf-ease-standard);
 }
 
-.tablePicking :global(tbody tr[data-anchor-row]:hover) {
-  background: var(--rf-surface-2);
+.tableRegion:is(:hover, :focus-within) > .tableDiscuss,
+tr:is(:hover, :focus-within, [data-anchor-touched])
+  > .gutterCell
+  > .rowDiscuss {
+  opacity: var(--rf-motion-opacity-visible);
 }
 
-.tablePicking :global(tbody tr[data-anchor-row="discussed"]) {
-  box-shadow: inset 3px 0 0 var(--rf-color-warning);
+.tableDiscuss:is(:hover, :focus-visible),
+.rowDiscuss:is(:hover, :focus-visible) {
+  background: var(--rf-surface-3);
+  color: var(--rf-color-fg);
 }
 
-.tablePicking :global(tbody tr[data-anchor-row="selected"]) {
-  background: var(--rf-color-accent-soft);
-  box-shadow: inset 3px 0 0 var(--rf-color-accent);
+/* Inset so the ring is never clipped by the table's scroll region. */
+.tableDiscuss:focus-visible,
+.rowDiscuss:focus-visible {
+  opacity: var(--rf-motion-opacity-visible);
+  outline: var(--rf-focus-ring-w) solid var(--rf-focus-ring);
+  outline-offset: var(--rf-focus-ring-offset-inset);
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .tableDiscuss,
+  .rowDiscuss {
+    transition: none;
+  }
 }
 
 /* Team "artifacts" view */
@@ -235,7 +297,7 @@
   padding: var(--rf-space-xs) var(--rf-space-2);
   border-radius: var(--rf-radius-ctl);
   background: var(--rf-color-danger-soft);
-  color: var(--rf-color-danger);
+  color: color-mix(in oklab, var(--rf-color-danger) 70%, var(--rf-color-fg));
 }
 
 .selectionBar {
@@ -320,8 +382,8 @@
   display: flex;
   gap: var(--rf-space-2);
   width: 100%;
-  min-width: max-content;
-  padding: 0 var(--rf-space-1);
+  min-height: var(--rf-control-h-sm);
+  padding: var(--rf-space-1);
   border: 0;
   background: transparent;
   color: inherit;
@@ -343,15 +405,17 @@
 }
 
 .lineText {
-  white-space: pre;
+  min-width: 0;
+  overflow-wrap: anywhere;
+  white-space: pre-wrap;
 }
 
 .added .lineText {
-  color: var(--rf-color-success);
+  color: color-mix(in oklab, var(--rf-color-success) 70%, var(--rf-color-fg));
 }
 
 .removed .lineText {
-  color: var(--rf-color-danger);
+  color: color-mix(in oklab, var(--rf-color-danger) 70%, var(--rf-color-fg));
 }
 
 .discussed > button,
@@ -368,7 +432,7 @@
 .markCount {
   margin-inline-start: auto;
   padding-inline: var(--rf-space-1);
-  color: var(--rf-color-warning);
+  color: color-mix(in oklab, var(--rf-color-warning) 70%, var(--rf-color-fg));
   font-family: var(--rf-font-ui);
   font-variant-numeric: tabular-nums;
 }
@@ -489,8 +553,9 @@
   font-size: var(--rf-text-1);
 }
 
+/* Room for "100.0" beside the native number spinner. */
 .regionForm input {
-  width: 6ch;
+  width: 10ch;
   min-height: var(--rf-control-h-icon-sm, 24px);
   padding-inline: var(--rf-space-1);
   border: var(--rf-hairline) solid var(--rf-border-strong);
@@ -560,12 +625,12 @@
 }
 
 .statusCurrent {
-  color: var(--rf-color-success);
+  color: color-mix(in oklab, var(--rf-color-success) 70%, var(--rf-color-fg));
 }
 
 .statusMoved,
 .statusUnmapped {
-  color: var(--rf-color-warning);
+  color: color-mix(in oklab, var(--rf-color-warning) 70%, var(--rf-color-fg));
 }
 
 .statusMissing {

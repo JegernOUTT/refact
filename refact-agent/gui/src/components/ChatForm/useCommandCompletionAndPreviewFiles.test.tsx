@@ -501,6 +501,39 @@ test("the existing RTK endpoints abort fetch and keep the ownership nonce out of
   });
 });
 
+test("a local draft omits its chat ID on the wire but keeps it for cancellation and cache scope", async () => {
+  selectors.chatId = "draft:first";
+  const { requests, store } = setupTransport();
+  const props = { ...initialProps, draft: "/rev" };
+  const { result, rerender, unmount } = mount(false);
+  rerender(props);
+  act(() => result.current.requestCompletion(props.draft, 4));
+  await waitFor(() => expect(requests).toHaveLength(2));
+  expect(await requests[0].request.clone().json()).toEqual({
+    query: "/rev",
+    cursor: 4,
+    top_n: 5,
+  });
+  expect(await requests[1].request.clone().json()).toEqual({
+    messages: [{ role: "user", content: "/rev\n" }],
+    meta: { chat_mode: "test-mode" },
+    model: "test-model",
+  });
+  expect(
+    Object.keys(store.getState()[commandsApi.reducerPath].queries),
+  ).toEqual([
+    expect.stringContaining('"draft:first"'),
+    expect.stringContaining('"draft:first"'),
+  ]);
+  selectors.chatId = "draft:second";
+  rerender(props);
+  expect(requests.every(({ request }) => request.signal.aborted)).toBe(true);
+  unmount();
+  act(() => {
+    store.dispatch(commandsApi.util.resetApiState());
+  });
+});
+
 test("completion cache separates identical prefixes by chat and supports legacy callers", async () => {
   const { requests, store } = setupTransport();
   const endpoint = commandsApi.endpoints.getCommandCompletion;

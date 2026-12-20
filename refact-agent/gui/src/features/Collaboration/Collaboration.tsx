@@ -11,6 +11,7 @@ import React, {
 import { Bot, MessageSquare, Users } from "lucide-react";
 import { useStore } from "react-redux";
 import type { AppStore } from "../../app/store";
+import type { ChatMessage } from "../../services/refact/types";
 import { useAppSelector } from "../../hooks/useAppSelector";
 import {
   selectChatHistoryById,
@@ -72,6 +73,7 @@ export type PanelState =
       kind: "team";
       view: TeamView;
       messageId: string;
+      anchor: Anchor | null;
       sources?: string[];
     };
 
@@ -131,8 +133,12 @@ export type CollaborationContextValue = {
   canQuote: boolean;
   /** Committed main-conversation message ids in transcript order. */
   committed: readonly string[];
+  archived: ReadonlyMap<string, ChatMessage>;
   isCommitted: (messageId: string) => boolean;
-  setCommitted: (ids: readonly string[]) => void;
+  setCommitted: (
+    ids: readonly string[],
+    archived: ReadonlyMap<string, ChatMessage>,
+  ) => void;
   /** Main messages anchoring a persisted contribution. */
   locked: ReadonlySet<string>;
   defaultMessageId?: string;
@@ -217,10 +223,14 @@ function returnToAnchor(shell: HTMLElement | null, messageId: string) {
     const row = (shell ?? document).querySelector<HTMLElement>(
       anchorSelector(messageId),
     );
-    if (!row) return;
-    row.scrollIntoView({ block: "nearest" });
     const target =
-      row.querySelector<HTMLElement>("[data-collab-trigger]") ?? row;
+      row?.querySelector<HTMLElement>("[data-collab-trigger]") ??
+      (shell ?? document).querySelector<HTMLElement>(
+        `[data-collab-reply="${CSS.escape(messageId)}"]`,
+      ) ??
+      row;
+    if (!target) return;
+    target.scrollIntoView({ block: "nearest" });
     target.focus({ preventScroll: true });
   });
 }
@@ -260,6 +270,8 @@ export function CollaborationProvider({
   const chatAlias = title?.trim() ? title.trim() : chatId;
   const [panel, setPanel] = useState<PanelState | null>(null);
   const [committed, setCommittedIds] = useState<readonly string[]>([]);
+  const [archived, setArchived] =
+    useState<ReadonlyMap<string, ChatMessage>>(EMPTY_ARCHIVE);
   const [generation, setGeneration] = useState(0);
   const [pending, setPending] = useState<PendingRequest | null>(null);
   const shell = useRef<HTMLElement | null>(null);
@@ -294,14 +306,25 @@ export function CollaborationProvider({
   );
   const [jumpFailure, setJumpFailure] = useState<string | null>(null);
 
-  const setCommitted = useCallback((ids: readonly string[]) => {
-    setCommittedIds((previous) => (sameIds(previous, ids) ? previous : ids));
-  }, []);
+  const setCommitted = useCallback(
+    (ids: readonly string[], loaded: ReadonlyMap<string, ChatMessage>) => {
+      setCommittedIds((previous) => (sameIds(previous, ids) ? previous : ids));
+      setArchived((previous) => {
+        if (previous === loaded || previous.size !== loaded.size) return loaded;
+        for (const [id, message] of loaded) {
+          if (previous.get(id) !== message) return loaded;
+        }
+        return previous;
+      });
+    },
+    [],
+  );
 
   const committedSet = useMemo(() => new Set(committed), [committed]);
   const isCommitted = useCallback(
-    (messageId: string) => committedSet.has(messageId),
-    [committedSet],
+    (messageId: string) =>
+      committedSet.has(messageId) || archived.has(messageId),
+    [committedSet, archived],
   );
 
   const lockedKey = [...lockedMessageIds(snapshot)].sort().join("\n");
@@ -333,13 +356,17 @@ export function CollaborationProvider({
       view: TeamView = "home",
       options?: { messageId?: string; sources?: string[] },
     ) => {
-      setPanel((previous) => ({
-        kind: "team",
-        view,
-        messageId:
-          options?.messageId ?? previous?.messageId ?? defaultMessageId ?? "",
-        sources: options?.sources,
-      }));
+      setPanel((previous) => {
+        const messageId =
+          options?.messageId ?? previous?.messageId ?? defaultMessageId ?? "";
+        return {
+          kind: "team",
+          view,
+          messageId,
+          anchor: previous?.messageId === messageId ? previous.anchor : null,
+          sources: options?.sources,
+        };
+      });
     },
     [defaultMessageId],
   );
@@ -495,6 +522,7 @@ export function CollaborationProvider({
       quote: quoteText,
       canQuote,
       committed,
+      archived,
       isCommitted,
       setCommitted,
       locked,
@@ -523,6 +551,7 @@ export function CollaborationProvider({
       quoteText,
       canQuote,
       committed,
+      archived,
       isCommitted,
       setCommitted,
       locked,
@@ -537,7 +566,7 @@ export function CollaborationProvider({
   );
 
   return (
-    <CollaborationContext.Provider value={value}>
+    <CollaborationContext.Provider value={enabled ? value : null}>
       {children}
       {snapshot && (
         <InboxJump
@@ -686,7 +715,11 @@ function AgentRequestDialog({
 /** Shell width that leaves a readable transcript beside the thread pane. */
 const SIDE_BY_SIDE_MIN_PX = 760;
 
-export function CollaborationPanel() {
+export function CollaborationPanel({
+  chatRoot,
+}: {
+  chatRoot?: React.RefObject<HTMLElement>;
+}) {
   const ctx = useCollaborationContext();
   const ref = useRef<HTMLDivElement>(null);
   const [wide, setWide] = useState(true);
@@ -703,27 +736,60 @@ export function CollaborationPanel() {
     observer.observe(parent);
     return () => observer.disconnect();
   }, [open, shell]);
+  useLayoutEffect(() => {
+    const covered = chatRoot?.current;
+    if (!open || wide || !covered || covered.inert) return;
+    if (covered.contains(document.activeElement)) {
+      ref.current
+        ?.querySelector<HTMLElement>(
+          "textarea:not(:disabled), h2[tabindex], [data-loading-close]",
+        )
+        ?.focus({ preventScroll: true });
+    }
+    covered.inert = true;
+    return () => {
+      covered.inert = false;
+    };
+  }, [chatRoot, open, wide]);
   if (!ctx?.panel) return null;
   const { panel, snapshot } = ctx;
   let body: React.ReactNode;
   if (!snapshot) {
-    body = ctx.error ? (
-      <ErrorState
-        variant="compact"
-        title={
-          ctx.revoked
-            ? "You no longer have access to this discussion"
-            : "Collaboration is unavailable"
-        }
-        description={ctx.error}
-        retry={
-          <Button size="sm" onClick={ctx.refresh}>
-            Retry
-          </Button>
-        }
-      />
-    ) : (
-      <LoadingState variant="compact" label="Loading discussion…" />
+    body = (
+      <section
+        className={styles.pending}
+        aria-label={panel.kind === "thread" ? "Thread" : "Team"}
+        onKeyDown={(event) => {
+          if (event.key === "Escape") ctx.close();
+        }}
+      >
+        <Button
+          size="sm"
+          variant="ghost"
+          data-loading-close=""
+          onClick={ctx.close}
+        >
+          {panel.kind === "thread" ? "Close thread" : "Close team panel"}
+        </Button>
+        {ctx.error ? (
+          <ErrorState
+            variant="compact"
+            title={
+              ctx.revoked
+                ? "You no longer have access to this discussion"
+                : "Collaboration is unavailable"
+            }
+            description={ctx.error}
+            retry={
+              <Button size="sm" onClick={ctx.refresh}>
+                Retry
+              </Button>
+            }
+          />
+        ) : (
+          <LoadingState variant="compact" label="Loading discussion…" />
+        )}
+      </section>
     );
   } else if (panel.kind === "thread") {
     body = (
@@ -746,9 +812,10 @@ export function CollaborationPanel() {
     };
     body = (
       <Team
-        key={`${panel.view}:${panel.messageId}`}
+        key={`${panel.view}:${threadKey(panel.messageId, panel.anchor)}`}
         {...props}
         view={panel.view}
+        anchor={panel.anchor}
         sources={panel.sources}
       />
     );
@@ -784,6 +851,7 @@ const NAV_VIEWS: readonly TeamView[] = [
 
 export function TeamEntry() {
   const ctx = useCollaborationContext();
+  const openingPanel = useRef(false);
   if (!ctx) return null;
   const unread =
     ctx.snapshot?.threads.reduce(
@@ -810,7 +878,7 @@ export function TeamEntry() {
             size="sm"
             leftIcon={Users}
             aria-label="Team"
-            disabled={!ready}
+            disabled={ctx.revoked}
             className={styles.teamEntry}
           >
             <span className={styles.teamLabel}>Team</span>
@@ -822,13 +890,20 @@ export function TeamEntry() {
           </Button>
         </Menu.Trigger>
       </Tooltip>
-      <Menu.Content align="end">
+      <Menu.Content
+        align="end"
+        onCloseAutoFocus={(event) => {
+          if (openingPanel.current) event.preventDefault();
+          openingPanel.current = false;
+        }}
+      >
         {NAV_VIEWS.map((view) => (
           <Menu.Item
             key={view}
-            onSelect={() =>
-              ctx.openTeam(view, { messageId: ctx.defaultMessageId })
-            }
+            onSelect={() => {
+              openingPanel.current = true;
+              ctx.openTeam(view, { messageId: ctx.defaultMessageId });
+            }}
           >
             {TEAM_VIEW_LABELS[view]}
           </Menu.Item>
@@ -896,16 +971,26 @@ export function CommittedAnchor({
   );
 }
 
-/** Publish committed message ids (transcript order) to the provider. */
+const EMPTY_ARCHIVE: ReadonlyMap<string, ChatMessage> = new Map();
+
+/** Publish committed message ids and the currently loaded history window. */
 // eslint-disable-next-line react-refresh/only-export-components
-export function usePublishCommitted(ids: readonly string[]) {
+export function usePublishCommitted(
+  ids: readonly string[],
+  archived: ReadonlyMap<string, ChatMessage> = EMPTY_ARCHIVE,
+) {
   const setCommitted = useCollaborationContext()?.setCommitted;
-  useEffect(() => {
-    setCommitted?.(ids);
-  }, [setCommitted, ids]);
+  useLayoutEffect(() => {
+    setCommitted?.(ids, archived);
+  }, [setCommitted, ids, archived]);
+  useLayoutEffect(
+    () => () => setCommitted?.([], EMPTY_ARCHIVE),
+    [setCommitted],
+  );
 }
 
 export type MessageCollaboration = {
+  ready: boolean;
   /** The message anchors a persisted discussion: edits are locked. */
   locked: boolean;
   openThread: () => void;
@@ -923,7 +1008,7 @@ export function useMessageCollaboration(
   const snapshot = ctx?.snapshot;
   const available =
     ctx !== null &&
-    snapshot !== undefined &&
+    !ctx.revoked &&
     messageId !== undefined &&
     ctx.isCommitted(messageId);
   const meId = snapshot?.me.id;
@@ -942,6 +1027,7 @@ export function useMessageCollaboration(
   );
   if (!available) return null;
   return {
+    ready: snapshot !== undefined,
     locked: ctx.locked.has(messageId),
     openThread: () => ctx.openThread(messageId),
     ask: () => ctx.openThread(messageId, null, { ask: true }),

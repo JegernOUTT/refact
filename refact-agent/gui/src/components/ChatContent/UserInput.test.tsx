@@ -1,9 +1,28 @@
-import { describe, expect, test, vi } from "vitest";
-import { render, screen } from "../../utils/test-utils";
+import { describe, expect, onTestFinished, test, vi } from "vitest";
+import { render, screen, within } from "../../utils/test-utils";
+import * as collaborationModule from "../../features/Collaboration/Collaboration";
+import type { MessageCollaboration } from "../../features/Collaboration/Collaboration";
 import { UserInput } from "./UserInput";
 import avatarStyles from "../ui/Avatar/Avatar.module.css";
 import styles from "./ChatContent.module.css";
 import type { UserMessage } from "../../services/refact";
+
+/** Collaboration actions for the rendered message, restored after the test. */
+function withCollaboration(): MessageCollaboration {
+  const value: MessageCollaboration = {
+    ready: true,
+    locked: false,
+    openThread: vi.fn(),
+    ask: vi.fn(),
+    react: vi.fn(() => Promise.resolve()),
+    mine: new Set<string>(),
+  };
+  const spy = vi
+    .spyOn(collaborationModule, "useMessageCollaboration")
+    .mockReturnValue(value);
+  onTestFinished(() => spy.mockRestore());
+  return value;
+}
 
 function renderUserInput(children: UserMessage["content"]) {
   return render(
@@ -123,6 +142,49 @@ describe("UserInput", () => {
     expect(onEdit).not.toHaveBeenCalled();
     await user.click(screen.getByText("Details"));
     expect(onEdit).toHaveBeenCalledWith("m1");
+  });
+
+  test("keeps Reply and React after the time in the identity line without starting an edit", async () => {
+    const collaboration = withCollaboration();
+    const onEdit = vi.fn();
+    const { user, container } = render(
+      <UserInput
+        author={{ id: "a", name: "Mae", at_ms: 1234 }}
+        messageId="m1"
+        onEdit={onEdit}
+      >
+        Details
+      </UserInput>,
+    );
+    const time = container.querySelector("time");
+    if (!time) throw new Error("Missing message timestamp");
+    const footer = screen.getByTestId("message-footer");
+    const identity = time.closest("[data-message-author]")?.parentElement;
+    expect(footer.parentElement).toBe(identity);
+    expect(
+      within(footer)
+        .getAllByRole("button")
+        .map((button) => button.getAttribute("aria-label")),
+    ).toEqual(["Reply in thread", "Add reaction", "Message actions"]);
+    const reply = within(footer).getByRole("button", {
+      name: "Reply in thread",
+    });
+    expect(
+      time.compareDocumentPosition(reply) & Node.DOCUMENT_POSITION_FOLLOWING,
+    ).toBeTruthy();
+
+    await user.click(reply);
+    expect(collaboration.openThread).toHaveBeenCalledTimes(1);
+    await user.click(footer);
+    await user.click(
+      within(footer).getByRole("button", { name: "Add reaction" }),
+    );
+    const picker = await screen.findByRole("group", { name: "Reactions" });
+    await user.click(within(picker).getByRole("button", { name: "🎉" }));
+    expect(collaboration.react).toHaveBeenCalledExactlyOnceWith("🎉");
+    expect(onEdit).not.toHaveBeenCalled();
+    await user.click(screen.getByText("Details"));
+    expect(onEdit).toHaveBeenCalledExactlyOnceWith("m1");
   });
 
   test("mounts a bounded inert preview, but copies and expands the entire request", async () => {

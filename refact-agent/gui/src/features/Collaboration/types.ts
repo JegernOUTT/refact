@@ -135,6 +135,7 @@ export type AssignmentStatus =
 export interface Assignment {
   id: string;
   message_id: string;
+  anchor?: Anchor | null;
   body: string;
   author: Actor;
   assignee: Actor;
@@ -348,6 +349,7 @@ export interface VoteCommand {
 export interface AssignCommand {
   type: "assign";
   message_id: string;
+  anchor?: Anchor;
   body: string;
   assignee_id: string;
   kind: AssignmentKind;

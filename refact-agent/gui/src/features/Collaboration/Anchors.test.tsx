@@ -38,6 +38,7 @@ import {
   decodeSelection,
   lineAnchor,
   rowAnchor,
+  tableAnchor,
 } from "./AnchorsModel";
 import { extractMessageParts, type AnchorPart } from "./AnchorsParts";
 import type { CollaborationSend } from "./shared";
@@ -138,6 +139,26 @@ const TABLE_MD = [
 ].join("\n");
 const MERMAID_SOURCE = "flowchart TD\nA[Load] --> B[Train]";
 const MERMAID_MD = "```mermaid\n" + MERMAID_SOURCE + "\n```";
+// A table nested in a quote and a long one with long cells in a list item.
+const NESTED_MD = [
+  "> Quarterly results",
+  ">",
+  "> | Run | Score |",
+  "> | --- | --- |",
+  "> | alpha | 1 |",
+  "",
+  "- Settings",
+  "",
+  "  | Key | Value |",
+  "  | --- | --- |",
+  ...Array.from(
+    { length: 30 },
+    (_, index) =>
+      `  | key-${String(index + 1)} | value ${String(
+        index + 1,
+      )} ${"long ".repeat(12)}|`,
+  ),
+].join("\n");
 
 function assistant(id: string, content: string): ChatMessage {
   return { role: "assistant", message_id: id, content };
@@ -151,10 +172,8 @@ describe("inline anchors in chat Markdown", () => {
   it("leaves tables and diagrams untouched outside an active scope", async () => {
     const openThread = openThreadMock();
     const { rerender } = render(<Markdown>{TABLE_MD}</Markdown>);
-    expect(screen.getByRole("region", { name: "Table" })).toBeInTheDocument();
-    expect(
-      screen.queryByRole("button", { name: "Discuss a table row" }),
-    ).not.toBeInTheDocument();
+    const plain = screen.getByRole("region", { name: "Table" }).outerHTML;
+    expect(screen.queryAllByRole("button")).toHaveLength(0);
 
     rerender(
       <AnchorScope
@@ -168,8 +187,10 @@ describe("inline anchors in chat Markdown", () => {
     );
     await screen.findByTestId("mermaid-canvas");
     expect(document.querySelector("[data-anchor-host]")).toBeNull();
+    // Streaming or uncommitted rows render exactly the plain table.
+    expect(screen.getByRole("region", { name: "Table" }).outerHTML).toBe(plain);
     expect(
-      screen.queryByRole("button", { name: "Discuss a table row" }),
+      screen.queryByRole("button", { name: /^Discuss (table|row)/u }),
     ).not.toBeInTheDocument();
     expect(
       screen.queryByRole("button", { name: "Discuss a diagram node" }),
@@ -184,46 +205,184 @@ describe("inline anchors in chat Markdown", () => {
         <Markdown>{TABLE_MD}</Markdown>
       </AnchorScope>,
     );
-    expect(
-      screen.queryByRole("button", { name: "Discuss a table row" }),
-    ).not.toBeInTheDocument();
+    expect(screen.getByRole("region", { name: "Table" }).outerHTML).toBe(plain);
+    expect(screen.queryAllByRole("button")).toHaveLength(0);
   });
 
-  it("opens a row discussion whose anchor matches the artifacts view", async () => {
+  it("discusses a row or the whole table straight from icon buttons", async () => {
     const openThread = openThreadMock();
     const { user } = render(
       <AnchorScope messageId="m1" snapshot={snapshot()} openThread={openThread}>
         <Markdown>{TABLE_MD}</Markdown>
       </AnchorScope>,
     );
-    await user.click(
-      screen.getByRole("button", { name: "Discuss a table row" }),
-    );
-    const picker = screen.getByRole("group", { name: "Table row discussion" });
-    const rows = screen
-      .getByRole("region", { name: "Table" })
-      .querySelectorAll("tbody tr");
-    fireEvent.click(rows[1].querySelector("td") ?? rows[1]);
+    const region = screen.getByRole("region", { name: "Table" });
+    expect(region).toHaveAttribute("data-anchor-host", "table");
+    // Regression: no toggle, picker step, count badge or visible text.
     expect(
-      within(picker).getByRole("combobox", { name: "Table row" }),
-    ).toHaveValue("2");
-    expect(rows[1]).toHaveAttribute("data-anchor-row", "selected");
-    await user.click(
-      within(picker).getByRole("button", { name: "Discuss row" }),
-    );
-
-    expect(openThread).toHaveBeenCalledTimes(1);
-    const { messageId, anchor } = lastOpened(openThread);
-    expect(messageId).toBe("m1");
-    expect(anchor.kind).toBe("table");
-    expect(decodeSelection(anchor.selection).get("row")).toBe("2");
-    expect(decodeSelection(anchor.selection).get("t")).toBe("acc | 0.9");
-
-    expect(partOfType(TABLE_MD, "table").target).toEqual({
-      kind: "table",
-      resource: anchor.resource,
-      revision: anchor.revision,
+      screen.queryByRole("button", { name: "Discuss a table row" }),
+    ).not.toBeInTheDocument();
+    expect(
+      screen.queryByRole("group", { name: "Table row discussion" }),
+    ).not.toBeInTheDocument();
+    expect(screen.queryByRole("combobox")).not.toBeInTheDocument();
+    expect(region.parentElement).not.toHaveTextContent(/Discuss/u);
+    const buttons = within(region).getAllByRole("button");
+    expect(buttons.map((button) => button.getAttribute("aria-label"))).toEqual([
+      "Discuss table",
+      "Discuss row 1",
+      "Discuss row 2",
+    ]);
+    for (const button of buttons) expect(button).toHaveTextContent(/^$/u);
+    // Each row button belongs to its own row; header names stay intact.
+    const rows = Array.from(region.querySelectorAll<HTMLElement>("tbody > tr"));
+    rows.forEach((row, position) => {
+      expect(row).toHaveAttribute("data-anchor-row", String(position + 1));
+      expect(within(row).getByRole("button")).toHaveAccessibleName(
+        `Discuss row ${String(position + 1)}`,
+      );
     });
+    expect(
+      screen.getByRole("columnheader", { name: "Metric" }),
+    ).toBeInTheDocument();
+
+    await user.click(within(rows[1]).getByRole("button"));
+    expect(openThread).toHaveBeenCalledTimes(1);
+    const row = lastOpened(openThread);
+    expect(row.messageId).toBe("m1");
+    expect(row.anchor.kind).toBe("table");
+    expect(decodeSelection(row.anchor.selection).get("row")).toBe("2");
+    expect(decodeSelection(row.anchor.selection).get("t")).toBe("acc | 0.9");
+    // The exact anchor the artifacts view builds for that row.
+    const part = partOfType(TABLE_MD, "table");
+    expect(row.anchor).toEqual(rowAnchor(part.target, part.rows, 2));
+
+    await user.click(screen.getByRole("button", { name: "Discuss table" }));
+    expect(openThread).toHaveBeenCalledTimes(2);
+    const whole = lastOpened(openThread);
+    expect(whole.messageId).toBe("m1");
+    expect(whole.anchor).toEqual({ ...part.target, selection: "row=*" });
+    expect(whole.anchor).toEqual(tableAnchor(part.target));
+    expect(whole.anchor.selection).not.toBe(row.anchor.selection);
+  });
+
+  it("reaches the buttons by keyboard in reading order and reveals rows on touch", async () => {
+    const openThread = openThreadMock();
+    const { user } = render(
+      <AnchorScope messageId="m1" snapshot={snapshot()} openThread={openThread}>
+        <Markdown>{TABLE_MD}</Markdown>
+      </AnchorScope>,
+    );
+    const region = screen.getByRole("region", { name: "Table" });
+    await user.tab();
+    expect(region).toHaveFocus();
+    await user.tab();
+    expect(screen.getByRole("button", { name: "Discuss table" })).toHaveFocus();
+    await user.tab();
+    const first = screen.getByRole("button", { name: "Discuss row 1" });
+    expect(first).toHaveFocus();
+    await user.keyboard("{Enter}");
+    expect(
+      decodeSelection(lastOpened(openThread).anchor.selection).get("row"),
+    ).toBe("1");
+    await user.tab();
+    expect(screen.getByRole("button", { name: "Discuss row 2" })).toHaveFocus();
+
+    // Touch has no hover: a tap marks only that row so its button shows.
+    const [rowOne, rowTwo] = Array.from(
+      region.querySelectorAll<HTMLElement>("tbody > tr"),
+    );
+    fireEvent.pointerDown(within(rowTwo).getByText("acc"), {
+      pointerType: "touch",
+    });
+    expect(rowTwo).toHaveAttribute("data-anchor-touched");
+    expect(rowOne).not.toHaveAttribute("data-anchor-touched");
+    fireEvent.pointerDown(within(rowOne).getByText("loss"), {
+      pointerType: "pen",
+    });
+    expect(rowOne).toHaveAttribute("data-anchor-touched");
+    expect(rowTwo).not.toHaveAttribute("data-anchor-touched");
+    fireEvent.pointerDown(within(rowTwo).getByText("acc"), {
+      pointerType: "mouse",
+    });
+    expect(rowOne).toHaveAttribute("data-anchor-touched");
+    // A tap in a cell never opens a discussion by itself.
+    expect(openThread).toHaveBeenCalledTimes(1);
+  });
+
+  it("numbers rows of nested, long and repeated tables exactly", async () => {
+    const openThread = openThreadMock();
+    const { user } = render(
+      <AnchorScope messageId="m1" snapshot={snapshot()} openThread={openThread}>
+        <Markdown>{NESTED_MD}</Markdown>
+      </AnchorScope>,
+    );
+    const regions = screen.getAllByRole("region", { name: "Table" });
+    expect(regions).toHaveLength(2);
+    const tables = extractMessageParts(
+      [assistant("m1", NESTED_MD)],
+      "m1",
+      CHAT,
+    ).parts.filter(
+      (part): part is Extract<AnchorPart, { type: "table" }> =>
+        part.type === "table",
+    );
+    expect(tables.map((table) => table.rows.length)).toEqual([1, 30]);
+    const rowButtons = (region: HTMLElement) =>
+      within(region).getAllByRole("button", { name: /^Discuss row \d+$/u });
+    expect(rowButtons(regions[0])).toHaveLength(1);
+    expect(rowButtons(regions[1])).toHaveLength(30);
+
+    // Clicking cells (or their text) never opens anything: no row capture.
+    await user.click(within(regions[1]).getByText("key-3"));
+    expect(openThread).not.toHaveBeenCalled();
+
+    await user.click(
+      within(regions[1]).getByRole("button", { name: "Discuss row 30" }),
+    );
+    expect(lastOpened(openThread).anchor).toEqual(
+      rowAnchor(tables[1].target, tables[1].rows, 30),
+    );
+    await user.click(
+      within(regions[0]).getByRole("button", { name: "Discuss table" }),
+    );
+    const first = lastOpened(openThread).anchor;
+    await user.click(
+      within(regions[1]).getByRole("button", { name: "Discuss table" }),
+    );
+    const second = lastOpened(openThread).anchor;
+    expect(first).toEqual(tableAnchor(tables[0].target));
+    expect(second).toEqual(tableAnchor(tables[1].target));
+    expect(second.resource).not.toBe(first.resource);
+  });
+
+  it("uses the latest scope after snapshot updates without rebuilding rows", async () => {
+    const first = openThreadMock();
+    const latest = openThreadMock();
+    const view = render(
+      <AnchorScope messageId="m1" snapshot={snapshot()} openThread={first}>
+        <Markdown>{TABLE_MD}</Markdown>
+      </AnchorScope>,
+    );
+    const button = screen.getByRole("button", { name: "Discuss row 1" });
+    view.rerender(
+      <AnchorScope
+        messageId="m1"
+        snapshot={snapshot({ revision: 5 })}
+        openThread={latest}
+      >
+        <Markdown>{TABLE_MD}</Markdown>
+      </AnchorScope>,
+    );
+    // Same row button element; its stable handler reads the newest scope.
+    expect(screen.getByRole("button", { name: "Discuss row 1" })).toBe(button);
+    await view.user.click(button);
+    expect(first).not.toHaveBeenCalled();
+    expect(latest).toHaveBeenCalledTimes(1);
+    const part = partOfType(TABLE_MD, "table");
+    expect(lastOpened(latest).anchor).toEqual(
+      rowAnchor(part.target, part.rows, 1),
+    );
   });
 
   it("picks a rendered Mermaid node and opens its discussion", async () => {
@@ -298,23 +457,47 @@ describe("inline anchors in chat Markdown", () => {
     expect(nodeA).not.toHaveAttribute("data-anchor-node");
   });
 
-  it("keeps anchor toggles hit-testable in every pointer mode", () => {
-    // Opacity may de-emphasise idle toggles; pointer events must stay on.
+  it("keeps anchor controls hit-testable and reveals table buttons by opacity", () => {
+    // Opacity may hide or de-emphasise controls; pointer events stay on, and
+    // table buttons sit absolutely in a reserved gutter so nothing moves.
     const anchorCss = readFileSync(
       "src/features/Collaboration/Anchors.module.css",
       "utf8",
+    ).replace(/\/\*[\s\S]*?\*\//gu, "");
+    const rules = anchorCss.split("}").map((rule) => {
+      const open = rule.lastIndexOf("{");
+      return { selector: rule.slice(0, open), body: rule.slice(open + 1) };
+    });
+    const controls = rules.filter(({ selector }) =>
+      /blockTools|diagramHost|tableRegion|gutter(?:Head|Cell)|tableDiscuss|rowDiscuss/u.test(
+        selector,
+      ),
     );
-    const rules = anchorCss
-      .replace(/\/\*[\s\S]*?\*\//gu, "")
-      .split("}")
-      .filter((rule) =>
-        /blockTools|tableHost|diagramHost/u.test(
-          rule.slice(0, rule.lastIndexOf("{")),
-        ),
-      );
-    expect(rules.length).toBeGreaterThan(2);
-    for (const rule of rules)
-      expect(rule).not.toMatch(/pointer-events\s*:\s*none/u);
+    expect(controls.length).toBeGreaterThan(6);
+    for (const { body } of controls)
+      expect(body).not.toMatch(/pointer-events\s*:\s*none/u);
+    const base = controls.find(({ selector }) =>
+      /^\s*\.tableDiscuss,\s*\.rowDiscuss\s*$/u.test(selector),
+    );
+    expect(base?.body).toMatch(/position:\s*absolute;/u);
+    expect(base?.body).toMatch(
+      /opacity:\s*var\(--rf-motion-opacity-hidden\);/u,
+    );
+    const reveal = controls.find(
+      ({ selector }) =>
+        selector.includes(".rowDiscuss") &&
+        selector.includes("[data-anchor-touched]"),
+    );
+    const revealSelector = reveal?.selector.replace(/\s+/gu, " ") ?? "";
+    expect(revealSelector).toContain(
+      ".tableRegion:is(:hover, :focus-within) > .tableDiscuss",
+    );
+    expect(revealSelector).toContain(
+      "tr:is(:hover, :focus-within, [data-anchor-touched]) > .gutterCell > .rowDiscuss",
+    );
+    expect(reveal?.body.replace(/\s+/gu, "")).toBe(
+      "opacity:var(--rf-motion-opacity-visible);",
+    );
   });
 
   it("summarises an anchor for the thread header", () => {
@@ -329,12 +512,24 @@ describe("inline anchors in chat Markdown", () => {
       3,
     );
     if (!anchor) throw new Error("expected an anchor");
-    render(<AnchorSummary anchor={anchor} />);
+    const { unmount } = render(<AnchorSummary anchor={anchor} />);
     const note = screen.getByRole("note", {
       name: "Anchored to Code · Lines 2–3",
     });
     expect(note).toHaveTextContent("b c");
     expect(note).toHaveTextContent("rev abcdef01");
+    unmount();
+
+    const whole = tableAnchor({
+      kind: "table",
+      resource: "message:m1/table:0123456789abcdef",
+      revision: "0123456789abcdef",
+    });
+    if (!whole) throw new Error("expected an anchor");
+    render(<AnchorSummary anchor={whole} />);
+    expect(
+      screen.getByRole("note", { name: "Anchored to Table · Whole table" }),
+    ).toHaveTextContent("rev 01234567");
   });
 });
 
@@ -583,6 +778,62 @@ describe("Anchors view", () => {
     );
     await waitFor(() =>
       expect(openThread).toHaveBeenLastCalledWith("m1", target),
+    );
+  });
+
+  it("offers whole tables and moves a whole-table discussion only on request", async () => {
+    const old = tableAnchor({
+      kind: "table",
+      resource: REPORT,
+      revision: "digest-1",
+    });
+    if (!old) throw new Error("expected an anchor");
+    const { user, send, openThread } = renderView({
+      threads: [thread("t-whole", "m1", old)],
+    });
+    const list = screen.getByRole("list", { name: "Anchored discussions" });
+    await within(list).findByText("Earlier version · moved to Whole table");
+    expect(within(list).getByText("Whole table")).toBeInTheDocument();
+    expect(send).not.toHaveBeenCalled();
+    const report = screen.getByRole("group", { name: "Artifact report.csv" });
+    const wholeReport = within(report).getByRole("button", {
+      name: "Whole table",
+    });
+    expect(wholeReport).toHaveAttribute("aria-pressed", "false");
+    expect(wholeReport).toHaveTextContent("Whole table1");
+
+    await user.click(
+      within(list).getByRole("button", { name: "Continue on current version" }),
+    );
+    const moved = tableAnchor({
+      kind: "table",
+      resource: REPORT,
+      revision: "digest-2",
+    });
+    expect(send).toHaveBeenCalledWith({
+      type: "reply",
+      message_id: "m1",
+      body: "Reattached from an earlier version (Whole table, revision digest-1).",
+      anchor: moved,
+    });
+    await waitFor(() =>
+      expect(openThread).toHaveBeenLastCalledWith("m1", moved),
+    );
+
+    // The message's own table: same typed anchor as its inline button.
+    const own = screen.getByRole("group", { name: "Table 1" });
+    await user.click(within(own).getByRole("button", { name: "Whole table" }));
+    const bar = screen.getByRole("region", { name: "Current selection" });
+    expect(bar).toHaveTextContent("Table · Whole table");
+    expect(
+      within(own).getByRole("button", { name: "Whole table" }),
+    ).toHaveAttribute("aria-pressed", "true");
+    await user.click(
+      within(bar).getByRole("button", { name: "Discuss selection" }),
+    );
+    expect(openThread).toHaveBeenLastCalledWith(
+      "m1",
+      tableAnchor(partOfType(VIEW_MD, "table").target),
     );
   });
 

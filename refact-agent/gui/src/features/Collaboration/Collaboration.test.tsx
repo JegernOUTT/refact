@@ -16,7 +16,11 @@ import { setUpStore } from "../../app/store";
 import {
   CollaborationPanel,
   CollaborationProvider,
+  CommittedAnchor,
+  ReactionPicker,
   useCollaborationContext,
+  useMessageCollaboration,
+  usePublishCommitted,
   useRegisterBranch,
 } from "./Collaboration";
 import {
@@ -191,6 +195,177 @@ describe("thread pane", () => {
     vi.unstubAllGlobals();
   });
 
+  it("settles recreated history windows and publishes replacements and eviction", () => {
+    const chat = createDefaultChatState();
+    const chatId = chat.current_thread_id;
+    const store = setUpStore({ chat });
+    vi.stubGlobal("fetch", () => new Promise<Response>(() => undefined));
+    const older = {
+      role: "user" as const,
+      message_id: "old",
+      content: "First",
+    };
+    function Projection({ message }: { message?: typeof older }) {
+      usePublishCommitted(["live"], new Map(message ? [["old", message]] : []));
+      const ctx = useCollaborationContext();
+      const loaded = ctx?.archived.get("old");
+      return (
+        <span>
+          {ctx?.isCommitted("live") && "Live"}
+          {typeof loaded?.content === "string" && loaded.content}
+        </span>
+      );
+    }
+    const view = (message?: typeof older) => (
+      <CollaborationProvider
+        chatId={chatId}
+        enabled
+        quote={() => true}
+        canQuote
+      >
+        <Projection message={message} />
+      </CollaborationProvider>
+    );
+    const { rerender } = render(view(), { store });
+    expect(screen.getByText("Live")).toBeVisible();
+    rerender(view(older));
+    expect(screen.getByText("LiveFirst")).toBeVisible();
+    rerender(view({ ...older, content: "Replaced" }));
+    expect(screen.getByText("LiveReplaced")).toBeVisible();
+    rerender(view());
+    expect(screen.getByText("Live")).toBeVisible();
+  });
+
+  it("opens an archived message while the snapshot is pending and recovers after a failed read", async () => {
+    const chat = createDefaultChatState();
+    const chatId = chat.current_thread_id;
+    const store = setUpStore({ chat });
+    const archived = {
+      role: "user" as const,
+      message_id: "older",
+      content: "Check the earlier split",
+    };
+    let finish: (response: Response) => void = () => undefined;
+    const first = new Promise<Response>((resolve) => {
+      finish = resolve;
+    });
+    const snapshot = baseSnapshot(chatId);
+    const get = vi
+      .fn<() => Promise<Response>>()
+      .mockReturnValueOnce(first)
+      .mockImplementation(() => Promise.resolve(json(snapshot)));
+    vi.stubGlobal("fetch", (input: RequestInfo | URL, init?: RequestInit) => {
+      if (!String(input).endsWith(`/v1/chats/${chatId}/collaboration`))
+        return new Promise<Response>(() => undefined);
+      return init?.method === "POST" ? Promise.resolve(json(snapshot)) : get();
+    });
+    function Actions({ id }: { id: string }) {
+      const actions = useMessageCollaboration(id);
+      return actions ? (
+        <button onClick={actions.openThread} type="button">
+          Discuss {id}
+        </button>
+      ) : null;
+    }
+    const history = new Map([[archived.message_id, archived]]);
+    function Archive() {
+      usePublishCommitted([], history);
+      return (
+        <>
+          <CommittedAnchor messageId="older" archived>
+            <Actions id="older" />
+          </CommittedAnchor>
+          <CommittedAnchor messageId="stream">
+            <Actions id="stream" />
+          </CommittedAnchor>
+          <CollaborationPanel />
+        </>
+      );
+    }
+    const { user } = render(
+      <CollaborationProvider
+        chatId={chatId}
+        enabled
+        quote={() => true}
+        canQuote
+      >
+        <Archive />
+      </CollaborationProvider>,
+      { store },
+    );
+    expect(screen.queryByText("Discuss stream")).toBeNull();
+    const open = screen.getByRole("button", { name: "Discuss older" });
+    await user.click(open);
+    expect(screen.getByText("Loading discussion…")).toBeVisible();
+    await user.click(screen.getByRole("button", { name: "Close thread" }));
+    expect(screen.queryByText("Loading discussion…")).toBeNull();
+    await user.click(open);
+    finish(json({ error: "Temporary failure" }, 503));
+    await user.click(await screen.findByRole("button", { name: "Retry" }));
+    const pane = await screen.findByRole("region", { name: "Thread" });
+    expect(within(pane).getByText(archived.content)).toBeVisible();
+    expect(screen.queryByText("Discuss stream")).toBeNull();
+    expect(get).toHaveBeenCalledTimes(2);
+  });
+
+  it("offers the template reactions on a message and retains existing emoji", async () => {
+    const pick = vi.fn();
+    const { user } = render(
+      <ReactionPicker mine={new Set(["✅"])} onPick={pick} />,
+    );
+    for (const emoji of [
+      "👍",
+      "❤️",
+      "👀",
+      "✅",
+      "🎉",
+      "🚀",
+      "🤔",
+      "👎",
+      "⚠️",
+      "😂",
+      "🙏",
+      "💡",
+      "❓",
+      "🧪",
+      "🔍",
+      "📌",
+      "🛑",
+      "😄",
+      "❌",
+    ]) {
+      const choice = screen.getByRole("button", { name: emoji });
+      expect(choice).toHaveAttribute("aria-pressed", String(emoji === "✅"));
+    }
+    await user.click(screen.getByRole("button", { name: "🧪" }));
+    expect(pick).toHaveBeenCalledWith("🧪");
+  });
+
+  it("reacts to the original message from the thread without sending a reply", async () => {
+    const { user, server } = setup((id) =>
+      baseSnapshot(id, {
+        reactions: [{ message_id: "m1", emoji: "👀", actor: ALICE }],
+      }),
+    );
+    const pane = await openThread(user);
+    expect(within(pane).getByRole("button", { name: "👀 1" })).toHaveAttribute(
+      "aria-pressed",
+      "true",
+    );
+    await user.click(
+      within(pane).getByRole("button", { name: "React to original message" }),
+    );
+    const picker = await screen.findByRole("group", { name: "Reactions" });
+    await user.click(within(picker).getByRole("button", { name: "👀" }));
+    await waitFor(() => expect(server.posts).toHaveLength(1));
+    expect(server.posts[0]).toMatchObject({
+      type: "react",
+      message_id: "m1",
+      emoji: "👀",
+      add: false,
+    });
+  });
+
   it("posts a reply with request and history revision, then shows it", async () => {
     const { user, server, chatId } = setup();
     server.respond.next = (command) =>
@@ -221,6 +396,24 @@ describe("thread pane", () => {
     expect(box).toHaveValue("");
     // Markdown renders through the shared renderer.
     expect(within(pane).getByText("checkpoint").tagName).toBe("STRONG");
+  });
+
+  it("keeps text typed immediately after choosing a mention in order", async () => {
+    const { user, server } = setup();
+    const pane = await openThread(user);
+    const box = within(pane).getByRole("combobox", { name: "Thread reply" });
+    await user.type(box, "@fer");
+    const frames: FrameRequestCallback[] = [];
+    vi.stubGlobal("requestAnimationFrame", (callback: FrameRequestCallback) =>
+      frames.push(callback),
+    );
+    await user.click(within(pane).getByRole("option", { name: /fern-27/ }));
+    await user.keyboard("W");
+    expect(box).toHaveValue("@fern-27 W");
+    act(() => frames.splice(0).forEach((frame) => frame(16)));
+    await user.keyboard("hat changed?");
+    expect(box).toHaveValue("@fern-27 What changed?");
+    expect(server.posts).toHaveLength(0);
   });
 
   it("previews exactly what an existing agent receives before asking it", async () => {
@@ -734,6 +927,167 @@ describe("thread pane review fixes", () => {
   });
 });
 
+function approvalThread(chatId: string, text: string, ownerId = "alice") {
+  return threadWith(
+    chatId,
+    [
+      {
+        id: "q1",
+        author: ALICE,
+        body: "Run the eval",
+        created_at_ms: 1,
+        mentions: [],
+        ask: true,
+        run_id: "run-1",
+      },
+    ],
+    {
+      runs: [
+        {
+          id: "run-1",
+          thread_id: "t1",
+          question_id: "q1",
+          requester_id: "alice",
+          status: "waiting",
+          mode: "independent",
+          models: ["gpt-a"],
+          turns: 1,
+          turn_cap: 100,
+          approval: {
+            id: "ap-1",
+            text,
+            owner_id: ownerId,
+            can_take_over: false,
+          },
+        },
+      ],
+    },
+  );
+}
+
+function engineApproval(args: string, reason: string) {
+  return `fern-27 wants to run \`shell\`:\n\`\`\`json\n${args}\n\`\`\`\nReason: ${reason}`;
+}
+
+describe("approval requests", () => {
+  afterEach(() => {
+    cleanup();
+    vi.unstubAllGlobals();
+  });
+
+  it("shows the literal command, the exact other arguments and the reason as plain text", async () => {
+    const command =
+      "echo `date` && cat **notes**.md\n[docs](javascript:alert(1)) \u202eexe.txt\u061c";
+    const args = JSON.stringify(
+      { command, timeout: 600, workdir: "/srv/<app>" },
+      null,
+      2,
+    );
+    const { user, server } = setup((chatId) =>
+      approvalThread(chatId, engineApproval(args, "shell needs **approval**")),
+    );
+    const pane = await openThread(user);
+    const approval = within(pane).getByRole("group", {
+      name: "Approval required",
+    });
+    expect(
+      within(approval).getByRole("region", { name: "Command" }).textContent,
+    ).toBe(
+      command.replace("\u202e", "\\u{202e}").replace("\u061c", "\\u{61c}"),
+    );
+    expect(
+      within(approval).getByRole("region", { name: "Tool arguments" })
+        .textContent,
+    ).toBe('"timeout": 600\n"workdir": "/srv/<app>"');
+    expect(within(approval).getByText("shell").tagName).toBe("CODE");
+    expect(
+      within(approval).getByText("Reason: shell needs **approval**"),
+    ).toBeInTheDocument();
+    // Shared text is never rendered as Markdown or links.
+    expect(approval.querySelector("a, strong, em, script")).toBeNull();
+    await user.click(within(approval).getByRole("button", { name: "Deny" }));
+    await waitFor(() => expect(server.posts).toHaveLength(1));
+    expect(server.posts[0]).toMatchObject({
+      type: "deny",
+      run_id: "run-1",
+      approval_id: "ap-1",
+    });
+  });
+
+  it("keeps the engine's arguments verbatim when a readable view would not be exact", async () => {
+    const args = '{\n  "command": "run",\n  "retries": 1.0\n}';
+    const { user } = setup((chatId) =>
+      approvalThread(chatId, engineApproval(args, "rule"), "bob"),
+    );
+    const pane = await openThread(user);
+    const approval = within(pane).getByRole("group", {
+      name: "Approval required",
+    });
+    expect(
+      within(approval).queryByRole("region", { name: "Command" }),
+    ).toBeNull();
+    expect(
+      within(approval).getByRole("region", { name: "Tool arguments" })
+        .textContent,
+    ).toBe(args);
+    expect(within(approval).getByText(/Waiting for Bob/)).toBeInTheDocument();
+  });
+
+  it("shows an unrecognised request whole", async () => {
+    const text = "Run `deploy` with\n```\nunclosed fence";
+    const { user } = setup((chatId) => approvalThread(chatId, text));
+    const pane = await openThread(user);
+    const approval = within(pane).getByRole("group", {
+      name: "Approval required",
+    });
+    expect(
+      within(approval).getByRole("region", { name: "Approval request" })
+        .textContent,
+    ).toBe(text);
+    expect(
+      within(approval).getByRole("button", { name: "Approve" }),
+    ).toBeEnabled();
+  });
+});
+
+describe("ask options", () => {
+  afterEach(() => {
+    cleanup();
+    vi.unstubAllGlobals();
+  });
+
+  it("keeps choices and the draft while the options close and reopen", async () => {
+    const { user, server } = setup();
+    const pane = await openThread(user);
+    const box = within(pane).getByRole("combobox", { name: "Thread reply" });
+    await user.type(box, "Compare both runs");
+    const toggle = within(pane).getByRole("button", { name: "Ask options" });
+    await user.click(toggle);
+    const options = within(pane).getByRole("group", { name: "Ask options" });
+    expect(toggle).toHaveAttribute("aria-controls", options.id);
+    await user.click(within(options).getByRole("checkbox", { name: "gpt-b" }));
+    await user.click(within(options).getByRole("radio", { name: "Consensus" }));
+    await user.click(toggle);
+    expect(toggle).toHaveAttribute("aria-expanded", "false");
+    expect(
+      within(pane).queryByRole("group", { name: "Ask options" }),
+    ).toBeNull();
+    await user.click(toggle);
+    expect(within(pane).getByRole("checkbox", { name: "gpt-b" })).toBeChecked();
+    expect(
+      within(pane).getByRole("radio", { name: "Consensus" }),
+    ).toBeChecked();
+    expect(box).toHaveValue("Compare both runs");
+    await user.click(within(pane).getByRole("button", { name: "Ask agent" }));
+    await waitFor(() => expect(server.posts).toHaveLength(1));
+    expect(server.posts[0]).toMatchObject({
+      type: "ask",
+      models: ["gpt-a", "gpt-b"],
+      mode: "consensus",
+    });
+  });
+});
+
 describe("collaboration panel layout", () => {
   const css = (path: string) =>
     readFileSync(join(process.cwd(), "src", path), "utf8");
@@ -762,5 +1116,29 @@ describe("collaboration panel layout", () => {
       // No shorthand afterwards may override the reserved inline end.
       expect(header).not.toMatch(/\n\s*padding:/);
     }
+  });
+
+  it("covers the transcript with an opaque take-over and sizes thread rows to the pane", () => {
+    const takeover = rule(
+      css("features/Collaboration/Collaboration.module.css"),
+      ".takeover",
+    );
+    // The translucent overlay tone sits on the solid app background.
+    expect(takeover).toContain("background-color: var(--rf-bg);");
+    expect(takeover).not.toMatch(/\n\s*background:/);
+    const thread = css("features/Collaboration/ThreadPane.module.css");
+    expect(rule(thread, ".pane")).toContain("container: thread-pane / size;");
+    expect(rule(thread, ".replies")).toContain(
+      "min-height: var(--thread-replies-min);",
+    );
+    const approval = rule(thread, ".approval");
+    expect(approval).toContain("max-height: 100cqb;");
+    expect(approval).not.toContain("warning-soft");
+    const options = rule(thread, ".askOptions");
+    expect(options).toContain("flex: 0 1 auto;");
+    expect(options).toContain("overflow-y: auto;");
+    expect(thread).toMatch(
+      /\.mentionOption\[aria-selected="true"\] \.mentionKind \{\s*color: var\(--rf-color-fg\);/,
+    );
   });
 });

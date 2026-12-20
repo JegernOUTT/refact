@@ -283,6 +283,9 @@ pub struct Question {
 pub struct Assignment {
     pub id: String,
     pub message_id: String,
+    /// The typed discussion of `message_id` it belongs to; `None` is the
+    /// plain discussion (and every assignment stored before anchors).
+    pub anchor: Option<Anchor>,
     pub body: String,
     pub author: Actor,
     pub assignee: Actor,

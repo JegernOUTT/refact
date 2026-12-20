@@ -46,6 +46,13 @@ import {
   isInternalTraceChatLike,
   type ChatHistoryItem,
 } from "../History/historySlice";
+import {
+  AgentSearch,
+  DirectoryFooter,
+  PageFooter,
+  useAgentDirectory,
+  usePage,
+} from "./AgentList";
 import { useCollaborationInbox, useInboxMarkRead } from "./client";
 import {
   PRESENCE_TTL_MS,
@@ -56,6 +63,7 @@ import type {
   Actor,
   Agent,
   Anchor,
+  Assignment,
   Decision,
   InboxItem,
   Presence,
@@ -438,6 +446,15 @@ function InlineError({ message }: { message: string | null }) {
   );
 }
 
+/** Status label; Inbox.module.css keeps its text at AA in both themes. */
+function Tag({ tone, children }: { tone: BadgeTone; children: string }) {
+  return (
+    <Badge tone={tone} size="xs" data-tone={tone} className={styles.tag}>
+      {children}
+    </Badge>
+  );
+}
+
 // ---------------------------------------------------------------------------
 // Inbox ordering and access
 // ---------------------------------------------------------------------------
@@ -553,6 +570,7 @@ function InboxView({ snapshot, send, openThread }: InboxProps) {
   const [filter, setFilter] = useState("unread");
   const [scope, setScope] = useState("all");
   const { refresh } = inbox;
+  const fresh = !inbox.loading && !inbox.error;
 
   const visible = inbox.items.filter(
     (item) =>
@@ -598,9 +616,11 @@ function InboxView({ snapshot, send, openThread }: InboxProps) {
           <Text as="h3" size="3" weight="medium">
             Inbox
           </Text>
-          <Badge tone={unread > 0 ? "accent" : "muted"} size="xs">
-            {`${unread} unread`}
-          </Badge>
+          {fresh || unread > 0 ? (
+            <Tag tone={unread > 0 ? "accent" : "muted"}>
+              {`${unread} unread`}
+            </Tag>
+          ) : null}
         </div>
         <div className={styles.headerActions}>
           <Button
@@ -660,15 +680,7 @@ function InboxView({ snapshot, send, openThread }: InboxProps) {
           }
         />
       ) : null}
-      {inbox.loading && inbox.items.length === 0 ? (
-        <LoadingState label="Loading inbox" />
-      ) : visible.length === 0 ? (
-        <EmptyState
-          icon={CheckCheck}
-          title={filter === "unread" ? "No unread items" : "Inbox is empty"}
-          description="Mentions, assignments, approvals, questions and decisions addressed to you appear here."
-        />
-      ) : (
+      {visible.length > 0 ? (
         <ul aria-label="Inbox items" className={styles.list}>
           {visible.map((item) => (
             <InboxRow
@@ -683,7 +695,15 @@ function InboxView({ snapshot, send, openThread }: InboxProps) {
             />
           ))}
         </ul>
-      )}
+      ) : inbox.loading ? (
+        <LoadingState label="Loading inbox" />
+      ) : fresh ? (
+        <EmptyState
+          icon={CheckCheck}
+          title={filter === "unread" ? "No unread items" : "Inbox is empty"}
+          description="Mentions, assignments, approvals, questions and decisions addressed to you appear here."
+        />
+      ) : null}
       <ThreadFollows
         threads={threads}
         send={send}
@@ -735,9 +755,7 @@ function InboxRow({
           {item.title}
         </Text>
         <div className={styles.meta}>
-          <Badge tone={meta.tone} size="xs">
-            {meta.label}
-          </Badge>
+          <Tag tone={meta.tone}>{meta.label}</Tag>
           <Text size="1" color="gray">
             {where}
           </Text>
@@ -820,15 +838,9 @@ function ThreadFollows({
                 </Text>
                 <div className={styles.meta}>
                   {thread.unread > 0 ? (
-                    <Badge tone="accent" size="xs">
-                      {`${thread.unread} unread`}
-                    </Badge>
+                    <Tag tone="accent">{`${thread.unread} unread`}</Tag>
                   ) : null}
-                  {thread.following ? (
-                    <Badge tone="muted" size="xs">
-                      Following
-                    </Badge>
-                  ) : null}
+                  {thread.following ? <Tag tone="muted">Following</Tag> : null}
                   {latest ? (
                     <Text size="1" color="gray">
                       {`${latest.author.name} · ${ago(
@@ -928,6 +940,14 @@ function threadTarget(thread: Thread): ThreadTarget {
 
 function plainTarget(messageId: string): ThreadTarget {
   return { messageId, anchor: null };
+}
+
+/** An assignment made on an artifact opens that artifact's thread. */
+function assignmentTarget(assignment: Assignment): ThreadTarget {
+  return {
+    messageId: assignment.message_id,
+    anchor: assignment.anchor ?? null,
+  };
 }
 
 /**
@@ -1082,7 +1102,7 @@ function buildRecap(snapshot: Snapshot, items: readonly InboxItem[]): Recap {
   for (const item of snapshot.assignments) {
     const open = item.status !== "done" && item.status !== "declined";
     const base = {
-      target: plainTarget(item.message_id),
+      target: assignmentTarget(item),
       atMs: item.created_at_ms,
     };
     if (item.kind === "blocker" && open) {
@@ -1304,6 +1324,7 @@ function RecapView({ snapshot, send, openThread }: InboxProps) {
     [snapshot, inbox.items],
   );
   const cursorWork = recap.unreadThreadIds.length + recap.unreadItems.length;
+  const fresh = !inbox.loading && !inbox.error;
 
   const advance = () =>
     run("advance", async () => {
@@ -1344,9 +1365,11 @@ function RecapView({ snapshot, send, openThread }: InboxProps) {
           </Button>
         </div>
       </header>
-      <Text as="p" size="2" role="status" className={styles.summary}>
-        {recapSummary(recap)}
-      </Text>
+      {fresh || recap.sinceMs !== null ? (
+        <Text as="p" size="2" role="status" className={styles.summary}>
+          {recapSummary(recap)}
+        </Text>
+      ) : null}
       {recap.otherChatsUnread > 0 ? (
         <Text as="p" size="1" color="gray">
           {`${plural(
@@ -1357,9 +1380,19 @@ function RecapView({ snapshot, send, openThread }: InboxProps) {
       ) : null}
       <InlineError message={error} />
       {inbox.error ? (
-        <Text as="p" size="1" color="orange" role="alert">
-          {`Inbox unavailable (${inbox.error}); this summary only covers thread activity.`}
-        </Text>
+        <ErrorState
+          title={
+            recap.unreadItems.length + recap.otherChatsUnread > 0
+              ? "Inbox unavailable — items shown may be out of date"
+              : "Inbox unavailable — showing thread activity only"
+          }
+          description={inbox.error}
+          retry={
+            <Button size="sm" variant="soft" onClick={inbox.refresh}>
+              Retry
+            </Button>
+          }
+        />
       ) : null}
       {inbox.loading && inbox.items.length === 0 ? (
         <LoadingState label="Loading catch-up" />
@@ -1399,9 +1432,7 @@ function RecapSection({
         <Text as="h4" size="2" weight="medium">
           {title}
         </Text>
-        <Badge tone="muted" size="xs">
-          {String(entries.length)}
-        </Badge>
+        <Tag tone="muted">{String(entries.length)}</Tag>
       </div>
       <ul className={styles.list}>
         {entries.map((entry) => (
@@ -1411,9 +1442,7 @@ function RecapSection({
                 {entry.title}
               </Text>
               <div className={styles.meta}>
-                <Badge tone={entry.tone} size="xs">
-                  {entry.label}
-                </Badge>
+                <Tag tone={entry.tone}>{entry.label}</Tag>
                 {entry.atMs === null ? null : (
                   <Text size="1" color="gray">
                     <time dateTime={isoTime(entry.atMs)}>
@@ -1576,9 +1605,9 @@ function PresenceView({ snapshot, send, openThread }: InboxProps) {
           <Text as="h3" size="3" weight="medium">
             Presence
           </Text>
-          <Badge tone={rows.length > 0 ? "success" : "muted"} size="xs">
+          <Tag tone={rows.length > 0 ? "success" : "muted"}>
             {`${rows.length} here`}
-          </Badge>
+          </Tag>
         </div>
       </header>
       <Text
@@ -1663,9 +1692,7 @@ function PresenceItem({
         </Text>
         <div className={styles.meta}>
           {presence.actor.kind === "agent" ? (
-            <Badge tone="muted" size="xs">
-              Agent
-            </Badge>
+            <Tag tone="muted">Agent</Tag>
           ) : null}
           <Text size="1" color={typing ? "accent" : "gray"}>
             {status}
@@ -1717,16 +1744,23 @@ function WorkState({
     () => fileOverlaps(snapshot.agents),
     [snapshot.agents],
   );
+  const overlapPage = usePage(overlaps);
   const names = actorNames(snapshot);
   const threadById = new Map(snapshot.threads.map((t) => [t.id, t]));
   const runs = snapshot.runs.filter(
     (run) => run.status === "running" || run.status === "waiting",
   );
-  const agents = [...snapshot.agents].sort(
-    (a, b) =>
-      Number(isBusyAgent(b.status)) - Number(isBusyAgent(a.status)) ||
-      a.name.localeCompare(b.name),
+  const agents = useMemo(
+    () =>
+      [...snapshot.agents].sort(
+        (a, b) =>
+          Number(isBusyAgent(b.status)) - Number(isBusyAgent(a.status)) ||
+          a.name.localeCompare(b.name),
+      ),
+    [snapshot.agents],
   );
+  // Thousands of project agents: one searchable page at a time.
+  const directory = useAgentDirectory(agents);
 
   return (
     <>
@@ -1742,15 +1776,16 @@ function WorkState({
             </Text>
           </div>
           <ul className={styles.list}>
-            {overlaps.map((overlap) => (
+            {overlapPage.shown.map((overlap) => (
               <li key={overlap.path} className={styles.overlap}>
                 <code className={styles.path}>{overlap.path}</code>
-                <Text size="1" color="orange">
+                <Text size="1" color="orange" className={styles.owners}>
                   {overlap.agents.map((agent) => agent.name).join(", ")}
                 </Text>
               </li>
             ))}
           </ul>
+          <PageFooter page={overlapPage} noun="files" />
           <Text as="p" size="1" color="gray">
             Agents editing the same file must reread it before overwriting;
             stale writes from managed edit tools are refused. Shell commands and
@@ -1826,11 +1861,17 @@ function WorkState({
           </Text>
         ) : null}
         {agents.length > 0 ? (
-          <ul aria-label="Agents" className={styles.list}>
-            {agents.map((agent) => (
-              <AgentRow key={agent.id} agent={agent} />
-            ))}
-          </ul>
+          <>
+            <AgentSearch directory={directory} label="Search agent work" />
+            {directory.page.shown.length > 0 ? (
+              <ul aria-label="Agents" className={styles.list}>
+                {directory.page.shown.map((agent) => (
+                  <AgentRow key={agent.id} agent={agent} />
+                ))}
+              </ul>
+            ) : null}
+            <DirectoryFooter directory={directory} />
+          </>
         ) : null}
       </section>
     </>
@@ -2046,7 +2087,7 @@ function buildExperts(
       text: `${verb} ${item.kind}: ${excerpt(item.body, 70)}`,
       atMs: item.created_at_ms,
       weight: hits * 2,
-      target: plainTarget(item.message_id),
+      target: assignmentTarget(item),
       chatId: null,
     });
   }
@@ -2130,6 +2171,8 @@ function ExpertsView({ snapshot, send, openThread, messageId }: InboxProps) {
         ),
     [snapshot.agents, terms],
   );
+  // The search above filters the whole directory; one page is mounted.
+  const directoryPage = usePage(directory, terms.join(" "));
   const members = new Map(
     snapshot.members.map((member) => [member.id, member]),
   );
@@ -2252,9 +2295,7 @@ function ExpertsView({ snapshot, send, openThread, messageId }: InboxProps) {
           <Text as="h4" size="2" weight="medium">
             Project agents
           </Text>
-          <Badge tone="muted" size="xs">
-            {String(directory.length)}
-          </Badge>
+          <Tag tone="muted">{String(directory.length)}</Tag>
         </div>
         <Text as="p" size="1" color="gray">
           Finding an agent does not open its chat. A request sends only the
@@ -2267,15 +2308,21 @@ function ExpertsView({ snapshot, send, openThread, messageId }: InboxProps) {
               : "No project agent matches this search."}
           </Text>
         ) : (
-          <ul aria-label="Agent directory" className={styles.list}>
-            {directory.map((agent) => (
-              <AgentRow
-                key={agent.id}
-                agent={agent}
-                action={askButton(agent)}
-              />
-            ))}
-          </ul>
+          <>
+            <ul aria-label="Agent directory" className={styles.list}>
+              {directoryPage.shown.map((agent) => (
+                <AgentRow
+                  key={agent.id}
+                  agent={agent}
+                  action={askButton(agent)}
+                />
+              ))}
+            </ul>
+            <PageFooter
+              page={directoryPage}
+              noun={terms.length > 0 ? "matching agents" : "agents"}
+            />
+          </>
         )}
       </section>
     </section>
@@ -2318,9 +2365,7 @@ function ExpertRow({
             {expert.actor.name}
           </Text>
           <div className={styles.meta}>
-            <Badge tone={expert.agent ? "accent" : "default"} size="xs">
-              {role}
-            </Badge>
+            <Tag tone={expert.agent ? "accent" : "default"}>{role}</Tag>
             {expert.agent ? (
               <Text size="1" color="gray">
                 {humanize(expert.agent.status)}

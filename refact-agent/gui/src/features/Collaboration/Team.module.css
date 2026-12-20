@@ -1,4 +1,6 @@
-/* Team panel: collaboration workflows inside the chat. Tokens only. */
+/* Team panel: collaboration workflows inside the chat. Tokens only.
+   Tone text mixes its hue 70/30 with the foreground to stay above 5:1 on its
+   soft tint over cards in both themes. */
 
 .team {
   container: team / inline-size;
@@ -23,6 +25,10 @@
   padding-inline: var(--rf-space-3)
     var(--chat-pane-actions-width, var(--rf-space-3));
   border-bottom: var(--rf-hairline) solid var(--rf-border);
+}
+
+.header > button {
+  flex: none;
 }
 
 .title {
@@ -112,7 +118,7 @@
 
 .count {
   background: var(--rf-color-accent-soft);
-  color: var(--rf-color-accent);
+  color: color-mix(in oklab, var(--rf-color-accent) 70%, var(--rf-color-fg));
 }
 
 .body {
@@ -365,7 +371,7 @@
 
 .hint {
   margin: 0;
-  color: var(--rf-color-faint);
+  color: var(--rf-color-muted);
   font-size: var(--rf-text-1);
   line-height: var(--rf-line-1);
 }
@@ -395,25 +401,25 @@
 .badge[data-tone="success"],
 .outcome[data-tone="success"] {
   background: var(--rf-color-success-soft);
-  color: var(--rf-color-success);
+  color: color-mix(in oklab, var(--rf-color-success) 70%, var(--rf-color-fg));
 }
 
 .badge[data-tone="warning"],
 .outcome[data-tone="warning"] {
   background: var(--rf-color-warning-soft);
-  color: var(--rf-color-warning);
+  color: color-mix(in oklab, var(--rf-color-warning) 70%, var(--rf-color-fg));
 }
 
 .badge[data-tone="danger"],
 .outcome[data-tone="danger"] {
   background: var(--rf-color-danger-soft);
-  color: var(--rf-color-danger);
+  color: color-mix(in oklab, var(--rf-color-danger) 70%, var(--rf-color-fg));
 }
 
 .badge[data-tone="info"],
 .outcome[data-tone="info"] {
   background: var(--rf-color-accent-soft);
-  color: var(--rf-color-info);
+  color: color-mix(in oklab, var(--rf-color-accent) 70%, var(--rf-color-fg));
 }
 
 .badge[data-tone="muted"],
@@ -644,6 +650,11 @@
   color: var(--rf-color-muted);
   font-size: var(--rf-text-1);
   line-height: var(--rf-line-1);
+}
+
+.optionChecked .optionHint,
+.option:hover .optionHint {
+  color: var(--rf-color-fg);
 }
 
 .field > .optionHint {

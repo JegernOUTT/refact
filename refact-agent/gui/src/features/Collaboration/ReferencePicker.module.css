@@ -4,6 +4,21 @@
   min-width: 0;
 }
 
+/* Inside a narrow container the trigger shows its icon only; the hidden
+   label still names the button. */
+@container (max-width: 28rem) {
+  .triggerLabel {
+    position: absolute;
+    width: 1px;
+    height: 1px;
+    overflow: hidden;
+    clip-path: inset(50%);
+    white-space: nowrap;
+  }
+}
+
+/* Sized to the nearest container (the thread pane) rather than the
+   viewport; a host may cap the height with --reference-picker-room. */
 .popover {
   position: absolute;
   bottom: calc(100% + var(--rf-space-1));
@@ -12,22 +27,33 @@
   display: flex;
   flex-direction: column;
   gap: var(--rf-space-2);
-  width: min(360px, calc(100vw - 2 * var(--rf-space-3)));
-  max-height: min(420px, calc(100dvh - var(--rf-space-5)));
+  width: min(
+    var(--rf-overlay-popover-max),
+    calc(100cqi - 2 * var(--rf-space-3))
+  );
+  max-height: min(
+    420px,
+    var(--reference-picker-room, calc(100dvh - var(--rf-space-5)))
+  );
   padding: var(--rf-space-2);
   color: var(--rf-color-fg);
   background: var(--rf-surface-overlay);
   border: var(--rf-hairline) solid var(--rf-border-strong);
   border-radius: var(--rf-radius-card);
   box-shadow: var(--rf-elev-overlay);
+  backdrop-filter: blur(var(--rf-blur-overlay));
 }
 
 .search {
+  flex: none;
   width: 100%;
   min-width: 0;
-  padding: var(--rf-space-1) var(--rf-space-2);
+  height: var(--rf-control-h-sm);
+  padding: 0 var(--rf-space-2);
   color: var(--rf-color-fg);
   font: inherit;
+  font-size: var(--rf-text-2);
+  line-height: var(--rf-line-2);
   background: var(--rf-surface-1);
   border: var(--rf-hairline) solid var(--rf-border-strong);
   border-radius: var(--rf-radius-ctl);
@@ -56,10 +82,11 @@
 .groupLabel {
   padding: var(--rf-space-1) var(--rf-space-2) 0;
   color: var(--rf-color-muted);
-  font-size: 0.75em;
-  font-weight: 600;
-  text-transform: uppercase;
+  font-size: var(--rf-text-1);
+  font-weight: var(--rf-weight-semibold);
+  line-height: var(--rf-line-1);
   letter-spacing: 0.04em;
+  text-transform: uppercase;
 }
 
 .option {
@@ -72,13 +99,19 @@
   cursor: pointer;
 }
 
-.option:hover,
-.active {
+.option:hover {
+  background: var(--rf-surface-1);
+}
+
+.active,
+.active:hover {
   background: var(--rf-color-accent-soft);
 }
 
 .optionLabel {
   overflow: hidden;
+  font-size: var(--rf-text-2);
+  line-height: var(--rf-line-2);
   text-overflow: ellipsis;
   white-space: nowrap;
 }
@@ -86,13 +119,21 @@
 .optionDetail {
   overflow: hidden;
   color: var(--rf-color-muted);
-  font-size: 0.85em;
+  font-size: var(--rf-text-1);
+  line-height: var(--rf-line-1);
   text-overflow: ellipsis;
   white-space: nowrap;
 }
 
+/* Muted text on the active tint measures under 4.5:1 in dark themes. */
+.active .optionDetail {
+  color: var(--rf-color-fg);
+}
+
 .note {
+  flex: none;
   margin: 0;
   color: var(--rf-color-muted);
-  font-size: 0.85em;
+  font-size: var(--rf-text-1);
+  line-height: var(--rf-line-1);
 }

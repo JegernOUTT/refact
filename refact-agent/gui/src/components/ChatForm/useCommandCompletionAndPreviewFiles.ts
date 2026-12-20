@@ -26,6 +26,7 @@ import {
   selectThreadWorktreeById,
   useThreadId,
 } from "../../features/Chat/Thread";
+import { isLocalDraftChatId } from "../../features/Chat/Thread/draftSettings";
 import { formatMessagesForLsp } from "../../features/Chat/Thread/utils";
 
 const completionDebounceOptions = { leading: true, maxWait: 250 };
@@ -39,8 +40,16 @@ const emptyFiles: (ChatContextFile | string)[] = [];
 
 let nextTypingRequestId = 0;
 
+const wireChatId = (chatId?: string) =>
+  chatId && isLocalDraftChatId(chatId) ? undefined : chatId;
+
 function startCompletion(dispatch: AppDispatch, args: CompletionArgs) {
-  const ownedArgs = { ...args, typingRequestId: ++nextTypingRequestId };
+  const ownedArgs = {
+    ...args,
+    chat_id: wireChatId(args.chat_id),
+    typingChatId: args.chat_id,
+    typingRequestId: ++nextTypingRequestId,
+  };
   return dispatch(
     commandsApi.endpoints.getCommandCompletion.initiate(ownedArgs, {
       subscribe: false,
@@ -49,7 +58,12 @@ function startCompletion(dispatch: AppDispatch, args: CompletionArgs) {
 }
 
 function startPreview(dispatch: AppDispatch, args: CommandPreviewRequest) {
-  const ownedArgs = { ...args, typingRequestId: ++nextTypingRequestId };
+  const ownedArgs = {
+    ...args,
+    meta: { ...args.meta, chat_id: wireChatId(args.meta.chat_id) },
+    typingChatId: args.meta.chat_id,
+    typingRequestId: ++nextTypingRequestId,
+  };
   return dispatch(
     commandsApi.endpoints.getCommandPreview.initiate(ownedArgs, {
       subscribe: false,

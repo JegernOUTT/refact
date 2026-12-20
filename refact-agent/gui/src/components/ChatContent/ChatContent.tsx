@@ -101,7 +101,7 @@ import {
   useTranscriptPresentationState,
   type TranscriptPresentation,
 } from "./transcriptPresentation";
-import { messageTime } from "./trajectoryIndex";
+import { members, messageTime } from "./trajectoryIndex";
 import { capture, useTrajectoryNavigation } from "./useTrajectoryNavigation";
 import { useChatReadingPosition } from "./useChatReadingPosition";
 import { VirtualizedChatList } from "./VirtualizedChatList";
@@ -591,12 +591,12 @@ export const ChatContent: React.FC<ChatContentProps> = ({
       .slice(0, end)
       .flatMap((message) =>
         (message.role === "user" || message.role === "assistant") &&
+        message.extra?._ui_only !== true &&
         message.message_id
           ? [message.message_id]
           : [],
       );
   }, [messages, isStreaming]);
-  usePublishCommitted(committedIds);
   useRegisterBranch(handleBranch);
   // Keyed by ids, not content, so streaming deltas keep rows memoized.
   let lastUserIndex = -1;
@@ -665,6 +665,19 @@ export const ChatContent: React.FC<ChatContentProps> = ({
     sessionKey,
   );
   const { archivedRows, joined } = historyWindow;
+  const archivedMessages = useMemo(() => {
+    const loaded = new Map<string, ChatMessage>();
+    for (const row of archivedRows) {
+      for (const item of members(row)) {
+        if (item.type !== "user" && item.type !== "assistant") continue;
+        const message = item.message;
+        if (message.message_id && message.extra?._ui_only !== true)
+          loaded.set(message.message_id, message);
+      }
+    }
+    return loaded;
+  }, [archivedRows]);
+  usePublishCommitted(committedIds, archivedMessages);
   const chatListItems = useMemo(
     () =>
       joined

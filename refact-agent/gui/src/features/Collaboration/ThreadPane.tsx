@@ -1,17 +1,26 @@
 import React, {
   useCallback,
   useEffect,
+  useLayoutEffect,
   useMemo,
   useRef,
   useState,
 } from "react";
-import { ArrowLeft, Bell, BellOff, SmilePlus, Users, X } from "lucide-react";
+import {
+  ArrowLeft,
+  Bell,
+  BellOff,
+  SlidersHorizontal,
+  SmilePlus,
+  Users,
+  X,
+} from "lucide-react";
 import { useAppSelector } from "../../hooks/useAppSelector";
 import { usePaneSurfaceActive } from "../Workspace/PaneHeaderContext";
 import { useDocumentVisible } from "./client";
 import { useCapsForToolUse } from "../../hooks/useCapsForToolUse";
 import { selectMessagesById } from "../Chat/Thread/selectors";
-import type { ChatMessage } from "../../services/refact/types";
+import { isMessageAuthor, type ChatMessage } from "../../services/refact/types";
 import { Markdown } from "../../components/Markdown";
 import { Avatar, Button, IconButton, Popover } from "../../components/ui";
 import {
@@ -96,6 +105,70 @@ function errorText(error: unknown, fallback: string) {
   return error instanceof Error && error.message ? error.message : fallback;
 }
 
+function nearEnd(element: HTMLElement) {
+  return (
+    element.scrollHeight - element.scrollTop - element.clientHeight <
+    NEAR_BOTTOM_PX
+  );
+}
+
+// The engine asks as "<actor> wants to run `<tool>`:", the arguments in a
+// json fence, then "Reason: <reason>". Pretty JSON escapes newlines inside
+// strings, so the first closing fence ends the arguments.
+const ARGS_OPEN = "\n```json\n";
+const ARGS_CLOSE = "\n```\nReason: ";
+const SUMMARY = /^([\s\S]*) wants to run `([^`]*)`:$/;
+
+function approvalParts(text: string) {
+  const open = text.indexOf(ARGS_OPEN);
+  if (open < 0) return null;
+  const start = open + ARGS_OPEN.length;
+  const close = text.indexOf(ARGS_CLOSE, start);
+  if (close < 0) return null;
+  return {
+    summary: text.slice(0, open),
+    ...splitCommand(text.slice(start, close)),
+    reason: text.slice(close + ARGS_CLOSE.length),
+  };
+}
+
+/** The literal `command` plus the other arguments as `"key": value` lines,
+ *  only when that view re-serializes to exactly the engine's JSON;
+ *  otherwise the verbatim arguments. */
+function splitCommand(args: string): { command: string | null; rest: string } {
+  try {
+    const value: unknown = JSON.parse(args);
+    if (
+      typeof value === "object" &&
+      value !== null &&
+      !Array.isArray(value) &&
+      "command" in value &&
+      typeof value.command === "string" &&
+      value.command.trim() !== "" &&
+      JSON.stringify(value, null, 2) === args
+    ) {
+      const rest = Object.entries(value)
+        .filter(([key]) => key !== "command")
+        .map(
+          ([key, entry]) => `${JSON.stringify(key)}: ${JSON.stringify(entry)}`,
+        )
+        .join("\n");
+      return { command: value.command, rest };
+    }
+  } catch {
+    // Not JSON: the arguments are still shown verbatim.
+  }
+  return { command: null, rest: args };
+}
+
+function revealHidden(text: string) {
+  return text.replace(/[\p{Cc}\p{Cf}\p{Zl}\p{Zp}]/gu, (char) =>
+    char === "\n" || char === "\t"
+      ? char
+      : `\\u{${char.codePointAt(0)?.toString(16)}}`,
+  );
+}
+
 export function ThreadPane(props: ThreadPaneProps) {
   const ctx = useCollaborationContext();
   if (!ctx?.snapshot) return null;
@@ -118,12 +191,17 @@ function ThreadPaneBody({
   const key = threadKey(messageId, anchor);
   const thread = findThread(snapshot, messageId, anchor);
   const replies = useMemo(() => thread?.replies ?? [], [thread]);
-  const anchorMessage = useAppSelector((state) =>
+  const currentMessage = useAppSelector((state) =>
     selectMessagesById(state, ctx.chatId).find(
       (message) => message.message_id === messageId,
     ),
   );
+  const anchorMessage = currentMessage ?? ctx.archived.get(messageId);
   const anchorText = messageText(anchorMessage);
+  const author =
+    anchorMessage?.role === "user" && isMessageAuthor(anchorMessage.author)
+      ? anchorMessage.author
+      : undefined;
   const { usableModels, currentModel } = useCapsForToolUse();
 
   // Separate draft per discussion; survives switching threads, not reloads.
@@ -162,6 +240,7 @@ function ThreadPaneBody({
   const input = useRef<HTMLTextAreaElement>(null);
   const list = useRef<HTMLDivElement>(null);
   const listboxId = React.useId();
+  const optionsId = React.useId();
 
   useEffect(() => {
     if (models.length === 0 && currentModel) setModels([currentModel]);
@@ -194,6 +273,27 @@ function ThreadPaneBody({
       NEAR_BOTTOM_PX * 4;
     if (nearBottom) element.scrollTop = element.scrollHeight;
   }, [replies.length]);
+  const lastReplyId = replies.at(-1)?.id;
+  // Keep the newest reply in view while the list or that reply resizes
+  // (Ask options, run status, window size), unless the reader scrolled away.
+  useEffect(() => {
+    const element = list.current;
+    if (!element || typeof ResizeObserver === "undefined") return;
+    let pinned = nearEnd(element);
+    const onScroll = () => {
+      pinned = nearEnd(element);
+    };
+    const observer = new ResizeObserver(() => {
+      if (pinned) element.scrollTop = element.scrollHeight;
+    });
+    observer.observe(element);
+    if (element.lastElementChild) observer.observe(element.lastElementChild);
+    element.addEventListener("scroll", onScroll, { passive: true });
+    return () => {
+      observer.disconnect();
+      element.removeEventListener("scroll", onScroll);
+    };
+  }, [lastReplyId]);
 
   // Replies are marked seen only while someone can actually read them: the
   // document is visible and this pane is active. The cursor moves through
@@ -204,7 +304,6 @@ function ThreadPaneBody({
   const seenThrough = useRef<string>();
   const threadId = thread?.id;
   const unread = thread?.unread ?? 0;
-  const lastReplyId = replies.at(-1)?.id;
   useEffect(() => {
     if (!threadId || !lastReplyId || unread === 0) return;
     if (!visible || !surfaceActive) return;
@@ -240,20 +339,23 @@ function ThreadPaneBody({
     [notePresence, messageId],
   );
 
+  const insertedCaret = useRef<number | null>(null);
+  useLayoutEffect(() => {
+    const caret = insertedCaret.current;
+    if (caret === null) return;
+    insertedCaret.current = null;
+    input.current?.focus({ preventScroll: true });
+    input.current?.setSelectionRange(caret, caret);
+  });
+
   const insertAtCaret = useCallback(
     (snippet: string) => {
       const element = input.current;
       const start = element?.selectionStart ?? text.length;
       const end = element?.selectionEnd ?? text.length;
       const next = text.slice(0, start) + snippet + text.slice(end);
-      updateText(next, start + snippet.length);
-      window.requestAnimationFrame(() => {
-        element?.focus({ preventScroll: true });
-        element?.setSelectionRange(
-          start + snippet.length,
-          start + snippet.length,
-        );
-      });
+      insertedCaret.current = start + snippet.length;
+      updateText(next, insertedCaret.current);
     },
     [text, updateText],
   );
@@ -268,12 +370,9 @@ function ThreadPaneBody({
           ? previous
           : [...previous, candidate],
       );
+      insertedCaret.current = result.caret;
       updateText(result.text, result.caret);
       setQuery(null);
-      window.requestAnimationFrame(() => {
-        input.current?.focus({ preventScroll: true });
-        input.current?.setSelectionRange(result.caret, result.caret);
-      });
     },
     [text, updateText],
   );
@@ -486,9 +585,22 @@ function ThreadPaneBody({
         </div>
       </header>
       <div className={styles.anchor}>
-        <span className={styles.anchorRole}>
-          {anchorMessage?.role === "assistant" ? "Assistant" : "Message"}
-        </span>
+        <div className={styles.origin}>
+          <span className={styles.anchorRole}>
+            {author?.name ??
+              (anchorMessage?.role === "assistant" ? "Assistant" : "Message")}
+          </span>
+          {author && (
+            <time className={styles.time}>{formatTime(author.at_ms)}</time>
+          )}
+          <ReactToMessage
+            targetId={messageId}
+            snapshot={snapshot}
+            ctx={ctx}
+            onFailure={setFailure}
+            label="React to original message"
+          />
+        </div>
         <p className={styles.anchorText}>
           {anchorText === null
             ? "This message is outside the loaded history."
@@ -497,7 +609,20 @@ function ThreadPaneBody({
         {anchor && <AnchorSummary anchor={anchor} />}
       </div>
 
-      <div ref={list} className={styles.replies}>
+      <div ref={list} className={styles.replies} data-thread-replies="">
+        {snapshot.reactions.some((r) => r.message_id === messageId) && (
+          <div
+            className={styles.replyFooter}
+            role="group"
+            aria-label="Original message reactions"
+          >
+            <ReactionChips
+              targetId={messageId}
+              snapshot={snapshot}
+              send={ctx.send}
+            />
+          </div>
+        )}
         {replies.length === 0 ? (
           <p className={styles.empty}>
             No replies yet. Discussion stays out of the main conversation.
@@ -606,7 +731,7 @@ function ThreadPaneBody({
                     name={candidate.name}
                     size="xs"
                   />
-                  <span>{candidate.name}</span>
+                  <span className={styles.mentionName}>{candidate.name}</span>
                   <span className={styles.mentionKind}>
                     {candidate.kind === "agent" ? "agent" : "member"}
                   </span>
@@ -627,10 +752,13 @@ function ThreadPaneBody({
           <Button
             size="sm"
             variant="ghost"
+            leftIcon={SlidersHorizontal}
             aria-expanded={askOpen}
+            aria-controls={askOpen ? optionsId : undefined}
+            title="Ask options"
             onClick={() => setAskOpen((open) => !open)}
           >
-            Ask options
+            <span className={styles.compactLabel}>Ask options</span>
           </Button>
           <span className={styles.spacer} />
           <Button
@@ -652,69 +780,131 @@ function ThreadPaneBody({
             Send reply
           </Button>
         </div>
-        {askOpen && (
-          <fieldset aria-label="Ask options" className={styles.askOptions}>
-            <div role="group" aria-label="Models" className={styles.models}>
-              {usableModels.length === 0 && (
-                <span className={styles.muted}>No models available.</span>
-              )}
-              {usableModels.map((model) => (
-                <label key={model} className={styles.option}>
-                  <input
-                    type="checkbox"
-                    aria-label={model}
-                    checked={models.includes(model)}
-                    onChange={(event) =>
-                      setModels((previous) =>
-                        event.target.checked
-                          ? [...previous, model]
-                          : previous.filter((entry) => entry !== model),
-                      )
-                    }
-                  />
-                  <span>{model}</span>
-                </label>
-              ))}
-            </div>
-            <div role="radiogroup" aria-label="Mode" className={styles.modes}>
-              {MODES.map((option) => (
-                <label key={option.value} className={styles.option}>
-                  <input
-                    type="radio"
-                    name={`${key}:mode`}
-                    aria-label={option.label}
-                    checked={mode === option.value}
-                    onChange={() => setMode(option.value)}
-                  />
-                  <span>{option.label}</span>
-                </label>
-              ))}
-            </div>
-            <label className={styles.option}>
-              <span>Turn limit</span>
-              <input
-                type="number"
-                aria-label="Turn limit"
-                className={styles.turnCap}
-                min={1}
-                max={MAX_TURN_CAP}
-                value={turnCap}
-                onChange={(event) => {
-                  const value = Math.round(Number(event.target.value));
-                  if (Number.isFinite(value))
-                    setTurnCap(Math.min(MAX_TURN_CAP, Math.max(1, value)));
-                }}
-              />
-            </label>
-            <p className={styles.hint}>
-              Agents start from the latest complete main conversation and this
-              thread, in the current workspace with this chat’s tools and
-              approvals. Their answers return here, not to the main chat.
-            </p>
-          </fieldset>
-        )}
       </div>
+      {askOpen && (
+        <fieldset
+          id={optionsId}
+          aria-label="Ask options"
+          className={styles.askOptions}
+        >
+          <div role="group" aria-label="Models" className={styles.models}>
+            {usableModels.length === 0 && (
+              <span className={styles.muted}>No models available.</span>
+            )}
+            {usableModels.map((model) => (
+              <label key={model} className={styles.option}>
+                <input
+                  type="checkbox"
+                  aria-label={model}
+                  checked={models.includes(model)}
+                  onChange={(event) =>
+                    setModels((previous) =>
+                      event.target.checked
+                        ? [...previous, model]
+                        : previous.filter((entry) => entry !== model),
+                    )
+                  }
+                />
+                <span>{model}</span>
+              </label>
+            ))}
+          </div>
+          <div role="radiogroup" aria-label="Mode" className={styles.modes}>
+            {MODES.map((option) => (
+              <label key={option.value} className={styles.option}>
+                <input
+                  type="radio"
+                  name={`${key}:mode`}
+                  aria-label={option.label}
+                  checked={mode === option.value}
+                  onChange={() => setMode(option.value)}
+                />
+                <span>{option.label}</span>
+              </label>
+            ))}
+          </div>
+          <label className={styles.option}>
+            <span>Turn limit</span>
+            <input
+              type="number"
+              aria-label="Turn limit"
+              className={styles.turnCap}
+              min={1}
+              max={MAX_TURN_CAP}
+              value={turnCap}
+              onChange={(event) => {
+                const value = Math.round(Number(event.target.value));
+                if (Number.isFinite(value))
+                  setTurnCap(Math.min(MAX_TURN_CAP, Math.max(1, value)));
+              }}
+            />
+          </label>
+          <p className={styles.hint}>
+            Agents start from the latest complete main conversation and this
+            thread, in the current workspace with this chat’s tools and
+            approvals. Their answers return here, not to the main chat.
+          </p>
+        </fieldset>
+      )}
     </section>
+  );
+}
+
+function ReactToMessage({
+  targetId,
+  snapshot,
+  ctx,
+  onFailure,
+  label = "Add reaction",
+}: {
+  targetId: string;
+  snapshot: Snapshot;
+  ctx: CollaborationContextValue;
+  onFailure: (message: string) => void;
+  label?: string;
+}) {
+  const mine = useMemo(
+    () =>
+      new Set(
+        snapshot.reactions
+          .filter(
+            (reaction) =>
+              reaction.message_id === targetId &&
+              reaction.actor.id === snapshot.me.id,
+          )
+          .map((reaction) => reaction.emoji),
+      ),
+    [snapshot.reactions, snapshot.me.id, targetId],
+  );
+  return (
+    <Popover>
+      <Popover.Trigger asChild>
+        <IconButton
+          size="sm"
+          variant="ghost"
+          icon={SmilePlus}
+          aria-label={label}
+          title={label}
+        />
+      </Popover.Trigger>
+      <Popover.Content align="start" sideOffset={4}>
+        <ReactionPicker
+          mine={mine}
+          onPick={(emoji) => {
+            ctx
+              .send({
+                type: "react",
+                message_id: targetId,
+                emoji,
+                add: !mine.has(emoji),
+              })
+              .catch((error: unknown) =>
+                onFailure(errorText(error, "The reaction was not saved.")),
+              );
+          }}
+        />
+      </Popover.Content>
+    </Popover>
   );
 }
 
@@ -733,19 +923,6 @@ function ReplyArticle({
   messageId: string;
   onFailure: (message: string) => void;
 }) {
-  const mine = useMemo(
-    () =>
-      new Set(
-        snapshot.reactions
-          .filter(
-            (reaction) =>
-              reaction.message_id === reply.id &&
-              reaction.actor.id === snapshot.me.id,
-          )
-          .map((reaction) => reaction.emoji),
-      ),
-    [snapshot.reactions, snapshot.me.id, reply.id],
-  );
   const question = reply.ask === true;
   const working = question && run !== undefined && isActiveRun(run);
   return (
@@ -801,47 +978,18 @@ function ReplyArticle({
           {reply.body}
         </Markdown>
       </div>
-      {question && run && (
-        <RunCard
-          run={run}
-          snapshot={snapshot}
-          ctx={ctx}
-          onFailure={onFailure}
-        />
-      )}
       <footer className={styles.replyFooter}>
         <ReactionChips
           targetId={reply.id}
           snapshot={snapshot}
           send={ctx.send}
         />
-        <Popover>
-          <Popover.Trigger asChild>
-            <IconButton
-              size="sm"
-              variant="ghost"
-              icon={SmilePlus}
-              aria-label="Add reaction"
-            />
-          </Popover.Trigger>
-          <Popover.Content align="start" sideOffset={4}>
-            <ReactionPicker
-              mine={mine}
-              onPick={(emoji) => {
-                ctx
-                  .send({
-                    type: "react",
-                    message_id: reply.id,
-                    emoji,
-                    add: !mine.has(emoji),
-                  })
-                  .catch((error: unknown) =>
-                    onFailure(errorText(error, "The reaction was not saved.")),
-                  );
-              }}
-            />
-          </Popover.Content>
-        </Popover>
+        <ReactToMessage
+          targetId={reply.id}
+          snapshot={snapshot}
+          ctx={ctx}
+          onFailure={onFailure}
+        />
         <Button
           size="sm"
           variant="ghost"
@@ -865,7 +1013,28 @@ function ReplyArticle({
           Propose decision
         </Button>
       </footer>
+      {question && run && (
+        <RunCard
+          run={run}
+          snapshot={snapshot}
+          ctx={ctx}
+          onFailure={onFailure}
+        />
+      )}
     </article>
+  );
+}
+
+/** Plain text only: the request is shared, never rendered as Markdown. */
+function ApprovalSummary({ text }: { text: string }) {
+  const match = SUMMARY.exec(text);
+  if (!match)
+    return <p className={styles.approvalSummary}>{revealHidden(text)}</p>;
+  return (
+    <p className={styles.approvalSummary}>
+      {revealHidden(match[1])} wants to run{" "}
+      <code className={styles.approvalTool}>{revealHidden(match[2])}</code>
+    </p>
   );
 }
 
@@ -895,6 +1064,10 @@ function RunCard({
   const owner = approval
     ? snapshot.members.find((member) => member.id === approval.owner_id)
     : undefined;
+  const parts = useMemo(
+    () => (approval ? approvalParts(approval.text) : null),
+    [approval],
+  );
   return (
     <div className={styles.run} data-status={run.status}>
       <div className={styles.runLine}>
@@ -924,63 +1097,102 @@ function RunCard({
         <div
           role="group"
           aria-label="Approval required"
+          key={approval.id}
+          tabIndex={0}
           className={styles.approval}
         >
-          <p className={styles.approvalText}>{approval.text}</p>
-          {approval.owner_id === snapshot.me.id ? (
-            <div className={styles.approvalActions}>
-              <Button
-                size="sm"
-                variant="primary"
-                disabled={busy}
-                onClick={() =>
-                  act({
-                    type: "approve",
-                    run_id: run.id,
-                    approval_id: approval.id,
-                  })
-                }
-              >
-                Approve
-              </Button>
-              <Button
-                size="sm"
-                variant="danger"
-                disabled={busy}
-                onClick={() =>
-                  act({
-                    type: "deny",
-                    run_id: run.id,
-                    approval_id: approval.id,
-                  })
-                }
-              >
-                Deny
-              </Button>
-            </div>
+          {parts ? (
+            <>
+              <ApprovalSummary text={parts.summary} />
+              {parts.command !== null && (
+                <pre
+                  role="region"
+                  aria-label="Command"
+                  className={styles.approvalCommand}
+                >
+                  {revealHidden(parts.command)}
+                </pre>
+              )}
+              {parts.rest && (
+                <pre
+                  role="region"
+                  aria-label="Tool arguments"
+                  className={styles.approvalArgs}
+                >
+                  {revealHidden(parts.rest)}
+                </pre>
+              )}
+            </>
           ) : (
-            <div className={styles.approvalActions}>
-              <span className={styles.muted}>
-                Waiting for {owner?.name ?? "the requester"}
-              </span>
-              {approval.can_take_over && (
+            <pre
+              role="region"
+              aria-label="Approval request"
+              className={styles.approvalArgs}
+            >
+              {revealHidden(approval.text)}
+            </pre>
+          )}
+          <div className={styles.approvalFooter}>
+            {parts && (
+              <p className={styles.approvalReason}>
+                Reason: {revealHidden(parts.reason)}
+              </p>
+            )}
+            {approval.owner_id === snapshot.me.id ? (
+              <div className={styles.approvalActions}>
                 <Button
                   size="sm"
-                  variant="soft"
+                  variant="primary"
                   disabled={busy}
                   onClick={() =>
                     act({
-                      type: "takeover",
+                      type: "approve",
                       run_id: run.id,
                       approval_id: approval.id,
                     })
                   }
                 >
-                  Take over
+                  Approve
                 </Button>
-              )}
-            </div>
-          )}
+                <Button
+                  size="sm"
+                  variant="danger"
+                  disabled={busy}
+                  onClick={() =>
+                    act({
+                      type: "deny",
+                      run_id: run.id,
+                      approval_id: approval.id,
+                    })
+                  }
+                >
+                  Deny
+                </Button>
+              </div>
+            ) : (
+              <div className={styles.approvalActions}>
+                <span className={styles.muted}>
+                  Waiting for {owner?.name ?? "the requester"}
+                </span>
+                {approval.can_take_over && (
+                  <Button
+                    size="sm"
+                    variant="soft"
+                    disabled={busy}
+                    onClick={() =>
+                      act({
+                        type: "takeover",
+                        run_id: run.id,
+                        approval_id: approval.id,
+                      })
+                    }
+                  >
+                    Take over
+                  </Button>
+                )}
+              </div>
+            )}
+          </div>
         </div>
       )}
     </div>

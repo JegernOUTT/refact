@@ -272,13 +272,25 @@ pub fn make_router(state: Arc<DaemonState>, port: u16) -> Router {
         ));
     let accounts = refact_server::http::routers::v1::multiuser::router()
         .merge(refact_server::http::routers::v1::account_management::account_router());
-    control
+    let router = control
         .merge(proxy)
         .nest("/v1", accounts.clone())
         .nest("/daemon/v1", accounts)
         .layer(middleware::from_fn(move |req, next| {
             crate::daemon::auth::enforce(auth_state.clone(), req, next)
+        }));
+    cross_origin(router)
+        .layer(middleware::from_fn(move |req, next| {
+            count_in_flight(requests.clone(), req, next)
         }))
+        .with_state((state, port))
+}
+
+/// Cross-origin access for loopback and IDE webview origins only. `CorsLayer` replaces the
+/// `Vary` a handler set with its own names, so the layer outside it puts back the
+/// `Accept-Encoding` GUI assets vary by.
+fn cross_origin<S: Clone + Send + Sync + 'static>(router: Router<S>) -> Router<S> {
+    router
         .layer(
             CorsLayer::new()
                 .allow_methods(AllowMethods::mirror_request())
@@ -296,10 +308,9 @@ pub fn make_router(state: Arc<DaemonState>, port: u16) -> Router {
                         .unwrap_or(false)
                 })),
         )
-        .layer(middleware::from_fn(move |req, next| {
-            count_in_flight(requests.clone(), req, next)
-        }))
-        .with_state((state, port))
+        .layer(middleware::from_fn(
+            refact_lsp::http::routers::gui::vary_by_encoding,
+        ))
 }
 
 /// The requests the daemon's server is handling, each counted from routing until its response
@@ -3867,6 +3878,87 @@ mod tests {
             .headers()
             .get(header::ACCESS_CONTROL_ALLOW_ORIGIN)
             .is_none());
+    }
+
+    #[tokio::test]
+    async fn gui_assets_keep_vary_accept_encoding_through_cors() {
+        use axum::http::header;
+        use hyper::{Body, Request};
+        use tower::ServiceExt;
+
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("app.js");
+        std::fs::write(&file, "export const app = 1;\n".repeat(100)).unwrap();
+        let router: Router = cross_origin(
+            Router::new()
+                .route(
+                    "/dist/chat/*path",
+                    get(move |headers: HeaderMap| {
+                        let file = file.clone();
+                        async move {
+                            refact_lsp::http::routers::gui::file_asset_response(
+                                "dist/chat/daemon-vary-fixture.js",
+                                &file,
+                                &headers,
+                            )
+                            .unwrap()
+                        }
+                    }),
+                )
+                .route("/daemon/v1/doctor", get(|| async { "ok" })),
+        );
+        let send = |uri: &str, origin: &str, etag: Option<&str>| {
+            let mut request = Request::builder()
+                .uri(uri)
+                .header(header::ORIGIN, origin)
+                .header(header::ACCEPT_ENCODING, "gzip");
+            if let Some(etag) = etag {
+                request = request.header(header::IF_NONE_MATCH, etag);
+            }
+            router.clone().oneshot(request.body(Body::empty()).unwrap())
+        };
+        let vary = |response: &Response| -> Vec<String> {
+            response
+                .headers()
+                .get_all(header::VARY)
+                .iter()
+                .flat_map(|value| value.to_str().unwrap().split(','))
+                .map(|name| name.trim().to_ascii_lowercase())
+                .collect()
+        };
+        let cors = [
+            "origin",
+            "access-control-request-method",
+            "access-control-request-headers",
+        ];
+        let asset = [cors[0], cors[1], cors[2], "accept-encoding"];
+        let ide = "vscode-webview://11112222-3333-4444-5555-666677778888";
+
+        let fresh = send("/dist/chat/app.js", ide, None).await.unwrap();
+        assert_eq!(fresh.status(), StatusCode::OK);
+        assert_eq!(fresh.headers()[header::CONTENT_ENCODING], "gzip");
+        assert_eq!(fresh.headers()[header::ACCESS_CONTROL_ALLOW_ORIGIN], ide);
+        assert_eq!(
+            fresh.headers()[header::ACCESS_CONTROL_ALLOW_CREDENTIALS],
+            "true"
+        );
+        assert_eq!(vary(&fresh), asset);
+        let etag = fresh.headers()[header::ETAG].to_str().unwrap().to_owned();
+        let cached = send("/dist/chat/app.js", ide, Some(&etag)).await.unwrap();
+        assert_eq!(cached.status(), StatusCode::NOT_MODIFIED);
+        assert_eq!(cached.headers()[header::ETAG], etag.as_str());
+        assert_eq!(vary(&cached), asset);
+        // The origin rules hold as before, and other responses keep exactly the CORS names.
+        let refused = send("/dist/chat/app.js", "http://evil.example", None)
+            .await
+            .unwrap();
+        assert!(refused
+            .headers()
+            .get(header::ACCESS_CONTROL_ALLOW_ORIGIN)
+            .is_none());
+        assert_eq!(vary(&refused), asset);
+        let other = send("/daemon/v1/doctor", ide, None).await.unwrap();
+        assert_eq!(vary(&other), cors);
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

@@ -10,14 +10,21 @@ import {
 import type { act as domAct } from "react-dom/test-utils";
 import { setUpStore } from "../../app/store";
 import { setEventBusAccount } from "../../services/refact/eventBus/account";
+import { eventBusSlice } from "../../services/refact/eventBus/store";
 import {
   CollaborationRequestError,
+  IDLE_POLL_MS,
+  INBOX_POLL_MS,
+  READ_TIMEOUT_MS,
+  invalidateCollaboration,
+  invalidateInbox,
   parseSnapshot,
   postCollaborationCommand,
   useCollaboration,
+  useCollaborationInbox,
   useInboxMarkRead,
 } from "./client";
-import type { Snapshot } from "./types";
+import type { InboxItem, Snapshot } from "./types";
 
 const act = testingAct as typeof domAct;
 
@@ -64,7 +71,12 @@ function json(body: unknown, status = 200) {
   });
 }
 
-type Call = { url: string; method: string; body?: Record<string, unknown> };
+type Call = {
+  url: string;
+  method: string;
+  body?: Record<string, unknown>;
+  signal?: AbortSignal;
+};
 
 function installFetch() {
   const calls: Call[] = [];
@@ -77,6 +89,7 @@ function installFetch() {
         typeof init?.body === "string"
           ? (JSON.parse(init.body) as Record<string, unknown>)
           : undefined,
+      signal: init?.signal ?? undefined,
     };
     calls.push(call);
     const next = deferred();
@@ -120,6 +133,28 @@ describe("collaboration client transport", () => {
     expect(parsed.threads).toEqual([]);
     expect(parsed.runs).toEqual([]);
     expect(parsed.revision).toBe(3);
+  });
+
+  it("keeps a handoff's typed destination across a snapshot reload", () => {
+    const raw = snapshot("chat-1", 4);
+    const anchor = {
+      kind: "code",
+      resource: "eval.py",
+      revision: "r1",
+      selection: "lines=3",
+    };
+    raw.assignments.push({
+      id: "a1",
+      message_id: "m1",
+      anchor,
+      kind: "handoff",
+      body: "Verify this line",
+      author: raw.me,
+      assignee: { id: "b", name: "B", kind: "agent" },
+      status: "pending",
+      created_at_ms: 1,
+    });
+    expect(parseSnapshot(raw, "chat-1").assignments[0].anchor).toEqual(anchor);
   });
 
   it("posts flat commands with a fresh request id and surfaces {error}", async () => {
@@ -280,6 +315,332 @@ describe("useCollaboration", () => {
     rerender({ chatId: "chat-2", enabled: false });
     expect(result.current.snapshot).toBeUndefined();
     expect(result.current.loading).toBe(false);
+  });
+});
+
+describe("collaboration reads slower than their poll", () => {
+  let store: ReturnType<typeof setUpStore>;
+  beforeEach(() => {
+    setEventBusAccount(null);
+    store = setUpStore({
+      config: { ...setUpStore().getState().config, host: "web", dev: true },
+    });
+    vi.useFakeTimers({
+      toFake: [
+        "setTimeout",
+        "clearTimeout",
+        "setInterval",
+        "clearInterval",
+        "Date",
+      ],
+    });
+  });
+  afterEach(() => {
+    cleanup();
+    vi.useRealTimers();
+    setEventBusAccount(null);
+    vi.unstubAllGlobals();
+  });
+
+  /** Move the fake clock and let every answer it unblocks reach React. */
+  async function advance(ms: number) {
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(ms);
+    });
+  }
+
+  function inboxItem(id: string): InboxItem {
+    return {
+      id,
+      chat_id: "chat-1",
+      message_id: "m1",
+      kind: "mention",
+      title: id,
+      created_at_ms: 1,
+      read: false,
+      thread_id: null,
+    };
+  }
+
+  /** Hide the document so no poll runs; returns the restore. */
+  function hideDocument() {
+    Object.defineProperty(document, "visibilityState", {
+      configurable: true,
+      get: () => "hidden",
+    });
+    return () => {
+      Reflect.deleteProperty(document, "visibilityState");
+    };
+  }
+
+  it("lets a snapshot read outlast poll ticks instead of restarting it", async () => {
+    const { calls, queue } = installFetch();
+    const { result } = renderHook(() => useCollaboration("chat-1"), {
+      wrapper: wrapperFor(store),
+    });
+    expect(calls).toHaveLength(1);
+    // Three idle polls fall due while the first read is still computing.
+    await advance(3 * IDLE_POLL_MS);
+    expect(calls).toHaveLength(1);
+    expect(calls[0].signal?.aborted).toBe(false);
+    expect(result.current.loading).toBe(true);
+
+    queue[0].resolve(json(snapshot("chat-1", 1)));
+    await advance(0);
+    expect(result.current.loading).toBe(false);
+    expect(result.current.snapshot?.revision).toBe(1);
+    // Skipped polls owe nothing; polling resumes once nothing is in flight.
+    expect(calls).toHaveLength(1);
+    await advance(IDLE_POLL_MS);
+    expect(calls).toHaveLength(2);
+  });
+
+  it("owes one follow-up to refreshes made during a slow snapshot read", async () => {
+    const { calls, queue } = installFetch();
+    const { result } = renderHook(() => useCollaboration("chat-1"), {
+      wrapper: wrapperFor(store),
+    });
+    // Another chat's invalidation owes this one nothing.
+    act(() => invalidateCollaboration("chat-2"));
+    queue[0].resolve(json(snapshot("chat-1", 1)));
+    await advance(0);
+    expect(result.current.snapshot?.revision).toBe(1);
+    expect(calls).toHaveLength(1);
+
+    act(() => result.current.refresh());
+    expect(calls).toHaveLength(2);
+    act(() => {
+      invalidateCollaboration("chat-1");
+      invalidateCollaboration(null);
+      result.current.refresh();
+    });
+    expect(calls).toHaveLength(2);
+    expect(calls[1].signal?.aborted).toBe(false);
+    queue[1].resolve(json(snapshot("chat-1", 2)));
+    await advance(0);
+    expect(result.current.snapshot?.revision).toBe(2);
+    // The read may predate those changes: one follow-up serves them all.
+    expect(calls).toHaveLength(3);
+    queue[2].resolve(json(snapshot("chat-1", 3)));
+    await advance(0);
+    expect(result.current.snapshot?.revision).toBe(3);
+    expect(calls).toHaveLength(3);
+  });
+
+  it("keeps a write's answer over a slow read that predates it", async () => {
+    const { calls, queue } = installFetch();
+    const { result } = renderHook(() => useCollaboration("chat-1"), {
+      wrapper: wrapperFor(store),
+    });
+    let sent: Promise<void> | undefined;
+    act(() => {
+      sent = result.current.send({
+        type: "reply",
+        message_id: "m1",
+        body: "x",
+      });
+    });
+    expect(calls).toHaveLength(2);
+    queue[1].resolve(json(snapshot("chat-1", 2)));
+    await advance(0);
+    await sent;
+    expect(result.current.snapshot?.revision).toBe(2);
+    // The write's invalidation waits for the slow read instead of restarting it.
+    act(() => invalidateCollaboration("chat-1"));
+    expect(calls).toHaveLength(2);
+
+    queue[0].resolve(json(snapshot("chat-1", 1)));
+    await advance(0);
+    expect(result.current.snapshot?.revision).toBe(2);
+    expect(calls).toHaveLength(3);
+    const bob = { id: "bob", name: "bob", kind: "user" as const };
+    queue[2].resolve(
+      json(
+        snapshot("chat-1", 2, "alice", {
+          presence: [{ actor: bob, message_id: null, typing: false, at_ms: 1 }],
+        }),
+      ),
+    );
+    await advance(0);
+    expect(result.current.snapshot?.presence.map((p) => p.actor.id)).toEqual([
+      "bob",
+    ]);
+  });
+
+  it("ends a hung snapshot read in a retryable timeout error", async () => {
+    const { calls, queue } = installFetch();
+    const { result } = renderHook(() => useCollaboration("chat-1"), {
+      wrapper: wrapperFor(store),
+    });
+    await advance(READ_TIMEOUT_MS - 1);
+    expect(result.current.loading).toBe(true);
+    expect(result.current.error).toBeUndefined();
+    expect(calls).toHaveLength(1);
+
+    await advance(1);
+    expect(result.current.loading).toBe(false);
+    expect(result.current.error).toMatch(/collaboration timed out after 60 s/);
+    expect(result.current.revoked).toBe(false);
+    expect(calls[0].signal?.aborted).toBe(true);
+
+    // Retrying starts one fresh read, which clears the error.
+    act(() => result.current.refresh());
+    expect(calls).toHaveLength(2);
+    queue[1].resolve(json(snapshot("chat-1", 1)));
+    await advance(0);
+    expect(result.current.error).toBeUndefined();
+    expect(result.current.snapshot?.revision).toBe(1);
+  });
+
+  it("owes no follow-up once a slow read reports lost access", async () => {
+    const { calls, queue } = installFetch();
+    const { result } = renderHook(() => useCollaboration("chat-1"), {
+      wrapper: wrapperFor(store),
+    });
+    act(() => result.current.refresh());
+    queue[0].resolve(json({ error: "forbidden" }, 403));
+    await advance(0);
+    expect(result.current.revoked).toBe(true);
+    expect(calls).toHaveLength(1);
+    // Polling stops as well; an explicit retry still asks again.
+    await advance(2 * IDLE_POLL_MS);
+    expect(calls).toHaveLength(1);
+    act(() => result.current.refresh());
+    expect(calls).toHaveLength(2);
+  });
+
+  it("restarts a slow read on reconnect or chat switch and ignores stale refreshes", async () => {
+    const { calls, queue } = installFetch();
+    const { result, rerender } = renderHook(
+      ({ chatId }: { chatId: string }) => useCollaboration(chatId),
+      { wrapper: wrapperFor(store), initialProps: { chatId: "chat-1" } },
+    );
+    expect(calls).toHaveLength(1);
+    // A reconnect fences the read in flight, so it is replaced at once.
+    act(() => {
+      store.dispatch(
+        eventBusSlice.actions.statusChanged({ status: "connected" }),
+      );
+    });
+    expect(calls).toHaveLength(2);
+    expect(calls[0].signal?.aborted).toBe(true);
+    const staleRefresh = result.current.refresh;
+
+    rerender({ chatId: "chat-2" });
+    expect(calls).toHaveLength(3);
+    expect(calls[1].signal?.aborted).toBe(true);
+    expect(calls[2].url).toContain("/chats/chat-2/");
+    // A refresh kept from chat-1 neither reads it nor disturbs chat-2.
+    act(() => staleRefresh());
+    expect(calls).toHaveLength(3);
+    expect(calls[2].signal?.aborted).toBe(false);
+    queue[2].resolve(json(snapshot("chat-2", 1)));
+    await advance(0);
+    expect(result.current.snapshot?.chat_id).toBe("chat-2");
+  });
+
+  it("lets a slow inbox read outlast poll ticks and owes it one follow-up", async () => {
+    const { calls, queue } = installFetch();
+    const { result } = renderHook(() => useCollaborationInbox("chat-1"), {
+      wrapper: wrapperFor(store),
+    });
+    expect(calls).toHaveLength(1);
+    expect(calls[0].url).toBe("/v1/collaboration/inbox");
+    // A large project's inbox took over 24 s: two polls fall due meanwhile.
+    await advance(2 * INBOX_POLL_MS);
+    expect(calls).toHaveLength(1);
+    expect(calls[0].signal?.aborted).toBe(false);
+    expect(result.current.loading).toBe(true);
+    act(() => {
+      invalidateInbox();
+      invalidateCollaboration(null);
+      result.current.refresh();
+    });
+    expect(calls).toHaveLength(1);
+
+    queue[0].resolve(json({ items: [inboxItem("i1")] }));
+    await advance(0);
+    expect(result.current.loading).toBe(false);
+    expect(result.current.items.map((item) => item.id)).toEqual(["i1"]);
+    expect(calls).toHaveLength(2);
+    queue[1].resolve(json({ items: [] }));
+    await advance(0);
+    expect(result.current.items).toEqual([]);
+    expect(calls).toHaveLength(2);
+  });
+
+  it("ends a hung inbox read in a visible error that a retry recovers", async () => {
+    const restoreVisibility = hideDocument();
+    try {
+      const { calls, queue } = installFetch();
+      const { result } = renderHook(() => useCollaborationInbox("chat-1"), {
+        wrapper: wrapperFor(store),
+      });
+      await advance(READ_TIMEOUT_MS - 1);
+      expect(result.current.loading).toBe(true);
+      expect(result.current.error).toBeUndefined();
+
+      await advance(1);
+      expect(result.current.loading).toBe(false);
+      expect(result.current.error).toMatch(/inbox timed out after 60 s/);
+      expect(calls).toHaveLength(1);
+      expect(calls[0].signal?.aborted).toBe(true);
+
+      act(() => result.current.refresh());
+      expect(calls).toHaveLength(2);
+      queue[1].resolve(json({ items: [inboxItem("i1")] }));
+      await advance(0);
+      expect(result.current.error).toBeUndefined();
+      expect(result.current.items.map((item) => item.id)).toEqual(["i1"]);
+    } finally {
+      restoreVisibility();
+    }
+  });
+
+  it("restarts a slow inbox read for a new account or a reconnect", async () => {
+    setEventBusAccount({ id: "alice", role: "user" });
+    const { calls, queue } = installFetch();
+    const { result } = renderHook(() => useCollaborationInbox("chat-1"), {
+      wrapper: wrapperFor(store),
+    });
+    queue[0].resolve(json({ items: [inboxItem("a1")] }));
+    await advance(0);
+    expect(result.current.items.map((item) => item.id)).toEqual(["a1"]);
+    act(() => result.current.refresh());
+    expect(calls).toHaveLength(2);
+
+    act(() => setEventBusAccount({ id: "bob", role: "user" }));
+    expect(result.current.items).toEqual([]);
+    expect(calls).toHaveLength(3);
+    expect(calls[1].signal?.aborted).toBe(true);
+    act(() => {
+      store.dispatch(
+        eventBusSlice.actions.statusChanged({ status: "connected" }),
+      );
+    });
+    expect(calls).toHaveLength(4);
+    expect(calls[2].signal?.aborted).toBe(true);
+    queue[3].resolve(json({ items: [inboxItem("b1")] }));
+    await advance(0);
+    expect(result.current.items.map((item) => item.id)).toEqual(["b1"]);
+  });
+
+  it("aborts reads and clears their deadlines on unmount", () => {
+    const { calls } = installFetch();
+    const timers = vi.getTimerCount();
+    const inbox = renderHook(() => useCollaborationInbox("chat-1"), {
+      wrapper: wrapperFor(store),
+    });
+    const chat = renderHook(() => useCollaboration("chat-1"), {
+      wrapper: wrapperFor(store),
+    });
+    expect(calls).toHaveLength(2);
+    // Each hook holds a poll interval and a read deadline.
+    expect(vi.getTimerCount()).toBe(timers + 4);
+    inbox.unmount();
+    chat.unmount();
+    expect(calls.every((call) => call.signal?.aborted)).toBe(true);
+    expect(vi.getTimerCount()).toBe(timers);
   });
 });
 

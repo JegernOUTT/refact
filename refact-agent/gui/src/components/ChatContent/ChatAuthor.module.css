@@ -41,7 +41,8 @@
 .conversation {
   position: relative;
   display: grid;
-  grid-template-columns: minmax(0, 1fr) auto var(--slot);
+  /* The action lane is one slot until direct collaboration actions join. */
+  grid-template-columns: minmax(0, 1fr) auto minmax(var(--slot), auto);
   align-items: start;
   min-width: 0;
   min-height: var(--slot);
@@ -124,4 +125,17 @@
   flex-direction: column;
   flex: 1 1 auto;
   min-width: 0;
+}
+
+/* Very narrow: a collaboration lane drops below a name it would crush. */
+@container trajectory (max-width: 300px) {
+  .userByline:has(> [data-collab-direct]),
+  .legacyUser:has(> [data-collab-direct]) {
+    flex-wrap: wrap;
+  }
+
+  .userByline > [data-collab-direct],
+  .legacyUser > [data-collab-direct] {
+    margin-inline-start: auto;
+  }
 }

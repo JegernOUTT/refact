@@ -5,8 +5,10 @@
 //! validates one `propose | resolve | question | vote | assign | respond`
 //! command, mutates the snapshot's `decisions`, `questions` and `assignments`
 //! and returns the inbox deliveries `(recipient account id, item)` the store
-//! must persist in the same transaction. The store persists, publishes and,
-//! for an assignment addressed to an agent, calls
+//! must persist in the same transaction. A response of an agent assignee
+//! with a body is also appended to its assignment's thread as that agent's
+//! reply, which the store persists in that transaction too. The store
+//! persists, publishes and, for an assignment addressed to an agent, calls
 //! `directory::dispatch_assignment` afterwards.
 //!
 //! Guarantees the store relies on:
@@ -268,6 +270,41 @@ pub fn question_id(chat_id: &str, actor: &Actor, request_id: &str) -> String {
     derived_id("q", chat_id, actor, request_id)
 }
 
+/// The optional typed `anchor` a command names.
+fn anchor_field(cmd: &Value) -> Result<Option<Anchor>, String> {
+    match cmd.get("anchor") {
+        None | Some(Value::Null) => Ok(None),
+        Some(value @ Value::Object(_)) => serde_json::from_value::<Anchor>(value.clone())
+            .map(Some)
+            .map_err(|error| format!("`anchor` is malformed: {error}")),
+        Some(_) => Err("`anchor` must be an object".to_string()),
+    }
+}
+
+/// Index of the discussion of `message_id` with exactly `anchor` (`None`:
+/// the plain one).
+fn thread_at(snapshot: &Snapshot, message_id: &str, anchor: Option<&Anchor>) -> Option<usize> {
+    snapshot
+        .threads
+        .iter()
+        .position(|thread| thread.message_id == message_id && thread.anchor.as_ref() == anchor)
+}
+
+/// The discussion of `message_id` with exactly `anchor`, which must exist
+/// when given. Without one it is the plain discussion, never a typed one.
+fn exact_thread(
+    snapshot: &Snapshot,
+    message_id: &str,
+    anchor: Option<&Anchor>,
+) -> Result<Option<String>, String> {
+    match (thread_at(snapshot, message_id, anchor), anchor) {
+        (None, Some(_)) => Err(format!(
+            "message {message_id} has no discussion with that `anchor`"
+        )),
+        (at, _) => Ok(at.map(|at| snapshot.threads[at].id.clone())),
+    }
+}
+
 /// The discussion a new record belongs to. With an `anchor` the command
 /// names one typed discussion of the message, which must exist. Without one
 /// it is the plain discussion of the message, or its first anchored one.
@@ -276,18 +313,10 @@ fn anchored_thread(
     cmd: &Value,
     message_id: &str,
 ) -> Result<Option<String>, String> {
-    let anchor = match cmd.get("anchor") {
-        None | Some(Value::Null) => return Ok(default_thread(snapshot, message_id)),
-        Some(value @ Value::Object(_)) => serde_json::from_value::<Anchor>(value.clone())
-            .map_err(|error| format!("`anchor` is malformed: {error}"))?,
-        Some(_) => return Err("`anchor` must be an object".to_string()),
-    };
-    snapshot
-        .threads
-        .iter()
-        .find(|thread| thread.message_id == message_id && thread.anchor.as_ref() == Some(&anchor))
-        .map(|thread| Some(thread.id.clone()))
-        .ok_or_else(|| format!("message {message_id} has no discussion with that `anchor`"))
+    match anchor_field(cmd)? {
+        None => Ok(default_thread(snapshot, message_id)),
+        anchor => exact_thread(snapshot, message_id, anchor.as_ref()),
+    }
 }
 
 /// The plain discussion of a message, else its first anchored discussion.
@@ -348,8 +377,8 @@ fn snippet(text: &str) -> String {
 struct Outbox<'a> {
     snapshot: &'a Snapshot,
     ctx: &'a Ctx<'a>,
-    /// The discussion a new record was created in, when the command named it.
-    thread_id: Option<String>,
+    /// The discussion every item points at, once the command resolved it.
+    thread_id: Option<Option<String>>,
     deliveries: Vec<Delivery>,
 }
 
@@ -364,9 +393,9 @@ impl<'a> Outbox<'a> {
     }
 
     /// Point every item at `thread_id` instead of the message's default
-    /// discussion; used by create commands that resolved their anchor.
+    /// discussion; used by commands that resolved their discussion.
     fn in_thread(mut self, thread_id: Option<String>) -> Self {
-        self.thread_id = thread_id;
+        self.thread_id = Some(thread_id);
         self
     }
 
@@ -399,10 +428,10 @@ impl<'a> Outbox<'a> {
             title,
             created_at_ms: self.ctx.now_ms,
             read: false,
-            thread_id: self
-                .thread_id
-                .clone()
-                .or_else(|| default_thread(self.snapshot, message_id)),
+            thread_id: match &self.thread_id {
+                Some(thread_id) => thread_id.clone(),
+                None => default_thread(self.snapshot, message_id),
+            },
         };
         self.deliveries.push((recipient.to_string(), item));
     }

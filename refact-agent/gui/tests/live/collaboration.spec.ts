@@ -1985,6 +1985,279 @@ test("two independent New Chats find each other, exchange a durable request, and
   );
 });
 
+test("a previewed Handoff from an explicit typed thread reaches an existing agent by its assignment id and answers only in that discussion and Work", async ({
+  owner,
+  remote,
+  engine,
+  request,
+}) => {
+  const provider = loopback(request, engine.callsUrl);
+  const tune = "Tune the warmup in train.py. tune-4242";
+  const plainNote = "Plain matrix note. plain-note-6310";
+  const handoffDraft = "Hand over the warmup notes. handoff-draft-6311";
+  const {
+    guest,
+    chatId: chatA,
+    alice,
+  } = await sharedChat(owner, remote, engine.origin);
+  const chatB = await startChat(owner, admin, tune);
+  const peerB = await until(
+    async () =>
+      (await snapshot(owner, chatA)).agents.find((agent) => agent.id === chatB),
+    "chat B in chat A's directory",
+  );
+  const tabA = owner
+    .getByRole("tablist", { name: "Workspace tabs", exact: true })
+    .locator(`[role="tab"][href$="#/chat/${chatA}"]`);
+  await tabA.click();
+  await expect(tabA).toHaveAttribute("aria-selected", "true");
+  await send(owner, admin, "Show the eval matrix. table-anchor-5353");
+  const matrix = messageRow(owner, "matrix-5354");
+  await expect(
+    matrix.getByRole("region", { name: "Table", exact: true }),
+  ).toBeVisible();
+  const matrixId = await messageId(owner, chatA, "assistant", "matrix-5354");
+
+  // One answer, two discussions: the plain one comes first; the typed table
+  // row holds a private comment and is the one the handoff must name.
+  await openThread(owner, "matrix-5354");
+  const plain = await postReply(owner, chatA, plainNote);
+  await paneButton(owner, "Close thread").click();
+  const validation = matrix.getByRole("row").filter({ hasText: "validation" });
+  await validation.hover();
+  await validation
+    .getByRole("button", { name: "Discuss row 2", exact: true })
+    .click();
+  const typedNote = (page: Page) =>
+    threadPane(page).getByRole("note", { name: /^Anchored to Table · / });
+  await expect(typedNote(owner)).toBeVisible();
+  const comment = await postReply(
+    owner,
+    chatA,
+    `Private thread context. ${T.humanReply}`,
+  );
+  const onMatrix = (await snapshot(owner, chatA)).threads.filter(
+    (t) => t.message_id === matrixId,
+  );
+  expect(onMatrix).toHaveLength(2);
+  const plainThread = onMatrix.find((t) => !t.anchor);
+  const typed = onMatrix.find((t) =>
+    t.replies.some((r) => r.id === comment.id),
+  );
+  const anchor = typed?.anchor;
+  if (!plainThread || !typed || !anchor)
+    throw new Error(
+      `no plain and typed discussion: ${JSON.stringify(onMatrix)}`,
+    );
+
+  // Team > Assign from that open thread. An unsent thread draft and the
+  // edited-away handoff draft never leave the browser, nor does anything
+  // before consent.
+  await composer(owner).fill(T.threadDraft);
+  const team = await openTeam(owner, "Assign");
+  const form = team.getByRole("form", {
+    name: "Assign or delegate",
+    exact: true,
+  });
+  await expect(form).toContainText("Anchored to Table");
+  await form.getByRole("radio", { name: peerB.name, exact: true }).check();
+  await form.getByRole("radio", { name: "Handoff", exact: true }).check();
+  const instructions = form.getByRole("textbox", {
+    name: "Instructions",
+    exact: true,
+  });
+  const review = form.getByRole("button", {
+    name: "Preview request",
+    exact: true,
+  });
+  await instructions.fill(handoffDraft);
+  await review.click();
+  const preview = team.getByRole("region", {
+    name: "Outgoing request preview",
+    exact: true,
+  });
+  await expect(preview).toContainText(handoffDraft);
+  await preview
+    .getByRole("button", { name: "Edit request", exact: true })
+    .click();
+  await expect(instructions).toHaveValue(handoffDraft);
+  await instructions.fill(T.askExpert);
+  await review.click();
+  for (const text of [T.askExpert, "Handoff", anchor.revision])
+    await expect(preview).toContainText(text);
+  await expect(preview).not.toContainText(lastWord(handoffDraft));
+  // Replies return to this thread, visible to both members of chat A.
+  const audience = preview.getByText(/^This thread/);
+  await expect(audience).toContainText(admin.username);
+  await expect(audience).toContainText(member.username);
+  const before = await provider.calls();
+  expect((await snapshot(owner, chatA)).assignments).toEqual([]);
+  expectNoLeak(
+    before,
+    [lastWord(T.askExpert), lastWord(handoffDraft)],
+    "before consent",
+  );
+  const [sent] = await Promise.all([
+    collabPost(owner, chatA, "assign"),
+    preview
+      .getByRole("button", { name: `Send to ${peerB.name}`, exact: true })
+      .click(),
+  ]);
+  expect(sent.status(), await sent.text()).toBe(200);
+  expect(sent.request().postDataJSON()).toMatchObject({
+    message_id: matrixId,
+    anchor,
+    body: T.askExpert,
+    assignee_id: chatB,
+    kind: "handoff",
+  });
+
+  // B gets the assignment's own asg- id with the typed anchor, never a req-
+  // id, and answers with an explicit outcome=replied through its real tool.
+  const responded = await until(
+    async () =>
+      mainCalls(await provider.calls()).find(
+        (c) =>
+          prompted(c).includes(lastWord(tune)) &&
+          toolResults(c).includes(`MAIL-REPLIED ${T.expertAnswer}`),
+      ),
+    "B's turn after answering the handoff",
+    90_000,
+  );
+  const handed = mainCalls(await provider.calls()).filter(
+    (c) =>
+      prompted(c).includes(lastWord(tune)) &&
+      prompted(c).includes(lastWord(T.askExpert)),
+  );
+  const mailId = /peer mail (asg-[0-9a-f]{12})\b/.exec(
+    prompted(handed[0]),
+  )?.[1];
+  if (!mailId)
+    throw new Error(`B got no asg- id: ${clip(prompted(handed[0]), 800)}`);
+  for (const call of handed) {
+    expect(prompted(call)).not.toMatch(/req-[0-9a-f]{12}/);
+    expect(prompted(call)).toContain(anchor.revision);
+  }
+  expect(toolResults(responded)).toContain(`${mailId} is replied`);
+
+  // One agent-attributed answer, in the typed discussion only; Work keeps the
+  // reply and the response notice points at the same discussion.
+  const snap = await until(async () => {
+    const current = await snapshot(owner, chatA);
+    return (
+      allReplies(current).some((r) => r.body.includes(T.expertAnswer)) &&
+      current
+    );
+  }, "B's answer published in chat A");
+  const threadIn = (id: string) => snap.threads.find((t) => t.id === id);
+  const answers = allReplies(snap).filter((r) =>
+    r.body.includes(T.expertAnswer),
+  );
+  expect(answers).toHaveLength(1);
+  const [answer] = answers;
+  expect(answer.author).toMatchObject({ id: chatB, kind: "agent" });
+  expect(repliesWith(threadIn(typed.id), T.expertAnswer)).toEqual(answers);
+  expect(threadIn(plainThread.id)?.replies.map((r) => r.id)).toEqual([
+    plain.id,
+  ]);
+  expect(snap.runs).toEqual([]);
+  expect(snap.assignments).toHaveLength(1);
+  expect(snap.assignments[0]).toMatchObject({
+    message_id: matrixId,
+    anchor,
+    kind: "handoff",
+    body: T.askExpert,
+    status: "replied",
+    author: { id: alice },
+    assignee: { id: chatB, kind: "agent" },
+  });
+  expect(snap.assignments[0].reply).toContain(T.expertAnswer);
+  const response = await until(
+    async () =>
+      (await inbox(owner)).find(
+        (i) => i.kind === "assignment_response" && i.chat_id === chatA,
+      ),
+    "alice hears about the response",
+  );
+  expect(response.thread_id).toBe(typed.id);
+  const card = team.getByRole("article", {
+    name: `Handoff: ${T.askExpert}`,
+    exact: true,
+  });
+  await expect(card).toContainText("Latest reply from");
+  await expect(card).toContainText(T.expertAnswer);
+  await card
+    .getByRole("button", { name: "Open discussion", exact: true })
+    .click();
+  await expect(typedNote(owner)).toBeVisible();
+  await expect(
+    replyArticle(threadPane(owner), answer.author.name, T.expertAnswer),
+  ).toBeVisible();
+  await expect(
+    replyArticle(threadPane(owner), admin.username, T.humanReply),
+  ).toBeVisible();
+  await expect(threadPane(owner).getByText(lastWord(plainNote))).toHaveCount(0);
+  await expect(composer(owner)).toHaveValue(T.threadDraft);
+  await expect(
+    transcript(owner).filter({ hasText: T.expertAnswer }),
+  ).toHaveCount(0);
+
+  // The other member reaches the same discussion from Work and sees it too.
+  const theirs = (await openTeam(guest, "Work")).getByRole("article", {
+    name: `Handoff: ${T.askExpert}`,
+    exact: true,
+  });
+  await expect(theirs).toContainText(T.expertAnswer);
+  await theirs
+    .getByRole("button", { name: "Open discussion", exact: true })
+    .click();
+  await expect(typedNote(guest)).toBeVisible();
+  await expect(
+    replyArticle(threadPane(guest), answer.author.name, T.expertAnswer),
+  ).toBeVisible();
+  await expect(
+    replyArticle(threadPane(guest), admin.username, T.humanReply),
+  ).toBeVisible();
+  const seenByGuest = await snapshot(guest, chatA);
+  expect(
+    allReplies(seenByGuest).filter((r) => r.body.includes(T.expertAnswer)),
+  ).toEqual(answers);
+
+  // Chat A's main model never woke; private histories and drafts stayed put.
+  const after = await provider.calls();
+  const inChat = (calls: Completion[], token: string) =>
+    calls.filter((c) => prompted(c).includes(token));
+  expect(mainCalls(inChat(after, lastWord(T.anchor)))).toHaveLength(
+    mainCalls(inChat(before, lastWord(T.anchor))).length,
+  );
+  expectNoLeak(
+    inChat(after, lastWord(T.anchor)),
+    [T.expertAnswer, mailId],
+    "chat A",
+  );
+  const unsent = [lastWord(T.threadDraft), lastWord(handoffDraft)];
+  const ofA = [lastWord(T.anchor), "matrix-5354", "table-anchor-5353"];
+  expectNoLeak(
+    after,
+    [T.humanReply, lastWord(plainNote), ...unsent],
+    "thread comments and unsent drafts",
+  );
+  expectNoLeak(inChat(after, lastWord(tune)), ofA, "chat B");
+  const historyA = JSON.stringify(await saved(owner, chatA));
+  for (const token of [T.expertAnswer, mailId, ...unsent])
+    expect(historyA).not.toContain(token);
+  const historyB = JSON.stringify(await saved(owner, chatB));
+  for (const token of [T.humanReply, lastWord(plainNote), ...ofA, ...unsent])
+    expect(historyB).not.toContain(token);
+  for (const token of [...unsent, lastWord(tune)])
+    expect(JSON.stringify(seenByGuest)).not.toContain(token);
+  for (const path of [
+    collabPath(chatB),
+    `/v1/trajectories/${encodeURIComponent(chatB)}`,
+  ])
+    expect([403, 404]).toContain((await http(guest, "GET", path)).status);
+});
+
 test("presence and typing carry no draft text; drafts stay per pane on a narrow view; catch-up advances deliberately", async ({
   owner,
   remote,
@@ -2094,17 +2367,33 @@ test("table rows, diagram nodes and code lines anchor typed discussions on a rev
   };
 
   // A table row.
-  await matrix
-    .getByRole("button", { name: "Discuss a table row", exact: true })
-    .click();
-  const rows = owner.getByRole("group", {
-    name: "Table row discussion",
+  const table = matrix.getByRole("region", { name: "Table", exact: true });
+  const row = table.getByRole("row").filter({ hasText: "validation" });
+  const discuss = row.getByRole("button", {
+    name: "Discuss row 2",
     exact: true,
   });
-  await rows
-    .getByRole("combobox", { name: "Table row", exact: true })
-    .selectOption({ index: 1 });
-  await rows.getByRole("button", { name: "Discuss row", exact: true }).click();
+  const whole = table.getByRole("button", {
+    name: "Discuss table",
+    exact: true,
+  });
+  const other = table.getByRole("button", {
+    name: "Discuss row 1",
+    exact: true,
+  });
+  await owner.mouse.move(1, 1);
+  await expect(matrix.getByText("Discuss row", { exact: true })).toHaveCount(0);
+  for (const control of [discuss, other, whole]) {
+    await expect(control).toHaveText("");
+    await expect(control).toHaveCSS("opacity", "0");
+  }
+  const initialHeight = await table.evaluate((el) => el.clientHeight);
+  await row.hover();
+  await expect(discuss).toHaveCSS("opacity", "1");
+  await expect(whole).toHaveCSS("opacity", "1");
+  await expect(other).toHaveCSS("opacity", "0");
+  expect(await table.evaluate((el) => el.clientHeight)).toBe(initialHeight);
+  await discuss.click();
   await expect(
     threadPane(owner).getByRole("note", { name: /^Anchored to Table · / }),
   ).toBeVisible();
@@ -2113,7 +2402,32 @@ test("table rows, diagram nodes and code lines anchor typed discussions on a rev
     chatId,
     "Validation still uses fern-26. row-reply-5355",
   );
-  expect((await anchored("row-reply-5355")).anchor?.kind).toBe("table");
+  const rowThread = await anchored("row-reply-5355");
+  expect(rowThread.anchor?.kind).toBe("table");
+  expect(rowThread.anchor?.selection).toMatch(/^row=2;/);
+  await paneButton(owner, "Close thread").click();
+  await owner.mouse.move(1, 1);
+  await whole.focus();
+  await expect(whole).toHaveCSS("opacity", "1");
+  await whole.press("Enter");
+  await expect(
+    threadPane(owner).getByRole("note", {
+      name: /^Anchored to Table · Whole table/,
+    }),
+  ).toBeVisible();
+  await expect(threadPane(owner)).not.toContainText("row-reply-5355");
+  await postReply(owner, chatId, "Compare both checkpoints. whole-table-5358");
+  const tableThread = await anchored("whole-table-5358");
+  expect(tableThread.id).not.toBe(rowThread.id);
+  expect(tableThread.anchor).toEqual({
+    ...rowThread.anchor,
+    selection: "row=*",
+  });
+  await paneButton(owner, "Close thread").click();
+  await row.hover();
+  await discuss.click();
+  await expect(threadPane(owner)).toContainText("row-reply-5355");
+  await expect(threadPane(owner)).not.toContainText("whole-table-5358");
   await paneButton(owner, "Close thread").click();
 
   // A diagram node.
@@ -2175,7 +2489,7 @@ test("table rows, diagram nodes and code lines anchor typed discussions on a rev
   const threads = (await snapshot(owner, chatId)).threads.filter(
     (t) => t.message_id === matrixId,
   );
-  expect(threads).toHaveLength(3);
+  expect(threads).toHaveLength(4);
   await paneButton(owner, "Team").click();
   const listed = (await teamView(owner, "Artifacts")).getByRole("list", {
     name: "Anchored discussions",
@@ -2183,7 +2497,7 @@ test("table rows, diagram nodes and code lines anchor typed discussions on a rev
   });
   await expect(
     listed.getByRole("button", { name: /^Open discussion on / }),
-  ).toHaveCount(3);
+  ).toHaveCount(4);
 });
 
 test("an engine restart keeps discussions, inbox and the published artifact, and reconciles a waiting run without replay", async ({
@@ -2265,4 +2579,224 @@ test("an engine restart keeps discussions, inbox and the published artifact, and
   expect([403, 404]).toContain(
     (await http(guest, "GET", collabPath(chatId))).status,
   );
+});
+
+test("direct reply and emoji controls stay visible on user and assistant messages without opening the overflow", async ({
+  owner,
+  engine,
+  request,
+}) => {
+  const chatId = await startChat(owner, admin, T.anchor);
+  const provider = loopback(request, engine.callsUrl);
+  const before = mainCalls(await provider.calls()).length;
+  const picker = owner.getByRole("group", { name: "Reactions", exact: true });
+  for (const [role, text, width, emoji] of [
+    ["user", T.anchor, 1440, "👀"],
+    ["assistant", mainReply, 380, "🧪"],
+  ] as const) {
+    const id = await messageId(owner, chatId, role, text);
+    await owner.setViewportSize({ width, height: 800 });
+    const row = messageRow(owner, text);
+    const start = row.getByRole("button", {
+      name: "Reply in thread",
+      exact: true,
+    });
+    const react = row.getByRole("button", {
+      name: "Add reaction",
+      exact: true,
+    });
+    await owner.mouse.move(1, 1);
+    await expect(react).toBeEnabled();
+    for (const action of [start, react]) {
+      await expect(action).toBeInViewport({ ratio: 0.99 });
+      await expect
+        .poll(() =>
+          action.evaluate((el) => {
+            const rect = el.getBoundingClientRect();
+            return (
+              el.checkVisibility({
+                opacityProperty: true,
+                visibilityProperty: true,
+              }) &&
+              el.contains(
+                document.elementFromPoint(
+                  rect.left + rect.width / 2,
+                  rect.top + rect.height / 2,
+                ),
+              )
+            );
+          }),
+        )
+        .toBe(true);
+    }
+    await react.click();
+    const [response] = await Promise.all([
+      collabPost(owner, chatId, "react"),
+      picker.getByRole("button", { name: emoji, exact: true }).click(),
+    ]);
+    expect(response.status()).toBe(200);
+    expect(response.request().postDataJSON()).toMatchObject({
+      message_id: id,
+      emoji,
+      add: true,
+    });
+    await expect(picker).toHaveCount(0);
+    await expect(
+      row.getByRole("button", { name: `${emoji} 1`, exact: true }),
+    ).toBeVisible();
+    await start.focus();
+    await start.press("Enter");
+    await expect(composer(owner)).toBeFocused();
+    await expect(threadPane(owner)).toContainText(text);
+    await expect(paneButton(owner, `${emoji} 1`)).toBeVisible();
+    await composer(owner).press("Escape");
+    await expect(start).toBeFocused();
+    expect(
+      (await snapshot(owner, chatId)).threads.some((t) => t.message_id === id),
+    ).toBe(false);
+    await start.click();
+    const posted = await postReply(
+      owner,
+      chatId,
+      `Review the ${role} message. direct-${role}`,
+    );
+    await paneButton(owner, "Close thread").click();
+    await expect(
+      row.getByRole("button", { name: "1 reply", exact: true }),
+    ).toBeVisible();
+    expect(
+      threadOf(await snapshot(owner, chatId), id)?.replies.map((r) => r.id),
+    ).toEqual([posted.id]);
+  }
+  expect(mainCalls(await provider.calls())).toHaveLength(before);
+});
+
+test("reference search stays inside the pane and short approvals keep their command in view", async ({
+  owner,
+  remote,
+  engine,
+  request,
+}) => {
+  const { chatId } = await sharedChat(owner, remote, engine.origin);
+  const pane = await openThread(owner, T.anchor);
+  const panel = owner.locator("[data-collab-panel]");
+  const picker = pane.getByRole("dialog", { name: "Insert reference" });
+  await paneButton(owner, "Insert reference").click();
+  const search = picker.getByRole("combobox");
+  await expect(picker.getByRole("option").first()).toBeVisible();
+  for (const width of [840, 390, 360]) {
+    await owner.setViewportSize({ width, height: 800 });
+    await expect(panel).toHaveAttribute(
+      "data-collab-panel",
+      width === 840 ? "side" : "takeover",
+    );
+    if (width === 360) {
+      await expect(panel).toHaveCSS("background-color", /^rgb\(/);
+      await expect(
+        owner.locator("[inert]").getByTestId("chat-form-textarea"),
+      ).toHaveCount(1);
+    }
+    await expect(picker).toBeInViewport({ ratio: 0.99 });
+    await expect(search).toBeInViewport({ ratio: 0.99 });
+    await expect
+      .poll(() => pane.evaluate((el) => el.scrollWidth - el.clientWidth))
+      .toBe(0);
+  }
+  await search.fill(member.username);
+  await search.press("Enter");
+  await expect(composer(owner)).toHaveValue(/bob/);
+  await expect(picker).toHaveCount(0);
+  expect(allReplies(await snapshot(owner, chatId))).toHaveLength(0);
+  const { run } = await ask(owner, chatId, T.askTag, { mode: "Independent" });
+  await awaitingApproval(owner, chatId, run.id);
+  const approval = pane.getByRole("group", { name: "Approval required" });
+  const command = approval.getByRole("region", { name: "Command" });
+  const reason = approval.getByText(/^Reason: .*caller-requested/);
+  await expect(command).toHaveText("printf rc1 > release.tag");
+  const args = approval.getByRole("region", { name: "Tool arguments" });
+  await expect(args).toContainText(
+    '"description": "Tag the release candidate"',
+  );
+  await expect(args).toContainText('"needs_confirmation": true');
+  await expect(paneButton(owner, "Ask options")).toHaveAttribute(
+    "aria-expanded",
+    "true",
+  );
+  await expect(approval).not.toContainText("```json");
+  const deny = paneButton(owner, "Deny");
+  for (const height of [600, 480]) {
+    await owner.setViewportSize({ width: 360, height });
+    await approval.scrollIntoViewIfNeeded();
+    await expect(approval).toBeInViewport({ ratio: 0.99 });
+    await expect(command).toBeInViewport({ ratio: 0.99 });
+    await expect(args).toBeInViewport({ ratio: 0.99 });
+    await expect(reason).toBeInViewport({ ratio: 0.99 });
+    await expect
+      .poll(() => command.evaluate((el) => el.scrollHeight - el.clientHeight))
+      .toBe(0);
+    await expect(deny).toBeInViewport({ ratio: 0.99 });
+    await expect(paneButton(owner, "Approve")).toBeInViewport({ ratio: 0.99 });
+  }
+  await deny.click();
+  await finished(owner, chatId, run.id, "completed");
+  expect(await loopback(request, engine.callsUrl).tag()).toBeNull();
+  await composer(owner).press("Escape");
+  const main = owner
+    .getByTestId("chat-form-textarea")
+    .filter({ visible: true });
+  await main.focus();
+  await expect(main).toBeFocused();
+  const team = await openTeam(owner, "Work");
+  const heading = team.getByRole("heading", {
+    name: "Work and handshakes",
+    exact: true,
+  });
+  await expect(heading).toBeFocused();
+  await owner.setViewportSize({ width: 1100, height: 800 });
+  await expect(panel).toHaveAttribute("data-collab-panel", "side");
+  await main.fill(T.draft);
+  await expect(main).toBeFocused();
+  await owner.setViewportSize({ width: 360, height: 600 });
+  await expect(heading).toBeFocused();
+  await team.getByRole("button", { name: "Close team panel" }).click();
+  await expect(team).toHaveCount(0);
+  await expect(main).toHaveValue(T.draft);
+});
+
+test("a long approval scrolls as one request with the decisions after every argument", async ({
+  owner,
+  request,
+  engine,
+}) => {
+  const chatId = await startChat(owner, admin, T.anchor);
+  const pane = await openThread(owner, T.anchor);
+  await owner.setViewportSize({ width: 360, height: 480 });
+  const { run } = await ask(owner, chatId, `long-command-6063 ${T.askTag}`, {
+    mode: "Independent",
+  });
+  await awaitingApproval(owner, chatId, run.id);
+  const group = pane.getByRole("group", { name: "Approval required" });
+  const command = group.getByRole("region", { name: "Command" });
+  await expect(command).toContainText("end-of-request");
+  const text = await command.innerText();
+  expect(text.split("\n").length).toBeGreaterThan(7);
+  expect(text.split("\n").at(-1)?.length).toBeGreaterThan(300);
+  for (const block of [
+    command,
+    group.getByRole("region", { name: "Tool arguments" }),
+  ]) {
+    expect(
+      await block.evaluate((el) => [
+        el.scrollHeight - el.clientHeight,
+        el.scrollWidth - el.clientWidth,
+      ]),
+    ).toEqual([0, 0]);
+  }
+  await expect(paneButton(owner, "Approve")).not.toBeInViewport();
+  await group.focus();
+  await group.press("End");
+  await expect(paneButton(owner, "Approve")).toBeInViewport({ ratio: 0.99 });
+  await paneButton(owner, "Deny").click();
+  await finished(owner, chatId, run.id, "completed");
+  expect(await loopback(request, engine.callsUrl).tag()).toBeNull();
 });

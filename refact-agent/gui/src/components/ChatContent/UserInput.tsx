@@ -69,7 +69,7 @@ const _UserInput: React.FC<UserInputProps> = ({
       return;
     if (
       event.target.closest(
-        'a, code, pre, button, input, [role="button"], [data-message-author]',
+        'a, code, pre, button, input, [role="button"], [data-message-author], [data-message-footer]',
       )
     )
       return;

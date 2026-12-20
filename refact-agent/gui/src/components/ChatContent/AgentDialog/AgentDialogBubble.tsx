@@ -81,7 +81,7 @@ export const AgentDialogBubble: React.FC<
                 {label}
               </Badge>
             </ConversationByline>
-            <div className={authorStyles.body}>
+            <div className={`${authorStyles.body} ${styles.content}`}>
               <ExpandableMessageText text={body} className={styles.body}>
                 <Markdown
                   canHaveInteractiveElements={false}
@@ -117,7 +117,7 @@ export const AgentDialogBubble: React.FC<
               )}
             </div>
           </article>
-          {actions && <div className={styles.actions}>{actions}</div>}
+          {actions}
         </div>
       </div>
     </MessageWrapper>

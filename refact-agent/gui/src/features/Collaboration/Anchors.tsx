@@ -48,6 +48,8 @@ import {
   readRegion,
   regionAnchor,
   rowAnchor,
+  tableAnchor,
+  WHOLE_TABLE,
   type AnchorPlacement,
   type Region,
 } from "./AnchorsModel";
@@ -271,6 +273,12 @@ function PassagesView({
   );
 }
 
+function isWholeTable(anchor: Anchor | null): boolean {
+  return (
+    !!anchor && decodeSelection(anchor.selection).get("row") === WHOLE_TABLE
+  );
+}
+
 function TableView({
   part,
   selection,
@@ -278,14 +286,57 @@ function TableView({
   onSelect,
 }: PartViewProps<TablePart>) {
   const selected = indexOf(selection, "row");
+  const wholeSelected = isWholeTable(selection);
   const counts = useMemo(
     () =>
       countMarks(marks, (mark) => {
+        if (isWholeTable(mark)) return [WHOLE_TABLE];
         const index = indexOf(mark, "row");
         return index === null ? [] : [index];
       }),
     [marks],
   );
+  const wholeCount = counts.get(WHOLE_TABLE) ?? 0;
+  return (
+    <>
+      <div className={styles.pickRow}>
+        <button
+          type="button"
+          className={pickClass(wholeSelected, wholeCount)}
+          aria-label="Whole table"
+          aria-pressed={wholeSelected}
+          onClick={() => {
+            const anchor = tableAnchor(part.target);
+            if (anchor) onSelect(anchor);
+          }}
+        >
+          Whole table
+          {wholeCount > 0 && (
+            <span className={styles.markCount}>{wholeCount}</span>
+          )}
+        </button>
+      </div>
+      <TableRows
+        part={part}
+        selected={selected}
+        counts={counts}
+        onSelect={onSelect}
+      />
+    </>
+  );
+}
+
+function TableRows({
+  part,
+  selected,
+  counts,
+  onSelect,
+}: {
+  part: TablePart;
+  selected: number | null;
+  counts: ReadonlyMap<string, number>;
+  onSelect: (anchor: Anchor) => void;
+}) {
   return (
     <table className={styles.table}>
       {part.header.length > 0 && (
@@ -1279,9 +1330,9 @@ function AnchorsView({
       <header className={styles.header}>
         <h2 className={styles.title}>Artifact discussions</h2>
         <p className={styles.muted}>
-          Discuss a specific line, passage, table row, diagram node, image
-          region or app element. Each discussion stays pinned to the version it
-          started on.
+          Discuss a specific line, passage, table or table row, diagram node,
+          image region or app element. Each discussion stays pinned to the
+          version it started on.
         </p>
       </header>
       {error && (

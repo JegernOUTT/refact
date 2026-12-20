@@ -2313,10 +2313,62 @@ fn persist_records<T: Record>(
     Ok(created)
 }
 
+/// Writes the replies the workflow appended (an agent assignee's response).
+/// Discussions and their earlier replies never change, and a new reply is
+/// the caller's own. Accounts in `notified` already got an inbox item for
+/// the event and are not told again.
+fn persist_replies(
+    conn: &Connection,
+    fx: &mut Effects,
+    ctx: &Ctx,
+    before: &[(String, usize)],
+    after: &[Thread],
+    notified: &[&str],
+) -> R<()> {
+    let kept = before.len() == after.len()
+        && before
+            .iter()
+            .zip(after)
+            .all(|((id, count), thread)| *id == thread.id && thread.replies.len() >= *count);
+    if !kept {
+        return Err(unavailable("workflow changed a discussion"));
+    }
+    for ((_, count), thread) in before.iter().zip(after) {
+        let target = ThreadRef {
+            id: thread.id.clone(),
+            message_id: thread.message_id.clone(),
+        };
+        for reply in &thread.replies[*count..] {
+            if reply.author != ctx.actor
+                || reply.id.trim().is_empty()
+                || reply.body.trim().is_empty()
+            {
+                return Err(unavailable("workflow produced an invalid reply"));
+            }
+            append_reply(
+                conn,
+                fx,
+                &ctx.chat_id,
+                &target,
+                reply,
+                &ctx.roster,
+                notified,
+            )?;
+        }
+    }
+    Ok(())
+}
+
 fn workflow(conn: &Connection, ctx: &Ctx, kind: &str, request: &str, fx: &mut Effects) -> R<()> {
     if matches!(kind, cmds::PROPOSE | cmds::QUESTION | cmds::ASSIGN) {
         let message_id = id_field(&ctx.cmd, "message_id")?;
-        ensure_thread(conn, ctx, fx, &message_id, None)?;
+        // An assignment opens the exact discussion it names; decisions and
+        // questions open the plain one and may only name an existing anchor.
+        let anchor = match kind {
+            cmds::ASSIGN => anchor_field(&ctx.cmd, &ctx.chat_id, &message_id)?,
+            _ => None,
+        };
+        ensure_thread(conn, ctx, fx, &message_id, anchor.as_ref())?;
     }
     let state = load_state(conn, &ctx.chat_id)?;
     let mut snapshot = projection(
@@ -2330,6 +2382,11 @@ fn workflow(conn: &Connection, ctx: &Ctx, kind: &str, request: &str, fx: &mut Ef
     let decisions = snapshot.decisions.clone();
     let questions = snapshot.questions.clone();
     let assignments = snapshot.assignments.clone();
+    let discussions: Vec<(String, usize)> = snapshot
+        .threads
+        .iter()
+        .map(|thread| (thread.id.clone(), thread.replies.len()))
+        .collect();
     let deliveries = (ctx.workflow)(&mut snapshot, &ctx.actor, &ctx.cmd)?;
     let threads: HashSet<String> = snapshot
         .threads
@@ -2379,6 +2436,11 @@ fn workflow(conn: &Connection, ctx: &Ctx, kind: &str, request: &str, fx: &mut Ef
             assignment,
         });
     }
+    let notified: Vec<&str> = deliveries
+        .iter()
+        .map(|(account, _)| account.as_str())
+        .collect();
+    persist_replies(conn, fx, ctx, &discussions, &snapshot.threads, &notified)?;
     for (account, mut item) in deliveries {
         item.chat_id = ctx.chat_id.clone();
         let key = if item.id.is_empty() {
@@ -2807,6 +2869,45 @@ pub(crate) fn inbox_items(
     Ok(items)
 }
 
+/// The chat of each of the newest rows of `account` that [`inbox_items`]
+/// scans, newest first. Reads no item.
+fn inbox_scan(conn: &Connection, account: &str) -> R<Vec<String>> {
+    let mut stmt = conn
+        .prepare_cached("SELECT chat_id FROM inbox WHERE account_id=?1 ORDER BY seq DESC LIMIT ?2")
+        .db()?;
+    let rows = stmt
+        .query_map(params![account, INBOX_SCAN as i64], |row| {
+            row.get::<_, String>(0)
+        })
+        .db()?;
+    rows.map(|row| row.db()).collect()
+}
+
+/// The next chats of `rows` (see [`inbox_chats`]) whose access still decides
+/// the inbox, at most `batch`, in the order they first appear. None once the
+/// rows of chats `decided` allows fill the inbox before an undecided chat:
+/// older rows are never shown, so their chats are never checked.
+pub(crate) fn inbox_chats_to_check(
+    rows: &[String],
+    decided: &HashMap<String, bool>,
+    batch: usize,
+) -> Vec<String> {
+    let mut next: Vec<String> = Vec::new();
+    let mut shown = 0;
+    for chat in rows {
+        if shown >= INBOX_LIMIT || next.len() >= batch.max(1) {
+            break;
+        }
+        match decided.get(chat) {
+            Some(true) => shown += 1,
+            Some(false) => {}
+            None if next.contains(chat) => {}
+            None => next.push(chat.clone()),
+        }
+    }
+    next
+}
+
 pub(crate) fn run_with_thread(
     conn: &Connection,
     chat_id: &str,
@@ -2864,7 +2965,7 @@ pub(crate) fn plan_command(conn: &Connection, chat_id: &str, kind: &str, cmd: &V
     }
     match kind {
         cmds::REPLY | cmds::ASK | cmds::PROPOSE | cmds::QUESTION | cmds::ASSIGN => {
-            let anchored = matches!(kind, cmds::REPLY | cmds::ASK);
+            let anchored = matches!(kind, cmds::REPLY | cmds::ASK | cmds::ASSIGN);
             let anchor = if anchored {
                 anchor_field(cmd, chat_id, &plan.message).ok().flatten()
             } else {
@@ -2924,14 +3025,28 @@ fn check_chat_id(chat_id: &str) -> R<()> {
     })
 }
 
-/// The collaboration snapshot `actor` sees in `chat_id`. Read-only: never
-/// creates the store. The caller checks chat access.
+/// The caller checks chat access. A read never creates the store, but can
+/// finish publishing an answer already saved in project mail.
 pub async fn snapshot(app: &AppState, chat_id: &str, actor: &Actor) -> Result<Snapshot, String> {
     check_chat_id(chat_id)?;
     let roster = roster(app, chat_id, actor).await?;
     let me = resolve_actor(actor, &roster)?;
     let store = store_path(app).await;
-    snapshot_at(app, &store, chat_id, &me, roster).await
+    let current = snapshot_at(app, &store, chat_id, &me, roster).await?;
+    match super::directory::recover_assignments(app, &current).await {
+        Ok(true) => {
+            let roster = Roster {
+                members: current.members,
+                agents: current.agents,
+            };
+            return snapshot_at(app, &store, chat_id, &me, roster).await;
+        }
+        Ok(false) => {}
+        Err(error) => {
+            tracing::warn!(%chat_id, %error, "could not check for recorded assignment answers")
+        }
+    }
+    Ok(current)
 }
 
 async fn snapshot_at(
@@ -3207,6 +3322,43 @@ pub async fn inbox(
     };
     let (account, allowed) = (actor.id.clone(), allowed.clone());
     blocking(db, move |conn| inbox_items(conn, &account, &allowed)).await
+}
+
+/// The chat of each row of `actor`'s inbox that [`inbox`] scans, newest first,
+/// so access can be decided for exactly these chats instead of every chat of
+/// the project. Reads no item. Read-only: never creates the store.
+pub async fn inbox_chats(app: &AppState, actor: &Actor) -> Result<Vec<String>, String> {
+    if actor.id.trim().is_empty() {
+        return Err(forbidden("the caller has no valid identity"));
+    }
+    let store = store_path(app).await;
+    let Some(db) = open_db(&store, false).await? else {
+        return Ok(Vec::new());
+    };
+    let account = actor.id.clone();
+    blocking(db, move |conn| inbox_scan(conn, &account)).await
+}
+
+/// Test seam for the routes: delivers `item` to `account` in the project
+/// store, creating it, as a committed command does.
+#[cfg(test)]
+pub(crate) async fn deliver(app: &AppState, account: &str, item: InboxItem) -> R<()> {
+    let store = store_path(app).await;
+    let db = open_db(&store, true)
+        .await?
+        .ok_or_else(|| unavailable("collaboration store was not created"))?;
+    let account = account.to_string();
+    blocking(db, move |conn| {
+        let key = format!("test:{}", item.id);
+        add_inbox(conn, &mut Effects::default(), &account, item, &key)
+    })
+    .await
+}
+
+/// Test seam for the routes: the file of the project store.
+#[cfg(test)]
+pub(crate) async fn store_file(app: &AppState) -> PathBuf {
+    store_path(app).await
 }
 
 /// Main message ids of `chat_id` that anchor a discussion and must never be
@@ -3684,6 +3836,115 @@ mod tests {
         assert!(exec(&db, &alice(), unknown)
             .unwrap_err()
             .starts_with("not_found:"));
+    }
+
+    #[test]
+    fn inbox_access_is_checked_only_for_chats_whose_rows_can_still_show() {
+        let rows = ["a", "b", "a", "c", "b", "d"].map(String::from);
+        let mut decided = HashMap::new();
+        assert!(
+            inbox_chats_to_check(&[], &decided, 8).is_empty(),
+            "an empty inbox checks nothing"
+        );
+        assert_eq!(inbox_chats_to_check(&rows, &decided, 2), ["a", "b"]);
+        decided.extend([("a".to_string(), true), ("b".to_string(), false)]);
+        assert_eq!(inbox_chats_to_check(&rows, &decided, 8), ["c", "d"]);
+        decided.extend([("c".to_string(), false), ("d".to_string(), true)]);
+        assert!(inbox_chats_to_check(&rows, &decided, 8).is_empty());
+
+        // Allowed rows that fill the inbox end it: older rows' chats are never checked.
+        let mut full = vec!["a".to_string(); INBOX_LIMIT];
+        full.push("z".to_string());
+        let allowed = HashMap::from([("a".to_string(), true)]);
+        assert!(inbox_chats_to_check(&full, &allowed, 8).is_empty());
+        let denied = HashMap::from([("a".to_string(), false)]);
+        assert_eq!(inbox_chats_to_check(&full, &denied, 8), ["z"]);
+    }
+
+    #[test]
+    fn inbox_rows_name_their_chats_unread_and_checking_them_keeps_the_inbox() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = open(&dir);
+        let item = |n: usize, chat: &str| {
+            let kind = if n % 7 == 0 { "approval" } else { "mention" };
+            InboxItem {
+                id: format!("i{n}"),
+                chat_id: chat.into(),
+                message_id: "m1".into(),
+                kind: kind.into(),
+                ..Default::default()
+            }
+        };
+        db.with(|conn| {
+            let tx = conn.transaction().db()?;
+            let fx = &mut Effects::default();
+            add_inbox(&tx, fx, "acc-bob", item(0, "chat-old"), "k0")?;
+            for n in 1..=INBOX_SCAN {
+                let chat = ["chat-a", "chat-b", "chat-c"][n % 3];
+                add_inbox(&tx, fx, "acc-bob", item(n, chat), &format!("k{n}"))?;
+            }
+            let mut other = item(0, "chat-carol");
+            other.id = "c0".into();
+            add_inbox(&tx, fx, "acc-carol", other, "k0")?;
+            // The newest row, in a chat Bob may not open, cannot even be decoded.
+            tx.execute(
+                "UPDATE inbox SET document='{' WHERE id=?1",
+                params![format!("i{INBOX_SCAN}")],
+            )
+            .db()?;
+            tx.commit().db()
+        })
+        .unwrap();
+
+        let rows = db.with(|conn| inbox_scan(conn, "acc-bob")).unwrap();
+        assert_eq!(rows.len(), INBOX_SCAN);
+        assert_eq!(rows[0], "chat-c", "newest first");
+        assert!(
+            !rows
+                .iter()
+                .any(|chat| chat == "chat-old" || chat == "chat-carol"),
+            "only the reader's rows the inbox scans"
+        );
+
+        let (mut decided, mut checked) = (HashMap::new(), Vec::new());
+        loop {
+            let next = inbox_chats_to_check(&rows, &decided, 2);
+            if next.is_empty() {
+                break;
+            }
+            for chat in next {
+                let readable = chat != "chat-c";
+                checked.push(chat.clone());
+                decided.insert(chat, readable);
+            }
+        }
+        assert_eq!(checked, ["chat-c", "chat-b", "chat-a"]);
+        let allowed: HashSet<String> = decided
+            .into_iter()
+            .filter_map(|(chat, readable)| readable.then_some(chat))
+            .collect();
+        let targeted = db
+            .with(|conn| inbox_items(conn, "acc-bob", &allowed))
+            .unwrap();
+        // Every chat of the project Bob may open gives the very same inbox.
+        let project: HashSet<String> = ["chat-a", "chat-b", "chat-old", "chat-elsewhere"]
+            .map(String::from)
+            .into();
+        let everything = db
+            .with(|conn| inbox_items(conn, "acc-bob", &project))
+            .unwrap();
+        assert_eq!(targeted, everything);
+        assert_eq!(targeted.len(), INBOX_LIMIT);
+        assert_eq!(targeted[0].kind, "approval");
+        assert!(targeted
+            .windows(2)
+            .all(|pair| inbox_rank(&pair[0]) <= inbox_rank(&pair[1])));
+        let unreadable = HashSet::from(["chat-c".to_string()]);
+        assert!(
+            db.with(|conn| inbox_items(conn, "acc-bob", &unreadable))
+                .is_err(),
+            "the row skipped above really is undecodable"
+        );
     }
 
     #[test]
@@ -4675,5 +4936,254 @@ mod tests {
             })
             .unwrap();
         assert_eq!(version, SCHEMA_VERSION);
+    }
+
+    /// A workflow command run by the real workflow engine.
+    fn flow(db: &Db, actor: &Actor, cmd: Value, validated: bool) -> R<Effects> {
+        let mut ctx = ctx(actor, cmd);
+        ctx.workflow = super::super::workflow::apply;
+        if validated {
+            ctx.validated = ctx.cmd["message_id"].as_str().map(str::to_string);
+        }
+        run_ctx(db, ctx)
+    }
+
+    fn row_anchor() -> Anchor {
+        Anchor {
+            kind: "table".into(),
+            resource: "message:m1/table:ab12".into(),
+            revision: "r1".into(),
+            selection: "row 3".into(),
+        }
+    }
+
+    fn assign_cmd(request: &str, assignee: &str, anchor: Option<Anchor>) -> Value {
+        json!({"type": "assign", "request_id": request, "message_id": "m1", "body": "Check row 3",
+               "assignee_id": assignee, "kind": "review", "anchor": anchor})
+    }
+
+    fn respond_cmd(request: &str, assignment: &str, status: &str, body: Option<&str>) -> Value {
+        json!({"type": "respond", "request_id": request, "assignment_id": assignment,
+               "status": status, "body": body})
+    }
+
+    /// Bodies of `author`'s replies in the thread with `anchor` on m1.
+    fn published(db: &Db, anchor: Option<&Anchor>, author: &Actor) -> Vec<String> {
+        snap(db, &alice())
+            .threads
+            .into_iter()
+            .filter(|thread| thread.anchor.as_ref() == anchor)
+            .flat_map(|thread| thread.replies)
+            .filter(|reply| reply.author == *author)
+            .map(|reply| reply.body)
+            .collect()
+    }
+
+    #[test]
+    fn an_agent_answer_lands_once_in_the_typed_thread_its_assignment_opened() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = open(&dir);
+        exec_validated(&db, &bob(), reply_cmd("r0", "m1", "plain context")).unwrap();
+        let typed = assign_cmd("g1", "chat-fern", Some(row_anchor()));
+        let plan = db
+            .with(|conn| plan_command(conn, CHAT, cmds::ASSIGN, &typed))
+            .unwrap();
+        assert!(
+            plan.validate && plan.lock,
+            "a new typed thread is a first contribution"
+        );
+        let unvalidated = flow(&db, &alice(), typed.clone(), false).unwrap_err();
+        assert!(unvalidated.starts_with("conflict:"), "{unvalidated}");
+        let fx = flow(&db, &alice(), typed, true).unwrap();
+        let Some(Post::Dispatch {
+            assignment, ..
+        }) = fx.post.into_iter().next()
+        else {
+            panic!("an assignment to an agent is dispatched");
+        };
+        assert_eq!(assignment.anchor, Some(row_anchor()));
+        let threads = snap(&db, &alice()).threads;
+        assert_eq!(threads.len(), 2, "only the named typed thread is opened");
+        let thread_id = threads[1].id.clone();
+        assert_eq!(threads[1].anchor, Some(row_anchor()));
+        let mut aside = reply_cmd("r1", "m1", "row 3 looks off");
+        aside["anchor"] = serde_json::to_value(row_anchor()).unwrap();
+        exec(&db, &bob(), aside).unwrap();
+        let follow = json!({"type": "follow", "request_id": "f1", "thread_id": thread_id, "following": true});
+        exec(&db, &alice(), follow).unwrap();
+
+        // Mail's default answer finishes the pending assignment.
+        let done = respond_cmd(
+            "mail-1-done",
+            &assignment.id,
+            "done",
+            Some("Row 3 double counts"),
+        );
+        flow(&db, &fern_actor(), done.clone(), false).unwrap();
+        let snapshot = snap(&db, &alice());
+        assert_eq!(snapshot.assignments[0].status, ASSIGNMENT_DONE);
+        assert_eq!(
+            snapshot.assignments[0].reply.as_deref(),
+            Some("Row 3 double counts")
+        );
+        assert_eq!(
+            published(&db, Some(&row_anchor()), &fern_actor()),
+            ["Row 3 double counts"]
+        );
+        assert!(published(&db, None, &fern_actor()).is_empty());
+        let answer = snapshot.threads[1].replies.last().unwrap();
+        assert_eq!((answer.run_id.as_deref(), answer.ask), (None, None));
+        let told = inbox_of(&db, &alice());
+        assert_eq!(
+            told.iter()
+                .map(|item| (item.kind.as_str(), item.thread_id.as_deref()))
+                .collect::<Vec<_>>(),
+            [("assignment_response", Some(thread_id.as_str()))],
+            "the author is told once, at the exact thread"
+        );
+        let followed = inbox_of(&db, &bob());
+        assert_eq!(followed.len(), 1, "{followed:?}");
+        assert_eq!(
+            (followed[0].kind.as_str(), followed[0].thread_id.as_deref()),
+            ("reply", Some(thread_id.as_str())),
+            "followers see the answer"
+        );
+        assert!(
+            followed[0].title.starts_with("fern-27: "),
+            "{}",
+            followed[0].title
+        );
+
+        // A replay, a repeat and a restart never publish it again.
+        assert!(
+            flow(&db, &fern_actor(), done.clone(), false)
+                .unwrap()
+                .replay
+        );
+        let repeat = respond_cmd(
+            "mail-1-again",
+            &assignment.id,
+            "done",
+            Some("Row 3 double counts"),
+        );
+        let refused = flow(&db, &fern_actor(), repeat, false).unwrap_err();
+        assert!(refused.contains("cannot become done"), "{refused}");
+        drop(db);
+        let db = open(&dir);
+        assert!(flow(&db, &fern_actor(), done, false).unwrap().replay);
+        assert_eq!(published(&db, Some(&row_anchor()), &fern_actor()).len(), 1);
+    }
+
+    #[test]
+    fn agent_answers_publish_once_per_content_and_nobody_else_publishes() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = open(&dir);
+        flow(&db, &alice(), assign_cmd("g1", "chat-fern", None), true).unwrap();
+        flow(&db, &alice(), assign_cmd("g2", "acc-bob", None), false).unwrap();
+        let assignments = snap(&db, &alice()).assignments;
+        let (to_fern, to_bob) = (assignments[0].id.clone(), assignments[1].id.clone());
+        let ghost = Actor::agent("chat-ghost", "ghost");
+        for stranger in [ghost, carol()] {
+            let hijack = respond_cmd("x1", &to_fern, "replied", Some("hijack"));
+            let refused = flow(&db, &stranger, hijack, false).unwrap_err();
+            assert!(refused.contains("only fern-27"), "{refused}");
+        }
+        let blank = respond_cmd("x2", &to_fern, "replied", Some(" "));
+        assert!(flow(&db, &fern_actor(), blank, false).is_err());
+        flow(
+            &db,
+            &fern_actor(),
+            respond_cmd("x3", &to_fern, "accepted", None),
+            false,
+        )
+        .unwrap();
+        let twice = respond_cmd("x4", &to_fern, "accepted", Some("again"));
+        assert!(flow(&db, &fern_actor(), twice, false).is_err());
+        assert!(published(&db, None, &fern_actor()).is_empty());
+
+        for (request, body) in [
+            ("y1", "Checkpoint 4"),
+            ("y2", "Checkpoint 4"),
+            ("y3", "Checkpoint 5"),
+        ] {
+            let answer = respond_cmd(request, &to_fern, "replied", Some(body));
+            flow(&db, &fern_actor(), answer, false).unwrap();
+        }
+        assert_eq!(
+            published(&db, None, &fern_actor()),
+            ["Checkpoint 4", "Checkpoint 5"],
+            "the same answer is one reply, a changed one another"
+        );
+        let responses = inbox_of(&db, &alice())
+            .into_iter()
+            .filter(|item| item.kind == "assignment_response")
+            .count();
+        assert_eq!(responses, 3);
+
+        let answer = respond_cmd("z1", &to_bob, "replied", Some("Checkpoint 3"));
+        flow(&db, &bob(), answer, false).unwrap();
+        assert_eq!(
+            snap(&db, &alice()).assignments[1].reply.as_deref(),
+            Some("Checkpoint 3")
+        );
+        assert!(
+            published(&db, None, &bob()).is_empty(),
+            "a person's answer stays on the assignment"
+        );
+    }
+
+    #[test]
+    fn racing_agent_answers_from_separate_connections_publish_one_reply() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join(DB_DIR).join(DB_FILE);
+        let db = Db::open(&path).unwrap();
+        flow(&db, &alice(), assign_cmd("g1", "chat-fern", None), true).unwrap();
+        let id = snap(&db, &alice()).assignments[0].id.clone();
+        let workers: Vec<_> = ["mail-1-replied", "mail-1-replied", "mail-2-replied"]
+            .into_iter()
+            .map(|request| (request, Db::open(&path).unwrap(), id.clone()))
+            .collect::<Vec<_>>()
+            .into_iter()
+            .map(|(request, db, id)| {
+                std::thread::spawn(move || {
+                    let answer = respond_cmd(request, &id, "replied", Some("Checkpoint 4"));
+                    flow(&db, &fern_actor(), answer, false).unwrap();
+                })
+            })
+            .collect();
+        for worker in workers {
+            worker.join().unwrap();
+        }
+        assert_eq!(published(&db, None, &fern_actor()), ["Checkpoint 4"]);
+        assert_eq!(
+            snap(&db, &alice()).assignments[0].status,
+            ASSIGNMENT_REPLIED
+        );
+    }
+
+    #[test]
+    fn assignments_stored_before_anchors_answer_in_the_plain_thread() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = open(&dir);
+        let mut typed = reply_cmd("r1", "m1", "row 3");
+        typed["anchor"] = serde_json::to_value(row_anchor()).unwrap();
+        exec_validated(&db, &bob(), typed).unwrap();
+        exec_validated(&db, &bob(), reply_cmd("r2", "m1", "plain")).unwrap();
+        let legacy = json!({"id": "asg_legacy", "message_id": "m1", "body": "Review",
+            "author": alice(), "assignee": fern_actor(), "kind": "review",
+            "status": "pending", "created_at_ms": 1, "reply": null});
+        db.with(|conn| {
+            conn.execute(
+                "INSERT INTO records(chat_id, kind, id, document) VALUES(?1, ?2, ?3, ?4)",
+                params![CHAT, KIND_ASSIGNMENT, "asg_legacy", legacy.to_string()],
+            )
+            .db()
+        })
+        .unwrap();
+        assert_eq!(snap(&db, &alice()).assignments[0].anchor, None);
+        let done = respond_cmd("mail-legacy-done", "asg_legacy", "done", Some("Reviewed"));
+        flow(&db, &fern_actor(), done, false).unwrap();
+        assert_eq!(published(&db, None, &fern_actor()), ["Reviewed"]);
+        assert!(published(&db, Some(&row_anchor()), &fern_actor()).is_empty());
     }
 }

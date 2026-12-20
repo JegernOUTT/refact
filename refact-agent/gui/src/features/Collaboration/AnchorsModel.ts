@@ -297,6 +297,22 @@ export function rowAnchor(
   return itemAnchor("row", target, rows.map(rowKey), index, row.join(" | "));
 }
 
+/** Reserved `row` value selecting a whole table, like {@link WHOLE_DIAGRAM}. */
+export const WHOLE_TABLE = "*";
+
+/**
+ * The whole table: the resource and revision of its rows with the reserved
+ * `row=*` selection, so it never shares a discussion with one of its rows or
+ * with another table (whose content hash names a different resource).
+ */
+export function tableAnchor(target: AnchorTarget): Anchor | null {
+  return checkedAnchor({
+    ...target,
+    kind: "table",
+    selection: encodeSelection([["row", WHOLE_TABLE]]),
+  });
+}
+
 export function passageAnchor(
   target: AnchorTarget,
   paragraphs: readonly string[],
@@ -687,7 +703,10 @@ export function describeAnchor(anchor: Anchor): AnchorDescription {
     const label = node === WHOLE_DIAGRAM ? "Whole diagram" : `Node ${node}`;
     return { kindLabel, label, excerpt };
   }
-  const row = parseIndex(fields.get("row"));
+  const rowField = fields.get("row");
+  if (rowField === WHOLE_TABLE)
+    return { kindLabel, label: "Whole table", excerpt };
+  const row = parseIndex(rowField);
   if (row !== null) return { kindLabel, label: `Row ${String(row)}`, excerpt };
   const paragraph = parseIndex(fields.get("p"));
   if (paragraph !== null)
@@ -799,6 +818,22 @@ function placeItem(
     : unmapped(`The selected ${noun} cannot be anchored in this version.`);
 }
 
+/**
+ * A whole table stays the same table on a new revision of its resource (an
+ * artifact file); like a whole diagram it is offered there, never guessed.
+ */
+function placeWholeTable(anchor: Anchor, revision: string): AnchorPlacement {
+  if (anchor.revision === revision) return { status: "current", anchor };
+  const moved = tableAnchor({
+    kind: "table",
+    resource: anchor.resource,
+    revision,
+  });
+  return moved
+    ? { status: "moved", anchor: moved }
+    : unmapped("The table cannot be anchored in this version.");
+}
+
 function placeNode(
   anchor: Anchor,
   fields: Map<string, string>,
@@ -847,6 +882,8 @@ export function placeAnchor(
         passageAnchor({ ...target, kind: "passage" }, content.paragraphs, i),
       );
     case "rows":
+      if (fields.get("row") === WHOLE_TABLE)
+        return placeWholeTable(anchor, revision);
       if (!fields.has("row")) return unmapped(RESHAPED);
       return placeItem(
         anchor,
@@ -1224,12 +1261,16 @@ function hastCells(row: HastElement): HastElement[] {
   );
 }
 
-export function tableFromHast(table: HastElement): TableData {
+function headerRowOf(table: HastElement): HastElement | undefined {
   const thead = table.children.find(
     (child): child is HastElement =>
       child.type === "element" && child.tagName === "thead",
   );
-  const headerRow = thead ? hastRows(thead).at(0) : undefined;
+  return thead ? hastRows(thead).at(0) : undefined;
+}
+
+export function tableFromHast(table: HastElement): TableData {
+  const headerRow = headerRowOf(table);
   const header = headerRow
     ? hastCells(headerRow).map((cell) => normalizeCell(hastText(cell)))
     : [];
@@ -1239,6 +1280,28 @@ export function tableFromHast(table: HastElement): TableData {
   return { header, rows };
 }
 
+/** How many rows `tableFromHast` numbers as body rows, without reading text. */
+export function tableBodyRowCount(table: HastElement): number {
+  const headerRow = headerRowOf(table);
+  return hastRows(table).filter((row) => row !== headerRow).length;
+}
+
 export function tableSignature(data: TableData): string {
   return [data.header, ...data.rows].map(rowKey).join("\u241E");
+}
+
+/**
+ * Target of a Markdown table inside a chat message: the same resource and
+ * revision the artifacts view derives for that table.
+ */
+export function messageTableTarget(
+  messageId: string,
+  data: TableData,
+): AnchorTarget {
+  const signature = tableSignature(data);
+  return {
+    kind: "table",
+    resource: messagePartResource(messageId, "table", signature),
+    revision: contentHash(signature),
+  };
 }

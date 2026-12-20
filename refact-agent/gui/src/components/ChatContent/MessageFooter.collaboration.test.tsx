@@ -24,7 +24,7 @@ function json(body: unknown, status = 200) {
   });
 }
 
-function renderTranscript() {
+function renderTranscript({ hold = false } = {}) {
   const chat = createDefaultChatState();
   const chatId = chat.current_thread_id;
   const runtime = chat.threads[chatId];
@@ -66,6 +66,13 @@ function renderTranscript() {
     runs: [],
   };
   const posts: Record<string, unknown>[] = [];
+  // `hold` keeps the snapshot loading until `release()`.
+  let release: () => void = () => undefined;
+  const loaded = hold
+    ? new Promise<void>((resolve) => {
+        release = resolve;
+      })
+    : Promise.resolve();
   vi.stubGlobal(
     "fetch",
     vi.fn((input: RequestInfo | URL, init?: RequestInit) => {
@@ -78,7 +85,7 @@ function renderTranscript() {
         >;
         if (command.type !== "presence") posts.push(command);
       }
-      return Promise.resolve(json(snapshot));
+      return loaded.then(() => json(snapshot));
     }),
   );
   const store = setUpStore({
@@ -96,7 +103,16 @@ function renderTranscript() {
     </CollaborationProvider>,
     { store },
   );
-  return { ...view, posts };
+  return { ...view, posts, release: () => release() };
+}
+
+/** Direct collaboration controls of each message footer, transcript order. */
+function directActions() {
+  return screen.getAllByTestId("message-footer").map((footer) => ({
+    footer,
+    reply: within(footer).getByRole("button", { name: "Reply in thread" }),
+    react: within(footer).getByRole("button", { name: "Add reaction" }),
+  }));
 }
 
 async function openActions(
@@ -192,5 +208,82 @@ describe("message collaboration in the transcript", () => {
         }),
       ),
     );
+  });
+
+  it("replies and reacts directly on committed user and assistant messages", async () => {
+    const { user, posts } = renderTranscript();
+    await screen.findByRole("button", { name: "1 reply" });
+    const rows = directActions();
+    expect(rows.map(({ reply }) => reply.dataset.collabReply)).toEqual([
+      "m1",
+      "m2",
+      "m3",
+      "m4",
+    ]);
+    for (const { reply, react } of rows) {
+      expect(reply).toHaveAttribute("data-collab-trigger", "");
+      expect(reply).toBeEnabled();
+      expect(react).toBeEnabled();
+    }
+    // Only the discussed answer drops the visible label; its chip says it.
+    expect(rows.map(({ reply }) => reply.textContent)).toEqual([
+      "Reply in thread",
+      "",
+      "Reply in thread",
+      "Reply in thread",
+    ]);
+    expect(screen.queryByRole("group", { name: "Message actions" })).toBeNull();
+
+    await user.click(rows[3].react);
+    const picker = await screen.findByRole("group", { name: "Reactions" });
+    await user.click(within(picker).getByRole("button", { name: "🎉" }));
+    await waitFor(() =>
+      expect(posts).toContainEqual(
+        expect.objectContaining({
+          type: "react",
+          message_id: "m4",
+          emoji: "🎉",
+          add: true,
+        }),
+      ),
+    );
+    await waitFor(() =>
+      expect(screen.queryByRole("group", { name: "Reactions" })).toBeNull(),
+    );
+    expect(rows[3].react).toHaveFocus();
+
+    await user.click(rows[2].reply);
+    const thread = await screen.findByRole("region", { name: "Thread" });
+    expect(within(thread).getByText("second question")).toBeInTheDocument();
+    expect(within(thread).getByText(/No replies yet/)).toBeInTheDocument();
+    await user.click(
+      within(thread).getByRole("button", { name: "Close thread" }),
+    );
+    await waitFor(() =>
+      expect(screen.queryByRole("region", { name: "Thread" })).toBeNull(),
+    );
+    await waitFor(() => expect(rows[2].reply).toHaveFocus());
+    expect(posts.filter((post) => post.type === "react")).toHaveLength(1);
+  });
+
+  it("offers Reply while the snapshot loads and reactions once it is ready", async () => {
+    const { user, release } = renderTranscript({ hold: true });
+    await waitFor(() => expect(directActions()).toHaveLength(4));
+    for (const { reply, react } of directActions()) {
+      expect(reply).toBeEnabled();
+      expect(react).toBeDisabled();
+    }
+    await user.click(directActions()[0].react);
+    expect(screen.queryByRole("group", { name: "Reactions" })).toBeNull();
+
+    release();
+    await screen.findByRole("button", { name: "1 reply" });
+    await waitFor(() => {
+      for (const { react } of directActions()) expect(react).toBeEnabled();
+    });
+    await user.click(directActions()[0].react);
+    expect(
+      await screen.findByRole("group", { name: "Reactions" }),
+    ).toBeInTheDocument();
   });
 });

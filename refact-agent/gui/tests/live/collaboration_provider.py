@@ -76,6 +76,7 @@ ARTIFACT_DIR_RE = re.compile(r'ARTIFACT-DIR \S*/([^/\s]+)/artifacts')
 
 # Fixed shell effect: inside the disposable workspace only.
 TAG_COMMAND = 'printf rc1 > release.tag'
+LONG_TAG_COMMAND = TAG_COMMAND + '\n# review' * 7 + '\n# ' + 'scope-' * 55 + 'end-of-request'
 TAG_FILE = 'release.tag'
 ALLOWED_TOOLS = {'cat', 'shell', 'agent_message', 'list_threads', 'read_thread',
                  'add_reaction', 'propose_decision'}
@@ -87,6 +88,8 @@ CONTRIBUTION_RE = re.compile(r'### C(\d+) — [^\n]*\n(.*?)(?=\n### C\d+ — |\n
 # (`peer mail req-… from chat <alias>;`) or from a discussion (`peer mail req-… from a
 # discussion on message …`), and ends with `answer_instructions` (directory/post.rs).
 MAIL_NOTICE_RE = re.compile(r'peer mail (req-[0-9a-f]{12}) from (?:chat [^;\s]+;|a discussion on message )')
+# An assignment from a discussion names its own mail id instead (`dispatch_assignment`).
+ASSIGNMENT_NOTICE_RE = re.compile(r'peer mail (asg-[0-9a-f]{12}) from a discussion on message ')
 
 
 def text_of(content):
@@ -108,7 +111,7 @@ def guard(code):
     for banned in ('import ', 'open(', 'Path(', '/etc', '/home', '~/', '..', 'http', 'rm ', 'curl', 'wget'):
         if banned in checked:
             raise web.HTTPBadRequest(text=f'collaboration fixture refused code containing {banned!r}')
-    if 'shell(' in code and TAG_COMMAND not in code:
+    if 'shell(' in code and not any(f'shell(command={cmd!r},' in code for cmd in (TAG_COMMAND, LONG_TAG_COMMAND)):
         raise web.HTTPBadRequest(text='collaboration fixture only runs its fixed workspace command')
     return code
 
@@ -285,9 +288,10 @@ class CollaborationProvider(StubProvider):
                 return f'Release candidate tagged as rc1. {TAG_DONE}'
             if results:
                 raise web.HTTPBadRequest(text='tag step failed: ' + results[-800:])
+            command = LONG_TAG_COMMAND if 'long-command-6063' in prompt else TAG_COMMAND
             return (f'Tagging needs approval. {INTERIM}', 'Tag the release candidate', (
                 'try:\n'
-                f'    r = await shell(command={TAG_COMMAND!r}, description="Tag the release candidate", '
+                f'    r = await shell(command={command!r}, description="Tag the release candidate", '
                 'needs_confirmation=True)\n'
                 "    assert r['ok'], r['error']\n"
                 "    print('TAG-RESULT', r['ok'])\n"
@@ -319,8 +323,11 @@ class CollaborationProvider(StubProvider):
                 return f'About 40 minutes on one GPU. {INDEPENDENT_CRITIC}'
             return f'About 25 minutes with the cached shards. {INDEPENDENT_BUILDER}'
         if token == ASK_EXPERT:
-            return self.answer_mail(prompt, ASK_EXPERT, results, EXPERT_ANSWER,
-                                    'I changed WARMUP_STEPS to 500 in train.py.')
+            # A thread Ask reaches the expert as a request; a Team handoff as an assignment.
+            handoff = ASSIGNMENT_NOTICE_RE.search(prompt, prompt.rfind(ASK_EXPERT)) is not None
+            answer = self.answer_assignment if handoff else self.answer_mail
+            return answer(prompt, ASK_EXPERT, results, EXPERT_ANSWER,
+                          'I changed WARMUP_STEPS to 500 in train.py.')
         if token == MAIL_QUESTION and MAIL_ASK not in prompt:
             return self.answer_mail(prompt, MAIL_QUESTION, results, MAIL_ANSWER,
                                     'Dana owns the fern-27 dataset.')
@@ -386,6 +393,25 @@ class CollaborationProvider(StubProvider):
             raise web.HTTPBadRequest(text=f'{mail_id} arrived without its answer instructions')
         return ('Answering the request.', 'Reply to the request',
                 f"r = await agent_message(to='sender', reply_to={mail_id!r}, "
+                f"text={text + ' ' + token!r})\n"
+                "assert r['ok'], r['error']\n"
+                f"print('MAIL-REPLIED {token}', r['text'])")
+
+    @staticmethod
+    def answer_assignment(prompt, question, results, token, text):
+        """Responds to an assignment by its own `asg-` id with an explicit outcome."""
+        if f'MAIL-REPLIED {token}' in results:
+            return 'Answered the handoff.'
+        at = prompt.rfind(question)
+        notice = ASSIGNMENT_NOTICE_RE.search(prompt, at)
+        if notice is None:
+            raise web.HTTPBadRequest(text=f'no assignment route after {question}: ' + prompt[at:at + 600])
+        mail_id = notice[1]
+        instruction = f'agent_message(to="sender", reply_to="{mail_id}", outcome='
+        if instruction not in prompt[notice.end():]:
+            raise web.HTTPBadRequest(text=f'{mail_id} arrived without its response instructions')
+        return ('Answering the handoff.', 'Respond to the handoff',
+                f"r = await agent_message(to='sender', reply_to={mail_id!r}, outcome='replied', "
                 f"text={text + ' ' + token!r})\n"
                 "assert r['ok'], r['error']\n"
                 f"print('MAIL-REPLIED {token}', r['text'])")
