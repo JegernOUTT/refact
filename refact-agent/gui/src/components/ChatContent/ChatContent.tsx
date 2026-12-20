@@ -93,7 +93,6 @@ import { selectConfig, selectApiKey } from "../../features/Config/configSlice";
 import { ArchivedResults } from "./ArchivedResults";
 import { ShowInTraceContext } from "./ShowInTraceContext";
 import { TrajectoryBar } from "./TrajectoryBar";
-import { AgentGlanceStrip } from "./AgentGlanceStrip";
 import { PresentationScrollAnchor } from "./TranscriptPresentationMenu";
 import type { PreserveScrollAnchor } from "./useChatScrollAnchor";
 import {
@@ -1313,7 +1312,6 @@ export const ChatContent: React.FC<ChatContentProps> = ({
       actions={collaboration ? <TeamEntry /> : undefined}
     />
   );
-  const glance = <AgentGlanceStrip chatId={renderChatId} />;
   if (
     messages.length === 0 &&
     !hasOlderHistory &&
@@ -1328,7 +1326,6 @@ export const ChatContent: React.FC<ChatContentProps> = ({
         data-element="ChatContent"
       >
         {bar}
-        {glance}
         {!trace && preload}
         {!trace && (
           <Container flexGrow="1" minHeight="0">
@@ -1354,7 +1351,6 @@ export const ChatContent: React.FC<ChatContentProps> = ({
           data-element="ChatContent"
         >
           {bar}
-          {glance}
           {/* Keep the startup row visible even when only the history tail is mounted. */}
           {!trace && preload && (
             <Box px="2" pt="2" pb="1" flexShrink="0">

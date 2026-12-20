@@ -1,6 +1,7 @@
 import { afterEach, describe, expect, test, vi } from "vitest";
 import { fireEvent, screen, within } from "@testing-library/react";
 import { BackgroundAgentCard } from "../components/BackgroundAgentCard";
+import { ChatContent } from "../components/ChatContent/ChatContent";
 import { ToolContent } from "../components/ChatContent/ToolsContent";
 import {
   applyChatEvent,
@@ -139,7 +140,7 @@ function makeSnapshot(
   id: string,
   backgroundAgents: unknown[],
   seq = "1",
-): ChatEventEnvelope {
+): Extract<ChatEventEnvelope, { type: "snapshot" }> {
   return {
     chat_id: id,
     seq,
@@ -220,6 +221,31 @@ afterEach(() => {
 });
 
 describe("background agents", () => {
+  test.each(["running", "completed"] as const)(
+    "keeps %s agents in the chat toolbar without a second activity row",
+    (status) => {
+      const chat = chatReducer(
+        makeState(),
+        applyChatEvent({
+          ...makeSnapshot(chatId, [makeAgent({ status })]),
+          messages: [{ role: "user", content: "Check the frogs" }],
+        }),
+      );
+      render(<ChatContent onStopStreaming={() => undefined} />, {
+        preloadedState: { chat },
+      });
+      expect(screen.getByText("Check the frogs")).toBeInTheDocument();
+      expect(
+        screen.getByRole("button", {
+          name: `Active agents: ${status === "running" ? 1 : 0}`,
+        }),
+      ).toBeInTheDocument();
+      expect(
+        screen.queryByRole("region", { name: "Agent activity" }),
+      ).toBeNull();
+    },
+  );
+
   test("reducer adds agent on BackgroundAgentUpdated", () => {
     const agent = makeAgent();
     const state = chatReducer(

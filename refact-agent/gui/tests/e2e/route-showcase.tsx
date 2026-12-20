@@ -3621,7 +3621,7 @@ if (worktreesRoute) {
   };
   preloadedState.pages = [{ name: "chat" }];
 }
-if (layoutsRoute) {
+if (layoutsRoute || queueParams.has("supervision")) {
   const projectRoot = "/workspace/refact";
   const project = {
     name: "refact",
@@ -3630,6 +3630,8 @@ if (layoutsRoute) {
   };
   preloadedState.current_project = project;
   setProjectStorageNamespaceFromProjectInfo(project);
+}
+if (layoutsRoute) {
   const titles = [
     "Checkout flow",
     "Review API changes",
