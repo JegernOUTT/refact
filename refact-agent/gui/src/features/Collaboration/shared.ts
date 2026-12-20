@@ -1,5 +1,7 @@
+import { humanizeIdentifier } from "../../utils/displayNames";
 import type {
   Actor,
+  Agent,
   Anchor,
   Reaction,
   Reply,
@@ -282,6 +284,102 @@ export const RUN_STATUS_LABELS: Record<Run["status"], string> = {
   cancelled: "Stopped",
   limited: "Limit reached",
 };
+
+/** `Run.models` entry of a run addressed to an existing agent. */
+const NAMED_AGENT_MODEL = "agent:";
+
+export type RunPresentation = {
+  kind: "named" | "single" | "independent" | "discussion";
+  who: string;
+  mode: string | null;
+  progress: string | null;
+};
+
+function runParticipant(
+  model: string,
+  agents: readonly Pick<Agent, "id" | "name">[],
+): string {
+  if (!model.startsWith(NAMED_AGENT_MODEL)) return model;
+  const id = model.slice(NAMED_AGENT_MODEL.length);
+  const name = agents.find((agent) => agent.id === id)?.name.trim();
+  // A missing alias falls back to the raw id, which is never shown.
+  return id && name && name !== id ? `@${name}` : "existing agent";
+}
+
+/**
+ * Who answers a run and the progress that means something: answers out of
+ * participants for several independent models, turns out of the cap only
+ * when several models discuss, nothing for one model or an existing agent.
+ */
+export function runPresentation(
+  run: Pick<Run, "models" | "mode" | "turns" | "turn_cap">,
+  agents: readonly Pick<Agent, "id" | "name">[],
+): RunPresentation {
+  const count = run.models.length;
+  const who =
+    count > 0
+      ? run.models.map((model) => runParticipant(model, agents)).join(", ")
+      : "chat model";
+  if (run.models.some((model) => model.startsWith(NAMED_AGENT_MODEL)))
+    return { kind: "named", who, mode: null, progress: null };
+  if (count < 2) return { kind: "single", who, mode: null, progress: null };
+  const mode = humanizeIdentifier(run.mode) || null;
+  return run.mode === "independent"
+    ? {
+        kind: "independent",
+        who,
+        mode,
+        progress: `${Math.min(run.turns, count)} of ${count} answered`,
+      }
+    : {
+        kind: "discussion",
+        who,
+        mode,
+        progress: `${run.turns}/${run.turn_cap} turns`,
+      };
+}
+
+const FORK_TOOL = "thread fork · ";
+const SLOT_INDEX = /^\d{1,3}$/u;
+const TOOL_NAME = /^[\w.:-]{1,80}$/u;
+
+/**
+ * The last tool each live participant of a run started, read only from its
+ * exact `collab:<run>:p<i>` slot as the server projects it.
+ */
+export function liveRunTools(
+  runId: string,
+  agents: readonly Pick<Agent, "id" | "name" | "status" | "summary">[],
+) {
+  const prefix = `collab:${runId}:p`;
+  const tools: { participant: number; name: string; tool: string }[] = [];
+  for (const agent of agents) {
+    const index = agent.id.slice(prefix.length);
+    const summary = agent.summary ?? "";
+    const tool = summary.slice(FORK_TOOL.length);
+    if (
+      agent.id.startsWith(prefix) &&
+      SLOT_INDEX.test(index) &&
+      (agent.status === "running" || agent.status === "waiting") &&
+      summary.startsWith(FORK_TOOL) &&
+      TOOL_NAME.test(tool)
+    )
+      tools.push({ participant: Number(index), name: agent.name, tool });
+  }
+  return tools.sort((a, b) => a.participant - b.participant);
+}
+
+/** `42s`, `4m 05s`, `2h 07m`, `3d 04h`. */
+export function formatElapsed(ms: number): string {
+  const seconds = Number.isFinite(ms) && ms > 0 ? Math.floor(ms / 1000) : 0;
+  const pad = (value: number) => String(value).padStart(2, "0");
+  const minutes = Math.floor(seconds / 60);
+  const hours = Math.floor(minutes / 60);
+  if (seconds < 60) return `${seconds}s`;
+  if (minutes < 60) return `${minutes}m ${pad(seconds % 60)}s`;
+  if (hours < 24) return `${hours}h ${pad(minutes % 60)}m`;
+  return `${Math.floor(hours / 24)}d ${pad(hours % 24)}h`;
+}
 
 // ---------------------------------------------------------------------------
 // Presence.

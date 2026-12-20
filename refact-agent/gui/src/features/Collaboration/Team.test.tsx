@@ -1376,6 +1376,60 @@ describe("Team delegation and handshakes", () => {
     });
   });
 
+  it("describes runs by who answers, with a turn budget only for discussions", () => {
+    const run = (
+      overrides: Partial<Run> & Pick<Run, "id" | "status">,
+    ): Run => ({
+      thread_id: "t-1",
+      question_id: "r-1",
+      requester_id: ALICE.id,
+      mode: "independent",
+      models: ["gpt-5"],
+      turns: 0,
+      turn_cap: 100,
+      ...overrides,
+    });
+    setup({
+      view: "work",
+      snapshot: makeSnapshot({
+        runs: [
+          run({ id: "run-solo", status: "completed" }),
+          run({
+            id: "run-named",
+            status: "failed",
+            models: ["agent:agent-fern"],
+          }),
+          run({
+            id: "run-stray",
+            status: "cancelled",
+            models: ["agent:0b8e7f6a-1c2d-4e3f-9a8b-7c6d5e4f3a2b"],
+          }),
+          run({
+            id: "run-talk",
+            status: "limited",
+            mode: "discussion",
+            models: ["gpt-5", "claude"],
+            turns: 6,
+            turn_cap: 6,
+            detail: "Turn cap of 6 reached without agreement.",
+          }),
+        ],
+      }),
+    });
+    const solo = card("Run completed");
+    expect(solo).toHaveTextContent("gpt-5 · asked by Alice");
+    expect(solo).not.toHaveTextContent(/turns|Independent/);
+    expect(card("Run failed")).toHaveTextContent("@fern-27 · asked by Alice");
+    const stray = card("Run cancelled");
+    expect(stray).toHaveTextContent("existing agent · asked by Alice");
+    expect(stray).not.toHaveTextContent(/agent:|0b8e7f6a/);
+    const talk = card("Run limited");
+    expect(talk).toHaveTextContent(
+      "Discussion · gpt-5, claude · 6/6 turns · asked by Alice",
+    );
+    expect(talk).toHaveTextContent("Turn cap of 6 reached without agreement.");
+  });
+
   it("starts a previewed request from the project agent list", async () => {
     const { user } = setup({ view: "work" });
     const agents = screen.getByRole("region", { name: "Project agents" });

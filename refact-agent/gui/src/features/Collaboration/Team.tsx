@@ -72,6 +72,7 @@ import {
   RUN_STATUS_LABELS,
   TEAM_VIEWS,
   agentRequestPreview,
+  runPresentation,
   type AgentRequestPreview,
   type CollaborationProps,
   type TeamView,
@@ -3195,6 +3196,7 @@ function RunCard({
     (reply) => reply.id === run.question_id,
   );
   const approval = active ? run.approval : null;
+  const shown = runPresentation(run, snapshot.agents);
   const tone = active
     ? run.status === "waiting"
       ? "warning"
@@ -3226,10 +3228,10 @@ function RunCard({
           {RUN_STATUS_LABELS[run.status]}
         </span>
         <span className={styles.meta}>
-          {humanize(run.mode)} ·{" "}
-          {run.models.length > 0 ? run.models.join(", ") : "chat model"} ·{" "}
-          {run.turns}/{run.turn_cap} turns · asked by{" "}
-          {nameOf(snapshot, run.requester_id)}
+          {[shown.mode, shown.who, shown.progress]
+            .filter((part): part is string => Boolean(part))
+            .concat(`asked by ${nameOf(snapshot, run.requester_id)}`)
+            .join(" · ")}
         </span>
       </header>
       {question ? <p className={styles.cardBody}>{question.body}</p> : null}

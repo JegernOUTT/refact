@@ -119,6 +119,7 @@
 }
 
 .question {
+  flex: none;
   padding: 0 var(--rf-space-xs);
   border-radius: var(--rf-radius-pill);
   background: var(--rf-surface-1);
@@ -132,6 +133,47 @@
   color: var(--rf-color-muted);
   font-size: var(--rf-text-1);
   line-height: var(--rf-line-1);
+}
+
+.byline {
+  display: flex;
+  flex: 0 1 auto;
+  align-items: center;
+  gap: var(--rf-space-xs);
+  min-width: 0;
+}
+
+/* The author shrinks first; time and actions keep their size. */
+.replyMeta {
+  display: flex;
+  flex: none;
+  align-items: center;
+  gap: var(--rf-space-xs);
+  margin-inline-start: auto;
+}
+
+.replyActions {
+  display: flex;
+  align-items: center;
+  gap: var(--rf-space-2xs);
+}
+
+.quiet {
+  color: var(--rf-color-muted);
+}
+
+.quiet svg {
+  color: inherit;
+}
+
+.quiet:hover:not(:disabled),
+.quiet:focus-visible,
+.quiet[aria-expanded="true"] {
+  color: var(--rf-color-fg);
+}
+
+.quiet[aria-expanded="true"] {
+  background: var(--rf-color-accent-soft);
 }
 
 .body {
@@ -182,6 +224,16 @@
   font-size: var(--rf-text-1);
   line-height: var(--rf-line-1);
   overflow-wrap: anywhere;
+}
+
+.runElapsed {
+  font-variant-numeric: tabular-nums;
+}
+
+.runTool {
+  font-family: var(--rf-font-mono);
+  font-size: var(--rf-text-1);
+  line-height: var(--rf-line-1);
 }
 
 .runDetail,
@@ -440,16 +492,11 @@
   font-size: var(--rf-text-2);
 }
 
-/* Narrow panes keep the composer actions on one row; the hidden labels
-   still name the buttons. */
-@container thread-pane (max-width: 28rem) {
-  .compactLabel {
-    position: absolute;
-    width: 1px;
-    height: 1px;
-    overflow: hidden;
-    clip-path: inset(50%);
-    white-space: nowrap;
+/* Narrow panes wrap time and actions below the author rather than
+   squeezing it out. */
+@container thread-pane (max-width: 22rem) {
+  .replyHeader {
+    flex-wrap: wrap;
   }
 }
 

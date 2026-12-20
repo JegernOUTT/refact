@@ -57,6 +57,7 @@ import { useCollaborationInbox, useInboxMarkRead } from "./client";
 import {
   PRESENCE_TTL_MS,
   TYPING_TTL_MS,
+  runPresentation,
   type CollaborationProps,
 } from "./shared";
 import type {
@@ -1087,12 +1088,18 @@ function buildRecap(snapshot: Snapshot, items: readonly InboxItem[]): Recap {
         atMs: null,
       });
     } else if (run.status === "limited") {
+      const shown = runPresentation(run, snapshot.agents);
+      const discussion = shown.kind === "discussion";
       disagreements.push({
         key: `limited:${run.id}`,
-        label: "Turn limit",
+        label: discussion ? "Turn limit" : "Limit reached",
         tone: "warning",
-        title: `Discussion in ${where} stopped at ${run.turns}/${run.turn_cap} turns without agreement`,
-        detail: run.detail ?? "Every position is preserved in the thread.",
+        title: discussion
+          ? `Discussion in ${where} stopped at ${shown.progress} without agreement`
+          : `Ask in ${where} reached a limit`,
+        detail:
+          run.detail ??
+          (discussion ? "Every position is preserved in the thread." : null),
         target,
         atMs: null,
       });
@@ -1805,9 +1812,7 @@ function WorkState({
             {runs.map((run) => {
               const thread = threadById.get(run.thread_id);
               const label = thread ? threadLabel(thread) : "thread";
-              const models = run.models.length
-                ? run.models.join(", ")
-                : "default model";
+              const shown = runPresentation(run, snapshot.agents);
               const owner = run.approval
                 ? names.get(run.approval.owner_id) ?? "the requester"
                 : null;
@@ -1823,9 +1828,9 @@ function WorkState({
                       {`Ask in “${label}”`}
                     </Text>
                     <Text as="p" size="1" color="gray">
-                      {`${humanize(run.status)} · ${run.turns}/${
-                        run.turn_cap
-                      } turns · ${models}`}
+                      {[humanize(run.status), shown.progress, shown.who]
+                        .filter((part): part is string => Boolean(part))
+                        .join(" · ")}
                     </Text>
                     {owner ? (
                       <Text as="p" size="1" color="orange">

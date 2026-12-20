@@ -424,6 +424,42 @@ describe("referenceMarkdown", () => {
 });
 
 describe("ReferencePicker", () => {
+  it("opens from a compact icon with an exact name, popup state and hint", async () => {
+    const { user } = setup();
+    const trigger = screen.getByRole("button", { name: "Insert reference" });
+    expect(trigger).toHaveTextContent("");
+    expect(trigger.querySelector("svg")).not.toBeNull();
+    expect(trigger).toHaveAttribute("aria-haspopup", "dialog");
+    expect(trigger).toHaveAttribute("aria-expanded", "false");
+    expect(trigger).not.toHaveAttribute("aria-controls");
+    act(() => trigger.focus());
+    expect(await screen.findByRole("tooltip")).toHaveTextContent(
+      "Insert reference",
+    );
+    const dialog = await openPicker(user);
+    expect(trigger).toHaveAttribute("aria-expanded", "true");
+    expect(trigger).toHaveAttribute("aria-controls", dialog.id);
+  });
+
+  it("keeps its hint closed while the picker is open", async () => {
+    const { user } = setup();
+    const trigger = screen.getByRole("button", { name: "Insert reference" });
+    await user.hover(trigger);
+    expect(await screen.findByRole("tooltip")).toHaveTextContent(
+      "Insert reference",
+    );
+    await openPicker(user);
+    await user.pointer([
+      { target: trigger, coords: { x: 3, y: 3 } },
+      { target: trigger, coords: { x: 5, y: 3 } },
+    ]);
+    await new Promise((resolve) => setTimeout(resolve, 400));
+    expect(screen.queryByRole("tooltip")).toBeNull();
+    await user.keyboard("{Escape}");
+    expect(screen.queryByRole("dialog")).toBeNull();
+    expect(trigger).toHaveFocus();
+  });
+
   it("lists every accessible reference kind", async () => {
     const { user } = setup();
     const dialog = within(await openPicker(user));

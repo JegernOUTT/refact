@@ -10,6 +10,10 @@ import {
   ArrowLeft,
   Bell,
   BellOff,
+  Bot,
+  Gavel,
+  Quote,
+  Send,
   SlidersHorizontal,
   SmilePlus,
   Users,
@@ -22,7 +26,14 @@ import { useCapsForToolUse } from "../../hooks/useCapsForToolUse";
 import { selectMessagesById } from "../Chat/Thread/selectors";
 import { isMessageAuthor, type ChatMessage } from "../../services/refact/types";
 import { Markdown } from "../../components/Markdown";
-import { Avatar, Button, IconButton, Popover } from "../../components/ui";
+import {
+  Avatar,
+  Button,
+  IconButton,
+  Popover,
+  Tooltip,
+  type IconButtonProps,
+} from "../../components/ui";
 import {
   ReactionChips,
   ReactionPicker,
@@ -39,14 +50,17 @@ import {
   RUN_STATUS_LABELS,
   activeMentionQuery,
   findThread,
+  formatElapsed,
   formatTime,
   insertMention,
   isActiveRun,
   isAnchorLockError,
   liveMentions,
+  liveRunTools,
   mentionCandidates,
   quoteReply,
   replyRun,
+  runPresentation,
   threadKey,
   typingActors,
   type MentionCandidate,
@@ -166,6 +180,44 @@ function revealHidden(text: string) {
     char === "\n" || char === "\t"
       ? char
       : `\\u{${char.codePointAt(0)?.toString(16)}}`,
+  );
+}
+
+/** Icon-only control; a disabled button gets no tooltip, so it keeps a title. */
+function PaneAction({
+  label,
+  hint = label,
+  variant = "ghost",
+  ...props
+}: Omit<IconButtonProps, "aria-label" | "size"> & {
+  label: string;
+  hint?: string;
+}) {
+  return (
+    <Tooltip content={hint} delayDuration={150}>
+      <IconButton
+        {...props}
+        size="sm"
+        variant={variant}
+        aria-label={label}
+        title={props.disabled === true || props.loading ? hint : undefined}
+        className={variant === "ghost" ? styles.quiet : undefined}
+      />
+    </Tooltip>
+  );
+}
+
+/** Ticks on its own, outside the run's live region. */
+function Elapsed({ since }: { since: number }) {
+  const [now, setNow] = useState(() => Date.now());
+  useEffect(() => {
+    const timer = setInterval(() => setNow(Date.now()), 1_000);
+    return () => clearInterval(timer);
+  }, []);
+  return (
+    <span className={styles.runElapsed} title="Time since the question">
+      {formatElapsed(now - since)}
+    </span>
   );
 }
 
@@ -533,7 +585,13 @@ function ThreadPaneBody({
       className={styles.pane}
       data-layout={wide ? "side" : "takeover"}
       onKeyDown={(event) => {
-        if (event.key === "Escape" && !event.defaultPrevented) {
+        // Portaled overlays (the reaction picker) close themselves on Escape.
+        if (
+          event.key === "Escape" &&
+          !event.defaultPrevented &&
+          event.target instanceof Node &&
+          event.currentTarget.contains(event.target)
+        ) {
           event.preventDefault();
           close();
         }
@@ -749,36 +807,31 @@ function ThreadPaneBody({
             onPick={onReference}
             disabled={sending}
           />
-          <Button
-            size="sm"
-            variant="ghost"
-            leftIcon={SlidersHorizontal}
+          <PaneAction
+            label="Ask options"
+            hint="Ask options: models, mode and turn limit"
+            icon={SlidersHorizontal}
             aria-expanded={askOpen}
             aria-controls={askOpen ? optionsId : undefined}
-            title="Ask options"
             onClick={() => setAskOpen((open) => !open)}
-          >
-            <span className={styles.compactLabel}>Ask options</span>
-          </Button>
+          />
           <span className={styles.spacer} />
-          <Button
-            size="sm"
-            variant="soft"
+          <PaneAction
+            label="Ask agent"
+            hint="Ask agent: start agents on the latest main conversation and this thread"
+            icon={Bot}
             disabled={!text.trim() || sending}
             onClick={() => void submit(true)}
-            title="Start agents on the latest main conversation and this thread"
-          >
-            Ask agent
-          </Button>
-          <Button
-            size="sm"
+          />
+          <PaneAction
+            label="Send reply"
+            hint="Send reply (Enter)"
+            icon={Send}
             variant="primary"
             loading={sending}
             disabled={!text.trim() || sending}
             onClick={() => void submit(false)}
-          >
-            Send reply
-          </Button>
+          />
         </div>
       </div>
       {askOpen && (
@@ -876,17 +929,24 @@ function ReactToMessage({
       ),
     [snapshot.reactions, snapshot.me.id, targetId],
   );
+  const [picking, setPicking] = useState(false);
   return (
-    <Popover>
-      <Popover.Trigger asChild>
-        <IconButton
-          size="sm"
-          variant="ghost"
-          icon={SmilePlus}
-          aria-label={label}
-          title={label}
-        />
-      </Popover.Trigger>
+    <Popover open={picking} onOpenChange={setPicking}>
+      <Tooltip
+        content={label}
+        delayDuration={150}
+        open={picking ? false : undefined}
+      >
+        <Popover.Trigger asChild>
+          <IconButton
+            size="sm"
+            variant="ghost"
+            icon={SmilePlus}
+            aria-label={label}
+            className={styles.quiet}
+          />
+        </Popover.Trigger>
+      </Tooltip>
       <Popover.Content align="start" sideOffset={4}>
         <ReactionPicker
           mine={mine}
@@ -925,6 +985,9 @@ function ReplyArticle({
 }) {
   const question = reply.ask === true;
   const working = question && run !== undefined && isActiveRun(run);
+  const reacted = snapshot.reactions.some(
+    (reaction) => reaction.message_id === reply.id,
+  );
   return (
     <article
       aria-label={`Reply from ${reply.author.name}`}
@@ -932,24 +995,59 @@ function ReplyArticle({
       data-kind={reply.author.kind}
     >
       <header className={styles.replyHeader}>
-        <Avatar
-          decorative
-          kind={reply.author.kind === "agent" ? "agent" : "person"}
-          name={reply.author.name}
-          size="sm"
-        />
-        <span className={styles.author}>{reply.author.name}</span>
-        {question && (
-          <span className={styles.question}>
-            Question{working && <span aria-label="working"> ⏳</span>}
-          </span>
-        )}
-        <time
-          className={styles.time}
-          dateTime={new Date(reply.created_at_ms).toISOString()}
-        >
-          {formatTime(reply.created_at_ms)}
-        </time>
+        <span className={styles.byline}>
+          <Avatar
+            decorative
+            kind={reply.author.kind === "agent" ? "agent" : "person"}
+            name={reply.author.name}
+            size="sm"
+          />
+          <span className={styles.author}>{reply.author.name}</span>
+          {question && (
+            <span className={styles.question}>
+              Question{working && <span aria-label="working"> ⏳</span>}
+            </span>
+          )}
+        </span>
+        <div className={styles.replyMeta}>
+          <time
+            className={styles.time}
+            dateTime={new Date(reply.created_at_ms).toISOString()}
+          >
+            {formatTime(reply.created_at_ms)}
+          </time>
+          <div
+            role="group"
+            aria-label="Reply actions"
+            className={styles.replyActions}
+          >
+            <ReactToMessage
+              targetId={reply.id}
+              snapshot={snapshot}
+              ctx={ctx}
+              onFailure={onFailure}
+            />
+            <PaneAction
+              label="Quote to draft"
+              hint={
+                ctx.canQuote
+                  ? "Quote into the main draft (does not send)"
+                  : "The main composer is not available"
+              }
+              icon={Quote}
+              disabled={!ctx.canQuote}
+              onClick={() => ctx.quote(quoteReply(reply))}
+            />
+            <PaneAction
+              label="Propose decision"
+              hint="Propose a decision citing this reply"
+              icon={Gavel}
+              onClick={() =>
+                ctx.openTeam("propose", { messageId, sources: [reply.id] })
+              }
+            />
+          </div>
+        </div>
       </header>
       <div
         className={styles.body}
@@ -978,44 +1076,19 @@ function ReplyArticle({
           {reply.body}
         </Markdown>
       </div>
-      <footer className={styles.replyFooter}>
-        <ReactionChips
-          targetId={reply.id}
-          snapshot={snapshot}
-          send={ctx.send}
-        />
-        <ReactToMessage
-          targetId={reply.id}
-          snapshot={snapshot}
-          ctx={ctx}
-          onFailure={onFailure}
-        />
-        <Button
-          size="sm"
-          variant="ghost"
-          disabled={!ctx.canQuote}
-          title={
-            ctx.canQuote
-              ? "Quote into the main draft (does not send)"
-              : "The main composer is not available"
-          }
-          onClick={() => ctx.quote(quoteReply(reply))}
-        >
-          Quote to draft
-        </Button>
-        <Button
-          size="sm"
-          variant="ghost"
-          onClick={() =>
-            ctx.openTeam("propose", { messageId, sources: [reply.id] })
-          }
-        >
-          Propose decision
-        </Button>
-      </footer>
+      {reacted && (
+        <footer className={styles.replyFooter}>
+          <ReactionChips
+            targetId={reply.id}
+            snapshot={snapshot}
+            send={ctx.send}
+          />
+        </footer>
+      )}
       {question && run && (
         <RunCard
           run={run}
+          since={reply.created_at_ms}
           snapshot={snapshot}
           ctx={ctx}
           onFailure={onFailure}
@@ -1040,11 +1113,13 @@ function ApprovalSummary({ text }: { text: string }) {
 
 function RunCard({
   run,
+  since,
   snapshot,
   ctx,
   onFailure,
 }: {
   run: Run;
+  since: number;
   snapshot: Snapshot;
   ctx: CollaborationContextValue;
   onFailure: (message: string) => void;
@@ -1068,6 +1143,12 @@ function RunCard({
     () => (approval ? approvalParts(approval.text) : null),
     [approval],
   );
+  const agents = snapshot.agents;
+  const shown = useMemo(() => runPresentation(run, agents), [run, agents]);
+  const tools = useMemo(
+    () => (active ? liveRunTools(run.id, agents) : []),
+    [active, run.id, agents],
+  );
   return (
     <div className={styles.run} data-status={run.status}>
       <div className={styles.runLine}>
@@ -1076,9 +1157,27 @@ function RunCard({
           {RUN_STATUS_LABELS[run.status]}
         </span>
         <span className={styles.runMeta}>
-          {run.models.join(", ")}
-          {run.models.length > 1 ? ` · ${run.mode}` : ""} · {run.turns}/
-          {run.turn_cap} turns
+          {[shown.who, shown.mode, shown.progress]
+            .filter((part): part is string => Boolean(part))
+            .join(" · ")}
+          {active && since > 0 && (
+            <>
+              {" · "}
+              <Elapsed since={since} />
+            </>
+          )}
+          {tools.length > 0 && (
+            <>
+              {tools.length === 1 ? " · last tool " : " · last tools "}
+              {tools.map((entry, index) => (
+                <React.Fragment key={entry.participant}>
+                  {index > 0 && ", "}
+                  {tools.length > 1 && `${entry.name} `}
+                  <code className={styles.runTool}>{entry.tool}</code>
+                </React.Fragment>
+              ))}
+            </>
+          )}
         </span>
         {active && (
           <Button

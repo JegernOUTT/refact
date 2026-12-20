@@ -4,17 +4,22 @@
   min-width: 0;
 }
 
-/* Inside a narrow container the trigger shows its icon only; the hidden
-   label still names the button. */
-@container (max-width: 28rem) {
-  .triggerLabel {
-    position: absolute;
-    width: 1px;
-    height: 1px;
-    overflow: hidden;
-    clip-path: inset(50%);
-    white-space: nowrap;
-  }
+.trigger {
+  color: var(--rf-color-muted);
+}
+
+.trigger svg {
+  color: inherit;
+}
+
+.trigger:hover:not(:disabled),
+.trigger:focus-visible,
+.trigger[aria-expanded="true"] {
+  color: var(--rf-color-fg);
+}
+
+.trigger[aria-expanded="true"] {
+  background: var(--rf-color-accent-soft);
 }
 
 /* Sized to the nearest container (the thread pane) rather than the

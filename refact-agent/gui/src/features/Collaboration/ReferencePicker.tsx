@@ -8,7 +8,7 @@ import React, {
 } from "react";
 import { Link2 } from "lucide-react";
 import type { RootState } from "../../app/store";
-import { Button } from "../../components/ui";
+import { IconButton, Tooltip } from "../../components/ui";
 import { useAppSelector } from "../../hooks/useAppSelector";
 import { usePythonWorkspace } from "../../services/refact/pythonWorkspace";
 import { artifactFileName } from "../../utils/artifactLinks";
@@ -441,21 +441,26 @@ export function ReferencePicker({
       onBlur={onBlur}
       onKeyDown={onRootKeyDown}
     >
-      <Button
-        ref={buttonRef}
-        type="button"
-        variant="ghost"
-        size="sm"
-        leftIcon={Link2}
-        aria-haspopup="dialog"
-        aria-expanded={open}
-        aria-controls={open ? dialogId : undefined}
-        disabled={disabled}
-        title="Insert reference"
-        onClick={() => (open ? close(false) : setOpen(true))}
+      <Tooltip
+        content="Insert reference"
+        delayDuration={150}
+        open={open ? false : undefined}
       >
-        <span className={styles.triggerLabel}>Insert reference</span>
-      </Button>
+        <IconButton
+          ref={buttonRef}
+          variant="ghost"
+          size="sm"
+          icon={Link2}
+          aria-label="Insert reference"
+          aria-haspopup="dialog"
+          aria-expanded={open}
+          aria-controls={open ? dialogId : undefined}
+          disabled={disabled}
+          title={disabled ? "Insert reference" : undefined}
+          className={styles.trigger}
+          onClick={() => (open ? close(false) : setOpen(true))}
+        />
+      </Tooltip>
       {open && (
         <div
           id={dialogId}

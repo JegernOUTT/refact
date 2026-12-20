@@ -4,7 +4,15 @@ import { render, renderHook, screen, within } from "../../utils/test-utils";
 import type { ChatHistoryItem, HistoryState } from "../History/historySlice";
 import { Inbox, useInboxJumpConsumer } from "./Inbox";
 import type { CollaborationSend } from "./shared";
-import type { Actor, Agent, InboxItem, Reply, Snapshot, Thread } from "./types";
+import type {
+  Actor,
+  Agent,
+  InboxItem,
+  Reply,
+  Run,
+  Snapshot,
+  Thread,
+} from "./types";
 
 // The shared setup file already loads the app graph (including the real
 // collaboration client and navigation hook); start this file from a fresh
@@ -1261,6 +1269,96 @@ describe("Presence and work", () => {
       }),
     );
     expect(openThread).toHaveBeenCalledWith("m-9", undefined);
+  });
+});
+
+describe("Run summaries", () => {
+  /** One thread per ask; its only reply is the question. */
+  function asks(
+    entries: [string, Partial<Run>][],
+    extra: Partial<Thread> = {},
+  ) {
+    return {
+      threads: entries.map(([body], i) =>
+        thread(`t-${i}`, `m-${i}`, [reply(`r-${i}`, ann, body, T0)], extra),
+      ),
+      runs: entries.map(
+        ([, overrides], i): Run => ({
+          id: `run-${i}`,
+          thread_id: `t-${i}`,
+          question_id: `r-${i}`,
+          requester_id: ann.id,
+          status: "running",
+          mode: "independent",
+          models: ["model-x"],
+          turns: 0,
+          turn_cap: 100,
+          ...overrides,
+        }),
+      ),
+    };
+  }
+
+  it("describes active asks by who answers, without a solo turn budget", () => {
+    setup(
+      "presence",
+      snapshot({
+        agents: [
+          { id: "a-fern", name: "fern-27", kind: "agent", status: "running" },
+        ],
+        ...asks([
+          ["Solo ask", {}],
+          ["Named ask", { models: ["agent:a-fern"] }],
+          ["Stray ask", { models: ["agent:a-gone"] }],
+        ]),
+      }),
+    );
+    const list = screen.getByRole("list", { name: "Active asks" });
+    for (const text of [
+      "Running · model-x",
+      "Running · @fern-27",
+      "Running · existing agent",
+    ])
+      expect(within(list).getByText(text)).toBeInTheDocument();
+    expect(list).not.toHaveTextContent(/\/100|turns|agent:|a-gone/);
+  });
+
+  it("recaps a limited solo ask without a discussion turn count", () => {
+    setup(
+      "recap",
+      snapshot(
+        asks(
+          [
+            [
+              "Profile the eval",
+              {
+                status: "limited",
+                detail: "model-x #1 hit the context limit.",
+              },
+            ],
+            [
+              "Compare runs",
+              {
+                status: "limited",
+                mode: "discussion",
+                models: ["model-x", "model-y"],
+                turns: 4,
+                turn_cap: 4,
+              },
+            ],
+          ],
+          { unread: 1 },
+        ),
+      ),
+    );
+    const region = screen.getByRole("region", { name: "Disagreements" });
+    for (const text of [
+      "Ask in “Profile the eval” reached a limit",
+      "model-x #1 hit the context limit.",
+      "Discussion in “Compare runs” stopped at 4/4 turns without agreement",
+    ])
+      expect(within(region).getByText(text)).toBeInTheDocument();
+    expect(region).not.toHaveTextContent("0/100");
   });
 });
 

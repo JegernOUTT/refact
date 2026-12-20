@@ -26,13 +26,14 @@ import {
 import {
   createRewindGuard,
   findThread,
+  formatElapsed,
   liveMentions,
   maskInertText,
   reactionGroups,
   referencedParticipants,
   sameAnchor,
 } from "./shared";
-import type { Snapshot } from "./types";
+import type { Agent, Run, Snapshot } from "./types";
 
 const act = testingAct as typeof domAct;
 
@@ -489,14 +490,15 @@ describe("thread pane", () => {
       ask: true,
       run_id: "run-1",
     };
+    // A genuine multi-turn discussion: several models share a turn budget.
     const run = {
       id: "run-1",
       thread_id: "t1",
       question_id: "q1",
       requester_id: "alice",
       status: "waiting" as const,
-      mode: "independent",
-      models: ["gpt-a"],
+      mode: "discussion",
+      models: ["gpt-a", "gpt-b"],
       turns: 3,
       turn_cap: 100,
       detail: "inspecting eval.py",
@@ -518,7 +520,10 @@ describe("thread pane", () => {
     expect(within(article).getByRole("status")).toHaveTextContent(
       "Waiting for approval",
     );
-    expect(within(article).getByText(/3\/\s*100 turns/)).toBeInTheDocument();
+    expect(
+      within(article).getByText(/^gpt-a, gpt-b · Discussion · 3\/100 turns/),
+    ).toBeInTheDocument();
+    expect(within(article).getByText("inspecting eval.py")).toBeInTheDocument();
     const approval = within(article).getByRole("group", {
       name: "Approval required",
     });
@@ -681,6 +686,273 @@ describe("thread pane", () => {
   });
 });
 
+const STRAY = "6f1c2a4e-9b7d-4c3e-8a21-5d0f9e7b3c10";
+
+function askedRun(overrides: Partial<Run> & Pick<Run, "id">): Run {
+  return {
+    thread_id: "t1",
+    question_id: `q-${overrides.id}`,
+    requester_id: "alice",
+    status: "completed",
+    mode: "independent",
+    models: ["gpt-a"],
+    turns: 1,
+    turn_cap: 100,
+    ...overrides,
+  };
+}
+
+/** One thread whose questions each started one run. */
+function askedThread(
+  chatId: string,
+  asks: { body: string; run: Run; at?: number }[],
+  extra: Partial<Snapshot> = {},
+): Snapshot {
+  return threadWith(
+    chatId,
+    asks.map(({ body, run, at }) => ({
+      id: run.question_id,
+      author: ALICE,
+      body,
+      created_at_ms: at ?? 1,
+      mentions: [],
+      ask: true,
+      run_id: run.id,
+    })),
+    { runs: asks.map(({ run }) => run), ...extra },
+  );
+}
+
+function questionArticle(pane: HTMLElement, body: string): HTMLElement {
+  const article = within(pane).getByText(body).closest("article");
+  if (!article) throw new Error(`No reply article holds "${body}"`);
+  return article;
+}
+
+describe("thread actions and runs", () => {
+  afterEach(() => {
+    cleanup();
+    vi.useRealTimers();
+    vi.unstubAllGlobals();
+  });
+
+  it("keeps the reaction hint closed over its picker; Escape closes only the picker", async () => {
+    const { user } = setup((chatId) =>
+      threadWith(chatId, [
+        {
+          id: "r1",
+          author: BOB,
+          body: "Use checkpoint 12",
+          created_at_ms: 1,
+          mentions: [],
+        },
+      ]),
+    );
+    const pane = await openThread(user);
+    const react = within(pane).getByRole("button", { name: "Add reaction" });
+    await user.hover(react);
+    expect(await screen.findByRole("tooltip")).toHaveTextContent(
+      "Add reaction",
+    );
+    await user.click(react);
+    const picker = screen.getByRole("group", { name: "Reactions" });
+    // A small pointer move over the trigger must not reopen the hint on top.
+    await user.pointer([
+      { target: react, coords: { x: 3, y: 3 } },
+      { target: react, coords: { x: 5, y: 3 } },
+    ]);
+    await new Promise((resolve) => setTimeout(resolve, 400));
+    expect(screen.queryByRole("tooltip")).toBeNull();
+    await user.keyboard("{Escape}");
+    await waitFor(() => expect(picker).not.toBeInTheDocument());
+    expect(screen.getByRole("region", { name: "Thread" })).toBe(pane);
+    await waitFor(() => expect(react).toHaveFocus());
+  });
+
+  it("keeps reply and composer actions as compact icons with exact names", async () => {
+    const { user } = setup((chatId) =>
+      threadWith(chatId, [
+        {
+          id: "r1",
+          author: BOB,
+          body: "Use checkpoint 12",
+          created_at_ms: 1,
+          mentions: [],
+        },
+      ]),
+    );
+    const pane = await openThread(user);
+    const article = within(pane).getByRole("article", {
+      name: "Reply from Bob",
+    });
+    const actions = within(article).getByRole("group", {
+      name: "Reply actions",
+    });
+    // Without reactions a reply has no row of buttons: they share its header.
+    expect(article.querySelector("header")).toContainElement(actions);
+    expect(article.querySelector("footer")).toBeNull();
+    const icons = [
+      ...["Add reaction", "Quote to draft", "Propose decision"].map((name) =>
+        within(actions).getByRole("button", { name }),
+      ),
+      ...["Ask options", "Ask agent", "Send reply"].map((name) =>
+        within(pane).getByRole("button", { name }),
+      ),
+    ];
+    for (const icon of icons) {
+      expect(icon).toHaveTextContent("");
+      expect(icon.querySelector("svg")).not.toBeNull();
+    }
+
+    const send = within(pane).getByRole("button", { name: "Send reply" });
+    const ask = within(pane).getByRole("button", { name: "Ask agent" });
+    expect(send.className).toMatch(/variant-primary/);
+    expect(ask.className).not.toMatch(/variant-primary/);
+    expect(send).toBeDisabled();
+    expect(ask).toBeDisabled();
+    // A disabled icon keeps a native hint: tooltips need pointer events.
+    expect(send).toHaveAttribute("title", "Send reply (Enter)");
+
+    // Keyboard focus reaches the options toggle and shows its hint.
+    await user.tab();
+    const toggle = within(pane).getByRole("button", { name: "Ask options" });
+    expect(toggle).toHaveFocus();
+    expect(await screen.findByRole("tooltip")).toHaveTextContent("Ask options");
+    expect(toggle).toHaveAttribute("aria-expanded", "false");
+    expect(toggle).not.toHaveAttribute("aria-controls");
+    await user.keyboard("{Enter}");
+    const options = within(pane).getByRole("group", { name: "Ask options" });
+    expect(toggle).toHaveAttribute("aria-expanded", "true");
+    expect(toggle).toHaveAttribute("aria-controls", options.id);
+
+    await user.type(
+      within(pane).getByRole("combobox", { name: "Thread reply" }),
+      "Ready",
+    );
+    expect(send).toBeEnabled();
+    expect(send).not.toHaveAttribute("title");
+  });
+
+  it("names who answers and shows no turn budget unless several models discuss", async () => {
+    const cases: [string, Partial<Run>, string][] = [
+      ["Solo question", {}, "gpt-a"],
+      ["Named question", { models: ["agent:agent-fern"] }, "@fern-27"],
+      // Unknown, prefix-only and alias-less ids never show raw.
+      ["Stray question", { models: [`agent:${STRAY}`] }, "existing agent"],
+      ["Prefix question", { models: ["agent:agent-fer"] }, "existing agent"],
+      ["Raw question", { models: ["agent:agent-raw"] }, "existing agent"],
+      [
+        "Pair question",
+        { models: ["gpt-a", "gpt-b"], turns: 1, status: "failed" },
+        "gpt-a, gpt-b · Independent · 1 of 2 answered",
+      ],
+    ];
+    const { user } = setup((chatId) =>
+      askedThread(
+        chatId,
+        cases.map(([body, run], index) => ({
+          body,
+          run: askedRun({ id: `run-${index}`, turns: 0, ...run }),
+        })),
+        {
+          agents: [
+            ...baseSnapshot(chatId).agents,
+            {
+              id: "agent-raw",
+              name: "agent-raw",
+              kind: "agent",
+              status: "idle",
+            },
+          ],
+        },
+      ),
+    );
+    const pane = await openThread(user);
+    for (const [body, , who] of cases)
+      expect(
+        within(questionArticle(pane, body)).getByText(who),
+      ).toBeInTheDocument();
+    expect(pane).not.toHaveTextContent(/\/\s*100|turns|agent:|agent-raw/);
+    expect(pane).not.toHaveTextContent(STRAY);
+  });
+
+  it("times an active run from its question and shows only its own live tool", async () => {
+    vi.useFakeTimers({ toFake: ["Date", "setInterval", "clearInterval"] });
+    const now = Date.UTC(2026, 0, 2, 9, 30, 0);
+    vi.setSystemTime(now);
+    const slot = (id: string, summary: string): Agent => ({
+      id,
+      name: `${id} seat`,
+      kind: "agent",
+      status: "running",
+      summary,
+    });
+    const active = askedRun({ id: "run-1", status: "running", turns: 0 });
+    const ask = { body: "Profile the eval", at: now - 125_000, run: active };
+    const { user, server, chatId } = setup((id) =>
+      askedThread(id, [ask], {
+        agents: [
+          slot("collab:run-1:p0", "thread fork · shell"),
+          // Another run, a longer id, free text, arguments, a non-slot agent.
+          slot("collab:run-10:p0", "thread fork · rm"),
+          slot("collab:run-1:p0x", "thread fork · tree"),
+          slot("collab:run-1:p1", "reading secrets.txt"),
+          slot("collab:run-1:p2", "thread fork · cat /etc/passwd"),
+          slot("agent-grep", "thread fork · grep"),
+        ],
+      }),
+    );
+    let pane = await openThread(user);
+    let article = questionArticle(pane, "Profile the eval");
+    const status = within(article).getByRole("status");
+    expect(status).toHaveTextContent("Working");
+    // The live region never ticks: the clock sits outside it.
+    expect(status.textContent).not.toMatch(/\d/);
+    const elapsed = within(article).getByText("2m 05s");
+    expect(elapsed.closest('[role="status"], [aria-live]')).toBeNull();
+    expect(within(article).getByText("shell").tagName).toBe("CODE");
+    for (const hidden of ["rm", "tree", "secrets", "passwd", "grep"])
+      expect(article).not.toHaveTextContent(hidden);
+    expect(article).not.toHaveTextContent(/\/\s*100|turns/);
+
+    act(() => {
+      vi.advanceTimersByTime(60_000);
+    });
+    expect(within(article).getByText("3m 05s")).toBeInTheDocument();
+
+    // Only the clock has its own timer; closing the pane clears it.
+    const timers = vi.getTimerCount();
+    await user.click(
+      within(pane).getByRole("button", { name: "Close thread" }),
+    );
+    expect(screen.queryByRole("region", { name: "Thread" })).toBeNull();
+    expect(vi.getTimerCount()).toBe(timers - 1);
+
+    // Reopened later, it still counts from the question.
+    act(() => {
+      vi.advanceTimersByTime(10_000);
+    });
+    pane = await openThread(user);
+    article = questionArticle(pane, "Profile the eval");
+    expect(within(article).getByText("3m 15s")).toBeInTheDocument();
+
+    // A run that ends stops timing and drops the tool.
+    server.respond.next = (command) =>
+      command.type === "cancel_run"
+        ? askedThread(chatId, [
+            { ...ask, run: { ...active, status: "cancelled" } },
+          ])
+        : server.state.snapshot;
+    await user.click(within(article).getByRole("button", { name: "Stop run" }));
+    await waitFor(() =>
+      expect(within(article).getByRole("status")).toHaveTextContent("Stopped"),
+    );
+    expect(within(article).queryByText(/^\d+m \d+s$/)).toBeNull();
+    expect(article).not.toHaveTextContent("shell");
+    expect(within(article).getByText("gpt-a")).toBeInTheDocument();
+  });
+});
+
 describe("presence", () => {
   afterEach(() => {
     cleanup();
@@ -729,6 +1001,12 @@ describe("collaboration projections", () => {
     ).toEqual(["bob"]);
     // The viewer is never offered as a mention.
     expect(referencedParticipants("@Alice", snapshot)).toEqual([]);
+  });
+
+  it("formats elapsed run time compactly", () => {
+    expect(
+      [-5, 59_999, 125_000, 3_725_000, 90_061_000].map(formatElapsed),
+    ).toEqual(["0s", "59s", "2m 05s", "1h 02m", "1d 01h"]);
   });
 
   it("locks anchors and earlier rewinds but not later rows", () => {
@@ -1139,6 +1417,11 @@ describe("collaboration panel layout", () => {
     expect(options).toContain("overflow-y: auto;");
     expect(thread).toMatch(
       /\.mentionOption\[aria-selected="true"\] \.mentionKind \{\s*color: var\(--rf-color-fg\);/,
+    );
+    // Narrow panes wrap the reply time and actions below the author.
+    expect(rule(thread, ".replyMeta")).toContain("flex: none;");
+    expect(thread).toMatch(
+      /@container thread-pane \(max-width: [\d.]+rem\) \{\s*\.replyHeader \{\s*flex-wrap: wrap;/,
     );
   });
 });
