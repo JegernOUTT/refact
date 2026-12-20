@@ -51,3 +51,8 @@
   overflow: auto;
   user-select: text;
 }
+.context {
+  display: grid;
+  gap: var(--rf-space-xs);
+  color: var(--rf-color-muted);
+}

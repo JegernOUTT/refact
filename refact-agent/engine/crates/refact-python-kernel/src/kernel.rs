@@ -6,7 +6,7 @@ use monty_types::{
     ResourceLimits, ResourceTracker,
 };
 use sha2::{Digest, Sha256};
-use std::{collections::HashSet, io, time::Duration};
+use std::{collections::HashSet, io, sync::OnceLock, time::Duration};
 pub trait KernelIo {
     fn emit(&mut self, event: KernelEvent) -> io::Result<()>;
     fn recv(&mut self) -> io::Result<KernelCommand>;
@@ -163,6 +163,331 @@ pub(crate) const DEFAULT_IMPORTS: &[(&str, &str)] = &[
     ("Path", "<class 'PosixPath'>"),
 ];
 const PRELUDE: &str = "import asyncio\nimport os\nimport re\nimport json\nfrom pathlib import Path";
+/// The JSON global through which the host offers built-in namespaces in a run: a list holding
+/// a subset of [`FACADE_ROOTS`]. It stays bound as a private constant that the namespaces read
+/// (`_rf_active`).
+pub const FACADES_GLOBAL: &str = "_rf_facades";
+/// The built-in namespaces, in the order their files load into a session.
+pub const FACADE_ROOTS: [&str; 3] = ["browser", "desktop", "feeds"];
+/// Changes when the way namespaces load changes, so sessions saved earlier load them again.
+const FACADE_PROTOCOL: &str = "facades-1";
+/// A function `common.py` defines: a session that has it loaded the namespaces before.
+const FACADE_COMMON_PROBE: &str = "_rf_active";
+/// Python sources of the built-in namespaces: the shared helpers, then one file per root, which
+/// defines `_rf_<root>_root()`.
+pub(crate) struct FacadeSources {
+    pub(crate) common: &'static str,
+    pub(crate) facades: [&'static str; 3],
+}
+pub(crate) const EMBEDDED_FACADES: FacadeSources = FacadeSources {
+    common: include_str!("facades/common.py"),
+    facades: [
+        include_str!("facades/browser.py"),
+        include_str!("facades/desktop.py"),
+        include_str!("facades/feeds.py"),
+    ],
+};
+/// Session functions that mark the files a session loaded, named after their contents.
+struct FacadeMarkers {
+    common: String,
+    facades: [String; 3],
+}
+impl FacadeMarkers {
+    fn new(sources: &FacadeSources) -> Self {
+        let digest = |parts: &[&str]| -> String {
+            let mut hasher = Sha256::new();
+            for part in parts {
+                hasher.update(part.as_bytes());
+                hasher.update([0u8]);
+            }
+            hasher
+                .finalize()
+                .iter()
+                .take(8)
+                .map(|byte| format!("{byte:02x}"))
+                .collect()
+        };
+        Self {
+            common: format!("_rf_common_{}", digest(&[FACADE_PROTOCOL, sources.common])),
+            facades: std::array::from_fn(|i| {
+                format!(
+                    "_rf_{}_{}",
+                    FACADE_ROOTS[i],
+                    digest(&[FACADE_PROTOCOL, sources.common, sources.facades[i]])
+                )
+            }),
+        }
+    }
+}
+/// Indexes into [`FACADE_ROOTS`] of the namespaces the host offers in this run, in load order.
+fn active_facades(globals: &[GlobalBinding]) -> Vec<usize> {
+    let names = match globals
+        .iter()
+        .find(|g| g.name == FACADES_GLOBAL)
+        .map(|g| &g.kind)
+    {
+        Some(GlobalKind::Json(serde_json::Value::Array(names))) => names,
+        _ => return Vec::new(),
+    };
+    (0..FACADE_ROOTS.len())
+        .filter(|&i| {
+            names
+                .iter()
+                .any(|name| name.as_str() == Some(FACADE_ROOTS[i]))
+        })
+        .collect()
+}
+/// The index of `feeds` in [`FACADE_ROOTS`]: `browser` and `desktop` watch through it.
+const FEEDS_FACADE: usize = 2;
+/// Whether `code` names `name` as an identifier of its own (not part of a longer name or an
+/// attribute); comments and strings count, which at worst loads a namespace early.
+fn names_identifier(code: &str, name: &str) -> bool {
+    let part = |c: char| c == '_' || c.is_alphanumeric();
+    code.match_indices(name).any(|(at, _)| {
+        !code[..at]
+            .chars()
+            .next_back()
+            .is_some_and(|c| part(c) || c == '.')
+            && !code[at + name.len()..].chars().next().is_some_and(part)
+    })
+}
+/// Whether `code` names the namespace `root`: the root itself, or its private names
+/// (`_rf_root_<root>`, `_rf_<root>_...`).
+fn names_facade(code: &str, root: &str) -> bool {
+    names_identifier(code, root)
+        || code.contains(&format!("_rf_root_{root}"))
+        || code.contains(&format!("_rf_{root}_"))
+}
+/// Whether `code` names a private helper of the namespaces (`_rf_...`, `_Rf...`).
+fn names_facade_helper(code: &str) -> bool {
+    code.contains("_rf_") || code.contains("_Rf")
+}
+/// The offered namespaces a script needs loaded, in load order: those its code names, and
+/// `feeds` whenever `browser` or `desktop` is needed or loaded, since their watches use it.
+/// A namespace no script named stays unloaded, so sessions that never use one pay nothing.
+fn wanted_facades(repl: &MontyRepl, code: &str, active: &[usize]) -> Vec<usize> {
+    let mut wanted: Vec<usize> = active
+        .iter()
+        .copied()
+        .filter(|&i| names_facade(code, FACADE_ROOTS[i]))
+        .collect();
+    let watching = |i: usize| {
+        i != FEEDS_FACADE
+            && (wanted.contains(&i) || repl.has_function(&format!("_rf_{}_root", FACADE_ROOTS[i])))
+    };
+    if active.contains(&FEEDS_FACADE)
+        && !wanted.contains(&FEEDS_FACADE)
+        && (0..FACADE_ROOTS.len()).any(watching)
+    {
+        wanted.push(FEEDS_FACADE);
+        wanted.sort_unstable();
+    }
+    wanted
+}
+/// Spare names a session value under a namespace root moves to, the first free one taken:
+/// `feeds_`, `feeds_2` ... `feeds_5`.
+const ROOT_SPARE_NAMES: usize = 5;
+fn spare_names(root: &str) -> Vec<String> {
+    std::iter::once(format!("{root}_"))
+        .chain((2..=ROOT_SPARE_NAMES).map(|n| format!("{root}_{n}")))
+        .collect()
+}
+/// The imports every run makes, then each loaded namespace bound to its session root. A root
+/// name is bound only while it is free or holds what the session bound there before (the root,
+/// or the one recorded in `_rf_bound`): a value a script saved under it while the namespace was
+/// not offered is never replaced. It stays while the code does not name the root (`named`
+/// holds those that do), and otherwise moves to the first free spare name first. The prelude's
+/// value lists such values as `[root, spare name or None when all were taken]`.
+fn run_prelude(bound: &[usize], named: &[usize]) -> std::borrow::Cow<'static, str> {
+    if bound.is_empty() {
+        return PRELUDE.into();
+    }
+    let mut code = String::from(PRELUDE);
+    code.push_str(
+        "\ntry:\n    _rf_probe = _rf_bound\nexcept NameError:\n    _rf_bound = {}\n_rf_moved = []",
+    );
+    for &i in bound {
+        let root = FACADE_ROOTS[i];
+        code.push_str(&format!(
+            "\ntry:\n    _rf_was = {root}\nexcept NameError:\n    _rf_was = _rf_root_{root}\n\
+             _rf_ours = _rf_was is _rf_root_{root} or \
+             '{root}' in _rf_bound and _rf_was is _rf_bound['{root}']"
+        ));
+        if named.contains(&i) {
+            code.push_str("\n_rf_spare = None");
+            for spare in spare_names(root) {
+                code.push_str(&format!(
+                    "\nif not _rf_ours and _rf_spare is None:\n    try:\n        _rf_probe = {spare}\n    \
+                     except NameError:\n        {spare} = _rf_was\n        _rf_spare = '{spare}'"
+                ));
+            }
+            code.push_str(&format!(
+                "\nif not _rf_ours:\n    _rf_moved.append(['{root}', _rf_spare])\n    \
+                 _rf_ours = _rf_spare is not None"
+            ));
+        }
+        code.push_str(&format!(
+            "\nif _rf_ours:\n    {root} = _rf_root_{root}\n    _rf_bound['{root}'] = _rf_root_{root}"
+        ));
+    }
+    code.push_str("\n_rf_was = None\n_rf_probe = None\n_rf_moved");
+    code.into()
+}
+/// Stdout notes for the values the prelude found under the namespace roots a run's code names.
+fn saved_value_notes(moved: &serde_json::Value) -> String {
+    let last = ROOT_SPARE_NAMES;
+    let mut text = String::new();
+    for entry in moved.as_array().into_iter().flatten() {
+        let Some(root) = entry.get(0).and_then(|root| root.as_str()) else {
+            continue;
+        };
+        match entry.get(1).and_then(|spare| spare.as_str()) {
+            Some(spare) => text.push_str(&format!(
+                "note: '{root}' held a value saved while the built-in namespace was not offered; it was moved to '{spare}', and '{root}' is the namespace now.\n"
+            )),
+            None => text.push_str(&format!(
+                "note: '{root}' holds a value saved while the built-in namespace was not offered, and its spare names '{root}_' to '{root}_{last}' are taken, so it was kept: in this run '{root}' is that value, not the namespace.\n"
+            )),
+        }
+    }
+    text
+}
+/// One `# @help <header>` entry of a namespace file: the comment lines that follow it, with
+/// `#` and one space removed, until a line that is not a comment.
+struct HelpEntry {
+    /// The dotted name: the header without a leading `async `, up to `(` or a space.
+    key: String,
+    header: String,
+    body: String,
+}
+fn help_entries(source: &str) -> Vec<HelpEntry> {
+    let mut entries: Vec<HelpEntry> = Vec::new();
+    let mut open = false;
+    for line in source.lines() {
+        let line = line.trim();
+        if let Some(header) = line.strip_prefix("# @help ") {
+            let header = header.trim().to_string();
+            let named = header
+                .strip_prefix("async ")
+                .unwrap_or(header.as_str())
+                .trim_start();
+            let key = named
+                .split(|c: char| c == '(' || c.is_whitespace())
+                .next()
+                .unwrap_or_default()
+                .to_string();
+            open = !key.is_empty();
+            if open {
+                entries.push(HelpEntry {
+                    key,
+                    header,
+                    body: String::new(),
+                });
+            }
+        } else if let (true, Some(text)) = (open, line.strip_prefix('#')) {
+            let text = text.strip_prefix(' ').unwrap_or(text);
+            if let Some(entry) = entries.last_mut() {
+                if !entry.body.is_empty() || !text.is_empty() {
+                    if !entry.body.is_empty() {
+                        entry.body.push('\n');
+                    }
+                    entry.body.push_str(text);
+                }
+            }
+        } else {
+            open = false;
+        }
+    }
+    for entry in &mut entries {
+        entry.body.truncate(entry.body.trim_end().len());
+    }
+    entries
+}
+fn embedded_help() -> &'static [Vec<HelpEntry>; 3] {
+    static HELP: OnceLock<[Vec<HelpEntry>; 3]> = OnceLock::new();
+    HELP.get_or_init(|| std::array::from_fn(|i| help_entries(EMBEDDED_FACADES.facades[i])))
+}
+/// `help(name)` for a built-in namespace a run offers (`active` holds root names), from the
+/// `# @help` comments of its file: `help("browser")` is the overview and the member list,
+/// `help("browser.open")` one member, `help("browser.open?")` its signature line, and a name
+/// without its own entry lists the members under it. `None` for anything else.
+pub fn facade_help(active: &[&str], name: &str) -> Option<String> {
+    facade_help_in(embedded_help(), active, name)
+}
+fn facade_help_in(help: &[Vec<HelpEntry>; 3], active: &[&str], query: &str) -> Option<String> {
+    let (name, signature) = match query.strip_suffix('?') {
+        Some(name) => (name, true),
+        None => (query, false),
+    };
+    let root = name.split('.').next().unwrap_or_default();
+    let index = FACADE_ROOTS.iter().position(|known| *known == root)?;
+    if !active.contains(&root) {
+        return None;
+    }
+    let entries = &help[index];
+    let entry = entries.iter().find(|entry| entry.key == name);
+    if signature {
+        return entry.map(|entry| {
+            if entry.key == root {
+                entry.body.lines().next().unwrap_or(root).to_string()
+            } else {
+                entry.header.clone()
+            }
+        });
+    }
+    // Direct members by header; deeper ones are counted under their group.
+    struct Member {
+        key: String,
+        header: Option<String>,
+        nested: usize,
+    }
+    let prefix = format!("{name}.");
+    let mut members: Vec<Member> = Vec::new();
+    for entry in entries
+        .iter()
+        .filter(|entry| entry.key.starts_with(&prefix))
+    {
+        let rest = &entry.key[prefix.len()..];
+        let child = rest.split('.').next().unwrap_or_default();
+        let key = format!("{prefix}{child}");
+        let direct = rest.len() == child.len();
+        match members.iter().position(|member| member.key == key) {
+            Some(at) if direct => members[at].header = Some(entry.header.clone()),
+            Some(at) => members[at].nested += 1,
+            None => members.push(Member {
+                key,
+                header: direct.then(|| entry.header.clone()),
+                nested: usize::from(!direct),
+            }),
+        }
+    }
+    let mut text = match entry {
+        Some(entry) if entry.header == entry.key && entry.key == root => entry.body.clone(),
+        Some(entry) if entry.body.is_empty() => entry.header.clone(),
+        Some(entry) => format!("{}\n{}", entry.header, entry.body),
+        None if name == root => format!("{root} is a built-in namespace of this session."),
+        None if members.is_empty() => return None,
+        None => String::new(),
+    };
+    if !members.is_empty() {
+        if !text.is_empty() {
+            text.push_str("\n\n");
+        }
+        text.push_str(&format!(
+            "Members (help('{name}.member') for one, help('{name}.member?') for its signature):"
+        ));
+        for member in &members {
+            let key = &member.key;
+            text.push('\n');
+            text.push_str(&match (&member.header, member.nested) {
+                (Some(header), 0) => header.clone(),
+                (Some(header), nested) => format!("{header}  (+{nested} under help('{key}'))"),
+                (None, nested) => format!("{key}.*  ({nested} under help('{key}'))"),
+            });
+        }
+    }
+    Some(text)
+}
 pub struct Kernel {
     strict_completion: bool,
     repl: Option<MontyRepl>,
@@ -172,6 +497,8 @@ pub struct Kernel {
     calls: std::collections::HashMap<u32, String>,
     shutdown: bool,
     helpers: HashSet<String>,
+    facade_sources: &'static FacadeSources,
+    facade_markers: Option<FacadeMarkers>,
 }
 impl Kernel {
     pub fn new(os: Box<dyn OsBackend>) -> Self {
@@ -188,6 +515,8 @@ impl Kernel {
             calls: Default::default(),
             shutdown: false,
             helpers: HashSet::new(),
+            facade_sources: &EMBEDDED_FACADES,
+            facade_markers: None,
         }
     }
     fn session(&mut self) -> MontyRepl {
@@ -369,7 +698,7 @@ impl Kernel {
         &mut self,
         run_id: &str,
         code: &str,
-        globals: Vec<GlobalBinding>,
+        mut globals: Vec<GlobalBinding>,
         limits: RunLimits,
         io: &mut dyn KernelIo,
     ) -> io::Result<()> {
@@ -384,6 +713,17 @@ impl Kernel {
             }
             .max_feed_duration(Duration::from_millis(limits.max_compute_ms)),
         );
+        let active = active_facades(&globals);
+        if active.is_empty()
+            && !globals.iter().any(|g| g.name == FACADES_GLOBAL)
+            && repl.has_function(FACADE_COMMON_PROBE)
+        {
+            // Helpers an earlier run loaded read this list: none of their namespaces is offered.
+            globals.push(GlobalBinding {
+                name: FACADES_GLOBAL.into(),
+                kind: GlobalKind::Json(serde_json::Value::Array(Vec::new())),
+            });
+        }
         self.globals = globals.iter().map(|g| g.name.clone()).collect();
         self.positional = globals
             .iter()
@@ -393,21 +733,73 @@ impl Kernel {
             })
             .collect();
         self.helpers = host_helpers(&globals);
-        if let Err(error) = repl.feed_run(PRELUDE, NamedValues::new(), PrintWriter::Disabled) {
-            self.repl = Some(repl);
-            self.os.run_finished();
-            return io.emit(KernelEvent::Raised {
-                run_id: run_id.into(),
-                exc_type: error.exc_type().to_string(),
-                message: format!(
-                    "default import injection failed: {}",
-                    error.message().unwrap_or_default()
-                ),
-                traceback: error.to_string(),
-                line: None,
-            });
+        let wanted = wanted_facades(&repl, code, &active);
+        // The shared helpers load with any namespace, or for a script that names one of them.
+        let helpers_named = !active.is_empty() && names_facade_helper(code);
+        if !wanted.is_empty() || helpers_named {
+            if let Err((what, error)) = self.load_facades(&mut repl, &wanted) {
+                self.repl = Some(repl);
+                self.os.run_finished();
+                return io.emit(KernelEvent::Raised {
+                    run_id: run_id.into(),
+                    exc_type: error.exc_type().to_string(),
+                    message: format!(
+                        "built-in namespace setup failed ({what}): {}",
+                        error.message().unwrap_or_default()
+                    ),
+                    traceback: error.to_string(),
+                    line: None,
+                });
+            }
         }
-        if let Some((line, message)) = refused_bindings(&mut repl, code, &globals) {
+        // Offered namespaces loaded at this version get their root back before every run.
+        let bound: Vec<usize> = match active.is_empty() {
+            true => Vec::new(),
+            false => {
+                let markers = self.facade_markers();
+                active
+                    .iter()
+                    .copied()
+                    .filter(|&i| repl.has_function(&markers.facades[i]))
+                    .collect()
+            }
+        };
+        let named: Vec<usize> = bound
+            .iter()
+            .copied()
+            .filter(|&i| names_identifier(code, FACADE_ROOTS[i]))
+            .collect();
+        let moved = match repl.feed_run(
+            &run_prelude(&bound, &named),
+            NamedValues::new(),
+            PrintWriter::Disabled,
+        ) {
+            Ok(value) => Budget::new(u32::MAX, MAX_VALUE_BYTES).convert(value.as_ref()),
+            Err(error) => {
+                self.repl = Some(repl);
+                self.os.run_finished();
+                return io.emit(KernelEvent::Raised {
+                    run_id: run_id.into(),
+                    exc_type: error.exc_type().to_string(),
+                    message: format!(
+                        "default import injection failed: {}",
+                        error.message().unwrap_or_default()
+                    ),
+                    traceback: error.to_string(),
+                    line: None,
+                });
+            }
+        };
+        // Reported before any refusal below: a value moved aside stays moved.
+        let notes = saved_value_notes(&moved);
+        if !notes.is_empty() && !self.strict_completion {
+            io.emit(KernelEvent::Stdout {
+                run_id: run_id.into(),
+                text: notes,
+            })?;
+        }
+        let roots: Vec<&str> = active.iter().map(|&i| FACADE_ROOTS[i]).collect();
+        if let Some((line, message)) = refused_bindings(&mut repl, code, &globals, &roots) {
             let script = repl.next_script_name();
             let source = code
                 .lines()
@@ -912,7 +1304,9 @@ impl Kernel {
                 };
                 let injected = DEFAULT_IMPORTS.iter().any(|(default, _)| *default == name)
                     && matches!(type_name, "module" | "type");
-                if injected || self.globals.contains(name) {
+                // A namespace root the session bound; a script's own value there stays listed.
+                let facade = FACADE_ROOTS.contains(&name) && type_name.starts_with("_Rf");
+                if injected || facade || self.globals.contains(name) {
                     continue;
                 }
                 total += 1;
@@ -1006,6 +1400,7 @@ fn refused_bindings(
     repl: &mut MontyRepl,
     code: &str,
     globals: &[GlobalBinding],
+    roots: &[&str],
 ) -> Option<(u32, String)> {
     let inputs: Vec<String> = globals.iter().map(|g| g.name.clone()).collect();
     if repl.check_source(code).is_err()
@@ -1028,6 +1423,10 @@ fn refused_bindings(
                 GlobalKind::HostHelper => ("a helper bound by this session", "helper"),
                 GlobalKind::Json(_) => ("a constant set before every run", "constant"),
             }),
+            None if roots.contains(&binding.name.as_str()) => Some((
+                "a built-in namespace this session binds before every run",
+                "namespace",
+            )),
             None if binding.canonical => None,
             None if binding.name == INSPECT_NAME => Some((
                 "a name this session reserves for listing variables",
@@ -1279,6 +1678,53 @@ fn host_helpers(globals: &[GlobalBinding]) -> HashSet<String> {
         .collect()
 }
 impl Kernel {
+    /// The marker names of this kernel's namespace sources, computed once.
+    fn facade_markers(&mut self) -> &FacadeMarkers {
+        let sources = self.facade_sources;
+        self.facade_markers
+            .get_or_insert_with(|| FacadeMarkers::new(sources))
+    }
+
+    /// Loads into the session the shared helpers and each wanted namespace it lacks at the
+    /// embedded version, creating that namespace's root once (`_rf_root_<root>`). A loaded
+    /// file defines a marker function named after its contents last, so a failed load runs
+    /// again next time. The error names the file that failed.
+    fn load_facades(
+        &mut self,
+        repl: &mut MontyRepl,
+        wanted: &[usize],
+    ) -> Result<(), (&'static str, MontyException)> {
+        let sources = self.facade_sources;
+        let markers = self.facade_markers();
+        if !repl.has_function(&markers.common) {
+            let code = format!(
+                "{}\ndef {}():\n    return None\n",
+                sources.common, markers.common
+            );
+            repl.feed_run(&code, NamedValues::new(), PrintWriter::Disabled)
+                .map_err(|error| ("helpers", error))?;
+        }
+        for &i in wanted {
+            let root = FACADE_ROOTS[i];
+            let factory = format!("_rf_{root}_root");
+            if repl.has_function(&markers.facades[i]) && repl.has_function(&factory) {
+                continue;
+            }
+            // A root name that held the previous root stays the session's own, so the prelude
+            // binds the new root there (also in sessions saved before `_rf_bound` existed).
+            let code = format!(
+                "{}\ntry:\n    _rf_probe = _rf_bound\nexcept NameError:\n    _rf_bound = {{}}\n\
+                 try:\n    if {root} is _rf_root_{root}:\n        _rf_bound['{root}'] = {root}\n\
+                 except NameError:\n    pass\n_rf_probe = None\n\
+                 _rf_root_{root} = {factory}()\ndef {}():\n    return None\n",
+                sources.facades[i], markers.facades[i]
+            );
+            repl.feed_run(&code, NamedValues::new(), PrintWriter::Disabled)
+                .map_err(|error| (root, error))?;
+        }
+        Ok(())
+    }
+
     fn host_helper(
         &mut self,
         run_id: &str,
@@ -1461,5 +1907,1425 @@ impl Kernel {
             }
         }
         result
+    }
+}
+
+#[cfg(test)]
+mod facade_tests {
+    use super::*;
+    use serde_json::{json, Value};
+    use std::collections::HashMap;
+
+    type Host = Box<dyn FnMut(&str, &Value) -> HostResult>;
+
+    /// Answers every host call of a run from `host` and keeps the events.
+    struct TestIo {
+        events: Vec<KernelEvent>,
+        calls: HashMap<u32, (String, Value)>,
+        started: Vec<(String, Value)>,
+        host: Host,
+    }
+    impl TestIo {
+        fn new(host: impl FnMut(&str, &Value) -> HostResult + 'static) -> Self {
+            Self {
+                events: Vec::new(),
+                calls: HashMap::new(),
+                started: Vec::new(),
+                host: Box::new(host),
+            }
+        }
+        fn quiet() -> Self {
+            Self::new(|function, _| HostResult::Err {
+                exc_type: "RuntimeError".into(),
+                message: format!("unexpected host call {function}"),
+            })
+        }
+    }
+    impl KernelIo for TestIo {
+        fn emit(&mut self, event: KernelEvent) -> io::Result<()> {
+            if let KernelEvent::CallStarted {
+                call_id,
+                function,
+                kwargs,
+                ..
+            } = &event
+            {
+                self.calls
+                    .insert(*call_id, (function.clone(), kwargs.clone()));
+                self.started.push((function.clone(), kwargs.clone()));
+            }
+            self.events.push(event);
+            Ok(())
+        }
+        fn recv(&mut self) -> io::Result<KernelCommand> {
+            match self.events.last().cloned() {
+                Some(KernelEvent::NeedResults {
+                    run_id,
+                    pending,
+                }) => {
+                    let mut results = Vec::new();
+                    for id in pending {
+                        let (function, kwargs) = self.calls.remove(&id).expect("a started call");
+                        results.push((id, (self.host)(&function, &kwargs)));
+                    }
+                    Ok(KernelCommand::Results {
+                        run_id,
+                        results,
+                    })
+                }
+                Some(KernelEvent::SyncCall {
+                    call_id,
+                    function,
+                    args,
+                    ..
+                }) => Ok(KernelCommand::SyncResult {
+                    call_id,
+                    result: (self.host)(&function, &args),
+                }),
+                other => Err(io::Error::other(format!("unexpected wait after {other:?}"))),
+            }
+        }
+    }
+
+    fn test_kernel(sources: &'static FacadeSources) -> Kernel {
+        let mut kernel = Kernel::new(Box::new(FakeOs::default()));
+        kernel.facade_sources = sources;
+        kernel
+    }
+    fn offered(roots: &[&str]) -> GlobalBinding {
+        GlobalBinding {
+            name: FACADES_GLOBAL.into(),
+            kind: GlobalKind::Json(json!(roots)),
+        }
+    }
+    fn host(name: &str) -> GlobalBinding {
+        GlobalBinding {
+            name: name.into(),
+            kind: GlobalKind::AsyncFn,
+        }
+    }
+    fn with_hosts(roots: &[&str]) -> Vec<GlobalBinding> {
+        vec![
+            offered(roots),
+            host("chrome"),
+            host("_refact_desktop"),
+            host("_refact_feeds"),
+            host("_refact_show"),
+        ]
+    }
+    /// Runs `code` and returns its terminal event.
+    fn run(
+        kernel: &mut Kernel,
+        io: &mut TestIo,
+        code: &str,
+        globals: Vec<GlobalBinding>,
+    ) -> KernelEvent {
+        io.events.clear();
+        io.started.clear();
+        kernel
+            .handle(
+                KernelCommand::Feed {
+                    run_id: "run".into(),
+                    code: code.into(),
+                    globals,
+                    limits: RunLimits::default(),
+                },
+                io,
+            )
+            .unwrap();
+        io.events
+            .iter()
+            .rev()
+            .find(|event| {
+                matches!(
+                    event,
+                    KernelEvent::Completed { .. }
+                        | KernelEvent::CompletedJson { .. }
+                        | KernelEvent::Raised { .. }
+                        | KernelEvent::LimitExceeded { .. }
+                        | KernelEvent::Cancelled { .. }
+                )
+            })
+            .cloned()
+            .expect("a terminal event")
+    }
+    fn value(event: KernelEvent) -> Value {
+        match event {
+            KernelEvent::Completed {
+                value, ..
+            } => value,
+            KernelEvent::CompletedJson {
+                json, ..
+            } => serde_json::from_str(&json).unwrap(),
+            other => panic!("expected a value, got {other:?}"),
+        }
+    }
+    fn raised(event: KernelEvent) -> (String, String) {
+        match event {
+            KernelEvent::Raised {
+                exc_type,
+                message,
+                ..
+            } => (exc_type, message),
+            other => panic!("expected an exception, got {other:?}"),
+        }
+    }
+    fn variables(kernel: &mut Kernel, io: &mut TestIo) -> Vec<(String, String)> {
+        io.events.clear();
+        kernel.handle(KernelCommand::Inspect, io).unwrap();
+        match io.events.last() {
+            Some(KernelEvent::Variables {
+                items, ..
+            }) => items
+                .iter()
+                .map(|item| (item.name.clone(), item.type_name.clone()))
+                .collect(),
+            other => panic!("expected variables, got {other:?}"),
+        }
+    }
+    fn stdout(io: &TestIo) -> String {
+        io.events
+            .iter()
+            .filter_map(|event| match event {
+                KernelEvent::Stdout {
+                    text, ..
+                } => Some(text.as_str()),
+                _ => None,
+            })
+            .collect()
+    }
+    /// Snapshots `kernel` and loads the snapshot into a fresh kernel.
+    fn snapshot_restore(
+        kernel: &mut Kernel,
+        io: &mut TestIo,
+        sources: &'static FacadeSources,
+    ) -> Kernel {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir
+            .path()
+            .join("session.bin")
+            .to_string_lossy()
+            .into_owned();
+        io.events.clear();
+        kernel
+            .handle(
+                KernelCommand::Snapshot {
+                    path: path.clone(),
+                },
+                io,
+            )
+            .unwrap();
+        let Some(KernelEvent::SnapshotDone {
+            sha256, ..
+        }) = io.events.last().cloned()
+        else {
+            panic!("snapshot failed: {:?}", io.events.last())
+        };
+        let mut restored = test_kernel(sources);
+        io.events.clear();
+        restored
+            .handle(
+                KernelCommand::LoadSnapshot {
+                    max_state_bytes: u64::MAX,
+                    expected_sha256: sha256,
+                    path,
+                },
+                io,
+            )
+            .unwrap();
+        assert!(matches!(io.events.last(), Some(KernelEvent::Loaded)));
+        restored
+    }
+    /// A chrome reply passing every requested step, with the data the embedded browser reads:
+    /// a tab, a two-row table, single matches, and an input value echoing the request's fill.
+    fn chrome_ok(request: &Value) -> HostResult {
+        let mut typed = json!("0");
+        let mut steps = Vec::new();
+        for (index, step) in request["steps"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .enumerate()
+        {
+            let data = match step["action"].as_str().unwrap_or_default() {
+                "open_tab" => json!({"tab_id": "t"}),
+                "extract_table" => {
+                    json!({"rows": [["ID", "State"], ["1", "Failed"], ["2", "Failed"]], "total_rows": 3})
+                }
+                "count" => json!({"count": 1}),
+                "fill" => {
+                    typed = step["text"].clone();
+                    json!({})
+                }
+                "input_value" => json!({"value": typed.clone()}),
+                _ => json!({}),
+            };
+            steps.push(json!({"step_index": index, "ok": true, "summary": "ok", "data": data}));
+        }
+        HostResult::Ok(json!({"ok": true, "images": [], "text": "{}", "data": {
+            "tool": "chrome", "ok": true, "steps": steps,
+            "identity": {"runtime_id": "r", "tab_id": "t", "session": "shared_default"},
+        }}))
+    }
+    fn lost_transport() -> HostResult {
+        HostResult::Err {
+            exc_type: "RuntimeError".into(),
+            message: "connection to the browser was lost".into(),
+        }
+    }
+
+    const TEST_BROWSER: &str = r#"# @help browser
+# Test browser namespace.
+# Second overview line.
+# @help browser.open(url) -> record
+# Opens url through chrome.
+try:
+    _rf_browser_loads = _rf_browser_loads + 1
+except NameError:
+    _rf_browser_loads = 1
+
+
+class _RfTestBrowser:
+    async def open(self, url):
+        return _rf_record(await chrome(request={"url": url}))
+
+
+def _rf_browser_root():
+    return _RfTestBrowser()
+"#;
+    const TEST_DESKTOP: &str = r#"# @help desktop
+# Test desktop namespace.
+class _RfTestDesktop:
+    pass
+
+
+def _rf_desktop_root():
+    return _RfTestDesktop()
+"#;
+    const TEST_FEEDS: &str = r#"# @help feeds
+# Test feeds namespace.
+class _RfTestFeeds:
+    async def subscribe(self, *sources, **options):
+        return _rf_record(await _refact_feeds(op="subscribe", args={"sources": list(sources), "options": options}))
+
+
+def _rf_feeds_root():
+    return _RfTestFeeds()
+"#;
+    static TEST_SOURCES: FacadeSources = FacadeSources {
+        common: EMBEDDED_FACADES.common,
+        facades: [TEST_BROWSER, TEST_DESKTOP, TEST_FEEDS],
+    };
+    static CHANGED_SOURCES: FacadeSources = FacadeSources {
+        common: EMBEDDED_FACADES.common,
+        facades: [
+            r#"try:
+    _rf_browser_loads = _rf_browser_loads + 1
+except NameError:
+    _rf_browser_loads = 1
+
+
+class _RfTestBrowserTwo:
+    pass
+
+
+def _rf_browser_root():
+    return _RfTestBrowserTwo()
+"#,
+            TEST_DESKTOP,
+            TEST_FEEDS,
+        ],
+    };
+    static BROKEN_SOURCES: FacadeSources = FacadeSources {
+        common: EMBEDDED_FACADES.common,
+        facades: [
+            "raise RuntimeError('broken namespace file')\n",
+            r#"def _rf_desktop_root():
+    raise ValueError('no desktop root')
+"#,
+            TEST_FEEDS,
+        ],
+    };
+
+    #[test]
+    fn help_entries_follow_the_comment_convention() {
+        let entries = help_entries(
+            "# @help feeds\n# Subscriptions.\n#\n#   indented example\nx = 1\n# not help\n    # @help async feeds.subscribe(*sources, name=None) -> Subscription\n    # Registers.\n    def f(): pass\n# @help\n# @help feeds.topic\n",
+        );
+        let keys: Vec<&str> = entries.iter().map(|entry| entry.key.as_str()).collect();
+        assert_eq!(keys, ["feeds", "feeds.subscribe", "feeds.topic"]);
+        assert_eq!(entries[0].body, "Subscriptions.\n\n  indented example");
+        assert_eq!(
+            entries[1].header,
+            "async feeds.subscribe(*sources, name=None) -> Subscription"
+        );
+        assert_eq!(entries[1].body, "Registers.");
+        assert_eq!(entries[2].body, "");
+    }
+
+    #[test]
+    fn facade_help_answers_only_offered_roots() {
+        let help: [Vec<HelpEntry>; 3] = [
+            help_entries("# @help browser\n# Pages as objects.\n# More.\n# @help browser.open(url) -> Page\n# Opens a tab.\n# @help browser.network.requests(pattern) -> list\n# Lists requests.\n"),
+            Vec::new(),
+            help_entries("# @help feeds.subscribe(*sources)\n# Registers.\n"),
+        ];
+        let all = ["browser", "desktop", "feeds"];
+        let overview = facade_help_in(&help, &all, "browser").unwrap();
+        assert!(
+            overview.starts_with("Pages as objects.\nMore."),
+            "{overview}"
+        );
+        assert!(
+            overview.contains("\nbrowser.open(url) -> Page"),
+            "{overview}"
+        );
+        // Deeper members are summarized under their group rather than listed at the root.
+        assert!(
+            overview.contains("\nbrowser.network.*  (1 under help('browser.network'))"),
+            "{overview}"
+        );
+        assert!(!overview.contains("requests(pattern)"), "{overview}");
+        assert_eq!(
+            facade_help_in(&help, &all, "browser.open").as_deref(),
+            Some("browser.open(url) -> Page\nOpens a tab.")
+        );
+        assert_eq!(
+            facade_help_in(&help, &all, "browser.open?").as_deref(),
+            Some("browser.open(url) -> Page")
+        );
+        assert_eq!(
+            facade_help_in(&help, &all, "browser?").as_deref(),
+            Some("Pages as objects.")
+        );
+        let group = facade_help_in(&help, &all, "browser.network").unwrap();
+        assert!(
+            group.contains("browser.network.requests(pattern) -> list"),
+            "{group}"
+        );
+        assert_eq!(facade_help_in(&help, &all, "browser.missing"), None);
+        assert_eq!(facade_help_in(&help, &all, "browser.missing?"), None);
+        assert_eq!(facade_help_in(&help, &["feeds"], "browser"), None);
+        assert_eq!(facade_help_in(&help, &all, "git"), None);
+        let undocumented = facade_help_in(&help, &all, "desktop").unwrap();
+        assert!(
+            undocumented.contains("built-in namespace"),
+            "{undocumented}"
+        );
+        let feeds = facade_help_in(&help, &all, "feeds").unwrap();
+        assert!(feeds.contains("feeds.subscribe(*sources)"), "{feeds}");
+    }
+
+    #[test]
+    fn offered_roots_follow_load_order_and_ignore_unknown_names() {
+        let globals = vec![GlobalBinding {
+            name: FACADES_GLOBAL.into(),
+            kind: GlobalKind::Json(json!(["feeds", "nope", "browser"])),
+        }];
+        assert_eq!(active_facades(&globals), vec![0, 2]);
+        assert!(active_facades(&[]).is_empty());
+        assert_eq!(run_prelude(&[], &[]), PRELUDE);
+        let prelude = run_prelude(&[0, 2], &[2]);
+        assert!(prelude.starts_with(PRELUDE), "{prelude}");
+        assert!(
+            prelude.contains("\n    browser = _rf_root_browser\n")
+                && prelude.contains("\n    feeds = _rf_root_feeds\n"),
+            "{prelude}"
+        );
+        // Only a root the code names moves a saved value to a spare name.
+        assert!(
+            prelude.contains("\n        feeds_5 = _rf_was\n") && !prelude.contains("browser_ = "),
+            "{prelude}"
+        );
+        assert_eq!(FACADE_ROOTS[FEEDS_FACADE], "feeds");
+        for (code, named) in [
+            ("page = await browser.open(url)", true),
+            ("print(feeds)", true),
+            ("# uses feeds", true),
+            ("x = my_browser", false),
+            ("page.browser", false),
+            ("browsers = 1", false),
+            ("_rf_browser_loads", false),
+        ] {
+            let root = if code.contains("feeds") {
+                "feeds"
+            } else {
+                "browser"
+            };
+            assert_eq!(names_identifier(code, root), named, "{code}");
+        }
+    }
+
+    #[test]
+    fn unnamed_namespaces_stay_unloaded() {
+        let loaded = |kernel: &Kernel, name: &str| {
+            kernel
+                .repl
+                .as_ref()
+                .is_some_and(|repl| repl.has_function(name))
+        };
+        let mut kernel = test_kernel(&TEST_SOURCES);
+        let mut io = TestIo::quiet();
+        let all = ["browser", "desktop", "feeds"];
+        assert_eq!(
+            value(run(&mut kernel, &mut io, "x = 1\nx", with_hosts(&all))),
+            json!(1)
+        );
+        for name in ["_rf_active", "_rf_browser_root", "_rf_feeds_root"] {
+            assert!(!loaded(&kernel, name), "{name}");
+        }
+        let (exc_type, _) = raised(run(&mut kernel, &mut io, "browser", vec![host("chrome")]));
+        assert_eq!(exc_type, "NameError");
+        // Naming one root loads it, with feeds for its watches, and leaves desktop unloaded.
+        let named = run(
+            &mut kernel,
+            &mut io,
+            "[type(browser).__name__, len(_rf_facades)]",
+            with_hosts(&all),
+        );
+        assert_eq!(value(named), json!(["_RfTestBrowser", 3]));
+        assert!(loaded(&kernel, "_rf_feeds_root"));
+        assert!(!loaded(&kernel, "_rf_desktop_root"));
+        let later = run(
+            &mut kernel,
+            &mut io,
+            "[type(browser).__name__, type(feeds).__name__]",
+            with_hosts(&all),
+        );
+        assert_eq!(value(later), json!(["_RfTestBrowser", "_RfTestFeeds"]));
+        assert!(!loaded(&kernel, "_rf_desktop_root"));
+        // A private name loads what it belongs to: the helpers alone, or its namespace.
+        let mut fresh = test_kernel(&TEST_SOURCES);
+        let helpers = run(
+            &mut fresh,
+            &mut io,
+            "_rf_plain(_rf_record({'a': [1]}))",
+            with_hosts(&all),
+        );
+        assert_eq!(value(helpers), json!({"a": [1]}));
+        assert!(!loaded(&fresh, "_rf_browser_root"));
+        let private = run(
+            &mut fresh,
+            &mut io,
+            "type(_rf_root_desktop).__name__",
+            with_hosts(&all),
+        );
+        assert_eq!(value(private), json!("_RfTestDesktop"));
+        assert!(!loaded(&fresh, "_rf_browser_root"));
+        assert!(names_facade("_rf_desktop_root()", "desktop"));
+        assert!(!names_facade("_rf_facades", "feeds"));
+    }
+
+    #[test]
+    fn offered_namespaces_load_once_and_rebind_every_run() {
+        let mut kernel = test_kernel(&TEST_SOURCES);
+        let mut io = TestIo::quiet();
+        let first = run(
+            &mut kernel,
+            &mut io,
+            "[type(browser).__name__, type(feeds).__name__, _rf_browser_loads]",
+            with_hosts(&["browser", "feeds"]),
+        );
+        assert_eq!(value(first), json!(["_RfTestBrowser", "_RfTestFeeds", 1]));
+        let second = run(
+            &mut kernel,
+            &mut io,
+            "[_rf_browser_loads, browser is _rf_root_browser, _rf_active('feeds'), _rf_active('desktop')]",
+            with_hosts(&["browser", "feeds"]),
+        );
+        assert_eq!(value(second), json!([1, true, true, false]));
+        let (exc_type, _) = raised(run(
+            &mut kernel,
+            &mut io,
+            "desktop",
+            with_hosts(&["browser", "feeds"]),
+        ));
+        assert_eq!(exc_type, "NameError");
+    }
+
+    #[test]
+    fn namespace_methods_reach_the_current_host_bindings() {
+        let mut kernel = test_kernel(&TEST_SOURCES);
+        let mut io = TestIo::new(|function, kwargs| match function {
+            "chrome" => HostResult::Ok(json!({"case": "done", "value": {"id": 7}, "echo": kwargs})),
+            "_refact_feeds" => HostResult::Ok(json!({"id": "sub-1", "status": "armed"})),
+            other => HostResult::Err {
+                exc_type: "RuntimeError".into(),
+                message: format!("unexpected {other}"),
+            },
+        });
+        let code = "r = await browser.open('https://example.test')\ns = await feeds.subscribe({'domain': 'timer', 'target': {}, 'kind': 'tick', 'options': {}}, name='t')\n[r.case, r.value.id, r['echo']['request']['url'], s.id, s.status, r.error]";
+        let result = run(
+            &mut kernel,
+            &mut io,
+            code,
+            with_hosts(&["browser", "feeds"]),
+        );
+        assert_eq!(
+            value(result),
+            json!(["done", 7, "https://example.test", "sub-1", "armed", null])
+        );
+        assert_eq!(io.started[0].0, "chrome");
+        assert_eq!(io.started[1].0, "_refact_feeds");
+        assert_eq!(io.started[1].1["op"], "subscribe");
+        assert_eq!(io.started[1].1["args"]["options"], json!({"name": "t"}));
+    }
+
+    #[test]
+    fn sessions_without_offered_namespaces_are_unchanged() {
+        let mut kernel = test_kernel(&TEST_SOURCES);
+        let mut io = TestIo::quiet();
+        for name in ["browser", "_rf_record", "_rf_facades"] {
+            let (exc_type, _) = raised(run(&mut kernel, &mut io, name, vec![host("chrome")]));
+            assert_eq!(exc_type, "NameError", "{name}");
+        }
+        let bound = run(
+            &mut kernel,
+            &mut io,
+            "browser = 1\nfeeds = [2]\n[browser, feeds]",
+            vec![host("chrome")],
+        );
+        assert_eq!(value(bound), json!([1, [2]]));
+        let mut names: Vec<String> = variables(&mut kernel, &mut io)
+            .into_iter()
+            .map(|(name, _)| name)
+            .collect();
+        names.sort();
+        assert_eq!(names, ["browser", "feeds"]);
+    }
+
+    #[test]
+    fn offered_roots_are_hidden_and_reserved() {
+        let mut kernel = test_kernel(&TEST_SOURCES);
+        let mut io = TestIo::quiet();
+        value(run(
+            &mut kernel,
+            &mut io,
+            "page = browser\n1",
+            with_hosts(&["browser", "desktop", "feeds"]),
+        ));
+        assert_eq!(
+            variables(&mut kernel, &mut io),
+            vec![("page".to_string(), "_RfTestBrowser".to_string())]
+        );
+        let (exc_type, message) = raised(run(
+            &mut kernel,
+            &mut io,
+            "feeds = []",
+            with_hosts(&["browser", "desktop", "feeds"]),
+        ));
+        assert_eq!(exc_type, "SyntaxError");
+        assert!(message.contains("built-in namespace"), "{message}");
+        assert!(message.contains("'feeds_'"), "{message}");
+        let kept = run(
+            &mut kernel,
+            &mut io,
+            "type(feeds).__name__",
+            with_hosts(&["browser", "desktop", "feeds"]),
+        );
+        assert_eq!(value(kept), json!("_RfTestFeeds"));
+    }
+
+    #[test]
+    fn withdrawn_namespaces_read_as_not_offered() {
+        let mut kernel = test_kernel(&TEST_SOURCES);
+        let mut io = TestIo::quiet();
+        value(run(
+            &mut kernel,
+            &mut io,
+            "type(browser).__name__",
+            with_hosts(&["browser", "feeds"]),
+        ));
+        let withdrawn = run(
+            &mut kernel,
+            &mut io,
+            "[_rf_active('feeds'), _rf_active('browser'), _rf_facades]",
+            vec![host("chrome")],
+        );
+        assert_eq!(value(withdrawn), json!([false, false, []]));
+        let rebound = run(
+            &mut kernel,
+            &mut io,
+            "feeds = 3\nfeeds",
+            vec![host("chrome")],
+        );
+        assert_eq!(value(rebound), json!(3));
+        // Still hidden: a root a script did not bind is not its variable.
+        let names: Vec<String> = variables(&mut kernel, &mut io)
+            .into_iter()
+            .map(|(name, _)| name)
+            .collect();
+        assert_eq!(names, ["feeds"]);
+        // Offered again: the value saved meanwhile survives a load that does not name feeds
+        // and a restore, then moves to a spare name once a script names feeds.
+        let kept = run(
+            &mut kernel,
+            &mut io,
+            "type(browser).__name__",
+            with_hosts(&["browser", "feeds"]),
+        );
+        assert_eq!(value(kept), json!("_RfTestBrowser"));
+        assert_eq!(stdout(&io), "");
+        let mut restored = snapshot_restore(&mut kernel, &mut io, &TEST_SOURCES);
+        let after = run(
+            &mut restored,
+            &mut io,
+            "type(browser).__name__",
+            with_hosts(&["browser", "feeds"]),
+        );
+        assert_eq!(value(after), json!("_RfTestBrowser"));
+        assert_eq!(stdout(&io), "");
+        assert_eq!(
+            variables(&mut restored, &mut io),
+            vec![("feeds".to_string(), "int".to_string())]
+        );
+        let moved = run(
+            &mut restored,
+            &mut io,
+            "[type(feeds).__name__, feeds_, browser is _rf_root_browser]",
+            with_hosts(&["browser", "feeds"]),
+        );
+        assert_eq!(value(moved), json!(["_RfTestFeeds", 3, true]));
+        assert!(stdout(&io).contains("moved to 'feeds_'"), "{}", stdout(&io));
+    }
+
+    #[test]
+    fn changed_sources_reload_and_failed_loads_retry() {
+        let mut kernel = test_kernel(&TEST_SOURCES);
+        let mut io = TestIo::quiet();
+        value(run(
+            &mut kernel,
+            &mut io,
+            "type(browser).__name__",
+            with_hosts(&["browser"]),
+        ));
+        kernel.facade_sources = &CHANGED_SOURCES;
+        kernel.facade_markers = None;
+        let changed = run(
+            &mut kernel,
+            &mut io,
+            "[type(browser).__name__, _rf_browser_loads]",
+            with_hosts(&["browser"]),
+        );
+        assert_eq!(value(changed), json!(["_RfTestBrowserTwo", 2]));
+        kernel.facade_sources = &BROKEN_SOURCES;
+        kernel.facade_markers = None;
+        for _ in 0..2 {
+            let (exc_type, message) = raised(run(
+                &mut kernel,
+                &mut io,
+                "print(browser)",
+                with_hosts(&["browser"]),
+            ));
+            assert_eq!(exc_type, "RuntimeError");
+            assert!(
+                message.contains("built-in namespace setup failed (browser)"),
+                "{message}"
+            );
+            assert!(message.contains("broken namespace file"), "{message}");
+            assert!(!io
+                .events
+                .iter()
+                .any(|event| matches!(event, KernelEvent::Stdout { .. })));
+        }
+        for _ in 0..2 {
+            let (exc_type, message) = raised(run(
+                &mut kernel,
+                &mut io,
+                "desktop",
+                with_hosts(&["desktop"]),
+            ));
+            assert_eq!(exc_type, "ValueError");
+            assert!(
+                message.contains("(desktop)") && message.contains("no desktop root"),
+                "{message}"
+            );
+        }
+    }
+
+    #[test]
+    fn restored_sessions_keep_their_namespaces() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir
+            .path()
+            .join("session.bin")
+            .to_string_lossy()
+            .into_owned();
+        let mut kernel = test_kernel(&TEST_SOURCES);
+        let mut io = TestIo::quiet();
+        value(run(
+            &mut kernel,
+            &mut io,
+            "type(browser).__name__",
+            with_hosts(&["browser"]),
+        ));
+        io.events.clear();
+        kernel
+            .handle(
+                KernelCommand::Snapshot {
+                    path: path.clone(),
+                },
+                &mut io,
+            )
+            .unwrap();
+        let Some(KernelEvent::SnapshotDone {
+            sha256, ..
+        }) = io.events.last().cloned()
+        else {
+            panic!("snapshot failed: {:?}", io.events.last())
+        };
+        let mut restored = test_kernel(&TEST_SOURCES);
+        io.events.clear();
+        restored
+            .handle(
+                KernelCommand::LoadSnapshot {
+                    max_state_bytes: u64::MAX,
+                    expected_sha256: sha256,
+                    path,
+                },
+                &mut io,
+            )
+            .unwrap();
+        assert!(matches!(io.events.last(), Some(KernelEvent::Loaded)));
+        let listed = variables(&mut restored, &mut io);
+        assert!(
+            !listed
+                .iter()
+                .any(|(name, _)| FACADE_ROOTS.contains(&name.as_str()) || name.starts_with('_')),
+            "{listed:?}"
+        );
+        let after = run(
+            &mut restored,
+            &mut io,
+            "[type(browser).__name__, _rf_browser_loads, browser is _rf_root_browser]",
+            with_hosts(&["browser"]),
+        );
+        assert_eq!(value(after), json!(["_RfTestBrowser", 1, true]));
+        // The restored root is still the session's own: rebound, nothing moved aside.
+        assert_eq!(stdout(&io), "");
+        assert!(variables(&mut restored, &mut io).is_empty());
+    }
+
+    #[test]
+    fn common_records_wrap_and_unwrap_json() {
+        let mut kernel = test_kernel(&TEST_SOURCES);
+        let mut io = TestIo::new(|function, kwargs| match function {
+            "_refact_show" => {
+                HostResult::Ok(json!({"images": [{"index": 0, "image": kwargs["mime"]}]}))
+            }
+            other => HostResult::Err {
+                exc_type: "RuntimeError".into(),
+                message: format!("unexpected {other}"),
+            },
+        });
+        let code = r#"assert type(feeds).__name__ == "_RfTestFeeds"
+r = _rf_record({"case": "done", "value": {"filename": "a.csv"}, "items": [{"id": 1}, 2], "get": 5})
+shown = await _rf_show("image/png", b"\x89PNG")
+missing = None
+try:
+    r["status"]
+except KeyError:
+    missing = "KeyError"
+[r.case, r.value.filename, r.items[0].id, r.items[1], r["get"], r.get("status", "-"), r.status, missing, "case" in r, list(r), r.to_dict() == _rf_plain(r), shown, _rf_source("browser", {"tab_id": "t"}, "response", {"status": "5xx", "method": None}), _rf_is_source({"domain": "x"})]"#;
+        let result = run(&mut kernel, &mut io, code, with_hosts(&["feeds"]));
+        assert_eq!(
+            value(result),
+            json!([
+                "done", "a.csv", 1, 2, 5, "-", null, "KeyError", true,
+                ["case", "value", "items", "get"], true, null,
+                {"domain": "browser", "target": {"tab_id": "t"}, "kind": "response", "options": {"status": "5xx"}},
+                false
+            ])
+        );
+        assert_eq!(
+            io.started[0].1,
+            json!({"mime": "image/png", "data": "iVBORw=="})
+        );
+    }
+
+    #[test]
+    fn embedded_browser_does_not_replay_a_fill_after_an_unknown_effect() {
+        let mut kernel = test_kernel(&EMBEDDED_FACADES);
+        let mut io = TestIo::new(|function, kwargs| {
+            assert_eq!(function, "chrome");
+            let step = match kwargs["request"]["steps"][0]["action"].as_str().unwrap() {
+                "open_tab" => json!({"step_index":0,"ok":true,"data":{"tab_id":"t"}}),
+                "input_value" => json!({"step_index":0,"ok":true,"data":{"value":"previous"}}),
+                "fill" => {
+                    json!({"step_index":0,"ok":false,"summary":"select_option reply was lost","field_kind":"select","outcome":"effect_unknown"})
+                }
+                other => panic!("unexpected second action: {other}"),
+            };
+            HostResult::Ok(json!({"ok":step["ok"],"images":[],"text":"{}","data": {
+                "tool":"chrome", "ok":step["ok"],"steps":[step], "identity":{"runtime_id":"r","tab_id":"t","session":"shared_default"}
+            }}))
+        });
+        let code = r#"
+page = await browser.new_tab()
+try:
+    await page.field("Country").set("AU")
+    assert False, "unexpected success"
+except RuntimeError:
+    failed = await browser.last()
+[failed.effect, failed.op]
+"#;
+        assert_eq!(
+            value(run(&mut kernel, &mut io, code, with_hosts(&["browser"]))),
+            json!(["effect_unknown", "set"])
+        );
+        assert_eq!(io.started.len(), 3);
+    }
+
+    #[test]
+    fn embedded_browser_drives_tabs_waits_and_named_sessions_through_chrome() {
+        let mut kernel = test_kernel(&EMBEDDED_FACADES);
+        let mut io = TestIo::new(|function, kwargs| {
+            assert_eq!(function, "chrome", "{kwargs}");
+            let request = &kwargs["request"];
+            let session = request["session"]
+                .as_str()
+                .unwrap_or("shared_default")
+                .to_owned();
+            let named = session == "qa";
+            let identity = json!({
+                "session": session,
+                "session_id": request["expected_session_id"].clone(),
+                "runtime_id": if named { "rt-q" } else { "rt-1" },
+                "tab_id": request["target"]["id"].as_str().unwrap_or(if named { "q-tab" } else { "tab-9" }),
+                "tab_name": null,
+            });
+            let step = |index: usize, data: Value| json!({"step_index": index, "ok": true, "summary": "ok", "data": data});
+            let steps = match request["steps"][0]["action"].as_str().unwrap_or_default() {
+                "open_tab" => vec![step(
+                    0,
+                    json!({"tab_id": if named { "q-tab" } else { "tab-9" }}),
+                )],
+                "click" => vec![
+                    step(0, json!({})),
+                    step(
+                        1,
+                        json!({"method": "POST", "url": "http://fixture/api/pay", "status": 503}),
+                    ),
+                ],
+                "get_text" => vec![step(0, json!({"text": ""}))],
+                "create_session" => vec![step(
+                    0,
+                    json!({"name": "qa", "session_id": "uuid-1", "runtime_id": "rt-q", "state": "ready"}),
+                )],
+                other => panic!("unexpected chrome action {other}: {request}"),
+            };
+            HostResult::Ok(json!({
+                "ok": true, "text": "{}", "images": [],
+                "data": {"tool": "chrome", "ok": true, "summary": "success", "completion": {},
+                         "steps": steps, "identity": identity},
+            }))
+        });
+        let code = r#"
+page = await browser.open("http://fixture/", name="Fixture")
+r = await page.button("Pay").click(until=page.response("**/api/pay", method="POST"), timeout=5)
+status = await page.test_id("status").text_content()
+qa = await browser.session("qa")
+named = await qa.open("http://fixture/")
+[page.tab_id, r.case, r.effect, r.value.status, status, qa.session_id, named.tab_id, named.runtime_id]
+"#;
+        let result = value(run(&mut kernel, &mut io, code, with_hosts(&["browser"])));
+        assert_eq!(
+            result,
+            json!([
+                "tab-9",
+                "matched",
+                "confirmed",
+                503,
+                "",
+                "uuid-1",
+                "q-tab",
+                "rt-q"
+            ])
+        );
+        let requests: Vec<Value> = io
+            .started
+            .iter()
+            .map(|(_, kwargs)| kwargs["request"].clone())
+            .collect();
+        assert_eq!(
+            requests[0]["steps"],
+            json!([{"action": "open_tab", "url": "http://fixture/", "name": "Fixture"}])
+        );
+        assert_eq!(requests[0]["page_context"], "none");
+        assert!(requests[0].get("target").is_none());
+        assert_eq!(requests[1]["target"], json!({"type": "id", "id": "tab-9"}));
+        assert_eq!(requests[1]["steps"][0]["action"], "click");
+        assert_eq!(requests[1]["steps"][1]["action"], "wait_for_response");
+        assert_eq!(requests[1]["steps"][1]["pattern"], "**/api/pay");
+        assert_eq!(
+            requests[3],
+            json!({"steps": [{"action": "create_session", "name": "qa"}]})
+        );
+        assert_eq!(requests[4]["session"], "qa");
+        assert_eq!(requests[4]["expected_session_id"], "uuid-1");
+    }
+
+    #[test]
+    fn embedded_namespaces_load_alone_and_together_without_public_names() {
+        for roots in [
+            &["browser"][..],
+            &["desktop"][..],
+            &["feeds"][..],
+            &["browser", "desktop", "feeds"][..],
+        ] {
+            let mut kernel = test_kernel(&EMBEDDED_FACADES);
+            let mut io = TestIo::quiet();
+            let code = format!(
+                "[{}]",
+                roots
+                    .iter()
+                    .map(|root| format!("type({root}).__name__"))
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            );
+            let types = value(run(&mut kernel, &mut io, &code, with_hosts(roots)));
+            for name in types.as_array().unwrap() {
+                assert!(
+                    name.as_str().is_some_and(|name| name.starts_with("_Rf")),
+                    "{roots:?}: root class {name} must start with _Rf"
+                );
+            }
+            let listed = variables(&mut kernel, &mut io);
+            assert!(
+                listed.is_empty(),
+                "{roots:?}: a namespace file bound public names {listed:?}"
+            );
+            let again = run(&mut kernel, &mut io, "1", with_hosts(roots));
+            assert_eq!(value(again), json!(1), "{roots:?}");
+        }
+    }
+
+    #[test]
+    fn embedded_namespaces_document_their_roots() {
+        for (i, root) in FACADE_ROOTS.iter().enumerate() {
+            assert!(
+                embedded_help()[i].iter().any(|entry| entry.key == *root),
+                "facades/{root}.py has no `# @help {root}` entry"
+            );
+            assert!(facade_help(&FACADE_ROOTS, root).is_some());
+            assert_eq!(facade_help(&[], root), None);
+        }
+    }
+
+    #[test]
+    fn values_saved_under_namespace_names_are_kept_or_moved_never_replaced() {
+        let mut kernel = test_kernel(&TEST_SOURCES);
+        let mut io = TestIo::quiet();
+        let all = ["browser", "desktop", "feeds"];
+        let saved = run(
+            &mut kernel,
+            &mut io,
+            "feeds = [1]\nfeeds",
+            vec![host("chrome")],
+        );
+        assert_eq!(value(saved), json!([1]));
+        // browser loads feeds for its watches; a script that does not name feeds keeps the value.
+        let implicit = run(
+            &mut kernel,
+            &mut io,
+            "type(browser).__name__",
+            with_hosts(&all),
+        );
+        assert_eq!(value(implicit), json!("_RfTestBrowser"));
+        assert_eq!(stdout(&io), "");
+        assert!(kernel
+            .repl
+            .as_ref()
+            .is_some_and(|repl| repl.has_function("_rf_feeds_root")));
+        let listed = variables(&mut kernel, &mut io);
+        assert!(
+            listed.contains(&("feeds".to_string(), "list".to_string())),
+            "{listed:?}"
+        );
+        let private = run(
+            &mut kernel,
+            &mut io,
+            "type(_rf_root_feeds).__name__",
+            with_hosts(&all),
+        );
+        assert_eq!(value(private), json!("_RfTestFeeds"));
+        assert_eq!(stdout(&io), "");
+        // A script that names feeds gets the namespace; the value moves aside, with a note.
+        let named = run(
+            &mut kernel,
+            &mut io,
+            "[type(feeds).__name__, feeds_]",
+            with_hosts(&all),
+        );
+        assert_eq!(value(named), json!(["_RfTestFeeds", [1]]));
+        let note = stdout(&io);
+        assert!(
+            note.contains("'feeds' held a value") && note.contains("moved to 'feeds_'"),
+            "{note}"
+        );
+        let again = run(
+            &mut kernel,
+            &mut io,
+            "[type(feeds).__name__, feeds_]",
+            with_hosts(&all),
+        );
+        assert_eq!(value(again), json!(["_RfTestFeeds", [1]]));
+        assert_eq!(stdout(&io), "");
+        // A taken spare name is skipped; with every spare taken the value stays where it is.
+        let mut other = test_kernel(&TEST_SOURCES);
+        value(run(
+            &mut other,
+            &mut io,
+            "browser = 'mine'\nbrowser_ = 0\n1",
+            vec![host("chrome")],
+        ));
+        let skipped = run(
+            &mut other,
+            &mut io,
+            "[type(browser).__name__, browser_, browser_2]",
+            with_hosts(&all),
+        );
+        assert_eq!(value(skipped), json!(["_RfTestBrowser", 0, "mine"]));
+        assert!(
+            stdout(&io).contains("moved to 'browser_2'"),
+            "{}",
+            stdout(&io)
+        );
+        let mut full = test_kernel(&TEST_SOURCES);
+        value(run(
+            &mut full,
+            &mut io,
+            "feeds = 'mine'\nfeeds_ = 1\nfeeds_2 = 2\nfeeds_3 = 3\nfeeds_4 = 4\nfeeds_5 = 5\n1",
+            vec![host("chrome")],
+        ));
+        let kept = run(&mut full, &mut io, "feeds", with_hosts(&all));
+        assert_eq!(value(kept), json!("mine"));
+        assert!(stdout(&io).contains("so it was kept"), "{}", stdout(&io));
+    }
+
+    #[test]
+    fn reloaded_namespaces_rebind_in_sessions_without_bound_records() {
+        let mut kernel = test_kernel(&TEST_SOURCES);
+        let mut io = TestIo::quiet();
+        // As saved before the prelude recorded its bindings: the root name holds the root.
+        value(run(
+            &mut kernel,
+            &mut io,
+            "_rf_bound = {}\ntype(browser).__name__",
+            with_hosts(&["browser"]),
+        ));
+        kernel.facade_sources = &CHANGED_SOURCES;
+        kernel.facade_markers = None;
+        let changed = run(
+            &mut kernel,
+            &mut io,
+            "[type(browser).__name__, _rf_browser_loads]",
+            with_hosts(&["browser"]),
+        );
+        assert_eq!(value(changed), json!(["_RfTestBrowserTwo", 2]));
+        assert_eq!(stdout(&io), "");
+        assert!(variables(&mut kernel, &mut io).is_empty());
+    }
+
+    #[test]
+    fn embedded_browser_pages_until_exhaustion_but_rejects_partial_or_stalled_clicks() {
+        for kind in ["rows", "click_each", "truncated", "stalled"] {
+            let mut kernel = test_kernel(&EMBEDDED_FACADES);
+            let mut page = 1;
+            let mut io = TestIo::new(move |function, kwargs| {
+                assert_eq!(function, "chrome");
+                let request = &kwargs["request"];
+                let HostResult::Ok(mut result) = chrome_ok(request) else {
+                    unreachable!()
+                };
+                let data = &mut result["data"]["steps"][0]["data"];
+                match request["steps"][0]["action"].as_str().unwrap() {
+                    "extract_table" => {
+                        let id = if kind == "stalled" { 1 } else { page };
+                        *data = json!({"rows":[["ID","State"],[id.to_string(),"Ready"]],
+                            "total_rows":if kind == "truncated" {3} else {2}});
+                    }
+                    "count" => data["count"] = json!(if page < 51 { 1 } else { 0 }),
+                    "click" => {
+                        assert_eq!(request["steps"][1]["state"], "detached");
+                        page += 1;
+                    }
+                    "open_tab" => (),
+                    other => panic!("unexpected action: {other}"),
+                }
+                HostResult::Ok(result)
+            });
+            let code = format!(
+                r#"
+page = await browser.new_tab()
+table = page.table("Orders")
+kind = "{kind}"
+try:
+    if kind == "rows":
+        result = await table.rows(key="ID", all_pages=True, next="Next")
+    else:
+        result = await table.where(State="Failed").button("Retry").click_each(key="ID", all_pages=True, next="Next")
+    answer = len(result)
+except RuntimeError as error:
+    answer = str(error).split(" [receipt")[0]
+answer
+"#
+            );
+            let expected = match kind {
+                "rows" => json!(51),
+                "click_each" => json!(0),
+                "truncated" => json!("click_each: the table read was truncated"),
+                _ => json!("click_each: the pager did not advance"),
+            };
+            assert_eq!(
+                value(run(&mut kernel, &mut io, &code, with_hosts(&["browser"]))),
+                expected,
+                "{kind}"
+            );
+            let advances = io
+                .started
+                .iter()
+                .filter(|(_, args)| args["request"]["steps"][0]["action"] == "click")
+                .count();
+            assert_eq!(
+                advances,
+                match kind {
+                    "truncated" => 0,
+                    "stalled" => 1,
+                    _ => 50,
+                }
+            );
+        }
+    }
+
+    #[test]
+    fn embedded_race_preserves_the_click_when_wait_or_cleanup_fails() {
+        for fail_at in ["next", "read", "stop", "subscribe"] {
+            let mut kernel = test_kernel(&EMBEDDED_FACADES);
+            let mut io = TestIo::new(move |function, kwargs| {
+                if function == "chrome" {
+                    return chrome_ok(&kwargs["request"]);
+                }
+                assert_eq!(function, "_refact_feeds");
+                let op = kwargs["op"].as_str().unwrap();
+                if op == fail_at || op == "stop" {
+                    return HostResult::Err {
+                        exc_type: "RuntimeError".into(),
+                        message: format!("{op} budget exhausted"),
+                    };
+                }
+                HostResult::Ok(match op {
+                    "subscribe" => json!({"id":"s"}),
+                    "next" => {
+                        json!({"item":{"seq":1,"source_index":0,"observed_at_ms":10,"data":{"status":503}}})
+                    }
+                    "read" => json!({"items":[]}),
+                    _ => panic!("unexpected feed call: {op}"),
+                })
+            });
+            let code = r#"
+page = await browser.new_tab()
+previous = await page.button("First").click()
+error = ""
+try:
+    result = await page.button("Pay").click(until={"declined": page.response("**/pay")})
+    assert result.case == "declined"
+except RuntimeError as exc:
+    error = str(exc).split(" budget")[0]
+last = await browser.last()
+[last.id != previous.id, last.op, last.effect, last.delivery, error]
+"#;
+            let expected = match fail_at {
+                "subscribe" => "not_dispatched",
+                "stop" => "confirmed",
+                _ => "delivered",
+            };
+            let error = if fail_at == "stop" { "" } else { fail_at };
+            let result = run(
+                &mut kernel,
+                &mut io,
+                code,
+                with_hosts(&["browser", "feeds"]),
+            );
+            assert_eq!(
+                value(result),
+                json!([true, "click", expected, "feeds", error]),
+                "{fail_at}"
+            );
+            let clicks = io
+                .started
+                .iter()
+                .filter(|(_, args)| args["request"]["steps"][0]["action"] == "click")
+                .count();
+            assert_eq!(clicks, if fail_at == "subscribe" { 1 } else { 2 });
+            if fail_at != "subscribe" {
+                assert!(stdout(&io).contains("stop budget exhausted"));
+            }
+        }
+    }
+
+    #[test]
+    fn embedded_browser_records_a_fresh_receipt_when_the_host_raises() {
+        let mut kernel = test_kernel(&EMBEDDED_FACADES);
+        let mut clicks = 0;
+        let mut io = TestIo::new(move |function, kwargs| {
+            assert_eq!(function, "chrome", "{kwargs}");
+            let request = &kwargs["request"];
+            if request["steps"][0]["action"] == "click" {
+                clicks += 1;
+                match clicks {
+                    2 => return lost_transport(),
+                    3 => {
+                        return HostResult::Err {
+                            exc_type: "PermissionError".into(),
+                            message: "rejected by the user".into(),
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            chrome_ok(request)
+        });
+        let code = r#"
+page = await browser.new_tab()
+first = await page.button("Pay").click()
+out = [first.effect]
+try:
+    await page.button("Pay").click()
+except RuntimeError as error:
+    lost = await browser.last()
+    out = out + [lost.id != first.id, lost.op, lost.effect, lost.evidence.host_error, "effect=effect_unknown" in str(error)]
+try:
+    await page.button("Pay").click()
+except PermissionError as error:
+    denied = await browser.last()
+    out = out + [denied.id != lost.id, denied.effect, denied.evidence.host_error, "rejected by the user" in str(error)]
+out
+"#;
+        assert_eq!(
+            value(run(&mut kernel, &mut io, code, with_hosts(&["browser"]))),
+            json!([
+                "delivered",
+                true,
+                "click",
+                "effect_unknown",
+                "RuntimeError",
+                true,
+                true,
+                "not_dispatched",
+                "PermissionError",
+                true
+            ])
+        );
+        let sent = io
+            .started
+            .iter()
+            .filter(|(_, kwargs)| kwargs["request"]["steps"][0]["action"] == "click")
+            .count();
+        assert_eq!(sent, 3, "every click is sent once, none replayed");
+    }
+
+    #[test]
+    fn embedded_click_each_reports_only_receipts_of_its_own_rows() {
+        let mut kernel = test_kernel(&EMBEDDED_FACADES);
+        let mut clicks = 0;
+        let mut io = TestIo::new(move |function, kwargs| {
+            assert_eq!(function, "chrome", "{kwargs}");
+            let request = &kwargs["request"];
+            if request["steps"][0]["action"] == "click" {
+                clicks += 1;
+                if clicks == 3 {
+                    return lost_transport();
+                }
+            }
+            chrome_ok(request)
+        });
+        // until=navigation() without feeds raises before dispatch, so those rows record nothing.
+        let code = r#"
+page = await browser.new_tab()
+failed = page.table("Orders").where(State="Failed")
+before = await page.button("Pay").click()
+unsupported = await failed.button("Retry").click_each(key="ID", until=page.navigation())
+bulk = await failed.button("Retry").click_each(key="ID")
+last = await browser.last()
+[before.effect,
+ [[r["ID"], r["case"], r["effect"], r["id"]] for r in unsupported],
+ [[r["ID"], r["case"], r["effect"]] for r in bulk],
+ bulk[0]["id"] != before.id, bulk[1]["id"] == last.id, bulk[1]["id"] != bulk[0]["id"],
+ last.op, last.evidence.host_error]
+"#;
+        assert_eq!(
+            value(run(&mut kernel, &mut io, code, with_hosts(&["browser"]))),
+            json!([
+                "delivered",
+                [
+                    ["1", "unknown", "effect_unknown", null],
+                    ["2", "unknown", "effect_unknown", null]
+                ],
+                [
+                    ["1", "delivered", "delivered"],
+                    ["2", "unknown", "effect_unknown"]
+                ],
+                true,
+                true,
+                true,
+                "click",
+                "RuntimeError"
+            ])
+        );
+        let sent = io
+            .started
+            .iter()
+            .filter(|(_, kwargs)| kwargs["request"]["steps"][0]["action"] == "click")
+            .count();
+        assert_eq!(sent, 3, "no row is clicked twice");
+    }
+
+    #[test]
+    fn embedded_upsert_keeps_an_unknown_write_effect_after_a_written_prefix() {
+        let mut kernel = test_kernel(&EMBEDDED_FACADES);
+        let mut fills = 0;
+        let mut io = TestIo::new(move |function, kwargs| {
+            assert_eq!(function, "chrome", "{kwargs}");
+            let request = &kwargs["request"];
+            if request["steps"][0]["action"] == "fill" {
+                fills += 1;
+                if fills == 2 {
+                    return lost_transport();
+                }
+            }
+            chrome_ok(request)
+        });
+        let code = r#"
+page = await browser.new_tab()
+try:
+    await page.table("Orders").upsert([{"Order": "1", "Qty": "5"}, {"Order": "2", "Qty": "7"}], key="Order")
+    out = ["unexpected success"]
+except RuntimeError as error:
+    r = await browser.last()
+    out = [r.op, r.effect, r.value.changed, r.value.items[0].written, r.value.failed.Order,
+           r.value.failed.column, r.evidence.failed_receipt is not None,
+           "effect=effect_unknown" in str(error)]
+out
+"#;
+        assert_eq!(
+            value(run(&mut kernel, &mut io, code, with_hosts(&["browser"]))),
+            json!([
+                "upsert",
+                "effect_unknown",
+                ["1"],
+                ["Qty"],
+                "2",
+                "Qty",
+                true,
+                true
+            ])
+        );
+        let sent = io
+            .started
+            .iter()
+            .filter(|(_, kwargs)| kwargs["request"]["steps"][0]["action"] == "fill")
+            .count();
+        assert_eq!(sent, 2, "the lost write is not replayed");
     }
 }

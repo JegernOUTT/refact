@@ -865,10 +865,13 @@ fn convert_to_responses_format(
                 let Some(text) = text else {
                     continue;
                 };
+                let images = feed_event_image_parts(msg, wire_images);
                 if append_only {
+                    let content =
+                        [vec![json!({"type": "input_text", "text": text})], images].concat();
                     input_messages.push(json!({
                         "type": "message", "role": "user",
-                        "content": [{"type": "input_text", "text": text}],
+                        "content": content,
                     }));
                 } else if is_context_role(role) {
                     // Fold into the matching function_call_output by call_id when possible
@@ -896,6 +899,7 @@ fn convert_to_responses_format(
                     }
                 } else {
                     pending_user_content.push(json!({"type": "input_text", "text": text}));
+                    pending_user_content.extend(images);
                 }
             }
             "user" => {
@@ -1002,6 +1006,26 @@ fn convert_to_responses_format(
     };
 
     (input, instructions)
+}
+
+/// Typed `input_image` parts for a feed event's images, recorded in wire order.
+fn feed_event_image_parts(
+    msg: &refact_core::chat_types::ChatMessage,
+    wire_images: &mut crate::adapter::WireImages,
+) -> Vec<Value> {
+    let images = super::render_extra::feed_event_images(msg);
+    if !images.is_empty() {
+        wire_images.record(msg, images.len());
+    }
+    images
+        .into_iter()
+        .map(|el| {
+            json!({
+                "type": "input_image",
+                "image_url": format!("data:{};base64,{}", el.m_type, el.m_content)
+            })
+        })
+        .collect()
 }
 
 fn msg_content_to_responses(content: &refact_core::chat_types::ChatContent) -> Vec<Value> {
@@ -1449,6 +1473,149 @@ mod tests {
             eof_is_done: false,
             native_web_search_enabled: false,
             supports_cache_control: true,
+        }
+    }
+
+    mod feed_media {
+        use super::*;
+        use crate::adapter::WireImages;
+        use crate::adapters::render_extra::feed_fixtures::*;
+        use crate::adapters::render_extra::render_event_message;
+        use crate::canonical::AttachmentImage;
+        use refact_core::chat_types::MultimodalElement;
+
+        fn history() -> Vec<ChatMessage> {
+            serde_json::from_value(json!([
+                {"role":"system", "content":"Be brief"},
+                {"role":"user", "content":"Watch checkout"},
+                {"role":"assistant", "content":"", "tool_calls":[
+                    {"id":"call_py", "type":"function", "function":{"name":"python", "arguments":"{}"}}
+                ]},
+                {"role":"tool", "content":"Feed s7 registered", "tool_call_id":"call_py"}
+            ]))
+            .unwrap()
+        }
+
+        fn wire(messages: Vec<ChatMessage>, append_only: bool) -> Value {
+            let mut request = LlmRequest::new("gpt-4.1".into(), messages);
+            request.append_only_history = append_only;
+            OpenAiResponsesAdapter
+                .build_http(&request, &default_settings())
+                .unwrap()
+                .body
+        }
+
+        fn feed_turn(envelope: &str) -> Value {
+            json!({"type":"message", "role":"user", "content":[
+                {"type":"input_text", "text":envelope},
+                {"type":"input_image", "image_url":format!("data:image/png;base64,{STILL}")},
+                {"type":"input_image", "image_url":format!("data:image/jpeg;base64,{CROP}")}
+            ]})
+        }
+
+        #[test]
+        fn feed_images_follow_the_event_envelope_after_the_function_output() {
+            let feed = feed_wake_with_images();
+            let envelope = render_event_message(&feed);
+            let mut messages = history();
+            messages.push(feed);
+            let body = wire(messages, false);
+            let input = body["input"].as_array().unwrap();
+            assert_eq!(input.len(), 4);
+            assert_eq!(input[1]["type"], "function_call");
+            assert_eq!(
+                input[2],
+                json!({"type":"function_call_output", "call_id":"call_py", "output":"Feed s7 registered"})
+            );
+            assert_eq!(input[3], feed_turn(&envelope));
+            assert_eq!(occurrences(&body, STILL), 1);
+            assert_eq!(occurrences(&body, CROP), 1);
+        }
+
+        #[test]
+        fn append_only_feed_event_adds_one_item_and_keeps_the_sent_prefix() {
+            let feed = feed_wake_with_images();
+            let envelope = render_event_message(&feed);
+            let prior = wire(history(), true)["input"].as_array().unwrap().clone();
+            let mut messages = history();
+            messages.push(feed);
+            let body = wire(messages, true);
+            let input = body["input"].as_array().unwrap();
+            assert_eq!(input.len(), prior.len() + 1);
+            assert_eq!(input[..prior.len()], prior[..]);
+            assert_eq!(input[prior.len()], feed_turn(&envelope));
+        }
+
+        #[test]
+        fn ordinary_malformed_and_text_only_events_stay_text_only() {
+            let image = [("image/png", STILL)];
+            for event in [
+                feed_event("tool.set_plan", None, &image),
+                feed_event("feeds.wake", Some("context"), &image),
+                feed_event("feeds.context", Some("context"), &[]),
+            ] {
+                let envelope = render_event_message(&event);
+                for append_only in [false, true] {
+                    let messages = vec![
+                        ChatMessage::new("user".into(), "Watch".into()),
+                        event.clone(),
+                    ];
+                    let body = wire(messages, append_only);
+                    assert_eq!(
+                        body["input"][1],
+                        json!({"type":"message", "role":"user", "content":[{"type":"input_text", "text":envelope}]})
+                    );
+                    assert_eq!(occurrences(&body, STILL), 0);
+                }
+            }
+        }
+
+        #[test]
+        fn feed_images_keep_a_later_user_attachment_on_its_wire_occurrence() {
+            let mut user = ChatMessage::new("user".into(), String::new());
+            user.message_id = "with-attachment".into();
+            user.content = ChatContent::Multimodal(vec![
+                MultimodalElement {
+                    m_type: "text".into(),
+                    m_content: "Compare with this".into(),
+                },
+                MultimodalElement {
+                    m_type: "image/png".into(),
+                    m_content: "dXNlci1hdHRhY2htZW50".into(),
+                },
+            ]);
+            let mut request = LlmRequest::new(
+                "gpt-4.1".into(),
+                vec![
+                    ChatMessage::new("user".into(), "Watch".into()),
+                    feed_wake_with_images(),
+                    user,
+                ],
+            );
+            let attachment = AttachmentImage {
+                digest: [7; 32],
+                message_id: "with-attachment".into(),
+                slot: Some(0),
+                may_upload: true,
+            };
+            request
+                .attachment_images
+                .insert("with-attachment".into(), vec![attachment.clone()]);
+            let mut images = WireImages::take_from(&mut request);
+            let http = OpenAiResponsesAdapter
+                .build_http_with_images(&request, &default_settings(), &mut images)
+                .unwrap();
+            let content = http.body["input"][1]["content"].as_array().unwrap();
+            assert_eq!(content.len(), 5);
+            assert_eq!(
+                content[4]["image_url"],
+                "data:image/png;base64,dXNlci1hdHRhY2htZW50"
+            );
+            // Feed images are wire occurrences 0 and 1, so the attachment stays at 2.
+            assert_eq!(
+                images.attachments,
+                std::collections::HashMap::from([(2, attachment)])
+            );
         }
     }
 

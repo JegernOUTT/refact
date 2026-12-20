@@ -144,20 +144,20 @@ async fn proxy_to_worker(
     {
         return json_response(StatusCode::NOT_FOUND, json!({"error": "not found"}));
     }
-    if request.method() == axum::http::Method::POST
-        && normalized_voice_stream_command(&worker_path)
-        && !super::auth::protected_origin_allowed(request.headers())
-    {
-        return json_response(
-            StatusCode::FORBIDDEN,
-            json!({"error": "Voice command origin is not allowed"}),
-        );
-    }
     let mut upstream = match parse_worker_url(&worker_path, request.uri().query()) {
         Ok(url) => url,
         Err(response) => return response,
     };
     let path = upstream.path();
+    if (automation_control(path)
+        || (request.method() == axum::http::Method::POST && voice_stream_command(path)))
+        && !super::auth::protected_origin_allowed(request.headers())
+    {
+        return json_response(
+            StatusCode::FORBIDDEN,
+            json!({"error": "Command origin is not allowed"}),
+        );
+    }
     let Some(identity) = request.extensions().get::<RequestIdentity>() else {
         return json_response(StatusCode::FORBIDDEN, json!({"code": "forbidden"}));
     };
@@ -644,15 +644,18 @@ fn voice_stream_command(path: &str) -> bool {
         .is_some_and(|(session, action)| !session.is_empty() && matches!(action, "start" | "chunk"))
 }
 
-fn normalized_voice_stream_command(path: &str) -> bool {
-    if path.contains(['.', '%', '\\']) {
-        return reqwest::Url::parse(&target_url(1, path, None))
-            .is_ok_and(|url| voice_stream_command(url.path()));
-    }
-    voice_stream_command(path)
+fn automation_control(path: &str) -> bool {
+    path == "/v1/automation/status"
+        || path
+            .strip_prefix("/v1/chats/")
+            .and_then(|tail| tail.split_once('/'))
+            .is_some_and(|(id, action)| !id.is_empty() && action == "automation")
 }
 
 fn requires_worker_authorization(method: &reqwest::Method, path: &str) -> bool {
+    if matches!(method.as_str(), "GET" | "HEAD" | "POST") && automation_control(path) {
+        return true;
+    }
     if [
         "/v1/apps",
         "/v1/scheduler/automation",
@@ -1677,6 +1680,11 @@ mod tests {
                 (Method::POST, "/v1/voice/stream/session-a/start", true),
                 (Method::POST, "/v1/voice/call/subscribe", true),
                 (Method::POST, "/v1/voice/call/reply", true),
+                (Method::GET, "/v1/automation/status", true),
+                (Method::GET, "/v1/automation/status/extra", false),
+                (Method::POST, "/v1/chats/chat/automation", true),
+                (Method::GET, "/v1/chats/chat/automation", true),
+                (Method::GET, "/v1/chats/chat/automation/extra", false),
                 (Method::GET, "/v1/voice/call/subscribe", false),
                 (Method::POST, "/v1/voice/call/reply/extra", false),
                 (Method::POST, "/v1/voice/stream/session-a/chunk", true),
@@ -1858,8 +1866,8 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn daemon_voice_commands_reject_unauthorized_peer_and_foreign_origin_before_worker_start()
-    {
+    async fn daemon_voice_and_automation_reject_unauthorized_peers_and_foreign_origins_before_worker_start(
+    ) {
         use axum::extract::ConnectInfo;
         use axum::http::header::{AUTHORIZATION, HOST, ORIGIN};
         use std::net::SocketAddr;
@@ -1888,13 +1896,15 @@ mod tests {
         let peer: SocketAddr = "192.0.2.5:4321".parse().unwrap();
 
         for (suffix, body) in [
-            ("stream/session-a/start", "{}"),
+            ("chats/chat-a/automation", r#"{"op":"desktop_start"}"#),
+            ("other/%2e%2e/chats/chat-a/automation", "{}"),
+            ("voice/stream/session-a/start", "{}"),
             (
-                "stream/session-a/chunk",
+                "voice/stream/session-a/chunk",
                 r#"{"audio_data":"AAA=","is_final":true}"#,
             ),
-            ("call/subscribe", "{}"),
-            ("call/reply", "{}"),
+            ("voice/call/subscribe", "{}"),
+            ("voice/call/reply", "{}"),
         ] {
             for (auth, origin, expected) in [
                 (None, "https://daemon.example", StatusCode::UNAUTHORIZED),
@@ -1906,7 +1916,7 @@ mod tests {
             ] {
                 let mut builder = Request::builder()
                     .method(Method::POST)
-                    .uri(format!("/p/{}/v1/voice/{suffix}", entry.id))
+                    .uri(format!("/p/{}/v1/{suffix}", entry.id))
                     .header(HOST, "daemon.example")
                     .header(ORIGIN, origin)
                     .header(CONTENT_TYPE, "application/json");

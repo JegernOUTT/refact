@@ -524,6 +524,56 @@ pub fn resolve_named_session(
     e.touched = Instant::now();
     Ok(rt)
 }
+/// The live runtime of `chat_id`'s named session `name` for an observer (a chat feed), bound to
+/// the exact session UUID like a request. Unlike [`resolve_named_session`] it takes no request
+/// lease and does not touch the session, so an observer never keeps an idle session alive and
+/// simply ends with the session. The owner is matched by application and chat; the UUID is the
+/// session's capability.
+pub fn observable_named_runtime(
+    gcx: &Arc<GlobalContext>,
+    chat_id: &str,
+    name: &str,
+    expected_session_id: &str,
+) -> Result<(String, Arc<AMutex<BrowserRuntime>>), String> {
+    observable_named_runtime_in(&registry(), gcx, chat_id, name, expected_session_id)
+}
+
+fn observable_named_runtime_in(
+    reg: &Registry,
+    gcx: &Arc<GlobalContext>,
+    chat_id: &str,
+    name: &str,
+    expected_session_id: &str,
+) -> Result<(String, Arc<AMutex<BrowserRuntime>>), String> {
+    if chat_id.is_empty() {
+        return Err("Named sessions require an exact chat owner".into());
+    }
+    if expected_session_id.is_empty() {
+        return Err("Named session observation requires expected_session_id".into());
+    }
+    if gcx.shutdown_flag.load(std::sync::atomic::Ordering::Acquire) {
+        return Err("Named session application is shutting down".into());
+    }
+    let app = Arc::downgrade(gcx);
+    let map = locked(reg);
+    let entry = map
+        .iter()
+        .find(|((owner, entry_name), entry)| {
+            owner.chat == chat_id
+                && entry_name == name
+                && Weak::ptr_eq(&entry.owner.gcx, &app)
+                && entry.info.session_id == expected_session_id
+                && !entry.closing
+        })
+        .map(|(_, entry)| entry)
+        .ok_or("Named session not found, closing, or session UUID mismatch")?;
+    let runtime = entry
+        .runtime
+        .as_ref()
+        .filter(|runtime| runtime.ownership.is_current_generation())
+        .ok_or("Named session not ready")?;
+    Ok((runtime.runtime_id.clone(), runtime.runtime.clone()))
+}
 fn cleanup(
     reg: &Registry,
     key: &Key,
@@ -869,6 +919,49 @@ mod tests {
         .is_err());
         assert!(!locked(&reg).get(&key).unwrap().closing);
         locked(&reg).remove(&key);
+    }
+    #[tokio::test(flavor = "multi_thread")]
+    async fn observers_bind_to_owner_chat_application_and_uuid_without_a_lease() {
+        let (gcx, session_owner, _cache) = owner().await;
+        let (other_gcx, _other_owner, _other_cache) = owner().await;
+        let reg: Registry = Default::default();
+        let id = Uuid::new_v4().to_string();
+        let chat = session_owner.key.chat.clone();
+        let key = (session_owner.key.clone(), "watch".to_string());
+        let touched = Instant::now();
+        let mut entry = reservation(session_owner.clone(), "watch", &id);
+        entry.touched = touched;
+        locked(&reg).insert(key.clone(), entry);
+        let refusal = |gcx: &Arc<GlobalContext>, chat: &str, name: &str, id: &str| -> String {
+            match observable_named_runtime_in(&reg, gcx, chat, name, id) {
+                Ok(_) => panic!("observing {name} as {chat} must be refused"),
+                Err(error) => error,
+            }
+        };
+        assert_eq!(
+            refusal(&gcx, &chat, "watch", &id),
+            "Named session not ready"
+        );
+        let mismatch = "Named session not found, closing, or session UUID mismatch";
+        for (app, chat, name, id) in [
+            (&gcx, chat.as_str(), "watch", "stale-uuid"),
+            (&gcx, "another-chat", "watch", id.as_str()),
+            (&gcx, chat.as_str(), "other", id.as_str()),
+            (&other_gcx, chat.as_str(), "watch", id.as_str()),
+        ] {
+            assert_eq!(refusal(app, chat, name, id), mismatch);
+        }
+        assert!(refusal(&gcx, "", "watch", &id).contains("exact chat owner"));
+        assert!(refusal(&gcx, &chat, "watch", "").contains("expected_session_id"));
+        locked(&reg).get_mut(&key).unwrap().closing = true;
+        assert_eq!(refusal(&gcx, &chat, "watch", &id), mismatch);
+        let map = locked(&reg);
+        let entry = map.get(&key).unwrap();
+        assert_eq!(entry.active_requests, 0, "observers take no request lease");
+        assert_eq!(
+            entry.touched, touched,
+            "observers never keep a session alive"
+        );
     }
     fn reservation(owner: NamedSessionOwner, name: &str, id: &str) -> Entry {
         Entry {

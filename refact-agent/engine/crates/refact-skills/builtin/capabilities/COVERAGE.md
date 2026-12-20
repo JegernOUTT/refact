@@ -18,6 +18,10 @@ approvals. Use effective native descriptions, Python `tools()`/`help()`, and
 - `crates/refact-python-catalog/src/lib.rs`: `NATIVE_ONLY_TOOLS`, `HELPERS`,
   and binding conditions. `src/python_tool/catalog_binding.rs` builds from the
   authorized catalog; it does not make an unavailable tool callable.
+- `crates/refact-python-kernel/src/facades/*.py` and
+  `crates/refact-python-tool/src/python_tool/automation.rs`: the `desktop`,
+  `browser` and `feeds` Python namespaces and the per-operation records
+  (`desktop_<op>`, `feeds_<op>`) they produce; `browser` lowers to `chrome`.
 - `src/python_tool/engine_fns/mod.rs`: shipping areas and class metadata. Consult
   `help("engine.<area>")` for function names and `help("engine.<area>.<function>")`
   for the current class, including `automatic_change` in chat/agent areas.
@@ -39,6 +43,7 @@ from the provider when Code Mode is active, but callable in Python if authorized
 | [refact-task-board](refact-task-board/SKILL.md) | `task_start`, `board_get`, `board_create`, `board_update`, `board_move`, `board_delete`, `ready_cards`, `board_claim`, `board_discover`, `task_board_authority`, `board_create_batch`, `agent_update`, `agent_complete`, `agent_fail`, `assign_agent`, `spawn_agent`, `spawn_ab`, `pick_ab_winner`, `spawn_agents_batch`, `check_agents`, `task_overview`, `agent_diff`, `agent_pulse`, `agent_chat_summary`, `agent_steer`, `agent_ask_planner`, `planner_reply`, `task_questions_list`, `card_comment_add`, `card_comment_list`, `task_broadcast`, `cancel_agent`, `agent_finish`, `mark_done`, `mark_failed`, `finalize_card`, `mark_done_batch`, `mark_failed_batch`, `merge_agent`, `merge_ready_in_order`, `restart_agent`, `task_verify_card` |
 | [refact-code-navigation](refact-code-navigation/SKILL.md) | `tree`, `glob`, `search_pattern`, `search_symbol_definition` |
 | [refact-codegraph-review](refact-codegraph-review/SKILL.md) | `codegraph_overview`, `code_health`, `code_duplication`, `dead_code`, `security_scan`, `pr_blast`, `code_map`, `git_risk`, `code_why` |
+| [refact-computer-use](refact-computer-use/SKILL.md) | — |
 | [refact-review](refact-review/SKILL.md) | `review_open`, `review_read`, `review_tour`, `review_finding`, `review_source`, `review_reply`, `review_import_comments`, `review_outbox`, `review_prepare_execution`, `review_record_evidence` |
 | [refact-python-code-mode](refact-python-code-mode/SKILL.md) | `python` |
 | [refact-web-search](refact-web-search/SKILL.md) | `web`, `web_search` |
@@ -87,6 +92,8 @@ ordinary Python binding generation, not guaranteed to be shown in every chat.
 | [refact-engine-operations](refact-engine-operations/SKILL.md) | `engine` |
 | [refact-integrations-models](refact-integrations-models/SKILL.md) | `mcp_search`, `mcp_call` |
 | [refact-skill-authoring](refact-skill-authoring/SKILL.md) | `skill_search`, `skill_inspect`, `skill_diagnose`, `skill_enable`, `skill_install`, `skill_update`, `skill_tool_search`, `skill_tool_call` |
+| [refact-browser-visual-qa](refact-browser-visual-qa/SKILL.md) | `browser`, `feeds` |
+| [refact-computer-use](refact-computer-use/SKILL.md) | `desktop` |
 
 `run` needs `shell`; `llm` depends on settings and budget; `engine` depends on
 settings and authority; the MCP helpers need lazy MCP and its proxy authority.
@@ -94,6 +101,13 @@ The Python `mcp_call` helper and native `mcp_call` have different dispatch surfa
 Skill discovery and management need eligible Code Mode. `skill_enable`, `skill_install`
 and `skill_update` act without a built-in prompt; remote inspection and explicit
 network search still ask. Manifest tools require a separate grant and one approval per call.
+`browser`, `desktop` and `feeds` are namespace objects, not functions: `browser` is offered
+exactly when the `chrome` binding is; `desktop` and `feeds` only in ordinary chats with
+unrestricted tools (as for `engine`). Desktop operations raise `PermissionError` until the
+user starts Computer Use for the chat. Feed sources keep their own requirement: `chrome` for
+pages, `process_subscribe` for process output. Their private `_refact_*` host calls are
+never listed. Nested records name each operation (`desktop_<op>`, `feeds_<op>`; `browser`
+lowers to `chrome`), which tool guides map back to the namespace.
 
 | Guide | Production engine registry areas |
 |---|---|
@@ -129,4 +143,7 @@ routing. Examples that need an external browser, web service, model, or a state
 change use signature discovery rather than doing the action. Embedding,
 selection, provider request schema conformance, and cross-mode runtime fixtures
 for the complete asset tree belong to SK-12; this tree does not register tools,
-change defaults, or alter dispatch.
+change defaults, or alter dispatch. `tests/builtin_inventory.rs` also checks that the
+Computer Use and browser guides call only methods and `help()` entries that the
+namespace files in `crates/refact-python-kernel/src/facades/` define, and that every
+capability example avoids Python the Monty runtime rejects.

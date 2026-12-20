@@ -2792,6 +2792,7 @@ pub async fn close_all_chat_sessions(
             tokio::time::timeout(std::time::Duration::from_millis(500), session_arc.lock()).await;
         match lock_result {
             Ok(mut session) => {
+                crate::automation::end_chat(&app, &session.chat_id);
                 session.abort_stream();
                 session.close_event_channel(); // sets closed + closed_flag
                 session.queue_notify.notify_waiters();
@@ -2818,6 +2819,9 @@ async fn cleanup_idle_session(
     chat_id: &str,
     session_arc: Arc<AMutex<ChatSession>>,
 ) -> bool {
+    if app.runtime.feeds.has_live(chat_id) || app.runtime.desktop.is_enabled(chat_id) {
+        return false;
+    }
     close_session_when(
         app,
         sessions,

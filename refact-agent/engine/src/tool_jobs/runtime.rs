@@ -10,6 +10,7 @@ use tokio::task::JoinHandle;
 use tokio_util::sync::CancellationToken;
 
 use crate::call_validation::{ChatMessage, ContextFile};
+use crate::feeds::registry::{ResultFeeds, RESULT_FEEDS};
 
 #[derive(Clone, Debug)]
 pub struct ScopedJobAuthorization {
@@ -205,6 +206,7 @@ pub(crate) fn mark_mcp_job_dispatched(target: Option<McpJobTarget>) {
 }
 
 struct Record {
+    feeds: ResultFeeds,
     mcp_dispatch: Option<McpJobDispatch>,
     receipt: JobReceipt,
     status: JobStatus,
@@ -329,9 +331,12 @@ impl Drop for ForegroundClaim {
         if let Some(runtime) = self.runtime.upgrade() {
             let mut state = runtime.state.lock().unwrap_or_else(|e| e.into_inner());
             let mut budget_adjustment = (0, 0);
+            let mut interrupted = ResultFeeds::default();
             if let Some(record) = state.records.get_mut(&self.job_id) {
                 record.claiming = false;
-                if record.owner == Owner::Undecided && !self.cancel_if_interrupted(record) {
+                if self.cancel_if_interrupted(record) {
+                    interrupted = std::mem::take(&mut record.feeds);
+                } else if record.owner == Owner::Undecided {
                     record.owner = Owner::Background;
                     budget_adjustment = record.sanitize_on_detach();
                     #[cfg(test)]
@@ -349,6 +354,8 @@ impl Drop for ForegroundClaim {
                 .saturating_sub(budget_adjustment.0)
                 .saturating_add(budget_adjustment.1);
             runtime.enforce_retention(&mut state);
+            drop(state);
+            drop(interrupted);
         }
     }
 }
@@ -532,6 +539,24 @@ impl JobRuntime {
         Ok(self.snapshot(chat_id, job_id, true))
     }
 
+    pub(crate) fn result_landed(&self, chat_id: &str, job_id: &str, revision: u64) {
+        let feeds = {
+            let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            let Some(record) = state.records.get_mut(job_id) else {
+                return;
+            };
+            if record.receipt.binding.chat_id != chat_id
+                || record.revision != revision
+                || record.result.is_none()
+                || !Self::is_pending_background_terminal(record)
+            {
+                return;
+            }
+            std::mem::take(&mut record.feeds)
+        };
+        feeds.landed();
+    }
+
     pub async fn ack_delivered(
         &self,
         chat_id: &str,
@@ -549,7 +574,10 @@ impl JobRuntime {
             return Err("terminal revision mismatch".into());
         }
         record.consumed = true;
+        let undelivered = std::mem::take(&mut record.feeds);
         self.enforce_retention(&mut state);
+        drop(state);
+        drop(undelivered);
         #[cfg(test)]
         {
             self.delivery_ack_count.fetch_add(1, Ordering::Relaxed);
@@ -925,6 +953,7 @@ impl JobRuntime {
             state.records.insert(
                 job_id.clone(),
                 Record {
+                    feeds: ResultFeeds::default(),
                     mcp_dispatch: None,
                     receipt: receipt.clone(),
                     status: JobStatus::Running,
@@ -958,13 +987,25 @@ impl JobRuntime {
                 make(cancel.clone(), job_cancellation.clone())
             }));
             let proxy = receipt.binding.tool_name == "mcp_call";
+            let python = receipt.binding.tool_name == "python";
             let task = tokio::spawn(MCP_JOB_DISPATCH.scope(
                 proxy.then(Default::default),
                 async move {
                     use futures::FutureExt;
-                    let completed = match future {
-                        Ok(future) => std::panic::AssertUnwindSafe(future).catch_unwind().await,
-                        Err(panic) => Err(panic),
+                    let execute = async move {
+                        match future {
+                            Ok(future) => std::panic::AssertUnwindSafe(future).catch_unwind().await,
+                            Err(panic) => Err(panic),
+                        }
+                    };
+                    let (completed, feeds) = if python {
+                        RESULT_FEEDS
+                            .scope(Default::default(), async move {
+                                (execute.await, RESULT_FEEDS.with(|slot| slot.take()))
+                            })
+                            .await
+                    } else {
+                        (execute.await, ResultFeeds::default())
                     };
                     let mcp_dispatch =
                         MCP_JOB_DISPATCH.with(|slot| slot.as_ref().map(|slot| slot.take()));
@@ -996,6 +1037,9 @@ impl JobRuntime {
                         if !record.status.terminal() {
                             record.status = status;
                             record.mcp_dispatch = mcp_dispatch;
+                            if record.owner != Owner::Interrupted {
+                                record.feeds = feeds;
+                            }
                             record.result = Some(result);
                             record.result_bytes = result_bytes;
                             record.finished = finished;
@@ -1067,11 +1111,20 @@ impl JobRuntime {
             self.status_changed(record);
             Submission::Accepted(receipt)
         };
+        let feeds = match record.owner {
+            Owner::Inline | Owner::Interrupted => std::mem::take(&mut record.feeds),
+            _ => ResultFeeds::default(),
+        };
         state.retained_bytes = state
             .retained_bytes
             .saturating_sub(budget_adjustment.0)
             .saturating_add(budget_adjustment.1);
         self.enforce_retention(&mut state);
+        drop(state);
+        drop(_transition);
+        if matches!(submission, Submission::Inline(_)) {
+            feeds.landed();
+        }
         Ok(submission)
     }
 

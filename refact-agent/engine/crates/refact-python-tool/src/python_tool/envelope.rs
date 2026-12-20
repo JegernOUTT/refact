@@ -233,7 +233,30 @@ pub fn preview(text: &str) -> String {
     text.chars().take(200).collect()
 }
 
+pub(super) fn reserve_image(part: &MultimodalElement, image_index: &AtomicUsize) -> Option<usize> {
+    let encoded = part
+        .m_content
+        .split_once(',')
+        .map_or(part.m_content.as_str(), |(_, data)| data);
+    if encoded.len().saturating_mul(3) / 4 > 5 * 1024 * 1024 {
+        return None;
+    }
+    image_index
+        .try_update(Ordering::Relaxed, Ordering::Relaxed, |n| {
+            (n < 16).then_some(n + 1)
+        })
+        .ok()
+}
+
 pub fn build_envelope(messages: &[ChatMessage], image_index: &AtomicUsize) -> BuiltEnvelope {
+    envelope(messages, Some(image_index))
+}
+
+pub(super) fn capture_envelope(messages: &[ChatMessage]) -> BuiltEnvelope {
+    envelope(messages, None)
+}
+
+fn envelope(messages: &[ChatMessage], image_index: Option<&AtomicUsize>) -> BuiltEnvelope {
     let mut text = Vec::new();
     let mut files = Vec::new();
     let mut diffs = Vec::new();
@@ -288,22 +311,12 @@ pub fn build_envelope(messages: &[ChatMessage], image_index: &AtomicUsize) -> Bu
             })),
             ChatContent::Multimodal(parts) => {
                 for part in parts.iter().filter(|p| p.is_image()) {
-                    let encoded = part
-                        .m_content
-                        .split_once(',')
-                        .map_or(part.m_content.as_str(), |(_, data)| data);
-                    let index = if images.len() < 8
-                        && encoded.len().saturating_mul(3) / 4 <= 5 * 1024 * 1024
-                    {
-                        image_index
-                            .try_update(Ordering::Relaxed, Ordering::Relaxed, |n| (n < 16).then_some(n + 1))
-                            .ok()
-                    } else {
-                        None
-                    };
+                    let index = image_index
+                        .filter(|_| images.len() < 8)
+                        .and_then(|counter| reserve_image(part, counter));
                     if index.is_some() {
                         images.push(part.clone());
-                    } else {
+                    } else if image_index.is_some() {
                         images_dropped += 1;
                     }
                     refs.push(json!({"image":part.m_type,"index":index,"m_content":part.m_content}));

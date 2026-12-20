@@ -168,6 +168,45 @@ impl IntegrationsRuntime for Runtime {
         super::browser_runtime::find_runtime_by_chat_id(app, chat_id).await
     }
 
+    async fn chat_browser_runtimes(
+        &self,
+        app: AppState,
+        chat_id: &str,
+    ) -> Vec<(String, Arc<AMutex<BrowserRuntime>>)> {
+        use super::browser_runtime::{peek_runtime_for_chat, project_browser, runtime_owner_record};
+        let mut runtimes = Vec::new();
+        if let Ok(Some(scope)) =
+            project_browser::project_scope_for_context(&app, None, chat_id, chat_id).await
+        {
+            runtimes.extend(project_browser::find_project_runtime(&app, &scope).await);
+        }
+        if let Some((runtime_id, runtime)) = peek_runtime_for_chat(&app, chat_id).await {
+            let attached = runtime_owner_record(&runtime_id).is_some_and(|owner| {
+                owner.is_current_generation()
+                    && owner.attached_chat_id().as_deref() == Some(chat_id)
+            });
+            if attached && !runtimes.iter().any(|(id, _)| *id == runtime_id) {
+                runtimes.push((runtime_id, runtime));
+            }
+        }
+        runtimes
+    }
+
+    async fn named_browser_runtime(
+        &self,
+        app: AppState,
+        chat_id: &str,
+        name: &str,
+        expected_session_id: &str,
+    ) -> Result<(String, Arc<AMutex<BrowserRuntime>>), String> {
+        super::browser_runtime::named_sessions::observable_named_runtime(
+            &app.gcx,
+            chat_id,
+            name,
+            expected_session_id,
+        )
+    }
+
     fn capture_viewport_screenshot_png(&self, tab: &Tab) -> Result<(String, String), String> {
         super::browser_controller::capture_viewport_screenshot_png(tab)
     }

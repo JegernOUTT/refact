@@ -17,7 +17,7 @@ use refact_chat_api::versioned_settings::SettingsRevision;
 use refact_core::chat_types::{is_never_model_visible, ChatContent};
 use refact_lsp::http::multiuser::RequestIdentity;
 use serde::{Deserialize, Serialize};
-use serde_json::json;
+use serde_json::{json, Value};
 use tokio::sync::{mpsc, Mutex as AsyncMutex};
 use tokio_util::task::AbortOnDropHandle;
 use uuid::Uuid;
@@ -29,6 +29,8 @@ use crate::chat::types::{ChatSession, DeliveryOutcome, SessionState, CLIENT_MESS
 const CHANGED: &str = "This voice chat is no longer available. Reopen the chat to try again.";
 const MAX_REPLY: usize = 4000;
 const MAX_CALLS: usize = 4;
+/// A reply code: the engine speaks this chat's automation counts, nothing else.
+const AUTOMATION_STATUS: &str = "automation_status";
 
 pub(super) fn routes() -> Router<AppState> {
     Router::new()
@@ -256,6 +258,34 @@ fn matches_answer(chat: &ChatSession, task: &Pending, client: &str, text: &str) 
     false
 }
 
+/// Counts read from one chat at reply time. Workflow labels, control values and
+/// watch names stay in Refact; only numbers and on/off reach the voice session.
+fn automation_status(progress: Option<Value>, feeds: &Value, desktop: bool) -> String {
+    let workflow = match progress {
+        None => "no workflow running".to_owned(),
+        Some(progress) => match (progress["done"].as_u64(), progress["total"].as_u64()) {
+            (Some(done), Some(total)) => format!("workflow {done} of {total} done"),
+            (Some(done), None) => format!("workflow {done} done, total unknown"),
+            (None, _) => "workflow running, progress unknown".to_owned(),
+        },
+    };
+    let (mut running, mut paused) = (0usize, 0usize);
+    for feed in feeds.as_array().into_iter().flatten() {
+        if feed["chat"] == "off" {
+            continue;
+        }
+        match feed["state"].as_str() {
+            Some("arming" | "running") => running += 1,
+            Some("paused") => paused += 1,
+            _ => {}
+        }
+    }
+    let desktop = if desktop { "on" } else { "off" };
+    format!(
+        "Refact status for this chat: {workflow}; watches: {running} running, {paused} paused; computer use: {desktop}."
+    )
+}
+
 async fn reply(
     State(app): State<AppState>,
     Extension(identity): Extension<RequestIdentity>,
@@ -306,6 +336,11 @@ async fn reply(
             .map_err(|_| StatusCode::FORBIDDEN)?;
             body.text
         }
+        None if body.text == AUTOMATION_STATUS => automation_status(
+            app.runtime.automation.snapshot(&call.chat_id),
+            &app.runtime.feeds.list_json(&call.chat_id, 0, false),
+            app.runtime.desktop.is_enabled(&call.chat_id),
+        ),
         None => match body.text.as_str() {
             "declined" => "The user declined this request. Do not retry.",
             "private" => "The user chose to keep the result in Refact. Do not guess it.",
@@ -687,6 +722,120 @@ mod tests {
         assert_eq!(share().await, Ok(StatusCode::NO_CONTENT));
         assert_eq!(rx.try_recv().unwrap().text, "Test answer");
         assert_eq!(share().await, Err(StatusCode::CONFLICT));
+        assert!(rx.try_recv().is_err());
+    }
+
+    #[test]
+    fn automation_status_speaks_only_counts_of_watches_shown_in_chat() {
+        let feeds = json!([
+            {"id": "a", "name": "Checkout secret", "state": "running", "chat": "thread"},
+            {"id": "b", "name": "Starting", "state": "arming", "chat": "latest"},
+            {"id": "c", "name": "Console", "state": "paused", "chat": "each"},
+            {"id": "d", "name": "Hidden", "state": "running", "chat": "off"},
+            {"id": "e", "name": "Closing", "state": "ending", "chat": "thread"},
+            {"id": "f", "name": "Old", "state": "ended", "chat": "thread"}
+        ]);
+        let progress = json!({
+            "run_id": "deploy-run", "label": "Deploy secret project", "done": 7, "total": 42,
+            "controls": {"branch": "private-branch"}
+        });
+        let spoken = automation_status(Some(progress), &feeds, true);
+        assert_eq!(
+            spoken,
+            "Refact status for this chat: workflow 7 of 42 done; watches: 2 running, 1 paused; computer use: on."
+        );
+        for private in [
+            "secret",
+            "private-branch",
+            "deploy-run",
+            "Checkout",
+            "Hidden",
+            "Deploy",
+        ] {
+            assert!(!spoken.contains(private), "{private} leaked into {spoken}");
+        }
+        assert_eq!(
+            automation_status(None, &json!([]), false),
+            "Refact status for this chat: no workflow running; watches: 0 running, 0 paused; computer use: off."
+        );
+        assert_eq!(
+            automation_status(
+                Some(json!({"label": "Scan", "done": 3, "total": null})),
+                &Value::Null,
+                false
+            ),
+            "Refact status for this chat: workflow 3 done, total unknown; watches: 0 running, 0 paused; computer use: off."
+        );
+    }
+
+    #[tokio::test]
+    async fn voice_status_reply_reads_only_this_chat_once_and_starts_no_chat_turn() {
+        let (app, call, mut rx) = fixture().await;
+        let calls = Calls::default();
+        let id = Uuid::new_v4();
+        calls.lock().insert(id, call.clone());
+        let send = |task: &str, client: Option<&str>| {
+            reply(
+                State(app.clone()),
+                Extension(call.identity.clone()),
+                Extension(calls.clone()),
+                HeaderMap::new(),
+                Json(ResponseBody {
+                    session: id,
+                    id: task.to_owned(),
+                    text: AUTOMATION_STATUS.to_owned(),
+                    client_message_id: client.map(str::to_owned),
+                }),
+            )
+        };
+        let other = Uuid::new_v4().to_string();
+        app.runtime
+            .automation
+            .progress(
+                &other,
+                "other",
+                &json!({"label": "Other chat", "done": 1, "total": 2}),
+            )
+            .unwrap();
+        app.runtime
+            .automation
+            .progress(
+                &call.chat_id,
+                "run",
+                &json!({
+                    "label": "Deploy secret", "done": 7, "total": 42,
+                    "controls": {"branch": "private"}
+                }),
+            )
+            .unwrap();
+        assert_eq!(send("one", None).await, Err(StatusCode::CONFLICT));
+        let task = |id: &str| Event::Task {
+            id: id.into(),
+            text: "How far along is it?".into(),
+        };
+        call.publish(&app, &task("one")).await.unwrap();
+        assert_eq!(send("wrong", None).await, Err(StatusCode::CONFLICT));
+        assert_eq!(send("one", Some("client")).await, Err(StatusCode::CONFLICT));
+        assert!(rx.try_recv().is_err());
+        assert_eq!(send("one", None).await, Ok(StatusCode::NO_CONTENT));
+        let spoken = rx.try_recv().unwrap();
+        assert_eq!(spoken.id, "one");
+        assert_eq!(
+            spoken.text,
+            "Refact status for this chat: workflow 7 of 42 done; watches: 0 running, 0 paused; computer use: off."
+        );
+        assert_eq!(send("one", None).await, Err(StatusCode::CONFLICT));
+        assert!(rx.try_recv().is_err());
+        assert!(call.chat.lock().await.messages.is_empty());
+
+        call.publish(&app, &task("two")).await.unwrap();
+        let replacement = Arc::new(AsyncMutex::new(ChatSession::new(call.chat_id.clone())));
+        app.chat
+            .sessions
+            .write()
+            .await
+            .insert(call.chat_id.clone(), replacement);
+        assert_eq!(send("two", None).await, Err(StatusCode::CONFLICT));
         assert!(rx.try_recv().is_err());
     }
 

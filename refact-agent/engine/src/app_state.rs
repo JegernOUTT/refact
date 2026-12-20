@@ -56,6 +56,10 @@ pub struct RuntimeServices {
     pub ask_shutdown_sender: Arc<StdMutex<std::sync::mpsc::Sender<String>>>,
     pub exec_registry: Arc<ExecRegistry>,
     pub tool_jobs: Arc<crate::tool_jobs::JobRuntime>,
+    pub desktop: Arc<crate::desktop::Desktop>,
+    pub feeds: Arc<crate::feeds::registry::Registry>,
+    pub feed_archive: Arc<crate::feeds::archive::Archive>,
+    pub automation: Arc<crate::automation::Workflows>,
 }
 
 #[derive(Clone)]
@@ -196,8 +200,11 @@ impl EngineChatSessionFacade {
         }
         if priority && matches!(command, refact_chat_api::ChatCommand::Abort {}) {
             session.apply_priority_abort();
+            // The registry stops under the chat's lock: a feed wake waiting on it is refused.
+            let stopped = crate::feeds::delivery::stop_task(&app, &mut session);
             let should_save = session.trajectory_dirty;
             drop(session);
+            crate::feeds::delivery::finish_stop_task(&app, stopped).await;
             if should_save {
                 chat::trajectories::maybe_save_trajectory_background(app, session_arc);
             }

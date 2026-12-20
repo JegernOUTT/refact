@@ -185,6 +185,29 @@ pub trait IntegrationsRuntime: Send + Sync + 'static {
         chat_id: &str,
     ) -> Option<(String, Arc<AMutex<BrowserRuntime>>)>;
 
+    /// The live runtimes a chat's shared-default browser requests may drive, for observers
+    /// (feeds): its project's runtime first, then a runtime attached to the chat itself. Nothing
+    /// is launched, adopted or leased. Runtimes without this support have none.
+    async fn chat_browser_runtimes(
+        &self,
+        _app: AppState,
+        _chat_id: &str,
+    ) -> Vec<(String, Arc<AMutex<BrowserRuntime>>)> {
+        Vec::new()
+    }
+
+    /// The live runtime of a chat's named browser session, bound to its exact session UUID, for
+    /// observers (feeds); no request lease is taken, so observing never keeps a session alive.
+    async fn named_browser_runtime(
+        &self,
+        _app: AppState,
+        _chat_id: &str,
+        _name: &str,
+        _expected_session_id: &str,
+    ) -> Result<(String, Arc<AMutex<BrowserRuntime>>), String> {
+        Err("This integrations runtime cannot observe named browser sessions".to_string())
+    }
+
     /// A PNG screenshot of the tab's viewport, base64-encoded, with its MIME type.
     fn capture_viewport_screenshot_png(&self, tab: &Tab) -> Result<(String, String), String>;
 
@@ -533,6 +556,35 @@ pub async fn find_browser_runtime(
             uninstalled_fallback();
             None
         }
+    }
+}
+
+pub async fn chat_browser_runtimes(
+    app: AppState,
+    chat_id: &str,
+) -> Vec<(String, Arc<AMutex<BrowserRuntime>>)> {
+    match runtime() {
+        Some(runtime) => runtime.chat_browser_runtimes(app, chat_id).await,
+        None => {
+            uninstalled_fallback();
+            Vec::new()
+        }
+    }
+}
+
+pub async fn named_browser_runtime(
+    app: AppState,
+    chat_id: &str,
+    name: &str,
+    expected_session_id: &str,
+) -> Result<(String, Arc<AMutex<BrowserRuntime>>), String> {
+    match runtime() {
+        Some(runtime) => {
+            runtime
+                .named_browser_runtime(app, chat_id, name, expected_session_id)
+                .await
+        }
+        None => Err(INTEGRATIONS_NOT_INSTALLED.into()),
     }
 }
 

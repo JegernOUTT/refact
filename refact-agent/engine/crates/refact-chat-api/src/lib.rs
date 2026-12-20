@@ -1578,6 +1578,12 @@ pub enum ChatEvent {
     BrowserToolbarAction {
         action: String,
     },
+    /// A feed of this chat changed: new or revised items, parts or state. A signal only: clients
+    /// refetch the feed snapshot, which also covers reconnects. An id that names no feed (for
+    /// example `automation`) means the chat's automation state changed.
+    FeedUpdated {
+        id: String,
+    },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -3439,5 +3445,24 @@ mod tests {
         assert_eq!(json["chat_id"], "chat-1");
         assert_eq!(json["seq"], "5");
         assert_eq!(json["type"], "browser_frame");
+    }
+
+    #[test]
+    fn feed_updated_is_a_signal_carrying_only_the_feed_id() {
+        let envelope = EventEnvelope {
+            chat_id: "chat-1".to_string(),
+            seq: 7,
+            event: ChatEvent::FeedUpdated {
+                id: "feed-1".to_string(),
+            },
+        };
+        let wire = serde_json::to_value(&envelope).unwrap();
+        assert_eq!(
+            wire,
+            json!({"chat_id": "chat-1", "seq": "7", "type": "feed_updated", "id": "feed-1"})
+        );
+        let back: EventEnvelope = serde_json::from_value(wire).unwrap();
+        assert!(matches!(back.event, ChatEvent::FeedUpdated { id } if id == "feed-1"));
+        assert!(serde_json::from_value::<ChatEvent>(json!({"type": "feed_updated"})).is_err());
     }
 }

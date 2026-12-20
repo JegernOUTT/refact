@@ -1903,7 +1903,10 @@ async fn dispatch_chat_command(
 
     if is_stop {
         let should_save_trajectory = abort_chat_locked(&mut session, &request.client_request_id);
+        // The registry stops under the chat's lock: a feed wake waiting on it is refused.
+        let stopped = crate::feeds::delivery::stop_task(&app, &mut session);
         drop(session);
+        crate::feeds::delivery::finish_stop_task(&app, stopped).await;
         if should_save_trajectory {
             super::trajectories::maybe_save_trajectory_background(app.clone(), session_arc.clone());
         }

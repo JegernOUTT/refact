@@ -253,6 +253,7 @@ inventory! {
         "refact-buddy",
         "refact-code-navigation",
         "refact-codegraph-review",
+        "refact-computer-use",
         "refact-context-recovery",
         "refact-engine-operations",
         "refact-git",

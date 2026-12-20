@@ -209,6 +209,11 @@ pub(crate) async fn verify_goal_before_completion_with_request(
     trigger: &str,
     request_id: Option<&str>,
 ) -> GoalCompletionGateOutcome {
+    if request_id.is_some() {
+        let mut session = session_arc.lock().await;
+        crate::feeds::delivery::withdraw_stale_wakes(&app, &mut session);
+        session.drain_pending_deliveries();
+    }
     if adopted_goal_not_running(&session_arc).await {
         tracing::debug!("durable adopted goal verification is not enabled");
         return GoalCompletionGateOutcome::VerificationUnavailable;
@@ -2217,6 +2222,50 @@ mod tests {
             );
             assert!(readiness_allowed_tool_result(&session, "unrelated-nonce").is_none());
         }
+    }
+
+    #[tokio::test]
+    async fn a_completion_request_drains_mail_but_not_a_stopped_feed_wake() {
+        let app = AppState::from_gcx(crate::global_context::tests::make_test_gcx().await).await;
+        let mut session = ChatSession::new("completion-wake".into());
+        session.start_stream().unwrap();
+        let wake = crate::feeds::delivery::test_wake_delivery(&session.chat_id, "gone", 1);
+        let key = wake.id.clone();
+        assert_eq!(
+            session.enqueue_delivery(wake).unwrap(),
+            DeliveryOutcome::Queued
+        );
+        let kept = PendingDelivery::with_id(
+            "kept",
+            vec![ChatMessage::new("event".into(), "ordinary delivery".into())],
+            PushMode::Append,
+            "test",
+            false,
+        );
+        assert_eq!(
+            session.enqueue_delivery(kept).unwrap(),
+            DeliveryOutcome::Queued
+        );
+        session.draft_message.take();
+        session.set_runtime_state(SessionState::Idle, None);
+        let session = Arc::new(AMutex::new(session));
+        let outcome = verify_goal_before_completion_with_request(
+            app,
+            session.clone(),
+            super::super::goal_completion::TRIGGER,
+            Some("superseded"),
+        )
+        .await;
+        assert!(matches!(outcome, GoalCompletionGateOutcome::Passthrough));
+        let session = session.lock().await;
+        assert_eq!(session.delivery_status(&key), DeliveryStatus::Failed);
+        assert_eq!(session.delivery_status("kept"), DeliveryStatus::Delivered);
+        assert!(session.delivery_wake_sources.is_empty());
+        assert_eq!(session.messages.len(), 1);
+        assert_eq!(
+            session.messages[0].content.content_text_only(),
+            "ordinary delivery"
+        );
     }
 
     #[tokio::test]

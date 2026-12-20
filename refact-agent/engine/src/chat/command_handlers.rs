@@ -1406,6 +1406,8 @@ async fn handle_abort(context: &QueueCommandContext) -> QueueCommandOutcome {
     let session_arc = context.session_arc.clone();
     let mut session = session_arc.lock().await;
     session.suppress_delivery_wakes();
+    // The registry stops under the chat's lock: a feed wake waiting on it is refused.
+    let stopped = crate::feeds::delivery::stop_task(&app, &mut session);
     session.abort_stream();
     if session.planner_paused() || session.planner_pause_pending_tools {
         session.planner_pause_pending_tools = false;
@@ -1431,6 +1433,7 @@ async fn handle_abort(context: &QueueCommandContext) -> QueueCommandOutcome {
     }
     let goal_stopped = session.stop_goal_on_manual_abort();
     drop(session);
+    crate::feeds::delivery::finish_stop_task(&app, stopped).await;
     leave_attention_questions(&app, attention_questions);
     if goal_stopped
         || questions_cancelled
@@ -1896,6 +1899,9 @@ async fn handle_regenerate(
                 .as_ref()
                 .is_some_and(|r| r.holds_goal())
         {
+            // Not a stop: queued feed wakes leave their items as passive context instead of
+            // being cancelled along with the other deliveries' wakes.
+            crate::feeds::delivery::demote_wakes(&app, &mut session);
             session.suppress_delivery_wakes();
             return QueueCommandOutcome::Continue;
         }

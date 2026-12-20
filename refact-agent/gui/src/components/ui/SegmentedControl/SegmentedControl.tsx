@@ -2,6 +2,7 @@ import React from "react";
 import classNames from "classnames";
 
 import { Icon } from "../Icon";
+import { Tooltip } from "../Tooltip";
 import styles from "./SegmentedControl.module.css";
 
 export interface SegmentedControlOption {
@@ -10,6 +11,7 @@ export interface SegmentedControlOption {
   disabled?: boolean;
   iconOnly?: boolean;
   ariaLabel?: string;
+  tooltip?: string;
 }
 
 export interface SegmentedControlProps
@@ -89,7 +91,7 @@ export function SegmentedControl({
       {options.map((option) => {
         const iconOnly = option.iconOnly ?? isIconOnlyLabel(option.label);
 
-        return (
+        const segment = (
           <label key={option.value} className={styles.segment}>
             <input
               aria-label={
@@ -111,6 +113,13 @@ export function SegmentedControl({
               <span className={styles.content}>{option.label}</span>
             </span>
           </label>
+        );
+        return option.tooltip ? (
+          <Tooltip key={option.value} content={option.tooltip}>
+            {segment}
+          </Tooltip>
+        ) : (
+          segment
         );
       })}
     </div>

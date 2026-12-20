@@ -2404,6 +2404,9 @@ impl ChatSession {
     }
 
     pub fn suppress_delivery_wakes(&mut self) {
+        // A stop cancels queued feed wakes outright: they never land as ordinary rows that could
+        // interrupt a wait or ask for an answer, and their keys are never admitted again.
+        crate::feeds::delivery::withdraw_wakes(self, None);
         self.clear_delivery_wake_sources();
         for delivery in self
             .pending_deliveries
@@ -3357,7 +3360,9 @@ impl ChatSession {
         }
         if !matches!(
             &event,
-            ChatEvent::StreamDelta { .. } | ChatEvent::TurnProgressUpdated { .. }
+            ChatEvent::StreamDelta { .. }
+                | ChatEvent::TurnProgressUpdated { .. }
+                | ChatEvent::FeedUpdated { .. }
         ) {
             self.publish_work_metadata();
         }
@@ -4091,7 +4096,9 @@ impl ChatSession {
                 .iter()
                 .chain(&self.runner_pending_deliveries)
             {
+                // Passive feed context waits for a request that was already planned.
                 if delivery.source == super::delivery::VOICE_TRANSCRIPT
+                    || delivery.source == crate::feeds::delivery::CONTEXT_SOURCE
                     || (delivery.source == "tool.wait" && delivery.after_tool_call_id.is_some())
                 {
                     continue;
@@ -4743,6 +4750,55 @@ impl ChatSession {
         self.pending_deliveries.remove(index);
         self.delivery_capacity.notify_waiters();
         self.record_dropped_delivery(id.to_string(), DeliveryStatus::Failed);
+        self.emit_queue_update();
+        self.mark_persisted_runtime_changed();
+        true
+    }
+
+    /// Removes the still-pending deliveries `withdraw` picks without landing them: their producer
+    /// cancelled them before any boundary read them (feed wakes on a stop). They stay known as
+    /// failed, so the same id is never admitted again. Returns them in queue order.
+    pub(crate) fn withdraw_pending_deliveries(
+        &mut self,
+        mut withdraw: impl FnMut(&PendingDelivery) -> bool,
+    ) -> Vec<PendingDelivery> {
+        let (withdrawn, kept): (Vec<_>, Vec<_>) = std::mem::take(&mut self.pending_deliveries)
+            .into_iter()
+            .partition(|delivery| withdraw(delivery));
+        self.pending_deliveries = kept.into();
+        if withdrawn.is_empty() {
+            return withdrawn;
+        }
+        self.delivery_capacity.notify_waiters();
+        for delivery in &withdrawn {
+            self.record_dropped_delivery(delivery.id.clone(), DeliveryStatus::Failed);
+        }
+        self.emit_queue_update();
+        self.mark_persisted_runtime_changed();
+        withdrawn
+    }
+
+    /// Replaces the messages of delivery `id` while it is still pending: a newer revision of
+    /// content nothing has read yet. False once it landed, left the queue, or without messages.
+    pub(crate) fn refresh_pending_delivery(
+        &mut self,
+        id: &str,
+        messages: Vec<ChatMessage>,
+    ) -> bool {
+        if messages.is_empty() {
+            return false;
+        }
+        let Some(delivery) = self
+            .pending_deliveries
+            .iter_mut()
+            .find(|delivery| delivery.id == id)
+        else {
+            return false;
+        };
+        delivery.messages = messages;
+        for message in &mut delivery.messages {
+            super::tools::redact_tool_message_urls(message);
+        }
         self.emit_queue_update();
         self.mark_persisted_runtime_changed();
         true
@@ -13511,5 +13567,128 @@ mod archival_mutation_tests {
             session.goal.as_ref().unwrap().transferred_to.as_deref(),
             Some("target")
         );
+    }
+}
+
+#[cfg(test)]
+mod feed_delivery_queue_tests {
+    use super::*;
+    use crate::feeds::delivery::{CONTEXT_SOURCE, WAKE_SOURCE};
+
+    fn pending(id: &str, source: &str, wake: bool) -> PendingDelivery {
+        PendingDelivery::with_id(
+            id,
+            vec![ChatMessage::new("user".into(), id.into())],
+            PushMode::Append,
+            source,
+            wake,
+        )
+    }
+
+    fn queue(session: &ChatSession) -> Vec<(&str, &str, bool)> {
+        session
+            .pending_deliveries
+            .iter()
+            .map(|delivery| {
+                (
+                    delivery.id.as_str(),
+                    delivery.source.as_str(),
+                    delivery.wake,
+                )
+            })
+            .collect()
+    }
+
+    #[tokio::test]
+    async fn withdrawn_deliveries_leave_the_queue_but_stay_known() {
+        let mut session = ChatSession::new("feed-queue".into());
+        session.start_stream().unwrap();
+        let queued = DeliveryOutcome::Queued;
+        assert_eq!(
+            session
+                .enqueue_delivery(pending("plain", "test", true))
+                .unwrap(),
+            queued
+        );
+        let wake = pending("feed:f1:1", WAKE_SOURCE, true);
+        assert_eq!(session.enqueue_delivery(wake).unwrap(), queued);
+
+        let withdrawn =
+            session.withdraw_pending_deliveries(|delivery| delivery.source == WAKE_SOURCE);
+        assert_eq!(withdrawn.len(), 1);
+        assert_eq!(withdrawn[0].id, "feed:f1:1");
+        assert_eq!(queue(&session), vec![("plain", "test", true)]);
+        assert_eq!(session.delivery_status("feed:f1:1"), DeliveryStatus::Failed);
+        let again = pending("feed:f1:1", WAKE_SOURCE, true);
+        assert_eq!(
+            session.enqueue_delivery(again).unwrap(),
+            DeliveryOutcome::Duplicate,
+            "a withdrawn delivery is never admitted again"
+        );
+        assert!(session.withdraw_pending_deliveries(|_| false).is_empty());
+    }
+
+    #[tokio::test]
+    async fn only_a_still_pending_delivery_is_refreshed() {
+        let mut session = ChatSession::new("feed-refresh".into());
+        session.start_stream().unwrap();
+        session
+            .enqueue_delivery(pending("feed:f1:2", WAKE_SOURCE, true))
+            .unwrap();
+        let newer = vec![ChatMessage::new("event".into(), "newer".into())];
+        assert!(session.refresh_pending_delivery("feed:f1:2", newer.clone()));
+        assert_eq!(
+            session.pending_deliveries[0].messages[0]
+                .content
+                .content_text_only(),
+            "newer"
+        );
+        assert_eq!(queue(&session), vec![("feed:f1:2", WAKE_SOURCE, true)]);
+        assert!(!session.refresh_pending_delivery("missing", newer));
+        assert!(!session.refresh_pending_delivery("feed:f1:2", vec![]));
+    }
+
+    #[tokio::test]
+    async fn queued_feed_context_never_interrupts_a_wait() {
+        let mut session = ChatSession::new("feed-wait".into());
+        session.start_stream().unwrap();
+        session.interruptible_waits = 1;
+        let context = pending("context", CONTEXT_SOURCE, false);
+        assert_eq!(
+            session.enqueue_delivery(context).unwrap(),
+            DeliveryOutcome::Queued
+        );
+        assert!(
+            !session.wait_interrupt_flag.load(Ordering::SeqCst),
+            "passive context waits for a planned request"
+        );
+        let ordinary = pending("ordinary", "test", false);
+        assert_eq!(
+            session.enqueue_delivery(ordinary).unwrap(),
+            DeliveryOutcome::Queued
+        );
+        assert!(
+            session.wait_interrupt_flag.load(Ordering::SeqCst),
+            "an ordinary delivery still interrupts it"
+        );
+    }
+
+    #[tokio::test]
+    async fn suppressing_wakes_cancels_a_pending_feed_wake_outright() {
+        let mut session = ChatSession::new("feed-stop".into());
+        session.start_stream().unwrap();
+        session
+            .enqueue_delivery(pending("feed:f1:3", WAKE_SOURCE, true))
+            .unwrap();
+        session
+            .enqueue_delivery(pending("other", "test", true))
+            .unwrap();
+        session.suppress_delivery_wakes();
+        assert_eq!(
+            queue(&session),
+            vec![("other", "test", false)],
+            "the feed wake is gone, not turned into an ordinary row"
+        );
+        assert_eq!(session.delivery_status("feed:f1:3"), DeliveryStatus::Failed);
     }
 }

@@ -635,6 +635,7 @@ fn convert_anthropic_history(
                 let Some(raw_text) = raw_text else {
                     continue;
                 };
+                let images = feed_event_image_blocks(msg, wire_images);
                 let text = match instruction_sanitizer {
                     Some(f)
                         if role == "cd_instruction"
@@ -650,17 +651,19 @@ fn convert_anthropic_history(
                 };
                 if append_only {
                     flush_tool_results(&mut result, &mut pending_tool_results);
-                    result
-                        .push(json!({"role": "user", "content": [{"type": "text", "text": text}]}));
+                    let content = [vec![json!({"type": "text", "text": text})], images].concat();
+                    result.push(json!({"role": "user", "content": content}));
                 } else if !pending_tool_results.is_empty() {
                     // Keep supplemental context/events with the pending tool-result turn.
                     // Delaying them until a later assistant turn rewrites Anthropic message
                     // positions and can invalidate prompt-cache prefix comparisons.
                     pending_tool_results.push(json!({"type": "text", "text": text}));
+                    pending_tool_results.extend(images);
                 } else {
                     pending_context_text.push(PendingText {
                         text,
                         is_event: is_event_role(role),
+                        images,
                     });
                 }
             }
@@ -674,7 +677,7 @@ fn convert_anthropic_history(
                 } else if msg.role == "user" && !pending_context_text.is_empty() {
                     flush_tool_results(&mut result, &mut pending_tool_results);
                     for pending in pending_context_text.drain(..) {
-                        content.push(json!({"type": "text", "text": pending.text}));
+                        content.extend(pending.into_blocks());
                     }
                 } else if msg.role == "user" && !pending_tool_results.is_empty() {
                     content.extend(drain_tool_results_ordered(&mut pending_tool_results));
@@ -687,6 +690,8 @@ fn convert_anthropic_history(
                     }
                     flush_tool_results(&mut result, &mut pending_tool_results);
                 }
+                // Feed event images merged from the pending turn were already recorded.
+                let merged_images = content.iter().filter(|b| b["type"] == "image").count();
                 if msg.role == "assistant" {
                     let has_stream_text = msg
                         .extra
@@ -909,7 +914,8 @@ fn convert_anthropic_history(
                     content.extend(msg_content_to_anthropic(msg));
                 }
                 let content = sanitize_anthropic_content(content);
-                wire_images.record(msg, content.iter().filter(|b| b["type"] == "image").count());
+                let images = content.iter().filter(|b| b["type"] == "image").count();
+                wire_images.record(msg, images - merged_images);
                 result.push(json!({"role": msg.role, "content": content}));
             }
             "tool" | "diff" => {
@@ -963,7 +969,7 @@ fn convert_anthropic_history(
             flush_pending_context_text(&mut result, &mut pending_context_text);
         } else {
             for pending in pending_context_text.drain(..) {
-                pending_tool_results.push(json!({"type": "text", "text": pending.text}));
+                pending_tool_results.extend(pending.into_blocks());
             }
         }
     }
@@ -1196,7 +1202,7 @@ fn flush_pending_context_text(result: &mut Vec<Value>, pending: &mut Vec<Pending
     }
     let content: Vec<Value> = pending
         .drain(..)
-        .map(|pending| json!({"type": "text", "text": pending.text}))
+        .flat_map(PendingText::into_blocks)
         .collect();
     result.push(json!({"role": "user", "content": content}));
 }
@@ -1204,6 +1210,38 @@ fn flush_pending_context_text(result: &mut Vec<Value>, pending: &mut Vec<Pending
 struct PendingText {
     text: String,
     is_event: bool,
+    /// Typed image blocks of a feed event, emitted right after its text.
+    images: Vec<Value>,
+}
+
+impl PendingText {
+    fn into_blocks(self) -> Vec<Value> {
+        [
+            vec![json!({"type": "text", "text": self.text})],
+            self.images,
+        ]
+        .concat()
+    }
+}
+
+/// Typed base64 `image` blocks for a feed event's images, recorded in wire order.
+fn feed_event_image_blocks(
+    msg: &refact_core::chat_types::ChatMessage,
+    wire_images: &mut crate::adapter::WireImages,
+) -> Vec<Value> {
+    let images = super::render_extra::feed_event_images(msg);
+    if !images.is_empty() {
+        wire_images.record(msg, images.len());
+    }
+    images
+        .into_iter()
+        .map(|el| {
+            json!({
+                "type": "image",
+                "source": {"type": "base64", "media_type": el.m_type, "data": el.m_content}
+            })
+        })
+        .collect()
 }
 
 /// Anthropic rejects `{"type":"text","text":""}` content blocks with 400 Bad Request.
@@ -1784,6 +1822,183 @@ mod tests {
             eof_is_done: false,
             native_web_search_enabled: false,
             supports_cache_control: true,
+        }
+    }
+
+    mod feed_media {
+        use super::*;
+        use crate::adapter::WireImages;
+        use crate::adapters::render_extra::feed_fixtures::*;
+        use crate::adapters::render_extra::render_event_message;
+        use crate::canonical::AttachmentImage;
+        use refact_core::chat_types::MultimodalElement;
+
+        fn history() -> Vec<ChatMessage> {
+            serde_json::from_value(json!([
+                {"role":"system", "content":"Be brief"},
+                {"role":"user", "content":"Watch checkout"},
+                {"role":"assistant", "content":"", "tool_calls":[
+                    {"id":"call_py", "type":"function", "function":{"name":"python", "arguments":"{}"}}
+                ]},
+                {"role":"tool", "content":"Feed s7 registered", "tool_call_id":"call_py"}
+            ]))
+            .unwrap()
+        }
+
+        fn wire(messages: Vec<ChatMessage>, append_only: bool) -> Value {
+            let mut request = LlmRequest::new("claude-3-sonnet".into(), messages);
+            request.append_only_history = append_only;
+            AnthropicAdapter
+                .build_http(&request, &settings())
+                .unwrap()
+                .body
+        }
+
+        fn feed_blocks(envelope: &str) -> Vec<Value> {
+            vec![
+                json!({"type":"text", "text":envelope}),
+                json!({"type":"image", "source":{"type":"base64", "media_type":"image/png", "data":STILL}}),
+                json!({"type":"image", "source":{"type":"base64", "media_type":"image/jpeg", "data":CROP}}),
+            ]
+        }
+
+        fn tool_result() -> Value {
+            json!({"type":"tool_result", "tool_use_id":"call_py", "content":"Feed s7 registered"})
+        }
+
+        #[test]
+        fn feed_images_join_the_tool_result_turn_after_its_tool_results() {
+            let feed = feed_wake_with_images();
+            let envelope = render_event_message(&feed);
+            let mut messages = history();
+            messages.push(feed);
+            let body = wire(messages, false);
+            let wire = body["messages"].as_array().unwrap();
+            assert_eq!(wire.len(), 3);
+            assert_eq!(wire[1]["role"], "assistant");
+            assert_eq!(
+                wire[1]["content"].as_array().unwrap().last().unwrap()["type"],
+                "tool_use"
+            );
+            let mut expected = vec![tool_result()];
+            expected.extend(feed_blocks(&envelope));
+            assert_eq!(wire[2], json!({"role":"user", "content":expected}));
+            assert_eq!(occurrences(&body, STILL), 1);
+            assert_eq!(occurrences(&body, CROP), 1);
+        }
+
+        #[test]
+        fn feed_images_precede_the_next_user_text_in_one_turn() {
+            let feed = feed_wake_with_images();
+            let envelope = render_event_message(&feed);
+            let body = wire(
+                vec![
+                    ChatMessage::new("user".into(), "Watch checkout".into()),
+                    ChatMessage::new("assistant".into(), "Watching".into()),
+                    feed,
+                    ChatMessage::new("user".into(), "What happened?".into()),
+                ],
+                false,
+            );
+            let mut expected = feed_blocks(&envelope);
+            expected.push(json!({"type":"text", "text":"What happened?"}));
+            assert_eq!(body["messages"].as_array().unwrap().len(), 3);
+            assert_eq!(
+                body["messages"][2],
+                json!({"role":"user", "content":expected})
+            );
+        }
+
+        #[test]
+        fn append_only_feed_event_adds_one_turn_and_keeps_the_sent_prefix() {
+            let feed = feed_wake_with_images();
+            let envelope = render_event_message(&feed);
+            let prior = wire(history(), true)["messages"]
+                .as_array()
+                .unwrap()
+                .clone();
+            assert_eq!(prior.last().unwrap()["content"], json!([tool_result()]));
+            let mut messages = history();
+            messages.push(feed);
+            let body = wire(messages, true);
+            let wire = body["messages"].as_array().unwrap();
+            assert_eq!(wire.len(), prior.len() + 1);
+            assert_eq!(wire[..prior.len()], prior[..]);
+            assert_eq!(
+                wire[prior.len()],
+                json!({"role":"user", "content":feed_blocks(&envelope)})
+            );
+        }
+
+        #[test]
+        fn ordinary_malformed_and_text_only_events_stay_text_only() {
+            let image = [("image/png", STILL)];
+            for event in [
+                feed_event("tool.set_plan", None, &image),
+                feed_event("feeds.wake", Some("context"), &image),
+                feed_event("feeds.context", Some("context"), &[]),
+            ] {
+                let envelope = render_event_message(&event);
+                for append_only in [false, true] {
+                    let messages = vec![
+                        ChatMessage::new("user".into(), "Watch".into()),
+                        ChatMessage::new("assistant".into(), "Watching".into()),
+                        event.clone(),
+                    ];
+                    let body = wire(messages, append_only);
+                    assert_eq!(
+                        body["messages"][2],
+                        json!({"role":"user", "content":[{"type":"text", "text":envelope}]})
+                    );
+                    assert_eq!(occurrences(&body, STILL), 0);
+                }
+            }
+        }
+
+        #[test]
+        fn merged_feed_images_keep_the_user_attachment_on_its_wire_occurrence() {
+            let mut user = ChatMessage::new("user".into(), String::new());
+            user.message_id = "with-attachment".into();
+            user.content = ChatContent::Multimodal(vec![
+                MultimodalElement {
+                    m_type: "text".into(),
+                    m_content: "Compare with this".into(),
+                },
+                MultimodalElement {
+                    m_type: "image/png".into(),
+                    m_content: "dXNlci1hdHRhY2htZW50".into(),
+                },
+            ]);
+            let mut request = LlmRequest::new(
+                "claude-3-sonnet".into(),
+                vec![
+                    ChatMessage::new("user".into(), "Watch".into()),
+                    ChatMessage::new("assistant".into(), "Watching".into()),
+                    feed_wake_with_images(),
+                    user,
+                ],
+            );
+            let attachment = AttachmentImage {
+                digest: [7; 32],
+                message_id: "with-attachment".into(),
+                slot: Some(0),
+                may_upload: true,
+            };
+            request
+                .attachment_images
+                .insert("with-attachment".into(), vec![attachment.clone()]);
+            let mut images = WireImages::take_from(&mut request);
+            let http = AnthropicAdapter
+                .build_http_with_images(&request, &settings(), &mut images)
+                .unwrap();
+            let content = http.body["messages"][2]["content"].as_array().unwrap();
+            assert_eq!(content.len(), 5);
+            assert_eq!(content[4]["source"]["data"], "dXNlci1hdHRhY2htZW50");
+            // Feed images merged into this turn are occurrences 0 and 1 and are counted once.
+            assert_eq!(
+                images.attachments,
+                std::collections::HashMap::from([(2, attachment)])
+            );
         }
     }
 

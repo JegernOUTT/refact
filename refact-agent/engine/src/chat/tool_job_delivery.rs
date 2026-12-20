@@ -3901,6 +3901,91 @@ pub(crate) mod tests {
             .collect()
     }
 
+    #[tokio::test(flavor = "current_thread")]
+    async fn detached_python_feeds_wait_for_the_result_and_do_not_wake_a_second_time() {
+        use crate::feeds::delivery::{is_feed_context, take_context_for_session};
+        use serde_json::json;
+        let chat = "python-feed-job";
+        let (_temp, app, session) = fresh_call_fixture(chat).await;
+        let runtime = app.runtime.tool_jobs.clone();
+        let binding = crate::tool_jobs::JobBinding {
+            tool_name: "python".into(),
+            ..cat_binding(chat, "python-1")
+        };
+        let producer = app.clone();
+        let receipt = runtime
+            .submit_background(binding, |_| async move {
+                let feeds = &producer.runtime.feeds;
+                let channel = feeds
+                    .execute(&producer, chat, "run", "channel", json!({"name":"ci"}))
+                    .await
+                    .unwrap();
+                feeds
+                    .execute(
+                        &producer,
+                        chat,
+                        "run",
+                        "subscribe",
+                        json!({"sources":[channel["descriptor"]],"model":"wake","max_events":1}),
+                    )
+                    .await
+                    .unwrap();
+                feeds
+                    .execute(
+                        &producer,
+                        chat,
+                        "run",
+                        "emit",
+                        json!({"channel":"ci", "summary":"checkout failed"}),
+                    )
+                    .await
+                    .unwrap();
+                feeds.end_run(chat, "run");
+                (JobStatus::Succeeded, tool_output("started watching"))
+            })
+            .await
+            .unwrap();
+        let snapshot = runtime.wait_terminal(chat, &receipt.job_id).await.unwrap();
+        assert_eq!(snapshot.status, JobStatus::Succeeded);
+        runtime.result_landed(chat, &receipt.job_id, snapshot.revision + 1);
+        {
+            let mut live = session.lock().await;
+            live.queue_processor_running
+                .store(true, std::sync::atomic::Ordering::SeqCst);
+            add_call_and_receipt(&mut live, &receipt);
+            assert!(take_context_for_session(&app, &mut live).is_empty());
+            assert!(live.delivery_wake_sources.is_empty());
+            assert_eq!(
+                app.runtime.feeds.list_json(chat, 0, false)[0]["wake_held"],
+                1
+            );
+        }
+        ensure_bridge(&app);
+        wait_for_ack(&app, chat, &receipt.job_id).await;
+        let mut live = session.lock().await;
+        assert_eq!(
+            landed_text(&live, &receipt.job_id),
+            ["event: started watching"]
+        );
+        let context = take_context_for_session(&app, &mut live);
+        assert_eq!(context.len(), 1);
+        assert!(is_feed_context(&context[0]));
+        assert!(context[0]
+            .content
+            .content_text_only()
+            .contains("checkout failed"));
+        assert!(!live
+            .messages
+            .iter()
+            .any(crate::feeds::delivery::is_feed_message));
+        assert!(live.pending_deliveries.is_empty());
+        runtime.result_landed(chat, &receipt.job_id, snapshot.revision);
+        assert!(take_context_for_session(&app, &mut live).is_empty());
+        drop(live);
+        app.runtime.feeds.end_chat(chat);
+        runtime.shutdown().await;
+    }
+
     /// Stop drops the inline claim, so the still-running job detaches, and the call is
     /// closed as interrupted. The late result lands once, as an event.
     #[tokio::test(flavor = "current_thread")]
@@ -8149,6 +8234,11 @@ pub(crate) async fn settle_runner_landed_envelopes(
                 .pending_deliveries
                 .retain(|pending| pending.id != envelope.id);
             session.delivered_delivery_ids.insert(envelope.id.clone());
+            app.runtime.tool_jobs.result_landed(
+                &reference.chat_id,
+                &reference.job_id,
+                reference.revision,
+            );
             settled.push(reference.clone());
         }
         if !settled.is_empty() {
@@ -8587,6 +8677,9 @@ async fn land_deferred_job_into(
         // Handed to the runner: nothing is settled or acknowledged before its commit.
         return Reconcile::None;
     }
+    app.runtime
+        .tool_jobs
+        .result_landed(&reference.chat_id, &reference.job_id, reference.revision);
     session.emit_queue_update();
     session.mark_persisted_runtime_changed();
     let source_root = crate::coordination::scope::session_source_root(&session);

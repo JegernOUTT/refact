@@ -266,6 +266,64 @@ struct RunCleanup {
     goal_execution: Option<Arc<crate::chat::goal_execution::GoalExecution>>,
     armed: bool,
 }
+/// Releases what the built-in namespaces hold for a run once its calls are over: held desktop
+/// input first, then the run's feeds and workflow progress, telling the chat when progress
+/// ended.
+async fn release_run_resources(app: &AppState, chat: &str, run: &str, abandoned: bool) {
+    refact_lsp::desktop::semantic::release_held(&app.runtime.desktop, chat).await;
+    if abandoned {
+        app.runtime.feeds.abandon_run(chat, run);
+    } else {
+        app.runtime.feeds.end_run(chat, run);
+    }
+    if app.runtime.automation.end_run(chat, run) {
+        refact_lsp::automation::notify(app, chat).await;
+    }
+}
+/// [`release_run_resources`] once: after the run's nested calls finished or were cancelled, at
+/// the latest when the run is dropped.
+struct RunResources {
+    app: AppState,
+    chat: String,
+    run: String,
+    open: bool,
+    lease: Option<crate::python_tool::registry::SessionLease>,
+    pending: HashMap<u32, tokio::task::JoinHandle<crate::python_tool::NestedOutcome>>,
+}
+impl RunResources {
+    async fn release(&mut self) {
+        if self.open {
+            release_run_resources(&self.app, &self.chat, &self.run, false).await;
+            self.open = false;
+        }
+    }
+}
+impl Drop for RunResources {
+    fn drop(&mut self) {
+        if !std::mem::take(&mut self.open) {
+            return;
+        }
+        let (app, chat, run) = (self.app.clone(), self.chat.clone(), self.run.clone());
+        if let Ok(handle) = tokio::runtime::Handle::try_current() {
+            let lease = self.lease.take();
+            let pending = std::mem::take(&mut self.pending);
+            self.app
+                .runtime
+                .automation
+                .track_cleanup(handle.spawn(async move {
+                    for task in pending.into_values() {
+                        tokio::select! {
+                            _ = task => {},
+                            _ = app.gcx.shutdown.cancelled() => break,
+                            _ = app.runtime.tool_jobs.scopes.shutdown_requested() => break,
+                        }
+                    }
+                    release_run_resources(&app, &chat, &run, true).await;
+                    drop(lease);
+                }));
+        }
+    }
+}
 impl RunCleanup {
     async fn finish(&mut self) {
         if !self.armed {
@@ -313,19 +371,23 @@ impl Drop for RunCleanup {
         let run = self.run.clone();
         let goal_execution = self.goal_execution.clone();
         if let Ok(handle) = tokio::runtime::Handle::try_current() {
-            handle.spawn(async move {
-                let cleanup = |session: &mut crate::chat::types::ChatSession| {
-                    session
-                        .runtime
-                        .python_runs
-                        .retain(|item| item.run_id != run);
-                };
-                if let Some(pin) = goal_execution {
-                    let _ = pin.with_owner_cleanup(&app, cleanup).await;
-                } else if let Some(session) = app.chat.sessions.read().await.get(&chat).cloned() {
-                    cleanup(&mut *session.lock().await);
-                }
-            });
+            self.app
+                .runtime
+                .automation
+                .track_cleanup(handle.spawn(async move {
+                    let cleanup = |session: &mut crate::chat::types::ChatSession| {
+                        session
+                            .runtime
+                            .python_runs
+                            .retain(|item| item.run_id != run);
+                    };
+                    if let Some(pin) = goal_execution {
+                        let _ = pin.with_owner_cleanup(&app, cleanup).await;
+                    } else if let Some(session) = app.chat.sessions.read().await.get(&chat).cloned()
+                    {
+                        cleanup(&mut *session.lock().await);
+                    }
+                }));
         }
     }
 }
@@ -534,11 +596,19 @@ impl ExecutePython for ToolPython {
             crate::python_tool::catalog_binding::BindOptions::for_run(app.gcx.clone(), &settings)
                 .await;
         options.llm &= llm_allowed;
+        let tools_restricted =
+            crate::tools::tools_list::python_engine_hidden_with(&app, &chat, &allowed_tools).await;
         options.engine &= child_ceiling
             .as_ref()
             .is_none_or(|policy| matches!(policy, crate::subchat::ToolsPolicy::All))
-            && !crate::tools::tools_list::python_engine_hidden_with(&app, &chat, &allowed_tools)
-                .await;
+            && !tools_restricted;
+        // `desktop` and `feeds` need an unrestricted chat, as `engine()` does.
+        let facades_allowed = !tools_restricted
+            && crate::python_tool::catalog_binding::facades_allowed(
+                &thread,
+                &allowed_tools,
+                child_ceiling.as_ref(),
+            );
         let skill_tools = if pure {
             crate::python_tool::skill_tools::RunSkillTools::default()
         } else {
@@ -598,6 +668,9 @@ impl ExecutePython for ToolPython {
                 }
                 _ => true,
             });
+        // Built-in namespaces follow the final offer: `browser` the visible `chrome` function,
+        // `desktop` and `feeds` an unrestricted chat.
+        effective.python.bind_facade_helpers(facades_allowed);
         let catalog = if pure {
             effective.python.clone()
         } else {
@@ -614,10 +687,23 @@ impl ExecutePython for ToolPython {
             });
             skill_tools.project_catalog(&mut effective.python);
             skill_tools.project_catalog(&mut catalog);
+            // Bind exactly the namespace host calls discovery offers; dispatch checks them here.
+            catalog
+                .helpers
+                .retain(|function| !refact_python_catalog::is_facade_helper(&function.py_name));
+            catalog.helpers.extend(
+                effective
+                    .python
+                    .helpers
+                    .iter()
+                    .filter(|function| refact_python_catalog::is_facade_helper(&function.py_name))
+                    .cloned(),
+            );
             catalog
         };
         let inventory = effective.inventory();
         let discovery_catalog = effective.python;
+        let facade_roots = discovery_catalog.facade_roots();
         let catalog = Arc::new(catalog);
         let engine_state = catalog
             .resolve(refact_python_catalog::ENGINE_HELPER)
@@ -704,6 +790,15 @@ impl ExecutePython for ToolPython {
             goal_execution: goal_execution.clone(),
             armed: true,
         };
+        let mut resources = RunResources {
+            app: app.clone(),
+            chat: chat.clone(),
+            run: run.clone(),
+            open: true,
+            lease: Some(lease),
+            pending: HashMap::new(),
+        };
+        let lease = resources.lease.as_mut().expect("run owns its lease");
         let (updates, mut updates_rx) = tokio::sync::mpsc::unbounded_channel();
         let progress = Arc::new(Progress {
             app: app.clone(),
@@ -833,6 +928,12 @@ impl ExecutePython for ToolPython {
                 kind: GlobalKind::Json(value),
             });
         }
+        if !facade_roots.is_empty() {
+            globals.push(GlobalBinding {
+                name: refact_python_kernel::kernel::FACADES_GLOBAL.into(),
+                kind: GlobalKind::Json(json!(facade_roots)),
+            });
+        }
         let env = if pure {
             Default::default()
         } else {
@@ -900,8 +1001,7 @@ impl ExecutePython for ToolPython {
         if FAIL_AFTER_FEED.try_with(|fail| *fail).unwrap_or(false) {
             return Err("injected failure after Feed".into());
         }
-        let mut pending: HashMap<u32, tokio::task::JoinHandle<crate::python_tool::NestedOutcome>> =
-            HashMap::new();
+        let pending = &mut resources.pending;
         let mut seq = 0u32;
         let mut stdout = String::new();
         let mut stdout_update = String::new();
@@ -1414,10 +1514,10 @@ impl ExecutePython for ToolPython {
         let warning = tokio::time::sleep(Duration::from_secs(5));
         tokio::pin!(warning);
         let mut warned = false;
-        for (_, mut handle) in pending {
+        while let Some((&call_id, handle)) = pending.iter_mut().next() {
             loop {
                 tokio::select! {
-                    _ = &mut handle => break,
+                    _ = &mut *handle => break,
                     _ = app.gcx.shutdown.cancelled() => break,
                     _ = app.runtime.tool_jobs.scopes.shutdown_requested() => break,
                     _ = &mut warning, if !warned => {
@@ -1427,7 +1527,10 @@ impl ExecutePython for ToolPython {
                     }
                 }
             }
+            pending.remove(&call_id);
         }
+        resources.release().await;
+        let mut lease = resources.lease.take().expect("run owns its lease");
         let CallLog {
             preview: mut calls,
             counts,
@@ -1877,7 +1980,11 @@ fn sync_helper(
             Some(Value::String(catalog.help_index(usize::MAX)))
         }
         "help" => arg
-            .and_then(|name| catalog.help_text(name))
+            .and_then(|name| {
+                // The namespaces' docs live in their embedded files; only offered ones answer.
+                refact_python_kernel::kernel::facade_help(&catalog.facade_roots(), name)
+                    .or_else(|| catalog.help_text(name))
+            })
             .map(Value::String),
         "host_path" => arg.map(|p| {
             json!(refact_python_kernel::hostfs::host_path(

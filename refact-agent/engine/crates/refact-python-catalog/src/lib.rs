@@ -14,6 +14,49 @@ pub const SKILL_INSPECT: &str = "skill_inspect";
 pub const SKILL_ENABLE: &str = "skill_enable";
 pub const SKILL_TOOL_SEARCH: &str = "skill_tool_search";
 pub const SKILL_TOOL_CALL: &str = "skill_tool_call";
+/// Built-in Python namespaces, in the order the kernel loads them. They are Python objects,
+/// not bound functions: discovery lists them, and their host calls stay private.
+pub const FACADE_ROOTS: &[&str] = &["browser", "desktop", "feeds"];
+/// The tool behind `browser`: the namespace is offered exactly when this function is.
+pub const BROWSER_TOOL: &str = "chrome";
+/// Private async host call behind `desktop`: `_refact_desktop(op=..., args={...})`.
+pub const DESKTOP_HOST: &str = "_refact_desktop";
+/// Private async host call behind `feeds`: `_refact_feeds(op=..., args={...})`.
+pub const FEEDS_HOST: &str = "_refact_feeds";
+/// Private async host call the namespaces show media with: `_refact_show(mime=..., data=...)`.
+pub const SHOW_HOST: &str = "_refact_show";
+/// Whether `name` is a private host call of the built-in namespaces: bound and dispatched,
+/// never listed by `tools()`, `help()` or the description.
+pub fn is_facade_helper(name: &str) -> bool {
+    matches!(name, DESKTOP_HOST | FEEDS_HOST | SHOW_HOST)
+}
+fn facade_summary(root: &str) -> &'static str {
+    match root {
+        "browser" => {
+            "Chrome tabs as Python objects: open pages, find elements, act, read and wait."
+        }
+        "desktop" => {
+            "This chat's user-started desktop as Python objects: windows, controls, input."
+        }
+        _ => "Live subscriptions to browser, desktop, process and timer events for this chat.",
+    }
+}
+fn facade_helper(
+    name: &str,
+    description: &str,
+    properties: Value,
+    required: Value,
+) -> CatalogFunction {
+    CatalogFunction {
+        py_name: name.into(),
+        tool_name: name.into(),
+        summary: description.into(),
+        description: description.into(),
+        input_schema: json!({"type":"object","additionalProperties":false,"properties":properties,"required":required}),
+        output_schema: None,
+        is_async: true,
+    }
+}
 /// Tools excluded from generic Python bindings, in native declaration order.
 pub const NATIVE_ONLY_TOOLS: &[&str] = &[
     PYTHON_TOOL_NAME,
@@ -183,6 +226,69 @@ impl PythonCatalog {
             .find(|f| f.py_name == py_name)
     }
 
+    /// The built-in namespaces this catalog offers, in load order: `browser` with the `chrome`
+    /// function, `desktop` and `feeds` with their private host calls.
+    pub fn facade_roots(&self) -> Vec<&'static str> {
+        let helper = |name: &str| self.helpers.iter().any(|f| f.py_name == name);
+        let mut roots = Vec::new();
+        if self
+            .functions
+            .iter()
+            .any(|f| f.py_name == BROWSER_TOOL && f.tool_name == BROWSER_TOOL)
+        {
+            roots.push(FACADE_ROOTS[0]);
+        }
+        if helper(DESKTOP_HOST) {
+            roots.push(FACADE_ROOTS[1]);
+        }
+        if helper(FEEDS_HOST) {
+            roots.push(FACADE_ROOTS[2]);
+        }
+        roots
+    }
+
+    /// Binds the private host calls of the built-in namespaces, replacing earlier ones:
+    /// `desktop` and `feeds` when `unrestricted`, and `_refact_show` with any namespace. Call it
+    /// once the functions are final, since `browser` follows the `chrome` function.
+    pub fn bind_facade_helpers(&mut self, unrestricted: bool) {
+        self.helpers.retain(|f| !is_facade_helper(&f.py_name));
+        if unrestricted {
+            let operation = json!({"op":{"type":"string"},"args":{"type":"object"}});
+            self.helpers.push(facade_helper(
+                DESKTOP_HOST,
+                "Private host call behind the desktop namespace: one desktop operation op with JSON args.",
+                operation.clone(),
+                json!(["op"]),
+            ));
+            self.helpers.push(facade_helper(
+                FEEDS_HOST,
+                "Private host call behind the feeds namespace: one subscription operation op with JSON args.",
+                operation,
+                json!(["op"]),
+            ));
+        }
+        if !self.facade_roots().is_empty() {
+            self.helpers.push(facade_helper(
+                SHOW_HOST,
+                "Private host call that shows base64 media data of type mime in this run's output.",
+                json!({"mime":{"type":"string"},"data":{"type":"string"}}),
+                json!(["mime", "data"]),
+            ));
+        }
+    }
+
+    /// The Python names discovery shows (`tools()`, `available_tools()`): functions and helpers
+    /// without the private host calls, then the namespace roots.
+    pub fn discoverable_names(&self) -> Vec<String> {
+        self.functions
+            .iter()
+            .chain(&self.helpers)
+            .filter(|f| !is_facade_helper(&f.py_name))
+            .map(|f| f.py_name.clone())
+            .chain(self.facade_roots().into_iter().map(str::to_string))
+            .collect()
+    }
+
     fn signature(&self, name: &str) -> Option<String> {
         let f = self.resolve(name)?;
         // Use the actual positional signatures of bound helpers, not their JSON schemas.
@@ -212,6 +318,9 @@ impl PythonCatalog {
 
     /// Tier 2: full documentation by default; a trailing `?` requests only the signature.
     pub fn help_text(&self, py_name: &str) -> Option<String> {
+        if is_facade_helper(py_name.strip_suffix('?').unwrap_or(py_name)) {
+            return None;
+        }
         if let Some(name) = py_name.strip_suffix('?') {
             return self.signature(name);
         }
@@ -248,11 +357,19 @@ impl PythonCatalog {
     /// `help()` without a name: every function with its one-sentence summary, at most `max_chars`.
     pub fn help_index(&self, max_chars: usize) -> String {
         let head = "help('git?') returns a signature; help('git') returns full docs and schemas.\n";
+        let summary = |f: &CatalogFunction| format!("{}: {}\n", f.py_name, cut(&f.summary, 100));
         let entries: Vec<_> = self
             .helpers
             .iter()
-            .chain(&self.functions)
-            .map(|f| format!("{}: {}\n", f.py_name, cut(&f.summary, 100)))
+            .filter(|f| !is_facade_helper(&f.py_name))
+            .map(summary)
+            .chain(self.facade_roots().into_iter().map(|root| {
+                format!(
+                    "{root}: namespace; {} help('{root}')\n",
+                    facade_summary(root)
+                )
+            }))
+            .chain(self.functions.iter().map(summary))
             .collect();
         let mut s = head.to_string();
         for (i, entry) in entries.iter().enumerate() {
@@ -332,6 +449,85 @@ mod discovery_tests {
         assert!(c.help_text("lookup").unwrap().contains("Input schema: {"));
         assert!(c.help_text("git").unwrap().contains("Output schema:"));
         assert!(c.help_index(400).contains("help('git?')"));
+    }
+
+    fn tool(name: &str) -> ToolDesc {
+        serde_json::from_value(json!({
+            "name": name, "display_name": name, "description": format!("The {name} tool."),
+            "source": {"source_type": "builtin", "config_path": ""},
+            "input_schema": {"type": "object", "properties": {}, "required": []}
+        }))
+        .unwrap()
+    }
+    fn options() -> CatalogOptions {
+        CatalogOptions {
+            mcp_lazy: false,
+            max_chars: usize::MAX,
+            llm: false,
+            engine: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn namespaces_follow_chrome_and_their_private_host_calls() {
+        let mut c = build_catalog(&[tool("chrome"), tool("cat")], &options());
+        assert_eq!(c.facade_roots(), ["browser"]);
+        c.bind_facade_helpers(false);
+        let private: Vec<&str> = c
+            .helpers
+            .iter()
+            .map(|f| f.py_name.as_str())
+            .filter(|name| is_facade_helper(name))
+            .collect();
+        assert_eq!(private, [SHOW_HOST]);
+        c.bind_facade_helpers(true);
+        assert_eq!(c.facade_roots(), ["browser", "desktop", "feeds"]);
+        assert_eq!(
+            c.helpers
+                .iter()
+                .filter(|f| is_facade_helper(&f.py_name))
+                .count(),
+            3,
+            "rebinding replaces the earlier host calls"
+        );
+        for host in [DESKTOP_HOST, FEEDS_HOST, SHOW_HOST] {
+            let bound = c.resolve(host).expect("bound for dispatch");
+            assert!(bound.is_async);
+            assert_eq!(c.help_text(host), None);
+            assert_eq!(c.help_text(&format!("{host}?")), None);
+        }
+        let names = c.discoverable_names();
+        assert!(names.iter().any(|name| name == "cat"));
+        assert!(names.ends_with(&["browser".to_string(), "desktop".into(), "feeds".into()]));
+        assert!(!names.iter().any(|name| is_facade_helper(name)));
+        let index = c.help_index(usize::MAX);
+        assert!(index.contains("browser: namespace;"), "{index}");
+        assert!(index.contains("help('feeds')"), "{index}");
+        assert!(!index.contains("_refact"), "{index}");
+        assert!(!c.description.contains("_refact"));
+        c.functions.retain(|f| f.tool_name != BROWSER_TOOL);
+        c.bind_facade_helpers(false);
+        assert!(c.facade_roots().is_empty());
+        assert!(!c.helpers.iter().any(|f| is_facade_helper(&f.py_name)));
+    }
+
+    #[test]
+    fn namespace_names_are_never_generated_tool_bindings() {
+        let c = build_catalog(
+            &[
+                tool("browser"),
+                tool("feeds"),
+                tool("_refact_show"),
+                tool("desktop"),
+            ],
+            &options(),
+        );
+        let names: Vec<&str> = c.functions.iter().map(|f| f.py_name.as_str()).collect();
+        assert_eq!(
+            names,
+            ["_refact_show_2", "browser_2", "desktop_2", "feeds_2"]
+        );
+        assert!(c.facade_roots().is_empty());
     }
 }
 
@@ -474,6 +670,12 @@ fn reserved_names() -> BTreeSet<String> {
             "Path",
         ]
         .map(str::to_string),
+    );
+    used.extend(
+        FACADE_ROOTS
+            .iter()
+            .chain(&[DESKTOP_HOST, FEEDS_HOST, SHOW_HOST])
+            .map(|s| s.to_string()),
     );
     used
 }

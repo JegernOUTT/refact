@@ -1172,6 +1172,40 @@ impl RuntimeOwnership {
             .is_ok_and(|tabs| tabs.iter().any(|tab| Arc::ptr_eq(tab, expected)))
     }
 
+    /// Every tab of the current connection of a current-generation runtime, except the tabs
+    /// closed through the runtime. Reads neither the runtime mutex nor CDP, so observers can
+    /// follow tabs while a long browser call holds the runtime.
+    pub fn live_tabs(&self) -> Vec<Arc<headless_chrome::Tab>> {
+        if !self.is_current_generation() {
+            return Vec::new();
+        }
+        let closed = self
+            .closed_tabs
+            .lock()
+            .map(|tabs| tabs.clone())
+            .unwrap_or_default();
+        let Some((_, browser)) = self.connection.snapshot(None) else {
+            return Vec::new();
+        };
+        browser
+            .get_tabs()
+            .lock()
+            .map(|tabs| {
+                tabs.iter()
+                    .filter(|tab| !closed.contains(tab.get_target_id().as_str()))
+                    .cloned()
+                    .collect()
+            })
+            .unwrap_or_default()
+    }
+
+    /// The live tab `target_id` of the current connection, as [`Self::live_tabs`] sees it.
+    pub fn live_tab(&self, target_id: &str) -> Option<Arc<headless_chrome::Tab>> {
+        self.live_tabs()
+            .into_iter()
+            .find(|tab| tab.get_target_id() == target_id)
+    }
+
     pub fn process_id(&self) -> Option<u32> {
         self.browser.get_process_id()
     }
@@ -2770,6 +2804,52 @@ pub fn hash_distance(a: u64, b: u64) -> u64 {
     (a ^ b).count_ones() as u64
 }
 
+type TabEventListener = dyn headless_chrome::browser::tab::EventListener<Event> + Send + Sync;
+
+/// One extra listener on one tab's CDP event stream, detached when dropped. Each observer gets
+/// its own tap, so it never shares or advances the runtime's capture buffers and cursors. The
+/// callback runs on the tab's event thread while that thread holds the tab's listener list:
+/// it must return quickly, never block on a consumer, and never attach or drop a tap itself.
+pub struct TabEventTap {
+    tab: std::sync::Weak<headless_chrome::Tab>,
+    listener: std::sync::Weak<TabEventListener>,
+    target_id: String,
+}
+
+impl TabEventTap {
+    pub fn attach(
+        tab: &Arc<headless_chrome::Tab>,
+        callback: impl Fn(&Event) + Send + Sync + 'static,
+    ) -> Result<Self, String> {
+        let listener: Arc<TabEventListener> = Arc::new(callback);
+        let listener = tab
+            .add_event_listener(listener)
+            .map_err(|error| format!("Failed to attach a browser event listener: {error}"))?;
+        Ok(Self {
+            tab: Arc::downgrade(tab),
+            listener,
+            target_id: tab.get_target_id().to_string(),
+        })
+    }
+
+    pub fn target_id(&self) -> &str {
+        &self.target_id
+    }
+
+    /// Whether the tab still holds this listener; false once the tab object is gone.
+    pub fn is_attached(&self) -> bool {
+        self.listener.strong_count() > 0
+    }
+}
+
+impl Drop for TabEventTap {
+    fn drop(&mut self) {
+        if let Some(tab) = self.tab.upgrade() {
+            let _ = tab.remove_event_listener(&self.listener);
+        }
+    }
+}
+
 pub fn setup_console_capture(
     tab: &Arc<headless_chrome::Tab>,
     console_buffer: Arc<Mutex<Vec<(String, ConsoleEntry)>>>,
@@ -3993,6 +4073,83 @@ mod tests {
                 active
             ));
         }
+    }
+
+    fn wait_until(mut done: impl FnMut() -> bool) -> bool {
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while !done() {
+            if Instant::now() >= deadline {
+                return false;
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        true
+    }
+
+    #[test]
+    #[ignore = "launches an isolated owned Chrome; enable with REFACT_RECONNECT_CHROME=1"]
+    fn owned_chrome_event_taps_are_independent_and_detach_on_drop() {
+        if std::env::var("REFACT_RECONNECT_CHROME").as_deref() != Ok("1") {
+            return;
+        }
+        let profile = tempfile::tempdir().unwrap();
+        let mut runtime = BrowserRuntime::launch(
+            profile.path().to_path_buf(),
+            BrowserLaunchOptions {
+                headless: true,
+                chromium_sandbox: false,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        setup_recording_for_runtime(&mut runtime).unwrap();
+        let tab = runtime.get_active_tab().unwrap();
+        let ownership = runtime.ownership.clone();
+        assert!(ownership
+            .live_tab(tab.get_target_id())
+            .is_some_and(|live| Arc::ptr_eq(&live, &tab)));
+        assert!(ownership.live_tab("no-such-target").is_none());
+
+        let seen = Arc::new(Mutex::new(Vec::<String>::new()));
+        let sink = seen.clone();
+        let tap = TabEventTap::attach(&tab, move |event| {
+            if let Event::RuntimeConsoleAPICalled(call) = event {
+                let text = call
+                    .params
+                    .args
+                    .first()
+                    .and_then(|arg| arg.value.as_ref())
+                    .and_then(|value| value.as_str())
+                    .unwrap_or_default()
+                    .to_string();
+                sink.lock().unwrap().push(text);
+            }
+        })
+        .unwrap();
+        assert!(tap.is_attached());
+        assert_eq!(tap.target_id(), tab.get_target_id().as_str());
+
+        tab.evaluate("console.log('first')", false).unwrap();
+        assert!(wait_until(|| seen.lock().unwrap().len() == 1));
+        // The tap consumed nothing: the runtime's own capture still sees the same call.
+        assert!(wait_until(|| {
+            runtime.drain_raw_events();
+            runtime
+                .console_buffer
+                .iter()
+                .any(|entry| entry.text == "first")
+        }));
+
+        drop(tap);
+        tab.evaluate("console.log('second')", false).unwrap();
+        assert!(wait_until(|| {
+            runtime.drain_raw_events();
+            runtime
+                .console_buffer
+                .iter()
+                .any(|entry| entry.text == "second")
+        }));
+        assert_eq!(*seen.lock().unwrap(), vec!["first".to_string()]);
     }
 
     #[test]

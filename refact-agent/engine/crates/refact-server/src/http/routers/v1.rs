@@ -94,6 +94,7 @@ pub mod artifacts;
 mod ast;
 pub mod at_commands;
 pub mod at_tools;
+mod automation;
 pub(crate) mod background_agents;
 pub mod bug_report;
 pub mod caps;
@@ -570,6 +571,11 @@ mod attachment_http {
 
 fn chats_routes() -> Router<AppState> {
     Router::new()
+        .route("/automation/status", get(automation::status))
+        .route(
+            "/chats/:chat_id/automation",
+            get(automation::snapshot).post(automation::control),
+        )
         .route(
             "/chats/:chat_id/attachments",
             post(attachment_http::upload).layer(axum::extract::DefaultBodyLimit::max(

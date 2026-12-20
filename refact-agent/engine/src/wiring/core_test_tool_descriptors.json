@@ -4779,6 +4779,106 @@
           }
         }
       },
+      "output_schema": {
+        "type": "object",
+        "description": "Typed requests only; help-only and legacy commands calls carry no data. The redacted, binary-free report the text shows plus the resolved session and tab. Images arrive as result images.",
+        "required": [
+          "tool",
+          "ok",
+          "summary",
+          "completion",
+          "steps",
+          "identity"
+        ],
+        "properties": {
+          "tool": {
+            "const": "chrome"
+          },
+          "ok": {
+            "type": "boolean"
+          },
+          "summary": {
+            "type": "string"
+          },
+          "completion": {
+            "type": "object"
+          },
+          "steps": {
+            "type": "array",
+            "items": {
+              "type": "object",
+              "required": [
+                "step_index",
+                "ok",
+                "summary"
+              ],
+              "properties": {
+                "step_index": {
+                  "type": "integer"
+                },
+                "ok": {
+                  "type": "boolean"
+                },
+                "summary": {
+                  "type": "string"
+                },
+                "outcome": {
+                  "type": "string"
+                },
+                "error": {
+                  "type": "string"
+                },
+                "data": {}
+              }
+            }
+          },
+          "identity": {
+            "type": "object",
+            "required": [
+              "session",
+              "session_id",
+              "runtime_id",
+              "tab_id",
+              "tab_name"
+            ],
+            "properties": {
+              "session": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "session_id": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "runtime_id": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "tab_id": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "tab_name": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              }
+            }
+          },
+          "data_omitted": {
+            "type": "boolean"
+          }
+        }
+      },
       "display_name": "Chrome",
       "source": {
         "source_type": "builtin",
@@ -4796,7 +4896,7 @@
       "name": "ui_probe",
       "experimental": false,
       "allow_parallel": false,
-      "description": "Measure live DOM targets across a viewport × theme × state matrix. Returns computed styles, rectangles, and overflow flags without screenshots. Open the page with the `chrome` tool first: this tool measures the active tab of the browser session that call created, and works on any page (the `chrome` tool installs the `globalThis.__refact_injected__` measurement runtime itself; the optional `refact-agent/vite-plugin-design` for `cd refact-agent/gui && npm run dev` on http://localhost:5173 only adds source attribution). Themes are emulated through `prefers-color-scheme`, so an app that switches themes by class or attribute must be toggled through the `chrome` tool instead. Hover/focus/active cells scroll the target into view; each cell reports its own `error` instead of aborting the matrix, and the original viewport and media are restored afterwards. Fails closed: measuring 0 cells is a tool error rather than an empty pass.",
+      "description": "Measure live DOM targets across a viewport × theme × state matrix. Returns computed styles, rectangles, and overflow flags without screenshots. Open the page with the `chrome` tool first: this tool measures the active tab of the browser session that call created, or the exact page named by `tab_id`, `session`, `expected_session_id` and `runtime_id` (the `identity` of a chrome result) without switching tabs, and works on any page (the `chrome` tool installs the `globalThis.__refact_injected__` measurement runtime itself; the optional `refact-agent/vite-plugin-design` for `cd refact-agent/gui && npm run dev` on http://localhost:5173 only adds source attribution). Themes are emulated through `prefers-color-scheme`, so an app that switches themes by class or attribute must be toggled through the `chrome` tool instead. Hover/focus/active cells scroll the target into view; each cell reports its own `error` instead of aborting the matrix, and the original viewport and media are restored afterwards. Fails closed: measuring 0 cells is a tool error rather than an empty pass.",
       "input_schema": {
         "type": "object",
         "properties": {
@@ -4878,12 +4978,153 @@
             "items": {
               "type": "string"
             }
+          },
+          "tab_id": {
+            "type": "string",
+            "description": "Exact tab to measure: `identity.tab_id` of a chrome result or a Python browser page. Used for this call only; the active tab is not switched. A closed, stale or user-controlled tab is refused. Omitted: the session's active tab (in a shared project browser, this chat's own tab)"
+          },
+          "session": {
+            "type": "string",
+            "description": "Browser session of the page: \"shared_default\" (the chat's default browser) or a named session from create_session, which also needs expected_session_id"
+          },
+          "expected_session_id": {
+            "type": "string",
+            "description": "The named session's UUID (`identity.session_id`); required with a named session, refused with shared_default"
+          },
+          "runtime_id": {
+            "type": "string",
+            "description": "The page's browser runtime (`identity.runtime_id`). When the session now runs in another runtime, or none, the call fails as a stale page instead of measuring another browser"
           }
         },
         "required": [
           "targets",
           "viewports"
         ]
+      },
+      "output_schema": {
+        "type": "object",
+        "description": "The JSON object the text shows, without inline image bytes (images arrive as result images), plus the page identity the call resolved",
+        "required": [
+          "tool",
+          "summary",
+          "identity",
+          "matrix",
+          "cells_measured",
+          "cells_failed"
+        ],
+        "properties": {
+          "matrix": {
+            "type": "array",
+            "items": {
+              "type": "object",
+              "required": [
+                "target",
+                "viewport",
+                "theme",
+                "state"
+              ],
+              "properties": {
+                "target": {
+                  "type": "string"
+                },
+                "viewport": {
+                  "type": "object",
+                  "required": [
+                    "width",
+                    "height"
+                  ],
+                  "properties": {
+                    "width": {
+                      "type": "integer"
+                    },
+                    "height": {
+                      "type": "integer"
+                    }
+                  }
+                },
+                "theme": {
+                  "type": "string"
+                },
+                "state": {
+                  "type": "string"
+                },
+                "box": {},
+                "styles": {},
+                "overflow": {},
+                "scrolled_into_view": {
+                  "type": "boolean"
+                },
+                "error": {
+                  "type": "string"
+                }
+              }
+            }
+          },
+          "cells_measured": {
+            "type": "integer",
+            "minimum": 1
+          },
+          "cells_failed": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "target_count": {
+            "type": "integer",
+            "minimum": 1
+          },
+          "viewport_count": {
+            "type": "integer",
+            "minimum": 1
+          },
+          "theme_count": {
+            "type": "integer",
+            "minimum": 1
+          },
+          "state_count": {
+            "type": "integer",
+            "minimum": 1
+          },
+          "tool": {
+            "const": "ui_probe"
+          },
+          "summary": {
+            "type": "string"
+          },
+          "identity": {
+            "type": "object",
+            "description": "The page the call measured",
+            "required": [
+              "session",
+              "session_id",
+              "runtime_id",
+              "tab_id",
+              "tab_name"
+            ],
+            "properties": {
+              "session": {
+                "type": "string"
+              },
+              "session_id": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "runtime_id": {
+                "type": "string"
+              },
+              "tab_id": {
+                "type": "string"
+              },
+              "tab_name": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              }
+            }
+          }
+        }
       },
       "annotations": {
         "readOnlyHint": true,
@@ -4908,13 +5149,166 @@
       "name": "mark_elements",
       "experimental": false,
       "allow_parallel": false,
-      "description": "Create exact numbered Set-of-Mark badges from the live ARIA snapshot and DOM rectangles, returning mark-to-ref mappings and a masked screenshot.",
+      "description": "Create exact numbered Set-of-Mark badges from the live ARIA snapshot and DOM rectangles, returning mark-to-ref mappings and a masked screenshot. Marks the active tab of the chat's browser, or the exact page named by `tab_id`, `session`, `expected_session_id` and `runtime_id` (the `identity` of a chrome result) without switching tabs.",
       "input_schema": {
         "type": "object",
         "properties": {
           "selector": {
             "type": "string",
             "description": "Optional CSS selector limiting the marked subtree"
+          },
+          "tab_id": {
+            "type": "string",
+            "description": "Exact tab to measure: `identity.tab_id` of a chrome result or a Python browser page. Used for this call only; the active tab is not switched. A closed, stale or user-controlled tab is refused. Omitted: the session's active tab (in a shared project browser, this chat's own tab)"
+          },
+          "session": {
+            "type": "string",
+            "description": "Browser session of the page: \"shared_default\" (the chat's default browser) or a named session from create_session, which also needs expected_session_id"
+          },
+          "expected_session_id": {
+            "type": "string",
+            "description": "The named session's UUID (`identity.session_id`); required with a named session, refused with shared_default"
+          },
+          "runtime_id": {
+            "type": "string",
+            "description": "The page's browser runtime (`identity.runtime_id`). When the session now runs in another runtime, or none, the call fails as a stale page instead of measuring another browser"
+          }
+        }
+      },
+      "output_schema": {
+        "type": "object",
+        "description": "The JSON object the text shows, without inline image bytes (images arrive as result images), plus the page identity the call resolved",
+        "required": [
+          "tool",
+          "summary",
+          "identity",
+          "marks",
+          "artifact"
+        ],
+        "properties": {
+          "marks": {
+            "type": "array",
+            "items": {
+              "type": "object",
+              "required": [
+                "mark_id",
+                "ref",
+                "selector",
+                "role",
+                "rect"
+              ],
+              "properties": {
+                "mark_id": {
+                  "type": "integer",
+                  "minimum": 1
+                },
+                "ref": {
+                  "type": "string"
+                },
+                "selector": {
+                  "type": "string"
+                },
+                "role": {
+                  "type": "string"
+                },
+                "name": {
+                  "type": [
+                    "string",
+                    "null"
+                  ]
+                },
+                "rect": {
+                  "type": "object",
+                  "required": [
+                    "x",
+                    "y",
+                    "width",
+                    "height"
+                  ]
+                }
+              }
+            }
+          },
+          "artifact": {
+            "type": "object",
+            "required": [
+              "kind",
+              "mime",
+              "width",
+              "height",
+              "bytes",
+              "attached_as",
+              "inlined"
+            ],
+            "properties": {
+              "kind": {
+                "type": "string"
+              },
+              "mime": {
+                "type": "string"
+              },
+              "width": {
+                "type": "integer",
+                "minimum": 0
+              },
+              "height": {
+                "type": "integer",
+                "minimum": 0
+              },
+              "bytes": {
+                "type": "integer",
+                "minimum": 0
+              },
+              "attached_as": {
+                "type": "string"
+              },
+              "inlined": {
+                "type": "boolean"
+              },
+              "path": {
+                "type": "string"
+              }
+            }
+          },
+          "tool": {
+            "const": "mark_elements"
+          },
+          "summary": {
+            "type": "string"
+          },
+          "identity": {
+            "type": "object",
+            "description": "The page the call measured",
+            "required": [
+              "session",
+              "session_id",
+              "runtime_id",
+              "tab_id",
+              "tab_name"
+            ],
+            "properties": {
+              "session": {
+                "type": "string"
+              },
+              "session_id": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "runtime_id": {
+                "type": "string"
+              },
+              "tab_id": {
+                "type": "string"
+              },
+              "tab_name": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              }
+            }
           }
         }
       },
@@ -4941,7 +5335,7 @@
       "name": "contrast_audit",
       "experimental": false,
       "allow_parallel": false,
-      "description": "Audit live DOM contrast against the requested WCAG level: AA requires 4.5 for normal text and 3.0 for large text, AAA requires 7.0 for normal text and 4.5 for large text, and non-text UI contrast requires 3.0. Colors are composited the way the page paints them (translucent backgrounds and CSS opacity over the ancestors down to the canvas, CSS Color 4 values such as oklab/oklch/lab/lch/color() included); controls are rated on their visible boundary (border, else fill) against the surrounding backdrop, disabled controls are exempt, and samples on image or gradient backdrops or with unparseable colors are listed separately instead of being rated. A finding is emitted only when the measured ratio is below the requirement for the audited level and text size class. Open the page with the `chrome` tool first: the audit runs in the active tab of that session and works on any page (the `chrome` tool installs the `globalThis.__refact_injected__` measurement runtime itself; the optional `refact-agent/vite-plugin-design` for `cd refact-agent/gui && npm run dev` only adds source attribution). Also reports raw stylesheet colors absent from the token files; when token_files is omitted they are discovered under the workspace by name (tokens/theme/variables/palette .css/.scss/.less). Fails closed: scanning 0 elements is a tool error rather than a pass, and resolving 0 token files leads the summary with a warning.",
+      "description": "Audit live DOM contrast against the requested WCAG level: AA requires 4.5 for normal text and 3.0 for large text, AAA requires 7.0 for normal text and 4.5 for large text, and non-text UI contrast requires 3.0. Colors are composited the way the page paints them (translucent backgrounds and CSS opacity over the ancestors down to the canvas, CSS Color 4 values such as oklab/oklch/lab/lch/color() included); controls are rated on their visible boundary (border, else fill) against the surrounding backdrop, disabled controls are exempt, and samples on image or gradient backdrops or with unparseable colors are listed separately instead of being rated. A finding is emitted only when the measured ratio is below the requirement for the audited level and text size class. Open the page with the `chrome` tool first: the audit runs in the active tab of that session, or in the exact page named by `tab_id`, `session`, `expected_session_id` and `runtime_id` (the `identity` of a chrome result) without switching tabs, and works on any page (the `chrome` tool installs the `globalThis.__refact_injected__` measurement runtime itself; the optional `refact-agent/vite-plugin-design` for `cd refact-agent/gui && npm run dev` only adds source attribution). Also reports raw stylesheet colors absent from the token files; when token_files is omitted they are discovered under the workspace by name (tokens/theme/variables/palette .css/.scss/.less). Fails closed: scanning 0 elements is a tool error rather than a pass, and resolving 0 token files leads the summary with a warning.",
       "input_schema": {
         "type": "object",
         "properties": {
@@ -4960,6 +5354,209 @@
             ],
             "default": "AA",
             "description": "WCAG conformance level to audit against"
+          },
+          "tab_id": {
+            "type": "string",
+            "description": "Exact tab to measure: `identity.tab_id` of a chrome result or a Python browser page. Used for this call only; the active tab is not switched. A closed, stale or user-controlled tab is refused. Omitted: the session's active tab (in a shared project browser, this chat's own tab)"
+          },
+          "session": {
+            "type": "string",
+            "description": "Browser session of the page: \"shared_default\" (the chat's default browser) or a named session from create_session, which also needs expected_session_id"
+          },
+          "expected_session_id": {
+            "type": "string",
+            "description": "The named session's UUID (`identity.session_id`); required with a named session, refused with shared_default"
+          },
+          "runtime_id": {
+            "type": "string",
+            "description": "The page's browser runtime (`identity.runtime_id`). When the session now runs in another runtime, or none, the call fails as a stale page instead of measuring another browser"
+          }
+        }
+      },
+      "output_schema": {
+        "type": "object",
+        "description": "The JSON object the text shows, without inline image bytes (images arrive as result images), plus the page identity the call resolved",
+        "required": [
+          "tool",
+          "summary",
+          "identity",
+          "findings",
+          "raw_colors",
+          "level",
+          "elements_scanned",
+          "token_files_resolved"
+        ],
+        "properties": {
+          "findings": {
+            "type": "array",
+            "items": {
+              "type": "object",
+              "required": [
+                "selector",
+                "ratio",
+                "required_ratio",
+                "severity"
+              ],
+              "properties": {
+                "selector": {
+                  "type": "string"
+                },
+                "text": {
+                  "type": "string"
+                },
+                "foreground": {
+                  "type": "string"
+                },
+                "background": {
+                  "type": "string"
+                },
+                "effective_foreground": {
+                  "type": "string"
+                },
+                "effective_background": {
+                  "type": "string"
+                },
+                "boundary": {
+                  "type": "string"
+                },
+                "ratio": {
+                  "type": "number"
+                },
+                "required_ratio": {
+                  "type": "number"
+                },
+                "level": {
+                  "type": "string",
+                  "enum": [
+                    "AA",
+                    "AAA"
+                  ]
+                },
+                "large_text": {
+                  "type": "boolean"
+                },
+                "passes_aa": {
+                  "type": "boolean"
+                },
+                "passes_aaa": {
+                  "type": "boolean"
+                },
+                "severity": {
+                  "type": "string",
+                  "enum": [
+                    "High",
+                    "Medium"
+                  ]
+                }
+              }
+            }
+          },
+          "raw_colors": {
+            "type": "array",
+            "items": {
+              "type": "object",
+              "required": [
+                "color",
+                "selector"
+              ],
+              "properties": {
+                "color": {
+                  "type": "string"
+                },
+                "selector": {
+                  "type": "string"
+                },
+                "severity": {
+                  "type": "string"
+                }
+              }
+            }
+          },
+          "level": {
+            "type": "string",
+            "enum": [
+              "AA",
+              "AAA"
+            ]
+          },
+          "thresholds": {
+            "type": "object"
+          },
+          "token_files": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          },
+          "token_files_resolved": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          },
+          "token_color_count": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "elements_scanned": {
+            "type": "integer",
+            "minimum": 1
+          },
+          "unsupported_colors": {
+            "type": "array"
+          },
+          "unmeasurable_backdrops": {
+            "type": "array"
+          },
+          "skipped_without_boundary": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "warning": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "tool": {
+            "const": "contrast_audit"
+          },
+          "summary": {
+            "type": "string"
+          },
+          "identity": {
+            "type": "object",
+            "description": "The page the call measured",
+            "required": [
+              "session",
+              "session_id",
+              "runtime_id",
+              "tab_id",
+              "tab_name"
+            ],
+            "properties": {
+              "session": {
+                "type": "string"
+              },
+              "session_id": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "runtime_id": {
+                "type": "string"
+              },
+              "tab_id": {
+                "type": "string"
+              },
+              "tab_name": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              }
+            }
           }
         }
       },
@@ -5047,7 +5644,7 @@
       "name": "visual_diff",
       "experimental": false,
       "allow_parallel": false,
-      "description": "Compare the masked live-page screenshot with an explicit baseline stored under .refact/. Captures are pinned: the viewport is always emulated at explicit CSS pixels with device scale factor 1, encoded as lossless PNG with no policy downscale, and the session's own emulation is restored afterwards, so a sticky device_scale_factor from an earlier `chrome` call cannot change the geometry. Updating a baseline also writes a `<baseline>.meta.json` sidecar recording that geometry, and a comparison re-applies it, so the same baseline stays comparable across sessions. Geometry resolution order: the `viewport` argument, then the sidecar, then the session's current CSS viewport. Masks are CSS pixels of the captured viewport. Never overwrites a baseline unless update_baseline is true; a geometry or dimension mismatch is reported with both geometries and the way out instead of a bare pixel-size error. Returns pixel statistics, changed regions, the resolved `capture` geometry, the baseline sidecar, and a policy-processed diff artifact.",
+      "description": "Compare the masked live-page screenshot with an explicit baseline stored under .refact/. The live page is the active tab of the chat's browser, or the exact page named by `tab_id`, `session`, `expected_session_id` and `runtime_id` (the `identity` of a chrome result), captured without switching tabs. Captures are pinned: the viewport is always emulated at explicit CSS pixels with device scale factor 1, encoded as lossless PNG with no policy downscale, and the session's own emulation is restored afterwards, so a sticky device_scale_factor from an earlier `chrome` call cannot change the geometry. Updating a baseline also writes a `<baseline>.meta.json` sidecar recording that geometry, and a comparison re-applies it, so the same baseline stays comparable across sessions. Geometry resolution order: the `viewport` argument, then the sidecar, then the session's current CSS viewport. Masks are CSS pixels of the captured viewport. Never overwrites a baseline unless update_baseline is true; a geometry or dimension mismatch is reported with both geometries and the way out instead of a bare pixel-size error. Returns pixel statistics, changed regions, the resolved `capture` geometry, the baseline sidecar, and a policy-processed diff artifact.",
       "input_schema": {
         "type": "object",
         "properties": {
@@ -5114,11 +5711,181 @@
               "height"
             ],
             "description": "Pins the capture geometry in CSS pixels at device scale factor 1; omitted means the baseline sidecar, else the session's current viewport"
+          },
+          "tab_id": {
+            "type": "string",
+            "description": "Exact tab to measure: `identity.tab_id` of a chrome result or a Python browser page. Used for this call only; the active tab is not switched. A closed, stale or user-controlled tab is refused. Omitted: the session's active tab (in a shared project browser, this chat's own tab)"
+          },
+          "session": {
+            "type": "string",
+            "description": "Browser session of the page: \"shared_default\" (the chat's default browser) or a named session from create_session, which also needs expected_session_id"
+          },
+          "expected_session_id": {
+            "type": "string",
+            "description": "The named session's UUID (`identity.session_id`); required with a named session, refused with shared_default"
+          },
+          "runtime_id": {
+            "type": "string",
+            "description": "The page's browser runtime (`identity.runtime_id`). When the session now runs in another runtime, or none, the call fails as a stale page instead of measuring another browser"
           }
         },
         "required": [
           "baseline"
         ]
+      },
+      "output_schema": {
+        "type": "object",
+        "description": "The JSON object the text shows, without inline image bytes (images arrive as result images), plus the page identity the call resolved",
+        "required": [
+          "tool",
+          "summary",
+          "identity",
+          "baseline",
+          "baseline_updated",
+          "changed_pixels",
+          "changed_percent",
+          "regions",
+          "capture",
+          "artifact"
+        ],
+        "properties": {
+          "baseline": {
+            "type": "string"
+          },
+          "baseline_updated": {
+            "type": "boolean"
+          },
+          "baseline_meta_path": {
+            "type": "string"
+          },
+          "baseline_meta": {
+            "type": [
+              "object",
+              "null"
+            ]
+          },
+          "threshold": {
+            "type": "number"
+          },
+          "changed_pixels": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "total_pixels": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "changed_percent": {
+            "type": "number"
+          },
+          "regions": {
+            "type": "array",
+            "items": {
+              "type": "object",
+              "required": [
+                "x",
+                "y",
+                "width",
+                "height",
+                "changed_pixels"
+              ]
+            }
+          },
+          "masks": {
+            "type": "array"
+          },
+          "capture": {
+            "type": "object",
+            "required": [
+              "viewport",
+              "device_scale_factor",
+              "width",
+              "height",
+              "url"
+            ]
+          },
+          "artifact": {
+            "type": "object",
+            "required": [
+              "kind",
+              "mime",
+              "width",
+              "height",
+              "bytes",
+              "attached_as",
+              "inlined"
+            ],
+            "properties": {
+              "kind": {
+                "type": "string"
+              },
+              "mime": {
+                "type": "string"
+              },
+              "width": {
+                "type": "integer",
+                "minimum": 0
+              },
+              "height": {
+                "type": "integer",
+                "minimum": 0
+              },
+              "bytes": {
+                "type": "integer",
+                "minimum": 0
+              },
+              "attached_as": {
+                "type": "string"
+              },
+              "inlined": {
+                "type": "boolean"
+              },
+              "path": {
+                "type": "string"
+              }
+            }
+          },
+          "tool": {
+            "const": "visual_diff"
+          },
+          "summary": {
+            "type": "string"
+          },
+          "identity": {
+            "type": "object",
+            "description": "The page the call measured",
+            "required": [
+              "session",
+              "session_id",
+              "runtime_id",
+              "tab_id",
+              "tab_name"
+            ],
+            "properties": {
+              "session": {
+                "type": "string"
+              },
+              "session_id": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "runtime_id": {
+                "type": "string"
+              },
+              "tab_id": {
+                "type": "string"
+              },
+              "tab_name": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              }
+            }
+          }
+        }
       },
       "annotations": {
         "readOnlyHint": false,

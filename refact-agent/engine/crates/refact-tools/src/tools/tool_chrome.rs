@@ -17,6 +17,7 @@ use crate::call_validation::{ChatContent, ChatMessage};
 use crate::scratchpads::multimodality::MultimodalElement;
 
 use crate::tools::tools_description::{Tool, ToolDesc, ToolSource, ToolSourceType};
+use refact_tool_api::tool_output::TOOL_OUTPUT_EXTRA_KEY;
 
 use crate::integrations::browser_actions::{self, BrowserAction, DeviceType};
 use crate::integrations::browser_controller;
@@ -573,9 +574,11 @@ impl Tool for ToolChrome {
                         &ImagePolicy::default(),
                         Some(1),
                     )?;
+                    let identity = lifecycle_identity(&request.steps[0], &report);
                     let message = ContextEnum::ChatMessage(ChatMessage {
                         role: "tool".into(),
                         tool_call_id: tool_call_id.clone(),
+                        extra: browser_tool_output_extra(&content, identity),
                         content: ChatContent::Multimodal(content),
                         ..Default::default()
                     });
@@ -610,10 +613,18 @@ impl Tool for ToolChrome {
                             .all(|step| matches!(step, BrowserStep::ReadArtifact { .. })),
                     )
                     .await?;
+                    let identity = browser_identity(
+                        Value::String(name.clone()),
+                        Value::String(named.session_id.clone()),
+                        Value::String(named.runtime_id.clone()),
+                        report.tab_id.as_deref(),
+                        None,
+                    );
                     drop(named);
                     let message = ContextEnum::ChatMessage(ChatMessage {
                         role: "tool".into(),
                         tool_call_id: tool_call_id.clone(),
+                        extra: browser_tool_output_extra(&content, identity),
                         content: ChatContent::Multimodal(content),
                         ..Default::default()
                     });
@@ -683,6 +694,7 @@ impl Tool for ToolChrome {
         let mut multimodal_els = vec![];
         let mut typed_content: Option<Vec<MultimodalElement>> = None;
         let mut browser_extra = None;
+        let mut tool_output = None;
         let mut tool_failed = false;
         let mut browser_project_hint = None;
 
@@ -740,6 +752,7 @@ impl Tool for ToolChrome {
             {
                 Ok(report) => {
                     tool_failed = !report.ok;
+                    let mut identity_tab: (Option<String>, Option<String>) = (None, None);
                     if shared_default {
                         let mut rt = runtime_arc.lock().await;
                         let (new_tab_ids, used_tab_id) =
@@ -752,6 +765,11 @@ impl Tool for ToolChrome {
                             tab_name.as_deref(),
                             project_browser::now_ms(),
                         );
+                        let used_name = used_tab_id
+                            .as_ref()
+                            .and_then(|id| rt.tab_meta.get(id))
+                            .and_then(|meta| meta.name.clone());
+                        identity_tab = (used_tab_id.clone(), used_name);
                         if project_default && report.ok {
                             let name = used_tab_id
                                 .as_ref()
@@ -771,6 +789,21 @@ impl Tool for ToolChrome {
                         Some(steps_requested),
                     )?;
                     retain_full_browser_report(&runtime_arc, &mut content, retrieval_only).await?;
+                    let session = if shared_default {
+                        Value::String("shared_default".to_string())
+                    } else {
+                        Value::Null
+                    };
+                    tool_output = browser_tool_output(
+                        &content,
+                        browser_identity(
+                            session,
+                            Value::Null,
+                            Value::String(runtime_id.clone()),
+                            identity_tab.0.as_deref(),
+                            identity_tab.1.as_deref(),
+                        ),
+                    );
                     typed_content = Some(content);
                     let (execute_log, command_multimodal_els) =
                         format_controller_report(&report, "", &image_policy);
@@ -864,6 +897,9 @@ impl Tool for ToolChrome {
         if let Some(hint) = browser_project_hint {
             extra.insert("browser_project".to_string(), hint);
         }
+        if let Some(output) = tool_output {
+            extra.insert(TOOL_OUTPUT_EXTRA_KEY.to_string(), output);
+        }
         let msg = ContextEnum::ChatMessage(ChatMessage {
             role: "tool".to_string(),
             content: ChatContent::Multimodal(content),
@@ -888,7 +924,7 @@ impl Tool for ToolChrome {
             allow_parallel: false,
             description: CHROME_DESCRIPTION.to_string(),
             input_schema: chrome_input_schema(),
-            output_schema: None,
+            output_schema: Some(chrome_output_schema()),
             annotations: None,
         }
     }
@@ -1409,15 +1445,129 @@ mod tests {
                 .is_err());
         }
         let args = HashMap::from([("request".into(), json!({"steps":[{"action":"help"}]}))]);
+        let (failed, messages) = tool
+            .tool_execute(context, &"valid-help".into(), &args)
+            .await
+            .unwrap();
+        assert!(!failed);
+        let ContextEnum::ChatMessage(help) = &messages[0] else {
+            panic!("a help-only request answers with one tool message");
+        };
         assert!(
-            !tool
-                .tool_execute(context, &"valid-help".into(), &args)
-                .await
-                .unwrap()
-                .0
+            help.extra.get(TOOL_OUTPUT_EXTRA_KEY).is_none(),
+            "help-only answers keep their plain-text contract"
         );
         assert!(gcx.browser_runtimes.lock().await.is_empty());
         assert!(gcx.integration_sessions.lock().await.is_empty());
+    }
+
+    #[test]
+    fn typed_reports_carry_their_redacted_envelope_and_identity_as_structured_output() {
+        const TINY_PNG_BASE64: &str = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg==";
+        let report: ExecutionReport = serde_json::from_value(json!({
+            "ok": true,
+            "tab_id": "tab-7",
+            "steps": [
+                {"step_index": 0, "ok": true, "summary": "Got input value",
+                    "data": {"value": "", "password": "known-fixture-secret"}},
+                {"step_index": 1, "ok": true, "summary": "Counted",
+                    "data": {"count": 0}},
+                {"step_index": 2, "ok": true, "summary": "Screenshot captured",
+                    "data": {"mime": "image/png", "data": TINY_PNG_BASE64}}
+            ],
+            "dialogs": [],
+            "new_tabs": []
+        }))
+        .unwrap();
+        let content =
+            execution_report_to_multimodal_with_request(&report, &ImagePolicy::default(), Some(3))
+                .unwrap();
+        let identity = browser_identity(
+            json!("shared_default"),
+            Value::Null,
+            json!("runtime-1"),
+            Some("tab-7"),
+            Some("Checkout"),
+        );
+        let output = browser_tool_output(&content, identity.clone()).unwrap();
+
+        let text: Value = serde_json::from_str(&content[0].m_content).unwrap();
+        let mut envelope = output.clone();
+        assert_eq!(
+            envelope.as_object_mut().unwrap().remove("identity"),
+            Some(identity.clone())
+        );
+        assert_eq!(
+            envelope, text,
+            "structured output is the text report, not a second format"
+        );
+        assert_eq!(output["steps"][0]["data"]["value"], "");
+        assert_eq!(output["steps"][1]["data"]["count"], 0);
+        assert_eq!(output["completion"]["steps_requested"], 3);
+        let serialized = output.to_string();
+        assert!(!serialized.contains("known-fixture-secret"));
+        assert!(!serialized.contains(TINY_PNG_BASE64));
+        assert!(content.iter().any(|element| element.is_image()));
+        refact_tool_api::schema_validate::validate(&chrome_output_schema(), &output).unwrap();
+        let extra = browser_tool_output_extra(&content, identity);
+        assert_eq!(extra[TOOL_OUTPUT_EXTRA_KEY], output);
+        assert!(ToolChrome::default()
+            .tool_description()
+            .output_schema
+            .is_some());
+    }
+
+    #[test]
+    fn lifecycle_identity_names_the_created_session_and_its_runtime() {
+        use crate::integrations::browser_models::BrowserStep;
+        let report = named_lifecycle_report(Ok((
+            json!({"name": "qa", "session_id": "uuid-1", "runtime_id": "runtime-9", "state": "ready"}),
+            true,
+        )));
+        let created = lifecycle_identity(
+            &BrowserStep::CreateSession {
+                name: "qa".into(),
+            },
+            &report,
+        );
+        assert_eq!(created["session"], "qa");
+        assert_eq!(created["session_id"], "uuid-1");
+        assert_eq!(created["runtime_id"], "runtime-9");
+        assert!(created["tab_id"].is_null());
+        let listed = lifecycle_identity(&BrowserStep::ListSessions, &report);
+        assert!(listed["session"].is_null());
+        let content =
+            execution_report_to_multimodal_with_request(&report, &ImagePolicy::default(), Some(1))
+                .unwrap();
+        let output = browser_tool_output(&content, created).unwrap();
+        assert_eq!(output["steps"][0]["data"]["session_id"], "uuid-1");
+        refact_tool_api::schema_validate::validate(&chrome_output_schema(), &output).unwrap();
+    }
+
+    #[test]
+    fn oversized_structured_reports_keep_bounded_fields_without_step_data() {
+        let report: ExecutionReport = serde_json::from_value(json!({
+            "ok": true,
+            "steps": [{"step_index": 0, "ok": true, "summary": "Read page",
+                "data": {"text": "x".repeat(MAX_BROWSER_TOOL_OUTPUT_BYTES + 1)}}],
+            "url": "https://example.test/",
+            "page_errors": ["boom"],
+            "dialogs": [],
+            "new_tabs": []
+        }))
+        .unwrap();
+        let content =
+            execution_report_to_multimodal_with_request(&report, &ImagePolicy::default(), Some(1))
+                .unwrap();
+        let identity = browser_identity(Value::Null, Value::Null, Value::Null, None, None);
+        let output = browser_tool_output(&content, identity).unwrap();
+        assert_eq!(output["data_omitted"], true);
+        assert!(output["steps"][0].get("data").is_none());
+        assert_eq!(output["steps"][0]["summary"], "Read page");
+        assert_eq!(output["url"], "https://example.test/");
+        assert!(output.get("page_errors").is_none());
+        assert!(output.to_string().len() < 64 * 1024);
+        refact_tool_api::schema_validate::validate(&chrome_output_schema(), &output).unwrap();
     }
 
     #[test]
@@ -3569,6 +3719,157 @@ fn browser_metadata(report: &ExecutionReport) -> Value {
         "console_errors": report.page.as_ref().map(|page| page.console.errors).unwrap_or_default(),
         "console_warnings": report.page.as_ref().map(|page| page.console.warnings).unwrap_or_default(),
         "artifacts": artifacts,
+    })
+}
+
+/// Upper bound on the structured twin of a typed report. Above it only the bounded envelope
+/// fields stay, without per-step `data`; the text report and its retained full copy keep the
+/// rest, so an oversized readout is never duplicated into `extra`.
+const MAX_BROWSER_TOOL_OUTPUT_BYTES: usize = 4 * 1024 * 1024;
+
+/// Envelope fields an oversized structured report still carries; all are bounded by the batch.
+const BOUNDED_BROWSER_OUTPUT_KEYS: &[&str] = &[
+    "tool",
+    "summary",
+    "completion",
+    "ok",
+    "steps",
+    "session_generation",
+    "recovery",
+    "url",
+    "title",
+    "tab_id",
+    "new_tabs",
+    "downloads",
+    "dialogs",
+    "full_report",
+    "artifact_error",
+];
+
+/// Session and tab identity a typed call resolved, so a structured caller keeps addressing the
+/// same page and binds observers to the same runtime instead of the active tab.
+fn browser_identity(
+    session: Value,
+    session_id: Value,
+    runtime_id: Value,
+    tab_id: Option<&str>,
+    tab_name: Option<&str>,
+) -> Value {
+    serde_json::json!({
+        "session": session,
+        "session_id": session_id,
+        "runtime_id": runtime_id,
+        "tab_id": tab_id,
+        "tab_name": tab_name,
+    })
+}
+
+/// Identity of a standalone lifecycle call: the named session it created or closed, with the
+/// UUID and runtime its receipt reports. `list_sessions` names no session.
+fn lifecycle_identity(
+    step: &crate::integrations::browser_models::BrowserStep,
+    report: &ExecutionReport,
+) -> Value {
+    use crate::integrations::browser_models::BrowserStep;
+    let data = report.steps.first().and_then(|step| step.data.as_ref());
+    let field = |key: &str| {
+        data.and_then(|data| data.get(key))
+            .filter(|value| value.is_string())
+            .cloned()
+            .unwrap_or(Value::Null)
+    };
+    let session = match step {
+        BrowserStep::CreateSession {
+            name,
+        }
+        | BrowserStep::CloseSession {
+            name, ..
+        } => Value::String(name.clone()),
+        _ => Value::Null,
+    };
+    browser_identity(
+        session,
+        field("session_id"),
+        field("runtime_id"),
+        None,
+        None,
+    )
+}
+
+/// Structured twin of a typed report for nested callers (`extra.tool_output`, the Python
+/// `data`): the very envelope the text carries (redacted, binary-free, with `summary`,
+/// `completion` and any retained `full_report` reference) plus the resolved `identity`.
+/// Ordinary chat strips it; help-only and legacy `commands` calls never carry it.
+fn browser_tool_output(content: &[MultimodalElement], identity: Value) -> Option<Value> {
+    let text = content.iter().find(|element| element.is_text())?;
+    let Value::Object(mut fields) = serde_json::from_str::<Value>(&text.m_content).ok()? else {
+        return None;
+    };
+    if text.m_content.len() > MAX_BROWSER_TOOL_OUTPUT_BYTES {
+        fields.retain(|key, _| BOUNDED_BROWSER_OUTPUT_KEYS.contains(&key.as_str()));
+        if let Some(steps) = fields.get_mut("steps").and_then(Value::as_array_mut) {
+            for step in steps.iter_mut().filter_map(Value::as_object_mut) {
+                step.remove("data");
+            }
+        }
+        fields.insert("data_omitted".to_string(), Value::Bool(true));
+    }
+    fields.insert("identity".to_string(), identity);
+    Some(Value::Object(fields))
+}
+
+fn browser_tool_output_extra(
+    content: &[MultimodalElement],
+    identity: Value,
+) -> serde_json::Map<String, Value> {
+    let mut extra = serde_json::Map::new();
+    if let Some(output) = browser_tool_output(content, identity) {
+        extra.insert(TOOL_OUTPUT_EXTRA_KEY.to_string(), output);
+    }
+    extra
+}
+
+/// Compact contract of `extra.tool_output`. The report keeps every controller field; only the
+/// envelope keys a typed call always carries are pinned.
+fn chrome_output_schema() -> Value {
+    let nullable_string = || serde_json::json!({"type": ["string", "null"]});
+    serde_json::json!({
+        "type": "object",
+        "description": "Typed requests only; help-only and legacy commands calls carry no data. The redacted, binary-free report the text shows plus the resolved session and tab. Images arrive as result images.",
+        "required": ["tool", "ok", "summary", "completion", "steps", "identity"],
+        "properties": {
+            "tool": {"const": "chrome"},
+            "ok": {"type": "boolean"},
+            "summary": {"type": "string"},
+            "completion": {"type": "object"},
+            "steps": {
+                "type": "array",
+                "items": {
+                    "type": "object",
+                    "required": ["step_index", "ok", "summary"],
+                    "properties": {
+                        "step_index": {"type": "integer"},
+                        "ok": {"type": "boolean"},
+                        "summary": {"type": "string"},
+                        "outcome": {"type": "string"},
+                        "error": {"type": "string"},
+                        "data": {}
+                    }
+                }
+            },
+            "identity": {
+                "type": "object",
+                "required": ["session", "session_id", "runtime_id", "tab_id", "tab_name"],
+                "properties": {
+                    "session": nullable_string(),
+                    "session_id": nullable_string(),
+                    "runtime_id": nullable_string(),
+                    "tab_id": nullable_string(),
+                    "tab_name": nullable_string()
+                }
+            },
+            "data_omitted": {"type": "boolean"}
+        }
     })
 }
 

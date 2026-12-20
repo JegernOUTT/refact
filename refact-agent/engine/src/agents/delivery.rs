@@ -57,7 +57,13 @@ fn partition_authorized(
         if planner_reply {
             tracing::warn!(%agent_id, delivery_id = %delivery.id, "Rejected runner planner reply: authenticated board acceptance required; not consumed");
         }
-        !planner_reply && peer_delivery_authorized(app, delivery)
+        // A feed wake whose feed was stopped, replaced or left model="wake" after the wake was
+        // queued never lands; like mail whose consent was revoked it is recorded as failed.
+        let stale_wake = crate::feeds::delivery::is_stale_wake(app, delivery);
+        if stale_wake {
+            tracing::info!(%agent_id, delivery_id = %delivery.id, "Dropped a stale feed wake from the runner queue");
+        }
+        !planner_reply && !stale_wake && peer_delivery_authorized(app, delivery)
     })
 }
 
@@ -134,12 +140,17 @@ pub async fn route_to_runner(
     Some(deliver_to_agent(app.clone(), &agent_id, delivery).await)
 }
 
+/// Hands `delivery` to the queue of the runner `runner` of `chat_id`, while `session` is still the
+/// chat's. The producer's `authority`, if any, is checked inside the runner queue's accepting
+/// transaction, once the chat is confirmed and before anything about the delivery is recorded:
+/// a refusal leaves no trace in the queue, and the runner keeps owning it.
 pub(crate) async fn route_to_expected_runner(
     app: &AppState,
     chat_id: &str,
     session: &Arc<Mutex<ChatSession>>,
     runner: Option<&ParentRun>,
     delivery: PendingDelivery,
+    authority: Option<&crate::chat::delivery::DeliveryAuthority>,
 ) -> Option<Result<DeliveryOutcome, String>> {
     let Some(runner) = runner else {
         return live_runner(app, chat_id)
@@ -164,14 +175,19 @@ pub(crate) async fn route_to_expected_runner(
             let (agent_id, outcome) = app
                 .agents
                 .enqueue_delivery_for_parent(chat_id, runner, incarnation, delivery, || {
-                    app.chat
+                    let owner = app
+                        .chat
                         .sessions
                         .owner_guard(chat_id)
                         .filter(|owner| {
                             owner.is_owner(session)
                                 && !closed.load(std::sync::atomic::Ordering::Relaxed)
                         })
-                        .ok_or_else(|| "chat lifecycle changed".into())
+                        .ok_or_else(|| "chat lifecycle changed".to_string())?;
+                    if let Some(authority) = authority {
+                        authority(None)?;
+                    }
+                    Ok(owner)
                 })
                 .await?;
             publish_accepted_runner_delivery(app, &agent_id).await;
@@ -365,5 +381,33 @@ mod tests {
         publish.await;
 
         assert!(session.lock().await.runner_pending_deliveries.is_empty());
+    }
+
+    #[tokio::test]
+    async fn runner_drain_drops_feed_wakes_that_went_stale_in_its_queue() {
+        let app = AppState::from_gcx(crate::global_context::tests::make_test_gcx().await).await;
+        let chat_id = format!("runner-feed-{}", uuid::Uuid::new_v4());
+        // The feed was stopped, replaced or left model="wake" while generation 1 sat queued.
+        crate::feeds::delivery::set_wake_generation(&app, &chat_id, "f1", 2);
+        let stale = crate::feeds::delivery::test_wake_delivery(&chat_id, "f1", 1);
+        let fresh = crate::feeds::delivery::test_wake_delivery(&chat_id, "f1", 2);
+        let mail = PendingDelivery::with_id(
+            "mail",
+            vec![ChatMessage::new("user".into(), "queued text".into())],
+            PushMode::Append,
+            "test",
+            false,
+        );
+        let (authorized, rejected) = partition_authorized(&app, "agent", vec![stale, fresh, mail]);
+        let generation = |delivery: &PendingDelivery| {
+            delivery.messages[0].extra[crate::feeds::delivery::FEED_MESSAGE_KEY]["wake"]
+                ["generation"]
+                .as_u64()
+        };
+        assert_eq!(rejected.len(), 1);
+        assert_eq!(generation(&rejected[0]), Some(1));
+        assert_eq!(authorized.len(), 2);
+        assert_eq!(generation(&authorized[0]), Some(2));
+        assert_eq!(authorized[1].id, "mail");
     }
 }

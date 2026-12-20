@@ -68,7 +68,17 @@ name = "tool_pool"
 path = "tests/tool_pool.rs"
 
 [features]
-default = ["voice"]
+default = ["voice", "desktop"]
+# Built-in Computer Use. Links the vendored Cua driver (vendor/cua/UPSTREAM) on glibc Linux, where the
+# desktop worker loads the desktop libraries itself, so startup needs none of them. Other targets build
+# engine-only unless `desktop-native-preview` is on, and the worker reports the desktop unavailable.
+desktop = ["dep:cua-driver-sdk", "dep:cua-driver-contract", "dep:cursor-overlay", "dep:platform-linux", "dep:x11rb"]
+# Opt-in qualification builds for macOS and 64-bit Windows; code reaches the crates through
+# `refact_cua_native_preview`. Not default: linking Cua there raises the startup floor (its
+# ScreenCaptureKit Swift bridge targets macOS 13, synthetic pointer input needs Windows 10 1809).
+desktop-native-preview = ["desktop", "dep:refact-cua-native-preview"]
+# The isolated Linux fixture controller driven by tools/cua-spike. Test only.
+desktop-spike = ["desktop"]
 voice = ["refact-lsp/voice", "refact-agents-rt/voice", "refact-integrations-rt/voice", "refact-features/voice", "refact-buddy/voice", "refact-python-tool/voice", "refact-server/voice", "refact-tools/voice"]
 bench = ["refact-lsp/bench", "refact-agents-rt/bench", "refact-integrations-rt/bench", "refact-features/bench", "refact-buddy/bench", "refact-python-tool/bench", "refact-server/bench", "refact-tools/bench"]
 # The perf harness the benchmarks drive is compiled with `bench`.
@@ -132,6 +142,16 @@ unicode-width.workspace = true
 url.workspace = true
 uuid.workspace = true
 walkdir.workspace = true
+
+[target.'cfg(all(target_os = "linux", target_env = "gnu"))'.dependencies]
+cua-driver-sdk = { path = "../../vendor/cua/rust/crates/cua-driver-sdk", optional = true }
+cua-driver-contract = { path = "../../vendor/cua/rust/crates/cua-driver-contract", optional = true }
+cursor-overlay = { path = "../../vendor/cua/rust/crates/cursor-overlay", optional = true }
+platform-linux = { path = "../../vendor/cua/rust/crates/platform-linux", optional = true }
+x11rb = { version = "0.13.2", features = ["xtest"], optional = true }
+
+[target.'cfg(any(target_os = "macos", all(target_os = "windows", target_pointer_width = "64")))'.dependencies]
+refact-cua-native-preview = { path = "../../vendor/cua/refact-native-preview", optional = true }
 
 [target.'cfg(windows)'.dependencies]
 windows-sys = { version = "0.61.2", features = ["Win32_Foundation", "Win32_Storage_FileSystem"] }

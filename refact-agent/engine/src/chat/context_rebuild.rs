@@ -721,8 +721,10 @@ impl Drop for AttemptGuard {
         let session = self.session.clone();
         let attempt = self.attempt;
         let gcx = self.gcx.take();
+        let feeds = gcx.as_ref().map(|gcx| gcx.feeds.clone());
         let release = move |s: &mut ChatSession| {
             terminal_attempt(
+                feeds.as_ref(),
                 s,
                 attempt,
                 CompressionPhase::Failed,
@@ -748,6 +750,7 @@ impl Drop for AttemptGuard {
 }
 
 fn terminal_attempt(
+    feeds: Option<&Arc<crate::feeds::registry::Registry>>,
     session: &mut ChatSession,
     attempt: u64,
     phase: CompressionPhase,
@@ -757,6 +760,9 @@ fn terminal_attempt(
         return None;
     }
     status(session, phase, reason);
+    if let Some(feeds) = feeds {
+        crate::feeds::delivery::withdraw_stale_for_registry(feeds, session);
+    }
     Some(crate::chat::delivery::collect_boundary_deliveries(session))
 }
 
@@ -1001,6 +1007,7 @@ pub(super) async fn commit_report_then_observe(
             .map(|view| view.messages.len())
             .unwrap_or(session.messages.len());
         let batch = terminal_attempt(
+            Some(&gcx.feeds),
             &mut session,
             attempt,
             if result.is_ok() {
@@ -1180,6 +1187,7 @@ async fn rebuild_session_checked(
         let batch = {
             let mut session = session_arc.lock().await;
             terminal_attempt(
+                Some(&gcx.feeds),
                 &mut session,
                 guard.attempt,
                 CompressionPhase::Failed,
@@ -1366,6 +1374,7 @@ async fn rebuild_session_reserved(
                     session.last_rebuild_attempt_version = Some(session.trajectory_version);
                 }
                 terminal_attempt(
+                    Some(&gcx.feeds),
                     &mut session,
                     attempt,
                     CompressionPhase::Skipped,
@@ -2789,6 +2798,23 @@ mod tests {
         let s = session.lock().await;
         assert_eq!(serde_json::to_value(&s.messages).unwrap(), before);
         assert!(s.last_rebuild_attempt_version.is_none());
+    }
+
+    #[tokio::test]
+    async fn compression_completion_drops_a_stopped_feed_wake_but_lands_other_mail() {
+        let gcx = crate::global_context::tests::make_test_gcx().await;
+        let (mut s, _, _, _) = fixture();
+        s.enqueue_delivery(crate::feeds::delivery::test_wake_delivery(
+            &s.chat_id, "gone", 1,
+        ))
+        .unwrap();
+        s.enqueue_delivery(delivery("kept", PushMode::Append))
+            .unwrap();
+        assert_eq!(s.pending_deliveries.len(), 2);
+        terminal_attempt(Some(&gcx.feeds), &mut s, 1, CompressionPhase::Failed, None).unwrap();
+        assert!(s.pending_deliveries.is_empty());
+        assert_eq!(s.messages.len(), 2);
+        assert_eq!(s.messages[1].content.content_text_only(), "delivery kept");
     }
 
     #[tokio::test]

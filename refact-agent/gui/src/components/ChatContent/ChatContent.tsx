@@ -74,6 +74,8 @@ import {
   type TranscriptDisplayItem,
 } from "./toolRunGroups";
 import { ToolRunGroup } from "./ToolRunGroup";
+import { ChatFeeds } from "../../features/Feeds/ChatFeeds";
+import { useChatFeedPlacement } from "../../features/Feeds/useChatFeedPlacement";
 import { LatestScript } from "./useDeferredChatMessages";
 import { InlineActivityContext, useInlineActivity } from "./useInlineActivity";
 import { revealProcessOutput } from "./revealProcessOutput";
@@ -687,6 +689,7 @@ export const ChatContent: React.FC<ChatContentProps> = ({
           : transcriptItems,
     [archivedRows, joined, transcriptItems],
   );
+  const feedPlacement = useChatFeedPlacement(renderChatId, chatListItems);
   const navigation = useTrajectoryNavigation(
     sessionKey,
     chatListItems,
@@ -825,6 +828,7 @@ export const ChatContent: React.FC<ChatContentProps> = ({
     () => (
       <>
         <Container className={styles.transcriptFooter}>
+          <ChatFeeds chatId={renderChatId} feedIds={feedPlacement.tail} tail />
           <UncommittedChangesWarning />
           {liveRecovery && liveHostIndex === -1 && (
             <RecoveryCard
@@ -853,6 +857,7 @@ export const ChatContent: React.FC<ChatContentProps> = ({
       submissionKey,
       renderChatId,
       activityProps,
+      feedPlacement.tail,
     ],
   );
 
@@ -1251,15 +1256,24 @@ export const ChatContent: React.FC<ChatContentProps> = ({
         ) : (
           render(item)
         );
-      return row.type === "archived" ? (
-        <ArchivedResults.Provider value={row.results}>
+      const feedIds = feedPlacement.byRow.get(row.key);
+      const anchored = feedIds ? (
+        <>
           {content}
-        </ArchivedResults.Provider>
+          <ChatFeeds chatId={renderChatId} feedIds={feedIds} />
+        </>
       ) : (
         content
       );
+      return row.type === "archived" ? (
+        <ArchivedResults.Provider value={row.results}>
+          {anchored}
+        </ArchivedResults.Provider>
+      ) : (
+        anchored
+      );
     },
-    [renderChatId, renderDisplayItem, reveal, fold],
+    [renderChatId, renderDisplayItem, reveal, fold, feedPlacement.byRow],
   );
 
   if (subscriptionFailure) {

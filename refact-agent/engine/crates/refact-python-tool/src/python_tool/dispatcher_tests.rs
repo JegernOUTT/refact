@@ -926,6 +926,33 @@ fn exception(outcome: NestedOutcome, expected: &str) -> String {
     }
 }
 #[tokio::test]
+async fn automation_checks_this_runs_catalog_and_shares_budget_and_cancellation() {
+    use refact_python_catalog::{DESKTOP_HOST, FEEDS_HOST};
+    let (mut d, _dir) = fixture().await;
+    let request = json!({"op":"progress","args":{"label":"Review","done":0}});
+    let hidden = d.dispatch(1, DESKTOP_HOST, request.clone(), None).await;
+    assert!(exception(hidden, "PermissionError").contains("not available"));
+    assert_eq!(d.charged_calls(), 0);
+    Arc::get_mut(&mut d.config.catalog)
+        .unwrap()
+        .bind_facade_helpers(true);
+    assert!(d.tool_names().contains(&"desktop".to_string()));
+    assert!(!d.tool_names().contains(&FEEDS_HOST.to_string()));
+    let step = d.dispatch(2, DESKTOP_HOST, request.clone(), None).await;
+    assert_eq!(step.record.tool, "desktop_progress");
+    assert!(matches!(step.result, HostResult::Ok(_)));
+    assert_eq!(d.charged_calls(), 1);
+    let extra = d
+        .dispatch(3, FEEDS_HOST, json!({"op":"list","args":{}}), None)
+        .await;
+    assert!(exception(extra, "RuntimeError").contains("budget"));
+    d.config.cancel.cancel();
+    let cancelled = d.dispatch(4, DESKTOP_HOST, request, None).await;
+    assert!(cancelled.stop_run);
+    assert_eq!(cancelled.record.status, PythonCallStatus::Cancelled);
+}
+
+#[tokio::test]
 async fn agents_overview_uses_compact_private_summary_without_changing_body() {
     let (mut d, _dir) = fixture().await;
     let function = &mut Arc::get_mut(&mut d.config.catalog).unwrap().functions[0];

@@ -81,9 +81,9 @@ pub struct NestedDispatchConfig {
 
 pub struct NestedDispatcher {
     pub(crate) config: NestedDispatchConfig,
-    workspace: Option<PythonWorkspace>,
+    pub(super) workspace: Option<PythonWorkspace>,
     charged: AtomicUsize,
-    images: AtomicUsize,
+    pub(super) images: AtomicUsize,
     diff_bytes: AtomicUsize,
     native_bytes: AtomicUsize,
     #[cfg(test)]
@@ -152,13 +152,7 @@ impl NestedDispatcher {
         self.config.catalog.help_text(name)
     }
     pub fn tool_names(&self) -> Vec<String> {
-        self.config
-            .catalog
-            .functions
-            .iter()
-            .chain(&self.config.catalog.helpers)
-            .map(|f| f.py_name.clone())
-            .collect()
+        self.config.catalog.discoverable_names()
     }
 
     pub async fn dispatch(
@@ -180,6 +174,12 @@ impl NestedDispatcher {
         too_large: Option<String>,
         site: (Option<u32>, Option<u32>),
     ) -> NestedOutcome {
+        use refact_python_catalog::{DESKTOP_HOST, FEEDS_HOST, SHOW_HOST};
+        if matches!(function, DESKTOP_HOST | FEEDS_HOST | SHOW_HOST) {
+            return self
+                .dispatch_automation(seq, function, kwargs, too_large, site)
+                .await;
+        }
         self.dispatch_with(seq, function, kwargs, too_large, site, None)
             .await
     }
@@ -308,6 +308,14 @@ impl NestedDispatcher {
         site: (Option<u32>, Option<u32>),
         projection: Option<&RunProjection>,
     ) -> NestedOutcome {
+        let mut kwargs = kwargs;
+        let capture = function == "chrome" && kwargs["_rf_capture"] == true;
+        if capture {
+            kwargs
+                .as_object_mut()
+                .expect("capture keyword")
+                .remove("_rf_capture");
+        }
         let start = Instant::now();
         let mut record = self.new_record(seq, function, &kwargs, site);
         self.config.sink.call_started(&record);
@@ -383,7 +391,11 @@ impl NestedDispatcher {
                 }
             }
             (Ok((mut messages, stopped)), _) => {
-                let built = build_envelope(&messages, &self.images);
+                let built = if capture {
+                    super::envelope::capture_envelope(&messages)
+                } else {
+                    build_envelope(&messages, &self.images)
+                };
                 if record.tool == "chrome"
                     && !stopped
                     && built.envelope["ok"] == true

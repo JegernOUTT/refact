@@ -2677,6 +2677,18 @@ async fn drain_generation_deliveries(
                 warn!(%error, "Could not queue collaboration reaction notice");
             }
         }
+        // Feed items the model has not read wait for a request like this one, under the same
+        // rules; revisions of an item whose wake is still queued refresh that wake instead.
+        for context in crate::feeds::delivery::take_context_for_session(app, &mut session) {
+            if let Err(error) = queue_context_at_tail(
+                &mut session,
+                crate::feeds::delivery::CONTEXT_SOURCE,
+                context.clone(),
+            ) {
+                warn!(%error, "Could not queue feed context");
+                crate::feeds::delivery::requeue_context(app, &session.chat_id, context);
+            }
+        }
     }
     crate::chat::delivery::drain_deliveries_at_boundary(app.clone(), session_arc.clone()).await;
     true
@@ -2725,15 +2737,16 @@ pub fn append_prepared_context(session: &mut ChatSession, rag_results: &[serde_j
     }
 }
 
-/// Whether `message` asks for an answer. Collaboration notices (reaction deltas) are context
-/// landed at a boundary that already precedes a request: never a prompt turn of their own, so
-/// one at a history tail never schedules another answer.
+/// Whether `message` asks for an answer. Collaboration notices (reaction deltas) and passive feed
+/// context are landed at a boundary that already precedes a request: never a prompt turn of
+/// their own, so one at a history tail never schedules another answer. A feed wake is one.
 pub(super) fn is_prompt_turn_message(message: &ChatMessage) -> bool {
     (message.role == "user"
         || message.role == crate::chat::internal_roles::EVENT_ROLE
         || message.role == crate::chat::internal_roles::PLAN_ROLE)
         && !refact_chat_api::diagnostics::is_ui_only_message(message)
         && !crate::chat::collaboration::notices::is_notice(message)
+        && !crate::feeds::delivery::is_feed_context(message)
 }
 
 fn tail_needs_assistant(messages: &[ChatMessage]) -> bool {
@@ -4845,6 +4858,12 @@ pub(crate) fn run_serial_from(random: u64, previous: u64) -> u64 {
     }
 }
 
+/// A turn paused for a person's decision resumes as the same task turn: its `scope="turn"` feeds
+/// keep running until it really ends or is stopped.
+fn awaiting_decision(session: &ChatSession) -> bool {
+    session.runtime.paused || !session.runtime.pause_reasons.is_empty()
+}
+
 /// Tracks how many generation turns are in flight for a session, so
 /// `when_idle` deliveries wait for the real end of the turn instead of an
 /// intermediate `Idle` between tool steps.
@@ -4970,12 +4989,16 @@ impl TurnDepthGuard {
         self.released = true;
         let chat_id = session.chat_id.clone();
         let outermost = session.turn_depth == 0;
+        let awaiting_decision = awaiting_decision(&session);
         drop(session);
         if enrichment_appended {
             maybe_save_trajectory_background(self.app.clone(), self.session_arc.clone());
         }
         if outermost {
             super::goal_retention::finish_adopted_turn(&self.session_arc).await;
+            if !awaiting_decision {
+                crate::feeds::delivery::end_turn(&self.app, &chat_id);
+            }
         }
         crate::tasks::admission::synchronize(&self.app, &chat_id).await;
     }
@@ -5010,9 +5033,14 @@ impl Drop for TurnDepthGuard {
             session.drain_post_tool_side_effects();
             session.queue_notify.notify_one();
             let outermost = session.turn_depth == 0;
+            let awaiting_decision = awaiting_decision(&session);
+            let chat_id = session.chat_id.clone();
             drop(session);
             if outermost {
                 crate::chat::goal_retention::finish_adopted_turn(&session_arc).await;
+                if !awaiting_decision {
+                    crate::feeds::delivery::end_turn(&app, &chat_id);
+                }
             }
             crate::chat::delivery::drain_deliveries_at_boundary(app, session_arc).await;
         });
@@ -12050,5 +12078,171 @@ mod collaboration_notice_tests {
         assert!(!tail_needs_assistant(&live.messages));
         assert_eq!(notices::pending_changes(&chat_id), 1);
         untouched(&live);
+    }
+}
+
+#[cfg(test)]
+mod feed_context_tests {
+    use super::*;
+    use crate::call_validation::{ChatToolCall, ChatToolFunction};
+    use crate::feeds::delivery::{self, FeedOwner, FEED_MESSAGE_KEY};
+
+    fn message(role: &str, id: &str, text: &str) -> ChatMessage {
+        let mut message = ChatMessage::new(role.into(), text.into());
+        message.message_id = id.into();
+        message
+    }
+
+    fn tool_call(id: &str) -> ChatMessage {
+        let mut call = message("assistant", &format!("call-{id}"), "");
+        call.tool_calls = Some(vec![ChatToolCall {
+            id: id.to_string(),
+            index: Some(0),
+            function: ChatToolFunction {
+                name: "cat".to_string(),
+                arguments: "{}".to_string(),
+            },
+            tool_type: "function".to_string(),
+            extra_content: None,
+            started_at_ms: None,
+            completed_at_ms: None,
+        }]);
+        call
+    }
+
+    fn tool_result(id: &str) -> ChatMessage {
+        let mut result = message("tool", &format!("result-{id}"), "file contents");
+        result.tool_call_id = id.to_string();
+        result
+    }
+
+    async fn chat_with(
+        history: Vec<ChatMessage>,
+    ) -> (AppState, Arc<AMutex<ChatSession>>, String, FeedOwner) {
+        let gcx = crate::global_context::tests::make_test_gcx().await;
+        let app = AppState::from_gcx(gcx).await;
+        let chat_id = format!("feed-context-{}", Uuid::new_v4());
+        let mut session = ChatSession::new(chat_id.clone());
+        for message in history {
+            session.add_message(message);
+        }
+        let session = Arc::new(AMutex::new(session));
+        app.chat
+            .sessions
+            .write()
+            .await
+            .insert(chat_id.clone(), session.clone());
+        let owner = FeedOwner::capture(&app, &chat_id).await.unwrap();
+        (app, session, chat_id, owner)
+    }
+
+    fn spec() -> serde_json::Value {
+        serde_json::json!({"id": "f1", "name": "checkout errors", "chat": "thread", "model": "next"})
+    }
+
+    fn incident(seq: u64) -> serde_json::Value {
+        serde_json::json!({
+            "event": "item", "feed": {"id": "f1", "state": "running"}, "wake": false,
+            "wake_key": null, "held": false,
+            "items": [{
+                "feed_id": "f1", "seq": seq, "revision": 1, "kind": "exception",
+                "summary": format!("TypeError #{seq}"), "state": "complete", "parts": [],
+                "repeats": 1,
+            }],
+        })
+    }
+
+    fn contexts(messages: &[ChatMessage]) -> usize {
+        messages
+            .iter()
+            .filter(|message| delivery::is_feed_context(message))
+            .count()
+    }
+
+    fn untouched(session: &ChatSession) {
+        assert!(session.pending_deliveries.is_empty());
+        assert!(session.command_queue.is_empty());
+        assert!(session.delivery_wake_sources.is_empty());
+        assert!(!session.queue_processor_running.load(Ordering::SeqCst));
+    }
+
+    #[tokio::test]
+    async fn feed_context_lands_only_at_a_planned_request_and_never_asks_for_an_answer() {
+        let (app, session, chat_id, owner) = chat_with(vec![
+            message("user", "question-1", "watch the checkout"),
+            message("assistant", "answer-1", "watching"),
+        ])
+        .await;
+        delivery::deliver(&app, &owner, &chat_id, "f1", &spec(), &incident(1)).await;
+        {
+            let live = session.lock().await;
+            assert_eq!(live.messages.len(), 2, "nothing lands at an answered tail");
+            assert_eq!(live.runtime.state, SessionState::Idle);
+            untouched(&live);
+            assert!(!tail_needs_assistant(&live.messages));
+        }
+
+        // The next request's own boundary is the only place it lands.
+        assert!(drain_generation_deliveries(&app, &session, None, None).await);
+        {
+            let live = session.lock().await;
+            assert_eq!(contexts(&live.messages), 1);
+            let context = live.messages.last().unwrap();
+            assert!(context.content.content_text_only().contains("TypeError #1"));
+            assert!(!is_prompt_turn_message(context));
+            assert!(
+                !tail_needs_assistant(&live.messages),
+                "context after the final answer never schedules another turn"
+            );
+            let mut as_wake = live.messages.clone();
+            as_wake
+                .last_mut()
+                .unwrap()
+                .extra
+                .get_mut(FEED_MESSAGE_KEY)
+                .unwrap()["kind"] = serde_json::json!("wake");
+            assert!(
+                tail_needs_assistant(&as_wake),
+                "the same row as a wake asks for an answer"
+            );
+            untouched(&live);
+        }
+        assert!(drain_generation_deliveries(&app, &session, None, None).await);
+        assert_eq!(
+            contexts(&session.lock().await.messages),
+            1,
+            "delivered once"
+        );
+    }
+
+    #[tokio::test]
+    async fn feed_context_during_a_tool_loop_lands_after_the_results_before_the_next_request() {
+        let (app, session, chat_id, owner) = chat_with(vec![
+            message("user", "question-1", "watch the checkout"),
+            tool_call("read"),
+        ])
+        .await;
+        session
+            .lock()
+            .await
+            .set_runtime_state(SessionState::ExecutingTools, None);
+        delivery::deliver(&app, &owner, &chat_id, "f1", &spec(), &incident(2)).await;
+        {
+            let mut live = session.lock().await;
+            assert_eq!(
+                contexts(&live.messages),
+                0,
+                "never inside an open tool window"
+            );
+            untouched(&live);
+            live.add_message(tool_result("read"));
+        }
+        // The boundary before the loop's already scheduled next request.
+        assert!(drain_generation_deliveries(&app, &session, None, None).await);
+        let live = session.lock().await;
+        let tail = &live.messages[live.messages.len() - 2..];
+        assert_eq!(tail[0].tool_call_id, "read");
+        assert!(delivery::is_feed_context(&tail[1]));
+        assert!(tail[1].content.content_text_only().contains("TypeError #2"));
     }
 }

@@ -1,5 +1,8 @@
 fn main() {
     refact_lsp::self_exec::run_if_requested();
+    refact_app::desktop_worker::run_if_requested();
+    #[cfg(all(feature = "desktop-spike", target_os = "linux", target_env = "gnu"))]
+    refact_app::desktop_spike::dispatch();
     refact_app::install_runtimes();
     let command = refact_app::cli_dispatch::parse_from_env().unwrap_or_else(|error| error.exit());
     match refact_app::cli_dispatch::dispatch(command) {

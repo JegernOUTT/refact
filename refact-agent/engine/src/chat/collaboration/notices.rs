@@ -451,6 +451,7 @@ pub async fn boundary_messages(app: &AppState, chat_id: &str, model_id: &str) ->
             out.extend(work);
         }
         out.extend(take_for_session(&session));
+        out.extend(crate::feeds::delivery::runner_context(app, chat_id));
         return out;
     }
     let Some((origin_chat_id, _run_id, participant)) =

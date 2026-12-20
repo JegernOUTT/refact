@@ -22,6 +22,7 @@ export const COMPOSER_LAYOUT_SEQUENCE: readonly ComposerLayoutStep[] = [
   { kind: "hide", ids: ["trajectory"] },
   { kind: "hide", ids: ["quota"] },
   { kind: "hide", ids: ["streaming"] },
+  { kind: "hide", ids: ["computerUse"] },
   { kind: "hide", ids: ["voice"] },
   { kind: "hide", ids: ["mic"] },
   { kind: "hide", ids: ["image"] },

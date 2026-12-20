@@ -20,16 +20,12 @@ pub struct ToolInventory {
 }
 
 impl EffectiveTools {
+    /// Native tools and the Python names discovery shows: the private host calls of the
+    /// built-in namespaces are left out and the namespace roots (`browser`, ...) listed.
     pub fn inventory(&self) -> ToolInventory {
         ToolInventory {
             native: self.native.clone(),
-            python: self
-                .python
-                .functions
-                .iter()
-                .chain(&self.python.helpers)
-                .map(|function| function.py_name.clone())
-                .collect(),
+            python: self.python.discoverable_names(),
         }
     }
 }
@@ -48,6 +44,20 @@ pub fn python_only(thread: &ThreadParams, child: Option<&ToolsPolicy>) -> bool {
 
 pub fn llm_allowed(thread: &ThreadParams, child: Option<&ToolsPolicy>) -> bool {
     !python_only(thread, child) && !crate::chat::companion::is_buddy_background_run(thread)
+}
+
+/// Whether the built-in `desktop` and `feeds` namespaces may be offered: an ordinary chat whose
+/// tools are not restricted, as for `engine()`: no command allowance, no child ceiling other
+/// than all tools, not Python-only and not a background Buddy run. `browser` instead follows
+/// the offered `chrome` function.
+pub fn facades_allowed(
+    thread: &ThreadParams,
+    commands: &[String],
+    child: Option<&ToolsPolicy>,
+) -> bool {
+    llm_allowed(thread, child)
+        && commands.is_empty()
+        && child.is_none_or(|policy| matches!(policy, ToolsPolicy::All))
 }
 
 /// Build both inventories from the already scoped mode catalog and pinned turn authority.
@@ -117,6 +127,7 @@ pub fn effective_tools(
             refact_python_catalog::RUN_HELPER => has(refact_python_catalog::RUN_TOOL),
             _ => true,
         });
+    python.bind_facade_helpers(facades_allowed(thread, commands, child.as_ref()));
     EffectiveTools {
         native,
         python,
@@ -156,6 +167,64 @@ fn code_mode_rewrites_the_real_catalog_direct_call_sentence() {
     assert!(description
         .description
         .contains("take the keyword arguments listed below."));
+}
+
+#[cfg(test)]
+mod facade_binding_tests {
+    use super::*;
+    use crate::tools::tools_description::Tool;
+
+    #[test]
+    fn namespaces_need_chrome_or_an_unrestricted_chat() {
+        let mut chrome = crate::tools::tool_python::ToolPython::default().tool_description();
+        chrome.name = "chrome".into();
+        let mut cat = chrome.clone();
+        cat.name = "cat".into();
+        let descriptions = vec![chrome, cat];
+        let options = BindOptions {
+            max_chars: 10_000,
+            llm: false,
+            engine: false,
+        };
+        let roots = |thread: &ThreadParams, authority: (Vec<String>, Option<ToolsPolicy>)| {
+            let python = effective_tools(thread, &descriptions, false, &authority, options)
+                .inventory()
+                .python;
+            assert!(
+                !python
+                    .iter()
+                    .any(|name| refact_python_catalog::is_facade_helper(name)),
+                "{python:?}"
+            );
+            refact_python_catalog::FACADE_ROOTS
+                .iter()
+                .copied()
+                .filter(|root| python.iter().any(|name| name == root))
+                .collect::<Vec<_>>()
+        };
+        let ordinary = ThreadParams::default();
+        let all = ["browser", "desktop", "feeds"];
+        assert_eq!(roots(&ordinary, (vec![], None)), all);
+        assert_eq!(roots(&ordinary, (vec![], Some(ToolsPolicy::All))), all);
+        assert_eq!(roots(&ordinary, (vec!["chrome".into()], None)), ["browser"]);
+        assert!(roots(&ordinary, (vec!["cat".into()], None)).is_empty());
+        assert_eq!(
+            roots(
+                &ordinary,
+                (vec![], Some(ToolsPolicy::Only(vec!["chrome".into()])))
+            ),
+            ["browser"]
+        );
+        assert!(roots(&ordinary, (vec![], Some(ToolsPolicy::None))).is_empty());
+        assert_eq!(
+            &refact_python_kernel::kernel::FACADE_ROOTS[..],
+            refact_python_catalog::FACADE_ROOTS,
+            "the kernel loads the namespaces discovery lists"
+        );
+        assert!(facades_allowed(&ordinary, &[], None));
+        assert!(!facades_allowed(&ordinary, &["cat".into()], None));
+        assert!(!facades_allowed(&ordinary, &[], Some(&ToolsPolicy::None)));
+    }
 }
 
 pub fn catalog(tools: &[ToolDesc], mcp_lazy: bool, max_chars: usize) -> PythonCatalog {

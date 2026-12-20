@@ -1,0 +1,42 @@
+Cua Driver 0.76.3 from https://github.com/trycua/cua
+Tag cua-driver-rs-v0.76.3, commit c41cbc0c629bcf7eafea959a6ed4919b9717eecf.
+
+This directory mirrors libs/cua-driver/ of that repository, cut down to the eight crates that
+cua-driver-sdk links on Linux, macOS and Windows:
+  cua-cursor-motion, cua-driver-contract, cua-driver-core, cua-driver-sdk, cursor-overlay,
+  platform-linux, platform-macos, platform-windows
+plus the files they embed at compile time: rust/include/cua_driver_abi.h, rust/Skills/cua-driver/*.md
+and wayland-helper/winrects@cua/. Upstream relative paths are unchanged. The repository license (MIT,
+Copyright (c) 2025 Cua AI, Inc.) is LICENSE.md. rust/THIRD_PARTY_NOTICES.md carries upstream's notices
+for derived code and for the embedded Inter font (SIL Open Font License 1.1, also
+rust/crates/cursor-overlay/assets/Inter-OFL.txt).
+
+Not vendored: tests, examples, fixtures and models (except the files of explicitly declared
+[[example]]/[[test]] targets, so upstream manifests load unmodified), the Cua CLI and its telemetry, the
+AGPL perception worker, bindings, test kits and every other part of the upstream repository.
+
+574 of the 583 upstream files are byte-identical. Local changes:
+- rust/Cargo.toml is generated from the upstream workspace root: members cut to the vendored crates,
+  release profiles dropped. It only supplies the `workspace = true` values the crates inherit. Refact's
+  engine workspace excludes vendor/cua and resolves the crates through refact-agent/engine/Cargo.lock.
+- platform-linux loads libX11, libXi, libXtst and libxkbcommon at run time instead of linking them, so
+  executables that contain it start without those libraries. The `x11` crate becomes `x11-dl`, Xlib,
+  XInput2 and XTest calls in src/input go through tables that the new `platform_linux::preflight()`
+  opens, and the base libxkbcommon functions in src/wayland/xkb.rs use Cua's own loader. The optional
+  libxkbcommon 1.0 lookups are unchanged. Native calls panic until preflight() has succeeded; Refact's
+  desktop worker calls it first. The patched files are rustfmt-formatted (default style). The exact
+  change (7 files) is patches/platform-linux-dynamic-loading.diff.
+- patches/platform-linux-field-labels.diff makes the AT-SPI walk check LABELLED_BY before using an
+  editable control's text as its name. This keeps a field addressable by its label after typing.
+- refact-native-preview/ is Refact glue for refact-app's opt-in `desktop-native-preview` feature
+  (macOS and 64-bit Windows); see its Cargo.toml.
+- rustfmt.toml keeps upstream's default formatting here when `cargo fmt --all` reaches these crates.
+- UPSTREAM.files lists every file: mode, Git blob id, and "=" when identical to upstream, else the
+  upstream blob id or "local".
+
+Regenerate (network only for the clone) and verify, from the repository root:
+  python3 refact-agent/engine/tools/cua-spike/prepare.py fetch <new directory>
+  python3 refact-agent/engine/tools/cua-spike/prepare.py vendor <that directory>
+  python3 refact-agent/engine/tools/cua-spike/prepare.py check
+After building, `prepare.py elf <refact> <refact-lsp>` confirms that Linux executables do not need the
+desktop libraries.

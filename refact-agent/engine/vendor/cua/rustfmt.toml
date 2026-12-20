@@ -1,0 +1,3 @@
+# Upstream Cua code keeps rustfmt's default style. This file stops Refact's engine rustfmt.toml from
+# applying here: `cargo fmt --all` also formats local path dependencies such as these crates.
+edition = "2021"

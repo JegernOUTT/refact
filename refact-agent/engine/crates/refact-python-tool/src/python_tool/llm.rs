@@ -6,7 +6,7 @@ use std::time::Duration;
 use refact_python_kernel::protocol::HostResult;
 use serde_json::{json, Value};
 
-use crate::call_validation::{ChatContent, ChatMessage, ReasoningEffort};
+use crate::call_validation::{ChatContent, ChatMessage, MultimodalElement, ReasoningEffort};
 use crate::subchat::{ToolsPolicy, AUXILIARY_TEXT_STEPS};
 
 pub const LLM_TIMEOUT: Duration = Duration::from_secs(180);
@@ -117,30 +117,10 @@ pub fn parse_args(kwargs: &Value, too_large: Option<&str>) -> Result<LlmArgs, St
             "llm() prompt and system exceed {MAX_PROMPT_CHARS} characters ({total})"
         ));
     }
-    let schema = match args.get("schema") {
-        None | Some(Value::Null) => None,
-        Some(value @ Value::Object(_)) => {
-            if contains_repr(value) {
-                return Err("llm() schema must be a JSON-serializable dict".into());
-            }
-            let bytes = serde_json::to_vec(value).map_err(|e| e.to_string())?.len();
-            if bytes > MAX_SCHEMA_BYTES {
-                return Err(format!(
-                    "llm() schema is {bytes} bytes; at most {MAX_SCHEMA_BYTES} are allowed"
-                ));
-            }
-            Some(value.clone())
-        }
-        Some(_) => return Err("llm() schema must be a dict".into()),
-    };
+    let schema = parse_schema(args.get("schema"), "llm()")?;
     let model = text("model")?;
     if let Some(model) = &model {
-        if !MODELS.contains(&model.as_str()) {
-            return Err(format!(
-                "llm() model must be one of {} or None, got '{model}'",
-                MODELS.join(", ")
-            ));
-        }
+        check_model_slot(model, "llm()")?;
     }
     let max_tokens = match args.get("max_tokens") {
         None | Some(Value::Null) => None,
@@ -156,6 +136,37 @@ pub fn parse_args(kwargs: &Value, too_large: Option<&str>) -> Result<LlmArgs, St
         model,
         max_tokens,
     })
+}
+
+/// Checks a script's `schema` argument; `helper` names the function in errors.
+pub(super) fn parse_schema(value: Option<&Value>, helper: &str) -> Result<Option<Value>, String> {
+    match value {
+        None | Some(Value::Null) => Ok(None),
+        Some(value @ Value::Object(_)) => {
+            if contains_repr(value) {
+                return Err(format!("{helper} schema must be a JSON-serializable dict"));
+            }
+            let bytes = serde_json::to_vec(value).map_err(|e| e.to_string())?.len();
+            if bytes > MAX_SCHEMA_BYTES {
+                return Err(format!(
+                    "{helper} schema is {bytes} bytes; at most {MAX_SCHEMA_BYTES} are allowed"
+                ));
+            }
+            Ok(Some(value.clone()))
+        }
+        Some(_) => Err(format!("{helper} schema must be a dict")),
+    }
+}
+
+/// Checks a requested model slot; `helper` names the function in errors.
+pub(super) fn check_model_slot(model: &str, helper: &str) -> Result<(), String> {
+    if MODELS.contains(&model) {
+        return Ok(());
+    }
+    Err(format!(
+        "{helper} model must be one of {} or None, got '{model}'",
+        MODELS.join(", ")
+    ))
 }
 
 fn contains_repr(value: &Value) -> bool {
@@ -326,6 +337,75 @@ mod tests {
         );
         assert_eq!(lowest_effort(None), None);
     }
+    #[test]
+    fn shared_argument_checks_name_their_helper() {
+        assert_eq!(
+            parse_args(&json!({"prompt":"q","schema":[1]}), None).unwrap_err(),
+            "llm() schema must be a dict"
+        );
+        assert_eq!(
+            parse_args(&json!({"prompt":"q","model":"gpt"}), None).unwrap_err(),
+            "llm() model must be one of light, default, thinking, chat or None, got 'gpt'"
+        );
+        let big = json!({"d": "x".repeat(MAX_SCHEMA_BYTES)});
+        let bytes = serde_json::to_vec(&big).unwrap().len();
+        assert_eq!(
+            parse_args(&json!({"prompt":"q","schema":big}), None).unwrap_err(),
+            format!("llm() schema is {bytes} bytes; at most {MAX_SCHEMA_BYTES} are allowed")
+        );
+        assert_eq!(
+            parse_schema(Some(&json!({"x":{"__repr__":"<o>"}})), "frame.ask()").unwrap_err(),
+            "frame.ask() schema must be a JSON-serializable dict"
+        );
+        assert_eq!(parse_schema(Some(&Value::Null), "frame.ask()"), Ok(None));
+        assert_eq!(
+            check_model_slot("gpt", "frame.ocr()").unwrap_err(),
+            "frame.ocr() model must be one of light, default, thinking, chat or None, got 'gpt'"
+        );
+        assert!(check_model_slot("thinking", "frame.ocr()").is_ok());
+    }
+    #[test]
+    fn unset_slots_fall_back_to_the_chat_model() {
+        let mut caps = crate::caps::CodeAssistantCaps::default();
+        caps.defaults.chat_light_model = "cheap/light".into();
+        caps.defaults.chat_thinking_model = "  ".into();
+        assert_eq!(slot_model_id(&caps, "chat/model", "light"), "cheap/light");
+        assert_eq!(slot_model_id(&caps, "chat/model", "thinking"), "chat/model");
+        assert_eq!(slot_model_id(&caps, "chat/model", "default"), "chat/model");
+        assert_eq!(slot_model_id(&caps, "chat/model", "chat"), "chat/model");
+    }
+    #[test]
+    fn questions_send_their_images_before_the_text() {
+        let mut question = Question {
+            prompt: "q".into(),
+            images: Vec::new(),
+            system: None,
+            schema: None,
+            model: None,
+            max_tokens: None,
+            stream_id: "stream".into(),
+            python: true,
+        };
+        assert_eq!(question.content("q"), ChatContent::SimpleText("q".into()));
+        let image = MultimodalElement {
+            m_type: "image/png".into(),
+            m_content: "AAAA".into(),
+        };
+        question.images = vec![image.clone()];
+        let text = MultimodalElement {
+            m_type: "text".into(),
+            m_content: "again".into(),
+        };
+        assert_eq!(
+            question.content("again"),
+            ChatContent::Multimodal(vec![image, text])
+        );
+        let messages = request_messages(Some("rules"), question.content("q"));
+        let roles: Vec<_> = messages.iter().map(|m| m.role.as_str()).collect();
+        assert_eq!(roles, ["cd_instruction", "user"]);
+        assert_eq!(messages[0].content.content_text_only(), "rules");
+        assert_eq!(request_messages(Some("  "), question.content("q")).len(), 1);
+    }
 }
 
 struct CallMeter<'a> {
@@ -361,7 +441,9 @@ impl CallMeter<'_> {
     }
 }
 
-enum Failure {
+/// Why a model call ended without a value: `Raise(exception type, message, stopped)` raises in
+/// the script (`stopped` when Stop ended the run); `Soft` becomes an `ok: false` result.
+pub(super) enum Failure {
     Raise(&'static str, String, bool),
     Soft(String),
 }
@@ -375,12 +457,122 @@ fn soft_error(error: String) -> Failure {
 }
 
 impl Failure {
-    fn cancelled() -> Self {
+    pub(super) fn cancelled() -> Self {
         Self::Raise("RuntimeError", "python run cancelled".into(), true)
     }
 
     fn timeout(timeout: Duration) -> Self {
         Self::Soft(timeout_message(timeout))
+    }
+}
+
+fn calls_exhausted(budget: &LlmBudget) -> Failure {
+    Failure::Raise(
+        "RuntimeError",
+        format!(
+            "llm call budget exhausted ({} calls per run)",
+            budget.max_calls
+        ),
+        false,
+    )
+}
+
+/// Refuses another model call once the run's token or call budget is spent.
+pub(super) fn check_budget(budget: &LlmBudget) -> Result<(), Failure> {
+    let used =
+        budget.input_tokens.load(Ordering::Acquire) + budget.output_tokens.load(Ordering::Acquire);
+    if used >= budget.max_tokens {
+        return Err(Failure::Raise(
+            "RuntimeError",
+            format!(
+                "llm token budget exhausted ({used} of {} tokens used in this run)",
+                budget.max_tokens
+            ),
+            false,
+        ));
+    }
+    if budget.started.load(Ordering::Acquire) >= budget.max_calls {
+        return Err(calls_exhausted(budget));
+    }
+    Ok(())
+}
+
+/// One question a script helper puts to a chat model: `llm()`'s prompt or a frame-vision
+/// question about an image. Both spend the run's `llm()` budget and share its deadline and Stop.
+pub(super) struct Question {
+    /// Text of the user message; a schema retry repeats it with the violations.
+    pub prompt: String,
+    /// Images sent before the text: frame vision sends one, `llm()` none.
+    pub images: Vec<MultimodalElement>,
+    pub system: Option<String>,
+    pub schema: Option<Value>,
+    /// Requested slot; `None` and `light` ask for the model's lowest reasoning effort.
+    pub model: Option<String>,
+    pub max_tokens: Option<usize>,
+    /// Internal stream id: no chat session or trajectory has it.
+    pub stream_id: String,
+    /// Whether a tool-capable model may compute with isolated pure Python, as `llm()` allows.
+    /// Without it nothing runs and a reply that calls a tool fails the question.
+    pub python: bool,
+}
+
+impl Question {
+    fn content(&self, text: &str) -> ChatContent {
+        if self.images.is_empty() {
+            return ChatContent::SimpleText(text.into());
+        }
+        let mut parts = self.images.clone();
+        parts.push(MultimodalElement {
+            m_type: "text".into(),
+            m_content: text.into(),
+        });
+        ChatContent::Multimodal(parts)
+    }
+}
+
+/// The messages of one attempt: the task context as an instruction, then the question.
+fn request_messages(task_context: Option<&str>, content: ChatContent) -> Vec<ChatMessage> {
+    let mut messages = Vec::new();
+    if let Some(task_context) = task_context.filter(|s| !s.trim().is_empty()) {
+        messages.push(ChatMessage::new(
+            "cd_instruction".into(),
+            task_context.into(),
+        ));
+    }
+    messages.push(ChatMessage {
+        role: "user".into(),
+        content,
+        ..Default::default()
+    });
+    messages
+}
+
+/// The model id of a slot: `light`, `default` and `thinking` are configured slots (unset means
+/// the chat's model); any other name is the chat's model.
+fn slot_model_id(caps: &crate::caps::CodeAssistantCaps, chat_model: &str, slot: &str) -> String {
+    let id = match slot {
+        "light" => &caps.defaults.chat_light_model,
+        "default" => &caps.defaults.chat_default_model,
+        "thinking" => &caps.defaults.chat_thinking_model,
+        _ => return chat_model.to_string(),
+    };
+    if id.trim().is_empty() {
+        chat_model.to_string()
+    } else {
+        id.clone()
+    }
+}
+
+/// Keeps a model call's log as RUN_DIR/calls/<name>; a failed write is only logged.
+pub(super) async fn persist_call_log(run_dir: &std::path::Path, name: &str, log: &Value) {
+    let dir = run_dir.join("calls");
+    if let Err(error) = async {
+        tokio::fs::create_dir_all(&dir).await?;
+        tokio::fs::write(dir.join(name), serde_json::to_vec(log)?).await
+    }
+    .await
+    {
+        tracing::warn!(%error, "cannot persist python model call {name}");
     }
 }
 
@@ -431,14 +623,7 @@ impl super::dispatcher::NestedDispatcher {
                 &inflight,
             )
             .await;
-        let (input, output) = take_partial(&inflight);
-        if input + output > 0 {
-            if let Some(budget) = &c.llm {
-                budget.input_tokens.fetch_add(input, Ordering::AcqRel);
-                budget.output_tokens.fetch_add(output, Ordering::AcqRel);
-            }
-            record.tokens_in = Some(record.tokens_in.unwrap_or(0) + input);
-            record.tokens_out = Some(record.tokens_out.unwrap_or(0) + output);
+        if self.charge_partial(&inflight, &mut record) {
             log["usage"] =
                 json!({"input_tokens":record.tokens_in,"output_tokens":record.tokens_out});
         }
@@ -473,19 +658,7 @@ impl super::dispatcher::NestedDispatcher {
         };
         record.duration_ms = Some(start.elapsed().as_millis().min(u64::MAX as u128) as u64);
         log["record"] = json!(record);
-        let dir = c.run_dir.join("calls");
-        if let Err(error) = async {
-            tokio::fs::create_dir_all(&dir).await?;
-            tokio::fs::write(
-                dir.join(format!("{seq}_llm.json")),
-                serde_json::to_vec(&log)?,
-            )
-            .await
-        }
-        .await
-        {
-            tracing::warn!(%error, "cannot persist python llm call");
-        }
+        persist_call_log(&c.run_dir, &format!("{seq}_llm.json"), &log).await;
         c.sink.call_finished(&record);
         super::dispatcher::NestedOutcome {
             pending_reads: Vec::new(),
@@ -495,6 +668,26 @@ impl super::dispatcher::NestedDispatcher {
             images: Vec::new(),
             stop_run,
         }
+    }
+
+    /// Charges what an interrupted stream reported (Stop, the deadline or a provider error) to
+    /// the run's budget and `record`; false when it reported nothing.
+    pub(super) fn charge_partial(
+        &self,
+        inflight: &UsageSink,
+        record: &mut refact_chat_api::PythonCallRecord,
+    ) -> bool {
+        let (input, output) = take_partial(inflight);
+        if input + output == 0 {
+            return false;
+        }
+        if let Some(budget) = &self.config.llm {
+            budget.input_tokens.fetch_add(input, Ordering::AcqRel);
+            budget.output_tokens.fetch_add(output, Ordering::AcqRel);
+        }
+        record.tokens_in = Some(record.tokens_in.unwrap_or(0) + input);
+        record.tokens_out = Some(record.tokens_out.unwrap_or(0) + output);
+        true
     }
 
     async fn llm_inner(
@@ -519,33 +712,39 @@ impl super::dispatcher::NestedDispatcher {
         log["system"] = json!(args.system);
         log["schema"] = json!(args.schema);
         log["requested_model"] = json!(args.model);
-        let used = budget.input_tokens.load(Ordering::Acquire)
-            + budget.output_tokens.load(Ordering::Acquire);
-        if used >= budget.max_tokens {
-            return Err(Failure::Raise(
-                "RuntimeError",
-                format!(
-                    "llm token budget exhausted ({used} of {} tokens used in this run)",
-                    budget.max_tokens
-                ),
-                false,
-            ));
-        }
-        if budget.started.load(Ordering::Acquire) >= budget.max_calls {
-            return Err(Failure::Raise(
-                "RuntimeError",
-                format!(
-                    "llm call budget exhausted ({} calls per run)",
-                    budget.max_calls
-                ),
-                false,
-            ));
-        }
+        check_budget(&budget)?;
         let model = tokio::select! {
             biased;
             _ = c.cancel.cancelled() => return Err(Failure::cancelled()),
             result = self.llm_model(args.model.as_deref()) => result?,
         };
+        let question = Question {
+            prompt: args.prompt,
+            images: Vec::new(),
+            system: args.system,
+            schema: args.schema,
+            model: args.model,
+            max_tokens: args.max_tokens,
+            stream_id: llm_stream_id(&c.chat_id, &c.run_id, record.seq),
+            python: true,
+        };
+        self.ask(&budget, &model, &question, record, log, inflight)
+            .await
+    }
+
+    /// Asks `question` with the resolved `model`: takes a call from `budget` and a parallel
+    /// slot, validates a schema answer and retries a mismatch once. Returns `llm()`'s result
+    /// value; `record` gets the model, the token counts and a summary.
+    pub(super) async fn ask(
+        &self,
+        budget: &LlmBudget,
+        model: &crate::caps::ChatModelRecord,
+        question: &Question,
+        record: &mut refact_chat_api::PythonCallRecord,
+        log: &mut Value,
+        inflight: &UsageSink,
+    ) -> Result<Value, Failure> {
+        let c = &self.config;
         if budget
             .started
             .try_update(Ordering::AcqRel, Ordering::Acquire, |n| {
@@ -553,14 +752,7 @@ impl super::dispatcher::NestedDispatcher {
             })
             .is_err()
         {
-            return Err(Failure::Raise(
-                "RuntimeError",
-                format!(
-                    "llm call budget exhausted ({} calls per run)",
-                    budget.max_calls
-                ),
-                false,
-            ));
+            return Err(calls_exhausted(budget));
         }
         let model_id = model.base.id.clone();
         record.model = Some(model_id.clone());
@@ -572,23 +764,23 @@ impl super::dispatcher::NestedDispatcher {
         };
         budget.calls.fetch_add(1, Ordering::AcqRel);
         budget.models.lock().unwrap().insert(model_id.clone());
-        let mut task_context = args.system.clone();
-        if let Some(schema) = &args.schema {
+        let mut task_context = question.system.clone();
+        if let Some(schema) = &question.schema {
             let instruction = schema_instruction(schema);
             task_context = Some(match task_context {
                 Some(text) if !text.trim().is_empty() => format!("{text}\n\n{instruction}"),
                 _ => instruction,
             });
         }
-        let effort = (args.model.is_none() || args.model.as_deref() == Some("light"))
+        let effort = (question.model.is_none() || question.model.as_deref() == Some("light"))
             .then(|| lowest_effort(model.reasoning_effort_options.as_ref()))
             .flatten();
-        let mut prompt = args.prompt.clone();
+        let mut prompt = question.prompt.clone();
         let timeout = call_timeout(&c.chat_id);
         let deadline = tokio::time::Instant::now() + timeout;
         let mut meter = CallMeter {
             inflight,
-            budget: &budget,
+            budget,
             record,
         };
         let mut answers = Vec::new();
@@ -596,12 +788,12 @@ impl super::dispatcher::NestedDispatcher {
         for attempt in 0..2 {
             let text = match self
                 .llm_request(
-                    &model,
-                    task_context.as_deref(),
-                    &prompt,
-                    output_tokens(args.max_tokens, &model),
+                    model,
+                    request_messages(task_context.as_deref(), question.content(&prompt)),
+                    output_tokens(question.max_tokens, model),
                     effort.clone(),
                     &mut meter,
+                    question,
                     (deadline, timeout),
                 )
                 .await
@@ -615,7 +807,7 @@ impl super::dispatcher::NestedDispatcher {
                 Err(raise) => return Err(raise),
             };
             answers.push(text.clone());
-            let Some(schema) = &args.schema else {
+            let Some(schema) = &question.schema else {
                 outcome = Ok((text, None));
                 break;
             };
@@ -647,7 +839,7 @@ impl super::dispatcher::NestedDispatcher {
                     }
                     prompt = format!(
                         "{}\n\nYour previous answer did not match the JSON Schema:\n{}\nViolations: {violations}\nAnswer again with exactly one JSON value that matches the schema.",
-                        args.prompt, text
+                        question.prompt, text
                     );
                 }
                 Err(violations) => {
@@ -696,20 +888,7 @@ impl super::dispatcher::NestedDispatcher {
                     )
                 })?;
         let chat_model = c.model_id.clone().unwrap_or_default();
-        let slot = |name: &str| -> String {
-            let id = match name {
-                "light" => &caps.defaults.chat_light_model,
-                "default" => &caps.defaults.chat_default_model,
-                "thinking" => &caps.defaults.chat_thinking_model,
-                _ => return chat_model.clone(),
-            };
-            if id.trim().is_empty() {
-                chat_model.clone()
-            } else {
-                id.clone()
-            }
-        };
-        let id = slot(requested.unwrap_or("light"));
+        let id = slot_model_id(&caps, &chat_model, requested.unwrap_or("light"));
         crate::caps::resolve_chat_model(caps, &id).map_err(|e| {
             Failure::Raise(
                 "RuntimeError",
@@ -719,14 +898,73 @@ impl super::dispatcher::NestedDispatcher {
         })
     }
 
+    /// Resolves a model that accepts images: the requested slot strictly, otherwise the first
+    /// of the light, chat, default and thinking models that does.
+    pub(super) async fn vision_model(
+        &self,
+        requested: Option<&str>,
+    ) -> Result<Arc<crate::caps::ChatModelRecord>, Failure> {
+        let c = &self.config;
+        let caps =
+            crate::global_context::try_load_caps_quickly_if_not_present(c.app.gcx.clone(), 0)
+                .await
+                .map_err(|e| {
+                    Failure::Raise(
+                        "RuntimeError",
+                        format!("model capabilities unavailable: {}", e.message),
+                        false,
+                    )
+                })?;
+        let chat_model = c.model_id.clone().unwrap_or_default();
+        let slots = match requested {
+            Some(slot) => vec![slot],
+            None => vec!["light", "chat", "default", "thinking"],
+        };
+        let mut text_only: Vec<(&str, String)> = Vec::new();
+        for slot in slots {
+            let id = slot_model_id(&caps, &chat_model, slot);
+            match crate::caps::resolve_chat_model(caps.clone(), &id) {
+                Ok(model) if model.supports_vision => return Ok(model),
+                Ok(model) => {
+                    if !text_only.iter().any(|(_, seen)| *seen == model.base.id) {
+                        text_only.push((slot, model.base.id.clone()));
+                    }
+                }
+                Err(e) if requested.is_some() => {
+                    return Err(Failure::Raise(
+                        "RuntimeError",
+                        format!("model `{id}` is not available: {e}"),
+                        false,
+                    ));
+                }
+                Err(_) => {}
+            }
+        }
+        let message = match (requested, text_only.as_slice()) {
+            (Some(slot), [(_, id)]) => {
+                format!("model='{slot}' is `{id}`, which does not accept images")
+            }
+            (_, []) => "no chat model is available".to_string(),
+            _ => format!(
+                "no configured model accepts images ({} take text only)",
+                text_only
+                    .iter()
+                    .map(|(slot, id)| format!("{slot} `{id}`"))
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            ),
+        };
+        Err(Failure::Raise("RuntimeError", message, false))
+    }
+
     async fn llm_request(
         &self,
         model: &crate::caps::ChatModelRecord,
-        task_context: Option<&str>,
-        prompt: &str,
+        mut messages: Vec<ChatMessage>,
         max_tokens: usize,
         effort: Option<ReasoningEffort>,
         meter: &mut CallMeter<'_>,
+        question: &Question,
         (deadline, timeout): (tokio::time::Instant, Duration),
     ) -> Result<String, Failure> {
         let c = &self.config;
@@ -734,7 +972,7 @@ impl super::dispatcher::NestedDispatcher {
         // Every exit, including this future being dropped on Stop, aborts the provider request.
         let cancellation = c.cancel.child_token();
         let _abort_on_exit = AbortOnDrop(abort.clone(), cancellation.clone());
-        let stream_id = llm_stream_id(&c.chat_id, &c.run_id, meter.record.seq);
+        let stream_id = question.stream_id.clone();
         let setup = async {
             let (root, task_meta, execution_scope, subchat_scope) = {
                 let context = c.ccx.lock().await;
@@ -787,14 +1025,6 @@ impl super::dispatcher::NestedDispatcher {
             _ = tokio::time::sleep_until(deadline) => return Err(Failure::timeout(timeout)),
             ccx = setup => ccx,
         };
-        let mut messages = Vec::new();
-        if let Some(task_context) = task_context.filter(|s| !s.trim().is_empty()) {
-            messages.push(ChatMessage::new(
-                "cd_instruction".into(),
-                task_context.into(),
-            ));
-        }
-        messages.push(user_message(prompt));
         let result = async {
             let mut remaining_output = max_tokens;
             for step in 0..AUXILIARY_TEXT_STEPS {
@@ -834,7 +1064,8 @@ impl super::dispatcher::NestedDispatcher {
                 if reply.tool_calls.as_ref().is_none_or(Vec::is_empty) {
                     return Ok(reply.content.content_text_only());
                 }
-                if !model.supports_tools || step + 1 == AUXILIARY_TEXT_STEPS {
+                // Frame vision runs no tools: a reply that calls one ends the question.
+                if !question.python || !model.supports_tools || step + 1 == AUXILIARY_TEXT_STEPS {
                     break;
                 }
                 remaining_output = remaining_output.saturating_sub(turn_output);

@@ -255,7 +255,8 @@ describe("AssistantInput", () => {
     const reply = within(footer).getByRole("button", {
       name: "Reply in thread",
     });
-    expect(reply).toHaveTextContent("Reply in thread");
+    expect(reply.textContent).toBe("");
+    expect(reply.querySelector("svg")).toBeInTheDocument();
     await view.user.click(reply);
     expect(collaboration.openThread).toHaveBeenCalledExactlyOnceWith();
   });

@@ -28,6 +28,79 @@ pub(crate) async fn execute(
     refact_lsp::tools::tool_python::tests::execute(app, calls).await
 }
 #[tokio::test]
+async fn a_dropped_run_keeps_its_turn_until_nested_cleanup_finishes() {
+    let (_dir, app, _) = fixture().await;
+    let chat = "python-test";
+    let registry = &app.python_tool.registry;
+    let first = registry.reserve_turn(chat, "one").acquire().await.unwrap();
+    let mut second = Box::pin(registry.reserve_turn(chat, "two").acquire());
+    assert!(futures::poll!(&mut second).is_pending());
+    let (started, ready) = tokio::sync::oneshot::channel();
+    let (finish, release) = tokio::sync::oneshot::channel();
+    let task = tokio::spawn(async move {
+        started.send(()).unwrap();
+        release.await.unwrap();
+        crate::python_tool::NestedOutcome {
+            result: unknown_call_result(1),
+            record: serde_json::from_value(json!({"seq":1,"call_id":"call","tool":"desktop","args_preview":"","summary":"cancelled","status":"cancelled","started_at_ms":0,"approval":"not_needed","diffs":[]})).unwrap(),
+            stop_run: true, images: vec![], pending_reads: vec![], browser_project: None,
+        }
+    });
+    ready.await.unwrap();
+    app.runtime
+        .automation
+        .progress(chat, "run", &json!({"label":"test"}))
+        .unwrap();
+    let feeds = &app.runtime.feeds;
+    let channel = feeds
+        .execute(&app, chat, "run", "channel", json!({"name":"reports"}))
+        .await
+        .unwrap();
+    feeds
+        .execute(
+            &app,
+            chat,
+            "run",
+            "subscribe",
+            json!({"sources":[channel["descriptor"]],"model":"wake","max_events":1}),
+        )
+        .await
+        .unwrap();
+    feeds
+        .execute(
+            &app,
+            chat,
+            "run",
+            "emit",
+            json!({"channel":"reports", "summary":"abandoned"}),
+        )
+        .await
+        .unwrap();
+    assert_eq!(feeds.list_json(chat, 0, false)[0]["wake_held"], 1);
+    let resources = RunResources {
+        app: app.clone(),
+        chat: chat.into(),
+        run: "run".into(),
+        lease: Some(first),
+        open: true,
+        pending: HashMap::from([(1, task)]),
+    };
+    drop(resources);
+    assert!(futures::poll!(&mut second).is_pending());
+    finish.send(()).unwrap();
+    let _second = tokio::time::timeout(Duration::from_secs(5), second)
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(app.runtime.automation.snapshot(chat).is_none());
+    let status = &feeds.list_json(chat, 0, false)[0];
+    assert_eq!(status["wake_held"], 0);
+    assert_eq!(status["wake_requested"], 0);
+    assert!(refact_lsp::feeds::delivery::runner_context(&app, chat).is_empty());
+    feeds.end_chat(chat);
+}
+
+#[tokio::test]
 async fn durable_python_progress_never_reaches_a_stopped_or_replacement_session() {
     use crate::chat::goal_execution::GoalExecution;
     use crate::chat::types::ChatSession;
@@ -1021,6 +1094,152 @@ async fn known_interpreter_gaps_get_a_hint_under_the_error() {
     assert!(m.extra["python"]["error"].get("hint").is_none());
     assert!(!m.content.content_text_only().contains("Hint:"));
 }
+#[tokio::test]
+async fn inline_python_delivers_its_held_incident_as_context_not_a_second_turn() {
+    use refact_lsp::feeds::delivery::{is_feed_context, runner_context};
+    let (_dir, app, _) = fixture().await;
+    let app = with_tools(app);
+    app.runtime
+        .tool_jobs
+        .set_test_inline_budget(Some(Duration::from_secs(15)));
+    let chat = "python-test";
+    let script = r#"
+channel = await feeds.channel("job")
+sub = await feeds.subscribe(channel, model="wake", max_events=1)
+await channel.emit(42, summary="incident while attached")
+assert (await sub.next(timeout=1)).seq == 1
+assert (await sub.status()).wake_held == 1
+"#;
+    let out = execute(app.clone(), &[call("inline-feed", script, false)]).await;
+    assert_eq!(out[0].extra["python"]["status"], "completed", "{out:?}");
+    let context = runner_context(&app, chat);
+    assert_eq!(context.len(), 1, "{context:?}");
+    assert!(is_feed_context(&context[0]));
+    assert!(context[0]
+        .content
+        .content_text_only()
+        .contains("incident while attached"));
+    assert!(runner_context(&app, chat).is_empty());
+    let session = app.chat.sessions.committed_session(chat).unwrap();
+    let state = session.lock().await;
+    assert!(state.pending_deliveries.is_empty());
+    assert!(state.delivery_wake_sources.is_empty());
+    assert!(!state
+        .messages
+        .iter()
+        .any(refact_lsp::feeds::delivery::is_feed_message));
+    drop(state);
+    app.runtime.feeds.end_chat(chat);
+}
+
+#[tokio::test]
+async fn automation_handles_have_independent_cursors_and_outlive_the_python_program() {
+    let (_dir, app, ccx) = fixture().await;
+    let first = run(
+        ccx.clone(),
+        r#"
+assert "feeds" in tools() and "desktop" in tools()
+assert "_refact_feeds" not in tools() and "_refact_desktop" not in tools()
+assert "feeds.subscribe" in help("feeds.subscribe?")
+assert "desktop.window" in help("desktop.window?")
+assert "desktop" not in available_tools()["native"]
+assert not (await desktop.status()).enabled
+q = desktop.window("Build Monitor").table("Runs").row(ID="42").cell("State")
+assert q.equals("Failed")["domain"] == "desktop"
+source = await feeds.channel("triage")
+sub = await feeds.subscribe(source, name="retry", chat="off", model="off")
+local = await feeds.subscribe(source, name="local", scope="run", chat="off", model="off")
+await source.emit({"n": 0})
+assert (await sub.next(timeout=2)).seq == 1
+assert (await local.next(timeout=2)).seq == 1
+assert (await desktop.progress("Triage", controls={"branch":"all"}))["branch"] == "all"
+assert await desktop.checkpoint("next", {"seq":1, "id": sub.id}) is None
+"#,
+        false,
+    )
+    .await;
+    assert_eq!(
+        first.tool_failed,
+        Some(false),
+        "{}",
+        first.content.content_text_only()
+    );
+    assert!(app.runtime.automation.snapshot("python-test").is_none());
+    let second = run(
+        ccx.clone(),
+        r#"
+assert q.equals("Passed")["kind"] == "equals"
+assert await local.next(timeout=2) is None
+again = await feeds.get("retry")
+assert again.id == sub.id
+assert (await again.next(timeout=2)).seq == 1
+try:
+    await sub.next(timeout=0)
+    assert False, "empty live feed did not time out"
+except TimeoutError:
+    pass
+await source.emit({"n": 2})
+assert (await sub.next(timeout=2)).seq == 2
+assert (await again.next(timeout=2)).seq == 2
+"#,
+        false,
+    )
+    .await;
+    assert_eq!(
+        second.tool_failed,
+        Some(false),
+        "{}",
+        second.content.content_text_only()
+    );
+    let last = run(
+        ccx,
+        r#"
+mark = await desktop.resume("next")
+remaining = await feeds.get("retry")
+assert mark["id"] == remaining.id
+page = await remaining.read(after=mark["seq"])
+assert [item.seq for item in page.items] == [2]
+await remaining.stop()
+assert await remaining.next(timeout=1) is not None
+assert await remaining.next(timeout=1) is not None
+assert await remaining.next(timeout=1) is None
+"#,
+        true,
+    )
+    .await;
+    assert_eq!(
+        last.tool_failed,
+        Some(false),
+        "{}",
+        last.content.content_text_only()
+    );
+    app.runtime.feeds.end_chat("python-test");
+    assert!(!app.runtime.feeds.has_live("python-test"));
+}
+
+#[tokio::test]
+async fn automation_show_delivers_the_selected_frame_as_a_real_image_part() {
+    let (_dir, _app, ccx) = fixture().await;
+    let message=run(ccx,r#"
+await _rf_show("image/png", "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=")
+print("selected")
+"#,false).await;
+    assert_eq!(
+        message.tool_failed,
+        Some(false),
+        "{}",
+        message.content.content_text_only()
+    );
+    assert!(!message.content.content_text_only().contains("iVBOR"));
+    let ChatContent::Multimodal(parts) = message.content else {
+        panic!("missing selected image")
+    };
+    let images: Vec<_> = parts.iter().filter(|part| part.is_image()).collect();
+    assert_eq!(images.len(), 1);
+    assert_eq!(images[0].m_type, "image/png");
+    assert!(images[0].m_content.starts_with("iVBOR"));
+}
+
 #[tokio::test]
 async fn variables_persist_between_runs() {
     let (_dir, _app, ccx) = fixture().await;

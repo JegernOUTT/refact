@@ -536,6 +536,10 @@ pub struct GlobalContext {
     pub lsp_tcp_client_count: Arc<AtomicUsize>,
     pub exec_registry: Arc<ExecRegistry>,
     pub tool_jobs: Arc<crate::tool_jobs::JobRuntime>,
+    pub desktop: Arc<crate::desktop::Desktop>,
+    pub feeds: Arc<crate::feeds::registry::Registry>,
+    pub feed_archive: Arc<crate::feeds::archive::Archive>,
+    pub automation: Arc<crate::automation::Workflows>,
     pub python_tool: Arc<crate::python_tool::PythonToolRuntime>,
     /// State of the subsystems in crates above this one (see `crate::wiring::slots`).
     pub slots: crate::wiring::slots::Slots,
@@ -684,6 +688,10 @@ impl GlobalContext {
                 ask_shutdown_sender: self.ask_shutdown_sender.clone(),
                 exec_registry: self.exec_registry.clone(),
                 tool_jobs: self.tool_jobs.clone(),
+                desktop: self.desktop.clone(),
+                feeds: self.feeds.clone(),
+                feed_archive: self.feed_archive.clone(),
+                automation: self.automation.clone(),
             },
             paths: PathServices {
                 cache_dir: self.cache_dir.clone(),
@@ -1772,6 +1780,10 @@ pub async fn create_global_context(
         goal_report_archives: Default::default(),
         lsp_tcp_client_count: Arc::new(AtomicUsize::new(0)),
         exec_registry: Arc::new(ExecRegistry::new()),
+        desktop: Default::default(),
+        feeds: Default::default(),
+        feed_archive: Default::default(),
+        automation: Default::default(),
         tool_jobs: crate::tool_jobs::JobRuntime::with_namespace(
             cache_dir.clone(),
             256,
@@ -2635,6 +2647,10 @@ pub mod tests {
             lsp_tcp_client_count: Arc::new(AtomicUsize::new(0)),
             // Output logs spill into this context's cache directory, never the user's.
             exec_registry: Arc::new(ExecRegistry::with_spill_root(cache_dir.join("exec"))),
+            desktop: Default::default(),
+            feeds: Default::default(),
+            feed_archive: Default::default(),
+            automation: Default::default(),
         tool_jobs: crate::tool_jobs::JobRuntime::with_namespace(cache_dir.clone(), 256, crate::tool_jobs::RESULT_RETENTION_BYTES),
         python_tool: Arc::new(crate::python_tool::PythonToolRuntime {
             registry: crate::python_tool::registry::KernelRegistry::new(

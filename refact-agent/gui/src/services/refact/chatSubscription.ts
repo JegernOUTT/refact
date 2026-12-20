@@ -469,6 +469,13 @@ export type EventEnvelope =
   | {
       chat_id: string;
       seq: string;
+      type: "feed_updated";
+      /** The changed feed, or empty when any automation state may have changed. */
+      id: string;
+    }
+  | {
+      chat_id: string;
+      seq: string;
       type: "snapshot";
       thread: ThreadParams;
       runtime: RuntimeState;
@@ -896,6 +903,8 @@ function isValidChatEventBasic(data: unknown): data is EventEnvelope {
         typeof obj.request_id === "string" &&
         isPythonApprovalDecisionKind(obj.decision)
       );
+    case "feed_updated":
+      return typeof obj.id === "string";
     case "turn_progress_updated":
       return (
         Object.keys(obj).length === 4 &&

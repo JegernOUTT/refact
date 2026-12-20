@@ -25,8 +25,8 @@ function CustomLabel() {
 }
 
 describe("SegmentedControl", () => {
-  it("renders icon-only segments with accessible names", () => {
-    render(
+  it("names icon-only segments and shows the hint on keyboard focus", async () => {
+    const { user } = render(
       <SegmentedControl
         options={[
           {
@@ -34,6 +34,7 @@ describe("SegmentedControl", () => {
             label: <GlobeIcon />,
             iconOnly: true,
             ariaLabel: "Global scope",
+            tooltip: "Apply across all projects",
           },
           { value: "project", label: "Project" },
         ]}
@@ -44,6 +45,11 @@ describe("SegmentedControl", () => {
 
     expect(screen.getByRole("radio", { name: "Global scope" })).toBeChecked();
     expect(screen.getByTestId("globe-icon")).toBeInTheDocument();
+    await user.tab();
+    expect(screen.getByRole("radio", { name: "Global scope" })).toHaveFocus();
+    expect(await screen.findByRole("tooltip")).toHaveTextContent(
+      "Apply across all projects",
+    );
   });
 
   it("auto-detects intrinsic svg and shared Icon labels as icon-only", () => {

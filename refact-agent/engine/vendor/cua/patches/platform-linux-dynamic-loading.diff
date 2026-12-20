@@ -1,0 +1,1669 @@
+--- a/rust/crates/platform-linux/Cargo.toml
++++ b/rust/crates/platform-linux/Cargo.toml
+@@ -25,7 +25,7 @@
+ cua-driver-core = { path = "../cua-driver-core", features = ["keyring"] }
+ # X11 background input + window enumeration + MIT-SHM capture
+ x11rb = { version = "0.13", features = ["xinput", "randr", "xfixes", "composite", "shape", "xtest", "shm", "res"] }
+-x11 = { version = "2.21", features = ["xlib", "xinput", "xtest"] }
++x11 = { package = "x11-dl", version = "=2.21.0" }
+ base64 = { workspace = true }
+ image = { workspace = true }
+ # Map X server-returned MIT-SHM CreateSegment FDs (no SysV shmget/shmat).
+--- a/rust/crates/platform-linux/src/input/hover.rs
++++ b/rust/crates/platform-linux/src/input/hover.rs
+@@ -88,12 +88,12 @@
+ }
+
+ fn core_pointer_position(display: *mut x11::xlib::Display) -> Option<(i32, i32)> {
+-    let root = unsafe { x11::xlib::XDefaultRootWindow(display) };
++    let root = unsafe { (crate::native().xlib.XDefaultRootWindow)(display) };
+     let (mut root_ret, mut child_ret) = (0, 0);
+     let (mut rx, mut ry, mut wx, mut wy) = (0, 0, 0, 0);
+     let mut mask = 0u32;
+     let ok = unsafe {
+-        x11::xlib::XQueryPointer(
++        (crate::native().xlib.XQueryPointer)(
+             display,
+             root,
+             &mut root_ret,
+@@ -117,7 +117,8 @@
+     let result = (|| {
+         let mut major = 2;
+         let mut minor = 3;
+-        let rc = unsafe { x11::xinput2::XIQueryVersion(display, &mut major, &mut minor) };
++        let rc =
++            unsafe { (crate::native().xinput2.XIQueryVersion)(display, &mut major, &mut minor) };
+         if rc != 0 {
+             bail!("XInput 2.3 is not available (XIQueryVersion status {rc})");
+         }
+@@ -139,7 +140,7 @@
+             .insert(key.to_owned(), pair.pointer_name);
+         Ok(ids)
+     })();
+-    unsafe { x11::xlib::XCloseDisplay(display) };
++    unsafe { (crate::native().xlib.XCloseDisplay)(display) };
+     result
+ }
+
+@@ -272,7 +273,7 @@
+     })();
+     restore_focus_state(display, &saved_focus);
+     unsafe {
+-        x11::xlib::XCloseDisplay(display);
++        (crate::native().xlib.XCloseDisplay)(display);
+     }
+     result
+ }
+@@ -297,8 +298,9 @@
+             hover.y + if hover.y > 3 { -3 } else { 3 },
+         );
+         for (px, py) in [(nx, ny), (hover.x, hover.y)] {
+-            let rc = unsafe { x11::xtest::XTestFakeMotionEvent(display, -1, px, py, 0) };
+-            unsafe { x11::xlib::XSync(display, 0) };
++            let rc =
++                unsafe { (crate::native().xtest.XTestFakeMotionEvent)(display, -1, px, py, 0) };
++            unsafe { (crate::native().xlib.XSync)(display, 0) };
+             if rc == 0 {
+                 bail!("XTestFakeMotionEvent failed");
+             }
+@@ -324,7 +326,7 @@
+         })
+     })();
+     unsafe {
+-        x11::xlib::XCloseDisplay(display);
++        (crate::native().xlib.XCloseDisplay)(display);
+     }
+     result
+ }
+--- a/rust/crates/platform-linux/src/input/mod.rs
++++ b/rust/crates/platform-linux/src/input/mod.rs
+@@ -452,7 +452,7 @@
+
+ fn open_named_display(name: *const std::ffi::c_char) -> Result<*mut x11::xlib::Display> {
+     match XLIB_THREADS_READY.get_or_init(|| {
+-        let rc = unsafe { x11::xlib::XInitThreads() };
++        let rc = unsafe { (crate::native().xlib.XInitThreads)() };
+         if rc == 0 {
+             Err("XInitThreads failed".to_owned())
+         } else {
+@@ -462,7 +462,7 @@
+         Ok(()) => {}
+         Err(err) => bail!("{err}"),
+     }
+-    let display = unsafe { x11::xlib::XOpenDisplay(name) };
++    let display = unsafe { (crate::native().xlib.XOpenDisplay)(name) };
+     if display.is_null() {
+         bail!("XOpenDisplay returned null");
+     }
+@@ -471,8 +471,9 @@
+
+ fn xi2_query_devices(display: *mut x11::xlib::Display) -> Result<Vec<(i32, i32, String)>> {
+     let mut count = 0;
+-    let ptr =
+-        unsafe { x11::xinput2::XIQueryDevice(display, x11::xinput2::XIAllDevices, &mut count) };
++    let ptr = unsafe {
++        (crate::native().xinput2.XIQueryDevice)(display, x11::xinput2::XIAllDevices, &mut count)
++    };
+     if ptr.is_null() {
+         bail!("XIQueryDevice returned null");
+     }
+@@ -488,12 +489,12 @@
+         };
+         out.push((info.deviceid, info._use, name));
+     }
+-    unsafe { x11::xinput2::XIFreeDeviceInfo(ptr) };
++    unsafe { (crate::native().xinput2.XIFreeDeviceInfo)(ptr) };
+     Ok(out)
+ }
+
+ fn x_server_vendor(display: *mut x11::xlib::Display) -> String {
+-    let ptr = unsafe { x11::xlib::XServerVendor(display) };
++    let ptr = unsafe { (crate::native().xlib.XServerVendor)(display) };
+     if ptr.is_null() {
+         return String::new();
+     }
+@@ -559,7 +560,7 @@
+ pub fn check_parallel_pointer_support() -> Result<()> {
+     let display = open_display()?;
+     let result = supports_parallel_pointer_injection(display);
+-    unsafe { x11::xlib::XCloseDisplay(display) };
++    unsafe { (crate::native().xlib.XCloseDisplay)(display) };
+     result
+ }
+
+@@ -658,7 +659,7 @@
+         true,
+         false,
+     );
+-    unsafe { x11::xlib::XCloseDisplay(display) };
++    unsafe { (crate::native().xlib.XCloseDisplay)(display) };
+     supported
+ }
+
+@@ -682,7 +683,7 @@
+
+     let display = open_display()?;
+     let result = take_master_pair(display, cursor_id);
+-    unsafe { x11::xlib::XCloseDisplay(display) };
++    unsafe { (crate::native().xlib.XCloseDisplay)(display) };
+     result
+ }
+
+@@ -691,7 +692,7 @@
+ fn take_master_pair(display: *mut x11::xlib::Display, cursor_id: &str) -> Result<MasterPointerIds> {
+     let mut major = 2;
+     let mut minor = 3;
+-    let rc = unsafe { x11::xinput2::XIQueryVersion(display, &mut major, &mut minor) };
++    let rc = unsafe { (crate::native().xinput2.XIQueryVersion)(display, &mut major, &mut minor) };
+     if rc != 0 {
+         bail!("XIQueryVersion failed with status {rc}");
+     }
+@@ -855,7 +856,7 @@
+         pointer_id = ids.pointer_id,
+         "released MPX master pair"
+     );
+-    unsafe { x11::xlib::XCloseDisplay(display) };
++    unsafe { (crate::native().xlib.XCloseDisplay)(display) };
+ }
+
+ /// Device property on a pooled master pointer naming the process that holds
+@@ -907,7 +908,11 @@
+ fn xi2_master_pointers(display: *mut x11::xlib::Display) -> Result<Vec<(i32, i32, String)>> {
+     let mut count = 0;
+     let ptr = unsafe {
+-        x11::xinput2::XIQueryDevice(display, x11::xinput2::XIAllMasterDevices, &mut count)
++        (crate::native().xinput2.XIQueryDevice)(
++            display,
++            x11::xinput2::XIAllMasterDevices,
++            &mut count,
++        )
+     };
+     if ptr.is_null() {
+         bail!("XIQueryDevice returned null");
+@@ -923,12 +928,14 @@
+             .into_owned();
+         out.push((info.deviceid, info.attachment, name));
+     }
+-    unsafe { x11::xinput2::XIFreeDeviceInfo(ptr) };
++    unsafe { (crate::native().xinput2.XIFreeDeviceInfo)(ptr) };
+     Ok(out)
+ }
+
+ fn holder_atom(display: *mut x11::xlib::Display) -> x11::xlib::Atom {
+-    unsafe { x11::xlib::XInternAtom(display, MPX_HOLDER_PROPERTY.as_ptr(), x11::xlib::False) }
++    unsafe {
++        (crate::native().xlib.XInternAtom)(display, MPX_HOLDER_PROPERTY.as_ptr(), x11::xlib::False)
++    }
+ }
+
+ /// The holder mark on `pointer_id`, or `None` when it has none.
+@@ -942,9 +949,9 @@
+     let mut num_items: std::os::raw::c_ulong = 0;
+     let mut bytes_after: std::os::raw::c_ulong = 0;
+     let mut data: *mut std::os::raw::c_uchar = ptr::null_mut();
+-    let previous_handler = unsafe { x11::xlib::XSetErrorHandler(Some(ignore_x_error)) };
++    let previous_handler = unsafe { (crate::native().xlib.XSetErrorHandler)(Some(ignore_x_error)) };
+     let rc = unsafe {
+-        x11::xinput2::XIGetProperty(
++        (crate::native().xinput2.XIGetProperty)(
+             display,
+             pointer_id,
+             atom,
+@@ -959,7 +966,7 @@
+             &mut data,
+         )
+     };
+-    unsafe { x11::xlib::XSetErrorHandler(previous_handler) };
++    unsafe { (crate::native().xlib.XSetErrorHandler)(previous_handler) };
+     let mark =
+         (rc == x11::xlib::Success as i32 && type_ret == x11::xlib::XA_STRING && format_ret == 8)
+             .then(|| {
+@@ -970,7 +977,7 @@
+                 }
+             });
+     if !data.is_null() {
+-        unsafe { x11::xlib::XFree(data as *mut _) };
++        unsafe { (crate::native().xlib.XFree)(data as *mut _) };
+     }
+     mark
+ }
+@@ -984,9 +991,9 @@
+     // Xlib copies the bytes; an empty mark still needs a valid pointer.
+     let mut bytes = mark.to_vec();
+     bytes.push(0);
+-    let previous_handler = unsafe { x11::xlib::XSetErrorHandler(Some(ignore_x_error)) };
++    let previous_handler = unsafe { (crate::native().xlib.XSetErrorHandler)(Some(ignore_x_error)) };
+     unsafe {
+-        x11::xinput2::XIChangeProperty(
++        (crate::native().xinput2.XIChangeProperty)(
+             display,
+             pointer_id,
+             atom,
+@@ -996,8 +1003,8 @@
+             bytes.as_mut_ptr(),
+             mark.len() as std::os::raw::c_int,
+         );
+-        x11::xlib::XSync(display, 0);
+-        x11::xlib::XSetErrorHandler(previous_handler);
++        (crate::native().xlib.XSync)(display, 0);
++        (crate::native().xlib.XSetErrorHandler)(previous_handler);
+     }
+ }
+
+@@ -1022,13 +1029,13 @@
+     if GRABBED_DISPLAY.get() == display {
+         return f();
+     }
+-    unsafe { x11::xlib::XGrabServer(display) };
++    unsafe { (crate::native().xlib.XGrabServer)(display) };
+     let outer = GRABBED_DISPLAY.replace(display);
+     let result = catch_unwind(AssertUnwindSafe(f));
+     GRABBED_DISPLAY.set(outer);
+     unsafe {
+-        x11::xlib::XUngrabServer(display);
+-        x11::xlib::XSync(display, 0);
++        (crate::native().xlib.XUngrabServer)(display);
++        (crate::native().xlib.XSync)(display, 0);
+     }
+     match result {
+         Ok(result) => result,
+@@ -1093,8 +1100,8 @@
+         (*add).send_core = 1;
+         (*add).enable = 1;
+     }
+-    let rc = unsafe { x11::xinput2::XIChangeHierarchy(display, &mut change, 1) };
+-    unsafe { x11::xlib::XSync(display, 0) };
++    let rc = unsafe { (crate::native().xinput2.XIChangeHierarchy)(display, &mut change, 1) };
++    unsafe { (crate::native().xlib.XSync)(display, 0) };
+     if rc != 0 {
+         bail!("XIChangeHierarchy(XIAddMaster) failed with status {rc}");
+     }
+@@ -1114,13 +1121,13 @@
+ /// Park a pair's cursor in the bottom-right corner of the screen and mark the
+ /// pair free. Its slaves are already unplugged (or never attached).
+ fn free_master_pair(display: *mut x11::xlib::Display, pointer_id: i32) {
+-    let screen = unsafe { x11::xlib::XDefaultScreen(display) };
+-    let width = unsafe { x11::xlib::XDisplayWidth(display, screen) };
+-    let height = unsafe { x11::xlib::XDisplayHeight(display, screen) };
+-    let root = unsafe { x11::xlib::XDefaultRootWindow(display) };
+-    let previous_handler = unsafe { x11::xlib::XSetErrorHandler(Some(ignore_x_error)) };
++    let screen = unsafe { (crate::native().xlib.XDefaultScreen)(display) };
++    let width = unsafe { (crate::native().xlib.XDisplayWidth)(display, screen) };
++    let height = unsafe { (crate::native().xlib.XDisplayHeight)(display, screen) };
++    let root = unsafe { (crate::native().xlib.XDefaultRootWindow)(display) };
++    let previous_handler = unsafe { (crate::native().xlib.XSetErrorHandler)(Some(ignore_x_error)) };
+     unsafe {
+-        x11::xinput2::XIWarpPointer(
++        (crate::native().xinput2.XIWarpPointer)(
+             display,
+             pointer_id,
+             0,
+@@ -1132,8 +1139,8 @@
+             f64::from((width - 1).max(0)),
+             f64::from((height - 1).max(0)),
+         );
+-        x11::xlib::XSync(display, 0);
+-        x11::xlib::XSetErrorHandler(previous_handler);
++        (crate::native().xlib.XSync)(display, 0);
++        (crate::native().xlib.XSetErrorHandler)(previous_handler);
+     }
+     let atom = holder_atom(display);
+     if atom != 0 {
+@@ -1191,7 +1198,7 @@
+         }
+         Ok(())
+     });
+-    unsafe { x11::xlib::XCloseDisplay(display) };
++    unsafe { (crate::native().xlib.XCloseDisplay)(display) };
+     if let Err(error) = result {
+         tracing::warn!("MPX orphan recovery incomplete: {error}");
+     }
+@@ -1292,10 +1299,10 @@
+             (*remove).return_mode = x11::xinput2::XIAttachToMaster;
+             (*remove).return_pointer = return_pointer;
+             (*remove).return_keyboard = return_keyboard;
+-            let previous_handler = x11::xlib::XSetErrorHandler(Some(ignore_x_error));
+-            let rc = x11::xinput2::XIChangeHierarchy(display, &mut change, 1);
+-            x11::xlib::XSync(display, 0);
+-            x11::xlib::XSetErrorHandler(previous_handler);
++            let previous_handler = (crate::native().xlib.XSetErrorHandler)(Some(ignore_x_error));
++            let rc = (crate::native().xinput2.XIChangeHierarchy)(display, &mut change, 1);
++            (crate::native().xlib.XSync)(display, 0);
++            (crate::native().xlib.XSetErrorHandler)(previous_handler);
+             rc
+         };
+         if rc != 0 {
+@@ -1369,8 +1376,8 @@
+         (*attach).deviceid = slave_pointer_id;
+         (*attach).new_master = master_pointer_id;
+     }
+-    let rc = unsafe { x11::xinput2::XIChangeHierarchy(display, &mut change, 1) };
+-    unsafe { x11::xlib::XSync(display, 0) };
++    let rc = unsafe { (crate::native().xinput2.XIChangeHierarchy)(display, &mut change, 1) };
++    unsafe { (crate::native().xlib.XSync)(display, 0) };
+     if rc != 0 {
+         bail!("XIChangeHierarchy(XIAttachSlave) failed with status {rc}");
+     }
+@@ -1383,7 +1390,7 @@
+     // and makes drag endpoints drift off-target by a few pixels.
+     // Best-effort: the property only exists under xf86-input-libinput.
+     unsafe {
+-        let prop = x11::xlib::XInternAtom(
++        let prop = (crate::native().xlib.XInternAtom)(
+             display,
+             c"libinput Accel Profile Enabled".as_ptr(),
+             x11::xlib::True,
+@@ -1396,7 +1403,7 @@
+         let mut num_items: std::os::raw::c_ulong = 0;
+         let mut bytes_after: std::os::raw::c_ulong = 0;
+         let mut data: *mut std::os::raw::c_uchar = std::ptr::null_mut();
+-        let rc = x11::xinput2::XIGetProperty(
++        let rc = (crate::native().xinput2.XIGetProperty)(
+             display,
+             slave_pointer_id,
+             prop,
+@@ -1417,7 +1424,7 @@
+         if format_ret == 8 && (2..=8).contains(&num_items) {
+             let mut values = vec![0u8; num_items as usize];
+             values[1] = 1;
+-            x11::xinput2::XIChangeProperty(
++            (crate::native().xinput2.XIChangeProperty)(
+                 display,
+                 slave_pointer_id,
+                 prop,
+@@ -1427,9 +1434,9 @@
+                 values.as_mut_ptr(),
+                 num_items as std::os::raw::c_int,
+             );
+-            x11::xlib::XSync(display, 0);
+-        }
+-        x11::xlib::XFree(data as *mut _);
++            (crate::native().xlib.XSync)(display, 0);
++        }
++        (crate::native().xlib.XFree)(data as *mut _);
+     }
+ }
+
+@@ -1439,9 +1446,9 @@
+     x: i32,
+     y: i32,
+ ) -> Result<()> {
+-    let root = unsafe { x11::xlib::XDefaultRootWindow(display) };
++    let root = unsafe { (crate::native().xlib.XDefaultRootWindow)(display) };
+     let rc = unsafe {
+-        x11::xinput2::XIWarpPointer(
++        (crate::native().xinput2.XIWarpPointer)(
+             display,
+             ids.pointer_id,
+             0,
+@@ -1458,7 +1465,7 @@
+     // uinput on a separate kernel pipeline, and races ahead of a merely
+     // queued warp request. Once XSync returns the server has executed the
+     // warp, so the press lands at the warped position.
+-    unsafe { x11::xlib::XSync(display, 0) };
++    unsafe { (crate::native().xlib.XSync)(display, 0) };
+     if rc != 0 {
+         bail!("XIWarpPointer failed with status {rc}");
+     }
+@@ -1471,9 +1478,9 @@
+ /// on the virtual master is what reaches it (and there is no WM focus to steal).
+ fn is_override_redirect(display: *mut x11::xlib::Display, window: x11::xlib::Window) -> bool {
+     let mut attrs: x11::xlib::XWindowAttributes = unsafe { std::mem::zeroed() };
+-    let previous_handler = unsafe { x11::xlib::XSetErrorHandler(Some(ignore_x_error)) };
+-    let rc = unsafe { x11::xlib::XGetWindowAttributes(display, window, &mut attrs) };
+-    unsafe { x11::xlib::XSetErrorHandler(previous_handler) };
++    let previous_handler = unsafe { (crate::native().xlib.XSetErrorHandler)(Some(ignore_x_error)) };
++    let rc = unsafe { (crate::native().xlib.XGetWindowAttributes)(display, window, &mut attrs) };
++    unsafe { (crate::native().xlib.XSetErrorHandler)(previous_handler) };
+     rc != 0 && attrs.override_redirect != 0
+ }
+
+@@ -1484,12 +1491,14 @@
+     x: i32,
+     y: i32,
+ ) -> Option<x11::xlib::Window> {
+-    let root = unsafe { x11::xlib::XDefaultRootWindow(display) };
++    let root = unsafe { (crate::native().xlib.XDefaultRootWindow)(display) };
+     let mut child: x11::xlib::Window = 0;
+     let mut dx = 0;
+     let mut dy = 0;
+     let rc = unsafe {
+-        x11::xlib::XTranslateCoordinates(display, root, root, x, y, &mut dx, &mut dy, &mut child)
++        (crate::native().xlib.XTranslateCoordinates)(
++            display, root, root, x, y, &mut dx, &mut dy, &mut child,
++        )
+     };
+     (rc != 0 && child != 0).then_some(child)
+ }
+@@ -1499,8 +1508,8 @@
+     display: *mut x11::xlib::Display,
+     window: x11::xlib::Window,
+ ) -> Option<x11::xlib::Window> {
+-    let root = unsafe { x11::xlib::XDefaultRootWindow(display) };
+-    let previous_handler = unsafe { x11::xlib::XSetErrorHandler(Some(ignore_x_error)) };
++    let root = unsafe { (crate::native().xlib.XDefaultRootWindow)(display) };
++    let previous_handler = unsafe { (crate::native().xlib.XSetErrorHandler)(Some(ignore_x_error)) };
+     let mut current = window;
+     let mut result = None;
+     for _ in 0..64 {
+@@ -1509,7 +1518,7 @@
+         let mut children: *mut x11::xlib::Window = ptr::null_mut();
+         let mut count: std::os::raw::c_uint = 0;
+         let rc = unsafe {
+-            x11::xlib::XQueryTree(
++            (crate::native().xlib.XQueryTree)(
+                 display,
+                 current,
+                 &mut root_ret,
+@@ -1519,7 +1528,7 @@
+             )
+         };
+         if !children.is_null() {
+-            unsafe { x11::xlib::XFree(children as *mut _) };
++            unsafe { (crate::native().xlib.XFree)(children as *mut _) };
+         }
+         if rc == 0 || parent == 0 {
+             break;
+@@ -1531,8 +1540,8 @@
+         current = parent;
+     }
+     unsafe {
+-        x11::xlib::XSync(display, 0);
+-        x11::xlib::XSetErrorHandler(previous_handler);
++        (crate::native().xlib.XSync)(display, 0);
++        (crate::native().xlib.XSetErrorHandler)(previous_handler);
+     }
+     result
+ }
+@@ -1552,7 +1561,13 @@
+     let mut event = 0;
+     let mut error = 0;
+     let present = unsafe {
+-        x11::xlib::XQueryExtension(display, name.as_ptr(), &mut opcode, &mut event, &mut error)
++        (crate::native().xlib.XQueryExtension)(
++            display,
++            name.as_ptr(),
++            &mut opcode,
++            &mut event,
++            &mut error,
++        )
+     };
+     if present != 0 {
+         Some(opcode)
+@@ -1570,16 +1585,16 @@
+     display: *mut x11::xlib::Display,
+     pointer_id: i32,
+ ) -> (Vec<u8>, x11::xinput2::XIModifierState) {
+-    let root = unsafe { x11::xlib::XDefaultRootWindow(display) };
++    let root = unsafe { (crate::native().xlib.XDefaultRootWindow)(display) };
+     let mut root_ret = 0;
+     let mut child_ret = 0;
+     let (mut rx, mut ry, mut wx, mut wy) = (0f64, 0f64, 0f64, 0f64);
+     let mut buttons = x11::xinput2::XIButtonState::default();
+     let mut mods = x11::xinput2::XIModifierState::default();
+     let mut group = x11::xinput2::XIModifierState::default();
+-    let prev = unsafe { x11::xlib::XSetErrorHandler(Some(ignore_x_error)) };
++    let prev = unsafe { (crate::native().xlib.XSetErrorHandler)(Some(ignore_x_error)) };
+     let rc = unsafe {
+-        x11::xinput2::XIQueryPointer(
++        (crate::native().xinput2.XIQueryPointer)(
+             display,
+             pointer_id,
+             root,
+@@ -1594,7 +1609,7 @@
+             &mut group,
+         )
+     };
+-    unsafe { x11::xlib::XSetErrorHandler(prev) };
++    unsafe { (crate::native().xlib.XSetErrorHandler)(prev) };
+     let mut held = Vec::new();
+     if rc != 0 && !buttons.mask.is_null() && buttons.mask_len > 0 {
+         let mask = unsafe { std::slice::from_raw_parts(buttons.mask, buttons.mask_len as usize) };
+@@ -1604,7 +1619,7 @@
+                 held.push(button);
+             }
+         }
+-        unsafe { x11::xlib::XFree(buttons.mask as *mut _) };
++        unsafe { (crate::native().xlib.XFree)(buttons.mask as *mut _) };
+     }
+     (held, mods)
+ }
+@@ -1652,10 +1667,10 @@
+         // A locked/latched modifier on the virtual master (CapsLock leaked
+         // from an interrupted chord) would shift every later character.
+         unsafe {
+-            let prev = x11::xlib::XSetErrorHandler(Some(ignore_x_error));
+-            x11::xlib::XkbLockModifiers(display, ids.keyboard_id as u32, 0xff, 0);
+-            x11::xlib::XkbLatchModifiers(display, ids.keyboard_id as u32, 0xff, 0);
+-            x11::xlib::XSetErrorHandler(prev);
++            let prev = (crate::native().xlib.XSetErrorHandler)(Some(ignore_x_error));
++            (crate::native().xlib.XkbLockModifiers)(display, ids.keyboard_id as u32, 0xff, 0);
++            (crate::native().xlib.XkbLatchModifiers)(display, ids.keyboard_id as u32, 0xff, 0);
++            (crate::native().xlib.XSetErrorHandler)(prev);
+         }
+         released.push(format!(
+             "locked/latched modifiers (0x{:x}/0x{:x})",
+@@ -1663,7 +1678,7 @@
+         ));
+     }
+     if !released.is_empty() {
+-        unsafe { x11::xlib::XSync(display, 0) };
++        unsafe { (crate::native().xlib.XSync)(display, 0) };
+         tracing::warn!(cursor_id, ?released, "released stuck virtual input state");
+         sleep(Duration::from_millis(20));
+     }
+@@ -1673,31 +1688,35 @@
+ /// Release a device frozen by a synchronous grab; harmless when not frozen.
+ fn thaw_device(display: *mut x11::xlib::Display, device_id: i32) {
+     unsafe {
+-        let prev = x11::xlib::XSetErrorHandler(Some(ignore_x_error));
+-        x11::xinput2::XIAllowEvents(
++        let prev = (crate::native().xlib.XSetErrorHandler)(Some(ignore_x_error));
++        (crate::native().xinput2.XIAllowEvents)(
+             display,
+             device_id,
+             x11::xinput2::XIAsyncDevice,
+             x11::xlib::CurrentTime,
+         );
+-        x11::xlib::XSync(display, 0);
+-        x11::xlib::XSetErrorHandler(prev);
++        (crate::native().xlib.XSync)(display, 0);
++        (crate::native().xlib.XSetErrorHandler)(prev);
+     }
+ }
+
+ fn ewmh_active_window(display: *mut x11::xlib::Display) -> Option<x11::xlib::Window> {
+     unsafe {
+-        let atom = x11::xlib::XInternAtom(display, c"_NET_ACTIVE_WINDOW".as_ptr(), x11::xlib::True);
++        let atom = (crate::native().xlib.XInternAtom)(
++            display,
++            c"_NET_ACTIVE_WINDOW".as_ptr(),
++            x11::xlib::True,
++        );
+         if atom == 0 {
+             return None;
+         }
+-        let root = x11::xlib::XDefaultRootWindow(display);
++        let root = (crate::native().xlib.XDefaultRootWindow)(display);
+         let mut type_ret: x11::xlib::Atom = 0;
+         let mut format_ret: std::os::raw::c_int = 0;
+         let mut nitems: std::os::raw::c_ulong = 0;
+         let mut bytes_after: std::os::raw::c_ulong = 0;
+         let mut data: *mut std::os::raw::c_uchar = std::ptr::null_mut();
+-        let rc = x11::xlib::XGetWindowProperty(
++        let rc = (crate::native().xlib.XGetWindowProperty)(
+             display,
+             root,
+             atom,
+@@ -1719,7 +1738,7 @@
+         } else {
+             None
+         };
+-        x11::xlib::XFree(data as *mut _);
++        (crate::native().xlib.XFree)(data as *mut _);
+         window.filter(|w| *w != 0)
+     }
+ }
+@@ -1729,11 +1748,15 @@
+ /// focus-stealing prevention whenever any newer input exists.
+ fn x_server_time(display: *mut x11::xlib::Display) -> x11::xlib::Time {
+     unsafe {
+-        let root = x11::xlib::XDefaultRootWindow(display);
+-        let win = x11::xlib::XCreateSimpleWindow(display, root, -1, -1, 1, 1, 0, 0, 0);
+-        x11::xlib::XSelectInput(display, win, x11::xlib::PropertyChangeMask);
+-        let atom = x11::xlib::XInternAtom(display, c"CUA_TIME_PROBE".as_ptr(), x11::xlib::False);
+-        x11::xlib::XChangeProperty(
++        let root = (crate::native().xlib.XDefaultRootWindow)(display);
++        let win = (crate::native().xlib.XCreateSimpleWindow)(display, root, -1, -1, 1, 1, 0, 0, 0);
++        (crate::native().xlib.XSelectInput)(display, win, x11::xlib::PropertyChangeMask);
++        let atom = (crate::native().xlib.XInternAtom)(
++            display,
++            c"CUA_TIME_PROBE".as_ptr(),
++            x11::xlib::False,
++        );
++        (crate::native().xlib.XChangeProperty)(
+             display,
+             win,
+             atom,
+@@ -1743,18 +1766,22 @@
+             [0u8].as_ptr(),
+             0,
+         );
+-        x11::xlib::XSync(display, 0);
++        (crate::native().xlib.XSync)(display, 0);
+         let mut time: x11::xlib::Time = x11::xlib::CurrentTime;
+         let mut ev: x11::xlib::XEvent = std::mem::zeroed();
+-        while x11::xlib::XCheckWindowEvent(display, win, x11::xlib::PropertyChangeMask, &mut ev)
+-            != 0
++        while (crate::native().xlib.XCheckWindowEvent)(
++            display,
++            win,
++            x11::xlib::PropertyChangeMask,
++            &mut ev,
++        ) != 0
+         {
+             if ev.get_type() == x11::xlib::PropertyNotify {
+                 time = ev.property.time;
+             }
+         }
+-        x11::xlib::XDestroyWindow(display, win);
+-        x11::xlib::XFlush(display);
++        (crate::native().xlib.XDestroyWindow)(display, win);
++        (crate::native().xlib.XFlush)(display);
+         time
+     }
+ }
+@@ -1765,11 +1792,15 @@
+     current_active: x11::xlib::Window,
+ ) {
+     unsafe {
+-        let atom = x11::xlib::XInternAtom(display, c"_NET_ACTIVE_WINDOW".as_ptr(), x11::xlib::True);
++        let atom = (crate::native().xlib.XInternAtom)(
++            display,
++            c"_NET_ACTIVE_WINDOW".as_ptr(),
++            x11::xlib::True,
++        );
+         if atom == 0 {
+             return;
+         }
+-        let root = x11::xlib::XDefaultRootWindow(display);
++        let root = (crate::native().xlib.XDefaultRootWindow)(display);
+         let mut ev: x11::xlib::XClientMessageEvent = std::mem::zeroed();
+         ev.type_ = x11::xlib::ClientMessage;
+         ev.window = window;
+@@ -1779,14 +1810,14 @@
+         ev.data
+             .set_long(1, x_server_time(display) as std::os::raw::c_long);
+         ev.data.set_long(2, current_active as std::os::raw::c_long);
+-        x11::xlib::XSendEvent(
++        (crate::native().xlib.XSendEvent)(
+             display,
+             root,
+             x11::xlib::False,
+             x11::xlib::SubstructureRedirectMask | x11::xlib::SubstructureNotifyMask,
+             &mut ev as *mut _ as *mut x11::xlib::XEvent,
+         );
+-        x11::xlib::XSync(display, 0);
++        (crate::native().xlib.XSync)(display, 0);
+     }
+ }
+
+@@ -1805,7 +1836,7 @@
+     // lock here (this function calls nothing that itself takes it), so no
+     // reentrancy risk.
+     let _op = mpx_op_guard("x11_activate_window_persistent");
+-    let display = unsafe { x11::xlib::XOpenDisplay(ptr::null()) };
++    let display = unsafe { (crate::native().xlib.XOpenDisplay)(ptr::null()) };
+     if display.is_null() {
+         bail!(
+             "cannot activate window: no X display (DISPLAY={:?})",
+@@ -1823,16 +1854,16 @@
+         // activation must establish input focus too, just like the bounded
+         // foreground rung above, or `bring_to_front` can report success while
+         // keyboard focus remains on the previous window.
+-        let previous_handler = x11::xlib::XSetErrorHandler(Some(ignore_x_error));
+-        x11::xlib::XSetInputFocus(
++        let previous_handler = (crate::native().xlib.XSetErrorHandler)(Some(ignore_x_error));
++        (crate::native().xlib.XSetInputFocus)(
+             display,
+             xid as x11::xlib::Window,
+             x11::xlib::RevertToParent,
+             x11::xlib::CurrentTime,
+         );
+-        x11::xlib::XSync(display, 0);
+-        x11::xlib::XSetErrorHandler(previous_handler);
+-        x11::xlib::XCloseDisplay(display);
++        (crate::native().xlib.XSync)(display, 0);
++        (crate::native().xlib.XSetErrorHandler)(previous_handler);
++        (crate::native().xlib.XCloseDisplay)(display);
+     }
+     Ok(prior)
+ }
+@@ -2073,7 +2104,7 @@
+     let _ = drags;
+     restore_focus_state(display, &saved_focus);
+     unsafe {
+-        x11::xlib::XCloseDisplay(display);
++        (crate::native().xlib.XCloseDisplay)(display);
+     }
+     result
+ }
+@@ -2217,12 +2248,12 @@
+     display: *mut x11::xlib::Display,
+     window: x11::xlib::Window,
+ ) -> Option<(i32, i32, u32, u32)> {
+-    let previous_handler = unsafe { x11::xlib::XSetErrorHandler(Some(ignore_x_error)) };
++    let previous_handler = unsafe { (crate::native().xlib.XSetErrorHandler)(Some(ignore_x_error)) };
+     let mut root: x11::xlib::Window = 0;
+     let (mut gx, mut gy) = (0i32, 0i32);
+     let (mut width, mut height, mut border, mut depth) = (0u32, 0u32, 0u32, 0u32);
+     let rc = unsafe {
+-        x11::xlib::XGetGeometry(
++        (crate::native().xlib.XGetGeometry)(
+             display,
+             window,
+             &mut root,
+@@ -2239,7 +2270,7 @@
+         let (mut dx, mut dy) = (0i32, 0i32);
+         let mut child: x11::xlib::Window = 0;
+         let ok = unsafe {
+-            x11::xlib::XTranslateCoordinates(
++            (crate::native().xlib.XTranslateCoordinates)(
+                 display, window, root, 0, 0, &mut dx, &mut dy, &mut child,
+             )
+         };
+@@ -2248,8 +2279,8 @@
+         }
+     }
+     unsafe {
+-        x11::xlib::XSync(display, 0);
+-        x11::xlib::XSetErrorHandler(previous_handler);
++        (crate::native().xlib.XSync)(display, 0);
++        (crate::native().xlib.XSetErrorHandler)(previous_handler);
+     }
+     result
+ }
+@@ -2262,11 +2293,11 @@
+ /// Describe a mapped override-redirect root child as a [`PopupWindow`].
+ fn popup_info(display: *mut x11::xlib::Display, child: x11::xlib::Window) -> Option<PopupWindow> {
+     let mut attrs: x11::xlib::XWindowAttributes = unsafe { std::mem::zeroed() };
+-    let previous_handler = unsafe { x11::xlib::XSetErrorHandler(Some(ignore_x_error)) };
+-    let rc = unsafe { x11::xlib::XGetWindowAttributes(display, child, &mut attrs) };
++    let previous_handler = unsafe { (crate::native().xlib.XSetErrorHandler)(Some(ignore_x_error)) };
++    let rc = unsafe { (crate::native().xlib.XGetWindowAttributes)(display, child, &mut attrs) };
+     unsafe {
+-        x11::xlib::XSync(display, 0);
+-        x11::xlib::XSetErrorHandler(previous_handler);
++        (crate::native().xlib.XSync)(display, 0);
++        (crate::native().xlib.XSetErrorHandler)(previous_handler);
+     }
+     if rc == 0 || attrs.override_redirect == 0 || attrs.map_state != x11::xlib::IsViewable {
+         return None;
+@@ -2296,7 +2327,7 @@
+
+ /// Every mapped override-redirect child of the root, bottom to top.
+ fn mapped_popups(display: *mut x11::xlib::Display) -> Vec<PopupWindow> {
+-    let root = unsafe { x11::xlib::XDefaultRootWindow(display) };
++    let root = unsafe { (crate::native().xlib.XDefaultRootWindow)(display) };
+     window_children(display, root)
+         .into_iter()
+         .filter_map(|child| popup_info(display, child))
+@@ -2309,7 +2340,7 @@
+     let display = open_display().ok()?;
+     let popup = root_child_under_point(display, x, y).and_then(|child| popup_info(display, child));
+     unsafe {
+-        x11::xlib::XCloseDisplay(display);
++        (crate::native().xlib.XCloseDisplay)(display);
+     }
+     popup
+ }
+@@ -2319,7 +2350,7 @@
+     let display = open_display().ok()?;
+     let popup = popup_info(display, xid as x11::xlib::Window);
+     unsafe {
+-        x11::xlib::XCloseDisplay(display);
++        (crate::native().xlib.XCloseDisplay)(display);
+     }
+     popup
+ }
+@@ -2332,7 +2363,7 @@
+     };
+     let popups = mapped_popups(display);
+     unsafe {
+-        x11::xlib::XCloseDisplay(display);
++        (crate::native().xlib.XCloseDisplay)(display);
+     }
+     popups
+ }
+@@ -2354,9 +2385,9 @@
+     let mut nitems: std::os::raw::c_ulong = 0;
+     let mut bytes_after: std::os::raw::c_ulong = 0;
+     let mut prop: *mut std::os::raw::c_uchar = ptr::null_mut();
+-    let previous_handler = unsafe { x11::xlib::XSetErrorHandler(Some(ignore_x_error)) };
++    let previous_handler = unsafe { (crate::native().xlib.XSetErrorHandler)(Some(ignore_x_error)) };
+     let rc = unsafe {
+-        x11::xlib::XGetWindowProperty(
++        (crate::native().xlib.XGetWindowProperty)(
+             display,
+             window,
+             type_atom,
+@@ -2372,8 +2403,8 @@
+         )
+     };
+     unsafe {
+-        x11::xlib::XSync(display, 0);
+-        x11::xlib::XSetErrorHandler(previous_handler);
++        (crate::native().xlib.XSync)(display, 0);
++        (crate::native().xlib.XSetErrorHandler)(previous_handler);
+     }
+     let mut result = false;
+     if rc == 0 && !prop.is_null() {
+@@ -2385,14 +2416,14 @@
+                 .iter()
+                 .any(|atom| passive.contains(&(*atom as x11::xlib::Atom)));
+         }
+-        unsafe { x11::xlib::XFree(prop as *mut _) };
++        unsafe { (crate::native().xlib.XFree)(prop as *mut _) };
+     }
+     result
+ }
+
+ fn intern_atom(display: *mut x11::xlib::Display, name: &str) -> x11::xlib::Atom {
+     let cname = CString::new(name).unwrap_or_default();
+-    unsafe { x11::xlib::XInternAtom(display, cname.as_ptr(), 0) }
++    unsafe { (crate::native().xlib.XInternAtom)(display, cname.as_ptr(), 0) }
+ }
+
+ /// The topmost mapped override-redirect popup that `pid` owns (a Qt combo
+@@ -2409,7 +2440,7 @@
+         .filter(|popup| popup.pid == Some(pid))
+         .find(|popup| !popup_is_passive(display, popup.window as x11::xlib::Window));
+     unsafe {
+-        x11::xlib::XCloseDisplay(display);
++        (crate::native().xlib.XCloseDisplay)(display);
+     }
+     popup
+ }
+@@ -2420,8 +2451,8 @@
+     let display = open_display().ok()?;
+     let mut focus: x11::xlib::Window = 0;
+     let mut revert: std::os::raw::c_int = 0;
+-    unsafe { x11::xlib::XGetInputFocus(display, &mut focus, &mut revert) };
+-    let root = unsafe { x11::xlib::XDefaultRootWindow(display) };
++    unsafe { (crate::native().xlib.XGetInputFocus)(display, &mut focus, &mut revert) };
++    let root = unsafe { (crate::native().xlib.XDefaultRootWindow)(display) };
+     let mut owner = None;
+     let mut current = focus;
+     for _ in 0..8 {
+@@ -2437,9 +2468,10 @@
+         let mut qroot: x11::xlib::Window = 0;
+         let mut children: *mut x11::xlib::Window = ptr::null_mut();
+         let mut n: std::os::raw::c_uint = 0;
+-        let previous_handler = unsafe { x11::xlib::XSetErrorHandler(Some(ignore_x_error)) };
++        let previous_handler =
++            unsafe { (crate::native().xlib.XSetErrorHandler)(Some(ignore_x_error)) };
+         let rc = unsafe {
+-            x11::xlib::XQueryTree(
++            (crate::native().xlib.XQueryTree)(
+                 display,
+                 current,
+                 &mut qroot,
+@@ -2449,11 +2481,11 @@
+             )
+         };
+         unsafe {
+-            x11::xlib::XSync(display, 0);
+-            x11::xlib::XSetErrorHandler(previous_handler);
++            (crate::native().xlib.XSync)(display, 0);
++            (crate::native().xlib.XSetErrorHandler)(previous_handler);
+         }
+         if !children.is_null() {
+-            unsafe { x11::xlib::XFree(children as *mut _) };
++            unsafe { (crate::native().xlib.XFree)(children as *mut _) };
+         }
+         if rc == 0 || parent == current {
+             break;
+@@ -2461,7 +2493,7 @@
+         current = parent;
+     }
+     unsafe {
+-        x11::xlib::XCloseDisplay(display);
++        (crate::native().xlib.XCloseDisplay)(display);
+     }
+     owner
+ }
+@@ -2520,10 +2552,10 @@
+     let display = open_display()?;
+     let saved = save_focus_state(display);
+     let sent = send();
+-    unsafe { x11::xlib::XSync(display, 0) };
++    unsafe { (crate::native().xlib.XSync)(display, 0) };
+     let unchanged = focus_state_unchanged(display, &saved);
+     unsafe {
+-        x11::xlib::XCloseDisplay(display);
++        (crate::native().xlib.XCloseDisplay)(display);
+     }
+     sent?;
+     Ok(KeyboardDeliveryReport {
+@@ -2808,8 +2840,11 @@
+ fn window_title_for_report(display: *mut x11::xlib::Display, window: x11::xlib::Window) -> String {
+     fn name_of(display: *mut x11::xlib::Display, window: x11::xlib::Window) -> Option<String> {
+         unsafe {
+-            let net_name =
+-                x11::xlib::XInternAtom(display, c"_NET_WM_NAME".as_ptr(), x11::xlib::True);
++            let net_name = (crate::native().xlib.XInternAtom)(
++                display,
++                c"_NET_WM_NAME".as_ptr(),
++                x11::xlib::True,
++            );
+             for prop in [net_name, x11::xlib::XA_WM_NAME] {
+                 if prop == 0 {
+                     continue;
+@@ -2819,7 +2854,7 @@
+                 let mut nitems: std::os::raw::c_ulong = 0;
+                 let mut bytes_after: std::os::raw::c_ulong = 0;
+                 let mut data: *mut std::os::raw::c_uchar = std::ptr::null_mut();
+-                let rc = x11::xlib::XGetWindowProperty(
++                let rc = (crate::native().xlib.XGetWindowProperty)(
+                     display,
+                     window,
+                     prop,
+@@ -2845,7 +2880,7 @@
+                     } else {
+                         None
+                     };
+-                    x11::xlib::XFree(data as *mut _);
++                    (crate::native().xlib.XFree)(data as *mut _);
+                     if let Some(text) = text.filter(|t| !t.trim().is_empty()) {
+                         return Some(text);
+                     }
+@@ -2854,7 +2889,7 @@
+         }
+         None
+     }
+-    let previous_handler = unsafe { x11::xlib::XSetErrorHandler(Some(ignore_x_error)) };
++    let previous_handler = unsafe { (crate::native().xlib.XSetErrorHandler)(Some(ignore_x_error)) };
+     let mut title = name_of(display, window);
+     if title.is_none() {
+         title = window_children(display, window)
+@@ -2863,8 +2898,8 @@
+             .find_map(|kid| name_of(display, kid));
+     }
+     unsafe {
+-        x11::xlib::XSync(display, 0);
+-        x11::xlib::XSetErrorHandler(previous_handler);
++        (crate::native().xlib.XSync)(display, 0);
++        (crate::native().xlib.XSetErrorHandler)(previous_handler);
+     }
+     title.unwrap_or_default()
+ }
+@@ -2878,9 +2913,9 @@
+     let mut parent: x11::xlib::Window = 0;
+     let mut children: *mut x11::xlib::Window = ptr::null_mut();
+     let mut count: std::os::raw::c_uint = 0;
+-    let previous_handler = unsafe { x11::xlib::XSetErrorHandler(Some(ignore_x_error)) };
++    let previous_handler = unsafe { (crate::native().xlib.XSetErrorHandler)(Some(ignore_x_error)) };
+     let rc = unsafe {
+-        x11::xlib::XQueryTree(
++        (crate::native().xlib.XQueryTree)(
+             display,
+             window,
+             &mut root_ret,
+@@ -2889,12 +2924,12 @@
+             &mut count,
+         )
+     };
+-    unsafe { x11::xlib::XSetErrorHandler(previous_handler) };
++    unsafe { (crate::native().xlib.XSetErrorHandler)(previous_handler) };
+     if rc == 0 || children.is_null() {
+         return Vec::new();
+     }
+     let kids = unsafe { std::slice::from_raw_parts(children, count as usize) }.to_vec();
+-    unsafe { x11::xlib::XFree(children as *mut _) };
++    unsafe { (crate::native().xlib.XFree)(children as *mut _) };
+     kids
+ }
+
+@@ -2925,15 +2960,16 @@
+     let frame = root_child_of(display, window);
+     match (under, frame) {
+         (Some(under), Some(frame)) if under != frame && !is_override_redirect(display, under) => {
+-            let previous_handler = unsafe { x11::xlib::XSetErrorHandler(Some(ignore_x_error)) };
++            let previous_handler =
++                unsafe { (crate::native().xlib.XSetErrorHandler)(Some(ignore_x_error)) };
+             let covering_client = window_children(display, under)
+                 .into_iter()
+                 .find(|kid| crate::x11::window_pid(*kid).is_some());
+             let covering_pid = crate::x11::window_pid(under)
+                 .or_else(|| covering_client.and_then(crate::x11::window_pid));
+             unsafe {
+-                x11::xlib::XSync(display, 0);
+-                x11::xlib::XSetErrorHandler(previous_handler);
++                (crate::native().xlib.XSync)(display, 0);
++                (crate::native().xlib.XSetErrorHandler)(previous_handler);
+             }
+             let target_pid = crate::x11::window_pid(window);
+             let title = window_title_for_report(display, under);
+@@ -2985,11 +3021,11 @@
+ /// True when neither the EWMH active window nor the core focus moved since
+ /// `saved` was taken.
+ fn focus_state_unchanged(display: *mut x11::xlib::Display, saved: &SavedFocus) -> bool {
+-    unsafe { x11::xlib::XSync(display, 0) };
++    unsafe { (crate::native().xlib.XSync)(display, 0) };
+     let mut core_focus: x11::xlib::Window = 0;
+     let mut revert_to: std::os::raw::c_int = 0;
+     unsafe {
+-        x11::xlib::XGetInputFocus(display, &mut core_focus, &mut revert_to);
++        (crate::native().xlib.XGetInputFocus)(display, &mut core_focus, &mut revert_to);
+     }
+     ewmh_active_window(display) == saved.ewmh_active && core_focus == saved.core_focus
+ }
+@@ -3003,7 +3039,7 @@
+     x: i32,
+     y: i32,
+ ) -> PointerEffect {
+-    unsafe { x11::xlib::XSync(display, 0) };
++    unsafe { (crate::native().xlib.XSync)(display, 0) };
+     crate::interaction::pause(EFFECT_SETTLE);
+     let after = root_region_pixels(x, y);
+     let popups = new_popups(popups_before, mapped_popups(display));
+@@ -3117,7 +3153,7 @@
+
+     restore_focus_state(display, &saved_focus);
+     unsafe {
+-        x11::xlib::XCloseDisplay(display);
++        (crate::native().xlib.XCloseDisplay)(display);
+     }
+     result
+ }
+@@ -3219,7 +3255,7 @@
+
+     restore_focus_state(display, &saved_focus);
+     unsafe {
+-        x11::xlib::XCloseDisplay(display);
++        (crate::native().xlib.XCloseDisplay)(display);
+     }
+     result
+ }
+@@ -3280,7 +3316,7 @@
+     let _ = cursor_id; // master pair retained for reuse (see the drag path).
+     restore_focus_state(display, &saved_focus);
+     unsafe {
+-        x11::xlib::XCloseDisplay(display);
++        (crate::native().xlib.XCloseDisplay)(display);
+     }
+     result
+ }
+@@ -3290,15 +3326,15 @@
+     display: *mut x11::xlib::Display,
+     pointer_id: i32,
+ ) -> Option<(i32, i32)> {
+-    let root = unsafe { x11::xlib::XDefaultRootWindow(display) };
++    let root = unsafe { (crate::native().xlib.XDefaultRootWindow)(display) };
+     let (mut root_ret, mut child_ret) = (0, 0);
+     let (mut rx, mut ry, mut wx, mut wy) = (0f64, 0f64, 0f64, 0f64);
+     let mut buttons = x11::xinput2::XIButtonState::default();
+     let mut mods = x11::xinput2::XIModifierState::default();
+     let mut group = x11::xinput2::XIModifierState::default();
+-    let prev = unsafe { x11::xlib::XSetErrorHandler(Some(ignore_x_error)) };
++    let prev = unsafe { (crate::native().xlib.XSetErrorHandler)(Some(ignore_x_error)) };
+     let rc = unsafe {
+-        x11::xinput2::XIQueryPointer(
++        (crate::native().xinput2.XIQueryPointer)(
+             display,
+             pointer_id,
+             root,
+@@ -3313,9 +3349,9 @@
+             &mut group,
+         )
+     };
+-    unsafe { x11::xlib::XSetErrorHandler(prev) };
++    unsafe { (crate::native().xlib.XSetErrorHandler)(prev) };
+     if !buttons.mask.is_null() {
+-        unsafe { x11::xlib::XFree(buttons.mask as *mut _) };
++        unsafe { (crate::native().xlib.XFree)(buttons.mask as *mut _) };
+     }
+     (rc != 0).then(|| (rx.round() as i32, ry.round() as i32))
+ }
+@@ -3404,7 +3440,7 @@
+     let mut core_focus: x11::xlib::Window = 0;
+     let mut core_revert_to: std::os::raw::c_int = 0;
+     unsafe {
+-        x11::xlib::XGetInputFocus(display, &mut core_focus, &mut core_revert_to);
++        (crate::native().xlib.XGetInputFocus)(display, &mut core_focus, &mut core_revert_to);
+     }
+     SavedFocus {
+         ewmh_active: ewmh_active_window(display),
+@@ -3427,7 +3463,7 @@
+     };
+     // Let the release/focus events from the drag settle before reading the
+     // post-drag state, so we don't race the WM's own focus update.
+-    unsafe { x11::xlib::XSync(display, 0) };
++    unsafe { (crate::native().xlib.XSync)(display, 0) };
+
+     if let Some(prev) = saved.ewmh_active {
+         // Fast path: on WMs whose click-to-focus grab ignores the virtual
+@@ -3455,7 +3491,8 @@
+         // ours has landed — so don't stop at first success: require the
+         // active window to hold stable for consecutive checks, re-sending on
+         // every regression, within a bounded budget.
+-        let name = unsafe { std::ffi::CStr::from_ptr(x11::xlib::XDisplayString(display)) };
++        let name =
++            unsafe { std::ffi::CStr::from_ptr((crate::native().xlib.XDisplayString)(display)) };
+         let conn = name
+             .to_str()
+             .ok()
+@@ -3497,15 +3534,16 @@
+                 if attempt > 2 {
+                     if let Some(now_win) = now {
+                         unsafe {
+-                            let prev_handler = x11::xlib::XSetErrorHandler(Some(ignore_x_error));
+-                            x11::xlib::XSetInputFocus(
++                            let prev_handler =
++                                (crate::native().xlib.XSetErrorHandler)(Some(ignore_x_error));
++                            (crate::native().xlib.XSetInputFocus)(
+                                 display,
+                                 now_win,
+                                 x11::xlib::RevertToParent,
+                                 x11::xlib::CurrentTime,
+                             );
+-                            x11::xlib::XSync(display, 0);
+-                            x11::xlib::XSetErrorHandler(prev_handler);
++                            (crate::native().xlib.XSync)(display, 0);
++                            (crate::native().xlib.XSetErrorHandler)(prev_handler);
+                         }
+                         nap(Duration::from_millis(50));
+                     }
+@@ -3530,19 +3568,19 @@
+     unsafe {
+         let mut now_focus: x11::xlib::Window = 0;
+         let mut now_revert: std::os::raw::c_int = 0;
+-        x11::xlib::XGetInputFocus(display, &mut now_focus, &mut now_revert);
++        (crate::native().xlib.XGetInputFocus)(display, &mut now_focus, &mut now_revert);
+         if now_focus == saved.core_focus {
+             return;
+         }
+-        let prev_handler = x11::xlib::XSetErrorHandler(Some(ignore_x_error));
+-        x11::xlib::XSetInputFocus(
++        let prev_handler = (crate::native().xlib.XSetErrorHandler)(Some(ignore_x_error));
++        (crate::native().xlib.XSetInputFocus)(
+             display,
+             saved.core_focus,
+             saved.core_revert_to,
+             x11::xlib::CurrentTime,
+         );
+-        x11::xlib::XSync(display, 0);
+-        x11::xlib::XSetErrorHandler(prev_handler);
++        (crate::native().xlib.XSync)(display, 0);
++        (crate::native().xlib.XSetErrorHandler)(prev_handler);
+     }
+ }
+
+@@ -3550,10 +3588,11 @@
+ /// nothing to restore.
+ fn window_exists(display: *mut x11::xlib::Display, window: x11::xlib::Window) -> bool {
+     unsafe {
+-        let prev_handler = x11::xlib::XSetErrorHandler(Some(ignore_x_error));
++        let prev_handler = (crate::native().xlib.XSetErrorHandler)(Some(ignore_x_error));
+         let mut attributes: x11::xlib::XWindowAttributes = std::mem::zeroed();
+-        let exists = x11::xlib::XGetWindowAttributes(display, window, &mut attributes) != 0;
+-        x11::xlib::XSetErrorHandler(prev_handler);
++        let exists =
++            (crate::native().xlib.XGetWindowAttributes)(display, window, &mut attributes) != 0;
++        (crate::native().xlib.XSetErrorHandler)(prev_handler);
+         exists
+     }
+ }
+@@ -5316,7 +5355,7 @@
+             activations += usize::from(matches!(event, Event::ClientMessage(_)));
+         }
+         assert_eq!(activations, 0);
+-        unsafe { x11::xlib::XCloseDisplay(display) };
++        unsafe { (crate::native().xlib.XCloseDisplay)(display) };
+     }
+ }
+
+--- a/rust/crates/platform-linux/src/input/mpx_keyboard.rs
++++ b/rust/crates/platform-linux/src/input/mpx_keyboard.rs
+@@ -350,7 +350,7 @@
+             .insert(cursor_id.to_owned(), keyboard.clone());
+         Ok((ids, keyboard))
+     })();
+-    unsafe { x11::xlib::XCloseDisplay(display) };
++    unsafe { (crate::native().xlib.XCloseDisplay)(display) };
+     result
+ }
+
+@@ -364,21 +364,21 @@
+     // SAFETY: display is open. desc is null-checked, owned here and freed
+     // with its controls before the block ends.
+     let repeats = unsafe {
+-        let previous = x11::xlib::XSetErrorHandler(Some(ignore_x_error));
+-        x11::xlib::XkbChangeEnabledControls(display, device, REPEAT_KEYS, 0);
+-        let desc = x11::xlib::XkbAllocKeyboard();
++        let previous = (crate::native().xlib.XSetErrorHandler)(Some(ignore_x_error));
++        (crate::native().xlib.XkbChangeEnabledControls)(display, device, REPEAT_KEYS, 0);
++        let desc = (crate::native().xlib.XkbAllocKeyboard)();
+         let mut repeats = true;
+         if !desc.is_null() {
+             (*desc).device_spec = device as u16;
+-            if x11::xlib::XkbGetControls(display, ALL_CONTROLS, desc) == 0
++            if (crate::native().xlib.XkbGetControls)(display, ALL_CONTROLS, desc) == 0
+                 && !(*desc).ctrls.is_null()
+             {
+                 repeats = (*(*desc).ctrls).enabled_ctrls & REPEAT_KEYS != 0;
+             }
+-            x11::xlib::XkbFreeKeyboard(desc, 0, 1);
+-        }
+-        x11::xlib::XSync(display, 0);
+-        x11::xlib::XSetErrorHandler(previous);
++            (crate::native().xlib.XkbFreeKeyboard)(desc, 0, 1);
++        }
++        (crate::native().xlib.XSync)(display, 0);
++        (crate::native().xlib.XSetErrorHandler)(previous);
+         repeats
+     };
+     if repeats {
+@@ -435,21 +435,21 @@
+
+ fn xi_get_focus(display: *mut x11::xlib::Display, device_id: i32) -> Option<x11::xlib::Window> {
+     let mut focus: x11::xlib::Window = 0;
+-    let rc = unsafe { x11::xinput2::XIGetFocus(display, device_id, &mut focus) };
++    let rc = unsafe { (crate::native().xinput2.XIGetFocus)(display, device_id, &mut focus) };
+     (rc == 0).then_some(focus)
+ }
+
+ fn core_focus(display: *mut x11::xlib::Display) -> x11::xlib::Window {
+     let mut focus: x11::xlib::Window = 0;
+     let mut revert_to = 0;
+-    unsafe { x11::xlib::XGetInputFocus(display, &mut focus, &mut revert_to) };
++    unsafe { (crate::native().xlib.XGetInputFocus)(display, &mut focus, &mut revert_to) };
+     focus
+ }
+
+ /// Select raw key events on the root window for `device_id` so the server's
+ /// processing of our own key transitions can be observed on `display`.
+ fn select_raw_key_events(display: *mut x11::xlib::Display, device_id: i32) -> Result<()> {
+-    let root = unsafe { x11::xlib::XDefaultRootWindow(display) };
++    let root = unsafe { (crate::native().xlib.XDefaultRootWindow)(display) };
+     let mut mask_bits = vec![0u8; xi_mask_len()];
+     x11::xinput2::XISetMask(&mut mask_bits, x11::xinput2::XI_RawKeyPress);
+     x11::xinput2::XISetMask(&mut mask_bits, x11::xinput2::XI_RawKeyRelease);
+@@ -458,8 +458,8 @@
+         mask_len: mask_bits.len() as std::os::raw::c_int,
+         mask: mask_bits.as_mut_ptr(),
+     };
+-    let rc = unsafe { x11::xinput2::XISelectEvents(display, root, &mut evmask, 1) };
+-    unsafe { x11::xlib::XSync(display, 0) };
++    let rc = unsafe { (crate::native().xinput2.XISelectEvents)(display, root, &mut evmask, 1) };
++    unsafe { (crate::native().xlib.XSync)(display, 0) };
+     if rc != 0 {
+         bail!("XISelectEvents(raw keys) failed with status {rc}");
+     }
+@@ -475,11 +475,11 @@
+     deadline: std::time::Instant,
+ ) -> bool {
+     while std::time::Instant::now() < deadline {
+-        if unsafe { x11::xlib::XPending(display) } == 0 {
++        if unsafe { (crate::native().xlib.XPending)(display) } == 0 {
+             let wait = deadline.saturating_duration_since(std::time::Instant::now());
+             let mut socket = libc::pollfd {
+                 // SAFETY: display is the open connection the caller passes in.
+-                fd: unsafe { x11::xlib::XConnectionNumber(display) },
++                fd: unsafe { (crate::native().xlib.XConnectionNumber)(display) },
+                 events: libc::POLLIN,
+                 revents: 0,
+             };
+@@ -489,7 +489,7 @@
+             continue;
+         }
+         let mut ev: x11::xlib::XEvent = unsafe { std::mem::zeroed() };
+-        unsafe { x11::xlib::XNextEvent(display, &mut ev) };
++        unsafe { (crate::native().xlib.XNextEvent)(display, &mut ev) };
+         if ev.get_type() != x11::xlib::GenericEvent {
+             continue;
+         }
+@@ -502,13 +502,13 @@
+         {
+             continue;
+         }
+-        if unsafe { x11::xlib::XGetEventData(display, &mut cookie) } == 0 {
++        if unsafe { (crate::native().xlib.XGetEventData)(display, &mut cookie) } == 0 {
+             continue;
+         }
+         let raw = cookie.data as *const x11::xinput2::XIRawEvent;
+         // SAFETY: XGetEventData filled cookie.data, which stays valid until XFreeEventData.
+         let ours = unsafe { raw.as_ref() }.is_some_and(|raw| raw.deviceid == slave_id);
+-        unsafe { x11::xlib::XFreeEventData(display, &mut cookie) };
++        unsafe { (crate::native().xlib.XFreeEventData)(display, &mut cookie) };
+         if ours {
+             return true;
+         }
+@@ -692,7 +692,8 @@
+         supports_parallel_pointer_injection(display)?;
+         let mut major = 2;
+         let mut minor = 3;
+-        let rc = unsafe { x11::xinput2::XIQueryVersion(display, &mut major, &mut minor) };
++        let rc =
++            unsafe { (crate::native().xinput2.XIQueryVersion)(display, &mut major, &mut minor) };
+         if rc != 0 {
+             bail!("XIQueryVersion failed with status {rc}");
+         }
+@@ -705,16 +706,22 @@
+         // A BadWindow/BadMatch from XISetFocus (target unmapped meanwhile) must
+         // surface as an error, not take the daemon down through Xlib's default
+         // handler.
+-        let previous_handler = unsafe { x11::xlib::XSetErrorHandler(Some(ignore_x_error)) };
++        let previous_handler =
++            unsafe { (crate::native().xlib.XSetErrorHandler)(Some(ignore_x_error)) };
+         // XISetFocus reports async BadWindow/BadMatch (window not viewable)
+         // through the error handler, so a stale GetFocus is the real signal.
+         // Retry once — a freshly mapped/raised toplevel can miss the first set.
+         let mut focus_taken = false;
+         for attempt in 0..2 {
+             let rc = unsafe {
+-                x11::xinput2::XISetFocus(display, ids.keyboard_id, window, x11::xlib::CurrentTime)
++                (crate::native().xinput2.XISetFocus)(
++                    display,
++                    ids.keyboard_id,
++                    window,
++                    x11::xlib::CurrentTime,
++                )
+             };
+-            unsafe { x11::xlib::XSync(display, 0) };
++            unsafe { (crate::native().xlib.XSync)(display, 0) };
+             if rc == 0 && xi_get_focus(display, ids.keyboard_id) == Some(window) {
+                 focus_taken = true;
+                 break;
+@@ -723,7 +730,7 @@
+                 sleep(Duration::from_millis(30));
+             }
+         }
+-        unsafe { x11::xlib::XSetErrorHandler(previous_handler) };
++        unsafe { (crate::native().xlib.XSetErrorHandler)(previous_handler) };
+         if !focus_taken {
+             bail!(
+                 "virtual master keyboard could not take focus on window 0x{target_window:x} \
+@@ -794,7 +801,7 @@
+     // a uinput keyboard and churn the XInput hierarchy on every keystroke
+     // batch — enough to crash LibreOffice VCL. The pair is released (pooled, or
+     // removed under the opt-in) on end_session / idle / startup recovery instead.
+-    unsafe { x11::xlib::XCloseDisplay(display) };
++    unsafe { (crate::native().xlib.XCloseDisplay)(display) };
+     result
+ }
+
+--- a/rust/crates/platform-linux/src/lib.rs
++++ b/rust/crates/platform-linux/src/lib.rs
+@@ -296,3 +296,29 @@
+         assert!(!detect_wsl(false, None));
+     }
+ }
++
++struct X11 {
++    xlib: ::x11::xlib::Xlib,
++    xinput2: ::x11::xinput2::XInput2,
++    xtest: ::x11::xtest::Xf86vmode,
++}
++
++static NATIVE: std::sync::OnceLock<X11> = std::sync::OnceLock::new();
++
++fn native() -> &'static X11 {
++    NATIVE
++        .get()
++        .expect("desktop worker must complete Linux preflight first")
++}
++
++pub fn preflight() -> anyhow::Result<()> {
++    let native = X11 {
++        xlib: ::x11::xlib::Xlib::open()?,
++        xinput2: ::x11::xinput2::XInput2::open()?,
++        xtest: ::x11::xtest::Xf86vmode::open()?,
++    };
++    wayland::xkb::load()?;
++    NATIVE
++        .set(native)
++        .map_err(|_| anyhow::anyhow!("duplicate X11 setup"))
++}
+--- a/rust/crates/platform-linux/src/wayland/mod.rs
++++ b/rust/crates/platform-linux/src/wayland/mod.rs
+@@ -43,7 +43,7 @@
+ pub mod shell_helper;
+ pub mod sway_ipc;
+ mod text_keys;
+-mod xkb;
++pub(crate) mod xkb;
+ pub(crate) use text_keys::NOTHING_TYPED;
+ mod virtual_keyboard;
+ // RemoteDesktop/libei input is portable and ships in release binaries.
+--- a/rust/crates/platform-linux/src/wayland/xkb.rs
++++ b/rust/crates/platform-linux/src/wayland/xkb.rs
+@@ -73,7 +73,6 @@
+         _private: [u8; 0],
+     }
+
+-    #[link(name = "xkbcommon")]
+     extern "C" {
+         pub(crate) fn xkb_context_new(flags: u32) -> *mut xkb_context;
+         pub(crate) fn xkb_context_unref(context: *mut xkb_context);
+@@ -139,6 +138,50 @@
+     }
+ }
+
++use ffi::{xkb_context, xkb_keymap, xkb_state};
++use std::ffi::c_int;
++use std::sync::OnceLock;
++
++super::dynamic_library::entry_points! { BaseXkb, ffi, {
++    xkb_context_new: fn(u32) -> *mut xkb_context;
++    xkb_context_unref: fn(*mut xkb_context) ;
++    xkb_keymap_new_from_buffer: fn(*mut xkb_context, *const c_char, usize, u32, u32) -> *mut xkb_keymap;
++    xkb_keymap_ref: fn(*mut xkb_keymap) -> *mut xkb_keymap;
++    xkb_keymap_unref: fn(*mut xkb_keymap) ;
++    xkb_keymap_min_keycode: fn(*mut xkb_keymap) -> u32;
++    xkb_keymap_max_keycode: fn(*mut xkb_keymap) -> u32;
++    xkb_keymap_num_mods: fn(*mut xkb_keymap) -> u32;
++    xkb_keymap_mod_get_name: fn(*mut xkb_keymap, u32) -> *const c_char;
++    xkb_keymap_mod_get_index: fn(*mut xkb_keymap, *const c_char) -> u32;
++    xkb_keymap_num_layouts: fn(*mut xkb_keymap) -> u32;
++    xkb_keymap_key_get_name: fn(*mut xkb_keymap, u32) -> *const c_char;
++    xkb_keymap_num_layouts_for_key: fn(*mut xkb_keymap, u32) -> u32;
++    xkb_keymap_num_levels_for_key: fn(*mut xkb_keymap, u32, u32) -> u32;
++    xkb_keymap_key_get_syms_by_level: fn(*mut xkb_keymap, u32, u32, u32, *mut *const u32) -> c_int;
++    xkb_state_new: fn(*mut xkb_keymap) -> *mut xkb_state;
++    xkb_state_unref: fn(*mut xkb_state) ;
++    xkb_state_update_key: fn(*mut xkb_state, u32, u32) -> u32;
++    xkb_state_update_mask: fn(*mut xkb_state, u32, u32, u32, u32, u32, u32) -> u32;
++    xkb_state_key_get_one_sym: fn(*mut xkb_state, u32) -> u32;
++    xkb_state_serialize_mods: fn(*mut xkb_state, u32) -> u32;
++    xkb_state_serialize_layout: fn(*mut xkb_state, u32) -> u32;
++    xkb_keysym_get_name: fn(u32, *mut c_char, usize) -> c_int;
++    xkb_keysym_from_name: fn(*const c_char, u32) -> u32;
++}}
++
++static BASE: OnceLock<BaseXkb> = OnceLock::new();
++
++pub(crate) fn load() -> anyhow::Result<()> {
++    let api = unsafe { BaseXkb::open("libxkbcommon.so.0") }?;
++    BASE.set(api)
++        .map_err(|_| anyhow::anyhow!("duplicate XKB setup"))
++}
++
++fn api() -> &'static BaseXkb {
++    BASE.get()
++        .expect("desktop worker must complete Linux preflight first")
++}
++
+ /// A libxkbcommon context.
+ pub(crate) struct Context {
+     ptr: *mut ffi::xkb_context,
+@@ -148,7 +191,7 @@
+     pub(crate) fn new(flags: ContextFlags) -> Context {
+         // SAFETY: any flags are allowed; an unknown flag gives NULL.
+         Context {
+-            ptr: unsafe { ffi::xkb_context_new(flags) },
++            ptr: unsafe { (api().xkb_context_new)(flags) },
+         }
+     }
+ }
+@@ -156,7 +199,7 @@
+ impl Drop for Context {
+     fn drop(&mut self) {
+         // SAFETY: the pointer came from `xkb_context_new`; NULL is a no-op.
+-        unsafe { ffi::xkb_context_unref(self.ptr) }
++        unsafe { (api().xkb_context_unref)(self.ptr) }
+     }
+ }
+
+@@ -170,7 +213,7 @@
+     fn clone(&self) -> Self {
+         // SAFETY: `ptr` is a live keymap.
+         Keymap {
+-            ptr: unsafe { ffi::xkb_keymap_ref(self.ptr) },
++            ptr: unsafe { (api().xkb_keymap_ref)(self.ptr) },
+         }
+     }
+ }
+@@ -178,7 +221,7 @@
+ impl Drop for Keymap {
+     fn drop(&mut self) {
+         // SAFETY: this value holds one reference to the keymap.
+-        unsafe { ffi::xkb_keymap_unref(self.ptr) }
++        unsafe { (api().xkb_keymap_unref)(self.ptr) }
+     }
+ }
+
+@@ -208,7 +251,7 @@
+         // SAFETY: the context is live, and the buffer and its length come
+         // from one `String`.
+         let ptr = unsafe {
+-            ffi::xkb_keymap_new_from_buffer(
++            (api().xkb_keymap_new_from_buffer)(
+                 context.ptr,
+                 string.as_ptr().cast(),
+                 string.len(),
+@@ -221,23 +264,23 @@
+
+     pub(crate) fn min_keycode(&self) -> Keycode {
+         // SAFETY: `ptr` is a live keymap.
+-        Keycode::new(unsafe { ffi::xkb_keymap_min_keycode(self.ptr) })
++        Keycode::new(unsafe { (api().xkb_keymap_min_keycode)(self.ptr) })
+     }
+
+     pub(crate) fn max_keycode(&self) -> Keycode {
+         // SAFETY: `ptr` is a live keymap.
+-        Keycode::new(unsafe { ffi::xkb_keymap_max_keycode(self.ptr) })
++        Keycode::new(unsafe { (api().xkb_keymap_max_keycode)(self.ptr) })
+     }
+
+     pub(crate) fn num_mods(&self) -> ModIndex {
+         // SAFETY: `ptr` is a live keymap.
+-        unsafe { ffi::xkb_keymap_num_mods(self.ptr) }
++        unsafe { (api().xkb_keymap_num_mods)(self.ptr) }
+     }
+
+     /// The modifier's name, empty for an index the keymap does not have.
+     pub(crate) fn mod_get_name(&self, index: ModIndex) -> &str {
+         // SAFETY: the keymap owns the name for as long as it lives.
+-        unsafe { borrowed(ffi::xkb_keymap_mod_get_name(self.ptr, index)) }.unwrap_or_default()
++        unsafe { borrowed((api().xkb_keymap_mod_get_name)(self.ptr, index)) }.unwrap_or_default()
+     }
+
+     /// The modifier's index, or `XKB_MOD_INVALID` (`u32::MAX`).
+@@ -246,27 +289,27 @@
+             return u32::MAX;
+         };
+         // SAFETY: `ptr` is a live keymap and `name` a NUL-terminated string.
+-        unsafe { ffi::xkb_keymap_mod_get_index(self.ptr, name.as_ptr()) }
++        unsafe { (api().xkb_keymap_mod_get_index)(self.ptr, name.as_ptr()) }
+     }
+
+     pub(crate) fn num_layouts(&self) -> LayoutIndex {
+         // SAFETY: `ptr` is a live keymap.
+-        unsafe { ffi::xkb_keymap_num_layouts(self.ptr) }
++        unsafe { (api().xkb_keymap_num_layouts)(self.ptr) }
+     }
+
+     pub(crate) fn key_get_name(&self, key: Keycode) -> Option<&str> {
+         // SAFETY: the keymap owns the name for as long as it lives.
+-        unsafe { borrowed(ffi::xkb_keymap_key_get_name(self.ptr, key.raw())) }
++        unsafe { borrowed((api().xkb_keymap_key_get_name)(self.ptr, key.raw())) }
+     }
+
+     pub(crate) fn num_layouts_for_key(&self, key: Keycode) -> LayoutIndex {
+         // SAFETY: `ptr` is a live keymap.
+-        unsafe { ffi::xkb_keymap_num_layouts_for_key(self.ptr, key.raw()) }
++        unsafe { (api().xkb_keymap_num_layouts_for_key)(self.ptr, key.raw()) }
+     }
+
+     pub(crate) fn num_levels_for_key(&self, key: Keycode, layout: LayoutIndex) -> LevelIndex {
+         // SAFETY: `ptr` is a live keymap.
+-        unsafe { ffi::xkb_keymap_num_levels_for_key(self.ptr, key.raw(), layout) }
++        unsafe { (api().xkb_keymap_num_levels_for_key)(self.ptr, key.raw(), layout) }
+     }
+
+     pub(crate) fn key_get_syms_by_level(
+@@ -278,7 +321,7 @@
+         let mut syms: *const u32 = std::ptr::null();
+         // SAFETY: `ptr` is a live keymap and `syms` a valid out pointer.
+         let len = unsafe {
+-            ffi::xkb_keymap_key_get_syms_by_level(self.ptr, key.raw(), layout, level, &mut syms)
++            (api().xkb_keymap_key_get_syms_by_level)(self.ptr, key.raw(), layout, level, &mut syms)
+         };
+         let Ok(len) = usize::try_from(len) else {
+             return &[];
+@@ -306,7 +349,7 @@
+     pub(crate) fn new(keymap: &Keymap) -> State {
+         // SAFETY: `keymap.ptr` is a live keymap; the state takes its own
+         // reference.
+-        let ptr = unsafe { ffi::xkb_state_new(keymap.ptr) };
++        let ptr = unsafe { (api().xkb_state_new)(keymap.ptr) };
+         if ptr.is_null() {
+             // libxkbcommon returns NULL only when it cannot allocate.
+             std::alloc::handle_alloc_error(std::alloc::Layout::new::<usize>());
+@@ -316,7 +359,7 @@
+
+     pub(crate) fn update_key(&mut self, key: Keycode, direction: KeyDirection) -> StateComponent {
+         // SAFETY: `ptr` is a live state.
+-        unsafe { ffi::xkb_state_update_key(self.ptr, key.raw(), direction as u32) }
++        unsafe { (api().xkb_state_update_key)(self.ptr, key.raw(), direction as u32) }
+     }
+
+     pub(crate) fn update_mask(
+@@ -330,7 +373,7 @@
+     ) -> StateComponent {
+         // SAFETY: `ptr` is a live state.
+         unsafe {
+-            ffi::xkb_state_update_mask(
++            (api().xkb_state_update_mask)(
+                 self.ptr,
+                 depressed_mods,
+                 latched_mods,
+@@ -344,24 +387,24 @@
+
+     pub(crate) fn key_get_one_sym(&self, key: Keycode) -> Keysym {
+         // SAFETY: `ptr` is a live state.
+-        Keysym::new(unsafe { ffi::xkb_state_key_get_one_sym(self.ptr, key.raw()) })
++        Keysym::new(unsafe { (api().xkb_state_key_get_one_sym)(self.ptr, key.raw()) })
+     }
+
+     pub(crate) fn serialize_mods(&self, components: StateComponent) -> ModMask {
+         // SAFETY: `ptr` is a live state.
+-        unsafe { ffi::xkb_state_serialize_mods(self.ptr, components) }
++        unsafe { (api().xkb_state_serialize_mods)(self.ptr, components) }
+     }
+
+     pub(crate) fn serialize_layout(&self, components: StateComponent) -> LayoutIndex {
+         // SAFETY: `ptr` is a live state.
+-        unsafe { ffi::xkb_state_serialize_layout(self.ptr, components) }
++        unsafe { (api().xkb_state_serialize_layout)(self.ptr, components) }
+     }
+ }
+
+ impl Drop for State {
+     fn drop(&mut self) {
+         // SAFETY: this value holds the state's one reference.
+-        unsafe { ffi::xkb_state_unref(self.ptr) }
++        unsafe { (api().xkb_state_unref)(self.ptr) }
+     }
+ }
+
+@@ -369,7 +412,8 @@
+ pub(crate) fn keysym_get_name(keysym: Keysym) -> String {
+     let mut buffer = [0 as c_char; 64];
+     // SAFETY: the buffer and its length match.
+-    let len = unsafe { ffi::xkb_keysym_get_name(keysym.raw(), buffer.as_mut_ptr(), buffer.len()) };
++    let len =
++        unsafe { (api().xkb_keysym_get_name)(keysym.raw(), buffer.as_mut_ptr(), buffer.len()) };
+     if len <= 0 {
+         return String::new();
+     }
+@@ -385,7 +429,7 @@
+         return Keysym::NoSymbol;
+     };
+     // SAFETY: `name` is NUL-terminated.
+-    Keysym::new(unsafe { ffi::xkb_keysym_from_name(name.as_ptr(), flags) })
++    Keysym::new(unsafe { (api().xkb_keysym_from_name)(name.as_ptr(), flags) })
+ }
+
+ #[cfg(test)]

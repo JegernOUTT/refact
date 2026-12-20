@@ -1,0 +1,28 @@
+--- a/rust/crates/platform-linux/src/atspi/native.rs
++++ b/rust/crates/platform-linux/src/atspi/native.rs
+@@ -2410,6 +2410,12 @@
+             }
+         }
+
++        if has_editable && name.trim().is_empty() {
++            if let Some(label) = labelled_by_name(conn, &acc).await {
++                name = label;
++            }
++        }
++
+         // Text content becomes the value of an editable widget or terminal,
+         // and the display name of an unnamed text widget (see
+         // `promote_text_content`).
+@@ -2435,10 +2441,10 @@
+                 description = text.trim().to_owned();
+             }
+         }
+-        // An unnamed value/editable control: its `LABELLED_BY` relation names
++        // Another unnamed control: its `LABELLED_BY` relation names
+         // it (GTK grids, Qt forms with buddies). One relation read plus one
+         // name read, only for the controls that need it.
+-        if name.trim().is_empty() && (has_value || has_editable || is_control_role(&role_lower)) {
++        if !has_editable && name.trim().is_empty() && (has_value || is_control_role(&role_lower)) {
+             if let Some(label) = labelled_by_name(conn, &acc).await {
+                 name = label;
+             }

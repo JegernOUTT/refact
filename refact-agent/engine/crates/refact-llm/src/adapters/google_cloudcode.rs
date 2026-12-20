@@ -562,6 +562,9 @@ fn convert_history(
         let (role, parts) = match message.role.as_str() {
             "user" => ("user", content_parts(message)),
             "event" if is_agent_launch_prompt(message) => ("user", content_parts(message)),
+            "event" if super::render_extra::is_feed_event(message) => {
+                ("user", feed_event_parts(message))
+            }
             "assistant" => {
                 let parts = if let Some(parts) = exact_cloud_code_parts(message) {
                     parts
@@ -678,6 +681,21 @@ fn is_agent_launch_prompt(message: &ChatMessage) -> bool {
         && event["source"] == "agents.spawn"
         && event["payload"]["config_name"].is_string()
         && event["payload"].get("agent_id").is_none()
+}
+
+/// A feed event keeps its explicit event envelope, followed by its images as `inlineData`.
+fn feed_event_parts(message: &ChatMessage) -> Vec<Value> {
+    let mut parts = vec![json!({"text": super::render_extra::render_event_message(message)})];
+    parts.extend(
+        super::render_extra::feed_event_images(message)
+            .into_iter()
+            .map(|el| {
+                json!({
+                    "inlineData": {"mimeType": el.m_type, "data": raw_base64(&el.m_content)}
+                })
+            }),
+    );
+    parts
 }
 
 fn include_tool_call_id(call: &ChatToolCall, public: bool) -> bool {
@@ -1422,6 +1440,141 @@ mod tests {
         settings.api_key = "test-gemini-key".to_string();
         settings.extra_headers.clear();
         settings
+    }
+
+    mod feed_media {
+        use super::*;
+        use crate::adapters::render_extra::feed_fixtures::*;
+        use crate::adapters::render_extra::render_event_message;
+
+        fn history() -> Vec<ChatMessage> {
+            let mut assistant = ChatMessage::new("assistant".into(), String::new());
+            assistant.thinking_blocks = Some(vec![json!({
+                "type": "thinking", "provider": "google_cloud_code", "index": 0,
+                "thinking": "Register a feed", "signature": "thought-sig",
+            })]);
+            assistant.tool_calls = Some(vec![serde_json::from_value(json!({
+                "id": "call_py", "type": "function",
+                "function": {"name": "python", "arguments": "{}"},
+                "extra_content": {"thoughtSignature": "call-sig"},
+            }))
+            .unwrap()]);
+            let mut result = ChatMessage::new("tool".into(), "Feed s7 registered".into());
+            result.tool_call_id = "call_py".into();
+            vec![
+                ChatMessage::new("user".into(), "Watch checkout".into()),
+                assistant,
+                result,
+            ]
+        }
+
+        /// Request bodies for public Gemini and Cloud Code, paired with their contents.
+        fn bodies(messages: Vec<ChatMessage>, append_only: bool) -> Vec<(Value, Vec<Value>)> {
+            let mut request = LlmRequest::new("gemini-2.5-pro".into(), messages);
+            request.append_only_history = append_only;
+            let public = GoogleCloudCodeAdapter
+                .build_http(&request, &public_settings())
+                .unwrap()
+                .body;
+            let cloud = GoogleCloudCodeAdapter
+                .build_http(&request, &cloudcode_settings(true, "oauth-token"))
+                .unwrap()
+                .body;
+            let public_contents = public["contents"].as_array().unwrap().clone();
+            let cloud_contents = cloud["request"]["contents"].as_array().unwrap().clone();
+            vec![(public, public_contents), (cloud, cloud_contents)]
+        }
+
+        fn feed_parts(envelope: &str) -> Vec<Value> {
+            vec![
+                json!({"text": envelope}),
+                json!({"inlineData": {"mimeType": "image/png", "data": STILL}}),
+                json!({"inlineData": {"mimeType": "image/jpeg", "data": CROP}}),
+            ]
+        }
+
+        #[test]
+        fn append_only_feed_event_adds_one_user_content_after_the_signed_tool_turn() {
+            let feed = feed_wake_with_images();
+            let envelope = render_event_message(&feed);
+            let mut messages = history();
+            messages.push(feed);
+            for ((_, prior), (body, wire)) in bodies(history(), true)
+                .into_iter()
+                .zip(bodies(messages, true))
+            {
+                assert_eq!(prior.len(), 3);
+                assert_eq!(prior[1]["parts"][0]["thoughtSignature"], "thought-sig");
+                assert_eq!(prior[1]["parts"][1]["thoughtSignature"], "call-sig");
+                assert_eq!(wire.len(), prior.len() + 1);
+                assert_eq!(wire[..prior.len()], prior[..]);
+                assert_eq!(
+                    wire[3],
+                    json!({"role": "user", "parts": feed_parts(&envelope)})
+                );
+                assert_eq!(occurrences(&body, STILL), 1);
+                assert_eq!(occurrences(&body, CROP), 1);
+            }
+        }
+
+        #[test]
+        fn feed_event_parts_follow_the_function_response_in_merged_history() {
+            let feed = feed_wake_with_images();
+            let envelope = render_event_message(&feed);
+            let mut messages = history();
+            messages.push(feed);
+            for ((_, prior), (_, wire)) in bodies(history(), false)
+                .into_iter()
+                .zip(bodies(messages, false))
+            {
+                assert_eq!(wire.len(), prior.len());
+                assert_eq!(wire[..2], prior[..2]);
+                let mut parts = prior[2]["parts"].as_array().unwrap().clone();
+                assert!(parts
+                    .iter()
+                    .all(|part| part.get("functionResponse").is_some()));
+                parts.extend(feed_parts(&envelope));
+                assert_eq!(wire[2], json!({"role": "user", "parts": parts}));
+            }
+        }
+
+        #[test]
+        fn text_only_feed_event_keeps_its_envelope() {
+            let feed = feed_event("feeds.context", Some("context"), &[]);
+            let envelope = render_event_message(&feed);
+            let messages = vec![ChatMessage::new("user".into(), "Watch".into()), feed];
+            for (_, wire) in bodies(messages, true) {
+                assert_eq!(
+                    wire[1],
+                    json!({"role": "user", "parts": [{"text": envelope}]})
+                );
+            }
+        }
+
+        #[test]
+        fn ordinary_and_malformed_events_are_still_not_sent() {
+            let image = [("image/png", STILL)];
+            for event in [
+                feed_event("tool.set_plan", None, &image),
+                feed_event("agents.spawn", Some("wake"), &image),
+                feed_event("feeds.wake", None, &image),
+                feed_event("feeds.wake", Some("context"), &image),
+            ] {
+                for append_only in [false, true] {
+                    let messages = vec![
+                        ChatMessage::new("user".into(), "Watch".into()),
+                        event.clone(),
+                    ];
+                    for (body, wire) in bodies(messages, append_only) {
+                        assert_eq!(
+                            wire,
+                            vec![json!({"role": "user", "parts": [{"text": "Watch"}]})]
+                        );
+                        assert_eq!(occurrences(&body, STILL), 0);
+                    }
+                }
+            }
+        }
     }
 
     #[test]

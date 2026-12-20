@@ -100,6 +100,11 @@ jobs:
       - name: Ensure Python is available
         run: python3 --version
 
+      - name: Verify the pinned Computer Use SDK and loader patch
+        run: |
+          python3 tools/cua-spike/prepare.py check
+          python3 tools/cua-spike/prepare.py selftest
+
       - name: Install build tools
         run: |
           sudo apt-get update

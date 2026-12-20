@@ -328,11 +328,14 @@ describe("voice transport", () => {
         text: "Approved response",
         clientMessageId: "client-1",
       })
-      .mockResolvedValueOnce("declined");
+      .mockResolvedValueOnce("declined")
+      .mockResolvedValueOnce("automation_status");
     const call = b.start();
     b.send(answer, task);
     await flush();
     b.send({ ...task, id: "request-2" });
+    await flush();
+    b.send({ ...task, id: "request-3" });
     await flush();
     expect(
       b.request.mock.calls.slice(1).map(([, options]) => options.body),
@@ -347,6 +350,11 @@ describe("voice transport", () => {
         session: answer.session,
         id: "request-2",
         text: "declined",
+      }),
+      JSON.stringify({
+        session: answer.session,
+        id: "request-3",
+        text: "automation_status",
       }),
     ]);
     call.close();

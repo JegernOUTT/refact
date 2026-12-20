@@ -9,10 +9,15 @@
 //! `compression_report` is a visualization-only role: it renders in the GUI
 //! and must never reach the provider wire.
 
-use refact_core::chat_types::{ChatContent, ChatMessage};
+use refact_core::chat_types::{ChatContent, ChatMessage, MultimodalElement};
 
 pub const PLAN_META_KEY: &str = "plan";
 pub const GOAL_META_KEY: &str = "goal";
+pub const FEED_META_KEY: &str = "feed";
+
+/// Event sources used by live feed delivery, paired with the delivery kind the
+/// same message records under `extra.feed.kind`.
+const FEED_EVENT_KINDS: [(&str, &str); 2] = [("feeds.context", "context"), ("feeds.wake", "wake")];
 
 /// Returns `true` for message roles that carry supplemental context and must
 /// be rendered into wire messages by each adapter rather than silently dropped.
@@ -86,6 +91,47 @@ pub fn append_text_to_tool_json(msg: &mut serde_json::Value, text: &str) {
 
 pub fn is_event_role(role: &str) -> bool {
     role == "event"
+}
+
+/// Returns `true` only for an `event` message delivered by a live feed: its
+/// `extra.event.source` is `feeds.context` or `feeds.wake` and its `extra.feed`
+/// object names the same delivery kind. Ordinary and malformed events never match.
+pub fn is_feed_event(msg: &ChatMessage) -> bool {
+    if !is_event_role(&msg.role) {
+        return false;
+    }
+    let source = msg
+        .extra
+        .get("event")
+        .and_then(|event| event.get("source"))
+        .and_then(|source| source.as_str());
+    let kind = msg
+        .extra
+        .get(FEED_META_KEY)
+        .and_then(|feed| feed.as_object())
+        .and_then(|feed| feed.get("kind"))
+        .and_then(|kind| kind.as_str());
+    let (Some(source), Some(kind)) = (source, kind) else {
+        return false;
+    };
+    FEED_EVENT_KINDS
+        .iter()
+        .any(|&(feed_source, feed_kind)| feed_source == source && feed_kind == kind)
+}
+
+/// Images a feed event carries for the model, in content order.
+///
+/// [`render_event_message`] keeps only text elements, so image bytes never enter
+/// the event envelope; adapters emit these as typed provider image blocks right
+/// after it. Every other message yields none, so ordinary events stay text-only.
+pub fn feed_event_images(msg: &ChatMessage) -> Vec<&MultimodalElement> {
+    match &msg.content {
+        ChatContent::Multimodal(elements) if is_feed_event(msg) => elements
+            .iter()
+            .filter(|element| element.is_image())
+            .collect(),
+        _ => Vec::new(),
+    }
 }
 
 pub fn is_plan_role(role: &str) -> bool {
@@ -269,10 +315,166 @@ fn escape_xml_attr(input: &str) -> String {
         .replace('\'', "&apos;")
 }
 
+/// Feed event fixtures shared by the adapter wire tests.
 #[cfg(test)]
-mod tests {
+pub(crate) mod feed_fixtures {
     use super::*;
     use serde_json::json;
+
+    /// Distinct base64 payloads, so tests can prove where image bytes land on the wire.
+    pub(crate) const STILL: &str = "ZmVlZC1zdGlsbC1mcmFtZQ==";
+    pub(crate) const CROP: &str = "ZmVlZC1jaGFydC1jcm9w";
+    pub(crate) const FEED_TEXT: &str = "Feed s7 item 12: POST /api/pay -> 503";
+
+    /// An `event` message shaped like feed delivery: one text element, then images.
+    /// `kind: None` omits the `extra.feed` marker.
+    pub(crate) fn feed_event(
+        source: &str,
+        kind: Option<&str>,
+        images: &[(&str, &str)],
+    ) -> ChatMessage {
+        let mut elements = vec![MultimodalElement {
+            m_type: "text".to_string(),
+            m_content: FEED_TEXT.to_string(),
+        }];
+        elements.extend(images.iter().map(|(mime, data)| MultimodalElement {
+            m_type: mime.to_string(),
+            m_content: data.to_string(),
+        }));
+        let mut message = ChatMessage::new("event".to_string(), String::new());
+        message.content = ChatContent::Multimodal(elements);
+        message.extra.insert(
+            "event".to_string(),
+            json!({
+                "subkind": "system_notice",
+                "source": source,
+                "payload": {"kind": kind, "feeds": 1, "items": 1, "images": images.len()},
+            }),
+        );
+        if let Some(kind) = kind {
+            message.extra.insert(
+                FEED_META_KEY.to_string(),
+                json!({"kind": kind, "subscription_id": "s7", "seq": 12}),
+            );
+        }
+        message
+    }
+
+    /// Feed wake event with a PNG still and a JPEG crop.
+    pub(crate) fn feed_wake_with_images() -> ChatMessage {
+        feed_event(
+            "feeds.wake",
+            Some("wake"),
+            &[("image/png", STILL), ("image/jpeg", CROP)],
+        )
+    }
+
+    /// Number of times `needle` occurs anywhere in the serialized request body.
+    pub(crate) fn occurrences(body: &serde_json::Value, needle: &str) -> usize {
+        body.to_string().matches(needle).count()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::feed_fixtures::*;
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn feed_marker_requires_event_role_feed_source_and_matching_kind() {
+        assert!(is_feed_event(&feed_event(
+            "feeds.context",
+            Some("context"),
+            &[]
+        )));
+        assert!(is_feed_event(&feed_event("feeds.wake", Some("wake"), &[])));
+
+        assert!(!is_feed_event(&feed_event("feeds.wake", None, &[])));
+        assert!(!is_feed_event(&feed_event(
+            "feeds.wake",
+            Some("context"),
+            &[]
+        )));
+        assert!(!is_feed_event(&feed_event(
+            "feeds.context",
+            Some("wake"),
+            &[]
+        )));
+        assert!(!is_feed_event(&feed_event(
+            "agents.spawn",
+            Some("wake"),
+            &[]
+        )));
+        let mut scalar_marker = feed_event("feeds.wake", Some("wake"), &[]);
+        scalar_marker
+            .extra
+            .insert(FEED_META_KEY.to_string(), json!("wake"));
+        assert!(!is_feed_event(&scalar_marker));
+        let mut no_event_meta = feed_event("feeds.wake", Some("wake"), &[]);
+        no_event_meta.extra.remove("event");
+        assert!(!is_feed_event(&no_event_meta));
+        let mut user = feed_event("feeds.wake", Some("wake"), &[]);
+        user.role = "user".to_string();
+        assert!(!is_feed_event(&user));
+    }
+
+    #[test]
+    fn feed_event_images_keep_order_and_the_envelope_never_carries_bytes() {
+        let message = feed_wake_with_images();
+        let images: Vec<_> = feed_event_images(&message)
+            .into_iter()
+            .map(|el| (el.m_type.as_str(), el.m_content.as_str()))
+            .collect();
+        assert_eq!(images, vec![("image/png", STILL), ("image/jpeg", CROP)]);
+
+        let envelope = render_event_message(&message);
+        assert!(envelope
+            .starts_with("<event subkind=\"system_notice\" source=\"feeds.wake\">\n<payload>"));
+        assert!(envelope
+            .ends_with("<message>Feed s7 item 12: POST /api/pay -&gt; 503</message>\n</event>"));
+        assert!(!envelope.contains(STILL) && !envelope.contains(CROP));
+    }
+
+    #[test]
+    fn feed_event_images_skip_video_and_non_vision_placeholders() {
+        let mut message = feed_event(
+            "feeds.wake",
+            Some("wake"),
+            &[("video/webm", "ZmVlZC1jbGlw"), ("image/png", STILL)],
+        );
+        let ChatContent::Multimodal(elements) = &mut message.content else {
+            unreachable!("feed fixtures are multimodal");
+        };
+        elements.push(MultimodalElement {
+            m_type: "text".to_string(),
+            m_content: "[image removed: model does not support image input]".to_string(),
+        });
+
+        let images: Vec<_> = feed_event_images(&message)
+            .into_iter()
+            .map(|el| el.m_type.as_str())
+            .collect();
+        assert_eq!(images, vec!["image/png"]);
+        let envelope = render_event_message(&message);
+        assert!(envelope.contains("[image removed: model does not support image input]"));
+        assert!(!envelope.contains("ZmVlZC1jbGlw") && !envelope.contains(STILL));
+    }
+
+    #[test]
+    fn ordinary_and_malformed_events_expose_no_model_images() {
+        let image = [("image/png", STILL)];
+        for message in [
+            feed_event("tool.set_plan", None, &image),
+            feed_event("agents.spawn", Some("wake"), &image),
+            feed_event("feeds.wake", None, &image),
+            feed_event("feeds.context", Some("wake"), &image),
+        ] {
+            assert!(feed_event_images(&message).is_empty());
+            assert!(!render_event_message(&message).contains(STILL));
+        }
+        assert!(feed_event_images(&feed_event("feeds.context", Some("context"), &[])).is_empty());
+    }
 
     fn event(subkind: &str, payload: serde_json::Value, content: &str) -> ChatMessage {
         let mut extra = serde_json::Map::new();

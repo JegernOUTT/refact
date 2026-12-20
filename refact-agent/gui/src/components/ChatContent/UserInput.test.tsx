@@ -169,6 +169,8 @@ describe("UserInput", () => {
     const reply = within(footer).getByRole("button", {
       name: "Reply in thread",
     });
+    expect(reply.textContent).toBe("");
+    expect(reply.querySelector("svg")).toBeInTheDocument();
     expect(
       time.compareDocumentPosition(reply) & Node.DOCUMENT_POSITION_FOLLOWING,
     ).toBeTruthy();

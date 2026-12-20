@@ -89,8 +89,7 @@
 
 .trigger,
 .action,
-.direct,
-.reply {
+.direct {
   color: var(--rf-color-muted);
 }
 
@@ -99,32 +98,8 @@
 }
 
 /* A collaboration lane is muted as a whole and tints on hover. */
-[data-collab-direct] > :is(.direct, .reply, .trigger) svg {
+[data-collab-direct] > :is(.direct, .trigger) svg {
   color: inherit;
-}
-
-.footerLane .reply,
-.footerLaneOverlay .reply {
-  height: var(--rf-control-h-icon-sm);
-}
-
-.replyLabel {
-  font-size: var(--rf-text-1);
-  font-weight: var(--rf-weight-medium);
-  line-height: var(--rf-line-1);
-}
-
-/* IDE widths: icon-only targets; the name stays on aria-label and tooltip. */
-@container trajectory (max-width: 500px) {
-  .footerLane .reply[data-labelled] {
-    width: var(--rf-control-h-icon-sm);
-    min-width: var(--rf-control-h-icon-sm);
-    padding: 0;
-  }
-
-  .footerLane .reply[data-labelled] > :not(:first-child) {
-    display: none;
-  }
 }
 
 @media (hover: hover) and (pointer: fine) {

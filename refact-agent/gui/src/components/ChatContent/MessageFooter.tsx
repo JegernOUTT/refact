@@ -23,7 +23,7 @@ import {
 import { formatUsd } from "../../utils/getMetering";
 import { ChatThreadContext } from "../../features/Chat/Thread/ChatThreadContext";
 import { PublicLinkButton } from "../../features/Sharing/PublicLinkDialog/PublicLinkButton";
-import { Button, Icon, IconButton, Popover, Tooltip } from "../ui";
+import { Icon, IconButton, Popover, Tooltip } from "../ui";
 import {
   ReactionPicker,
   useMessageCollaboration,
@@ -94,40 +94,28 @@ function reactionFailure(error: unknown) {
   return error instanceof Error ? error.message : "The reaction was not saved.";
 }
 
-/**
- * Reply and react without opening Message actions. A closed thread may return
- * focus to the Reply trigger (`data-collab-reply`); its visible label shows
- * only while the message has no discussion and the lane has room.
- */
 function DirectActions({
   messageId,
   collaboration,
-  labelled,
 }: {
   messageId: string;
   collaboration: MessageCollaboration;
-  labelled: boolean;
 }) {
   const [picking, setPicking] = useState(false);
   const [failure, setFailure] = useState<string>();
   return (
     <>
       <Tooltip content="Reply in thread" delayDuration={150}>
-        <Button
+        <IconButton
           aria-label="Reply in thread"
-          leftIcon={MessageSquareReply}
+          icon={MessageSquareReply}
           size="sm"
           variant="plain"
-          className={styles.reply}
+          className={styles.direct}
           data-collab-trigger=""
           data-collab-reply={messageId}
-          data-labelled={labelled ? "" : undefined}
           onClick={() => collaboration.openThread()}
-        >
-          {labelled && (
-            <span className={styles.replyLabel}>Reply in thread</span>
-          )}
-        </Button>
+        />
       </Tooltip>
       <Popover
         responsive={false}
@@ -228,11 +216,7 @@ export const MessageFooter = React.memo(function MessageFooter({
       data-collab-direct={collaboration ? "" : undefined}
     >
       {collaboration && messageId && (
-        <DirectActions
-          messageId={messageId}
-          collaboration={collaboration}
-          labelled={!overlay && !collaboration.locked}
-        />
+        <DirectActions messageId={messageId} collaboration={collaboration} />
       )}
       <Popover
         responsive={false}

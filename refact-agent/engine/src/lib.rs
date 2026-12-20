@@ -35,6 +35,7 @@ pub mod fuzzy_search;
 
 pub mod agents;
 pub mod app_state;
+pub mod automation;
 pub mod background_tasks;
 pub mod browser_settings;
 pub mod cache_maintenance;
@@ -42,8 +43,10 @@ pub mod caps;
 pub mod client_state;
 pub mod daemon_auth;
 pub mod daemon_link;
+pub mod desktop;
 pub mod event_bus;
 pub mod event_bus_core;
+pub mod feeds;
 pub mod global_context;
 pub mod host;
 pub mod indexing_utils;

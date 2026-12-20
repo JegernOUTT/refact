@@ -1,0 +1,15 @@
+# Refact glue, not upstream Cua; written by refact-agent/engine/tools/cua-spike/prepare.py.
+# refact-app's opt-in `desktop-native-preview` feature reaches the vendored crates through this package
+# on macOS and 64-bit Windows, while its default `desktop` feature links them directly on glibc Linux
+# only. Cargo activates an optional dependency through the same features on every target, and a crate
+# may not depend on one package under two names, so the opt-in needs a package of its own.
+[package]
+name = "refact-cua-native-preview"
+version = "0.1.0"
+edition = "2021"
+publish = false
+
+[dependencies]
+cua-driver-contract = { path = "../rust/crates/cua-driver-contract" }
+cua-driver-sdk = { path = "../rust/crates/cua-driver-sdk" }
+cursor-overlay = { path = "../rust/crates/cursor-overlay" }

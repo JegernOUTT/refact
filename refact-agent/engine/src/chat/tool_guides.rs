@@ -35,8 +35,9 @@ fn topic(tool: &str) -> Option<&'static str> {
         "schedule" => "scheduling",
         "manage_mcp" => "mcp",
         "web" | "web_search" => "web-search",
-        "chrome" | "ui_probe" | "mark_elements" | "contrast_audit" | "image_region"
-        | "visual_diff" | "design_review" | "visual_qa" => "browser-visual-qa",
+        "chrome" | "browser" | "feeds" | "ui_probe" | "mark_elements" | "contrast_audit"
+        | "image_region" | "visual_diff" | "design_review" | "visual_qa" => "browser-visual-qa",
+        "desktop" => "computer-use",
         "knowledge" | "create_knowledge" | "search_trajectories" | "get_trajectory_context" => {
             "knowledge-history"
         }
@@ -59,6 +60,9 @@ fn topic(tool: &str) -> Option<&'static str> {
             _ => "engine-operations",
         },
         _ => match tool.split_once('_')?.0 {
+            // Python facades record each typed operation as `<namespace>_<op>`.
+            "desktop" => "computer-use",
+            "browser" | "feeds" => "browser-visual-qa",
             "mcp" => "mcp",
             "review" => "review",
             "process" => "shell-processes",
@@ -71,6 +75,23 @@ fn topic(tool: &str) -> Option<&'static str> {
             _ => return None,
         },
     })
+}
+
+// A nested record names the operation; availability names the Python binding or namespace
+// that issued it. The `browser` facade lowers to `chrome`, so either name proves the surface.
+fn binding_available(tool: &str, available: &HashSet<String>) -> bool {
+    let names: &[&str] = match tool {
+        "mcp_tool_search" => &["mcp_search"],
+        "chrome" => &["chrome", "browser"],
+        _ if tool.starts_with("engine.") => &["engine"],
+        _ => match tool.split_once('_').map(|(namespace, _)| namespace) {
+            Some("desktop") => &["desktop"],
+            Some("feeds") => &["feeds"],
+            Some("browser") => &["browser", "chrome"],
+            _ => return available.contains(tool),
+        },
+    };
+    names.iter().any(|name| available.contains(*name))
 }
 
 pub(super) struct Guide {
@@ -162,12 +183,7 @@ pub(super) fn for_results(
                 let Some(tool) = record["tool"].as_str() else {
                     continue;
                 };
-                let binding = match tool {
-                    "mcp_tool_search" => "mcp_search",
-                    name if name.starts_with("engine.") => "engine",
-                    name => name,
-                };
-                if available.contains(binding) {
+                if binding_available(tool, available) {
                     topics.extend(topic(tool));
                 }
             }
@@ -463,5 +479,81 @@ mod tests {
         }
         available.remove("mcp_search");
         assert!(for_results(&python, &session, &available).is_none());
+    }
+
+    #[tokio::test]
+    async fn facade_operations_route_through_their_python_namespace() {
+        const DESKTOP: &str = "builtin:capability:refact-computer-use";
+        const BROWSER: &str = "builtin:capability:refact-browser-visual-qa";
+        let mut session = ChatSession::new("guide-facades".into());
+        session.tool_guide_mode = SkillsAutoTrigger::InjectFull;
+        session.skill_load_diagnostics.catalog.offered =
+            vec![DESKTOP.into(), BROWSER.into(), PYTHON.into()];
+        let route = |tool: &str, names: &[&str]| {
+            let available: HashSet<String> = ["activate_skill", "python"]
+                .iter()
+                .chain(names)
+                .map(|name| name.to_string())
+                .collect();
+            let history = batch("python", json!([{"tool": tool, "status": "ok"}]));
+            for_results(&history, &session, &available).map(|guide| guide.id)
+        };
+        for (tool, names, expected) in [
+            ("desktop_click", &["desktop"][..], Some(DESKTOP)),
+            ("desktop_rows", &["chrome", "feeds"][..], None),
+            ("feeds_subscribe", &["feeds"][..], Some(BROWSER)),
+            ("feeds_subscribe", &["desktop", "browser"][..], None),
+            ("chrome", &["chrome"][..], Some(BROWSER)),
+            ("chrome", &["browser"][..], Some(BROWSER)),
+            ("chrome", &["desktop"][..], None),
+            ("browser_open", &["browser"][..], Some(BROWSER)),
+            ("browser_open", &["chrome"][..], Some(BROWSER)),
+            ("browser_open", &["feeds"][..], None),
+            (
+                "desktopper_click",
+                &["desktop", "desktopper_click"][..],
+                None,
+            ),
+        ] {
+            assert_eq!(route(tool, names), expected, "{tool} with {names:?}");
+        }
+
+        // The newest recorded operation picks the topic; one guide per batch.
+        let available: HashSet<String> = ["activate_skill", "python", "desktop", "feeds"]
+            .into_iter()
+            .map(str::to_owned)
+            .collect();
+        let mut history = batch(
+            "python",
+            json!([
+                {"tool": "feeds_subscribe", "status": "ok"},
+                {"tool": "desktop_click", "status": "ok"},
+                {"tool": "desktop_fill", "status": "denied"}
+            ]),
+        );
+        let guide = for_results(&history, &session, &available).unwrap();
+        assert_eq!(guide.id, DESKTOP);
+        let notice = guide.render().await.unwrap();
+        let body = builtin::load_body(DESKTOP).unwrap().replace("\r\n", "\n");
+        assert!(notice.content.content_text_only().contains(body.trim()));
+        assert!(body.contains("help(\"desktop\")"));
+        history.push(notice);
+        assert!(for_results(&history, &session, &available).is_none());
+        history.extend(batch(
+            "python",
+            json!([{"tool": "desktop_rows", "status": "ok"}]),
+        ));
+        assert!(for_results(&history, &session, &available).is_none());
+        history.extend(batch(
+            "python",
+            json!([{"tool": "feeds_get", "status": "ok"}]),
+        ));
+        assert_eq!(
+            for_results(&history, &session, &available).unwrap().id,
+            BROWSER
+        );
+        session.skill_load_diagnostics.catalog.offered = vec![PYTHON.into()];
+        let unoffered = batch("python", json!([{"tool": "desktop_click", "status": "ok"}]));
+        assert!(for_results(&unoffered, &session, &available).is_none());
     }
 }

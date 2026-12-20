@@ -74,6 +74,13 @@ fn diffs_and_images_are_collected() {
         content: ChatContent::SimpleText(json!([{"file_name":"x"}]).to_string()),
         ..Default::default()
     };
+    let capture = capture_envelope(std::slice::from_ref(&message));
+    assert!(capture.images.is_empty());
+    assert_eq!(capture.envelope["images_dropped"], 0);
+    assert_eq!(
+        capture.envelope["images"][0],
+        json!({"image":"image/png","m_content":"abc","index":null})
+    );
     let result = build_envelope(&[message, diff], &AtomicUsize::new(3));
     assert_eq!(result.images.len(), 1);
     assert_eq!(

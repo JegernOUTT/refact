@@ -493,7 +493,13 @@ async fn authorize(
 ) -> Result<(), StatusCode> {
     let verb = request.method();
     let auth = path.starts_with("/auth/");
-    if matches!(path, "/voice/call/subscribe" | "/voice/call/reply") {
+    if matches!(
+        path,
+        "/voice/call/subscribe"
+            | "/voice/call/reply"
+            | "/automation/status"
+            | "/chats/:chat_id/automation"
+    ) {
         if !identity.is_host_owner() {
             return Err(DENIED);
         }

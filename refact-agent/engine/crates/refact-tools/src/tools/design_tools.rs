@@ -11,11 +11,13 @@ use image::{DynamicImage, GenericImageView, ImageFormat, Rgba, RgbaImage};
 use refact_browser::{
     MediaState, SnapshotBox, SnapshotNode, SnapshotOptions, ViewportState, WorldManager,
 };
+use refact_browser::{choose_chat_tab, ChatTabChoice};
 use refact_core::image_policy::{resize_to_policy, ImagePolicy};
 use refact_integrations::browser_models::{
     BrowserElementState, BrowserLocator, BrowserScreenshotAnimations, BrowserScreenshotCaret,
-    BrowserScreenshotOptions, BrowserScreenshotType, BrowserStep,
+    BrowserScreenshotOptions, BrowserScreenshotType, BrowserStep, SessionPolicy, TabTarget,
 };
+use refact_tool_api::tool_output::TOOL_OUTPUT_EXTRA_KEY;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use tokio::sync::Mutex as AMutex;
@@ -24,7 +26,9 @@ use crate::at_commands::at_commands::AtCommandsContext;
 use crate::call_validation::{ChatContent, ChatMessage, ContextEnum};
 use crate::codegraph::code_intel_api::ToolJson;
 use crate::integrations::browser_controller;
-use crate::integrations::browser_runtime::{find_runtime_for_chat, BrowserRuntime, ChatRuntimeLookup};
+use crate::integrations::browser_runtime::{
+    find_runtime_for_chat, named_sessions, project_browser, BrowserRuntime, ChatRuntimeLookup,
+};
 use crate::tools::tools_description::{Tool, ToolDesc, ToolSource, ToolSourceType};
 
 const DEFAULT_VIEWPORT_HEIGHT: u32 = 900;
@@ -1447,10 +1451,21 @@ pub fn spill_artifact(
     Ok(artifact_json(artifact, Some(&path)))
 }
 
+/// `extra` of a design tool message: the structured twin of its text for nested callers
+/// (`extra.tool_output`, the Python `data`), which ordinary chat strips.
+fn tool_output_extra(output: Option<Value>) -> serde_json::Map<String, Value> {
+    let mut extra = serde_json::Map::new();
+    if let Some(output) = output {
+        extra.insert(TOOL_OUTPUT_EXTRA_KEY.to_string(), output);
+    }
+    extra
+}
+
 fn tool_image_message(
     tool_call_id: &str,
     text: String,
     artifact: &ImageArtifact,
+    output: Option<Value>,
 ) -> Result<(bool, Vec<ContextEnum>), String> {
     let content = vec![
         crate::scratchpads::multimodality::MultimodalElement::new("text".to_string(), text)?,
@@ -1465,21 +1480,52 @@ fn tool_image_message(
             role: "tool".to_string(),
             content: ChatContent::Multimodal(content),
             tool_call_id: tool_call_id.to_string(),
+            extra: tool_output_extra(output),
             ..Default::default()
         })],
     ))
 }
 
-fn tool_message(tool_call_id: &str, text: String) -> Result<(bool, Vec<ContextEnum>), String> {
+fn tool_message(
+    tool_call_id: &str,
+    text: String,
+    output: Option<Value>,
+) -> Result<(bool, Vec<ContextEnum>), String> {
     Ok((
         false,
         vec![ContextEnum::ChatMessage(ChatMessage {
             role: "tool".to_string(),
             content: ChatContent::SimpleText(text),
             tool_call_id: tool_call_id.to_string(),
+            extra: tool_output_extra(output),
             ..Default::default()
         })],
     ))
+}
+
+/// Structured twin of a page-scoped design tool's JSON text for nested callers: the same
+/// object without inline image bytes, which arrive as result images, plus the page `identity`
+/// the call resolved. The text the model reads is unchanged.
+pub fn design_tool_output(mut payload: Value, identity: Value) -> Value {
+    if let Some(fields) = payload.as_object_mut() {
+        if let Some(artifact) = fields.get_mut("artifact").and_then(Value::as_object_mut) {
+            artifact.remove("data");
+        }
+        fields.insert("identity".to_string(), identity);
+    }
+    payload
+}
+
+/// The text of a page-scoped design tool result and its structured twin.
+fn page_reply(
+    tool: &'static str,
+    summary: String,
+    data: Value,
+    identity: Value,
+) -> (String, Value) {
+    let reply = ToolJson::new(tool, summary, data);
+    let payload = serde_json::to_value(&reply).unwrap_or(Value::Null);
+    (reply.to_text(), design_tool_output(payload, identity))
 }
 
 fn chat_runtime_lookup(ccx: &AtCommandsContext) -> ChatRuntimeLookup {
@@ -1523,14 +1569,413 @@ pub fn no_runtime_error(lookup: &ChatRuntimeLookup) -> String {
     )
 }
 
-async fn attached_runtime(
+// Page scope. `ui_probe`, `contrast_audit`, `visual_diff` and `mark_elements` measure either
+// the legacy target, the active tab of the browser attached to this chat, or the exact page a
+// typed `chrome` call or a Python `browser` page reports as its `identity`. The identity is
+// validated before any browser lookup, runtimes are reached only through the existing
+// ownership paths, and an exact tab is pinned for the call without changing the active tab.
+
+const SHARED_DEFAULT_SESSION: &str = "shared_default";
+const MAX_PAGE_ID_CHARS: usize = 256;
+/// The bound a named `chrome` request puts on its session UUID.
+const MAX_EXPECTED_SESSION_ID_CHARS: usize = 128;
+const NOTHING_MEASURED: &str = "nothing was measured";
+const REOPEN_PAGE: &str = "Reopen the page with `chrome` (or the Python `browser` library) and \
+                           retry with the identity it returns";
+
+fn not_measured(error: impl std::fmt::Display) -> String {
+    format!("{error}; {NOTHING_MEASURED}")
+}
+
+/// Optional page identity of a page-scoped design tool call. Omitting all four keeps the
+/// legacy target: the active tab of the browser attached to this chat.
+#[derive(Clone, Debug, Default, Deserialize, PartialEq, Eq)]
+pub struct PageScopeArgs {
+    #[serde(default)]
+    pub tab_id: Option<String>,
+    #[serde(default)]
+    pub session: Option<String>,
+    #[serde(default)]
+    pub expected_session_id: Option<String>,
+    #[serde(default)]
+    pub runtime_id: Option<String>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum PageSession {
+    /// No page identity: the browser attached to this chat and its active tab, as before.
+    Legacy,
+    /// The chat's shared default browser: its project's browser first, then its own, as a
+    /// shared-default `chrome` call drives them.
+    SharedDefault,
+    /// A named session, bound to the exact session UUID its creation returned.
+    Named {
+        name: String,
+        expected_session_id: String,
+    },
+}
+
+/// A validated page identity.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PageScope {
+    pub session: PageSession,
+    /// The exact tab to measure; `None` measures the session's default tab.
+    pub tab_id: Option<String>,
+    /// The runtime the caller's page belongs to. A guard, never a selector across chats: a
+    /// session that now runs in another runtime, or in none, makes the page stale.
+    pub runtime_id: Option<String>,
+}
+
+fn page_identifier(
+    field: &str,
+    value: Option<String>,
+    max_chars: usize,
+) -> Result<Option<String>, String> {
+    let Some(value) = value else {
+        return Ok(None);
+    };
+    if value.trim().is_empty() {
+        return Err(format!(
+            "{field} must be a non-empty string; omit it to use the default; {NOTHING_MEASURED}"
+        ));
+    }
+    if value.chars().count() > max_chars || value.trim() != value {
+        return Err(format!(
+            "{field} is not an identifier a browser result reports (at most {max_chars} \
+             characters, no surrounding whitespace); {NOTHING_MEASURED}"
+        ));
+    }
+    Ok(Some(value))
+}
+
+fn page_session_policy(session: String) -> Result<SessionPolicy, String> {
+    SessionPolicy::try_from(session).map_err(|error| {
+        format!(
+            "{error}: session must be \"shared_default\" or the name of a named session \
+             (letters, digits, `_` and `-`, at most 64); {NOTHING_MEASURED}"
+        )
+    })
+}
+
+impl PageScopeArgs {
+    /// Validates the identity with the session rules of a typed `chrome` request, before any
+    /// browser is looked up.
+    pub fn resolve(self) -> Result<PageScope, String> {
+        let tab_id = page_identifier("tab_id", self.tab_id, MAX_PAGE_ID_CHARS)?;
+        let runtime_id = page_identifier("runtime_id", self.runtime_id, MAX_PAGE_ID_CHARS)?;
+        let expected_session_id = page_identifier(
+            "expected_session_id",
+            self.expected_session_id,
+            MAX_EXPECTED_SESSION_ID_CHARS,
+        )?;
+        let policy = self.session.map(page_session_policy).transpose()?;
+        let legacy = tab_id.is_none() && runtime_id.is_none() && expected_session_id.is_none();
+        let session = match (policy, expected_session_id) {
+            (None, None) if legacy => PageSession::Legacy,
+            (None | Some(SessionPolicy::SharedDefault), None) => PageSession::SharedDefault,
+            (Some(SessionPolicy::Named(name)), Some(expected_session_id)) => PageSession::Named {
+                name,
+                expected_session_id,
+            },
+            (Some(SessionPolicy::Named(name)), None) => {
+                return Err(format!(
+                    "named session `{name}` requires expected_session_id, the session UUID its \
+                     create_session returned; {NOTHING_MEASURED}"
+                ));
+            }
+            (None | Some(SessionPolicy::SharedDefault), Some(_)) => {
+                return Err(format!(
+                    "expected_session_id is only valid for named sessions; {NOTHING_MEASURED}"
+                ));
+            }
+        };
+        Ok(PageScope {
+            session,
+            tab_id,
+            runtime_id,
+        })
+    }
+}
+
+/// The validated page identity of a page-scoped design tool call; unrelated arguments are
+/// ignored.
+pub fn page_scope(args: &HashMap<String, Value>) -> Result<PageScope, String> {
+    parse_args::<PageScopeArgs>(args)?.resolve()
+}
+
+/// Why the chat's shared-default browsers do not include the caller's page runtime.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum PageRuntimeMiss {
+    /// The chat has no live browser and the caller named no runtime.
+    NoRuntime,
+    /// The caller's runtime is gone and the chat has no other live browser.
+    Gone { expected: String },
+    /// The chat's live browsers are others than the caller's runtime.
+    Stale {
+        expected: String,
+        current: Vec<String>,
+    },
+}
+
+impl PageRuntimeMiss {
+    pub fn message(&self, lookup: &ChatRuntimeLookup) -> String {
+        match self {
+            Self::NoRuntime => no_runtime_error(lookup),
+            Self::Gone {
+                expected,
+            } => format!(
+                "Stale page: browser runtime `{expected}` is gone (closed, relaunched or \
+                 idle-expired) and this chat has no other live browser. {REOPEN_PAGE}; \
+                 {NOTHING_MEASURED}"
+            ),
+            Self::Stale {
+                expected,
+                current,
+            } => format!(
+                "Stale page: browser runtime `{expected}` is no longer a browser of this chat \
+                 (current: `{}`). {REOPEN_PAGE}; {NOTHING_MEASURED}",
+                current.join("`, `")
+            ),
+        }
+    }
+}
+
+/// Picks among the chat's shared-default runtimes, listed project browser first, each with
+/// whether it holds the requested tab (every runtime does when no tab was requested): the
+/// caller's runtime when it names one, else the first that holds the tab, else the first.
+pub fn pick_page_runtime(
+    candidates: &[(&str, bool)],
+    expected: Option<&str>,
+) -> Result<usize, PageRuntimeMiss> {
+    let Some(expected) = expected else {
+        return match candidates.iter().position(|(_, holds_tab)| *holds_tab) {
+            Some(index) => Ok(index),
+            None if candidates.is_empty() => Err(PageRuntimeMiss::NoRuntime),
+            None => Ok(0),
+        };
+    };
+    candidates
+        .iter()
+        .position(|(candidate, _)| *candidate == expected)
+        .ok_or_else(|| {
+            if candidates.is_empty() {
+                PageRuntimeMiss::Gone {
+                    expected: expected.to_string(),
+                }
+            } else {
+                PageRuntimeMiss::Stale {
+                    expected: expected.to_string(),
+                    current: candidates.iter().map(|(id, _)| id.to_string()).collect(),
+                }
+            }
+        })
+}
+
+/// Why a resolved session cannot serve the caller's page runtime, or `None` when it can.
+pub fn runtime_identity_refusal(expected: Option<&str>, actual: &str) -> Option<String> {
+    let expected = expected.filter(|expected| *expected != actual)?;
+    Some(format!(
+        "Stale page: the page belongs to browser runtime `{expected}`, but this session now \
+         runs in `{actual}`. {REOPEN_PAGE}; {NOTHING_MEASURED}"
+    ))
+}
+
+/// Why a runtime may no longer be measured for this chat, or `None` when it may. `owners`
+/// empty means the session's UUID and request lease are the capability (named sessions).
+pub fn attachment_refusal(
+    runtime_id: &str,
+    owners: &[String],
+    attached: Option<&str>,
+) -> Option<String> {
+    if owners.is_empty() || attached.is_some_and(|owner| owners.iter().any(|id| id == owner)) {
+        return None;
+    }
+    Some(format!(
+        "Browser runtime `{runtime_id}` is no longer attached to this chat; {NOTHING_MEASURED}"
+    ))
+}
+
+/// The owners `find_runtime_for_chat` accepts for this chat: the chat, then its root chat and
+/// background agent. A project browser owner is never one of them.
+fn chat_owner_ids(lookup: &ChatRuntimeLookup) -> Vec<String> {
+    let mut ids = vec![lookup.chat_id.clone()];
+    let extras = [&lookup.root_chat_id, &lookup.background_agent_id];
+    for extra in extras.into_iter().flatten() {
+        if !extra.is_empty() && !project_browser::is_project_owner_id(extra) && !ids.contains(extra)
+        {
+            ids.push(extra.clone());
+        }
+    }
+    ids
+}
+
+/// The runtime a page-scoped call measures and the identity it reports. A named session's
+/// request lease lives here until the call ends, as it does for a `chrome` request.
+struct PageRuntime {
+    runtime: Arc<AMutex<BrowserRuntime>>,
+    runtime_id: String,
+    session: String,
+    session_id: Option<String>,
+    /// Owners the runtime may have while this call measures it; re-checked under its lock.
+    owners: Vec<String>,
+    /// For a shared project browser, the chat whose own tab a call without `tab_id` measures.
+    project_chat: Option<String>,
+    _named: Option<named_sessions::NamedRuntime>,
+}
+
+impl PageRuntime {
+    fn shared(
+        runtime_id: String,
+        runtime: Arc<AMutex<BrowserRuntime>>,
+        owners: Vec<String>,
+        project_chat: Option<String>,
+    ) -> Self {
+        Self {
+            runtime,
+            runtime_id,
+            session: SHARED_DEFAULT_SESSION.to_string(),
+            session_id: None,
+            owners,
+            project_chat,
+            _named: None,
+        }
+    }
+
+    fn check_attachment(&self, runtime: &BrowserRuntime) -> Result<(), String> {
+        let attached = runtime.attached_chat_id();
+        match attachment_refusal(&self.runtime_id, &self.owners, attached.as_deref()) {
+            Some(error) => Err(error),
+            None => Ok(()),
+        }
+    }
+
+    /// The `identity` a result reports: the same shape a typed `chrome` result carries.
+    fn identity(&self, runtime: &BrowserRuntime, tab: &Tab) -> Value {
+        let tab_id = tab.get_target_id();
+        json!({
+            "session": self.session,
+            "session_id": self.session_id,
+            "runtime_id": self.runtime_id,
+            "tab_id": tab_id,
+            "tab_name": runtime.tab_meta.get(tab_id.as_str()).and_then(|meta| meta.name.clone()),
+        })
+    }
+}
+
+async fn resolve_page_runtime(
+    ccx: &Arc<AMutex<AtCommandsContext>>,
     app: crate::app_state::AppState,
     lookup: &ChatRuntimeLookup,
-) -> Result<Arc<AMutex<BrowserRuntime>>, String> {
-    find_runtime_for_chat(app, lookup)
-        .await
-        .map(|(_, runtime)| runtime)
-        .ok_or_else(|| no_runtime_error(lookup))
+    execution_scope: Option<&crate::worktrees::scope::ExecutionScope>,
+    scope: &PageScope,
+) -> Result<PageRuntime, String> {
+    let expected = scope.runtime_id.as_deref();
+    let (name, expected_session_id) = match &scope.session {
+        PageSession::Legacy => {
+            let found = find_runtime_for_chat(app, lookup).await;
+            let (runtime_id, runtime) = found.ok_or_else(|| no_runtime_error(lookup))?;
+            let owners = chat_owner_ids(lookup);
+            return Ok(PageRuntime::shared(runtime_id, runtime, owners, None));
+        }
+        PageSession::SharedDefault => {
+            return shared_default_runtime(app, lookup, execution_scope, scope).await;
+        }
+        PageSession::Named {
+            name,
+            expected_session_id,
+        } => (name, expected_session_id),
+    };
+    let owner = {
+        let context = ccx.lock().await;
+        named_sessions::NamedSessionOwner::from_context(&context)
+    };
+    let owner = owner.map_err(not_measured)?;
+    let named = named_sessions::resolve_named_session(&owner, name, expected_session_id)
+        .map_err(|error| not_measured(format!("Named browser session `{name}`: {error}")))?;
+    if let Some(error) = runtime_identity_refusal(expected, &named.runtime_id) {
+        return Err(error);
+    }
+    Ok(PageRuntime {
+        runtime: named.runtime.clone(),
+        runtime_id: named.runtime_id.clone(),
+        session: name.clone(),
+        session_id: Some(named.session_id.clone()),
+        owners: Vec::new(),
+        project_chat: None,
+        _named: Some(named),
+    })
+}
+
+/// Whether the runtime's current connection lists the tab, read from its ownership record
+/// without taking the runtime lock; every runtime qualifies when no tab was requested.
+fn runtime_holds_tab(runtime_id: &str, tab_id: Option<&str>) -> bool {
+    tab_id.is_none_or(|tab_id| {
+        crate::integrations::browser_runtime::runtime_owner_record(runtime_id)
+            .is_some_and(|owner| owner.has_tab(tab_id))
+    })
+}
+
+/// The runtimes a shared-default `chrome` call of this chat drives, project browser first,
+/// narrowed to the caller's runtime when it names one, else to the one holding the requested
+/// tab. Nothing is launched; the chat's own runtime is looked up exactly as the legacy target
+/// is, and only when the project browser does not settle the choice.
+async fn shared_default_runtime(
+    app: crate::app_state::AppState,
+    lookup: &ChatRuntimeLookup,
+    execution_scope: Option<&crate::worktrees::scope::ExecutionScope>,
+    scope: &PageScope,
+) -> Result<PageRuntime, String> {
+    let expected = scope.runtime_id.as_deref();
+    let tab_id = scope.tab_id.as_deref();
+    let chat = lookup.chat_id.as_str();
+    let root = lookup.root_chat_id.as_deref().unwrap_or_default();
+    let project = project_browser::project_scope_for_context(&app, execution_scope, chat, root);
+    let project = project.await;
+    let mut candidates = Vec::new();
+    if let Ok(Some(project_scope)) = &project {
+        let found = project_browser::find_project_runtime(&app, project_scope).await;
+        if let Some((runtime_id, runtime)) = found {
+            let owners = vec![project_scope.owner_id()];
+            let project_chat = Some(chat.to_string());
+            let page = PageRuntime::shared(runtime_id, runtime, owners, project_chat);
+            candidates.push(page);
+        }
+    }
+    let settled = match expected {
+        Some(expected) => candidates.iter().any(|page| page.runtime_id == expected),
+        None => candidates
+            .iter()
+            .any(|page| runtime_holds_tab(&page.runtime_id, tab_id)),
+    };
+    if !settled {
+        if let Some((runtime_id, runtime)) = find_runtime_for_chat(app, lookup).await {
+            let owners = chat_owner_ids(lookup);
+            candidates.push(PageRuntime::shared(runtime_id, runtime, owners, None));
+        }
+    }
+    let holds = candidates
+        .iter()
+        .map(|page| runtime_holds_tab(&page.runtime_id, tab_id))
+        .collect::<Vec<_>>();
+    let ids = candidates
+        .iter()
+        .map(|page| page.runtime_id.clone())
+        .collect::<Vec<_>>();
+    let choices = ids
+        .iter()
+        .map(String::as_str)
+        .zip(holds)
+        .collect::<Vec<_>>();
+    match pick_page_runtime(&choices, expected) {
+        Ok(index) => Ok(candidates.swap_remove(index)),
+        Err(miss) => {
+            let mut message = miss.message(lookup);
+            if let Err(error) = project {
+                message.push_str(&format!(" The project browser is unavailable: {error}."));
+            }
+            Err(message)
+        }
+    }
 }
 
 async fn image_policy_for_model(
@@ -1557,6 +2002,7 @@ fn tool_desc(
     description: &str,
     input_schema: Value,
     destructive: bool,
+    output_schema: Option<Value>,
 ) -> ToolDesc {
     ToolDesc {
         name: name.to_string(),
@@ -1569,7 +2015,7 @@ fn tool_desc(
         allow_parallel: false,
         description: description.to_string(),
         input_schema,
-        output_schema: None,
+        output_schema,
         annotations: Some(json!({
             "readOnlyHint": !destructive,
             "destructiveHint": destructive,
@@ -1577,6 +2023,204 @@ fn tool_desc(
             "openWorldHint": true
         })),
     }
+}
+
+/// Adds the optional page identity of the page-scoped design tools to an input schema.
+fn with_page_scope(mut schema: Value) -> Value {
+    if let Some(properties) = schema.get_mut("properties").and_then(Value::as_object_mut) {
+        properties.insert(
+            "tab_id".to_string(),
+            json!({"type":"string","description":"Exact tab to measure: `identity.tab_id` of a chrome result or a Python browser page. Used for this call only; the active tab is not switched. A closed, stale or user-controlled tab is refused. Omitted: the session's active tab (in a shared project browser, this chat's own tab)"}),
+        );
+        properties.insert(
+            "session".to_string(),
+            json!({"type":"string","description":"Browser session of the page: \"shared_default\" (the chat's default browser) or a named session from create_session, which also needs expected_session_id"}),
+        );
+        properties.insert(
+            "expected_session_id".to_string(),
+            json!({"type":"string","description":"The named session's UUID (`identity.session_id`); required with a named session, refused with shared_default"}),
+        );
+        properties.insert(
+            "runtime_id".to_string(),
+            json!({"type":"string","description":"The page's browser runtime (`identity.runtime_id`). When the session now runs in another runtime, or none, the call fails as a stale page instead of measuring another browser"}),
+        );
+    }
+    schema
+}
+
+/// The `identity` every page-scoped design tool result carries, as a typed chrome result does.
+fn page_identity_schema() -> Value {
+    json!({
+        "type":"object",
+        "description":"The page the call measured",
+        "required":["session","session_id","runtime_id","tab_id","tab_name"],
+        "properties":{
+            "session":{"type":"string"},
+            "session_id":{"type":["string","null"]},
+            "runtime_id":{"type":"string"},
+            "tab_id":{"type":"string"},
+            "tab_name":{"type":["string","null"]}
+        }
+    })
+}
+
+/// The structured twin of a page-scoped design tool's text: `tool`, `summary`, the tool's own
+/// fields and the page `identity`.
+fn design_output_schema(tool: &str, required: &[&str], properties: Value) -> Value {
+    let mut properties = match properties {
+        Value::Object(properties) => properties,
+        _ => serde_json::Map::new(),
+    };
+    properties.insert("tool".to_string(), json!({"const": tool}));
+    properties.insert("summary".to_string(), json!({"type":"string"}));
+    properties.insert("identity".to_string(), page_identity_schema());
+    let required = ["tool", "summary", "identity"]
+        .iter()
+        .chain(required)
+        .copied()
+        .collect::<Vec<_>>();
+    json!({
+        "type":"object",
+        "description":"The JSON object the text shows, without inline image bytes (images arrive as result images), plus the page identity the call resolved",
+        "required":required,
+        "properties":properties
+    })
+}
+
+fn artifact_output_schema() -> Value {
+    json!({
+        "type":"object",
+        "required":["kind","mime","width","height","bytes","attached_as","inlined"],
+        "properties":{
+            "kind":{"type":"string"},
+            "mime":{"type":"string"},
+            "width":{"type":"integer","minimum":0},
+            "height":{"type":"integer","minimum":0},
+            "bytes":{"type":"integer","minimum":0},
+            "attached_as":{"type":"string"},
+            "inlined":{"type":"boolean"},
+            "path":{"type":"string"}
+        }
+    })
+}
+
+fn ui_probe_output_schema() -> Value {
+    design_output_schema(
+        "ui_probe",
+        &["matrix", "cells_measured", "cells_failed"],
+        json!({
+            "matrix":{"type":"array","items":{"type":"object","required":["target","viewport","theme","state"],"properties":{
+                "target":{"type":"string"},
+                "viewport":{"type":"object","required":["width","height"],"properties":{"width":{"type":"integer"},"height":{"type":"integer"}}},
+                "theme":{"type":"string"},
+                "state":{"type":"string"},
+                "box":{},
+                "styles":{},
+                "overflow":{},
+                "scrolled_into_view":{"type":"boolean"},
+                "error":{"type":"string"}
+            }}},
+            "cells_measured":{"type":"integer","minimum":1},
+            "cells_failed":{"type":"integer","minimum":0},
+            "target_count":{"type":"integer","minimum":1},
+            "viewport_count":{"type":"integer","minimum":1},
+            "theme_count":{"type":"integer","minimum":1},
+            "state_count":{"type":"integer","minimum":1}
+        }),
+    )
+}
+
+fn contrast_audit_output_schema() -> Value {
+    design_output_schema(
+        "contrast_audit",
+        &[
+            "findings",
+            "raw_colors",
+            "level",
+            "elements_scanned",
+            "token_files_resolved",
+        ],
+        json!({
+            "findings":{"type":"array","items":{"type":"object","required":["selector","ratio","required_ratio","severity"],"properties":{
+                "selector":{"type":"string"},
+                "text":{"type":"string"},
+                "foreground":{"type":"string"},
+                "background":{"type":"string"},
+                "effective_foreground":{"type":"string"},
+                "effective_background":{"type":"string"},
+                "boundary":{"type":"string"},
+                "ratio":{"type":"number"},
+                "required_ratio":{"type":"number"},
+                "level":{"type":"string","enum":["AA","AAA"]},
+                "large_text":{"type":"boolean"},
+                "passes_aa":{"type":"boolean"},
+                "passes_aaa":{"type":"boolean"},
+                "severity":{"type":"string","enum":["High","Medium"]}
+            }}},
+            "raw_colors":{"type":"array","items":{"type":"object","required":["color","selector"],"properties":{
+                "color":{"type":"string"},
+                "selector":{"type":"string"},
+                "severity":{"type":"string"}
+            }}},
+            "level":{"type":"string","enum":["AA","AAA"]},
+            "thresholds":{"type":"object"},
+            "token_files":{"type":"array","items":{"type":"string"}},
+            "token_files_resolved":{"type":"array","items":{"type":"string"}},
+            "token_color_count":{"type":"integer","minimum":0},
+            "elements_scanned":{"type":"integer","minimum":1},
+            "unsupported_colors":{"type":"array"},
+            "unmeasurable_backdrops":{"type":"array"},
+            "skipped_without_boundary":{"type":"integer","minimum":0},
+            "warning":{"type":["string","null"]}
+        }),
+    )
+}
+
+fn visual_diff_output_schema() -> Value {
+    design_output_schema(
+        "visual_diff",
+        &[
+            "baseline",
+            "baseline_updated",
+            "changed_pixels",
+            "changed_percent",
+            "regions",
+            "capture",
+            "artifact",
+        ],
+        json!({
+            "baseline":{"type":"string"},
+            "baseline_updated":{"type":"boolean"},
+            "baseline_meta_path":{"type":"string"},
+            "baseline_meta":{"type":["object","null"]},
+            "threshold":{"type":"number"},
+            "changed_pixels":{"type":"integer","minimum":0},
+            "total_pixels":{"type":"integer","minimum":0},
+            "changed_percent":{"type":"number"},
+            "regions":{"type":"array","items":{"type":"object","required":["x","y","width","height","changed_pixels"]}},
+            "masks":{"type":"array"},
+            "capture":{"type":"object","required":["viewport","device_scale_factor","width","height","url"]},
+            "artifact":artifact_output_schema()
+        }),
+    )
+}
+
+fn mark_elements_output_schema() -> Value {
+    design_output_schema(
+        "mark_elements",
+        &["marks", "artifact"],
+        json!({
+            "marks":{"type":"array","items":{"type":"object","required":["mark_id","ref","selector","role","rect"],"properties":{
+                "mark_id":{"type":"integer","minimum":1},
+                "ref":{"type":"string"},
+                "selector":{"type":"string"},
+                "role":{"type":"string"},
+                "name":{"type":["string","null"]},
+                "rect":{"type":"object","required":["x","y","width","height"]}
+            }}},
+            "artifact":artifact_output_schema()
+        }),
+    )
 }
 
 pub fn map_design_runtime_error(error: &str) -> String {
@@ -1643,56 +2287,269 @@ fn screenshot_artifact_from_step(data: &Value) -> Result<ImageArtifact, String> 
         .map_err(|error| format!("failed to parse screenshot artifact: {error}"))
 }
 
-async fn lock_runtime_for_render(
-    runtime: &Arc<AMutex<BrowserRuntime>>,
-) -> Result<
-    (
-        tokio::sync::MutexGuard<'_, BrowserRuntime>,
-        Option<refact_browser::visibility::VisibilityLease>,
-    ),
-    String,
-> {
-    let locked = runtime.lock().await;
+/// What the runtime lock shows about the exact tab a call asked for.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PinnedTabState<'a> {
+    /// The runtime was relaunched without its documents, so every earlier tab id is stale.
+    Fenced(&'a str),
+    /// No open tab of this runtime has the id: it was closed, or belongs to another browser.
+    Missing,
+    /// The tab is still listed but its browser connection is closed.
+    Disconnected,
+    /// The user took the tab over; it is theirs until they hand it back.
+    TakenOver,
+    Available,
+}
+
+/// Classifies an exact tab; a relaunch fence outranks everything a stale id could still match.
+pub fn pinned_tab_state(
+    recovery_fence: Option<&str>,
+    open: bool,
+    transport_open: bool,
+    taken_over: bool,
+) -> PinnedTabState<'_> {
+    match recovery_fence {
+        Some(reason) => PinnedTabState::Fenced(reason),
+        None if !open => PinnedTabState::Missing,
+        None if !transport_open => PinnedTabState::Disconnected,
+        None if taken_over => PinnedTabState::TakenOver,
+        None => PinnedTabState::Available,
+    }
+}
+
+fn taken_over_error(tab_id: &str) -> String {
+    format!(
+        "The user has taken over tab `{tab_id}`; it stays under their control until they hand \
+         it back, so {NOTHING_MEASURED}"
+    )
+}
+
+/// Why an exact tab cannot be measured, or `None` when it can.
+pub fn pinned_tab_refusal(
+    runtime_id: &str,
+    tab_id: &str,
+    state: PinnedTabState<'_>,
+) -> Option<String> {
+    match state {
+        PinnedTabState::Available => None,
+        PinnedTabState::Fenced(reason) => Some(format!(
+            "Stale page: tab `{tab_id}` of browser runtime `{runtime_id}` is gone: {reason}. \
+             {REOPEN_PAGE}; {NOTHING_MEASURED}"
+        )),
+        PinnedTabState::Missing => Some(format!(
+            "Stale page: tab `{tab_id}` is not open in browser runtime `{runtime_id}` (closed, \
+             or a tab of another browser). {REOPEN_PAGE}; {NOTHING_MEASURED}"
+        )),
+        PinnedTabState::Disconnected => Some(format!(
+            "Stale page: tab `{tab_id}` of browser runtime `{runtime_id}` lost its browser \
+             connection. {REOPEN_PAGE}; {NOTHING_MEASURED}"
+        )),
+        PinnedTabState::TakenOver => Some(taken_over_error(tab_id)),
+    }
+}
+
+fn tab_taken_over(runtime: &BrowserRuntime, tab_id: &str) -> bool {
+    runtime
+        .tab_meta
+        .get(tab_id)
+        .is_some_and(|meta| meta.check_agent_access(tab_id).is_err())
+}
+
+/// The open, connected, agent-accessible tab `tab_id` of this runtime generation.
+fn pinned_page_tab(runtime: &BrowserRuntime, tab_id: &str) -> Result<Arc<Tab>, String> {
+    let tab = runtime.find_tab(tab_id);
+    let state = pinned_tab_state(
+        runtime.recovery_fence.as_deref(),
+        tab.is_some(),
+        tab.as_ref().is_some_and(|tab| tab.is_transport_open()),
+        tab_taken_over(runtime, tab_id),
+    );
+    if let Some(error) = pinned_tab_refusal(&runtime.runtime_id, tab_id, state) {
+        return Err(error);
+    }
+    tab.ok_or_else(|| format!("tab `{tab_id}` is not open; {NOTHING_MEASURED}"))
+}
+
+/// This chat's own tab of a shared project browser, chosen the way a `chrome` call without a
+/// target chooses it, except that a design tool never claims the active tab or opens one.
+pub fn own_chat_tab(choice: ChatTabChoice, runtime_id: &str) -> Result<String, String> {
+    match choice {
+        ChatTabChoice::Own(tab_id) => Ok(tab_id),
+        ChatTabChoice::ClaimActive(_) | ChatTabChoice::CreateNew => Err(format!(
+            "This chat has no tab of its own in the shared project browser `{runtime_id}`, and \
+             a design tool never claims or opens one. Open the page with `chrome` first, or \
+             pass tab_id from a chrome result's identity; {NOTHING_MEASURED}"
+        )),
+    }
+}
+
+fn chat_page_tab(runtime: &mut BrowserRuntime, chat_id: &str) -> Result<Arc<Tab>, String> {
+    if let Some(reason) = &runtime.recovery_fence {
+        return Err(format!(
+            "Project browser state was lost: {reason}. Open the page with `chrome` first; \
+             {NOTHING_MEASURED}"
+        ));
+    }
+    refact_browser::adopt_new_tabs(runtime, None);
+    let live = runtime
+        .live_tabs()
+        .iter()
+        .map(|tab| tab.get_target_id().to_string())
+        .collect::<Vec<_>>();
+    let active = runtime
+        .get_active_tab()
+        .map(|tab| tab.get_target_id().to_string());
+    let choice = choose_chat_tab(chat_id, &live, &runtime.tab_meta, active.as_deref());
+    let tab_id = own_chat_tab(choice, &runtime.runtime_id)?;
+    pinned_page_tab(runtime, &tab_id)
+}
+
+/// Which tab of the resolved runtime a call measures.
+#[derive(Clone, Copy)]
+enum PageTarget<'a> {
+    /// The runtime's active tab: the legacy target, and a session given without a tab.
+    Active,
+    /// An exact tab, pinned for the call.
+    Tab(&'a str),
+    /// This chat's own tab of a shared project browser, pinned for the call.
+    ChatTab(&'a str),
+}
+
+fn page_target<'a>(page: &'a PageRuntime, scope: &'a PageScope) -> PageTarget<'a> {
+    match (scope.tab_id.as_deref(), page.project_chat.as_deref()) {
+        (Some(tab_id), _) => PageTarget::Tab(tab_id),
+        (None, Some(chat_id)) => PageTarget::ChatTab(chat_id),
+        (None, None) => PageTarget::Active,
+    }
+}
+
+/// The runtime lock of one page-scoped call. While it pins a tab, tab-scoped helpers such as
+/// the screenshot step resolve only to that tab; the override is cleared before the lock is
+/// released, so the runtime's active tab never changes.
+struct PageLock<'a> {
+    runtime: tokio::sync::MutexGuard<'a, BrowserRuntime>,
+    pinned: bool,
+}
+
+impl<'a> PageLock<'a> {
+    fn new(
+        mut runtime: tokio::sync::MutexGuard<'a, BrowserRuntime>,
+        pinned_tab: Option<String>,
+    ) -> Self {
+        let pinned = pinned_tab.is_some();
+        if pinned {
+            runtime.set_request_tab(Some(pinned_tab));
+        }
+        Self {
+            runtime,
+            pinned,
+        }
+    }
+}
+
+impl std::ops::Deref for PageLock<'_> {
+    type Target = BrowserRuntime;
+
+    fn deref(&self) -> &BrowserRuntime {
+        &self.runtime
+    }
+}
+
+impl std::ops::DerefMut for PageLock<'_> {
+    fn deref_mut(&mut self) -> &mut BrowserRuntime {
+        &mut self.runtime
+    }
+}
+
+impl Drop for PageLock<'_> {
+    fn drop(&mut self) {
+        if self.pinned {
+            self.runtime.set_request_tab(None);
+        }
+    }
+}
+
+type PageVisibility = Option<refact_browser::visibility::VisibilityLease>;
+
+/// Locks the page's runtime for rendering work on the tab the call measures. The runtime must
+/// be the current generation and still attached to its owner; an exact tab must be open,
+/// connected and not taken over by the user, and is pinned without switching the active tab.
+/// A render-on-demand runtime first admits the tab into visibility and then re-checks that
+/// nothing moved while the lock was released.
+async fn lock_page_for_render<'a>(
+    page: &'a PageRuntime,
+    scope: &PageScope,
+) -> Result<(PageLock<'a>, PageVisibility, Arc<Tab>), String> {
+    let target = page_target(page, scope);
+    let mut locked = page.runtime.lock().await;
     let owner = locked.ownership.clone();
     if !owner.is_current_generation() {
         return Err("Browser runtime retired; action was not dispatched".into());
     }
-    if !owner.render_on_demand() {
-        return Ok((locked, None));
+    page.check_attachment(&locked)?;
+    let mut lease = None;
+    let mut leased = None;
+    if owner.render_on_demand() {
+        let candidate = match target {
+            PageTarget::Active => browser_controller::resolve_tab(&locked, &TabTarget::Active)?,
+            PageTarget::Tab(tab_id) => pinned_page_tab(&locked, tab_id)?,
+            PageTarget::ChatTab(chat_id) => chat_page_tab(&mut locked, chat_id)?,
+        };
+        let epoch = owner.connection_epoch();
+        let owner_epoch = owner.owner_epoch();
+        drop(locked);
+        let deadline = std::time::Instant::now() + refact_browser::visibility::ADMISSION_BUDGET;
+        lease = tokio::task::block_in_place(|| {
+            owner.acquire_visibility(
+                epoch,
+                &candidate,
+                refact_browser::visibility::LeaseKind::Operation,
+                deadline,
+            )
+        })?;
+        locked = tokio::time::timeout_at(deadline.into(), page.runtime.lock())
+            .await
+            .map_err(|_| "Browser runtime stayed busy; action was not dispatched".to_string())?;
+        let active = locked.get_active_tab();
+        let still_target = match target {
+            PageTarget::Active => active.is_some_and(|tab| Arc::ptr_eq(&tab, &candidate)),
+            PageTarget::Tab(_) | PageTarget::ChatTab(_) => true,
+        };
+        if !Arc::ptr_eq(&locked.ownership, &owner)
+            || !owner.is_connection_epoch(epoch)
+            || owner.owner_epoch() != owner_epoch
+            || locked.recovery_fence.is_some()
+            || !still_target
+            || !locked
+                .find_tab(candidate.get_target_id())
+                .is_some_and(|tab| Arc::ptr_eq(&tab, &candidate))
+        {
+            return Err("Browser target or connection changed; action was not dispatched".into());
+        }
+        leased = Some(candidate);
     }
-    let epoch = owner.connection_epoch();
-    let owner_epoch = owner.owner_epoch();
-    let target = browser_controller::resolve_tab(
-        &locked,
-        &refact_integrations::browser_models::TabTarget::Active,
-    )?;
-    drop(locked);
-    let deadline = std::time::Instant::now() + refact_browser::visibility::ADMISSION_BUDGET;
-    let lease = tokio::task::block_in_place(|| {
-        owner.acquire_visibility(
-            epoch,
-            &target,
-            refact_browser::visibility::LeaseKind::Operation,
-            deadline,
-        )
-    })?;
-    let locked = tokio::time::timeout_at(deadline.into(), runtime.lock())
-        .await
-        .map_err(|_| "Browser runtime stayed busy; action was not dispatched".to_string())?;
-    if !Arc::ptr_eq(&locked.ownership, &owner)
-        || !owner.is_connection_epoch(epoch)
-        || owner.owner_epoch() != owner_epoch
-        || locked.recovery_fence.is_some()
-        || !locked
-            .get_active_tab()
-            .is_some_and(|tab| Arc::ptr_eq(&tab, &target))
-        || !locked
-            .find_tab(target.get_target_id())
-            .is_some_and(|tab| Arc::ptr_eq(&tab, &target))
-    {
-        return Err("Browser target or connection changed; action was not dispatched".into());
+    let tab = match (target, leased) {
+        (PageTarget::Active, _) => browser_controller::session_tab(&mut locked)?,
+        (PageTarget::Tab(_) | PageTarget::ChatTab(_), Some(candidate)) => {
+            let current = pinned_page_tab(&locked, candidate.get_target_id())?;
+            if !Arc::ptr_eq(&current, &candidate) {
+                return Err(
+                    "Browser target or connection changed; action was not dispatched".into(),
+                );
+            }
+            current
+        }
+        (PageTarget::Tab(tab_id), None) => pinned_page_tab(&locked, tab_id)?,
+        (PageTarget::ChatTab(chat_id), None) => chat_page_tab(&mut locked, chat_id)?,
+    };
+    if tab_taken_over(&locked, tab.get_target_id()) {
+        return Err(taken_over_error(tab.get_target_id()));
     }
-    Ok((locked, lease))
+    let pinned = match target {
+        PageTarget::Active => None,
+        PageTarget::Tab(_) | PageTarget::ChatTab(_) => Some(tab.get_target_id().to_string()),
+    };
+    Ok((PageLock::new(locked, pinned), lease, tab))
 }
 
 fn capture_runtime_screenshot(
@@ -2395,6 +3252,7 @@ impl Tool for ToolUiProbe {
         tool_call_id: &String,
         args: &HashMap<String, Value>,
     ) -> Result<(bool, Vec<ContextEnum>), String> {
+        let scope = page_scope(args)?;
         let args: UiProbeArgs = parse_args(args)?;
         let cells = expand_probe_matrix(&args)?;
         for viewport in &args.viewports {
@@ -2414,10 +3272,11 @@ impl Tool for ToolUiProbe {
             .iter()
             .map(|state| parse_element_state(state))
             .collect::<Result<Vec<_>, _>>()?;
-        let (app, lookup, _, _) = tool_context(&ccx).await;
-        let runtime = attached_runtime(app, &lookup).await?;
-        let (mut runtime, _visibility) = lock_runtime_for_render(&runtime).await?;
-        let tab = browser_controller::session_tab(&mut runtime)?;
+        let (app, lookup, _, execution_scope) = tool_context(&ccx).await;
+        let page =
+            resolve_page_runtime(&ccx, app, &lookup, execution_scope.as_ref(), &scope).await?;
+        let (mut runtime, _visibility, tab) = lock_page_for_render(&page, &scope).await?;
+        let identity = page.identity(&runtime, &tab);
         let target_id = tab.get_target_id();
         let gate = runtime.tab_gate(target_id);
         let _guard = gate
@@ -2516,23 +3375,21 @@ impl Tool for ToolUiProbe {
                 cell_errors.len()
             )
         };
-        tool_message(
-            tool_call_id,
-            ToolJson::new(
-                "ui_probe",
-                summary,
-                json!({
-                    "matrix": table,
-                    "cells_measured": cells_measured,
-                    "cells_failed": cell_errors.len(),
-                    "target_count":args.targets.len(),
-                    "viewport_count":args.viewports.len(),
-                    "theme_count":args.themes.len(),
-                    "state_count":args.states.len()
-                }),
-            )
-            .to_text(),
-        )
+        let (text, output) = page_reply(
+            "ui_probe",
+            summary,
+            json!({
+                "matrix": table,
+                "cells_measured": cells_measured,
+                "cells_failed": cell_errors.len(),
+                "target_count":args.targets.len(),
+                "viewport_count":args.viewports.len(),
+                "theme_count":args.themes.len(),
+                "state_count":args.states.len()
+            }),
+            identity,
+        );
+        tool_message(tool_call_id, text, Some(output))
     }
 
     fn tool_description(&self) -> ToolDesc {
@@ -2540,8 +3397,8 @@ impl Tool for ToolUiProbe {
             &self.config_path,
             "ui_probe",
             "UI Probe",
-            "Measure live DOM targets across a viewport × theme × state matrix. Returns computed styles, rectangles, and overflow flags without screenshots. Open the page with the `chrome` tool first: this tool measures the active tab of the browser session that call created, and works on any page (the `chrome` tool installs the `globalThis.__refact_injected__` measurement runtime itself; the optional `refact-agent/vite-plugin-design` for `cd refact-agent/gui && npm run dev` on http://localhost:5173 only adds source attribution). Themes are emulated through `prefers-color-scheme`, so an app that switches themes by class or attribute must be toggled through the `chrome` tool instead. Hover/focus/active cells scroll the target into view; each cell reports its own `error` instead of aborting the matrix, and the original viewport and media are restored afterwards. Fails closed: measuring 0 cells is a tool error rather than an empty pass.",
-            json!({
+            "Measure live DOM targets across a viewport × theme × state matrix. Returns computed styles, rectangles, and overflow flags without screenshots. Open the page with the `chrome` tool first: this tool measures the active tab of the browser session that call created, or the exact page named by `tab_id`, `session`, `expected_session_id` and `runtime_id` (the `identity` of a chrome result) without switching tabs, and works on any page (the `chrome` tool installs the `globalThis.__refact_injected__` measurement runtime itself; the optional `refact-agent/vite-plugin-design` for `cd refact-agent/gui && npm run dev` on http://localhost:5173 only adds source attribution). Themes are emulated through `prefers-color-scheme`, so an app that switches themes by class or attribute must be toggled through the `chrome` tool instead. Hover/focus/active cells scroll the target into view; each cell reports its own `error` instead of aborting the matrix, and the original viewport and media are restored afterwards. Fails closed: measuring 0 cells is a tool error rather than an empty pass.",
+            with_page_scope(json!({
                 "type":"object",
                 "properties":{
                     "targets":{"type":"array","minItems":1,"maxItems":MAX_TARGETS,"items":{"oneOf":[{"type":"string"},{"type":"object","properties":{"ref":{"type":"string"},"selector":{"type":"string"}}}]}},
@@ -2551,8 +3408,9 @@ impl Tool for ToolUiProbe {
                     "properties":{"type":"array","items":{"type":"string"}}
                 },
                 "required":["targets","viewports"]
-            }),
+            })),
             false,
+            Some(ui_probe_output_schema()),
         )
     }
 
@@ -2573,12 +3431,15 @@ impl Tool for ToolMarkElements {
         tool_call_id: &String,
         args: &HashMap<String, Value>,
     ) -> Result<(bool, Vec<ContextEnum>), String> {
+        let scope = page_scope(args)?;
         let selector = args.get("selector").and_then(Value::as_str);
-        let (app, lookup, model_id, _) = tool_context(&ccx).await;
-        let policy = image_policy_for_model(app.gcx.clone(), &model_id).await;
-        let runtime = attached_runtime(app, &lookup).await?;
-        let (mut runtime, _visibility) = lock_runtime_for_render(&runtime).await?;
-        let tab = browser_controller::session_tab(&mut runtime)?;
+        let (app, lookup, model_id, execution_scope) = tool_context(&ccx).await;
+        let gcx = app.gcx.clone();
+        let page =
+            resolve_page_runtime(&ccx, app, &lookup, execution_scope.as_ref(), &scope).await?;
+        let policy = image_policy_for_model(gcx, &model_id).await;
+        let (mut runtime, _visibility, tab) = lock_page_for_render(&page, &scope).await?;
+        let identity = page.identity(&runtime, &tab);
         let root_handle = selector
             .map(|selector| {
                 runtime.world_manager.resolve_expression_handle(
@@ -2632,16 +3493,13 @@ impl Tool for ToolMarkElements {
         let spilled = spill_artifact(&artifact, &runtime.artifacts_dir, "mark-elements")?;
         runtime.touch();
         let summary = format!("Marked {} DOM-exact ARIA elements", marks.len());
-        tool_image_message(
-            tool_call_id,
-            ToolJson::new(
-                "mark_elements",
-                summary,
-                json!({"marks":marks,"artifact":spilled}),
-            )
-            .to_text(),
-            &artifact,
-        )
+        let (text, output) = page_reply(
+            "mark_elements",
+            summary,
+            json!({"marks":marks,"artifact":spilled}),
+            identity,
+        );
+        tool_image_message(tool_call_id, text, &artifact, Some(output))
     }
 
     fn tool_description(&self) -> ToolDesc {
@@ -2649,9 +3507,10 @@ impl Tool for ToolMarkElements {
             &self.config_path,
             "mark_elements",
             "Mark Elements",
-            "Create exact numbered Set-of-Mark badges from the live ARIA snapshot and DOM rectangles, returning mark-to-ref mappings and a masked screenshot.",
-            json!({"type":"object","properties":{"selector":{"type":"string","description":"Optional CSS selector limiting the marked subtree"}}}),
+            "Create exact numbered Set-of-Mark badges from the live ARIA snapshot and DOM rectangles, returning mark-to-ref mappings and a masked screenshot. Marks the active tab of the chat's browser, or the exact page named by `tab_id`, `session`, `expected_session_id` and `runtime_id` (the `identity` of a chrome result) without switching tabs.",
+            with_page_scope(json!({"type":"object","properties":{"selector":{"type":"string","description":"Optional CSS selector limiting the marked subtree"}}})),
             false,
+            Some(mark_elements_output_schema()),
         )
     }
 
@@ -2672,6 +3531,7 @@ impl Tool for ToolContrastAudit {
         tool_call_id: &String,
         args: &HashMap<String, Value>,
     ) -> Result<(bool, Vec<ContextEnum>), String> {
+        let scope = page_scope(args)?;
         let args: ContrastAuditArgs = parse_args(args)?;
         let (app, lookup, _, execution_scope) = tool_context(&ccx).await;
         let root = project_root(&app.gcx, execution_scope.as_ref())?;
@@ -2681,9 +3541,10 @@ impl Tool for ToolContrastAudit {
             args.token_files
         };
         let token_scan = token_colors_from_files(&root, &token_files)?;
-        let runtime = attached_runtime(app, &lookup).await?;
-        let (mut runtime, _visibility) = lock_runtime_for_render(&runtime).await?;
-        let tab = browser_controller::session_tab(&mut runtime)?;
+        let page =
+            resolve_page_runtime(&ccx, app, &lookup, execution_scope.as_ref(), &scope).await?;
+        let (mut runtime, _visibility, tab) = lock_page_for_render(&page, &scope).await?;
+        let identity = page.identity(&runtime, &tab);
         let raw = runtime
             .world_manager
             .eval_in_utility(&tab, CONTRAST_AUDIT_EXPRESSION)
@@ -2776,34 +3637,32 @@ impl Tool for ToolContrastAudit {
             token_scan.resolved_files.len(),
         )
         .with_coverage(unsupported.len(), unmeasurable.len(), skipped);
-        tool_message(
-            tool_call_id,
-            ToolJson::new(
-                "contrast_audit",
-                verdict.summary,
-                json!({
-                    "findings":findings,
-                    "raw_colors":raw_colors,
-                    "level":args.level.label(),
-                    "thresholds":{
-                        "aa_normal":AA_NORMAL_RATIO,
-                        "aa_large":AA_LARGE_RATIO,
-                        "aaa_normal":AAA_NORMAL_RATIO,
-                        "aaa_large":AAA_LARGE_RATIO,
-                        "non_text":NON_TEXT_RATIO
-                    },
-                    "token_files":token_files,
-                    "token_files_resolved":token_scan.resolved_files,
-                    "token_color_count":token_scan.colors.len(),
-                    "elements_scanned":elements_scanned,
-                    "unsupported_colors":unsupported,
-                    "unmeasurable_backdrops":unmeasurable,
-                    "skipped_without_boundary":skipped,
-                    "warning":verdict.warning
-                }),
-            )
-            .to_text(),
-        )
+        let (text, output) = page_reply(
+            "contrast_audit",
+            verdict.summary,
+            json!({
+                "findings":findings,
+                "raw_colors":raw_colors,
+                "level":args.level.label(),
+                "thresholds":{
+                    "aa_normal":AA_NORMAL_RATIO,
+                    "aa_large":AA_LARGE_RATIO,
+                    "aaa_normal":AAA_NORMAL_RATIO,
+                    "aaa_large":AAA_LARGE_RATIO,
+                    "non_text":NON_TEXT_RATIO
+                },
+                "token_files":token_files,
+                "token_files_resolved":token_scan.resolved_files,
+                "token_color_count":token_scan.colors.len(),
+                "elements_scanned":elements_scanned,
+                "unsupported_colors":unsupported,
+                "unmeasurable_backdrops":unmeasurable,
+                "skipped_without_boundary":skipped,
+                "warning":verdict.warning
+            }),
+            identity,
+        );
+        tool_message(tool_call_id, text, Some(output))
     }
 
     fn tool_description(&self) -> ToolDesc {
@@ -2811,12 +3670,13 @@ impl Tool for ToolContrastAudit {
             &self.config_path,
             "contrast_audit",
             "Contrast Audit",
-            "Audit live DOM contrast against the requested WCAG level: AA requires 4.5 for normal text and 3.0 for large text, AAA requires 7.0 for normal text and 4.5 for large text, and non-text UI contrast requires 3.0. Colors are composited the way the page paints them (translucent backgrounds and CSS opacity over the ancestors down to the canvas, CSS Color 4 values such as oklab/oklch/lab/lch/color() included); controls are rated on their visible boundary (border, else fill) against the surrounding backdrop, disabled controls are exempt, and samples on image or gradient backdrops or with unparseable colors are listed separately instead of being rated. A finding is emitted only when the measured ratio is below the requirement for the audited level and text size class. Open the page with the `chrome` tool first: the audit runs in the active tab of that session and works on any page (the `chrome` tool installs the `globalThis.__refact_injected__` measurement runtime itself; the optional `refact-agent/vite-plugin-design` for `cd refact-agent/gui && npm run dev` only adds source attribution). Also reports raw stylesheet colors absent from the token files; when token_files is omitted they are discovered under the workspace by name (tokens/theme/variables/palette .css/.scss/.less). Fails closed: scanning 0 elements is a tool error rather than a pass, and resolving 0 token files leads the summary with a warning.",
-            json!({"type":"object","properties":{
+            "Audit live DOM contrast against the requested WCAG level: AA requires 4.5 for normal text and 3.0 for large text, AAA requires 7.0 for normal text and 4.5 for large text, and non-text UI contrast requires 3.0. Colors are composited the way the page paints them (translucent backgrounds and CSS opacity over the ancestors down to the canvas, CSS Color 4 values such as oklab/oklch/lab/lch/color() included); controls are rated on their visible boundary (border, else fill) against the surrounding backdrop, disabled controls are exempt, and samples on image or gradient backdrops or with unparseable colors are listed separately instead of being rated. A finding is emitted only when the measured ratio is below the requirement for the audited level and text size class. Open the page with the `chrome` tool first: the audit runs in the active tab of that session, or in the exact page named by `tab_id`, `session`, `expected_session_id` and `runtime_id` (the `identity` of a chrome result) without switching tabs, and works on any page (the `chrome` tool installs the `globalThis.__refact_injected__` measurement runtime itself; the optional `refact-agent/vite-plugin-design` for `cd refact-agent/gui && npm run dev` only adds source attribution). Also reports raw stylesheet colors absent from the token files; when token_files is omitted they are discovered under the workspace by name (tokens/theme/variables/palette .css/.scss/.less). Fails closed: scanning 0 elements is a tool error rather than a pass, and resolving 0 token files leads the summary with a warning.",
+            with_page_scope(json!({"type":"object","properties":{
                 "token_files":{"type":"array","items":{"type":"string"},"description":"Repository-relative design-token CSS files; omitted means discover them under the workspace"},
                 "level":{"type":"string","enum":["AA","AAA"],"default":"AA","description":"WCAG conformance level to audit against"}
-            }}),
+            }})),
             false,
+            Some(contrast_audit_output_schema()),
         )
     }
 
@@ -2876,6 +3736,7 @@ impl Tool for ToolImageRegion {
             )
             .to_text(),
             &artifact,
+            None,
         )
     }
 
@@ -2887,6 +3748,7 @@ impl Tool for ToolImageRegion {
             "Crop an already-captured image at native resolution with optional padding. Accepts a filesystem path or the artifact path returned by a `chrome` screenshot or another design tool. Returns a policy-processed image artifact.",
             image_region_schema(),
             false,
+            None,
         )
     }
 
@@ -2907,6 +3769,7 @@ impl Tool for ToolVisualDiff {
         tool_call_id: &String,
         args: &HashMap<String, Value>,
     ) -> Result<(bool, Vec<ContextEnum>), String> {
+        let scope = page_scope(args)?;
         let args: VisualDiffArgs = parse_args(args)?;
         let requested_viewport = args.viewport.map(CaptureViewport::validate).transpose()?;
         let (app, lookup, model_id, execution_scope) = tool_context(&ccx).await;
@@ -2935,10 +3798,12 @@ impl Tool for ToolVisualDiff {
                 }
             }
         }
-        let policy = image_policy_for_model(app.gcx.clone(), &model_id).await;
-        let runtime = attached_runtime(app, &lookup).await?;
-        let (mut runtime, _visibility) = lock_runtime_for_render(&runtime).await?;
-        let tab = browser_controller::session_tab(&mut runtime)?;
+        let gcx = app.gcx.clone();
+        let page =
+            resolve_page_runtime(&ccx, app, &lookup, execution_scope.as_ref(), &scope).await?;
+        let policy = image_policy_for_model(gcx, &model_id).await;
+        let (mut runtime, _visibility, tab) = lock_page_for_render(&page, &scope).await?;
+        let identity = page.identity(&runtime, &tab);
         let viewport = resolve_capture_viewport(
             requested_viewport,
             recorded.as_ref().map(|meta| meta.viewport),
@@ -3008,23 +3873,20 @@ impl Tool for ToolVisualDiff {
             let spilled =
                 spill_artifact(&attached, &runtime.artifacts_dir, "visual-diff-baseline")?;
             runtime.touch();
-            return tool_image_message(
-                tool_call_id,
-                ToolJson::new(
-                    "visual_diff",
-                    format!(
-                        "Visual baseline updated at `{}` ({}x{} at viewport {}x{}, dpr 1)",
-                        baseline.display(),
-                        current.width,
-                        current.height,
-                        viewport.width,
-                        viewport.height
-                    ),
-                    json!({"baseline":baseline,"baseline_meta_path":meta_path,"baseline_updated":true,"changed_pixels":0,"changed_percent":0.0,"regions":[],"capture":capture,"artifact":spilled}),
-                )
-                .to_text(),
-                &attached,
+            let (text, output) = page_reply(
+                "visual_diff",
+                format!(
+                    "Visual baseline updated at `{}` ({}x{} at viewport {}x{}, dpr 1)",
+                    baseline.display(),
+                    current.width,
+                    current.height,
+                    viewport.width,
+                    viewport.height
+                ),
+                json!({"baseline":baseline,"baseline_meta_path":meta_path,"baseline_updated":true,"changed_pixels":0,"changed_percent":0.0,"regions":[],"capture":capture,"artifact":spilled}),
+                identity,
             );
+            return tool_image_message(tool_call_id, text, &attached, Some(output));
         }
         let baseline_bytes = tokio::fs::read(&baseline)
             .await
@@ -3050,28 +3912,25 @@ impl Tool for ToolVisualDiff {
             diff.changed_pixels, diff.total_pixels, diff.changed_percent
         );
         runtime.touch();
-        tool_image_message(
-            tool_call_id,
-            ToolJson::new(
-                "visual_diff",
-                summary,
-                json!({
-                    "baseline":baseline,
-                    "baseline_updated":false,
-                    "baseline_meta":recorded,
-                    "threshold":args.threshold,
-                    "changed_pixels":diff.changed_pixels,
-                    "total_pixels":diff.total_pixels,
-                    "changed_percent":diff.changed_percent,
-                    "regions":diff.regions,
-                    "masks":args.masks,
-                    "capture":capture,
-                    "artifact":spilled
-                }),
-            )
-            .to_text(),
-            &artifact,
-        )
+        let (text, output) = page_reply(
+            "visual_diff",
+            summary,
+            json!({
+                "baseline":baseline,
+                "baseline_updated":false,
+                "baseline_meta":recorded,
+                "threshold":args.threshold,
+                "changed_pixels":diff.changed_pixels,
+                "total_pixels":diff.total_pixels,
+                "changed_percent":diff.changed_percent,
+                "regions":diff.regions,
+                "masks":args.masks,
+                "capture":capture,
+                "artifact":spilled
+            }),
+            identity,
+        );
+        tool_image_message(tool_call_id, text, &artifact, Some(output))
     }
 
     fn tool_description(&self) -> ToolDesc {
@@ -3079,8 +3938,8 @@ impl Tool for ToolVisualDiff {
             &self.config_path,
             "visual_diff",
             "Visual Diff",
-            "Compare the masked live-page screenshot with an explicit baseline stored under .refact/. Captures are pinned: the viewport is always emulated at explicit CSS pixels with device scale factor 1, encoded as lossless PNG with no policy downscale, and the session's own emulation is restored afterwards, so a sticky device_scale_factor from an earlier `chrome` call cannot change the geometry. Updating a baseline also writes a `<baseline>.meta.json` sidecar recording that geometry, and a comparison re-applies it, so the same baseline stays comparable across sessions. Geometry resolution order: the `viewport` argument, then the sidecar, then the session's current CSS viewport. Masks are CSS pixels of the captured viewport. Never overwrites a baseline unless update_baseline is true; a geometry or dimension mismatch is reported with both geometries and the way out instead of a bare pixel-size error. Returns pixel statistics, changed regions, the resolved `capture` geometry, the baseline sidecar, and a policy-processed diff artifact.",
-            json!({
+            "Compare the masked live-page screenshot with an explicit baseline stored under .refact/. The live page is the active tab of the chat's browser, or the exact page named by `tab_id`, `session`, `expected_session_id` and `runtime_id` (the `identity` of a chrome result), captured without switching tabs. Captures are pinned: the viewport is always emulated at explicit CSS pixels with device scale factor 1, encoded as lossless PNG with no policy downscale, and the session's own emulation is restored afterwards, so a sticky device_scale_factor from an earlier `chrome` call cannot change the geometry. Updating a baseline also writes a `<baseline>.meta.json` sidecar recording that geometry, and a comparison re-applies it, so the same baseline stays comparable across sessions. Geometry resolution order: the `viewport` argument, then the sidecar, then the session's current CSS viewport. Masks are CSS pixels of the captured viewport. Never overwrites a baseline unless update_baseline is true; a geometry or dimension mismatch is reported with both geometries and the way out instead of a bare pixel-size error. Returns pixel statistics, changed regions, the resolved `capture` geometry, the baseline sidecar, and a policy-processed diff artifact.",
+            with_page_scope(json!({
                 "type":"object",
                 "properties":{
                     "baseline":{"type":"string","description":"Repository-relative baseline name or .refact path"},
@@ -3090,8 +3949,9 @@ impl Tool for ToolVisualDiff {
                     "viewport":{"type":"object","properties":{"width":{"type":"integer","minimum":1},"height":{"type":"integer","minimum":1}},"required":["width","height"],"description":"Pins the capture geometry in CSS pixels at device scale factor 1; omitted means the baseline sidecar, else the session's current viewport"}
                 },
                 "required":["baseline"]
-            }),
+            })),
             true,
+            Some(visual_diff_output_schema()),
         )
     }
 
@@ -3308,6 +4168,720 @@ mod tests {
         assert_eq!(
             pass.result,
             crate::tools::tools_description::MatchConfirmDenyResult::PASS
+        );
+    }
+
+    fn scope_of(args: Value) -> Result<PageScope, String> {
+        let Value::Object(args) = args else {
+            panic!("tool arguments are an object");
+        };
+        page_scope(&args.into_iter().collect())
+    }
+
+    #[test]
+    fn page_identity_defaults_to_the_legacy_target_and_follows_chrome_session_rules() {
+        let legacy = scope_of(json!({
+            "targets": ["#save"],
+            "viewports": [{"width": 390}],
+            "tab_id": null
+        }))
+        .unwrap();
+        assert_eq!(
+            legacy,
+            PageScope {
+                session: PageSession::Legacy,
+                tab_id: None,
+                runtime_id: None,
+            },
+            "a call without a page identity keeps the legacy target"
+        );
+        let tab_only = scope_of(json!({"tab_id": "TAB-1"})).unwrap();
+        assert_eq!(tab_only.session, PageSession::SharedDefault);
+        assert_eq!(tab_only.tab_id.as_deref(), Some("TAB-1"));
+        let runtime_only = scope_of(json!({"runtime_id": "rt-1"})).unwrap();
+        assert_eq!(runtime_only.session, PageSession::SharedDefault);
+        assert_eq!(runtime_only.runtime_id.as_deref(), Some("rt-1"));
+        assert_eq!(
+            scope_of(json!({"session": "shared_default"})).unwrap(),
+            PageScope {
+                session: PageSession::SharedDefault,
+                tab_id: None,
+                runtime_id: None,
+            },
+            "an explicit shared default is not the legacy target"
+        );
+        assert_eq!(
+            scope_of(json!({
+                "session": "qa",
+                "expected_session_id": "uuid-1",
+                "tab_id": "TAB-2",
+                "runtime_id": "rt-9"
+            }))
+            .unwrap(),
+            PageScope {
+                session: PageSession::Named {
+                    name: "qa".to_string(),
+                    expected_session_id: "uuid-1".to_string(),
+                },
+                tab_id: Some("TAB-2".to_string()),
+                runtime_id: Some("rt-9".to_string()),
+            }
+        );
+        let longest = "r".repeat(MAX_PAGE_ID_CHARS);
+        assert!(scope_of(json!({"runtime_id": longest})).is_ok());
+
+        let too_long_runtime = "r".repeat(MAX_PAGE_ID_CHARS + 1);
+        let too_long_uuid = "u".repeat(MAX_EXPECTED_SESSION_ID_CHARS + 1);
+        for (args, needle) in [
+            (json!({"session": "qa"}), "requires expected_session_id"),
+            (
+                json!({"session": "qa", "tab_id": "TAB-1"}),
+                "requires expected_session_id",
+            ),
+            (
+                json!({"expected_session_id": "uuid-1"}),
+                "only valid for named sessions",
+            ),
+            (
+                json!({"session": "shared_default", "expected_session_id": "uuid-1"}),
+                "only valid for named sessions",
+            ),
+            (
+                json!({"session": "not a name"}),
+                "Invalid browser session name",
+            ),
+            (json!({"session": ""}), "Invalid browser session name"),
+            (json!({"tab_id": ""}), "tab_id must be a non-empty string"),
+            (
+                json!({"runtime_id": "   "}),
+                "runtime_id must be a non-empty string",
+            ),
+            (json!({"tab_id": " TAB-1"}), "tab_id is not an identifier"),
+            (
+                json!({"runtime_id": too_long_runtime}),
+                "runtime_id is not an identifier",
+            ),
+            (
+                json!({"session": "qa", "expected_session_id": too_long_uuid}),
+                "expected_session_id is not an identifier",
+            ),
+        ] {
+            let error = scope_of(args.clone()).unwrap_err();
+            assert!(error.contains(needle), "{args} -> {error}");
+            assert!(error.contains(NOTHING_MEASURED), "{args} -> {error}");
+        }
+        let wrong_type = scope_of(json!({"tab_id": 7})).unwrap_err();
+        assert!(wrong_type.contains("invalid arguments"), "{wrong_type}");
+    }
+
+    #[test]
+    fn shared_default_runtime_choice_prefers_the_project_browser_and_refuses_stale_pages() {
+        let both = [("project-rt", true), ("chat-rt", true)];
+        assert_eq!(pick_page_runtime(&both, None), Ok(0));
+        assert_eq!(pick_page_runtime(&both, Some("project-rt")), Ok(0));
+        assert_eq!(pick_page_runtime(&both, Some("chat-rt")), Ok(1));
+        let tab_in_chat_runtime = [("project-rt", false), ("chat-rt", true)];
+        assert_eq!(
+            pick_page_runtime(&tab_in_chat_runtime, None),
+            Ok(1),
+            "without a runtime id the runtime that holds the requested tab wins"
+        );
+        assert_eq!(
+            pick_page_runtime(&tab_in_chat_runtime, Some("project-rt")),
+            Ok(0),
+            "a named runtime is never swapped for another; its lock reports the tab"
+        );
+        assert_eq!(pick_page_runtime(&[("project-rt", false)], None), Ok(0));
+        assert_eq!(
+            pick_page_runtime(&[], None),
+            Err(PageRuntimeMiss::NoRuntime)
+        );
+        assert_eq!(
+            pick_page_runtime(&[], Some("old-rt")),
+            Err(PageRuntimeMiss::Gone {
+                expected: "old-rt".to_string(),
+            })
+        );
+        let stale = pick_page_runtime(&[("project-rt", true)], Some("old-rt")).unwrap_err();
+        assert_eq!(
+            stale,
+            PageRuntimeMiss::Stale {
+                expected: "old-rt".to_string(),
+                current: vec!["project-rt".to_string()],
+            }
+        );
+
+        let lookup = ChatRuntimeLookup::for_chat("chat-1");
+        assert_eq!(
+            PageRuntimeMiss::NoRuntime.message(&lookup),
+            no_runtime_error(&lookup),
+            "a call that names no runtime keeps the legacy refusal"
+        );
+        let stale = stale.message(&lookup);
+        for needle in ["Stale page", "`old-rt`", "`project-rt`", NOTHING_MEASURED] {
+            assert!(stale.contains(needle), "{stale}");
+        }
+        let gone = PageRuntimeMiss::Gone {
+            expected: "old-rt".to_string(),
+        }
+        .message(&lookup);
+        for needle in ["Stale page", "`old-rt`", "is gone", NOTHING_MEASURED] {
+            assert!(gone.contains(needle), "{gone}");
+        }
+        assert!(
+            runtime_holds_tab("rt-without-record", None),
+            "every runtime qualifies when no tab was requested"
+        );
+        assert!(
+            !runtime_holds_tab("rt-without-record", Some("TAB-1")),
+            "a runtime without a live ownership record holds no tab"
+        );
+    }
+
+    #[test]
+    fn runtime_identity_and_ownership_guards_refuse_other_browsers() {
+        assert_eq!(runtime_identity_refusal(None, "rt-1"), None);
+        assert_eq!(runtime_identity_refusal(Some("rt-1"), "rt-1"), None);
+        let stale = runtime_identity_refusal(Some("rt-old"), "rt-1").unwrap();
+        assert!(stale.starts_with("Stale page"), "{stale}");
+        assert!(
+            stale.contains("`rt-old`") && stale.contains("`rt-1`"),
+            "{stale}"
+        );
+
+        let owners = vec!["chat-1".to_string(), "root-1".to_string()];
+        assert_eq!(attachment_refusal("rt-1", &owners, Some("root-1")), None);
+        assert_eq!(
+            attachment_refusal("rt-1", &[], Some("anyone")),
+            None,
+            "a named session is bound by its UUID and lease, not a chat owner"
+        );
+        for attached in [Some("chat-2"), None] {
+            let refused = attachment_refusal("rt-1", &owners, attached).unwrap();
+            assert!(refused.contains("no longer attached"), "{refused}");
+            assert!(refused.contains(NOTHING_MEASURED), "{refused}");
+        }
+
+        let project = tempfile::tempdir().unwrap();
+        let project_owner = project_browser::ProjectBrowserScope::from_source_root(project.path())
+            .unwrap()
+            .owner_id();
+        let sub_chat = ChatRuntimeLookup {
+            chat_id: "sub-2".to_string(),
+            root_chat_id: Some("root-1".to_string()),
+            background_agent_id: Some("bgagent-3".to_string()),
+        };
+        assert_eq!(chat_owner_ids(&sub_chat), ["sub-2", "root-1", "bgagent-3"]);
+        let root_chat = ChatRuntimeLookup {
+            chat_id: "chat-1".to_string(),
+            root_chat_id: Some("chat-1".to_string()),
+            background_agent_id: Some(project_owner),
+        };
+        assert_eq!(
+            chat_owner_ids(&root_chat),
+            ["chat-1"],
+            "a project browser owner never counts as one of the chat's own owners"
+        );
+    }
+
+    #[test]
+    fn pinned_tabs_refuse_stale_closed_disconnected_and_user_controlled_targets() {
+        use super::PinnedTabState::{Available, Disconnected, Fenced, Missing, TakenOver};
+        let fence = crate::integrations::browser_runtime::RELAUNCH_FENCE;
+        assert_eq!(
+            pinned_tab_state(Some(fence), true, true, false),
+            Fenced(fence),
+            "a relaunch fence outranks a stale id that still matches a tab"
+        );
+        assert_eq!(
+            pinned_tab_state(Some(fence), false, false, true),
+            Fenced(fence)
+        );
+        assert_eq!(pinned_tab_state(None, false, false, true), Missing);
+        assert_eq!(pinned_tab_state(None, true, false, true), Disconnected);
+        assert_eq!(pinned_tab_state(None, true, true, true), TakenOver);
+        assert_eq!(pinned_tab_state(None, true, true, false), Available);
+        assert_eq!(pinned_tab_refusal("rt-1", "TAB-1", Available), None);
+        for (state, needle) in [
+            (Fenced(fence), "relaunched"),
+            (Missing, "is not open"),
+            (Disconnected, "lost its browser connection"),
+        ] {
+            let refusal = pinned_tab_refusal("rt-1", "TAB-1", state).unwrap();
+            for expected in ["Stale page", "`TAB-1`", "`rt-1`", needle, NOTHING_MEASURED] {
+                assert!(refusal.contains(expected), "{state:?}: {refusal}");
+            }
+        }
+        let taken = pinned_tab_refusal("rt-1", "TAB-1", TakenOver).unwrap();
+        assert!(
+            taken.contains("taken over") && taken.contains("`TAB-1`"),
+            "{taken}"
+        );
+        assert!(
+            !taken.contains("Stale page"),
+            "a user takeover is not a stale page"
+        );
+    }
+
+    #[test]
+    fn project_browser_default_is_this_chats_own_tab_never_a_claimed_or_new_one() {
+        use refact_browser::shell::events::{AgentAccess, Initiator};
+        use refact_browser::TabMeta;
+        let used_by = |chat: &str, used_ms: u64, agent_access: AgentAccess| TabMeta {
+            opened_by_chat: Some(chat.to_string()),
+            last_chat: Some(chat.to_string()),
+            last_used_ms: Some(used_ms),
+            initiator: Initiator::Agent,
+            agent_access,
+            ..TabMeta::default()
+        };
+        let meta = HashMap::from([
+            ("old".to_string(), used_by("chat-a", 1, AgentAccess::Shared)),
+            (
+                "mine".to_string(),
+                used_by("chat-a", 2, AgentAccess::Shared),
+            ),
+            (
+                "theirs".to_string(),
+                used_by("chat-b", 3, AgentAccess::Shared),
+            ),
+            ("free".to_string(), TabMeta::default()),
+            (
+                "taken".to_string(),
+                used_by("chat-c", 4, AgentAccess::UserOnly),
+            ),
+        ]);
+        let live = ["old", "mine", "theirs", "free", "taken"].map(String::from);
+        let choose = |chat: &str, active: Option<&str>| choose_chat_tab(chat, &live, &meta, active);
+        assert_eq!(
+            own_chat_tab(choose("chat-a", Some("theirs")), "rt-project"),
+            Ok("mine".to_string()),
+            "the chat's most recently used tab, not the active tab of another chat"
+        );
+        assert_eq!(
+            choose("chat-d", Some("free")),
+            ChatTabChoice::ClaimActive("free".to_string()),
+            "a chrome call would claim this unowned active tab"
+        );
+        assert_eq!(choose("chat-d", None), ChatTabChoice::CreateNew);
+        assert_eq!(
+            choose("chat-c", Some("taken")),
+            ChatTabChoice::CreateNew,
+            "a tab the user took over is never the chat's default"
+        );
+        for (chat, active) in [
+            ("chat-d", Some("free")),
+            ("chat-d", None),
+            ("chat-c", Some("taken")),
+        ] {
+            let refused = own_chat_tab(choose(chat, active), "rt-project").unwrap_err();
+            assert!(
+                refused.contains("never claims or opens"),
+                "{chat}: {refused}"
+            );
+            assert!(refused.contains("`rt-project`"), "{chat}: {refused}");
+            assert!(refused.contains(NOTHING_MEASURED), "{chat}: {refused}");
+        }
+    }
+
+    fn page_scoped_descriptions() -> Vec<ToolDesc> {
+        vec![
+            ToolUiProbe {
+                config_path: String::new(),
+            }
+            .tool_description(),
+            ToolMarkElements {
+                config_path: String::new(),
+            }
+            .tool_description(),
+            ToolContrastAudit {
+                config_path: String::new(),
+            }
+            .tool_description(),
+            ToolVisualDiff {
+                config_path: String::new(),
+            }
+            .tool_description(),
+        ]
+    }
+
+    #[test]
+    fn page_scoped_tools_declare_an_optional_page_identity_and_image_region_is_unchanged() {
+        let descriptions = page_scoped_descriptions();
+        let names = descriptions
+            .iter()
+            .map(|desc| desc.name.as_str())
+            .collect::<Vec<_>>();
+        assert_eq!(
+            names,
+            ["ui_probe", "mark_elements", "contrast_audit", "visual_diff"]
+        );
+        for desc in &descriptions {
+            let required = desc.input_schema["required"]
+                .as_array()
+                .cloned()
+                .unwrap_or_default();
+            for field in ["tab_id", "session", "expected_session_id", "runtime_id"] {
+                assert_eq!(
+                    desc.input_schema["properties"][field]["type"], "string",
+                    "{} {field}",
+                    desc.name
+                );
+                assert!(!required.contains(&json!(field)), "{} {field}", desc.name);
+            }
+            let output = desc
+                .output_schema
+                .as_ref()
+                .unwrap_or_else(|| panic!("{} declares no output schema", desc.name));
+            assert_eq!(output["properties"]["tool"]["const"], json!(desc.name));
+            assert!(output["required"]
+                .as_array()
+                .unwrap()
+                .contains(&json!("identity")));
+        }
+        let region = ToolImageRegion {
+            config_path: String::new(),
+        }
+        .tool_description();
+        assert!(region.output_schema.is_none());
+        assert!(region.input_schema["properties"].get("tab_id").is_none());
+    }
+
+    #[test]
+    fn page_scoped_results_keep_their_text_and_add_a_schema_valid_structured_twin() {
+        const TINY_PNG_BASE64: &str = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg==";
+        let inline = artifact_json(
+            &ImageArtifact {
+                kind: "image".to_string(),
+                mime: "image/png".to_string(),
+                data: TINY_PNG_BASE64.to_string(),
+                width: 1,
+                height: 1,
+                bytes: 70,
+            },
+            None,
+        );
+        let spill_dir = tempfile::tempdir().unwrap();
+        let oversized = ImageArtifact {
+            kind: "image".to_string(),
+            mime: "image/png".to_string(),
+            data: base64::prelude::BASE64_STANDARD.encode(vec![0u8; MAX_INLINE_ARTIFACT_CHARS]),
+            width: 800,
+            height: 600,
+            bytes: MAX_INLINE_ARTIFACT_CHARS,
+        };
+        let spilled = spill_artifact(&oversized, spill_dir.path(), "visual-diff").unwrap();
+        assert_eq!(spilled["inlined"], false);
+        let finding = ContrastFinding {
+            selector: "button.save".to_string(),
+            text: "Save".to_string(),
+            foreground: "rgb(119, 119, 119)".to_string(),
+            background: "rgb(255, 255, 255)".to_string(),
+            effective_foreground: "#777777".to_string(),
+            effective_background: "#ffffff".to_string(),
+            boundary: "text",
+            ratio: 4.48,
+            required_ratio: AA_NORMAL_RATIO,
+            level: "AA",
+            large_text: false,
+            passes_aa: false,
+            passes_aaa: false,
+            threshold: AA_NORMAL_RATIO,
+            aa: false,
+            aaa: false,
+            severity: "High",
+        };
+        let raw_color = RawColorFinding {
+            color: "#123456".to_string(),
+            selector: ".legacy".to_string(),
+            severity: "Low",
+        };
+        let mark = MarkRecord {
+            mark_id: 1,
+            reference: "e5".to_string(),
+            selector: "#save".to_string(),
+            role: "button".to_string(),
+            name: Some("Save".to_string()),
+            rect: Rect {
+                x: 1.0,
+                y: 2.0,
+                width: 30.5,
+                height: 12.0,
+            },
+        };
+        let region = ChangedRegion {
+            x: 0,
+            y: 0,
+            width: 2,
+            height: 1,
+            changed_pixels: 2,
+        };
+        let capture = json!({
+            "viewport": {"width": 800, "height": 600},
+            "device_scale_factor": 1.0,
+            "width": 800,
+            "height": 600,
+            "url": "http://localhost:5173/"
+        });
+        let cases = [
+            (
+                "ui_probe",
+                json!({
+                    "matrix": [
+                        {"target": "#save", "viewport": {"width": 390, "height": 844},
+                            "theme": "dark", "state": "hover",
+                            "box": {"x": 1.0, "y": 2.0, "width": 30.5, "height": 12.0},
+                            "styles": {"color": "rgb(0, 0, 0)"}, "overflow": {"x": false},
+                            "scrolled_into_view": true},
+                        {"target": "#gone", "viewport": {"width": 390, "height": 844},
+                            "theme": "dark", "state": "default",
+                            "error": "failed to resolve #gone"}
+                    ],
+                    "cells_measured": 1,
+                    "cells_failed": 1,
+                    "target_count": 2,
+                    "viewport_count": 1,
+                    "theme_count": 1,
+                    "state_count": 2
+                }),
+            ),
+            (
+                "contrast_audit",
+                json!({
+                    "findings": [finding],
+                    "raw_colors": [raw_color],
+                    "level": "AA",
+                    "thresholds": {"aa_normal": AA_NORMAL_RATIO},
+                    "token_files": [],
+                    "token_files_resolved": [],
+                    "token_color_count": 0,
+                    "elements_scanned": 12,
+                    "unsupported_colors": [],
+                    "unmeasurable_backdrops": [],
+                    "skipped_without_boundary": 0,
+                    "warning": NO_TOKEN_FILES_WARNING
+                }),
+            ),
+            (
+                "visual_diff",
+                json!({
+                    "baseline": "/repo/.refact/visual_baselines/home.png",
+                    "baseline_meta_path": "/repo/.refact/visual_baselines/home.png.meta.json",
+                    "baseline_updated": true,
+                    "changed_pixels": 0,
+                    "changed_percent": 0.0,
+                    "regions": [],
+                    "capture": capture.clone(),
+                    "artifact": inline.clone()
+                }),
+            ),
+            (
+                "visual_diff",
+                json!({
+                    "baseline": "/repo/.refact/visual_baselines/home.png",
+                    "baseline_updated": false,
+                    "baseline_meta": meta(800, 600),
+                    "threshold": DEFAULT_DIFF_THRESHOLD,
+                    "changed_pixels": 2,
+                    "total_pixels": 480000,
+                    "changed_percent": 0.0004,
+                    "regions": [region],
+                    "masks": [DiffMask { x: 0, y: 0, width: 10, height: 10 }],
+                    "capture": capture,
+                    "artifact": spilled
+                }),
+            ),
+            (
+                "mark_elements",
+                json!({"marks": [mark], "artifact": inline}),
+            ),
+        ];
+        let identity = json!({
+            "session": "shared_default",
+            "session_id": null,
+            "runtime_id": "rt-1",
+            "tab_id": "TAB-1",
+            "tab_name": "Checkout"
+        });
+        let descriptions = page_scoped_descriptions();
+        for (tool, data) in cases {
+            let schema = descriptions
+                .iter()
+                .find(|desc| desc.name == tool)
+                .and_then(|desc| desc.output_schema.clone())
+                .unwrap_or_else(|| panic!("{tool} declares no output schema"));
+            let summary = format!("{tool} finished");
+            let (text, output) = page_reply(tool, summary.clone(), data.clone(), identity.clone());
+            assert_eq!(
+                text,
+                ToolJson::new(tool, summary, data).to_text(),
+                "{tool}: text"
+            );
+            let shown: Value = serde_json::from_str(&text).unwrap();
+            assert!(
+                shown.get("identity").is_none(),
+                "{tool}: the text is unchanged"
+            );
+            refact_tool_api::schema_validate::validate(&schema, &output)
+                .unwrap_or_else(|errors| panic!("{tool} output contract: {errors:?}"));
+
+            let mut expected = shown.clone();
+            if let Some(artifact) = expected.get_mut("artifact").and_then(Value::as_object_mut) {
+                if artifact["inlined"] == true {
+                    assert!(
+                        artifact.remove("data").is_some(),
+                        "{tool}: inline image in text"
+                    );
+                }
+            }
+            let mut structured = output.clone();
+            let fields = structured.as_object_mut().unwrap();
+            assert_eq!(fields.remove("identity"), Some(identity.clone()), "{tool}");
+            assert_eq!(
+                structured, expected,
+                "{tool}: the text object without image bytes"
+            );
+            assert!(
+                !output.to_string().contains(TINY_PNG_BASE64),
+                "{tool}: image bytes travel as result images, not structured data"
+            );
+
+            let mut anonymous = output.clone();
+            anonymous.as_object_mut().unwrap().remove("identity");
+            assert!(
+                refact_tool_api::schema_validate::validate(&schema, &anonymous).is_err(),
+                "{tool}: the schema requires the page identity"
+            );
+        }
+    }
+
+    async fn design_context(chat_id: &str) -> (Arc<AMutex<AtCommandsContext>>, tempfile::TempDir) {
+        let app = crate::app_state::AppState::from_gcx(
+            crate::global_context::tests::make_test_gcx().await,
+        )
+        .await;
+        let root = tempfile::tempdir().unwrap();
+        *app.gcx.documents_state.workspace_folders.lock().unwrap() =
+            vec![root.path().to_path_buf()];
+        let ccx = AtCommandsContext::new_from_app(
+            app,
+            4096,
+            10,
+            false,
+            Vec::new(),
+            chat_id.to_string(),
+            None,
+            "model".to_string(),
+            None,
+            None,
+        )
+        .await;
+        (Arc::new(AMutex::new(ccx)), root)
+    }
+
+    async fn run_design_tool(
+        tool: &mut (dyn Tool + Send),
+        ccx: &Arc<AMutex<AtCommandsContext>>,
+        args: Value,
+    ) -> Result<(bool, Vec<ContextEnum>), String> {
+        let Value::Object(args) = args else {
+            panic!("tool arguments are an object");
+        };
+        tool.tool_execute(
+            ccx.clone(),
+            &"call-1".to_string(),
+            &args.into_iter().collect(),
+        )
+        .await
+    }
+
+    #[tokio::test]
+    async fn page_identity_is_checked_and_resolved_before_any_browser_work() {
+        let (ccx, root) = design_context("chat-design-scope").await;
+        let lookup = chat_runtime_lookup(&*ccx.lock().await);
+        let probe = |extra: Value| {
+            let mut args = json!({"targets": ["#save"], "viewports": [{"width": 390}]});
+            let fields = args.as_object_mut().unwrap();
+            fields.extend(extra.as_object().unwrap().clone());
+            args
+        };
+        let mut ui_probe = ToolUiProbe {
+            config_path: "builtin".to_string(),
+        };
+
+        let legacy = run_design_tool(&mut ui_probe, &ccx, probe(json!({})))
+            .await
+            .unwrap_err();
+        assert_eq!(
+            legacy,
+            no_runtime_error(&lookup),
+            "the legacy refusal is unchanged"
+        );
+        let tab_only = run_design_tool(&mut ui_probe, &ccx, probe(json!({"tab_id": "TAB-1"})))
+            .await
+            .unwrap_err();
+        assert_eq!(tab_only, no_runtime_error(&lookup));
+        let gone = run_design_tool(
+            &mut ui_probe,
+            &ccx,
+            probe(json!({"tab_id": "TAB-1", "runtime_id": "rt-gone"})),
+        )
+        .await
+        .unwrap_err();
+        assert!(gone.starts_with("Stale page"), "{gone}");
+        assert!(
+            gone.contains("`rt-gone`") && gone.contains("is gone"),
+            "{gone}"
+        );
+        let unnamed = run_design_tool(&mut ui_probe, &ccx, probe(json!({"session": "qa"})))
+            .await
+            .unwrap_err();
+        assert!(
+            unnamed.contains("requires expected_session_id"),
+            "{unnamed}"
+        );
+
+        let mut contrast = ToolContrastAudit {
+            config_path: "builtin".to_string(),
+        };
+        let shared_uuid = run_design_tool(&mut contrast, &ccx, json!({"expected_session_id": "u"}))
+            .await
+            .unwrap_err();
+        assert!(
+            shared_uuid.contains("only valid for named sessions"),
+            "{shared_uuid}"
+        );
+
+        let mut mark = ToolMarkElements {
+            config_path: "builtin".to_string(),
+        };
+        let unknown = run_design_tool(
+            &mut mark,
+            &ccx,
+            json!({"session": "qa", "expected_session_id": "00000000-stale"}),
+        )
+        .await
+        .unwrap_err();
+        assert!(unknown.contains("Named browser session `qa`"), "{unknown}");
+        assert!(
+            unknown.contains("Named session not found, closing, or session UUID mismatch"),
+            "{unknown}"
+        );
+
+        let mut diff = ToolVisualDiff {
+            config_path: "builtin".to_string(),
+        };
+        let stale_diff = run_design_tool(
+            &mut diff,
+            &ccx,
+            json!({"baseline": "home.png", "update_baseline": true, "runtime_id": "rt-gone"}),
+        )
+        .await
+        .unwrap_err();
+        assert!(stale_diff.starts_with("Stale page"), "{stale_diff}");
+        assert!(
+            !root.path().join(".refact/visual_baselines").exists(),
+            "a stale page creates no baseline"
         );
     }
 }

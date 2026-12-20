@@ -28,6 +28,18 @@ export const resetApi = (store: Store) => {
   store.dispatch(performanceApi.util.resetApiState());
 };
 export const server = setupServer(
+  http.get("*/v1/automation/status", () =>
+    HttpResponse.json({
+      desktop: { enabled: false, available: true },
+      feeds: [],
+    }),
+  ),
+  http.get("*/v1/chats/:id/automation", () =>
+    HttpResponse.json({
+      desktop: { enabled: false, available: true },
+      feeds: [],
+    }),
+  ),
   http.get(
     "*/v1/client-state/subscribe",
     () => new HttpResponse(null, { status: 404 }),

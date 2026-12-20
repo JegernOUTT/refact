@@ -63,6 +63,12 @@ beforeEach(() => {
     noTools,
     emptyWorktrees,
     trajectorySave,
+    http.get("*/v1/chats/:id/automation", () =>
+      HttpResponse.json({
+        desktop: { enabled: false, available: false },
+        feeds: [],
+      }),
+    ),
   );
   vi.stubGlobal("RTCPeerConnection", vi.fn());
   vi.stubGlobal("AudioContext", vi.fn());

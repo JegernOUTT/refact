@@ -1,7 +1,6 @@
 [workspace]
 members = [
     "vendor/headless_chrome",
-    ".",
     "crates/refact-core",
     "crates/refact-apps-core",
     "crates/refact-scheduler-core",
@@ -58,6 +57,10 @@ members = [
     "crates/refact-server",
     "crates/refact-app",
 ]
+# The vendored Cua driver crates (vendor/cua/UPSTREAM) keep a nested workspace root that only supplies
+# the settings they inherit; refact-app links them as path dependencies resolved through this lock.
+# The root package is a member without being listed, and listing "." would defeat this exclusion.
+exclude = ["vendor/cua"]
 default-members = [
     ".",
     "crates/refact-agents-rt",

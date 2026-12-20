@@ -154,7 +154,34 @@ pub(crate) async fn deliver_to_chat_with_expected_session(
         app,
         chat_id,
         delivery,
-        DeliveryTarget::RunnerOrSession(session, runner),
+        DeliveryTarget::RunnerOrSession(session, runner, None),
+        None,
+    )
+    .await
+    .map(|receipt| receipt.outcome)
+}
+
+/// What a producer's delivery still needs when it is accepted, checked under the lock that
+/// accepts it: the chat's own (with that chat), or the agent registry's for a runner's queue
+/// (without one). An error refuses the delivery before anything about it is recorded.
+pub(crate) type DeliveryAuthority =
+    dyn Fn(Option<&ChatSession>) -> Result<(), String> + Send + Sync;
+
+/// [`deliver_to_chat_with_expected_session`] whose `authority` is checked again under the
+/// accepting lock, so an authority revoked while the delivery was on its way refuses it.
+pub(crate) async fn deliver_to_chat_with_expected_session_authorized(
+    app: AppState,
+    chat_id: &str,
+    session: Arc<AMutex<ChatSession>>,
+    runner: Option<&refact_agents_core::registry::ParentRun>,
+    delivery: PendingDelivery,
+    authority: &DeliveryAuthority,
+) -> Result<DeliveryOutcome, String> {
+    deliver_to_chat_internal(
+        app,
+        chat_id,
+        delivery,
+        DeliveryTarget::RunnerOrSession(session, runner, Some(authority)),
         None,
     )
     .await
@@ -265,6 +292,7 @@ enum DeliveryTarget<'a> {
     RunnerOrSession(
         Arc<AMutex<ChatSession>>,
         Option<&'a refact_agents_core::registry::ParentRun>,
+        Option<&'a DeliveryAuthority>,
     ),
 }
 
@@ -312,19 +340,24 @@ async fn deliver_to_chat_internal_body(
 
     let planner_reply = crate::tools::tool_agent_planner_qna::is_planner_reply_delivery(&delivery);
     let sessions = &app.chat.sessions;
+    let authority = match &target {
+        DeliveryTarget::RunnerOrSession(_, _, authority) => *authority,
+        _ => None,
+    };
     if admit.is_none()
         && !matches!(&target, DeliveryTarget::Open(_))
         && !planner_reply
         && (!delivery.wake || !crate::agents::seal::is_sealed(&app, chat_id).await)
     {
         let routed = match &target {
-            DeliveryTarget::RunnerOrSession(session, runner) => {
+            DeliveryTarget::RunnerOrSession(session, runner, _) => {
                 crate::agents::delivery::route_to_expected_runner(
                     &app,
                     chat_id,
                     session,
                     *runner,
                     delivery.clone(),
+                    authority,
                 )
                 .await
             }
@@ -347,12 +380,12 @@ async fn deliver_to_chat_internal_body(
     let reroutable =
         admit.is_none() && !matches!(&target, DeliveryTarget::Open(_)) && !planner_reply;
     let expected_runner = match &target {
-        DeliveryTarget::RunnerOrSession(_, runner) => Some(*runner),
+        DeliveryTarget::RunnerOrSession(_, runner, _) => Some(*runner),
         _ => None,
     };
     let pinned_session = !matches!(&target, DeliveryTarget::ById);
     let session_arc = match target {
-        DeliveryTarget::Open(session) | DeliveryTarget::RunnerOrSession(session, _) => session,
+        DeliveryTarget::Open(session) | DeliveryTarget::RunnerOrSession(session, _, _) => session,
         DeliveryTarget::ById => {
             let existing = { sessions.read().await.get(chat_id).cloned() };
             if let Some(existing) = existing {
@@ -422,6 +455,10 @@ async fn deliver_to_chat_internal_body(
         let accepted = if session.closed {
             Err(format!("chat '{chat_id}' is closed"))
         } else if let Some(Err(refusal)) = admit.map(|admit| admit(&*session)) {
+            Err(refusal)
+        } else if let Some(Err(refusal)) = authority.map(|authority| authority(Some(&*session))) {
+            // The producer revoked it on the way (a stale feed wake): refused before anything
+            // about it is recorded, so it can neither land nor wake.
             Err(refusal)
         } else if cancelled {
             // Cancelled for good: whichever path resends it, it is never admitted.
@@ -525,6 +562,7 @@ async fn deliver_to_chat_internal_body(
                         &session_arc,
                         runner,
                         delivery.clone(),
+                        authority,
                     )
                     .await
                 }
@@ -1003,7 +1041,8 @@ async fn hand_back_chat(app: &AppState, chat_id: &str, agent: Option<(&str, u64)
             if !free(&*session) {
                 return;
             }
-            collect_boundary_deliveries(&mut *session)
+            crate::feeds::delivery::withdraw_stale_wakes(app, &mut session);
+            collect_boundary_deliveries(&mut session)
         };
         finalize_boundary_deliveries(app.clone(), session_arc, batch).await;
         return;
@@ -1072,7 +1111,13 @@ pub async fn drain_deliveries_at_boundary(
     app: AppState,
     session_arc: Arc<AMutex<ChatSession>>,
 ) -> bool {
-    let batch = collect_boundary_deliveries(&mut *session_arc.lock().await);
+    let batch = {
+        let mut session = session_arc.lock().await;
+        // Under the lock that lands them: a feed wake made stale after it was queued (its feed
+        // stopped, replaced or switched away from model="wake", or a restart) never lands.
+        crate::feeds::delivery::withdraw_stale_wakes(&app, &mut session);
+        collect_boundary_deliveries(&mut session)
+    };
     finalize_boundary_deliveries(app, session_arc, batch).await
 }
 

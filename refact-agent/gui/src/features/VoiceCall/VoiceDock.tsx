@@ -9,18 +9,25 @@ import { useStore } from "react-redux";
 import { useLocalStorage } from "usehooks-ts";
 import { MicOff, PhoneOff } from "lucide-react";
 import type { AppStore } from "../../app/store";
-import { KitButton } from "../../components/ComposerKit";
+import { KitButton, KitTooltip } from "../../components/ComposerKit";
 import { useAppSelector } from "../../hooks/useAppSelector";
 import { useSessionPermissions } from "../Auth/AuthGate/authPermissions";
 import { accountKey } from "../../services/refact/eventBus/account";
 import { selectRuntimeById } from "../Chat/Thread/selectors";
 import { switchToThread } from "../Chat/Thread/actions";
+import { useVoiceOwnsAutomation } from "../Feeds/useComputerUse";
 import {
   usePaneSurfaceActive,
   usePaneSurfaceFocused,
 } from "../Workspace/PaneHeaderContext";
 import { selectFocusedWorkspaceSurfaceKey } from "../Workspace/workspaceSlice";
+import { AutomationStrip } from "./VoiceAutomation";
 import { VoiceBar, VoiceStart, type VoiceView } from "./VoiceControls";
+import {
+  AUTOMATION_STATUS,
+  automationSummary,
+  useVoiceAutomation,
+} from "./voiceAutomationModel";
 import { VoiceContext } from "./voiceContext";
 import {
   VoiceSession,
@@ -166,6 +173,10 @@ function Dock({ session, chatId }: Controls) {
 
 function LiveDock({ session, chatId }: Controls) {
   const view = useView({ session, chatId }, true);
+  const automation = useVoiceAutomation(chatId);
+  // The automation dock steps aside exactly while voice owns this chat; a
+  // disconnected call that keeps its chat hands the controls back to it.
+  const owns = useVoiceOwnsAutomation(chatId);
   const { task } = session.snapshot();
   const answer = useAppSelector((state) =>
     task?.sent
@@ -176,11 +187,20 @@ function LiveDock({ session, chatId }: Controls) {
   const model = useAppSelector(
     (state) => selectRuntimeById(state, chatId)?.thread.model,
   );
+  const summary = automation.active ? automationSummary(automation) : undefined;
   return (
     <div className={styles.dock} data-composer-no-expand="true">
       <VoiceBar view={view} />
+      {owns && (automation.active || automation.error !== undefined) && (
+        <AutomationStrip automation={automation} />
+      )}
       {task && !view.paused && (
-        <div className={styles.review} role="group" aria-label="Voice request">
+        <div
+          className={styles.review}
+          role="group"
+          aria-label="Voice request"
+          data-testid="voice-request"
+        >
           {task.sent ? (
             answer ? (
               <>
@@ -218,16 +238,57 @@ function LiveDock({ session, chatId }: Controls) {
               <div className={styles.preview} dir="auto">
                 {task.text}
               </div>
+              {(summary !== undefined || automation.running) && (
+                <div
+                  className={styles.context}
+                  data-testid="voice-request-context"
+                >
+                  {summary && <span>Active now: {summary}.</span>}
+                  {automation.running && (
+                    <span>
+                      A queued request runs after the current response and
+                      tools.
+                    </span>
+                  )}
+                </div>
+              )}
               <div className={styles.actions}>
                 <KitButton onClick={() => task.resolve("declined")}>
                   Decline
                 </KitButton>
+                {automation.active && (
+                  <KitTooltip
+                    label="Handled in Refact"
+                    hint="Tell voice you dealt with it here. Nothing is sent to chat."
+                  >
+                    <KitButton
+                      onClick={() => task.resolve("private")}
+                      data-testid="voice-request-handled"
+                    >
+                      Handled in Refact
+                    </KitButton>
+                  </KitTooltip>
+                )}
+                {automation.available && (
+                  <KitTooltip
+                    label="Speak status"
+                    hint="Codex Voice hears only counts from this chat: workflow done of total, running and paused watches, computer use on or off."
+                  >
+                    <KitButton
+                      onClick={() => task.resolve(AUTOMATION_STATUS)}
+                      data-testid="voice-request-status"
+                    >
+                      Speak status
+                    </KitButton>
+                  </KitTooltip>
+                )}
                 <KitButton
                   variant="primary"
                   disabled={!ready}
                   onClick={() => session.confirm(task)}
+                  data-testid="voice-request-send"
                 >
-                  Send to chat
+                  {automation.running ? "Queue in chat" : "Send to chat"}
                 </KitButton>
               </div>
             </>

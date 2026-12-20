@@ -48,6 +48,9 @@ import { TextAreaWithChips } from "../TextAreaWithChips";
 import { selectHost } from "../../features/Config/configSlice";
 import { VoiceButton, VoiceDock } from "../../features/VoiceCall/VoiceDock";
 import { VoiceContext } from "../../features/VoiceCall/voiceContext";
+import { AutomationDock } from "../../features/Feeds/AutomationDock";
+import { ComputerUseButton } from "../../features/Feeds/ComputerUseButton";
+import { useComputerUse } from "../../features/Feeds/useComputerUse";
 import { usePaneSurfaceFocused } from "../../features/Workspace/PaneHeaderContext";
 import { useEventsBusForIDE } from "../../hooks/useEventBusForIDE";
 import { Form } from "./Form";
@@ -382,6 +385,7 @@ export const ChatForm: React.FC<ChatFormProps> = ({
     voice?.subscribe ?? noVoiceSubscription,
     () => Boolean(voice?.owner() && voice.snapshot().phase !== "disconnected"),
   );
+  const computerUse = useComputerUse(chatId);
   const autoFocusOnce = useAutoFocusOnce();
   const autoFocus =
     paneFocused &&
@@ -1182,6 +1186,7 @@ export const ChatForm: React.FC<ChatFormProps> = ({
       <div className={styles.composerRoot}>
         {notices}
         <VoiceDock chatId={chatId} editing={false} />
+        <AutomationDock chatId={chatId} />
         <ToolConfirmation pauseReasons={pauseReasonsWithPause.pause_reasons} />
       </div>
     );
@@ -1357,6 +1362,7 @@ export const ChatForm: React.FC<ChatFormProps> = ({
       )}
 
       <VoiceDock chatId={chatId} editing={editingHistory} />
+      <AutomationDock chatId={chatId} />
       <div className={styles.composerStack}>
         {!editingHistory && helpInfo && <ComposerHelp>{helpInfo}</ComposerHelp>}
         {!editingHistory && !isCompanionChat && (
@@ -1761,6 +1767,18 @@ export const ChatForm: React.FC<ChatFormProps> = ({
                     side: "right",
                     hidden: isCompanionChat,
                     content: <AttachFilesButton />,
+                  },
+                  {
+                    id: "computerUse",
+                    row: "bottom",
+                    side: "right",
+                    pinned: computerUse.enabled,
+                    hidden:
+                      !computerUse.visible ||
+                      editingHistory ||
+                      isCompanionChat ||
+                      isBuddyChat,
+                    content: <ComputerUseButton computer={computerUse} />,
                   },
                   {
                     id: "voice",

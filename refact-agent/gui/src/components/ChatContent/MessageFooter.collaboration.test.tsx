@@ -222,16 +222,11 @@ describe("message collaboration in the transcript", () => {
     ]);
     for (const { reply, react } of rows) {
       expect(reply).toHaveAttribute("data-collab-trigger", "");
+      expect(reply.textContent).toBe("");
+      expect(reply.querySelector("svg")).toBeInTheDocument();
       expect(reply).toBeEnabled();
       expect(react).toBeEnabled();
     }
-    // Only the discussed answer drops the visible label; its chip says it.
-    expect(rows.map(({ reply }) => reply.textContent)).toEqual([
-      "Reply in thread",
-      "",
-      "Reply in thread",
-      "Reply in thread",
-    ]);
     expect(screen.queryByRole("group", { name: "Message actions" })).toBeNull();
 
     await user.click(rows[3].react);

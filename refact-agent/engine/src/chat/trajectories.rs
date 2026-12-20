@@ -12670,6 +12670,7 @@ async fn delete_trajectory_checked(
         live
     };
     if live.is_none() || live_matches {
+        crate::automation::end_chat(app, &id);
         app.python_tool.registry.drop_chat(&id).await;
     }
     if !keep_work {

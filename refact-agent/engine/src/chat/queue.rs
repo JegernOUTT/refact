@@ -3338,7 +3338,6 @@ async fn execute_regular_tool_calls(
         }
 
         if let Some(id) = request_id.as_deref() {
-            session_arc.lock().await.drain_pending_deliveries();
             let outcome = super::goal_verifier::verify_goal_before_completion_with_request(
                 app.clone(),
                 session_arc.clone(),

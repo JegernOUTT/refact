@@ -1,0 +1,133 @@
+.strip {
+  display: grid;
+  min-width: 0;
+  grid-template-columns: minmax(0, 1fr);
+  gap: var(--rf-space-xs);
+  padding: var(--rf-space-xs) var(--rf-space-2);
+  border: var(--rf-hairline) solid var(--rf-border);
+  border-radius: var(--rf-radius-card);
+  background: var(--rf-surface-1);
+  color: var(--rf-color-fg);
+  font: var(--rf-weight-regular) var(--rf-text-1) / var(--rf-line-1)
+    var(--rf-font-ui);
+}
+
+.row,
+.desktop,
+.heading,
+.footer,
+.feedHead,
+.feedActions {
+  display: flex;
+  min-width: 0;
+  align-items: center;
+  gap: var(--rf-space-1);
+}
+
+.row,
+.footer,
+.feedActions {
+  flex-wrap: wrap;
+}
+
+.chip {
+  min-width: 0;
+  max-width: 100%;
+}
+
+.label,
+.title,
+.feedName {
+  min-width: 0;
+  overflow: hidden;
+  white-space: nowrap;
+  text-overflow: ellipsis;
+}
+
+.count,
+.meta {
+  flex: none;
+  color: var(--rf-color-muted);
+  font-variant-numeric: tabular-nums;
+}
+
+.desktop > svg {
+  flex: none;
+  width: var(--rf-icon-sm);
+  height: var(--rf-icon-sm);
+  color: var(--rf-color-success);
+}
+
+.stop {
+  margin-left: auto;
+}
+
+.error {
+  display: flex;
+  min-width: 0;
+  align-items: center;
+  gap: var(--rf-space-1);
+  color: var(--rf-color-danger);
+}
+
+.error > span {
+  flex: 1;
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+
+.heading {
+  gap: var(--rf-space-xs);
+  padding: var(--rf-space-1) var(--rf-space-1) var(--rf-space-xs)
+    var(--rf-space-2);
+}
+
+.heading .title {
+  flex: 1;
+  margin: 0;
+  color: var(--rf-color-fg);
+  font: var(--rf-weight-semibold) var(--rf-text-2) / var(--rf-line-2)
+    var(--rf-font-ui);
+}
+
+.note.note {
+  margin: 0 var(--rf-space-2) var(--rf-space-xs);
+  color: var(--rf-color-muted);
+  font: var(--rf-weight-regular) var(--rf-text-1) / var(--rf-line-1)
+    var(--rf-font-ui);
+}
+
+.section,
+.feed {
+  display: grid;
+  min-width: 0;
+  grid-template-columns: minmax(0, 1fr);
+  gap: var(--rf-space-xs);
+  padding: var(--rf-space-1) var(--rf-space-2);
+}
+
+.feed + .feed {
+  border-top: var(--rf-hairline) solid var(--rf-border);
+}
+
+.feedName {
+  flex: 1;
+  font-weight: var(--rf-weight-medium);
+}
+
+.footer {
+  justify-content: flex-end;
+  padding: var(--rf-space-1) var(--rf-space-2);
+}
+
+.footer > .note {
+  flex: 1;
+  margin: 0;
+}
+
+.readonly {
+  min-width: 0;
+  color: var(--rf-color-muted);
+  font-family: var(--rf-font-mono);
+  overflow-wrap: anywhere;
+}

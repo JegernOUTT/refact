@@ -3,8 +3,8 @@ use std::fs;
 use std::path::{Path, PathBuf};
 
 use refact_skills::builtin::{
-    index, load_body, load_reference, startup_skill_id, workflow_instructions, BuiltinSkillKind,
-    BuiltinSkillProvenance,
+    get, index, load_body, load_reference, startup_skill_id, workflow_instructions,
+    BuiltinSkillKind, BuiltinSkillProvenance,
 };
 use refact_skills::{validate_skill_id, validate_skill_invocation_id};
 use serde::Deserialize;
@@ -317,5 +317,186 @@ fn body_lookup_does_not_resolve_ordinary_ids_or_paths() {
         "builtin:workflow:../refact-workflow-review/SKILL.md",
     ] {
         assert_eq!(load_body(id), None, "unexpected lookup for {id}");
+    }
+}
+
+const COMPUTER_USE: &str = "builtin:capability:refact-computer-use";
+const BROWSER_QA: &str = "builtin:capability:refact-browser-visual-qa";
+
+/// Fenced Python examples: the code a guide asks the model to adapt.
+fn python_examples(body: &str) -> Vec<&str> {
+    body.split("```python\n")
+        .skip(1)
+        .map(|rest| rest.split_once("\n```").map_or(rest, |(code, _)| code))
+        .collect()
+}
+
+#[test]
+fn capability_examples_avoid_python_that_monty_rejects() {
+    for entry in index()
+        .iter()
+        .filter(|entry| entry.kind == BuiltinSkillKind::Capability)
+    {
+        for code in python_examples(load_body(entry.id).unwrap()) {
+            for line in code.lines().map(str::trim_start) {
+                let words = line
+                    .split(|c: char| !c.is_ascii_alphanumeric() && c != '_')
+                    .collect::<Vec<_>>();
+                // No generators, async iteration or context managers, method
+                // decorators, or subclasses of built-in exceptions in Monty.
+                assert!(
+                    !line.starts_with('@')
+                        && !words.contains(&"yield")
+                        && !line.contains("async for ")
+                        && !line.contains("async with ")
+                        && !(words.first() == Some(&"class")
+                            && (line.contains("Error)") || line.contains("Exception)"))),
+                    "{}: {line}",
+                    entry.id
+                );
+            }
+        }
+    }
+}
+
+/// `.name(` calls in an example: the methods a guide asks the model to use.
+fn called_methods(code: &str) -> BTreeSet<&str> {
+    code.match_indices('.')
+        .filter_map(|(dot, _)| {
+            let rest = &code[dot + 1..];
+            let end = rest
+                .find(|c: char| !c.is_ascii_alphanumeric() && c != '_')
+                .unwrap_or(rest.len());
+            let name = &rest[..end];
+            (end > 0 && !name.as_bytes()[0].is_ascii_digit() && rest[end..].starts_with('('))
+                .then_some(name)
+        })
+        .collect()
+}
+
+/// `root.name(` calls such as `feeds.get(`: methods of one namespace file.
+fn root_calls<'a>(text: &'a str, root: &str) -> Vec<&'a str> {
+    let prefix = format!("{root}.");
+    text.match_indices(&prefix)
+        .filter(|(at, _)| {
+            !text[..*at].ends_with(|c: char| c.is_ascii_alphanumeric() || c == '_' || c == '.')
+        })
+        .filter_map(|(at, _)| {
+            let rest = &text[at + prefix.len()..];
+            let end = rest
+                .find(|c: char| !c.is_ascii_alphanumeric() && c != '_')
+                .unwrap_or(rest.len());
+            (end > 0 && rest[end..].starts_with('(')).then_some(&rest[..end])
+        })
+        .collect()
+}
+
+/// Inline code spans outside fenced blocks.
+fn inline_code(body: &str) -> Vec<&str> {
+    let mut fenced = false;
+    let mut spans = Vec::new();
+    for line in body.lines() {
+        if line.trim_start().starts_with("```") {
+            fenced = !fenced;
+        } else if !fenced {
+            spans.extend(line.split('`').skip(1).step_by(2));
+        }
+    }
+    spans
+}
+
+/// Keys of `# @help` entries, derived as the kernel's `help()` does.
+fn facade_help_keys(source: &str) -> BTreeSet<&str> {
+    source
+        .lines()
+        .filter_map(|line| line.trim().strip_prefix("# @help "))
+        .filter_map(|header| {
+            let header = header.trim();
+            let named = header.strip_prefix("async ").unwrap_or(header).trim_start();
+            named
+                .split(|c: char| c == '(' || c.is_whitespace())
+                .next()
+                .filter(|key| !key.is_empty())
+        })
+        .collect()
+}
+
+#[test]
+fn automation_guides_match_the_python_namespaces_they_teach() {
+    let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../refact-python-kernel/src/facades");
+    let read = |file: &str| fs::read_to_string(dir.join(file)).unwrap();
+    let roots = ["browser", "desktop", "feeds"].map(|root| (root, read(&format!("{root}.py"))));
+    let all = roots
+        .iter()
+        .fold(read("common.py"), |all, (_, source)| all + source);
+    let help = facade_help_keys(&all);
+    // Plain Python methods that examples may call on lists, dicts and modules.
+    const PYTHON: &[&str] = &["append", "gather", "get", "items", "join"];
+    for id in [COMPUTER_USE, BROWSER_QA] {
+        let body = load_body(id).unwrap();
+        for text in python_examples(body).into_iter().chain(inline_code(body)) {
+            for name in called_methods(text) {
+                assert!(
+                    PYTHON.contains(&name) || all.contains(&format!("def {name}(")),
+                    "{id}: `{text}` calls .{name}(), which no Python namespace defines"
+                );
+            }
+            for (root, source) in &roots {
+                for name in root_calls(text, root) {
+                    assert!(
+                        source.contains(&format!("def {name}(")),
+                        "{id}: `{text}` calls {root}.{name}(), which {root}.py does not define"
+                    );
+                }
+            }
+        }
+        for (start, _) in body.match_indices("help(\"") {
+            let query = &body[start + 6..];
+            let query = &query[..query.find('"').unwrap()];
+            let name = query.strip_suffix('?').unwrap_or(query);
+            if !roots
+                .iter()
+                .any(|(root, _)| name.split('.').next() == Some(*root))
+            {
+                continue;
+            }
+            let members = format!("{name}.");
+            assert!(
+                help.contains(name) || help.iter().any(|key| key.starts_with(&members)),
+                "{id} points to help(\"{query}\"), which has no entry"
+            );
+        }
+    }
+}
+
+#[test]
+fn automation_guides_discover_live_namespaces_and_keep_browser_tools() {
+    for id in [COMPUTER_USE, BROWSER_QA] {
+        let entry = get(id).unwrap();
+        assert_eq!(entry.kind, BuiltinSkillKind::Capability, "{id}");
+        assert!(python_examples(load_body(id).unwrap()).len() >= 4, "{id}");
+    }
+    let desktop = python_examples(load_body(COMPUTER_USE).unwrap());
+    assert!(desktop[0].contains("if \"desktop\" in tools():"));
+    assert!(desktop[0].contains("help(\"desktop\")"));
+    let browser = load_body(BROWSER_QA).unwrap();
+    let first = python_examples(browser)[0];
+    for name in ["browser", "feeds", "chrome"] {
+        assert!(first.contains(&format!("\"{name}\"")), "{name}");
+    }
+    assert!(first.contains("in tools()") && first.contains("help(name"));
+    for kept in [
+        "await browser.new_tab(",
+        "await feeds.subscribe(",
+        "await chrome(request=",
+        "acknowledge_session_generation",
+        "await ui_probe(",
+        "contrast_audit(level=\"AA\")",
+        "update_baseline=False",
+        "mark_elements",
+        "image_region",
+        "design_system",
+    ] {
+        assert!(browser.contains(kept), "browser guide lost {kept}");
     }
 }

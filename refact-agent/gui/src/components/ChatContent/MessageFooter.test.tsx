@@ -233,7 +233,8 @@ describe("MessageFooter direct collaboration actions", () => {
     expect(within(footer).getAllByRole("button")).toEqual([reply, react, menu]);
     expect(reply).toHaveAttribute("data-collab-trigger", "");
     expect(reply).toHaveAttribute("data-collab-reply", "m1");
-    expect(reply).toHaveTextContent("Reply in thread");
+    expect(reply.textContent).toBe("");
+    expect(reply.querySelector("svg")).toBeInTheDocument();
     expect(react).toHaveAttribute("data-collab-react", "m1");
     expect(react).toHaveAttribute("aria-haspopup", "dialog");
     expect(react).toHaveAttribute("aria-expanded", "false");
@@ -242,6 +243,9 @@ describe("MessageFooter direct collaboration actions", () => {
 
     await user.tab();
     expect(reply).toHaveFocus();
+    expect(await screen.findByRole("tooltip")).toHaveTextContent(
+      "Reply in thread",
+    );
     await user.keyboard("{Enter}");
     await user.click(reply);
     expect(value.openThread).toHaveBeenCalledTimes(2);
@@ -355,6 +359,7 @@ describe("MessageFooter direct collaboration actions", () => {
   });
 
   it.each([
+    ["a new discussion", {}, false],
     ["an existing discussion", { locked: true }, false],
     ["the tool-row overlay", {}, true],
   ] as const)(
@@ -363,8 +368,8 @@ describe("MessageFooter direct collaboration actions", () => {
       collab.value = collaboration(overrides);
       render(<MessageFooter messageId="m1" overlay={overlay} />);
       const reply = getButton("Reply in thread");
-      expect(reply).toHaveTextContent("");
-      expect(reply).not.toHaveAttribute("data-labelled");
+      expect(reply.textContent).toBe("");
+      expect(reply.querySelector("svg")).toBeInTheDocument();
       expect(reply).toHaveAttribute("data-collab-reply", "m1");
       expect(getButton("Add reaction")).toBeEnabled();
     },
@@ -373,12 +378,6 @@ describe("MessageFooter direct collaboration actions", () => {
   it("sizes the lane for direct actions in every host", () => {
     expect(footerCss).toContain(
       "--rf-control-h-icon-sm: var(--rf-trajectory-action, var(--rf-control-h-sm))",
-    );
-    expect(footerCss).toMatch(
-      /@container trajectory \(max-width: 500px\)\s*\{\s*\.footerLane \.reply\[data-labelled\]/u,
-    );
-    expect(footerCss).toContain(
-      ".footerLane .reply[data-labelled] > :not(:first-child)",
     );
     expect(footerCss).toMatch(
       /\.footerLaneOverlay\[data-collab-direct\]\)\s*> :first-child:not\(\.footerLaneOverlay\)\s*\{\s*margin-inline-end: calc\(\s*3 \*/u,
