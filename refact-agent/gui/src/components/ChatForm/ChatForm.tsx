@@ -46,6 +46,8 @@ import {
 import { TrajectoryButton } from "../Trajectory";
 import { TextAreaWithChips } from "../TextAreaWithChips";
 import { selectHost } from "../../features/Config/configSlice";
+import { VoiceButton, VoiceDock } from "../../features/VoiceCall/VoiceDock";
+import { VoiceContext } from "../../features/VoiceCall/voiceContext";
 import { usePaneSurfaceFocused } from "../../features/Workspace/PaneHeaderContext";
 import { useEventsBusForIDE } from "../../hooks/useEventBusForIDE";
 import { Form } from "./Form";
@@ -160,6 +162,7 @@ const ComposerHelp: React.FC<ComposerHelpProps> = ({ children }) => (
 );
 
 const useAppStore = useStore.withTypes<AppStore>();
+const noVoiceSubscription = () => () => undefined;
 
 type PendingFirstSend = {
   owner: ReturnType<typeof getEventBusAccount>;
@@ -374,6 +377,11 @@ export const ChatForm: React.FC<ChatFormProps> = ({
     [stagedAppContexts],
   );
   const paneFocused = usePaneSurfaceFocused();
+  const voice = React.useContext(VoiceContext);
+  const callActive = React.useSyncExternalStore(
+    voice?.subscribe ?? noVoiceSubscription,
+    () => Boolean(voice?.owner() && voice.snapshot().phase !== "disconnected"),
+  );
   const autoFocusOnce = useAutoFocusOnce();
   const autoFocus =
     paneFocused &&
@@ -394,10 +402,10 @@ export const ChatForm: React.FC<ChatFormProps> = ({
   }, [hasMessages, isWaiting, isStreaming, isOnline, isContextFull]);
 
   const disableMicrophone = useMemo(() => {
-    if (isContextFull) return true;
+    if (callActive || !paneFocused || isContextFull) return true;
     if (!isOnline) return true;
     return false;
-  }, [isContextFull, isOnline]);
+  }, [callActive, paneFocused, isContextFull, isOnline]);
 
   const {
     images: attachedImages,
@@ -1173,6 +1181,7 @@ export const ChatForm: React.FC<ChatFormProps> = ({
     return (
       <div className={styles.composerRoot}>
         {notices}
+        <VoiceDock chatId={chatId} editing={false} />
         <ToolConfirmation pauseReasons={pauseReasonsWithPause.pause_reasons} />
       </div>
     );
@@ -1347,6 +1356,7 @@ export const ChatForm: React.FC<ChatFormProps> = ({
         </Flex>
       )}
 
+      <VoiceDock chatId={chatId} editing={editingHistory} />
       <div className={styles.composerStack}>
         {!editingHistory && helpInfo && <ComposerHelp>{helpInfo}</ComposerHelp>}
         {!editingHistory && !isCompanionChat && (
@@ -1751,6 +1761,23 @@ export const ChatForm: React.FC<ChatFormProps> = ({
                     side: "right",
                     hidden: isCompanionChat,
                     content: <AttachFilesButton />,
+                  },
+                  {
+                    id: "voice",
+                    row: "bottom",
+                    side: "right",
+                    hidden:
+                      !voice ||
+                      callActive ||
+                      editingHistory ||
+                      isCompanionChat ||
+                      isBuddyChat,
+                    content: (
+                      <VoiceButton
+                        chatId={chatId}
+                        onOpenChange={handleComposerMenuOpenChange}
+                      />
+                    ),
                   },
                   {
                     id: "mic",

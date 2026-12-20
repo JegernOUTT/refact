@@ -19,6 +19,7 @@ import {
   isCompressionReportMessage,
   isEventMessage,
   isErrorMessage,
+  isMessageAuthor,
   isSystemMessage,
   isToolMessage,
   isSummarizationMessage,
@@ -509,9 +510,13 @@ type DisplayItemSystem = {
   content: string;
 };
 
+export type VoiceSpeaker = "user" | "assistant";
+
 type DisplayItemPlainText = {
   type: "plain_text";
   goalCompletion?: boolean;
+  voiceSpeaker?: VoiceSpeaker;
+  voiceAuthor?: string;
   messageId?: string;
   key: string;
   messageIndex: number;
@@ -1139,10 +1144,23 @@ function buildDisplayItemsFromIndex(
     }
 
     if (head.role === "plain_text") {
-      if (
-        typeof head.content === "string" &&
-        isSkillReportContent(head.content)
-      ) {
+      const wire = record(head);
+      const author = wire?.author;
+      const speaker = head.extra?.voice_speaker ?? wire?.voice_speaker;
+      const uiOnly = head.extra?._ui_only ?? wire?._ui_only;
+      const transcript = head.extra?.voice_transcript ?? wire?.voice_transcript;
+      const voiceSpeaker =
+        uiOnly === true &&
+        typeof transcript === "string" &&
+        (speaker === "user" || speaker === "assistant")
+          ? speaker
+          : undefined;
+      const content =
+        voiceSpeaker && typeof transcript === "string"
+          ? transcript
+          : head.content;
+      if (isBlankText(content)) continue;
+      if (!voiceSpeaker && isSkillReportContent(head.content)) {
         const parsed = parseSkillReport(head.content);
         if (parsed) {
           items.push({
@@ -1155,14 +1173,18 @@ function buildDisplayItemsFromIndex(
           continue;
         }
       }
-      if (isBlankText(head.content)) continue;
       items.push({
         type: "plain_text",
-        goalCompletion: head.extra?.goal_completion === true,
+        goalCompletion: !voiceSpeaker && head.extra?.goal_completion === true,
+        voiceSpeaker,
+        voiceAuthor:
+          voiceSpeaker === "user" && isMessageAuthor(author)
+            ? author.name
+            : undefined,
         messageId: head.message_id,
         key: getMessageKey(head, i),
         messageIndex: i,
-        content: head.content,
+        content,
       });
       continue;
     }

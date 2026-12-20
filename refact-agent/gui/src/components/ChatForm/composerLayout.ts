@@ -6,6 +6,7 @@ export type ComposerLayoutStep =
 
 export const COMPOSER_LAYOUT_SEQUENCE: readonly ComposerLayoutStep[] = [
   { kind: "shrink", id: "quota", level: 1 },
+  { kind: "shrink", id: "voice", level: 1 },
   { kind: "shrink", id: "skills", level: 1 },
   { kind: "shrink", id: "worktree", level: 1 },
   { kind: "shrink", id: "mode", level: 1 },
@@ -21,6 +22,7 @@ export const COMPOSER_LAYOUT_SEQUENCE: readonly ComposerLayoutStep[] = [
   { kind: "hide", ids: ["trajectory"] },
   { kind: "hide", ids: ["quota"] },
   { kind: "hide", ids: ["streaming"] },
+  { kind: "hide", ids: ["voice"] },
   { kind: "hide", ids: ["mic"] },
   { kind: "hide", ids: ["image"] },
   { kind: "hide", ids: ["skills"] },

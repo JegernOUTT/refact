@@ -155,7 +155,7 @@ type SubmitChatMessage = {
   chatId: string;
   previewAuthor?: SubmissionContent["author"];
   content: MessageContent;
-  onRequestId?: (requestId: string) => void;
+  onRequestId?: (requestId: string, clientMessageId: string) => void;
   priority?: boolean;
   contextFiles?: unknown[];
   attachments?: unknown[];
@@ -332,21 +332,32 @@ export async function submitChatMessage(
     return false;
   if (isLocalDraftChatId(input.chatId) && !runtime?.draft_settings)
     return false;
+  if (!runtime?.draft_settings) return submitToChat(store, input);
+  if (input.initialSettings ?? input.validatedScope) return false;
+  return withFreshChat(store, input.chatId, (chatId, revision) =>
+    submitToChat(store, { ...input, chatId }, revision),
+  );
+}
+
+export async function withFreshChat<T>(
+  store: AppStore,
+  draftId: string,
+  admitted: (chatId: string, revision: string) => T | Promise<T>,
+  signal?: AbortSignal,
+): Promise<T | false> {
+  const state = store.getState();
+  const runtime = selectRuntimeById(state, draftId);
   const draft = runtime?.draft_settings;
-  if (!draft) return submitToChat(store, input);
   if (
+    !draft ||
     Boolean(draft.creating) ||
     Boolean(draft.unknown) ||
-    !draftConnectionUsable(state) ||
-    Boolean(input.initialSettings) ||
-    input.validatedScope
+    !draftConnectionUsable(state)
   )
     return false;
-
   const creationId = uuidv4();
-  const { chatId: draftId } = input;
   const currentDraft = () =>
-    store.getState().chat.threads[draftId]?.draft_settings;
+    selectRuntimeById(store.getState(), draftId)?.draft_settings;
   store.dispatch(
     replaceDraftSettings({
       chatId: draftId,
@@ -363,6 +374,8 @@ export async function submitChatMessage(
         seed: Object.keys(draft.seed).length ? draft.seed : undefined,
         title: runtime.thread.title === "" ? undefined : runtime.thread.title,
       },
+      "chat",
+      signal,
     );
     const now = store.getState();
     if (currentDraft()?.creating !== creationId) return false;
@@ -370,7 +383,7 @@ export async function submitChatMessage(
       throw new Error(
         "The engine connection changed while creating this chat.",
       );
-    if (now.chat.threads[created.chat_id])
+    if (selectRuntimeById(now, created.chat_id))
       throw new Error(
         "The engine returned a chat identity already present in this workspace.",
       );
@@ -411,11 +424,11 @@ export async function submitChatMessage(
       !draftConnectionUsable(store.getState())
     )
       return false;
-    return await submitToChat(
-      store,
-      { ...input, chatId },
-      created.settings_revision,
-    );
+    if (
+      selectRuntimeById(store.getState(), chatId)?.client_draft_id !== draftId
+    )
+      return false;
+    return await admitted(chatId, created.settings_revision);
   } finally {
     store.dispatch(finishFreshChatSend({ chatId }));
   }
@@ -569,7 +582,7 @@ async function submitToChat(
       throw new Error("The engine connection changed before sending.");
     const requestId = uuidv4();
     pending.sending(requestId);
-    input.onRequestId?.(requestId);
+    input.onRequestId?.(requestId, pending.id);
     const options = {
       apiKey,
       clientMessageId: pending.id,

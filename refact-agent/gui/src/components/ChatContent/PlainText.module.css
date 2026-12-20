@@ -1,0 +1,28 @@
+.voice {
+  min-width: 0;
+  gap: 0 var(--rf-space-2);
+  padding-block: var(--rf-space-1);
+  overflow-wrap: anywhere;
+}
+
+.voice[data-voice-speaker="user"] {
+  justify-content: flex-end;
+}
+
+.label {
+  min-width: 0;
+  gap: var(--rf-space-1);
+  color: var(--rf-color-muted);
+  font-size: var(--rf-text-1);
+  line-height: var(--rf-line-1);
+}
+
+.transcript {
+  min-width: 0;
+  max-width: min(var(--rf-content-max), calc(100% - var(--rf-space-4)));
+  color: var(--rf-color-fg);
+  font-size: var(--rf-transcript-body-size);
+  line-height: var(--rf-transcript-body-line);
+  white-space: pre-wrap;
+  unicode-bidi: plaintext;
+}

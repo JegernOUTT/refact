@@ -58,6 +58,7 @@ libc.workspace = true
 mdns-sd = "0.20.0"
 notify = { version = "8.0.0", features = ["serde"] }
 parking_lot = { version = "0.12.1", features = ["arc_lock", "send_guard", "serde"] }
+process-wrap.workspace = true
 rayon = "1.8.0"
 regex.workspace = true
 reqwest.workspace = true
@@ -82,6 +83,9 @@ url.workspace = true
 uuid.workspace = true
 which.workspace = true
 zip.workspace = true
+
+[target.'cfg(windows)'.dependencies]
+windows = { version = "0.61.3", features = ["Win32_System_Threading"] }
 
 [target.'cfg(not(windows))'.dependencies]
 pnet_datalink = "0.35.0"

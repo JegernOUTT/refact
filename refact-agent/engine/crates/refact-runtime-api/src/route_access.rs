@@ -53,7 +53,7 @@ pub const PROVIDER_MANAGEMENT_ROUTES: [(RouteMethod, &str); 29] = [
     (RouteMethod::Post, "/project-defaults"),
 ];
 
-pub const ROUTE_CLASSES: [(RouteMethod, &str, AccessClass); 470] = [
+pub const ROUTE_CLASSES: [(RouteMethod, &str, AccessClass); 472] = [
     (Post, "/access/check", Host),
     (Get, "/access/items/:key", AdminOnly),
     (Put, "/access/items/:key/users/:id", AdminOnly),
@@ -591,6 +591,8 @@ pub const ROUTE_CLASSES: [(RouteMethod, &str, AccessClass); 470] = [
     (Post, "/trajectory-compress", AdminOnly),
     (Post, "/trajectory-settings", AdminOnly),
     (Post, "/trajectory/refresh-tools", Chat),
+    (Post, "/voice/call/reply", Host),
+    (Post, "/voice/call/subscribe", Host),
     (Post, "/voice/download", AdminOnly),
     (Post, "/voice/stream/:session_id/chunk", Open),
     (Post, "/voice/stream/:session_id/start", Open),
@@ -952,6 +954,8 @@ mod tests {
             (Post, "/at-command-preview", Open),
             (Post, "/at-command-execute", Chat),
             (Post, "/voice/transcribe", Open),
+            (Post, "/voice/call/reply", Host),
+            (Post, "/voice/call/subscribe", Host),
             (Post, "/voice/download", AdminOnly),
             (Get, "/code-intel/overview", ReadOnly),
             (Post, "/knowledge/read-memory", ReadOnly),

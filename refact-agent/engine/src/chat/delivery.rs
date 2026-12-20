@@ -177,6 +177,66 @@ pub(crate) async fn deliver_to_open_chat_with_receipt(
     deliver_to_chat_internal(app, chat_id, delivery, DeliveryTarget::Open(session), None).await
 }
 
+pub(super) const VOICE_TRANSCRIPT: &str = "voice.transcript";
+
+pub fn accepts_voice(
+    chat: &ChatSession,
+    revision: refact_chat_api::versioned_settings::SettingsRevision,
+    account: Option<&refact_auth_core::AccountSummary>,
+) -> bool {
+    !chat.closed
+        && !chat.has_runner_lease()
+        && super::draft_settings::ordinary_thread(&chat.thread)
+        && chat.settings_revision().incarnation() == revision.incarnation()
+        && chat.thread.created_by.as_ref().is_none_or(|owner| {
+            account.is_some_and(|account| account.id().as_str() == owner.as_str())
+        })
+}
+
+pub async fn deliver_voice_transcript(
+    app: AppState,
+    session: Arc<AMutex<ChatSession>>,
+    chat_id: &str,
+    revision: refact_chat_api::versioned_settings::SettingsRevision,
+    account: Option<refact_auth_core::AccountSummary>,
+    speaker: &str,
+    text: String,
+) -> Result<DeliveryOutcome, String> {
+    if !matches!(speaker, "user" | "assistant") || text.trim().is_empty() || text.len() > 65536 {
+        return Err("Invalid voice transcript".into());
+    }
+    // History tools and queue previews project content even for UI-only rows.
+    let mut message = refact_core::chat_types::ChatMessage::new("plain_text".into(), String::new());
+    message.extra.insert("voice_transcript".into(), text.into());
+    message.extra.insert("_ui_only".into(), true.into());
+    message.extra.insert("voice_speaker".into(), speaker.into());
+    if let ("user", Some(account)) = (speaker, &account) {
+        super::author::stamp(
+            &mut message,
+            Some(&refact_chat_api::MessageAuthor {
+                id: account.id().as_str().to_owned(),
+                name: account.username().as_str().to_owned(),
+                at_ms: super::recovery::now_ms(),
+            }),
+        );
+    }
+    let delivery = PendingDelivery::new(vec![message], PushMode::Append, VOICE_TRANSCRIPT, false);
+    let admit = move |chat: &ChatSession| {
+        accepts_voice(chat, revision, account.as_ref())
+            .then_some(())
+            .ok_or_else(|| "Voice chat changed".into())
+    };
+    deliver_to_chat_internal(
+        app,
+        chat_id,
+        delivery,
+        DeliveryTarget::Open(session),
+        Some(&admit),
+    )
+    .await
+    .map(|receipt| receipt.outcome)
+}
+
 pub async fn deliver_to_chat_with_receipt(
     app: AppState,
     chat_id: &str,
@@ -1189,6 +1249,78 @@ mod tests {
             DeliveryOutcome::Queued
         );
         assert_eq!(facade.0.load(Ordering::SeqCst), 1);
+    }
+
+    #[tokio::test]
+    async fn voice_transcript_respects_tool_boundary_without_interrupting_or_generating() {
+        let app = AppState::from_gcx(crate::global_context::tests::make_test_gcx().await).await;
+        let id = uuid::Uuid::new_v4().to_string();
+        let session = Arc::new(AMutex::new(ChatSession::new(id.clone())));
+        app.chat
+            .sessions
+            .write()
+            .await
+            .insert(id.clone(), session.clone());
+        let revision = session.lock().await.settings_revision();
+        let send = |speaker: &'static str| {
+            deliver_voice_transcript(
+                app.clone(),
+                session.clone(),
+                &id,
+                revision,
+                None,
+                speaker,
+                "check this".to_owned(),
+            )
+        };
+        assert!(send("system").await.is_err());
+        assert_eq!(send("user").await.unwrap(), DeliveryOutcome::Delivered);
+        {
+            let mut chat = session.lock().await;
+            assert_eq!(chat.messages.len(), 1);
+            let message = &chat.messages[0];
+            assert_eq!(message.role, "plain_text");
+            assert_eq!(message.extra["voice_speaker"], "user");
+            let wire = serde_json::to_value(message).unwrap();
+            assert_eq!(wire["voice_speaker"], "user");
+            assert_eq!(wire["content"], "");
+            assert_eq!(wire["voice_transcript"], "check this");
+            let saved: ChatMessage = serde_json::from_value(wire).unwrap();
+            assert!(refact_core::chat_types::is_never_model_visible(&saved));
+            let mut waiting = ChatMessage::new("assistant".into(), String::new());
+            waiting.tool_calls = Some(
+                serde_json::from_value(serde_json::json!([{
+                    "id":"call", "type":"function", "function":{"name":"wait", "arguments":"{}"}
+                }]))
+                .unwrap(),
+            );
+            chat.add_message(waiting);
+            chat.begin_interruptible_wait();
+            assert!(chat.has_pending_tool_result_window());
+        }
+        assert_eq!(send("assistant").await.unwrap(), DeliveryOutcome::Queued);
+        {
+            let mut chat = session.lock().await;
+            assert!(!chat.wait_interrupt_token.is_cancelled());
+            assert!(chat.pending_deliveries[0].preview_text().is_empty());
+            assert!(!serde_json::to_string(&chat.build_queued_items())
+                .unwrap()
+                .contains("check this"));
+            assert_eq!(chat.messages.len(), 2);
+            chat.end_interruptible_wait();
+            let mut tool = ChatMessage::new("tool".into(), "done".into());
+            tool.tool_call_id = "call".into();
+            chat.add_message(tool);
+            let (landed, wake) = chat.drain_pending_deliveries();
+            assert_eq!(landed.len(), 1);
+            assert!(!wake);
+            assert!(chat.delivery_wake_sources.is_empty());
+            assert!(!chat.queue_processor_running.load(Ordering::SeqCst));
+            assert_eq!(chat.messages[3].extra["voice_speaker"], "assistant");
+            chat.reset_settings_incarnation();
+        }
+        assert!(send("user").await.is_err());
+        assert_eq!(session.lock().await.messages.len(), 4);
     }
 
     #[tokio::test]

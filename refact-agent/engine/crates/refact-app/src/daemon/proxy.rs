@@ -636,6 +636,9 @@ fn board_owner_recovery_endpoint(path: &str) -> bool {
 }
 
 fn voice_stream_command(path: &str) -> bool {
+    if matches!(path, "/v1/voice/call/subscribe" | "/v1/voice/call/reply") {
+        return true;
+    }
     path.strip_prefix("/v1/voice/stream/")
         .and_then(|path| path.split_once('/'))
         .is_some_and(|(session, action)| !session.is_empty() && matches!(action, "start" | "chunk"))
@@ -1648,6 +1651,10 @@ mod tests {
                 (Method::GET, "/v1/hooks", false),
                 (Method::HEAD, "/v1/hooks", false),
                 (Method::POST, "/v1/voice/stream/session-a/start", true),
+                (Method::POST, "/v1/voice/call/subscribe", true),
+                (Method::POST, "/v1/voice/call/reply", true),
+                (Method::GET, "/v1/voice/call/subscribe", false),
+                (Method::POST, "/v1/voice/call/reply/extra", false),
                 (Method::POST, "/v1/voice/stream/session-a/chunk", true),
                 (
                     Method::POST,
@@ -1857,8 +1864,13 @@ mod tests {
         let peer: SocketAddr = "192.0.2.5:4321".parse().unwrap();
 
         for (suffix, body) in [
-            ("start", "{}"),
-            ("chunk", r#"{"audio_data":"AAA=","is_final":true}"#),
+            ("stream/session-a/start", "{}"),
+            (
+                "stream/session-a/chunk",
+                r#"{"audio_data":"AAA=","is_final":true}"#,
+            ),
+            ("call/subscribe", "{}"),
+            ("call/reply", "{}"),
         ] {
             for (auth, origin, expected) in [
                 (None, "https://daemon.example", StatusCode::UNAUTHORIZED),
@@ -1870,10 +1882,7 @@ mod tests {
             ] {
                 let mut builder = Request::builder()
                     .method(Method::POST)
-                    .uri(format!(
-                        "/p/{}/v1/voice/stream/session-a/{suffix}",
-                        entry.id
-                    ))
+                    .uri(format!("/p/{}/v1/voice/{suffix}", entry.id))
                     .header(HOST, "daemon.example")
                     .header(ORIGIN, origin)
                     .header(CONTENT_TYPE, "application/json");

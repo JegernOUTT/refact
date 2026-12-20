@@ -6166,6 +6166,7 @@ dependencies = [
  "notify",
  "parking_lot",
  "pnet_datalink",
+ "process-wrap 8.2.1",
  "rayon",
  "refact-agents-rt",
  "refact-at-web",
@@ -6216,6 +6217,7 @@ dependencies = [
  "url",
  "uuid",
  "which 7.0.3",
+ "windows 0.61.3",
  "zip 2.4.2",
 ]
 

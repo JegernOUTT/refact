@@ -875,7 +875,12 @@ export const ChatContent: React.FC<ChatContentProps> = ({
           return item.goalCompletion ? (
             <ReportMarkdown key={item.key} markdown={item.content} />
           ) : (
-            <PlainText key={item.key} id={item.messageId}>
+            <PlainText
+              key={item.key}
+              id={item.messageId}
+              voiceSpeaker={item.voiceSpeaker}
+              voiceAuthor={item.voiceAuthor}
+            >
               {item.content}
             </PlainText>
           );

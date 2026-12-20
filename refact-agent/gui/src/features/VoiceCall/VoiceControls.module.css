@@ -1,0 +1,230 @@
+.heading,
+.title,
+.row,
+.actions {
+  display: flex;
+  min-width: 0;
+  align-items: center;
+  gap: var(--rf-space-xs);
+}
+
+.heading {
+  padding: var(--rf-space-1) var(--rf-space-1) var(--rf-space-xs)
+    var(--rf-space-2);
+}
+
+.heading .title {
+  flex: 1;
+  margin: 0;
+  color: var(--rf-color-fg);
+  font: var(--rf-weight-semibold) var(--rf-text-2) / var(--rf-line-2)
+    var(--rf-font-ui);
+}
+
+.description.description {
+  margin: 0 var(--rf-space-2) var(--rf-space-xs);
+  color: var(--rf-color-muted);
+  font: var(--rf-weight-regular) var(--rf-text-1) / var(--rf-line-1)
+    var(--rf-font-ui);
+}
+
+.description > span {
+  display: block;
+  margin-bottom: var(--rf-space-xs);
+}
+
+.start.start {
+  height: var(--rf-control-h);
+  justify-content: center;
+  margin: var(--rf-space-2) var(--rf-space-1) var(--rf-space-1);
+}
+
+.bar {
+  --voice-color: var(--rf-color-accent);
+  --voice-tint: var(--rf-color-accent-soft);
+
+  container: voice / inline-size;
+  width: 100%;
+  min-width: 0;
+  border: var(--rf-hairline) solid var(--rf-border);
+  border-radius: var(--rf-radius-card);
+  background: var(--voice-tint);
+  color: var(--rf-color-fg);
+  font: var(--rf-weight-regular) var(--rf-text-1) / var(--rf-line-1)
+    var(--rf-font-ui);
+}
+
+.bar[data-status="Speaking"] {
+  --voice-color: var(--rf-color-success);
+  --voice-tint: var(--rf-color-success-soft);
+}
+
+.bar[data-status="Muted"],
+.bar[data-status="Paused"] {
+  --voice-color: var(--rf-color-warning);
+  --voice-tint: var(--rf-color-warning-soft);
+}
+
+.bar[data-status="Disconnected"] {
+  --voice-tint: var(--rf-surface-1);
+}
+
+.row {
+  padding: var(--rf-space-xs) var(--rf-space-2);
+  gap: var(--rf-space-2);
+}
+
+.row .status {
+  padding: 0 var(--rf-space-1);
+  font-weight: var(--rf-weight-medium);
+}
+
+.status .wave {
+  width: var(--rf-control-h-icon-sm);
+  height: var(--rf-icon-lg);
+  stroke: var(--voice-color);
+  stroke-width: 2.5;
+  stroke-linecap: round;
+}
+
+.time,
+.provider {
+  flex: none;
+  color: var(--rf-color-muted);
+  font: var(--rf-weight-regular) var(--rf-text-1) / var(--rf-line-1)
+    var(--rf-font-ui);
+  font-variant-numeric: tabular-nums;
+}
+
+.provider::before {
+  content: "· ";
+}
+
+.actions {
+  flex: none;
+  margin-left: auto;
+  gap: var(--rf-space-1);
+}
+
+.actions button {
+  flex: none;
+  height: var(--rf-control-h-icon-sm);
+  justify-content: center;
+  padding-inline: var(--rf-space-xs);
+}
+
+.actions button[aria-pressed="true"],
+.actions button[aria-pressed="true"]:hover:not(:disabled) {
+  background: var(--rf-color-warning-soft);
+  color: var(--rf-color-warning);
+}
+
+.actions button svg {
+  width: var(--rf-icon-md);
+  height: var(--rf-icon-md);
+}
+
+.disconnected {
+  min-width: 0;
+  margin-left: var(--rf-space-1);
+  color: var(--rf-color-danger);
+  font-weight: var(--rf-weight-medium);
+}
+
+.error,
+.caption {
+  padding: 0 var(--rf-space-3) var(--rf-space-2);
+  overflow-wrap: anywhere;
+}
+
+.error {
+  color: var(--rf-color-danger);
+}
+
+.caption {
+  display: flex;
+  gap: var(--rf-space-2);
+  color: var(--rf-color-muted);
+}
+
+.caption > :first-child {
+  flex: none;
+}
+
+/* Keep the newest two lines of the live transcript visible. */
+.words {
+  display: flex;
+  min-width: 0;
+  max-height: calc(var(--rf-line-1) * 2);
+  flex-direction: column;
+  justify-content: flex-end;
+  overflow: hidden;
+  color: var(--rf-color-fg);
+}
+
+.words > span {
+  flex: none;
+}
+
+@container voice (max-width: 559px) {
+  .bar[data-status="Speaking"] .provider {
+    display: none;
+  }
+}
+
+@container voice (max-width: 479px) {
+  .actions .interrupt {
+    width: var(--rf-control-h-icon-sm);
+    padding: 0;
+  }
+
+  .provider,
+  .interrupt span {
+    display: none;
+  }
+}
+
+@container voice (max-width: 419px) {
+  .end span span {
+    display: none;
+  }
+}
+
+@container voice (max-width: 369px) {
+  .actions .end {
+    width: var(--rf-control-h-icon-sm);
+    padding: 0;
+  }
+
+  .end span {
+    display: none;
+  }
+}
+
+@container voice (max-width: 319px) {
+  .row {
+    gap: var(--rf-space-2xs);
+    padding-inline: var(--rf-space-1);
+  }
+
+  .row .status {
+    gap: var(--rf-space-2xs);
+    padding: 0;
+    font-size: var(--rf-text-1);
+    line-height: var(--rf-line-1);
+  }
+
+  .status .wave {
+    width: var(--rf-icon-md);
+  }
+
+  .actions {
+    gap: var(--rf-space-2xs);
+  }
+}
+
+@container voice (max-width: 269px) {
+  .row .time {
+    display: none;
+  }
+}

@@ -123,9 +123,23 @@ fn transform_report_payload(msg: &mut ChatMessage, transform: impl FnOnce(&mut V
     }
 }
 
+fn is_voice_transcript(msg: &ChatMessage) -> bool {
+    msg.role == "plain_text"
+        && is_ui_only_message(msg)
+        && msg
+            .extra
+            .get("voice_transcript")
+            .is_some_and(serde_json::Value::is_string)
+        && matches!(
+            msg.extra.get("voice_speaker").and_then(|s| s.as_str()),
+            Some("user" | "assistant")
+        )
+}
+
 fn preserve_hidden_role_extra(msg: &ChatMessage) -> serde_json::Map<String, serde_json::Value> {
     let mut extra = match msg.role.as_str() {
         ERROR_ROLE => msg.extra.clone(),
+        _ if is_voice_transcript(msg) => msg.extra.clone(),
         "plan" => preserve_extra_key(&msg.extra, "plan"),
         "goal" => preserve_extra_key(&msg.extra, "goal"),
         "event" => preserve_extra_key(&msg.extra, "event"),
@@ -223,7 +237,9 @@ fn sanitize_model_switch_with_ids(
     msgs: &mut Vec<ChatMessage>,
     id_mapping: &HashMap<String, String>,
 ) {
-    msgs.retain(|msg| msg.role == ERROR_ROLE || !is_ui_only_message(msg));
+    msgs.retain(|msg| {
+        msg.role == ERROR_ROLE || !is_ui_only_message(msg) || is_voice_transcript(msg)
+    });
 
     for msg in msgs.iter_mut() {
         msg.thinking_blocks = None;
@@ -977,7 +993,9 @@ fn compress_active_messages_in_place(
     }
 
     if opts.strip_metering {
-        messages.retain(|msg| msg.role == ERROR_ROLE || !is_ui_only_message(msg));
+        messages.retain(|msg| {
+            msg.role == ERROR_ROLE || !is_ui_only_message(msg) || is_voice_transcript(msg)
+        });
         for msg in messages.iter_mut() {
             msg.usage = None;
             msg.extra = preserve_hidden_role_extra(msg);
@@ -1742,6 +1760,22 @@ mod tests {
             .into_iter()
             .find(|message| message.role == COMPRESSION_REPORT_ROLE)
             .expect("probe run must produce a compression report")
+    }
+
+    #[test]
+    fn voice_history_survives_model_changes_but_is_not_copied_to_a_new_thread() {
+        let mut voice = make_ui_only_msg("");
+        voice.role = "plain_text".into();
+        voice.extra.insert("voice_speaker".into(), "user".into());
+        voice
+            .extra
+            .insert("voice_transcript".into(), "not a command".into());
+        let mut messages = vec![voice.clone(), make_ui_only_msg("ephemeral")];
+        sanitize_messages_for_model_switch(&mut messages);
+        assert_eq!(messages.len(), 1);
+        assert_eq!(messages[0].extra, voice.extra);
+        assert!(is_never_model_visible(&messages[0]));
+        assert!(sanitize_messages_for_new_thread(&messages).is_empty());
     }
 
     #[test]

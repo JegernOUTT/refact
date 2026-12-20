@@ -1,3 +1,4 @@
+import { VoiceWorkspace, VoiceReturn } from "../VoiceCall/VoiceDock";
 import { AppWorkspaceControls } from "../Apps/AppWorkspaceControls";
 import { useAppWorkspaceRestore } from "../Apps/useAppWorkspaceRestore";
 import classNames from "classnames";
@@ -59,7 +60,11 @@ export function WorkspaceView() {
         variant="full"
       />
     );
-  return <WorkspaceContents />;
+  return (
+    <VoiceWorkspace>
+      <WorkspaceContents />
+    </VoiceWorkspace>
+  );
 }
 
 function WorkspaceContents() {
@@ -250,6 +255,7 @@ function WorkspaceContents() {
   return (
     <div className={styles.workspaceView}>
       <div className={styles.mainColumn}>
+        <VoiceReturn />
         {!zoom && <AppWorkspaceControls />}
         <div
           className={classNames(

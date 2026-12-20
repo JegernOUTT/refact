@@ -154,6 +154,7 @@ mod task_owner_recovery;
 pub mod tasks;
 pub mod trajectory_ops;
 pub mod voice;
+mod voice_call;
 pub(crate) mod web_search_settings;
 pub mod work;
 mod workspace;
@@ -611,6 +612,7 @@ fn chats_routes() -> Router<AppState> {
 
 fn voice_routes() -> Router<AppState> {
     Router::new()
+        .merge(voice_call::routes())
         .route("/voice/transcribe", post(handle_v1_voice_transcribe))
         .route("/voice/download", post(handle_v1_voice_download))
         .route(
@@ -1158,6 +1160,8 @@ mod router_tests {
             ("GET", "/trajectories/all"),
             ("POST", "/voice/stream/smoke/start"),
             ("POST", "/voice/stream/smoke/chunk"),
+            ("POST", "/voice/call/subscribe"),
+            ("POST", "/voice/call/reply"),
             ("GET", "/stats/llm/summary"),
             ("GET", "/ext/registry"),
             ("GET", "/skills_marketplace"),

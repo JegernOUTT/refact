@@ -493,6 +493,19 @@ async fn authorize(
 ) -> Result<(), StatusCode> {
     let verb = request.method();
     let auth = path.starts_with("/auth/");
+    if matches!(path, "/voice/call/subscribe" | "/voice/call/reply") {
+        if !identity.is_host_owner() {
+            return Err(DENIED);
+        }
+        // The daemon checked Origin against its public Host before rewriting the worker URL.
+        if !identity.forwarded
+            && request.headers().contains_key(header::ORIGIN)
+            && browser_origin(request.headers()) != Origin::TrustedIde
+        {
+            verify_browser_same_origin(request.headers(), TrustedTransport::Http)
+                .map_err(|_| DENIED)?;
+        }
+    }
     if matches!(path, "/workspaces" | "/workspaces/:workspace_id") {
         identity.check_workspace_identity()?;
         let headers = request.headers();

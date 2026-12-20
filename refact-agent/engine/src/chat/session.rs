@@ -4091,7 +4091,9 @@ impl ChatSession {
                 .iter()
                 .chain(&self.runner_pending_deliveries)
             {
-                if delivery.source == "tool.wait" && delivery.after_tool_call_id.is_some() {
+                if delivery.source == super::delivery::VOICE_TRANSCRIPT
+                    || (delivery.source == "tool.wait" && delivery.after_tool_call_id.is_some())
+                {
                     continue;
                 }
                 // Keep the ordinary post-result boundary and queue ordering even

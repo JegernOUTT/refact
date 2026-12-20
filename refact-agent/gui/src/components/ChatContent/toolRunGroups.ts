@@ -1328,7 +1328,7 @@ function historyPiece(
       work = true;
       break;
     case "plain_text":
-      work = !item.goalCompletion;
+      work = !item.goalCompletion && !item.voiceSpeaker;
       break;
     case "user":
       work =

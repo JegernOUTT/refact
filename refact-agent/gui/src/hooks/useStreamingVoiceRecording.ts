@@ -1,5 +1,9 @@
 import { useState, useRef, useCallback, useEffect } from "react";
 import { v4 as uuidv4 } from "uuid";
+import {
+  claimMicrophone,
+  releaseMicrophone,
+} from "../features/VoiceCall/microphone";
 import { getEngineEndpointIdentity } from "../services/refact/apiUrl";
 import {
   isVoiceTranscriptSnapshot,
@@ -115,6 +119,7 @@ export function useStreamingVoiceRecording(
   const endSession = useCallback(() => {
     subscribedRef.current?.resolve(undefined);
     finalRef.current?.resolve("");
+    releaseMicrophone(sessionIdRef.current);
     sessionIdRef.current = "";
     sessionConnectionRef.current = null;
     subscribedRef.current = null;
@@ -267,6 +272,10 @@ export function useStreamingVoiceRecording(
     }
 
     const id = uuidv4();
+    if (!claimMicrophone(id)) {
+      setError("End the active voice call or dictation first.");
+      return;
+    }
     sessionIdRef.current = id;
     sessionConnectionRef.current = connection;
     recordingStartTimeRef.current = Date.now();
@@ -366,6 +375,7 @@ export function useStreamingVoiceRecording(
     return () => {
       subscribedRef.current?.resolve(undefined);
       finalRef.current?.resolve("");
+      releaseMicrophone(sessionIdRef.current);
       sessionIdRef.current = "";
       sessionConnectionRef.current = null;
       releaseCapture();

@@ -518,6 +518,7 @@ export async function createFreshChat(
   clientRequestId: string,
   input: { seed?: OrdinarySettingsPatch; title?: string },
   entry: "chat" | "review" | { setup: string } = "chat",
+  signal?: AbortSignal,
 ): Promise<FreshChatReceipt> {
   const response = await fetch(
     buildApiUrl(
@@ -535,6 +536,7 @@ export async function createFreshChat(
         ...(apiKey ? { Authorization: `Bearer ${apiKey}` } : {}),
       },
       body: JSON.stringify({ client_request_id: clientRequestId, ...input }),
+      ...(signal ? { signal } : {}),
     },
   );
   if (!response.ok) {

@@ -1,0 +1,53 @@
+.dock,
+.review {
+  display: grid;
+  min-width: 0;
+  grid-template-columns: minmax(0, 1fr);
+  gap: var(--rf-space-1);
+}
+.dock {
+  padding: var(--rf-space-1) var(--rf-space-2);
+}
+.review,
+.away {
+  font: var(--rf-weight-regular) var(--rf-text-1) / var(--rf-line-1)
+    var(--rf-font-ui);
+  background: var(--rf-surface-1);
+  border: var(--rf-hairline) solid var(--rf-border);
+  border-radius: var(--rf-radius-card);
+  padding: var(--rf-space-2);
+  overflow-wrap: anywhere;
+}
+.away,
+.actions {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: var(--rf-space-1);
+  min-width: 0;
+  color: var(--rf-color-muted);
+}
+.away > svg {
+  width: var(--rf-icon-sm);
+  height: var(--rf-icon-sm);
+  color: var(--rf-color-warning);
+}
+.away > span {
+  min-width: 0;
+  flex: 1;
+  overflow: hidden;
+  white-space: nowrap;
+  text-overflow: ellipsis;
+}
+.actions {
+  justify-content: flex-end;
+}
+.actions > span {
+  margin-right: auto;
+}
+.preview {
+  white-space: pre-wrap;
+  max-height: min(7lh, 22vh);
+  overflow: auto;
+  user-select: text;
+}
