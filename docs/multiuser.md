@@ -2,7 +2,7 @@
 
 > **Unreleased.** This guide describes this checkout. Keep trials on an isolated host
 > with disposable accounts. Multi-user mode controls access to the UI and API. It does
-> not sandbox agents or provide encrypted transport.
+> not sandbox agents. [Native HTTPS](https.md) is a separate opt-in setting.
 
 Contents:
 
@@ -40,7 +40,7 @@ that result.
 
 | Caller | How Refact recognises it | What it may do |
 | --- | --- | --- |
-| **Owner** | The host machine itself: a browser on the host at `localhost`, a VS Code or JetBrains panel, the daemon token, or the daemon's shared password. The owner never signs in. | Everything, including host-level operations: engine update, runtime selection, bind address and shutdown. |
+| **Owner** | The host machine itself: a browser on the host at `localhost`, a VS Code or JetBrains panel, the daemon token, the daemon's shared password, or the standalone HTTPS owner password. This is separate from account sign-in. | Everything, including host-level operations: engine update, runtime selection, bind address and shutdown. |
 | **Admin** | A signed-in account with the admin role. | Project administration, terminal tabs, the project browser, the Users page, roles, invites, reset links, named access and public links. Not host-level controls such as engine updates or shutdown. |
 | **User** | A signed-in account with the user role. | Only the [operations allowed for users](#what-a-user-cannot-reach), under the conditions listed there. For chats and tasks, they must also have started them or been granted access. |
 | **Public link visitor** | Anyone holding a public link. No sign-in and no account. | Read the one message, chat or published App the link points to. Nothing else. |
@@ -62,7 +62,8 @@ shared layouts. Sharing a chat or publishing a link does not grant browser acces
 With the mode on, a request is resolved in this order, the same in both runtimes:
 
 1. The daemon token or the daemon's existing shared password: owner. This applies to the
-   daemon only and keeps the command line and automation working.
+   daemon only and keeps the command line and automation working. Standalone HTTPS
+   has its own owner password, accepted only on the TLS listener.
 2. A direct loopback caller using a loopback origin or a recognised IDE webview,
    with no forwarding header (`Forwarded`, `X-Forwarded-*` or `X-Real-IP`): owner.
    When a request omits `Origin`, Refact checks `Host` if present.
@@ -82,7 +83,7 @@ refused for users, so a route added later is closed until someone classifies it.
 
 | Area | For a user |
 | --- | --- |
-| Model and mode catalogs, tool list, voice | Allowed |
+| Model and mode catalogs, tool list, voice transcription | Allowed (Voice Calls require a host owner) |
 | A chat or task | Allowed only when they may open it ([Named access](#named-access)) |
 | Chat list, task list, activity and notification lists | Their own filtered copy |
 | Published project Apps | Open and interact in a sandbox. State stays in the current view. No drafts, saved host state, live sources, host actions, or App management. |
@@ -123,7 +124,7 @@ hashes of session and link codes, never the plain values.
 A standalone engine (`refact` with no arguments, or `refact-lsp`) serves the UI and the
 API itself.
 
-With the mode off, a standalone engine started with `--http-host 0.0.0.0` logs a
+With both HTTPS and the mode off, a standalone engine started with `--http-host 0.0.0.0` logs a
 warning but performs no access check. Keep it isolated before setup and whenever the
 mode is off. Turning the mode on does not make exposure to an untrusted network safe.
 
@@ -172,14 +173,17 @@ Whoever holds the token is the owner and can turn the mode on from the UI.
 
 ## Safe transport
 
-The design does not include TLS termination in Refact. Encryption protects
+[Enable native HTTPS](https.md) to encrypt LAN traffic and use Voice Calls in a remote
+browser. With accounts enabled, `/?owner` requests the TLS owner password prompt.
+Encryption protects
 traffic, not the host: [agents still run with the host account's rights](#limits-of-the-design).
 
 - **Plain HTTP is readable on the network.** Passwords and session cookies cross it
   unencrypted, and browsers label the page "Not secure". Use plain HTTP only on a network
   you trust. A TLS reverse proxy can encrypt traffic but cannot replace network isolation.
 - **The session cookie** is `refact_session`: `HttpOnly`, `SameSite=Strict`, `Path=/`,
-  valid for ten years. Over plain HTTP it is sent without `Secure`. Refact never trusts
+  valid for ten years. Native HTTPS sets `Secure`, including on cookies from a proxied
+  worker. Plain HTTP does not. Refact never trusts
   forwarded headers to decide that a connection was encrypted.
 - **State changes must be same-origin.** A cookie-authenticated request that changes
   something is refused when it comes from another site.
@@ -198,7 +202,8 @@ traffic, not the host: [agents still run with the host account's rights](#limits
 ## Turning the mode off and recovering access
 
 With the mode off, every admitted request is treated as the owner. A
-standalone engine performs no access check, even on a network address.
+standalone engine on plain HTTP performs no access check, even on a network address.
+Native standalone HTTPS still requires its owner credential.
 
 **Before turning the mode off, even for lockout recovery, isolate every standalone
 engine that shares the account file.** Include engines bound only to loopback if a
@@ -339,7 +344,7 @@ These limits apply even when the access checks work as designed.
 3. **Anyone at `localhost` on the host is the owner,** including through an SSH tunnel.
 4. **Names in brackets can be typed.** The model sees each message prefixed with
    `[username]`, but anyone in a chat can type `[olga] ...` in their own message text.
-5. **A standalone engine with the mode off stays open.**
+5. **Plain standalone HTTP with the mode off stays open.**
    [Isolate it before disabling the mode](#turning-the-mode-off-and-recovering-access).
 6. **Some panels are admin-only** until each one is filtered per person.
 7. **A user's chat list refreshes slightly later than an admin's,** because it is rebuilt
@@ -347,7 +352,7 @@ These limits apply even when the access checks work as designed.
 8. **Everyone who can open a chat can post in it.** Only public links are read-only.
 
 Out of scope: single sign-on, OAuth or LDAP; per-user provider keys, quotas, privacy zones
-or usage accounting; an audit log; TLS inside Refact; confining agents or tools per user;
+or usage accounting; an audit log; confining agents or tools per user;
 IDE plugins connecting to Refact on another machine.
 
 ## Verification procedures

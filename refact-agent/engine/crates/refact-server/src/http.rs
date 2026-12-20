@@ -9,12 +9,14 @@ use std::sync::Arc;
 use axum::Extension;
 use hyper::Server;
 use mdns_sd::{ServiceDaemon, ServiceInfo};
+use serde::{Deserialize, Serialize};
 use tokio::task::JoinHandle;
 use tracing::{error, info};
 
 use crate::global_context::GlobalContext;
 use crate::http::routers::make_refact_http_server;
 
+pub mod https;
 pub mod routers;
 
 // Core keeps the router assembly and the helpers it shares with these handlers.
@@ -105,6 +107,7 @@ pub fn local_mdns_browser_host() -> String {
 fn sanitize_mdns_label(value: &str) -> String {
     value
         .chars()
+        .take(63)
         .map(|ch| {
             if ch.is_ascii_alphanumeric() || ch == '-' {
                 ch.to_ascii_lowercase()
@@ -137,19 +140,44 @@ impl MdnsRegistration {
     }
 }
 
-pub(crate) fn should_advertise_mdns(cmdline: &crate::global_context::CommandLine) -> bool {
-    cmdline.daemon_endpoint.is_empty()
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MdnsConfig {
+    pub enabled: Option<bool>,
 }
 
-fn start_mdns_advertisement(port: u16, app_searchable_id: String) -> Option<MdnsRegistration> {
-    let daemon = match ServiceDaemon::new() {
-        Ok(daemon) => daemon,
-        Err(error) => {
-            tracing::warn!("mDNS service daemon did not start: {}", error);
-            return None;
-        }
-    };
+#[derive(Default, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+struct StandaloneConfig {
+    bind: Option<IpAddr>,
+    https: https::HttpsConfig,
+    mdns: MdnsConfig,
+}
 
+impl StandaloneConfig {
+    async fn load(gcx: &GlobalContext) -> Result<Self, String> {
+        if !is_standalone(&gcx.cmdline) {
+            return Ok(Self::default());
+        }
+        let path = gcx.config_dir.join("server.yaml");
+        match tokio::fs::read_to_string(&path).await {
+            Ok(data) => {
+                serde_yaml::from_str(&data).map_err(|e| format!("parse {}: {e}", path.display()))
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(Self::default()),
+            Err(e) => Err(format!("read {}: {e}", path.display())),
+        }
+    }
+}
+
+fn is_standalone(cmdline: &crate::global_context::CommandLine) -> bool {
+    cmdline.daemon_endpoint.is_empty() && cmdline.project_id.is_empty()
+}
+
+fn mdns_service_info(
+    https: https::HttpsConfig,
+    port: u16,
+    app_searchable_id: String,
+) -> mdns_sd::Result<ServiceInfo> {
     let host_name = local_mdns_host_name();
     let instance_name = format!(
         "Refact on {}",
@@ -159,15 +187,35 @@ fn start_mdns_advertisement(port: u16, app_searchable_id: String) -> Option<Mdns
     properties.insert("app".to_string(), "refact".to_string());
     properties.insert("path".to_string(), "/".to_string());
     properties.insert("id".to_string(), app_searchable_id);
+    properties.insert("scheme".to_string(), https.transport().scheme().to_string());
+    if https.enabled {
+        properties.insert("auth".to_string(), "required".to_string());
+    }
 
-    let service_info = match ServiceInfo::new(
+    ServiceInfo::new(
         MDNS_SERVICE_TYPE,
         &instance_name,
         &host_name,
         "",
-        port,
+        https.public_port(port),
         Some(properties),
-    ) {
+    )
+}
+
+fn start_mdns_advertisement(
+    https: https::HttpsConfig,
+    port: u16,
+    app_searchable_id: String,
+) -> Option<MdnsRegistration> {
+    let daemon = match ServiceDaemon::new() {
+        Ok(daemon) => daemon,
+        Err(error) => {
+            tracing::warn!("mDNS service daemon did not start: {}", error);
+            return None;
+        }
+    };
+
+    let service_info = match mdns_service_info(https, port, app_searchable_id) {
         Ok(service_info) => service_info.enable_addr_auto(),
         Err(error) => {
             tracing::warn!("mDNS service info was invalid: {}", error);
@@ -184,10 +232,8 @@ fn start_mdns_advertisement(port: u16, app_searchable_id: String) -> Option<Mdns
     }
 
     info!(
-        "mDNS advertising Refact GUI as http://{}:{}/ ({})",
-        local_mdns_browser_host(),
-        port,
-        fullname
+        "mDNS advertising Refact GUI as {}/ ({fullname})",
+        https.mdns_origin(port)
     );
     Some(MdnsRegistration {
         daemon,
@@ -209,7 +255,13 @@ pub(crate) fn start_server(
     };
     let app_searchable_id = gcx.app_searchable_id.lock().unwrap().clone();
     tokio::spawn(async move {
-        let addr = resolve_http_bind_addr(http_host.as_deref(), is_inside_container, port)?;
+        let mut config = StandaloneConfig::load(&gcx).await?;
+        let requested = resolve_http_bind_addr(http_host.as_deref(), is_inside_container, port)?;
+        let mut public_ip = requested.ip();
+        if config.https.enabled && http_host.is_none() {
+            public_ip = config.bind.unwrap_or(public_ip);
+        }
+        let addr = SocketAddr::new(config.https.http_ip(public_ip), port);
         if !addr.ip().is_loopback() {
             tracing::warn!(
                 "HTTP server is listening on non-loopback address {}; local Refact APIs are reachable from the network if firewall rules allow it",
@@ -225,17 +277,33 @@ pub(crate) fn start_server(
                 let addr = builder.local_addr();
                 let port = addr.port();
                 info!("HTTP server listening on {}", addr);
-                let mdns = if should_advertise_mdns(&gcx.cmdline) {
-                    start_mdns_advertisement(port, app_searchable_id.clone())
+                let app_state = crate::app_state::AppState::from_gcx(gcx.clone()).await;
+                let tls = config
+                    .https
+                    .bind(public_ip, &gcx.config_dir, Some(app_state.clone()))
+                    .await?;
+                let mdns = if is_standalone(&gcx.cmdline)
+                    && config.mdns.enabled.unwrap_or(true)
+                    && (!config.https.enabled || !public_ip.is_loopback())
+                {
+                    start_mdns_advertisement(config.https, port, app_searchable_id)
                 } else {
                     None
                 };
-                let app_state = crate::app_state::AppState::from_gcx(gcx.clone()).await;
-                let gui_origins = gui_public_origin_candidates(port);
+                let gui_origins = config.https.candidates(public_ip, port);
                 let router = make_refact_http_server(app_state).layer(Extension(gui_origins));
                 if foreground_workspace {
                     println!("Refact is running in the foreground. Press Ctrl-C to stop.");
-                    println!("UI: http://{addr}/");
+                    if config.https.enabled {
+                        println!("UI: {}/", config.https.browser_origin(public_ip, port));
+                        println!(
+                            "Owner: refact (password file: {})",
+                            gcx.config_dir.join("tls/owner-password").display()
+                        );
+                        println!("Local CA: http://{addr}/refact-ca.crt");
+                    } else {
+                        println!("UI: http://{addr}/");
+                    }
                     std::io::stdout()
                         .flush()
                         .map_err(|error| format!("print UI address: {error}"))?;
@@ -275,14 +343,10 @@ pub(crate) fn start_server(
                                 )
                             })
                     });
-                let server = builder
-                    .serve(router.into_make_service_with_connect_info::<SocketAddr>())
-                    .with_graceful_shutdown(async move {
-                        let _ = listener_stopped.await;
-                    });
-                let resp = server
-                    .await
-                    .map_err(|e| format!("HTTP server error: {}", e));
+                let resp = https::serve(builder, tls, router, async move {
+                    let _ = listener_stopped.await;
+                })
+                .await;
                 if let Err(e) = resp {
                     error!("server error: {}", e);
                     shutdown.abort();

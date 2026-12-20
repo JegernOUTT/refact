@@ -1,6 +1,7 @@
 use std::net::{IpAddr, SocketAddr};
 use std::sync::Arc;
 
+use refact_lsp::host::auth_tokens::browser_origin::TrustedTransport;
 use refact_lsp::http::multiuser::{resolve, RequestIdentity};
 use refact_runtime_api::caller::{Caller, MultiUserMode};
 
@@ -11,7 +12,7 @@ use axum::http::{header, HeaderMap, Method, Request, StatusCode};
 use axum::middleware::Next;
 use axum::response::{IntoResponse, Response};
 use axum::Json;
-use base64::Engine;
+use refact_lsp::host::auth_tokens::basic_auth_matches;
 use serde_json::json;
 
 use crate::daemon::config::DaemonConfig;
@@ -145,35 +146,6 @@ fn loopback_trust_allowed<B>(req: &Request<B>) -> bool {
         None => true,
         Some(origin) if origin.eq_ignore_ascii_case("null") => false,
         Some(origin) => origin_allowed_for_loopback_or_ide(origin),
-    }
-}
-
-fn basic_credentials_from_headers(headers: &HeaderMap) -> Option<(String, String)> {
-    if has_multiple_authorization_headers(headers) {
-        return None;
-    }
-    let value = headers
-        .get(header::AUTHORIZATION)
-        .and_then(|value| value.to_str().ok())?
-        .trim();
-    let mut parts = value.splitn(2, |ch: char| ch.is_ascii_whitespace());
-    let scheme = parts.next()?;
-    if !scheme.eq_ignore_ascii_case("Basic") {
-        return None;
-    }
-    let encoded = parts.next()?.trim();
-    let decoded = base64::prelude::BASE64_STANDARD.decode(encoded).ok()?;
-    let decoded = String::from_utf8(decoded).ok()?;
-    let (username, password) = decoded.split_once(':')?;
-    Some((username.to_string(), password.to_string()))
-}
-
-fn basic_auth_matches(req_headers: &HeaderMap, expected_user: &str, expected_pass: &str) -> bool {
-    match basic_credentials_from_headers(req_headers) {
-        Some((username, password)) => {
-            token_matches(&username, expected_user) && token_matches(&password, expected_pass)
-        }
-        None => false,
     }
 }
 
@@ -755,8 +727,10 @@ where
     };
     let enabled = identity.mode == MultiUserMode::On;
     let bus = bus_project(req.uri().path());
+    let scheme = TrustedTransport::of(&req);
     if !enabled {
-        let local = loopback_trust_allowed(&req);
+        let local = loopback_trust_allowed(&req)
+            && (scheme == TrustedTransport::Http || identity.is_host_owner());
         // A running network listener can outlive the account file or a CLI mode change.
         if !state.listener_ip.is_loopback()
             && !daemon_lan_auth_ok(&state.config)
@@ -780,11 +754,34 @@ where
         policy.token = state.auth_token.clone();
     }
     let path = req.uri().path();
+    if scheme == TrustedTransport::Https
+        && req.method() == Method::GET
+        && path == "/"
+        && req.uri().query() == Some("owner")
+        && !legacy
+        && policy.basic_credentials().is_some()
+    {
+        return unauthorized_basic();
+    }
+    if matches!(
+        multiuser::api_path(path),
+        Some("voice/call/subscribe" | "voice/call/reply")
+    ) && !identity.is_host_owner()
+    {
+        return multiuser::refusal(StatusCode::FORBIDDEN);
+    }
     let changed = multiuser::access_mutation(path, req.method());
     let private = enabled && !is_static_asset_path(path) && bus.is_none();
     let form_page = matches!(path, "/" | "/picker") || is_project_index_path(path);
-    if let Err(status) =
-        multiuser::authorize(&state, &mut identity, path, req.method(), req.headers()).await
+    if let Err(status) = multiuser::authorize(
+        &state,
+        &mut identity,
+        path,
+        req.method(),
+        req.headers(),
+        scheme,
+    )
+    .await
     {
         return multiuser::refusal(status);
     }

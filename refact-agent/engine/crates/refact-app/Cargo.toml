@@ -107,7 +107,6 @@ flate2.workspace = true
 futures.workspace = true
 hex.workspace = true
 hmac = "0.13"
-hostname = "0.4"
 hyper.workspace = true
 libc.workspace = true
 mdns-sd = "0.20.0"

@@ -83,14 +83,13 @@ export function DaemonSection() {
 
   const reachableUrls = useMemo(() => {
     if (!settings || !form?.lan_enabled) return [];
+    if (settings.urls.https) return [settings.urls.https];
     return [settings.urls.mdns, settings.urls.loopback].filter(
       (url, index, urls) => url.trim() && urls.indexOf(url) === index,
     );
   }, [form?.lan_enabled, settings]);
 
-  const qrUrl = settings
-    ? settings.urls.mdns.trim() || settings.urls.loopback.trim()
-    : "";
+  const qrUrl = reachableUrls[0];
 
   function hasLanCredentials(next: DaemonSettingsForm): boolean {
     return (

@@ -9,7 +9,10 @@ use axum::response::Response;
 
 use crate::app_state::AppState;
 use crate::host::{
-    auth_tokens::{origin_is_trusted_ide_webview, token_matches},
+    auth_tokens::{
+        browser_origin::{ListenerAddr, TrustedTransport},
+        origin_is_trusted_ide_webview, token_matches,
+    },
     worker_forward::{worker_forward_token_from_env, WORKER_FORWARD_HEADER},
 };
 
@@ -19,39 +22,44 @@ const FETCH_SITE: &str = "sec-fetch-site";
 struct Caller<'a> {
     peer: Option<SocketAddr>,
     bind_loopback: bool,
+    transport: TrustedTransport,
     forward_token: Option<&'a str>,
 }
 
 pub(crate) fn check_request(app: &AppState, parts: &Parts) -> Result<(), Response> {
-    check(
-        app,
-        &parts.headers,
-        parts
-            .extensions
-            .get::<ConnectInfo<SocketAddr>>()
-            .map(|peer| peer.0),
-        &parts.method,
-    )
+    check(app, &parts.headers, &parts.extensions, &parts.method)
 }
 
 fn check(
     app: &AppState,
     headers: &HeaderMap,
-    peer: Option<SocketAddr>,
+    extensions: &axum::http::Extensions,
     method: &Method,
 ) -> Result<(), Response> {
+    let peer = extensions
+        .get::<ConnectInfo<SocketAddr>>()
+        .map(|peer| peer.0);
     let args = &app.gcx.cmdline;
-    let bind_loopback = crate::http::resolve_http_bind_addr(
-        args.http_host.as_deref(),
-        args.inside_container,
-        args.http_port,
-    )
-    .map_or(true, |addr| addr.ip().is_loopback());
+    let bind_loopback = extensions
+        .get::<ListenerAddr>()
+        .map(|addr| addr.0.ip().is_loopback())
+        .unwrap_or_else(|| {
+            crate::http::resolve_http_bind_addr(
+                args.http_host.as_deref(),
+                args.inside_container,
+                args.http_port,
+            )
+            .map_or(true, |addr| addr.ip().is_loopback())
+        });
     require_trusted_caller(
         headers,
         Caller {
             peer,
             bind_loopback,
+            transport: extensions
+                .get::<TrustedTransport>()
+                .copied()
+                .unwrap_or(TrustedTransport::Http),
             forward_token: worker_forward_token_from_env(),
         },
         !matches!(*method, Method::GET | Method::HEAD | Method::OPTIONS),
@@ -68,11 +76,12 @@ pub(in crate::http::routers::v1) async fn layer<B>(
     request: Request<B>,
     next: Next<B>,
 ) -> Response {
-    let peer = request
-        .extensions()
-        .get::<ConnectInfo<SocketAddr>>()
-        .map(|peer| peer.0);
-    match check(&app, request.headers(), peer, request.method()) {
+    match check(
+        &app,
+        request.headers(),
+        request.extensions(),
+        request.method(),
+    ) {
         Ok(()) => next.run(request).await,
         Err(response) => response,
     }
@@ -118,7 +127,7 @@ fn require_trusted_caller(
             .ok_or("Untrusted browser request Host");
     }
     let canonical = url::Url::parse(origin).ok().is_some_and(|url| {
-        (url.scheme() == "http" || forwarded && url.scheme() == "https")
+        (url.scheme() == caller.transport.scheme() || forwarded && url.scheme() == "https")
             && url.origin().ascii_serialization() == origin
     });
     if !same_origin_site
@@ -210,6 +219,7 @@ mod tests {
         let caller = Caller {
             peer: Some("127.0.0.1:41213".parse().unwrap()),
             bind_loopback: true,
+            transport: TrustedTransport::Http,
             forward_token: Some("private-marker"),
         };
         let mut r01 = headers("evil.example:8001", None, None);
@@ -286,6 +296,7 @@ mod tests {
         let direct = Caller {
             peer: loopback,
             bind_loopback: true,
+            transport: TrustedTransport::Http,
             forward_token: Some("private-marker"),
         };
         let lan_bind = Caller {
@@ -296,11 +307,33 @@ mod tests {
             peer: Some("192.0.2.1:41213".parse().unwrap()),
             ..direct
         };
+        let tls = Caller {
+            transport: TrustedTransport::Https,
+            ..lan_bind
+        };
         let lan = "devbox.lan:8001";
         let gui = "127.0.0.1:8001";
         for (mut headers, caller, supplied, allowed) in [
             (HeaderMap::new(), direct, None, true),
             (HeaderMap::new(), remote, None, true),
+            (
+                headers(lan, Some("https://devbox.lan:8001"), Some("same-origin")),
+                tls,
+                None,
+                true,
+            ),
+            (
+                headers(lan, Some("http://devbox.lan:8001"), Some("same-origin")),
+                tls,
+                None,
+                false,
+            ),
+            (
+                headers(lan, Some("https://devbox.lan:8001"), Some("same-origin")),
+                lan_bind,
+                None,
+                false,
+            ),
             (
                 headers(gui, Some("http://127.0.0.1:8001"), Some("same-origin")),
                 direct,

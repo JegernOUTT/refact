@@ -150,6 +150,19 @@ describe("EngineStatusChip", () => {
     });
   });
 
+  it("opens the secure project link even when only loopback TLS is available", async () => {
+    const url = "https://127.0.0.1:8443/p/demo";
+    vi.stubGlobal("__REFACT_ENGINE_ORIGIN_CANDIDATES__", [`${url}/`]);
+    mockIndexing();
+    const open = vi.spyOn(window, "open").mockReturnValue(null);
+    const view = renderChip();
+    await view.user.click(
+      screen.getByRole("button", { name: "Engine status" }),
+    );
+    await view.user.click(await screen.findByLabelText(`Engine URL ${url}`));
+    expect(open).toHaveBeenCalledWith(url, "_blank", "noopener,noreferrer");
+  });
+
   it("opens the engine URL externally instead of navigating", async () => {
     window.__REFACT_ENGINE_ORIGIN_CANDIDATES__ = [];
     mockIndexing();

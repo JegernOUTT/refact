@@ -21,7 +21,7 @@ use refact_lsp::http::routers::gui::{
     asset_response, embedded_asset_response, html_response, missing_gui_index_html, text_response,
     ChatGuiAsset, ASSET_PREFIX, INDEX_PATH,
 };
-use refact_server::http::{gui_public_origin_candidates, GuiPublicOriginCandidates};
+use refact_server::http::GuiPublicOriginCandidates;
 
 const PICKER_TEMPLATE: &str = include_str!("web_picker.html");
 const DAEMON_GUI_BOOTSTRAP_SENTINEL: &str = "__REFACT_DAEMON_PROJECT_API_PREFIX__";
@@ -85,6 +85,7 @@ pub(crate) async fn handle_dashboard_index(
     if super::multiuser::is_member(&identity) {
         return axum::response::Redirect::to("/picker").into_response();
     }
+    let candidates = daemon_origin_candidates(&state, port, None);
     let data = if identity.caller == Caller::Unauthenticated {
         None
     } else {
@@ -93,7 +94,7 @@ pub(crate) async fn handle_dashboard_index(
     match ChatGuiAsset::get(INDEX_PATH) {
         Some(asset) => asset_response(
             INDEX_PATH,
-            dashboard_gui_index_body(asset.data, data.as_ref(), port),
+            dashboard_gui_index_body(asset.data, data.as_ref(), candidates),
             StatusCode::OK,
         ),
         None => html_response(
@@ -135,7 +136,11 @@ pub(crate) async fn handle_project_gui_index(
 
     match ChatGuiAsset::get(INDEX_PATH) {
         Some(asset) => {
-            let body = project_gui_index_body(asset.data, &project_id, port);
+            let body = project_gui_index_body(
+                asset.data,
+                &project_id,
+                daemon_origin_candidates(&state, port, Some(&project_id)),
+            );
             let mut response = asset_response(INDEX_PATH, body, StatusCode::OK);
             if let Some(cookie) = state.auth_token.as_deref().and_then(|expected| {
                 crate::daemon::auth::project_cookie_from_headers(&headers, &project_id, expected)
@@ -445,9 +450,8 @@ fn picker_rows_html(projects: &[PickerProject]) -> String {
 fn project_gui_index_body(
     body: Cow<'static, [u8]>,
     project_id: &str,
-    port: u16,
+    candidates: GuiPublicOriginCandidates,
 ) -> Cow<'static, [u8]> {
-    let candidates = daemon_origin_candidates(port, project_id);
     let body = refact_lsp::http::routers::gui::inject_gui_origin_candidates(body, &candidates);
     let Ok(html) = std::str::from_utf8(body.as_ref()) else {
         return body;
@@ -459,9 +463,8 @@ fn project_gui_index_body(
 fn dashboard_gui_index_body(
     body: Cow<'static, [u8]>,
     data: Option<&PickerData>,
-    port: u16,
+    candidates: GuiPublicOriginCandidates,
 ) -> Cow<'static, [u8]> {
-    let candidates = daemon_root_origin_candidates(port);
     let body = refact_lsp::http::routers::gui::inject_gui_origin_candidates(body, &candidates);
     let Ok(html) = std::str::from_utf8(body.as_ref()) else {
         return body;
@@ -657,31 +660,24 @@ fn insert_body_html(html: &str, body_html: &str) -> String {
     format!("{}\n{}", html, body_html)
 }
 
-fn daemon_root_origin_candidates(port: u16) -> GuiPublicOriginCandidates {
-    let mut origins = vec![format!("http://127.0.0.1:{port}")];
-    for origin in gui_public_origin_candidates(port).origins {
-        if !origins.contains(&origin) {
-            origins.push(origin);
+fn daemon_origin_candidates(
+    state: &DaemonState,
+    port: u16,
+    project_id: Option<&str>,
+) -> GuiPublicOriginCandidates {
+    let mut candidates = state.config.https.candidates(state.listener_ip, port);
+    if !state.config.https.enabled {
+        candidates
+            .origins
+            .insert(0, format!("http://127.0.0.1:{port}"));
+    }
+    if let Some(id) = project_id {
+        let prefix = project_api_prefix(id);
+        for origin in &mut candidates.origins {
+            origin.push_str(&prefix);
         }
     }
-    GuiPublicOriginCandidates {
-        origins,
-    }
-}
-
-fn daemon_origin_candidates(port: u16, project_id: &str) -> GuiPublicOriginCandidates {
-    let prefix = project_api_prefix(project_id);
-    let mut origins = Vec::new();
-    origins.push(format!("http://127.0.0.1:{port}{prefix}"));
-    for origin in gui_public_origin_candidates(port).origins {
-        let candidate = format!("{}{prefix}", origin.trim_end_matches('/'));
-        if !origins.contains(&candidate) {
-            origins.push(candidate);
-        }
-    }
-    GuiPublicOriginCandidates {
-        origins,
-    }
+    candidates
 }
 
 fn unknown_project_html(project_id: &str) -> String {

@@ -1039,6 +1039,7 @@ mod tests {
             pid: 1,
             port,
             bind: "127.0.0.1".to_string(),
+            https_bind: None,
             version: refact_lsp::version::VERSION.to_string(),
             executable_sha256: None,
             launch_nonce: None,
@@ -1048,6 +1049,7 @@ mod tests {
             urls: crate::daemon::state::DaemonUrls {
                 loopback: format!("http://127.0.0.1:{port}"),
                 mdns: String::new(),
+                https: None,
             },
         }
     }

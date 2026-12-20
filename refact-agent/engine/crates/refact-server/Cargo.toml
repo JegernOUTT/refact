@@ -61,6 +61,7 @@ parking_lot = { version = "0.12.1", features = ["arc_lock", "send_guard", "serde
 process-wrap.workspace = true
 rayon = "1.8.0"
 regex.workspace = true
+rcgen = { version = "0.14.12", default-features = false, features = ["aws_lc_rs", "zeroize", "x509-parser"] }
 reqwest.workspace = true
 rust-embed.workspace = true
 serde.workspace = true
@@ -72,8 +73,11 @@ shell-words.workspace = true
 strsim = "0.11.1"
 tempfile.workspace = true
 tokenizers.workspace = true
+time = "0.3"
 tokio.workspace = true
+tokio-rustls = { version = "0.26", default-features = false, features = ["aws_lc_rs", "tls12"] }
 tokio-util = { version = "0.7.12", features = ["compat", "rt"] }
+tower = "0.4"
 tower-lsp = "0.20"
 tower-http = { version = "0.4.0", features = ["cors"] }
 tracing.workspace = true
@@ -82,6 +86,7 @@ tracing-subscriber = { version = "0.3", features = ["env-filter", "json"] }
 url.workspace = true
 uuid.workspace = true
 which.workspace = true
+x509-parser = { version = "0.18", features = ["verify-aws"] }
 zip.workspace = true
 
 [target.'cfg(windows)'.dependencies]

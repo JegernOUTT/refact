@@ -5,6 +5,9 @@ use url::Url;
 
 use super::origin_is_trusted_ide_webview;
 
+#[derive(Clone, Copy)]
+pub struct ListenerAddr(pub std::net::SocketAddr);
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum TrustedTransport {
     Http,
@@ -12,7 +15,15 @@ pub enum TrustedTransport {
 }
 
 impl TrustedTransport {
-    fn scheme(self) -> &'static str {
+    pub fn of<B>(request: &axum::http::Request<B>) -> Self {
+        request
+            .extensions()
+            .get::<Self>()
+            .copied()
+            .unwrap_or(Self::Http)
+    }
+
+    pub fn scheme(self) -> &'static str {
         match self {
             TrustedTransport::Http => "http",
             TrustedTransport::Https => "https",

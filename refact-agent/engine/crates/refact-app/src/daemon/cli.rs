@@ -1405,11 +1405,14 @@ async fn run_background(json_output: bool, out: &mut dyn Write) -> Result<i32, C
         .get("project_id")
         .and_then(Value::as_str)
         .ok_or_else(|| CliError::runtime("daemon project open response missing project_id"))?;
-    let url = project_ui_url(
-        &super::chat_client::daemon_base_url(&daemon),
-        project_id,
-        daemon.auth_token.as_deref(),
-    );
+    let url = match daemon.https_url() {
+        Some(base) => project_ui_url(base, project_id, None),
+        None => project_ui_url(
+            &super::chat_client::daemon_base_url(&daemon),
+            project_id,
+            daemon.auth_token.as_deref(),
+        ),
+    };
     if json_output {
         print_json(
             out,
@@ -2027,7 +2030,7 @@ async fn run_set_host(
                 .map_err(|e| CliError::runtime(e.to_string()))?
             {
                 if (info.pid != daemon.pid || info.started_at_ms != daemon.started_at_ms)
-                    && info.bind.parse::<std::net::IpAddr>().ok() == Some(host)
+                    && info.public_ip().ok() == Some(host)
                     && client::ping_daemon(&info).await.is_alive()
                 {
                     break info;
@@ -2065,7 +2068,10 @@ fn write_status_report(
     json_output: bool,
     failures: &[String],
 ) -> Result<(), CliError> {
-    let base = super::chat_client::daemon_base_url(info);
+    let base = info
+        .https_url()
+        .map(str::to_owned)
+        .unwrap_or_else(|| super::chat_client::daemon_base_url(info));
     let mdns = (!info.urls.mdns.is_empty()).then_some(info.urls.mdns.as_str());
     let selected =
         super::engine_update::selected(&super::paths::daemon_dir()).map_err(CliError::runtime)?;
@@ -3522,6 +3528,7 @@ mod tests {
             pid: 1,
             port,
             bind: "127.0.0.1".to_string(),
+            https_bind: None,
             version: refact_lsp::version::VERSION.to_string(),
             executable_sha256: None,
             launch_nonce: None,
@@ -3531,6 +3538,7 @@ mod tests {
             urls: crate::daemon::state::DaemonUrls {
                 loopback: format!("http://127.0.0.1:{port}"),
                 mdns: String::new(),
+                https: None,
             },
         }
     }
@@ -3667,6 +3675,59 @@ mod tests {
         let info = wait_for_daemon_info(&daemon_json).await;
         wait_for_daemon_ready(&info).await;
         (info, task)
+    }
+
+    #[tokio::test]
+    #[serial_test::serial(daemon)]
+    async fn https_host_changes_reject_uncovered_addresses_and_preserve_dynamic_port() {
+        use crate::daemon::{config, paths, run_test_daemon, RuntimePaths};
+        let cache = tempfile::tempdir().unwrap();
+        let config_dir = tempfile::tempdir().unwrap();
+        let _guard = EnvGuard::set_basic(cache.path(), config_dir.path());
+        let path = paths::daemon_config_path();
+        assert_eq!(path, cache.path().join("daemon/daemon.yaml"));
+        let mut config = config::DaemonConfig::default();
+        config.port = 0;
+        config.https.enabled = true;
+        config.https.port = 0;
+        config.auth.enabled = true;
+        config.auth.token = Some("test-only".into());
+        config::save_to_path(&config, &path).await.unwrap();
+        let before = std::fs::read(&path).unwrap();
+        let task = tokio_util::task::AbortOnDropHandle::new(tokio::spawn(run_test_daemon(
+            config.clone(),
+            RuntimePaths::in_dir(&paths::daemon_dir()),
+        )));
+        let info = wait_for_daemon_info(&paths::daemon_json_path()).await;
+        assert_ne!(info.https_bind.unwrap().port(), 0);
+        for host in ["127.0.0.2", "::ffff:127.0.0.1", "::ffff:127.0.0.2"] {
+            let result =
+                client::post_json::<_, Value>(&info, "/daemon/v1/host", &json!({"host":host}))
+                    .await;
+            assert!(
+                matches!(result, Err(DaemonClientError::Status {status:400, ref body}) if body.contains("HTTPS")),
+                "{host}: {result:?}"
+            );
+            assert_eq!(std::fs::read(&path).unwrap(), before);
+            assert!(client::ping_daemon(&info).await.is_alive());
+        }
+        let saved: Value = client::post_json(
+            &info,
+            "/daemon/v1/settings",
+            &json!({"lan_enabled":false,"mdns_enabled":false,"auth_enabled":true}),
+        )
+        .await
+        .unwrap();
+        assert_eq!(saved["restarting"], true);
+        assert_eq!(
+            tokio::time::timeout(Duration::from_secs(10), task)
+                .await
+                .unwrap()
+                .unwrap(),
+            0
+        );
+        config.mdns.enabled = Some(false);
+        assert_eq!(config::load_from_path(&path).await.unwrap(), config);
     }
 
     async fn shutdown_test_daemon(

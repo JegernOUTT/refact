@@ -34,6 +34,40 @@ pub fn token_matches(provided: &str, expected: &str) -> bool {
     diff == 0
 }
 
+fn basic_credentials_from_headers(headers: &HeaderMap) -> Option<(String, String)> {
+    if has_multiple_authorization_headers(headers) {
+        return None;
+    }
+    let value = headers
+        .get(header::AUTHORIZATION)
+        .and_then(|value| value.to_str().ok())?
+        .trim();
+    let mut parts = value.splitn(2, |ch: char| ch.is_ascii_whitespace());
+    let scheme = parts.next()?;
+    if !scheme.eq_ignore_ascii_case("Basic") {
+        return None;
+    }
+    let encoded = parts.next()?.trim();
+    use base64::Engine;
+    let decoded = base64::prelude::BASE64_STANDARD.decode(encoded).ok()?;
+    let decoded = String::from_utf8(decoded).ok()?;
+    let (username, password) = decoded.split_once(':')?;
+    Some((username.to_string(), password.to_string()))
+}
+
+pub fn basic_auth_matches(
+    req_headers: &HeaderMap,
+    expected_user: &str,
+    expected_pass: &str,
+) -> bool {
+    match basic_credentials_from_headers(req_headers) {
+        Some((username, password)) => {
+            token_matches(&username, expected_user) && token_matches(&password, expected_pass)
+        }
+        None => false,
+    }
+}
+
 pub fn bearer_token_from_headers(headers: &HeaderMap) -> Option<&str> {
     if has_multiple_authorization_headers(headers) {
         return None;

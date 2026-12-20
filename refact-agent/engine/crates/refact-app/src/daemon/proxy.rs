@@ -161,6 +161,12 @@ async fn proxy_to_worker(
     let Some(identity) = request.extensions().get::<RequestIdentity>() else {
         return json_response(StatusCode::FORBIDDEN, json!({"code": "forbidden"}));
     };
+    if matches!(path, "/v1/voice/call/subscribe" | "/v1/voice/call/reply")
+        && !(identity.is_host_owner()
+            && refact_lsp::http::multiuser::voice_origin_allowed(&request))
+    {
+        return json_response(StatusCode::FORBIDDEN, json!({"code":"forbidden"}));
+    }
     let enabled = identity.mode == MultiUserMode::On;
     if path == "/v1/access/check"
         || (path != worker_path && (enabled || path.starts_with("/v1/auth/")))
@@ -1930,6 +1936,96 @@ mod tests {
                 assert!(state.supervisor.worker_info(&entry.id).await.is_none());
             }
         }
+    }
+
+    #[tokio::test]
+    async fn https_voice_proxy_only_forwards_a_verified_owner_to_the_http_worker() {
+        use axum::{extract::ConnectInfo, routing::post, Router};
+        use refact_lsp::host::auth_tokens::browser_origin::TrustedTransport;
+        use std::net::SocketAddr;
+        let dir = tempdir().unwrap();
+        let root = dir.path().join("project");
+        std::fs::create_dir_all(&root).unwrap();
+        let mut config = DaemonConfig::default();
+        config.auth.enabled = true;
+        config.auth.token = Some("fixture-token".into());
+        config.https.enabled = true;
+        let state = DaemonState::new_with_daemon_dir(
+            config,
+            EventBus::new(dir.path().join("events.jsonl")),
+            Some("fixture-token".into()),
+            dir.path().join("daemon"),
+            8488,
+        );
+        let entry = state.projects.write().await.open(root).await.unwrap();
+        let router = crate::daemon::server::make_router(state.clone(), 8488);
+        let call = |suffix: &str| {
+            Request::post(format!("/p/{}/v1/{suffix}", entry.id))
+                .extension(ConnectInfo("192.0.2.5:4321".parse::<SocketAddr>().unwrap()))
+                .header("host", "fixture.local:8443")
+                .header("origin", "https://fixture.local:8443")
+                .header("authorization", "Bearer fixture-token")
+        };
+        for path in [
+            "voice/call/subscribe",
+            "voice/call/reply",
+            "other/%2e%2e/voice/call/reply",
+        ] {
+            for (origin, spoofed) in [
+                ("http://fixture.local:8443", false),
+                ("https://fixture.local:8443", false),
+                ("https://fixture.local:8443", true),
+            ] {
+                let mut req = call(path).body(Body::empty()).unwrap();
+                req.headers_mut()
+                    .insert("origin", HeaderValue::from_static(origin));
+                if spoofed {
+                    req.headers_mut()
+                        .insert("x-forwarded-proto", HeaderValue::from_static("https"));
+                }
+                let response = router.clone().oneshot(req).await.unwrap();
+                assert_eq!(response.status(), StatusCode::FORBIDDEN);
+                assert!(state.supervisor.worker_info(&entry.id).await.is_none());
+            }
+        }
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        state
+            .supervisor
+            .set_test_worker_info(&entry.id, 91, WorkerState::Ready, &entry.id)
+            .await;
+        state
+            .supervisor
+            .set_test_worker_http_port(&entry.id, listener.local_addr().unwrap().port())
+            .await;
+        let info = state.supervisor.worker_info(&entry.id).await.unwrap();
+        let marker = state.supervisor.worker_forward_token(&info).await.unwrap();
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        let capture = move |headers: HeaderMap| async move {
+            tx.send(headers).unwrap();
+            StatusCode::NO_CONTENT
+        };
+        let worker = Router::new().route("/v1/voice/call/reply", post(capture));
+        let _worker = tokio_util::task::AbortOnDropHandle::new(tokio::spawn(
+            axum::Server::from_tcp(listener)
+                .unwrap()
+                .serve(worker.into_make_service()),
+        ));
+        let req = call("voice/call/reply")
+            .extension(TrustedTransport::Https)
+            .header(CALLER_HEADER, "anonymous")
+            .header(WORKER_FORWARD_HEADER, "forged")
+            .body(Body::empty())
+            .unwrap();
+        let response = tokio::time::timeout(Duration::from_secs(5), router.oneshot(req))
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::NO_CONTENT);
+        let headers = rx.try_recv().unwrap();
+        assert_eq!(headers[CALLER_HEADER], "owner");
+        assert_eq!(headers[WORKER_FORWARD_HEADER], marker.as_str());
+        assert_eq!(headers[PROJECT_HEADER], entry.id.as_str());
+        assert_eq!(headers["authorization"], "Bearer fixture-token");
     }
 
     #[test]

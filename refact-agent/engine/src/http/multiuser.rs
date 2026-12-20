@@ -278,12 +278,8 @@ fn http_origin(value: &str) -> Origin {
     }
 }
 
-fn direct_owner(
-    peer: Option<SocketAddr>,
-    headers: &HeaderMap,
-    verified_daemon_owner: bool,
-) -> bool {
-    let forwarded = headers.keys().any(|name| {
+fn has_forwarding_headers(headers: &HeaderMap) -> bool {
+    headers.keys().any(|name| {
         name.as_str().starts_with("x-forwarded")
             || matches!(
                 name.as_str(),
@@ -297,7 +293,15 @@ fn direct_owner(
                     | "x-cluster-client-ip"
                     | "x-original-forwarded-for"
             )
-    });
+    })
+}
+
+fn direct_owner(
+    peer: Option<SocketAddr>,
+    headers: &HeaderMap,
+    verified_daemon_owner: bool,
+) -> bool {
+    let forwarded = has_forwarding_headers(headers);
     let facts = CallerFacts {
         server: if verified_daemon_owner {
             Server::Daemon(DaemonCredential::Verified)
@@ -381,8 +385,78 @@ fn forwarded_caller<'a>(
     single(headers, CALLER_HEADER).map(Some).ok_or(DENIED)
 }
 
+#[derive(Clone, Copy)]
+struct HttpsOwner;
+
+fn owner_challenge() -> Response {
+    (
+        StatusCode::UNAUTHORIZED,
+        [
+            (header::WWW_AUTHENTICATE, r#"Basic realm="Refact""#),
+            (header::CACHE_CONTROL, "no-store"),
+        ],
+    )
+        .into_response()
+}
+
+pub async fn standalone_https(
+    State((app, password)): State<(AppState, Arc<str>)>,
+    mut request: Request<Body>,
+    next: Next<Body>,
+) -> Response {
+    use crate::host::auth_tokens::basic_auth_matches;
+    if TrustedTransport::of(&request) != TrustedTransport::Https
+        || !app.gcx.cmdline.daemon_endpoint.is_empty()
+    {
+        return refusal(DENIED);
+    }
+    if basic_auth_matches(request.headers(), "refact", &password) {
+        request.headers_mut().remove(header::AUTHORIZATION);
+        request.extensions_mut().insert(HttpsOwner);
+    } else if request.headers().contains_key(header::AUTHORIZATION)
+        || (request.uri().path() == "/" && request.uri().query() == Some("owner"))
+    {
+        return owner_challenge();
+    } else if !request.uri().path().starts_with("/v1/") {
+        let accounts = match account_store(&app) {
+            Ok(accounts) => accounts,
+            Err(status) => return refusal(status),
+        };
+        match resolve_session(accounts, request.headers(), false).await {
+            Ok(identity) if identity.mode == MultiUserMode::On => (),
+            Ok(_) => return owner_challenge(),
+            Err(status) => return refusal(status),
+        }
+    }
+    next.run(request).await
+}
+
+pub fn voice_origin_allowed<B>(request: &Request<B>) -> bool {
+    owner_origin_allowed(request, true)
+}
+
+fn owner_origin_allowed<B>(request: &Request<B>, allow_remote_https: bool) -> bool {
+    let peer = request
+        .extensions()
+        .get::<ConnectInfo<SocketAddr>>()
+        .map(|p| p.0);
+    let headers = request.headers();
+    let transport = TrustedTransport::of(request);
+    if direct_owner(peer, headers, false) {
+        return !headers.contains_key(header::ORIGIN)
+            || browser_origin(headers) == Origin::TrustedIde
+            || verify_browser_same_origin(headers, transport).is_ok();
+    }
+    allow_remote_https
+        && peer.is_some()
+        && !has_forwarding_headers(headers)
+        && transport == TrustedTransport::Https
+        && verify_browser_same_origin(headers, transport).is_ok()
+}
+
 async fn identify(
     app: &AppState,
+    https_owner: bool,
     peer: Option<SocketAddr>,
     headers: &HeaderMap,
 ) -> Result<RequestIdentity, StatusCode> {
@@ -409,7 +483,12 @@ async fn identify(
         }
         identity
     } else {
-        resolve(accounts, peer, headers, false).await?
+        resolve_session(
+            accounts,
+            headers,
+            https_owner || direct_owner(peer, headers, false),
+        )
+        .await?
     };
     identity.forwarded = label.is_some();
     identity.disable_allowed =
@@ -503,13 +582,8 @@ async fn authorize(
         if !identity.is_host_owner() {
             return Err(DENIED);
         }
-        // The daemon checked Origin against its public Host before rewriting the worker URL.
-        if !identity.forwarded
-            && request.headers().contains_key(header::ORIGIN)
-            && browser_origin(request.headers()) != Origin::TrustedIde
-        {
-            verify_browser_same_origin(request.headers(), TrustedTransport::Http)
-                .map_err(|_| DENIED)?;
+        if !identity.forwarded && !owner_origin_allowed(request, path.starts_with("/voice/")) {
+            return Err(DENIED);
         }
     }
     if matches!(path, "/workspaces" | "/workspaces/:workspace_id") {
@@ -526,7 +600,7 @@ async fn authorize(
             {
                 TrustedTransport::Https
             } else {
-                TrustedTransport::Http
+                TrustedTransport::of(request)
             };
             verify_browser_same_origin(headers, transport).map_err(|_| DENIED)?;
         }
@@ -576,7 +650,7 @@ async fn authorize(
                 false,
             );
         if !ide_identity && (mutation || request.headers().contains_key(header::ORIGIN)) {
-            verify_browser_same_origin(request.headers(), TrustedTransport::Http)
+            verify_browser_same_origin(request.headers(), TrustedTransport::of(request))
                 .map_err(|_| DENIED)?;
         }
     }
@@ -654,13 +728,18 @@ pub async fn enforce(
         .map(|path| path.as_str())
         .unwrap_or_default();
     let path = path.strip_prefix("/v1").unwrap_or(path).to_owned();
-    let mut identity = match identify(&app, peer, request.headers()).await {
+    let https = TrustedTransport::of(&request) == TrustedTransport::Https;
+    let https_owner = https && request.extensions().get::<HttpsOwner>().is_some();
+    let mut identity = match identify(&app, https_owner, peer, request.headers()).await {
         Ok(identity) => identity,
         Err(DENIED) if path.starts_with("/browser/project/") => {
             return refusal_with_code(DENIED, "untrusted_caller");
         }
         Err(status) => return refusal(status),
     };
+    if https && identity.mode == MultiUserMode::Off && !https_owner {
+        return owner_challenge();
+    }
     if path == "/shared/:code" && matches!(*request.method(), Method::GET | Method::HEAD) {
         identity.caller = Caller::Unauthenticated;
         identity.account = None;

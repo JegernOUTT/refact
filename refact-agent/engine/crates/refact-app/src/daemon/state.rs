@@ -32,6 +32,8 @@ struct StoredWorkerStatus {
 pub struct DaemonUrls {
     pub loopback: String,
     pub mdns: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub https: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -39,6 +41,8 @@ pub struct DaemonInfo {
     pub pid: u32,
     pub port: u16,
     pub bind: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub https_bind: Option<std::net::SocketAddr>,
     pub version: String,
     pub executable_sha256: Option<String>,
     pub auth_token: Option<String>,
@@ -47,6 +51,20 @@ pub struct DaemonInfo {
     pub started_at_ms: u64,
     pub hostname_local: String,
     pub urls: DaemonUrls,
+}
+
+impl DaemonInfo {
+    pub(super) fn public_ip(&self) -> Result<std::net::IpAddr, std::net::AddrParseError> {
+        self.https_bind
+            .map_or_else(|| self.bind.parse(), |addr| Ok(addr.ip()))
+    }
+
+    pub(super) fn https_url(&self) -> Option<&str> {
+        self.urls
+            .https
+            .as_deref()
+            .map(|url| url.trim_end_matches('/'))
+    }
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -1192,11 +1210,14 @@ impl DaemonState {
     }
 
     pub fn daemon_info(&self, port: u16, bind: String) -> DaemonInfo {
-        let host_local = hostname_local();
+        let host_local = refact_server::http::local_mdns_browser_host();
         DaemonInfo {
             pid: std::process::id(),
             port,
             bind,
+            https_bind: self.config.https.enabled.then(|| {
+                std::net::SocketAddr::new(self.listener_ip, self.config.https.public_port(port))
+            }),
             version: self.version.clone(),
             executable_sha256: current_executable_sha256_if_computed(),
             auth_token: self.auth_token.clone(),
@@ -1205,7 +1226,19 @@ impl DaemonState {
             hostname_local: host_local.clone(),
             urls: DaemonUrls {
                 loopback: format!("http://127.0.0.1:{port}/"),
-                mdns: format!("http://{}:{port}/", host_local),
+                https: self.config.https.enabled.then(|| {
+                    format!(
+                        "{}/",
+                        self.config.https.browser_origin(self.listener_ip, port)
+                    )
+                }),
+                mdns: if self.config.https.enabled
+                    && !super::mdns::should_advertise(&self.config, self.listener_ip)
+                {
+                    String::new()
+                } else {
+                    format!("{}/", self.config.https.mdns_origin(port))
+                },
             },
         }
     }
@@ -1295,31 +1328,6 @@ pub fn worker_status_event_fields_changed(
     previous.busy_chats != next.busy_chats
         || previous.lsp_clients != next.lsp_clients
         || previous.exec_running != next.exec_running
-}
-
-fn hostname_local() -> String {
-    let hostname = hostname::get()
-        .ok()
-        .and_then(|value| value.into_string().ok())
-        .map(|value| sanitize_hostname_label(&value))
-        .filter(|value| !value.is_empty())
-        .unwrap_or_else(|| "refact".to_string());
-    format!("{hostname}.local")
-}
-
-fn sanitize_hostname_label(value: &str) -> String {
-    value
-        .chars()
-        .map(|ch| {
-            if ch.is_ascii_alphanumeric() || ch == '-' {
-                ch.to_ascii_lowercase()
-            } else {
-                '-'
-            }
-        })
-        .collect::<String>()
-        .trim_matches('-')
-        .to_string()
 }
 
 pub async fn read_daemon_info(path: &Path) -> Result<Option<DaemonInfo>, String> {
@@ -1468,6 +1476,7 @@ mod tests {
             pid: 42,
             port: 8488,
             bind: "127.0.0.1".to_string(),
+            https_bind: None,
             version: "1.2.3".to_string(),
             executable_sha256: None,
             launch_nonce: None,
@@ -1477,6 +1486,7 @@ mod tests {
             urls: DaemonUrls {
                 loopback: "http://127.0.0.1:8488/".to_string(),
                 mdns: "http://host.local:8488/".to_string(),
+                https: None,
             },
         }
     }

@@ -76,14 +76,15 @@ pub(crate) fn listener_ip(config: &DaemonConfig) -> IpAddr {
 }
 
 pub fn bind_listener(config: &DaemonConfig) -> Result<TcpListener, String> {
-    bind_listener_for_mode(config, false)
+    bind_listener_for_mode(config, false).map(|(listener, _)| listener)
 }
 
 pub(super) fn bind_listener_for_mode(
     config: &DaemonConfig,
     multi_user: bool,
-) -> Result<TcpListener, String> {
+) -> Result<(TcpListener, IpAddr), String> {
     let requested_ip = requested_bind_ip(config)?;
+    config.https.validate_bind(requested_ip)?;
     crate::daemon::auth::validate_hooks_auth_policy(config, requested_ip)?;
     let ip = if multi_user {
         requested_ip
@@ -96,13 +97,13 @@ pub(super) fn bind_listener_for_mode(
              falling back to 127.0.0.1 (enable auth with a username/password to allow LAN access)"
         );
     }
-    let addr = SocketAddr::new(ip, config.port);
+    let addr = SocketAddr::new(config.https.http_ip(ip), config.port);
     let listener = TcpListener::bind(addr)
         .map_err(|error| format!("failed to bind daemon control API at {addr}: {error}"))?;
     listener
         .set_nonblocking(true)
         .map_err(|error| format!("failed to set daemon listener nonblocking: {error}"))?;
-    Ok(listener)
+    Ok((listener, ip))
 }
 
 pub(crate) fn auth_policy(state: &DaemonState) -> crate::daemon::auth::DaemonAuthPolicy {
@@ -412,6 +413,7 @@ async fn count_in_flight<B>(
 
 pub(super) fn prepare(
     listener: TcpListener,
+    tls: Option<refact_server::http::https::Listener>,
     state: Arc<DaemonState>,
     port: u16,
 ) -> Result<impl std::future::Future<Output = Result<(), String>>, String> {
@@ -419,14 +421,12 @@ pub(super) fn prepare(
     let listener = Server::from_tcp(listener)
         .map_err(|error| format!("failed to create daemon server: {error}"))?;
     super::event_bus::start_local_sources(state.clone(), port);
-    let server = listener
-        .serve(router.into_make_service_with_connect_info::<SocketAddr>())
-        .with_graceful_shutdown(wait_for_shutdown(state));
-    Ok(async move {
-        server
-            .await
-            .map_err(|error| format!("daemon server error: {error}"))
-    })
+    Ok(refact_server::http::https::serve(
+        listener,
+        tls,
+        router,
+        wait_for_shutdown(state),
+    ))
 }
 
 async fn wait_for_shutdown(state: Arc<DaemonState>) {
@@ -1497,6 +1497,9 @@ async fn update_host(
             .into_response();
     }
     let mut config = state.config.clone();
+    if let Err(error) = config.https.validate_bind(request.host) {
+        return settings_error(&error);
+    }
     config.bind = request.host.to_string();
     if !request.host.is_loopback()
         && identity.mode != MultiUserMode::On

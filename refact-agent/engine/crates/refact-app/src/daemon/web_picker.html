@@ -599,7 +599,7 @@
         const password = document.getElementById("set-password");
         password.value = "";
         password.placeholder = settings.has_password ? "•••••••• (unchanged)" : "Set a password";
-        const mdns = (settings.urls && settings.urls.mdns) || "";
+        const mdns = (settings.urls && (settings.urls.https || settings.urls.mdns)) || "";
         document.getElementById("settings-mdns-url").textContent = settings.lan_enabled && mdns ? `Reachable at ${mdns}` : "";
         document.getElementById("settings-status").textContent = "";
       }

@@ -77,6 +77,7 @@ function compareVersionsDesc(left: string, right: string): number {
 }
 
 function daemonUrlEntries(urls: DaemonUrls): [string, string][] {
+  if (urls.https) return [["HTTPS", urls.https]];
   const entries: [string, string][] = [
     ["Loopback", urls.loopback],
     ["mDNS", urls.mdns],

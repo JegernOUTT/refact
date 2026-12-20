@@ -82,19 +82,7 @@ impl Default for HooksConfig {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct MdnsConfig {
-    #[serde(default)]
-    pub enabled: Option<bool>,
-}
-
-impl Default for MdnsConfig {
-    fn default() -> Self {
-        Self {
-            enabled: None,
-        }
-    }
-}
+pub use refact_server::http::{https::HttpsConfig, MdnsConfig};
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct DaemonConfig {
@@ -111,6 +99,8 @@ pub struct DaemonConfig {
     #[serde(default)]
     pub mdns: MdnsConfig,
     #[serde(default)]
+    pub https: HttpsConfig,
+    #[serde(default)]
     pub scheduler: SchedulerConfig,
 }
 
@@ -123,6 +113,7 @@ impl Default for DaemonConfig {
             auth: AuthConfig::default(),
             hooks: HooksConfig::default(),
             mdns: MdnsConfig::default(),
+            https: HttpsConfig::default(),
             scheduler: SchedulerConfig::default(),
         }
     }

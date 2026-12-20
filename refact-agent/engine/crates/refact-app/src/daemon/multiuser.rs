@@ -132,6 +132,7 @@ pub(super) async fn authorize(
     path: &str,
     method: &Method,
     headers: &HeaderMap,
+    transport: TrustedTransport,
 ) -> Result<(), StatusCode> {
     let enabled = identity.mode == MultiUserMode::On;
     let project = auth::requested_project_id(path);
@@ -177,8 +178,7 @@ pub(super) async fn authorize(
         && (!reading || headers.contains_key(header::ORIGIN))
         && !ide
     {
-        verify_browser_same_origin(headers, TrustedTransport::Http)
-            .map_err(|_| StatusCode::FORBIDDEN)?;
+        verify_browser_same_origin(headers, transport).map_err(|_| StatusCode::FORBIDDEN)?;
     }
     if (api == "auth/disable" && !identity.disable_allowed)
         || (api == "auth/enable" && !(identity.setup_allowed || identity.resume_allowed))

@@ -132,7 +132,7 @@ pub(crate) async fn run_test_daemon(config: config::DaemonConfig, paths: Runtime
 }
 
 pub(crate) async fn run_daemon_entry_with_paths(
-    config: config::DaemonConfig,
+    mut config: config::DaemonConfig,
     paths: RuntimePaths,
     foreground: bool,
     install_signal_handlers: bool,
@@ -223,7 +223,7 @@ pub(crate) async fn run_daemon_entry_with_paths(
             return 1;
         }
     };
-    let listener = match server::bind_listener_for_mode(&config, multi_user) {
+    let (listener, public_ip) = match server::bind_listener_for_mode(&config, multi_user) {
         Ok(listener) => listener,
         Err(error) => {
             tracing::error!("{error}");
@@ -235,6 +235,18 @@ pub(crate) async fn run_daemon_entry_with_paths(
         Ok(addr) => addr,
         Err(error) => {
             eprintln!("failed to read daemon listener address: {error}");
+            return 1;
+        }
+    };
+
+    let Some(config_dir) = paths.accounts_path.parent() else {
+        eprintln!("daemon accounts path has no parent directory");
+        return 1;
+    };
+    let tls = match config.https.bind(public_ip, config_dir, None).await {
+        Ok(tls) => tls,
+        Err(error) => {
+            eprintln!("{error}");
             return 1;
         }
     };
@@ -254,14 +266,14 @@ pub(crate) async fn run_daemon_entry_with_paths(
         paths.daemon_dir_path.clone(),
         actual_addr.port(),
         accounts,
-        actual_addr.ip(),
+        public_ip,
     );
     state
         .supervisor
         .set_daemon_bind(actual_addr.ip().to_string());
     state.load_projects(paths.projects_json_path.clone()).await;
     let mut shutdown_rx = state.shutdown_receiver();
-    let server = match server::prepare(listener, state.clone(), actual_addr.port()) {
+    let server = match server::prepare(listener, tls, state.clone(), actual_addr.port()) {
         Ok(server) => server,
         Err(error) => {
             eprintln!("{error}");
@@ -270,7 +282,7 @@ pub(crate) async fn run_daemon_entry_with_paths(
     };
     let mut server_task = tokio::spawn(server);
     let mdns_advertisement =
-        mdns::MdnsAdvertisement::start(&config, actual_addr.ip(), actual_addr.port());
+        mdns::MdnsAdvertisement::start(&config, public_ip, actual_addr.port(), multi_user);
     let mut info = state.daemon_info(actual_addr.port(), actual_addr.ip().to_string());
     if mdns_advertisement.is_none() {
         info.urls.mdns.clear();
@@ -284,6 +296,10 @@ pub(crate) async fn run_daemon_entry_with_paths(
     tracing::info!("daemon listening on {}", actual_addr);
     if foreground {
         eprintln!("refact daemon listening on {}", actual_addr);
+        if let Some(url) = info.https_url() {
+            eprintln!("UI: {url}/");
+            eprintln!("Local CA: http://{actual_addr}/refact-ca.crt");
+        }
     }
     let signal_task = if install_signal_handlers {
         Some(tokio::spawn(forward_signals(state.clone())))
@@ -636,6 +652,109 @@ mod tests {
         assert!(owned.exists());
         assert!(!owned_rotation.exists());
         assert!(dir.path().join("unrelated.txt").exists());
+    }
+
+    #[tokio::test]
+    async fn https_daemon_serves_browser_and_secure_cookies_alongside_http_control() {
+        let dir = tempfile::tempdir().unwrap();
+        let paths = RuntimePaths::in_dir(dir.path());
+        let mut config = loopback_config();
+        config.https.enabled = true;
+        config.https.port = 0;
+        config.auth.enabled = true;
+        config.auth.username = Some("operator".into());
+        config.auth.password = Some("fixture-pass".into());
+        config.auth.token = Some("fixture-token".into());
+        let task = tokio_util::task::AbortOnDropHandle::new(tokio::spawn(run_test_daemon(
+            config,
+            paths.clone(),
+        )));
+        let info = wait_for_info(&paths.daemon_json_path).await;
+        let local = chat_client::daemon_base_url(&info);
+        let tls = info.https_bind.unwrap();
+        assert_eq!(local, format!("http://127.0.0.1:{}", info.port));
+        assert_eq!(info.https_url().unwrap(), format!("https://{tls}"));
+        assert!(info.urls.mdns.is_empty());
+        assert!(!dir.path().join("tls/owner-password").exists());
+        let bootstrap = reqwest::Client::builder()
+            .no_proxy()
+            .timeout(Duration::from_secs(5))
+            .build()
+            .unwrap();
+        let cert = bootstrap
+            .get(format!("{local}/refact-ca.crt"))
+            .send()
+            .await
+            .unwrap()
+            .bytes()
+            .await
+            .unwrap();
+        assert_eq!(cert, fs::read(dir.path().join("tls/ca.der")).unwrap());
+        let client = reqwest::Client::builder()
+            .no_proxy()
+            .timeout(Duration::from_secs(5))
+            .redirect(reqwest::redirect::Policy::none())
+            .tls_certs_only([reqwest::Certificate::from_der(&cert).unwrap()])
+            .resolve(&info.hostname_local, tls)
+            .build()
+            .unwrap();
+        let url = format!("https://{}:{}", info.hostname_local, tls.port());
+        let challenge = client.get(&url).send().await.unwrap();
+        assert_eq!(challenge.status(), 401);
+        assert!(challenge.headers().contains_key("www-authenticate"));
+        let redirect = client
+            .get(format!("{url}/?daemon_token=fixture-token"))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(redirect.status(), 303);
+        assert_eq!(redirect.headers()["location"], "/");
+        assert!(redirect.headers()["set-cookie"]
+            .to_str()
+            .unwrap()
+            .ends_with("; Secure"));
+        let index = client
+            .get(&url)
+            .basic_auth("operator", Some("fixture-pass"))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(index.status(), 200);
+        assert!(index
+            .text()
+            .await
+            .unwrap()
+            .contains(&format!("https://{tls}")));
+        let call = || {
+            client
+                .post(format!("{url}/p/missing/v1/voice/call/reply"))
+                .header("origin", &url)
+        };
+        assert_eq!(call().send().await.unwrap().status(), 401);
+        assert_eq!(
+            call()
+                .basic_auth("operator", Some("fixture-pass"))
+                .send()
+                .await
+                .unwrap()
+                .status(),
+            404
+        );
+        let shutdown = client
+            .post(format!("{local}/daemon/v1/shutdown"))
+            .json(&serde_json::json!({"reason":"test"}))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(shutdown.status(), 200);
+        assert_eq!(
+            tokio::time::timeout(Duration::from_secs(10), task)
+                .await
+                .unwrap()
+                .unwrap(),
+            0
+        );
+        assert!(!paths.daemon_json_path.exists());
     }
 
     #[tokio::test]

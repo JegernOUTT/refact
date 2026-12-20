@@ -125,6 +125,7 @@ export type DaemonSettings = {
 };
 
 export type DaemonUrls = {
+  https?: string;
   loopback: string;
   mdns: string;
 };

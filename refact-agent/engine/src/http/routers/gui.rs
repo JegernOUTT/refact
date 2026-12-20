@@ -38,8 +38,9 @@ struct CachedGzip {
 static GZIP_CACHE: OnceLock<RwLock<HashMap<String, CachedGzip>>> = OnceLock::new();
 
 pub async fn handle_gui_index(
-    Extension(candidates): Extension<GuiPublicOriginCandidates>,
+    candidates: Option<Extension<GuiPublicOriginCandidates>>,
 ) -> impl IntoResponse {
+    let candidates = candidates.map(|Extension(value)| value).unwrap_or_default();
     match ChatGuiAsset::get(INDEX_PATH) {
         Some(asset) => {
             let body = inject_gui_origin_candidates(asset.data, &candidates);

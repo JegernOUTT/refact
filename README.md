@@ -238,7 +238,7 @@ Use the one-line installer at the top of this README, or download a binary manua
 
 Alternatively, use Refact entirely from the terminal — no editor or plugin required. See [Refact without an IDE](docs/refact-without-ide.md) for the full headless, browser, and LAN-access guide.
 
-From the project folder, run `refact` and open the printed URL. Stop the foreground engine with Ctrl-C. To leave the engine running, use `refact --background` instead. `refact --status` shows daemon-managed workers, HTTP addresses, and mDNS when available. `refact --set-host=0.0.0.0` enables authenticated LAN access and restarts active daemon-managed workers; their internal listeners stay on loopback.
+From the project folder, run `refact` and open the printed URL. Stop the foreground engine with Ctrl-C. To leave the engine running, use `refact --background` instead. `refact --status` shows daemon-managed workers, HTTP addresses, and mDNS when available. `refact --set-host=0.0.0.0` enables authenticated LAN access and restarts active daemon-managed workers; their internal listeners stay on loopback. For browser microphone access from another device, [enable native HTTPS and trust the local CA](docs/https.md).
 
 IDE plugins are optional clients for the same daemon-backed projects:
 

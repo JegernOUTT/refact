@@ -40,6 +40,12 @@ function resolveCommonBrowserUrl(config: EngineApiConfig): string | null {
   });
   if (mdnsCandidate) return normalizeDisplayUrl(mdnsCandidate);
 
+  const secureCandidate = candidates.find(
+    (candidate) =>
+      isUsableHttpUrl(candidate) && new URL(candidate).protocol === "https:",
+  );
+  if (secureCandidate) return normalizeDisplayUrl(secureCandidate);
+
   const lanCandidate = candidates.find((candidate) => {
     if (!isUsableHttpUrl(candidate)) return false;
     return !isLocalhostUrl(candidate);

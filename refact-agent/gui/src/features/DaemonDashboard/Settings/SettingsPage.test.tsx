@@ -274,6 +274,26 @@ describe("DaemonDashboard Settings", () => {
     ).toBeInTheDocument();
   });
 
+  it("uses the secure browser URL for sharing even without mDNS advertisement", async () => {
+    const https = "https://refact.local:8443/";
+    const loopback = "http://127.0.0.1:8488/";
+    renderPage(
+      daemonSettings({
+        lan_enabled: true,
+        mdns_enabled: false,
+        urls: { https, loopback, mdns: "" },
+      }),
+    );
+    expect(
+      await screen.findByRole("img", { name: `QR code for ${https}` }),
+    ).toBeVisible();
+    expect(screen.getByRole("link", { name: https })).toHaveAttribute(
+      "href",
+      https,
+    );
+    expect(screen.queryByText(loopback)).not.toBeInTheDocument();
+  });
+
   it("renders a QR code and defaults provider links to the pinned project", async () => {
     const { bus } = renderPage(
       daemonSettings({

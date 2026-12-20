@@ -11,7 +11,12 @@ pub(crate) struct MdnsAdvertisement {
 }
 
 impl MdnsAdvertisement {
-    pub(crate) fn start(config: &DaemonConfig, bind_ip: IpAddr, port: u16) -> Option<Self> {
+    pub(crate) fn start(
+        config: &DaemonConfig,
+        bind_ip: IpAddr,
+        port: u16,
+        multi_user: bool,
+    ) -> Option<Self> {
         if !should_advertise(config, bind_ip) {
             tracing::debug!("daemon mDNS advertisement disabled for bind {bind_ip}");
             return None;
@@ -23,16 +28,7 @@ impl MdnsAdvertisement {
                 return None;
             }
         };
-        let host_name = refact_server::http::local_mdns_host_name();
-        let properties = service_properties(config.auth.enabled);
-        let service_info = match ServiceInfo::new(
-            refact_server::http::MDNS_SERVICE_TYPE,
-            instance_name(),
-            &host_name,
-            "",
-            port,
-            Some(properties),
-        ) {
+        let service_info = match service_info(config, port, multi_user) {
             Ok(info) => info.enable_addr_auto(),
             Err(e) => {
                 tracing::warn!("daemon mDNS service info invalid: {e}");
@@ -47,8 +43,8 @@ impl MdnsAdvertisement {
             return None;
         }
         tracing::info!(
-            "daemon mDNS advertising as http://{}:{port}/ ({fullname})",
-            refact_server::http::local_mdns_browser_host(),
+            "daemon mDNS advertising as {}/ ({fullname})",
+            config.https.mdns_origin(port),
         );
         Some(MdnsAdvertisement {
             daemon,
@@ -67,6 +63,9 @@ impl MdnsAdvertisement {
 }
 
 pub(crate) fn should_advertise(config: &DaemonConfig, bind_ip: IpAddr) -> bool {
+    if config.https.enabled && bind_ip.is_loopback() {
+        return false;
+    }
     config
         .mdns
         .enabled
@@ -82,6 +81,24 @@ pub(crate) fn service_properties(auth_enabled: bool) -> HashMap<String, String> 
         if auth_enabled { "required" } else { "none" }.to_string(),
     );
     properties
+}
+
+fn service_info(
+    config: &DaemonConfig,
+    port: u16,
+    multi_user: bool,
+) -> mdns_sd::Result<ServiceInfo> {
+    let host_name = refact_server::http::local_mdns_host_name();
+    let mut properties = service_properties(config.auth.enabled || multi_user);
+    properties.insert("scheme".into(), config.https.transport().scheme().into());
+    ServiceInfo::new(
+        refact_server::http::MDNS_SERVICE_TYPE,
+        instance_name(),
+        &host_name,
+        "",
+        config.https.public_port(port),
+        Some(properties),
+    )
 }
 
 fn instance_name() -> &'static str {
@@ -142,6 +159,27 @@ mod tests {
                 .unwrap(),
             "required"
         );
+    }
+
+    #[test]
+    fn https_advertises_browser_port_without_changing_control_or_disclosing_auth() {
+        let config: DaemonConfig = serde_yaml::from_str("bind: 0.0.0.0\nport: 0\nmdns: {enabled: true}\nhttps: {enabled: true, port: 8444, certificate: auto}\nauth: {enabled: true, token: fixture}\n").unwrap();
+        let (listener, ip) = crate::daemon::server::bind_listener_for_mode(&config, false).unwrap();
+        let local = listener.local_addr().unwrap();
+        assert!(local.ip().is_loopback() && ip.is_unspecified());
+        assert!(should_advertise(&config, ip));
+        let record = service_info(&config, local.port(), false).unwrap();
+        assert_eq!(record.get_port(), 8444);
+        assert_eq!(record.get_property_val_str("scheme"), Some("https"));
+        assert_eq!(record.get_property_val_str("auth"), Some("required"));
+        assert_eq!(
+            record.get_hostname(),
+            refact_server::http::local_mdns_host_name()
+        );
+        let mut no_auth = config;
+        no_auth.auth.enabled = false;
+        let (_, ip) = crate::daemon::server::bind_listener_for_mode(&no_auth, false).unwrap();
+        assert!(ip.is_loopback() && !should_advertise(&no_auth, ip));
     }
 
     #[test]

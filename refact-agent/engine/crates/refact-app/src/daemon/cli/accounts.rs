@@ -255,7 +255,7 @@ impl LocalFiles {
             .map_err(|_| unverified())?;
         let active_bind = info
             .as_ref()
-            .map(|info| info.bind.parse::<IpAddr>())
+            .map(|info| info.public_ip())
             .transpose()
             .map_err(|_| unverified())?;
         if bind.is_loopback() && active_bind.is_none_or(|ip| ip.is_loopback()) {

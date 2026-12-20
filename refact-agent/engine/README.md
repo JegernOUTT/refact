@@ -56,7 +56,7 @@ cargo run -- --http-port 8001 --logs-stderr --workspace-folder /path/to/project
 Useful flags:
 
 - `--http-port <port>` binds the HTTP API and embedded GUI to `127.0.0.1:<port>` by default.
-- `--http-host <ip>` changes the HTTP bind address. Use `0.0.0.0` only on trusted networks because chat/tool APIs are reachable from the LAN when firewall rules allow it. When HTTP starts, the engine advertises the GUI over mDNS as `http://<hostname>.local:<port>/` where the local network supports mDNS.
+- `--http-host <ip>` changes the HTTP bind address. Use `0.0.0.0` only on trusted networks because chat/tool APIs are reachable from the LAN when firewall rules allow it. With [native HTTPS](../../docs/https.md) enabled this address is used for TLS instead; HTTP stays on loopback.
 - `--lsp-stdin-stdout 1` runs the LSP transport over stdio.
 - `--lsp-port <port>` runs LSP over TCP.
 - `--workspace-folder <path>` seeds workspace indexing before an IDE connects.
@@ -78,7 +78,7 @@ http://127.0.0.1:<http-port>/
 
 `cargo build`, `cargo run`, and release builds automatically run the GUI build from `refact-agent/gui`, copy `dist/chat` into `refact-agent/engine/assets/chat/dist/chat`, and embed those assets into `refact-lsp`. Node.js and npm must be available for normal engine builds. Set `REFACT_SKIP_GUI_BUILD=1` only for API-only developer builds that intentionally do not refresh the embedded GUI assets.
 
-The embedded page uses `window.location.origin` for `/v1` API and SSE calls, so browser clients and LAN clients use the same engine origin that served the page. The engine also advertises a DNS-SD service named `_refact-lsp._tcp.local.` and logs the `http://<hostname>.local:<port>/` URL when mDNS starts successfully.
+The embedded page uses `window.location.origin` for `/v1` API and SSE calls, so browser clients and LAN clients use the same engine origin that served the page. The engine also advertises a DNS-SD service named `_refact-lsp._tcp.local.` and logs the `http://<hostname>.local:<port>/` URL by default, or the HTTPS URL and port when enabled. See [HTTPS and Voice setup](../../docs/https.md) for standalone and daemon configuration.
 
 ### OAuth from another machine
 
