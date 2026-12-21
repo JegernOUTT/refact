@@ -174,6 +174,10 @@ fn is_standalone(cmdline: &crate::global_context::CommandLine) -> bool {
     cmdline.daemon_endpoint.is_empty() && cmdline.project_id.is_empty()
 }
 
+pub(crate) fn requested(cmdline: &crate::global_context::CommandLine) -> bool {
+    cmdline.local_http_port() != 0 || (cmdline.http_host.is_some() && is_standalone(cmdline))
+}
+
 fn mdns_service_info(
     https: https::HttpsConfig,
     port: u16,
@@ -181,8 +185,9 @@ fn mdns_service_info(
 ) -> mdns_sd::Result<ServiceInfo> {
     let host_name = local_mdns_host_name();
     let instance_name = format!(
-        "Refact on {}",
-        host_name.trim_end_matches(".local.").trim_end_matches('.')
+        "Refact on {:.46}:{}",
+        host_name.trim_end_matches(".local."),
+        https.public_port(port)
     );
     let mut properties = HashMap::new();
     properties.insert("app".to_string(), "refact".to_string());
@@ -337,6 +342,16 @@ fn standalone_scope(gcx: &GlobalContext) -> String {
     format!("standalone-session-{}", uuid::Uuid::new_v4().simple())
 }
 
+fn bind_local(
+    port: u16,
+) -> Result<hyper::server::Builder<hyper::server::conn::AddrIncoming>, String> {
+    let addr = SocketAddr::from((Ipv4Addr::LOCALHOST, port));
+    Server::try_bind(&addr).map_err(|e| {
+        let _ = writeln!(std::io::stderr(), "PORT_BUSY {e}");
+        format!("port busy, address {addr}: {e}")
+    })
+}
+
 pub(crate) fn start_server(
     gcx: Arc<GlobalContext>,
     ask_shutdown_receiver: std::sync::mpsc::Receiver<String>,
@@ -354,80 +369,91 @@ pub(crate) fn start_server(
         let server = if gcx.cmdline.daemon_endpoint.starts_with("https://") {
             let worker = https::worker::prepare(app, router, port).await?;
             worker.serve(stop).boxed()
-        } else {
-            let addr = SocketAddr::from((Ipv4Addr::LOCALHOST, port));
-            let builder = Server::try_bind(&addr).map_err(|e| {
-                let _ = writeln!(std::io::stderr(), "PORT_BUSY {}", e);
-                format!("port busy, address {addr}: {e}")
-            })?;
-            let addr = builder.local_addr();
-            let port = addr.port();
-            info!("Local HTTP server listening on {addr}");
-            if is_standalone(&gcx.cmdline) {
-                let mut startup = StandaloneConfig::load(&gcx).await?;
-                if let Some(host) = gcx.cmdline.http_host.as_deref() {
-                    startup.bind = Some(resolve_http_bind_addr(Some(host), false, port)?.ip());
-                }
-                let scope = standalone_scope(&gcx);
-                let session_dir = if scope.starts_with("standalone-session-") {
-                    Some(
-                        tempfile::Builder::new()
-                            .prefix("network-")
-                            .tempdir_in(&gcx.config_dir)
-                            .map_err(|e| format!("create session directory: {e}"))?,
-                    )
-                } else {
-                    None
-                };
-                let storage = session_dir
-                    .as_ref()
-                    .map_or(gcx.config_dir.as_path(), |dir| dir.path());
-                let host = StandaloneHost {
-                    startup,
-                    path: storage.join(format!("network-{scope}.yaml")),
-                    port,
-                    app_id: gcx.app_searchable_id.lock().unwrap().clone(),
-                };
-                let settings = host.settings().await?;
-                let live = https::NetworkServer::bind(
-                    host,
-                    settings,
-                    port,
-                    &gcx.config_dir,
-                    Some(app),
-                    &scope,
-                    router,
-                )
-                .await?;
-                let active = live.network().settings();
-                let leases = gcx.workspace_leases.clone();
-                tokio::task::spawn_blocking(move || leases.lock().unwrap().publish_http_port(port))
-                    .await
-                    .map_err(|e| format!("publish network control port task: {e}"))?
-                    .map_err(|e| format!("publish network control port: {e}"))?;
-                if foreground_workspace {
-                    println!("Refact is running in the foreground. Press Ctrl-C to stop.");
-                    println!("Local UI: http://{addr}/");
-                    if active.https.enabled {
-                        println!("UI: {}/", active.https.browser_origin(active.ip, port));
-                        println!("Local CA: http://{addr}/refact-ca.crt");
-                    }
-                    std::io::stdout()
-                        .flush()
-                        .map_err(|e| format!("print UI address: {e}"))?;
-                }
-                async move {
-                    let _session_dir = session_dir;
-                    live.serve(builder, stop).await
-                }
+        } else if !is_standalone(&gcx.cmdline) {
+            let builder = bind_local(port)?;
+            info!("Local HTTP server listening on {}", builder.local_addr());
+            builder
+                .serve(router.into_make_service_with_connect_info::<SocketAddr>())
+                .with_graceful_shutdown(stop)
+                .map(|r| r.map_err(|e| format!("worker server: {e}")))
                 .boxed()
-            } else {
-                builder
-                    .serve(router.into_make_service_with_connect_info::<SocketAddr>())
-                    .with_graceful_shutdown(stop)
-                    .map(|r| r.map_err(|e| format!("worker server: {e}")))
-                    .boxed()
+        } else {
+            let mut startup = StandaloneConfig::load(&gcx).await?;
+            if let Some(host) = gcx.cmdline.http_host.as_deref() {
+                startup.bind = Some(resolve_http_bind_addr(Some(host), false, port)?.ip());
             }
+            let scope = standalone_scope(&gcx);
+            let session_dir = if scope.starts_with("standalone-session-") {
+                Some(
+                    tempfile::Builder::new()
+                        .prefix("network-")
+                        .tempdir_in(&gcx.config_dir)
+                        .map_err(|e| format!("create session directory: {e}"))?,
+                )
+            } else {
+                None
+            };
+            let storage = session_dir
+                .as_ref()
+                .map_or(gcx.config_dir.as_path(), |dir| dir.path());
+            let mut host = StandaloneHost {
+                startup,
+                path: storage.join(format!("network-{scope}.yaml")),
+                port: gcx.cmdline.local_http_port(),
+                app_id: gcx.app_searchable_id.lock().unwrap().clone(),
+            };
+            let mut settings = host.settings().await?;
+            if port != 0 {
+                settings.https.port = port;
+            }
+            let builder = if host.port != 0 && host.port == settings.https.port {
+                None
+            } else {
+                let builder = bind_local(host.port)?;
+                host.port = builder.local_addr().port();
+                Some(builder)
+            };
+            let port = host.port;
+            let addr = SocketAddr::from((Ipv4Addr::LOCALHOST, port));
+            let live = https::NetworkServer::bind(
+                host,
+                settings,
+                port,
+                &gcx.config_dir,
+                Some(app),
+                &scope,
+                router,
+            )
+            .await?;
+            let active = live.network().settings();
+            info!("Local HTTP server listening on {addr}");
+            if active.https.enabled {
+                info!("Browser: {}/", active.https.browser_origin(active.ip, port));
+            }
+            let context = gcx.clone();
+            tokio::task::spawn_blocking(move || context.publish_local_http_port(port))
+                .await
+                .map_err(|e| format!("publish network control port task: {e}"))?
+                .map_err(|e| format!("publish network control port: {e}"))?;
+            if foreground_workspace {
+                println!("Refact is running in the foreground. Press Ctrl-C to stop.");
+                println!("Local UI: http://{addr}/");
+                if active.https.enabled {
+                    println!("UI: {}/", active.https.browser_origin(active.ip, port));
+                    println!("Local CA: http://{addr}/refact-ca.crt");
+                }
+                std::io::stdout()
+                    .flush()
+                    .map_err(|e| format!("print UI address: {e}"))?;
+            }
+            async move {
+                let _session_dir = session_dir;
+                match builder {
+                    Some(builder) => live.serve(builder, stop).await,
+                    None => live.serve_listeners(stop).await,
+                }
+            }
+            .boxed()
         };
         gcx.http_listening.send_replace(true);
         let gcx_for_shutdown = gcx.clone();

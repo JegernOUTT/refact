@@ -221,7 +221,7 @@ pub async fn resolve_log_source(
 
 pub async fn build_context_response(app: &AppState) -> BugReportContextResponse {
     let gcx = app.gcx.clone();
-    let http_port = gcx.cmdline.http_port;
+    let http_port = gcx.local_http_port();
     let cache_dir = gcx.cache_dir.clone();
     let config_dir = gcx.config_dir.clone();
     let workspace_roots = gcx

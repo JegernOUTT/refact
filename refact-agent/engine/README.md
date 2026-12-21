@@ -52,7 +52,8 @@ cargo run -- --http-port 8001 --logs-stderr --workspace-folder /path/to/project
 
 Useful flags:
 
-- `--http-port <port>` selects the local HTTP port for IDEs and administration. Native HTTPS uses its own automatically assigned port by default.
+- `--http-port <port>` (`-p`) selects the standalone HTTPS port, overriding `https.port` when nonzero. Direct loopback HTTP for IDEs and administration uses the same port by default. LAN HTTP only redirects browser bookmarks for the advertised host; it never serves the API.
+- `--local-http-port <port>` moves local HTTP to a separate `127.0.0.1` port. Pass this local port to `refact https status --port`. For example, `--http-port 8443 --local-http-port 8001 --lsp-port 8002` preserves the VS Code debug ports.
 - `--http-host <ip>` overrides the standalone HTTPS `bind`. A non-loopback address opts into LAN access. Disabling HTTPS never exposes HTTP on the network.
 - `--lsp-stdin-stdout 1` runs the LSP transport over stdio.
 - `--lsp-port <port>` runs LSP over TCP.

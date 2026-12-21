@@ -7798,6 +7798,7 @@ dependencies = [
  "sha2 0.10.9",
  "sha2 0.11.1",
  "shell-words",
+ "socket2 0.6.5",
  "strsim",
  "tempfile",
  "time",

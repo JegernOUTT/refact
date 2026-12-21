@@ -82,6 +82,22 @@ fn mdns_labels_retain_qualified_hostnames_for_http_and_tls() {
 }
 
 #[test]
+fn standalone_mdns_keeps_concurrent_engines_distinct() {
+    let record = |port| {
+        let https = HttpsConfig {
+            port,
+            ..Default::default()
+        };
+        crate::http::mdns_service_info(https, 19001, "fixture".into()).unwrap()
+    };
+    let first = record(8001);
+    let second = record(8004);
+    assert_eq!(first.get_hostname(), second.get_hostname());
+    assert_ne!(first.get_fullname(), second.get_fullname());
+    assert_eq!((first.get_port(), second.get_port()), (8001, 8004));
+}
+
+#[test]
 fn standalone_mdns_reports_the_browser_transport_and_port() {
     for (enabled, expected_port, scheme, auth) in [
         (false, 8001, "http", None),
@@ -140,23 +156,252 @@ async fn renewal_keeps_ca_and_listener_and_fails_closed_on_changed_trust() {
     let mut listener = Listener::internal(0, temp.path()).await.unwrap();
     let addr = listener.local_addr();
     let now = crate::host::clock::now_ms();
-    let ca = listener.ca.clone();
-    let old = listener.acceptor.clone();
-    listener.renew(now).await.unwrap();
-    assert!(Arc::ptr_eq(old.config(), listener.acceptor.config()));
-    listener.expires_at_ms = now + 1000;
-    listener.renew(now).await.unwrap();
-    assert!(!Arc::ptr_eq(old.config(), listener.acceptor.config()));
-    assert!(listener.expires_at_ms > now + 90 * 86400 * 1000);
-    assert_eq!(listener.ca, ca);
+    let ca = listener.credentials.ca.clone();
+    let old = listener.credentials.acceptor.clone();
+    listener.credentials.renew(now).await.unwrap();
+    assert!(Arc::ptr_eq(
+        old.config(),
+        listener.credentials.acceptor.config()
+    ));
+    listener.credentials.expires_at_ms = now + 1000;
+    listener.credentials.renew(now).await.unwrap();
+    assert!(!Arc::ptr_eq(
+        old.config(),
+        listener.credentials.acceptor.config()
+    ));
+    assert!(listener.credentials.expires_at_ms > now + 90 * 86400 * 1000);
+    assert_eq!(listener.credentials.ca, ca);
     assert_eq!(listener.local_addr(), addr);
     let replacement = Listener::internal(0, &temp.path().join("other"))
         .await
         .unwrap();
-    listener.dir = replacement.dir;
-    listener.expires_at_ms = now;
-    assert!(listener.renew(now).await.is_err());
-    assert_eq!(listener.ca, ca);
+    listener.credentials.dir = replacement.credentials.dir;
+    listener.credentials.expires_at_ms = now;
+    assert!(listener.credentials.renew(now).await.is_err());
+    assert_eq!(listener.credentials.ca, ca);
+}
+
+#[test]
+fn standalone_local_port_is_explicit_and_never_an_extra_worker_listener() {
+    use crate::global_context::CommandLine;
+    let args = [
+        "refact-lsp",
+        "--http-host",
+        "0.0.0.0",
+        "--http-port",
+        "8001",
+        "--lsp-port",
+        "8002",
+    ];
+    let debug = CommandLine::from_iter_safe(args).unwrap();
+    assert_eq!(crate::workspace_lease_info_for(&debug).http_port, 8001);
+    let split = CommandLine::from_iter_safe(args.into_iter().chain(["--local-http-port", "18001"]))
+        .unwrap();
+    assert_eq!(split.http_port, 8001);
+    assert_eq!(crate::workspace_lease_info_for(&split).http_port, 18001);
+    assert_eq!(crate::workspace_lease_info_for(&split).lsp_port, 8002);
+    for extra in [
+        ["--project-id", "fixture"],
+        ["--daemon-endpoint", "https://127.0.0.1:8488"],
+    ] {
+        assert!(CommandLine::from_iter_safe(
+            args.into_iter()
+                .chain(["--local-http-port", "18001"])
+                .chain(extra)
+        )
+        .is_err());
+    }
+}
+
+#[tokio::test]
+async fn full_lan_admission_still_accepts_ide_connections_on_both_sockets() {
+    for ip in [LOCAL, IpAddr::V6(std::net::Ipv6Addr::LOCALHOST)] {
+        let sockets = Sockets::bind(SocketAddr::new(ip, 0), true).unwrap();
+        let main = sockets.main.local_addr();
+        let control = SocketAddr::new(LOCAL, main.port());
+        let mut server = TlsServer::new(Some(sockets), None, Router::new());
+        let full = server
+            .handshakes
+            .clone()
+            .try_acquire_many_owned(64)
+            .unwrap();
+        let routes = Router::new().route("/ide", axum::routing::get(
+            |Extension(crate::host::auth_tokens::browser_origin::ListenerAddr(addr))| async move { addr.to_string() },
+        ));
+        server.plain = Some(standalone::Plain::new(Some(routes), false));
+        let client = reqwest::Client::builder()
+            .no_proxy()
+            .http2_prior_knowledge()
+            .timeout(Duration::from_secs(3))
+            .build()
+            .unwrap();
+        for dest in [control, main] {
+            let request = client.get(format!("http://{dest}/ide")).send();
+            tokio::pin!(request);
+            let response = loop {
+                tokio::select! {
+                    response = &mut request => break response.unwrap(),
+                    result = server.step() => result.unwrap(),
+                }
+            };
+            assert_eq!(response.status(), 200);
+            assert_eq!(response.text().await.unwrap(), dest.to_string());
+        }
+        drop((full, client));
+        tokio::time::timeout(Duration::from_secs(5), server.drain())
+            .await
+            .unwrap()
+            .unwrap();
+    }
+}
+
+#[tokio::test]
+async fn standalone_main_port_serves_tls_and_keeps_plugin_http_across_toggles() {
+    for separate in [false, true] {
+        let temp = tempfile::tempdir().unwrap();
+        let mut gcx = crate::global_context::tests::make_test_gcx_with_dirs(
+            temp.path().join("cache"),
+            temp.path().join("config"),
+        )
+        .await;
+        let reserve = || std::net::TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+        let public = reserve();
+        let control = separate.then(reserve);
+        let main = public.local_addr().unwrap();
+        let local = control
+            .as_ref()
+            .map_or(main, |tcp| tcp.local_addr().unwrap());
+        let cmd = &mut Arc::get_mut(&mut gcx).unwrap().cmdline;
+        cmd.http_port = main.port();
+        cmd.local_http_port = separate.then_some(local.port());
+        fs::write(gcx.config_dir.join("server.yaml"), "https: {port: 1}\n").unwrap();
+        let mut ready = gcx.http_listening.subscribe();
+        let (stop, stopped) = std::sync::mpsc::channel();
+        drop((public, control));
+        let server = AbortOnDropHandle::new(crate::http::start_server(gcx.clone(), stopped, false));
+        tokio::time::timeout(Duration::from_secs(10), ready.wait_for(|ready| *ready))
+            .await
+            .unwrap()
+            .unwrap();
+        let ca = fs::read(gcx.config_dir.join("tls/ca.der")).unwrap();
+        let client = || {
+            reqwest::Client::builder()
+                .no_proxy()
+                .timeout(Duration::from_secs(5))
+                .redirect(reqwest::redirect::Policy::none())
+                .tls_certs_only([reqwest::Certificate::from_der(&ca).unwrap()])
+        };
+        let http = client().build().unwrap();
+        let h2 = client().http2_prior_knowledge().build().unwrap();
+        let settings = format!("http://{local}/_refact/network");
+        let tls = format!("https://{main}");
+        let status = http
+            .get(&settings)
+            .send()
+            .await
+            .unwrap()
+            .error_for_status()
+            .unwrap()
+            .json::<serde_json::Value>()
+            .await
+            .unwrap();
+        assert_eq!(status["url"], tls);
+        assert_eq!(status["local_url"], format!("http://{local}"));
+        assert_eq!(status["ca_url"], format!("http://{local}/refact-ca.crt"));
+        let verify = || async {
+            let response = h2
+                .get(format!("http://{local}/v1/auth/whoami"))
+                .send()
+                .await
+                .unwrap();
+            assert_eq!(response.version(), reqwest::Version::HTTP_2);
+            assert_eq!(response.status(), 200);
+            assert_eq!(
+                response.json::<serde_json::Value>().await.unwrap()["caller"]["kind"],
+                "owner"
+            );
+        };
+        verify().await;
+        let proxy = http
+            .get(format!("http://{local}/v1/auth/whoami"))
+            .header("host", "localhost:5173")
+            .header("origin", "http://localhost:5173")
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(proxy.status(), if separate { 200 } else { 403 });
+        for origin in ["vscode-webview://extension-123", "http://refactai"] {
+            let who = http
+                .get(format!("http://{local}/v1/auth/whoami"))
+                .header("origin", origin)
+                .send()
+                .await
+                .unwrap();
+            assert_eq!(who.status(), 200);
+            assert_eq!(
+                who.json::<serde_json::Value>().await.unwrap()["caller"]["kind"],
+                "owner"
+            );
+        }
+        let https = || {
+            client()
+                .build()
+                .unwrap()
+                .get(format!("{tls}/refact-ca.crt"))
+                .send()
+        };
+        assert_eq!(https().await.unwrap().bytes().await.unwrap(), ca);
+        if separate {
+            assert_eq!(
+                http.get(format!("http://{main}/v1/auth/whoami"))
+                    .send()
+                    .await
+                    .unwrap()
+                    .status(),
+                403
+            );
+        } else {
+            assert_eq!(
+                http.get(&settings)
+                    .header(
+                        "host",
+                        format!("{}:{}", local_mdns_browser_host(), main.port())
+                    )
+                    .send()
+                    .await
+                    .unwrap()
+                    .status(),
+                403
+            );
+        }
+        for enabled in [false, true] {
+            let response = http
+                .post(&settings)
+                .header("x-refact-network", "1")
+                .json(&json!({"action":"configure","enabled":enabled,"remote":false,"mdns":false}))
+                .send()
+                .await
+                .unwrap();
+            assert_eq!(response.status(), 200);
+            let status = response.json::<serde_json::Value>().await.unwrap();
+            assert_eq!(status["enabled"], enabled);
+            assert_eq!(status["local_url"], format!("http://{local}"));
+            verify().await;
+            if enabled {
+                assert_eq!(status["url"], tls);
+                assert_eq!(https().await.unwrap().bytes().await.unwrap(), ca);
+            } else {
+                assert!(https().await.is_err());
+            }
+        }
+        drop((h2, http));
+        stop.send("test".into()).unwrap();
+        tokio::time::timeout(Duration::from_secs(10), server)
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+    }
 }
 
 #[tokio::test]

@@ -175,8 +175,9 @@ fn acquire_workspace_leases_blocking(
     gcx: &Arc<GlobalContext>,
     roots: &[PathBuf],
 ) -> WorkspaceLeaseOutcome {
-    let info = crate::workspace_lease_info_for(&gcx.cmdline);
     let mut leases = gcx.workspace_leases.lock().unwrap();
+    let mut info = crate::workspace_lease_info_for(&gcx.cmdline);
+    info.http_port = gcx.local_http_port();
     let mut outcome = WorkspaceLeaseOutcome::default();
     for root in roots {
         let key = workspace_lease_root(gcx, root);
@@ -313,7 +314,7 @@ impl LspBackend {
     }
 
     async fn wait_for_http_listener(&self) -> Result<()> {
-        if self.gcx.cmdline.http_port == 0 {
+        if !crate::http::requested(&self.gcx.cmdline) {
             return Ok(());
         }
         let mut listening = self.gcx.http_listening.subscribe();
@@ -1196,6 +1197,69 @@ mod tests {
         assert_eq!(outcome.accepted, vec![busy_root]);
         assert!(outcome.rejected.is_empty());
         drop(blocker);
+    }
+
+    #[tokio::test]
+    #[serial_test::serial(daemon)]
+    async fn automatic_http_port_is_discoverable_for_lsp_roots_added_after_startup() {
+        let _locks = LspLocksDirGuard::set();
+        let temp = tempfile::tempdir().unwrap();
+        let mut gcx = crate::global_context::tests::make_test_gcx_with_dirs(
+            temp.path().join("cache"),
+            temp.path().join("config"),
+        )
+        .await;
+        let cmd = &mut Arc::get_mut(&mut gcx).unwrap().cmdline;
+        cmd.workspace_folder.clear();
+        cmd.http_host = Some("127.0.0.1".to_owned());
+        assert!(crate::http::requested(cmd));
+        assert_eq!(gcx.local_http_port(), 0);
+        let mut ready = gcx.http_listening.subscribe();
+        let (stop, stopped) = std::sync::mpsc::channel();
+        let server = tokio_util::task::AbortOnDropHandle::new(crate::http::start_server(
+            gcx.clone(),
+            stopped,
+            false,
+        ));
+        timeout(Duration::from_secs(10), ready.wait_for(|v| *v))
+            .await
+            .unwrap()
+            .unwrap();
+        let root = tempfile::tempdir().unwrap();
+        let path = crate::files_correction::canonical_path(root.path().to_string_lossy());
+        let acquired = acquire_workspace_leases(&gcx, std::slice::from_ref(&path)).await;
+        assert_eq!(acquired.accepted, [path.clone()]);
+        let port = crate::http::https::standalone_control_port(&path)
+            .unwrap()
+            .unwrap();
+        assert_ne!(port, 0);
+        assert_eq!(gcx.local_http_port(), port);
+        let local = format!("http://127.0.0.1:{port}");
+        let status = reqwest::Client::builder()
+            .no_proxy()
+            .timeout(Duration::from_secs(5))
+            .build()
+            .unwrap()
+            .get(format!("{local}/_refact/network"))
+            .send()
+            .await
+            .unwrap()
+            .error_for_status()
+            .unwrap()
+            .json::<Value>()
+            .await
+            .unwrap();
+        assert_eq!(status["local_url"], local);
+        let url = url::Url::parse(status["url"].as_str().unwrap()).unwrap();
+        assert_eq!(url.scheme(), "https");
+        assert_ne!(url.port_or_known_default().unwrap(), port);
+        release_workspace_leases(&gcx, &[path]);
+        stop.send("test".to_owned()).unwrap();
+        timeout(Duration::from_secs(10), server)
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
     }
 
     /// Lease semantics are unchanged: a free root is still taken exclusively, and re-asking for a

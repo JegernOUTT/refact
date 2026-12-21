@@ -311,7 +311,7 @@ pub async fn handle_v1_mcp_oauth_start(
         .await
         .map_err(|e| ScratchError::new(StatusCode::CONFLICT, e))?;
 
-    let http_port = gcx.cmdline.http_port;
+    let http_port = gcx.local_http_port();
     let configured = match managed_identity {
         Some(_) => crate::providers::litellm_mcp::gateway_callback_override(&req.config_path)
             .await

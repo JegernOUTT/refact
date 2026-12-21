@@ -1,9 +1,9 @@
 # Connect to Refact over HTTPS
 
 `refact`, `refact-lsp --http-port 8001 --workspace-folder .` and `refact daemon` default to **local only**.
-They serve HTTPS on an automatically assigned port and keep a separate HTTP port on
-`127.0.0.1` for IDEs and local administration. In a second terminal in the project
-folder, run `refact https status` for both URLs. Open **Local HTTP** on the host.
+They keep HTTP on `127.0.0.1` for IDEs and local administration. In a second terminal
+in the project folder, run `refact https status` for both URLs. Open **Local HTTP**
+on the host. On another device, use the **Browser** URL after verifying the CA.
 
 **Upgrading?** Check `bind` and `--http-host` before starting. A standalone LAN bind opts into LAN
 HTTPS. A daemon LAN bind without credentials or multi-user mode remains local
@@ -34,6 +34,26 @@ Use **Copy HTTPS link** or **Show link QR code** for the ordinary browser addres
 It grants no access.
 Use the exact `.local` hostname and current port, not the LAN IP. If mDNS is off
 or unavailable, map that name to the host in trusted local DNS.
+
+### Stable ports for manually started engines
+
+```sh
+refact-lsp --http-host 0.0.0.0 --http-port 8001 --lsp-port 8002 --workspace-folder .
+```
+
+This advertises `https://<hostname>.local:8001/`. The VS Code debug client can still
+use `http://127.0.0.1:8001/` (including cleartext HTTP/2) and LSP on `8002`.
+Only direct loopback connections can use the HTTP API. With LAN access on, HTTP
+bookmarks for `/` or `/index.html` at the advertised `.local` name or the exact
+LAN IP you connected to redirect to the `.local` HTTPS URL on the same port.
+Hash-based chat links keep their fragment. Bookmark HTTPS directly. Never
+send credentials, pairing links or API requests over LAN HTTP.
+
+To put local HTTP on another port, add `--local-http-port 18001`. Now use
+`refact https status --port 18001` on the host. Clients expecting HTTP on `8001`
+need the default shared port, or set `--http-port 8443 --local-http-port 8001`.
+The same options work with `refact worker` when started without a daemon.
+Normal VS Code and JetBrains sessions still use the daemon's loopback HTTP port.
 
 ## 2. Trust the host once per client
 
@@ -111,8 +131,10 @@ https:
   certificate: auto
 ```
 
-- `https.port: 0` picks a free port, which can change. For a stable URL, set a free
-  port such as `8443`, distinct from HTTP (daemon default `8488`) and other servers.
+- A nonzero standalone `--http-port` (`-p`) sets the HTTPS port ahead of `https.port`.
+  Otherwise `https.port: 0` picks a free port, which can change. `refact` with no
+  arguments chooses ports automatically by default. For the daemon, `--port` is
+  still the local HTTP port (default `8488`); set a distinct `https.port` for a stable URL.
   `https.enabled: false` keeps only local HTTP for clients. It doesn't disable the
   [daemon's private worker TLS](../refact-agent/engine/README.md#refact-daemon).
 - Live settings for standalone servers are saved per workspace in

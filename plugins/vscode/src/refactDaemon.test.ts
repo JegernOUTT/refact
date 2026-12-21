@@ -83,6 +83,22 @@ import {
 } from "./launchRustLifecycle";
 
 export async function runRefactDaemonTests() {
+    const originalDir = process.env.REFACT_DAEMON_DIR;
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), "refact-daemon-discovery-"));
+    process.env.REFACT_DAEMON_DIR = dir;
+    try {
+        await runIsolatedDaemonTests();
+    } finally {
+        if (originalDir === undefined) {
+            delete process.env.REFACT_DAEMON_DIR;
+        } else {
+            process.env.REFACT_DAEMON_DIR = originalDir;
+        }
+        fs.rmSync(dir, { recursive: true, force: true });
+    }
+}
+
+async function runIsolatedDaemonTests() {
     assert.strictEqual(
         daemonOpenProjectUrl(8488),
         "http://127.0.0.1:8488/daemon/v1/projects/open",

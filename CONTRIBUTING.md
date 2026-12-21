@@ -63,13 +63,14 @@ cd refact-agent/engine
 cargo check
 cargo build
 
-# Run a local HTTP + LSP dev server for the current workspace
-cargo run -- --http-port 8001 --lsp-port 8002 --logs-stderr --workspace-folder ../..
+# Run the engine with a dedicated HTTP port for Vite and IDEs
+cargo run --bin refact-lsp -- --http-port 8443 --local-http-port 8001 --lsp-port 8002 --logs-stderr --workspace-folder ../..
 ```
 
 Useful current engine flags are defined in `refact-agent/engine/src/global_context.rs` and wired through `refact-agent/engine/crates/refact-app/src/main.rs`/`src/lib.rs`:
 
-- `--http-port 8001` starts the local HTTP API used by the GUI and IDE integrations.
+- `--http-port 8443` sets the standalone HTTPS port. Direct loopback HTTP clients can share it by default.
+- `--local-http-port 8001` moves HTTP to a separate loopback port for the Vite `/v1` proxy, which preserves the frontend's Host and Origin.
 - `--lsp-port 8002` starts a TCP LSP server; use `--lsp-stdin-stdout 1` for stdio LSP mode instead.
 - `--logs-stderr` prints logs in the terminal; otherwise logs go under `~/.cache/refact/logs/`.
 - CodeGraph source indexing starts with the engine and stores project databases under `~/.cache/refact/codegraph/`. Use the Indexing indicator or the `indexing` section of `/v1/client-state/subscribe` for initial status and updates. Do not poll the legacy status endpoints.

@@ -148,7 +148,7 @@ pub fn workspace_lease_info_for(
         "refact worker"
     };
     crate::host::lock::WorkspaceLeaseInfo::for_current_process(
-        cmdline.http_port,
+        cmdline.local_http_port(),
         cmdline.lsp_port,
         command,
     )
@@ -437,7 +437,7 @@ async fn serve_engine(
 
     let mut background_tasks = start_background_tasks(gcx.clone()).await;
 
-    let should_start_http = foreground_workspace || cmdline.http_port != 0;
+    let should_start_http = foreground_workspace || http::requested(&cmdline);
     let should_start_lsp = (cmdline.lsp_port == 0 && cmdline.lsp_stdin_stdout == 1)
         || (cmdline.lsp_port != 0 && cmdline.lsp_stdin_stdout == 0);
 

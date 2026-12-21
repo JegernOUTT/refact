@@ -74,9 +74,16 @@ pub struct CommandLine {
         long,
         short = 'p',
         default_value = "0",
-        help = "Bind <host>:<port> to listen for HTTP requests, such as /v1/chat and /v1/event-bus."
+        help = "Main engine port. Standalone HTTPS and loopback HTTP share this port by default."
     )]
     pub http_port: u16,
+    #[arg(
+        long,
+        value_parser = clap::value_parser!(u16).range(1..),
+        conflicts_with_all = ["daemon_endpoint", "project_id"],
+        help = "Use a separate 127.0.0.1 HTTP port for standalone IDE clients and local controls."
+    )]
+    pub local_http_port: Option<u16>,
     #[arg(
         long,
         help = "Standalone HTTPS address. Defaults to loopback; 0.0.0.0 opts into LAN access. HTTP stays on 127.0.0.1."
@@ -223,6 +230,10 @@ pub struct CommandLine {
 }
 
 impl CommandLine {
+    pub fn local_http_port(&self) -> u16 {
+        self.local_http_port.unwrap_or(self.http_port)
+    }
+
     pub fn from_args() -> Self {
         if std::env::args_os()
             .skip(1)
@@ -558,6 +569,7 @@ pub struct GlobalContext {
     pub(crate) draft_settings: crate::chat::draft_settings::DraftReceipts,
     pub(crate) event_bus_started: AtomicBool,
     pub http_listening: tokio::sync::watch::Sender<bool>,
+    bound_local_http_port: std::sync::OnceLock<u16>,
     pub event_bus_notifications:
         parking_lot::Mutex<crate::event_bus_core::notifications::Notifications>,
     pub client_state: Arc<crate::client_state::ClientStateHub>,
@@ -655,6 +667,21 @@ pub struct GlobalContext {
 pub type SharedGlobalContext = Arc<GlobalContext>; // TODO: remove this type alias, confusing
 
 impl GlobalContext {
+    pub fn local_http_port(&self) -> u16 {
+        self.bound_local_http_port
+            .get()
+            .copied()
+            .unwrap_or_else(|| self.cmdline.local_http_port())
+    }
+
+    pub fn publish_local_http_port(&self, port: u16) -> io::Result<()> {
+        let leases = self.workspace_leases.lock().unwrap();
+        leases.publish_http_port(port)?;
+        self.bound_local_http_port
+            .set(port)
+            .map_err(|_| io::Error::other("Local HTTP port already published"))
+    }
+
     pub(crate) fn goal_http_client(&self) -> Result<reqwest::Client, &reqwest::Error> {
         self.goal_http_client
             .get_or_init(|| {
@@ -1803,6 +1830,7 @@ pub async fn create_global_context(
         draft_settings: Default::default(),
         event_bus_started: AtomicBool::new(false),
         http_listening: tokio::sync::watch::channel(false).0,
+        bound_local_http_port: Default::default(),
         event_bus_notifications: parking_lot::Mutex::default(),
         client_state: Arc::new(crate::client_state::ClientStateHub::new()),
         client_state_refresh: Arc::default(),
@@ -2602,6 +2630,7 @@ pub mod tests {
             logs_to_file: PathBuf::new(),
             insecure: true,
             http_port: 0,
+            local_http_port: None,
             http_host: None,
             lsp_port: 0,
             lsp_stdin_stdout: 0,
@@ -2670,6 +2699,7 @@ pub mod tests {
             provider_oauth_attempts: Default::default(),
             event_bus_started: AtomicBool::new(false),
             http_listening: tokio::sync::watch::channel(false).0,
+            bound_local_http_port: Default::default(),
             event_bus_notifications: parking_lot::Mutex::default(),
             client_state: Arc::new(crate::client_state::ClientStateHub::new()),
             client_state_refresh: Arc::default(),

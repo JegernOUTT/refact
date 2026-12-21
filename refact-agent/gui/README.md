@@ -26,9 +26,9 @@ The package root exports `dist/chat`, and `refact-chat-js/dist/events` exports t
 cd refact-agent/gui
 npm ci
 
-# In another terminal, run the engine on http://127.0.0.1:8001
+# In another terminal, give the Vite proxy a dedicated loopback HTTP port.
 cd ../engine
-cargo run -- --http-port 8001 --logs-stderr
+cargo run --bin refact-lsp -- --http-port 8443 --local-http-port 8001 --logs-stderr
 
 # Start Vite. The /v1 proxy uses REFACT_LSP_URL or http://127.0.0.1:8001.
 cd ../gui
@@ -36,6 +36,8 @@ REFACT_LSP_URL="http://127.0.0.1:8001" npm run dev
 ```
 
 Open the Vite URL printed by the dev command. The default host mode is `web`.
+Keep Vite local. Its `/v1` proxy preserves the frontend's Host and Origin, which
+are not accepted by the shared HTTPS/HTTP port. Use the separate HTTP port above.
 
 ## Engine-served standalone UI
 

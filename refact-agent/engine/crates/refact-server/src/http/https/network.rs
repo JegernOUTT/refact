@@ -25,8 +25,8 @@ use crate::host::auth_tokens::browser_origin::{
 use crate::host::worker_forward::WORKER_FORWARD_HEADER;
 use refact_lsp::http::multiuser::has_forwarding_headers;
 use super::{
-    bind_socket, ca_response, pairing::Pairing, tls_boundary, HttpsConfig, Listener, TlsServer,
-    LOOPBACK,
+    ca_response, pairing::Pairing, standalone::Plain, tls_boundary, Credentials, HttpsConfig,
+    Sockets, TlsServer, LOOPBACK,
 };
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -251,6 +251,7 @@ pub struct NetworkServer<H: NetworkHost> {
     routes: Router,
     commands: mpsc::Receiver<Command>,
     tls: TlsServer,
+    shared: bool,
 }
 
 impl<H: NetworkHost> NetworkServer<H> {
@@ -264,10 +265,22 @@ impl<H: NetworkHost> NetworkServer<H> {
         router: Router,
     ) -> Result<Self, String> {
         host.validate(settings)?;
-        let listener = settings
-            .https
-            .bind(settings.ip, dir, standalone.clone())
-            .await?;
+        let shared = standalone.is_some() && port != 0 && settings.https.port == port;
+        let sockets = if settings.https.enabled || shared {
+            Some(Sockets::bind(
+                SocketAddr::new(settings.ip, settings.https.port),
+                shared,
+            )?)
+        } else {
+            None
+        };
+        let credentials = if settings.https.enabled {
+            let credentials = Credentials::load(dir, standalone.clone()).await?;
+            settings.https.bound_port = sockets.as_ref().map(|s| s.main.local_addr().port());
+            Some(credentials)
+        } else {
+            None
+        };
         let pairing = Pairing::new(host.pairing_dir(dir), scope);
         let advertisement = settings.mdns.then(|| host.advertise(settings)).flatten();
         settings.mdns = advertisement.is_some();
@@ -275,7 +288,7 @@ impl<H: NetworkHost> NetworkServer<H> {
             active: Arc::new(RwLock::new(settings)),
             serial: Arc::default(),
         };
-        let ca = Arc::new(RwLock::new(listener.as_ref().map(|l| l.ca.clone())));
+        let ca = Arc::new(RwLock::new(credentials.as_ref().map(|c| c.ca.clone())));
         let (tx, commands) = mpsc::channel(16);
         let cert = ca.clone();
         let api = controls(tx).route(
@@ -307,7 +320,8 @@ impl<H: NetworkHost> NetworkServer<H> {
             api,
             routes,
             commands,
-            tls: TlsServer::new(listener, Router::new()),
+            tls: TlsServer::new(sockets, credentials, Router::new()),
+            shared,
         };
         server.update_router();
         Ok(server)
@@ -317,10 +331,20 @@ impl<H: NetworkHost> NetworkServer<H> {
         self.network.clone()
     }
 
+    fn local_router(&self) -> Router {
+        self.routes.clone().merge(self.api.clone())
+    }
+
     fn update_router(&mut self) {
+        let address = self.tls.sockets.as_ref().map(|s| s.main.local_addr());
+        self.tls.plain = address.filter(|_| self.app.is_some()).map(|addr| {
+            let local = self.shared.then(|| self.local_router());
+            Plain::new(local, !addr.ip().is_loopback())
+        });
         let mut router = self.routes.clone();
-        if let Some(listener) = &self.tls.listener {
-            if let Some(owner) = &listener.owner {
+        if let (Some(credentials), Some(addr)) = (&self.tls.credentials, address) {
+            tracing::info!("HTTPS listening on {addr}");
+            if let Some(owner) = &credentials.owner {
                 router = router.layer(middleware::from_fn_with_state(
                     owner.clone(),
                     refact_lsp::http::multiuser::standalone_https,
@@ -331,7 +355,7 @@ impl<H: NetworkHost> NetworkServer<H> {
                 .wrap(router)
                 .merge(self.api.clone())
                 .layer(middleware::from_fn(tls_boundary))
-                .layer(Extension(ListenerAddr(listener.local_addr())));
+                .layer(Extension(ListenerAddr(addr)));
         }
         self.tls.router = router;
     }
@@ -380,8 +404,21 @@ impl<H: NetworkHost> NetworkServer<H> {
             json!({"kind": if self.app.is_some(){"standalone"}else{"daemon"},"enabled":settings.https.enabled,
              "remote":!settings.ip.is_loopback(),"mdns":settings.mdns,"url":url,"local_url":local_url,
              "ca_url":url.as_ref().map(|_|format!("{local_url}/refact-ca.crt")),"fingerprint":fingerprint,
-             "expires_at_ms":self.tls.listener.as_ref().map(|l|l.expires_at_ms),"devices":devices,"pending":pending}),
+             "expires_at_ms":self.tls.credentials.as_ref().map(|c|c.expires_at_ms),"devices":devices,"pending":pending}),
         )
+    }
+
+    fn rollback(&mut self, previous: Option<SocketAddr>, error: String) -> ChangeError {
+        self.tls.sockets = None;
+        if let Some(addr) = previous {
+            match Sockets::bind(addr, self.shared) {
+                Ok(sockets) => self.tls.sockets = Some(sockets),
+                Err(restore) => {
+                    return ChangeError::Fatal(format!("{error}; restore failed: {restore}"))
+                }
+            }
+        }
+        ChangeError::Reject(error)
     }
 
     async fn configure(
@@ -408,65 +445,57 @@ impl<H: NetworkHost> NetworkServer<H> {
         };
         self.host.validate(next).map_err(ChangeError::Reject)?;
         let switching = previous.https.enabled != enabled || previous.ip != next.ip;
-        let mut candidate = None;
-        if switching && enabled {
-            // A wildcard and loopback bind can overlap. Release only the accept socket;
-            // keep existing connections until the new settings have been saved.
-            if let Some(old) = self.tls.listener.take() {
-                let port = old.local_addr().port();
-                drop(old.incoming);
-                let addr = SocketAddr::new(next.ip, port);
-                let incoming = match bind_socket(addr) {
-                    Ok(socket) => Ok(socket),
-                    Err(_) if next.https.port == 0 => bind_socket(SocketAddr::new(next.ip, 0)),
-                    Err(error) => Err(error),
-                };
-                let incoming = match incoming {
-                    Ok(socket) => socket,
-                    Err(error) => {
-                        let incoming = bind_socket(SocketAddr::new(previous.ip, port))
-                            .map_err(ChangeError::Fatal)?;
-                        self.tls.listener = Some(Listener {
-                            incoming,
-                            ..old
-                        });
-                        return Err(ChangeError::Reject(error));
-                    }
-                };
-                next.https.bound_port = Some(incoming.local_addr().port());
-                candidate = Some(Listener {
-                    incoming,
-                    ..old
-                });
-            } else {
-                candidate = next
-                    .https
-                    .bind(next.ip, &self.config_dir, self.app.clone())
+        let new_credentials = if enabled && !previous.https.enabled {
+            Some(
+                Credentials::load(&self.config_dir, self.app.clone())
                     .await
-                    .map_err(ChangeError::Reject)?;
+                    .map_err(ChangeError::Reject)?,
+            )
+        } else {
+            None
+        };
+        let old_addr = self.tls.sockets.as_ref().map(|s| s.main.local_addr());
+        let desired = (enabled || self.shared).then(|| {
+            SocketAddr::new(
+                next.ip,
+                old_addr.map_or(next.https.port, |addr| addr.port()),
+            )
+        });
+        let rebind = switching && desired != old_addr;
+        if rebind {
+            self.tls.sockets = None;
+            if let Some(addr) = desired {
+                let bound = match Sockets::bind(addr, self.shared) {
+                    Err(_) if next.https.port == 0 && addr.port() != 0 => {
+                        Sockets::bind(SocketAddr::new(next.ip, 0), self.shared)
+                    }
+                    other => other,
+                };
+                match bound {
+                    Ok(sockets) => self.tls.sockets = Some(sockets),
+                    Err(error) => return Err(self.rollback(old_addr, error)),
+                }
             }
-        } else if !enabled {
-            next.https.bound_port = None;
         }
+        next.https.bound_port = self
+            .tls
+            .sockets
+            .as_ref()
+            .filter(|_| enabled)
+            .map(|s| s.main.local_addr().port());
         if let Err(error) = self.host.save(next).await {
-            if let Some(replacement) = candidate.filter(|_| previous.https.enabled) {
-                drop(replacement.incoming);
-                let incoming = bind_socket(SocketAddr::new(
-                    previous.ip,
-                    previous.https.public_port(self.port),
-                ))
-                .map_err(ChangeError::Fatal)?;
-                self.tls.listener = Some(Listener {
-                    incoming,
-                    ..replacement
-                });
-            }
-            return Err(ChangeError::Reject(error));
+            return Err(if rebind {
+                self.rollback(old_addr, error)
+            } else {
+                ChangeError::Reject(error)
+            });
         }
         if switching {
             self.tls.retire_connections();
-            self.tls.listener = candidate;
-            *self.ca.write() = self.tls.listener.as_ref().map(|l| l.ca.clone());
+            if enabled != previous.https.enabled {
+                self.tls.credentials = new_credentials;
+                *self.ca.write() = self.tls.credentials.as_ref().map(|c| c.ca.clone());
+            }
             self.update_router();
         }
         if switching || next.mdns != previous.mdns {
@@ -509,39 +538,41 @@ impl<H: NetworkHost> NetworkServer<H> {
     }
 
     pub async fn serve(
-        mut self,
+        self,
         http: hyper::server::Builder<AddrIncoming>,
         stop: impl Future<Output = ()> + Send + 'static,
     ) -> Result<(), String> {
         let local = self
-            .routes
-            .clone()
-            .merge(self.api.clone())
+            .local_router()
             .layer(Extension(ListenerAddr(http.local_addr())));
         let stop = stop.boxed().shared();
         let http = http
             .serve(local.into_make_service_with_connect_info::<SocketAddr>())
             .with_graceful_shutdown(stop.clone())
             .map(|r| r.map_err(|e| format!("HTTP server error: {e}")));
-        let control = async move {
-            tokio::pin!(stop);
-            loop {
-                tokio::select! {
-                    _ = &mut stop => break,
-                    result = self.tls.step() => result?,
-                    Some(Command { action,reply }) = self.commands.recv() => {
-                        if !reply.is_closed() {
-                            let _ = reply.send(self.execute(action).await?);
-                        }
+        tokio::try_join!(http, self.serve_listeners(stop))?;
+        Ok(())
+    }
+
+    pub(in crate::http) async fn serve_listeners(
+        mut self,
+        stop: impl Future<Output = ()> + Send,
+    ) -> Result<(), String> {
+        tokio::pin!(stop);
+        loop {
+            tokio::select! {
+                _ = &mut stop => break,
+                result = self.tls.step() => result?,
+                Some(Command { action,reply }) = self.commands.recv() => {
+                    if !reply.is_closed() {
+                        let _ = reply.send(self.execute(action).await?);
                     }
                 }
             }
-            self.commands.close();
-            drop(self.commands);
-            self.tls.drain().await
-        };
-        tokio::try_join!(http, control)?;
-        Ok(())
+        }
+        self.commands.close();
+        drop(self.commands);
+        self.tls.drain().await
     }
 }
 
@@ -588,6 +619,89 @@ mod tests {
         }
         async fn published(&self) -> Result<(), String> {
             Ok(())
+        }
+    }
+
+    #[tokio::test]
+    async fn failed_rebind_or_save_restores_previous_listener_and_settings() {
+        for fail_save in [false, true] {
+            let dir = tempfile::tempdir().unwrap();
+            let ipv6 = IpAddr::V6(std::net::Ipv6Addr::LOCALHOST);
+            let occupied = std::net::TcpListener::bind((LOOPBACK, 0)).unwrap();
+            let port = occupied.local_addr().unwrap().port();
+            let config = HttpsConfig {
+                port,
+                ..Default::default()
+            };
+            let host = crate::http::StandaloneHost {
+                path: dir.path().join("missing/settings.yaml"),
+                app_id: "test".to_string(),
+                port,
+                startup: Default::default(),
+            };
+            let app = if fail_save {
+                drop(occupied);
+                Some(
+                    AppState::from_gcx(
+                        crate::global_context::tests::make_test_gcx_with_dirs(
+                            dir.path().join("cache"),
+                            dir.path().join("config"),
+                        )
+                        .await,
+                    )
+                    .await,
+                )
+            } else {
+                None
+            };
+            let mut server = NetworkServer::bind(
+                host,
+                NetworkSettings::new(config, ipv6, None),
+                port,
+                dir.path(),
+                app,
+                "rollback",
+                Router::new(),
+            )
+            .await
+            .unwrap();
+            server.network.active.write().ip = IpAddr::from([192, 0, 2, 1]);
+            let before = server.network.settings();
+            let original = server.tls.retire.clone();
+            let Err(ChangeError::Reject(reason)) = server.configure(true, false, false).await
+            else {
+                panic!("change should be rejected without stopping the previous listener")
+            };
+            let expected = if fail_save {
+                "save network settings"
+            } else {
+                "bind HTTPS"
+            };
+            assert!(reason.contains(expected), "{reason}");
+            assert!(!original.is_cancelled());
+            assert_eq!(before, server.network.settings());
+            let sockets = server.tls.sockets.as_ref().unwrap();
+            assert_eq!(sockets.main.local_addr(), SocketAddr::new(ipv6, port));
+            assert_eq!(sockets.local.is_some(), fail_save);
+            let ca = server.ca.read().clone().unwrap();
+            let client = reqwest::Client::builder()
+                .no_proxy()
+                .tls_certs_only([reqwest::Certificate::from_der(&ca).unwrap()])
+                .timeout(std::time::Duration::from_secs(5))
+                .build()
+                .unwrap();
+            let get = client
+                .get(format!("https://[::1]:{port}/refact-ca.crt"))
+                .send();
+            tokio::pin!(get);
+            let response = loop {
+                tokio::select! {
+                    result = &mut get => break result.unwrap(),
+                    result = server.tls.step() => result.unwrap(),
+                }
+            };
+            assert_eq!(response.bytes().await.unwrap(), ca);
+            server.tls.drain().await.unwrap();
         }
     }
 

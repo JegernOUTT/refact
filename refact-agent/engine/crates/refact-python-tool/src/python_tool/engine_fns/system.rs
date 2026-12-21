@@ -420,7 +420,7 @@ fn info<'a>(
             "version": crate::version::VERSION,
             "build": build,
             "pid": std::process::id(),
-            "ports": {"http": cmdline.http_port, "lsp": cmdline.lsp_port},
+            "ports": {"http": ctx.app.gcx.local_http_port(), "lsp": cmdline.lsp_port},
             "config_dir": ctx.app.paths.config_dir.to_string_lossy(),
             "cache_dir": ctx.app.paths.cache_dir.to_string_lossy(),
             "args": mask_args(args),
@@ -429,7 +429,7 @@ fn info<'a>(
             "refact engine {} (pid {}, http port {})",
             crate::version::VERSION,
             std::process::id(),
-            cmdline.http_port
+            ctx.app.gcx.local_http_port()
         );
         Ok(EngineOutput::new(data, text))
     })

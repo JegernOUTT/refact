@@ -1,6 +1,7 @@
 mod certificate;
 mod network;
 mod pairing;
+mod standalone;
 pub(super) mod worker;
 pub use network::{
     Network, NetworkSettings, NetworkHost, NetworkServer, direct_host, standalone_control_port,
@@ -22,7 +23,7 @@ use axum::response::{IntoResponse, Response};
 use tokio_util::sync::CancellationToken;
 use axum::{Extension, Router};
 use hyper::server::accept::Accept;
-use hyper::server::conn::AddrIncoming;
+use hyper::server::conn::{AddrIncoming, AddrStream};
 use serde::{Deserialize, Serialize};
 use tokio_rustls::TlsAcceptor;
 use tower::Layer;
@@ -139,17 +140,12 @@ impl HttpsConfig {
         self.validate_bind(ip)?;
         let addr = SocketAddr::new(ip, self.port);
         let incoming = bind_socket(addr)?;
-        let dir = config_dir.join("tls");
-        let material = load_material(dir.clone(), standalone.is_some()).await?;
+        let credentials = Credentials::load(config_dir, standalone).await?;
         self.bound_port = Some(incoming.local_addr().port());
         tracing::info!("HTTPS listening on {}", incoming.local_addr());
         Ok(Some(Listener {
             incoming,
-            dir,
-            acceptor: material.acceptor,
-            ca: material.ca,
-            owner: standalone.zip(material.password),
-            expires_at_ms: material.expires_at_ms,
+            credentials,
         }))
     }
 }
@@ -169,6 +165,10 @@ async fn load_material(dir: PathBuf, password: bool) -> Result<certificate::Mate
 
 pub struct Listener {
     incoming: AddrIncoming,
+    credentials: Credentials,
+}
+
+struct Credentials {
     dir: PathBuf,
     acceptor: TlsAcceptor,
     ca: Bytes,
@@ -181,7 +181,7 @@ impl Listener {
         self.incoming.local_addr()
     }
     pub fn ca_der(&self) -> &[u8] {
-        &self.ca
+        &self.credentials.ca
     }
 
     pub async fn internal(port: u16, config_dir: &Path) -> Result<Self, String> {
@@ -193,6 +193,43 @@ impl Listener {
             .bind(LOOPBACK, config_dir, None)
             .await?
             .ok_or("internal TLS disabled".into())
+    }
+
+    pub async fn serve_internal(
+        self,
+        router: Router,
+        stop: impl Future<Output = ()> + Send,
+    ) -> Result<(), String> {
+        let mut server = TlsServer::new(
+            Some(Sockets {
+                main: self.incoming,
+                local: None,
+            }),
+            Some(self.credentials),
+            router,
+        );
+        tokio::pin!(stop);
+        loop {
+            tokio::select! {
+                biased;
+                _ = &mut stop => return server.drain().await,
+                step = server.step() => step?,
+            }
+        }
+    }
+}
+
+impl Credentials {
+    async fn load(config_dir: &Path, standalone: Option<AppState>) -> Result<Self, String> {
+        let dir = config_dir.join("tls");
+        let material = load_material(dir.clone(), standalone.is_some()).await?;
+        Ok(Self {
+            dir,
+            acceptor: material.acceptor,
+            ca: material.ca,
+            owner: standalone.zip(material.password),
+            expires_at_ms: material.expires_at_ms,
+        })
     }
 
     async fn renew(&mut self, now_ms: u64) -> Result<(), String> {
@@ -210,24 +247,8 @@ impl Listener {
         }
         self.acceptor = updated.acceptor;
         self.expires_at_ms = updated.expires_at_ms;
-        tracing::info!("Renewed HTTPS certificate for {}", self.local_addr());
+        tracing::info!("Renewed HTTPS certificate in {}", self.dir.display());
         Ok(())
-    }
-
-    pub async fn serve_internal(
-        self,
-        router: Router,
-        stop: impl Future<Output = ()> + Send,
-    ) -> Result<(), String> {
-        let mut server = TlsServer::new(Some(self), router);
-        tokio::pin!(stop);
-        loop {
-            tokio::select! {
-                biased;
-                _ = &mut stop => return server.drain().await,
-                step = server.step() => step?,
-            }
-        }
     }
 }
 
@@ -294,23 +315,89 @@ async fn tls_boundary(mut request: Request<Body>, next: Next<Body>) -> Response 
     response
 }
 
+struct Sockets {
+    main: AddrIncoming,
+    local: Option<AddrIncoming>,
+}
+
+impl Sockets {
+    fn bind(addr: SocketAddr, shared: bool) -> Result<Self, String> {
+        let (main, covers_local) = if shared && addr.ip() == std::net::Ipv6Addr::UNSPECIFIED {
+            let tcp = std::net::TcpListener::bind(addr)
+                .map_err(|e| format!("bind HTTPS at {addr}: {e}"))?;
+            let dual = !socket2::SockRef::from(&tcp)
+                .only_v6()
+                .map_err(|e| format!("inspect {addr}: {e}"))?;
+            tcp.set_nonblocking(true).map_err(|e| e.to_string())?;
+            let tcp = tokio::net::TcpListener::from_std(tcp).map_err(|e| e.to_string())?;
+            (
+                AddrIncoming::from_listener(tcp).map_err(|e| e.to_string())?,
+                dual,
+            )
+        } else {
+            (
+                bind_socket(addr)?,
+                addr.ip() == LOOPBACK || addr.ip() == std::net::Ipv4Addr::UNSPECIFIED,
+            )
+        };
+        let local = if shared && !covers_local {
+            let control = SocketAddr::new(LOOPBACK, main.local_addr().port());
+            Some(
+                AddrIncoming::bind(&control)
+                    .map_err(|e| format!("bind local HTTP at {control}: {e}"))?,
+            )
+        } else {
+            None
+        };
+        Ok(Self {
+            main,
+            local,
+        })
+    }
+
+    async fn accept(&mut self) -> Result<(AddrStream, bool), String> {
+        async fn accept_one(socket: &mut AddrIncoming) -> Result<AddrStream, String> {
+            futures::future::poll_fn(|cx| std::pin::Pin::new(&mut *socket).poll_accept(cx))
+                .await
+                .ok_or("listener closed")?
+                .map_err(|e| format!("accept connection: {e}"))
+        }
+        if let Some(local) = &mut self.local {
+            tokio::select! {
+                result = accept_one(local) => Ok((result?, false)),
+                result = accept_one(&mut self.main) => Ok((result?, true)),
+            }
+        } else {
+            Ok((accept_one(&mut self.main).await?, true))
+        }
+    }
+}
+
 struct TlsServer {
-    listener: Option<Listener>,
+    sockets: Option<Sockets>,
+    credentials: Option<Credentials>,
+    plain: Option<standalone::Plain>,
     router: Router,
     tasks: tokio::task::JoinSet<()>,
     handshakes: Arc<tokio::sync::Semaphore>,
+    local_handshakes: Arc<tokio::sync::Semaphore>,
     retire: CancellationToken,
+    shutdown: CancellationToken,
     renewal: tokio::time::Interval,
 }
 
 impl TlsServer {
-    fn new(listener: Option<Listener>, router: Router) -> Self {
+    fn new(sockets: Option<Sockets>, credentials: Option<Credentials>, router: Router) -> Self {
         Self {
-            listener,
+            sockets,
+            credentials,
+            plain: None,
             router,
             tasks: tokio::task::JoinSet::new(),
             handshakes: Arc::new(tokio::sync::Semaphore::new(64)),
+            local_handshakes: Arc::new(tokio::sync::Semaphore::new(64)),
             retire: CancellationToken::new(),
+            shutdown: CancellationToken::new(),
             renewal: tokio::time::interval(Duration::from_secs(24 * 3600)),
         }
     }
@@ -321,7 +408,8 @@ impl TlsServer {
     }
 
     async fn drain(mut self) -> Result<(), String> {
-        self.listener = None;
+        self.sockets = None;
+        self.shutdown.cancel();
         self.retire.cancel();
         while let Some(result) = self.tasks.join_next().await {
             result.map_err(|e| format!("HTTPS connection task: {e}"))?;
@@ -329,30 +417,35 @@ impl TlsServer {
         Ok(())
     }
 
-    async fn step(&mut self) -> Result<(), String> {
+    fn step(&mut self) -> futures::future::BoxFuture<'_, Result<(), String>> {
+        Box::pin(self.accept_or_renew())
+    }
+
+    async fn accept_or_renew(&mut self) -> Result<(), String> {
+        let standalone = self.plain.is_some();
         let incoming = async {
-            let Some(listener) = &mut self.listener else {
+            let Some(sockets) = &mut self.sockets else {
                 return std::future::pending().await;
             };
-            let permit = self
-                .handshakes
-                .clone()
-                .acquire_owned()
-                .await
-                .map_err(|e| e.to_string())?;
-            let stream = futures::future::poll_fn(|cx| {
-                std::pin::Pin::new(&mut listener.incoming).poll_accept(cx)
-            })
-            .await
-            .ok_or("HTTPS listener closed")?
-            .map_err(|e| format!("accept HTTPS: {e}"))?;
-            Ok::<_, String>((stream, permit, listener.acceptor.clone()))
+            let permit = if standalone {
+                None
+            } else {
+                Some(
+                    self.handshakes
+                        .clone()
+                        .acquire_owned()
+                        .await
+                        .map_err(|e| e.to_string())?,
+                )
+            };
+            let (stream, main) = sockets.accept().await?;
+            Ok::<_, String>((stream, main, permit))
         };
-        let (stream, permit, acceptor) = tokio::select! {
+        let (stream, main, permit) = tokio::select! {
             biased;
             _ = self.renewal.tick() => {
-                if let Some(listener) = &mut self.listener {
-                    if let Err(error) = listener.renew(crate::host::clock::now_ms()).await {
+                if let Some(credentials) = &mut self.credentials {
+                    if let Err(error) = credentials.renew(crate::host::clock::now_ms()).await {
                         tracing::error!("HTTPS renewal: {error}");
                     }
                 }
@@ -362,12 +455,52 @@ impl TlsServer {
             result = incoming => result?,
         };
         let peer = stream.remote_addr();
+        let permit = match permit {
+            Some(permit) => permit,
+            None => {
+                let local = self
+                    .plain
+                    .as_ref()
+                    .and_then(|p| p.local_for(peer, stream.local_addr()));
+                let slots = if local.is_some() {
+                    &self.local_handshakes
+                } else {
+                    &self.handshakes
+                };
+                let Ok(permit) = slots.clone().try_acquire_owned() else {
+                    return Ok(());
+                };
+                permit
+            }
+        };
+        let acceptor = self
+            .credentials
+            .as_ref()
+            .filter(|_| main)
+            .map(|c| c.acceptor.clone());
         let service = Extension(ConnectInfo(peer)).layer(self.router.clone());
         let retire = self.retire.clone();
+        let plain = self.plain.clone();
+        let shutdown = self.shutdown.clone();
         self.tasks.spawn(async move {
+            let mut stream = stream;
+            let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+            if let Some(plain) = plain {
+                let mut byte = [0u8];
+                let peek = futures::future::poll_fn(|cx| stream.poll_peek(cx, &mut tokio::io::ReadBuf::new(&mut byte)));
+                tokio::select! {
+                    _ = retire.cancelled() => return,
+                    result = tokio::time::timeout_at(deadline, peek) => if !matches!(result, Ok(Ok(1))) { return; },
+                }
+                if byte[0].is_ascii_uppercase() {
+                    plain.serve(stream, permit, shutdown, retire).await;
+                    return;
+                }
+            }
+            let Some(acceptor) = acceptor else {return;};
             let result = tokio::select! {
                 _ = retire.cancelled() => return,
-                result = tokio::time::timeout(Duration::from_secs(10),acceptor.accept(stream)) => result,
+                result = tokio::time::timeout_at(deadline,acceptor.accept(stream)) => result,
             };
             drop(permit);
             let stream = match result {
