@@ -32,7 +32,6 @@ use refact_integrations::sessions::IntegrationSession;
 use crate::privacy::PrivacySettings;
 use crate::ext::hooks_runner::HooksConfig;
 use refact_core::scheduler_config::SchedulerConfig;
-use crate::voice::SharedVoiceService;
 use crate::yaml_configs::customization_registry::RegistryCacheManager;
 use crate::knowledge_index::KnowledgeIndex;
 use refact_context_api::{HttpClientAccess, PathsAccess, ShutdownAccess};
@@ -603,7 +602,6 @@ pub struct GlobalContext {
     pub trajectory_index_coordinator:
         Arc<crate::chat::trajectory_index::TrajectoryIndexCoordinator>,
     pub performance_telemetry: Arc<crate::chat::perf_telemetry::PerformanceTelemetry>,
-    pub voice_service: SharedVoiceService,
     pub project_registry_cache: Arc<StdRwLock<RegistryCacheManager>>,
     pub providers: Arc<ARwLock<ProviderRegistry>>,
     pub(crate) provider_dispatch_authority: refact_providers::ProviderDispatchAuthority,
@@ -736,7 +734,6 @@ impl GlobalContext {
                     .notification_events_tx
                     .clone()
                     .expect("notification event sender is not initialized"),
-                voice_service: self.voice_service.clone(),
             },
             buddy: BuddyServices {
                 buddy: self.buddy.clone(),
@@ -1863,7 +1860,6 @@ pub async fn create_global_context(
             crate::chat::trajectory_index::TrajectoryIndexCoordinator::new(),
         ),
         performance_telemetry: crate::chat::perf_diagnostics::process_telemetry(),
-        voice_service: crate::voice::VoiceService::new(),
         project_registry_cache: Arc::new(StdRwLock::new(RegistryCacheManager::new())),
         provider_dispatch_authority: providers.dispatch_authority(),
         providers: Arc::new(ARwLock::new(providers)),
@@ -2737,7 +2733,6 @@ pub mod tests {
             performance_telemetry: Arc::new(crate::chat::perf_telemetry::PerformanceTelemetry::new(
                 false,
             )),
-            voice_service: crate::voice::VoiceService::new(),
             project_registry_cache: Arc::new(StdRwLock::new(RegistryCacheManager::new())),
             provider_dispatch_authority: providers.dispatch_authority(),
             providers: Arc::new(ARwLock::new(providers)),

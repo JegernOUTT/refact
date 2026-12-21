@@ -106,8 +106,6 @@ enum BusTopics {
     "buddy.supervision": .project,
     "buddy.editorial": .project,
     "buddy.operator": .project,
-    "voice.status": .project,
-    "voice.transcript": .resource,
     "browser.status": .project,
     "browser.frame": .resource,
     "browser.selection": .resource,
@@ -124,7 +122,7 @@ enum BusTopics {
   /// Mirrors refact-runtime-api `topic_access`; new topics are private by default.
   static let member: Set<String> = accountScoped.union([
     "catalog.caps", "catalog.models", "catalog.tools", "catalog.commands",
-    "voice.status", "chat.thread", "chat.settings", "chat.submission", "chat.persistence",
+    "chat.thread", "chat.settings", "chat.submission", "chat.persistence",
     "chat.skills", "chat.collaboration", "jobs.status", "python.workspace", "task.detail", "task.board",
     "task.documents", "task.memories", "task.goal", "workspace.indexing", "workspace.roots",
   ])

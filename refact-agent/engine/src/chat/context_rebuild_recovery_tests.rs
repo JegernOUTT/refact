@@ -172,6 +172,7 @@ fn runtime_owned_calls_are_never_reconciled() {
             resolution_id: None,
             response_protocol_version: refact_chat_api::QUESTION_RESPONSE_PROTOCOL_VERSION,
             response: None,
+            turn_client: None,
         });
     assert!(live_tool_call_ids(&s).contains("orphan"));
     s.pending_questions[0].status = refact_chat_api::PendingQuestionStatus::Answered;
@@ -883,6 +884,7 @@ async fn apply_proceeds_past_live_question_and_abandoned_call_without_mutating_h
                     resolution_id: None,
                     response_protocol_version: refact_chat_api::QUESTION_RESPONSE_PROTOCOL_VERSION,
                     response: None,
+                    turn_client: None,
                 });
         }
         let before = serde_json::to_string(&s.messages).unwrap();

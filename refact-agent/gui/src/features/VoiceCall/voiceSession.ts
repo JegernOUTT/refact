@@ -1,10 +1,17 @@
 import { v4 as uuidv4 } from "uuid";
+import { z } from "zod";
 import type { AppStore, RootState } from "../../app/store";
+import { submitQuestionResponse } from "../../services/refact/chatCommands";
 import {
   getEventBusAccount,
   watchEventBusAccount,
 } from "../../services/refact/eventBus/account";
 import { selectBusAccessDenied } from "../../services/refact/eventBus/store";
+import type {
+  PendingQuestionSet,
+  QuestionResponse,
+} from "../../services/refact/types";
+import { selectApiKey } from "../Config/configSlice";
 import { selectPendingSubmissionIdentity } from "../Chat/PendingSubmission/state";
 import { submitChatMessage, withFreshChat } from "../Chat/Thread/actions";
 import { draftConnectionUsable } from "../Chat/Thread/draftSettings";
@@ -14,10 +21,12 @@ import {
   selectSubmittedChatId,
 } from "../Chat/Thread/selectors";
 import type { ChatThreadRuntime } from "../Chat/Thread/types";
-import { claimMicrophone, releaseMicrophone } from "./microphone";
 import type { VoiceView } from "./VoiceControls";
 import {
+  QUESTION,
+  QUESTION_CLOSED,
   startVoiceTransport,
+  type VoiceOffer,
   type VoiceTransport,
   type VoiceTransportEvents,
 } from "./voiceTransport";
@@ -26,6 +35,8 @@ const CREATE_TIMEOUT_MS = 30_000;
 const TIMEOUT_MS = 5 * 60_000;
 const MAX_CAPTION = 400;
 const MAX_REPLY = 4000;
+// The engine admits a spoken answer only while the chat waits on nothing else.
+const VOICE_ANSWER = "voice-answer:";
 type Result = Awaited<ReturnType<VoiceTransportEvents["task"]>>;
 type Task = {
   text: string;
@@ -33,6 +44,9 @@ type Task = {
   sent?: boolean;
   accepted?: boolean;
   submission?: { request: string; client: string };
+  reply?: boolean;
+  offer?: VoiceOffer;
+  answering?: VoiceOffer;
 };
 
 type Snapshot = Pick<
@@ -78,15 +92,46 @@ export function ordinaryChat(runtime: ChatThreadRuntime | null) {
   );
 }
 
+const APPROVAL = "agent-approval:";
+
+function pendingQuestions(rt: ChatThreadRuntime | null | undefined) {
+  return (
+    rt?.thread.pending_questions?.filter((set) => set.status === "pending") ??
+    []
+  );
+}
+
+// Voice asks and answers only the chat's one waiting question; approval
+// requests and several open question sets stay in Refact.
+export function voiceQuestion(
+  rt: ChatThreadRuntime | null | undefined,
+): PendingQuestionSet | undefined {
+  const pending = pendingQuestions(rt);
+  return pending.length === 1 && !pending[0].tool_call_id.startsWith(APPROVAL)
+    ? pending[0]
+    : undefined;
+}
+
+function sameQuestion(set: PendingQuestionSet, offer?: VoiceOffer) {
+  return (
+    offer?.tool_call_id === set.tool_call_id &&
+    offer.asked_at_ms === set.asked_at_ms
+  );
+}
+
 function needsAttention(rt: ChatThreadRuntime) {
   return (
     rt.confirmation.pause ||
     rt.session_state === "paused" ||
-    rt.session_state === "waiting_user_input" ||
     rt.session_state === "waiting_ide" ||
+    (rt.session_state === "waiting_user_input" && !voiceQuestion(rt)) ||
     Boolean(rt.interruption) ||
     Boolean(rt.pythonApprovals && Object.keys(rt.pythonApprovals).length) ||
-    Boolean(rt.thread.pending_questions?.some((q) => q.status === "pending"))
+    Boolean(
+      rt.thread.pending_questions?.some(
+        (q) => q.status === "pending" && q.tool_call_id.startsWith(APPROVAL),
+      ),
+    )
   );
 }
 
@@ -119,14 +164,41 @@ function clientId(message: Message) {
   );
 }
 
+const spokenAnswer = z.object({
+  type: z.literal("ask_questions_answer"),
+  tool_call_id: z.string(),
+  answers: z
+    .array(z.object({ disposition: z.literal("custom"), answer: z.string() }))
+    .min(1),
+});
+
+type UserMessage = Extract<Message, { role: "user" }>;
+
+// The spoken words as the chat saved them: the message itself, or every answer
+// to the question they replied to.
+function submitted(message: UserMessage, task: Task) {
+  if (!task.answering) return message.content === task.text;
+  if (typeof message.content !== "string") return false;
+  try {
+    const saved = spokenAnswer.safeParse(JSON.parse(message.content));
+    return (
+      saved.success &&
+      saved.data.tool_call_id === task.answering.tool_call_id &&
+      saved.data.answers.every((answer) => answer.answer === task.text)
+    );
+  } catch {
+    return false;
+  }
+}
+
 // A confirmed command is saved expanded, not as the spoken text, so no answer
 // can be matched to the request.
-function rewritten(rt: ChatThreadRuntime, client: string, text: string) {
+function rewritten(rt: ChatThreadRuntime, task: Task) {
   return rt.thread.messages.some(
     (message) =>
       message.role === "user" &&
-      clientId(message) === client &&
-      message.content !== text,
+      clientId(message) === task.submission?.client &&
+      !submitted(message, task),
   );
 }
 
@@ -147,7 +219,7 @@ export function reviewedReply(rt: ChatThreadRuntime | null, task: Task) {
     if (message.role === "error") return;
     if (message.role === "user") {
       return clientId(message) === task.submission.client &&
-        message.content === task.text
+        submitted(message, task)
         ? text
         : undefined;
     }
@@ -171,6 +243,45 @@ export function reviewedReply(rt: ChatThreadRuntime | null, task: Task) {
     text = Array.from(message.content.slice(0, MAX_REPLY * 2))
       .slice(0, MAX_REPLY)
       .join("");
+  }
+  return;
+}
+
+// The waiting question is this request's result when the engine recorded the
+// request as the start of the turn that asked it. Without that record, the
+// request's row must come first and nothing but tool calls follow it up to the
+// question: "other" once a later turn asked it, undefined while either row is
+// not visible yet.
+export function questionTurn(
+  messages: Message[],
+  client: string,
+  set: PendingQuestionSet,
+): "own" | "other" | undefined {
+  if (set.turn_client === client) return "own";
+  let asked = false;
+  let later = false;
+  for (let i = messages.length - 1; i >= 0; i--) {
+    const message = messages[i];
+    if (message.role === "user" && clientId(message) === client)
+      return asked
+        ? later || set.turn_client !== undefined
+          ? "other"
+          : "own"
+        : undefined;
+    if (!asked) {
+      asked =
+        message.role === "assistant" &&
+        Boolean(
+          message.tool_calls?.some((call) => call.id === set.tool_call_id),
+        );
+    } else if (
+      message.role === "user" ||
+      (message.role === "assistant" &&
+        !message.tool_calls?.length &&
+        ["stop", "end_turn", "completed"].includes(message.finish_reason ?? ""))
+    ) {
+      later = true;
+    }
   }
   return;
 }
@@ -255,8 +366,6 @@ export class VoiceSession {
       !canStart(state, id)
     )
       return;
-    const token = uuidv4();
-    if (!claimMicrophone(token)) return;
     const lifecycle = new AbortController();
     this.active = lifecycle;
     const { signal } = lifecycle;
@@ -306,7 +415,7 @@ export class VoiceSession {
           receipt?.state === "rejected" ||
           receipt?.state === "cancelled" ||
           runtime.command_acks?.[request]?.accepted === false ||
-          rewritten(runtime, task.submission.client, task.text) ||
+          rewritten(runtime, task) ||
           runtime.cancelled_command_ids?.includes(request)
         )
           task.resolve("unavailable");
@@ -323,7 +432,6 @@ export class VoiceSession {
         window.clearInterval(timer);
         unwatch();
         unsubscribe();
-        releaseMicrophone(token);
       },
       { once: true },
     );
@@ -361,7 +469,7 @@ export class VoiceSession {
         });
       },
       disconnected,
-      task: (text, abort) =>
+      task: (text, abort, reply) =>
         new Promise<Result>((resolve) => {
           if (signal.aborted || abort.aborted || this.state.task) {
             resolve("unavailable");
@@ -371,6 +479,8 @@ export class VoiceSession {
           const timeout = window.setTimeout(cancel, TIMEOUT_MS);
           const task: Task = {
             text,
+            reply: reply !== undefined,
+            offer: reply?.question,
             resolve: (value) => {
               window.clearTimeout(timeout);
               abort.removeEventListener("abort", cancel);
@@ -432,10 +542,27 @@ export class VoiceSession {
       return;
     }
     if (!task.submission) return;
-    const text = reviewedReply(
-      selectRuntimeById(this.store.getState(), chatId),
-      task,
-    );
+    const rt = selectRuntimeById(this.store.getState(), chatId);
+    // The chat stopped to ask something: voice asks it and the next spoken
+    // request answers it.
+    const asked =
+      rt?.session_state === "waiting_user_input"
+        ? voiceQuestion(rt)
+        : undefined;
+    if (asked && !sameQuestion(asked, task.answering)) {
+      const client = task.submission.client;
+      const turn = rt
+        ? questionTurn(rt.thread.messages, client, asked)
+        : undefined;
+      if (turn === "own")
+        task.resolve({
+          text: QUESTION + asked.tool_call_id,
+          clientMessageId: client,
+        });
+      else if (turn === "other") task.resolve("unavailable");
+      return;
+    }
+    const text = reviewedReply(rt, task);
     if (text !== undefined)
       task.resolve({ text, clientMessageId: task.submission.client });
   }
@@ -447,7 +574,23 @@ export class VoiceSession {
   }
 
   private send(task: Task, chatId: string) {
-    if (!canStart(this.store.getState(), chatId)) return;
+    const state = this.store.getState();
+    if (!canStart(state, chatId)) return;
+    const rt = selectRuntimeById(state, chatId);
+    const waiting = pendingQuestions(rt);
+    if (waiting.length) {
+      // Only a reply to the very question voice asked answers it; anything
+      // else hears the waiting question first.
+      const question = voiceQuestion(rt);
+      if (task.reply && question && sameQuestion(question, task.offer))
+        this.answer(task, chatId, question);
+      else task.resolve(QUESTION + waiting[0].tool_call_id);
+      return;
+    }
+    if (task.reply) {
+      task.resolve(QUESTION_CLOSED);
+      return;
+    }
     const sent: Task = { ...task, sent: true };
     this.patch({ task: sent });
     void submitChatMessage(this.store, {
@@ -463,6 +606,44 @@ export class VoiceSession {
           sent.resolve("unavailable");
           return;
         }
+        sent.accepted = true;
+        if (this.state.task === sent) this.patch({ task: sent });
+      },
+      () => sent.resolve("unavailable"),
+    );
+  }
+
+  private answer(task: Task, chatId: string, question: PendingQuestionSet) {
+    const request = VOICE_ANSWER + uuidv4();
+    const sent: Task = {
+      ...task,
+      sent: true,
+      answering: {
+        tool_call_id: question.tool_call_id,
+        asked_at_ms: question.asked_at_ms,
+      },
+      submission: { request, client: request },
+    };
+    this.patch({ task: sent });
+    const response: QuestionResponse = {
+      answers: question.questions.map(({ id }) => ({
+        id,
+        disposition: "custom" as const,
+        answer: task.text,
+      })),
+      overall_comments: "",
+    };
+    const state = this.store.getState();
+    void submitQuestionResponse(
+      chatId,
+      question.tool_call_id,
+      question.asked_at_ms,
+      response,
+      request,
+      state.config,
+      selectApiKey(state) ?? undefined,
+    ).then(
+      () => {
         sent.accepted = true;
         if (this.state.task === sent) this.patch({ task: sent });
       },

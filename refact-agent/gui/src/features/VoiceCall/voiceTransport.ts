@@ -1,6 +1,8 @@
 import { z } from "zod";
 import { buildApiUrl } from "../../services/refact/apiUrl";
-import type { VoiceConnection } from "../../services/refact/voice";
+import type { EngineApiConnection } from "../../services/refact/chatCommands";
+
+type VoiceConnection = EngineApiConnection & { apiKey?: string | null };
 
 export type VoiceTransport = {
   close: () => void;
@@ -9,6 +11,11 @@ export type VoiceTransport = {
   interrupt: () => void;
 };
 
+// The question voice asked the caller; a reply carrying it answers exactly this instance.
+export type VoiceOffer = { tool_call_id: string; asked_at_ms: number };
+// Set when the caller replied to Refact's question rather than making a request.
+export type VoiceReply = { question?: VoiceOffer };
+
 export type VoiceTransportEvents = {
   connected: () => void;
   transcript: (role: "user" | "assistant", text: string, done: boolean) => void;
@@ -16,10 +23,15 @@ export type VoiceTransportEvents = {
   task: (
     text: string,
     signal: AbortSignal,
+    reply?: VoiceReply,
   ) => Promise<string | { text: string; clientMessageId: string }>;
   disconnected: (message: string) => void;
 };
 
+// Task reply codes: the engine speaks the question the chat waits on, by its
+// tool call id, or says the question a spoken answer was meant for has closed.
+export const QUESTION = "question:";
+export const QUESTION_CLOSED = "question_closed";
 const CONNECT_TIMEOUT_MS = 30_000;
 const METER_INTERVAL_MS = 100;
 const MAX_LINE_CHARS = 1024 * 1024;
@@ -44,6 +56,13 @@ const callEvent = z.discriminatedUnion("type", [
     type: z.literal("task"),
     id: z.string().min(1),
     text: z.string(),
+    answer: z.boolean().optional(),
+    question: z
+      .object({
+        tool_call_id: z.string().min(1),
+        asked_at_ms: z.number().int().nonnegative(),
+      })
+      .optional(),
   }),
   z.object({ type: z.literal("error"), message: z.string() }),
   z.object({ type: z.literal("closed") }),
@@ -212,13 +231,25 @@ export function startVoiceTransport(
     return response;
   }
 
-  async function reply(session: string, id: string, request: string) {
-    const result = await events.task(request, signal);
+  async function reply(
+    session: string,
+    id: string,
+    request: string,
+    answer?: VoiceReply,
+  ) {
+    const result = await events.task(request, signal, answer);
     if (signal.aborted) return;
     const message = typeof result === "string" ? result : result.text;
     const text = Array.from(message).slice(0, MAX_REPLY_CHARS).join("");
     if (typeof result === "string") {
-      await post("reply", { session, id, text });
+      try {
+        await post("reply", { session, id, text });
+      } catch (error) {
+        // The chat may have moved past its question before voice could ask it.
+        if (!(error instanceof Refused) || !text.startsWith(QUESTION))
+          throw error;
+        await post("reply", { session, id, text: "unavailable" });
+      }
       return;
     }
     try {
@@ -273,7 +304,12 @@ export function startVoiceTransport(
             throw new CallError("Unexpected voice task.");
           tasks.add(event.id);
           // A task can wait on user approval. It must not stall the event stream.
-          void reply(session, event.id, event.text).catch(fail);
+          void reply(
+            session,
+            event.id,
+            event.text,
+            event.answer ? { question: event.question } : undefined,
+          ).catch(fail);
       }
     });
     disconnect("Voice call disconnected.");

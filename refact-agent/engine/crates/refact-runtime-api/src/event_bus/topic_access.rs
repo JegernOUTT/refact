@@ -19,8 +19,7 @@ impl Topic {
             | Self::CatalogModes
             | Self::CatalogModels
             | Self::CatalogTools
-            | Self::CatalogCommands
-            | Self::VoiceStatus => AccessClass::Open,
+            | Self::CatalogCommands => AccessClass::Open,
             Self::ChatThread
             | Self::ChatSettings
             | Self::ChatSubmission
@@ -101,7 +100,6 @@ impl Topic {
             | Self::ExecProcess
             | Self::BrowserStatus
             | Self::BrowserFrame
-            | Self::VoiceTranscript
             | Self::ProviderOauthAttempt
             | Self::ProjectLogs => AccessClass::AdminOnly,
             Self::DaemonUpdate
@@ -121,7 +119,7 @@ mod tests {
     use super::AccessClass::{self, AdminOnly, Chat, Host, Open, OwnList, ReadOnly, Task, Workspace};
     use crate::event_bus::{ScopeKind, Topic};
 
-    const CATALOG: [(&str, ScopeKind, AccessClass); 93] = [
+    const CATALOG: [(&str, ScopeKind, AccessClass); 91] = [
         ("engine.identity", ScopeKind::Project, AdminOnly),
         ("worker.health", ScopeKind::Project, AdminOnly),
         ("workspace.roots", ScopeKind::Project, Workspace),
@@ -212,8 +210,6 @@ mod tests {
         ("buddy.supervision", ScopeKind::Project, AdminOnly),
         ("buddy.editorial", ScopeKind::Project, AdminOnly),
         ("buddy.operator", ScopeKind::Project, AdminOnly),
-        ("voice.status", ScopeKind::Project, Open),
-        ("voice.transcript", ScopeKind::Resource, AdminOnly),
         ("browser.status", ScopeKind::Project, AdminOnly),
         ("browser.frame", ScopeKind::Resource, AdminOnly),
         ("browser.selection", ScopeKind::Resource, Host),
@@ -290,7 +286,6 @@ mod tests {
             ("catalog.models", Open, "provider.catalog", AdminOnly),
             ("catalog.tools", Open, "catalog.hooks", AdminOnly),
             ("catalog.modes", Open, "catalog.customization", AdminOnly),
-            ("voice.status", Open, "voice.transcript", AdminOnly),
             (
                 "workspace.files",
                 Workspace,
@@ -316,7 +311,6 @@ mod tests {
                 "catalog.models",
                 "catalog.modes",
                 "catalog.tools",
-                "voice.status",
             ])
         );
         assert_eq!(

@@ -58,7 +58,6 @@ const memberTopics: ReadonlySet<Topic> = new Set<Topic>([
   "catalog.models",
   "catalog.tools",
   "catalog.commands",
-  "voice.status",
   "chat.thread",
   "chat.settings",
   "chat.submission",

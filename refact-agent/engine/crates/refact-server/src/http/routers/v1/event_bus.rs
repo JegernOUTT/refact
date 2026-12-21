@@ -530,12 +530,12 @@ mod tests {
             ),
             (
                 "http://localhost",
-                json!({"topic":"voice.status","scope":{"kind":"project","project_id":project,"resource_id":"unexpected"}}),
+                json!({"topic":"exec.list","scope":{"kind":"project","project_id":project,"resource_id":"unexpected"}}),
                 StatusCode::BAD_REQUEST,
             ),
             (
                 "http://localhost",
-                json!({"topic":"voice.transcript","scope":{"kind":"project","project_id":project,"resource_id":"missing-session"}}),
+                json!({"topic":"exec.process","scope":{"kind":"project","project_id":project,"resource_id":"missing-process","variant":"raw"}}),
                 StatusCode::NOT_FOUND,
             ),
             (

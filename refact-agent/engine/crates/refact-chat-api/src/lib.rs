@@ -87,6 +87,12 @@ pub use refact_core::worktree_meta::WorktreeMeta;
 pub const CLIENT_MESSAGE_ID_EXTRA_KEY: &str = "client_message_id";
 pub const MAX_CLIENT_MESSAGE_ID_CHARS: usize = 256;
 
+/// Whether an id fits in chat state and its snapshots: 1 to 256 characters, none of them control
+/// characters.
+pub fn is_bounded_client_id(id: &str) -> bool {
+    validate_client_message_id(Some(id)).is_ok() && !id.chars().any(char::is_control)
+}
+
 pub fn validate_client_message_id(client_message_id: Option<&str>) -> Result<(), String> {
     let Some(client_message_id) = client_message_id else {
         return Ok(());
@@ -2003,6 +2009,10 @@ pub struct PendingQuestionSet {
     pub response_protocol_version: u8,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub response: Option<QuestionResponse>,
+    /// Client message id of the send or answer whose command started the turn that asked this
+    /// set, recorded by the engine when the set registered.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub turn_client: Option<String>,
 }
 
 #[cfg(test)]

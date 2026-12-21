@@ -188,15 +188,6 @@ async fn scheduler_credentials_refused_in_agent_chats() {
     );
 }
 
-#[tokio::test]
-async fn gui_voice_reports_build_state() {
-    let (_dir, app, _) = fixture().await;
-    let m = run(&app, "(await engine('gui.voice'))['data']").await;
-    let out = result(&m);
-    assert_eq!(out["enabled"], crate::voice::VoiceService::is_enabled());
-    assert_eq!(out["model_loaded"], false);
-}
-
 async fn install_buddy(
     app: &AppState,
     dir: &tempfile::TempDir,

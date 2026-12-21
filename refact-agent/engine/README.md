@@ -42,9 +42,6 @@ cargo build
 
 # Release build with default features
 cargo build --release
-
-# Release build without optional voice dependencies
-cargo build --release --no-default-features
 ```
 
 Run a standalone server for development:

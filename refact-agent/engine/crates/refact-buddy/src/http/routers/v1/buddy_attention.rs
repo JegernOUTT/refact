@@ -432,6 +432,7 @@ mod tests {
             resolution_id: None,
             response_protocol_version: refact_chat_api::QUESTION_RESPONSE_PROTOCOL_VERSION,
             response: None,
+            turn_client: None,
         });
         let mut failed = ChatSession::new("failed-chat".into());
         failed.work_project_root = Some(path);

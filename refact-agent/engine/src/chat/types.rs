@@ -345,6 +345,10 @@ pub struct ChatSession {
     pub(super) unsent_preamble_notice_id: Option<String>,
     /// Who started the current turn, latched when it started; `None` until a turn starts.
     pub turn_origin: Option<refact_chat_history::history_gates::TurnOrigin>,
+    /// Client message id of the user row whose command started the current turn: a send or a
+    /// question answer. `None` when anything else started it. A send latches it with
+    /// `turn_origin`; an answer only once it is accepted.
+    pub(crate) turn_client: Option<String>,
     pub goal_wake_turn: bool,
     pub runner_lease: Option<(String, Arc<AtomicBool>)>,
     /// Claims of this chat by runners, and moves of its queue (see `RunnerCustody`).

@@ -30,7 +30,6 @@ pub use refact_core::custom_error;
 pub use refact_integrations;
 pub use refact_scratchpads;
 pub use refact_tool_api;
-pub use refact_voice;
 pub mod fuzzy_search;
 
 pub mod agents;
@@ -117,7 +116,6 @@ pub mod memories;
 pub mod privacy;
 pub mod stats;
 pub mod tasks;
-pub mod voice;
 
 #[cfg(any(test, feature = "test-support"))]
 pub mod test_paths;

@@ -8,8 +8,6 @@ name = "refact_agents_rt"
 path = "src/lib.rs"
 
 [features]
-default = ["voice"]
-voice = ["refact-lsp/voice"]
 bench = ["refact-lsp/bench"]
 perf-tests = ["refact-lsp/perf-tests"]
 # Test helpers other crates' tests use (fixtures, the synthetic test runner); only dev-dependencies

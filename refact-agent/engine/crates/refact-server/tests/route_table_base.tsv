@@ -1,7 +1,7 @@
 # The engine's HTTP route table at main 69323bfab, before the server split: for every candidate
 # path (every `.route(...)` path literal in src/ under each router prefix), the response to a TRACE
 # probe: missing (the 404 fallback) or routed, the status and the methods the route allows.
-# Regenerate only for an intended route change.
+# Regenerate only for an intended route change. The dictation routes under /v1/voice/ were retired.
 /	routed	405	GET,HEAD
 /.well-known/oauth-authorization-server	missing	404	
 /apps/commands	missing	404	
@@ -1946,10 +1946,10 @@
 /v1/v1/messages/count_tokens	missing	404	
 /v1/v1/providers/quotas/refresh	missing	404	
 /v1/v1/responses	missing	404	
-/v1/voice/download	routed	405	POST
-/v1/voice/stream/x/chunk	routed	405	POST
-/v1/voice/stream/x/start	routed	405	POST
-/v1/voice/transcribe	routed	405	POST
+/v1/voice/download	missing	404	
+/v1/voice/stream/x/chunk	missing	404	
+/v1/voice/stream/x/start	missing	404	
+/v1/voice/transcribe	missing	404	
 /v1/web-search-settings	routed	405	POST
 /v1/web-search-settings/test	routed	405	POST
 /v1/work/provenance	routed	405	DELETE

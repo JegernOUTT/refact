@@ -8,8 +8,6 @@ name = "refact_server"
 path = "src/lib.rs"
 
 [features]
-default = ["voice"]
-voice = ["refact-lsp/voice", "refact-integrations-rt/voice"]
 bench = ["refact-lsp/bench", "refact-integrations-rt/bench"]
 perf-tests = ["refact-lsp/perf-tests", "refact-integrations-rt/perf-tests"]
 

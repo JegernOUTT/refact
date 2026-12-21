@@ -77,6 +77,7 @@ fn question(id: &str) -> refact_chat_api::PendingQuestionSet {
         resolution_id: None,
         response_protocol_version: refact_chat_api::QUESTION_RESPONSE_PROTOCOL_VERSION,
         response: None,
+        turn_client: None,
     }
 }
 

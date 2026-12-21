@@ -150,7 +150,7 @@ async fn proxy_to_worker(
     };
     let path = upstream.path();
     if (automation_control(path)
-        || (request.method() == axum::http::Method::POST && voice_stream_command(path)))
+        || (request.method() == axum::http::Method::POST && voice_call_command(path)))
         && !super::auth::protected_origin_allowed(request.headers())
     {
         return json_response(
@@ -161,7 +161,7 @@ async fn proxy_to_worker(
     let Some(identity) = request.extensions().get::<RequestIdentity>() else {
         return json_response(StatusCode::FORBIDDEN, json!({"code": "forbidden"}));
     };
-    if matches!(path, "/v1/voice/call/subscribe" | "/v1/voice/call/reply")
+    if voice_call_command(path)
         && !(identity.is_host_owner()
             && refact_lsp::http::multiuser::voice_origin_allowed(&request))
     {
@@ -657,13 +657,8 @@ fn board_owner_recovery_endpoint(path: &str) -> bool {
         })
 }
 
-fn voice_stream_command(path: &str) -> bool {
-    if matches!(path, "/v1/voice/call/subscribe" | "/v1/voice/call/reply") {
-        return true;
-    }
-    path.strip_prefix("/v1/voice/stream/")
-        .and_then(|path| path.split_once('/'))
-        .is_some_and(|(session, action)| !session.is_empty() && matches!(action, "start" | "chunk"))
+fn voice_call_command(path: &str) -> bool {
+    matches!(path, "/v1/voice/call/subscribe" | "/v1/voice/call/reply")
 }
 
 fn automation_control(path: &str) -> bool {
@@ -787,7 +782,7 @@ fn requires_worker_authorization(method: &reqwest::Method, path: &str) -> bool {
             ) || path
                 .strip_prefix("/v1/setup-chats/")
                 .is_some_and(|target| !target.is_empty() && !target.contains('/'))
-                || voice_stream_command(path)
+                || voice_call_command(path)
                 || path
                     .strip_prefix("/v1/chats/")
                     .and_then(|tail| tail.split_once('/'))
@@ -1700,7 +1695,6 @@ mod tests {
                 (Method::GET, "/v1/metrics", true),
                 (Method::GET, "/v1/hooks", false),
                 (Method::HEAD, "/v1/hooks", false),
-                (Method::POST, "/v1/voice/stream/session-a/start", true),
                 (Method::POST, "/v1/voice/call/subscribe", true),
                 (Method::POST, "/v1/voice/call/reply", true),
                 (Method::GET, "/v1/automation/status", true),
@@ -1710,29 +1704,9 @@ mod tests {
                 (Method::GET, "/v1/chats/chat/automation/extra", false),
                 (Method::GET, "/v1/voice/call/subscribe", false),
                 (Method::POST, "/v1/voice/call/reply/extra", false),
-                (Method::POST, "/v1/voice/stream/session-a/chunk", true),
-                (
-                    Method::POST,
-                    "/v1/voice/stream/tmp/%2e%2e/session-a/chunk",
-                    true,
-                ),
-                (Method::GET, "/v1/voice/stream/session-a/start", false),
-                (Method::PUT, "/v1/voice/stream/session-a/chunk", false),
-                (Method::POST, "/v1/voice/stream/session-a/start/", false),
-                (
-                    Method::POST,
-                    "/v1/voice/stream/session-a/chunk-extra",
-                    false,
-                ),
-                (
-                    Method::POST,
-                    "/v1/voice/stream/session-a/extra/start",
-                    false,
-                ),
-                (Method::POST, "/v1/voice/stream//chunk", false),
-                (Method::POST, "/v1/voice/stream/session-a/subscribe", false),
-                (Method::POST, "/v1/voice/transcribe", false),
-                (Method::POST, "/v1/voice/download", false),
+                (Method::POST, "/v1/voice/tmp/%2e%2e/call/reply", true),
+                (Method::PUT, "/v1/voice/call/reply", false),
+                (Method::POST, "/v1/voice/call//reply", false),
                 (Method::GET, "/v1/scheduler/automation", true),
                 (Method::GET, "/v1/scheduler/automation/job-1", true),
                 (Method::POST, "/v1/scheduler/automation", true),
@@ -1784,9 +1758,7 @@ mod tests {
                 let normalized_path = match path {
                     "/v1/work/." => "/v1/work/",
                     "/v1/work/%2e%2e" => "/v1/",
-                    "/v1/voice/stream/tmp/%2e%2e/session-a/chunk" => {
-                        "/v1/voice/stream/session-a/chunk"
-                    }
+                    "/v1/voice/tmp/%2e%2e/call/reply" => "/v1/voice/call/reply",
                     _ => path,
                 };
                 assert_eq!(
@@ -2207,11 +2179,6 @@ mod tests {
         for (suffix, body) in [
             ("chats/chat-a/automation", r#"{"op":"desktop_start"}"#),
             ("other/%2e%2e/chats/chat-a/automation", "{}"),
-            ("voice/stream/session-a/start", "{}"),
-            (
-                "voice/stream/session-a/chunk",
-                r#"{"audio_data":"AAA=","is_final":true}"#,
-            ),
             ("voice/call/subscribe", "{}"),
             ("voice/call/reply", "{}"),
         ] {
@@ -2451,8 +2418,7 @@ mod tests {
             &headers,
             "/v1/sidebar/subscribe?after_seq=3"
         ));
-        assert!(!is_sse_request(&headers, "/v1/voice/stream/abc123/chunk"));
-        assert!(!is_sse_request(&headers, "/v1/voice/stream/abc123/start"));
+        assert!(!is_sse_request(&headers, "/v1/voice/call/reply"));
         assert!(is_sse_request(
             &headers,
             "/v1/chats/subscribe-many?chat_ids=%5B%22chat%22%5D"

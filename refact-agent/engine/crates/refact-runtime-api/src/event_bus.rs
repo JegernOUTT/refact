@@ -8,7 +8,6 @@ pub mod payload;
 pub mod browser_payloads;
 pub mod exec_payloads;
 pub mod topic_access;
-pub mod voice_payloads;
 
 pub const VERSION: u8 = 1;
 pub const MAX_TOPICS: usize = 128;
@@ -145,8 +144,6 @@ catalog! {
     BuddySupervision => "buddy.supervision": Project,
     BuddyEditorial => "buddy.editorial": Project,
     BuddyOperator => "buddy.operator": Project,
-    VoiceStatus => "voice.status": Project,
-    VoiceTranscript => "voice.transcript": Resource,
     BrowserStatus => "browser.status": Project,
     BrowserFrame => "browser.frame": Resource,
     BrowserSelection => "browser.selection": Resource,

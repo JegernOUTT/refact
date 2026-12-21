@@ -436,6 +436,7 @@ mod tests {
             resolution_id: None,
             response_protocol_version: refact_chat_api::QUESTION_RESPONSE_PROTOCOL_VERSION,
             response: None,
+            turn_client: None,
         }
     }
 
@@ -669,6 +670,7 @@ mod tests {
                 resolution_id: None,
                 response_protocol_version: refact_chat_api::QUESTION_RESPONSE_PROTOCOL_VERSION,
                 response: None,
+                turn_client: None,
             })
             .unwrap();
         let session = Arc::new(Mutex::new(session));

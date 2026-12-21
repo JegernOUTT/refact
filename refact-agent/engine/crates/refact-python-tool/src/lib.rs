@@ -11,7 +11,7 @@ pub(crate) use refact_lsp::{
     app_state, at_commands, call_validation, caps, chat, codegraph, coordination, custom_error,
     exec, ext, file_activity, files_blocklist, files_correction, files_in_workspace, host,
     knowledge, knowledge_graph, llm, memories, privacy, runtime_settings, stats, subchat, tasks,
-    tool_jobs, version, voice, worktrees, yaml_configs,
+    tool_jobs, version, worktrees, yaml_configs,
 };
 // Core's providers with the LiteLLM MCP gateway, and the integrations themselves.
 pub(crate) use refact_integrations_rt::{integrations, providers};

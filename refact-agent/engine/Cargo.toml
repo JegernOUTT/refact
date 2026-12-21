@@ -39,7 +39,6 @@ members = [
     "crates/refact-pricing-core",
     "crates/refact-scope-utils",
     "crates/refact-caps-core",
-    "crates/refact-voice",
     "crates/refact-context-api",
     "crates/refact-runtime-api",
     "crates/refact-exec",
@@ -293,8 +292,6 @@ test-support = [
     "refact-worktrees/test-support",
     "dep:tower",
 ]
-default = ["voice"]
-voice = ["refact-voice/voice"]
 # The benchmark binary (refact-app's concurrent_chat_bench) drives core through the test contexts,
 # which are test-support code.
 bench = ["test-support"]
@@ -357,7 +354,6 @@ refact-at-web = { path = "crates/refact-at-web" }
 refact-pricing-core = { path = "crates/refact-pricing-core" }
 refact-scope-utils = { path = "crates/refact-scope-utils" }
 refact-caps-core = { path = "crates/refact-caps-core" }
-refact-voice = { path = "crates/refact-voice" }
 refact-context-api = { path = "crates/refact-context-api", features = ["http-client"] }
 refact-runtime-api = { path = "crates/refact-runtime-api" }
 refact-auth-core = { path = "crates/refact-auth-core" }

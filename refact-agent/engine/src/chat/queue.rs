@@ -30,7 +30,7 @@ pub mod command_handlers;
 #[cfg(test)]
 pub(crate) use command_handlers::{BrowserSnapshotFixture, BROWSER_SNAPSHOT_FIXTURE};
 #[cfg(any(test, feature = "test-support"))]
-pub use command_handlers::latch_turn_origin;
+pub use command_handlers::{latch_answer_turn, latch_turn_origin};
 
 /// Runs one command through the queue dispatcher; `true` when it finished.
 #[cfg(test)]
@@ -9181,6 +9181,7 @@ mod tests {
             resolution_id: None,
             response_protocol_version: refact_chat_api::QUESTION_RESPONSE_PROTOCOL_VERSION,
             response: None,
+            turn_client: None,
         }
     }
 

@@ -780,6 +780,7 @@ mod tests {
                     }],
                     overall_comments: String::new(),
                 }),
+                turn_client: None,
             });
         let published = import(&app, "owner", input.clone()).await.unwrap();
         let store = ReviewStore::open(root.path()).unwrap();

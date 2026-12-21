@@ -1381,6 +1381,18 @@ async fn dispatch_chat_command(
             "patch_messages is queued only by chat.patch of a python script in that chat".into(),
         ));
     }
+    if matches!(
+        request.command,
+        ChatCommand::AnswerQuestions { .. } | ChatCommand::SubmitQuestionResponse { .. }
+    ) {
+        if let Err(error) = validate_request_id(&request.client_request_id) {
+            return Ok(command_error_response(
+                StatusCode::BAD_REQUEST,
+                "invalid_command",
+                error,
+            ));
+        }
+    }
 
     if let ChatCommand::GoalControl {
         action,
@@ -1698,7 +1710,11 @@ async fn dispatch_chat_command(
     };
     if let Some((tool_call_id, answers, asked_at_ms, response)) = approval_response {
         if crate::agents::approval::is_user_approval(tool_call_id) {
-            if request.supervision_guard.is_some() {
+            if request.supervision_guard.is_some()
+                || request
+                    .client_request_id
+                    .starts_with(super::delivery::VOICE_ANSWER_PREFIX)
+            {
                 return Err(ScratchError::new(
                     StatusCode::FORBIDDEN,
                     "command approval requires an explicit user response".into(),
@@ -3604,6 +3620,56 @@ mod tests {
                 || serde_json::to_vec(chunk).unwrap().len()
                     <= SNAPSHOT_CHUNK_TARGET_BYTES + SNAPSHOT_CHUNK_MAX_MESSAGES * 2
         }));
+    }
+
+    #[tokio::test]
+    async fn question_answers_need_a_bounded_request_id() {
+        let root = tempfile::tempdir().unwrap();
+        let app = test_app_with_workspace(root.path()).await;
+        let chat_id = uuid::Uuid::new_v4().to_string();
+        let live = ChatSession::new(chat_id.clone());
+        live.queue_processor_running.store(true, Ordering::SeqCst);
+        let session = Arc::new(Mutex::new(live));
+        app.chat
+            .sessions
+            .write()
+            .await
+            .insert(chat_id.clone(), session.clone());
+        let base = "a".repeat(refact_chat_api::MAX_CLIENT_MESSAGE_ID_CHARS - 1);
+        let answer = |id: &str| {
+            json!({"type": "answer_questions", "client_request_id": id,
+                   "tool_call_id": "ask", "answers": []})
+        };
+        let response = |id: &str| {
+            json!({"type": "submit_question_response", "client_request_id": id,
+                   "tool_call_id": "ask", "asked_at_ms": 5,
+                   "response": {"answers": [], "overall_comments": ""}})
+        };
+        for (body, status) in [
+            (answer(&format!("{base}aa")), StatusCode::BAD_REQUEST),
+            (response(&format!("{base}aa")), StatusCode::BAD_REQUEST),
+            (answer("answer\nid"), StatusCode::BAD_REQUEST),
+            (response("answer\nid"), StatusCode::BAD_REQUEST),
+            (answer(&format!("{base}1")), StatusCode::ACCEPTED),
+            (response(&format!("{base}2")), StatusCode::ACCEPTED),
+        ] {
+            let reply = handle_v1_chat_command(
+                State(app.clone()),
+                Path(chat_id.clone()),
+                serde_json::to_vec(&body).unwrap().into(),
+            )
+            .await
+            .unwrap();
+            assert_eq!(reply.status(), status, "{}", body["client_request_id"]);
+        }
+        let queued: Vec<_> = session
+            .lock()
+            .await
+            .command_queue
+            .iter()
+            .map(|request| request.client_request_id.clone())
+            .collect();
+        assert_eq!(queued, [format!("{base}1"), format!("{base}2")]);
     }
 
     #[tokio::test]

@@ -478,8 +478,6 @@ fn authorize(
                     | Topic::BuddyOperator
                     | Topic::ExecList
                     | Topic::ExecProcess
-                    | Topic::VoiceStatus
-                    | Topic::VoiceTranscript
                     | Topic::BrowserStatus
                     | Topic::BrowserFrame
                     | Topic::BrowserSelection

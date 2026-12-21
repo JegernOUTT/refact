@@ -1066,7 +1066,10 @@ pub fn keyed_start_of(message: &ChatMessage) -> Option<&str> {
 }
 
 impl ChatSession {
-    pub fn register_pending_questions(&mut self, set: PendingQuestionSet) -> Result<(), String> {
+    pub fn register_pending_questions(
+        &mut self,
+        mut set: PendingQuestionSet,
+    ) -> Result<(), String> {
         if set.tool_call_id.trim().is_empty() || set.questions.is_empty() {
             return Err("questions require a tool_call_id and at least one question".to_string());
         }
@@ -1110,9 +1113,23 @@ impl ChatSession {
                 self.pending_questions.remove(index);
             }
         }
+        set.turn_client = self
+            .turn_client
+            .clone()
+            .filter(|id| refact_chat_api::is_bounded_client_id(id));
         self.pending_questions.push(set);
         self.increment_version();
         Ok(())
+    }
+
+    /// The client message id of the send or answer whose command started the turn that asked
+    /// this question set.
+    pub fn question_origin(&self, tool_call_id: &str) -> Option<&str> {
+        self.pending_questions
+            .iter()
+            .find(|set| set.tool_call_id == tool_call_id)?
+            .turn_client
+            .as_deref()
     }
 
     pub fn answer_pending_questions(
@@ -1355,6 +1372,7 @@ impl ChatSession {
             goal_wake_awaiting_preparation: false,
             unsent_preamble_notice_id: None,
             turn_origin: None,
+            turn_client: None,
             goal_wake_turn: false,
             recovery_budget: None,
             recovery_policy_source: refact_core::recovery::RecoveryPolicySource::Global,
@@ -1576,6 +1594,7 @@ impl ChatSession {
             goal_wake_awaiting_preparation: false,
             unsent_preamble_notice_id: None,
             turn_origin: None,
+            turn_client: None,
             goal_wake_turn: false,
             recovery_budget: None,
             recovery_policy_source: refact_core::recovery::RecoveryPolicySource::Global,
@@ -7689,7 +7708,43 @@ mod tests {
             resolution_id: None,
             response_protocol_version: refact_chat_api::QUESTION_RESPONSE_PROTOCOL_VERSION,
             response: None,
+            turn_client: None,
         }
+    }
+
+    #[test]
+    fn a_question_set_records_only_a_bounded_turn_client() {
+        let fits = "c".repeat(refact_chat_api::MAX_CLIENT_MESSAGE_ID_CHARS);
+        for (client, recorded) in [
+            (fits.clone(), Some(fits.as_str())),
+            (format!("{fits}c"), None),
+            ("voice\nanswer".to_string(), None),
+        ] {
+            let mut session = ChatSession::new("bounded-turn-client".into());
+            session.turn_client = Some(client.clone());
+            session
+                .register_pending_questions(question_set("ask"))
+                .unwrap();
+            assert_eq!(session.question_origin("ask"), recorded);
+        }
+    }
+
+    #[test]
+    fn an_oversized_answer_id_keeps_the_follow_up_question_within_the_checkpoint_budget() {
+        let id = "r".repeat(600 * 1024);
+        let mut session = ChatSession::new("oversized-answer-id".into());
+        session
+            .register_pending_questions(question_set("first"))
+            .unwrap();
+        session
+            .answer_pending_questions("first", valid_question_answers(), id.clone())
+            .unwrap();
+        session.turn_client = Some(id);
+        session
+            .register_pending_questions(question_set("second"))
+            .unwrap();
+        assert_eq!(session.question_origin("second"), None);
+        session.ui_checkpoint().unwrap();
     }
 
     fn valid_question_answers() -> Vec<QuestionAnswer> {

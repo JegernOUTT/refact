@@ -4141,10 +4141,16 @@ async fn load_pinned_trajectory(
         .and_then(|v| v.as_array())
         .cloned()
         .unwrap_or_default();
-    let pending_questions = t
+    let mut pending_questions: Vec<PendingQuestionSet> = t
         .get("pending_questions")
         .and_then(|v| serde_json::from_value(v.clone()).ok())
         .unwrap_or_default();
+    for set in &mut pending_questions {
+        set.turn_client = set
+            .turn_client
+            .take()
+            .filter(|id| refact_chat_api::is_bounded_client_id(id));
+    }
     let pending_browser_decision = t
         .get("pending_browser_decision")
         .and_then(|v| serde_json::from_value(v.clone()).ok());
@@ -22322,6 +22328,7 @@ mod tests {
             goal_wake_awaiting_preparation: false,
             unsent_preamble_notice_id: None,
             turn_origin: None,
+            turn_client: None,
             goal_wake_turn: false,
             recovery_budget: None,
             recovery_notify: Arc::new(tokio::sync::Notify::new()),
@@ -22574,6 +22581,7 @@ mod tests {
             goal_wake_awaiting_preparation: false,
             unsent_preamble_notice_id: None,
             turn_origin: None,
+            turn_client: None,
             goal_wake_turn: false,
             recovery_budget: None,
             recovery_notify: Arc::new(tokio::sync::Notify::new()),
@@ -23279,6 +23287,7 @@ mod tests {
             .unwrap() = vec![dir.path().to_path_buf()];
         let mut session = ChatSession::new("pending-questions-roundtrip".into());
         session.thread.title = "Pending questions".into();
+        session.turn_client = Some("voice-request".into());
         session
             .register_pending_questions(refact_chat_api::PendingQuestionSet {
                 tool_call_id: "ask-native".into(),
@@ -23294,6 +23303,7 @@ mod tests {
                 resolution_id: None,
                 response_protocol_version: refact_chat_api::QUESTION_RESPONSE_PROTOCOL_VERSION,
                 response: None,
+                turn_client: None,
             })
             .unwrap();
         save_trajectory_snapshot(gcx.clone(), trajectory_snapshot_from_session(&session))
@@ -23303,6 +23313,10 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(loaded.pending_questions, session.pending_questions);
+        assert_eq!(
+            loaded.pending_questions[0].turn_client.as_deref(),
+            Some("voice-request")
+        );
         session
             .answer_pending_questions(
                 "ask-native",
@@ -23324,6 +23338,51 @@ mod tests {
             answered.pending_questions[0].resolution_id.as_deref(),
             Some("resolution-1")
         );
+    }
+
+    #[tokio::test]
+    async fn an_unbounded_stored_turn_client_is_dropped_but_its_question_is_kept() {
+        let dir = tempfile::tempdir().unwrap();
+        let gcx = crate::global_context::tests::make_test_gcx_with_dirs(
+            dir.path().join("cache"),
+            dir.path().join("config"),
+        )
+        .await;
+        let app = AppState::from_gcx(gcx.clone()).await;
+        *app.workspace
+            .documents_state
+            .workspace_folders
+            .lock()
+            .unwrap() = vec![dir.path().to_path_buf()];
+        let mut session = ChatSession::new("unbounded-turn-client".into());
+        session.thread.title = "Pending questions".into();
+        session
+            .pending_questions
+            .push(refact_chat_api::PendingQuestionSet {
+                tool_call_id: "ask".into(),
+                questions: vec![refact_chat_api::PendingQuestion {
+                    id: "choice".into(),
+                    question_type: "yes_no".into(),
+                    text: "Continue?".into(),
+                    options: None,
+                }],
+                asked_at_ms: 123,
+                status: refact_chat_api::PendingQuestionStatus::Pending,
+                answers: Vec::new(),
+                resolution_id: None,
+                response_protocol_version: refact_chat_api::QUESTION_RESPONSE_PROTOCOL_VERSION,
+                response: None,
+                turn_client: Some("x".repeat(refact_chat_api::MAX_CLIENT_MESSAGE_ID_CHARS + 1)),
+            });
+        save_trajectory_snapshot(gcx.clone(), trajectory_snapshot_from_session(&session))
+            .await
+            .unwrap();
+        let loaded = load_trajectory_for_chat(gcx, &session.chat_id)
+            .await
+            .unwrap();
+        assert_eq!(loaded.pending_questions.len(), 1);
+        assert_eq!(loaded.pending_questions[0].tool_call_id, "ask");
+        assert_eq!(loaded.pending_questions[0].turn_client, None);
     }
 
     #[tokio::test]

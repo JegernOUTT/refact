@@ -8,8 +8,6 @@ name = "refact_python_tool"
 path = "src/lib.rs"
 
 [features]
-default = ["voice"]
-voice = ["refact-lsp/voice", "refact-agents-rt/voice", "refact-integrations-rt/voice", "refact-features/voice", "refact-buddy/voice", "refact-server/voice"]
 bench = ["refact-lsp/bench", "refact-agents-rt/bench", "refact-integrations-rt/bench", "refact-features/bench", "refact-buddy/bench", "refact-server/bench"]
 perf-tests = ["refact-lsp/perf-tests", "refact-agents-rt/perf-tests", "refact-integrations-rt/perf-tests", "refact-features/perf-tests", "refact-buddy/perf-tests", "refact-server/perf-tests"]
 

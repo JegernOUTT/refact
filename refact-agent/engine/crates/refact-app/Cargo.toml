@@ -68,7 +68,7 @@ name = "tool_pool"
 path = "tests/tool_pool.rs"
 
 [features]
-default = ["voice", "desktop"]
+default = ["desktop"]
 # Built-in Computer Use. Links the vendored Cua driver (vendor/cua/UPSTREAM) on glibc Linux, where the
 # desktop worker loads the desktop libraries itself, so startup needs none of them. Other targets build
 # engine-only unless `desktop-native-preview` is on, and the worker reports the desktop unavailable.
@@ -79,7 +79,6 @@ desktop = ["dep:cua-driver-sdk", "dep:cua-driver-contract", "dep:cursor-overlay"
 desktop-native-preview = ["desktop", "dep:refact-cua-native-preview"]
 # The isolated Linux fixture controller driven by tools/cua-spike. Test only.
 desktop-spike = ["desktop"]
-voice = ["refact-lsp/voice", "refact-agents-rt/voice", "refact-integrations-rt/voice", "refact-features/voice", "refact-buddy/voice", "refact-python-tool/voice", "refact-server/voice", "refact-tools/voice"]
 bench = ["refact-lsp/bench", "refact-agents-rt/bench", "refact-integrations-rt/bench", "refact-features/bench", "refact-buddy/bench", "refact-python-tool/bench", "refact-server/bench", "refact-tools/bench"]
 # The perf harness the benchmarks drive is compiled with `bench`.
 perf-tests = ["bench", "refact-lsp/perf-tests", "refact-agents-rt/perf-tests", "refact-integrations-rt/perf-tests", "refact-features/perf-tests", "refact-buddy/perf-tests", "refact-python-tool/perf-tests", "refact-server/perf-tests", "refact-tools/perf-tests"]

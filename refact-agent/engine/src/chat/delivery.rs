@@ -20,7 +20,8 @@ use tokio::sync::Mutex as AMutex;
 use crate::app_state::AppState;
 use crate::chat::queue::process_command_queue;
 use crate::chat::types::{
-    ChatSession, DeliveryOutcome, DeliveryStatus, PendingDelivery, PushMode, SessionState,
+    ChatSession, DeliveryOutcome, DeliveryStatus, PendingDelivery, PendingQuestionSet,
+    PendingQuestionStatus, PushMode, SessionState,
 };
 use crate::coordination::outbox;
 
@@ -218,6 +219,30 @@ pub fn accepts_voice(
         && chat.thread.created_by.as_ref().is_none_or(|owner| {
             account.is_some_and(|account| account.id().as_str() == owner.as_str())
         })
+}
+
+/// Request ids of question answers spoken in a voice call.
+pub const VOICE_ANSWER_PREFIX: &str = "voice-answer:";
+
+/// The one ordinary question a chat waits on while nothing else needs the user: no approval,
+/// tool confirmation, Python approval, browser decision or interruption. Voice may only ask and
+/// answer such a question.
+pub fn voice_question(chat: &ChatSession) -> Option<&PendingQuestionSet> {
+    if chat.runtime.state != SessionState::WaitingUserInput
+        || !chat.runtime.pause_reasons.is_empty()
+        || !chat.runtime.python_approvals.is_empty()
+        || chat.runtime.interruption.is_some()
+        || chat.pending_browser_message.is_some()
+    {
+        return None;
+    }
+    let mut pending = chat
+        .pending_questions
+        .iter()
+        .filter(|set| set.status == PendingQuestionStatus::Pending);
+    let set = pending.next()?;
+    (pending.next().is_none() && !crate::agents::approval::is_user_approval(&set.tool_call_id))
+        .then_some(set)
 }
 
 pub async fn deliver_voice_transcript(
@@ -1294,6 +1319,76 @@ mod tests {
             DeliveryOutcome::Queued
         );
         assert_eq!(facade.0.load(Ordering::SeqCst), 1);
+    }
+
+    #[test]
+    fn voice_may_only_ask_the_one_question_a_chat_waits_on_without_other_decisions() {
+        fn waiting(sets: &[&str]) -> ChatSession {
+            let mut chat = ChatSession::new("voice-question".into());
+            chat.pending_questions = sets
+                .iter()
+                .map(|id| {
+                    serde_json::from_value(serde_json::json!({
+                        "tool_call_id": id, "asked_at_ms": 5, "status": "pending",
+                        "questions": [{"id": "q", "type": "free_text", "text": "Which part?"}]
+                    }))
+                    .unwrap()
+                })
+                .collect();
+            chat.runtime.state = SessionState::WaitingUserInput;
+            chat
+        }
+        assert_eq!(
+            voice_question(&waiting(&["ask"])).unwrap().tool_call_id,
+            "ask"
+        );
+        let mut answered = waiting(&["old", "ask"]);
+        answered.pending_questions[0].status = PendingQuestionStatus::Answered;
+        assert_eq!(voice_question(&answered).unwrap().tool_call_id, "ask");
+
+        let mut paused = waiting(&["ask"]);
+        paused.runtime.state = SessionState::Paused;
+        let mut confirming = waiting(&["ask"]);
+        confirming.runtime.pause_reasons.push(
+            serde_json::from_value(serde_json::json!({
+                "type": "confirmation", "tool_name": "shell", "command": "shell", "rule": "ask",
+                "tool_call_id": "run", "integr_config_path": null
+            }))
+            .unwrap(),
+        );
+        let mut browsing = waiting(&["ask"]);
+        browsing.pending_browser_message = Some(crate::chat::types::PendingBrowserMessage {
+            pending_message_id: "browser".into(),
+            content: serde_json::json!("send"),
+            attachments: vec![],
+            client_message_id: None,
+            context_files: vec![],
+            suppress_auto_enrichment: false,
+            skill_activation: None,
+        });
+        let mut interrupted = waiting(&["ask"]);
+        interrupted.runtime.interruption = Some(refact_chat_api::BoardInterruption {
+            condition: "lost".into(),
+            expected: None,
+            actual: None,
+            owner_chat_id: None,
+            at: "now".into(),
+        });
+        for (case, chat) in [
+            ("none", waiting(&[])),
+            ("two", waiting(&["ask", "other"])),
+            ("approval", waiting(&["agent-approval:run"])),
+            (
+                "approval and question",
+                waiting(&["agent-approval:run", "ask"]),
+            ),
+            ("paused", paused),
+            ("confirmation", confirming),
+            ("browser", browsing),
+            ("interrupted", interrupted),
+        ] {
+            assert!(voice_question(&chat).is_none(), "{case}");
+        }
     }
 
     #[tokio::test]

@@ -54,10 +54,6 @@ use crate::http::routers::v1::files::{
 };
 use crate::http::routers::v1::code_edit::handle_v1_code_edit;
 use crate::http::routers::v1::workspace::handle_v1_get_app_searchable_id;
-use crate::http::routers::v1::voice::{
-    handle_v1_voice_transcribe, handle_v1_voice_download, handle_v1_voice_stream_start,
-    handle_v1_voice_stream_chunk,
-};
 use crate::http::routers::v1::tasks::{
     handle_create_task, handle_delete_task, handle_create_card_comment, handle_patch_board,
     handle_create_card_comment_by_id, handle_set_planner_instructions, handle_update_task_status,
@@ -154,7 +150,6 @@ pub mod system_prompt;
 mod task_owner_recovery;
 pub mod tasks;
 pub mod trajectory_ops;
-pub mod voice;
 mod voice_call;
 pub(crate) mod web_search_settings;
 pub mod work;
@@ -230,7 +225,7 @@ pub(crate) fn routes(router: Router<AppState>, app_state: &AppState) -> Router<A
         .merge(knowledge_routes())
         .merge(trajectories_routes())
         .merge(chats_routes())
-        .merge(voice_routes())
+        .merge(voice_call::routes())
         .merge(tasks_routes())
         .merge(project_information_routes())
         .merge(exec_routes())
@@ -613,21 +608,6 @@ fn chats_routes() -> Router<AppState> {
         .route(
             "/chats/:chat_id/trajectory/continue",
             post(handle_continue_chat),
-        )
-}
-
-fn voice_routes() -> Router<AppState> {
-    Router::new()
-        .merge(voice_call::routes())
-        .route("/voice/transcribe", post(handle_v1_voice_transcribe))
-        .route("/voice/download", post(handle_v1_voice_download))
-        .route(
-            "/voice/stream/:session_id/start",
-            post(handle_v1_voice_stream_start),
-        )
-        .route(
-            "/voice/stream/:session_id/chunk",
-            post(handle_v1_voice_stream_chunk),
         )
 }
 
@@ -1164,8 +1144,6 @@ mod router_tests {
             ),
             ("POST", "/codegraph-search"),
             ("GET", "/trajectories/all"),
-            ("POST", "/voice/stream/smoke/start"),
-            ("POST", "/voice/stream/smoke/chunk"),
             ("POST", "/voice/call/subscribe"),
             ("POST", "/voice/call/reply"),
             ("GET", "/stats/llm/summary"),
@@ -1245,6 +1223,10 @@ mod router_tests {
             ("GET", "/python/workspace"),
             ("GET", "/voice/status"),
             ("GET", "/voice/stream/smoke/subscribe"),
+            ("POST", "/voice/stream/smoke/start"),
+            ("POST", "/voice/stream/smoke/chunk"),
+            ("POST", "/voice/transcribe"),
+            ("POST", "/voice/download"),
             ("GET", "/exec/list"),
             ("GET", "/exec/smoke/read"),
             ("GET", "/exec/smoke/subscribe"),

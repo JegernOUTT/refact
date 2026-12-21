@@ -1,8 +1,9 @@
 mod codex;
+mod context;
 
 use std::collections::HashMap;
 use std::convert::Infallible;
-use std::sync::atomic::Ordering;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -14,7 +15,7 @@ use axum::{Extension, Json, Router};
 use hyper::Body;
 use parking_lot::Mutex;
 use refact_chat_api::versioned_settings::SettingsRevision;
-use refact_core::chat_types::{is_never_model_visible, ChatContent};
+use refact_core::chat_types::{is_never_model_visible, ChatContent, ChatMessage};
 use refact_lsp::http::multiuser::RequestIdentity;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
@@ -23,7 +24,7 @@ use tokio_util::task::AbortOnDropHandle;
 use uuid::Uuid;
 
 use crate::app_state::AppState;
-use crate::chat::delivery::{accepts_voice, deliver_voice_transcript};
+use crate::chat::delivery::{accepts_voice, deliver_voice_transcript, voice_question};
 use crate::chat::types::{ChatSession, DeliveryOutcome, SessionState, CLIENT_MESSAGE_ID_EXTRA_KEY};
 
 const CHANGED: &str = "This voice chat is no longer available. Reopen the chat to try again.";
@@ -31,6 +32,13 @@ const MAX_REPLY: usize = 4000;
 const MAX_CALLS: usize = 4;
 /// A reply code: the engine speaks this chat's automation counts, nothing else.
 const AUTOMATION_STATUS: &str = "automation_status";
+/// A reply code: the engine speaks the question this chat is waiting on, by its tool call id.
+const QUESTION: &str = "question:";
+/// A reply code: the question a spoken answer was meant for is no longer open.
+const QUESTION_CLOSED: &str = "question_closed";
+const ANSWER_IN_REFACT: &str = "Refact is waiting for the caller to answer a question in the \
+    Refact window. Ask them to answer it there; voice cannot pass it on.";
+const VOICE: &str = "openai_codex/voice";
 /// Longest wait for an answered turn to end before its spoken reply is refused.
 const TURN_END: Duration = Duration::from_secs(30);
 
@@ -40,6 +48,7 @@ pub(super) fn routes() -> Router<AppState> {
         .route("/voice/call/reply", post(reply))
         .layer(DefaultBodyLimit::max(128 * 1024))
         .layer(Extension(Calls::default()))
+        .layer(Extension(Arc::new(context::Captions::default())))
 }
 
 #[derive(Deserialize)]
@@ -73,6 +82,10 @@ enum Event {
     Task {
         id: String,
         text: String,
+        #[serde(skip_serializing_if = "std::ops::Not::not")]
+        answer: bool,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        question: Option<Asked>,
     },
     Error {
         message: String,
@@ -86,10 +99,18 @@ struct Reply {
     text: String,
 }
 
+/// A question voice asked the caller; the next spoken request answers exactly this instance.
+#[derive(Serialize, Debug, Clone, PartialEq)]
+struct Asked {
+    tool_call_id: String,
+    asked_at_ms: u64,
+}
+
 struct Pending {
     id: String,
     text: String,
     first_index: usize,
+    question: Option<Asked>,
 }
 
 struct Call {
@@ -99,6 +120,13 @@ struct Call {
     chat: Arc<AsyncMutex<ChatSession>>,
     replies: mpsc::Sender<Reply>,
     pending: Mutex<Option<Pending>>,
+    started_ms: u64,
+    offer: Mutex<Option<Asked>>,
+    /// The question voice last read out in this call, which voice may repeat.
+    asked: Mutex<Option<Asked>>,
+    /// Once the caller keeps a reply private, later questions stay in Refact too.
+    private: AtomicBool,
+    captions: Arc<context::Captions>,
 }
 
 type Calls = Arc<Mutex<HashMap<Uuid, Arc<Call>>>>;
@@ -139,7 +167,7 @@ impl Call {
             && accepts_voice(&chat, self.revision, self.identity.account())
     }
 
-    async fn publish(&self, app: &AppState, event: &Event) -> Result<(), &'static str> {
+    async fn publish(&self, app: &AppState, event: &mut Event) -> Result<(), &'static str> {
         match event {
             Event::Transcript {
                 role,
@@ -167,10 +195,13 @@ impl Call {
                         "Could not save the voice transcript. Check the chat before retrying.",
                     );
                 }
+                self.captions.record(&self.chat_id, role, text);
             }
             Event::Task {
                 id,
                 text,
+                answer,
+                question,
             } => {
                 if !self.current(app).await {
                     return Err(CHANGED);
@@ -180,10 +211,14 @@ impl Call {
                 if pending.is_some() {
                     return Err("Unexpected concurrent voice request.");
                 }
+                // A reply stays bound to the question voice asked, even once that question closed.
+                let offer = self.offer.lock().take().filter(|_| *answer);
+                question.clone_from(&offer);
                 *pending = Some(Pending {
                     id: id.clone(),
                     text: text.clone(),
                     first_index,
+                    question: offer,
                 });
             }
             Event::Transcript {
@@ -244,20 +279,51 @@ fn matches_answer(chat: &ChatSession, task: &Pending, client: &str, text: &str) 
     {
         return false;
     }
-    for message in turn {
-        if message.role == "user" {
-            return message
-                .extra
-                .get(CLIENT_MESSAGE_ID_EXTRA_KEY)
-                .and_then(|v| v.as_str())
-                == Some(client)
-                && message.content.content_text_only() == task.text;
-        }
-        if message.tool_calls.as_ref().is_none_or(Vec::is_empty) {
-            return false;
-        }
-    }
-    false
+    started_by(turn, task, client)
+}
+
+/// Whether the question the chat waits on came from the turn this voice request started.
+fn asked_in_turn(chat: &ChatSession, task: &Pending, client: &str, tool_call_id: &str) -> bool {
+    let Some(messages) = chat.messages.get(task.first_index..) else {
+        return false;
+    };
+    let mut turn = messages
+        .iter()
+        .rev()
+        .filter(|m| matches!(m.role.as_str(), "assistant" | "user"));
+    turn.next().is_some_and(|ask| {
+        ask.role == "assistant"
+            && ask
+                .tool_calls
+                .iter()
+                .flatten()
+                .any(|call| call.id == tool_call_id)
+    }) && started_by(turn, task, client)
+}
+
+/// Whether a turn, read back from its end, was started by this voice request's own message with
+/// nothing but tool calls since.
+fn started_by<'a>(
+    mut turn: impl Iterator<Item = &'a ChatMessage>,
+    task: &Pending,
+    client: &str,
+) -> bool {
+    turn.find(|m| m.role == "user" || m.tool_calls.as_ref().is_none_or(Vec::is_empty))
+        .is_some_and(|message| {
+            let content = message.content.content_text_only();
+            message.role == "user"
+                && message
+                    .extra
+                    .get(CLIENT_MESSAGE_ID_EXTRA_KEY)
+                    .and_then(|v| v.as_str())
+                    == Some(client)
+                && match &task.question {
+                    None => content == task.text,
+                    Some(offer) => {
+                        context::answers_question(&content, &offer.tool_call_id, &task.text)
+                    }
+                }
+        })
 }
 
 /// Counts read from one chat at reply time. Workflow labels, control values and
@@ -365,31 +431,53 @@ async fn reply(
         .as_ref()
         .filter(|p| p.id == body.id)
         .ok_or(StatusCode::CONFLICT)?;
+    let mut offer = None;
     let text = match body.client_message_id {
-        Some(client) => {
-            if client.is_empty() || !matches_answer(&chat, task, &client, &body.text) {
-                return Err(StatusCode::CONFLICT);
+        Some(client) if client.is_empty() => return Err(StatusCode::CONFLICT),
+        Some(client) if matches_answer(&chat, task, &client, &body.text) => {
+            if !shareable(&app, &chat) {
+                return Err(StatusCode::FORBIDDEN);
             }
-            crate::privacy::filename_filter::check_messages(
-                &app.gcx,
-                &chat.messages,
-                "openai_codex/voice",
-            )
-            .map_err(|_| StatusCode::FORBIDDEN)?;
             body.text
+        }
+        Some(client) => {
+            let tool_call_id = body
+                .text
+                .strip_prefix(QUESTION)
+                .ok_or(StatusCode::CONFLICT)?;
+            let client = Some(client.as_str());
+            let (text, question) = ask(&app, &call, &chat, task, client, tool_call_id)?;
+            offer = question;
+            text
         }
         None if body.text == AUTOMATION_STATUS => automation_status(
             app.runtime.automation.snapshot(&call.chat_id),
             &app.runtime.feeds.list_json(&call.chat_id, 0, false),
             app.runtime.desktop.is_enabled(&call.chat_id),
         ),
-        None => match body.text.as_str() {
-            "declined" => "The user declined this request. Do not retry.",
-            "private" => "The user chose to keep the result in Refact. Do not guess it.",
-            "unavailable" => "No result is available. Ask the user to check Refact. Do not retry.",
-            _ => return Err(StatusCode::BAD_REQUEST),
-        }
-        .to_owned(),
+        None => match body.text.strip_prefix(QUESTION) {
+            Some(tool_call_id) => {
+                let (text, question) = ask(&app, &call, &chat, task, None, tool_call_id)?;
+                offer = question;
+                text
+            }
+            None => match body.text.as_str() {
+                "declined" => "The user declined this request. Do not retry.",
+                "private" => {
+                    call.private.store(true, Ordering::Relaxed);
+                    "The user chose to keep the result in Refact. Do not guess it."
+                }
+                "unavailable" => {
+                    "No result is available. Ask the user to check Refact. Do not retry."
+                }
+                QUESTION_CLOSED => {
+                    "Refact's question was already answered or closed in the Refact window, so \
+                     this answer was not sent. Tell the caller."
+                }
+                _ => return Err(StatusCode::BAD_REQUEST),
+            }
+            .to_owned(),
+        },
     };
     if !calls.lock().contains_key(&body.session) {
         return Err(StatusCode::CONFLICT);
@@ -401,7 +489,58 @@ async fn reply(
         })
         .map_err(|_| StatusCode::CONFLICT)?;
     *pending = None;
+    if offer.is_some() {
+        call.asked.lock().clone_from(&offer);
+    }
+    *call.offer.lock() = offer;
     Ok(StatusCode::NO_CONTENT)
+}
+
+/// Asks the caller the question the chat waits on, or tells voice it stays in Refact: one this
+/// voice request's own turn did not ask and voice has not read out already, one asked before this
+/// call or after a reply was kept private, from a chat voice may not share, or too long to read
+/// out completely.
+fn ask(
+    app: &AppState,
+    call: &Call,
+    chat: &ChatSession,
+    task: &Pending,
+    client: Option<&str>,
+    tool_call_id: &str,
+) -> Result<(String, Option<Asked>), StatusCode> {
+    let set = voice_question(chat)
+        .filter(|set| set.tool_call_id == tool_call_id)
+        .ok_or(StatusCode::CONFLICT)?;
+    let asked = Asked {
+        tool_call_id: set.tool_call_id.clone(),
+        asked_at_ms: set.asked_at_ms,
+    };
+    let linked = call.asked.lock().as_ref() == Some(&asked)
+        || client.is_some_and(|client| {
+            chat.question_origin(tool_call_id) == Some(client)
+                && asked_in_turn(chat, task, client, tool_call_id)
+        });
+    let spoken = linked
+        && set.asked_at_ms >= call.started_ms
+        && !call.private.load(Ordering::Relaxed)
+        && shareable(app, chat);
+    Ok(match spoken.then(|| context::question(set)).flatten() {
+        Some(text) => (text, Some(asked)),
+        None => (ANSWER_IN_REFACT.to_owned(), None),
+    })
+}
+
+fn shareable(app: &AppState, chat: &ChatSession) -> bool {
+    crate::privacy::filename_filter::check_messages(&app.gcx, &chat.messages, VOICE).is_ok()
+}
+
+/// What voice heard in this chat's earlier calls, only from a chat whose answers voice may share.
+fn opening(app: &AppState, chat: &ChatSession, captions: &context::Captions) -> Vec<Value> {
+    if shareable(app, chat) {
+        context::opening(chat, captions)
+    } else {
+        Vec::new()
+    }
 }
 
 async fn excluded_roots(app: &AppState, call: &Call) -> Vec<std::path::PathBuf> {
@@ -427,6 +566,7 @@ async fn subscribe(
     State(app): State<AppState>,
     Extension(identity): Extension<RequestIdentity>,
     Extension(calls): Extension<Calls>,
+    Extension(captions): Extension<Arc<context::Captions>>,
     headers: HeaderMap,
     Json(offer): Json<Offer>,
 ) -> Result<Response<Body>, StatusCode> {
@@ -452,10 +592,22 @@ async fn subscribe(
         identity,
         replies,
         pending: Mutex::new(None),
+        started_ms: chrono::Utc::now().timestamp_millis().max(0) as u64,
+        offer: Mutex::new(None),
+        asked: Mutex::new(None),
+        private: AtomicBool::new(false),
+        captions,
     });
-    if !call.current(&app).await || call.chat.lock().await.settings_revision() != call.revision {
+    if !call.current(&app).await {
         return Err(StatusCode::CONFLICT);
     }
+    let items = {
+        let chat = call.chat.lock().await;
+        if chat.settings_revision() != call.revision {
+            return Err(StatusCode::CONFLICT);
+        }
+        opening(&app, &chat, &call.captions)
+    };
     let roots = excluded_roots(&app, &call).await;
     let id = Uuid::new_v4();
     {
@@ -467,7 +619,7 @@ async fn subscribe(
     }
     let lease = Lease(calls, id);
     Ok(stream(app, call, lease, move |tx| {
-        codex::run(offer.sdp, tx, rx, roots)
+        codex::run(offer.sdp, tx, rx, roots, items)
     }))
 }
 
@@ -501,7 +653,7 @@ fn stream<F: std::future::Future<Output = Result<(), String>> + Send + 'static>(
                     _ = ping.tick() => Event::Ping,
                     event = events.recv() => event.ok_or(())?,
                 };
-                if let Err(message) = call.publish(&app, &event).await {
+                if let Err(message) = call.publish(&app, &mut event).await {
                     event = Event::Error {
                         message: message.into(),
                     };
@@ -551,7 +703,6 @@ mod tests {
     use axum::extract::ConnectInfo;
     use axum::http::Request;
     use hyper::body::HttpBody;
-    use refact_core::chat_types::ChatMessage;
     use serde_json::Value;
     use tower::ServiceExt;
 
@@ -587,6 +738,11 @@ mod tests {
                 chat,
                 replies,
                 pending: Mutex::new(None),
+                started_ms: 100,
+                offer: Mutex::new(None),
+                asked: Mutex::new(None),
+                private: AtomicBool::new(false),
+                captions: Default::default(),
             }),
             rx,
         )
@@ -645,6 +801,7 @@ mod tests {
                 State(app.clone()),
                 Extension(call.identity.clone()),
                 Extension(Calls::default()),
+                Extension(Arc::default()),
                 HeaderMap::new(),
                 Json(Offer {
                     sdp: sdp.into(),
@@ -676,19 +833,19 @@ mod tests {
         let roots = excluded_roots(&app, &call).await;
         assert!(roots.contains(&workspace.path().to_path_buf()));
         assert!(roots.iter().any(|root| linked.starts_with(root)));
-        let delta = Event::Transcript {
+        let mut delta = Event::Transcript {
             role: "user".into(),
             text: "partial".into(),
             done: false,
         };
-        call.publish(&app, &delta).await.unwrap();
+        call.publish(&app, &mut delta).await.unwrap();
         let other = Arc::new(AsyncMutex::new(ChatSession::new(call.chat_id.clone())));
         app.chat
             .sessions
             .write()
             .await
             .insert(call.chat_id.clone(), other);
-        assert_eq!(call.publish(&app, &delta).await, Err(CHANGED));
+        assert_eq!(call.publish(&app, &mut delta).await, Err(CHANGED));
         assert!(call.chat.lock().await.messages.is_empty());
     }
 
@@ -721,12 +878,14 @@ mod tests {
                 }),
             )
         };
-        let task = Event::Task {
+        let mut task = Event::Task {
             id: "one".into(),
             text: "Test request".into(),
+            answer: false,
+            question: None,
         };
         call.chat.lock().await.messages.extend(turn());
-        call.publish(&app, &task).await.unwrap();
+        call.publish(&app, &mut task).await.unwrap();
         let share = || send("one", Some("client"), "Test answer");
         assert_eq!(share().await, Err(StatusCode::CONFLICT));
         assert_eq!(
@@ -790,8 +949,10 @@ mod tests {
         let task = |id: &str| Event::Task {
             id: id.into(),
             text: "Test request".into(),
+            answer: false,
+            question: None,
         };
-        call.publish(&app, &task("one")).await.unwrap();
+        call.publish(&app, &mut task("one")).await.unwrap();
         {
             let mut chat = call.chat.lock().await;
             chat.messages.extend(turn());
@@ -813,7 +974,7 @@ mod tests {
         assert_eq!(shared, Ok(StatusCode::NO_CONTENT));
         assert_eq!(rx.try_recv().unwrap().text, "Test answer");
 
-        call.publish(&app, &task("two")).await.unwrap();
+        call.publish(&app, &mut task("two")).await.unwrap();
         {
             let mut chat = call.chat.lock().await;
             chat.messages.extend(turn());
@@ -914,8 +1075,10 @@ mod tests {
         let task = |id: &str| Event::Task {
             id: id.into(),
             text: "How far along is it?".into(),
+            answer: false,
+            question: None,
         };
-        call.publish(&app, &task("one")).await.unwrap();
+        call.publish(&app, &mut task("one")).await.unwrap();
         assert_eq!(send("wrong", None).await, Err(StatusCode::CONFLICT));
         assert_eq!(send("one", Some("client")).await, Err(StatusCode::CONFLICT));
         assert!(rx.try_recv().is_err());
@@ -930,7 +1093,7 @@ mod tests {
         assert!(rx.try_recv().is_err());
         assert!(call.chat.lock().await.messages.is_empty());
 
-        call.publish(&app, &task("two")).await.unwrap();
+        call.publish(&app, &mut task("two")).await.unwrap();
         let replacement = Arc::new(AsyncMutex::new(ChatSession::new(call.chat_id.clone())));
         app.chat
             .sessions
@@ -939,6 +1102,624 @@ mod tests {
             .insert(call.chat_id.clone(), replacement);
         assert_eq!(send("two", None).await, Err(StatusCode::CONFLICT));
         assert!(rx.try_recv().is_err());
+    }
+
+    /// Latches who started the chat's turn, the way the queue does when it takes `command`.
+    fn started(chat: &mut ChatSession, request_id: &str, command: Value) {
+        let request = crate::chat::test_command_request(request_id, command);
+        crate::chat::queue::latch_turn_origin(chat, &request);
+    }
+
+    fn sent(chat: &mut ChatSession, client: &str) {
+        let send = json!({"type": "user_message", "content": "", "client_message_id": client});
+        started(chat, &format!("send-{client}"), send);
+    }
+
+    fn waiting_on(chat: &mut ChatSession, sets: Value) {
+        chat.pending_questions.clear();
+        for set in
+            serde_json::from_value::<Vec<crate::chat::types::PendingQuestionSet>>(sets).unwrap()
+        {
+            chat.register_pending_questions(set).unwrap();
+        }
+        chat.runtime.state = SessionState::WaitingUserInput;
+    }
+
+    fn ask_set(asked_at_ms: u64, options: Value) -> Value {
+        json!({"tool_call_id": "ask", "asked_at_ms": asked_at_ms, "status": "pending",
+               "questions": [{"id": "area", "type": "single_select", "text": "Which part?",
+                              "options": options}]})
+    }
+
+    fn asked_by(client: &str, text: &str, tool_call_id: &str) -> [ChatMessage; 3] {
+        let mut request = ChatMessage::new("user".into(), text.into());
+        request
+            .extra
+            .insert(CLIENT_MESSAGE_ID_EXTRA_KEY.into(), client.into());
+        let mut ask = ChatMessage::new("assistant".into(), String::new());
+        ask.tool_calls = Some(vec![serde_json::from_value(json!({
+            "id": tool_call_id, "type": "function",
+            "function": {"name": "ask_questions", "arguments": "{}"}
+        }))
+        .unwrap()]);
+        let mut waiting = ChatMessage::new("tool".into(), "Waiting for the user".into());
+        waiting.tool_call_id = tool_call_id.into();
+        [request, ask, waiting]
+    }
+
+    #[test]
+    fn a_question_belongs_only_to_the_voice_turn_that_asked_it() {
+        let task = |text: &str, question: Option<Asked>| Pending {
+            id: "task".into(),
+            text: text.into(),
+            first_index: 1,
+            question,
+        };
+        let offered = Asked {
+            tool_call_id: "ask".into(),
+            asked_at_ms: 5,
+        };
+        let answer = |tool_call_id: &str, text: &str| {
+            json!({
+                "type": "ask_questions_answer", "tool_call_id": tool_call_id,
+                "response_protocol_version": 2,
+                "answers": [{"id": "q", "disposition": "custom", "answer": text}]
+            })
+            .to_string()
+        };
+        let [request, ask, waiting] = asked_by("voice", "Research the project", "ask");
+        let [typed, _, _] = asked_by("typed", "Summarize the logs", "ask");
+        let [replied, _, _] = asked_by("voice-answer:1", &answer("ask", "the engine"), "next");
+        let [stray, _, _] = asked_by("voice-answer:1", &answer("other", "the engine"), "next");
+        let [_, next, next_waiting] = asked_by("", "", "next");
+        let mut working = ChatMessage::new("assistant".into(), "Reading files".into());
+        working.tool_calls = ask.tool_calls.clone();
+        let mut finished = ChatMessage::new("assistant".into(), "Here is a summary".into());
+        finished.finish_reason = Some("stop".into());
+        let earlier = ChatMessage::new("assistant".into(), "Earlier reply".into());
+        let ordinary = task("Research the project", None);
+        let answering = task("the engine", Some(offered));
+        let linked = |messages: Vec<ChatMessage>, task: &Pending, client: &str, id: &str| {
+            let mut chat = ChatSession::new("voice".into());
+            chat.messages = messages;
+            asked_in_turn(&chat, task, client, id)
+        };
+        let turn = vec![
+            earlier.clone(),
+            request.clone(),
+            working.clone(),
+            ChatMessage::new("tool".into(), "files".into()),
+            ask.clone(),
+            waiting.clone(),
+        ];
+        assert!(linked(turn.clone(), &ordinary, "voice", "ask"));
+        assert!(!linked(turn.clone(), &ordinary, "voice", "other"));
+        assert!(!linked(turn.clone(), &ordinary, "typed", "ask"));
+        assert!(!linked(
+            turn.clone(),
+            &task("Research the tests", None),
+            "voice",
+            "ask"
+        ));
+        assert!(!linked(
+            vec![request.clone(), ask.clone(), waiting.clone()],
+            &ordinary,
+            "voice",
+            "ask"
+        ));
+        for messages in [
+            vec![earlier.clone(), typed.clone(), ask.clone(), waiting.clone()],
+            vec![
+                earlier.clone(),
+                request.clone(),
+                finished.clone(),
+                typed.clone(),
+                ask.clone(),
+                waiting.clone(),
+            ],
+            vec![
+                earlier.clone(),
+                request.clone(),
+                finished.clone(),
+                ask.clone(),
+                waiting.clone(),
+            ],
+            vec![
+                earlier.clone(),
+                request.clone(),
+                ask.clone(),
+                waiting.clone(),
+                typed.clone(),
+            ],
+        ] {
+            assert!(!linked(messages, &ordinary, "voice", "ask"));
+        }
+        let chain = vec![
+            earlier.clone(),
+            replied.clone(),
+            next.clone(),
+            next_waiting.clone(),
+        ];
+        assert!(linked(chain.clone(), &answering, "voice-answer:1", "next"));
+        assert!(!linked(chain, &ordinary, "voice-answer:1", "next"));
+        assert!(!linked(
+            vec![earlier, stray, next, next_waiting],
+            &answering,
+            "voice-answer:1",
+            "next"
+        ));
+    }
+
+    #[tokio::test]
+    async fn voice_asks_only_what_its_own_turn_asked_and_binds_the_next_request_to_it() {
+        let (app, call, mut rx) = fixture().await;
+        let calls = Calls::default();
+        let id = Uuid::new_v4();
+        calls.lock().insert(id, call.clone());
+        let send = |task: &str, text: &str, client: Option<&str>| {
+            reply(
+                State(app.clone()),
+                Extension(call.identity.clone()),
+                Extension(calls.clone()),
+                HeaderMap::new(),
+                Json(ResponseBody {
+                    session: id,
+                    id: task.to_owned(),
+                    text: text.to_owned(),
+                    client_message_id: client.map(str::to_owned),
+                }),
+            )
+        };
+        let publish = |id: &str, answer: bool| {
+            let call = call.clone();
+            let app = app.clone();
+            let id = id.to_owned();
+            async move {
+                let mut task = Event::Task {
+                    id,
+                    text: "Research the project".into(),
+                    answer,
+                    question: None,
+                };
+                call.publish(&app, &mut task).await.unwrap();
+                json!(task)
+            }
+        };
+        let ask_in_turn = |client: &str, set: Value| {
+            let call = call.clone();
+            let client = client.to_owned();
+            async move {
+                let mut chat = call.chat.lock().await;
+                chat.messages
+                    .extend(asked_by(&client, "Research the project", "ask"));
+                sent(&mut chat, &client);
+                waiting_on(&mut chat, json!([set]));
+            }
+        };
+        let read_out = "Refact needs the caller's answer before it can continue. Which part? One \
+            of: engine; gui. Ask the caller, then pass on their reply with refact_task and answer \
+            set to true.";
+        let parts = json!(["engine", "gui"]);
+        let offered = json!({"tool_call_id": "ask", "asked_at_ms": 200});
+        publish("one", false).await;
+        {
+            let mut chat = call.chat.lock().await;
+            chat.messages
+                .extend(asked_by("c1", "Research the project", "ask"));
+            sent(&mut chat, "c1");
+            waiting_on(
+                &mut chat,
+                json!([
+                    {"tool_call_id": "agent-approval:run", "asked_at_ms": 150, "status": "pending",
+                     "questions": [{"id": "grant", "type": "yes_no", "text": "Allow escalation?"}]},
+                    ask_set(200, parts.clone())
+                ]),
+            );
+        }
+        for client in [None, Some("c1")] {
+            for code in [
+                "question:ask",
+                "question:agent-approval:run",
+                "question:missing",
+                "question:",
+            ] {
+                assert_eq!(
+                    send("one", code, client).await,
+                    Err(StatusCode::CONFLICT),
+                    "{code}"
+                );
+            }
+        }
+        assert_eq!(
+            send("one", "Not a code", Some("c1")).await,
+            Err(StatusCode::CONFLICT)
+        );
+        let pause: crate::chat::types::PauseReason = serde_json::from_value(json!({
+            "type": "confirmation", "tool_name": "shell", "command": "shell", "rule": "ask",
+            "tool_call_id": "run", "integr_config_path": null
+        }))
+        .unwrap();
+        {
+            let mut chat = call.chat.lock().await;
+            waiting_on(&mut chat, json!([ask_set(200, parts.clone())]));
+            chat.runtime.pause_reasons.push(pause);
+        }
+        assert_eq!(
+            send("one", "question:ask", Some("c1")).await,
+            Err(StatusCode::CONFLICT)
+        );
+        {
+            let mut chat = call.chat.lock().await;
+            chat.runtime.pause_reasons.clear();
+            chat.runtime.state = SessionState::Paused;
+        }
+        assert_eq!(
+            send("one", "question:ask", Some("c1")).await,
+            Err(StatusCode::CONFLICT)
+        );
+        assert!(rx.try_recv().is_err());
+
+        call.chat.lock().await.runtime.state = SessionState::WaitingUserInput;
+        assert_eq!(
+            send("one", "question:ask", Some("typed")).await,
+            Ok(StatusCode::NO_CONTENT)
+        );
+        assert_eq!(rx.try_recv().unwrap().text, ANSWER_IN_REFACT);
+        assert!(call.offer.lock().is_none() && call.asked.lock().is_none());
+        publish("typed", false).await;
+        {
+            let mut chat = call.chat.lock().await;
+            chat.messages
+                .extend(asked_by("typed", "Research the project", "ask"));
+            sent(&mut chat, "typed");
+            waiting_on(&mut chat, json!([ask_set(200, parts.clone())]));
+        }
+        assert_eq!(
+            send("typed", "question:ask", Some("c2")).await,
+            Ok(StatusCode::NO_CONTENT)
+        );
+        assert_eq!(rx.try_recv().unwrap().text, ANSWER_IN_REFACT);
+        publish("deleted", false).await;
+        {
+            let mut chat = call.chat.lock().await;
+            let [request, working, result] = asked_by("vd", "Research the project", "read");
+            chat.messages.extend([request, working, result]);
+            sent(&mut chat, "vd");
+            chat.messages
+                .extend(asked_by("typed-d", "Summarize the logs", "ask"));
+            sent(&mut chat, "typed-d");
+            waiting_on(&mut chat, json!([ask_set(200, parts.clone())]));
+            assert_eq!(chat.question_origin("ask"), Some("typed-d"));
+            chat.messages.retain(|message| {
+                message.extra.get(CLIENT_MESSAGE_ID_EXTRA_KEY) != Some(&json!("typed-d"))
+            });
+            let task = call.pending.lock();
+            assert!(asked_in_turn(&chat, task.as_ref().unwrap(), "vd", "ask"));
+        }
+        assert_eq!(
+            send("deleted", "question:ask", Some("vd")).await,
+            Ok(StatusCode::NO_CONTENT)
+        );
+        assert_eq!(rx.try_recv().unwrap().text, ANSWER_IN_REFACT);
+        assert!(call.offer.lock().is_none() && call.asked.lock().is_none());
+        publish("woken", false).await;
+        {
+            let mut chat = call.chat.lock().await;
+            let [request, working, result] = asked_by("vw", "Research the project", "read");
+            chat.messages.extend([request, working, result]);
+            sent(&mut chat, "vw");
+            chat.messages.push(ChatMessage::new(
+                "event".into(),
+                "A watch delivered output".into(),
+            ));
+            started(&mut chat, "delivery-wake-1", json!({"type": "regenerate"}));
+            let [_, ask, waiting] = asked_by("", "", "ask");
+            chat.messages.extend([ask, waiting]);
+            waiting_on(&mut chat, json!([ask_set(200, parts.clone())]));
+            assert_eq!(chat.question_origin("ask"), None);
+            let task = call.pending.lock();
+            assert!(asked_in_turn(&chat, task.as_ref().unwrap(), "vw", "ask"));
+        }
+        assert_eq!(
+            send("woken", "question:ask", Some("vw")).await,
+            Ok(StatusCode::NO_CONTENT)
+        );
+        assert_eq!(rx.try_recv().unwrap().text, ANSWER_IN_REFACT);
+        assert!(call.offer.lock().is_none() && call.asked.lock().is_none());
+        publish("unsent", false).await;
+        assert_eq!(
+            send("unsent", "question:ask", None).await,
+            Ok(StatusCode::NO_CONTENT)
+        );
+        assert_eq!(rx.try_recv().unwrap().text, ANSWER_IN_REFACT);
+        assert!(call.offer.lock().is_none() && call.asked.lock().is_none());
+
+        publish("two", false).await;
+        ask_in_turn("c2", ask_set(200, parts.clone())).await;
+        assert_eq!(
+            send("two", "question:ask", Some("c2")).await,
+            Ok(StatusCode::NO_CONTENT)
+        );
+        let spoken = rx.try_recv().unwrap();
+        assert_eq!(spoken.id, "two");
+        assert_eq!(spoken.text, read_out);
+        assert_eq!(
+            send("two", "question:ask", Some("c2")).await,
+            Err(StatusCode::CONFLICT)
+        );
+        let task = publish("three", true).await;
+        assert_eq!(task["answer"], true);
+        assert_eq!(task["question"], offered);
+        assert_eq!(
+            call.pending.lock().as_ref().unwrap().question,
+            Some(Asked {
+                tool_call_id: "ask".into(),
+                asked_at_ms: 200,
+            })
+        );
+        assert_eq!(
+            send("three", "unavailable", None).await,
+            Ok(StatusCode::NO_CONTENT)
+        );
+        assert_eq!(rx.try_recv().unwrap().id, "three");
+        let task = publish("four", true).await;
+        assert!(task.get("question").is_none(), "{task}");
+
+        assert_eq!(
+            send("four", "question:ask", None).await,
+            Ok(StatusCode::NO_CONTENT)
+        );
+        assert_eq!(rx.try_recv().unwrap().text, read_out);
+        waiting_on(
+            &mut *call.chat.lock().await,
+            json!([ask_set(300, parts.clone())]),
+        );
+        assert_eq!(publish("five", true).await["question"], offered);
+        assert_eq!(
+            send("five", QUESTION_CLOSED, None).await,
+            Ok(StatusCode::NO_CONTENT)
+        );
+        assert!(rx
+            .try_recv()
+            .unwrap()
+            .text
+            .contains("this answer was not sent"));
+        publish("ordinary", false).await;
+        assert_eq!(
+            send("ordinary", "question:ask", None).await,
+            Ok(StatusCode::NO_CONTENT)
+        );
+        assert_eq!(rx.try_recv().unwrap().text, ANSWER_IN_REFACT);
+        let task = publish("redirect", false).await;
+        assert!(task.get("answer").is_none() && task.get("question").is_none());
+        assert!(call.offer.lock().is_none());
+        assert_eq!(call.pending.lock().as_ref().unwrap().question, None);
+        assert_eq!(
+            send("redirect", "unavailable", None).await,
+            Ok(StatusCode::NO_CONTENT)
+        );
+        rx.try_recv().unwrap();
+
+        let options: Vec<String> = (1..=9).map(|n| format!("option {n}")).collect();
+        for set in [ask_set(50, parts.clone()), ask_set(400, json!(options))] {
+            publish("six", false).await;
+            ask_in_turn("c6", set).await;
+            assert_eq!(
+                send("six", "question:ask", Some("c6")).await,
+                Ok(StatusCode::NO_CONTENT)
+            );
+            assert_eq!(rx.try_recv().unwrap().text, ANSWER_IN_REFACT);
+            assert!(call.offer.lock().is_none());
+        }
+
+        publish("seven", false).await;
+        assert_eq!(
+            send("seven", "private", None).await,
+            Ok(StatusCode::NO_CONTENT)
+        );
+        rx.try_recv().unwrap();
+        publish("eight", false).await;
+        ask_in_turn("c8", ask_set(500, parts.clone())).await;
+        assert_eq!(
+            send("eight", "question:ask", Some("c8")).await,
+            Ok(StatusCode::NO_CONTENT)
+        );
+        assert_eq!(rx.try_recv().unwrap().text, ANSWER_IN_REFACT);
+        assert!(call.offer.lock().is_none());
+
+        call.private.store(false, Ordering::Relaxed);
+        let mut said = ChatMessage::new("plain_text".into(), String::new());
+        said.extra
+            .insert("voice_transcript".into(), "What's in the engine?".into());
+        said.extra.insert("voice_speaker".into(), "user".into());
+        call.chat.lock().await.messages.push(said);
+        call.captions
+            .record(&call.chat_id, "user", "What's in the engine?");
+        let heard = opening(&app, &*call.chat.lock().await, &call.captions);
+        assert!(heard.contains(&json!({"role": "user", "text": "What's in the engine?"})));
+        app.gcx.privacy_policy_load.write().unwrap().policy =
+            Arc::new(refact_privacy::PrivacyPolicy {
+                enabled: Some(true),
+                blocked: vec!["**/voice-private.txt".into()],
+                ..Default::default()
+            });
+        crate::privacy::publish_test_filename_inputs(&app.gcx);
+        let file: ChatMessage = serde_json::from_value(json!({
+            "role": "context_file", "tool_call_id": "manual_memory_enrichment",
+            "content": [{"file_name": app.gcx.cache_dir.join("voice-private.txt"),
+                         "file_content": "secret"}]
+        }))
+        .unwrap();
+        call.chat.lock().await.messages.push(file);
+        assert!(opening(&app, &*call.chat.lock().await, &call.captions).is_empty());
+        publish("nine", false).await;
+        ask_in_turn("c9", ask_set(600, parts.clone())).await;
+        assert_eq!(
+            send("nine", "question:ask", Some("c9")).await,
+            Ok(StatusCode::NO_CONTENT)
+        );
+        assert_eq!(rx.try_recv().unwrap().text, ANSWER_IN_REFACT);
+        assert!(call.offer.lock().is_none());
+    }
+
+    #[tokio::test]
+    async fn voice_relays_only_the_turn_its_answer_to_the_offered_question_started() {
+        let (app, call, mut rx) = fixture().await;
+        let calls = Calls::default();
+        let id = Uuid::new_v4();
+        calls.lock().insert(id, call.clone());
+        let send = |task: &str, text: &str, client: Option<&str>| {
+            reply(
+                State(app.clone()),
+                Extension(call.identity.clone()),
+                Extension(calls.clone()),
+                HeaderMap::new(),
+                Json(ResponseBody {
+                    session: id,
+                    id: task.to_owned(),
+                    text: text.to_owned(),
+                    client_message_id: client.map(str::to_owned),
+                }),
+            )
+        };
+        let share = |task: &str| send(task, "Engine summary", Some("voice-answer:1"));
+        let task = |id: &str, text: &str, answer: bool| Event::Task {
+            id: id.into(),
+            text: text.into(),
+            answer,
+            question: None,
+        };
+        call.publish(&app, &mut task("relay", "Test request", false))
+            .await
+            .unwrap();
+        {
+            let mut chat = call.chat.lock().await;
+            chat.messages
+                .extend(asked_by("client", "Test request", "ask"));
+            sent(&mut chat, "client");
+            waiting_on(&mut chat, json!([ask_set(200, json!(["engine", "gui"]))]));
+        }
+        assert_eq!(
+            send("relay", "question:ask", Some("client")).await,
+            Ok(StatusCode::NO_CONTENT)
+        );
+        rx.try_recv().unwrap();
+        call.publish(&app, &mut task("answer", "the engine", true))
+            .await
+            .unwrap();
+        let answered = |content: String| {
+            let mut message = ChatMessage::new("user".into(), content);
+            message
+                .extra
+                .insert(CLIENT_MESSAGE_ID_EXTRA_KEY.into(), "voice-answer:1".into());
+            let mut summary = ChatMessage::new("assistant".into(), "Engine summary".into());
+            summary.finish_reason = Some("stop".into());
+            [message, summary]
+        };
+        let response = |tool_call_id: &str, answer: &str| {
+            json!({
+                "type": "ask_questions_answer", "tool_call_id": tool_call_id,
+                "response_protocol_version": 2,
+                "answers": [{"id": "area", "disposition": "custom", "answer": answer}],
+                "overall_comments": ""
+            })
+            .to_string()
+        };
+        {
+            let mut chat = call.chat.lock().await;
+            chat.pending_questions[0].status = crate::chat::types::PendingQuestionStatus::Answered;
+            chat.runtime.state = SessionState::Completed;
+        }
+        for content in [
+            response("ask", "the gui"),
+            response("other", "the engine"),
+            "the engine".to_owned(),
+        ] {
+            call.chat
+                .lock()
+                .await
+                .messages
+                .extend(answered(content.clone()));
+            assert_eq!(
+                share("answer").await,
+                Err(StatusCode::CONFLICT),
+                "{content}"
+            );
+            call.chat.lock().await.messages.truncate(3);
+        }
+        assert!(rx.try_recv().is_err());
+        call.chat
+            .lock()
+            .await
+            .messages
+            .extend(answered(response("ask", "the engine")));
+        assert_eq!(share("answer").await, Ok(StatusCode::NO_CONTENT));
+        assert_eq!(rx.try_recv().unwrap().text, "Engine summary");
+
+        call.publish(&app, &mut task("unoffered", "the engine", true))
+            .await
+            .unwrap();
+        call.chat
+            .lock()
+            .await
+            .messages
+            .extend(answered(response("ask", "the engine")));
+        assert_eq!(share("unoffered").await, Err(StatusCode::CONFLICT));
+        assert!(rx.try_recv().is_err());
+        assert_eq!(
+            send("unoffered", "unavailable", None).await,
+            Ok(StatusCode::NO_CONTENT)
+        );
+        rx.try_recv().unwrap();
+
+        let free = |tool_call_id: &str, asked_at_ms: u64, text: &str| {
+            json!([{"tool_call_id": tool_call_id, "asked_at_ms": asked_at_ms, "status": "pending",
+                    "questions": [{"id": "q", "type": "free_text", "text": text}]}])
+        };
+        call.publish(&app, &mut task("scope", "Check the tests", false))
+            .await
+            .unwrap();
+        {
+            let mut chat = call.chat.lock().await;
+            chat.messages
+                .extend(asked_by("client2", "Check the tests", "ask2"));
+            sent(&mut chat, "client2");
+            waiting_on(&mut chat, free("ask2", 300, "Which tests?"));
+        }
+        assert_eq!(
+            send("scope", "question:ask2", Some("client2")).await,
+            Ok(StatusCode::NO_CONTENT)
+        );
+        rx.try_recv().unwrap();
+        call.publish(&app, &mut task("tests", "Only unit tests", true))
+            .await
+            .unwrap();
+        {
+            let mut chat = call.chat.lock().await;
+            let [_, next, next_waiting] = asked_by("", "", "next");
+            let mut answer = ChatMessage::new("user".into(), response("ask2", "Only unit tests"));
+            answer
+                .extra
+                .insert(CLIENT_MESSAGE_ID_EXTRA_KEY.into(), "voice-answer:2".into());
+            chat.messages.extend([answer, next, next_waiting]);
+            let answered =
+                json!({"type": "answer_questions", "tool_call_id": "ask2", "answers": []});
+            started(&mut chat, "voice-answer:2", answered);
+            crate::chat::queue::latch_answer_turn(&mut chat, "voice-answer:2");
+            waiting_on(&mut chat, free("next", 400, "Run them now?"));
+        }
+        assert_eq!(
+            send("tests", "question:next", Some("voice-answer:2")).await,
+            Ok(StatusCode::NO_CONTENT)
+        );
+        assert!(rx.try_recv().unwrap().text.contains("Run them now?"));
+        assert_eq!(
+            *call.offer.lock(),
+            Some(Asked {
+                tool_call_id: "next".into(),
+                asked_at_ms: 400,
+            })
+        );
     }
 
     #[tokio::test]
@@ -989,7 +1770,12 @@ mod tests {
         assert_eq!(messages[2]["done"], true);
         assert_eq!(messages[3]["type"], "closed");
         assert!(calls.lock().is_empty());
-        assert_eq!(call.chat.lock().await.messages.len(), 1);
+        let chat = call.chat.lock().await;
+        assert_eq!(chat.messages.len(), 1);
+        let heard = context::opening(&chat, &call.captions);
+        assert_eq!(heard.len(), 2);
+        assert_eq!(heard[1], json!({"role": "user", "text": "one\nline"}));
+        assert!(context::opening(&chat, &Default::default()).is_empty());
     }
 
     #[tokio::test]

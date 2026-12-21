@@ -28,7 +28,7 @@ function bottomRow(): ComposerLayoutItem[] {
     icon("autoCompact"),
     icon("wand"),
     icon("image"),
-    icon("mic"),
+    icon("voice"),
     icon("threadInfo"),
     { id: "send", row: "bottom", pinned: true, widths: [ICON] },
   ];

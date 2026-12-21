@@ -302,7 +302,11 @@ describe("voice transport", () => {
       "Content-Type": "application/json",
       Authorization: "Bearer fixture-token",
     });
-    expect(b.events.task).toHaveBeenCalledWith(task.text, subscribe.signal);
+    expect(b.events.task).toHaveBeenCalledWith(
+      task.text,
+      subscribe.signal,
+      undefined,
+    );
     const bounded = "a".repeat(3999) + "🌍";
     approval.resolve(bounded + "extra");
     await flush();
@@ -411,6 +415,64 @@ describe("voice transport", () => {
     expect(b.events.disconnected).toHaveBeenCalledExactlyOnceWith(
       "The chat changed or a voice call is already open.",
     );
+  });
+
+  it("tells voice the result is unavailable when the chat moved past the question it was about to ask", async () => {
+    const b = browser();
+    b.events.task.mockResolvedValue("question:ask");
+    b.start();
+    await b.connect();
+    b.request.mockResolvedValueOnce(new Response(null, { status: 409 }));
+    b.send(task);
+    await flush();
+    expect(
+      b.request.mock.calls.slice(1).map(([, options]) => options.body),
+    ).toEqual([
+      JSON.stringify({
+        session: answer.session,
+        id: task.id,
+        text: "question:ask",
+      }),
+      JSON.stringify({
+        session: answer.session,
+        id: task.id,
+        text: "unavailable",
+      }),
+    ]);
+    expect(b.events.disconnected).not.toHaveBeenCalled();
+    b.events.task.mockResolvedValue("private");
+    b.request.mockResolvedValueOnce(new Response(null, { status: 409 }));
+    b.send({ ...task, id: "request-2" });
+    await flush();
+    expect(b.request).toHaveBeenCalledTimes(4);
+    expect(b.events.disconnected).toHaveBeenCalledExactlyOnceWith(
+      "The chat changed or a voice call is already open.",
+    );
+  });
+
+  it("marks only the caller's replies, with the question voice asked, and drops malformed ones", async () => {
+    const b = browser();
+    b.start();
+    await b.connect();
+    const heard = { tool_call_id: "ask", asked_at_ms: 5 };
+    b.send(
+      { ...task, answer: true, question: heard },
+      { ...task, id: "request-2", question: heard },
+      { ...task, id: "request-3", answer: true },
+    );
+    await flush();
+    expect(
+      b.events.task.mock.calls.map(([text, , reply]) => [text, reply]),
+    ).toEqual([
+      [task.text, { question: heard }],
+      [task.text, undefined],
+      [task.text, { question: undefined }],
+    ]);
+    expect(b.events.disconnected).not.toHaveBeenCalled();
+    b.send({ ...task, id: "request-4", answer: "yes" });
+    await flush();
+    expect(b.events.task).toHaveBeenCalledTimes(3);
+    expect(b.events.disconnected).toHaveBeenCalledOnce();
   });
 
   it("does not retry a failed reply or disclose the failure payload", async () => {

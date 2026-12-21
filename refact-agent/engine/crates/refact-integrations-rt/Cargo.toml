@@ -8,8 +8,6 @@ name = "refact_integrations_rt"
 path = "src/lib.rs"
 
 [features]
-default = ["voice"]
-voice = ["refact-lsp/voice"]
 bench = ["refact-lsp/bench"]
 perf-tests = ["refact-lsp/perf-tests"]
 # Test hooks for the tests of crates above this one; only dev-dependencies enable it.

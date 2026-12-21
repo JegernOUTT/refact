@@ -26,51 +26,16 @@ const PAGES: &[&str] = &[
 ];
 
 pub fn functions() -> Vec<EngineFn> {
-    vec![
-        EngineFn {
-            name: "gui.voice",
-            summary: "Voice input status: compiled into this build, model loaded, model name, download progress.",
-            class: EngineClass::Read,
-            input: || json!({"type":"object","additionalProperties":false,"properties":{}}),
-            output: || Some(json!({"type":"object","required":["enabled","model_loaded","model_name","is_downloading","download_progress"],"properties":{"enabled":{"type":"boolean","description":"compiled in; not a setting"},"model_loaded":{"type":"boolean"},"model_name":{"type":"string"},"is_downloading":{"type":"boolean"},"download_progress":{"type":"integer","minimum":0,"maximum":100}}})),
-            handler: voice,
-            preview: None,
-            timeout: None,
-        },
-        EngineFn {
-            name: "gui.open_page",
-            summary: "Ask every Refact GUI attached to this engine to open a page, after the user approves. sent=true means queued, not shown.",
-            class: EngineClass::Change,
-            input: || json!({"type":"object","additionalProperties":false,"required":["page"],"properties":{"page":{"enum":PAGES},"task_id":{"type":"string","minLength":1,"description":"Required for task_workspace."}}}),
-            output: || Some(json!({"type":"object","required":["page","sent"],"properties":{"page":{"type":"string"},"sent":{"type":"boolean"}}})),
-            handler: open_page,
-            preview: Some(open_page_preview),
-            timeout: None,
-        },
-    ]
-}
-
-fn voice<'a>(
-    ctx: &'a EngineCtx,
-    _args: &'a Value,
-) -> BoxFuture<'a, Result<EngineOutput, EngineError>> {
-    Box::pin(async move {
-        let service = ctx.app.gcx.voice_service.clone();
-        let enabled = crate::voice::VoiceService::is_enabled();
-        let model_loaded = service.is_model_loaded().await;
-        let model_name = service.model_name().await;
-        let text = if !enabled {
-            "voice not compiled in".to_string()
-        } else if model_loaded {
-            format!("voice enabled, model {model_name} loaded")
-        } else {
-            format!("voice enabled, model {model_name} not loaded")
-        };
-        Ok(EngineOutput::new(
-            json!({"enabled":enabled,"model_loaded":model_loaded,"model_name":model_name,"is_downloading":service.is_downloading(),"download_progress":service.download_progress()}),
-            text,
-        ))
-    })
+    vec![EngineFn {
+        name: "gui.open_page",
+        summary: "Ask every Refact GUI attached to this engine to open a page, after the user approves. sent=true means queued, not shown.",
+        class: EngineClass::Change,
+        input: || json!({"type":"object","additionalProperties":false,"required":["page"],"properties":{"page":{"enum":PAGES},"task_id":{"type":"string","minLength":1,"description":"Required for task_workspace."}}}),
+        output: || Some(json!({"type":"object","required":["page","sent"],"properties":{"page":{"type":"string"},"sent":{"type":"boolean"}}})),
+        handler: open_page,
+        preview: Some(open_page_preview),
+        timeout: None,
+    }]
 }
 
 /// Builds the page and its label; checks the task exists and the GUI channel is up.

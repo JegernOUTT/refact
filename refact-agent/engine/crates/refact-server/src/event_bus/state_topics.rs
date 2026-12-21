@@ -14,13 +14,12 @@ pub(crate) use refact_lsp::event_bus::state_topics::PRIVACY_CHANGED;
 #[cfg(test)]
 pub(crate) use refact_lsp::event_bus::state_topics::paths_changed;
 
-/// Validates a key of a topic the server owns: the exec and voice device topics and the work,
+/// Validates a key of a topic the server owns: the exec device topics and the work,
 /// workspace and insight state topics. Core's `device::validate` and `state_topics::validate`
 /// dispatch these here through `refact_lsp::wiring::server`.
 pub(crate) fn validate_server_topic(key: &TopicKey) -> Result<(), ErrorCode> {
     match key.topic {
         Topic::ExecList | Topic::ExecProcess => super::exec_topics::validate(key),
-        Topic::VoiceStatus | Topic::VoiceTranscript => super::voice_topics::validate(key),
         Topic::WorkOverview
         | Topic::WorkCausal
         | Topic::Attention

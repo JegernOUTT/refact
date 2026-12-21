@@ -47,7 +47,7 @@ usual registry cache. The ignored `target/cua-spike/upstream` checkout is no lon
   Swift bridge targets macOS 13, and synthetic pointer input needs Windows 10 1809.
 - i686 Windows and musl build engine-only.
 - `desktop-spike` adds this fixture on top of `desktop`.
-- `--no-default-features --features voice` builds refact-app without Cua.
+- `--no-default-features` builds refact-app without Cua.
 
 ## Rebuild in a fresh experimental checkout
 

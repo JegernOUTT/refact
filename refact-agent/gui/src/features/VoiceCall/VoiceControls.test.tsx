@@ -36,7 +36,7 @@ describe("VoiceStart", () => {
       </form>,
     );
     const trigger = button("Voice");
-    expect(screen.getByText("Voice")).toHaveAttribute("data-shrink-at", "1");
+    expect(trigger).toHaveTextContent("");
     await user.click(trigger);
     expect(trigger).toHaveAttribute("aria-expanded", "true");
     expect(screen.getByRole("dialog", { name: "Codex Voice" })).toBeVisible();

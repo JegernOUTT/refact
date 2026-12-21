@@ -1,5 +1,5 @@
-//! The device topics (exec, voice, browser) share one scope rule and a registry of their tasks.
-//! Browser keys are validated here; the exec and voice topics, device admission and start live in
+//! The device topics (exec, browser) share one scope rule and a registry of their tasks.
+//! Browser keys are validated here; the exec topics, device admission and start live in
 //! refact-server, which validates its topics through `crate::wiring::server`, and the browser topics
 //! in refact-integrations-rt (`crate::wiring::integrations`).
 
@@ -24,9 +24,7 @@ pub fn scope_id(value: &str) -> bool {
 
 pub fn validate(key: &TopicKey) -> Option<Result<(), ErrorCode>> {
     match key.topic {
-        Topic::ExecList | Topic::ExecProcess | Topic::VoiceStatus | Topic::VoiceTranscript => {
-            Some(crate::wiring::server::validate_topic(key))
-        }
+        Topic::ExecList | Topic::ExecProcess => Some(crate::wiring::server::validate_topic(key)),
         Topic::BrowserStatus | Topic::BrowserFrame | Topic::BrowserSelection => {
             Some(validate_browser(key))
         }

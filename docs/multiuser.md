@@ -84,7 +84,7 @@ refused for users, so a route added later is closed until someone classifies it.
 
 | Area | For a user |
 | --- | --- |
-| Model and mode catalogs, tool list, voice transcription | Allowed (Voice Calls require a host owner) |
+| Model and mode catalogs, tool list | Allowed (Voice Calls require a host owner) |
 | A chat or task | Allowed only when they may open it ([Named access](#named-access)) |
 | Chat list, task list, activity and notification lists | Their own filtered copy |
 | Published project Apps | Open and interact in a sandbox. State stays in the current view. No drafts, saved host state, live sources, host actions, or App management. |

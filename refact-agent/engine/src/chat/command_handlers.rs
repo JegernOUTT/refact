@@ -144,6 +144,32 @@ fn latch_command_turn_origin(session: &mut ChatSession, request_id: &str, comman
     ) {
         session.turn_origin = Some(origin);
     }
+    match command {
+        ChatCommand::UserMessage {
+            client_message_id, ..
+        } => session.turn_client = client_message_id.clone(),
+        ChatCommand::RetryFromIndex {
+            ..
+        }
+        | ChatCommand::Regenerate {}
+        | ChatCommand::StartCompressionContinuation {}
+        | ChatCommand::UpdateMessage {
+            regenerate: true, ..
+        }
+        | ChatCommand::RemoveMessage {
+            regenerate: true, ..
+        } => session.turn_client = None,
+        ChatCommand::DeliverMessages {
+            delivery,
+        } if delivery.wake => session.turn_client = None,
+        _ => {}
+    }
+}
+
+/// An accepted question answer starts the turn that continues after it; a refused one leaves
+/// the turn it arrived during untouched.
+pub fn latch_answer_turn(session: &mut ChatSession, request_id: &str) {
+    session.turn_client = Some(request_id.to_owned());
 }
 
 #[cfg(test)]
@@ -1473,6 +1499,22 @@ async fn handle_answer_questions(
     let mut attention_questions = Vec::new();
     let staged_at = {
         let mut session = session_arc.lock().await;
+        if request_id.starts_with(delivery::VOICE_ANSWER_PREFIX)
+            && !delivery::voice_question(&session).is_some_and(|set| {
+                set.tool_call_id == tool_call_id && Some(set.asked_at_ms) == asked_at_ms
+            })
+        {
+            let error =
+                "Answer this question in Refact: the chat no longer waits only on it".to_string();
+            crate::chat::decision_receipts::transition(
+                &mut session,
+                &resolution_id,
+                "rejected",
+                Some(error.clone()),
+            );
+            reject_question_answers(&mut session, &resolution_id, error);
+            return QueueCommandOutcome::Continue;
+        }
         let chat_id = session.chat_id.clone();
         match crate::supervision::authority::with_command_guard(supervision_guard, &chat_id, || {
             match response {
@@ -1565,6 +1607,7 @@ async fn handle_answer_questions(
             crate::supervision::authority::with_command_guard(supervision_guard, &chat_id, || {
                 note_user_turn_resets_goal_pursuit(&mut session);
                 session.live_diagnostics.accept(staged_at);
+                latch_answer_turn(&mut session, &resolution_id);
                 session.set_runtime_state(SessionState::Generating, None);
                 Ok(())
             })
@@ -2587,6 +2630,7 @@ async fn handle_browser_context_decision(
         for message in normalized_input(input) {
             session.append_admitted_input(message);
         }
+        session.turn_client = pending.client_message_id.clone();
         if pending.suppress_auto_enrichment && pending.context_files.is_empty() {
             session.suppress_auto_enrichment_for_next_turn = true;
         }
@@ -4149,6 +4193,7 @@ mod answer_replay_tests {
                 resolution_id: Some("answer-request".into()),
                 response_protocol_version: 1,
                 response: None,
+                turn_client: None,
             });
         let original_accepted_at = std::time::Instant::now() - std::time::Duration::from_secs(30);
         session.live_diagnostics.accept(original_accepted_at);
@@ -4294,6 +4339,7 @@ mod queued_browser_tests {
             settings.park_browser("pending-browser".into(), pin);
             session.pending_browser_message = Some(descriptor);
             session.set_planner_pause("test hold".into(), None);
+            session.turn_client = Some("earlier-turn".into());
         }
         handle_browser_context_decision(
             &context(&app, &session_arc, "decision-request"),
@@ -4320,6 +4366,7 @@ mod queued_browser_tests {
         assert_eq!(users[1].content.content_text_only(), "second");
         let settings = session.settings.lock().unwrap();
         assert_eq!(users[1].extra["author"], serde_json::json!(sender));
+        assert_eq!(session.turn_client.as_deref(), Some("second-client"));
         assert!(settings.browser.is_none());
         assert_eq!(
             settings.awaiting_dispatch.as_ref().unwrap().request_id,
@@ -4769,6 +4816,7 @@ mod recovery_acceptance_regressions {
                 resolution_id: None,
                 response_protocol_version: 1,
                 response: None,
+                turn_client: None,
             });
         let waiter = format!("{}:ask", session.chat_id);
         let admission = context
@@ -5769,5 +5817,169 @@ mod anchor_lock_tests {
             serde_json::to_value(&source.lock().await.messages).unwrap(),
             before
         );
+    }
+}
+
+#[cfg(test)]
+mod voice_answer_tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn a_spoken_answer_never_resumes_a_chat_that_needs_another_decision() {
+        let app = AppState::from_gcx(crate::global_context::tests::make_test_gcx().await).await;
+        let response: refact_chat_api::QuestionResponse =
+            serde_json::from_value(serde_json::json!({
+                "answers": [{"id": "area", "disposition": "custom", "answer": "the engine"}],
+                "overall_comments": ""
+            }))
+            .unwrap();
+        let pause: PauseReason = serde_json::from_value(serde_json::json!({
+            "type": "confirmation", "tool_name": "shell", "command": "shell", "rule": "ask",
+            "tool_call_id": "run", "integr_config_path": null
+        }))
+        .unwrap();
+        for (state, confirming, asked_at_ms) in [
+            (SessionState::Paused, true, 5),
+            (SessionState::WaitingUserInput, true, 5),
+            (SessionState::WaitingUserInput, false, 6),
+        ] {
+            let mut chat = ChatSession::new(uuid::Uuid::new_v4().to_string());
+            chat.register_pending_questions(
+                serde_json::from_value(serde_json::json!({
+                    "tool_call_id": "ask", "asked_at_ms": 5, "status": "pending",
+                    "questions": [{"id": "area", "type": "free_text", "text": "Which part?"}]
+                }))
+                .unwrap(),
+            )
+            .unwrap();
+            chat.runtime.state = state;
+            if confirming {
+                chat.runtime.pause_reasons.push(pause.clone());
+            }
+            let session = Arc::new(AMutex::new(chat));
+            let mut events = session.lock().await.subscribe();
+            let context =
+                QueueCommandContext::for_test(app.clone(), session.clone(), "voice-answer:1");
+            let outcome = handle_answer_questions(
+                &context,
+                "ask".into(),
+                Vec::new(),
+                Some(asked_at_ms),
+                Some(response.clone()),
+            )
+            .await;
+            assert!(matches!(outcome, QueueCommandOutcome::Continue));
+            let chat = session.lock().await;
+            assert_eq!(
+                chat.pending_questions[0].status,
+                PendingQuestionStatus::Pending
+            );
+            assert_eq!(chat.runtime.pause_reasons.len(), usize::from(confirming));
+            assert_eq!(chat.runtime.state, state);
+            assert!(!chat.messages.iter().any(|message| message.role == "user"));
+            let mut refused = false;
+            while let Ok(raw) = events.try_recv() {
+                let event = serde_json::from_str::<EventEnvelope>(&raw).unwrap().event;
+                refused |= matches!(event,
+                    ChatEvent::Ack { client_request_id, accepted: false, .. }
+                        if client_request_id == "voice-answer:1");
+            }
+            assert!(refused, "{state:?}");
+        }
+    }
+
+    #[tokio::test]
+    async fn only_an_accepted_answer_takes_over_the_turn_a_voice_request_started() {
+        let workspace = tempfile::tempdir().unwrap();
+        let app = AppState::from_gcx(crate::global_context::tests::make_test_gcx().await).await;
+        *app.gcx.documents_state.workspace_folders.lock().unwrap() =
+            vec![workspace.path().to_path_buf()];
+        crate::chat::install_test_send_caps(&app).await;
+        let chat_id = uuid::Uuid::new_v4().to_string();
+        let mut chat = ChatSession::new(chat_id.clone());
+        chat.thread.mode = "chat".into();
+        chat.thread.include_project_info = false;
+        chat.thread.auto_enrichment_enabled = Some(false);
+        chat.add_message(ChatMessage::new("system".into(), "test system".into()));
+        let send = serde_json::json!({
+            "type": "user_message", "content": "Research", "client_message_id": "voice-request"
+        });
+        latch_turn_origin(&mut chat, &crate::chat::test_command_request("send", send));
+        chat.runtime.state = SessionState::Paused;
+        chat.runtime.pause_reasons.push(
+            serde_json::from_value(serde_json::json!({
+                "type": "confirmation", "tool_name": "shell", "command": "shell", "rule": "ask",
+                "tool_call_id": "run", "integr_config_path": null
+            }))
+            .unwrap(),
+        );
+        let session = Arc::new(AMutex::new(chat));
+        app.chat
+            .sessions
+            .write()
+            .await
+            .insert(chat_id, session.clone());
+        let asked = |tool_call_id: &str| {
+            serde_json::from_value(serde_json::json!({
+                "tool_call_id": tool_call_id, "asked_at_ms": 5, "status": "pending",
+                "questions": [{"id": "area", "type": "free_text", "text": "Which part?"}]
+            }))
+            .unwrap()
+        };
+        let spoken = serde_json::json!({
+            "type": "submit_question_response", "tool_call_id": "ask", "asked_at_ms": 5,
+            "response": {
+                "answers": [{"id": "area", "disposition": "custom", "answer": "the engine"}],
+                "overall_comments": ""
+            }
+        });
+        let typed = serde_json::json!({
+            "type": "answer_questions", "tool_call_id": "ask", "answers": []
+        });
+        let dispatch = |request_id: &str, command: serde_json::Value| {
+            Box::pin(handle_queue_command(
+                app.clone(),
+                session.clone(),
+                crate::chat::test_command_request(request_id, command),
+            ))
+        };
+        for (request_id, command) in [
+            ("voice-answer:stale", spoken.clone()),
+            ("stale-answer", typed.clone()),
+            ("attention-timeout:gone", typed),
+        ] {
+            assert!(
+                matches!(
+                    dispatch(request_id, command).await,
+                    QueueCommandOutcome::Continue
+                ),
+                "{request_id}"
+            );
+        }
+        {
+            let mut chat = session.lock().await;
+            assert!(!chat.messages.iter().any(|message| message.role == "user"));
+            chat.register_pending_questions(asked("ask")).unwrap();
+            assert_eq!(chat.question_origin("ask"), Some("voice-request"));
+            let snapshot = serde_json::to_value(chat.snapshot()).unwrap();
+            assert_eq!(
+                snapshot["pending_questions"][0]["turn_client"],
+                "voice-request"
+            );
+            chat.runtime.pause_reasons.clear();
+            chat.runtime.state = SessionState::WaitingUserInput;
+            chat.user_interrupt_flag.store(true, Ordering::SeqCst);
+        }
+        dispatch("voice-answer:1", spoken).await;
+        let mut chat = session.lock().await;
+        assert_eq!(
+            chat.pending_questions[0].status,
+            PendingQuestionStatus::Answered
+        );
+        assert!(chat.messages.iter().any(|message| message.role == "user"
+            && message.extra[CLIENT_MESSAGE_ID_EXTRA_KEY] == "voice-answer:1"));
+        chat.register_pending_questions(asked("next")).unwrap();
+        assert_eq!(chat.question_origin("next"), Some("voice-answer:1"));
+        assert_eq!(chat.question_origin("ask"), Some("voice-request"));
     }
 }

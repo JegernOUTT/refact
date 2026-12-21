@@ -4,7 +4,7 @@
 //! Fully installed means every crate that registers routes, in a real binary's order: the
 //! integrations runtime, review/apps/scheduler (refact-features), Buddy and this crate.
 //!
-//! Scope: path and method classification only. Each of the 1,974 rows (435 routed, 1,539 falling
+//! Scope: path and method classification only. Each of the 1,974 rows (431 routed, 1,543 falling
 //! back to 404) is probed with TRACE, which no route serves, and compared on the fallback, the status
 //! and the `Allow` methods. Handlers, middleware and layer order are not exercised here (the split's
 //! review compared them with main).
@@ -74,7 +74,7 @@ async fn the_installed_router_serves_the_route_table_of_the_engine_before_the_sp
             .iter()
             .filter(|line| line.contains("\trouted\t"))
             .count()
-            >= 435
+            >= 431
     );
     let mut mismatches = Vec::new();
     for line in &expected {

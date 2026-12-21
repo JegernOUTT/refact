@@ -915,6 +915,7 @@ mod tests {
                     }],
                     overall_comments: String::new(),
                 }),
+                turn_client: None,
             });
         let stack = import(&app, "owner", request.clone()).await.unwrap();
         assert_eq!(stack.members.len(), 2);
@@ -1080,6 +1081,7 @@ mod tests {
             resolution_id: None,
             response_protocol_version: 2,
             response: None,
+            turn_client: None,
         };
         assert!(receipt_scope(&[set.clone()], "actual-call", &question).is_err());
         set.status = PendingQuestionStatus::Answered;

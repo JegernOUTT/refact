@@ -15,7 +15,6 @@ import {
 
 import { postMessage, waitFor } from "../../utils/test-utils";
 import { ideAttachFileToChat } from "../../hooks/useEventBusForApp";
-import * as voiceInput from "../../hooks/useVoiceInput";
 import { useChatActions } from "../../hooks/useChatActions";
 import * as threadActions from "../../features/Chat/Thread/actions";
 import { getDraftMessage, saveDraftMessage } from "../../utils/threadStorage";
@@ -586,89 +585,6 @@ describe("ChatForm", () => {
       }
     },
   );
-
-  test("companion composers reject the voice shortcut while regular composers retain it", async () => {
-    const toggleRecording = vi
-      .fn<() => Promise<string | null>>()
-      .mockResolvedValue(null);
-    const idleVoice: ReturnType<typeof voiceInput.useVoiceInput> = {
-      isRecording: false,
-      isFinishing: false,
-      isVoiceActive: false,
-      isDownloading: false,
-      downloadProgress: 0,
-      error: null,
-      voiceEnabled: true,
-      modelLoaded: true,
-      liveTranscript: "",
-      toggleRecording,
-      cancelRecording: vi.fn(),
-    };
-    const voice = vi
-      .spyOn(voiceInput, "useVoiceInput")
-      .mockReturnValue(idleVoice);
-    const app = render(<App />, {
-      preloadedState: {
-        chat: chatStateWithThread({ model: "openai/gpt-4o" }),
-        ...engineConfigState,
-      },
-    });
-    const id = app.store.getState().chat.current_thread_id;
-    const lock = () => {
-      act(() => {
-        app.store.dispatch(
-          applyChatEvent(
-            rebuiltSnapshotWithMeta(id, [], companionMeta("source-a")),
-          ),
-        );
-      });
-    };
-    try {
-      await waitFor(() =>
-        expect(screen.getByLabelText("Send message")).toBeEnabled(),
-      );
-      const textarea = screen.getByTestId("chat-form-textarea");
-      textarea.focus();
-      fireEvent.keyDown(textarea, {
-        code: "Space",
-        ctrlKey: true,
-        shiftKey: true,
-      });
-      expect(toggleRecording).toHaveBeenCalledTimes(1);
-      lock();
-      textarea.focus();
-      expect(screen.getByLabelText("Voice input")).toBeDisabled();
-      fireEvent.keyDown(textarea, {
-        code: "Space",
-        ctrlKey: true,
-        shiftKey: true,
-      });
-      expect(toggleRecording).toHaveBeenCalledTimes(1);
-      voice.mockReturnValue({
-        ...idleVoice,
-        isRecording: true,
-        isVoiceActive: true,
-      });
-      app.rerender(<App />);
-      await waitFor(() =>
-        expect(screen.getByLabelText("Voice input")).toBeEnabled(),
-      );
-      expect(
-        screen
-          .getByLabelText("Voice input")
-          .closest('[data-composer-control="mic"]'),
-      ).toHaveAttribute("data-hidden", "false");
-      fireEvent.keyDown(textarea, {
-        code: "Space",
-        ctrlKey: true,
-        shiftKey: true,
-      });
-      expect(toggleRecording).toHaveBeenCalledTimes(2);
-    } finally {
-      app.unmount();
-      voice.mockRestore();
-    }
-  });
 
   test("retains the Model control outside Buddy without a workflow picker", async () => {
     const width = vi

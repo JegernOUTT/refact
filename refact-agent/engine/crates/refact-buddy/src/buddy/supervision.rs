@@ -3946,6 +3946,7 @@ mod tests {
             resolution_id: Some("r".into()),
             response_protocol_version: refact_chat_api::QUESTION_RESPONSE_PROTOCOL_VERSION,
             response: None,
+            turn_client: None,
         };
         observe_question(&mut delivery, &[set.clone()]);
         assert_eq!(delivery.state, "source_unavailable");

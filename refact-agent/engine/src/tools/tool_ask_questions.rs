@@ -214,6 +214,7 @@ impl Tool for ToolAskQuestions {
             resolution_id: None,
             response_protocol_version: refact_chat_api::QUESTION_RESPONSE_PROTOCOL_VERSION,
             response: None,
+            turn_client: None,
         };
         let asked_at = chrono::Utc::now();
         let scope = crate::attention::scope_for_chat(&app, &chat_id).await;

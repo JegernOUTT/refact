@@ -256,6 +256,39 @@ async fn custom_approve_text_and_skips_never_grant_command_permission() {
     }
 }
 
+#[tokio::test]
+async fn a_spoken_answer_never_settles_a_command_approval() {
+    let fixture = fixture().await;
+    let parent = parent(&fixture, false).await;
+    let call = fixture.call("shell");
+    let mut future = Box::pin(request(&fixture.app, &fixture.ccx, &call, "needs approval"));
+    let pending = ready(&fixture, &mut future, &parent).await;
+    let set = parent.lock().await.pending_questions[0].clone();
+    let refused = crate::chat::handle_v1_chat_command(
+        axum::extract::State(fixture.app.clone()),
+        axum::extract::Path("parent".into()),
+        hyper::body::Bytes::from(serde_json::json!({
+            "type":"submit_question_response",
+            "client_request_id":format!("{}spoken", crate::chat::delivery::VOICE_ANSWER_PREFIX),
+            "tool_call_id":set.tool_call_id, "asked_at_ms":set.asked_at_ms,
+            "response":{"answers":[{"id":pending.id,"disposition":"answered","answer":"approve"}],
+                        "overall_comments":""}
+        }).to_string()),
+    )
+    .await
+    .unwrap_err();
+    assert_eq!(refused.status_code, axum::http::StatusCode::FORBIDDEN);
+    assert!(futures::poll!(future.as_mut()).is_pending());
+    assert_eq!(
+        parent.lock().await.pending_questions[0].status,
+        crate::chat::types::PendingQuestionStatus::Pending
+    );
+    user_answer(&fixture, &parent, &pending, "reject").await;
+    assert!(!future.await.unwrap());
+    assert!(fixture.ccx.lock().await.approved_executions.is_empty());
+    assert!(!fixture.dir.path().join("approval.txt").exists());
+}
+
 async fn assert_stale_user_answer(
     fixture: &Fixture,
     parent: &Arc<Mutex<ChatSession>>,

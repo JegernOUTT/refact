@@ -139,13 +139,10 @@ export function VoiceStart({
         <Popover.Trigger asChild>
           <ComposerTrigger
             icon={AudioLines}
+            iconOnly
             aria-label="Voice"
             disabled={view.disabled}
-          >
-            <span className={kit.label} data-shrink-at="1">
-              Voice
-            </span>
-          </ComposerTrigger>
+          />
         </Popover.Trigger>
       </KitTooltip>
       <Popover.Content

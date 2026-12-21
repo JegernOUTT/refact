@@ -107,7 +107,6 @@ import { ToolConfirmation } from "./ToolConfirmation";
 import { selectThreadConfirmationById } from "../../features/Chat/Thread";
 import { AttachFilesButton } from "../Dropzone";
 import { Avatar, Button, Dialog } from "../ui";
-import { MicrophoneButton, MicrophoneButtonRef } from "./MicrophoneButton";
 import { useAttachedImages } from "../../hooks/useAttachedImages";
 import {
   selectChatErrorById,
@@ -342,8 +341,6 @@ export const ChatForm: React.FC<ChatFormProps> = ({
     }
   }, [chatError, chatId, reportError]);
   const [helpInfo, setHelpInfo] = React.useState<React.ReactNode | null>(null);
-  const [isVoiceActive, setIsVoiceActive] = React.useState(false);
-  const [liveTranscript, setLiveTranscript] = React.useState("");
   const [inputResetKey, setInputResetKey] = React.useState(0);
   const [focusWithin, setFocusWithin] = React.useState(false);
   const [openComposerMenus, setOpenComposerMenus] = React.useState(0);
@@ -397,19 +394,11 @@ export const ChatForm: React.FC<ChatFormProps> = ({
   useFirstSendAutoFlip();
 
   const attachedFiles = useAttachedFiles();
-  const microphoneRef = React.useRef<MicrophoneButtonRef>(null);
-
   const disableSend = useMemo(() => {
     if (!hasMessages) return false;
     if (isContextFull) return true;
     return isWaiting || isStreaming || !isOnline;
   }, [hasMessages, isWaiting, isStreaming, isOnline, isContextFull]);
-
-  const disableMicrophone = useMemo(() => {
-    if (callActive || !paneFocused || isContextFull) return true;
-    if (!isOnline) return true;
-    return false;
-  }, [callActive, paneFocused, isContextFull, isOnline]);
 
   const {
     images: attachedImages,
@@ -489,17 +478,11 @@ export const ChatForm: React.FC<ChatFormProps> = ({
     [historyEdit, isCompanionChat, processFiles, setValue],
   );
 
-  const displayedInputValue =
-    historyEdit?.value ??
-    (isVoiceActive && liveTranscript
-      ? value.trim()
-        ? `${value}\n${liveTranscript}`
-        : liveTranscript
-      : value);
+  const displayedInputValue = historyEdit?.value ?? value;
   const historyEditKey = historyEdit?.key;
   const composerPaused = pauseReasonsWithPause.pause;
   const focusAfterQuote = React.useRef(false);
-  const canQuote = !editingHistory && !composerPaused && !isVoiceActive;
+  const canQuote = !editingHistory && !composerPaused;
   React.useImperativeHandle(
     canQuote ? quoteRef : null,
     () => ({
@@ -962,20 +945,6 @@ export const ChatForm: React.FC<ChatFormProps> = ({
     setIsSendImmediately,
   ]);
 
-  const handleLiveTranscript = useCallback((text: string) => {
-    setLiveTranscript(text);
-  }, []);
-
-  const handleRecordingChange = useCallback(
-    (isRecording: boolean, isFinishing: boolean) => {
-      setIsVoiceActive(isRecording || isFinishing);
-      if (!isRecording && !isFinishing) {
-        setLiveTranscript("");
-      }
-    },
-    [],
-  );
-
   const focusComposerInput = useCallback(() => {
     window.requestAnimationFrame(() => {
       composerRef.current?.querySelector("textarea")?.focus();
@@ -1108,10 +1077,7 @@ export const ChatForm: React.FC<ChatFormProps> = ({
   const isComposerExpanded =
     editingHistory ||
     (heldExpanded ??
-      (focusWithin ||
-        openComposerMenus > 0 ||
-        hasComposerContent ||
-        isVoiceActive));
+      (focusWithin || openComposerMenus > 0 || hasComposerContent));
   expandedRef.current = isComposerExpanded;
 
   useEffect(() => {
@@ -1128,22 +1094,6 @@ export const ChatForm: React.FC<ChatFormProps> = ({
         active.closest('[role="dialog"], form')
       )
         return;
-      if (
-        !editingHistory &&
-        event.ctrlKey &&
-        event.shiftKey &&
-        event.code === "Space"
-      ) {
-        event.preventDefault();
-        if (
-          (!isCompanionChat || isVoiceActive) &&
-          !disableMicrophone &&
-          microphoneRef.current
-        ) {
-          void microphoneRef.current.toggleRecording();
-        }
-      }
-
       if (
         !isCompanionChat &&
         event.key === "Enter" &&
@@ -1163,13 +1113,7 @@ export const ChatForm: React.FC<ChatFormProps> = ({
 
     window.addEventListener("keydown", handleKeyDown);
     return () => window.removeEventListener("keydown", handleKeyDown);
-  }, [
-    disableMicrophone,
-    editingHistory,
-    focusComposerInput,
-    isCompanionChat,
-    isVoiceActive,
-  ]);
+  }, [focusComposerInput, isCompanionChat]);
 
   const notices = (
     <div className={styles.composerNotices} data-composer-no-expand="true">
@@ -1193,10 +1137,7 @@ export const ChatForm: React.FC<ChatFormProps> = ({
   }
 
   const canShowStatus =
-    !editingHistory &&
-    !isVoiceActive &&
-    !isInterrupted &&
-    commands.completions.length === 0;
+    !editingHistory && !isInterrupted && commands.completions.length === 0;
   const statusLabel =
     outcome ?? (activity !== "working" ? sendLabel : undefined);
   const showStatusInPlaceholder =
@@ -1209,13 +1150,11 @@ export const ChatForm: React.FC<ChatFormProps> = ({
         : sendLabel;
   const placeholder = editingHistory
     ? "Edit message"
-    : isVoiceActive
-      ? "Listening..."
-      : isInterrupted
-        ? "This chat will not resume; restart it from the owning planner"
-        : !canShowStatus
-          ? ""
-          : outcome ?? progressLabel ?? "Type @ or / for commands";
+    : isInterrupted
+      ? "This chat will not resume; restart it from the owning planner"
+      : !canShowStatus
+        ? ""
+        : outcome ?? progressLabel ?? "Type @ or / for commands";
   const placeholderOverlay =
     showStatusInPlaceholder && !outcome
       ? progressLabel
@@ -1550,7 +1489,7 @@ export const ChatForm: React.FC<ChatFormProps> = ({
                             host={host}
                             onOpenFile={queryPathThenOpenFile}
                             autoFocus={autoFocus && !editingHistory}
-                            readOnly={historyEdit?.locked ?? isVoiceActive}
+                            readOnly={historyEdit?.locked}
                             aria-label={
                               editingHistory
                                 ? "Edit previous message"
@@ -1798,32 +1737,6 @@ export const ChatForm: React.FC<ChatFormProps> = ({
                     ),
                   },
                   {
-                    id: "mic",
-                    row: "bottom",
-                    side: "right",
-                    pinned: isVoiceActive,
-                    hidden:
-                      editingHistory ||
-                      (!isVoiceActive &&
-                        (!isComposerExpanded || isCompanionChat)),
-                    content: (
-                      <MicrophoneButton
-                        ref={microphoneRef}
-                        onTranscript={(text) =>
-                          setValue((prev) =>
-                            prev.trim() ? `${prev}\n${text}` : text,
-                          )
-                        }
-                        onLiveTranscript={handleLiveTranscript}
-                        onRecordingChange={handleRecordingChange}
-                        disabled={
-                          !isVoiceActive &&
-                          (disableMicrophone || isCompanionChat)
-                        }
-                      />
-                    ),
-                  },
-                  {
                     id: "sidebar",
                     row: "bottom",
                     side: "right",
@@ -1882,7 +1795,6 @@ export const ChatForm: React.FC<ChatFormProps> = ({
                     ) : (
                       <UnifiedSendButton
                         disabled={
-                          isVoiceActive ||
                           !isOnline ||
                           draftImagesNotSupported ||
                           draftSendBlocked

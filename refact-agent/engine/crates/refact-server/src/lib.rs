@@ -35,7 +35,7 @@ pub(crate) use refact_lsp::{
     event_bus_core, exec, ext, file_activity, file_filter, file_index, files_blocklist,
     files_correction, files_in_workspace, git, host, indexing_utils, knowledge, knowledge_graph,
     llm, memories, nicer_logs, postprocessing, privacy, providers, python_tool, runtime_settings,
-    scratchpads, settings_files, stats, tasks, tokens, tool_jobs, tools, version, voice,
+    scratchpads, settings_files, stats, tasks, tokens, tool_jobs, tools, version,
     web_search_settings, wiring, workspace_roots, worktrees, yaml_configs,
 };
 #[cfg(test)]

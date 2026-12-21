@@ -35,7 +35,6 @@ import {
   invokesCommand,
   ordinaryChat,
 } from "./voiceSession";
-import { microphoneBusy, watchMicrophone } from "./microphone";
 import styles from "./VoiceDock.module.css";
 
 const useAppStore = useStore.withTypes<AppStore>();
@@ -136,7 +135,6 @@ function useView({ session, chatId }: Controls, active: boolean): VoiceView {
     true,
   );
   const ready = useAppSelector((state) => canStart(state, chatId));
-  const occupied = useSyncExternalStore(watchMicrophone, microphoneBusy);
   const state = useSyncExternalStore(
     session.subscribe,
     active ? session.snapshot : session.idleView,
@@ -144,7 +142,7 @@ function useView({ session, chatId }: Controls, active: boolean): VoiceView {
   return {
     ...state,
     captions,
-    disabled: !ready || occupied,
+    disabled: !ready,
     start: () => session.start(chatId),
     end: session.end,
     mute: session.mute,
@@ -185,13 +183,17 @@ function LiveDock({ session, chatId }: Controls) {
   const summary = automation.active ? automationSummary(automation) : undefined;
   const target = model ? model : "this chat";
   const held = task !== undefined && !task.sent && invokesCommand(task.text);
-  const status = task?.accepted
-    ? `Sent to ${target}. The reply will be read aloud if it can be shared.`
-    : task?.sent
-      ? `Sending to ${target}…`
-      : held
-        ? "Requests with / or @ commands need your confirmation."
-        : `Waiting to send to ${target}…`;
+  const status = task?.answering
+    ? task.accepted
+      ? `Answer sent to ${target}. The reply will be read aloud if it can be shared.`
+      : `Sending your answer to ${target}…`
+    : task?.accepted
+      ? `Sent to ${target}. The reply will be read aloud if it can be shared.`
+      : task?.sent
+        ? `Sending to ${target}…`
+        : held
+          ? "Requests with / or @ commands need your confirmation."
+          : `Waiting to send to ${target}…`;
   return (
     <div className={styles.dock} data-composer-no-expand="true">
       <VoiceBar view={view} />

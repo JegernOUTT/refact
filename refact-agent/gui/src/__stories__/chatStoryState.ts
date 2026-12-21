@@ -117,16 +117,6 @@ const chatStoryBus = coreBusFixture(
         active_skill: null,
       },
     },
-    {
-      topic: "voice.status",
-      payload: {
-        enabled: false,
-        model_loaded: false,
-        model_name: "",
-        is_downloading: false,
-        download_progress: 0,
-      },
-    },
   ],
   (key) => {
     if (key.scope.kind !== "project") return;

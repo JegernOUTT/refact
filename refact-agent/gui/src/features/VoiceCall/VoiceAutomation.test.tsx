@@ -32,7 +32,6 @@ import {
 import { AutomationDock } from "../Feeds/AutomationDock";
 import * as media from "./voiceTransport";
 import { VoiceButton, VoiceDock, VoiceWorkspace } from "./VoiceDock";
-import { microphoneBusy } from "./microphone";
 import {
   agentModes,
   automationSummary,
@@ -85,7 +84,6 @@ afterEach(() => {
   vi.unstubAllGlobals();
   if (device) Object.defineProperty(navigator, "mediaDevices", device);
   else Reflect.deleteProperty(navigator, "mediaDevices");
-  expect(microphoneBusy()).toBe(false);
 });
 
 const idle = (): Snapshot => ({

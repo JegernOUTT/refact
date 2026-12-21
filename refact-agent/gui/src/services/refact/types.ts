@@ -107,6 +107,7 @@ export type PendingQuestionSet = {
   resolution_id?: string;
   response_protocol_version?: number;
   response?: QuestionResponse;
+  turn_client?: string;
 };
 
 export type BackgroundAgentStatus =

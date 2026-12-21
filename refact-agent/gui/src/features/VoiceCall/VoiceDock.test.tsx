@@ -36,15 +36,18 @@ import { setFreshSendUnknown } from "../Chat/Thread/draftSettings";
 import { selectRuntimeById } from "../Chat/Thread/selectors";
 import { setApiKey } from "../Config/configSlice";
 import { setUpStore } from "../../app/store";
-import * as dictation from "../../hooks/useVoiceInput";
+import type { ChatEventEnvelope } from "../../services/refact/chatSubscription";
+import type { PendingQuestionSet } from "../../services/refact/types";
 import * as media from "./voiceTransport";
 import { VoiceWorkspace } from "./VoiceDock";
 import {
-  claimMicrophone,
-  releaseMicrophone,
-  microphoneBusy,
-} from "./microphone";
-import { VoiceSession, invokesCommand, reviewedReply } from "./voiceSession";
+  VoiceSession,
+  canStart,
+  invokesCommand,
+  questionTurn,
+  reviewedReply,
+  voiceQuestion,
+} from "./voiceSession";
 
 const act = testingAct as typeof DomAct;
 const revision = "12345678901234567890123456789012.0000000000000001";
@@ -95,7 +98,6 @@ afterEach(() => {
   vi.unstubAllGlobals();
   if (device) Object.defineProperty(navigator, "mediaDevices", device);
   else Reflect.deleteProperty(navigator, "mediaDevices");
-  expect(microphoneBusy()).toBe(false);
 });
 
 function browser() {
@@ -109,6 +111,68 @@ function browser() {
     .spyOn(media, "startVoiceTransport")
     .mockReturnValue(transport);
   return { transport, start, events: () => start.mock.calls[0][1] };
+}
+
+type Snapshot = Extract<ChatEventEnvelope, { type: "snapshot" }>;
+
+function snapshot(
+  id: string,
+  seq: string,
+  state: Snapshot["runtime"]["state"],
+  messages: Snapshot["messages"],
+  pending_questions: PendingQuestionSet[],
+  history?: Snapshot["history"],
+) {
+  return applyChatEvent({
+    chat_id: id,
+    seq,
+    type: "snapshot",
+    ...(history && { history }),
+    thread: {
+      id,
+      title: "Voice",
+      model: "openai/gpt-4o",
+      mode: "AGENT",
+      tool_use: "agent",
+      boost_reasoning: false,
+      context_tokens_cap: 8192,
+      include_project_info: true,
+      is_title_generated: false,
+      auto_approve_editing_tools: false,
+      auto_approve_dangerous_commands: false,
+    },
+    runtime: {
+      state,
+      paused: false,
+      error: null,
+      queue_size: 0,
+      pause_reasons: [],
+      queued_items: [],
+    },
+    background_agents: [],
+    messages,
+    pending_questions,
+    settings_revision: revision,
+  });
+}
+
+function question(
+  status: PendingQuestionSet["status"],
+  tool_call_id = "ask",
+): PendingQuestionSet {
+  return {
+    tool_call_id,
+    asked_at_ms: 5,
+    status,
+    questions: [
+      {
+        id: "area",
+        type: "single_select",
+        text: "Which part?",
+        options: ["engine", "gui"],
+      },
+    ],
+  };
 }
 
 function fixture() {
@@ -127,22 +191,6 @@ async function composer(
   const { chat, id, rt } = fixture();
   prepare?.(rt);
   const peer = browser();
-  const toggleRecording = vi
-    .fn<() => Promise<string | null>>()
-    .mockResolvedValue(null);
-  vi.spyOn(dictation, "useVoiceInput").mockReturnValue({
-    isRecording: false,
-    isFinishing: false,
-    isVoiceActive: false,
-    isDownloading: false,
-    downloadProgress: 0,
-    error: null,
-    voiceEnabled: true,
-    modelLoaded: true,
-    liveTranscript: "",
-    toggleRecording,
-    cancelRecording: vi.fn(),
-  });
   const posts: Record<string, unknown>[] = [];
   server.use(
     http.post("*/v1/chats/:id/commands", async ({ request }) => {
@@ -182,24 +230,14 @@ async function composer(
     id,
     events,
     posts,
-    toggleRecording,
     input,
     onSubmit,
   };
 }
 
-it("keeps dictation separate, pauses for human approval, and never stops chat work on hangup", async () => {
-  const {
-    user,
-    store,
-    id,
-    events,
-    transport,
-    posts,
-    toggleRecording,
-    input,
-    onSubmit,
-  } = await composer();
+it("pauses for human approval and never stops chat work on hangup", async () => {
+  const { user, store, id, events, transport, posts, input, onSubmit } =
+    await composer();
   act(() => {
     events.transcript("user", "Hello ", false);
     events.transcript("user", "world", false);
@@ -207,9 +245,6 @@ it("keeps dictation separate, pauses for human approval, and never stops chat wo
   expect(screen.getByText("Hello world")).toBeVisible();
   expect(input).toHaveValue("my unsent draft");
   expect(input).not.toHaveAttribute("readonly");
-  const shortcut = { code: "Space", ctrlKey: true, shiftKey: true };
-  fireEvent.keyDown(input, shortcut);
-  expect(toggleRecording).not.toHaveBeenCalled();
   act(() => {
     events.transcript("user", "Hello world", true);
     events.level(0.7, true);
@@ -257,10 +292,9 @@ it("keeps dictation separate, pauses for human approval, and never stops chat wo
   expect(selectRuntimeById(store.getState(), id)?.session_state).toBe(
     "executing_tools",
   );
-  const draft = screen.getByTestId("chat-form-textarea");
-  expect(draft).toHaveValue("my unsent draft");
-  fireEvent.keyDown(draft, shortcut);
-  expect(toggleRecording).toHaveBeenCalledOnce();
+  expect(screen.getByTestId("chat-form-textarea")).toHaveValue(
+    "my unsent draft",
+  );
 });
 
 it("sends the spoken request as a plain message without a click and reads back only its finished answer", async () => {
@@ -610,7 +644,6 @@ it("keeps a draft and its attachments through chat creation without sending, and
     expect(
       selectRuntimeById(store.getState(), chatId)?.attached_text_files,
     ).toHaveLength(1);
-    expect(claimMicrophone("dictation")).toBe(false);
     session.focus("other");
     expect(transport.setMicMuted).toHaveBeenLastCalledWith(true);
     expect(transport.setSpeakerMuted).toHaveBeenLastCalledWith(true);
@@ -679,7 +712,6 @@ it("bounds a stalled voice chat creation without retrying an unknown outcome", a
     expect(request).toHaveBeenCalledOnce();
     await vi.advanceTimersByTimeAsync(30_000);
     expect(session.snapshot().phase).toBe("disconnected");
-    expect(microphoneBusy()).toBe(false);
     const settings = selectRuntimeById(store.getState(), draft)?.draft_settings;
     expect(settings?.creating).toBeUndefined();
     expect(settings?.unknown).toBe(true);
@@ -692,18 +724,18 @@ it("bounds a stalled voice chat creation without retrying an unknown outcome", a
   }
 });
 
-it("blocks concurrent dictation startup, closes on visibility loss only by explicit hangup and ignores aborted tasks", async () => {
+it("closes on visibility loss only by explicit hangup and ignores aborted tasks", async () => {
   const { chat, id } = fixture();
-  const { start, events, transport } = browser();
+  const { events, transport } = browser();
   const session = new VoiceSession(setUpStore({ chat, config }));
   session.focus(id);
-  expect(claimMicrophone("dictation")).toBe(true);
   session.start(id);
-  releaseMicrophone("dictation");
-  expect(start).not.toHaveBeenCalled();
-  session.start(id);
+  let hidden = true;
+  Object.defineProperty(document, "hidden", {
+    configurable: true,
+    get: () => hidden,
+  });
   try {
-    const visible = vi.spyOn(document, "hidden", "get").mockReturnValue(true);
     document.dispatchEvent(new Event("visibilitychange"));
     expect(transport.setMicMuted).toHaveBeenLastCalledWith(true);
     const submit = vi.spyOn(thread, "submitChatMessage");
@@ -712,13 +744,14 @@ it("blocks concurrent dictation startup, closes on visibility loss only by expli
     abort.abort();
     await expect(answer).resolves.toBe("unavailable");
     expect(session.snapshot().task).toBeUndefined();
-    visible.mockReturnValue(false);
+    hidden = false;
     document.dispatchEvent(new Event("visibilitychange"));
     expect(session.snapshot().muted).toBe(true);
     expect(submit).not.toHaveBeenCalled();
     expect(transport.close).not.toHaveBeenCalled();
   } finally {
     session.end();
+    Reflect.deleteProperty(document, "hidden");
   }
 });
 
@@ -752,4 +785,417 @@ it("does not offer an earlier, hidden, partial or unrelated answer", () => {
   }
   rt.thread.messages = [user, { ...answer, content: "🦊".repeat(4001) }];
   expect(reviewedReply(rt, task)).toEqual("🦊".repeat(4000));
+});
+
+const askMessage = {
+  role: "assistant" as const,
+  message_id: "a",
+  content: "",
+  tool_calls: [
+    {
+      id: "ask",
+      index: 0,
+      type: "function" as const,
+      function: { name: "ask_questions", arguments: "{}" },
+    },
+  ],
+};
+
+const offer = { tool_call_id: "ask", asked_at_ms: 5 };
+
+it("asks the chat's question aloud, sends the next spoken request as its answer and reads back that turn", async () => {
+  const { store, id, events, posts } = await composer();
+  const abort = new AbortController();
+  const asked = vi.fn();
+  act(() => {
+    void events.task("Research my project", abort.signal).then(asked);
+  });
+  await waitFor(() => expect(posts).toHaveLength(1));
+  const request = {
+    role: "user" as const,
+    message_id: "u",
+    extra: { client_message_id: posts[0].client_message_id },
+    content: "Research my project",
+  };
+  for (const [seq, messages] of [
+    ["1", [askMessage]],
+    ["2", [askMessage, request]],
+  ] as const) {
+    act(() => {
+      store.dispatch(
+        snapshot(
+          id,
+          seq,
+          "waiting_user_input",
+          [...messages],
+          [question("pending")],
+        ),
+      );
+    });
+    await act(() => new Promise((resolve) => setTimeout(resolve, 0)));
+    expect(asked).not.toHaveBeenCalled();
+  }
+  act(() => {
+    store.dispatch(
+      snapshot(
+        id,
+        "3",
+        "waiting_user_input",
+        [request, askMessage],
+        [question("pending")],
+      ),
+    );
+  });
+  await waitFor(() =>
+    expect(asked).toHaveBeenCalledExactlyOnceWith({
+      text: "question:ask",
+      clientMessageId: posts[0].client_message_id,
+    }),
+  );
+  expect(button("Mute microphone")).toBeEnabled();
+  const answered = vi.fn();
+  act(() => {
+    void events
+      .task("Just the engine", abort.signal, { question: offer })
+      .then(answered);
+  });
+  await waitFor(() => expect(posts).toHaveLength(2));
+  expect(posts[1]).toMatchObject({
+    type: "submit_question_response",
+    tool_call_id: "ask",
+    asked_at_ms: 5,
+    response: {
+      answers: [
+        { id: "area", disposition: "custom", answer: "Just the engine" },
+      ],
+      overall_comments: "",
+    },
+  });
+  const client = String(posts[1].client_request_id);
+  expect(client).toMatch(/^voice-answer:/);
+  await waitFor(() =>
+    expect(
+      within(screen.getByTestId("voice-request")).getByRole("status"),
+    ).toHaveTextContent(
+      "Answer sent to openai/gpt-4o. The reply will be read aloud if it can be shared.",
+    ),
+  );
+  const answer = {
+    role: "user" as const,
+    message_id: "r",
+    extra: { client_message_id: client },
+    content: JSON.stringify({
+      type: "ask_questions_answer",
+      tool_call_id: "ask",
+      response_protocol_version: 2,
+      answers: [
+        { id: "area", disposition: "custom", answer: "Just the engine" },
+      ],
+      overall_comments: "",
+    }),
+  };
+  const summary = {
+    role: "assistant" as const,
+    message_id: "s",
+    finish_reason: "stop" as const,
+    content: "The engine is a Rust daemon.",
+  };
+  act(() => {
+    store.dispatch(
+      snapshot(
+        id,
+        "4",
+        "generating",
+        [request, askMessage, answer],
+        [question("answered")],
+      ),
+    );
+  });
+  await act(() => new Promise((resolve) => setTimeout(resolve, 0)));
+  expect(answered).not.toHaveBeenCalled();
+  act(() => {
+    store.dispatch(
+      snapshot(
+        id,
+        "5",
+        "completed",
+        [request, askMessage, answer, summary],
+        [question("answered")],
+      ),
+    );
+  });
+  await waitFor(() =>
+    expect(answered).toHaveBeenCalledExactlyOnceWith({
+      clientMessageId: client,
+      text: "The engine is a Rust daemon.",
+    }),
+  );
+  expect(posts).toHaveLength(2);
+});
+
+it("treats only a question from the request's own turn as its result", () => {
+  const request = {
+    role: "user" as const,
+    message_id: "u",
+    extra: { client_message_id: "one" },
+    content: "Research my project",
+  };
+  const typed = {
+    ...request,
+    message_id: "t",
+    extra: { client_message_id: "t" },
+  };
+  const reading = {
+    ...askMessage,
+    message_id: "w",
+    tool_calls: [{ ...askMessage.tool_calls[0], id: "read" }],
+  };
+  const reply = {
+    role: "assistant" as const,
+    message_id: "f",
+    finish_reason: "stop" as const,
+    content: "Done",
+  };
+  const turn = (
+    messages: Parameters<typeof questionTurn>[0],
+    set = question("pending"),
+  ) => questionTurn(messages, "one", set);
+  expect(turn([request, askMessage])).toBe("own");
+  expect(turn([request, reading, askMessage])).toBe("own");
+  expect(turn([request, typed, askMessage])).toBe("other");
+  expect(turn([request, reply, askMessage])).toBe("other");
+  for (const messages of [[request], [askMessage], [askMessage, request]]) {
+    expect(turn(messages)).toBeUndefined();
+  }
+  const compacted = {
+    role: "assistant" as const,
+    message_id: "c",
+    content: "",
+    deferred_output: true,
+  };
+  const ours = { ...question("pending"), turn_client: "one" };
+  const theirs = { ...question("pending"), turn_client: "t" };
+  expect(turn([], ours)).toBe("own");
+  expect(turn([compacted], ours)).toBe("own");
+  expect(turn([request, askMessage], theirs)).toBe("other");
+  for (const messages of [[], [compacted], [reading, askMessage]]) {
+    expect(turn(messages, theirs)).toBeUndefined();
+  }
+});
+
+it("relays the question its request's turn asked, also when the loaded history no longer shows that turn", async () => {
+  const { store, id, events, posts } = await composer();
+  const result = vi.fn();
+  act(() => {
+    void events
+      .task("Research my project", new AbortController().signal)
+      .then(result);
+  });
+  await waitFor(() => expect(posts).toHaveLength(1));
+  const client = String(posts[0].client_message_id);
+  const compacted = {
+    role: "assistant" as const,
+    message_id: "c",
+    content: "",
+    deferred_output: true,
+  };
+  const ask = (seq: string, turn_client: string) => {
+    act(() => {
+      store.dispatch(
+        snapshot(
+          id,
+          seq,
+          "waiting_user_input",
+          [compacted],
+          [{ ...question("pending"), turn_client }],
+          { start: 300, revision: "older" },
+        ),
+      );
+    });
+  };
+  ask("1", "typed");
+  await act(() => new Promise((resolve) => setTimeout(resolve, 0)));
+  expect(result).not.toHaveBeenCalled();
+  ask("2", client);
+  await waitFor(() =>
+    expect(result).toHaveBeenCalledExactlyOnceWith({
+      text: "question:ask",
+      clientMessageId: client,
+    }),
+  );
+  expect(posts).toHaveLength(1);
+});
+
+it("tells voice its request was superseded when a later turn asks the question", async () => {
+  const { store, id, events, posts } = await composer();
+  const result = vi.fn();
+  act(() => {
+    void events
+      .task("Research my project", new AbortController().signal)
+      .then(result);
+  });
+  await waitFor(() => expect(posts).toHaveLength(1));
+  const request = {
+    role: "user" as const,
+    message_id: "u",
+    extra: { client_message_id: posts[0].client_message_id },
+    content: "Research my project",
+  };
+  const typed = {
+    ...request,
+    message_id: "t",
+    extra: { client_message_id: "t" },
+  };
+  act(() => {
+    store.dispatch(
+      snapshot(
+        id,
+        "1",
+        "waiting_user_input",
+        [request, typed, askMessage],
+        [question("pending")],
+      ),
+    );
+  });
+  await waitFor(() =>
+    expect(result).toHaveBeenCalledExactlyOnceWith("unavailable"),
+  );
+  expect(posts).toHaveLength(1);
+});
+
+it("answers only the question voice asked, and only with the caller's reply to it", async () => {
+  const { store, id, events, posts } = await composer();
+  const abort = new AbortController();
+  const speak = (text: string, reply?: { question?: typeof offer }) => {
+    let result: ReturnType<typeof events.task> | undefined;
+    act(() => {
+      result = events.task(text, abort.signal, reply);
+    });
+    return result;
+  };
+  act(() => {
+    store.dispatch(
+      snapshot(
+        id,
+        "1",
+        "waiting_user_input",
+        [askMessage],
+        [question("pending")],
+      ),
+    );
+  });
+  for (const reply of [
+    undefined,
+    {},
+    { question: { tool_call_id: "ask", asked_at_ms: 4 } },
+    { question: { tool_call_id: "other", asked_at_ms: 5 } },
+  ]) {
+    await expect(speak("Inspect the tests instead", reply)).resolves.toBe(
+      "question:ask",
+    );
+  }
+  act(() => {
+    store.dispatch(snapshot(id, "2", "completed", [askMessage], []));
+  });
+  for (const reply of [{ question: offer }, {}]) {
+    await expect(speak("Just the engine", reply)).resolves.toBe(
+      "question_closed",
+    );
+  }
+  expect(posts).toHaveLength(0);
+  void speak("Now check the tests");
+  await waitFor(() => expect(posts).toHaveLength(1));
+  expect(posts[0]).toMatchObject({
+    type: "user_message",
+    content: "Now check the tests",
+  });
+});
+
+it("keeps agent approval requests and other waits in the Refact window", async () => {
+  const { store, id } = await composer();
+  act(() => {
+    store.dispatch(
+      snapshot(
+        id,
+        "1",
+        "waiting_user_input",
+        [],
+        [question("pending", "agent-approval:run")],
+      ),
+    );
+  });
+  expect(button("Microphone paused")).toBeDisabled();
+  expect(
+    voiceQuestion(selectRuntimeById(store.getState(), id)),
+  ).toBeUndefined();
+  expect(canStart(store.getState(), id)).toBe(false);
+  act(() => {
+    store.dispatch(
+      snapshot(id, "2", "waiting_user_input", [], [question("pending")]),
+    );
+  });
+  expect(button("Mute microphone")).toBeEnabled();
+  expect(canStart(store.getState(), id)).toBe(true);
+  act(() => {
+    store.dispatch(
+      snapshot(
+        id,
+        "3",
+        "waiting_user_input",
+        [],
+        [question("pending"), question("pending", "second")],
+      ),
+    );
+  });
+  expect(button("Microphone paused")).toBeDisabled();
+  expect(canStart(store.getState(), id)).toBe(false);
+  act(() => {
+    store.dispatch(snapshot(id, "4", "waiting_user_input", [], []));
+  });
+  expect(button("Microphone paused")).toBeDisabled();
+});
+
+it("reads back a turn only after its own spoken answer to the question", () => {
+  const { rt } = fixture();
+  const task = {
+    text: "Just the engine",
+    sent: true,
+    answering: offer,
+    submission: { request: "req", client: "req" },
+    resolve: vi.fn(),
+  };
+  const custom = (answer: string) => ({
+    id: "area",
+    disposition: "custom",
+    answer,
+  });
+  const saved = (answers: object[], tool_call_id = "ask") => ({
+    role: "user" as const,
+    content: JSON.stringify({
+      type: "ask_questions_answer",
+      tool_call_id,
+      answers,
+    }),
+    extra: { client_message_id: "req" },
+  });
+  const reply = {
+    role: "assistant" as const,
+    content: "Engine only",
+    finish_reason: "stop" as const,
+  };
+  rt.thread.messages = [saved([custom("Just the engine")]), reply];
+  expect(reviewedReply(rt, task)).toBe("Engine only");
+  expect(reviewedReply(rt, { ...task, answering: undefined })).toBeUndefined();
+  for (const answer of [
+    saved([custom("All of it")]),
+    saved([custom("Just the engine"), custom("All of it")]),
+    saved([custom("Just the engine")], "other"),
+    saved([{ id: "area", disposition: "answered", answer: "Just the engine" }]),
+    saved([]),
+    { ...saved([custom("Just the engine")]), content: "{not json" },
+    { ...saved([]), content: "Just the engine" },
+  ]) {
+    rt.thread.messages = [answer, reply];
+    expect(reviewedReply(rt, task)).toBeUndefined();
+  }
 });

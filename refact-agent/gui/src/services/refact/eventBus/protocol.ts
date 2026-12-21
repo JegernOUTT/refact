@@ -95,8 +95,6 @@ const scopes = {
   "buddy.supervision": "project",
   "buddy.editorial": "project",
   "buddy.operator": "project",
-  "voice.status": "project",
-  "voice.transcript": "resource",
   "browser.status": "project",
   "browser.frame": "resource",
   "browser.selection": "resource",

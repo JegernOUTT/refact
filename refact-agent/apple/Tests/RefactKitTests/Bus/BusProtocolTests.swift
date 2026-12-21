@@ -32,7 +32,7 @@ struct BusProtocolTests {
       #expect(BusTopics.scopes[name] == expected, "\(name)")
     }
     let records = golden["records"].array
-    #expect(records.count == 89)
+    #expect(records.count == 83)
     for record in records {
       let frame = try BusWire.parseFrame(record)
       switch frame {

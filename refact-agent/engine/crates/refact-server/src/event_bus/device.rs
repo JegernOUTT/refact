@@ -27,9 +27,6 @@ pub(crate) async fn admission(
     for key in keys {
         let result = match key.topic {
             Topic::ExecList | Topic::ExecProcess => super::exec_topics::admit(app, &key).await,
-            Topic::VoiceStatus | Topic::VoiceTranscript => {
-                super::voice_topics::admit(app, &key).await
-            }
             Topic::BrowserStatus | Topic::BrowserFrame | Topic::BrowserSelection => {
                 crate::wiring::integrations::admit_browser_topic(app, &key).await
             }
@@ -42,6 +39,5 @@ pub(crate) async fn admission(
 
 pub(crate) async fn start(app: AppState) {
     super::exec_topics::start(&app).await;
-    super::voice_topics::start(&app);
     crate::wiring::integrations::start_browser_topics(&app);
 }

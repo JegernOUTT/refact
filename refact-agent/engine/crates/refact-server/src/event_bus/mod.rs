@@ -44,7 +44,6 @@ pub(crate) mod providers;
 pub(crate) mod state_topics;
 pub(crate) mod stream_access;
 pub(crate) mod task_state;
-pub(crate) mod voice_topics;
 pub(crate) mod work_topics;
 pub(crate) mod workspace_topics;
 

@@ -2402,15 +2402,6 @@ function publishShowcaseKey(key: TopicKey) {
           ),
         );
       return;
-    case "voice.status":
-      sendShowcaseProjection(key, "snapshot", {
-        enabled: false,
-        model_loaded: false,
-        model_name: "",
-        is_downloading: false,
-        download_progress: 0,
-      });
-      return;
     case "catalog.caps":
       sendShowcaseProjection(key, "snapshot", {
         schema_version: 1,
