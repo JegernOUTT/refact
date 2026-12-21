@@ -892,7 +892,7 @@ async def _rf_browser_tie_break(sub, item):
         return item
     tied = await sub.read(after=item.seq, limit=32)
     best = item
-    for other in (tied.items if tied is not None and tied.items is not None else []):
+    for other in ((tied.get("items") if tied is not None else None) or []):
         if other.source_index is None or _rf_browser_stamp(other) != stamp:
             continue
         if best.source_index is None or other.source_index < best.source_index:

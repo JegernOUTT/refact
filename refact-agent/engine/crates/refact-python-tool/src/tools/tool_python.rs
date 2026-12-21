@@ -1980,10 +1980,16 @@ fn sync_helper(
             Some(Value::String(catalog.help_index(usize::MAX)))
         }
         "help" => arg
-            .and_then(|name| {
+            .map(|name| {
                 // The namespaces' docs live in their embedded files; only offered ones answer.
                 refact_python_kernel::kernel::facade_help(&catalog.facade_roots(), name)
                     .or_else(|| catalog.help_text(name))
+                    .unwrap_or_else(|| {
+                        format!(
+                            "No help entry for {name:?}; help() lists the names and topics this \
+                             session offers."
+                        )
+                    })
             })
             .map(Value::String),
         "host_path" => arg.map(|p| {

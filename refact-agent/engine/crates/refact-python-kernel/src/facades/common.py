@@ -13,7 +13,7 @@
 import base64 as _rf_base64
 
 _RF_DOMAINS = ("browser", "desktop", "process", "timer", "channel")
-_RF_RECORD_METHODS = ("get", "to_dict")
+_RF_RECORD_METHODS = ("get", "to_dict", "keys", "values")
 
 
 class _RfMissing:
@@ -25,16 +25,17 @@ _RF_MISSING = _RfMissing()
 
 class _RfRecord:
     # A read-only view of a JSON object: each key is an attribute (nested objects are
-    # records, lists are converted item by item) and item access works as on a dict.
-    # Common receipt and event fields read as None when a payload lacks them; item access
-    # (`r["case"]`) still raises KeyError for an absent key. Keys that are not str, start
-    # with `_rf_` or `__`, or are named like a method are reachable only as `r[key]`.
+    # records, lists are converted item by item) and item access works as on a dict, with
+    # keys(), values(), items() and to_dict(); dict(r.items()) copies it. Common receipt and
+    # event fields read as None when a payload lacks them; item access (`r["case"]`) still
+    # raises KeyError for an absent key. Keys that are not str, start with `_rf_` or `__`, or
+    # are named like a method are reachable only as `r[key]`. A payload field named `items`
+    # (a page of rows or feed items) is that field, not the method.
     case = None
     value = None
     effect = None
     id = None
     seq = None
-    items = None
     status = None
     filename = None
     path = None
@@ -100,6 +101,15 @@ class _RfRecord:
 
     def get(self, key, default=None):
         return self._rf_lookup(key, default)
+
+    def keys(self):
+        return list(self._rf_keys)
+
+    def values(self):
+        return [self._rf_lookup(key, None) for key in self._rf_keys]
+
+    def items(self):
+        return [(key, self._rf_lookup(key, None)) for key in self._rf_keys]
 
     def __contains__(self, key):
         return key in self._rf_keys

@@ -661,16 +661,20 @@ pub(crate) fn type_xtest(
     keymap: &KeyboardMap,
     text: &str,
 ) -> Result<(), TargetedInputError> {
-    let guards = super::type_text_with_preflight(
+    // XTest input follows the user's active layout, and a character outside
+    // its first two levels borrows a spare keycode (see `text_keycode`).
+    let group = super::xtest_group(conn).map_err(failed)?;
+    let guards = super::type_text_with_preflight_for_group(
         text,
         &keymap.mapping,
+        group,
         |character, mapping| {
-            super::keycode_for_keysym(
+            super::remap_keysym(
                 conn,
                 mapping,
                 super::mpx_keyboard::keysym_for_char(character),
-                &character.to_string(),
             )
+            .map(|(keycode, guard)| (keycode, Some(guard)))
         },
         |code, shift| Ok(tap(conn, root, keymap, code, shift)?),
     )

@@ -305,6 +305,27 @@ fn coordinate_click_context(
     resolve_context()
 }
 
+/// A control whose AT-SPI action is not what a click does: a table cell's
+/// `activate` opens its row, an entry's submits its dialog, a spin button's
+/// commits it. A combo box's `press` opens its popup, as a click does.
+fn action_is_not_a_click(role: &str) -> bool {
+    crate::atspi::native::is_focus_taking_role(role)
+        && !role.trim().eq_ignore_ascii_case("combo box")
+}
+
+/// Whether an element without a usable on-screen point may take its AT-SPI
+/// action instead of a pointer press: only a plain single left click on a
+/// control whose action is a click.
+fn no_point_action_allowed(
+    role: &str,
+    has_object: bool,
+    button: u8,
+    count: usize,
+    has_modifiers: bool,
+) -> bool {
+    has_object && button == 1 && count == 1 && !has_modifiers && !action_is_not_a_click(role)
+}
+
 fn element_click_prefers_ax(
     hyprland_foreground: bool,
     button: u8,
@@ -424,6 +445,29 @@ fn atspi_input_that_may_have_landed_is_reported_without_a_retry_hint() {
 
 #[cfg(test)]
 #[test]
+fn an_element_without_a_point_takes_its_action_only_as_a_plain_left_click() {
+    assert!(no_point_action_allowed("push button", true, 1, 1, false));
+    assert!(no_point_action_allowed("menu item", true, 1, 1, false));
+    assert!(no_point_action_allowed("combo box", true, 1, 1, false));
+    // A table cell's action activates its row and an entry's submits its dialog.
+    for role in ["table cell", "entry", "text", "spin button", "slider"] {
+        assert!(!no_point_action_allowed(role, true, 1, 1, false), "{role}");
+    }
+    assert!(!no_point_action_allowed("push button", false, 1, 1, false));
+    assert!(!no_point_action_allowed("push button", true, 1, 1, true));
+    for (button, count) in [(2, 1), (3, 1), (1, 0), (1, 2), (1, 3)] {
+        assert!(!no_point_action_allowed(
+            "push button",
+            true,
+            button,
+            count,
+            false
+        ));
+    }
+}
+
+#[cfg(test)]
+#[test]
 fn hyprland_foreground_semantic_click_preserves_pointer_gestures() {
     assert!(element_click_prefers_ax(true, 1, 1, false));
     for (button, count) in [(2, 1), (3, 1), (1, 0), (1, 2), (1, 3), (2, 2), (3, 3)] {
@@ -514,7 +558,8 @@ enum ForegroundElementPlacement {
     Point { xid: u64, sx: f64, sy: f64 },
     /// The element has no usable on-screen bounds (its menu is closed, its
     /// page is unmapped, its centre is outside every window of the process):
-    /// only the AT-SPI action can reach it.
+    /// only the AT-SPI action can reach it, for a plain click on a control
+    /// whose action is a click.
     NoPoint { reason: String },
 }
 
@@ -523,11 +568,11 @@ impl ClickTool {
     /// really on screen: activate the window and XTest-click the element's
     /// centre. A degenerate centre — the walk answering (0,0) for a menu item
     /// whose menu is closed used to glide the real pointer into the GNOME hot
-    /// corner — is never clicked; the observed object's AT-SPI action is fired
-    /// instead (`path: "ax_fg"`, a label the core's action record maps to
-    /// the AT-SPI transport), with the foreground activation kept, and when
-    /// that is not possible either the call is refused
-    /// (`element_bounds_unavailable`).
+    /// corner — is never clicked; for a plain click on a control whose action
+    /// is a click the observed object's AT-SPI action is fired instead
+    /// (`path: "ax_fg"`, a label the core's action record maps to the AT-SPI
+    /// transport), with the foreground activation kept, and otherwise the call
+    /// is refused (`element_bounds_unavailable`).
     #[allow(clippy::too_many_arguments)]
     async fn foreground_element_click(
         &self,
@@ -690,18 +735,26 @@ impl ClickTool {
                         "reason": reason,
                     }));
                 };
-                if observed.object_ref.is_none()
-                    || button != 1
-                    || count != 1
-                    || !modifiers.is_empty()
-                {
+                if !no_point_action_allowed(
+                    &observed.role,
+                    observed.object_ref.is_some(),
+                    button,
+                    count,
+                    !modifiers.is_empty(),
+                ) {
+                    let why = if action_is_not_a_click(&observed.role) {
+                        format!("the AT-SPI action of this {} is not a click", observed.role)
+                    } else {
+                        format!(
+                            "this click shape (button {button} × {count}{}) has no AT-SPI action form",
+                            if modifiers.is_empty() { String::new() } else { format!(", modifiers {modifiers:?}") }
+                        )
+                    };
                     return ToolResult::error(format!(
                         "click: element [{idx}] (pid {pid}) has no usable on-screen bounds \
-                         ({reason}); a real pointer click cannot reach it and this click \
-                         shape (button {button} × {count}{}) has no AT-SPI action form. No \
+                         ({reason}); a real pointer click cannot reach it and {why}. No \
                          input was sent. Open the containing menu first, re-snapshot with \
-                         get_window_state, or click by pixel from a screenshot.",
-                        if modifiers.is_empty() { String::new() } else { format!(", modifiers {modifiers:?}") }
+                         get_window_state, or click by pixel from a screenshot."
                     ))
                     .with_structured(json!({
                         "code": "element_bounds_unavailable",

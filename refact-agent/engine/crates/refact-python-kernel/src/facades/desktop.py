@@ -29,6 +29,8 @@
 # 'unchanged' already in the desired state, 'skipped' when= was false), case (None, 'matched',
 # an until= name, 'skipped'), route, delivery, elapsed_ms, value, steps, evidence, warning.
 # Failed actions record effect 'not_dispatched', 'effect_unknown' or 'partial' before raising.
+# Records read like dicts (r["value"], r.get(), r.keys(), r.items()); r.to_dict() copies one into
+# a plain dict, which the dict constructor cannot do for a record.
 
 _RF_DESKTOP_ERRORS = [
     ("LookupError", LookupError),
@@ -238,39 +240,68 @@ class _RfDesktopLocator:
     def text(self, name=None, contains=None, regex=None, id=None):
         return self._role("text", name, contains, regex, id, None)
 
+    # @help desktop.tab(name=None, contains=None, regex=None, id=None) -> Locator
+    # Page tab; select() switches to it.
     def tab(self, name=None, contains=None, regex=None, id=None):
         return self._role("tab", name, contains, regex, id, None)
 
+    # @help desktop.combo(name=None, contains=None, regex=None, id=None) -> Locator
+    # Combo box or drop-down; set("PDF") or select("PDF") chooses an option.
     def combo(self, name=None, contains=None, regex=None, id=None):
         return self._role("combo", name, contains, regex, id, None)
 
+    # @help desktop.checkbox(name=None, contains=None, regex=None, id=None) -> Locator
+    # Checkbox, switch or toggle button; set(True/False), value() -> bool.
     def checkbox(self, name=None, contains=None, regex=None, id=None):
         return self._role("checkbox", name, contains, regex, id, None)
 
+    # @help desktop.radio(name=None, contains=None, regex=None, id=None) -> Locator
+    # Radio button; select() or set(True) chooses it.
     def radio(self, name=None, contains=None, regex=None, id=None):
         return self._role("radio", name, contains, regex, id, None)
 
+    # @help desktop.group(name=None, contains=None, regex=None, id=None) -> Locator
+    # Panel, pane, group box or section; chain queries after it to search inside.
     def group(self, name=None, contains=None, regex=None, id=None):
         return self._role("group", name, contains, regex, id, None)
 
+    # @help desktop.table(name=None, contains=None, regex=None, id=None) -> Locator
+    # Table, grid, tree or list view. Unnamed, it also finds a tree view that lists column
+    # headers and cells without a table object.
+    # table = w.table("Runs"). await table.rows(columns=["ID", "State"], key="ID", all_pages=False)
+    # -> list of dicts (header names from column headers). row = table.row(ID="42");
+    # row.cell("State").equals("Failed"); await row.button("Retry").click(when=...).
+    # await table.page(size=50, cursor=None) -> .items, .next, .complete, .coverage.
+    # await table.upsert(records, key="ID") updates keyed rows; new keys go into blank rows.
+    # await table.append(records) and await table.write_matrix(rows, start="B2") write cells.
+    # table.where(State="Failed").button("Retry").click_each(key="ID", until={...}) -> outcomes.
     def table(self, name=None, contains=None, regex=None, id=None):
         return self._role("table", name, contains, regex, id, None)
 
+    # @help desktop.list(name=None, contains=None, regex=None, id=None) -> Locator
+    # List box, list view or tree; item(name) addresses one entry.
     def list(self, name=None, contains=None, regex=None, id=None):
         return self._role("list", name, contains, regex, id, None)
 
+    # @help desktop.item(name=None, contains=None, regex=None, id=None) -> Locator
+    # List, tree, menu or table entry. click() on a row or cell that can only be activated
+    # (double-click semantics) uses the real pointer.
     def item(self, name=None, contains=None, regex=None, id=None):
         return self._role("item", name, contains, regex, id, None)
 
+    # @help desktop.link(name=None, contains=None, regex=None, id=None) -> Locator
     def link(self, name=None, contains=None, regex=None, id=None):
         return self._role("link", name, contains, regex, id, None)
 
+    # @help desktop.menu_item(name=None, contains=None, regex=None, id=None) -> Locator
+    # Menu entry of an open menu; menu("File", "Export...") walks a whole path.
     def menu_item(self, name=None, contains=None, regex=None, id=None):
         return self._role("menu_item", name, contains, regex, id, None)
 
     # @help desktop.dialog(name=None, title=None, contains=None) -> Locator
     # Dialog, sheet or alert inside this window, or another window of the same app whose title
     # matches (separate dialog windows on Linux/Windows). No name: the single open dialog.
+    # desktop.dialog(...) looks in the active window and its app.
     def dialog(self, name=None, title=None, contains=None):
         step = {"kind": "dialog"}
         if name is not None or title is not None:
@@ -354,7 +385,9 @@ class _RfDesktopLocator:
     # q.appears(), q.disappears(), q.changes() need a transition after the operation starts.
     # Combine with desktop.any_of/all_of/not_ (never Python and/or). Use them in when=, until=,
     # desktop.wait() and as feed sources. A locator passed where a condition is expected means
-    # visible().
+    # visible(). focused() of a window is whether it is the active window; of an element, its
+    # keyboard focus where the driver reports it (NotImplementedError otherwise). equals() and
+    # in_() compare numbers by value ("42.0" equals 42) and typographic quotes as plain ones.
     def _cond(self, kind, options=None):
         return {"domain": "desktop", "target": self._spec(), "kind": kind, "options": options or {}}
 
@@ -478,9 +511,17 @@ class _RfDesktopLocator:
     async def bounds(self):
         return await _rf_desktop_call("bounds", {"target": self._spec()})
 
-    # @help async desktop.snapshot(since=None, depth=None, limit=None) -> Snapshot
-    # Frozen tree of this window or subtree (topic desktop.snapshot).
-    async def snapshot(self, since=None, depth=None, limit=None):
+    # @help async desktop.snapshot(since=None, depth=None, limit=None, timeout=None) -> Snapshot
+    # view = await w.snapshot() is a frozen tree of this window or subtree: .revision, .kind
+    # ('full', 'diff', 'no_change'), .complete, .coverage, .window, .elements (dicts: role, kinds,
+    # name, value, enabled, selected, focused, offscreen, bounds, depth, path).
+    # view.find_all(role=None, name=None, contains=None, value=None, enabled=None) and
+    # view.find(...) run locally; view.locator(element) rebuilds a live locator.
+    # after = await w.snapshot(since=view) returns only changes when possible. limit= reads up to
+    # that many elements and allows the walk proportionally more time; timeout= sets the walk
+    # time in seconds (up to 60). Large trees stop at the time budget: check .complete before
+    # concluding that something is absent.
+    async def snapshot(self, since=None, depth=None, limit=None, timeout=None):
         args = {"target": self._spec()}
         if since is not None:
             args["since"] = since.revision if isinstance(since, _RfDesktopSnapshot) else since
@@ -488,6 +529,10 @@ class _RfDesktopLocator:
             args["depth"] = depth
         if limit is not None:
             args["limit"] = limit
+        if timeout is not None:
+            if isinstance(timeout, bool) or not isinstance(timeout, (int, float)) or timeout <= 0:
+                raise ValueError("timeout must be a positive number of seconds")
+            args["timeout"] = timeout
         return _RfDesktopSnapshot(await _rf_desktop_call("snapshot", args), self)
 
     # @help async desktop.read(**slots) -> dict
@@ -523,7 +568,9 @@ class _RfDesktopLocator:
         return await _rf_desktop_call("windows", {"target": self._spec()})
 
     # @help async desktop.capture(marks=False, width=None) -> Frame
-    # Screenshot of this window, element, display or screen (topic desktop.frame).
+    # Screenshot of this window, element, display or screen (topic desktop.frame); marks=True
+    # numbers the actionable elements. desktop.capture(width=None) captures the whole desktop.
+    # A window capture shows whatever covers the window: focus() it first.
     async def capture(self, marks=False, width=None):
         args = {"target": self._spec(), "marks": bool(marks)}
         if width is not None:
@@ -640,10 +687,11 @@ class _RfDesktopLocator:
             raise ValueError("menu() needs a path such as menu('File', 'Export...')")
         return await self._act("menu", {"path": [str(x) for x in labels]}, None, until, timeout, delivery)
 
-    # @help async desktop.focus(until=None, timeout=None) -> receipt
-    # Bring the window to the front and focus it.
-    async def focus(self, until=None, timeout=None):
-        return await self._act("focus", None, None, until, timeout, None)
+    # @help async desktop.focus(until=None, timeout=None, delivery="auto") -> receipt
+    # Bring the window to the front and focus it. It always acts in the foreground:
+    # delivery="background" raises ValueError.
+    async def focus(self, until=None, timeout=None, delivery="auto"):
+        return await self._act("focus", None, None, until, timeout, delivery)
 
     # @help async desktop.set_frame(x=None, y=None, width=None, height=None) -> receipt
     # Move/resize the window in desktop coordinates; move(x, y) and resize(width, height) too.
@@ -660,11 +708,12 @@ class _RfDesktopLocator:
                 extra[pair[0]] = pair[1]
         return await self._act("set_frame", extra)
 
-    # @help async desktop.close(until=None, timeout=None) -> receipt
-    # Ask the window to close (standard close shortcut to that window). minimize(), maximize(),
-    # restore() raise NotImplementedError where the driver has no such operation.
-    async def close(self, until=None, timeout=None):
-        return await self._act("close", None, None, until, timeout, None)
+    # @help async desktop.close(until=None, timeout=None, delivery="auto") -> receipt
+    # Ask the window to close (standard close shortcut to that window, sent in the foreground:
+    # delivery="background" raises ValueError). minimize(), maximize(), restore() raise
+    # NotImplementedError where the driver has no such operation.
+    async def close(self, until=None, timeout=None, delivery="auto"):
+        return await self._act("close", None, None, until, timeout, delivery)
 
     async def minimize(self):
         return await self._act("minimize")
@@ -683,10 +732,10 @@ class _RfDesktopLocator:
     async def kill(self):
         return await self._act("kill")
 
-    # @help async desktop.copy(timeout=None) -> receipt
+    # @help async desktop.copy(timeout=None, delivery="auto") -> receipt
     # Copy the target's selection with the platform shortcut; receipt.value is the clipboard text.
-    async def copy(self, timeout=None):
-        return await self._act("copy", None, None, None, timeout, None)
+    async def copy(self, timeout=None, delivery="auto"):
+        return await self._act("copy", None, None, None, timeout, delivery)
 
     # @help async desktop.paste(text=None, until=None, timeout=None, delivery="auto") -> receipt
     # Paste into the target; with text, writes it to the system clipboard first (it stays there).
@@ -696,15 +745,6 @@ class _RfDesktopLocator:
         if text is not None:
             extra["text"] = str(text)
         return await self._act("paste", extra, None, until, timeout, delivery)
-
-    # @help desktop.table
-    # table = w.table("Runs"). await table.rows(columns=["ID", "State"], key="ID", all_pages=False)
-    # -> list of dicts (header names from column headers). row = table.row(ID="42");
-    # row.cell("State").equals("Failed"); await row.button("Retry").click(when=...).
-    # await table.page(size=50, cursor=None) -> .items, .next, .complete, .coverage.
-    # await table.upsert(records, key="ID") updates keyed rows; new keys go into blank rows.
-    # await table.append(records) and await table.write_matrix(rows, start="B2") write cells.
-    # table.where(State="Failed").button("Retry").click_each(key="ID", until={...}) -> outcomes.
 
     # @help async desktop.rows(columns=None, key=None, all_pages=False) -> list
     # Read table rows; all_pages=True scrolls through the table and raises LookupError when it
@@ -777,6 +817,8 @@ class _RfDesktopLocator:
     # Run-scoped pull stream from feeds: stream = await w.watch("dialog", w.field("X").changes());
     # item = await stream.next(timeout=5); finally: await stream.close(). Event names: "dialog",
     # "window_opened", "focus", "value", "appears", "disappears", "image"; or any condition dict.
+    # "focus" reports each switch of the active window (id, pid, app). await desktop.watch()
+    # watches the whole desktop: the window list by default, or "focus", "dialog" and "image".
     async def watch(self, *events, **options):
         if not _rf_active("feeds"):
             raise NotImplementedError("watch() needs feeds, which are not available in this chat")
@@ -800,7 +842,7 @@ def _rf_desktop_event(loc, event):
             scope["app"] = app
         return _RfDesktopLocator(scope).changes()
     if event in ("focus", "focus_changed", "active"):
-        return _RfDesktopLocator({"kind": "active"}).changes()
+        return _RfDesktopLocator({"kind": "active"})._cond("changes", {"focus": True})
     if event in ("value", "changes", "changed"):
         return loc.changes()
     if event in ("appears", "opened"):
@@ -810,6 +852,15 @@ def _rf_desktop_event(loc, event):
     if event in ("image", "frames"):
         return loc.image()
     raise ValueError("unknown desktop event '" + str(event) + "'")
+
+
+def _rf_desktop_root_event(event):
+    if event in ("dialog", "dialog_opened"):
+        return _RfDesktopLocator({"kind": "active"}).dialog().appears()
+    if event in ("value", "changes", "changed", "appears", "opened", "disappears", "closed"):
+        raise ValueError("desktop.watch('" + str(event) + "') needs a window or element: call "
+                         "watch() on its locator, such as desktop.window('App').watch('" + str(event) + "')")
+    return _rf_desktop_event(_RfDesktopLocator({"kind": "screen"}), event)
 
 
 # @help desktop.point(x, y) -> Point
@@ -869,13 +920,15 @@ class _RfDesktopPoint:
 
 
 # @help desktop.frame
-# frame = await q.capture(width=None): .m_type, .m_content (base64), .width, .height, .source,
-# .capture_id. frame.crop(x, y, w, h) -> Frame (local, no I/O); frame.point(x, y) -> Point in
-# the frame's pixels that maps back to the source (await frame.point(40, 12).click()).
+# frame = await q.capture(marks=False, width=None): .m_type, .m_content (base64), .width,
+# .height, .source, .capture_id. frame.crop(x, y, w, h) -> Frame (local, no I/O);
+# frame.point(x, y) -> Point in the frame's pixels that maps back to the source
+# (await frame.point(40, 12).click()). A capture admits one click; a later click of the same
+# frame goes to the same screen point while its window has not moved and nothing covers it.
 # await frame.show() attaches the image to the result; await frame.image() -> {m_type, m_content};
 # await frame.ask(question, schema=None, model=None) -> value and await frame.locate(description,
 # model=None) -> Point | None ask the configured image-capable model inside the run (shares the
-# llm() budget; it never acts on the UI); await frame.ocr(model=None) -> .text, .lines.
+# llm budget; it never acts on the UI); await frame.ocr(model=None) -> .text, .lines.
 class _RfDesktopFrame:
     def __init__(self, data, crop=None):
         self._data = data
@@ -947,13 +1000,7 @@ class _RfDesktopFrame:
         return _rf_desktop_wrap(await _rf_desktop_call("vision_ocr", {"image": img, "model": model}))
 
 
-# @help desktop.snapshot
-# view = await w.snapshot(): .revision, .kind ('full', 'diff', 'no_change'), .complete,
-# .coverage, .window, .elements (dicts: role, kinds, name, value, enabled, selected, bounds,
-# depth, path). view.find_all(role=None, name=None, contains=None, value=None, enabled=None)
-# and view.find(...) run locally; view.locator(element) rebuilds a live locator.
-# after = await w.snapshot(since=view) returns only changes when possible. Check .complete before
-# concluding that something is absent.
+# A frozen window tree; help('desktop.snapshot') documents it.
 class _RfDesktopSnapshot:
     def __init__(self, data, locator):
         self._data = data
@@ -1091,6 +1138,19 @@ class _RfDesktopRoot:
     def app(self, name):
         return _RfDesktopLocator({"kind": "app", "name": str(name)})
 
+    # Root shortcuts: desktop.dialog(...) is desktop.active().dialog(...), and
+    # await desktop.watch(...) watches the whole desktop: with no event, "windows" or
+    # "window_opened" the window list, "focus" which window is active, "dialog" dialogs of the
+    # window active at the start, "image" the screen.
+    def dialog(self, name=None, title=None, contains=None):
+        return self.active().dialog(name, title, contains)
+
+    async def watch(self, *events, **options):
+        if not events:
+            events = ("windows",)
+        sources = [_rf_desktop_root_event(e) for e in events]
+        return await self.screen().watch(*sources, **options)
+
     # @help desktop.screen() -> Locator
     # The whole virtual desktop (capture, image feeds, points). display(index=0) is the primary
     # display; other indexes raise NotImplementedError until the driver addresses them.
@@ -1121,10 +1181,12 @@ class _RfDesktopRoot:
     async def status(self):
         return _rf_desktop_wrap(await _rf_desktop_call("status", {}))
 
-    # @help async desktop.apps() -> list
-    # Running and launchable apps: name, pid, running, active, bundle_id.
-    async def apps(self):
-        return await _rf_desktop_call("apps", {})
+    # @help async desktop.apps(all=False) -> list
+    # Running and launchable apps, one entry per app: name, pid, pids (all its processes),
+    # running, active, bundle_id, kind. Background processes that are not apps and own no window
+    # are left out; all=True lists every process the driver reports, one entry each.
+    async def apps(self, all=False):
+        return await _rf_desktop_call("apps", {"all": True} if all else {})
 
     # @help async desktop.windows(app=None, title=None) -> list
     # Windows front to back: id, pid, app, title, bounds, on_screen, minimized, active.
@@ -1161,8 +1223,6 @@ class _RfDesktopRoot:
             return _RfDesktopLocator(data["scope"])
         return _RfDesktopLocator({"kind": "app", "name": data.get("name") or str(app)})
 
-    # @help async desktop.capture(width=None) -> Frame
-    # Screenshot of the whole desktop (same as desktop.screen().capture()).
     async def capture(self, width=None):
         return await self.screen().capture(width=width)
 

@@ -46,7 +46,7 @@ summary
 ## Pick the verb that states intent
 
 - `.set(value)` makes a field, checkbox or combo hold a value and reads it back: `unchanged` if it already did, `RuntimeError` if it didn't stick. `.select()` picks a tab or item, `.select("PDF")` an option. `.insert(text)` inserts at the caret, `.type(text)` sends keystrokes, `.press("Mod+S")` sends a chord (`Mod` is Cmd on macOS, Ctrl elsewhere).
-- `.click()`, `.double_click()`, `.right_click()`, `.hover()` (moves the real pointer), `.scroll(dy=3)`, `.drag_to(other)`. `await w.menu("File", "Export...")` invokes a menu path. `await box.fill({"Name": "Q3", "Format": "PDF", "Notes": True})` fills in order, reports per-field outcomes in `receipt.value` and never submits.
+- `.click()`, `.double_click()`, `.right_click()`, `.hover()` (moves the real pointer), `.scroll(dy=3)`, `.drag_to(other)`. A double, right or middle click, or a click on a table cell whose only action opens its row, always uses the real pointer; `delivery="background"` refuses it. `await w.menu("File", "Export...")` invokes a menu path. `await box.fill({"Name": "Q3", "Format": "PDF", "Notes": True})` fills in order, reports per-field outcomes in `receipt.value` and never submits.
 - To copy between apps prefer `value()` then `set()`. `await q.copy()` returns the copied text in `receipt.value`; `await desktop.paste(text)` writes the real clipboard first and leaves it there. Keep focus, clipboard and key sequences sequential. `delivery="foreground"` or `"background"` requests a route; the receipt reports the one used.
 
 ## React within the same call

@@ -15,7 +15,7 @@ Not vendored: tests, examples, fixtures and models (except the files of explicit
 [[example]]/[[test]] targets, so upstream manifests load unmodified), the Cua CLI and its telemetry, the
 AGPL perception worker, bindings, test kits and every other part of the upstream repository.
 
-574 of the 583 upstream files are byte-identical. Local changes:
+571 of the 583 upstream files are byte-identical. Local changes:
 - rust/Cargo.toml is generated from the upstream workspace root: members cut to the vendored crates,
   release profiles dropped. It only supplies the `workspace = true` values the crates inherit. Refact's
   engine workspace excludes vendor/cua and resolves the crates through refact-agent/engine/Cargo.lock.
@@ -28,6 +28,16 @@ AGPL perception worker, bindings, test kits and every other part of the upstream
   change (7 files) is patches/platform-linux-dynamic-loading.diff.
 - patches/platform-linux-field-labels.diff makes the AT-SPI walk check LABELLED_BY before using an
   editable control's text as its name. This keeps a field addressable by its label after typing.
+- patches/platform-linux-refact-fixes.diff carries fixes found by Refact's Computer Use tests. An
+  EditableText write fires `activate` only on a control that also holds a Value (a spin button),
+  because a plain entry's `activate` submits its dialog. get_window_state reports an element's
+  keyboard focus as `focused`, and as `accessibility_window_scoped` whether the walk was scoped to
+  the window's own accessible frame rather than the whole application. Frames that a device-scaled
+  toolkit (GTK 3 or Qt 5 at an integer scale on X11) reports in logical pixels are correlated with
+  their window in those units, so the walk stays window-scoped. An X11 foreground click on an
+  element without a usable on-screen point no longer falls back to the AT-SPI action of a control
+  whose action is not a click (a table cell's activates its row). XTest text input looks keycodes
+  up in the active XKB group, so a second layout does not translate the text.
 - refact-native-preview/ is Refact glue for refact-app's opt-in `desktop-native-preview` feature
   (macOS and 64-bit Windows); see its Cargo.toml.
 - rustfmt.toml keeps upstream's default formatting here when `cargo fmt --all` reaches these crates.

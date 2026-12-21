@@ -4097,6 +4097,18 @@ fn pause_unless_zero(d: Duration) {
 fn type_text_with_preflight<G>(
     text: &str,
     keymap: &GetKeyboardMappingReply,
+    remap: impl FnMut(char, &mut GetKeyboardMappingReply) -> Result<(u8, Option<G>)>,
+    send: impl FnMut(u8, bool) -> Result<()>,
+) -> Result<Vec<G>> {
+    type_text_with_preflight_for_group(text, keymap, 0, remap, send)
+}
+
+/// [`type_text_with_preflight`] for input the server translates in XKB group
+/// `group`, as [`type_text_in_spare_batches_for_group`].
+fn type_text_with_preflight_for_group<G>(
+    text: &str,
+    keymap: &GetKeyboardMappingReply,
+    group: u8,
     mut remap: impl FnMut(char, &mut GetKeyboardMappingReply) -> Result<(u8, Option<G>)>,
     mut send: impl FnMut(u8, bool) -> Result<()>,
 ) -> Result<Vec<G>> {
@@ -4108,14 +4120,15 @@ fn type_text_with_preflight<G>(
         let key = match resolved.get(&ch).copied() {
             Some(key) => key,
             None => {
-                let key = match char_to_keycode_shift(&mapping, mpx_keyboard::keysym_for_char(ch)) {
+                let keysym = mpx_keyboard::keysym_for_char(ch);
+                let key = match keycode_in_group(&mapping, keysym, group) {
                     Some(key) => key,
                     None => {
                         let (keycode, guard) = remap(ch, &mut mapping).map_err(|error| {
                             let needed = text
                                 .chars()
                                 .map(mpx_keyboard::keysym_for_char)
-                                .filter(|keysym| !keymap.keysyms.contains(keysym))
+                                .filter(|&keysym| keycode_in_group(keymap, keysym, group).is_none())
                                 .collect::<std::collections::HashSet<_>>()
                                 .len();
                             anyhow::anyhow!(
@@ -4142,6 +4155,20 @@ fn type_text_with_preflight<G>(
 fn type_text_in_spare_batches<G>(
     text: &str,
     mapping: &GetKeyboardMappingReply,
+    remap: impl FnMut(char, &mut GetKeyboardMappingReply) -> Result<(u8, Option<G>)>,
+    send: impl FnMut(u8, bool) -> Result<()>,
+    finish: impl FnMut() -> bool,
+) -> Result<()> {
+    type_text_in_spare_batches_for_group(text, mapping, 0, remap, send, finish)
+}
+
+/// [`type_text_in_spare_batches`] for input the server translates in XKB
+/// group `group`: a character without a level 1 or 2 key in that group
+/// borrows a spare keycode, bound in every group.
+fn type_text_in_spare_batches_for_group<G>(
+    text: &str,
+    mapping: &GetKeyboardMappingReply,
+    group: u8,
     mut remap: impl FnMut(char, &mut GetKeyboardMappingReply) -> Result<(u8, Option<G>)>,
     mut send: impl FnMut(u8, bool) -> Result<()>,
     mut finish: impl FnMut() -> bool,
@@ -4165,10 +4192,11 @@ fn type_text_in_spare_batches<G>(
         let mut remapped = 0;
         let mut keys = Vec::new();
         while let Some(&ch) = rest.peek() {
+            let keysym = mpx_keyboard::keysym_for_char(ch);
             let key = match resolved
                 .get(&ch)
                 .copied()
-                .or_else(|| char_to_keycode_shift(&mapping, mpx_keyboard::keysym_for_char(ch)))
+                .or_else(|| keycode_in_group(&mapping, keysym, group))
             {
                 Some(key) => key,
                 None if spares > 0 && remapped == spares => break,
@@ -4305,10 +4333,12 @@ fn type_text_xtest(conn: &RustConnection, text: &str, pacing: TypePacing) -> Res
         .and_then(|s| s.iter().copied().find(|&k| k != 0))
         .unwrap_or(50);
     let caps_lock = CapsLockOff::engage(conn, modmap.keycodes.get(kpm..2 * kpm).unwrap_or(&[]))?;
+    let group = xtest_group(conn)?;
     let client = RefCell::new(TextClient::new(conn, None));
-    type_text_in_spare_batches(
+    type_text_in_spare_batches_for_group(
         text,
         &mapping,
+        group,
         |ch, mapping| text_keycode(&mut client.borrow_mut(), mapping, ch),
         |keycode, needs_shift| {
             client.borrow_mut().record_recipient(keycode);
@@ -4864,19 +4894,46 @@ fn send_key_to_target(
 /// unshifted column when a keysym appears in both. Keysym for ASCII / Latin-1
 /// is just the codepoint.
 fn char_to_keycode_shift(mapping: &GetKeyboardMappingReply, keysym: u32) -> Option<(u8, bool)> {
+    keycode_in_group(mapping, keysym, 0)
+}
+
+/// [`char_to_keycode_shift`] in XKB group `group` (0-based). The core keyboard
+/// map holds levels 1 and 2 of the first two groups in columns 0-3, and a key
+/// with a single group repeats it in columns 2-3. A later group follows every
+/// group's higher levels there, so its characters never match and borrow a
+/// spare keycode instead.
+fn keycode_in_group(
+    mapping: &GetKeyboardMappingReply,
+    keysym: u32,
+    group: u8,
+) -> Option<(u8, bool)> {
     let per = mapping.keysyms_per_keycode as usize;
-    if per == 0 {
+    let first = 2 * usize::from(group);
+    if group > 1 || per <= first {
         return None;
     }
     for (i, syms) in mapping.keysyms.chunks(per).enumerate() {
-        if syms.first() == Some(&keysym) {
+        if syms.get(first) == Some(&keysym) {
             return Some(((8 + i) as u8, false));
         }
-        if per > 1 && syms.get(1) == Some(&keysym) {
+        if per > first + 1 && syms.get(first + 1) == Some(&keysym) {
             return Some(((8 + i) as u8, true));
         }
     }
     None
+}
+
+/// The XKB group in which the server translates XTest key events, the one the
+/// user's active layout selects: bits 13-14 of the core state it reports with
+/// the pointer (XkbBuildCoreState).
+fn xtest_group(conn: &RustConnection) -> Result<u8> {
+    let root = conn.setup().roots[0].root;
+    let mask = conn.query_pointer(root)?.reply()?.mask;
+    Ok(core_state_group(u16::from(mask)))
+}
+
+fn core_state_group(state: u16) -> u8 {
+    ((state >> 13) & 0x3) as u8
 }
 
 /// Map a human key name (e.g. "Return", "F5", "a") to its X11 keysym. Pure name
@@ -5514,8 +5571,9 @@ mod caps_lock_tests {
 #[cfg(test)]
 mod key_name_alias_tests {
     use super::{
-        char_to_keycode_shift, key_name_to_keysym, reserve_spare_keycode,
-        type_text_in_spare_batches, GetKeyboardMappingReply,
+        char_to_keycode_shift, core_state_group, key_name_to_keysym, keycode_in_group,
+        reserve_spare_keycode, type_text_in_spare_batches, type_text_in_spare_batches_for_group,
+        GetKeyboardMappingReply,
     };
 
     #[test]
@@ -5726,6 +5784,80 @@ mod key_name_alias_tests {
     }
 
     #[test]
+    fn the_typed_group_selects_its_own_columns() {
+        let per = 4usize;
+        let mut keysyms = vec![0u32; (248 - 8 + 1) * per];
+        let mut set = |keycode: usize, syms: [u32; 4]| {
+            let idx = (keycode - 8) * per;
+            keysyms[idx..idx + per].copy_from_slice(&syms);
+        };
+        // us,ru as the server reports them: the A key, and Tab with one group.
+        set(38, [0x61, 0x41, 0x6c6, 0x6e6]);
+        set(23, [0xff09, 0xfe20, 0xff09, 0xfe20]);
+        let mapping = GetKeyboardMappingReply {
+            keysyms_per_keycode: per as u8,
+            sequence: 0,
+            keysyms,
+        };
+        assert_eq!(char_to_keycode_shift(&mapping, 0x61), Some((38, false)));
+        assert_eq!(keycode_in_group(&mapping, 0x41, 0), Some((38, true)));
+        assert_eq!(keycode_in_group(&mapping, 0x6c6, 0), None);
+        assert_eq!(keycode_in_group(&mapping, 0x61, 1), None);
+        assert_eq!(keycode_in_group(&mapping, 0x6c6, 1), Some((38, false)));
+        assert_eq!(keycode_in_group(&mapping, 0x6e6, 1), Some((38, true)));
+        assert_eq!(keycode_in_group(&mapping, 0xff09, 1), Some((23, false)));
+        // A third group's levels are not in columns 0-3.
+        assert_eq!(keycode_in_group(&mapping, 0xff09, 2), None);
+    }
+
+    #[test]
+    fn the_core_state_carries_the_group_in_bits_13_and_14() {
+        assert_eq!(core_state_group(0), 0);
+        assert_eq!(core_state_group(0x0001 | 0x0004), 0);
+        assert_eq!(core_state_group(1 << 13), 1);
+        assert_eq!(core_state_group((1 << 13) | 0x0001), 1);
+        assert_eq!(core_state_group(3 << 13), 3);
+    }
+
+    #[test]
+    fn text_the_typed_group_lacks_borrows_spare_keycodes() {
+        // Keycode 8 is the A key of us,ru; 9 and 10 are free.
+        let mapping = GetKeyboardMappingReply {
+            keysyms_per_keycode: 4,
+            sequence: 0,
+            keysyms: [[0x61, 0x41, 0x6c6, 0x6e6], [0; 4], [0; 4]].concat(),
+        };
+        let type_in = |group| {
+            let mut events = Vec::new();
+            type_text_in_spare_batches_for_group(
+                "a\u{444}",
+                &mapping,
+                group,
+                |ch, mapping| {
+                    reserve_spare_keycode(
+                        mapping,
+                        super::mpx_keyboard::keysym_for_char(ch),
+                        |_, _, _, _| Ok(()),
+                    )
+                    .map(|(keycode, guard)| (keycode, Some(guard)))
+                },
+                |keycode, shift| {
+                    events.push((keycode, shift));
+                    Ok(())
+                },
+                || true,
+            )
+            .unwrap();
+            events
+        };
+        // The Unicode keysym of the Cyrillic letter is not the legacy one the
+        // keymap holds, so it borrows a keycode in either group; Latin "a" does
+        // under the Russian layout, where the A key types the Cyrillic letter.
+        assert_eq!(type_in(0), [(8, false), (10, false)]);
+        assert_eq!(type_in(1), [(10, false), (9, false)]);
+    }
+
+    #[test]
     fn common_key_name_aliases_resolve_to_the_expected_keysym() {
         // Page_Up / Page_Down: the underscore form is the literal X11 keysym
         // name and a common cross-platform prompt spelling; only the
@@ -5889,7 +6021,20 @@ fn keycode_for_keysym<'a>(
     }
 
     // Not in the map — fall back to remapping a spare keycode.
-    let (keycode, guard) = reserve_spare_keycode(mapping, keysym, |spare, per, original, new| {
+    let (keycode, guard) = remap_keysym(conn, mapping, keysym).with_context(|| {
+        format!("Keysym 0x{keysym:X} not in keyboard map for key '{key}' and no spare keycode could be remapped")
+    })?;
+    Ok((keycode, Some(guard)))
+}
+
+/// Bind `keysym` to a spare keycode in every column, so that it types in any
+/// group and at any level; the guard restores the keycode on drop.
+fn remap_keysym<'a>(
+    conn: &'a RustConnection,
+    mapping: &mut GetKeyboardMappingReply,
+    keysym: u32,
+) -> Result<(u8, RemappedKeycode<'a>)> {
+    reserve_spare_keycode(mapping, keysym, |spare, per, original, new| {
         conn.change_keyboard_mapping(1, spare, per, new)?;
         let guard = RemappedKeycode {
             conn,
@@ -5900,10 +6045,6 @@ fn keycode_for_keysym<'a>(
         let _ = conn.get_input_focus()?.reply();
         Ok(guard)
     })
-    .with_context(|| {
-        format!("Keysym 0x{keysym:X} not in keyboard map for key '{key}' and no spare keycode could be remapped")
-    })?;
-    Ok((keycode, Some(guard)))
 }
 
 fn text_keycode(
@@ -5911,11 +6052,13 @@ fn text_keycode(
     mapping: &mut GetKeyboardMappingReply,
     ch: char,
 ) -> Result<(u8, Option<()>)> {
+    // Only a character that no level 1 or 2 key of the typed group emits gets
+    // here. A key holding it in another column would type that column's glyph,
+    // so it always borrows a spare keycode.
     let keysym = mpx_keyboard::keysym_for_char(ch);
-    let (keycode, guard) = keycode_for_keysym(client.conn, mapping, keysym, &ch.to_string())?;
-    let Some(guard) = guard else {
-        return Ok((keycode, None));
-    };
+    let (keycode, guard) = remap_keysym(client.conn, mapping, keysym).with_context(|| {
+        format!("no spare keycode could be remapped to type {ch:?} (keysym 0x{keysym:X})")
+    })?;
     client.borrowed.push(guard);
     if let Some(window) = client.recipient() {
         client.ping(window);

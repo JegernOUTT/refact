@@ -246,12 +246,74 @@ const NOT_DISPATCHED_CODES: &[&str] = &[
     "stale_target",
     "clipboard_unavailable",
     "refused",
+    "set_value_unavailable",
+    "menu_path_unavailable",
+    "element_bounds_unavailable",
+    "capture_not_found",
+    "point_outside_window",
+    "target_occluded",
+    "window_scope_unproven",
 ];
+
+/// Driver vocabulary in errors and hints, said the way a Python script spells it.
+const DRIVER_WORDS: &[(&str, &str)] = &[
+    ("delivery_mode:\"foreground\"", "delivery=\"foreground\""),
+    ("delivery_mode: \"foreground\"", "delivery=\"foreground\""),
+    ("delivery_mode:\"background\"", "delivery=\"background\""),
+    ("delivery_mode: \"background\"", "delivery=\"background\""),
+    ("coordinate_frame:\"desktop\"", "desktop.point(x, y)"),
+    ("scope:\"desktop\"", "desktop.point(x, y)"),
+    ("call get_window_state again", "read the window again"),
+    ("a run_steps call with observe:{}", "until="),
+    ("run_steps call with observe:{}", "until="),
+    ("get_window_state", "snapshot()"),
+    ("element_token", "element"),
+    ("Cua Driver", "the desktop driver"),
+    ("cua-driver", "the desktop driver"),
+];
+
+/// Python name of a driver tool, for messages.
+fn verb_of(tool: &str) -> &str {
+    match tool {
+        "press_key" => "press",
+        "type_text" => "type",
+        "set_value" => "set",
+        "invoke_menu" => "menu",
+        "bring_to_front" => "focus",
+        "move_cursor" => "hover",
+        "get_window_state" => "snapshot",
+        "get_desktop_state" => "capture",
+        "list_windows" => "windows",
+        "list_apps" => "apps",
+        "launch_app" => "launch",
+        "set_window_frame" => "set_frame",
+        other => other,
+    }
+}
+
+/// `text` with the driver's tool and argument names replaced by the Python API's.
+fn pythonize(text: &str) -> String {
+    DRIVER_WORDS
+        .iter()
+        .fold(text.to_string(), |acc, (from, to)| acc.replace(from, to))
+}
+
+/// A key name the driver does not know: rejected before anything is sent.
+fn is_unknown_key(e: &str) -> bool {
+    e.starts_with("Unknown key")
+}
 
 /// Map an error string from `Desktop::raw` to a Python builtin class prefix.
 fn map_raw_error(op: &str, e: &str) -> String {
     if has_class_prefix(e) {
         return e.to_string();
+    }
+    pythonize(&classify_raw_error(verb_of(op), e))
+}
+
+fn classify_raw_error(op: &str, e: &str) -> String {
+    if is_unknown_key(e) {
+        return invalid(format!("{op}: {e}"));
     }
     let lower = e.to_lowercase();
     let code = leading_code(e);
@@ -292,6 +354,7 @@ fn failure_state(e: &str) -> &'static str {
         Some(c) if EFFECT_UNKNOWN_CODES.contains(&c) => "effect_unknown",
         Some(c) if NOT_DISPATCHED_CODES.contains(&c) => "not_dispatched",
         None if e == "element_token is stale; call get_window_state again" => "not_dispatched",
+        None if is_unknown_key(e) => "not_dispatched",
         _ => "effect_unknown",
     }
 }
@@ -667,13 +730,59 @@ fn elapsed_ms(start: Instant) -> u64 {
     start.elapsed().as_millis() as u64
 }
 
+/// Typographic apostrophes and quotes that labels use where a script types ASCII ones
+/// ("Don’t Save" vs "Don't Save").
+const APOSTROPHES: &[char] = &['\u{2018}', '\u{2019}', '\u{201b}', '\u{02bc}', '\u{2032}'];
+const DOUBLE_QUOTES: &[char] = &['\u{201c}', '\u{201d}', '\u{201f}', '\u{2033}'];
+
 fn norm_text(t: &str) -> String {
-    let t = t.replace('\u{2026}', "...").replace('\u{a0}', " ");
+    let t = t
+        .replace('\u{2026}', "...")
+        .replace('\u{a0}', " ")
+        .replace('\u{fffc}', "")
+        .replace(APOSTROPHES, "'")
+        .replace(DOUBLE_QUOTES, "\"");
     t.split_whitespace().collect::<Vec<_>>().join(" ")
 }
 
 fn text_eq(a: &str, b: &str) -> bool {
     norm_text(a) == norm_text(b)
+}
+
+/// The integer a decimal text spells, with or without zero decimals ("42", "-7", "42.00").
+fn integer_text(text: &str) -> Option<i128> {
+    let (whole, fraction) = text.split_once('.').unwrap_or((text, ""));
+    fraction
+        .chars()
+        .all(|c| c == '0')
+        .then(|| whole.parse::<i128>().ok())
+        .flatten()
+}
+
+/// Both texts are numbers of equal value ("42" and "42.0"): integers exactly, others up to
+/// floating-point rounding noise (0.30000000000000004 for 0.3), two units in the last place.
+fn numbers_equal(a: &str, b: &str) -> bool {
+    let (a, b) = (a.trim(), b.trim());
+    if let (Some(x), Some(y)) = (integer_text(a), integer_text(b)) {
+        return x == y;
+    }
+    match (a.parse::<f64>(), b.parse::<f64>()) {
+        (Ok(x), Ok(y)) if x.is_finite() && y.is_finite() => {
+            x == y
+                || (x - y).abs() <= 4.0 * f64::EPSILON
+                || (x.is_sign_negative() == y.is_sign_negative()
+                    && x.to_bits().abs_diff(y.to_bits()) <= 2)
+        }
+        _ => false,
+    }
+}
+
+/// Equality of a control's value with an expected value. With `numeric` the same number in
+/// another spelling counts too: a slider or spin button formats its value itself (42 reads back
+/// as "42.0"). A text field's value is text, where "01234" is not "1234".
+fn value_eq(actual: &str, expected: &str, numeric: bool) -> bool {
+    text_eq(actual, expected)
+        || (numeric && numbers_equal(&norm_text(actual), &norm_text(expected)))
 }
 
 fn text_contains(hay: &str, needle: &str) -> bool {
@@ -1251,9 +1360,24 @@ struct Ctx<'a> {
     receipts: &'a Receipts,
     chat: &'a str,
     poll: Duration,
+    /// Decisions made on the caller's behalf (a hidden duplicate skipped, an unreadable
+    /// value); an action's receipt carries them as warnings.
+    notes: Mutex<Vec<String>>,
 }
 
 impl Ctx<'_> {
+    fn note(&self, text: impl Into<String>) {
+        let text = text.into();
+        let mut notes = self.notes.lock().unwrap_or_else(|e| e.into_inner());
+        if !notes.contains(&text) {
+            notes.push(text);
+        }
+    }
+
+    fn take_notes(&self) -> Vec<String> {
+        std::mem::take(&mut *self.notes.lock().unwrap_or_else(|e| e.into_inner()))
+    }
+
     /// Read-only Cua call; errors mapped to Python classes.
     async fn call(&self, tool: &str, args: Value) -> Res<Value> {
         self.d
@@ -1365,6 +1489,10 @@ struct Node {
     parent: Option<usize>,
     depth: u64,
     actionable: bool,
+    /// Listed but not on screen (scrolled away, a closed popover, another mode's panel).
+    offscreen: bool,
+    /// Keyboard focus, when the driver reports it.
+    focused: Option<bool>,
 }
 
 #[derive(Clone, Debug, Default)]
@@ -1375,6 +1503,9 @@ struct Tree {
     complete: bool,
     truncated: bool,
     degraded: Option<String>,
+    /// The walk spanned other windows of the process and this window's part could not be told
+    /// apart: what it lacks is unknown, not absent.
+    unproven: bool,
     capture_id: Option<String>,
     shot_size: Option<(f64, f64)>,
     images: Vec<Value>,
@@ -1382,8 +1513,28 @@ struct Tree {
     children: Vec<Vec<usize>>,
 }
 
+/// The driver's advisory for a listed element that is not on screen. It is appended to the
+/// element's description, which is the label of a control without a name.
+const OFFSCREEN_NOTE: &str =
+    "off-screen: scroll it into view before a pixel action; element actions still reach it";
+
+/// A label without the driver's off-screen advisory, and whether the advisory was present.
+fn split_offscreen_note(label: Option<String>) -> (Option<String>, bool) {
+    let Some(text) = label else {
+        return (None, false);
+    };
+    match text.strip_suffix(OFFSCREEN_NOTE) {
+        Some(head) => {
+            let head = head.trim_end().trim_end_matches(';').trim_end();
+            (Some(head.to_string()).filter(|h| !h.is_empty()), true)
+        }
+        None => (Some(text), false),
+    }
+}
+
 fn node_from(v: &Value, actionable: bool) -> Node {
     let role = s(v, "role").unwrap_or_default();
+    let (label, offscreen) = split_offscreen_note(s(v, "label").filter(|t| !t.trim().is_empty()));
     Node {
         token: if actionable {
             s(v, "element_token")
@@ -1392,7 +1543,7 @@ fn node_from(v: &Value, actionable: bool) -> Node {
         },
         norm: norm_role(&role),
         role,
-        label: s(v, "label").filter(|t| !t.trim().is_empty()),
+        label,
         value: s(v, "value"),
         automation_id: s(v, "automation_id"),
         enabled: b(v, "enabled"),
@@ -1411,9 +1562,157 @@ fn node_from(v: &Value, actionable: bool) -> Node {
         parent: None,
         depth: u(v, "depth").unwrap_or(0),
         actionable,
+        offscreen: offscreen || b(v, "offscreen") == Some(true),
+        focused: b(v, "focused"),
     }
 }
 
+/// Roles of an accessibility top-level that stands for a native window.
+fn is_window_role(norm: &str) -> bool {
+    matches!(
+        norm,
+        "frame"
+            | "window"
+            | "dialog"
+            | "alert"
+            | "filechooser"
+            | "colorchooser"
+            | "fontchooser"
+            | "standardwindow"
+    )
+}
+
+/// How well an accessibility frame's name names a native window title: 2 when equal, 1 when one
+/// is the other plus a " - " suffix (a browser profile, an application name), else 0.
+fn title_match(label: &str, title: &str) -> u8 {
+    let (label, title) = (norm_text(label), norm_text(title));
+    if label.is_empty() || title.is_empty() {
+        return 0;
+    }
+    if label == title {
+        return 2;
+    }
+    let suffixed = |long: &str, short: &str| {
+        long.strip_prefix(short).is_some_and(|rest| {
+            [" - ", " — ", " – "]
+                .iter()
+                .any(|sep| rest.starts_with(sep))
+        })
+    };
+    u8::from(suffixed(&label, &title) || suffixed(&title, &label))
+}
+
+/// Set by [`scope_state_to_window`] when it could not tell this window's part of the walk.
+const OWNERSHIP_UNPROVEN: &str = "_window_ownership_unproven";
+
+/// Drop the frames of other windows from a window's elements. AT-SPI publishes one tree per
+/// process, and when the driver cannot tell which top-level renders the window it walks all of
+/// them (`accessibility_window_scoped` false); a locator would then reach a control of another
+/// window of the same app. A top-level is another window's when its name names another window of
+/// the process better than this one; a walk the driver scoped to the window keeps a frame that
+/// names this window as well as another. Unnamed top-levels (menus, popovers, alerts without a
+/// title) stay. An application-wide walk with a frame that names this window and another equally,
+/// or whose frames were all another window's, cannot be attributed at all: nothing of it is kept
+/// and what it lacks is unknown, never proven absent. A driver that does not report the scope
+/// walks one window.
+fn scope_state_to_window(state: &mut Value, win: &Win, wins: &[Win]) {
+    let Some(scoped) = b(state, "accessibility_window_scoped") else {
+        return;
+    };
+    let siblings: Vec<&Win> = wins
+        .iter()
+        .filter(|w| w.pid == win.pid && w.id != win.id)
+        .collect();
+    if siblings.is_empty() {
+        return;
+    }
+    let Some(elements) = state.get("elements").and_then(Value::as_array) else {
+        return;
+    };
+    let present: HashSet<u64> = elements
+        .iter()
+        .filter_map(|e| u(e, "element_index"))
+        .collect();
+    let mut dropped: HashSet<u64> = HashSet::new();
+    let mut names_target = false;
+    let mut tied = false;
+    for e in elements {
+        let Some(index) = u(e, "element_index") else {
+            continue;
+        };
+        let top = u(e, "parent_index").map_or(true, |p| !present.contains(&p));
+        if !top || !is_window_role(&norm_role(&s(e, "role").unwrap_or_default())) {
+            continue;
+        }
+        let label = s(e, "label").unwrap_or_default();
+        let own = title_match(&label, &win.title);
+        let other = siblings
+            .iter()
+            .map(|w| title_match(&label, &w.title))
+            .max()
+            .unwrap_or(0);
+        if other > own {
+            dropped.insert(index);
+        } else if !scoped && other > 0 && other == own {
+            tied = true;
+        } else if own > 0 {
+            names_target = true;
+        }
+    }
+    let unattributable =
+        tied || (!dropped.is_empty() && !names_target && !win.title.trim().is_empty());
+    if unattributable {
+        state["elements"] = json!([]);
+        if state.get("observations").is_some() {
+            state["observations"] = json!([]);
+        }
+        state["elements_complete"] = json!(false);
+        state[OWNERSHIP_UNPROVEN] = json!(true);
+        state["degraded_reason"] = json!(format!(
+            "the accessibility tree of {} spans its other windows and the part of {:?} cannot be \
+             told apart; its elements could not be read",
+            win.app, win.title
+        ));
+        return;
+    }
+    if dropped.is_empty() {
+        return;
+    }
+    let parents: HashMap<u64, u64> = elements
+        .iter()
+        .filter_map(|e| Some((u(e, "element_index")?, u(e, "parent_index")?)))
+        .collect();
+    let foreign = |start: Option<u64>| {
+        let mut cursor = start;
+        for _ in 0..=parents.len() {
+            match cursor {
+                Some(i) if dropped.contains(&i) => return true,
+                Some(i) => cursor = parents.get(&i).copied(),
+                None => return false,
+            }
+        }
+        false
+    };
+    let keep_elements: Vec<Value> = elements
+        .iter()
+        .filter(|e| !foreign(u(e, "element_index")))
+        .cloned()
+        .collect();
+    let keep_rows: Option<Vec<Value>> =
+        state
+            .get("observations")
+            .and_then(Value::as_array)
+            .map(|rows| {
+                rows.iter()
+                    .filter(|row| !foreign(u(row, "parent_index")))
+                    .cloned()
+                    .collect()
+            });
+    state["elements"] = Value::Array(keep_elements);
+    if let Some(rows) = keep_rows {
+        state["observations"] = Value::Array(rows);
+    }
+}
 fn build_tree(win: Win, mut state: Value) -> Tree {
     let images = match state.as_object_mut().and_then(|m| m.remove("images")) {
         Some(Value::Array(items)) => items,
@@ -1470,6 +1769,7 @@ fn build_tree(win: Win, mut state: Value) -> Tree {
                 .filter(|d| *d)
                 .map(|_| "degraded".to_string())
         }),
+        unproven: b(&state, OWNERSHIP_UNPROVEN).unwrap_or(false),
         capture_id: s(&state, "capture_id"),
         shot_size,
         images,
@@ -1678,6 +1978,21 @@ fn in_category(node: &Node, key: &str) -> bool {
     category(key).is_some_and(|roles| roles.contains(&node.norm.as_str()))
 }
 
+/// A control whose value is a number it formats itself (a slider, a spin button, a progress bar).
+fn holds_number(node: &Node) -> bool {
+    in_category(node, "slider")
+        || matches!(
+            node.norm.as_str(),
+            "spinbutton"
+                | "spinner"
+                | "incrementor"
+                | "scrollbar"
+                | "progressbar"
+                | "progressindicator"
+                | "levelindicator"
+        )
+}
+
 fn kinds_of(node: &Node) -> Vec<&'static str> {
     CATEGORY_KEYS
         .iter()
@@ -1812,7 +2127,12 @@ fn node_matches(tree: &Tree, i: usize, step: &Step) -> bool {
         }
     }
     if let Some(expected) = &step.value {
-        if !text_eq(node.value.as_deref().unwrap_or(""), &value_text(expected)) {
+        let numeric = holds_number(node) || expected.is_number();
+        if !value_eq(
+            node.value.as_deref().unwrap_or(""),
+            &value_text(expected),
+            numeric,
+        ) {
             return false;
         }
     }
@@ -1874,8 +2194,64 @@ fn find_in_units(tree: &Tree, units: &[Unit], step: &Step) -> Vec<usize> {
     found
 }
 
+/// The element holding a table's column headers and cells when the toolkit lists no table object
+/// (GTK3 tree views under a plain pane): the nearest common ancestor of the column headers in
+/// `unit`, when it also holds cells.
+fn virtual_table(tree: &Tree, unit: &Unit) -> Option<usize> {
+    let headers: Vec<usize> = unit_candidates(tree, unit)
+        .into_iter()
+        .filter(|&i| in_category(&tree.nodes[i], "header"))
+        .collect();
+    let first = *headers.first()?;
+    if headers
+        .iter()
+        .any(|&h| parent_of(tree, h) != parent_of(tree, first))
+    {
+        // Headers under different parents are several tables; none of them is "the" table.
+        return None;
+    }
+    let mut cursor = parent_of(tree, first);
+    for _ in 0..ANCESTOR_LIMIT {
+        let candidate = cursor?;
+        let in_unit = unit.nodes.is_empty()
+            || unit
+                .nodes
+                .iter()
+                .any(|&s| s == candidate || is_descendant(tree, candidate, s));
+        if !in_unit {
+            return None;
+        }
+        if headers.iter().all(|&h| is_descendant(tree, h, candidate))
+            && descendants(tree, candidate)
+                .into_iter()
+                .any(|i| in_category(&tree.nodes[i], "cell"))
+        {
+            return Some(candidate);
+        }
+        cursor = parent_of(tree, candidate);
+    }
+    None
+}
+
+fn is_unnamed_table_step(step: &Step) -> bool {
+    step.role.as_deref().map(category_key).as_deref() == Some("table")
+        && step.name.is_none()
+        && step.contains.is_none()
+        && step.regex.is_none()
+        && step.id.is_none()
+        && step.value.is_none()
+}
+
 fn apply_find(tree: &Tree, units: &[Unit], step: &Step) -> Res<Vec<Unit>> {
     let mut found = find_in_units(tree, units, step);
+    if found.is_empty() && is_unnamed_table_step(step) {
+        found = units
+            .iter()
+            .filter_map(|u| virtual_table(tree, u))
+            .collect();
+        found.sort_unstable();
+        found.dedup();
+    }
     if let Some((anchor_path, max)) = &step.near {
         let anchors = resolve_steps(tree, vec![Unit::whole()], anchor_path)?;
         let anchor = match anchors.as_slice() {
@@ -2130,7 +2506,12 @@ fn table_model(tree: &Tree, table: usize) -> TableModel {
                 })
                 .collect();
             if cells.is_empty() {
-                rows.push(make_row(tree, Some(r), &[r], &[], 1));
+                let header_row = descendants(tree, r)
+                    .into_iter()
+                    .any(|i| in_category(&tree.nodes[i], "header"));
+                if !header_row {
+                    rows.push(make_row(tree, Some(r), &[r], &[], 1));
+                }
             } else {
                 rows.push(make_row(tree, Some(r), &cells, &header_frames, columns));
             }
@@ -2260,11 +2641,19 @@ fn table_of(tree: &Tree, unit: &Unit) -> Res<usize> {
             return Ok(a);
         }
     }
-    let tables: Vec<usize> = unit_candidates(tree, unit)
+    let mut tables: Vec<usize> = unit_candidates(tree, unit)
         .into_iter()
         .filter(|&i| in_category(&tree.nodes[i], "table"))
         .filter(|&i| !unit.nodes.contains(&i))
         .collect();
+    if tables.is_empty() {
+        if let Some(a) = unit.anchor().filter(|_| unit.row.is_none()) {
+            if virtual_table(tree, &Unit::node(a)) == Some(a) {
+                return Ok(a);
+            }
+        }
+        tables.extend(virtual_table(tree, unit));
+    }
     let outer: Vec<usize> = tables
         .iter()
         .copied()
@@ -2369,7 +2758,7 @@ async fn fetch_tree(ctx: &Ctx<'_>, win: &Win, shot: bool, cache: &mut Cache) -> 
     if shot {
         args["max_image_dimension"] = json!(SHOT_MAX_DIMENSION);
     }
-    let state = ctx.call("get_window_state", args).await?;
+    let mut state = ctx.call("get_window_state", args).await?;
     if u(&state, "window_id").is_some_and(|id| id != win.id)
         || u(&state, "pid").is_some_and(|pid| pid != u64::from(win.pid))
     {
@@ -2377,9 +2766,26 @@ async fn fetch_tree(ctx: &Ctx<'_>, win: &Win, shot: bool, cache: &mut Cache) -> 
             "stale target: the snapshot belongs to a different window",
         ));
     }
+    scope_to_window(ctx, &mut state, win, cache).await?;
     let tree = build_tree(win.clone(), state);
     cache.trees.insert(win.id, tree.clone());
     Ok(tree)
+}
+
+/// [`scope_state_to_window`] against the current window list. A window list that cannot be read
+/// leaves the elements as the driver scoped them.
+async fn scope_to_window(
+    ctx: &Ctx<'_>,
+    state: &mut Value,
+    win: &Win,
+    cache: &mut Cache,
+) -> Res<()> {
+    match windows_cached(ctx, cache).await {
+        Ok(wins) => scope_state_to_window(state, win, &wins),
+        Err(e) if fatal(&e) => return Err(e),
+        Err(_) => {}
+    }
+    Ok(())
 }
 
 struct Resolved {
@@ -2452,10 +2858,10 @@ fn describe_failure(tree: &Tree, units: &[Unit], step: &Step) -> String {
             hint = format!("; similar elements here: {}", names.join(", "));
         }
     }
-    let coverage = if tree.complete {
-        String::new()
-    } else {
-        "; the accessibility tree was incomplete, so absence is not proven".to_string()
+    let coverage = match (&tree.degraded, tree.unproven, tree.complete) {
+        (Some(reason), true, _) => format!("; {reason}"),
+        (_, _, true) => String::new(),
+        _ => "; the accessibility tree was incomplete, so absence is not proven".to_string(),
     };
     format!("no {wanted} in {}{hint}{coverage}", tree.win.label())
 }
@@ -2482,7 +2888,11 @@ async fn resolve(ctx: &Ctx<'_>, loc: &Locator, shot: bool, cache: &mut Cache) ->
                 }
             }
         } else {
-            apply_step(&tree, &units, step)?
+            match apply_step(&tree, &units, step) {
+                // An unattributable tree holds nothing, so a missing table there proves nothing.
+                Err(e) if tree.unproven && is_missing(&e) => Vec::new(),
+                other => other?,
+            }
         };
         if next.is_empty() {
             failure = Some(describe_failure(&tree, &units, step));
@@ -2499,6 +2909,25 @@ async fn resolve(ctx: &Ctx<'_>, loc: &Locator, shot: bool, cache: &mut Cache) ->
     })
 }
 
+fn on_screen(node: &Node) -> bool {
+    !node.offscreen && node.frame.is_some_and(|r| r.positive())
+}
+
+/// Among several matches, the position of the only one on screen. The others are hidden
+/// duplicates (another mode's panel, a closed popover) that a script cannot see either.
+fn prefer_on_screen(tree: &Tree, units: &[Unit]) -> Option<usize> {
+    if units.len() < 2 {
+        return None;
+    }
+    let mut showing = units
+        .iter()
+        .enumerate()
+        .filter(|(_, unit)| unit.anchor().is_some_and(|i| on_screen(&tree.nodes[i])))
+        .map(|(k, _)| k);
+    let first = showing.next()?;
+    showing.next().is_none().then_some(first)
+}
+
 fn ambiguity(r: &Resolved, loc: &Locator) -> String {
     let tree = r.tree.as_ref();
     let samples: Vec<String> = r
@@ -2509,10 +2938,13 @@ fn ambiguity(r: &Resolved, loc: &Locator) -> String {
             let tree = tree?;
             let i = unit.anchor()?;
             let n = &tree.nodes[i];
-            let at = n
-                .frame
-                .map(|f| format!(" at ({:.0}, {:.0})", f.x, f.y))
-                .unwrap_or_default();
+            let at = if on_screen(n) {
+                n.frame
+                    .map(|f| format!(" at ({:.0}, {:.0})", f.x, f.y))
+                    .unwrap_or_default()
+            } else {
+                " (not on screen)".to_string()
+            };
             Some(format!(
                 "{} {:?}{at}",
                 n.role,
@@ -2558,7 +2990,23 @@ async fn find_one(ctx: &Ctx<'_>, loc: &Locator, shot: bool, cache: &mut Cache) -
                 )),
             }
         }
-        _ => Err(lookup(ambiguity(&r, loc))),
+        n => match r
+            .tree
+            .as_ref()
+            .and_then(|tree| prefer_on_screen(tree, &r.units))
+        {
+            Some(k) => {
+                let i = r.units[k]
+                    .anchor()
+                    .ok_or_else(|| runtime("internal: an on-screen match without an element"))?;
+                ctx.note(format!(
+                    "{} matched {n} elements; used the only one on screen",
+                    describe_locator(Some(&loc.raw))
+                ));
+                Ok(Found::One(r, i))
+            }
+            None => Err(lookup(ambiguity(&r, loc))),
+        },
     }
 }
 
@@ -2692,6 +3140,8 @@ fn element_json(tree: &Tree, i: usize) -> Value {
         "actions": node.actions,
         "actionable": node.actionable,
         "depth": node.depth,
+        "offscreen": node.offscreen,
+        "focused": node.focused,
     })
 }
 
@@ -2715,6 +3165,7 @@ enum CondKind {
     Hidden,
     Enabled,
     Selected,
+    Focused,
     Equals,
     In,
     Contains,
@@ -2730,6 +3181,7 @@ impl CondKind {
             self,
             CondKind::Enabled
                 | CondKind::Selected
+                | CondKind::Focused
                 | CondKind::Equals
                 | CondKind::In
                 | CondKind::Contains
@@ -2753,6 +3205,8 @@ struct Leaf {
     values: Vec<Value>,
     flag: bool,
     regex: Option<Regex>,
+    /// `changes()` of the focus: which window is active, not what it shows.
+    focus: bool,
 }
 
 #[derive(Clone, Debug)]
@@ -2784,11 +3238,7 @@ fn cond_kind(kind: &str) -> Res<CondKind> {
         "appears" => CondKind::Appears,
         "disappears" | "closed" => CondKind::Disappears,
         "changes" | "value" => CondKind::Changes,
-        "focused" => {
-            return Err(unsupported(
-                "focused() is not observable: the desktop driver does not report element focus",
-            ))
-        }
+        "focused" => CondKind::Focused,
         k if MEDIA_KINDS.contains(&k) => {
             return Err(invalid(format!("{k} is a feed source, not a condition")))
         }
@@ -2853,6 +3303,10 @@ fn parse_expr(v: &Value, leaves: &mut Vec<Leaf>) -> Res<Expr> {
             if ck == CondKind::In && values.is_empty() {
                 return Err(invalid("in_() needs at least one value"));
             }
+            let focus = ck == CondKind::Changes
+                && options.get("focus").and_then(Value::as_bool) == Some(true)
+                && matches!(loc.scope, Scope::Active)
+                && loc.path.is_empty();
             leaves.push(Leaf {
                 kind: ck,
                 loc,
@@ -2860,6 +3314,7 @@ fn parse_expr(v: &Value, leaves: &mut Vec<Leaf>) -> Res<Expr> {
                 values,
                 flag,
                 regex,
+                focus,
             });
             Ok(Expr::Leaf(leaves.len() - 1))
         }
@@ -2913,6 +3368,7 @@ struct Obs {
     value: Option<Value>,
     enabled: Option<bool>,
     selected: Option<bool>,
+    focused: Option<bool>,
     digest: Value,
     error: Option<String>,
 }
@@ -2937,6 +3393,13 @@ fn fatal(e: &str) -> bool {
     e.starts_with("ValueError: ")
         || e.starts_with("NotImplementedError: ")
         || e.starts_with("PermissionError: ")
+}
+
+/// Whether `win` is the focused window; `None` when the platform reports no focus.
+async fn window_is_active(ctx: &Ctx<'_>, win: &Win, cache: &mut Cache) -> Res<Option<bool>> {
+    let wins = windows_cached(ctx, cache).await?;
+    let pids = active_pids(ctx, cache).await?;
+    Ok(pick_active(&wins, &pids).map(|active| active.id == win.id && active.pid == win.pid))
 }
 
 async fn observe_leaf(ctx: &Ctx<'_>, leaf: &Leaf, cache: &mut Cache) -> Res<Obs> {
@@ -2966,10 +3429,15 @@ async fn observe_leaf(ctx: &Ctx<'_>, leaf: &Leaf, cache: &mut Cache) -> Res<Obs>
         return match resolve_window(ctx, &leaf.loc.scope, cache).await {
             Ok(win) => {
                 let digest = if leaf.kind == CondKind::Changes {
-                    if matches!(leaf.loc.scope, Scope::Active) {
+                    if leaf.focus {
+                        json!({"id": win.id, "pid": win.pid, "app": win.app})
+                    } else if matches!(leaf.loc.scope, Scope::Active) {
                         json!({"id": win.id, "pid": win.pid, "title": win.title})
                     } else {
                         match fetch_tree(ctx, &win, false, cache).await {
+                            Ok(tree) if tree.unproven => {
+                                return Ok(Obs::unknown(tree.degraded.unwrap_or_default()))
+                            }
                             Ok(tree) => window_digest(&tree),
                             Err(e) if fatal(&e) => return Err(e),
                             Err(e) => return Ok(Obs::unknown(e)),
@@ -2978,10 +3446,20 @@ async fn observe_leaf(ctx: &Ctx<'_>, leaf: &Leaf, cache: &mut Cache) -> Res<Obs>
                 } else {
                     Value::Null
                 };
+                let focused = if leaf.kind == CondKind::Focused {
+                    match window_is_active(ctx, &win, cache).await {
+                        Ok(active) => active,
+                        Err(e) if fatal(&e) => return Err(e),
+                        Err(e) => return Ok(Obs::unknown(e)),
+                    }
+                } else {
+                    None
+                };
                 Ok(Obs {
                     known: true,
                     count: 1,
                     value: Some(json!(win.title)),
+                    focused,
                     digest,
                     ..Obs::default()
                 })
@@ -2992,17 +3470,37 @@ async fn observe_leaf(ctx: &Ctx<'_>, leaf: &Leaf, cache: &mut Cache) -> Res<Obs>
         };
     }
     match resolve(ctx, &leaf.loc, false, cache).await {
+        Ok(r) if r.units.is_empty() && r.tree.as_ref().is_some_and(|t| t.unproven) => {
+            Ok(Obs::unknown(
+                r.tree
+                    .and_then(|t| t.degraded)
+                    .or(r.failure)
+                    .unwrap_or_default(),
+            ))
+        }
         Ok(r) => {
+            let single = match (r.units.len(), r.tree.as_ref()) {
+                (1, _) => Some(0),
+                (_, Some(tree)) => prefer_on_screen(tree, &r.units),
+                _ => None,
+            };
             let mut obs = Obs {
                 known: true,
-                count: r.units.len(),
+                count: if single.is_some() { 1 } else { r.units.len() },
                 ..Obs::default()
             };
-            if let (1, Some(tree)) = (r.units.len(), r.tree.as_ref()) {
-                if let Some(i) = r.units[0].anchor() {
+            if let (Some(k), Some(tree)) = (single, r.tree.as_ref()) {
+                if let Some(i) = r.units[k].anchor() {
                     let node = &tree.nodes[i];
+                    if leaf.kind == CondKind::Focused && node.focused.is_none() {
+                        return Err(unsupported(
+                            "focused() of an element is not reported by the desktop driver here; \
+                             use focused() on its window",
+                        ));
+                    }
                     obs.value = node_value(tree, i).ok();
                     obs.enabled = node.enabled;
+                    obs.focused = node.focused;
                     obs.selected = if is_toggle(node) {
                         toggle_state(node)
                     } else {
@@ -3068,7 +3566,11 @@ fn values_equal(actual: &Value, expected: &Value) -> bool {
         (Value::Bool(a), Value::Bool(e)) => a == e,
         (Value::Bool(a), other) => parse_toggle(&value_text(other)) == Some(*a),
         (_, Value::Null) => value_text(actual).is_empty(),
-        _ => text_eq(&value_text(actual), &value_text(expected)),
+        _ => value_eq(
+            &value_text(actual),
+            &value_text(expected),
+            actual.is_number() || expected.is_number(),
+        ),
     }
 }
 
@@ -3094,6 +3596,7 @@ fn eval_leaf(leaf: &Leaf, obs: &Obs, st: &LeafState) -> Option<bool> {
             match kind {
                 CondKind::Enabled => obs.enabled.map(|e| e == leaf.flag),
                 CondKind::Selected => obs.selected.map(|e| e == leaf.flag),
+                CondKind::Focused => obs.focused.map(|e| e == leaf.flag),
                 CondKind::Equals => obs.value.as_ref().map(|v| values_equal(v, &leaf.value)),
                 CondKind::In => obs
                     .value
@@ -3317,7 +3820,7 @@ impl Receipt {
     }
 
     fn warn(&mut self, text: impl Into<String>) {
-        let text = text.into();
+        let text = pythonize(&text.into());
         if !self.warnings.contains(&text) {
             self.warnings.push(text);
         }
@@ -3528,13 +4031,14 @@ pub(crate) async fn run(
         receipts,
         chat: chat_id,
         poll: poll_interval(&args),
+        notes: Mutex::new(Vec::new()),
     };
     if ACTION_OPS.contains(&op) {
         return action(&ctx, op, &args).await;
     }
     match op {
         "status" => status(&ctx).await,
-        "apps" => apps(&ctx).await,
+        "apps" => apps(&ctx, &args).await,
         "windows" => windows(&ctx, &args).await,
         "displays" => displays(&ctx).await,
         "cursor" => cursor(&ctx).await,
@@ -3573,7 +4077,11 @@ pub(crate) async fn run(
 
 async fn action(ctx: &Ctx<'_>, op: &str, args: &Value) -> Res<Value> {
     let mut rc = Receipt::new(ctx.receipts, op, describe_locator(args.get("target")));
-    match perform(ctx, op, args, &mut rc).await {
+    let performed = perform(ctx, op, args, &mut rc).await;
+    for note in ctx.take_notes() {
+        rc.warn(note);
+    }
+    match performed {
         Ok(out) => {
             let value = out.value.clone();
             let receipt = rc.json(&out.effect, out.case, out.value, None);
@@ -3767,6 +4275,17 @@ struct PointSpec {
     y: f64,
     capture: Option<String>,
     desktop: bool,
+    /// The screen point of a capture-bound point, for when the capture no longer admits input.
+    fallback: Option<FramePoint>,
+}
+
+/// A point of a capture in screen coordinates, with the captured window (pid, id, bounds) when
+/// the capture was a window's.
+#[derive(Clone, Debug)]
+struct FramePoint {
+    window: Option<(u32, u64, Rect)>,
+    x: f64,
+    y: f64,
 }
 
 fn point_spec(scope: &Scope) -> Res<Option<PointSpec>> {
@@ -3785,6 +4304,7 @@ fn point_spec(scope: &Scope) -> Res<Option<PointSpec>> {
             y: *y,
             capture: None,
             desktop: true,
+            fallback: None,
         }));
     };
     let ox = fr
@@ -3796,6 +4316,7 @@ fn point_spec(scope: &Scope) -> Res<Option<PointSpec>> {
         .and_then(Value::as_f64)
         .unwrap_or(0.0);
     let capture = s(fr, "capture_id");
+    let scale = f(fr, "scale").filter(|s| s.is_finite() && *s > 0.0);
     if s(fr, "space").as_deref() == Some("window") {
         let pid = fr
             .pointer("/window/pid")
@@ -3806,12 +4327,21 @@ fn point_spec(scope: &Scope) -> Res<Option<PointSpec>> {
             .and_then(Value::as_u64)
             .ok_or_else(|| invalid("frame point without its source window"))?;
         let target = json!({"kind": "window", "pid": pid, "window_id": id});
+        let fallback = match (rect_from(fr.pointer("/window/bounds")), scale) {
+            (Some(bounds), Some(scale)) => Some(FramePoint {
+                window: Some((pid as u32, id, bounds)),
+                x: bounds.x + (x + ox) * scale,
+                y: bounds.y + (y + oy) * scale,
+            }),
+            _ => None,
+        };
         return Ok(Some(PointSpec {
             target,
             x: x + ox,
             y: y + oy,
             capture,
             desktop: false,
+            fallback,
         }));
     }
     Ok(Some(PointSpec {
@@ -3820,6 +4350,11 @@ fn point_spec(scope: &Scope) -> Res<Option<PointSpec>> {
         y: y + oy,
         capture,
         desktop: true,
+        fallback: scale.map(|scale| FramePoint {
+            window: None,
+            x: (x + ox) * scale,
+            y: (y + oy) * scale,
+        }),
     }))
 }
 
@@ -3845,6 +4380,7 @@ async fn element_point(ctx: &Ctx<'_>, loc: &Locator) -> Res<PointSpec> {
             y: h / 2.0,
             capture: tree.capture_id.clone(),
             desktop: false,
+            fallback: None,
         });
     }
     match find_one(ctx, loc, true, &mut cache).await? {
@@ -3866,6 +4402,7 @@ async fn element_point(ctx: &Ctx<'_>, loc: &Locator) -> Res<PointSpec> {
                 y,
                 capture: tree.capture_id.clone(),
                 desktop: false,
+                fallback: None,
             })
         }
         Found::Missing(why) => Err(lookup(why)),
@@ -3896,6 +4433,47 @@ async fn desktop_point(ctx: &Ctx<'_>, loc: &Locator) -> Res<(f64, f64)> {
     }
 }
 
+fn action_verb(action: &str) -> String {
+    action
+        .rsplit('.')
+        .next()
+        .unwrap_or(action)
+        .chars()
+        .filter(char::is_ascii_alphanumeric)
+        .flat_map(char::to_lowercase)
+        .collect()
+}
+
+/// A list or table cell whose only activation is `activate`: firing it activates the row (opens
+/// the file, submits the dialog), which is a double-click, not a click.
+fn activates_like_double_click(node: &Node) -> bool {
+    let verbs: Vec<String> = node.actions.iter().map(|a| action_verb(a)).collect();
+    matches!(node.norm.as_str(), "tablecell" | "cell" | "gridcell")
+        && verbs.iter().any(|v| v == "activate")
+        && !verbs.iter().any(|v| {
+            matches!(
+                v.as_str(),
+                "click" | "press" | "toggle" | "jump" | "check" | "uncheck" | "select"
+            )
+        })
+}
+
+/// Why a click on `node` needs the real pointer: an accessibility action can only fire the
+/// element's default action, so the driver would turn a right-click into a press, a double-click
+/// into one activation and a cell click into a row activation. Background routes by point fire
+/// such actions too (a background middle click invokes the control on Windows).
+fn pointer_only_click(node: Option<&Node>, button: &str, count: u64) -> Option<&'static str> {
+    if button != "left" {
+        Some("a right or middle click")
+    } else if count != 1 {
+        Some("a double or triple click")
+    } else if node.is_some_and(activates_like_double_click) {
+        Some("a click on this list or table cell (its accessibility action activates the row)")
+    } else {
+        None
+    }
+}
+
 /// Click a resolved node: by element token when it has one, else at its on-screen centre.
 async fn click_node(
     ctx: &Ctx<'_>,
@@ -3906,15 +4484,30 @@ async fn click_node(
     count: u64,
     delivery: Delivery,
 ) -> Res<()> {
+    let why = pointer_only_click(ready.element(), button, count);
+    let sent = match (why, delivery) {
+        (Some(why), Delivery::Background) => {
+            return Err(invalid(format!(
+                "{why} needs real pointer input; background delivery may fire the element's \
+                 default action instead"
+            )))
+        }
+        (Some(_), _) => Delivery::Foreground,
+        (None, delivery) => delivery,
+    };
     if let Some(token) = token_of(ready) {
         let args = json!({
             "target": ready.win.target(), "element_token": token, "button": button, "count": count,
         });
-        input(ctx, rc, "click", args, Some(delivery)).await?;
-        return Ok(());
+        input(ctx, rc, "click", args, Some(sent)).await?;
+    } else {
+        let p = element_point(ctx, loc).await?;
+        click_point(ctx, rc, &p, button, count, sent).await?;
     }
-    let p = element_point(ctx, loc).await?;
-    click_point(ctx, rc, &p, button, count, delivery).await
+    if let (Some(why), Delivery::Auto) = (why, delivery) {
+        rc.warn(format!("{why} was sent with the real pointer"));
+    }
+    Ok(())
 }
 
 async fn click_point(
@@ -3935,7 +4528,93 @@ async fn click_point(
     } else {
         delivery
     };
-    input(ctx, rc, "click", args, Some(delivery)).await?;
+    match input(ctx, rc, "click", args, Some(delivery)).await {
+        Ok(_) => {}
+        Err(e)
+            if !rc.dispatched
+                && !rc.unknown
+                && delivery != Delivery::Background
+                && e.contains("capture_not_found") =>
+        {
+            let Some(point) = &p.fallback else {
+                return Err(e);
+            };
+            click_frame_point(ctx, rc, point, button, count).await?;
+        }
+        Err(e) => return Err(e),
+    }
+    if rc.route.as_deref() == Some("synthetic_events") {
+        rc.warn(
+            "the click was sent as synthetic events, which some toolkits (Tk) ignore; check \
+             its effect, or click with delivery=\"foreground\"",
+        );
+    }
+    Ok(())
+}
+
+/// The visible window in front of `win` whose area holds screen point (x, y). Without a stacking
+/// order any other visible window there counts.
+fn covering_window<'a>(wins: &'a [Win], win: &Win, x: f64, y: f64) -> Option<&'a Win> {
+    normal_windows(wins).into_iter().find(|w| {
+        w.id != win.id
+            && w.visible()
+            && w.bounds.contains(x, y)
+            && match (w.z, win.z) {
+                (Some(front), Some(own)) => front > own,
+                _ => true,
+            }
+    })
+}
+
+/// A capture-bound click the driver no longer admits (a capture admits one click, and a later
+/// read of its window retires it): click the same screen point with the real pointer, after
+/// checking that the captured window is still on screen where it was and that no other window
+/// covers the point. The caller never takes this route for a background request.
+async fn click_frame_point(
+    ctx: &Ctx<'_>,
+    rc: &mut Receipt,
+    point: &FramePoint,
+    button: &str,
+    count: u64,
+) -> Res<()> {
+    let mut cache = Cache::default();
+    let wins = windows_cached(ctx, &mut cache).await?;
+    if let Some((pid, id, bounds)) = &point.window {
+        let win = wins
+            .iter()
+            .find(|w| w.id == *id && w.pid == *pid)
+            .ok_or_else(|| lookup("stale target: the captured window closed; capture it again"))?;
+        if !win.visible() {
+            return Err(lookup(
+                "stale target: the captured window is no longer on screen (minimized or on \
+                 another workspace); capture it again",
+            ));
+        }
+        if !near_rect(&win.bounds, bounds, 2.0) {
+            return Err(lookup(
+                "stale target: the captured window moved or was resized since the capture; \
+                 capture it again",
+            ));
+        }
+        if !bounds.contains(point.x, point.y) {
+            return Err(invalid("the point lies outside the captured window"));
+        }
+        if let Some(cover) = covering_window(&wins, win, point.x, point.y) {
+            return Err(runtime(format!(
+                "{} covers that point of the captured window; focus() the window and capture it \
+                 again",
+                cover.label()
+            )));
+        }
+    }
+    rc.warn(
+        "the capture no longer admits input (a capture admits one click); clicked the same \
+         screen point after checking that the window had not moved and nothing covered it",
+    );
+    let args = json!({
+        "target": desktop_target(), "x": point.x, "y": point.y, "button": button, "count": count,
+    });
+    input(ctx, rc, "click", args, Some(Delivery::Foreground)).await?;
     Ok(())
 }
 
@@ -3993,6 +4672,7 @@ fn ready_point(ready: &Ready) -> Res<PointSpec> {
         y,
         capture: tree.capture_id.clone(),
         desktop: false,
+        fallback: None,
     })
 }
 
@@ -4023,10 +4703,20 @@ async fn op_click(ctx: &Ctx<'_>, args: &Value, rc: &mut Receipt) -> Res<Outcome>
     let count = count_arg(args)?;
     let fused = fused_args(args)?;
     if let Some(p) = point_spec(&loc.scope)? {
+        // A background middle click at a point invokes the control there on Windows.
+        let delivery =
+            match (button.as_str(), fused.delivery) {
+                ("middle", Delivery::Background) => return Err(invalid(
+                    "a middle click needs real pointer input; background delivery may fire the \
+                     default action of the control at the point instead",
+                )),
+                ("middle", _) => Delivery::Foreground,
+                (_, delivery) => delivery,
+            };
         let Some(states) = guard_and_arm(ctx, &fused).await? else {
             return Ok(Outcome::skipped());
         };
-        click_point(ctx, rc, &p, &button, count, fused.delivery).await?;
+        click_point(ctx, rc, &p, &button, count, delivery).await?;
         return finish(ctx, &fused, states).await;
     }
     for attempt in 0..2 {
@@ -4247,6 +4937,7 @@ async fn op_scroll_into_view(ctx: &Ctx<'_>, args: &Value, rc: &mut Receipt) -> R
             y,
             capture: None,
             desktop: false,
+            fallback: None,
         };
         scroll_at(ctx, rc, &p, direction, 3, None, delivery).await?;
         scrolled = true;
@@ -4387,7 +5078,11 @@ impl Expect {
         let node = &tree.nodes[i];
         match self {
             Expect::Bool(want) => toggle_state(node) == Some(*want),
-            Expect::Text(want) => text_eq(node.value.as_deref().unwrap_or(""), want),
+            Expect::Text(want) => value_eq(
+                node.value.as_deref().unwrap_or(""),
+                want,
+                holds_number(node),
+            ),
             Expect::Selected => node.selected == Some(true),
         }
     }
@@ -4414,29 +5109,62 @@ async fn confirm(
         .ok_or_else(|| invalid("confirmation needs an element"))?;
     let until = deadline.max(Instant::now() + Duration::from_millis(1500));
     let mut last = String::from("nothing (target not found)");
+    let mut readable = false;
+    let mut window_gone = false;
     loop {
         let mut cache = Cache::default();
-        if let Found::One(r, i) = find_one(ctx, loc, false, &mut cache).await? {
-            let tree = r.tree()?;
-            let current = &tree.nodes[i];
-            if r.win.id != ready.win.id
-                || r.win.pid != ready.win.pid
-                || current.norm != original.norm
-                || current.actionable != original.actionable
-                || (original.automation_id.is_some()
-                    && current.automation_id != original.automation_id)
-            {
-                return Err(lookup(
-                    "the input was delivered but the locator now resolves to a different control",
-                ));
+        let current = match find_one(ctx, loc, false, &mut cache).await? {
+            Found::One(r, i) => {
+                let tree = r.tree()?;
+                let current = &tree.nodes[i];
+                if r.win.id != ready.win.id
+                    || r.win.pid != ready.win.pid
+                    || current.norm != original.norm
+                    || current.actionable != original.actionable
+                    || (original.automation_id.is_some()
+                        && current.automation_id != original.automation_id)
+                {
+                    return Err(lookup(
+                        "the input was delivered but the locator now resolves to a different control",
+                    ));
+                }
+                Some((tree.clone(), i))
             }
-            let value = node_value(tree, i).unwrap_or(Value::Null);
-            if expect.holds(tree, i) {
+            Found::Missing(_) => match refind_in_place(ctx, ready, original, &mut cache).await? {
+                Refound::At(tree, i) => Some((tree, i)),
+                Refound::WindowGone => {
+                    window_gone = true;
+                    None
+                }
+                Refound::No => None,
+            },
+        };
+        if let Some((tree, i)) = current {
+            window_gone = false;
+            let value = node_value(&tree, i).unwrap_or(Value::Null);
+            if expect.holds(&tree, i) {
                 return Ok(Outcome::new("confirmed", Value::Null, value));
             }
             last = value_text(&value);
+            readable |= !last.trim().is_empty();
         }
         if Instant::now() >= until {
+            if window_gone {
+                return Err(runtime(format!(
+                    "the input was delivered, but {} closed before {} could be read back; \
+                     the write may have submitted a dialog",
+                    ready.win.label(),
+                    expect.describe()
+                )));
+            }
+            if !readable && matches!(expect, Expect::Text(_)) && in_category(original, "combo") {
+                ctx.note(format!(
+                    "{} does not expose its selection, so {} could not be read back",
+                    original.role,
+                    expect.describe()
+                ));
+                return Ok(Outcome::delivered());
+            }
             return Err(runtime(format!(
                 "the input was delivered but the target did not reach {}; it reads {last:?}",
                 expect.describe()
@@ -4444,6 +5172,58 @@ async fn confirm(
         }
         ctx.pause().await;
     }
+}
+
+enum Refound {
+    At(Tree, usize),
+    WindowGone,
+    No,
+}
+
+/// The written control again when the locator lost it because its name followed its new
+/// contents (an entry labelled by its own text): the one control of the same role and kind at
+/// the same place in the same window. Used only to read a value back, never to send input.
+async fn refind_in_place(
+    ctx: &Ctx<'_>,
+    ready: &Ready,
+    original: &Node,
+    cache: &mut Cache,
+) -> Res<Refound> {
+    let wins = match windows_cached(ctx, cache).await {
+        Ok(wins) => wins,
+        Err(e) if fatal(&e) => return Err(e),
+        Err(_) => return Ok(Refound::No),
+    };
+    if !wins
+        .iter()
+        .any(|w| w.id == ready.win.id && w.pid == ready.win.pid)
+    {
+        return Ok(Refound::WindowGone);
+    }
+    let Some(frame) = original.frame.filter(Rect::positive) else {
+        return Ok(Refound::No);
+    };
+    let tree = match fetch_tree(ctx, &ready.win, false, cache).await {
+        Ok(tree) => tree,
+        Err(e) if fatal(&e) => return Err(e),
+        Err(_) => return Ok(Refound::No),
+    };
+    let same: Vec<usize> = tree
+        .nodes
+        .iter()
+        .enumerate()
+        .filter(|(_, n)| {
+            n.norm == original.norm
+                && n.actionable == original.actionable
+                && n.automation_id == original.automation_id
+                && n.frame.is_some_and(|f| near_rect(&f, &frame, 2.0))
+        })
+        .map(|(i, _)| i)
+        .collect();
+    Ok(match same.as_slice() {
+        [i] => Refound::At(tree, *i),
+        _ => Refound::No,
+    })
 }
 
 async fn set_node(
@@ -4478,7 +5258,13 @@ async fn set_node(
         return confirm(ctx, loc, ready, fused.deadline, &Expect::Bool(want)).await;
     }
     let want = value_text(desired);
-    if node.value.is_some() && text_eq(node.value.as_deref().unwrap_or(""), &want) {
+    if node.value.is_some()
+        && value_eq(
+            node.value.as_deref().unwrap_or(""),
+            &want,
+            holds_number(node),
+        )
+    {
         return Ok(Outcome::unchanged());
     }
     if in_category(node, "combo") {
@@ -4494,8 +5280,53 @@ async fn set_node(
     let write = json!({
         "pid": ready.win.pid, "window_id": ready.win.id, "element_token": token, "value": want,
     });
-    input(ctx, rc, "set_value", write, Some(fused.delivery)).await?;
+    match input(ctx, rc, "set_value", write, Some(fused.delivery)).await {
+        Ok(_) => {}
+        Err(e)
+            if !rc.dispatched
+                && !rc.unknown
+                && no_write_route(&e)
+                && in_category(node, "field")
+                && fused.delivery != Delivery::Background =>
+        {
+            retype_value(ctx, rc, ready, &token, &want).await?;
+        }
+        Err(e) => return Err(e),
+    }
     confirm(ctx, loc, ready, fused.deadline, &Expect::Text(want)).await
+}
+
+/// The driver refused a value write because the control has no accessibility write route.
+fn no_write_route(e: &str) -> bool {
+    e.contains("set_value_unavailable") || e.contains("no_value_route")
+}
+
+/// `set()` of a text field without an accessibility write route (web inputs): select its text
+/// and type the value, as a user would. The keys go in the foreground and address the element,
+/// so the driver focuses it first and refuses when it cannot; a background key route could land
+/// in another control. The caller reads the value back.
+async fn retype_value(
+    ctx: &Ctx<'_>,
+    rc: &mut Receipt,
+    ready: &Ready,
+    token: &str,
+    want: &str,
+) -> Res<()> {
+    rc.warn("the field has no accessibility write route; its text was selected and retyped");
+    rc.multi = true;
+    let (key, modifiers) = parse_chord("Mod+A")?;
+    let target = ready.win.target();
+    let select_all =
+        json!({"key": key, "modifiers": modifiers, "target": target, "element_token": token});
+    input(ctx, rc, "press_key", select_all, Some(Delivery::Foreground)).await?;
+    if want.is_empty() {
+        let erase = json!({"key": "backspace", "target": target, "element_token": token});
+        input(ctx, rc, "press_key", erase, Some(Delivery::Foreground)).await?;
+    } else {
+        let typing = json!({"text": want, "target": target, "element_token": token});
+        input(ctx, rc, "type_text", typing, Some(Delivery::Foreground)).await?;
+    }
+    Ok(())
 }
 
 /// Find a list/menu item named `want` in the window or a popup window of the same process.
@@ -4858,13 +5689,287 @@ async fn op_menu(ctx: &Ctx<'_>, args: &Value, rc: &mut Receipt) -> Res<Outcome> 
         Prepared::Go(ready) => ready,
     };
     let call = json!({"pid": ready.win.pid, "window_id": ready.win.id, "path": path});
-    input(ctx, rc, "invoke_menu", call, Some(fused.delivery)).await?;
+    match input(ctx, rc, "invoke_menu", call, Some(fused.delivery)).await {
+        Ok(_) => {}
+        Err(e) if !rc.dispatched && !rc.unknown && e.contains("menu_path_unavailable") => {
+            popover_menu(ctx, rc, &ready.win, &path, &fused, &e).await?;
+        }
+        Err(e) => return Err(e),
+    }
     finish(ctx, &fused, ready.states).await
+}
+
+/// A control a popover menu shows as an item.
+fn is_menu_entry(node: &Node) -> bool {
+    ["menu_item", "button", "checkbox", "radio", "item"]
+        .iter()
+        .any(|k| in_category(node, k))
+}
+
+/// The window's own menu button when it has no menu bar: the one on-screen button named like a
+/// menu ("Main Menu", "Application Menu", "Open Menu").
+fn menu_button(tree: &Tree) -> Option<usize> {
+    let mut found = tree.nodes.iter().enumerate().filter(|(_, n)| {
+        on_screen(n)
+            && in_category(n, "button")
+            && n.label
+                .as_deref()
+                .is_some_and(|l| norm_text(l).to_lowercase().split(' ').any(|w| w == "menu"))
+    });
+    let (first, _) = found.next()?;
+    found.next().is_none().then_some(first)
+}
+
+/// Where an on-screen menu entry sits: its window, role and the roles and names of its ancestors.
+type EntryPlace = (u64, String, Vec<(String, Option<String>)>);
+
+/// A menu entry showing now: its window, element handle, place and rounded frame.
+struct MenuEntry {
+    win: Win,
+    token: Option<String>,
+    place: EntryPlace,
+    frame: Option<(i64, i64, i64, i64)>,
+}
+
+/// The entries of one name showing before a press: how many each place held, and the frames of
+/// each window and role. An entry that appears with the menu is told from a control that was
+/// already showing, even one that moved or whose container was renamed: its window and role and
+/// its place both hold more entries than before, and no earlier entry of that window and role had
+/// its frame.
+#[derive(Default)]
+struct Showing {
+    places: HashMap<EntryPlace, usize>,
+    frames: HashMap<(u64, String), Vec<Option<(i64, i64, i64, i64)>>>,
+}
+
+impl Showing {
+    fn of(entries: &[MenuEntry]) -> Showing {
+        let mut out = Showing::default();
+        for entry in entries {
+            *out.places.entry(entry.place.clone()).or_default() += 1;
+            out.frames
+                .entry((entry.place.0, entry.place.1.clone()))
+                .or_default()
+                .push(entry.frame);
+        }
+        out
+    }
+
+    /// The entries of `now` that were not showing before.
+    fn appeared(&self, now: Vec<MenuEntry>) -> Vec<MenuEntry> {
+        let after = Showing::of(&now);
+        now.into_iter()
+            .filter(|entry| {
+                let kind = (entry.place.0, entry.place.1.clone());
+                let before = self.frames.get(&kind).map_or(&[][..], Vec::as_slice);
+                let held = |counts: &HashMap<EntryPlace, usize>| {
+                    counts.get(&entry.place).copied().unwrap_or(0)
+                };
+                after.frames.get(&kind).map_or(0, Vec::len) > before.len()
+                    && held(&after.places) > held(&self.places)
+                    && !before.contains(&entry.frame)
+            })
+            .collect()
+    }
+}
+
+fn ancestry(tree: &Tree, i: usize) -> Vec<(String, Option<String>)> {
+    let mut out = Vec::new();
+    let mut cursor = tree.nodes[i].parent;
+    while let Some(p) = cursor {
+        if out.len() >= tree.nodes.len() {
+            break;
+        }
+        out.push((tree.nodes[p].norm.clone(), tree.nodes[p].label.clone()));
+        cursor = tree.nodes[p].parent;
+    }
+    out
+}
+
+/// The on-screen entries named `name` in `win` and in up to three other visible windows of its
+/// process (popups).
+async fn menu_entries(
+    ctx: &Ctx<'_>,
+    win: &Win,
+    name: &str,
+    cache: &mut Cache,
+) -> Res<Vec<MenuEntry>> {
+    let wins = windows_cached(ctx, cache).await?;
+    let mut order: Vec<Win> = normal_windows(&wins)
+        .into_iter()
+        .filter(|w| w.pid == win.pid && w.id != win.id && w.visible())
+        .take(3)
+        .cloned()
+        .collect();
+    order.push(win.clone());
+    let mut found = Vec::new();
+    for w in order {
+        let tree = fetch_tree(ctx, &w, false, cache).await?;
+        if tree.unproven {
+            return Err(runtime(tree.degraded.unwrap_or_default()));
+        }
+        for (i, n) in tree.nodes.iter().enumerate() {
+            if on_screen(n)
+                && is_menu_entry(n)
+                && n.label.as_deref().is_some_and(|l| text_eq(l, name))
+            {
+                let round = |v: f64| v.round() as i64;
+                found.push(MenuEntry {
+                    win: w.clone(),
+                    token: n.token.clone(),
+                    place: (w.id, n.norm.clone(), ancestry(&tree, i)),
+                    frame: n
+                        .frame
+                        .map(|r| (round(r.x), round(r.y), round(r.w), round(r.h))),
+                });
+            }
+        }
+    }
+    Ok(found)
+}
+
+async fn showing(ctx: &Ctx<'_>, win: &Win, name: &str, cache: &mut Cache) -> Res<Showing> {
+    Ok(Showing::of(&menu_entries(ctx, win, name, cache).await?))
+}
+
+/// The one entry named `name` that appeared since `seen`, with what shows for the `next` name in
+/// the same read (a later read would retire the entry's handle): `None` while none has appeared.
+async fn new_entry(
+    ctx: &Ctx<'_>,
+    win: &Win,
+    name: &str,
+    seen: &Showing,
+    next: Option<&str>,
+) -> Res<Option<(Win, String, Showing)>> {
+    let mut cache = Cache::default();
+    let fresh = seen.appeared(menu_entries(ctx, win, name, &mut cache).await?);
+    let (w, token) = match fresh.as_slice() {
+        [] => return Ok(None),
+        [MenuEntry {
+            win,
+            token: Some(token),
+            ..
+        }] => (win.clone(), token.clone()),
+        [_] => return Err(runtime(format!("the menu item {name:?} cannot be pressed"))),
+        _ => {
+            return Err(lookup(format!(
+                "the menu item {name:?} matches {} controls that appeared with the menu",
+                fresh.len()
+            )))
+        }
+    };
+    let next = match next {
+        Some(next) => showing(ctx, win, next, &mut cache).await?,
+        None => Showing::default(),
+    };
+    Ok(Some((w, token, next)))
+}
+
+/// `menu()` for a window without a menu bar (GTK header bars keep their menus in popovers):
+/// open the popover with the button named like the first label, or with the window's one menu
+/// button, then press each following item once it appears. An entry of that name that was
+/// already showing before the press that opens its menu is never the item. `refused` is the
+/// menu-bar refusal.
+async fn popover_menu(
+    ctx: &Ctx<'_>,
+    rc: &mut Receipt,
+    win: &Win,
+    path: &[String],
+    fused: &Fused,
+    refused: &str,
+) -> Res<()> {
+    let mut cache = Cache::default();
+    let tree = fetch_tree(ctx, win, false, &mut cache).await?;
+    if tree.unproven {
+        return Err(runtime(format!(
+            "{refused}; {}",
+            tree.degraded.unwrap_or_default()
+        )));
+    }
+    if tree.nodes.iter().any(|n| n.norm == "menubar") {
+        return Err(refused.to_string());
+    }
+    let named_opener = path.len() > 1;
+    let opener = if named_opener {
+        let hits: Vec<usize> = (0..tree.nodes.len())
+            .filter(|&i| {
+                let n = &tree.nodes[i];
+                on_screen(n)
+                    && in_category(n, "button")
+                    && n.label.as_deref().is_some_and(|l| text_eq(l, &path[0]))
+            })
+            .collect();
+        match hits.as_slice() {
+            [one] => Some(*one),
+            _ => None,
+        }
+    } else {
+        None
+    };
+    let (opener, items) = match opener {
+        Some(i) => (i, &path[1..]),
+        None => match menu_button(&tree) {
+            Some(i) => (i, path),
+            None => {
+                return Err(format!(
+                    "{refused}; the window has no menu bar and no single menu button to open \
+                     instead"
+                ))
+            }
+        },
+    };
+    let token = tree.nodes[opener]
+        .token
+        .clone()
+        .ok_or_else(|| runtime("the window's menu button cannot be pressed (no element handle)"))?;
+    let label = tree.nodes[opener].label.clone().unwrap_or_default();
+    let mut seen = match items.first() {
+        Some(first) => showing(ctx, win, first, &mut cache).await?,
+        None => Showing::default(),
+    };
+    rc.warn(format!(
+        "the window has no menu bar; opened its {label:?} button and pressed the item"
+    ));
+    rc.multi = true;
+    let click =
+        json!({"target": win.target(), "element_token": token, "button": "left", "count": 1});
+    input(ctx, rc, "click", click, Some(fused.delivery)).await?;
+    for (k, item) in items.iter().enumerate() {
+        let deadline = fused.deadline.max(Instant::now() + Duration::from_secs(2));
+        let next = items.get(k + 1).map(String::as_str);
+        loop {
+            if let Some((w, token, showing_next)) = new_entry(ctx, win, item, &seen, next).await? {
+                seen = showing_next;
+                let click = json!({"target": w.target(), "element_token": token, "button": "left", "count": 1});
+                input(ctx, rc, "click", click, Some(fused.delivery)).await?;
+                break;
+            }
+            if Instant::now() >= deadline {
+                return Err(lookup(format!(
+                    "no menu item {item:?} appeared after opening the {label:?} menu; the menu \
+                     may still be open"
+                )));
+            }
+            ctx.pause().await;
+        }
+    }
+    Ok(())
+}
+
+/// Window operations that only exist as foreground acts refuse an explicit background request.
+fn foreground_only(op: &str, fused: &Fused) -> Res<()> {
+    if fused.delivery == Delivery::Background {
+        return Err(invalid(format!(
+            "{op}() acts on the window in the foreground; it has no background route"
+        )));
+    }
+    Ok(())
 }
 
 async fn op_focus(ctx: &Ctx<'_>, args: &Value, rc: &mut Receipt) -> Res<Outcome> {
     let loc = target_loc(args)?;
     let fused = fused_args(args)?;
+    foreground_only("focus", &fused)?;
     let ready = match prepare_window(ctx, &loc, &fused).await? {
         Prepared::Skip(outcome) => return Ok(outcome),
         Prepared::Go(ready) => ready,
@@ -4932,6 +6037,7 @@ fn is_macos() -> bool {
 async fn op_close(ctx: &Ctx<'_>, args: &Value, rc: &mut Receipt) -> Res<Outcome> {
     let loc = target_loc(args)?;
     let fused = fused_args(args)?;
+    foreground_only("close", &fused)?;
     let ready = match prepare_window(ctx, &loc, &fused).await? {
         Prepared::Skip(outcome) => return Ok(outcome),
         Prepared::Go(ready) => ready,
@@ -5203,6 +6309,7 @@ async fn op_mouse_scroll(ctx: &Ctx<'_>, args: &Value, rc: &mut Receipt) -> Res<O
         y,
         capture: None,
         desktop: true,
+        fallback: None,
     };
     for (direction, amount) in moves {
         scroll_at(ctx, rc, &p, direction, amount, None, Delivery::Foreground).await?;
@@ -5512,23 +6619,74 @@ async fn status(ctx: &Ctx<'_>) -> Res<Value> {
     }))
 }
 
-async fn apps(ctx: &Ctx<'_>) -> Res<Value> {
+/// Applications, one entry per app with all of its processes in `pids`. Processes the driver
+/// does not classify as applications (kernel threads, daemons) are left out unless `all` is set,
+/// which lists every process the driver reports, one entry each.
+async fn apps(ctx: &Ctx<'_>, args: &Value) -> Res<Value> {
     let data = ctx.call("list_apps", json!({})).await?;
-    let apps: Vec<Value> = data
+    let items = data
         .get("apps")
         .and_then(Value::as_array)
-        .map(|items| {
-            items
-                .iter()
-                .map(|a| {
-                    json!({
-                        "name": a.get("name"), "pid": a.get("pid"), "running": a.get("running"),
-                        "active": a.get("active"), "bundle_id": a.get("bundle_id"), "kind": a.get("kind"),
-                    })
-                })
-                .collect()
-        })
+        .cloned()
         .unwrap_or_default();
+    let entry = |a: &Value| {
+        json!({
+            "name": a.get("name"), "pid": a.get("pid"), "running": a.get("running"),
+            "active": a.get("active"), "bundle_id": a.get("bundle_id"), "kind": a.get("kind"),
+        })
+    };
+    if b(args, "all") == Some(true) {
+        return Ok(Value::Array(items.iter().map(entry).collect()));
+    }
+    let classified = items
+        .iter()
+        .any(|a| a.get("kind").is_some_and(|k| !k.is_null()));
+    let mut apps: Vec<Value> = Vec::new();
+    let mut by_key: HashMap<String, usize> = HashMap::new();
+    for a in &items {
+        let has_windows = a
+            .get("windows")
+            .and_then(Value::as_array)
+            .is_some_and(|w| !w.is_empty());
+        let unclassified = a.get("kind").map_or(true, Value::is_null);
+        if classified && unclassified && !has_windows && b(a, "active") != Some(true) {
+            continue;
+        }
+        let key = s(a, "bundle_id")
+            .or_else(|| s(a, "name"))
+            .unwrap_or_else(|| a.get("pid").map(Value::to_string).unwrap_or_default());
+        let pid = a
+            .get("pid")
+            .filter(|_| b(a, "running") != Some(false))
+            .filter(|p| p.as_u64().map_or(true, |p| p > 0))
+            .cloned();
+        match by_key.get(&key) {
+            Some(&k) => {
+                let app = &mut apps[k];
+                if let (Some(pids), Some(pid)) = (app["pids"].as_array_mut(), pid) {
+                    if !pids.contains(&pid) {
+                        pids.push(pid);
+                    }
+                }
+                for flag in ["running", "active"] {
+                    if b(a, flag) == Some(true) {
+                        app[flag] = json!(true);
+                    }
+                }
+                if app["pid"].as_u64() == Some(0) {
+                    if let Some(first) = app["pids"].get(0).cloned() {
+                        app["pid"] = first;
+                    }
+                }
+            }
+            None => {
+                let mut app = entry(a);
+                app["pids"] = Value::Array(pid.into_iter().collect());
+                by_key.insert(key, apps.len());
+                apps.push(app);
+            }
+        }
+    }
     Ok(Value::Array(apps))
 }
 
@@ -5664,8 +6822,22 @@ fn target_pointers(v: &Value, base: String, out: &mut Vec<String>) {
     }
 }
 
+/// A focus source (`changes()` of a bare `active()` with `focus`): what it observes is which
+/// window has the focus, so pinning it would watch one window's content instead.
+fn watches_focus(descriptor: &Value, target_pointer: &str) -> bool {
+    let leaf = target_pointer
+        .strip_suffix("/target")
+        .and_then(|p| descriptor.pointer(p));
+    leaf.is_some_and(|leaf| {
+        leaf["kind"] == "changes"
+            && leaf["options"]["focus"] == true
+            && leaf["target"]["path"].as_array().is_none_or(Vec::is_empty)
+    })
+}
+
 /// Pin every window/app scope of a descriptor to the instance that exists now, so a feed never
-/// silently follows a different window. Screen, display, point and windows stay dynamic.
+/// silently follows a different window. Screen, display, point and windows stay dynamic, and so
+/// does a focus source.
 async fn bind(ctx: &Ctx<'_>, args: &Value) -> Res<Value> {
     let mut out = args.clone();
     let mut pointers = Vec::new();
@@ -5677,6 +6849,9 @@ async fn bind(ctx: &Ctx<'_>, args: &Value) -> Res<Value> {
             continue;
         };
         let scope = parse_scope(&scope_json)?;
+        if matches!(scope, Scope::Active) && watches_focus(args, &pointer) {
+            continue;
+        }
         if matches!(
             scope,
             Scope::Window(_) | Scope::App(_) | Scope::Pinned { .. } | Scope::Active
@@ -5732,18 +6907,32 @@ async fn inspect(ctx: &Ctx<'_>, args: &Value) -> Res<Value> {
     }))
 }
 
-async fn count_now(ctx: &Ctx<'_>, loc: &Locator) -> Res<usize> {
+/// Why a resolve that found nothing proves nothing: its tree could not be attributed.
+fn unattributed(r: &Resolved) -> Option<String> {
+    let tree = r
+        .tree
+        .as_ref()
+        .filter(|t| t.unproven && r.units.is_empty())?;
+    Some(
+        tree.degraded
+            .clone()
+            .unwrap_or_else(|| r.failure.clone().unwrap_or_default()),
+    )
+}
+
+/// Matches of `loc` now: `Err(reason)` inside when they cannot be counted.
+async fn count_now(ctx: &Ctx<'_>, loc: &Locator) -> Res<Result<usize, String>> {
     let mut cache = Cache::default();
     if loc.path.is_empty() {
         return match resolve_window(ctx, &loc.scope, &mut cache).await {
-            Ok(_) => Ok(1),
-            Err(e) if is_missing(&e) => Ok(0),
+            Ok(_) => Ok(Ok(1)),
+            Err(e) if is_missing(&e) => Ok(Ok(0)),
             Err(e) => Err(e),
         };
     }
     match resolve(ctx, loc, false, &mut cache).await {
-        Ok(r) => Ok(r.units.len()),
-        Err(e) if is_missing(&e) => Ok(0),
+        Ok(r) => Ok(unattributed(&r).map_or(Ok(r.units.len()), Err)),
+        Err(e) if is_missing(&e) => Ok(Ok(0)),
         Err(e) => Err(e),
     }
 }
@@ -5752,11 +6941,12 @@ async fn exists(ctx: &Ctx<'_>, args: &Value) -> Res<Value> {
     let loc = target_loc(args)?;
     let deadline = Instant::now() + timeout_arg(args, 0.0)?;
     loop {
-        if count_now(ctx, &loc).await? > 0 {
+        let now = count_now(ctx, &loc).await?;
+        if now.as_ref().is_ok_and(|n| *n > 0) {
             return Ok(json!(true));
         }
         if Instant::now() >= deadline {
-            return Ok(json!(false));
+            return now.map(|_| json!(false)).map_err(runtime);
         }
         ctx.pause().await;
     }
@@ -5764,7 +6954,10 @@ async fn exists(ctx: &Ctx<'_>, args: &Value) -> Res<Value> {
 
 async fn count(ctx: &Ctx<'_>, args: &Value) -> Res<Value> {
     let loc = target_loc(args)?;
-    Ok(json!(count_now(ctx, &loc).await?))
+    count_now(ctx, &loc)
+        .await?
+        .map(|n| json!(n))
+        .map_err(runtime)
 }
 
 async fn all(ctx: &Ctx<'_>, args: &Value) -> Res<Value> {
@@ -5778,6 +6971,9 @@ async fn all(ctx: &Ctx<'_>, args: &Value) -> Res<Value> {
         Err(e) if is_missing(&e) => return Ok(json!([])),
         Err(e) => return Err(e),
     };
+    if let Some(reason) = unattributed(&r) {
+        return Err(runtime(reason));
+    }
     let tree = r.tree()?;
     let items: Vec<Value> = r
         .units
@@ -5865,20 +7061,51 @@ async fn wait(ctx: &Ctx<'_>, args: &Value) -> Res<Value> {
     }
 }
 
+const SNAPSHOT_MAX_ELEMENTS: u64 = 20_000;
+const SNAPSHOT_MAX_WALK_MS: u64 = 60_000;
+
+/// Walk time a snapshot buys per element it asks for with `limit` (slow AT-SPI trees answer a few
+/// hundred nodes a second).
+const SNAPSHOT_MS_PER_ELEMENT: u64 = 5;
+
+/// Walk budget of a snapshot: `limit` raises the element cap above the default and buys walk time
+/// for that many elements; `timeout` (seconds) sets the walk time explicitly.
+fn snapshot_budget(limit: Option<usize>, timeout: Option<f64>) -> Res<(u64, u64)> {
+    let elements = limit
+        .map(|l| (l as u64).clamp(MAX_ELEMENTS, SNAPSHOT_MAX_ELEMENTS))
+        .unwrap_or(MAX_ELEMENTS);
+    let walk_ms = match (timeout, limit) {
+        (Some(t), _) if !t.is_finite() || t <= 0.0 => {
+            return Err(invalid(
+                "snapshot(timeout=) must be a positive number of seconds",
+            ))
+        }
+        (Some(t), _) => ((t * 1000.0) as u64).clamp(1, SNAPSHOT_MAX_WALK_MS),
+        (None, Some(l)) => (l as u64)
+            .saturating_mul(SNAPSHOT_MS_PER_ELEMENT)
+            .clamp(WALK_TIMEOUT_MS, SNAPSHOT_MAX_WALK_MS),
+        (None, None) => WALK_TIMEOUT_MS,
+    };
+    Ok((elements, walk_ms))
+}
+
 async fn snapshot(ctx: &Ctx<'_>, args: &Value) -> Res<Value> {
     let loc = target_loc(args)?;
     let mut cache = Cache::default();
     let win = resolve_window(ctx, &loc.scope, &mut cache).await?;
     let since = s(args, "since");
+    let limit = u(args, "limit").map(|l| l as usize);
+    let (max_elements, walk_ms) = snapshot_budget(limit, f(args, "timeout"))?;
     let mut read = json!({
         "pid": win.pid, "window_id": win.id, "tree_format": "elements",
         "include_accessibility_tree": true, "include_screenshot": false,
-        "max_elements": MAX_ELEMENTS, "timeout_ms": WALK_TIMEOUT_MS,
+        "max_elements": max_elements, "timeout_ms": walk_ms,
     });
     if let Some(since) = &since {
         read["since"] = json!(since);
     }
-    let state = ctx.call("get_window_state", read).await?;
+    let mut state = ctx.call("get_window_state", read).await?;
+    scope_to_window(ctx, &mut state, &win, &mut cache).await?;
     let tree = build_tree(win.clone(), state);
     let root = if loc.path.is_empty() {
         None
@@ -5902,7 +7129,6 @@ async fn snapshot(ctx: &Ctx<'_>, args: &Value) -> Res<Value> {
     };
     let base_depth = root.map(|i| tree.nodes[i].depth).unwrap_or(0);
     let max_depth = u(args, "depth");
-    let limit = u(args, "limit").map(|l| l as usize);
     let mut members: Vec<usize> = match root {
         Some(i) => {
             let mut v = vec![i];
@@ -7423,6 +8649,7 @@ mod tests {
             receipts,
             chat: "chat",
             poll: Duration::from_millis(5),
+            notes: Mutex::new(Vec::new()),
         }
     }
 
@@ -7506,6 +8733,38 @@ mod tests {
         assert_eq!(writes[0]["window_id"], 7);
         assert_eq!(writes[0]["pid"], 42);
         assert_eq!(writes[0]["value"], "Ada");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_text_field_holding_the_same_number_spelled_differently_is_written() {
+        let before = form_field("text", "Name", "1234", "old");
+        let after = form_field("text", "Name", "01234", "old");
+        let (fake, mut args) = form_write("field", before, json!({"elements": [after]}));
+        args["value"] = json!("01234");
+        let receipts = Receipts::default();
+        let result = run(&fake, &receipts, "chat", "set", args).await.unwrap();
+        assert_eq!(result["effect"], "confirmed");
+        let writes = fake.calls("set_value");
+        assert_eq!(writes.len(), 1);
+        assert_eq!(writes[0]["value"], "01234");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_slider_holds_a_value_it_reads_back_formatted() {
+        let before = form_field("slider", "Name", "10.0", "old");
+        let after = form_field("slider", "Name", "42.0", "old");
+        let (fake, mut args) = form_write("slider", before, json!({"elements": [after.clone()]}));
+        args["value"] = json!(42);
+        let receipts = Receipts::default();
+        let result = run(&fake, &receipts, "chat", "set", args.clone())
+            .await
+            .unwrap();
+        assert_eq!(result["effect"], "confirmed");
+        assert_eq!(fake.calls("set_value").len(), 1);
+        let (fake, _) = form_write("slider", after.clone(), json!({"elements": [after]}));
+        let result = run(&fake, &receipts, "chat", "set", args).await.unwrap();
+        assert_eq!(result["effect"], "unchanged");
+        assert!(fake.calls("set_value").is_empty());
     }
 
     #[tokio::test(start_paused = true)]
@@ -8388,5 +9647,1255 @@ mod tests {
             "{err}"
         );
         assert!(fake.calls("set_value").is_empty());
+    }
+
+    fn win_locator(path: Value) -> Value {
+        json!({"scope": {"kind": "window", "app": "Sheets"}, "path": path})
+    }
+
+    fn shown(x: f64, y: f64) -> Value {
+        json!({"x": x, "y": y, "w": 40, "h": 20})
+    }
+
+    #[test]
+    fn typed_quotes_dots_and_numbers_match_what_the_app_shows() {
+        assert!(text_eq("Don't Save...", "Don\u{2019}t Save\u{2026}"));
+        assert!(text_eq("\"Quoted\"", "\u{201c}Quoted\u{201d}"));
+        assert!(text_eq("ID", "\u{fffc}ID\u{fffc}"));
+        assert!(!text_eq("Dont Save", "Don\u{2019}t Save"));
+        assert!(value_eq("42.0", "42", true));
+        assert!(value_eq(" 1e3 ", "1000", true));
+        assert!(!value_eq("42.5", "42", true));
+        assert!(value_eq("0.30000000000000004", "0.3", true));
+        assert!(!value_eq("1000000001", "1000000000", true));
+        assert!(!value_eq("1700000000001", "1700000000000", true));
+        assert!(!value_eq("2000000000000001", "2000000000000000", true));
+        assert!(!value_eq("2000000000000001.0", "2000000000000000", true));
+        assert!(!value_eq("9007199254740993", "9007199254740992", true));
+        assert!(!value_eq("4503599627370497", "4503599627370496.0", true));
+        assert!(value_eq("-7.00", "-7", true));
+        assert!(!value_eq("", "0", true));
+        assert!(!value_eq("abc", "abd", true));
+        // A text field's value is text: a leading zero or another spelling is another value.
+        assert!(!value_eq("1234", "01234", false));
+        assert!(!value_eq("42.0", "42", false));
+        assert!(values_equal(&json!("42.0"), &json!(42)));
+        assert!(!values_equal(&json!("42.1"), &json!(42)));
+        assert!(!values_equal(&json!("1234"), &json!("01234")));
+    }
+
+    #[test]
+    fn the_off_screen_advisory_is_a_flag_not_part_of_the_name() {
+        let noted = format!("Clear Display [Escape]; {OFFSCREEN_NOTE}");
+        let node = node_from(&json!({"role": "push button", "label": noted}), true);
+        assert_eq!(node.label.as_deref(), Some("Clear Display [Escape]"));
+        assert!(node.offscreen && !on_screen(&node));
+        let bare = node_from(
+            &json!({"role": "push button", "label": OFFSCREEN_NOTE}),
+            true,
+        );
+        assert_eq!(bare.label, None);
+        assert!(bare.offscreen);
+        let plain = node_from(
+            &json!({"role": "push button", "label": "7", "frame": shown(1.0, 1.0)}),
+            true,
+        );
+        assert_eq!(plain.label.as_deref(), Some("7"));
+        assert!(!plain.offscreen && on_screen(&plain));
+        assert_eq!(
+            element_json(
+                &build_tree(
+                    Win::default(),
+                    json!({"elements": [
+                        {"element_index": 0, "role": "push button", "label": noted, "focused": false},
+                    ]})
+                ),
+                0
+            )["offscreen"],
+            true
+        );
+    }
+
+    #[tokio::test]
+    async fn a_hidden_duplicate_does_not_make_a_click_ambiguous() {
+        let visible = json!({
+            "element_index": 0, "role": "push button", "label": "7", "element_token": "shown",
+            "frame": shown(10.0, 10.0),
+        });
+        let hidden = json!({
+            "element_index": 1, "role": "push button", "element_token": "hidden",
+            "label": format!("7; {OFFSCREEN_NOTE}"),
+        });
+        let fake = Fake::default()
+            .always("list_windows", windows())
+            .always(
+                "get_window_state",
+                json!({"elements": [hidden, visible.clone()]}),
+            )
+            .always("click", json!({"action": {"effect": "confirmed"}}));
+        let receipts = Receipts::default();
+        let seven = json!({
+            "target": win_locator(json!([{"kind": "find", "role": "button", "name": "7"}])),
+            "timeout": 0,
+        });
+        let result = run(&fake, &receipts, "chat", "click", seven.clone())
+            .await
+            .unwrap();
+        let clicks = fake.calls("click");
+        assert_eq!(clicks.len(), 1);
+        assert_eq!(clicks[0]["element_token"], "shown");
+        assert!(
+            result["warning"]
+                .as_str()
+                .is_some_and(|w| w.contains("only one on screen")),
+            "{result}"
+        );
+
+        let mut twin = visible.clone();
+        twin["element_index"] = json!(1);
+        twin["element_token"] = json!("twin");
+        twin["frame"] = shown(100.0, 10.0);
+        let fake = Fake::default()
+            .always("list_windows", windows())
+            .always("get_window_state", json!({"elements": [visible, twin]}));
+        let error = run(&fake, &receipts, "chat", "click", seven)
+            .await
+            .unwrap_err();
+        assert!(error.starts_with("LookupError: "), "{error}");
+        assert!(fake.calls("click").is_empty());
+    }
+
+    fn focused_on(scope: &Value, path: Value) -> Value {
+        json!({"domain": "desktop", "kind": "focused", "target": {"scope": scope, "path": path}, "options": {}})
+    }
+
+    #[tokio::test]
+    async fn feeds_pin_windows_but_keep_watching_the_focus() {
+        let fake = Fake::default()
+            .always("list_windows", windows())
+            .always("list_apps", json!({"apps": [{"pid": 42, "active": true}]}));
+        let receipts = Receipts::default();
+        let leaf = |kind: &str, path: Value, options: Value| {
+            json!({
+                "domain": "desktop", "kind": kind, "options": options,
+                "target": {"scope": {"kind": "active"}, "path": path},
+            })
+        };
+        let focus = json!({"focus": true});
+        let field = json!([{"kind": "find", "role": "field", "name": "Name"}]);
+        let any = json!({
+            "domain": "desktop", "kind": "any_of", "target": {},
+            "options": {"items": [
+                leaf("changes", json!([]), focus.clone()),
+                leaf("changes", json!([]), json!({})),
+                leaf("focused", json!([]), json!({})),
+                leaf("changes", field, focus.clone()),
+            ]},
+        });
+        let bound = run(&fake, &receipts, "chat", "bind", any).await.unwrap();
+        let kinds: Vec<Value> = (0..4)
+            .map(|k| bound["options"]["items"][k]["target"]["scope"]["kind"].clone())
+            .collect();
+        assert_eq!(
+            kinds,
+            [
+                json!("active"),
+                json!("pinned"),
+                json!("pinned"),
+                json!("pinned")
+            ]
+        );
+        assert_eq!(bound["options"]["items"][1]["target"]["scope"]["id"], 7);
+        let single = run(
+            &fake,
+            &receipts,
+            "chat",
+            "bind",
+            leaf("changes", json!([]), focus.clone()),
+        )
+        .await
+        .unwrap();
+        assert_eq!(single["target"]["scope"], json!({"kind": "active"}));
+
+        // A focus source changes with the active window, not with its title.
+        let mut renamed = windows();
+        renamed["windows"][0]["title"] = json!("Main *");
+        let mut other = windows();
+        other["windows"][0]["window_id"] = json!(8);
+        let fake = Fake::default()
+            .on("list_windows", Ok(windows()))
+            .on("list_windows", Ok(renamed.clone()))
+            .on("list_windows", Ok(renamed.clone()))
+            .on("list_windows", Ok(other))
+            .always("list_apps", json!({"apps": [{"pid": 42, "active": true}]}));
+        let observe = |options: Value| json!({"spec": leaf("changes", json!([]), options)});
+        let mut seen = Vec::new();
+        for options in [focus.clone(), focus.clone(), json!({}), focus] {
+            seen.push(
+                run(&fake, &receipts, "chat", "observe", observe(options))
+                    .await
+                    .unwrap(),
+            );
+        }
+        assert_eq!(seen[0], seen[1]);
+        assert_eq!(seen[2]["title"], "Main *");
+        assert_ne!(seen[0], seen[3]);
+    }
+
+    #[tokio::test]
+    async fn focused_is_observed_for_windows_and_for_reported_elements() {
+        let mut front = windows()["windows"][0].clone();
+        front["z_index"] = json!(2);
+        let back = json!({
+            "window_id": 8, "pid": 43, "app_name": "Notes", "title": "Other",
+            "bounds": {"x": 0, "y": 0, "width": 300, "height": 200},
+            "is_on_screen": true, "z_index": 1,
+        });
+        let field = |focus: Option<bool>| {
+            let mut f = form_field("text", "Name", "", "f");
+            if let Some(focus) = focus {
+                f["focused"] = json!(focus);
+            }
+            json!({"elements": [f]})
+        };
+        let fake = Fake::default()
+            .always("list_windows", json!({"windows": [back, front]}))
+            .always("list_apps", json!({"apps": []}))
+            .always("get_window_state", field(Some(true)))
+            .always("type_text", json!({"action": {"effect": "confirmed"}}));
+        let receipts = Receipts::default();
+        let sheets = json!({"kind": "window", "app": "Sheets"});
+        let notes = json!({"kind": "window", "app": "Notes"});
+        let name = json!([{"kind": "find", "role": "field", "name": "Name"}]);
+        let typing = |when: Value| json!({"target": {"scope": sheets, "path": name}, "text": "x", "when": when, "timeout": 0});
+        let sent = run(
+            &fake,
+            &receipts,
+            "chat",
+            "type",
+            typing(focused_on(&sheets, json!([]))),
+        )
+        .await
+        .unwrap();
+        assert_eq!(sent["effect"], "delivered");
+        let skipped = run(
+            &fake,
+            &receipts,
+            "chat",
+            "type",
+            typing(focused_on(&notes, json!([]))),
+        )
+        .await
+        .unwrap();
+        assert_eq!(skipped["case"], "skipped");
+        assert_eq!(fake.calls("type_text").len(), 1);
+        let element = run(
+            &fake,
+            &receipts,
+            "chat",
+            "type",
+            typing(focused_on(&sheets, name.clone())),
+        )
+        .await
+        .unwrap();
+        assert_eq!(element["effect"], "delivered");
+        assert_eq!(fake.calls("type_text").len(), 2);
+
+        let unreported = Fake::default()
+            .always("list_windows", windows())
+            .always("list_apps", json!({"apps": []}))
+            .always("get_window_state", field(None));
+        let error = run(
+            &unreported,
+            &receipts,
+            "chat",
+            "type",
+            typing(focused_on(&sheets, name.clone())),
+        )
+        .await
+        .unwrap_err();
+        assert!(error.starts_with("NotImplementedError: "), "{error}");
+        assert!(unreported.calls("type_text").is_empty());
+    }
+
+    #[tokio::test]
+    async fn apps_lists_each_app_once_without_background_processes() {
+        let apps = json!({"apps": [
+            {"pid": 11, "name": "Slack", "bundle_id": "slack", "kind": "desktop", "running": true,
+             "active": false, "windows": [{"window_id": 1}]},
+            {"pid": 12, "name": "Slack", "bundle_id": "slack", "kind": "desktop", "running": true,
+             "active": false, "windows": []},
+            {"pid": 2, "name": "kworker/0:1", "kind": null, "running": true, "windows": []},
+            {"pid": 30, "name": "python3", "kind": null, "running": true,
+             "windows": [{"window_id": 5}]},
+            {"pid": 0, "name": "Calculator", "bundle_id": "org.gnome.Calculator", "kind": "desktop",
+             "running": false, "windows": []},
+        ]});
+        let fake = Fake::default().always("list_apps", apps);
+        let receipts = Receipts::default();
+        let listed = run(&fake, &receipts, "chat", "apps", json!({}))
+            .await
+            .unwrap();
+        let names: Vec<&str> = listed
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|a| a["name"].as_str().unwrap())
+            .collect();
+        assert_eq!(names, ["Slack", "python3", "Calculator"]);
+        assert_eq!(listed[0]["pids"], json!([11, 12]));
+        assert_eq!(listed[1]["pids"], json!([30]));
+        assert_eq!(listed[2]["pids"], json!([]));
+        assert_eq!(listed[2]["running"], false);
+        let all = run(&fake, &receipts, "chat", "apps", json!({"all": true}))
+            .await
+            .unwrap();
+        assert_eq!(all.as_array().unwrap().len(), 5);
+    }
+
+    #[tokio::test]
+    async fn right_double_and_row_clicks_use_the_real_pointer_or_refuse() {
+        let button = json!({
+            "element_index": 0, "role": "push button", "label": "7", "element_token": "b",
+            "actions": ["click"], "frame": shown(10.0, 10.0),
+        });
+        let row_cell = json!({
+            "element_index": 1, "role": "table cell", "label": "item000", "element_token": "c",
+            "actions": ["activate"], "frame": shown(10.0, 40.0),
+        });
+        let toggle_cell = json!({
+            "element_index": 2, "role": "table cell", "label": "done", "element_token": "t",
+            "actions": ["activate", "toggle"], "frame": shown(60.0, 40.0),
+        });
+        let pixel_button = json!({
+            "element_index": 3, "role": "push button", "label": "8", "actions": ["click"],
+            "frame": shown(110.0, 10.0),
+            "screenshot_frame": {"x": 100, "y": 0, "width": 20, "height": 20},
+        });
+        let pixel_cell = json!({
+            "element_index": 4, "role": "table cell", "label": "item001", "actions": ["activate"],
+            "frame": shown(10.0, 70.0),
+            "screenshot_frame": {"x": 0, "y": 60, "width": 20, "height": 20},
+        });
+        let fake = Fake::default()
+            .always("list_windows", windows())
+            .always(
+                "get_window_state",
+                json!({
+                    "elements": [button, row_cell, toggle_cell, pixel_button, pixel_cell],
+                    "screenshot_width": 400, "screenshot_height": 300,
+                }),
+            )
+            .always("click", json!({"action": {"effect": "confirmed"}}));
+        let receipts = Receipts::default();
+        let click = |name: &str, extra: Value| {
+            let mut args = json!({
+                "target": win_locator(json!([{"kind": "find", "name": name}])), "timeout": 0,
+            });
+            for (k, v) in extra.as_object().unwrap() {
+                args[k.as_str()] = v.clone();
+            }
+            args
+        };
+        let right = run(
+            &fake,
+            &receipts,
+            "chat",
+            "click",
+            click("7", json!({"button": "right"})),
+        )
+        .await
+        .unwrap();
+        assert!(
+            right["warning"]
+                .as_str()
+                .is_some_and(|w| w.contains("real pointer")),
+            "{right}"
+        );
+        run(
+            &fake,
+            &receipts,
+            "chat",
+            "click",
+            click("7", json!({"count": 2})),
+        )
+        .await
+        .unwrap();
+        let error = run(
+            &fake,
+            &receipts,
+            "chat",
+            "click",
+            click("7", json!({"button": "right", "delivery": "background"})),
+        )
+        .await
+        .unwrap_err();
+        assert!(error.starts_with("ValueError: "), "{error}");
+        run(
+            &fake,
+            &receipts,
+            "chat",
+            "click",
+            click("item000", json!({})),
+        )
+        .await
+        .unwrap();
+        run(&fake, &receipts, "chat", "click", click("done", json!({})))
+            .await
+            .unwrap();
+        // Without a token the click goes to a point, whose background routes may still fire the
+        // control's action: a right-click and a plain click on an activate-only cell take the real
+        // pointer, and background delivery is refused for them.
+        for (name, gesture) in [
+            ("8", json!({"button": "right"})),
+            ("8", json!({"button": "middle"})),
+            ("8", json!({"count": 2})),
+            ("item001", json!({})),
+        ] {
+            let mut extra = gesture.clone();
+            extra["delivery"] = json!("background");
+            let error = run(&fake, &receipts, "chat", "click", click(name, extra))
+                .await
+                .unwrap_err();
+            assert!(
+                error.starts_with("ValueError: "),
+                "{name} {gesture}: {error}"
+            );
+        }
+        run(
+            &fake,
+            &receipts,
+            "chat",
+            "click",
+            click("8", json!({"button": "right"})),
+        )
+        .await
+        .unwrap();
+        run(
+            &fake,
+            &receipts,
+            "chat",
+            "click",
+            click("item001", json!({})),
+        )
+        .await
+        .unwrap();
+        let points: Vec<(Value, Value)> = fake
+            .calls("click")
+            .iter()
+            .skip(4)
+            .map(|c| (c["x"].clone(), c["y"].clone()))
+            .collect();
+        assert_eq!(
+            points,
+            [(json!(110.0), json!(10.0)), (json!(10.0), json!(70.0))]
+        );
+        let sent: Vec<(Value, Value, Value, Value)> = fake
+            .calls("click")
+            .iter()
+            .map(|c| {
+                (
+                    c["element_token"].clone(),
+                    c["button"].clone(),
+                    c["count"].clone(),
+                    c["delivery_mode"].clone(),
+                )
+            })
+            .collect();
+        assert_eq!(
+            sent,
+            [
+                (json!("b"), json!("right"), json!(1), json!("foreground")),
+                (json!("b"), json!("left"), json!(2), json!("foreground")),
+                (json!("c"), json!("left"), json!(1), json!("foreground")),
+                (json!("t"), json!("left"), json!(1), json!("background")),
+                (Value::Null, json!("right"), json!(1), json!("foreground")),
+                (Value::Null, json!("left"), json!(1), json!("foreground")),
+            ]
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_field_renamed_by_its_text_is_read_back_at_its_place() {
+        let mut before = form_field("text", "Name", "", "old");
+        before["frame"] = shown(10.0, 20.0);
+        let mut renamed = form_field("text", "Ada", "Ada", "new");
+        renamed["frame"] = shown(10.0, 20.0);
+        let (fake, args) = form_write("field", before.clone(), json!({"elements": [renamed]}));
+        let receipts = Receipts::default();
+        let result = run(&fake, &receipts, "chat", "set", args).await.unwrap();
+        assert_eq!(result["effect"], "confirmed");
+        assert_eq!(result["value"], "Ada");
+
+        let mut moved = form_field("text", "Ada", "Ada", "new");
+        moved["frame"] = shown(10.0, 80.0);
+        let (fake, args) = form_write("field", before, json!({"elements": [moved]}));
+        let error = run(&fake, &receipts, "chat", "set", args)
+            .await
+            .unwrap_err();
+        assert!(error.contains("did not reach"), "{error}");
+        assert_eq!(fake.calls("set_value").len(), 1);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_write_that_closes_its_window_says_it_may_have_submitted_a_dialog() {
+        let before = form_field("text", "Name", "", "old");
+        let (fake, args) = form_write("field", before, json!({"elements": []}));
+        let fake = fake
+            .on("list_windows", Ok(windows()))
+            .always("list_windows", json!({"windows": []}));
+        let receipts = Receipts::default();
+        let error = run(&fake, &receipts, "chat", "set", args)
+            .await
+            .unwrap_err();
+        assert!(
+            error.contains("closed") && error.contains("submitted a dialog"),
+            "{error}"
+        );
+        assert_eq!(receipts.last("chat").unwrap()["effect"], "delivered");
+        assert_eq!(fake.calls("set_value").len(), 1);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_combo_that_never_shows_its_selection_is_delivered_with_a_warning() {
+        let before = form_field("combo box", "Name", "", "combo");
+        let after = json!({"elements": [form_field("combo box", "Name", "", "new")]});
+        let (fake, args) = form_write("combo", before, after);
+        let receipts = Receipts::default();
+        let result = run(&fake, &receipts, "chat", "set", args).await.unwrap();
+        assert_eq!(result["effect"], "delivered");
+        assert!(
+            result["warning"]
+                .as_str()
+                .is_some_and(|w| w.contains("does not expose its selection")),
+            "{result}"
+        );
+        assert_eq!(fake.calls("set_value").len(), 1);
+        assert!(fake.calls("click").is_empty());
+    }
+
+    fn frame_el(index: u64, label: &str) -> Value {
+        json!({"element_index": index, "role": "frame", "label": label, "depth": 0})
+    }
+
+    fn child_el(index: u64, parent: u64, label: &str) -> Value {
+        json!({"element_index": index, "parent_index": parent, "role": "push button", "label": label, "depth": 1})
+    }
+
+    fn native(id: u64, pid: u32, title: &str) -> Win {
+        Win {
+            id,
+            pid,
+            app: "Files".into(),
+            title: title.into(),
+            ..Win::default()
+        }
+    }
+
+    fn kept(state: &Value) -> Vec<u64> {
+        state["elements"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|e| e["element_index"].as_u64().unwrap())
+            .collect()
+    }
+
+    #[test]
+    fn frames_of_the_apps_other_windows_are_dropped() {
+        let movies = native(1, 9, "Movies");
+        let wins = [
+            movies.clone(),
+            native(2, 9, "downloads"),
+            native(3, 10, "downloads"),
+        ];
+        let mut state = json!({"elements": [
+            frame_el(0, "Movies"), child_el(1, 0, "Back"),
+            frame_el(2, "downloads"), child_el(3, 2, "Stop"),
+            {"element_index": 4, "role": "window", "depth": 0}, child_el(5, 4, "Open"),
+        ], "observations": [
+            {"parent_index": 3, "role": "label", "label": "x"},
+            {"parent_index": 1, "role": "label", "label": "y"},
+        ], "elements_complete": true});
+        let unscoped = state.clone();
+        state["accessibility_window_scoped"] = json!(false);
+        scope_state_to_window(&mut state, &movies, &wins);
+        assert_eq!(kept(&state), [0, 1, 4, 5]);
+        assert_eq!(state["observations"].as_array().unwrap().len(), 1);
+        assert_eq!(state["elements_complete"], true);
+
+        // A driver that does not report the walk's scope walked one window.
+        let mut state = unscoped.clone();
+        scope_state_to_window(&mut state, &movies, &wins);
+        assert_eq!(state, unscoped);
+
+        // Only another window's frame was walked: nothing of this window can be claimed.
+        let target = native(5, 9, "CU Form Test - Google Chrome");
+        let chat = native(6, 9, "Refact.ai Chat - Google Chrome");
+        let mut state = json!({"elements": [
+            frame_el(0, "Refact.ai Chat - Google Chrome"), child_el(1, 0, "Stop generation"),
+        ], "elements_complete": true, "accessibility_window_scoped": false});
+        scope_state_to_window(&mut state, &target, &[target.clone(), chat]);
+        assert!(kept(&state).is_empty());
+        assert_eq!(state["elements_complete"], false);
+        assert!(state["degraded_reason"]
+            .as_str()
+            .is_some_and(|r| r.contains("CU Form Test")));
+
+        // An untitled alert keeps its own top-level; the main window's goes.
+        let main = native(7, 9, "doc.txt - gedit");
+        let alert = native(8, 9, "");
+        let mut state = json!({"elements": [
+            frame_el(0, "doc.txt - gedit"), child_el(1, 0, "Save"),
+            {"element_index": 2, "role": "alert", "label": "Question", "depth": 0},
+            child_el(3, 2, "Cancel"),
+        ], "accessibility_window_scoped": false});
+        scope_state_to_window(&mut state, &alert, &[main, alert.clone()]);
+        assert_eq!(kept(&state), [2, 3]);
+        assert!(state.get("elements_complete").is_none());
+
+        // In an application-wide walk two windows with one title cannot be told apart, even when
+        // only one of their frames was walked: nothing is kept, not even a control under no frame.
+        let home = native(10, 9, "Home");
+        let twins = [home.clone(), native(11, 9, "Home")];
+        for frames in [
+            json!([frame_el(0, "Home"), frame_el(1, "Home")]),
+            json!([
+                frame_el(0, "Home"),
+                child_el(1, 0, "Save"),
+                child_el(2, 9, "Save")
+            ]),
+        ] {
+            let mut state = json!({"elements": frames, "accessibility_window_scoped": false,
+                                   "observations": [{"role": "label", "label": "x"}]});
+            scope_state_to_window(&mut state, &home, &twins);
+            assert!(kept(&state).is_empty());
+            assert_eq!(state["observations"], json!([]));
+            assert_eq!(state["elements_complete"], false);
+            assert_eq!(state[OWNERSHIP_UNPROVEN], true);
+        }
+
+        // A walk the driver scoped to the window keeps its frame despite a sibling's title, but
+        // not a frame that names the sibling better.
+        let mut state = json!({"elements": [frame_el(0, "Home"), child_el(1, 0, "Back")],
+                               "elements_complete": true, "accessibility_window_scoped": true});
+        let before = state.clone();
+        scope_state_to_window(&mut state, &home, &twins);
+        assert_eq!(state, before);
+        let mut state = json!({"elements": [frame_el(0, "Movies")],
+                               "accessibility_window_scoped": true});
+        scope_state_to_window(&mut state, &home, &[home.clone(), native(11, 9, "Movies")]);
+        assert!(kept(&state).is_empty());
+
+        // A process with one window keeps what the driver walked.
+        let only = native(12, 9, "Movies");
+        let mut state = json!({"elements": [frame_el(0, "Something else")],
+                               "accessibility_window_scoped": false});
+        let before = state.clone();
+        scope_state_to_window(&mut state, &only, &[only.clone(), native(13, 14, "Movies")]);
+        assert_eq!(state, before);
+
+        assert_eq!(title_match("Movies", "Movies"), 2);
+        assert_eq!(title_match("Movies - Files", "Movies"), 1);
+        assert_eq!(title_match("Movies", "Movies \u{2014} Files"), 1);
+        assert_eq!(title_match("Movies", "Movies Files"), 0);
+        assert_eq!(title_match("Movies2", "Movies"), 0);
+        assert_eq!(title_match("", "Movies"), 0);
+    }
+
+    #[tokio::test]
+    async fn a_guard_on_windows_that_cannot_be_told_apart_dispatches_nothing() {
+        let mut twins = windows();
+        let mut twin = twins["windows"][0].clone();
+        twin["window_id"] = json!(8);
+        twins["windows"].as_array_mut().unwrap().push(twin);
+        let fake = Fake::default()
+            .always("list_windows", twins)
+            .always(
+                "get_window_state",
+                json!({"elements": [
+                    frame_el(0, "Main"), child_el(1, 0, "Blocking"),
+                    frame_el(2, "Main"), child_el(3, 2, "Blocking"),
+                ], "accessibility_window_scoped": false}),
+            )
+            .always("press_key", json!({"action": {"effect": "confirmed"}}));
+        let receipts = Receipts::default();
+        let window = json!({"kind": "window", "id": 7});
+        let blocking = json!({"domain": "desktop", "kind": "hidden", "options": {},
+            "target": {"scope": window, "path": [{"kind": "find", "name": "Blocking"}]}});
+        let args = json!({"target": {"scope": window, "path": []}, "chord": "Enter",
+                          "when": blocking, "timeout": 0});
+        let error = run(&fake, &receipts, "chat", "press", args.clone())
+            .await
+            .unwrap_err();
+        assert!(error.starts_with("RuntimeError: "), "{error}");
+        assert!(error.contains("cannot be told apart"), "{error}");
+        // A row lookup finds no table there, which proves nothing either.
+        let mut by_row = args;
+        by_row["when"]["target"]["path"] = json!([{"kind": "row", "key": {"ID": "1"}}]);
+        let error = run(&fake, &receipts, "chat", "press", by_row)
+            .await
+            .unwrap_err();
+        assert!(error.starts_with("RuntimeError: "), "{error}");
+        assert!(fake.calls("press_key").is_empty());
+
+        // Reads cannot answer from it either.
+        let query =
+            json!({"target": {"scope": window, "path": [{"kind": "find", "name": "Blocking"}]}});
+        for op in ["exists", "count", "all"] {
+            let error = run(&fake, &receipts, "chat", op, query.clone())
+                .await
+                .unwrap_err();
+            assert!(error.contains("cannot be told apart"), "{op}: {error}");
+        }
+        let changes = json!({"spec": {"domain": "desktop", "kind": "changes", "options": {},
+                                      "target": {"scope": window, "path": []}}});
+        let error = run(&fake, &receipts, "chat", "observe", changes)
+            .await
+            .unwrap_err();
+        assert!(error.contains("cannot be told apart"), "{error}");
+    }
+
+    #[tokio::test]
+    async fn a_locator_never_reaches_another_window_of_the_same_app() {
+        let target = json!({
+            "window_id": 7, "pid": 42, "app_name": "Sheets", "title": "Main",
+            "bounds": {"x": 0, "y": 0, "width": 800, "height": 600}, "is_on_screen": true,
+            "z_index": 2,
+        });
+        let mut other = target.clone();
+        other["window_id"] = json!(8);
+        other["title"] = json!("Chat");
+        other["z_index"] = json!(1);
+        let fake = Fake::default()
+            .always("list_windows", json!({"windows": [target, other]}))
+            .always(
+                "get_window_state",
+                json!({"elements": [frame_el(0, "Chat"), child_el(1, 0, "Stop")],
+                       "accessibility_window_scoped": false}),
+            )
+            .always("click", json!({"action": {"effect": "confirmed"}}));
+        let receipts = Receipts::default();
+        let args = json!({
+            "target": {"scope": {"kind": "window", "app": "Sheets", "title": "Main"},
+                       "path": [{"kind": "find", "role": "button", "name": "Stop"}]},
+            "timeout": 0,
+        });
+        let error = run(&fake, &receipts, "chat", "click", args)
+            .await
+            .unwrap_err();
+        assert!(error.starts_with("LookupError: "), "{error}");
+        assert!(fake.calls("click").is_empty());
+    }
+
+    #[test]
+    fn snapshot_limits_buy_walk_time() {
+        assert_eq!(
+            snapshot_budget(None, None).unwrap(),
+            (MAX_ELEMENTS, WALK_TIMEOUT_MS)
+        );
+        assert_eq!(
+            snapshot_budget(Some(100), None).unwrap(),
+            (MAX_ELEMENTS, WALK_TIMEOUT_MS)
+        );
+        assert_eq!(
+            snapshot_budget(Some(10_000), None).unwrap(),
+            (10_000, 50_000)
+        );
+        assert_eq!(
+            snapshot_budget(Some(100_000), None).unwrap(),
+            (SNAPSHOT_MAX_ELEMENTS, SNAPSHOT_MAX_WALK_MS)
+        );
+        assert_eq!(
+            snapshot_budget(None, Some(20.0)).unwrap(),
+            (MAX_ELEMENTS, 20_000)
+        );
+        // Wrapping multiplication would make this 4 ms.
+        assert_eq!(
+            snapshot_budget(Some((u64::MAX / 5 + 1) as usize), None).unwrap(),
+            (SNAPSHOT_MAX_ELEMENTS, SNAPSHOT_MAX_WALK_MS)
+        );
+        assert_eq!(
+            snapshot_budget(None, Some(1e300)).unwrap(),
+            (MAX_ELEMENTS, SNAPSHOT_MAX_WALK_MS)
+        );
+        assert!(snapshot_budget(None, Some(0.0))
+            .unwrap_err()
+            .starts_with("ValueError: "));
+        assert!(snapshot_budget(None, Some(f64::NAN)).is_err());
+    }
+
+    #[tokio::test]
+    async fn snapshot_asks_the_driver_for_the_requested_budget() {
+        let fake = Fake::default().always("list_windows", windows()).always(
+            "get_window_state",
+            json!({"elements": [frame_el(0, "Main")]}),
+        );
+        let receipts = Receipts::default();
+        let args = json!({"target": win_locator(json!([])), "limit": 10_000});
+        run(&fake, &receipts, "chat", "snapshot", args)
+            .await
+            .unwrap();
+        let reads = fake.calls("get_window_state");
+        assert_eq!(reads[0]["max_elements"], 10_000);
+        assert_eq!(reads[0]["timeout_ms"], 50_000);
+    }
+
+    #[tokio::test]
+    async fn a_tree_view_without_a_table_object_reads_as_a_table() {
+        let cell = |i: u64, text: &str, x: f64, y: f64| {
+            json!({"element_index": i, "parent_index": 1, "role": "table cell", "label": text,
+                   "element_token": format!("c{i}"), "frame": {"x": x, "y": y, "w": 50, "h": 20}})
+        };
+        let state = json!({"elements": [
+            frame_el(0, "Main"),
+            {"element_index": 1, "parent_index": 0, "role": "scroll pane"},
+            {"element_index": 2, "parent_index": 1, "role": "table column header", "label": "ID",
+             "frame": {"x": 0, "y": 0, "w": 50, "h": 20}},
+            {"element_index": 3, "parent_index": 1, "role": "table column header", "label": "State",
+             "frame": {"x": 50, "y": 0, "w": 50, "h": 20}},
+            cell(4, "101", 0.0, 20.0), cell(5, "Failed", 50.0, 20.0),
+            cell(6, "102", 0.0, 40.0), cell(7, "Passed", 50.0, 40.0),
+        ], "elements_complete": true});
+        let fake = Fake::default()
+            .always("list_windows", windows())
+            .always("get_window_state", state);
+        let receipts = Receipts::default();
+        let args = json!({
+            "target": win_locator(json!([{"kind": "find", "role": "table"}])), "key": "ID",
+        });
+        let rows = run(&fake, &receipts, "chat", "rows", args).await.unwrap();
+        assert_eq!(
+            rows,
+            json!([{"ID": "101", "State": "Failed"}, {"ID": "102", "State": "Passed"}])
+        );
+    }
+
+    #[test]
+    fn a_header_row_is_not_a_data_row() {
+        let state = json!({"elements": [
+            {"element_index": 0, "role": "table", "label": "Runs"},
+            {"element_index": 1, "parent_index": 0, "role": "table row", "label": "\u{fffc}\u{fffc}"},
+            {"element_index": 2, "parent_index": 1, "role": "column header", "label": "ID"},
+            {"element_index": 3, "parent_index": 1, "role": "column header", "label": "State"},
+            {"element_index": 4, "parent_index": 0, "role": "table row"},
+            {"element_index": 5, "parent_index": 4, "role": "table cell", "label": "101"},
+            {"element_index": 6, "parent_index": 4, "role": "table cell", "label": "Failed"},
+        ]});
+        let tree = build_tree(Win::default(), state);
+        let model = table_model(&tree, 0);
+        assert_eq!(model.headers, ["ID", "State"]);
+        assert_eq!(model.rows.len(), 1);
+        assert_eq!(model.rows[0].texts, ["101", "Failed"]);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn menu_opens_the_menu_button_of_a_window_without_a_menu_bar() {
+        let frame = frame_el(0, "Main");
+        let button = json!({
+            "element_index": 1, "parent_index": 0, "role": "toggle button", "label": "Main Menu",
+            "element_token": "menu", "frame": shown(700.0, 5.0),
+        });
+        let item = json!({
+            "element_index": 2, "parent_index": 0, "role": "push button",
+            "label": "Save As\u{2026}", "element_token": "save", "frame": shown(600.0, 60.0),
+        });
+        let refused = json!({"action": {"effect": "refused",
+            "error": {"code": "menu_path_unavailable", "hint": "segment 0 was not found"}}});
+        // The page already shows a "Save As..." button; the popover adds its own item.
+        let page_button = json!({
+            "element_index": 3, "parent_index": 0, "role": "push button",
+            "label": "Save As...", "element_token": "page", "frame": shown(100.0, 400.0),
+        });
+        let closed = json!({"elements": [frame.clone(), button.clone(), page_button.clone()]});
+        let fake = Fake::default()
+            .always("list_windows", windows())
+            .on("get_window_state", Ok(closed.clone()))
+            .on("get_window_state", Ok(closed.clone()))
+            .always(
+                "get_window_state",
+                json!({"elements": [frame.clone(), button.clone(), page_button.clone(), item]}),
+            )
+            .always("invoke_menu", refused.clone())
+            .always("click", json!({"action": {"effect": "confirmed"}}));
+        let receipts = Receipts::default();
+        let args = json!({"target": win_locator(json!([])), "path": ["Save As..."], "timeout": 1});
+        let result = run(&fake, &receipts, "chat", "menu", args.clone())
+            .await
+            .unwrap();
+        let pressed: Vec<Value> = fake
+            .calls("click")
+            .iter()
+            .map(|c| c["element_token"].clone())
+            .collect();
+        assert_eq!(pressed, [json!("menu"), json!("save")]);
+        assert!(
+            result["warning"]
+                .as_str()
+                .is_some_and(|w| w.contains("no menu bar")),
+            "{result}"
+        );
+
+        // When the menu shows no new item, the control that was already there is not pressed,
+        // even after it moved or its window's frame was renamed.
+        let mut moved = page_button.clone();
+        moved["frame"] = shown(100.0, 420.0);
+        let opened = json!({"elements": [frame.clone(), button.clone(), moved]});
+        let renamed =
+            json!({"elements": [frame_el(0, "Main *"), button.clone(), page_button.clone()]});
+        let mut shifted = page_button.clone();
+        shifted["frame"] = shown(100.0, 420.0);
+        let renamed_and_moved =
+            json!({"elements": [frame_el(0, "Main *"), button.clone(), shifted]});
+        for after in [closed.clone(), opened, renamed, renamed_and_moved] {
+            let fake = Fake::default()
+                .always("list_windows", windows())
+                .on("get_window_state", Ok(closed.clone()))
+                .on("get_window_state", Ok(closed.clone()))
+                .always("get_window_state", after)
+                .always("invoke_menu", refused.clone())
+                .always("click", json!({"action": {"effect": "confirmed"}}));
+            let error = run(&fake, &receipts, "chat", "menu", args.clone())
+                .await
+                .unwrap_err();
+            assert!(error.starts_with("LookupError: "), "{error}");
+            let pressed: Vec<Value> = fake
+                .calls("click")
+                .iter()
+                .map(|c| c["element_token"].clone())
+                .collect();
+            assert_eq!(pressed, [json!("menu")]);
+        }
+
+        // A window with a menu bar keeps the menu-bar refusal and presses nothing.
+        let menubar = json!({"element_index": 3, "parent_index": 0, "role": "menu bar"});
+        let fake = Fake::default()
+            .always("list_windows", windows())
+            .always(
+                "get_window_state",
+                json!({"elements": [frame, button, menubar]}),
+            )
+            .always("invoke_menu", refused)
+            .always("click", json!({"action": {"effect": "confirmed"}}));
+        let error = run(&fake, &receipts, "chat", "menu", args)
+            .await
+            .unwrap_err();
+        assert!(error.contains("menu_path_unavailable"), "{error}");
+        assert!(fake.calls("click").is_empty());
+        assert_eq!(receipts.last("chat").unwrap()["effect"], "not_dispatched");
+    }
+
+    /// A driver whose every window read renews the element tokens and retires the earlier ones,
+    /// as Cua's snapshot store does: a click with a token of an older read is refused. Each click
+    /// opens the next level of a "File" > "Export" > "PDF" header-bar menu.
+    #[derive(Default)]
+    struct Retiring {
+        reads: Mutex<u64>,
+        opened: Mutex<usize>,
+        pressed: Mutex<Vec<String>>,
+        input: Mutex<bool>,
+    }
+
+    #[async_trait]
+    impl Driver for Retiring {
+        async fn raw(&self, op: &str, args: Value) -> Result<Value, String> {
+            match op {
+                "list_windows" => Ok(windows()),
+                "invoke_menu" => Ok(json!({"action": {"effect": "refused",
+                    "error": {"code": "menu_path_unavailable", "hint": "no menu bar"}}})),
+                "get_window_state" => {
+                    let mut reads = self.reads.lock().unwrap();
+                    *reads += 1;
+                    let opened = *self.opened.lock().unwrap();
+                    let mut elements = vec![frame_el(0, "Main")];
+                    // (handle, role, label, clicks before it shows); the page has its own "PDF".
+                    for (k, (id, role, label, level)) in [
+                        ("pdf-page", "push button", "PDF", 0),
+                        ("file", "push button", "File", 0),
+                        ("export", "menu item", "Export", 1),
+                        ("pdf-item", "menu item", "PDF", 2),
+                    ]
+                    .into_iter()
+                    .enumerate()
+                    .filter(|(_, (.., level))| *level <= opened)
+                    {
+                        elements.push(json!({
+                            "element_index": k + 1, "parent_index": 0, "role": role,
+                            "label": label, "element_token": format!("{id}@{reads}"),
+                            "frame": shown(10.0 + 100.0 * k as f64, 10.0),
+                        }));
+                    }
+                    Ok(json!({"elements": elements}))
+                }
+                "click" => {
+                    let token = args["element_token"].as_str().unwrap_or_default();
+                    let (id, read) = token.split_once('@').unwrap_or_default();
+                    if read != self.reads.lock().unwrap().to_string() {
+                        return Ok(json!({"action": {"effect": "refused", "error": {
+                            "code": "element_token_stale", "hint": "a later read replaced it"}}}));
+                    }
+                    self.pressed.lock().unwrap().push(id.to_string());
+                    *self.opened.lock().unwrap() += 1;
+                    Ok(json!({"action": {"effect": "confirmed"}}))
+                }
+                other => Err(format!("unsupported_op: {other}")),
+            }
+        }
+
+        async fn hold_input(&self) -> Result<(), String> {
+            *self.input.lock().unwrap() = true;
+            Ok(())
+        }
+
+        fn release_input(&self) -> bool {
+            std::mem::take(&mut *self.input.lock().unwrap())
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_popover_submenu_is_pressed_with_the_handle_of_the_read_that_found_it() {
+        let driver = Retiring::default();
+        let receipts = Receipts::default();
+        let args = json!({
+            "target": win_locator(json!([])), "path": ["File", "Export", "PDF"], "timeout": 1,
+        });
+        run(&driver, &receipts, "chat", "menu", args).await.unwrap();
+        assert_eq!(
+            *driver.pressed.lock().unwrap(),
+            ["file", "export", "pdf-item"]
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_field_without_a_write_route_is_retyped() {
+        let primary = if cfg!(target_os = "macos") {
+            "cmd"
+        } else {
+            "ctrl"
+        };
+        let refused = json!({"action": {"effect": "refused", "error": {
+            "code": "set_value_unavailable",
+            "hint": "no_value_route: cached element exposes neither EditableText nor Value",
+        }}});
+        let confirmed = json!({"action": {"effect": "confirmed"}});
+        let before = form_field("entry", "Name", "Bob", "old");
+        let after = json!({"elements": [form_field("entry", "Name", "Ada", "new")]});
+        let (fake, args) = form_write("field", before.clone(), after);
+        let fake = fake
+            .always("set_value", refused.clone())
+            .always("press_key", confirmed.clone())
+            .always("type_text", confirmed.clone());
+        let receipts = Receipts::default();
+        let result = run(&fake, &receipts, "chat", "set", args.clone())
+            .await
+            .unwrap();
+        assert_eq!(result["effect"], "confirmed");
+        let keys = fake.calls("press_key");
+        assert_eq!(keys.len(), 1);
+        assert_eq!(keys[0]["key"], "a");
+        assert_eq!(keys[0]["modifiers"], json!([primary]));
+        assert_eq!(keys[0]["element_token"], "old");
+        assert_eq!(keys[0]["delivery_mode"], "foreground");
+        let typed = fake.calls("type_text");
+        assert_eq!(typed.len(), 1);
+        assert_eq!(typed[0]["text"], "Ada");
+        assert_eq!(typed[0]["element_token"], "old");
+        assert_eq!(typed[0]["delivery_mode"], "foreground");
+
+        let cleared = json!({"elements": [form_field("entry", "Name", "", "new")]});
+        let (fake, mut clear) = form_write("field", before.clone(), cleared);
+        clear.as_object_mut().unwrap().remove("value");
+        let fake = fake
+            .always("set_value", refused.clone())
+            .always("press_key", confirmed.clone());
+        run(&fake, &receipts, "chat", "clear", clear).await.unwrap();
+        let keys: Vec<Value> = fake
+            .calls("press_key")
+            .iter()
+            .map(|k| k["key"].clone())
+            .collect();
+        assert_eq!(keys, [json!("a"), json!("backspace")]);
+
+        let (fake, mut background) = form_write("field", before, json!({"elements": []}));
+        background["delivery"] = json!("background");
+        let fake = fake
+            .always("set_value", refused.clone())
+            .always("press_key", confirmed.clone());
+        let error = run(&fake, &receipts, "chat", "set", background)
+            .await
+            .unwrap_err();
+        assert!(error.contains("set_value_unavailable"), "{error}");
+        assert!(fake.calls("press_key").is_empty());
+        assert_eq!(receipts.last("chat").unwrap()["effect"], "not_dispatched");
+
+        // Select-all and typing are for text fields: a slider or a grid cell keeps the refusal.
+        for role in ["slider", "table cell"] {
+            let cell = form_field(role, "Name", "1", "old");
+            let (fake, mut args) = form_write(
+                if role == "slider" { "slider" } else { "cell" },
+                cell,
+                json!({"elements": []}),
+            );
+            args["value"] = json!("2");
+            let fake = fake
+                .always("set_value", refused.clone())
+                .always("press_key", confirmed.clone())
+                .always("type_text", confirmed.clone());
+            let error = run(&fake, &receipts, "chat", "set", args)
+                .await
+                .unwrap_err();
+            assert!(error.contains("set_value_unavailable"), "{role}: {error}");
+            assert!(fake.calls("press_key").is_empty(), "{role}");
+            assert!(fake.calls("type_text").is_empty(), "{role}");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_middle_click_at_a_point_takes_the_real_pointer() {
+        let point = json!({"scope": {"kind": "point", "x": 50, "y": 40, "frame": {
+            "space": "window", "capture_id": "cap1", "scale": 1.0, "offset": {"x": 0, "y": 0},
+            "window": {"pid": 42, "id": 7,
+                       "bounds": {"x": 0, "y": 0, "width": 800, "height": 600}},
+        }}, "path": []});
+        let fake = Fake::default()
+            .always("list_windows", windows())
+            .always("click", json!({"action": {"effect": "confirmed"}}));
+        let receipts = Receipts::default();
+        let click = |button: &str, delivery: &str| json!({"target": point.clone(), "button": button, "delivery": delivery});
+        let error = run(
+            &fake,
+            &receipts,
+            "chat",
+            "click",
+            click("middle", "background"),
+        )
+        .await
+        .unwrap_err();
+        assert!(error.starts_with("ValueError: "), "{error}");
+        assert!(fake.calls("click").is_empty());
+        for (button, delivery) in [("middle", "auto"), ("right", "background")] {
+            run(&fake, &receipts, "chat", "click", click(button, delivery))
+                .await
+                .unwrap();
+        }
+        let sent: Vec<(Value, Value)> = fake
+            .calls("click")
+            .iter()
+            .map(|c| (c["button"].clone(), c["delivery_mode"].clone()))
+            .collect();
+        assert_eq!(
+            sent,
+            [
+                (json!("middle"), json!("foreground")),
+                (json!("right"), json!("background"))
+            ]
+        );
+    }
+
+    #[tokio::test]
+    async fn a_spent_capture_is_clicked_at_its_screen_point_only_if_nothing_moved_or_covers_it() {
+        let point = json!({"scope": {"kind": "point", "x": 50, "y": 40, "frame": {
+            "space": "window", "capture_id": "cap1", "scale": 2.0, "offset": {"x": 10, "y": 0},
+            "window": {"pid": 42, "id": 7,
+                       "bounds": {"x": 100, "y": 200, "width": 800, "height": 600}},
+        }}, "path": []});
+        let spent = json!({"action": {"effect": "refused",
+            "error": {"code": "capture_not_found", "hint": "capture id is unknown"}}});
+        let mut placed = windows();
+        placed["windows"][0]["bounds"] = json!({"x": 100, "y": 200, "width": 800, "height": 600});
+        let fake = Fake::default()
+            .always("list_windows", placed.clone())
+            .on("click", Ok(spent.clone()))
+            .always("click", json!({"action": {"effect": "confirmed"}}));
+        let receipts = Receipts::default();
+        let result = run(&fake, &receipts, "chat", "click", json!({"target": point}))
+            .await
+            .unwrap();
+        let clicks = fake.calls("click");
+        assert_eq!(clicks.len(), 2);
+        assert_eq!(clicks[0]["capture_id"], "cap1");
+        assert_eq!(clicks[1]["target"]["kind"], "desktop");
+        assert_eq!(clicks[1]["x"].as_f64(), Some(220.0));
+        assert_eq!(clicks[1]["y"].as_f64(), Some(280.0));
+        assert_eq!(clicks[1]["delivery_mode"], "foreground");
+        assert!(clicks[1].get("capture_id").is_none());
+        assert!(
+            result["warning"]
+                .as_str()
+                .is_some_and(|w| w.contains("admits one click")),
+            "{result}"
+        );
+
+        let mut moved = placed.clone();
+        moved["windows"][0]["bounds"]["x"] = json!(150);
+        let mut covered = placed.clone();
+        covered["windows"].as_array_mut().unwrap().push(json!({
+            "window_id": 9, "pid": 50, "app_name": "Other", "title": "Cover",
+            "bounds": {"x": 200, "y": 250, "width": 100, "height": 100},
+            "is_on_screen": true, "z_index": 2,
+        }));
+        let mut minimized = placed.clone();
+        minimized["windows"][0]["minimized"] = json!(true);
+        let mut hidden = placed.clone();
+        hidden["windows"][0]["is_on_screen"] = json!(false);
+        for (windows_now, class) in [
+            (moved, "LookupError: "),
+            (covered, "RuntimeError: "),
+            (minimized, "LookupError: "),
+            (hidden, "LookupError: "),
+        ] {
+            let fake = Fake::default()
+                .always("list_windows", windows_now)
+                .on("click", Ok(spent.clone()))
+                .always("click", json!({"action": {"effect": "confirmed"}}));
+            let error = run(&fake, &receipts, "chat", "click", json!({"target": point}))
+                .await
+                .unwrap_err();
+            assert!(error.starts_with(class), "{error}");
+            assert_eq!(fake.calls("click").len(), 1);
+            assert_eq!(receipts.last("chat").unwrap()["effect"], "not_dispatched");
+        }
+
+        // A background request never turns into a real pointer click.
+        let fake = Fake::default()
+            .always("list_windows", placed)
+            .on("click", Ok(spent))
+            .always("click", json!({"action": {"effect": "confirmed"}}));
+        let background = json!({"target": point, "delivery": "background"});
+        let error = run(&fake, &receipts, "chat", "click", background)
+            .await
+            .unwrap_err();
+        assert!(error.contains("capture"), "{error}");
+        let clicks = fake.calls("click");
+        assert_eq!(clicks.len(), 1);
+        assert_eq!(clicks[0]["delivery_mode"], "background");
+        assert_eq!(receipts.last("chat").unwrap()["effect"], "not_dispatched");
+    }
+
+    #[test]
+    fn errors_speak_the_python_api() {
+        let error = map_raw_error("press_key", "Unknown key: nope");
+        assert!(
+            error.starts_with("ValueError: press: Unknown key"),
+            "{error}"
+        );
+        assert_eq!(failure_state("Unknown key: nope"), "not_dispatched");
+        let error = map_raw_error(
+            "click",
+            "refused: retry with delivery_mode:\"foreground\"; Cua Driver will activate it",
+        );
+        assert!(
+            error.contains("delivery=\"foreground\"") && error.contains("the desktop driver"),
+            "{error}"
+        );
+        assert!(!error.contains("delivery_mode"), "{error}");
+        assert_eq!(
+            failure_state("set_value_unavailable: no route"),
+            "not_dispatched"
+        );
+        assert_eq!(
+            failure_state("menu_path_unavailable: segment 0"),
+            "not_dispatched"
+        );
     }
 }

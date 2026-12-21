@@ -606,6 +606,11 @@ fn build_element_entry(
     if let Some(selected) = n.selected {
         entry["selected"] = json!(selected);
     }
+    // The walk records an unreadable state set as unfocused; `enabled` comes
+    // from the same set, so focus is reported only when it was read.
+    if let (Some(focused), Some(_)) = (n.focused, n.enabled) {
+        entry["focused"] = json!(focused);
+    }
     let actions: Vec<String> = n
         .actions
         .iter()
@@ -1227,6 +1232,9 @@ impl Tool for GetWindowStateTool {
                         structured["frame_suppressed_reason"] = json!(reason);
                     }
                     structured["walk_elapsed_ms"] = json!(tr.elapsed_ms as u64);
+                    // False: the walk spans every window the application publishes,
+                    // which X11 still binds to this window's element tokens.
+                    structured["accessibility_window_scoped"] = json!(tr.window_scoped);
                     structured["timeout_ms"] = json!(timeout_ms);
                     structured["tree_markdown"] = json!(tr.tree_markdown);
 
@@ -1666,6 +1674,24 @@ mod get_window_state_actions_tests {
         ]);
         let entry = build_element_entry(&n, None, None).unwrap();
         assert_eq!(entry["actions"], json!(["Press", "Open"]));
+    }
+
+    #[test]
+    fn element_entry_reports_focus_only_from_a_state_set() {
+        let mut n = node(Vec::new());
+        n.focused = Some(true);
+        assert_eq!(
+            build_element_entry(&n, None, None).unwrap()["focused"],
+            true
+        );
+        n.focused = Some(false);
+        assert_eq!(
+            build_element_entry(&n, None, None).unwrap()["focused"],
+            false
+        );
+        n.enabled = None;
+        let entry = build_element_entry(&n, None, None).unwrap();
+        assert!(entry.get("focused").is_none());
     }
 }
 

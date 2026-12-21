@@ -352,6 +352,16 @@ fn saved_value_notes(moved: &serde_json::Value) -> String {
     }
     text
 }
+/// Whether an uncaught exception is Monty's exhausted execution budget. Monty raises it as an
+/// uncatchable `TimeoutError` named after the budget ("feed time limit exceeded: ..."); any other
+/// `TimeoutError` is the script's own (an awaited operation that timed out and was not caught)
+/// and keeps its class, its traceback and the session.
+fn is_time_limit(exc_type: ExcType, message: Option<&str>) -> bool {
+    exc_type == ExcType::TimeoutError
+        && message.is_some_and(|m| {
+            m.starts_with("feed time limit exceeded") || m.starts_with("turn time limit exceeded")
+        })
+}
 /// One `# @help <header>` entry of a namespace file: the comment lines that follow it, with
 /// `#` and one space removed, until a line that is not a comment.
 struct HelpEntry {
@@ -427,13 +437,15 @@ fn facade_help_in(help: &[Vec<HelpEntry>; 3], active: &[&str], query: &str) -> O
     let entries = &help[index];
     let entry = entries.iter().find(|entry| entry.key == name);
     if signature {
-        return entry.map(|entry| {
-            if entry.key == root {
-                entry.body.lines().next().unwrap_or(root).to_string()
-            } else {
-                entry.header.clone()
-            }
-        });
+        return entry
+            .map(|entry| {
+                if entry.key == root {
+                    entry.body.lines().next().unwrap_or(root).to_string()
+                } else {
+                    entry.header.clone()
+                }
+            })
+            .or_else(|| described_under(entries, root, name));
     }
     // Direct members by header; deeper ones are counted under their group.
     struct Member {
@@ -466,7 +478,7 @@ fn facade_help_in(help: &[Vec<HelpEntry>; 3], active: &[&str], query: &str) -> O
         Some(entry) if entry.body.is_empty() => entry.header.clone(),
         Some(entry) => format!("{}\n{}", entry.header, entry.body),
         None if name == root => format!("{root} is a built-in namespace of this session."),
-        None if members.is_empty() => return None,
+        None if members.is_empty() => return described_under(entries, root, name),
         None => String::new(),
     };
     if !members.is_empty() {
@@ -487,6 +499,130 @@ fn facade_help_in(help: &[Vec<HelpEntry>; 3], active: &[&str], query: &str) -> O
         }
     }
     Some(text)
+}
+fn help_texts(entry: &HelpEntry) -> [&str; 2] {
+    [entry.header.as_str(), entry.body.as_str()]
+}
+fn is_ident(c: char) -> bool {
+    c.is_ascii_alphanumeric() || c == '_'
+}
+/// Every call in `text` as (receiver, method): `desktop.mouse.move(` is ("desktop.mouse",
+/// "move"); a bare `first(` or a chained `.first(` has the receiver "".
+fn calls_in(text: &str) -> impl Iterator<Item = (&str, &str)> {
+    text.match_indices('(').filter_map(move |(at, _)| {
+        let before = &text[..at];
+        let start = before
+            .rfind(|c: char| !is_ident(c) && c != '.')
+            .map_or(0, |i| i + 1);
+        let path = &before[start..];
+        let (receiver, method) = path.rsplit_once('.').unwrap_or(("", path));
+        let named = method.starts_with(|c: char| c.is_ascii_alphabetic() || c == '_');
+        named.then_some((receiver, method))
+    })
+}
+/// The names the docs give values of `group`: the group's own name and every variable assigned
+/// from a call of it (`view = await w.snapshot()`).
+fn receiver_names(entries: &[HelpEntry], group: &str) -> Vec<String> {
+    let mut names = vec![group.to_string()];
+    for entry in entries {
+        for text in help_texts(entry) {
+            for (at, _) in text.match_indices(" = ") {
+                let name = text[..at]
+                    .rsplit(|c: char| !is_ident(c))
+                    .next()
+                    .unwrap_or("");
+                let first = calls_in(&text[at + 3..]).next();
+                if !name.is_empty() && first.is_some_and(|(_, method)| method == group) {
+                    names.push(name.to_string());
+                }
+            }
+        }
+    }
+    names
+}
+/// Help for a member documented inside another entry instead of under its own header. A member
+/// of a group is looked up in the group's own entry (`frame.ask(...)` in `desktop.frame`). A
+/// member of the namespace is looked up in its direct entries, called bare or through the
+/// namespace (`first()` in `nth`, `desktop.resume(...)` in `checkpoint`), except bare calls in
+/// the entry of an object the docs call methods on (`up()` in `desktop.mouse` is
+/// `desktop.mouse.up`), and in the overview last.
+fn described_under(entries: &[HelpEntry], root: &str, name: &str) -> Option<String> {
+    let (parent, leaf) = name.rsplit_once('.')?;
+    let calls = |entry: &HelpEntry, receiver: &dyn Fn(&str) -> bool| {
+        help_texts(entry)
+            .into_iter()
+            .any(|text| calls_in(text).any(|(r, method)| method == leaf && receiver(r)))
+    };
+    let entry = if parent != root {
+        // The docs call a group's values by its name or by a variable they assign from it
+        // (`view = await w.snapshot()`); a group nothing is called on has no members.
+        let group = parent.rsplit('.').next().unwrap_or(parent);
+        let names = receiver_names(entries, group);
+        let named = |r: &str| {
+            r.rsplit('.')
+                .next()
+                .is_some_and(|last| names.iter().any(|n| n.eq_ignore_ascii_case(last)))
+        };
+        // An object: something the docs call methods on, or what its own entry returns
+        // (`desktop.point(x, y) -> Point` lists `click()` among its methods).
+        let returns_object = entries.iter().any(|entry| {
+            entry.key == parent
+                && entry.header.rsplit_once("->").is_some_and(|(_, ret)| {
+                    ret.trim().starts_with(|c: char| c.is_ascii_uppercase())
+                })
+        });
+        let object = returns_object
+            || entries.iter().any(|entry| {
+                help_texts(entry)
+                    .into_iter()
+                    .any(|text| calls_in(text).any(|(r, _)| named(r)))
+            });
+        if !object {
+            return None;
+        }
+        entries
+            .iter()
+            .find(|entry| entry.key == parent && calls(entry, &|r| r.is_empty() || named(r)))?
+    } else {
+        let child = |entry: &HelpEntry| {
+            entry
+                .key
+                .strip_prefix(root)
+                .and_then(|key| key.strip_prefix('.'))
+                .filter(|key| !key.contains('.'))
+                .map(str::to_string)
+        };
+        let object = |name: &str| {
+            entries.iter().any(|entry| {
+                help_texts(entry)
+                    .into_iter()
+                    .any(|text| calls_in(text).any(|(r, _)| r.rsplit('.').next() == Some(name)))
+            })
+        };
+        let anywhere = |r: &str| r.is_empty() || r == root;
+        let explicit = |r: &str| r == root;
+        entries
+            .iter()
+            .filter_map(|entry| child(entry).map(|name| (entry, name)))
+            .find(|(entry, name)| calls(entry, if object(name) { &explicit } else { &anywhere }))
+            .map(|(entry, _)| entry)
+            .or_else(|| {
+                entries
+                    .iter()
+                    .find(|entry| entry.key == root && calls(entry, &anywhere))
+            })?
+    };
+    let text = if entry.key == root {
+        entry.body.clone()
+    } else if entry.body.is_empty() {
+        entry.header.clone()
+    } else {
+        format!("{}\n{}", entry.header, entry.body)
+    };
+    Some(format!(
+        "{name} has no entry of its own; help('{}') describes it:\n{text}",
+        entry.key
+    ))
 }
 pub struct Kernel {
     strict_completion: bool,
@@ -886,7 +1022,7 @@ impl Kernel {
                             kind: LimitKind::Output,
                             message,
                         }
-                    } else if e.error.exc_type() == ExcType::TimeoutError {
+                    } else if is_time_limit(e.error.exc_type(), e.error.message()) {
                         KernelEvent::LimitExceeded {
                             run_id: run_id.into(),
                             kind: LimitKind::Compute,
@@ -2264,6 +2400,134 @@ def _rf_browser_root():
     }
 
     #[test]
+    fn a_timeout_the_script_did_not_catch_is_not_a_compute_limit() {
+        let mut kernel = test_kernel(&TEST_SOURCES);
+        let mut io = TestIo::new(|_, _| HostResult::Err {
+            exc_type: "TimeoutError".into(),
+            message: "until= did not hold within 3.0s".into(),
+        });
+        let (exc_type, message) = raised(run(
+            &mut kernel,
+            &mut io,
+            "kept = 1\nawait chrome(request={})",
+            vec![host("chrome")],
+        ));
+        assert_eq!(exc_type, "TimeoutError");
+        assert!(message.contains("until= did not hold"), "{message}");
+        let (exc_type, _) = raised(run(
+            &mut kernel,
+            &mut io,
+            "raise TimeoutError('slow')",
+            vec![],
+        ));
+        assert_eq!(exc_type, "TimeoutError");
+        assert!(variables(&mut kernel, &mut io)
+            .iter()
+            .any(|(name, _)| name == "kept"));
+
+        io.events.clear();
+        kernel
+            .handle(
+                KernelCommand::Feed {
+                    run_id: "run".into(),
+                    code: "while True:\n    pass".into(),
+                    globals: vec![],
+                    limits: RunLimits {
+                        max_compute_ms: 50,
+                        ..RunLimits::default()
+                    },
+                },
+                &mut io,
+            )
+            .unwrap();
+        assert!(
+            io.events.iter().any(|event| matches!(
+                event,
+                KernelEvent::LimitExceeded {
+                    kind: LimitKind::Compute,
+                    ..
+                }
+            )),
+            "{:?}",
+            io.events
+        );
+        assert!(is_time_limit(
+            ExcType::TimeoutError,
+            Some("turn time limit exceeded: 2s > 1s")
+        ));
+        assert!(!is_time_limit(ExcType::TimeoutError, None));
+        assert!(!is_time_limit(
+            ExcType::MemoryError,
+            Some("feed time limit exceeded: 2s > 1s")
+        ));
+    }
+
+    #[test]
+    fn members_documented_inside_another_entry_point_there() {
+        let help: [Vec<HelpEntry>; 3] = [
+            help_entries(
+                "# @help browser\n# Pages; see open().\n# @help browser.open(url) -> Page\n# Opens a tab; reopen(url) reuses one.\n# @help browser.frame\n# frame.ask(question) asks a model.\n",
+            ),
+            Vec::new(),
+            Vec::new(),
+        ];
+        let all = ["browser", "desktop", "feeds"];
+        let reopen = facade_help_in(&help, &all, "browser.reopen").unwrap();
+        assert!(
+            reopen.starts_with("browser.reopen has no entry of its own; help('browser.open')"),
+            "{reopen}"
+        );
+        assert!(reopen.contains("reuses one"), "{reopen}");
+        let ask = facade_help_in(&help, &all, "browser.frame.ask?").unwrap();
+        assert!(ask.contains("help('browser.frame')"), "{ask}");
+        // `open(` is not a call of `pen()`.
+        assert_eq!(facade_help_in(&help, &all, "browser.pen"), None);
+        assert_eq!(facade_help_in(&help, &all, "browser.missing"), None);
+
+        let help = embedded_help();
+        for name in [
+            "desktop.resume",
+            "desktop.receipt",
+            "desktop.all_of",
+            "desktop.not_",
+            "desktop.display",
+            "desktop.kill",
+            "desktop.minimize",
+            "desktop.resize",
+            "desktop.first",
+            "desktop.closed",
+            "desktop.visible",
+            "desktop.frame.ask",
+            "desktop.mouse.down",
+            "desktop.snapshot.find_all",
+            "desktop.point.double_click",
+        ] {
+            assert!(facade_help_in(help, &all, name).is_some(), "{name}");
+        }
+        // Methods of other objects, a group's non-member and a missing group are not described.
+        for name in [
+            "desktop.llm",
+            "desktop.up",
+            "desktop.down",
+            "desktop.next",
+            "desktop.write",
+            "desktop.show",
+            "desktop.dict",
+            "desktop.frame.button",
+            "desktop.frame.capture",
+            "desktop.frame.llm",
+            "desktop.keyboard.status",
+            "desktop.click.click",
+            "desktop.bogus.click",
+        ] {
+            assert_eq!(facade_help_in(help, &all, name), None, "{name}");
+        }
+        let table = facade_help_in(help, &all, "desktop.table").unwrap();
+        assert!(table.starts_with("desktop.table(name=None"), "{table}");
+        assert!(table.contains("table.rows(columns="), "{table}");
+    }
+
+    #[test]
     fn facade_help_answers_only_offered_roots() {
         let help: [Vec<HelpEntry>; 3] = [
             help_entries("# @help browser\n# Pages as objects.\n# More.\n# @help browser.open(url) -> Page\n# Opens a tab.\n# @help browser.network.requests(pattern) -> list\n# Lists requests.\n"),
@@ -2740,6 +3004,94 @@ except KeyError:
         assert_eq!(
             io.started[0].1,
             json!({"mime": "image/png", "data": "iVBORw=="})
+        );
+    }
+
+    #[test]
+    fn records_read_like_dicts() {
+        let mut kernel = test_kernel(&TEST_SOURCES);
+        let mut io = TestIo::quiet();
+        let code = r#"r = _rf_record({"case": "done", "keys": 3, "value": {"n": 1}})
+page = _rf_record({"items": [1, 2], "next": None})
+bare = _rf_record({"a": 1})
+values = r.values()
+[r.keys(), values[0], values[1], values[2].n, [k for k, _ in r.items()], dict(bare.items()), r["keys"], page.items]"#;
+        let result = run(&mut kernel, &mut io, code, with_hosts(&["feeds"]));
+        assert_eq!(
+            value(result),
+            json!([
+                ["case", "keys", "value"], "done", 3, 1, ["case", "keys", "value"], {"a": 1}, 3,
+                [1, 2]
+            ])
+        );
+    }
+
+    #[test]
+    fn embedded_desktop_root_watch_subscribes_to_desktop_wide_sources() {
+        let mut kernel = test_kernel(&EMBEDDED_FACADES);
+        let mut io = TestIo::new(|function, kwargs| {
+            assert_eq!(function, "_refact_feeds", "{kwargs}");
+            assert_eq!(kwargs["op"], "subscribe");
+            HostResult::Ok(json!({"id": "feed-1", "state": "live"}))
+        });
+        let code = r#"for events in [[], ["window_opened"], ["focus"], ["dialog"], ["image"]]:
+    await desktop.watch(*events)
+await desktop.active().watch("value", "focus")
+refused = []
+for event in ["value", "appears", "disappears"]:
+    try:
+        await desktop.watch(event)
+    except ValueError:
+        refused.append(event)
+refused"#;
+        assert_eq!(
+            value(run(
+                &mut kernel,
+                &mut io,
+                code,
+                with_hosts(&["desktop", "feeds"])
+            )),
+            json!(["value", "appears", "disappears"])
+        );
+        let shapes: Vec<Vec<Value>> = io
+            .started
+            .iter()
+            .map(|(_, kwargs)| {
+                let args = &kwargs["args"];
+                assert_eq!(
+                    (&args["scope"], &args["chat"], &args["model"]),
+                    (&json!("run"), &json!("off"), &json!("off"))
+                );
+                args["sources"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .map(|source| {
+                        let target = &source["target"];
+                        json!([
+                            source["kind"],
+                            target["scope"]["kind"],
+                            target["path"].as_array().map_or(0, Vec::len),
+                            source["options"]["focus"],
+                        ])
+                    })
+                    .collect()
+            })
+            .collect();
+        assert_eq!(
+            shapes,
+            [
+                vec![json!(["changes", "windows", 0, null])],
+                vec![json!(["changes", "windows", 0, null])],
+                vec![json!(["changes", "active", 0, true])],
+                vec![json!(["appears", "active", 1, null])],
+                vec![json!(["image", "screen", 0, null])],
+                // A window's own "value" watch is its content, apart from the focus.
+                vec![
+                    json!(["changes", "active", 0, null]),
+                    json!(["changes", "active", 0, true])
+                ],
+            ]
         );
     }
 

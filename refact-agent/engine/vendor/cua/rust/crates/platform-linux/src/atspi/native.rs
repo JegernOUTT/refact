@@ -1306,6 +1306,79 @@ fn settled_frame_match(
     }
 }
 
+/// Integer device scales at which a toolkit reports AT-SPI extents in logical
+/// pixels while its X11 windows are in device pixels: GTK 3 under GDK_SCALE
+/// or GNOME's scaling factor, Qt 5 under QT_SCALE_FACTOR.
+const FRAME_DIP_SCALES: [u32; 2] = [2, 3];
+
+/// `window` in the logical pixels of device scale `scale`.
+fn window_in_dips(window: &crate::x11::WindowInfo, scale: u32) -> crate::x11::WindowInfo {
+    let dips = |value: f64| (value / f64::from(scale)).round();
+    crate::x11::WindowInfo {
+        x: dips(f64::from(window.x)) as i32,
+        y: dips(f64::from(window.y)) as i32,
+        width: dips(f64::from(window.width)) as u32,
+        height: dips(f64::from(window.height)) as u32,
+        ..window.clone()
+    }
+}
+
+/// The scale in whose units the frames describe `window`. 1 when a frame lies
+/// within [`FRAME_MATCH_TOLERANCE_PX`] of the device pixels of `window` or of
+/// any other window of the process (`others`): such a frame shows that the
+/// toolkit reports device pixels. Otherwise the one scale of
+/// [`FRAME_DIP_SCALES`] at which a frame lies that close to `window` in
+/// logical pixels; frames close at two scales prove neither, and give 1.
+fn frame_scale(
+    candidates: &[FrameExtents],
+    window: &crate::x11::WindowInfo,
+    others: &[crate::x11::WindowInfo],
+) -> u32 {
+    let near = |window: &crate::x11::WindowInfo, scale: u32| {
+        let window = window_in_dips(window, scale);
+        candidates.iter().any(|&(_, extents)| {
+            frame_geometry_distance(extents, &window)
+                .is_some_and(|distance| distance <= FRAME_MATCH_TOLERANCE_PX)
+        })
+    };
+    if near(window, 1) || others.iter().any(|o| o.xid != window.xid && near(o, 1)) {
+        return 1;
+    }
+    let mut scales = FRAME_DIP_SCALES
+        .into_iter()
+        .filter(|&scale| near(window, scale));
+    match (scales.next(), scales.next()) {
+        (Some(scale), None) => scale,
+        _ => 1,
+    }
+}
+
+/// [`settled_frame_match`] in the units of [`frame_scale`]: the window and the
+/// process's other windows are divided by the scale, so the tolerance and the
+/// margin apply in the frames' own units. Whether the window moved while its
+/// frames were read is still decided in device pixels, which division could
+/// round away. Compared in device pixels, logical frames match no window, and
+/// the walk of each window of a multi-window application would hold every
+/// window's controls.
+fn dip_settled_frame_match(
+    candidates: &[FrameExtents],
+    window: &crate::x11::WindowInfo,
+    others: &[crate::x11::WindowInfo],
+    reread: impl FnOnce() -> Option<crate::x11::WindowInfo>,
+) -> Option<usize> {
+    let scale = frame_scale(candidates, window, others);
+    let scaled = window_in_dips(window, scale);
+    let others: Vec<_> = others
+        .iter()
+        .map(|other| window_in_dips(other, scale))
+        .collect();
+    let bounds = |w: &crate::x11::WindowInfo| (w.x, w.y, w.width, w.height);
+    settled_frame_match(candidates, &scaled, &others, || {
+        let now = reread()?;
+        (bounds(&now) == bounds(window)).then(|| scaled.clone())
+    })
+}
+
 #[derive(Debug)]
 struct HyprlandFrame {
     ordinal: usize,
@@ -1914,7 +1987,7 @@ async fn resolve_window_frame(
             candidates.push((ordinal, extents));
         }
     }
-    let resolved = settled_frame_match(&candidates, &window, &natives, || {
+    let resolved = dip_settled_frame_match(&candidates, &window, &natives, || {
         crate::x11::window_info(xid)
     });
     if resolved.is_none() {
@@ -7337,7 +7410,12 @@ pub fn is_no_value_route(error: &anyhow::Error) -> bool {
 /// A spin button / spin scale only parses its entry text on activate (Return
 /// or focus-out); after an EditableText write, fire the element's `activate`
 /// action when it exposes one so the numeric value commits. Best effort.
+/// Only a control that also holds a Value is such a field: a plain entry's
+/// `activate` is its Return key, which submits the dialog's default button.
 async fn commit_editable_write(proxies: &atspi::proxy::proxy_ext::Proxies<'_>) {
+    if !matches!(call(proxies.value()).await, Some(Ok(_))) {
+        return;
+    }
     let Some(Ok(ap)) = call(proxies.action()).await else {
         return;
     };
@@ -9310,7 +9388,10 @@ mod stacking_z_index_tests {
 
 #[cfg(test)]
 mod frame_correlation_tests {
-    use super::{correlate_frame_to_window, settled_frame_match, FRAME_MATCH_TOLERANCE_PX};
+    use super::{
+        correlate_frame_to_window, dip_settled_frame_match, settled_frame_match,
+        FRAME_MATCH_TOLERANCE_PX,
+    };
     use crate::x11::WindowInfo;
 
     fn window(x: i32, y: i32, width: u32, height: u32) -> WindowInfo {
@@ -9488,6 +9569,126 @@ mod frame_correlation_tests {
         assert_eq!(
             correlate_frame_to_window(&candidates, &window(438, 80, 1050, 953)),
             Some(1)
+        );
+    }
+
+    /// GTK 3 at device scale 2 on X11 (Xft.dpi 192, GNOME's scaling factor):
+    /// the frames of a two-window process are in logical pixels, its X11
+    /// windows in device pixels.
+    #[test]
+    fn matches_the_logical_frames_of_a_device_scaled_toolkit() {
+        let candidates = [(0usize, (599, 681, 450, 400)), (1, (1200, 300, 700, 500))];
+        let target = window(1198, 1362, 900, 800);
+        let other = WindowInfo {
+            xid: 7,
+            ..window(2400, 600, 1400, 1000)
+        };
+        let natives = [target.clone(), other.clone()];
+        assert_eq!(
+            settled_frame_match(&candidates, &target, &natives, || Some(target.clone())),
+            None
+        );
+        assert_eq!(
+            dip_settled_frame_match(&candidates, &target, &natives, || Some(target.clone())),
+            Some(0)
+        );
+        assert_eq!(
+            dip_settled_frame_match(&candidates, &other, &natives, || Some(other.clone())),
+            Some(1)
+        );
+        // The settled checks hold in logical pixels too: the window moved.
+        assert_eq!(
+            dip_settled_frame_match(&candidates, &other, &natives, || {
+                Some(window(2600, 600, 1400, 1000))
+            }),
+            None
+        );
+    }
+
+    /// A frame near the window's device pixels keeps them as the units, so a
+    /// tie there is refused rather than settled by a scaled frame.
+    #[test]
+    fn device_pixel_frames_take_precedence_over_scaled_ones() {
+        let target = window(438, 80, 1050, 953);
+        let candidates = [(0usize, (438, 80, 1050, 953)), (1, (219, 40, 525, 477))];
+        assert_eq!(
+            dip_settled_frame_match(&candidates, &target, &[], || Some(target.clone())),
+            Some(0)
+        );
+        let tied = [
+            (0usize, (438, 80, 1050, 953)),
+            (1, (438, 80, 1050, 953)),
+            (2, (219, 40, 525, 477)),
+        ];
+        assert_eq!(
+            dip_settled_frame_match(&tied, &target, &[], || Some(target.clone())),
+            None
+        );
+    }
+
+    /// A frame that fits a sibling window in device pixels shows the toolkit
+    /// reports device pixels: the requested window, whose own frame is not
+    /// exported, is not matched to it at a guessed scale.
+    #[test]
+    fn a_device_pixel_sibling_rules_out_a_scale() {
+        let target = window(800, 400, 1200, 900);
+        let sibling = WindowInfo {
+            xid: 7,
+            ..window(400, 200, 600, 450)
+        };
+        let candidates = [(1usize, (400, 200, 600, 450))];
+        let natives = [target.clone(), sibling];
+        assert_eq!(
+            dip_settled_frame_match(&candidates, &target, &natives, || Some(target.clone())),
+            None
+        );
+    }
+
+    /// Frames close to the window at two scales prove neither.
+    #[test]
+    fn frames_at_two_scales_are_refused() {
+        let target = window(1200, 600, 1200, 900);
+        let candidates = [(0usize, (600, 300, 600, 450)), (1, (400, 200, 400, 300))];
+        assert_eq!(
+            dip_settled_frame_match(&candidates, &target, &[], || Some(target.clone())),
+            None
+        );
+    }
+
+    /// At scale 2 a one-pixel move rounds to the same logical origin; the
+    /// re-read still sees it.
+    #[test]
+    fn a_one_device_pixel_move_refuses_a_scaled_exact_match() {
+        for x in [801, -801] {
+            let stale = window(x, 600, 900, 800);
+            let candidates = [(0usize, ((f64::from(x) / 2.0).round() as i32, 300, 450, 400))];
+            assert_eq!(
+                dip_settled_frame_match(&candidates, &stale, &[], || {
+                    Some(window(x + x.signum(), 600, 900, 800))
+                }),
+                None,
+                "{x}"
+            );
+            assert_eq!(
+                dip_settled_frame_match(&candidates, &stale, &[], || Some(stale.clone())),
+                Some(0),
+                "{x}"
+            );
+        }
+    }
+
+    #[test]
+    fn tries_each_integer_device_scale_and_still_needs_a_close_frame() {
+        let target = window(1500, 900, 1200, 900);
+        let candidates = [(0usize, (500, 300, 400, 300))];
+        assert_eq!(
+            dip_settled_frame_match(&candidates, &target, &[], || Some(target.clone())),
+            Some(0)
+        );
+        let far = [(0usize, (100, 100, 400, 300))];
+        assert_eq!(
+            dip_settled_frame_match(&far, &target, &[], || Some(target.clone())),
+            None
         );
     }
 

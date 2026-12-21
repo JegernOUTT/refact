@@ -4,8 +4,9 @@
 vendor/cua mirrors libs/cua-driver/ of the trycua/cua repository at PIN (Cua Driver 0.76.3), reduced to
 the eight crates cua-driver-sdk links on Linux, macOS and Windows plus the files they embed at compile
 time. Upstream relative paths are kept, so include_str!/include_bytes! need no edits. On Linux, load
-libX11, libXi, libXtst and libxkbcommon only when the desktop worker starts, and prefer AT-SPI labels
-over text content for editable controls. The patched files go through the pinned rustfmt so that
+libX11, libXi, libXtst and libxkbcommon only when the desktop worker starts, prefer AT-SPI labels
+over text content for editable controls, and apply the fixes in patch_refact_fixes() that Refact's
+Computer Use tests found. The patched files go through the pinned rustfmt so that
 `cargo fmt --all` leaves the tree alone. vendor/cua/UPSTREAM describes the result and
 vendor/cua/UPSTREAM.files pins every file.
 
@@ -85,6 +86,7 @@ PREVIEW_PACKAGE = "refact-cua-native-preview"
 PL = "rust/crates/platform-linux/"
 LINUX_PATCH = "patches/platform-linux-dynamic-loading.diff"
 LABEL_PATCH = "patches/platform-linux-field-labels.diff"
+FIXES_PATCH = "patches/platform-linux-refact-fixes.diff"
 
 
 def once(text, before, after):
@@ -207,6 +209,730 @@ def patch_field_labels(source):
     source = once(source, "// An unnamed value/editable control:", "// Another unnamed control:")
     return once(source, "if name.trim().is_empty() && (has_value || has_editable || is_control_role(&role_lower))",
                 "if !has_editable && name.trim().is_empty() && (has_value || is_control_role(&role_lower))")
+
+
+# ---------------------------------------------------------------------------------------------------
+# platform-linux: fixes from Refact's Computer Use tests
+
+def patch_spin_commit(source):
+    """Commit an EditableText write with `activate` only on a control that also holds a Value."""
+    source = once(source, "/// action when it exposes one so the numeric value commits. Best effort.\n", """\
+/// action when it exposes one so the numeric value commits. Best effort.
+/// Only a control that also holds a Value is such a field: a plain entry's
+/// `activate` is its Return key, which submits the dialog's default button.
+""")
+    return once(source, """\
+async fn commit_editable_write(proxies: &atspi::proxy::proxy_ext::Proxies<'_>) {
+    let Some(Ok(ap)) = call(proxies.action()).await else {
+""", """\
+async fn commit_editable_write(proxies: &atspi::proxy::proxy_ext::Proxies<'_>) {
+    if !matches!(call(proxies.value()).await, Some(Ok(_))) {
+        return;
+    }
+    let Some(Ok(ap)) = call(proxies.action()).await else {
+""")
+
+
+DIP_CORRELATION = """\
+/// Integer device scales at which a toolkit reports AT-SPI extents in logical
+/// pixels while its X11 windows are in device pixels: GTK 3 under GDK_SCALE
+/// or GNOME's scaling factor, Qt 5 under QT_SCALE_FACTOR.
+const FRAME_DIP_SCALES: [u32; 2] = [2, 3];
+
+/// `window` in the logical pixels of device scale `scale`.
+fn window_in_dips(window: &crate::x11::WindowInfo, scale: u32) -> crate::x11::WindowInfo {
+    let dips = |value: f64| (value / f64::from(scale)).round();
+    crate::x11::WindowInfo {
+        x: dips(f64::from(window.x)) as i32,
+        y: dips(f64::from(window.y)) as i32,
+        width: dips(f64::from(window.width)) as u32,
+        height: dips(f64::from(window.height)) as u32,
+        ..window.clone()
+    }
+}
+
+/// The scale in whose units the frames describe `window`. 1 when a frame lies
+/// within [`FRAME_MATCH_TOLERANCE_PX`] of the device pixels of `window` or of
+/// any other window of the process (`others`): such a frame shows that the
+/// toolkit reports device pixels. Otherwise the one scale of
+/// [`FRAME_DIP_SCALES`] at which a frame lies that close to `window` in
+/// logical pixels; frames close at two scales prove neither, and give 1.
+fn frame_scale(
+    candidates: &[FrameExtents],
+    window: &crate::x11::WindowInfo,
+    others: &[crate::x11::WindowInfo],
+) -> u32 {
+    let near = |window: &crate::x11::WindowInfo, scale: u32| {
+        let window = window_in_dips(window, scale);
+        candidates.iter().any(|&(_, extents)| {
+            frame_geometry_distance(extents, &window)
+                .is_some_and(|distance| distance <= FRAME_MATCH_TOLERANCE_PX)
+        })
+    };
+    if near(window, 1) || others.iter().any(|o| o.xid != window.xid && near(o, 1)) {
+        return 1;
+    }
+    let mut scales = FRAME_DIP_SCALES.into_iter().filter(|&scale| near(window, scale));
+    match (scales.next(), scales.next()) {
+        (Some(scale), None) => scale,
+        _ => 1,
+    }
+}
+
+/// [`settled_frame_match`] in the units of [`frame_scale`]: the window and the
+/// process's other windows are divided by the scale, so the tolerance and the
+/// margin apply in the frames' own units. Whether the window moved while its
+/// frames were read is still decided in device pixels, which division could
+/// round away. Compared in device pixels, logical frames match no window, and
+/// the walk of each window of a multi-window application would hold every
+/// window's controls.
+fn dip_settled_frame_match(
+    candidates: &[FrameExtents],
+    window: &crate::x11::WindowInfo,
+    others: &[crate::x11::WindowInfo],
+    reread: impl FnOnce() -> Option<crate::x11::WindowInfo>,
+) -> Option<usize> {
+    let scale = frame_scale(candidates, window, others);
+    let scaled = window_in_dips(window, scale);
+    let others: Vec<_> = others
+        .iter()
+        .map(|other| window_in_dips(other, scale))
+        .collect();
+    let bounds = |w: &crate::x11::WindowInfo| (w.x, w.y, w.width, w.height);
+    settled_frame_match(candidates, &scaled, &others, || {
+        let now = reread()?;
+        (bounds(&now) == bounds(window)).then(|| scaled.clone())
+    })
+}
+
+"""
+
+DIP_CORRELATION_TESTS = """\
+    /// GTK 3 at device scale 2 on X11 (Xft.dpi 192, GNOME's scaling factor):
+    /// the frames of a two-window process are in logical pixels, its X11
+    /// windows in device pixels.
+    #[test]
+    fn matches_the_logical_frames_of_a_device_scaled_toolkit() {
+        let candidates = [(0usize, (599, 681, 450, 400)), (1, (1200, 300, 700, 500))];
+        let target = window(1198, 1362, 900, 800);
+        let other = WindowInfo {
+            xid: 7,
+            ..window(2400, 600, 1400, 1000)
+        };
+        let natives = [target.clone(), other.clone()];
+        assert_eq!(
+            settled_frame_match(&candidates, &target, &natives, || Some(target.clone())),
+            None
+        );
+        assert_eq!(
+            dip_settled_frame_match(&candidates, &target, &natives, || Some(target.clone())),
+            Some(0)
+        );
+        assert_eq!(
+            dip_settled_frame_match(&candidates, &other, &natives, || Some(other.clone())),
+            Some(1)
+        );
+        // The settled checks hold in logical pixels too: the window moved.
+        assert_eq!(
+            dip_settled_frame_match(&candidates, &other, &natives, || {
+                Some(window(2600, 600, 1400, 1000))
+            }),
+            None
+        );
+    }
+
+    /// A frame near the window's device pixels keeps them as the units, so a
+    /// tie there is refused rather than settled by a scaled frame.
+    #[test]
+    fn device_pixel_frames_take_precedence_over_scaled_ones() {
+        let target = window(438, 80, 1050, 953);
+        let candidates = [(0usize, (438, 80, 1050, 953)), (1, (219, 40, 525, 477))];
+        assert_eq!(
+            dip_settled_frame_match(&candidates, &target, &[], || Some(target.clone())),
+            Some(0)
+        );
+        let tied = [
+            (0usize, (438, 80, 1050, 953)),
+            (1, (438, 80, 1050, 953)),
+            (2, (219, 40, 525, 477)),
+        ];
+        assert_eq!(
+            dip_settled_frame_match(&tied, &target, &[], || Some(target.clone())),
+            None
+        );
+    }
+
+    /// A frame that fits a sibling window in device pixels shows the toolkit
+    /// reports device pixels: the requested window, whose own frame is not
+    /// exported, is not matched to it at a guessed scale.
+    #[test]
+    fn a_device_pixel_sibling_rules_out_a_scale() {
+        let target = window(800, 400, 1200, 900);
+        let sibling = WindowInfo {
+            xid: 7,
+            ..window(400, 200, 600, 450)
+        };
+        let candidates = [(1usize, (400, 200, 600, 450))];
+        let natives = [target.clone(), sibling];
+        assert_eq!(
+            dip_settled_frame_match(&candidates, &target, &natives, || Some(target.clone())),
+            None
+        );
+    }
+
+    /// Frames close to the window at two scales prove neither.
+    #[test]
+    fn frames_at_two_scales_are_refused() {
+        let target = window(1200, 600, 1200, 900);
+        let candidates = [(0usize, (600, 300, 600, 450)), (1, (400, 200, 400, 300))];
+        assert_eq!(
+            dip_settled_frame_match(&candidates, &target, &[], || Some(target.clone())),
+            None
+        );
+    }
+
+    /// At scale 2 a one-pixel move rounds to the same logical origin; the
+    /// re-read still sees it.
+    #[test]
+    fn a_one_device_pixel_move_refuses_a_scaled_exact_match() {
+        for x in [801, -801] {
+            let stale = window(x, 600, 900, 800);
+            let candidates = [(0usize, ((f64::from(x) / 2.0).round() as i32, 300, 450, 400))];
+            assert_eq!(
+                dip_settled_frame_match(&candidates, &stale, &[], || {
+                    Some(window(x + x.signum(), 600, 900, 800))
+                }),
+                None,
+                "{x}"
+            );
+            assert_eq!(
+                dip_settled_frame_match(&candidates, &stale, &[], || Some(stale.clone())),
+                Some(0),
+                "{x}"
+            );
+        }
+    }
+
+    #[test]
+    fn tries_each_integer_device_scale_and_still_needs_a_close_frame() {
+        let target = window(1500, 900, 1200, 900);
+        let candidates = [(0usize, (500, 300, 400, 300))];
+        assert_eq!(
+            dip_settled_frame_match(&candidates, &target, &[], || Some(target.clone())),
+            Some(0)
+        );
+        let far = [(0usize, (100, 100, 400, 300))];
+        assert_eq!(
+            dip_settled_frame_match(&far, &target, &[], || Some(target.clone())),
+            None
+        );
+    }
+
+"""
+
+
+def patch_dip_correlation(source):
+    """Correlate a window with frames a device-scaled toolkit reports in logical pixels."""
+    source = once(source, "#[derive(Debug)]\nstruct HyprlandFrame {\n",
+                  DIP_CORRELATION + "#[derive(Debug)]\nstruct HyprlandFrame {\n")
+    source = once(source, "    let resolved = settled_frame_match(&candidates, &window, &natives, || {\n",
+                  "    let resolved = dip_settled_frame_match(&candidates, &window, &natives, || {\n")
+    source = once(source,
+                  "    use super::{correlate_frame_to_window, settled_frame_match, FRAME_MATCH_TOLERANCE_PX};\n",
+                  "    use super::{\n        correlate_frame_to_window, dip_settled_frame_match, settled_frame_match,\n"
+                  "        FRAME_MATCH_TOLERANCE_PX,\n    };\n")
+    anchor = "    /// Being the only candidate is not evidence of correspondence. (The walk\n"
+    return once(source, anchor, DIP_CORRELATION_TESTS + anchor)
+
+
+def patch_focused(source):
+    """Report an element's keyboard focus together with the state set it was read from."""
+    anchor = '    if let Some(selected) = n.selected {\n        entry["selected"] = json!(selected);\n    }\n'
+    source = once(source, anchor, anchor + """\
+    // The walk records an unreadable state set as unfocused; `enabled` comes
+    // from the same set, so focus is reported only when it was read.
+    if let (Some(focused), Some(_)) = (n.focused, n.enabled) {
+        entry["focused"] = json!(focused);
+    }
+""")
+    test = '        assert_eq!(entry["actions"], json!(["Press", "Open"]));\n    }\n'
+    return once(source, test, test + """
+    #[test]
+    fn element_entry_reports_focus_only_from_a_state_set() {
+        let mut n = node(Vec::new());
+        n.focused = Some(true);
+        assert_eq!(build_element_entry(&n, None, None).unwrap()["focused"], true);
+        n.focused = Some(false);
+        assert_eq!(build_element_entry(&n, None, None).unwrap()["focused"], false);
+        n.enabled = None;
+        let entry = build_element_entry(&n, None, None).unwrap();
+        assert!(entry.get("focused").is_none());
+    }
+""")
+
+
+def patch_walk_scope(source):
+    """Report whether the walk was scoped to the window's own accessible frame."""
+    anchor = '                    structured["walk_elapsed_ms"] = json!(tr.elapsed_ms as u64);\n'
+    return once(source, anchor, anchor + """\
+                    // False: the walk spans every window the application publishes,
+                    // which X11 still binds to this window's element tokens.
+                    structured["accessibility_window_scoped"] = json!(tr.window_scoped);
+""")
+
+
+def patch_click_routes(source):
+    """Take no AT-SPI action for a pointerless click on a control whose action is not a click."""
+    source = once(source, "fn element_click_prefers_ax(\n", r"""/// A control whose AT-SPI action is not what a click does: a table cell's
+/// `activate` opens its row, an entry's submits its dialog, a spin button's
+/// commits it. A combo box's `press` opens its popup, as a click does.
+fn action_is_not_a_click(role: &str) -> bool {
+    crate::atspi::native::is_focus_taking_role(role)
+        && !role.trim().eq_ignore_ascii_case("combo box")
+}
+
+/// Whether an element without a usable on-screen point may take its AT-SPI
+/// action instead of a pointer press: only a plain single left click on a
+/// control whose action is a click.
+fn no_point_action_allowed(
+    role: &str,
+    has_object: bool,
+    button: u8,
+    count: usize,
+    has_modifiers: bool,
+) -> bool {
+    has_object && button == 1 && count == 1 && !has_modifiers && !action_is_not_a_click(role)
+}
+
+fn element_click_prefers_ax(
+""")
+    source = once(source, r"""                if observed.object_ref.is_none()
+                    || button != 1
+                    || count != 1
+                    || !modifiers.is_empty()
+                {
+                    return ToolResult::error(format!(
+                        "click: element [{idx}] (pid {pid}) has no usable on-screen bounds \
+                         ({reason}); a real pointer click cannot reach it and this click \
+                         shape (button {button} × {count}{}) has no AT-SPI action form. No \
+                         input was sent. Open the containing menu first, re-snapshot with \
+                         get_window_state, or click by pixel from a screenshot.",
+                        if modifiers.is_empty() { String::new() } else { format!(", modifiers {modifiers:?}") }
+                    ))
+""", r"""                if !no_point_action_allowed(
+                    &observed.role,
+                    observed.object_ref.is_some(),
+                    button,
+                    count,
+                    !modifiers.is_empty(),
+                ) {
+                    let why = if action_is_not_a_click(&observed.role) {
+                        format!("the AT-SPI action of this {} is not a click", observed.role)
+                    } else {
+                        format!(
+                            "this click shape (button {button} × {count}{}) has no AT-SPI action form",
+                            if modifiers.is_empty() { String::new() } else { format!(", modifiers {modifiers:?}") }
+                        )
+                    };
+                    return ToolResult::error(format!(
+                        "click: element [{idx}] (pid {pid}) has no usable on-screen bounds \
+                         ({reason}); a real pointer click cannot reach it and {why}. No \
+                         input was sent. Open the containing menu first, re-snapshot with \
+                         get_window_state, or click by pixel from a screenshot."
+                    ))
+""")
+    source = once(source, """\
+    /// The element has no usable on-screen bounds (its menu is closed, its
+    /// page is unmapped, its centre is outside every window of the process):
+    /// only the AT-SPI action can reach it.
+""", """\
+    /// The element has no usable on-screen bounds (its menu is closed, its
+    /// page is unmapped, its centre is outside every window of the process):
+    /// only the AT-SPI action can reach it, for a plain click on a control
+    /// whose action is a click.
+""")
+    source = once(source, """\
+    /// corner — is never clicked; the observed object's AT-SPI action is fired
+    /// instead (`path: "ax_fg"`, a label the core's action record maps to
+    /// the AT-SPI transport), with the foreground activation kept, and when
+    /// that is not possible either the call is refused
+    /// (`element_bounds_unavailable`).
+""", """\
+    /// corner — is never clicked; for a plain click on a control whose action
+    /// is a click the observed object's AT-SPI action is fired instead
+    /// (`path: "ax_fg"`, a label the core's action record maps to the AT-SPI
+    /// transport), with the foreground activation kept, and otherwise the call
+    /// is refused (`element_bounds_unavailable`).
+""")
+    anchor = "#[cfg(test)]\n#[test]\nfn hyprland_foreground_semantic_click_preserves_pointer_gestures() {\n"
+    return once(source, anchor, """\
+#[cfg(test)]
+#[test]
+fn an_element_without_a_point_takes_its_action_only_as_a_plain_left_click() {
+    assert!(no_point_action_allowed("push button", true, 1, 1, false));
+    assert!(no_point_action_allowed("menu item", true, 1, 1, false));
+    assert!(no_point_action_allowed("combo box", true, 1, 1, false));
+    // A table cell's action activates its row and an entry's submits its dialog.
+    for role in ["table cell", "entry", "text", "spin button", "slider"] {
+        assert!(!no_point_action_allowed(role, true, 1, 1, false), "{role}");
+    }
+    assert!(!no_point_action_allowed("push button", false, 1, 1, false));
+    assert!(!no_point_action_allowed("push button", true, 1, 1, true));
+    for (button, count) in [(2, 1), (3, 1), (1, 0), (1, 2), (1, 3)] {
+        assert!(!no_point_action_allowed("push button", true, button, count, false));
+    }
+}
+
+""" + anchor)
+
+
+KEYCODE_IN_GROUP = """\
+fn char_to_keycode_shift(mapping: &GetKeyboardMappingReply, keysym: u32) -> Option<(u8, bool)> {
+    keycode_in_group(mapping, keysym, 0)
+}
+
+/// [`char_to_keycode_shift`] in XKB group `group` (0-based). The core keyboard
+/// map holds levels 1 and 2 of the first two groups in columns 0-3, and a key
+/// with a single group repeats it in columns 2-3. A later group follows every
+/// group's higher levels there, so its characters never match and borrow a
+/// spare keycode instead.
+fn keycode_in_group(
+    mapping: &GetKeyboardMappingReply,
+    keysym: u32,
+    group: u8,
+) -> Option<(u8, bool)> {
+    let per = mapping.keysyms_per_keycode as usize;
+    let first = 2 * usize::from(group);
+    if group > 1 || per <= first {
+        return None;
+    }
+    for (i, syms) in mapping.keysyms.chunks(per).enumerate() {
+        if syms.get(first) == Some(&keysym) {
+            return Some(((8 + i) as u8, false));
+        }
+        if per > first + 1 && syms.get(first + 1) == Some(&keysym) {
+            return Some(((8 + i) as u8, true));
+        }
+    }
+    None
+}
+
+/// The XKB group in which the server translates XTest key events, the one the
+/// user's active layout selects: bits 13-14 of the core state it reports with
+/// the pointer (XkbBuildCoreState).
+fn xtest_group(conn: &RustConnection) -> Result<u8> {
+    let root = conn.setup().roots[0].root;
+    let mask = conn.query_pointer(root)?.reply()?.mask;
+    Ok(core_state_group(u16::from(mask)))
+}
+
+fn core_state_group(state: u16) -> u8 {
+    ((state >> 13) & 0x3) as u8
+}
+"""
+
+GROUP_TESTS = """\
+    #[test]
+    fn the_typed_group_selects_its_own_columns() {
+        let per = 4usize;
+        let mut keysyms = vec![0u32; (248 - 8 + 1) * per];
+        let mut set = |keycode: usize, syms: [u32; 4]| {
+            let idx = (keycode - 8) * per;
+            keysyms[idx..idx + per].copy_from_slice(&syms);
+        };
+        // us,ru as the server reports them: the A key, and Tab with one group.
+        set(38, [0x61, 0x41, 0x6c6, 0x6e6]);
+        set(23, [0xff09, 0xfe20, 0xff09, 0xfe20]);
+        let mapping = GetKeyboardMappingReply {
+            keysyms_per_keycode: per as u8,
+            sequence: 0,
+            keysyms,
+        };
+        assert_eq!(char_to_keycode_shift(&mapping, 0x61), Some((38, false)));
+        assert_eq!(keycode_in_group(&mapping, 0x41, 0), Some((38, true)));
+        assert_eq!(keycode_in_group(&mapping, 0x6c6, 0), None);
+        assert_eq!(keycode_in_group(&mapping, 0x61, 1), None);
+        assert_eq!(keycode_in_group(&mapping, 0x6c6, 1), Some((38, false)));
+        assert_eq!(keycode_in_group(&mapping, 0x6e6, 1), Some((38, true)));
+        assert_eq!(keycode_in_group(&mapping, 0xff09, 1), Some((23, false)));
+        // A third group's levels are not in columns 0-3.
+        assert_eq!(keycode_in_group(&mapping, 0xff09, 2), None);
+    }
+
+    #[test]
+    fn the_core_state_carries_the_group_in_bits_13_and_14() {
+        assert_eq!(core_state_group(0), 0);
+        assert_eq!(core_state_group(0x0001 | 0x0004), 0);
+        assert_eq!(core_state_group(1 << 13), 1);
+        assert_eq!(core_state_group((1 << 13) | 0x0001), 1);
+        assert_eq!(core_state_group(3 << 13), 3);
+    }
+
+    #[test]
+    fn text_the_typed_group_lacks_borrows_spare_keycodes() {
+        // Keycode 8 is the A key of us,ru; 9 and 10 are free.
+        let mapping = GetKeyboardMappingReply {
+            keysyms_per_keycode: 4,
+            sequence: 0,
+            keysyms: [[0x61, 0x41, 0x6c6, 0x6e6], [0; 4], [0; 4]].concat(),
+        };
+        let type_in = |group| {
+            let mut events = Vec::new();
+            type_text_in_spare_batches_for_group(
+                "a\\u{444}",
+                &mapping,
+                group,
+                |ch, mapping| {
+                    reserve_spare_keycode(
+                        mapping,
+                        super::mpx_keyboard::keysym_for_char(ch),
+                        |_, _, _, _| Ok(()),
+                    )
+                    .map(|(keycode, guard)| (keycode, Some(guard)))
+                },
+                |keycode, shift| {
+                    events.push((keycode, shift));
+                    Ok(())
+                },
+                || true,
+            )
+            .unwrap();
+            events
+        };
+        // The Unicode keysym of the Cyrillic letter is not the legacy one the
+        // keymap holds, so it borrows a keycode in either group; Latin "a" does
+        // under the Russian layout, where the A key types the Cyrillic letter.
+        assert_eq!(type_in(0), [(8, false), (10, false)]);
+        assert_eq!(type_in(1), [(10, false), (9, false)]);
+    }
+
+"""
+
+
+def patch_group_typing(input_rs, targeted_rs):
+    """XTest text input looks keycodes up in the active XKB group, and a character outside levels 1 and 2
+    of that group borrows a spare keycode instead of pressing a key that types another glyph."""
+    s = once(input_rs, """\
+fn char_to_keycode_shift(mapping: &GetKeyboardMappingReply, keysym: u32) -> Option<(u8, bool)> {
+    let per = mapping.keysyms_per_keycode as usize;
+    if per == 0 {
+        return None;
+    }
+    for (i, syms) in mapping.keysyms.chunks(per).enumerate() {
+        if syms.first() == Some(&keysym) {
+            return Some(((8 + i) as u8, false));
+        }
+        if per > 1 && syms.get(1) == Some(&keysym) {
+            return Some(((8 + i) as u8, true));
+        }
+    }
+    None
+}
+""", KEYCODE_IN_GROUP)
+    s = once(s, """\
+fn type_text_in_spare_batches<G>(
+    text: &str,
+    mapping: &GetKeyboardMappingReply,
+    mut remap: impl FnMut(char, &mut GetKeyboardMappingReply) -> Result<(u8, Option<G>)>,
+    mut send: impl FnMut(u8, bool) -> Result<()>,
+    mut finish: impl FnMut() -> bool,
+) -> Result<()> {
+""", """\
+fn type_text_in_spare_batches<G>(
+    text: &str,
+    mapping: &GetKeyboardMappingReply,
+    remap: impl FnMut(char, &mut GetKeyboardMappingReply) -> Result<(u8, Option<G>)>,
+    send: impl FnMut(u8, bool) -> Result<()>,
+    finish: impl FnMut() -> bool,
+) -> Result<()> {
+    type_text_in_spare_batches_for_group(text, mapping, 0, remap, send, finish)
+}
+
+/// [`type_text_in_spare_batches`] for input the server translates in XKB
+/// group `group`: a character without a level 1 or 2 key in that group
+/// borrows a spare keycode, bound in every group.
+fn type_text_in_spare_batches_for_group<G>(
+    text: &str,
+    mapping: &GetKeyboardMappingReply,
+    group: u8,
+    mut remap: impl FnMut(char, &mut GetKeyboardMappingReply) -> Result<(u8, Option<G>)>,
+    mut send: impl FnMut(u8, bool) -> Result<()>,
+    mut finish: impl FnMut() -> bool,
+) -> Result<()> {
+""")
+    s = once(s, """\
+            let key = match resolved
+                .get(&ch)
+                .copied()
+                .or_else(|| char_to_keycode_shift(&mapping, mpx_keyboard::keysym_for_char(ch)))
+""", """\
+            let keysym = mpx_keyboard::keysym_for_char(ch);
+            let key = match resolved
+                .get(&ch)
+                .copied()
+                .or_else(|| keycode_in_group(&mapping, keysym, group))
+""")
+    s = once(s, """\
+fn type_text_with_preflight<G>(
+    text: &str,
+    keymap: &GetKeyboardMappingReply,
+    mut remap: impl FnMut(char, &mut GetKeyboardMappingReply) -> Result<(u8, Option<G>)>,
+    mut send: impl FnMut(u8, bool) -> Result<()>,
+) -> Result<Vec<G>> {
+""", """\
+fn type_text_with_preflight<G>(
+    text: &str,
+    keymap: &GetKeyboardMappingReply,
+    remap: impl FnMut(char, &mut GetKeyboardMappingReply) -> Result<(u8, Option<G>)>,
+    send: impl FnMut(u8, bool) -> Result<()>,
+) -> Result<Vec<G>> {
+    type_text_with_preflight_for_group(text, keymap, 0, remap, send)
+}
+
+/// [`type_text_with_preflight`] for input the server translates in XKB group
+/// `group`, as [`type_text_in_spare_batches_for_group`].
+fn type_text_with_preflight_for_group<G>(
+    text: &str,
+    keymap: &GetKeyboardMappingReply,
+    group: u8,
+    mut remap: impl FnMut(char, &mut GetKeyboardMappingReply) -> Result<(u8, Option<G>)>,
+    mut send: impl FnMut(u8, bool) -> Result<()>,
+) -> Result<Vec<G>> {
+""")
+    s = once(s, "                let key = match char_to_keycode_shift(&mapping, mpx_keyboard::keysym_for_char(ch)) {\n",
+             "                let keysym = mpx_keyboard::keysym_for_char(ch);\n"
+             "                let key = match keycode_in_group(&mapping, keysym, group) {\n")
+    s = once(s, "                                .filter(|keysym| !keymap.keysyms.contains(keysym))\n",
+             "                                .filter(|&keysym| keycode_in_group(keymap, keysym, group).is_none())\n")
+    s = once(s, """\
+    let client = RefCell::new(TextClient::new(conn, None));
+    type_text_in_spare_batches(
+        text,
+        &mapping,
+        |ch, mapping| text_keycode(&mut client.borrow_mut(), mapping, ch),
+""", """\
+    let group = xtest_group(conn)?;
+    let client = RefCell::new(TextClient::new(conn, None));
+    type_text_in_spare_batches_for_group(
+        text,
+        &mapping,
+        group,
+        |ch, mapping| text_keycode(&mut client.borrow_mut(), mapping, ch),
+""")
+    s = once(s, """\
+    // Not in the map — fall back to remapping a spare keycode.
+    let (keycode, guard) = reserve_spare_keycode(mapping, keysym, |spare, per, original, new| {
+        conn.change_keyboard_mapping(1, spare, per, new)?;
+        let guard = RemappedKeycode {
+            conn,
+            keycode: spare,
+            keysyms_per_keycode: per,
+            original_keysyms: original.to_vec(),
+        };
+        let _ = conn.get_input_focus()?.reply();
+        Ok(guard)
+    })
+    .with_context(|| {
+        format!("Keysym 0x{keysym:X} not in keyboard map for key '{key}' and no spare keycode could be remapped")
+    })?;
+    Ok((keycode, Some(guard)))
+}
+""", """\
+    // Not in the map — fall back to remapping a spare keycode.
+    let (keycode, guard) = remap_keysym(conn, mapping, keysym).with_context(|| {
+        format!("Keysym 0x{keysym:X} not in keyboard map for key '{key}' and no spare keycode could be remapped")
+    })?;
+    Ok((keycode, Some(guard)))
+}
+
+/// Bind `keysym` to a spare keycode in every column, so that it types in any
+/// group and at any level; the guard restores the keycode on drop.
+fn remap_keysym<'a>(
+    conn: &'a RustConnection,
+    mapping: &mut GetKeyboardMappingReply,
+    keysym: u32,
+) -> Result<(u8, RemappedKeycode<'a>)> {
+    reserve_spare_keycode(mapping, keysym, |spare, per, original, new| {
+        conn.change_keyboard_mapping(1, spare, per, new)?;
+        let guard = RemappedKeycode {
+            conn,
+            keycode: spare,
+            keysyms_per_keycode: per,
+            original_keysyms: original.to_vec(),
+        };
+        let _ = conn.get_input_focus()?.reply();
+        Ok(guard)
+    })
+}
+""")
+    s = once(s, """\
+    let keysym = mpx_keyboard::keysym_for_char(ch);
+    let (keycode, guard) = keycode_for_keysym(client.conn, mapping, keysym, &ch.to_string())?;
+    let Some(guard) = guard else {
+        return Ok((keycode, None));
+    };
+    client.borrowed.push(guard);
+""", """\
+    // Only a character that no level 1 or 2 key of the typed group emits gets
+    // here. A key holding it in another column would type that column's glyph,
+    // so it always borrows a spare keycode.
+    let keysym = mpx_keyboard::keysym_for_char(ch);
+    let (keycode, guard) = remap_keysym(client.conn, mapping, keysym).with_context(|| {
+        format!("no spare keycode could be remapped to type {ch:?} (keysym 0x{keysym:X})")
+    })?;
+    client.borrowed.push(guard);
+""")
+    s = once(s, """\
+    use super::{
+        char_to_keycode_shift, key_name_to_keysym, reserve_spare_keycode,
+        type_text_in_spare_batches, GetKeyboardMappingReply,
+    };
+""", """\
+    use super::{
+        char_to_keycode_shift, core_state_group, key_name_to_keysym, keycode_in_group,
+        reserve_spare_keycode, type_text_in_spare_batches, type_text_in_spare_batches_for_group,
+        GetKeyboardMappingReply,
+    };
+""")
+    anchor = "    #[test]\n    fn common_key_name_aliases_resolve_to_the_expected_keysym() {\n"
+    s = once(s, anchor, GROUP_TESTS + anchor)
+    t = once(targeted_rs, """\
+    let guards = super::type_text_with_preflight(
+        text,
+        &keymap.mapping,
+        |character, mapping| {
+            super::keycode_for_keysym(
+                conn,
+                mapping,
+                super::mpx_keyboard::keysym_for_char(character),
+                &character.to_string(),
+            )
+        },
+""", """\
+    // XTest input follows the user's active layout, and a character outside
+    // its first two levels borrows a spare keycode (see `text_keycode`).
+    let group = super::xtest_group(conn).map_err(failed)?;
+    let guards = super::type_text_with_preflight_for_group(
+        text,
+        &keymap.mapping,
+        group,
+        |character, mapping| {
+            super::remap_keysym(conn, mapping, super::mpx_keyboard::keysym_for_char(character))
+                .map(|(keycode, guard)| (keycode, Some(guard)))
+        },
+""")
+    return s, t
+
+
+def patch_refact_fixes(files):
+    """Return the changed files of `files` with the fixes from Refact's Computer Use tests applied."""
+    native, state = PL + "src/atspi/native.rs", PL + "src/tools/get_window_state.rs"
+    click, keys, targeted = PL + "src/tools/click.rs", PL + "src/input/mod.rs", PL + "src/input/targeted.rs"
+    out = {native: patch_dip_correlation(patch_spin_commit(files[native].decode())),
+           state: patch_walk_scope(patch_focused(files[state].decode())),
+           click: patch_click_routes(files[click].decode())}
+    out[keys], out[targeted] = patch_group_typing(files[keys].decode(), files[targeted].decode())
+    return {path: text.encode() for path, text in out.items()}
 
 
 def unified_diff(before, after):
@@ -342,6 +1068,16 @@ AGPL perception worker, bindings, test kits and every other part of the upstream
   change ({patched} files) is {linux_patch}.
 - {label_patch} makes the AT-SPI walk check LABELLED_BY before using an
   editable control's text as its name. This keeps a field addressable by its label after typing.
+- {fixes_patch} carries fixes found by Refact's Computer Use tests. An
+  EditableText write fires `activate` only on a control that also holds a Value (a spin button),
+  because a plain entry's `activate` submits its dialog. get_window_state reports an element's
+  keyboard focus as `focused`, and as `accessibility_window_scoped` whether the walk was scoped to
+  the window's own accessible frame rather than the whole application. Frames that a device-scaled
+  toolkit (GTK 3 or Qt 5 at an integer scale on X11) reports in logical pixels are correlated with
+  their window in those units, so the walk stays window-scoped. An X11 foreground click on an
+  element without a usable on-screen point no longer falls back to the AT-SPI action of a control
+  whose action is not a click (a table cell's activates its row). XTest text input looks keycodes
+  up in the active XKB group, so a second layout does not translate the text.
 - {preview}/ is Refact glue for refact-app's opt-in `desktop-native-preview` feature
   (macOS and 64-bit Windows); see its Cargo.toml.
 - rustfmt.toml keeps upstream's default formatting here when `cargo fmt --all` reaches these crates.
@@ -382,6 +1118,9 @@ def build_tree(upstream):
     labels = format_rust(patch_field_labels(patched[native].decode()).encode())
     label_diff = unified_diff(patched, {native: labels})
     patched[native] = labels
+    fixes = {path: format_rust(content) for path, content in patch_refact_fixes(patched).items()}
+    fixes_diff = unified_diff(patched, fixes)
+    patched.update(fixes)
     tree = {}
     for path, (mode, oid, content) in upstream.items():
         tree[path] = (mode, patched[path], oid)
@@ -394,12 +1133,14 @@ def build_tree(upstream):
         f"{PREVIEW}/src/lib.rs": PREVIEW_LIB,
         LINUX_PATCH: loading_diff,
         LABEL_PATCH: label_diff,
+        FIXES_PATCH: fixes_diff,
         "UPSTREAM": UPSTREAM.format(
             version=VERSION, url=URL.removesuffix(".git"), tag=TAG, pin=PIN,
             crates="\n".join(textwrap.wrap(", ".join(sorted(CRATES)), 98, initial_indent="  ",
                                            subsequent_indent="  ")),
             unchanged=unchanged, total=len(upstream),
             patched=loading_files, linux_patch=LINUX_PATCH, label_patch=LABEL_PATCH,
+            fixes_patch=FIXES_PATCH,
             preview=PREVIEW, files=FILES),
     }
     for path, text in local.items():
