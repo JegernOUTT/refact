@@ -1859,6 +1859,292 @@ mod tests {
         }
     }
 
+    #[test]
+    fn chat_history_and_deferred_message_reads_forward_worker_authorization() {
+        let client = reqwest::Client::builder().no_proxy().build().unwrap();
+        for (method, path, worker_path, protected) in [
+            (Method::GET, "/v1/chats/chat-1/history", None, true),
+            (Method::HEAD, "/v1/chats/chat-1/history", None, true),
+            (Method::GET, "/v1/chats/chat-1/history/message", None, true),
+            (Method::HEAD, "/v1/chats/chat-1/history/message", None, true),
+            (Method::GET, "/v1/chats/chat-1/messages/msg-1", None, true),
+            (Method::HEAD, "/v1/chats/chat-1/messages/msg-1", None, true),
+            (
+                Method::GET,
+                "/v1/chats/chat%201/messages/msg%2F1",
+                None,
+                true,
+            ),
+            (
+                Method::GET,
+                "/v1/chats/chat-1/other/%2e%2e/history",
+                Some("/v1/chats/chat-1/history"),
+                true,
+            ),
+            (Method::POST, "/v1/chats/chat-1/history", None, false),
+            (Method::PUT, "/v1/chats/chat-1/history/message", None, false),
+            (
+                Method::DELETE,
+                "/v1/chats/chat-1/messages/msg-1",
+                None,
+                false,
+            ),
+            (
+                Method::PATCH,
+                "/v1/chats/chat-1/messages/msg-1",
+                None,
+                false,
+            ),
+            (Method::GET, "/v1/chats//history", None, false),
+            (Method::GET, "/v1/chats//history/message", None, false),
+            (Method::GET, "/v1/chats//messages/msg-1", None, false),
+            (Method::GET, "/v1/chats/history", None, false),
+            (Method::GET, "/v1/chats/chat-1", None, false),
+            (Method::GET, "/v1/chats/chat-1/", None, false),
+            (Method::GET, "/v1/chats/chat-1/history/", None, false),
+            (Method::GET, "/v1/chats/chat-1/history-extra", None, false),
+            (
+                Method::GET,
+                "/v1/chats/chat-1/history/message/",
+                None,
+                false,
+            ),
+            (
+                Method::GET,
+                "/v1/chats/chat-1/history/message/extra",
+                None,
+                false,
+            ),
+            (Method::GET, "/v1/chats/chat-1/history/other", None, false),
+            (Method::GET, "/v1/chats/chat-1/nested/history", None, false),
+            (Method::GET, "/v1/chats/chat-1/messages", None, false),
+            (Method::GET, "/v1/chats/chat-1/messages/", None, false),
+            (Method::GET, "/v1/chats/chat-1/messages/msg-1/", None, false),
+            (
+                Method::GET,
+                "/v1/chats/chat-1/messages/msg-1/extra",
+                None,
+                false,
+            ),
+            (
+                Method::GET,
+                "/v1/chats/chat-1/messages/%2e%2e",
+                Some("/v1/chats/chat-1/"),
+                false,
+            ),
+            (
+                Method::GET,
+                "/v1/chats/chat-1/attachments/file.txt",
+                None,
+                false,
+            ),
+            (
+                Method::GET,
+                "/v1/chats/chat-1/skill-diagnostics",
+                None,
+                false,
+            ),
+            (Method::GET, "/v1/review-chats/chat-1/history", None, false),
+            (Method::GET, "/v1/chat/chat-1/history", None, false),
+            (
+                Method::GET,
+                "/v1/task/task-1/chats/chat-1/history",
+                None,
+                false,
+            ),
+        ] {
+            let mut incoming = Request::builder()
+                .method(method.clone())
+                .uri(format!(
+                    "http://browser.invalid/p/project{path}?before=3&revision=r1&daemon_token=browser-query"
+                ))
+                .header(
+                    axum::http::header::AUTHORIZATION,
+                    "Bearer browser-supplied-token",
+                )
+                .body(Body::empty())
+                .unwrap();
+            incoming.headers_mut().insert(
+                COOKIE,
+                HeaderValue::from_static("refact_daemon_auth=secret; theme=dark"),
+            );
+            let (parts, _) = incoming.into_parts();
+            let raw = worker_v1_path(&parts.uri).unwrap();
+            let mut url = parse_worker_url(&raw, parts.uri.query()).unwrap();
+            url.set_port(Some(1234)).unwrap();
+            assert_eq!(
+                url.path(),
+                worker_path.unwrap_or(path),
+                "{method} {path} normalizes before authorization"
+            );
+            assert_eq!(
+                requires_worker_authorization(
+                    &reqwest::Method::from_bytes(method.as_str().as_bytes()).unwrap(),
+                    url.path(),
+                ),
+                protected,
+                "{method} {path}"
+            );
+            for token in [Some("worker-token"), None] {
+                let outgoing = worker_request(
+                    &client,
+                    "project",
+                    url.clone(),
+                    &parts,
+                    hyper::body::Bytes::new(),
+                    token,
+                )
+                .unwrap()
+                .build()
+                .unwrap();
+                assert_eq!(outgoing.url().query(), Some("before=3&revision=r1"));
+                assert_eq!(
+                    outgoing
+                        .headers()
+                        .get(reqwest::header::AUTHORIZATION)
+                        .map(|value| value.to_str().unwrap()),
+                    token.filter(|_| protected).map(|_| "Bearer worker-token"),
+                    "{method} {path} with daemon token {token:?}"
+                );
+                assert_eq!(outgoing.headers()[reqwest::header::COOKIE], "theme=dark");
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn daemon_proxy_authorizes_chat_history_pages_and_deferred_messages_on_the_worker() {
+        use axum::extract::ConnectInfo;
+        use axum::http::header::{AUTHORIZATION, HOST};
+        use axum::Router;
+        use std::net::SocketAddr;
+
+        let dir = tempdir().unwrap();
+        let project_root = dir.path().join("history-project");
+        std::fs::create_dir_all(&project_root).unwrap();
+        let token = "history-daemon-test-token";
+        let mut config = DaemonConfig::default();
+        config.auth.enabled = true;
+        let state = DaemonState::new_with_daemon_dir(
+            config,
+            EventBus::new(dir.path().join("events.jsonl")),
+            Some(token.into()),
+            dir.path().join("daemon"),
+            8488,
+        );
+        let entry = state
+            .projects
+            .write()
+            .await
+            .open(project_root)
+            .await
+            .unwrap();
+        state.sync_project_liveness(&entry).await;
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        state
+            .supervisor
+            .set_test_worker_info(&entry.id, 91, WorkerState::Ready, &entry.id)
+            .await;
+        state
+            .supervisor
+            .set_test_worker_http_port(&entry.id, port)
+            .await;
+        let marker = {
+            let info = state.supervisor.worker_info(&entry.id).await.unwrap();
+            state.supervisor.worker_forward_token(&info).await.unwrap()
+        };
+        // Mirrors the worker's `daemon_auth::authorize`: every read needs the daemon bearer.
+        let expected = format!("Bearer {token}");
+        let (observed, mut received) = tokio::sync::mpsc::unbounded_channel();
+        let worker = Router::new().fallback(move |uri: Uri, headers: HeaderMap| {
+            let observed = observed.clone();
+            let expected = expected.clone();
+            async move {
+                let authorized = headers
+                    .get(AUTHORIZATION)
+                    .is_some_and(|value| value.as_bytes() == expected.as_bytes());
+                observed.send((uri.to_string(), headers)).unwrap();
+                if authorized {
+                    StatusCode::OK
+                } else {
+                    StatusCode::UNAUTHORIZED
+                }
+            }
+        });
+        let server = axum::Server::from_tcp(listener)
+            .unwrap()
+            .serve(worker.into_make_service());
+        let _server = tokio_util::task::AbortOnDropHandle::new(tokio::spawn(server));
+        let router = crate::daemon::server::make_router(state.clone(), 8488);
+        // The browser authenticates to the daemon with its project cookie. Its own bearer is a
+        // different value, so the worker bearer below can only come from the proxy.
+        let daemon_cookie = format!(
+            "{}={}; theme=dark",
+            crate::daemon::auth::DAEMON_AUTH_COOKIE,
+            crate::daemon::auth::project_cookie_value(&entry.id, token)
+        );
+        let send = |path: String, daemon_auth: bool| {
+            let mut request = Request::get(format!("/p/{}{path}", entry.id))
+                .header(HOST, "daemon.example")
+                .header(AUTHORIZATION, "Bearer browser-supplied-token")
+                .header(
+                    COOKIE,
+                    if daemon_auth {
+                        daemon_cookie.as_str()
+                    } else {
+                        "theme=dark"
+                    },
+                )
+                .body(Body::empty())
+                .unwrap();
+            request
+                .extensions_mut()
+                .insert(ConnectInfo("192.0.2.5:4321".parse::<SocketAddr>().unwrap()));
+            router.clone().oneshot(request)
+        };
+
+        for path in [
+            "/v1/chats/chat-1/history?before=12&revision=rev-1",
+            "/v1/chats/chat-1/history/message?index=4&revision=rev-1",
+            "/v1/chats/chat-1/messages/msg-1",
+        ] {
+            let response = send(path.to_owned(), true).await.unwrap();
+            assert_eq!(response.status(), StatusCode::OK, "{path}");
+            let (uri, headers) = received.try_recv().unwrap();
+            assert_eq!(uri, path);
+            assert_eq!(headers.get_all(AUTHORIZATION).iter().count(), 1);
+            assert_eq!(headers[AUTHORIZATION], format!("Bearer {token}").as_str());
+            assert_eq!(headers[WORKER_FORWARD_HEADER], marker.as_str());
+            assert_eq!(headers[PROJECT_HEADER], entry.id.as_str());
+            // Off mode: a verified daemon credential is the host owner, as for every proxied call.
+            assert_eq!(headers.get_all(CALLER_HEADER).iter().count(), 1);
+            assert_eq!(headers[CALLER_HEADER], "owner");
+            assert!(!headers.contains_key(DISABLE_HEADER));
+            assert_eq!(headers[COOKIE], "theme=dark");
+
+            // The daemon gate still runs first: a browser bearer alone reaches no worker.
+            let response = send(path.to_owned(), false).await.unwrap();
+            assert_eq!(response.status(), StatusCode::UNAUTHORIZED, "{path}");
+            assert!(received.try_recv().is_err(), "{path} reached the worker");
+        }
+
+        // Neighbouring chat reads keep the old contract: the browser's own bearer is stripped and
+        // the worker token is not attached, so the worker's guard still refuses them.
+        for path in [
+            "/v1/chats/chat-1/messages",
+            "/v1/chats/chat-1/messages/msg-1/extra",
+            "/v1/chats/chat-1/history/other",
+            "/v1/chats/chat-1/attachments/file.txt",
+        ] {
+            let response = send(path.to_owned(), true).await.unwrap();
+            assert_eq!(response.status(), StatusCode::UNAUTHORIZED, "{path}");
+            let (uri, headers) = received.try_recv().unwrap();
+            assert_eq!(uri, path);
+            assert!(!headers.contains_key(AUTHORIZATION), "{path}");
+            assert_eq!(headers[CALLER_HEADER], "owner");
+        }
+    }
+
     #[tokio::test]
     async fn project_browser_proxy_without_daemon_auth_is_not_gated() {
         let dir = tempdir().unwrap();
